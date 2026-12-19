@@ -485,8 +485,13 @@ gates = [
 # The relay carries the encrypted stream only and keeps no link.
 [[feature]]
 id = "party_relay"
-state = "closed"
-evidence = "party_relay_is_closed_on_testnet"
+state = "open"
+evidence = "party_relay_is_open_on_testnet"
+gates = [
+    "a_relay_serves_bounded_circuits",
+    "a_node_behind_nat_reserves_on_a_hop_relay",
+    "two_unreachable_nodes_meet_through_a_relay",
+]
 
 # Opens when the mobile core has a peer-to-peer connection and a store, and
 # `mobile/ffi` exposes open, send, call_push, call_next and close; and two

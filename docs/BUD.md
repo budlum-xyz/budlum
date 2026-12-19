@@ -1433,12 +1433,16 @@ The commands use the operator RPC (`bud_partyOpen`, `bud_partySend`,
 listener refuses them.
 
 Two nodes that reach each other directly run every part of party custody
-(`party_custody_is_open_on_testnet`). Two parts are closed. Nodes behind NAT
-(`party_relay_is_closed_on_testnet`): the network layer has no relay, hole
-punching or reachability probe; the row opens with libp2p `relay`, `dcutr`
-and `autonat`, a bounded relay server on Full validators that offer one, a
-relay client on party nodes, and a rehearsal in which two unreachable nodes
-complete a session through a relay that carries only the encrypted stream.
+(`party_custody_is_open_on_testnet`). Nodes behind NAT meet through a relay
+(`party_relay_is_open_on_testnet`): libp2p `relay`, `dcutr` and `autonat`
+are in; a node that serves a relay (every Garden member by default, a testnet
+node with `--relay-service true`) keeps bounded reservations and circuits
+(`a_relay_serves_bounded_circuits`); a node that autonat finds unreachable
+reserves a slot on up to two relays it identified
+(`a_node_behind_nat_reserves_on_a_hop_relay`); and two nodes with no
+reachable listen address complete a connection through a relay that forwards
+only the encrypted stream (`two_unreachable_nodes_meet_through_a_relay`).
+One part is closed.
 Phones (`party_mobile_is_closed_on_testnet`): the mobile core has no
 peer-to-peer layer; the row opens with a connection and a store there,
 `open`, `send`, `call_push`, `call_next` and `close` in `mobile/ffi`, and two

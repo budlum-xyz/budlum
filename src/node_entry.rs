@@ -1745,6 +1745,12 @@ pub async fn run(args: Vec<String>, shutdown: impl std::future::Future<Output = 
     // its profile turns local discovery on unless the operator said no.
     let garden_discovery = crate::garden::profile_for(chain_id)
         .is_some_and(|profile| profile.local_discovery);
+    // A Garden relays for its own members; a testnet node relays only when
+    // its operator says so. A shielded validator never relays.
+    crate::network::node::set_relay_service(
+        !sentry_policy.is_discovery_disabled()
+            && config.relay_service.unwrap_or(garden_discovery),
+    );
     let mdns_enabled = !sentry_policy.is_discovery_disabled()
         && config
             .mdns_enabled

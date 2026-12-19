@@ -5,8 +5,8 @@ use libp2p::{
     kad::{
         store::MemoryStore, Behaviour as Kademlia, Config as KademliaConfig, Event as KademliaEvent,
     },
-    noise, ping, request_response,
-    swarm::{NetworkBehaviour, SwarmEvent},
+    autonat, dcutr, noise, ping, relay, request_response,
+    swarm::{behaviour::toggle::Toggle as RelayToggle, NetworkBehaviour, SwarmEvent},
     tcp, tls, yamux, Multiaddr, PeerId, StreamProtocol, Swarm,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -17,6 +17,67 @@ use tracing::{info, warn};
 
 #[cfg(feature = "p2p-mdns")]
 use libp2p::{mdns, swarm::behaviour::toggle::Toggle};
+
+/// Whether this process serves a relay. Set once at start-up, before the
+/// swarm is built ([`set_relay_service`]).
+static RELAY_SERVICE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Serve a relay from the next swarm this process builds. A Garden turns it
+/// on, so every reachable member relays for the others; a testnet node turns
+/// it on only when it runs as a seed.
+pub fn set_relay_service(enabled: bool) {
+    RELAY_SERVICE.store(enabled, Ordering::SeqCst);
+}
+
+/// Whether the next swarm serves a relay.
+#[must_use]
+pub fn relay_service_enabled() -> bool {
+    RELAY_SERVICE.load(Ordering::SeqCst)
+}
+
+/// How many relays a node behind NAT reserves a slot on at once.
+pub const MAX_RELAY_RESERVATIONS: usize = 2;
+
+/// Whether a node should ask `relay` for a reservation: it is behind NAT,
+/// the relay serves the hop protocol, and the node holds fewer than
+/// [`MAX_RELAY_RESERVATIONS`] already.
+#[must_use]
+pub fn wants_relay_reservation(
+    behind_nat: bool,
+    relay_serves_hop: bool,
+    held: &HashSet<PeerId>,
+    relay: &PeerId,
+) -> bool {
+    behind_nat && relay_serves_hop && !held.contains(relay) && held.len() < MAX_RELAY_RESERVATIONS
+}
+
+/// The address a node behind NAT listens on through `relay`.
+#[must_use]
+pub fn relay_circuit_addr(relay_addr: &Multiaddr, relay: PeerId) -> Multiaddr {
+    relay_addr
+        .clone()
+        .with(libp2p::multiaddr::Protocol::P2p(relay))
+        .with(libp2p::multiaddr::Protocol::P2pCircuit)
+}
+
+/// The relay protocol a peer advertises when it serves reservations.
+pub const RELAY_HOP_PROTOCOL: &str = "/libp2p/circuit/relay/0.2.0/hop";
+
+/// The bounds of the relay a node serves. A circuit carries a party's
+/// encrypted stream for a few minutes at most; the relay keeps no byte.
+#[must_use]
+pub fn relay_service_config() -> relay::Config {
+    relay::Config {
+        max_reservations: 128,
+        max_reservations_per_peer: 4,
+        reservation_duration: Duration::from_hours(1),
+        max_circuits: 32,
+        max_circuits_per_peer: 4,
+        max_circuit_duration: Duration::from_mins(10),
+        max_circuit_bytes: 64 * 1024 * 1024,
+        ..relay::Config::default()
+    }
+}
 
 /// Whether a gossipsub publish refusal means the bytes are already in the mesh.
 ///
@@ -731,6 +792,19 @@ pub struct BudlumBehaviour {
     bud_custody: request_response::Behaviour<crate::network::bud_protocol::BudCustodyCodec>,
     /// `/budlum/bud/party/1`: party sessions, kept by their parties alone.
     bud_party: request_response::Behaviour<crate::network::bud_protocol::BudPartyCodec>,
+    /// The client side of circuit relay v2: a node behind NAT reserves a
+    /// slot on a reachable relay and is dialed through it.
+    relay_client: relay::client::Behaviour,
+    /// The relay a reachable node serves: bounded reservations and circuits
+    /// that carry the encrypted stream only and keep nothing
+    /// ([`relay_service_enabled`]).
+    relay: RelayToggle<relay::Behaviour>,
+    /// Direct connection upgrade through relay: the two ends of a relayed
+    /// connection try a hole punch and move to a direct one.
+    dcutr: dcutr::Behaviour,
+    /// Reachability probe: whether this node's listen addresses can be
+    /// dialed from outside, which decides whether it needs a relay.
+    autonat: autonat::Behaviour,
     /// Connection budget: without it a peer can open unbounded connections
     /// and exhaust memory (libp2p resource-management `DoS`, RUSTSEC-2022-0084).
     /// The incoming cap plus the per-peer cap also blunt eclipse attempts: an
@@ -1428,6 +1502,12 @@ pub struct Node {
     /// `NodeCommand::EnableAggregation`.
     aggregation: bool,
     pub mobile_mode: bool,
+    /// Whether autonat found this node unreachable from outside. A phone
+    /// starts out assuming so; a server learns it from its probes.
+    behind_nat: bool,
+    /// Relays this node holds or asked for a reservation on, at most
+    /// [`MAX_RELAY_RESERVATIONS`].
+    relay_reservations: HashSet<PeerId>,
     /// What this device says it can spend on being a peer.
     ///
     /// `network/mobile.rs` models this in four power modes and derives a
@@ -3144,6 +3224,7 @@ impl Node {
 
     fn build_budlum_behaviour(
         key: &identity::Keypair,
+        relay_client: relay::client::Behaviour,
         gossipsub: gossipsub::Behaviour,
         #[cfg(feature = "p2p-mdns")] mdns: libp2p::swarm::behaviour::toggle::Toggle<
             mdns::tokio::Behaviour,
@@ -3230,6 +3311,18 @@ impl Node {
             bud_symbols,
             bud_custody,
             bud_party,
+            relay_client,
+            relay: relay_service_enabled()
+                .then(|| relay::Behaviour::new(key.public().to_peer_id(), relay_service_config()))
+                .into(),
+            dcutr: dcutr::Behaviour::new(key.public().to_peer_id()),
+            autonat: autonat::Behaviour::new(
+                key.public().to_peer_id(),
+                autonat::Config {
+                    only_global_ips: !mobile_mode,
+                    ..autonat::Config::default()
+                },
+            ),
             limits: libp2p::connection_limits::Behaviour::new(
                 libp2p::connection_limits::ConnectionLimits::default()
                     .with_max_established(Some(
@@ -3285,7 +3378,8 @@ impl Node {
         macro_rules! finish_swarm {
             ($builder:expr, $gossipsub:expr) => {
                 $builder
-                    .with_behaviour(|key| {
+                    .with_relay_client((tls::Config::new, noise::Config::new), yamux_config)?
+                    .with_behaviour(|key, relay_client| {
                         #[cfg(feature = "p2p-mdns")]
                         let mdns = if mdns_enabled {
                             Some(mdns::tokio::Behaviour::new(
@@ -3299,6 +3393,7 @@ impl Node {
                         Ok::<BudlumBehaviour, Box<dyn std::error::Error + Send + Sync>>(
                             Self::build_budlum_behaviour(
                                 key,
+                                relay_client,
                                 $gossipsub,
                                 #[cfg(feature = "p2p-mdns")]
                                 mdns,
@@ -3453,6 +3548,8 @@ impl Node {
             metrics: None,
             aggregation: false,
             mobile_mode,
+            behind_nat: mobile_mode,
+            relay_reservations: HashSet::new(),
             mobile_profile: None,
             mobile_peer_ceiling: MAX_PEERS,
             recovery_tick: StateRecoveryTick::default(),
@@ -5456,6 +5553,9 @@ impl Node {
                             if was_connected {
                                 saturating_atomic_sub(&self.peer_count);
                             }
+                            // A relay that went away frees its slot so the
+                            // next relay identify finds can take it.
+                            self.relay_reservations.remove(&peer_id);
                             // Mark the gossip score record evictable.
                             // It is NOT deleted: a peer one message
                             // from the ban threshold would otherwise
@@ -6996,6 +7096,34 @@ impl Node {
                         SwarmEvent::Behaviour(BudlumBehaviourEvent::Identify(identify::Event::Received { info, .. })) => {
                             let identified = info.public_key.to_peer_id();
                             info!("Received identity from {identified:?}");
+                            let serves_hop = info
+                                .protocols
+                                .iter()
+                                .any(|p| p.as_ref() == RELAY_HOP_PROTOCOL);
+                            if wants_relay_reservation(
+                                self.behind_nat,
+                                serves_hop,
+                                &self.relay_reservations,
+                                &identified,
+                            ) {
+                                // Reserve through an address the relay itself
+                                // reported and that passes the same address
+                                // rule the routing table uses.
+                                if let Some(addr) = info
+                                    .listen_addrs
+                                    .iter()
+                                    .find(|a| advertised_address_is_allowed(a, self.accept_private_peer_addresses))
+                                {
+                                    let circuit = relay_circuit_addr(addr, identified);
+                                    match self.swarm.listen_on(circuit.clone()) {
+                                        Ok(_) => {
+                                            self.relay_reservations.insert(identified);
+                                            info!("Relay: asked {identified} for a reservation on {circuit}");
+                                        }
+                                        Err(e) => warn!("Relay: cannot listen on {circuit}: {e}"),
+                                    }
+                                }
+                            }
                             if !self.sentry_policy.can_share_in_dht(&identified)
                                 || self.sentry_shield.hides_from_public_routing(&identified)
                             {
@@ -7024,6 +7152,27 @@ impl Node {
                                     continue;
                                 }
                                 self.swarm.behaviour_mut().kad.add_address(&identified, addr);
+                            }
+                        }
+                        SwarmEvent::Behaviour(BudlumBehaviourEvent::Autonat(autonat::Event::StatusChanged { new, .. })) => {
+                            // A phone stays behind NAT unless a probe proves
+                            // it public; a server follows its probes.
+                            self.behind_nat = match new {
+                                autonat::NatStatus::Public(_) => false,
+                                autonat::NatStatus::Private => true,
+                                autonat::NatStatus::Unknown => self.mobile_mode,
+                            };
+                            info!("AutoNAT: reachability is now {:?}", self.behind_nat);
+                        }
+                        SwarmEvent::Behaviour(BudlumBehaviourEvent::RelayClient(
+                            relay::client::Event::ReservationReqAccepted { relay_peer_id, .. },
+                        )) => {
+                            info!("Relay: reservation accepted by {relay_peer_id}");
+                        }
+                        SwarmEvent::Behaviour(BudlumBehaviourEvent::Dcutr(event)) => {
+                            match event.result {
+                                Ok(_) => info!("Hole punch to {} succeeded", event.remote_peer_id),
+                                Err(e) => tracing::debug!("Hole punch to {} failed: {e}", event.remote_peer_id),
                             }
                         }
                         SwarmEvent::Behaviour(BudlumBehaviourEvent::Kad(KademliaEvent::RoutingUpdated { peer, .. })) => {

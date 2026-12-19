@@ -171,6 +171,7 @@ pub mod target_700;
 #[cfg(test)]
 pub mod tendermint_bisection_door;
 #[cfg(test)]
+pub mod party_relay;
 pub mod testnet_closed_doors;
 #[cfg(test)]
 pub mod testnet_closed_features;

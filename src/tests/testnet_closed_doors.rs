@@ -121,24 +121,6 @@ fn small_object_volumes_is_closed_on_testnet() {
     assert!(!tx.contains("Volume"), "a transaction registers a volume");
 }
 
-/// Parties behind NAT cannot meet: the network layer carries no relay,
-/// hole punching or reachability probe, so a session needs both nodes
-/// directly reachable.
-#[test]
-fn party_relay_is_closed_on_testnet() {
-    let manifest = include_str!("../../Cargo.toml");
-    let libp2p = manifest
-        .split("libp2p = {")
-        .nth(1)
-        .and_then(|rest| rest.split(']').next())
-        .unwrap_or_default();
-    for feature in ["\"relay\"", "\"dcutr\"", "\"autonat\""] {
-        assert!(!libp2p.contains(feature), "libp2p carries {feature}");
-    }
-    let node = include_str!("../network/node.rs");
-    assert!(!node.contains("relay::Behaviour") && !node.contains("dcutr::Behaviour"));
-}
-
 /// A phone holds no party session: the mobile core has no peer-to-peer
 /// layer and the mobile bindings expose no party entry.
 #[test]

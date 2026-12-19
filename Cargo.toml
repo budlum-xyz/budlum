@@ -78,6 +78,13 @@ libp2p = { version = "0.57.1", features = [
     "ping",
     "identify",
     "gossipsub",
+    # Parties and Garden members behind NAT: a reachable node relays a
+    # bounded, encrypted circuit (`relay`), the two ends then try a direct
+    # hole punch (`dcutr`), and each node learns whether it is reachable
+    # (`autonat`) before it asks a relay for a reservation.
+    "relay",
+    "dcutr",
+    "autonat",
     "kad",
     "request-response",
 ] }

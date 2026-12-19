@@ -287,6 +287,12 @@ pub struct NodeConfig {
     #[arg(long)]
     pub mdns_enabled: Option<bool>,
 
+    /// Serve a bounded circuit relay for peers behind NAT. On by default in
+    /// a Garden, where every reachable member relays for the others; off by
+    /// default elsewhere.
+    #[arg(long)]
+    pub relay_service: Option<bool>,
+
     /// Optional IP address to bind the P2P listener to instead of `0.0.0.0`
     /// (for example a private VPC IP like `10.10.0.5` on a shielded validator).
     #[arg(long)]
@@ -487,6 +493,7 @@ impl Default for NodeConfig {
             banned_peer_db: None,
             vote_history_db: None,
             mdns_enabled: None,
+            relay_service: None,
             p2p_listen_addr: None,
             p2p_private_listen_addr: None,
             private_peers: Vec::new(),
