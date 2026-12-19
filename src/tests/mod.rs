@@ -316,6 +316,7 @@ pub mod rpc_ai_coverage;
 // The Solana compatibility door: every row answered and refused on the real wire.
 #[cfg(test)]
 pub mod rpc_door_solana;
+pub mod rpc_vault_folders;
 #[cfg(test)]
 pub mod rpc_party_and_upload_doors;
 

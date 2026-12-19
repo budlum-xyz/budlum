@@ -7069,6 +7069,20 @@ impl BudlumApiServer for RpcServer {
         }
     }
 
+    async fn vault_folders(&self, address: String) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let clean = address.strip_prefix("0x").unwrap_or(&address);
+        let owner = Address::from_hex(clean).map_err(|e| {
+            ErrorObjectOwned::owned(-32602, format!("Invalid address: {e}"), None::<()>)
+        })?;
+        let folders = self.chain.vault_folders_of(owner).await;
+        Ok(serde_json::Value::Array(
+            folders
+                .into_iter()
+                .map(|(folder, members)| serde_json::json!({ "folder": folder, "members": members }))
+                .collect(),
+        ))
+    }
+
     async fn social_get_profile(
         &self,
         address: String,

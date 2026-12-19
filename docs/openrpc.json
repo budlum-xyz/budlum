@@ -3443,6 +3443,27 @@
       "x-listener": "public"
     },
     {
+      "description": "The open vault folders `address` owns, each with its member NFTs in\norder. A folder holds posts by id; nothing is copied into it.",
+      "name": "bud_vaultFolders",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "address",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "The open vault folders `address` owns, each with its member NFTs in order.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
       "description": "B.U.D. `SocialFi`: Get global social feed.",
       "name": "bud_socialGetFeed",
       "paramStructure": "by-position",

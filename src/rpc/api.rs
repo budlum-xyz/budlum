@@ -1099,6 +1099,11 @@ pub trait BudlumApi {
         limit: Option<usize>,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
+    /// The open vault folders `address` owns, each with its member NFTs in
+    /// order. A folder holds posts by id; nothing is copied into it.
+    #[method(name = "bud_vaultFolders")]
+    async fn vault_folders(&self, address: String) -> Result<serde_json::Value, ErrorObjectOwned>;
+
     /// B.U.D. `SocialFi`: Get global social feed.
     #[method(name = "bud_socialGetFeed")]
     async fn social_get_feed(&self, limit: usize) -> Result<serde_json::Value, ErrorObjectOwned>;

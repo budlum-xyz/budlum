@@ -627,6 +627,11 @@ pub enum ChainCommand {
         owner: Address,
         response: oneshot::Sender<Vec<crate::socialfi::types::Nft>>,
     },
+    /// The open folders among `owner`'s NFTs, each with its members in order.
+    VaultFoldersOf {
+        owner: Address,
+        response: oneshot::Sender<Vec<(u64, Vec<u64>)>>,
+    },
     NftGetFeed {
         limit: usize,
         response: oneshot::Sender<Vec<crate::socialfi::types::Nft>>,
@@ -2819,6 +2824,19 @@ impl ChainHandle {
         rx.await.unwrap_or_default()
     }
 
+    /// The open folders among `owner`'s NFTs, each with its members.
+    pub async fn vault_folders_of(&self, owner: Address) -> Vec<(u64, Vec<u64>)> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::VaultFoldersOf {
+                owner,
+                response: tx,
+            })
+            .await;
+        rx.await.unwrap_or_default()
+    }
+
     pub async fn nft_get_feed(&self, limit: usize) -> Vec<crate::socialfi::types::Nft> {
         let (tx, rx) = oneshot::channel();
         let _ = self
@@ -4290,6 +4308,21 @@ impl ChainActor {
                         .cloned()
                         .collect();
                     let _ = response.send(nfts);
+                }
+                ChainCommand::VaultFoldersOf { owner, response } => {
+                    let state = &self.blockchain.state;
+                    let mut ids: Vec<u64> = state
+                        .nft_registry
+                        .ownership
+                        .get(&owner)
+                        .map(|owned| owned.iter().copied().collect())
+                        .unwrap_or_default();
+                    ids.sort_unstable();
+                    let folders: Vec<(u64, Vec<u64>)> = ids
+                        .into_iter()
+                        .filter_map(|id| state.vault.open(id).map(|members| (id, members.to_vec())))
+                        .collect();
+                    let _ = response.send(folders);
                 }
                 ChainCommand::NftGetFeed { limit, response } => {
                     let nfts: Vec<_> = self
