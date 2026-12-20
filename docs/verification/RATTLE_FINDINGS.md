@@ -35,18 +35,47 @@ Run: `verify/rattle/check.sh /path/to/anthropics/rattle/rattle`.
 - **Fix:** `src/consensus/quorum_math.rs`, exact and multiplication-free:
   with `total = 3q + r`, the strict threshold is `2q + 1 + [r = 2]` and the
   at-least threshold is `2q + r`. All the call sites above now use it.
-- **Rattle:** `verify/rattle/quorum` (the fix) is expected to prove;
-  `verify/rattle/legacy_quorum` (the old code, same contracts) is expected to
-  be refused. **Status: Pending** — the Rattle compiler bootstrap had not
-  finished when this was committed (see below).
+- **Rattle — fix Proved:** `//quorum` builds with exit 0, so every
+  contract of the five functions holds for every `u128` input
+  ([log](rattle-logs/F-001-quorum-proved.log)).
+- **Rattle — old code Refused:** `//legacy_quorum` leaves a false goal in
+  all four functions, each with the values that break it
+  ([log](rattle-logs/F-001-legacy_quorum-refused.log)):
+
+  | Old function | Rattle's counterexample |
+  |---|---|
+  | `LaneSet::reaches_two_thirds` | `total = 2^127`, `weight = (2^128 − 1)/3`: returns `true`, but `3·weight < 2·total` |
+  | `has_supermajority` | `total = 2^127`, `signed = (2^128 − 1)/3 + 1`: returns `false`, but `3·signed > 2·total` |
+  | `min_supermajority_weight` | `total = 2^127 + 1`: returns `(2^128 − 1)/3 + 1`, and `3·result ≤ 2·total` |
+  | `tendermint::quorum_threshold` | `total = 2^127`: `total * 2` overflows (a panic with `overflow-checks = true`) |
+
+- **Contracts are not vacuous:** changing the fix's `2q + 2` to `2q + 1`
+  is refused at `total = 2`
+  ([log](rattle-logs/F-001-quorum-mutant-refused.log)).
 - **Tests:** `consensus::quorum_math` (4 new, including the 0.6·MAX case);
   the 159 existing tests of the nine touched modules pass.
 
-## Bootstrap log
+## The compiler
+
+Rattle commit `3237c1496bb7566637d2bacf51c67d8c984d4e56`, bootstrapped in full in this session:
 
 | Step | Result |
 |---|---|
 | Stage 0, `antt` (Cargo, release, musl) | built |
-| Stage 1, sources and MIR of the bootstrap compiler (2679 batches) | done |
-| Stage 1, `assemble.sh` survey and code pieces | not finished: the step restarts its survey on each run, so it needs one uninterrupted run longer than this session's 10-minute command limit |
-| Stages 2–5 | not started |
+| Stage 1, the bootstrap compiler, built by `antt` (2679 MIR batches, 418 code pieces) | built; the backend theorem (`Compiled.antt`) and the target check passed |
+| Stage 2, the whole compiler with its prover, built by stage 1 (209 crates) | built |
+| Stage 3, a dev build, built by stage 2 | built |
+| Stages 4 and 5, O3 with the checked-in profile | built, and **equal byte for byte** |
+| `build/rattle` | sha256 `f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0` |
+
+The session limits a command to 10 minutes, so each step ran in the
+foreground in pieces. The pieces were cut only where the bootstrap's own
+steps already skip finished work: `evaluate` skips an existing output, and
+each per-crate compiler step was marked when it exited 0. `assemble.sh`
+clears its survey on start, so the driver kept that state between pieces
+and redid the unfinished batches of the last round first. Stages 4 and 5
+being equal is the bootstrap's own acceptance check.
+
+Bazel (9.3.1) re-checks Rattle's standard library proofs (core, os,
+access, global, alloc, heap, std) before Budlum's crates, since no release
+proof results were used.

@@ -1,6 +1,4 @@
-# Rattle's own settings, which its module expects of the root.
-build --@rules_rust//rust/toolchain/channel=nightly
+# As in Rattle's own example of another module (tests/outside).
 build --incompatible_strict_action_env
-build --sandbox_default_allow_network=false
 build --keep_going
 try-import %workspace%/user.bazelrc
