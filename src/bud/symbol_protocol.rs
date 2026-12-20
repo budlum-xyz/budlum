@@ -289,9 +289,10 @@ pub fn build_symbol_range_response_with_path(
     )
 }
 
-/// [`build_symbol_range_response_with_path`] against `tree`, the
-/// [`SpaceTree`] of `placed_leaves` built once by a caller that answers
-/// many ranges of one segment.
+/// Build a verified `/budlum/bud/symbols/1` response for `req` whose proofs
+/// carry `segment_path` to the record's segments root, reading each proof
+/// from `tree`: the [`SpaceTree`] of `placed_leaves`, built once by a caller
+/// that answers many ranges of one segment.
 ///
 /// # Errors
 ///
