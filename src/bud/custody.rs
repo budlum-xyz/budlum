@@ -45,7 +45,33 @@ fn leaf_hash(tag: &[u8], index: u64, bytes: &[u8]) -> [u8; 32] {
 }
 
 fn node_hash(tag: &[u8], left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    count_space_hash(tag);
     hash_fields_bytes(&[tag, &[0x01], left, right])
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Segment-tree node hashes this thread made.
+    static SPACE_HASHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Count a segment-tree node hash, so a test can tell a tree built once
+/// from one built again for every proof.
+#[cfg(test)]
+fn count_space_hash(tag: &[u8]) {
+    if tag == SYMBOLS_TAG {
+        SPACE_HASHES.with(|count| count.set(count.get().saturating_add(1)));
+    }
+}
+
+/// Outside tests nothing is counted.
+#[cfg(not(test))]
+const fn count_space_hash(_tag: &[u8]) {}
+
+/// Segment-tree node hashes this thread has made so far.
+#[cfg(test)]
+pub(crate) fn space_hashes() -> u64 {
+    SPACE_HASHES.with(std::cell::Cell::get)
 }
 
 fn root_hash(tag: &[u8], count: u64, root: &[u8; 32]) -> [u8; 32] {
@@ -255,6 +281,9 @@ pub struct CustodyProof {
 /// Build the proof a holder sends. `placed` is every `(esi, symbol_leaf)` of
 /// the root in ESI order; `position` is the audited symbol in it. The
 /// segment path is left empty: [`CustodyProof::with_segment_path`] adds it.
+///
+/// This builds the whole segment tree for one proof. A caller that proves
+/// many symbols of one space builds a [`SpaceTree`] once instead.
 #[must_use]
 pub fn prove(
     segment: u64,
@@ -263,22 +292,101 @@ pub fn prove(
     symbol: &[u8],
     sub_block: usize,
 ) -> Option<CustodyProof> {
-    let (esi, _) = *placed.get(position)?;
-    let blocks = sub_blocks(symbol);
-    let bytes = *blocks.get(sub_block)?;
-    let (_, symbol_path) = merkle(SYMBOL_TAG, sub_leaves(symbol), Some(sub_block));
-    let (segment_root, root_path) = merkle(SYMBOLS_TAG, symbol_root_leaves(placed), Some(position));
-    Some(CustodyProof {
-        segment,
-        esi,
-        position: position as u64,
-        sub_block: sub_block as u64,
-        bytes,
-        symbol_path,
-        root_path,
-        segment_root,
-        segment_path: Vec::new(),
-    })
+    SpaceTree::new(placed).prove(segment, position, symbol, sub_block)
+}
+
+/// The tree over one space's `(esi, symbol_leaf)` pairs, every level kept,
+/// so the proof of each symbol reads its path instead of hashing the whole
+/// space again. A segment of `n` symbols costs `O(n)` hashes once and
+/// `O(log n)` per proof, where [`prove`] alone costs `O(n)` per proof: a
+/// share cut that way hashed the segment `n` times over.
+pub struct SpaceTree {
+    esis: Vec<u32>,
+    /// `levels[0]` are the leaves; each next level is the one above it, up
+    /// to a single node.
+    levels: Vec<Vec<[u8; 32]>>,
+    root: [u8; 32],
+}
+
+impl SpaceTree {
+    /// The tree over `placed`, every `(esi, symbol_leaf)` of the root in
+    /// ESI order.
+    #[must_use]
+    pub fn new(placed: &[(u32, [u8; 32])]) -> Self {
+        let count = placed.len() as u64;
+        let mut levels = vec![symbol_root_leaves(placed)];
+        while let Some(level) = levels.last().filter(|level| level.len() > 1) {
+            let up = level
+                .chunks(2)
+                .map(|pair| match pair {
+                    [l, r] => node_hash(SYMBOLS_TAG, l, r),
+                    [one] => *one,
+                    _ => [0u8; 32],
+                })
+                .collect();
+            levels.push(up);
+        }
+        let top = levels
+            .last()
+            .and_then(|level| level.first())
+            .copied()
+            .unwrap_or([0u8; 32]);
+        Self {
+            esis: placed.iter().map(|(esi, _)| *esi).collect(),
+            levels,
+            root: root_hash(SYMBOLS_TAG, count, &top),
+        }
+    }
+
+    /// The segment root: [`symbol_root`] of the pairs the tree was built
+    /// from.
+    #[must_use]
+    pub const fn root(&self) -> [u8; 32] {
+        self.root
+    }
+
+    /// The path of the leaf at `position` up to the root.
+    fn path(&self, position: usize) -> Vec<PathStep> {
+        let mut pos = position;
+        let mut path = Vec::new();
+        for level in self.levels.iter().filter(|level| level.len() > 1) {
+            let sibling = if pos.is_multiple_of(2) {
+                pos + 1
+            } else {
+                pos - 1
+            };
+            path.push(level.get(sibling).copied());
+            pos /= 2;
+        }
+        path
+    }
+
+    /// [`prove`] against this tree: the same proof, read from the kept
+    /// levels.
+    #[must_use]
+    pub fn prove(
+        &self,
+        segment: u64,
+        position: usize,
+        symbol: &[u8],
+        sub_block: usize,
+    ) -> Option<CustodyProof> {
+        let esi = *self.esis.get(position)?;
+        let blocks = sub_blocks(symbol);
+        let bytes = *blocks.get(sub_block)?;
+        let (_, symbol_path) = merkle(SYMBOL_TAG, sub_leaves(symbol), Some(sub_block));
+        Some(CustodyProof {
+            segment,
+            esi,
+            position: position as u64,
+            sub_block: sub_block as u64,
+            bytes,
+            symbol_path,
+            root_path: self.path(position),
+            segment_root: self.root,
+            segment_path: Vec::new(),
+        })
+    }
 }
 
 impl CustodyProof {
@@ -604,6 +712,61 @@ pub const CUSTODY_READ_TIMEOUT_MS: u64 = 2_000;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tree kept whole proves each symbol exactly as the tree built for
+    /// that one proof did: the same root, root path and sub-block path, at
+    /// every position of spaces with odd and even levels.
+    #[test]
+    fn a_space_tree_proves_each_symbol_as_a_tree_built_for_it_alone() {
+        for n in [1u32, 2, 3, 5, 8, 9, 33, 100] {
+            let syms = symbols(n, 150);
+            let placed: Vec<(u32, [u8; 32])> =
+                syms.iter().map(|(esi, d)| (*esi, symbol_leaf(d))).collect();
+            let tree = SpaceTree::new(&placed);
+            assert_eq!(tree.root(), symbol_root(&placed), "{n} symbols");
+            for (pos, (esi, data)) in syms.iter().enumerate() {
+                let (root, root_path) = merkle(SYMBOLS_TAG, symbol_root_leaves(&placed), Some(pos));
+                for sub_block in [0usize, 2] {
+                    let (_, symbol_path) = merkle(SYMBOL_TAG, sub_leaves(data), Some(sub_block));
+                    let proof = tree
+                        .prove(7, pos, data, sub_block)
+                        .expect("a placed symbol proves");
+                    assert_eq!(proof.esi, *esi);
+                    assert_eq!(proof.position, pos as u64);
+                    assert_eq!(proof.segment_root, root, "{n} symbols, position {pos}");
+                    assert_eq!(proof.root_path, root_path, "{n} symbols, position {pos}");
+                    assert_eq!(proof.symbol_path, symbol_path);
+                    assert_eq!(proof.bytes, sub_blocks(data)[sub_block]);
+                }
+            }
+            assert!(tree.prove(7, syms.len(), &syms[0].1, 0).is_none());
+            assert!(tree.prove(7, 0, &syms[0].1, 3).is_none());
+        }
+    }
+
+    /// A delivery proves every symbol of a segment. Built again for each
+    /// proof, the segment tree cost `n - 1` node hashes per symbol, `n^2`
+    /// for the segment: a 4 GiB upload spent about a minute of CPU per
+    /// segment there and did not finish in the nightly job's five hours.
+    /// Kept whole, the segment is hashed once.
+    #[test]
+    fn proving_every_symbol_of_a_space_hashes_the_space_once() {
+        let n = 512u32;
+        let syms = symbols(n, 64);
+        let placed: Vec<(u32, [u8; 32])> =
+            syms.iter().map(|(esi, d)| (*esi, symbol_leaf(d))).collect();
+        let before = space_hashes();
+        let tree = SpaceTree::new(&placed);
+        for (pos, (_, data)) in syms.iter().enumerate() {
+            assert!(tree.prove(0, pos, data, 0).is_some());
+        }
+        let spent = space_hashes() - before;
+        assert!(
+            spent < u64::from(n),
+            "proving {n} symbols made {spent} segment-tree hashes; one tree takes {}",
+            n - 1
+        );
+    }
 
     fn symbols(n: u32, size: usize) -> Vec<(u32, Vec<u8>)> {
         (0..n)

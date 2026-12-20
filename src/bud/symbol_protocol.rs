@@ -12,7 +12,7 @@
 //!   default; operators may opt into a bounded daily cellular byte ceiling.
 
 use super::custody::{
-    prove, sub_block_count, symbol_leaf, verify_symbol_root_path, CustodyProof, ProofContext,
+    sub_block_count, symbol_leaf, verify_symbol_root_path, CustodyProof, ProofContext, SpaceTree,
 };
 #[cfg(test)]
 use super::fountain::verify::{self, VerifiedSymbol};
@@ -270,9 +270,36 @@ pub fn build_symbol_range_response(
 /// # Errors
 ///
 /// [`SymbolProtocolError::InvalidSymbolCount`] if `req.count` is outside `1..=64`.
+#[cfg(test)]
 pub fn build_symbol_range_response_with_path(
     req: &SymbolRangeRequest,
     placed_leaves: &[(u32, [u8; 32])],
+    segment_path: &[super::custody::PathStep],
+    held_symbols: &[Symbol],
+) -> Result<SymbolRangeResponse, SymbolProtocolError> {
+    if req.count == 0 || req.count > MAX_SYMBOLS_PER_REQUEST {
+        return Err(SymbolProtocolError::InvalidSymbolCount);
+    }
+    build_symbol_range_response_in(
+        req,
+        placed_leaves,
+        &SpaceTree::new(placed_leaves),
+        segment_path,
+        held_symbols,
+    )
+}
+
+/// [`build_symbol_range_response_with_path`] against `tree`, the
+/// [`SpaceTree`] of `placed_leaves` built once by a caller that answers
+/// many ranges of one segment.
+///
+/// # Errors
+///
+/// [`SymbolProtocolError::InvalidSymbolCount`] if `req.count` is outside `1..=64`.
+pub fn build_symbol_range_response_in(
+    req: &SymbolRangeRequest,
+    placed_leaves: &[(u32, [u8; 32])],
+    tree: &SpaceTree,
     segment_path: &[super::custody::PathStep],
     held_symbols: &[Symbol],
 ) -> Result<SymbolRangeResponse, SymbolProtocolError> {
@@ -286,7 +313,7 @@ pub fn build_symbol_range_response_with_path(
             continue;
         }
         if let Some(pos) = placed_leaves.iter().position(|(esi, _)| *esi == sym.esi) {
-            if let Some(proof) = prove(req.segment, placed_leaves, pos, &sym.data, 0) {
+            if let Some(proof) = tree.prove(req.segment, pos, &sym.data, 0) {
                 items.push(VerifiedSymbolItem {
                     symbol: sym.clone(),
                     proof: proof.with_segment_path(segment_path.to_vec()),

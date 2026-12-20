@@ -160,10 +160,9 @@ pub use seal::{
 };
 pub use segment::{object_commitment, segment_digest, ObjectCommitment, Segmentation};
 pub use symbol_protocol::{
-    build_symbol_range_response_with_path, verify_item, verify_item_against_entry,
-    verify_symbol_range_response, BudSymbolStore, LinkMetering, SymbolPeerLimiter,
-    SymbolProtocolError, SymbolRangeRequest, SymbolRangeResponse, VerifiedSymbolItem,
-    CUSTODY_PROTOCOL_ID, MAX_SYMBOLS_PER_REQUEST, SYMBOLS_PROTOCOL_ID,
+    verify_item, verify_item_against_entry, verify_symbol_range_response, BudSymbolStore,
+    LinkMetering, SymbolPeerLimiter, SymbolProtocolError, SymbolRangeRequest, SymbolRangeResponse,
+    VerifiedSymbolItem, CUSTODY_PROTOCOL_ID, MAX_SYMBOLS_PER_REQUEST, SYMBOLS_PROTOCOL_ID,
 };
 pub use two_path::TwoPathError;
 pub use upload::{FinishedUploadSession, UploadError, UploadSessionManager};

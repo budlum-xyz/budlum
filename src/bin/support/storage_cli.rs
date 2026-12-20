@@ -48,6 +48,8 @@ use budlum_core::socialfi::{NftMeta, NftMintData};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 #[path = "storage_composite.rs"]
@@ -85,9 +87,13 @@ const PUSH_PAUSE_MAX: Duration = Duration::from_secs(8);
 /// node was still finishing as a failure.
 const PUSH_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// The start of the error a door's HTTP 429 answer becomes: the push was
+/// over the door's per-address budget and was not taken.
+const TOO_MANY: &str = "RPC HTTP 429";
+
 /// Hand one batch to its holder through `call` (`bud_storagePutSymbols`),
-/// offering it again while the holder refuses it or the node's answer does
-/// not arrive in time, until `deadline`. Offering a batch again is safe: a
+/// offering it again while the holder refuses it, the door answers HTTP 429
+/// or the node's answer does not arrive in time, until `deadline`. Offering a batch again is safe: a
 /// holder keeps a symbol once. A batch the holder never took is an error:
 /// its share is not whole, so the holder cannot acknowledge the object, and
 /// a delivery that went on would report an object that can never be
@@ -104,7 +110,7 @@ fn push_batch(
                 None => return Ok(()),
                 Some(err) => err.to_string(),
             },
-            Err(err) if err.starts_with(RESPONSE_READ_ERROR) => err,
+            Err(err) if err.starts_with(RESPONSE_READ_ERROR) || err.starts_with(TOO_MANY) => err,
             Err(err) => return Err(err),
         };
         if Instant::now() >= deadline {
@@ -113,6 +119,101 @@ fn push_batch(
         std::thread::sleep(pause);
         pause = (pause * 2).min(PUSH_PAUSE_MAX);
     }
+}
+
+/// How many holders of one segment are handed their shares at once. A push
+/// waits for its holder's receipt, so one holder at a time left the others
+/// idle; each holder stores on its own node.
+const PUSH_WORKERS: usize = 4;
+
+/// The most pushes one delivery sends per second, across its workers: under
+/// the 600 a minute (`rate_limit_per_minute` in `config/testnet.toml`) a
+/// door takes from one address, with room left for the client's other calls.
+/// A door answers a push past its budget with HTTP 429.
+const PUSHES_PER_SEC: u32 = 8;
+
+/// Spaces calls evenly at most `per_sec` a second, shared by threads.
+struct Pace {
+    gap: Duration,
+    next: Mutex<Instant>,
+}
+
+impl Pace {
+    fn new(per_sec: u32) -> Self {
+        Self {
+            gap: Duration::from_secs(1) / per_sec.max(1),
+            next: Mutex::new(Instant::now()),
+        }
+    }
+
+    /// Wait for this caller's turn.
+    fn wait(&self) {
+        let now = Instant::now();
+        let at = match self.next.lock() {
+            Ok(mut next) => {
+                let at = (*next).max(now);
+                *next = at + self.gap;
+                at
+            }
+            Err(_) => now,
+        };
+        std::thread::sleep(at.saturating_duration_since(now));
+    }
+}
+
+/// Hand `share` of `segment` to its holder, batch by batch, through the
+/// door at `rpc`.
+fn push_share(
+    rpc: &str,
+    cut: &client::SegmentCut<'_>,
+    pace: &Pace,
+    object_hex: &str,
+    segment: u64,
+    share: &Share,
+) -> Result<(), String> {
+    let holder = hex::encode(share.holder);
+    for batch in cut
+        .share(share)
+        .map_err(|e| format!("cutting a share: {e}"))?
+    {
+        let items = serde_json::to_value(&batch).map_err(|e| e.to_string())?;
+        let request = json!({
+            "holder": holder,
+            "object": object_hex,
+            "segment": segment,
+            "items": items,
+        });
+        push_batch(
+            &mut || {
+                pace.wait();
+                rpc_call_within(
+                    rpc,
+                    "bud_storagePutSymbols",
+                    json!([request.clone()]),
+                    PUSH_CALL_TIMEOUT,
+                )
+            },
+            Instant::now() + PUSH_RETRY_FOR,
+            PUSH_PAUSE,
+        )
+        .map_err(|err| {
+            format!(
+                "holder {holder} did not take segment {segment} of {object_hex}: {err}; \
+                 run `bud storage deliver {object_hex} --file <the file>` later"
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Say on stderr how far a delivery of `total` segments is, once each
+/// segment is handed to all its holders: a large upload runs for long.
+fn segment_progress(segment: u64, total: usize, started: Instant) {
+    eprintln!(
+        "segment {} of {total} handed over ({}s)",
+        segment.saturating_add(1),
+        started.elapsed().as_secs()
+    );
 }
 
 /// Base candidates a near-copy upload views before storing alone.
@@ -1702,16 +1803,6 @@ impl Session {
         rpc_call(&self.rpc, method, json!([request]))
     }
 
-    /// One custody push through the node, awaited for [`PUSH_CALL_TIMEOUT`].
-    fn push(&self, request: Value) -> Result<Value, String> {
-        rpc_call_within(
-            &self.rpc,
-            "bud_storagePutSymbols",
-            json!([request]),
-            PUSH_CALL_TIMEOUT,
-        )
-    }
-
     fn address_hex(&self) -> String {
         hex::encode(self.key.address().0)
     }
@@ -1884,12 +1975,15 @@ impl Session {
     /// Wait for each segment's placement and hand every holder its share.
     fn deliver(&self, prepared: &PreparedUpload) -> Result<(), String> {
         let object = prepared.record.commitment;
-        let mut wait = Wait::until(Instant::now() + self.wait);
+        let started = Instant::now();
+        let mut wait = Wait::until(started + self.wait);
+        let total = prepared.segments.len();
         for (segment, symbols) in (0u64..).zip(&prepared.segments) {
             let path = prepared
                 .segment_path(segment)
                 .ok_or("the upload has no path for a segment")?;
             self.deliver_segment(&object, segment, symbols, &path, &mut wait)?;
+            segment_progress(segment, total, started);
         }
         println!("delivered {}", hex::encode(object));
         Ok(())
@@ -1904,7 +1998,8 @@ impl Session {
         object: &ObjectKey,
         roots: &[[u8; 32]],
     ) -> Result<(), String> {
-        let mut wait = Wait::until(Instant::now() + self.wait);
+        let started = Instant::now();
+        let mut wait = Wait::until(started + self.wait);
         let mut failure = None;
         let coded = stream.for_each_segment(|segment, symbols, root| {
             let index = usize::try_from(segment).map_err(|_| PipelineError::TooLarge)?;
@@ -1916,7 +2011,9 @@ impl Session {
                 .map_err(|e| {
                     failure = Some(e);
                     PipelineError::ContentMismatch
-                })
+                })?;
+            segment_progress(segment, roots.len(), started);
+            Ok(())
         });
         if let Some(e) = failure {
             return Err(e);
@@ -1965,32 +2062,37 @@ impl Session {
             }
             std::thread::sleep(POLL);
         };
-        for share in &shares {
-            for batch in client::cut_share(object, symbols, path, share)
-                .map_err(|e| format!("cutting a share: {e}"))?
-            {
-                let items = serde_json::to_value(&batch).map_err(|e| e.to_string())?;
-                let request = json!({
-                    "holder": hex::encode(share.holder),
-                    "object": object_hex,
-                    "segment": segment,
-                    "items": items,
-                });
-                push_batch(
-                    &mut || self.push(request.clone()),
-                    Instant::now() + PUSH_RETRY_FOR,
-                    PUSH_PAUSE,
-                )
-                .map_err(|err| {
-                    format!(
-                        "holder {} did not take segment {segment} of {object_hex}: {err}; \
-                         run `bud storage deliver {object_hex} --file <the file>` later",
-                        hex::encode(share.holder)
-                    )
-                })?;
+        let cut = client::SegmentCut::new(object, symbols, path);
+        let pace = Pace::new(PUSHES_PER_SEC);
+        let next = AtomicUsize::new(0);
+        let failure: Mutex<Option<String>> = Mutex::new(None);
+        let rpc = self.rpc.as_str();
+        // Each worker takes the next share and hands it over batch by
+        // batch; the holders store in parallel, and the shared pace keeps
+        // the pushes inside the door's budget for one address.
+        let worker = || {
+            while failure.lock().is_ok_and(|f| f.is_none()) {
+                let Some(share) = shares.get(next.fetch_add(1, Ordering::SeqCst)) else {
+                    return;
+                };
+                if let Err(err) = push_share(rpc, &cut, &pace, &object_hex, segment, share) {
+                    if let Ok(mut slot) = failure.lock() {
+                        slot.get_or_insert(err);
+                    }
+                    return;
+                }
             }
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..PUSH_WORKERS.min(shares.len()) {
+                scope.spawn(worker);
+            }
+        });
+        match failure.into_inner() {
+            Ok(None) => Ok(()),
+            Ok(Some(err)) => Err(err),
+            Err(_) => Err(String::from("a delivery worker failed")),
         }
-        Ok(())
     }
 
     /// The record of a live object and its segmentation.
@@ -3923,6 +4025,58 @@ mod tests {
         .expect_err("an RPC refusal ends the delivery");
         assert_eq!(err, "JSON-RPC error: invalid params");
         assert_eq!(refused_rpc, 1, "an RPC refusal is not offered again");
+    }
+
+    /// A door answers a push past its per-address budget with HTTP 429 and
+    /// keeps nothing of it. That push is offered again after a pause, as a
+    /// holder's refusal is; it used to end the whole delivery.
+    #[test]
+    fn a_push_over_the_doors_budget_is_offered_again() {
+        let over = String::from("RPC HTTP 429: \"Too many requests\"");
+        assert!(over.starts_with(TOO_MANY));
+        let taken = json!({ "relay_error": null, "relayed": 64 });
+        let mut answers = vec![Ok(taken), Err(over.clone()), Err(over.clone())];
+        let mut offers = 0;
+        push_batch(
+            &mut || {
+                offers += 1;
+                answers
+                    .pop()
+                    .unwrap_or_else(|| Err(String::from("asked too often")))
+            },
+            Instant::now() + Duration::from_secs(60),
+            Duration::ZERO,
+        )
+        .expect("the batch is taken once the door has budget again");
+        assert_eq!(offers, 3);
+        let err = push_batch(&mut || Err(over.clone()), Instant::now(), Duration::ZERO)
+            .expect_err("a push the door never takes is an error");
+        assert_eq!(err, over);
+    }
+
+    /// The workers of one delivery share one pace: together they send no
+    /// more than [`PUSHES_PER_SEC`] a second, under the door's 600 a minute
+    /// for one address.
+    #[test]
+    fn the_delivery_workers_share_one_pace_under_the_doors_budget() {
+        assert!(u64::from(PUSHES_PER_SEC) * 60 < 600);
+        let pace = Pace::new(50);
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..5 {
+                        pace.wait();
+                    }
+                });
+            }
+        });
+        // Twenty turns 20 ms apart: the last starts 380 ms after the first.
+        assert!(
+            start.elapsed() >= Duration::from_millis(380),
+            "twenty paced calls took {:?}",
+            start.elapsed()
+        );
     }
 
     fn entry(name: &str, b: u8) -> CatalogEntry {
