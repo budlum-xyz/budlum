@@ -79,3 +79,21 @@ being equal is the bootstrap's own acceptance check.
 Bazel (9.3.1) re-checks Rattle's standard library proofs (core, os,
 access, global, alloc, heap, std) before Budlum's crates, since no release
 proof results were used.
+
+## F-002: strict two-thirds checks refuse every quorum on large totals
+
+- **Where:** `aptos_jolteon_bft.rs`, `hotstuff.rs` (QC check),
+  `hotstuff_faults.rs`, `heterogeneous_multiprover.rs`, `da_sampling.rs`,
+  `dag_bft.rs` (five checks), and the `min_signers_for_quorum` loops of
+  `casper_ffg.rs`, `dag_bft.rs` and `da_sampling.rs`, all in
+  `src/cross_domain/external/`.
+- **Defect:** `signed.saturating_mul(3) <= total.saturating_mul(2)` as the
+  refusal. It is sound, but once both products saturate it refuses a true
+  supermajority, so a committee with total weight above `u128::MAX / 2`
+  can never finalize. This is the same arithmetic as the old
+  `has_supermajority`, for which Rattle printed the counterexample
+  `total = 2^127`, `signed = (2^128 − 1)/3 + 1` (F-001's log).
+- **Fix:** each site now calls `quorum_math::has_strict_two_thirds`, which
+  `//quorum` proves equal to `total > 0 ∧ 3·signed > 2·total` for every
+  input. The results differ only where a product used to saturate.
+- **Tests:** the 42 tests of the six touched adapters pass.

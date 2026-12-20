@@ -268,7 +268,7 @@ fn verify_single_qc(
             })?;
     }
 
-    if signed_stake.saturating_mul(3) <= total_stake.saturating_mul(2) {
+    if !crate::consensus::quorum_math::has_strict_two_thirds(signed_stake, total_stake) {
         return Err(AdapterError::ConsensusRule {
             rule: format!(
                 "HotStuff {phase} QC signed stake {signed_stake}/{total_stake} does not exceed 2/3"

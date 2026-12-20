@@ -475,11 +475,10 @@ fn min_signers_for_quorum<I: IntoIterator<Item = u64>>(weights: I, total_stake: 
     sorted.sort_unstable_by(|a, b| b.cmp(a));
     let mut acc = 0u128;
     let mut count = 0u64;
-    let two_thirds = total_stake.saturating_mul(2);
     for w in sorted {
         acc = acc.saturating_add(u128::from(w));
         count = count.saturating_add(1);
-        if acc.saturating_mul(3) > two_thirds {
+        if crate::consensus::quorum_math::has_strict_two_thirds(acc, total_stake) {
             return count;
         }
     }
