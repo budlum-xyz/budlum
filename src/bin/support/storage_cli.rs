@@ -126,11 +126,11 @@ fn push_batch(
 /// idle; each holder stores on its own node.
 const PUSH_WORKERS: usize = 4;
 
-/// The most pushes one delivery sends per second, across its workers: under
-/// the 600 a minute (`rate_limit_per_minute` in `config/testnet.toml`) a
-/// door takes from one address, with room left for the client's other calls.
-/// A door answers a push past its budget with HTTP 429.
-const PUSHES_PER_SEC: u32 = 8;
+/// The most calls one run sends per second, pushes of all its workers
+/// included: under the 600 a minute (`rate_limit_per_minute` in
+/// `config/testnet.toml`) a door takes from one address, with room left for
+/// other clients there. A door answers a call past its budget with HTTP 429.
+const CALLS_PER_SEC: u32 = 8;
 
 /// Spaces calls evenly at most `per_sec` a second, shared by threads.
 struct Pace {
@@ -1774,6 +1774,8 @@ struct Session {
     /// The directory a played container sits in: a base's container there
     /// is read before the network.
     local: std::cell::RefCell<Option<PathBuf>>,
+    /// The pace every `bud_storage*` call and push of this run keeps.
+    pace: Pace,
 }
 
 impl Session {
@@ -1795,11 +1797,15 @@ impl Session {
             wait: Duration::from_secs(wait_secs),
             limits: std::cell::OnceCell::new(),
             local: std::cell::RefCell::new(None),
+            pace: Pace::new(CALLS_PER_SEC),
         })
     }
 
     /// Call a `bud_storage*` method: its one parameter is a JSON object.
+    /// Every call of this run waits its turn on one [`Pace`], so a view of
+    /// many pages stays inside the door's budget for one address.
     fn call(&self, method: &str, request: Value) -> Result<Value, String> {
+        self.pace.wait();
         rpc_call(&self.rpc, method, json!([request]))
     }
 
@@ -2063,19 +2069,19 @@ impl Session {
             std::thread::sleep(POLL);
         };
         let cut = client::SegmentCut::new(object, symbols, path);
-        let pace = Pace::new(PUSHES_PER_SEC);
+        let pace = &self.pace;
         let next = AtomicUsize::new(0);
         let failure: Mutex<Option<String>> = Mutex::new(None);
         let rpc = self.rpc.as_str();
         // Each worker takes the next share and hands it over batch by
-        // batch; the holders store in parallel, and the shared pace keeps
+        // batch; the holders store in parallel, and the session's pace keeps
         // the pushes inside the door's budget for one address.
         let worker = || {
             while failure.lock().is_ok_and(|f| f.is_none()) {
                 let Some(share) = shares.get(next.fetch_add(1, Ordering::SeqCst)) else {
                     return;
                 };
-                if let Err(err) = push_share(rpc, &cut, &pace, &object_hex, segment, share) {
+                if let Err(err) = push_share(rpc, &cut, pace, &object_hex, segment, share) {
                     if let Ok(mut slot) = failure.lock() {
                         slot.get_or_insert(err);
                     }
@@ -4055,11 +4061,11 @@ mod tests {
     }
 
     /// The workers of one delivery share one pace: together they send no
-    /// more than [`PUSHES_PER_SEC`] a second, under the door's 600 a minute
+    /// more than [`CALLS_PER_SEC`] a second, under the door's 600 a minute
     /// for one address.
     #[test]
     fn the_delivery_workers_share_one_pace_under_the_doors_budget() {
-        assert!(u64::from(PUSHES_PER_SEC) * 60 < 600);
+        assert!(u64::from(CALLS_PER_SEC) * 60 < 600);
         let pace = Pace::new(50);
         let start = Instant::now();
         std::thread::scope(|scope| {
