@@ -1896,7 +1896,6 @@ fn rpc_call_within(
     params: serde_json::Value,
     timeout: Duration,
 ) -> Result<serde_json::Value, String> {
-    let (host, port) = parse_rpc_url(rpc_url)?;
     let body = serde_json::json!({
         "jsonrpc": "2.0",
         "method": method,
@@ -1905,7 +1904,19 @@ fn rpc_call_within(
     });
     let body_str =
         serde_json::to_string(&body).map_err(|e| format!("request serialization: {e}"))?;
-    let resp_text = http_post_json_within(&host, port, &body_str, timeout)?;
+    rpc_call_body_within(rpc_url, &body_str, timeout)
+}
+
+/// [`rpc_call_within`] for a JSON-RPC request body the caller serialized
+/// itself: a large request goes out without being built as a
+/// `serde_json::Value` tree first.
+fn rpc_call_body_within(
+    rpc_url: &str,
+    body: &str,
+    timeout: Duration,
+) -> Result<serde_json::Value, String> {
+    let (host, port) = parse_rpc_url(rpc_url)?;
+    let resp_text = http_post_json_within(&host, port, body, timeout)?;
     let v: serde_json::Value =
         serde_json::from_str(&resp_text).map_err(|e| format!("RPC response parse: {e}"))?;
     rpc_result(&v)

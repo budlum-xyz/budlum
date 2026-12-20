@@ -19,7 +19,7 @@
 //! the disk), which finishes a delivery that was cut short.
 
 use super::{
-    open_key_entropy, parse_rpc_u64, rpc_call, rpc_call_within, send_v5_hash, v5_template,
+    open_key_entropy, parse_rpc_u64, rpc_call, rpc_call_body_within, send_v5_hash, v5_template,
     TransactionType, V5Signer, WalletKey, RESPONSE_READ_ERROR,
 };
 use budlum_core::bud::bof1::Object;
@@ -43,6 +43,7 @@ use budlum_core::bud::wallet_data::{
     Catalog, CatalogEntry, CatalogGrant, CatalogOp, CatalogView, DataRoot, EntryVisibility,
     GrantOrigin,
 };
+use budlum_core::bud::VerifiedSymbolItem;
 use budlum_core::socialfi::nft_folders::derive_bud_nft_id;
 use budlum_core::socialfi::{NftMeta, NftMintData};
 use serde_json::{json, Value};
@@ -176,22 +177,11 @@ fn push_share(
         .share(share)
         .map_err(|e| format!("cutting a share: {e}"))?
     {
-        let items = serde_json::to_value(&batch).map_err(|e| e.to_string())?;
-        let request = json!({
-            "holder": holder,
-            "object": object_hex,
-            "segment": segment,
-            "items": items,
-        });
+        let body = push_body(&holder, object_hex, segment, &batch)?;
         push_batch(
             &mut || {
                 pace.wait();
-                rpc_call_within(
-                    rpc,
-                    "bud_storagePutSymbols",
-                    json!([request.clone()]),
-                    PUSH_CALL_TIMEOUT,
-                )
+                rpc_call_body_within(rpc, &body, PUSH_CALL_TIMEOUT)
             },
             Instant::now() + PUSH_RETRY_FOR,
             PUSH_PAUSE,
@@ -204,6 +194,45 @@ fn push_share(
         })?;
     }
     Ok(())
+}
+
+/// The JSON-RPC body of one `bud_storagePutSymbols` push, written straight
+/// from the items. Built as a `serde_json::Value` first, every byte of a
+/// symbol was a value of its own, tens of times the batch's size, and four
+/// workers held four of them: the 64 MiB rehearsal put went from 219 MB to
+/// 343 MB resident.
+fn push_body(
+    holder: &str,
+    object_hex: &str,
+    segment: u64,
+    items: &[VerifiedSymbolItem],
+) -> Result<String, String> {
+    #[derive(serde::Serialize)]
+    struct Push<'a> {
+        holder: &'a str,
+        object: &'a str,
+        segment: u64,
+        items: &'a [VerifiedSymbolItem],
+    }
+    #[derive(serde::Serialize)]
+    struct Body<'a> {
+        jsonrpc: &'static str,
+        method: &'static str,
+        params: [Push<'a>; 1],
+        id: u32,
+    }
+    serde_json::to_string(&Body {
+        jsonrpc: "2.0",
+        method: "bud_storagePutSymbols",
+        params: [Push {
+            holder,
+            object: object_hex,
+            segment,
+            items,
+        }],
+        id: 1,
+    })
+    .map_err(|e| format!("request serialization: {e}"))
 }
 
 /// Say on stderr how far a delivery of `total` segments is, once each
@@ -4083,6 +4112,42 @@ mod tests {
             "twenty paced calls took {:?}",
             start.elapsed()
         );
+    }
+
+    /// A push body is written straight from the items, and says what the
+    /// `serde_json::Value` it replaced said: the door reads the same call.
+    #[test]
+    fn a_push_body_is_the_call_the_value_tree_made() {
+        let symbols: Vec<budlum_core::bud::fountain::Symbol> = (0..3u32)
+            .map(|esi| budlum_core::bud::fountain::Symbol {
+                segment: 2,
+                esi,
+                data: vec![u8::try_from(esi).unwrap(); 40],
+            })
+            .collect();
+        let share = Share {
+            mobile: false,
+            segment: 2,
+            first_esi: 0,
+            symbols: 3,
+            holder: [5; 32],
+        };
+        let batch = client::cut_share(&[6; 32], &symbols, &[], &share)
+            .unwrap()
+            .remove(0);
+        let body = push_body(&hex::encode([5u8; 32]), &hex::encode([6u8; 32]), 2, &batch).unwrap();
+        let tree = json!({
+            "jsonrpc": "2.0",
+            "method": "bud_storagePutSymbols",
+            "params": [{
+                "holder": hex::encode([5u8; 32]),
+                "object": hex::encode([6u8; 32]),
+                "segment": 2,
+                "items": serde_json::to_value(&batch).unwrap(),
+            }],
+            "id": 1,
+        });
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), tree);
     }
 
     fn entry(name: &str, b: u8) -> CatalogEntry {
