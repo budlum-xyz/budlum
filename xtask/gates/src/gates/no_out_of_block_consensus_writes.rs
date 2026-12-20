@@ -126,12 +126,13 @@ const CALLS: &[(&str, Class)] = &[
     ("sign_prevote", NodeLocal),
     ("start_pending_finality_round", NodeLocal),
     // Verifies symbols against `self.state.bud` through a shared borrow and
-    // writes only the node's symbol cache and, with `persist`, its own `sled`
+    // writes only the node's symbol cache or, with `persist`, its own `sled`
     // tree.
     ("admit_bud_symbols", NodeLocal),
-    // The same verification and cache write as `admit_bud_symbols`, without
-    // the disk write: the actor leaves that to a blocking task.
-    ("admit_bud_symbols_to_cache", NodeLocal),
+    // The same verification as `admit_bud_symbols` for a share the node keeps,
+    // through a shared borrow and writing nothing: the actor leaves the disk
+    // write to a blocking task.
+    ("admit_bud_symbols_for_store", NodeLocal),
     ("submit_slashing_evidence", NodeLocal),
     ("try_reorg", BlockPath),
     ("tx_precheck", Read),

@@ -3534,15 +3534,16 @@ impl ChainActor {
                     // large object, and every other command waited behind
                     // it: on the B.U.D. nightly the holders of a 4 GiB
                     // object answered no sync request for minutes and the
-                    // pushing node banned them. The actor verifies and
-                    // caches; a blocking task writes and flushes, and the
+                    // pushing node banned them. The actor verifies;
+                    // a blocking task writes and flushes, and the
                     // caller's answer still waits for the flush, so no
-                    // receipt is signed for a share that is not on disk.
+                    // receipt is signed for a share that is not on disk. A
+                    // share kept on disk is not cached as well.
                     let store = self.blockchain.storage.clone().filter(|_| persist);
                     if let Some(store) = store {
                         match self
                             .blockchain
-                            .admit_bud_symbols_to_cache(&holder, &object, segment, &items)
+                            .admit_bud_symbols_for_store(&holder, &object, segment, &items)
                         {
                             Err(e) => {
                                 let _ = reply.send(Err(e));
@@ -4632,6 +4633,121 @@ mod proof_cache_tests {
         actor.blockchain.state.epoch_index = 0;
         actor.blockchain.state.current_block_height = 37;
         assert_eq!(actor.ai_query_height(), 37);
+    }
+
+    /// A holder keeps its own share on disk and not in the symbol cache as
+    /// well. The cache holds up to 65,536 items; with every holder of a
+    /// 4 GiB object filling it with its share on top of the store's page
+    /// cache, the nine nodes of the B.U.D. nightly outgrew the runner's
+    /// memory, swapped, and answered custody pushes too late. Symbols a node
+    /// only relays for another holder are still cached, and a kept share is
+    /// still served, from disk.
+    #[test]
+    fn a_holder_keeps_its_own_share_on_disk_not_in_the_symbol_cache() {
+        use crate::bud::symbol_protocol::{build_symbol_range_response, SymbolRangeRequest};
+        use crate::persistence::db::Storage;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = Storage::new(dir.path().to_str().expect("utf-8")).expect("open sled");
+        let p = crate::bud::limits::Profile {
+            id: 0,
+            qr_version: 40,
+            symbol_size: 128,
+            fps: 10,
+            k_max: 16,
+        };
+        let up = crate::bud::pipeline::prepare_public_upload(
+            &b"a share its holder keeps on disk".repeat(8),
+            &p,
+            &crate::bud::limits::BudLimits::default(),
+            crate::bud::pipeline::test_space(&p),
+        )
+        .expect("prepare upload");
+        let object = up.record.commitment;
+        let mut registry = crate::bud::registry::BudRegistry::with_full_custodians(4);
+        registry
+            .register_placed([0x01u8; 32], up.record.clone(), 0, 20)
+            .expect("register");
+        let shares = registry
+            .object_view(&object)
+            .expect("object")
+            .live_shares(0);
+        let leaves: Vec<(u32, [u8; 32])> = up.segments[0]
+            .iter()
+            .map(|s| (s.esi, crate::bud::custody::symbol_leaf(&s.data)))
+            .collect();
+        let items_of = |share: crate::bud::placement::Share| {
+            let (first, count) = (share.first_esi, share.symbols.min(4));
+            let items = build_symbol_range_response(
+                &SymbolRangeRequest {
+                    object,
+                    segment: 0,
+                    first_esi: first,
+                    count,
+                },
+                &leaves,
+                &up.segments[0][first as usize..(first + count) as usize],
+            )
+            .expect("build range")
+            .items;
+            (share.validator, first, count, items)
+        };
+        let (own, own_first, own_count, own_items) = items_of(shares[0].share);
+        let (other, other_first, other_count, other_items) = items_of(shares[1].share);
+        assert_ne!(own, other);
+        let mut bc = Blockchain::new(
+            Arc::new(PoWEngine::new(0)),
+            Some(storage.clone()),
+            45262,
+            None,
+        );
+        bc.state.bud = registry;
+        let cached = |bc: &Blockchain, holder: &[u8; 32], first: u32, count: u32| {
+            bc.bud_symbols
+                .cached_esis(holder, &object, 0, first, first + count - 1)
+                .count()
+        };
+
+        let kept = bc
+            .admit_bud_symbols(&own, &object, 0, &own_items, true)
+            .expect("kept");
+        assert_eq!(kept, own_count as usize);
+        assert_eq!(cached(&bc, &own, own_first, own_count), 0);
+        assert_eq!(
+            storage
+                .get_bud_verified_symbols(&own, &object, 0, own_first, own_count)
+                .expect("read")
+                .len(),
+            own_count as usize
+        );
+        let (_, _, served) = bc
+            .fetch_verified_bud_symbol_page(&own, &object, 0, own_first, own_count)
+            .expect("served");
+        assert_eq!(served, own_items);
+
+        // The actor's path for a kept share checks it without caching it,
+        // and still refuses a batch that does not verify.
+        let (live, checked) = bc
+            .admit_bud_symbols_for_store(&own, &object, 0, &own_items)
+            .expect("checked");
+        assert_eq!((live, checked.len()), (object, own_count as usize));
+        assert_eq!(cached(&bc, &own, own_first, own_count), 0);
+        assert!(bc
+            .admit_bud_symbols_for_store(&other, &object, 0, &own_items)
+            .is_err());
+
+        let relayed = bc
+            .admit_bud_symbols(&other, &object, 0, &other_items, false)
+            .expect("relayed");
+        assert_eq!(relayed, other_count as usize);
+        assert_eq!(
+            cached(&bc, &other, other_first, other_count),
+            other_count as usize
+        );
+        assert!(storage
+            .get_bud_verified_symbols(&other, &object, 0, other_first, other_count)
+            .expect("read")
+            .is_empty());
     }
 
     /// A custody symbol write of a share this node keeps flushes the disk.

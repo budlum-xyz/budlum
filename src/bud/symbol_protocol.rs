@@ -503,6 +503,42 @@ pub struct BudSymbolStore {
     total_items: usize,
 }
 
+/// Check a batch of items a holder is handed for `segment` of `object`
+/// without keeping it: the batch is `1..=MAX_SYMBOLS_PER_REQUEST` items with
+/// distinct ESIs, and every item verifies for `holder` under the live object
+/// ([`verify_item_against_entry`]). Returns the live object key.
+///
+/// # Errors
+///
+/// [`SymbolProtocolError::InvalidSymbolCount`] or [`SymbolProtocolError::BadMerkleProof`].
+pub fn verify_batch(
+    registry: &BudRegistry,
+    holder: &Address,
+    object: &ObjectKey,
+    segment: u64,
+    items: &[VerifiedSymbolItem],
+) -> Result<ObjectKey, SymbolProtocolError> {
+    if items.is_empty()
+        || usize::try_from(MAX_SYMBOLS_PER_REQUEST).is_ok_and(|max| items.len() > max)
+    {
+        return Err(SymbolProtocolError::InvalidSymbolCount);
+    }
+    let (live_key, _) = registry
+        .resolve_live_object(object)
+        .ok_or(SymbolProtocolError::BadMerkleProof)?;
+    let view = registry
+        .object_view(&live_key)
+        .ok_or(SymbolProtocolError::BadMerkleProof)?;
+    let mut seen = BTreeSet::new();
+    for item in items {
+        if !seen.insert(item.symbol.esi) {
+            return Err(SymbolProtocolError::BadMerkleProof);
+        }
+        verify_item_against_entry(&view, holder, segment, item)?;
+    }
+    Ok(live_key)
+}
+
 impl BudSymbolStore {
     /// Verify every item against `registry` and insert into the node-local store.
     /// Refuses the entire batch if the object is unknown/tombstoned, the batch is
@@ -520,24 +556,7 @@ impl BudSymbolStore {
         segment: u64,
         items: &[VerifiedSymbolItem],
     ) -> Result<Vec<VerifiedSymbolItem>, SymbolProtocolError> {
-        if items.is_empty()
-            || usize::try_from(MAX_SYMBOLS_PER_REQUEST).is_ok_and(|max| items.len() > max)
-        {
-            return Err(SymbolProtocolError::InvalidSymbolCount);
-        }
-        let (live_key, _) = registry
-            .resolve_live_object(object)
-            .ok_or(SymbolProtocolError::BadMerkleProof)?;
-        let view = registry
-            .object_view(&live_key)
-            .ok_or(SymbolProtocolError::BadMerkleProof)?;
-        let mut seen = BTreeSet::new();
-        for item in items {
-            if !seen.insert(item.symbol.esi) {
-                return Err(SymbolProtocolError::BadMerkleProof);
-            }
-            verify_item_against_entry(&view, holder, segment, item)?;
-        }
+        let live_key = verify_batch(registry, holder, object, segment, items)?;
         let slot = self.slots.entry((*holder, live_key, segment)).or_default();
         for item in items {
             if slot.insert(item.symbol.esi, item.clone()).is_none() {

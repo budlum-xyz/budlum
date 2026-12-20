@@ -11257,10 +11257,13 @@ impl Blockchain {
         self.admit_bud_symbols(holder, object, segment, items, true)
     }
 
-    /// Verify every item against `self.state.bud` and keep it in the bounded
-    /// node-local cache; with `persist`, also write it to `self.storage`.
-    /// A node persists only the shares it holds itself: symbols it relays
-    /// for another holder stay in the bounded cache.
+    /// Verify every item against `self.state.bud`; with `persist` and a
+    /// store, write it to `self.storage`, otherwise keep it in the bounded
+    /// node-local cache. A node persists only the shares it holds itself:
+    /// symbols it relays for another holder stay in the bounded cache. A
+    /// persisted share is not cached as well: every reader merges the cache
+    /// with the store, and a holder keeping a large share would otherwise
+    /// hold the cache's worth of it in memory for nothing.
     ///
     /// # Errors
     ///
@@ -11273,26 +11276,63 @@ impl Blockchain {
         items: &[crate::bud::symbol_protocol::VerifiedSymbolItem],
         persist: bool,
     ) -> Result<usize, String> {
-        let (live_key, accepted) =
-            self.admit_bud_symbols_to_cache(holder, object, segment, items)?;
         if let Some(store) = self.storage.as_ref().filter(|_| persist) {
+            let (live_key, accepted) =
+                self.admit_bud_symbols_for_store(holder, object, segment, items)?;
             store
                 .put_bud_verified_symbols(holder, &live_key, segment, &accepted)
                 .map_err(|e| format!("failed to persist verified symbols: {e}"))?;
+            return Ok(accepted.len());
         }
+        let (_, accepted) = self.admit_bud_symbols_to_cache(holder, object, segment, items)?;
         Ok(accepted.len())
     }
 
-    /// The part of [`Self::admit_bud_symbols`] that needs the chain: verify
-    /// the items against the live object and keep them in the bounded cache.
-    /// Returns the live object key and the accepted items, which the caller
-    /// writes to disk when the share is its own. The write is apart so the
-    /// chain actor can leave the disk flush to a blocking task.
+    /// The part of [`Self::admit_bud_symbols`] that needs the chain for a
+    /// share this node keeps on disk: verify the items against the live
+    /// object without caching them. Returns the live object key and the
+    /// items, which the caller writes to the store. The write is apart so
+    /// the chain actor can leave the disk flush to a blocking task.
+    ///
+    /// # Errors
+    ///
+    /// An unknown or tombstoned object, or items that do not verify.
+    pub(crate) fn admit_bud_symbols_for_store(
+        &self,
+        holder: &[u8; 32],
+        object: &[u8; 32],
+        segment: u64,
+        items: &[crate::bud::symbol_protocol::VerifiedSymbolItem],
+    ) -> Result<
+        (
+            [u8; 32],
+            Vec<crate::bud::symbol_protocol::VerifiedSymbolItem>,
+        ),
+        String,
+    > {
+        self.state
+            .bud
+            .resolve_live_object(object)
+            .ok_or_else(|| "unknown or tombstoned B.U.D. object".to_string())?;
+        let live_key = crate::bud::symbol_protocol::verify_batch(
+            &self.state.bud,
+            holder,
+            object,
+            segment,
+            items,
+        )
+        .map_err(|e| format!("verified symbol admission refused: {e:?}"))?;
+        Ok((live_key, items.to_vec()))
+    }
+
+    /// Verify the items against the live object and keep them in the
+    /// bounded cache: the symbols this node relays for another holder.
+    /// Returns the live object key and the accepted items.
     ///
     /// # Errors
     ///
     /// An unknown or tombstoned object, or items the cache refuses.
-    pub(crate) fn admit_bud_symbols_to_cache(
+    fn admit_bud_symbols_to_cache(
         &mut self,
         holder: &[u8; 32],
         object: &[u8; 32],
