@@ -1252,8 +1252,17 @@ impl Blockchain {
         mempool.sync_duty_validators(state.duty_lane_signers_for_chain(chain_id));
         if let Some(ref store) = storage {
             if let Ok(txs) = store.load_mempool_txs() {
-                let count = txs.len();
+                let mut count = 0usize;
                 for tx in txs {
+                    // A saved transaction whose nonce the stored chain has
+                    // passed can never execute: `drop_spent_nonces` would
+                    // take it out at the next block, and until then this
+                    // node would check it again at every block it led.
+                    if tx.nonce < state.get_nonce(&tx.from) {
+                        let _ = store.remove_mempool_tx(&tx.hash);
+                        continue;
+                    }
+                    count += 1;
                     let _ = mempool.add_transaction(tx);
                 }
                 if count > 0 {
@@ -4639,6 +4648,26 @@ impl Blockchain {
         }
     }
 
+    /// Take out of the pool every transaction whose nonce its sender's
+    /// account has already passed. The executor takes only the account's
+    /// next nonce, so such a transaction can never enter a block. Removing a
+    /// block's own transactions by hash misses the copies that differ from
+    /// them: a validator re-signs its custody duty at the same nonce, and a
+    /// node that took the first signature from gossip, or restored it from
+    /// its saved pool after a restart, kept it until its TTL and checked it
+    /// again at every block it led.
+    fn drop_spent_nonces(&mut self) {
+        let state = &self.state;
+        let dropped = self
+            .mempool
+            .remove_dead(|tx| tx.nonce < state.get_nonce(&tx.from));
+        if let Some(ref store) = self.storage {
+            for tx in &dropped {
+                let _ = store.remove_mempool_tx(&tx.hash);
+            }
+        }
+    }
+
     /// How many heights of lane B locks the pool keeps behind the tip.
     const LOCK_POOL_WINDOW: u64 = 8;
 
@@ -7463,6 +7492,7 @@ impl Blockchain {
             }
         }
         self.drop_settled_deep_locks();
+        self.drop_spent_nonces();
 
         self.mempool.set_min_fee(self.state.base_fee);
         self.recovery_tracker.observe_block_at_interval(
@@ -8089,6 +8119,7 @@ impl Blockchain {
             }
         }
         self.drop_settled_deep_locks();
+        self.drop_spent_nonces();
 
         if let (Some(pruning_manager), Some(last_block)) =
             (self.pruning_manager.as_ref(), self.chain.last())
@@ -16792,6 +16823,125 @@ mod bond_and_reorg_tests {
         assert!(
             follower.mempool.get(&record.hash).is_none(),
             "a follower keeps a deep lock record the chain can no longer take"
+        );
+    }
+
+    /// Two transfers by one sender at one nonce, signed apart: the leader
+    /// puts one in a block, a follower holds the other from gossip.
+    fn a_nonce_signed_twice() -> (
+        crate::crypto::primitives::KeyPair,
+        Address,
+        impl Fn() -> GenesisConfig,
+        Transaction,
+        Transaction,
+    ) {
+        use crate::core::transaction::TransactionType;
+        use crate::crypto::primitives::KeyPair;
+        let chain_id = 45262;
+        let kp = KeyPair::generate().unwrap();
+        let sender = Address::from(kp.public_key_bytes());
+        let genesis = move || GenesisConfig::new(chain_id).with_allocation(sender, 10_000_000);
+        let transfer = |amount| {
+            let mut tx = Transaction::new_with_chain_id(
+                sender,
+                Address::from([0x44; 32]),
+                amount,
+                1_000,
+                0,
+                Vec::new(),
+                chain_id,
+                TransactionType::Transfer,
+            );
+            tx.sign(&kp);
+            tx
+        };
+        let (taken, held) = (transfer(1), transfer(2));
+        assert_ne!(taken.hash, held.hash);
+        (kp, sender, genesis, taken, held)
+    }
+
+    /// A follower drops a transaction whose nonce a block spent with
+    /// another transaction. Removing the block's own transactions by hash
+    /// left it in the pool until its TTL: on the B.U.D. nightly a restarted
+    /// validator held six re-signed custody duties for three hours and
+    /// checked each again at every block it led.
+    ///
+    /// Canary: drop the `drop_spent_nonces` call after a peer's block and
+    /// this fails.
+    #[test]
+    fn a_follower_drops_a_transaction_whose_nonce_a_block_spent() {
+        use crate::consensus::PoWEngine;
+        use std::sync::Arc;
+        let (_kp, sender, genesis, taken, held) = a_nonce_signed_twice();
+        let chain = || {
+            Blockchain::new_with_genesis(
+                Arc::new(PoWEngine::new(0)),
+                None,
+                45262,
+                None,
+                Some(genesis()),
+            )
+        };
+        let (mut leader, mut follower) = (chain(), chain());
+        leader.add_transaction(taken.clone()).unwrap();
+        follower.add_transaction(held.clone()).unwrap();
+        let block = leader.produce_block(Address::from([1u8; 32])).unwrap();
+        assert!(block.transactions.iter().any(|tx| tx.hash == taken.hash));
+        follower.validate_and_add_block(block).unwrap();
+        assert_eq!(follower.get_nonce(&sender), 1);
+        assert!(
+            follower.mempool.get(&held.hash).is_none(),
+            "a transaction whose nonce a block spent stays in the pool"
+        );
+    }
+
+    /// A node restarting from its saved pool leaves out, and forgets, a
+    /// transaction whose nonce its stored chain has passed.
+    ///
+    /// Canary: take the nonce check out of the restore in
+    /// `new_with_genesis` and this fails.
+    #[test]
+    fn a_restart_does_not_bring_back_a_transaction_whose_nonce_is_spent() {
+        use crate::consensus::PoWEngine;
+        use std::sync::Arc;
+        let (_kp, sender, genesis, taken, held) = a_nonce_signed_twice();
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("spent.db").to_string_lossy().to_string();
+        let open = || {
+            Blockchain::new_with_genesis(
+                Arc::new(PoWEngine::new(0)),
+                Some(crate::persistence::db::Storage::new(&db_path).unwrap()),
+                45262,
+                None,
+                Some(genesis()),
+            )
+        };
+        {
+            let mut bc = open();
+            bc.add_transaction(taken.clone()).unwrap();
+            bc.produce_block(Address::from([1u8; 32])).unwrap();
+            assert_eq!(bc.get_nonce(&sender), 1);
+            // The other signature was saved before the node went down, as
+            // a node that took it from gossip and stopped before the block
+            // reached it would have it.
+            bc.storage.as_ref().unwrap().save_mempool_tx(&held).unwrap();
+        }
+        let reopened = open();
+        assert_eq!(reopened.get_nonce(&sender), 1);
+        assert!(
+            reopened.mempool.get(&held.hash).is_none(),
+            "a restart brings back a transaction whose nonce is spent"
+        );
+        assert!(
+            !reopened
+                .storage
+                .as_ref()
+                .unwrap()
+                .load_mempool_txs()
+                .unwrap()
+                .iter()
+                .any(|tx| tx.hash == held.hash),
+            "the saved pool keeps a transaction whose nonce is spent"
         );
     }
 }
