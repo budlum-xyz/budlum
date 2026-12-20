@@ -305,6 +305,16 @@ impl NetworkMessage {
             ));
         }
         let message = Self::try_from(proto_msg).map_err(MessageError::ParseError)?;
+        // The protobuf can be canonical while the message is not: a nested
+        // field the encoder always writes (a block's lock fields, a hash it
+        // writes as 32 zero bytes) decodes from its absence to the value the
+        // encoder writes. Each such omission is one more byte string for the
+        // same message, so the message's own encoding must be the bytes.
+        if message.to_bytes() != bytes {
+            return Err(MessageError::ParseError(
+                "non-canonical message encoding: a field the encoder writes is absent".into(),
+            ));
+        }
         // The protobuf can be canonical while its string-valued address is
         // not. Raw gossip IDs hash the bytes; accepting hex case or a 0x
         // prefix lets a single signed vote bypass deduplication and repeatedly
@@ -1089,6 +1099,36 @@ mod tests {
         padded.extend_from_slice(&[0x98, 0x06, 0x01]);
         assert!(NetworkMessage::from_bytes(&padded).is_ok());
         assert!(NetworkMessage::from_bytes_validated(&padded).is_err());
+    }
+
+    /// A block whose lock fields are left off the wire is a canonical
+    /// protobuf, and it decoded to the block whose encoding carries them as
+    /// zeros: two byte strings for one block, each new to the dedup key that
+    /// hashes the bytes. The fuzzer found the shortest such message, a block
+    /// carrying only a timestamp.
+    #[test]
+    fn a_block_with_a_field_left_off_the_wire_is_refused() {
+        use prost::Message;
+        let block = NetworkMessage::Block(Block::new(1, "0".repeat(64), vec![]));
+        let bytes = block.to_bytes();
+        assert!(NetworkMessage::from_bytes_validated(&bytes).is_ok());
+        let mut proto =
+            crate::network::proto_conversions::pb::ProtoNetworkMessage::decode(bytes.as_slice())
+                .expect("decode");
+        let Some(crate::network::proto_conversions::pb::proto_network_message::Payload::Block(
+            ref mut b,
+        )) = proto.payload
+        else {
+            panic!("a block payload");
+        };
+        assert!(b.lock_fields.take().is_some());
+        let stripped = proto.encode_to_vec();
+        assert_ne!(stripped, bytes);
+        assert!(NetworkMessage::from_bytes(&stripped).is_ok());
+        assert!(NetworkMessage::from_bytes_validated(&stripped).is_err());
+        // The fuzzer's input: field 3 (block) holding field 2 (timestamp "7").
+        assert!(NetworkMessage::from_bytes_validated(&[26, 3, 18, 1, 55]).is_err());
+        crate::security::fuzz_entry::network_message_decode(&[0xea, 26, 3, 18, 1, 55]);
     }
 
     #[test]
