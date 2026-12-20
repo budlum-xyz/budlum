@@ -315,6 +315,36 @@ struct Verdict {
     result: Result<String, String>,
 }
 
+/// When this rehearsal began, for the progress lines.
+static BEGAN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// Seconds since the rehearsal began.
+fn elapsed_secs() -> u64 {
+    BEGAN
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs()
+}
+
+/// The line a step prints as it lands.
+fn progress_line(name: &str, ok: bool, secs: u64) -> String {
+    format!(
+        "rehearsal: {name}: {} after {secs}s",
+        if ok { "pass" } else { "FAIL" }
+    )
+}
+
+impl Verdict {
+    /// The verdict of `name`, said on stdout as it lands with the time since
+    /// the rehearsal began. The report is written at the end; a run its job
+    /// cuts off at the time limit still shows how far it got and what each
+    /// step took.
+    fn landed(name: &'static str, result: Result<String, String>) -> Self {
+        println!("{}", progress_line(name, result.is_ok(), elapsed_secs()));
+        Self { name, result }
+    }
+}
+
 /// How many scenarios a full rehearsal runs.
 const SCENARIOS: usize = 11;
 
@@ -2303,7 +2333,7 @@ fn run_scenarios(backend: &mut Backend<'_>, large: bool) -> Vec<Verdict> {
     let mut verdicts = Vec::new();
     let mut push = |name: &'static str, result: Result<String, String>| -> bool {
         let ok = result.is_ok();
-        verdicts.push(Verdict { name, result });
+        verdicts.push(Verdict::landed(name, result));
         ok
     };
     if !push("1. chain is live", scenario_live(backend))
@@ -2345,17 +2375,24 @@ fn run_scenarios(backend: &mut Backend<'_>, large: bool) -> Vec<Verdict> {
 
 /// The large round trips of a `--large` run, in order.
 fn run_large(backend: &Backend<'_>, wallets: &Wallets, verdicts: &mut Vec<Verdict>) {
+    println!(
+        "rehearsal: {}: started after {}s",
+        storage::LARGE_STEPS[0],
+        elapsed_secs()
+    );
     let public = storage::scenario_large(backend, wallets, &storage::LARGE_PUBLIC);
     let ok = public.is_ok();
-    verdicts.push(Verdict {
-        name: storage::LARGE_STEPS[0],
-        result: public,
-    });
+    verdicts.push(Verdict::landed(storage::LARGE_STEPS[0], public));
     if ok {
-        verdicts.push(Verdict {
-            name: storage::LARGE_STEPS[1],
-            result: storage::scenario_large(backend, wallets, &storage::LARGE_SEALED),
-        });
+        println!(
+            "rehearsal: {}: started after {}s",
+            storage::LARGE_STEPS[1],
+            elapsed_secs()
+        );
+        verdicts.push(Verdict::landed(
+            storage::LARGE_STEPS[1],
+            storage::scenario_large(backend, wallets, &storage::LARGE_SEALED),
+        ));
     }
 }
 
@@ -2363,7 +2400,7 @@ fn run_large(backend: &Backend<'_>, wallets: &Wallets, verdicts: &mut Vec<Verdic
 fn run_storage(backend: &mut Backend<'_>, wallets: &Wallets, verdicts: &mut Vec<Verdict>) {
     let mut push = |name: &'static str, result: Result<String, String>| -> bool {
         let ok = result.is_ok();
-        verdicts.push(Verdict { name, result });
+        verdicts.push(Verdict::landed(name, result));
         ok
     };
     let uploads = match storage::scenario_put(backend, wallets) {
@@ -2491,6 +2528,7 @@ fn run_compose(root: &Path, options: &Options) -> Result<Vec<Verdict>, String> {
 /// A preflight refusal, a process/docker failure, or any failed scenario
 /// (after the report is written).
 pub fn run(root: &Path, args: &[&str]) -> Result<String, String> {
+    let _ = elapsed_secs();
     let options = Options::parse(args)?;
     let checks = preflight(root)?;
     if options.mode == Mode::Preflight {
@@ -2836,6 +2874,21 @@ mod tests {
         assert!(!dest.join("peak.out").exists());
         assert!(keep_logs(&root.join("missing"), &dest).is_err());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn each_step_says_how_it_landed_and_when() {
+        assert_eq!(
+            progress_line("20. a step", true, 7260),
+            "rehearsal: 20. a step: pass after 7260s"
+        );
+        assert_eq!(
+            progress_line("3. finality advances", false, 61),
+            "rehearsal: 3. finality advances: FAIL after 61s"
+        );
+        let landed = Verdict::landed("1. chain is live", Ok(String::from("height 4")));
+        assert_eq!(landed.name, "1. chain is live");
+        assert_eq!(landed.result, Ok(String::from("height 4")));
     }
 
     #[test]

@@ -69,8 +69,11 @@ jobs:
     runs-on: ubuntu-24.04
     # The native rehearsal with its storage steps (about two hours on debug
     # binaries, less on release), then 4 GiB written, coded, delivered to
-    # every holder and read back.
-    timeout-minutes: 300
+    # every holder and read back. The 4 GiB put and get are about 55,000
+    # calls through one door, which takes 600 a minute from one address:
+    # at least an hour and a half on their own. The rehearsal step stops
+    # first, so the steps after it still keep what it left.
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -90,6 +93,7 @@ jobs:
           cargo build --release --locked --bin budlum-core --bin bud --bin budlum-faucet --bin budlum-indexer --bin budlum-gateway
           cargo build --release --locked --manifest-path xtask/tools/Cargo.toml
       - name: Native rehearsal with the large round trips
+        timeout-minutes: 320
         run: |
           set -euo pipefail
           ./xtask/tools/target/release/budlum-tools testnet-rehearsal \
@@ -101,10 +105,15 @@ jobs:
           name: testnet-large-rehearsal-report
           path: target/testnet-large-rehearsal.md
           if-no-files-found: warn
-      - name: Keep the node logs of a failed large rehearsal
-        if: failure()
+      # A failed scenario copies the node logs into target/; a rehearsal
+      # stopped at its time limit copies nothing, so its node logs and
+      # machine.log are taken from the stack's work directory.
+      - name: Keep the node logs of a failed or stopped large rehearsal
+        if: failure() || cancelled()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: testnet-large-rehearsal-logs
-          path: target/testnet-rehearsal-logs/
+          path: |
+            target/testnet-rehearsal-logs/
+            /tmp/budlum-rehearsal-*/logs/*.log
           if-no-files-found: warn
