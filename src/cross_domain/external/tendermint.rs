@@ -711,7 +711,7 @@ impl TendermintCommitEvidence {
 /// `2 * total / 3 + 1`, in integer arithmetic.
 #[must_use]
 pub const fn quorum_threshold(total_voting_power: u128) -> u128 {
-    total_voting_power * 2 / 3 + 1
+    crate::consensus::quorum_math::strict_two_thirds_threshold(total_voting_power)
 }
 
 /// `SHA256(public_key)[..20]`, the Tendermint validator address derivation.

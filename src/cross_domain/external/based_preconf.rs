@@ -386,12 +386,12 @@ fn l1_settle_sign_bytes(
 
 #[must_use]
 const fn has_bft_supermajority(signed: u128, total: u128) -> bool {
-    total > 0 && signed.saturating_mul(3) > total.saturating_mul(2)
+    crate::consensus::quorum_math::has_strict_two_thirds(signed, total)
 }
 
 #[must_use]
 const fn min_supermajority_weight(total: u128) -> u128 {
-    (total.saturating_mul(2) / 3).saturating_add(1)
+    crate::consensus::quorum_math::strict_two_thirds_threshold(total)
 }
 
 #[must_use]

@@ -165,15 +165,13 @@ impl LaneSet {
     /// Whether `weight` is at least two thirds of the set's weight.
     #[must_use]
     pub fn reaches_two_thirds(&self, weight: u128) -> bool {
-        let total = self.total_weight();
-        total > 0 && weight.saturating_mul(3) >= total.saturating_mul(2)
+        crate::consensus::quorum_math::reaches_two_thirds(weight, self.total_weight())
     }
 
     /// Whether `weight` is more than one third of the set's weight.
     #[must_use]
     pub fn exceeds_one_third(&self, weight: u128) -> bool {
-        let total = self.total_weight();
-        total > 0 && weight.saturating_mul(3) > total
+        crate::consensus::quorum_math::exceeds_one_third(weight, self.total_weight())
     }
 
     /// The set root, the value the header's `lane_set_roots` carries.

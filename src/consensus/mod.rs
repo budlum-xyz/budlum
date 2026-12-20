@@ -12,6 +12,7 @@ pub mod poh;
 pub mod pos;
 pub mod pospace;
 pub mod pow;
+pub mod quorum_math;
 pub mod split_resolver;
 pub mod universal_finality;
 use crate::core::block::Block;
