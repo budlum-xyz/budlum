@@ -176,6 +176,17 @@ impl Clone for Storage {
     }
 }
 
+/// The most memory sled's page cache may take in one node.
+///
+/// Sled's own default is 1 GiB, and it fills: every page a node writes stays
+/// resident until the cache reaches it. A holder writes every symbol of its
+/// share, so on the B.U.D. nightly each of nine nodes on one runner held
+/// about 830 MiB after a 4 GiB upload, the runner swapped, and the holders
+/// answered custody pushes too late. A read that misses this cache is served
+/// by the operating system's page cache, which gives memory back under
+/// pressure; this one does not.
+const SLED_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Sled's file-lock release is not synchronous with `Db::drop`: the flusher
 /// Thread can still hold the lock briefly after the last handle is gone, and
 /// `sled::open` reports that contention as an `io::Error` with `kind: Other`
@@ -187,7 +198,11 @@ impl Clone for Storage {
 fn sled_open_with_retry<P: AsRef<std::path::Path>>(path: P) -> std::io::Result<Db> {
     const MAX_ATTEMPTS: u32 = 40;
     for attempt in 1..=MAX_ATTEMPTS {
-        match sled::open(path.as_ref()) {
+        match sled::Config::new()
+            .path(path.as_ref())
+            .cache_capacity(SLED_CACHE_BYTES)
+            .open()
+        {
             Ok(db) => return Ok(db),
             Err(e) => {
                 // `sled::open` returns `sled::Error`; normalize through the
