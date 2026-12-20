@@ -2085,6 +2085,45 @@ impl Storage {
         Ok(out)
     }
 
+    /// The ESIs of `first_esi ..= last_esi` stored for `(holder, object,
+    /// segment)`, read from the keys alone: no item is decoded or checked.
+    /// For a node asking which symbols of its own share it keeps; anything
+    /// served to a reader goes through [`Self::get_bud_verified_symbols`]
+    /// and is verified again.
+    ///
+    /// # Errors
+    ///
+    /// `sled` I/O errors.
+    pub fn bud_symbol_esis(
+        &self,
+        holder: &[u8; 32],
+        object: &[u8; 32],
+        segment: u64,
+        first_esi: u32,
+        last_esi: u32,
+    ) -> std::io::Result<Vec<u32>> {
+        if last_esi < first_esi {
+            return Ok(Vec::new());
+        }
+        let start = Self::bud_symbol_key(object, holder, segment, first_esi);
+        let end = Self::bud_symbol_key(object, holder, segment, last_esi);
+        let mut out = Vec::new();
+        for row in self.db.range(start.as_slice()..=end.as_slice()) {
+            let (key, _) = row?;
+            let tail: [u8; 4] = key
+                .get(BUD_SYMBOL_KEY_LEN - 4..BUD_SYMBOL_KEY_LEN)
+                .and_then(|t| t.try_into().ok())
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "B.U.D. symbol key of the wrong length",
+                    )
+                })?;
+            out.push(u32::from_be_bytes(tail));
+        }
+        Ok(out)
+    }
+
     /// Delete all locally persisted B.U.D. symbols for `object` (for example after
     /// tombstone/expiry cleanup) and return the number of keys removed.
     ///

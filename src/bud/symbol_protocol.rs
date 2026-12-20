@@ -529,6 +529,26 @@ impl BudSymbolStore {
         Ok(items.to_vec())
     }
 
+    /// The ESIs of `first_esi ..= last_esi` cached for `(holder, object,
+    /// segment)`, where `object` is the live key. Nothing is checked again:
+    /// every item was verified when it was admitted, and
+    /// [`Self::verified_range`] verifies it again before it is served.
+    pub fn cached_esis(
+        &self,
+        holder: &Address,
+        object: &ObjectKey,
+        segment: u64,
+        first_esi: u32,
+        last_esi: u32,
+    ) -> impl Iterator<Item = u32> + '_ {
+        self.slots
+            .get(&(*holder, *object, segment))
+            .into_iter()
+            .flat_map(move |slot| slot.range(first_esi..=last_esi.max(first_esi)))
+            .filter(move |(esi, _)| **esi <= last_esi)
+            .map(|(esi, _)| *esi)
+    }
+
     /// Return verified items for `(holder, object, segment, first_esi..+count)`,
     /// re-verifying every item against live `registry` state on read.
     #[must_use]

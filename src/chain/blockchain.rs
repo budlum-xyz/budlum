@@ -11415,8 +11415,10 @@ impl Blockchain {
     }
 }
 
-/// The shares this node keeps for `holder`, as the duty planner reads them:
-/// every symbol re-verified against the live registry on read.
+/// The shares this node keeps for `holder`, as the duty planner reads them.
+/// An item read for an audit answer is verified against the live registry
+/// again; whether a share is held whole is read from which symbols are
+/// stored, each verified when it was admitted.
 struct NodeShares<'a> {
     chain: &'a Blockchain,
     holder: [u8; 32],
@@ -11437,28 +11439,42 @@ impl crate::bud::duty::ShareStore for NodeShares<'_> {
             .find(|item| item.symbol.esi == esi)
     }
 
+    /// Every ESI of the range stored, in the cache or on disk, read from
+    /// the keys alone. This runs for every unacknowledged share on every
+    /// block: re-verifying each stored symbol here held the chain actor for
+    /// seconds a block while a 4 GiB object was pushed, until no node
+    /// answered sync in time.
     fn holds_range(&self, object: &[u8; 32], segment: u64, first_esi: u32, count: u32) -> bool {
-        use crate::bud::symbol_protocol::MAX_SYMBOLS_PER_REQUEST;
-        let end = u64::from(first_esi).saturating_add(u64::from(count));
-        let mut at = u64::from(first_esi);
-        while at < end {
-            let Ok(start) = u32::try_from(at) else {
-                return false;
-            };
-            let page = u32::try_from((end - at).min(u64::from(MAX_SYMBOLS_PER_REQUEST)))
-                .unwrap_or(MAX_SYMBOLS_PER_REQUEST);
-            let Ok(found) =
-                self.chain
-                    .fetch_verified_bud_symbols(&self.holder, object, segment, start, page)
-            else {
-                return false;
-            };
-            if found.items.len() != page as usize {
-                return false;
-            }
-            at = at.saturating_add(u64::from(page));
+        if count == 0 {
+            return true;
         }
-        true
+        let Some(last_esi) = first_esi.checked_add(count - 1) else {
+            return false;
+        };
+        let bud = &self.chain.state.bud;
+        let Some((live_key, _)) = bud.resolve_live_object(object) else {
+            return false;
+        };
+        if bud.object_view(&live_key).is_none() {
+            return false;
+        }
+        let Ok(want) = usize::try_from(count) else {
+            return false;
+        };
+        let mut held: std::collections::BTreeSet<u32> = self
+            .chain
+            .bud_symbols
+            .cached_esis(&self.holder, &live_key, segment, first_esi, last_esi)
+            .collect();
+        if held.len() < want {
+            if let Some(ref store) = self.chain.storage {
+                match store.bud_symbol_esis(&self.holder, &live_key, segment, first_esi, last_esi) {
+                    Ok(esis) => held.extend(esis),
+                    Err(_) => return false,
+                }
+            }
+        }
+        held.len() == want
     }
 }
 
@@ -16360,6 +16376,147 @@ mod bond_and_reorg_tests {
             .fetch_verified_bud_symbols(&holder_a, &obj, 0, first_a, count_a)
             .unwrap_err();
         assert!(err.contains("Merkle verification"), "unexpected err: {err}");
+    }
+
+    /// The duty planner asks, on every block and for every share not yet
+    /// acknowledged, whether the node keeps the whole share. It reads which
+    /// symbols are stored, in the cache or on disk, and does not decode or
+    /// verify them again: re-verifying them held the chain actor for seconds
+    /// a block while a 4 GiB object was pushed, until the holders answered
+    /// no sync in time and were banned. An audit answer still reads its item
+    /// verified, so a symbol damaged on disk answers nothing.
+    #[test]
+    fn the_duty_planner_reads_which_symbols_are_kept_without_verifying_them_again() {
+        use crate::bud::custody::symbol_leaf;
+        use crate::bud::duty::ShareStore;
+        use crate::bud::limits::{BudLimits, Profile};
+        use crate::bud::pipeline::prepare_public_upload;
+        use crate::bud::registry::BudRegistry;
+        use crate::bud::symbol_protocol::{
+            build_symbol_range_response_with_path, SymbolRangeRequest, MAX_SYMBOLS_PER_REQUEST,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().to_str().expect("utf-8");
+        let profile = Profile {
+            id: 0,
+            qr_version: 40,
+            symbol_size: 128,
+            fps: 10,
+            k_max: 16,
+        };
+        let payload: Vec<u8> = (0..1500u32).map(|i| (i * 7 % 251) as u8).collect();
+        let up = prepare_public_upload(
+            &payload,
+            &profile,
+            &BudLimits::default(),
+            crate::bud::pipeline::test_space(&profile),
+        )
+        .unwrap();
+        let obj = up.record.commitment;
+        let open = |storage: Storage| {
+            let mut chain = Blockchain::new(
+                Arc::new(crate::consensus::pow::PoWEngine::new(0)),
+                Some(storage),
+                45262,
+                None,
+            );
+            chain
+                .state
+                .bud
+                .set_directory(BudRegistry::full_directory(4));
+            chain
+                .state
+                .bud
+                .register_placed([0x05u8; 32], up.record.clone(), 0, 50)
+                .unwrap();
+            chain
+        };
+        let mut chain = open(Storage::new(db_path).expect("storage"));
+        let share = chain
+            .state
+            .bud
+            .shares_of(&obj)
+            .into_iter()
+            .filter(|s| s.segment == 0)
+            .max_by_key(|s| s.share.symbols)
+            .expect("segment 0 is placed")
+            .share;
+        let holder = share.validator;
+        let first = share.first_esi;
+        let count = share.symbols.min(MAX_SYMBOLS_PER_REQUEST);
+        assert!(count >= 2, "the share must hold at least two symbols");
+        let leaves: Vec<(u32, [u8; 32])> = up.segments[0]
+            .iter()
+            .map(|s| (s.esi, symbol_leaf(&s.data)))
+            .collect();
+        let items = build_symbol_range_response_with_path(
+            &SymbolRangeRequest {
+                object: obj,
+                segment: 0,
+                first_esi: first,
+                count,
+            },
+            &leaves,
+            &up.segment_path(0).unwrap(),
+            &up.segments[0][first as usize..(first + count) as usize],
+        )
+        .unwrap()
+        .items;
+
+        // Nothing stored: the share is not held.
+        let shares = NodeShares {
+            chain: &chain,
+            holder,
+        };
+        assert!(!shares.holds_range(&obj, 0, first, count));
+
+        // All but the last symbol: still not held.
+        chain
+            .store_verified_bud_symbols(&holder, &obj, 0, &items[..items.len() - 1])
+            .unwrap();
+        let shares = NodeShares {
+            chain: &chain,
+            holder,
+        };
+        assert!(!shares.holds_range(&obj, 0, first, count));
+        chain
+            .store_verified_bud_symbols(&holder, &obj, 0, &items[items.len() - 1..])
+            .unwrap();
+        let shares = NodeShares {
+            chain: &chain,
+            holder,
+        };
+        assert!(shares.holds_range(&obj, 0, first, count));
+        assert!(
+            !shares.holds_range(&obj, 0, first, count + 1),
+            "a symbol past the stored range is not held"
+        );
+        drop(chain);
+
+        // A node opened on the same disk, with an empty cache, reads the
+        // same answer from the keys alone, even after a stored symbol is
+        // damaged; the audit path still refuses the damaged one.
+        let reopened = Storage::new(db_path).expect("reopen storage");
+        let mut damaged = items[0].clone();
+        damaged.symbol.data[80] ^= 0xFF;
+        reopened
+            .put_bud_verified_symbols(&holder, &obj, 0, std::slice::from_ref(&damaged))
+            .unwrap();
+        let chain2 = open(reopened);
+        let shares = NodeShares {
+            chain: &chain2,
+            holder,
+        };
+        assert!(
+            shares.holds_range(&obj, 0, first, count),
+            "the per-block check decoded and verified the stored symbols again"
+        );
+        assert!(
+            shares.item(&obj, 0, first).is_none(),
+            "an audit answer must not be read from a damaged symbol"
+        );
+        assert!(shares.item(&obj, 0, first + 1).is_some());
     }
 
     #[test]
