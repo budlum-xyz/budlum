@@ -2783,7 +2783,10 @@ impl Executor {
             } => {
                 // / M5: an anti-sybil registration fee. Symmetric with the H1 pattern
                 // in the BNS branch: the exact minimum fee is required and fully deducted.
-                if tx.amount < crate::budlumxyz::BUDLUMXYZ_REGISTER_MIN_FEE {
+                // Exact, not a floor: the debit below takes the fee, so a
+                // larger header amount would sign for value that never moves
+                // and that a reader of the transaction would count as paid.
+                if tx.amount != crate::budlumxyz::BUDLUMXYZ_REGISTER_MIN_FEE {
                     return Err(BudlumError::validation(
                         "hub_insufficient_fee",
                         format!(
@@ -2840,6 +2843,12 @@ impl Executor {
                         BudlumError::validation("balance_underflow", "hub register fee underflow")
                     })?;
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
+                // The registration fee is paid to no one. Like the BNS
+                // renewal cost and the boost's protocol share, it is recorded
+                // as destroyed: debited from the developer and credited to no
+                // account, it would otherwise leave the committed supply
+                // without a trace and reopen that much issuance under the cap.
+                state.record_destroyed(u128::from(crate::budlumxyz::BUDLUMXYZ_REGISTER_MIN_FEE));
             }
             TransactionType::BudlumxyzAttestApp { app_id } => {
                 // Ownership proof, not audit. `attest_app_as_developer`
