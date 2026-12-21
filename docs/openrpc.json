@@ -5299,7 +5299,7 @@
       "x-listener": "public"
     },
     {
-      "description": "Open a gateway upload session: `{\"account\", \"declared_len\"}` with\n`lifetime_epochs` or `lifetime_days`, `flags` and `pre_sealed` for an\nobject sealed on the client. Answers the session id and the gateway's\nlimit: at most `max_upload_bytes`, never a composite (longer content\nis coded on the client). Refused while the delivery queue is full.",
+      "description": "Open a gateway upload session: `{\"account\", \"declared_len\"}` with\n`lifetime_epochs` or `lifetime_days`, `flags` and `pre_sealed` for an\nobject sealed on the client. Answers the session id and the gateway's\nlimit: at most `max_upload_bytes`, never a composite (longer content\nis coded on the client). Refused while the delivery queue is full.\n`with_extensions` gives the handler the caller's address for the\nper-client session cap.",
       "name": "bud_storageUploadOpen",
       "paramStructure": "by-position",
       "params": [
