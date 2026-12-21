@@ -638,11 +638,18 @@ impl Block {
     /// end.
     #[must_use]
     pub fn witness_is_stripped(&self) -> bool {
-        let transactions = !self.transactions.is_empty()
-            && self
-                .transactions
-                .iter()
-                .all(|tx| tx.witness() == crate::core::transaction::TxWitness::default());
+        // A claimed transaction never carries a witness: its authority is the
+        // block's claim frame. It says nothing about pruning, so a complete
+        // block of claimed transactions is not a pruned block, and the
+        // pruned-segment door (which skips transaction validation and applies
+        // the retention policy) must not take it for one.
+        let mut signed = self
+            .transactions
+            .iter()
+            .filter(|tx| !tx.is_claimed())
+            .peekable();
+        let transactions = signed.peek().is_some()
+            && signed.all(|tx| tx.witness() == crate::core::transaction::TxWitness::default());
         transactions || self.carries_pruned_lock()
     }
 
@@ -1394,6 +1401,32 @@ mod merkle_duplicate_leaf_locks {
         block.witness_root = Some(block.calculate_witness_root());
         block.hash = block.calculate_hash();
         block
+    }
+
+    #[test]
+    fn a_block_of_claimed_transactions_is_not_a_pruned_block() {
+        let mut claimed = Transaction::new(
+            Address::from([1u8; 32]),
+            Address::from([2u8; 32]),
+            5,
+            vec![],
+        );
+        claimed.auth_claim = Some([9u8; 32]);
+        claimed.hash = claimed.calculate_hash();
+        let complete = Block::new(1, "0".repeat(64), vec![claimed.clone()]);
+        assert!(
+            !complete.witness_is_stripped(),
+            "a claimed transaction has no witness to prune"
+        );
+
+        let signed = block_with_signed_transfer(DEFAULT_CHAIN_ID).transactions[0].clone();
+        let mixed = Block::new(1, "0".repeat(64), vec![claimed, signed]);
+        assert!(!mixed.witness_is_stripped());
+        let pruned = mixed.without_witnesses();
+        assert!(
+            pruned.witness_is_stripped(),
+            "the signed transaction lost its witness"
+        );
     }
 
     #[test]
