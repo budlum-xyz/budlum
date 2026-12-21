@@ -30,6 +30,8 @@ async fn main() {
     let tx_count = 10_000;
     let sender_count = 10_000;
     let concurrency = 64;
+    // Each sender is credited 1,000,000 units and sends one transaction.
+    const BENCH_TX_FEE: u64 = 100_000;
 
     // 1. Setup
     // The devnet chain id: the faucet, genesis and network parameters this
@@ -116,11 +118,15 @@ async fn main() {
     let txs: Vec<Transaction> = (0..tx_count)
         .map(|i| {
             let sender_idx = i % sender_count;
+            // The fee leaves room for the base fee to climb: every block
+            // past the target raises it by an eighth (at least one unit), so
+            // a fee of 1 was priced out after the first full block and the
+            // rest of the run produced empty blocks.
             let mut tx = Transaction::new_with_fee(
                 Address::from(keypairs[sender_idx].public_key_bytes()),
                 Address::from(keypairs[(sender_idx + 1) % sender_count].public_key_bytes()),
                 1,
-                1,
+                BENCH_TX_FEE,
                 (i / sender_count) as u64,
                 vec![],
             );
@@ -181,6 +187,11 @@ async fn main() {
 
     while processed < ingested {
         if let Some(block) = chain.produce_block(producer).await {
+            // An empty block means nothing left in the pool can be included
+            // (priced out or refused); producing more would loop forever.
+            if block.transactions.is_empty() {
+                break;
+            }
             processed += block.transactions.len();
             blocks += 1;
             if blocks % 2 == 0 {

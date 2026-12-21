@@ -6379,8 +6379,14 @@ impl Blockchain {
         (valid_txs, frame_taken)
     }
 
-    fn adjust_base_fee(state: &mut AccountState, tx_count: usize) {
+    fn adjust_base_fee(state: &mut AccountState, tx_count: usize, chain_id: u64) {
         let tx_count = tx_count as u64;
+        // The fee decays back to the network's genesis value and no lower.
+        let floor = crate::core::chain_config::Network::from_chain_id(chain_id)
+            .map_or(crate::core::account::MIN_TX_FEE, |network| {
+                network.gas_schedule().base_fee
+            })
+            .max(crate::core::account::MIN_TX_FEE);
         let target = 50u64;
         let max_base_fee = 10_000_000;
 
@@ -6392,8 +6398,12 @@ impl Blockchain {
             // congestion price that cannot move is no spam defense.
             let step = (state.base_fee / 8).max(1);
             state.base_fee = state.base_fee.saturating_add(step).min(max_base_fee);
-        } else if tx_count < target {
-            state.base_fee = state.base_fee.saturating_sub(state.base_fee / 8).max(1);
+        } else if tx_count < target && state.base_fee > floor {
+            // The step down is at least one unit too. With the eighth alone a
+            // fee below eight could rise but never fall, so one busy block on
+            // a testnet left every later transaction paying more for good.
+            let step = (state.base_fee / 8).max(1);
+            state.base_fee = state.base_fee.saturating_sub(step).max(floor);
         }
     }
 
@@ -6430,7 +6440,7 @@ impl Blockchain {
         }
 
         if block.index > 0 {
-            Self::adjust_base_fee(state, block.transactions.len());
+            Self::adjust_base_fee(state, block.transactions.len(), block.chain_id);
         }
 
         // PoA admission is recomputed here, once, at a point every node
@@ -11869,32 +11879,55 @@ mod tests {
     use crate::consensus::poa::{PoAConfig, PoAEngine};
 
     /// A full block raises the base fee from every value, including the
-    /// testnet and devnet genesis value of 1 and the value 7 an idle mainnet
-    /// decays to. Both used to stay put forever: the eighth of either is 0.
+    /// testnet and devnet genesis value of 1 (the eighth of a value below
+    /// eight is 0, so it used to stay put forever).
     #[test]
     fn a_congested_block_raises_a_base_fee_below_eight() {
+        let testnet = crate::core::chain_config::Network::Testnet.chain_id().0;
+        let mainnet = crate::core::chain_config::Network::Mainnet.chain_id().0;
         let mut state = AccountState::new();
         state.base_fee = 1;
-        Blockchain::adjust_base_fee(&mut state, 51);
+        Blockchain::adjust_base_fee(&mut state, 51, testnet);
         assert_eq!(state.base_fee, 2, "a fee of 1 must rise under load");
-
-        // An idle mainnet: 10 decays to 7 and stops there.
-        state.base_fee = 10;
-        for _ in 0..64 {
-            Blockchain::adjust_base_fee(&mut state, 0);
-        }
-        assert_eq!(state.base_fee, 7);
-        Blockchain::adjust_base_fee(&mut state, 51);
-        assert_eq!(state.base_fee, 8, "the decayed fee must rise again");
 
         // Sustained load climbs to the ceiling and no further.
         for _ in 0..512 {
-            Blockchain::adjust_base_fee(&mut state, 51);
+            Blockchain::adjust_base_fee(&mut state, 51, mainnet);
         }
         assert_eq!(state.base_fee, 10_000_000);
         // A block at the target leaves the fee alone.
-        Blockchain::adjust_base_fee(&mut state, 50);
+        Blockchain::adjust_base_fee(&mut state, 50, mainnet);
         assert_eq!(state.base_fee, 10_000_000);
+    }
+
+    /// An idle chain brings the fee back to its genesis value, below eight
+    /// too: the step down used to be the eighth alone, so a testnet fee that
+    /// one busy block raised to 2 never came down again.
+    #[test]
+    fn an_idle_chain_brings_a_raised_base_fee_back_to_its_genesis_value() {
+        let testnet = crate::core::chain_config::Network::Testnet.chain_id().0;
+        let mainnet = crate::core::chain_config::Network::Mainnet.chain_id().0;
+        let mut state = AccountState::new();
+        state.base_fee = 1;
+        for _ in 0..4 {
+            Blockchain::adjust_base_fee(&mut state, 51, testnet);
+        }
+        assert_eq!(state.base_fee, 5);
+        for _ in 0..64 {
+            Blockchain::adjust_base_fee(&mut state, 0, testnet);
+        }
+        assert_eq!(state.base_fee, 1, "testnet decays to its genesis fee");
+
+        // Mainnet decays to its genesis fee of 10, not past it.
+        state.base_fee = 1_000;
+        for _ in 0..512 {
+            Blockchain::adjust_base_fee(&mut state, 0, mainnet);
+        }
+        assert_eq!(state.base_fee, 10);
+        // A fee already below the floor is not pushed up by an idle block.
+        state.base_fee = 7;
+        Blockchain::adjust_base_fee(&mut state, 0, mainnet);
+        assert_eq!(state.base_fee, 7);
     }
 
     #[test]
