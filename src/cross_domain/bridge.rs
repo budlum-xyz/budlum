@@ -1889,6 +1889,11 @@ pub fn apply_burn_to_state(
             return Err(format!("Bridge burn disabled for domain {}", burn.domain));
         }
     }
+    // The quantum alarm's stop on classical-class domains binds this door as
+    // it binds `BridgeTx::BurnWithEvent`: this one skipped it, so a holder
+    // could start value toward a door the alarm had already shut by picking
+    // the other transaction type.
+    crate::cross_domain::bridge_tx::ensure_classical_bridge_not_stopped(state, burn.domain)?;
     let transfer = state
         .bridge_state
         .get_transfer(&burn.message_id)
@@ -1901,6 +1906,10 @@ pub fn apply_burn_to_state(
             transfer.recipient.to_hex()
         ));
     }
+    crate::cross_domain::bridge_tx::ensure_classical_bridge_not_stopped(
+        state,
+        transfer.source_domain,
+    )?;
     let params = *state.registry.params();
     let (held, _relayer_fee) = split_bridge_fee(
         transfer.amount,

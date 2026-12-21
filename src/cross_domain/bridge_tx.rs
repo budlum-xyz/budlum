@@ -717,6 +717,10 @@ pub fn burn_with_event(
     .map_err(|e| e.to_string())?;
     let amount = held.get();
     let burner = transfer.recipient;
+    // A burn involves two domains: the one it happens on (checked above)
+    // and the one its units are released on, the lock's source. The alarm's
+    // stop covers both, as it does for a lock.
+    ensure_classical_bridge_not_stopped(state, transfer.source_domain)?;
     let burner_balance = state.spendable_balance(&burner);
     let needed = amount
         .checked_add(reserve)
@@ -1194,7 +1198,7 @@ fn ensure_relay_credits_fit(
 /// started now could only arrive through a door the alarm already shut, so
 /// it is not started. The class is read as [`ensure_domain_class_intake`]
 /// reads it.
-fn ensure_classical_bridge_not_stopped(
+pub(crate) fn ensure_classical_bridge_not_stopped(
     state: &AccountState,
     domain_id: DomainId,
 ) -> Result<(), String> {
@@ -2299,6 +2303,26 @@ mod tests {
         assert!(
             burn.contains("stopped classical-class bridge operations"),
             "{burn}"
+        );
+        // The `BridgeBurn` transaction door applies the same stop: it used
+        // to skip the alarm entirely, so the rule depended on which of the
+        // two burn doors a holder picked.
+        let door = crate::cross_domain::bridge::apply_burn_to_state(
+            &mut state,
+            &crate::cross_domain::bridge::BridgeBurnParams {
+                message_id: [7; 32],
+                domain: 2,
+                domain_height: 0,
+                event_index: 0,
+                expiry_height: 600,
+                recipient_eth: [0xAB; 20],
+            },
+            owner,
+        )
+        .unwrap_err();
+        assert!(
+            door.contains("stopped classical-class bridge operations"),
+            "{door}"
         );
     }
 
