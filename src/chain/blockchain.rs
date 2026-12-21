@@ -8020,6 +8020,14 @@ impl Blockchain {
                 if let Err(e) = checked {
                     return Err(format!("Invalid transaction at index {i}: {e}"));
                 }
+            } else if block.index > 0 && tx.hash != tx.calculate_hash() {
+                // The witness is gone, the body is not: the tx root commits
+                // to the ids alone, so without this a peer serving a pruned
+                // segment could change any body field the state root does
+                // not see (a memo, a payload) under its original id.
+                return Err(format!(
+                    "Invalid transaction at index {i}: the pruned body does not hash to its id"
+                ));
             }
             if let Err(e) = Executor::apply_transaction_checked(&mut temp_state, tx) {
                 return Err(format!("Failed to apply transaction at index {i}: {e}"));
@@ -8383,6 +8391,13 @@ impl Blockchain {
                             tx_index, block.index, error
                         )
                     })?;
+                } else if transaction.hash != transaction.calculate_hash() {
+                    // The tip path's rule: a pruned body still hashes to its id.
+                    return Err(format!(
+                        "Candidate transaction {} at block {} has a pruned body that does not \
+                         hash to its id",
+                        tx_index, block.index
+                    ));
                 }
                 Executor::apply_transaction_checked(&mut projected, transaction).map_err(
                     |error| {
@@ -11937,6 +11952,42 @@ mod tests {
         assert!(chain
             .check_pruned_segment_witness_policy(&[complete], finalized_tip)
             .is_ok());
+    }
+
+    /// A pruned block keeps its bodies, and a body is what its id says. The
+    /// tx root, the block hash and the finality certificate cover ids only,
+    /// so a body changed under its id (here a memo the state root never
+    /// sees) passed every other check of a pruned segment.
+    #[test]
+    fn a_pruned_body_changed_under_its_id_is_refused() {
+        let sender = KeyPair::generate().unwrap();
+        let sender_pub = Address::from(sender.public_key_bytes());
+        let recipient = Address::from([7u8; 32]);
+        let mut producer = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
+        let mut follower = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
+        producer.state.add_balance(&sender_pub, 1_000);
+        follower.state.add_balance(&sender_pub, 1_000);
+
+        let mut tx = Transaction::new_with_fee(sender_pub, recipient, 10, 1, 0, b"memo".to_vec());
+        tx.sign(&sender);
+        producer.add_transaction(tx).unwrap();
+        let block = producer.produce_block(Address::from([9u8; 32])).unwrap();
+
+        let mut tampered = block.without_witnesses();
+        tampered.transactions[0].data = b"MEMO".to_vec();
+        assert_eq!(tampered.calculate_tx_root(), block.tx_root);
+        assert_eq!(tampered.calculate_hash(), block.hash);
+        let error = follower
+            .validate_and_add_block_with(tampered, true)
+            .unwrap_err();
+        assert!(error.contains("does not hash to its id"), "got: {error}");
+        assert_eq!(follower.chain.len(), 1);
+
+        follower
+            .validate_and_add_block_with(block.without_witnesses(), true)
+            .unwrap();
+        assert_eq!(follower.last_block().hash, block.hash);
+        assert_eq!(follower.state.get_balance(&recipient), 10);
     }
 
     #[test]
