@@ -211,7 +211,7 @@ pub fn policy_account_from_entropy(
 /// The lock is taken on a sibling `<file>.lock`, never on the key file: the
 /// key file is replaced by a rename on every write, and a lock on the inode
 /// that was renamed away would not exclude a process that opened the new
-/// one. The lock file holds nothing and is never removed, so every process
+/// one. The lock file stays empty and is never removed, so every process
 /// that signs with the key file meets the same inode. The operating system
 /// releases the lock when the handle closes, a crash included, so a stale
 /// lock cannot wedge the wallet.

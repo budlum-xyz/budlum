@@ -315,6 +315,29 @@ struct Redelegation {
     release_epoch: u64,
 }
 
+impl Redelegation {
+    /// Fixed-width bytes of one record: three addresses, then the amount and
+    /// the release epoch little-endian. Every field has a fixed width, so the
+    /// encoding cannot fail and two different records never encode alike.
+    fn encode_into(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(self.delegator.as_bytes());
+        out.extend_from_slice(self.from.as_bytes());
+        out.extend_from_slice(self.to.as_bytes());
+        out.extend_from_slice(&self.amount.to_le_bytes());
+        out.extend_from_slice(&self.release_epoch.to_le_bytes());
+    }
+
+    /// The record count, then each record's fixed-width bytes.
+    fn encode_all(records: &[Self]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + records.len() * (3 * 32 + 16));
+        out.extend_from_slice(&(records.len() as u64).to_le_bytes());
+        for record in records {
+            record.encode_into(&mut out);
+        }
+        out
+    }
+}
+
 /// A delegator reward the epoch close credited to the delegator but that has
 /// not been claimed yet. Consensus state: the entry moves value that already
 /// left the reward pool, so every node has to agree on it exactly.
@@ -396,10 +419,11 @@ pub struct PermissionlessRegistry {
     #[serde(default)]
     claimable_rewards: Vec<ClaimableReward>,
     /// Redelegations still inside their unbonding window (see
-    /// `Redelegation`). Consensus state. Left out of the encoding while
-    /// empty, and out of both roots while empty, so a chain that never
-    /// redelegated keeps every root and snapshot digest it had.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// `Redelegation`). Consensus state. Left out of both roots while empty,
+    /// so a chain that never redelegated keeps the roots it had. The field is
+    /// always written: bincode reads every field, so a field skipped while
+    /// empty would leave the decoder reading past the end of the registry.
+    #[serde(default)]
     redelegations: Vec<Redelegation>,
 }
 
@@ -2167,10 +2191,7 @@ impl PermissionlessRegistry {
         // Only while a move is still answerable, so the root of a chain that
         // never redelegated is the root it always had.
         if !self.redelegations.is_empty() {
-            fields.push(
-                bincode::serialize(&self.redelegations)
-                    .unwrap_or_else(|_| REGISTRY_SERIALIZE_FAILED.to_vec()),
-            );
+            fields.push(Redelegation::encode_all(&self.redelegations));
         }
         let mut parts: Vec<&[u8]> = vec![b"BDLM_DELEGATION_ROOT_V1".as_slice()];
         parts.extend(fields.iter().map(Vec::as_slice));
