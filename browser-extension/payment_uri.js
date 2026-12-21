@@ -13,6 +13,10 @@ const U128_MAX = (1n << 128n) - 1n;
 const ZERO_HEX_64 = "0".repeat(64);
 const LOWER_HEX_64 = /^[0-9a-f]{64}$/;
 const DECIMAL_UINT = /^(0|[1-9][0-9]*)$/;
+// A callback is one query value: the characters the query grammar reserves,
+// the escape `%`, spaces and non-ASCII are refused (the Rust codec's
+// `validate_callback_ref`), so every encoded request decodes to itself.
+const CALLBACK_RESERVED = /[^\x21-\x7e]|[&=?#%]/;
 const ALLOWED_KEYS = new Set([
   "amount",
   "asset",
@@ -96,6 +100,9 @@ export function encodePaymentRequestUri(req) {
     const check = validateSafeLabel("callbackRef", req.callbackRef, 64);
     if (!check.ok) {
       return check;
+    }
+    if (CALLBACK_RESERVED.test(req.callbackRef)) {
+      return { ok: false, reason: "callbackRef holds a character the URI query grammar reserves" };
     }
     out += `&callback=${req.callbackRef}`;
   }

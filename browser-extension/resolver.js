@@ -119,7 +119,25 @@ async function loadWalletCoreWasm() {
   return mod;
 }
 
+// The resolver is web accessible (the redirect rules land on it), so any
+// .bud page can load it in a frame and dress its own content around an
+// extension-origin "verified" line. It answers only as the top document.
+function isFramed() {
+  try {
+    return window.top !== window.self;
+  } catch {
+    return true;
+  }
+}
+
 async function run() {
+  if (isFramed()) {
+    showError(
+      "Refused: the resolver does not answer inside a frame",
+      "Open the .bud address in its own tab; a page that frames this verifier could present its own content as verified."
+    );
+    return;
+  }
   const params = new URLSearchParams(window.location.search);
   const rawTarget = params.get("target") || "";
   if (!rawTarget) {
@@ -134,10 +152,14 @@ async function run() {
       return;
     }
     const prompt = formatPaymentPrompt(parsedPay.value, "UNITS");
-    statusEl.textContent = "Verified payment request: " + prompt.headline;
-    statusEl.className = "status ok";
+    // Only the URI's syntax is checked here: nothing proves who wrote the
+    // request or that the recipient is the one the payer means. It is shown
+    // neutral, never in the green of a verified proof.
+    statusEl.textContent = "Well-formed payment request (its sender is not verified): " + prompt.headline;
+    statusEl.className = "status";
     detailEl.textContent =
-      "Canonical budlum:pay/v1 URI validated locally. Confirm recipient and deadline in your wallet before signing.";
+      "The budlum:pay/v1 URI is canonical, which says nothing about who sent it. Compare the full recipient below with one you obtained yourself before your wallet signs.";
+    prompt.recipient = parsedPay.value.recipient;
     summaryEl.hidden = false;
     summaryEl.textContent = JSON.stringify(prompt, null, 2);
     return;
@@ -202,8 +224,16 @@ async function run() {
   }
 
   const book = new wasm.BrowserHeaderBook();
-  for (const h of trustedHeaders) {
-    book.trust(BigInt(h.height), String(h.bns_root), BigInt(h.epoch));
+  try {
+    for (const h of trustedHeaders) {
+      book.trust(BigInt(h.height), String(h.bns_root), BigInt(h.epoch));
+    }
+  } catch (err) {
+    showError(
+      "Fail-closed: a trusted header is malformed",
+      "Each trusted header needs an integer height, a 32-byte hex bns_root and an integer epoch: " + err.message
+    );
+    return;
   }
 
   const settled = await Promise.allSettled(
@@ -238,4 +268,6 @@ async function run() {
   }
 }
 
-run();
+run().catch((err) => {
+  showError("Fail-closed: the resolver stopped", String((err && err.message) || err));
+});

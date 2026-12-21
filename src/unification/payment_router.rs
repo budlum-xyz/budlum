@@ -1908,6 +1908,28 @@ impl PreauthorizedSpendAccount {
     }
 }
 
+/// The longest payment request URI a wallet decodes, and the longest one
+/// the encoder writes: what one encodes, the other must accept.
+const MAX_PAYMENT_REQUEST_URI_BYTES: usize = 512;
+
+/// A callback reference is one query value. Beyond the safe-label rule, the
+/// characters the query grammar reserves (`&`, `=`, `?`, `#`), the escape
+/// `%`, spaces and every non-ASCII byte are refused: the encoder once wrote
+/// `callback=x&recipient=...` for a callback holding `&recipient=...`, a URI
+/// that names two recipients and that no decoder accepts.
+fn validate_callback_ref(cb: &str) -> Result<(), PaymentError> {
+    validate_safe_label("callback_ref", cb, 64).map_err(PaymentError::InvalidIntent)?;
+    if cb
+        .bytes()
+        .any(|b| !b.is_ascii_graphic() || matches!(b, b'&' | b'=' | b'?' | b'#' | b'%'))
+    {
+        return Err(PaymentError::InvalidIntent(String::from(
+            "callback_ref holds a character the URI query grammar reserves",
+        )));
+    }
+    Ok(())
+}
+
 /// Versioned, canonically-encoded universal payment request URI/QR standard
 /// (`budlum:pay/v1?...`) so POS terminals, websites, and invoices produce
 /// byte-for-byte identical encodings.
@@ -1961,9 +1983,14 @@ impl UniversalPaymentRequestUri {
             hex::encode(self.recipient),
         );
         if let Some(cb) = &self.callback_ref {
-            validate_safe_label("callback_ref", cb, 64).map_err(PaymentError::InvalidIntent)?;
+            validate_callback_ref(cb)?;
             out.push_str("&callback=");
             out.push_str(cb);
+        }
+        if out.len() > MAX_PAYMENT_REQUEST_URI_BYTES {
+            return Err(PaymentError::InvalidIntent(format!(
+                "payment request URI exceeds {MAX_PAYMENT_REQUEST_URI_BYTES} ASCII bytes"
+            )));
         }
         Ok(out)
     }
@@ -1983,9 +2010,9 @@ impl UniversalPaymentRequestUri {
                 "payment request URI must start with `budlum:pay/v1?`",
             )));
         };
-        if raw.len() > 512 || !raw.is_ascii() {
-            return Err(PaymentError::InvalidIntent(String::from(
-                "payment request URI exceeds 512 ASCII bytes",
+        if raw.len() > MAX_PAYMENT_REQUEST_URI_BYTES || !raw.is_ascii() {
+            return Err(PaymentError::InvalidIntent(format!(
+                "payment request URI exceeds {MAX_PAYMENT_REQUEST_URI_BYTES} ASCII bytes"
             )));
         }
         let mut kv: BTreeMap<&str, &str> = BTreeMap::new();
@@ -2050,7 +2077,7 @@ impl UniversalPaymentRequestUri {
         let invoice_digest = parse_h32("invoice")?;
         let callback_ref = match kv.get("callback") {
             Some(cb) => {
-                validate_safe_label("callback_ref", cb, 64).map_err(PaymentError::InvalidIntent)?;
+                validate_callback_ref(cb)?;
                 Some(String::from(*cb))
             }
             None => None,
@@ -2219,6 +2246,42 @@ impl RefundRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every request the encoder writes decodes back to itself: a callback
+    /// that would smuggle a second `recipient` into the query, or a byte the
+    /// decoder refuses, is refused when the request is encoded.
+    #[test]
+    fn a_callback_that_breaks_the_query_grammar_is_refused_at_encode() {
+        let request = |callback: &str| UniversalPaymentRequestUri {
+            version: 1,
+            recipient: [0x12; 32],
+            target_domain: 1,
+            target_asset_id: [0x01; 32],
+            target_amount: 25_000_000,
+            invoice_digest: [0x34; 32],
+            deadline_unix_secs: 1_800_000_000,
+            callback_ref: Some(String::from(callback)),
+        };
+        let honest = request("pos-terminal-01")
+            .encode_canonical()
+            .expect("encodes");
+        assert!(UniversalPaymentRequestUri::decode_canonical(&honest).is_ok());
+        let smuggled = format!("x&recipient={}", "ee".repeat(32));
+        for bad in [
+            smuggled.as_str(),
+            "a=b",
+            "a?b",
+            "a#b",
+            "a%26b",
+            "a b",
+            "caf\u{e9}",
+        ] {
+            assert!(
+                request(bad).encode_canonical().is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+    }
 
     #[test]
     fn an_intent_with_a_zero_identity_or_past_its_deadline_is_refused() {
