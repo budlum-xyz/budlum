@@ -4169,6 +4169,16 @@ impl Executor {
                     }
                     _ => Vec::new(),
                 };
+                // An issuance prunes every expired (and revoked) credential
+                // from the pool, and a pruned credential can no longer be
+                // revoked: the revoke door is the only other path back to
+                // its row. Their deposits come back to their issuers here.
+                let pruned_credentials: Vec<String> = match identity_tx {
+                    crate::registry::identity::IdentityTx::Issue { .. } => state
+                        .identity
+                        .prunable_credential_ids(state.epoch_index),
+                    _ => Vec::new(),
+                };
                 if let Some((key, amount)) = &deposit_plan {
                     let full_cost = amount.checked_add(tx.fee).ok_or_else(|| {
                         BudlumError::validation(
@@ -4218,6 +4228,11 @@ impl Executor {
                 if let Some(key) = &refund_key {
                     state
                         .release_pool_deposit_row(key)
+                        .map_err(|r| BudlumError::validation("identity_pool_deposit_release", r))?;
+                }
+                for pruned in pruned_credentials {
+                    state
+                        .release_pool_deposit_row(&format!("identity-credential:{pruned}"))
                         .map_err(|r| BudlumError::validation("identity_pool_deposit_release", r))?;
                 }
                 for retired in subjects_before {

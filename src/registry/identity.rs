@@ -624,6 +624,21 @@ impl IdentityRegistry {
         self.records.keys()
     }
 
+    /// The credentials an issuance at `now` prunes from the pool: the
+    /// revoked ones and the ones past their expiry, as their hex ids. A
+    /// pruned credential can no longer be revoked, so the issue door's
+    /// caller closes their deposit rows.
+    #[must_use]
+    pub fn prunable_credential_ids(&self, now: u64) -> Vec<String> {
+        self.credentials
+            .iter()
+            .filter(|(cid, cred)| {
+                self.revoked.contains(cid.as_str()) || cred.expires_at.is_some_and(|exp| exp <= now)
+            })
+            .map(|(cid, _)| cid.clone())
+            .collect()
+    }
+
     #[must_use]
     pub fn credential(&self, id: &[u8; 32]) -> Option<&CredentialCommitment> {
         self.credentials.get(hex32(id).as_str())
