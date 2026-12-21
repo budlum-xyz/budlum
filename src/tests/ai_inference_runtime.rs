@@ -657,11 +657,15 @@ fn ai_model_register_charges_governance_fee_exactly() {
         DEFAULT_CHAIN_ID,
         TransactionType::AiModelRegister(spec.clone()),
     );
+    let burned_before = state.burned_total;
     Executor::apply_transaction(&mut state, &tx).expect("paid registration must apply");
 
     assert!(state.ai_registry.models.contains_key(&spec.model_id));
     // Exact cost: reg_fee plus tx.fee is deducted, and nothing else.
     assert_eq!(state.get_balance(&owner), 0);
+    // The fee is paid to no one, so it is recorded as destroyed. Otherwise
+    // it would leave the committed supply and reopen mint headroom.
+    assert_eq!(state.burned_total, burned_before + reg_fee);
 }
 
 #[test]

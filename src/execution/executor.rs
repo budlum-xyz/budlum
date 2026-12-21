@@ -2921,6 +2921,12 @@ impl Executor {
                     BudlumError::validation("balance_underflow", "AI fee underflow")
                 })?;
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
+                // The registration fee is paid to no one, like the hub
+                // registration fee and the AppBinding registration fee. Left
+                // unrecorded, it would leave the committed supply without
+                // reaching `burned_total` and reopen that much mint headroom
+                // under the cap.
+                state.record_destroyed(u128::from(reg_fee));
             }
             TransactionType::AiInferenceRequest(req) => {
                 let mut req = req.clone();
