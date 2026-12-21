@@ -229,8 +229,7 @@ mod hardening_tests {
     /// `operator_default` turns authentication off and returns
     /// `auth_required=false`, showing that the operator disabled it
     /// deliberately. SECURITY warnings are logged at startup, but the behavioural
-    /// contract
-    /// Budur.)
+    /// contract is the one this test pins.
     #[test]
     fn rpc_operator_default_disables_auth() {
         use crate::rpc::RpcSecurityConfig;

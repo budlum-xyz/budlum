@@ -5,7 +5,7 @@
 //! corresponding fix has been broken; it may only be removed by a deliberate
 //! decision (and by updating this file).
 //!
-//! ## Regresyon #1: ZK finality fail-open
+//! ## Regression #1: ZK finality fail-open
 //!
 //! The generic trait `verify_finality` method of `ZkFinalityAdapter` used to be able to
 //! finalize without a `ProofClaimRegistry` lookup (fail-open).

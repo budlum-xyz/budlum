@@ -437,7 +437,7 @@ mod tests {
         let operator = Address([2; 32]);
         let model_hash = [9u8; 32];
 
-        // Model kaydet.
+        // Register the model.
         let model_id = super::inference::register_ai_model(&mut registry, owner, model_hash)
             .expect("model register");
 

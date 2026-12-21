@@ -1292,7 +1292,7 @@ jobs:
             cargo check --manifest-path mobile/ffi/Cargo.toml --locked --lib --target "$target"
           done
 
-  # ============================ Budlum Explorer (web3 tarayici cekirdegi) ============================
+  # ============================ Budlum Explorer (web3 browser core) ============================
   budlum-explorer:
     # Not on a dependency-bot pull request. A bot PR changes a version string
     # and its own diff cannot be reviewed as consensus code; making it pay for
@@ -2179,7 +2179,7 @@ jobs:
           # Unfixed advisories are reported too: hiding them keeps a known
           # hole out of the Security tab and out of the gate.
           ignore-unfixed: false
-      - name: Trivy SARIF yukle (Security sekmesi)
+      - name: Upload Trivy SARIF (Security tab)
         if: always()
         uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
         with:

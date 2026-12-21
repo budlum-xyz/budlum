@@ -717,6 +717,13 @@ async fn wallet_gateway_passport_market_hub_and_bundle_endpoints_cover_success_a
         .await
         .expect("hub register template builds");
     assert!(hub_ok["tx_template"].is_object());
+    // The template must be one the executor can admit: the registration
+    // fee rides in the header amount, and the answer names the app.
+    assert_eq!(
+        hub_ok["tx_template"]["amount"].as_u64(),
+        Some(crate::budlumxyz::BUDLUMXYZ_REGISTER_MIN_FEE)
+    );
+    assert_eq!(hub_ok["name"].as_str(), Some("Studio Directory"));
 
     let hub_bad = module
         .call::<_, Value>(

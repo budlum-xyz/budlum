@@ -1,16 +1,16 @@
-//! Privacy-layer note/UTXO model - paralel izole subtree.
+//! Privacy-layer note/UTXO model - a parallel, isolated subtree.
 //!
 //! It lives in a separate state area without touching the account model, and is
 //! not shared with NFT / B.U.D. / Pollen state.
 //!
-//! Commitment + nullifier primitifleri:
+//! Commitment and nullifier primitives:
 //! - commitment = Poseidon(amount || recipient || blinding); only this hash is
 //!   written to the chain; amount/recipient stay secret.
 //! - nullifier = Poseidon(secret) - a single use value marking the spent
 //!   commitment; it prevents double spending without revealing which
 //!   commitment was spent.
 //!
-//! Sum-conservation (Σinputs == Σoutputs, homomorfik) opcode/constraint
+//! Sum-conservation (Σinputs == Σoutputs, homomorphic) opcode/constraint
 //! level (opcode 0x22); this registry only holds the note lifecycle and the
 //! nullifier set.
 

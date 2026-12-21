@@ -2688,13 +2688,12 @@ impl AccountState {
         // into a bond the sender still owns, `Unstake` moves it back, and
         // charging a percentage of a bond every time it is adjusted would tax
         // participation rather than value movement.
-        let required_fee = match tx.tx_type {
-            TransactionType::Transfer => self
-                .registry
-                .params()
-                .required_transfer_fee(tx.amount, self.base_fee),
-            _ => self.required_fee(tx),
-        };
+        //
+        // One function prices every type, the transfer included: the
+        // attachment fee of a proof-carrying transaction is part of the floor
+        // whatever the action is, and `bud_estimateGas` answers with this same
+        // function.
+        let required_fee = self.required_fee(tx);
         if tx.fee < required_fee {
             return Err(format!(
                 "Fee too low: fee {} < required {} (base_fee {}, amount {})",
@@ -5659,7 +5658,12 @@ impl AccountState {
     /// `AI_OPERATOR`. Excluding role bonds would make a bond look like a supply
     /// Burn and reopen false minting headroom. Delegation exits, proof-market
     /// escrow, relayer-intent escrow and `AppBinding` intent escrow are counted for the
-    /// same reason.
+    /// same reason, and so are the bonds the validator directory holds for
+    /// the non-seat classes: a Mobile or storage registration debits its bond
+    /// into the directory record and nowhere else. The delegator rewards the
+    /// epoch close moved out of the reward pool and no claim has paid yet are
+    /// counted too: until `ClaimRewards` they sit in the registry's claimable
+    /// table and in no balance.
     fn non_liquid_committed_atoms(&self) -> u128 {
         let total = self
             .total_staked_supply()
@@ -5672,7 +5676,9 @@ impl AccountState {
             .and_then(|v| v.checked_add(self.settlement.relayer_policy.total_escrowed_supply()))
             .and_then(|v| v.checked_add(self.settlement.app_binding.total_escrowed_supply()))
             .and_then(|v| v.checked_add(self.settlement.swaps.total_escrowed_supply()))
-            .and_then(|v| v.checked_add(self.settlement.outbox.total_escrowed_supply()));
+            .and_then(|v| v.checked_add(self.settlement.outbox.total_escrowed_supply()))
+            .and_then(|v| v.checked_add(self.validator_directory.total_bonded_stake()))
+            .and_then(|v| v.checked_add(self.registry.total_claimable_rewards()));
         // The cap bounds every term far below `u128::MAX`; a sum past it
         // means corrupt state. Reading it as the largest figure leaves no
         // issuance headroom, which halts minting instead of every node.

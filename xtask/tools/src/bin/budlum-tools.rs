@@ -3,10 +3,10 @@
 //! Usage:
 //!
 //! ```text
-//! cargo run --manifest-path xtask/tools/Cargo.toml -- <arac> [arg...]
+//! cargo run --manifest-path xtask/tools/Cargo.toml -- <tool> [arg...]
 //! ```
 //!
-//! Araclar:
+//! Tools:
 //!
 //! | Tool | The script it replaces |
 //! |---|---|
@@ -44,7 +44,7 @@ use budlum_tools::{
 };
 
 fn usage() -> String {
-    "budlum-tools <arac> [arg...]\n\
+    "budlum-tools <tool> [arg...]\n\
      \n\
      Tools:\n\
      \x20 pre-push              cargo fmt + clippy (both run)\n\

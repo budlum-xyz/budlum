@@ -263,6 +263,20 @@ fn test_hub_register_app_below_min_fee_rejected() {
 }
 
 #[test]
+fn test_hub_register_app_above_min_fee_rejected() {
+    // The header amount is the registration fee, exactly: the executor
+    // takes the fee and nothing more, so an amount above it would sign for
+    // a payment that never happens.
+    let mut state = AccountState::new();
+    state.add_balance(&relayer_addr(), 10_000);
+    let tx = budlumxyz_tx(crate::budlumxyz::BUDLUMXYZ_REGISTER_MIN_FEE + 1, 1);
+    let err = Executor::apply_transaction(&mut state, &tx).expect_err("must reject");
+    assert!(err.contains("App registration requires"));
+    assert!(state.budlumxyz.apps.is_empty());
+    assert_eq!(state.get_balance(&relayer_addr()), 10_000);
+}
+
+#[test]
 fn test_hub_register_app_exact_min_fee_deducted_and_registered() {
     let mut state = AccountState::new();
     state.add_balance(&relayer_addr(), 1_000);
@@ -276,6 +290,26 @@ fn test_hub_register_app_exact_min_fee_deducted_and_registered() {
     // The H1 pattern: the exact fee plus the exact registration cost, not an approximation.
     let expected = 1_000 - 1 - crate::budlumxyz::BUDLUMXYZ_REGISTER_MIN_FEE;
     assert_eq!(state.get_balance(&relayer_addr()), expected);
+}
+
+#[test]
+fn the_hub_registration_fee_is_recorded_as_destroyed() {
+    let mut state = AccountState::new();
+    state.add_balance(&relayer_addr(), 1_000);
+    let burned_before = state.burned_total;
+    let headroom_before = state.supply_capacity_remaining();
+    let tx = budlumxyz_tx(crate::budlumxyz::BUDLUMXYZ_REGISTER_MIN_FEE, 1);
+    Executor::apply_transaction(&mut state, &tx).expect("min fee must pass");
+    // The registration fee leaves the developer and enters no account. It
+    // is destroyed, so the counter carries it and the issuance headroom
+    // does not grow by it.
+    assert_eq!(
+        state.burned_total,
+        burned_before + crate::budlumxyz::BUDLUMXYZ_REGISTER_MIN_FEE,
+    );
+    // The transaction fee is still in flight to the block producer here,
+    // so the headroom grows by that one atom alone.
+    assert_eq!(state.supply_capacity_remaining(), headroom_before + 1);
 }
 
 #[test]

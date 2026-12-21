@@ -534,3 +534,173 @@ fn a_legacy_credential_revoke_refunds_nothing() {
         "only the fee moved: a recordless row refunds nothing"
     );
 }
+
+/// A registration into a full registry retires the dead records to make
+/// room, and every retired row gives its deposit back to whoever locked it.
+/// The registry closed those rows without telling the deposit ledger, so
+/// each deposit stayed locked for good: a retired subject can never
+/// register again, and nothing else ever names its row.
+#[test]
+fn a_record_retired_to_make_room_returns_its_deposit() {
+    use crate::registry::identity::{IdentityOp, MAX_IDENTITY_RECORDS};
+    let newcomer = addr(1);
+    let mut state = poa_state(&newcomer);
+    state.epoch_index = 5;
+    // Every other record is dead by epoch 5: its one method was revoked at
+    // epoch 1, it names no guardian and no credential names it.
+    let dead = |i: usize| {
+        let mut bytes = [0xD0u8; 32];
+        let n = u32::try_from(i).expect("the registry ceiling fits a u32");
+        bytes[..4].copy_from_slice(&n.to_le_bytes());
+        Address::from(bytes)
+    };
+    for i in 0..MAX_IDENTITY_RECORDS {
+        let mut method = VerificationMethod::new([7u8; 32], MethodKind::AccountPolicy);
+        method.revoked_at = Some(1);
+        let record = IdentityRecord::new(dead(i), vec![method], vec![], 0)
+            .expect("a one-method record is well-formed");
+        state
+            .identity
+            .apply(&ConsensusKind::PoA, IdentityOp::Register { record }, 0)
+            .expect("the registry fills to its ceiling");
+    }
+    assert_eq!(state.identity.record_count(), MAX_IDENTITY_RECORDS);
+    // One of them came in through the door and locked its row's deposit.
+    let depositor = dead(0);
+    let row = format!("identity-record:{}", hex::encode(depositor.as_bytes()));
+    state.add_balance(&depositor, reg_deposit());
+    state
+        .lock_pool_deposit_row(&row, &depositor, reg_deposit())
+        .expect("the row locks its deposit");
+    assert_eq!(state.get_balance(&depositor), 0);
+
+    Executor::apply_transaction_checked(
+        &mut state,
+        &identity_tx(
+            newcomer,
+            IdentityTx::Register {
+                record: subject_record(newcomer),
+            },
+            0,
+        ),
+    )
+    .expect("a full registry makes room for the newcomer");
+    assert!(
+        state.identity.record(&depositor).is_none(),
+        "the dead record was retired"
+    );
+    assert!(state.identity.record(&newcomer).is_some());
+    assert!(!state.pool_deposit_rows.contains_key(&row));
+    assert_eq!(
+        state.get_balance(&depositor),
+        reg_deposit(),
+        "the retired row's deposit came back to its depositor"
+    );
+    assert_eq!(state.pool_deposit_escrow.get(&depositor).copied(), None);
+    assert_eq!(
+        state.pool_deposit_escrow.get(&newcomer).copied(),
+        Some(reg_deposit()),
+        "the newcomer's own row stays backed"
+    );
+}
+
+/// An issuance prunes every expired credential from the pool, and a pruned
+/// credential can no longer be revoked: the registry answers "unknown
+/// credential". Its deposit row was the issuer's only way back to the
+/// deposit, so each expiring credential stranded its deposit at the next
+/// issuance anyone made. The prune now closes the row and refunds the issuer.
+#[test]
+fn an_expired_credential_pruned_by_an_issuance_returns_its_deposit() {
+    use crate::registry::identity::{credential_id, CredentialCommitment, FieldCommitment};
+    let subject = addr(1);
+    let mut state = AccountState::new();
+    state.execution_domain = ConsensusKind::PoA;
+    state.add_balance(&subject, 1_000 + reg_deposit() + 2 * cred_deposit());
+    Executor::apply_transaction_checked(
+        &mut state,
+        &identity_tx(
+            subject,
+            IdentityTx::Register {
+                record: subject_record(subject),
+            },
+            0,
+        ),
+    )
+    .expect("the subject registers first");
+    let credential = |schema: &str, issued_at: u64, expires_at: Option<u64>| CredentialCommitment {
+        issuer: subject,
+        subject,
+        schema: schema.to_string(),
+        fields: vec![FieldCommitment {
+            name: "tier".to_string(),
+            commitment: [3u8; 32],
+        }],
+        issued_at,
+        expires_at,
+    };
+    let expiring = credential("kyc", 0, Some(2));
+    let expiring_row = format!(
+        "identity-credential:{}",
+        hex::encode(credential_id(&expiring))
+    );
+    Executor::apply_transaction_checked(
+        &mut state,
+        &identity_tx(
+            subject,
+            IdentityTx::Issue {
+                credential: expiring.clone(),
+                consent: None,
+            },
+            1,
+        ),
+    )
+    .expect("the expiring credential lands");
+    assert!(state.pool_deposit_rows.contains_key(&expiring_row));
+
+    // Past its expiry, the next issuance prunes it.
+    state.epoch_index = 5;
+    Executor::apply_transaction_checked(
+        &mut state,
+        &identity_tx(
+            subject,
+            IdentityTx::Issue {
+                credential: credential("aml", 5, None),
+                consent: None,
+            },
+            2,
+        ),
+    )
+    .expect("a later issuance lands");
+    assert!(
+        state
+            .identity
+            .credential(&credential_id(&expiring))
+            .is_none(),
+        "the expired credential left the pool"
+    );
+    assert!(!state.pool_deposit_rows.contains_key(&expiring_row));
+    assert_eq!(
+        state.pool_deposit_escrow.get(&subject).copied(),
+        Some(reg_deposit() + cred_deposit()),
+        "the DID row and the live credential stay backed; the pruned one came back"
+    );
+    assert_eq!(
+        state.get_balance(&subject),
+        1_000 - 3 + cred_deposit(),
+        "three fees paid, one credential deposit still locked"
+    );
+
+    // It cannot be revoked any more, so the refund above was its only way back.
+    let err = Executor::apply_transaction_checked(
+        &mut state,
+        &identity_tx(
+            subject,
+            IdentityTx::Revoke {
+                credential: expiring,
+            },
+            3,
+        ),
+    )
+    .expect_err("a pruned credential is unknown to the registry");
+    assert_eq!(err.code(), "identity_tx_failed");
+}

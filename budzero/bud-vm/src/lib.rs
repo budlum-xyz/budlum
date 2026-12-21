@@ -858,8 +858,8 @@ impl Vm {
             Opcode::PrivacyCommit => {
                 let amount = src1_val;
                 let blinding = src2_val; // full u64 from register
-                                         // HIGH (CWE-682, 2026-08-17): recipient, trace'teki
-                                         // It must be EXACTLY the same value as COL_IMM. COL_IMM carries a negative
+                                         // HIGH (CWE-682, 2026-08-17): the recipient must be
+                                         // EXACTLY the same value as COL_IMM in the trace. COL_IMM carries a negative
                                          // imm as the Goldilocks modular negative (P - |imm|); the i64->u64
                                          // two's complement (2^64-|imm|) was incompatible with the AIR.
                                          // The VM, prover and AIR now use the same value.

@@ -653,6 +653,54 @@ mod tests {
         assert!(archived.verify(&state).is_err());
     }
 
+    /// A proof-carrying transfer pays for its proofs at admission.
+    ///
+    /// Any transaction type may carry binding proofs, and the executor
+    /// verifies and records each one before the action. The admission rule
+    /// priced a transfer with the transfer formula alone, so a transfer could
+    /// carry `MAX_PROOFS_PER_TX` binding proofs and be admitted for the floor
+    /// of a bare transfer, while `required_fee`, the figure `bud_estimateGas`
+    /// answers with, asked for the attachment fee on top.
+    #[test]
+    fn a_transfer_pays_for_its_binding_proofs_at_admission() {
+        let (mut state, tree, _) = hub();
+        state.base_fee = 10;
+        let keypair = crate::crypto::primitives::KeyPair::generate().unwrap();
+        let sender = Address::from(keypair.public_key_bytes());
+        state.add_balance(&sender, 1_000_000);
+        let signed = |fee: u64| {
+            let mut tx = crate::core::transaction::Transaction::new_with_chain_id(
+                sender,
+                Address::from([0x33; 32]),
+                1,
+                fee,
+                0,
+                Vec::new(),
+                DEV,
+                crate::core::transaction::TransactionType::Transfer,
+            );
+            tx.proofs = vec![ProofAttachment::Binding(Box::new(event_proof(&tree, 1)))];
+            tx.sign(&keypair);
+            tx
+        };
+        let floor = state.required_fee(&signed(0));
+        let bare = state
+            .registry
+            .params()
+            .required_transfer_fee(1, state.base_fee);
+        assert_eq!(
+            floor,
+            bare + attachment_fee(state.base_fee, &signed(0).proofs),
+            "the floor of a proof-carrying transfer is the transfer fee plus the attachments"
+        );
+        assert!(
+            state.validate_transaction(&signed(floor - 1)).is_err(),
+            "a transfer that does not pay for its proofs must be refused"
+        );
+        let at_floor = state.validate_transaction(&signed(floor));
+        assert!(at_floor.is_ok(), "{at_floor:?}");
+    }
+
     #[test]
     fn a_fact_is_recorded_once_used_by_id_and_pays_its_prover() {
         let (mut state, tree, _) = hub();

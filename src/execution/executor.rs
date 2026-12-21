@@ -1215,6 +1215,19 @@ impl Executor {
                         "UEL envelope sender does not match transaction sender",
                     ));
                 }
+                // The envelope pays its flat fee here, as every other door
+                // does. The block's fee split credits each transaction's
+                // `fee` to its producer, less the metabolic burn it records
+                // as destroyed; this door never took the fee from the
+                // sender, so every UEL call minted its envelope fee to the
+                // producer and recorded a burn of value that never left an
+                // account. The engine's BGU fee is separate and is settled
+                // inside `execute_uel_block`; paying first means the
+                // engine's spendable check sees what is left after the fee.
+                let sender = state.get_or_create(&tx.from);
+                sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
+                    BudlumError::validation("balance_underflow", "UEL envelope fee underflow")
+                })?;
                 let mut coordinator = crate::execution::coordinator::ExecutionCoordinator::new();
                 let ctx = budlum_uel_abi::BlockContext {
                     chain_id: tx.chain_id,
@@ -2770,7 +2783,10 @@ impl Executor {
             } => {
                 // / M5: an anti-sybil registration fee. Symmetric with the H1 pattern
                 // in the BNS branch: the exact minimum fee is required and fully deducted.
-                if tx.amount < crate::budlumxyz::BUDLUMXYZ_REGISTER_MIN_FEE {
+                // Exact, not a floor: the debit below takes the fee, so a
+                // larger header amount would sign for value that never moves
+                // and that a reader of the transaction would count as paid.
+                if tx.amount != crate::budlumxyz::BUDLUMXYZ_REGISTER_MIN_FEE {
                     return Err(BudlumError::validation(
                         "hub_insufficient_fee",
                         format!(
@@ -2827,6 +2843,12 @@ impl Executor {
                         BudlumError::validation("balance_underflow", "hub register fee underflow")
                     })?;
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
+                // The registration fee is paid to no one. Like the BNS
+                // renewal cost and the boost's protocol share, it is recorded
+                // as destroyed: debited from the developer and credited to no
+                // account, it would otherwise leave the committed supply
+                // without a trace and reopen that much issuance under the cap.
+                state.record_destroyed(u128::from(crate::budlumxyz::BUDLUMXYZ_REGISTER_MIN_FEE));
             }
             TransactionType::BudlumxyzAttestApp { app_id } => {
                 // Ownership proof, not audit. `attest_app_as_developer`
@@ -2899,6 +2921,12 @@ impl Executor {
                     BudlumError::validation("balance_underflow", "AI fee underflow")
                 })?;
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
+                // The registration fee is paid to no one, like the hub
+                // registration fee and the AppBinding registration fee. Left
+                // unrecorded, it would leave the committed supply without
+                // reaching `burned_total` and reopen that much mint headroom
+                // under the cap.
+                state.record_destroyed(u128::from(reg_fee));
             }
             TransactionType::AiInferenceRequest(req) => {
                 let mut req = req.clone();
@@ -3743,7 +3771,7 @@ impl Executor {
                 // them cannot be verified, so a proof-required model still
                 // fails closed - but for a reason that names what is missing
                 // from the proof rather than what is missing from the node.
-                let mut stark_girisi: Option<(Vec<u64>, bud_proof::ExecutionPublicInputs)> = None;
+                let mut stark_input: Option<(Vec<u64>, bud_proof::ExecutionPublicInputs)> = None;
                 if model
                     .as_ref()
                     .is_some_and(|spec| spec.require_execution_proof)
@@ -3842,16 +3870,16 @@ impl Executor {
                     let expected_inputs = claimed_inputs.to_execution_inputs();
                     let program = crate::ai::execution::guest_program_for_model(spec)
                         .map_err(|e| BudlumError::validation("ai_exec_program_rebuild", e))?;
-                    stark_girisi = Some((program, expected_inputs));
+                    stark_input = Some((program, expected_inputs));
                 }
                 // One call for both halves. The bundle is the only shape this
                 // path can reach for, so a proof cannot clear the structural
                 // checks and skip the STARK, or clear the STARK while its
                 // commitments name a different request.
-                let giris = stark_girisi
+                let stark_args = stark_input
                     .as_ref()
                     .map(|(program, inputs)| (program.as_slice(), inputs));
-                let report = match giris {
+                let report = match stark_args {
                     Some((program, inputs)) => crate::ai::execution::verify_execution_proof_full(
                         proof,
                         &req,
@@ -4018,7 +4046,7 @@ impl Executor {
                 // finalization (`require_execution_proof`) and `require_proof`
                 // agent-payment escrow release; a structural-only attach stores
                 // evidence and nothing else.
-                let fully_verified = stark_girisi.is_some() && report.stark_ok == Some(true);
+                let fully_verified = stark_input.is_some() && report.stark_ok == Some(true);
                 state
                     .ai_registry
                     .attach_execution_proof(request_id, &tx.from, proof.clone(), fully_verified)
@@ -4126,6 +4154,31 @@ impl Executor {
                     )),
                     _ => None,
                 };
+                // A registration into a full registry retires the dead
+                // records to make room. Their rows close inside the
+                // registry, which holds no money, so their deposits come
+                // back here: left behind, each would stay locked for good,
+                // since a retired subject can never register (or revoke) its
+                // way to that row again.
+                let subjects_before: Vec<Address> = match identity_tx {
+                    crate::registry::identity::IdentityTx::Register { .. }
+                        if state.identity.record_count()
+                            >= crate::registry::identity::MAX_IDENTITY_RECORDS =>
+                    {
+                        state.identity.subjects().copied().collect()
+                    }
+                    _ => Vec::new(),
+                };
+                // An issuance prunes every expired (and revoked) credential
+                // from the pool, and a pruned credential can no longer be
+                // revoked: the revoke door is the only other path back to
+                // its row. Their deposits come back to their issuers here.
+                let pruned_credentials: Vec<String> = match identity_tx {
+                    crate::registry::identity::IdentityTx::Issue { .. } => state
+                        .identity
+                        .prunable_credential_ids(state.epoch_index),
+                    _ => Vec::new(),
+                };
                 if let Some((key, amount)) = &deposit_plan {
                     let full_cost = amount.checked_add(tx.fee).ok_or_else(|| {
                         BudlumError::validation(
@@ -4176,6 +4229,23 @@ impl Executor {
                     state
                         .release_pool_deposit_row(key)
                         .map_err(|r| BudlumError::validation("identity_pool_deposit_release", r))?;
+                }
+                for pruned in pruned_credentials {
+                    state
+                        .release_pool_deposit_row(&format!("identity-credential:{pruned}"))
+                        .map_err(|r| BudlumError::validation("identity_pool_deposit_release", r))?;
+                }
+                for retired in subjects_before {
+                    if state.identity.record(&retired).is_none() {
+                        state
+                            .release_pool_deposit_row(&format!(
+                                "identity-record:{}",
+                                hex::encode(retired.as_bytes())
+                            ))
+                            .map_err(|r| {
+                                BudlumError::validation("identity_pool_deposit_release", r)
+                            })?;
+                    }
                 }
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
@@ -6372,6 +6442,92 @@ mod tests {
         assert_eq!(state.get_nonce(&alice), 0);
         assert_eq!(state.get_balance(&bob), 0);
         assert_eq!(state.get_balance(&carol), 0);
+    }
+
+    /// A UEL envelope pays its own flat fee. The block's fee split credits
+    /// every transaction's `fee` to the producer, less the metabolic burn, so
+    /// a door that leaves the fee on the sender's account mints it. The UEL
+    /// door did: the same envelope cost its sender the same whatever fee it
+    /// named, and the producer was paid that fee out of nothing.
+    #[test]
+    fn a_uel_envelope_pays_its_own_fee() {
+        use crate::core::account::ATTOS_PER_ATOM;
+        use crate::execution::coordinator::gas::MIN_UEL_BASE_FEE_ATTOS;
+        use crate::execution::coordinator::{UelAction, UelTx, UelTxAuth, UEL_TX_WIRE_MAGIC};
+        use budlum_uel_abi::EeId;
+
+        const SEED: [u8; 32] = [0xC7; 32];
+        let chain_id = crate::core::chain_config::Network::Testnet
+            .chain_id()
+            .value();
+        let sender = UelTx::signer_address_from_seed(&SEED).expect("sender");
+        // PUSH1 0 PUSH1 0 RETURN: deploys empty runtime code.
+        let code = vec![0x60, 0x00, 0x60, 0x00, 0xf3];
+        let salt = [0xCA; 32];
+        let uel = UelTx {
+            tx_hash: [0xC9; 32],
+            sender,
+            nonce: 0,
+            ee: EeId::EVM,
+            action: UelAction::Deploy {
+                code: code.clone(),
+                salt,
+            },
+            value_attos: 0,
+            gas_limit_bgu: 250_000,
+            max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
+            max_priority_fee_per_bgu_attos: 100,
+            auth: UelTxAuth::default(),
+        }
+        .signed_with_seed(chain_id, &SEED)
+        .expect("signed envelope");
+
+        // The wire form `UelTx::decode` reads, written field by field.
+        let mut data = UEL_TX_WIRE_MAGIC.to_vec();
+        data.extend_from_slice(&uel.tx_hash);
+        data.extend_from_slice(uel.sender.as_bytes());
+        data.extend_from_slice(&uel.nonce.to_le_bytes());
+        data.push(uel.ee.0);
+        data.push(0);
+        data.extend_from_slice(&u32::try_from(code.len()).expect("len").to_le_bytes());
+        data.extend_from_slice(&code);
+        data.extend_from_slice(&salt);
+        data.extend_from_slice(&uel.value_attos.to_le_bytes());
+        data.extend_from_slice(&uel.gas_limit_bgu.to_le_bytes());
+        data.extend_from_slice(&uel.max_fee_per_bgu_attos.to_le_bytes());
+        data.extend_from_slice(&uel.max_priority_fee_per_bgu_attos.to_le_bytes());
+        for field in [&uel.auth.policy_keys, &uel.auth.signature] {
+            data.extend_from_slice(&u32::try_from(field.len()).expect("len").to_le_bytes());
+            data.extend_from_slice(field);
+        }
+        assert_eq!(UelTx::decode(&data), Ok(uel.clone()), "the wire form");
+
+        // What the same envelope costs its sender under a given flat fee.
+        let cost_under_fee = |fee: u64| -> u128 {
+            let mut state = AccountState::new();
+            state.add_balance(&sender, 50_000);
+            let before = state.spendable_attos(&sender);
+            let mut tx = Transaction::new_with_chain_id(
+                sender,
+                Address::zero(),
+                0,
+                fee,
+                0,
+                data.clone(),
+                chain_id,
+                TransactionType::ContractCall,
+            );
+            tx.hash = tx.calculate_hash();
+            Executor::apply_transaction_checked(&mut state, &tx).expect("the envelope executes");
+            assert_eq!(state.get_nonce(&sender), 1, "one envelope, one nonce");
+            before - state.spendable_attos(&sender)
+        };
+        let fee = 1_000u64;
+        assert_eq!(
+            cost_under_fee(fee),
+            cost_under_fee(0) + u128::from(fee) * u128::from(ATTOS_PER_ATOM),
+            "the envelope's fee leaves the sender's account"
+        );
     }
 
     #[test]

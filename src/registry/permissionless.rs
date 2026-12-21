@@ -1957,6 +1957,17 @@ impl PermissionlessRegistry {
             })
     }
 
+    /// The delegator rewards the epoch close has taken out of the reward pool
+    /// and no claim has paid out yet. The value sits in this table and in no
+    /// balance, so the supply ledger counts it as committed: an unclaimed
+    /// reward is issued supply, not headroom.
+    #[must_use]
+    pub fn total_claimable_rewards(&self) -> u128 {
+        self.claimable_rewards.iter().fold(0u128, |total, reward| {
+            total.saturating_add(u128::from(reward.amount))
+        })
+    }
+
     pub const fn delegation_count(&self) -> usize {
         self.delegations.len()
     }

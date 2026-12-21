@@ -125,10 +125,16 @@ fn parse_hex_bytes(val: Option<&Value>, field: &str) -> Result<Vec<u8>, String> 
 ///
 /// The upload door used to pass `[0u8; 16]` for every caller, so the cap the
 /// manager keeps per client was really one global cap: `MAX_CONCURRENT_SESSIONS_PER_IP`
-/// uploads, from anybody, and the next honest uploader was refused. A caller
-/// that states its address now gets its own bucket; a caller that does not is
+/// uploads, from anybody, and the next honest uploader was refused. A request
+/// that carries an address gets that address's bucket; one that does not is
 /// bucketed by its own account, which keeps one account from spending another
 /// account's allowance and cannot be shared by a crowd.
+///
+/// The public RPC writes `client_ip` itself, from the address it resolved for
+/// the connection, and drops whatever the caller put there
+/// (`upload_request_with_caller_ip` in `src/rpc/server.rs`). Read from the
+/// caller, the field let one client name a new address on every call and
+/// take every session the gateway has.
 fn upload_client_bucket(params: &Value, account: &Address) -> Result<[u8; 16], String> {
     if let Some(raw) = params.get("client_ip").and_then(Value::as_str) {
         let text = raw.trim();

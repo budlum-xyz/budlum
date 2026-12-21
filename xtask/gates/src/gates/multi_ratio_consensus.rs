@@ -105,7 +105,7 @@ fn ratio_of(candidate: &str) -> Option<f64> {
 }
 
 /// Shape of the list itself: not emptied, and every format class still offered.
-fn sayim(body: &str, list: &[(usize, String)], arms: usize) -> (usize, Vec<String>) {
+fn list_shape(body: &str, list: &[(usize, String)], arms: usize) -> (usize, Vec<String>) {
     let mut ok = 0usize;
     let mut problems = Vec::new();
     if list.len() < 4 {
@@ -243,9 +243,9 @@ pub fn run(root: &Path) -> Result<String, String> {
     let mut checked = 0usize;
 
     let arms = non_empty_arms(&body);
-    let (bulunan, sorunlar) = sayim(&body, &list, arms);
-    checked += bulunan;
-    problems.extend(sorunlar);
+    let (found, shape_problems) = list_shape(&body, &list, arms);
+    checked += found;
+    problems.extend(shape_problems);
     let mut ids: Vec<u64> = Vec::new();
     for (n, (start, c)) in list.iter().enumerate() {
         let is_fallback = body[..*start]

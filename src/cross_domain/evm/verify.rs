@@ -511,7 +511,7 @@ mod tests {
     use super::fixtures::{build_fixture, conf_refs, header_rlp, Fixture};
     use crate::cross_domain::evm::header::DEFAULT_CONFIRMATIONS;
 
-    // ---- Pozitif: tam happy-path ----
+    // ---- Positive: the full happy path ----
 
     #[test]
     fn an_empty_transaction_hash_is_refused_before_proof_work() {

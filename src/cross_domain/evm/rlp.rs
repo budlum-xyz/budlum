@@ -556,7 +556,7 @@ mod tests {
         assert_eq!(decode_uint(&item).unwrap_err(), RlpError::NonCanonical);
     }
 
-    // ---- Roundtrip (fuzz-benzeri) ----
+    // ---- Roundtrip (fuzz-like) ----
 
     #[test]
     fn roundtrip_arbitrary_strings() {

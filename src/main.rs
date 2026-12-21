@@ -1628,8 +1628,8 @@ async fn async_main() {
             eprintln!("Set p2p.bootnodes in config/mainnet.toml or pass --bootstrap.");
             std::process::exit(1);
         }
-        // Genesis placeholder reddiyle (cli/commands.rs Rule 4)
-        // Symmetrically fail-closed: a peer carrying a dummy or placeholder
+        // Like the genesis placeholder refusal (cli/commands.rs Rule 4),
+        // symmetrically fail-closed: a peer carrying a dummy or placeholder
         // marker is NOT dialled on mainnet. It passes once the ceremony writes
         // the real multiaddrs.
         if let Some(bad) = budlum_core::core::chain_config::first_placeholder_peer(&bootstraps) {
@@ -2345,7 +2345,7 @@ async fn async_main() {
             let interval_ms = network_params
                 .slot_ms
                 .max(u64::try_from(budlum_core::consensus::MIN_BLOCK_INTERVAL_MS).unwrap_or(1_000));
-            tracing::info!("Daemon block producer aktif: {producer}");
+            tracing::info!("Daemon block producer active: {producer}");
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(std::time::Duration::from_millis(interval_ms));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

@@ -748,7 +748,7 @@ mod tests {
         let program = storage_challenge_program();
         let mut vm = Vm::new(4096);
         // VerifyMerkle imm=256 as storage challenge: the VM is fail-closed on
-        // mainnet; proof still must verify (kademe 1 path).
+        // mainnet; proof still must verify (tier 1 path).
         let receipt = vm.run_receipt(&program);
         assert!(receipt.success, "storage challenge must run");
         let pi = dummy_pi(&vm, &program);

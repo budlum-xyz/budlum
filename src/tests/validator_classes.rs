@@ -173,6 +173,40 @@ fn validator_registration_requires_class_min_stake() {
     assert_eq!(state.validator_directory.get(&m.owner).unwrap().stake, 100);
 }
 
+/// A Mobile bond leaves its owner's balance for the directory record and for
+/// nothing else, so the supply ledger has to find it there. It did not: each
+/// non-seat registration took its bond out of `total_bud_committed` and gave
+/// the same amount back as issuance headroom under the cap, room a bridge
+/// mint could then fill.
+#[test]
+fn a_directory_bond_still_counts_against_the_supply_cap() {
+    let m = fixture(0x7A, DEFAULT_CHAIN_ID);
+    let mut state = funded(&m.owner, 10_000);
+    let committed = state.total_bud_committed();
+    let headroom = state.supply_capacity_remaining();
+    let register = tx(
+        m.owner,
+        100,
+        0,
+        DEFAULT_CHAIN_ID,
+        ValidatorTx::Register(Box::new(registration(&m, ValidatorClass::Mobile, 0x7A))),
+    );
+    apply(&mut state, &register).unwrap();
+    assert_eq!(state.validator_directory.get(&m.owner).unwrap().stake, 100);
+    assert!(!state.validators.contains_key(&m.owner));
+    // Only the fee of 1 is in flight; the block's fee split pays it out.
+    assert_eq!(
+        state.total_bud_committed(),
+        committed - 1,
+        "the bond is still committed supply"
+    );
+    assert_eq!(
+        state.supply_capacity_remaining(),
+        headroom + 1,
+        "the bond opens no issuance headroom"
+    );
+}
+
 #[test]
 fn the_testnet_floors_are_ten_bud_for_a_phone_and_a_thousand_for_a_full_validator() {
     use crate::tokenomics::bud;
