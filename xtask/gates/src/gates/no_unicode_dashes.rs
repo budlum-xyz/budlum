@@ -177,7 +177,9 @@ fn build_clean_tree(root: &Path) -> std::io::Result<()> {
 
 fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
     for f in sorted_walk(src, &[], &[]) {
-        let rel = f.strip_prefix(src).expect("walked file is under src");
+        let rel = f
+            .strip_prefix(src)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
         let target = dst.join(rel);
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;

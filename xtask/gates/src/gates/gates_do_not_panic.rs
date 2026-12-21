@@ -88,13 +88,24 @@ fn is_infallible_fmt(line: &str) -> bool {
     t.starts_with("write!") || t.starts_with("writeln!") || t.starts_with("let _ = write")
 }
 
+/// The panic shapes, each with the part of it that is code. The code part
+/// must survive literal scrubbing: a shape that sits inside a string literal
+/// (a self-test fixture, or this gate's own pattern) is data, not a call.
+const PANIC_SHAPES: [(&str, &str); 3] = [
+    (".unwrap()", ".unwrap()"),
+    (".unwrap_err()", ".unwrap_err()"),
+    (".expect(\"", ".expect("),
+];
+
 /// Does this line contain a panicking unwrap?
 ///
 /// `.expect(` is only counted when its argument is a string literal.
 /// `self.expect(Token::Comma)` is a parser method returning `Result`, not a
 /// panic, and an earlier count of this debt reported 81 phantom findings in one
-/// file for exactly that reason.
-fn is_panic_point(line: &str) -> bool {
+/// file for exactly that reason. `code` is the same line with literals
+/// blanked: a shape counts only where its code part is still there, so a raw
+/// string holding a fixture tree or a pattern string is not a panic point.
+fn is_panic_point(line: &str, code: &str) -> bool {
     let t = line.trim();
     if t.starts_with("//") || t.starts_with("///") {
         return false;
@@ -102,7 +113,19 @@ fn is_panic_point(line: &str) -> bool {
     if is_infallible_fmt(t) {
         return false;
     }
-    t.contains(".unwrap()") || t.contains(".unwrap_err()") || t.contains(".expect(\"")
+    let line_chars: Vec<char> = line.chars().collect();
+    let code_chars: Vec<char> = code.chars().collect();
+    PANIC_SHAPES.iter().any(|(shape, call)| {
+        let shape: Vec<char> = shape.chars().collect();
+        let call: Vec<char> = call.chars().collect();
+        line_chars
+            .windows(shape.len())
+            .enumerate()
+            .any(|(at, window)| {
+                window == shape.as_slice()
+                    && code_chars.get(at..at + call.len()) == Some(call.as_slice())
+            })
+    })
 }
 
 /// Scan one file's source for panic points outside tests and canaries.
@@ -144,7 +167,7 @@ pub fn scan(rel: &str, source: &str) -> Vec<PanicPoint> {
             i = skip_item(&code, i);
             continue;
         }
-        if is_panic_point(line) {
+        if is_panic_point(line, code.get(i).copied().unwrap_or_default()) {
             let text = truncate_chars(line.trim(), 120);
             let ordinal = {
                 let n = seen.entry(text.clone()).or_insert(0);
@@ -458,7 +481,26 @@ pub fn self_test() -> Result<String, String> {
         ));
     }
 
-    Ok(String::from("gates-do-not-panic: 11 canaries"))
+    literal_shapes_canary()?;
+
+    Ok(String::from("gates-do-not-panic: 12 canaries"))
+}
+
+/// Canary 12, kept apart so the self-test body stays readable.
+fn literal_shapes_canary() -> Result<(), String> {
+    // 12. A panic shape inside a string literal is data: a fixture tree in a
+    //     raw string, or a pattern a gate searches for, is not a call. The
+    //     same shape as code on the next line still counts.
+    let src = "pub fn run() {\n    let fixture = r#\"a().unwrap();\"#;\n    let pattern = \".expect(\\\"\";\n    b().unwrap();\n}\n";
+    let points = scan("g.rs", src);
+    if points.len() != 1 || points.first().map(|p| p.line) != Some(4) {
+        return Err(format!(
+            "canary 12: a panic shape inside a string literal was counted, or \
+             the real one beside it was missed (got {} point(s))",
+            points.len()
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

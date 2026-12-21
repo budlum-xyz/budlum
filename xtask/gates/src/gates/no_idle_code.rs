@@ -1226,7 +1226,9 @@ fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
     let mut files = Vec::new();
     walk_rs(src, &mut files);
     for f in files {
-        let rel = f.strip_prefix(src).expect("walked file is under src");
+        let rel = f
+            .strip_prefix(src)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
         let target = dst.join(rel);
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;

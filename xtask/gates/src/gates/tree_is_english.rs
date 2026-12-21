@@ -652,8 +652,7 @@ pub fn run(root: &Path) -> Result<String, String> {
             msg.push('\n');
         }
         if n > report_limit() {
-            writeln!(msg, "  ... and {} more", n - report_limit())
-                .expect("writing to a String cannot fail");
+            let _ = writeln!(msg, "  ... and {} more", n - report_limit());
         }
         msg.push_str(
             "\n  The tree is written in English. Translate the line.\n  \
@@ -675,8 +674,7 @@ pub fn run(root: &Path) -> Result<String, String> {
             msg.push('\n');
         }
         if n > report_limit() {
-            writeln!(msg, "  ... and {} more", n - report_limit())
-                .expect("writing to a String cannot fail");
+            let _ = writeln!(msg, "  ... and {} more", n - report_limit());
         }
         msg.push_str(
             "\n  These files carry less Turkish than recorded, which is progress the\n  \
@@ -719,7 +717,9 @@ fn build_clean_tree(root: &Path) -> std::io::Result<()> {
 
 fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
     for f in sorted_walk(src) {
-        let rel = f.strip_prefix(src).expect("walked file is under src");
+        let rel = f
+            .strip_prefix(src)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
         let target = dst.join(rel);
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
