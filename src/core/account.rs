@@ -324,6 +324,74 @@ impl ConsensusTreeLeaf {
             )
             && consensus_path_verifies(&self.leaf_hash, &self.siblings, &self.directions, root)
     }
+
+    /// The leaf index the path names: bit `i` is `directions[i]` (the proved
+    /// node is the right child at level `i`). `None` for a path deeper than
+    /// a `u64` index can carry.
+    fn path_index(&self) -> Option<u64> {
+        if self.directions.len() > 64 {
+            return None;
+        }
+        Some(
+            self.directions
+                .iter()
+                .enumerate()
+                .filter(|(_, is_right)| **is_right)
+                .fold(0u64, |index, (level, _)| index | (1u64 << level)),
+        )
+    }
+
+    /// The path is the leftmost one: the leaf is the first of the tree.
+    fn is_leftmost(&self) -> bool {
+        self.directions.iter().all(|is_right| !is_right)
+    }
+
+    /// The path is the rightmost one: at every level the proved node is a
+    /// right child, or a left child paired with itself (the duplicated last
+    /// node of an odd-width level). Under SHA-256 collision resistance such
+    /// a path ends only at the last leaf of the tree (or a duplicate of it).
+    fn is_rightmost(&self) -> bool {
+        if self.siblings.len() != self.directions.len() {
+            return false;
+        }
+        let mut current = self.leaf_hash;
+        for (sibling, is_right) in self.siblings.iter().zip(&self.directions) {
+            if !*is_right && *sibling != current {
+                return false;
+            }
+            current = if *is_right {
+                consensus_tree_parent(sibling, &current)
+            } else {
+                consensus_tree_parent(&current, sibling)
+            };
+        }
+        true
+    }
+}
+
+/// Whether the absence neighbours leave no leaf between them.
+///
+/// Both neighbours verifying against the root, one below and one above the
+/// address, proves nothing on its own: any leaf below and any leaf above a
+/// present address satisfy that. The pair must be adjacent leaves (one index
+/// apart in a tree of one height), a lone predecessor the last leaf, and a
+/// lone successor the first.
+fn consensus_neighbours_are_adjacent(
+    predecessor: Option<&ConsensusTreeLeaf>,
+    successor: Option<&ConsensusTreeLeaf>,
+) -> bool {
+    match (predecessor, successor) {
+        (Some(pred), Some(succ)) => {
+            pred.siblings.len() == succ.siblings.len()
+                && matches!(
+                    (pred.path_index(), succ.path_index()),
+                    (Some(p), Some(s)) if p.checked_add(1) == Some(s)
+                )
+        }
+        (Some(pred), None) => pred.is_rightmost(),
+        (None, Some(succ)) => succ.is_leftmost(),
+        (None, None) => false,
+    }
 }
 
 impl ConsensusAccountProof {
@@ -371,7 +439,12 @@ impl ConsensusAccountProof {
                 None => true,
                 Some(succ) => succ.address > self.address && succ.verifies_against(&self.root),
             };
-            pred_ok && succ_ok && (self.predecessor.is_some() || self.successor.is_some())
+            pred_ok
+                && succ_ok
+                && consensus_neighbours_are_adjacent(
+                    self.predecessor.as_ref(),
+                    self.successor.as_ref(),
+                )
         }
     }
 
@@ -6988,6 +7061,125 @@ mod tests {
         assert!(proof.predecessor.is_some());
         assert!(proof.successor.is_none());
         assert!(proof.verify_self_consistent());
+    }
+
+    /// The leaf a present proof carries, as an absence neighbour.
+    fn neighbour_leaf(state: &mut AccountState, addr: &Address) -> ConsensusTreeLeaf {
+        let proof = state.get_account_proof(addr);
+        assert!(proof.present, "a neighbour must be a present leaf");
+        ConsensusTreeLeaf {
+            address: proof.address,
+            balance: proof.balance,
+            nonce: proof.nonce,
+            frac_attos: proof.frac_attos,
+            auth_program_hash: proof.auth_program_hash,
+            leaf_hash: proof.leaf_hash,
+            siblings: proof.siblings,
+            directions: proof.directions,
+        }
+    }
+
+    /// An absence claim for `addr` assembled from chosen neighbours.
+    fn absence_claim(
+        root: [u8; 32],
+        addr: Address,
+        predecessor: Option<ConsensusTreeLeaf>,
+        successor: Option<ConsensusTreeLeaf>,
+    ) -> ConsensusAccountProof {
+        ConsensusAccountProof {
+            root,
+            address: addr,
+            present: false,
+            balance: 0,
+            nonce: 0,
+            frac_attos: 0,
+            auth_program_hash: None,
+            leaf_hash: [0u8; 32],
+            siblings: Vec::new(),
+            directions: Vec::new(),
+            predecessor,
+            successor,
+        }
+    }
+
+    /// A present account cannot be shown absent with neighbours that are not
+    /// adjacent: every leaf here verifies against the root and sits on the
+    /// right side of the address, and each claim is still refused.
+    #[test]
+    fn consensus_account_absence_refuses_non_adjacent_neighbours_of_a_present_account() {
+        let mut state = proof_state();
+        let root = state.accounts_root();
+        let held = test_addr_from_byte(4);
+        assert!(state.get_account_proof(&held).present);
+        let below = neighbour_leaf(&mut state, &test_addr_from_byte(3));
+        let far_below = neighbour_leaf(&mut state, &test_addr_from_byte(1));
+        let above = neighbour_leaf(&mut state, &test_addr_from_byte(5));
+        let far_above = neighbour_leaf(&mut state, &test_addr_from_byte(7));
+
+        // Each neighbour is genuine on its own.
+        for leaf in [&below, &far_below, &above, &far_above] {
+            assert!(leaf.verifies_against(&root));
+        }
+
+        // A pair that skips the held leaf between them.
+        let skipping = absence_claim(root, held, Some(below.clone()), Some(above.clone()));
+        assert!(!skipping.verify_self_consistent());
+        // A lone predecessor that is not the last leaf.
+        let lone_low = absence_claim(root, held, Some(far_below), None);
+        assert!(!lone_low.verify_self_consistent());
+        // A lone successor that is not the first leaf.
+        let lone_high = absence_claim(root, held, None, Some(far_above));
+        assert!(!lone_high.verify_self_consistent());
+
+        // The same neighbours around a genuinely absent address still verify:
+        // 3 and 5 are not adjacent, so only the true neighbours do.
+        let mut gap = [0u8; 32];
+        gap[0] = 4;
+        gap[31] = 1;
+        let gap = Address::from(gap);
+        let honest = state.get_account_proof(&gap);
+        assert!(!honest.present);
+        assert!(honest.verify_self_consistent());
+        let true_pair = absence_claim(
+            root,
+            gap,
+            Some(neighbour_leaf(&mut state, &held)),
+            Some(above),
+        );
+        assert!(true_pair.verify_self_consistent());
+        let wide_pair = absence_claim(root, gap, Some(below), true_pair.successor.clone());
+        assert!(!wide_pair.verify_self_consistent());
+    }
+
+    /// The last leaf of an odd-width tree is paired with itself on the way
+    /// up; that duplicate must not let any other leaf pass as the last one,
+    /// and the true last leaf still proves everything above it absent.
+    #[test]
+    fn consensus_account_absence_lone_neighbours_must_be_the_tree_edges() {
+        for count in 1..=9u8 {
+            let mut state = AccountState::new();
+            for i in 1..=count {
+                state.get_or_create(&test_addr_from_byte(i)).balance = u64::from(i);
+            }
+            let root = state.accounts_root();
+            let past_end = test_addr_from_byte(count + 1);
+            let before_start = test_addr_from_byte(0);
+            for i in 1..=count {
+                let leaf = neighbour_leaf(&mut state, &test_addr_from_byte(i));
+                let as_last = absence_claim(root, past_end, Some(leaf.clone()), None);
+                assert_eq!(
+                    as_last.verify_self_consistent(),
+                    i == count,
+                    "leaf {i} of {count} as the last leaf"
+                );
+                let as_first = absence_claim(root, before_start, None, Some(leaf));
+                assert_eq!(
+                    as_first.verify_self_consistent(),
+                    i == 1,
+                    "leaf {i} of {count} as the first leaf"
+                );
+            }
+        }
     }
 
     #[test]

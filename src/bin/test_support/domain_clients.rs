@@ -55,6 +55,9 @@ impl Files {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            // The wallet refuses a key file or a password file another user
+            // can read (`wallet::open_key_file`).
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
             std::fs::set_permissions(&password_path, std::fs::Permissions::from_mode(0o600))
                 .unwrap();
         }
