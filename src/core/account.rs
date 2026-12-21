@@ -2688,13 +2688,12 @@ impl AccountState {
         // into a bond the sender still owns, `Unstake` moves it back, and
         // charging a percentage of a bond every time it is adjusted would tax
         // participation rather than value movement.
-        let required_fee = match tx.tx_type {
-            TransactionType::Transfer => self
-                .registry
-                .params()
-                .required_transfer_fee(tx.amount, self.base_fee),
-            _ => self.required_fee(tx),
-        };
+        //
+        // One function prices every type, the transfer included: the
+        // attachment fee of a proof-carrying transaction is part of the floor
+        // whatever the action is, and `bud_estimateGas` answers with this same
+        // function.
+        let required_fee = self.required_fee(tx);
         if tx.fee < required_fee {
             return Err(format!(
                 "Fee too low: fee {} < required {} (base_fee {}, amount {})",
