@@ -98,6 +98,48 @@ impl Pkcs11Signer {
         Self::connect(module_path, slot_id, token_pin_env, key_label)
     }
 
+    /// The slot holding the one token labelled `label` in the module at
+    /// `module_path`. A token's slot id is not stable (SoftHSM2 moves an
+    /// initialised token to a new slot id), its label is. No token, or more
+    /// than one, with that label is refused rather than guessed.
+    ///
+    /// # Errors
+    ///
+    /// The module does not load, or not exactly one token carries `label`.
+    pub fn slot_with_token_label(module_path: &str, label: &str) -> Result<u64, CryptoError> {
+        let fail = |what: String| CryptoError::KeyGeneration(what);
+        let client = cryptoki::context::Pkcs11::new(module_path).map_err(|e| {
+            fail(format!(
+                "Failed to load PKCS#11 module '{module_path}': {e}"
+            ))
+        })?;
+        client
+            .initialize(cryptoki::context::CInitializeArgs::new(
+                cryptoki::context::CInitializeFlags::OS_LOCKING_OK,
+            ))
+            .map_err(|e| fail(format!("Failed to init PKCS#11: {e}")))?;
+        let slots = client
+            .get_slots_with_token()
+            .map_err(|e| fail(format!("Failed to enumerate PKCS#11 slots: {e}")))?;
+        let matching: Vec<u64> = slots
+            .into_iter()
+            .filter(|slot| {
+                client
+                    .get_token_info(*slot)
+                    .is_ok_and(|info| info.label() == label)
+            })
+            .map(|slot| slot.id())
+            .collect();
+        match matching.as_slice() {
+            [slot] => Ok(*slot),
+            [] => Err(fail(format!("No PKCS#11 token is labelled '{label}'"))),
+            _ => Err(fail(format!(
+                "{} PKCS#11 tokens are labelled '{label}'; refusing to guess",
+                matching.len()
+            ))),
+        }
+    }
+
     /// The HSM connection identity this signer is bound to. Logged at
     /// startup so an operator can confirm which module and slot answered.
     pub fn connection_info(&self) -> String {
@@ -500,23 +542,60 @@ impl Pkcs11Signer {
         // different key is a consensus fault.
         Self::require_exactly_one("public", objects.len(), key_label)?;
 
-        let attr = session
-            .get_attributes(objects[0], &[cryptoki::object::AttributeType::Value])
+        // PKCS#11 keeps an EdDSA public key in `CKA_EC_POINT` (SoftHSM2,
+        // the token the testnet profile names, does exactly that), and some
+        // vendors also expose it as `CKA_VALUE`. Reading `CKA_VALUE` alone
+        // found nothing on a standard token, so a validator provisioned as
+        // `ops/TESTNET_FIRST_RUN.md` describes could not start.
+        let attrs = session
+            .get_attributes(
+                objects[0],
+                &[
+                    cryptoki::object::AttributeType::EcPoint,
+                    cryptoki::object::AttributeType::Value,
+                ],
+            )
             .map_err(|e| format!("Public key read failed: {e}"))?;
-        if let Some(cryptoki::object::Attribute::Value(value)) = attr.first() {
-            // The exact length, not a silent cut. A 33-byte read
-            // truncated to 32 announced a key the HSM never held.
-            if value.len() == 32 {
-                let mut key = [0u8; 32];
-                key.copy_from_slice(value);
-                return Ok(key);
-            }
-            return Err(format!(
-                "Ed25519 public key has unexpected length {} (want 32)",
-                value.len()
-            ));
+        let point = attrs.iter().find_map(|attr| match attr {
+            cryptoki::object::Attribute::EcPoint(point) => Some(point),
+            _ => None,
+        });
+        if let Some(point) = point {
+            return Self::ed25519_point(point);
+        }
+        let value = attrs.iter().find_map(|attr| match attr {
+            cryptoki::object::Attribute::Value(value) => Some(value),
+            _ => None,
+        });
+        if let Some(value) = value {
+            return Self::ed25519_raw(value);
         }
         Err("Failed to extract public key bytes".into())
+    }
+
+    /// An Ed25519 `CKA_EC_POINT`: the DER `OCTET STRING` of the 32-byte key
+    /// (`04 20 || key`), or the bare 32 bytes some tokens return.
+    fn ed25519_point(point: &[u8]) -> Result<[u8; 32], String> {
+        match point {
+            [0x04, 0x20, key @ ..] if key.len() == 32 => Self::ed25519_raw(key),
+            _ if point.len() == 32 => Self::ed25519_raw(point),
+            _ => Err(format!(
+                "Ed25519 EC point has unexpected encoding ({} bytes; want the 32-byte key \
+                 or its 34-byte DER octet string)",
+                point.len()
+            )),
+        }
+    }
+
+    /// The exact length, not a silent cut. A 33-byte read truncated to 32
+    /// announced a key the HSM never held.
+    fn ed25519_raw(value: &[u8]) -> Result<[u8; 32], String> {
+        <[u8; 32]>::try_from(value).map_err(|_| {
+            format!(
+                "Ed25519 public key has unexpected length {} (want 32)",
+                value.len()
+            )
+        })
     }
 
     /// The slot must hold exactly one Ed25519 key. The older behaviour guessed with
@@ -800,6 +879,22 @@ mod tests {
     /// slot holding more than one Ed25519 key is refused instead of guessed. The
     /// refusal names the remedy. A constructor that took the label after binding
     /// an unlabeled key would announce one identity and sign with another.
+    /// The EC point of an Ed25519 key is read in both encodings tokens use,
+    /// and nothing else is cut down to 32 bytes.
+    #[test]
+    fn an_ed25519_ec_point_is_read_exactly() {
+        let key = [7u8; 32];
+        let mut der = vec![0x04, 0x20];
+        der.extend_from_slice(&key);
+        assert_eq!(Pkcs11Signer::ed25519_point(&der), Ok(key));
+        assert_eq!(Pkcs11Signer::ed25519_point(&key), Ok(key));
+        let mut long = der.clone();
+        long.push(0);
+        assert!(Pkcs11Signer::ed25519_point(&long).is_err());
+        assert!(Pkcs11Signer::ed25519_point(&der[..33]).is_err());
+        assert!(Pkcs11Signer::ed25519_raw(&[7u8; 33]).is_err());
+    }
+
     #[test]
     fn a_slot_with_more_than_one_key_is_refused_not_guessed() {
         assert!(Pkcs11Signer::require_single_key("private", 1).is_ok());
@@ -1584,6 +1679,106 @@ impl HsmPqKey for Pkcs11PqKey {
             CryptoError::Signing(format!("PKCS#11 3.2 token signature rejected: {e:?}"))
         })?;
         Ok(signature)
+    }
+}
+
+#[cfg(test)]
+mod softhsm_signer_tests {
+    use super::*;
+
+    /// The environment of the SoftHSM2 CI job: the module the testnet
+    /// profile names (`config/testnet.toml`), with `SOFTHSM2_CONF` pointing
+    /// at an empty token directory. Without it the test reports that it did
+    /// not run; CI sets it and fails the job when it is missing.
+    const MODULE_ENV: &str = "BUDLUM_SOFTHSM_MODULE";
+    const PIN_ENV: &str = "BUDLUM_SOFTHSM_TEST_PIN";
+    const SO_PIN: &str = "so-pin-for-tests";
+    const USER_PIN: &str = "user-pin-for-tests";
+    const TOKEN_LABEL: &str = "budlum-validator";
+    const KEY_LABEL: &str = "validator-ed25519";
+    /// DER `OBJECT IDENTIFIER 1.3.101.112` (Ed25519, RFC 8410).
+    const ED25519_OID: [u8; 5] = [0x06, 0x03, 0x2b, 0x65, 0x70];
+
+    /// Initialise a token the way `ops/TESTNET_FIRST_RUN.md` does and make
+    /// one Ed25519 pair in it, as an operator provisions a validator key.
+    fn provision(module: &str) {
+        use cryptoki::object::Attribute;
+        let client = cryptoki::context::Pkcs11::new(module).expect("module loads");
+        client
+            .initialize(cryptoki::context::CInitializeArgs::new(
+                cryptoki::context::CInitializeFlags::OS_LOCKING_OK,
+            ))
+            .expect("initialize");
+        let fresh = *client
+            .get_slots_with_token()
+            .expect("slots")
+            .first()
+            .expect("a slot");
+        let so = secrecy::SecretString::new(SO_PIN.to_string().into_boxed_str());
+        client
+            .init_token(fresh, &so, TOKEN_LABEL)
+            .expect("init token");
+        let session = client.open_rw_session(fresh).expect("so session");
+        session
+            .login(cryptoki::session::UserType::So, Some(&so))
+            .expect("so login");
+        let user = secrecy::SecretString::new(USER_PIN.to_string().into_boxed_str());
+        session.init_pin(&user).expect("init user pin");
+        session.logout().expect("so logout");
+        session
+            .login(cryptoki::session::UserType::User, Some(&user))
+            .expect("user login");
+        session
+            .generate_key_pair(
+                &cryptoki::mechanism::Mechanism::EccEdwardsKeyPairGen,
+                &[
+                    Attribute::Token(true),
+                    Attribute::Verify(true),
+                    Attribute::EcParams(ED25519_OID.to_vec()),
+                    Attribute::Label(KEY_LABEL.into()),
+                ],
+                &[
+                    Attribute::Token(true),
+                    Attribute::Sign(true),
+                    Attribute::Sensitive(true),
+                    Attribute::Extractable(false),
+                    Attribute::Label(KEY_LABEL.into()),
+                ],
+            )
+            .expect("an Ed25519 pair in the token");
+        session.logout().expect("user logout");
+    }
+
+    /// The validator signer the testnet profile selects opens a SoftHSM2
+    /// token, announces the token's Ed25519 key and signs blocks with it.
+    #[test]
+    fn the_testnet_softhsm_signer_signs_blocks_with_the_tokens_key() {
+        let Ok(module) = std::env::var(MODULE_ENV) else {
+            eprintln!("{MODULE_ENV} is not set: the SoftHSM2 signer test did not run");
+            return;
+        };
+        provision(&module);
+        let slot =
+            Pkcs11Signer::slot_with_token_label(&module, TOKEN_LABEL).expect("the token's slot");
+        assert!(Pkcs11Signer::slot_with_token_label(&module, "no-such-token").is_err());
+        std::env::set_var(PIN_ENV, USER_PIN);
+        let signer = Pkcs11Signer::new(
+            module,
+            slot,
+            PIN_ENV.to_string(),
+            Some(KEY_LABEL.to_string()),
+        )
+        .expect("the signer opens the token");
+        let block_hash = [0x5a; 32];
+        let signature = signer.sign_block(&block_hash).expect("the token signs");
+        let signature: [u8; 64] = signature.as_slice().try_into().expect("64 bytes");
+        let key = ed25519_dalek::VerifyingKey::from_bytes(&signer.public_key_bytes())
+            .expect("an Ed25519 key");
+        key.verify_strict(
+            &block_hash,
+            &ed25519_dalek::Signature::from_bytes(&signature),
+        )
+        .expect("the block signature verifies under the announced key");
     }
 }
 

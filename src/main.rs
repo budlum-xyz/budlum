@@ -920,7 +920,6 @@ async fn async_main() {
         Some("pkcs11") | Some("softhsm")
     ) {
         let module_path = config.pkcs11_module_path.as_deref().unwrap_or("");
-        let slot_id = config.pkcs11_slot_id.unwrap_or(0);
         let pin_env = config.pkcs11_token_pin_env.as_deref().unwrap_or("");
         if module_path.is_empty() || pin_env.is_empty() {
             eprintln!(
@@ -928,6 +927,35 @@ async fn async_main() {
             );
             std::process::exit(1);
         }
+        // A token label names the slot at start: a token's slot id is not
+        // stable (SoftHSM2 moves an initialised token to a new one). A slot
+        // id set beside it must name the same slot.
+        let slot_id = match config.pkcs11_token_label.as_deref() {
+            Some(label) => {
+                match budlum_core::crypto::pkcs11::Pkcs11Signer::slot_with_token_label(
+                    module_path,
+                    label,
+                ) {
+                    Ok(found) => {
+                        if let Some(configured) = config.pkcs11_slot_id {
+                            if configured != found {
+                                eprintln!(
+                                    "CRITICAL: PKCS#11 token '{label}' is in slot {found}, \
+                                     but slot {configured} is configured; set one of the two"
+                                );
+                                std::process::exit(1);
+                            }
+                        }
+                        found
+                    }
+                    Err(e) => {
+                        eprintln!("CRITICAL: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            None => config.pkcs11_slot_id.unwrap_or(0),
+        };
         let strict_vendor_native = mainnet_signs_consensus;
         if strict_vendor_native {
             let Some(bls_raw) = config.pkcs11_bls_mechanism.as_deref() else {

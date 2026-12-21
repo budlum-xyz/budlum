@@ -388,6 +388,13 @@ pub struct NodeConfig {
     #[arg(long)]
     pub pkcs11_slot_id: Option<u64>,
 
+    /// Label of the token to sign with. The slot is looked up by this label
+    /// at start, because a token's slot id is not stable: SoftHSM2 moves an
+    /// initialised token to a new slot id. With a slot id set as well, the
+    /// two must name the same slot.
+    #[arg(long)]
+    pub pkcs11_token_label: Option<String>,
+
     #[arg(long)]
     pub pkcs11_token_pin_env: Option<String>,
 
@@ -531,6 +538,7 @@ impl Default for NodeConfig {
             raw_signer_backend: None,
             pkcs11_module_path: None,
             pkcs11_slot_id: None,
+            pkcs11_token_label: None,
             pkcs11_token_pin_env: None,
             pkcs11_key_label: None,
             pkcs11_bls_key_label: None,
@@ -718,6 +726,8 @@ pub struct SignerSection {
 pub struct Pkcs11Section {
     pub module_path: Option<String>,
     pub slot_id: Option<u64>,
+    /// Label of the token; see `Config::pkcs11_token_label`.
+    pub token_label: Option<String>,
     pub token_pin_env: Option<String>,
     /// Vendor-native BLS mechanism ID.
     /// Hex or decimal string (e.g. "0x80000001" or "2147483649").
@@ -1089,6 +1099,9 @@ impl NodeConfig {
                     }
                     if self.pkcs11_slot_id.is_none() {
                         self.pkcs11_slot_id = pkcs11.slot_id;
+                    }
+                    if self.pkcs11_token_label.is_none() {
+                        self.pkcs11_token_label = pkcs11.token_label;
                     }
                     if self.pkcs11_token_pin_env.is_none() {
                         self.pkcs11_token_pin_env = pkcs11.token_pin_env;
@@ -1892,6 +1905,26 @@ mod tests {
 
     /// Every shipped profile that names an engine names one its network runs,
     /// so none of them starts a node the start-up check then refuses.
+    /// The testnet profile names its SoftHSM2 token by label: SoftHSM2
+    /// moves an initialised token to a new slot id, so the `slot_id = 0` the
+    /// profile used to carry named the uninitialised slot and the signer
+    /// could never open.
+    #[test]
+    fn the_testnet_profile_names_its_token_by_label() {
+        let raw = include_str!("../../config/testnet.toml");
+        let parsed: FileConfig = toml::from_str(raw).expect("the testnet profile parses");
+        let pkcs11 = parsed
+            .validator
+            .and_then(|v| v.signer)
+            .and_then(|s| s.pkcs11)
+            .expect("a PKCS#11 section");
+        assert_eq!(pkcs11.token_label.as_deref(), Some("budlum-testnet"));
+        assert_eq!(pkcs11.slot_id, None);
+        let guide = include_str!("../../ops/TESTNET_FIRST_RUN.md");
+        assert!(guide.contains("--label budlum-testnet"));
+        assert!(guide.contains("--keypairgen --key-type EC:edwards25519"));
+    }
+
     #[test]
     fn the_shipped_profiles_name_an_engine_their_network_runs() {
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
