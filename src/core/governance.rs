@@ -737,6 +737,28 @@ impl Proposal {
             .insert(*voter, current.saturating_sub(applied));
     }
 
+    /// The lane B twin of [`Proposal::reduce_vote_weight`]: reduce only the
+    /// bond snapshotted for a work-lane voter. The address stays in
+    /// `voters`, so a member that leaves and bonds again cannot vote twice.
+    pub fn reduce_lane_b_vote_weight(&mut self, voter: &Address, reduction: u128) {
+        let Some(vote_for) = self.voters.get(voter).copied() else {
+            return;
+        };
+        let Some(weight) = self.lane_b_weights.get_mut(voter) else {
+            return;
+        };
+        let applied = (*weight).min(reduction);
+        if applied == 0 {
+            return;
+        }
+        *weight = weight.saturating_sub(applied);
+        if vote_for {
+            self.lane_b_for = self.lane_b_for.saturating_sub(applied);
+        } else {
+            self.lane_b_against = self.lane_b_against.saturating_sub(applied);
+        }
+    }
+
     /// Tally the proposal once its window has closed: it passes when the
     /// weight voting for it reaches two thirds of the whole eligible weight
     /// of each lane, lane A and lane B separately. There is no participation

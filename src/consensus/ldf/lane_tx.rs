@@ -436,6 +436,7 @@ pub fn apply(
                         .saturating_add(state.registry.params().unbonding_epochs),
                 },
             );
+            drop_lane_b_votes(state, &ctx.sender);
             Ok(())
         }
         LaneTx::WithdrawWork => {
@@ -506,6 +507,7 @@ pub fn apply(
                             recorded_height: ctx.height,
                             execute_epoch: ctx.epoch.saturating_add(SLASH_EXECUTION_DELAY_EPOCHS),
                         });
+                        drop_lane_b_votes(state, &Address(offender.member));
                     }
                     Lane::A => {
                         let _ = state.slash_validator(
@@ -518,6 +520,20 @@ pub fn apply(
             }
             state.settlement.work_lane.used_evidence.insert(digest);
             Ok(())
+        }
+    }
+}
+
+/// Take a departing work-lane member's bond out of every open governance
+/// tally. Lane B's eligible weight is the bonds of the current members
+/// (`AccountState::governance_lane_totals`), so a vote cast with a bond that
+/// has left the lane kept counting against a total it was no longer part
+/// of: members that voted and then exited could carry lane B on their own.
+/// Lane A trims a leaving validator's vote the same way.
+fn drop_lane_b_votes(state: &mut AccountState, member: &Address) {
+    for proposal in &mut state.governance.proposals {
+        if proposal.status == crate::core::governance::ProposalStatus::Active {
+            proposal.reduce_lane_b_vote_weight(member, u128::MAX);
         }
     }
 }
@@ -821,6 +837,40 @@ mod tests {
         assert_eq!(
             apply(&mut state, &ctx(who, 1 + window), &LaneTx::WithdrawWork),
             Err(LaneTxError::ExitNotMatured)
+        );
+    }
+
+    /// A work-lane vote is weighted by the member's bond, and lane B's
+    /// eligible weight is the bonds of the current members. A member that
+    /// voted and then exited kept its whole bond in the tally while the bond
+    /// left the lane total, so departed members could carry lane B on their
+    /// own. The exit now takes the weight with it, and the address still
+    /// cannot vote a second time.
+    #[test]
+    fn an_exit_takes_the_members_vote_out_of_open_tallies() {
+        use crate::core::governance::{Proposal, ProposalType};
+
+        let mut state = AccountState::new();
+        let leaver = Address([3; 32]);
+        let stayer = Address([4; 32]);
+        register(&mut state, leaver, 3);
+        register(&mut state, stayer, 4);
+        let mut proposal =
+            Proposal::new(0, Address([9; 32]), ProposalType::ChangeBaseFee(100), 0, 10);
+        proposal.add_lane_b_vote(leaver, 20_000, true, 0).unwrap();
+        proposal.add_lane_b_vote(stayer, 20_000, false, 0).unwrap();
+        state.governance.proposals.push(proposal);
+
+        apply(&mut state, &ctx(leaver, 1), &LaneTx::ExitWork).unwrap();
+
+        assert_eq!(state.governance_lane_totals().lane_b, 20_000);
+        let proposal = &state.governance.proposals[0];
+        assert_eq!(proposal.lane_b_for, 0, "the departed bond no longer counts");
+        assert_eq!(proposal.lane_b_against, 20_000, "the stayer's vote stands");
+        let mut proposal = proposal.clone();
+        assert!(
+            proposal.add_lane_b_vote(leaver, 20_000, true, 1).is_err(),
+            "the leaver cannot vote again"
         );
     }
 
