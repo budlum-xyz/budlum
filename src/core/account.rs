@@ -8018,11 +8018,11 @@ mod tests {
     /// Two paths could reach it: `AccountState::execute_proposal`, which
     /// reads the `ProposalType` directly, and the executor's
     /// `GovernanceAction` loop. Only the first is live, because
-    /// `execute_passed_proposals` drops `ProposalType::VerifyHubApp` into
+    /// `take_passed_actions` drops `ProposalType::VerifyHubApp` into
     /// its `_ => None` arm and never emits the action.
     ///
     /// That is worth pinning rather than leaving to inspection. If someone
-    /// later adds the missing arm to `execute_passed_proposals` so the
+    /// later adds the missing arm to `take_passed_actions` so the
     /// action does get emitted, the same vote would be applied twice: once
     /// here and once in the executor. This test fails at that moment, which
     /// is the point at which the second writer has to be removed.
@@ -8107,7 +8107,12 @@ mod tests {
         // applying it would be the second write of one vote.
         proposal.status = ProposalStatus::Passed;
         state.governance.proposals.push(proposal);
-        let actions = state.governance.execute_passed_proposals(u64::MAX);
+        let actions: Vec<crate::core::governance::GovernanceAction> = state
+            .governance
+            .take_passed_actions(u64::MAX)
+            .into_iter()
+            .map(|(_, action)| action)
+            .collect();
         assert!(
             !actions.iter().any(|a| matches!(
                 a,

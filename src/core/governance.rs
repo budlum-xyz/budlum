@@ -500,6 +500,13 @@ pub enum ProposalStatus {
     Passed,
     Failed,
     Executed,
+    /// The vote passed but the state it was meant to change refused it when
+    /// it came due: the bound it named no longer held, the anchor it expected
+    /// had moved, the domain it named was gone. Recorded instead of
+    /// `Executed`, so a reader can tell a decision that took effect from one
+    /// that did not, and kept out of the block's verdict, so a decision that
+    /// cannot apply never stops the chain.
+    Refused,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1134,10 +1141,13 @@ impl GovernanceState {
         // retention window so the state and its root stay bounded.
         // Active and Passed proposals are kept: they can still change state.
         self.proposals.retain(|p| {
-            !matches!(p.status, ProposalStatus::Failed | ProposalStatus::Executed)
-                || p.activation_epoch()
-                    .checked_add(CLOSED_PROPOSAL_RETENTION_EPOCHS)
-                    .is_none_or(|keep_until| keep_until >= current_epoch)
+            !matches!(
+                p.status,
+                ProposalStatus::Failed | ProposalStatus::Executed | ProposalStatus::Refused
+            ) || p
+                .activation_epoch()
+                .checked_add(CLOSED_PROPOSAL_RETENTION_EPOCHS)
+                .is_none_or(|keep_until| keep_until >= current_epoch)
         });
 
         let end_epoch = current_epoch
@@ -1250,7 +1260,11 @@ impl GovernanceState {
     /// A passed proposal is executed only once its activation delay has
     /// elapsed at `current_epoch`. The delay is the same one `advance_epoch`
     /// honours, so no caller can turn a fresh vote into state early.
-    pub fn execute_passed_proposals(&mut self, current_epoch: u64) -> Vec<GovernanceAction> {
+    ///
+    /// Each action carries the id of the proposal it came from, so the block
+    /// executor can record a refusal against the decision that was refused
+    /// (see [`Self::refuse_executed`]).
+    pub fn take_passed_actions(&mut self, current_epoch: u64) -> Vec<(u64, GovernanceAction)> {
         let mut actions = Vec::new();
         for proposal in &mut self.proposals {
             if proposal.status != ProposalStatus::Passed
@@ -1339,10 +1353,21 @@ impl GovernanceState {
             };
             if let Some(a) = action {
                 proposal.status = ProposalStatus::Executed;
-                actions.push(a);
+                actions.push((proposal.id, a));
             }
         }
         actions
+    }
+
+    /// Record that a passed decision was refused by the state it was meant to
+    /// change. Only a proposal this block marked `Executed` moves; any other
+    /// status is left as it is.
+    pub fn refuse_executed(&mut self, proposal_id: u64) {
+        if let Some(proposal) = self.find_proposal_mut(proposal_id) {
+            if proposal.status == ProposalStatus::Executed {
+                proposal.status = ProposalStatus::Refused;
+            }
+        }
     }
 }
 
@@ -1629,7 +1654,11 @@ mod tests {
             proposal.status = ProposalStatus::Passed;
             gov.proposals.push(proposal);
         }
-        let actions = gov.execute_passed_proposals(u64::MAX);
+        let actions: Vec<crate::core::governance::GovernanceAction> = gov
+            .take_passed_actions(u64::MAX)
+            .into_iter()
+            .map(|(_, action)| action)
+            .collect();
         assert!(
             actions.is_empty(),
             "no action: the account state applies these"
@@ -1643,7 +1672,7 @@ mod tests {
     }
 
     #[test]
-    fn governance_execute_passed_proposals_whitelist() {
+    fn governance_take_passed_actions_whitelist() {
         let mut gov = GovernanceState::default();
         let verifier = Address::from([0xAA; 32]);
         let proposer = Address::from([0x01; 32]);
@@ -1662,7 +1691,11 @@ mod tests {
         proposal.add_vote(proposer, 100_000, true, 0).unwrap();
         proposal.status = ProposalStatus::Passed; // simulate passage
 
-        let actions = gov.execute_passed_proposals(u64::MAX);
+        let actions: Vec<crate::core::governance::GovernanceAction> = gov
+            .take_passed_actions(u64::MAX)
+            .into_iter()
+            .map(|(_, action)| action)
+            .collect();
         assert_eq!(actions.len(), 1);
         assert_eq!(actions[0], GovernanceAction::WhitelistVerifier(verifier));
 
@@ -1672,7 +1705,7 @@ mod tests {
     }
 
     #[test]
-    fn governance_execute_passed_proposals_waits_for_activation() {
+    fn governance_take_passed_actions_waits_for_activation() {
         let mut gov = GovernanceState::default();
         let verifier = Address::from([0xAB; 32]);
         let proposer = Address::from([0x01; 32]);
@@ -1695,22 +1728,26 @@ mod tests {
 
         // Voting closed, delay still running: nothing binds, status unchanged.
         assert!(gov
-            .execute_passed_proposals(proposal_end_epoch(&gov, 0))
+            .take_passed_actions(proposal_end_epoch(&gov, 0))
             .is_empty());
-        assert!(gov.execute_passed_proposals(activation - 1).is_empty());
+        assert!(gov.take_passed_actions(activation - 1).is_empty());
         assert_eq!(
             gov.find_proposal_mut(0).unwrap().status,
             ProposalStatus::Passed
         );
 
         // The activation epoch executes it exactly once.
-        let actions = gov.execute_passed_proposals(activation);
+        let actions: Vec<crate::core::governance::GovernanceAction> = gov
+            .take_passed_actions(activation)
+            .into_iter()
+            .map(|(_, action)| action)
+            .collect();
         assert_eq!(actions, vec![GovernanceAction::WhitelistVerifier(verifier)]);
         assert_eq!(
             gov.find_proposal_mut(0).unwrap().status,
             ProposalStatus::Executed
         );
-        assert!(gov.execute_passed_proposals(activation + 1).is_empty());
+        assert!(gov.take_passed_actions(activation + 1).is_empty());
     }
 
     fn proposal_end_epoch(gov: &GovernanceState, id: u64) -> u64 {
@@ -1722,7 +1759,7 @@ mod tests {
     }
 
     #[test]
-    fn governance_execute_passed_proposals_dewhitelist() {
+    fn governance_take_passed_actions_dewhitelist() {
         let mut gov = GovernanceState::default();
         let verifier = Address::from([0xBB; 32]);
         let proposer = Address::from([0x01; 32]);
@@ -1739,7 +1776,11 @@ mod tests {
         proposal.add_vote(proposer, 100_000, true, 0).unwrap();
         proposal.status = ProposalStatus::Passed;
 
-        let actions = gov.execute_passed_proposals(u64::MAX);
+        let actions: Vec<crate::core::governance::GovernanceAction> = gov
+            .take_passed_actions(u64::MAX)
+            .into_iter()
+            .map(|(_, action)| action)
+            .collect();
         assert_eq!(actions.len(), 1);
         assert_eq!(actions[0], GovernanceAction::DewhitelistVerifier(verifier));
     }
@@ -1755,7 +1796,11 @@ mod tests {
         let proposal = gov.find_proposal_mut(0).unwrap();
         proposal.status = ProposalStatus::Passed;
 
-        let actions = gov.execute_passed_proposals(u64::MAX);
+        let actions: Vec<crate::core::governance::GovernanceAction> = gov
+            .take_passed_actions(u64::MAX)
+            .into_iter()
+            .map(|(_, action)| action)
+            .collect();
         assert!(
             actions.is_empty(),
             "ChangeBaseFee should not produce governance actions"
@@ -1802,7 +1847,11 @@ mod tests {
         let proposal = gov.find_proposal_mut(0).unwrap();
         proposal.add_vote(proposer, 100_000, true, 0).unwrap();
         proposal.status = ProposalStatus::Passed;
-        let actions = gov.execute_passed_proposals(u64::MAX);
+        let actions: Vec<crate::core::governance::GovernanceAction> = gov
+            .take_passed_actions(u64::MAX)
+            .into_iter()
+            .map(|(_, action)| action)
+            .collect();
         assert_eq!(actions, vec![GovernanceAction::SetEncryptionPolicy(policy)]);
     }
 
@@ -1847,7 +1896,11 @@ mod tests {
         let proposal = gov.find_proposal_mut(0).unwrap();
         proposal.add_vote(proposer, 100_000, true, 0).unwrap();
         proposal.status = ProposalStatus::Passed;
-        let actions = gov.execute_passed_proposals(u64::MAX);
+        let actions: Vec<crate::core::governance::GovernanceAction> = gov
+            .take_passed_actions(u64::MAX)
+            .into_iter()
+            .map(|(_, action)| action)
+            .collect();
         assert_eq!(
             actions,
             vec![GovernanceAction::SetConstitutionParameter(update)]
@@ -2292,8 +2345,12 @@ mod l4_tests {
         proposal.status = ProposalStatus::Passed;
 
         // Nothing happens before the vote is ready.
-        assert!(gov.execute_passed_proposals(0).is_empty());
-        let actions = gov.execute_passed_proposals(u64::MAX);
+        assert!(gov.take_passed_actions(0).is_empty());
+        let actions: Vec<crate::core::governance::GovernanceAction> = gov
+            .take_passed_actions(u64::MAX)
+            .into_iter()
+            .map(|(_, action)| action)
+            .collect();
         assert_eq!(
             actions,
             vec![GovernanceAction::PinExternalAnchor {

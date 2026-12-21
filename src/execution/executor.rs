@@ -5757,247 +5757,264 @@ impl Executor {
 
         // Execute passed governance proposals
         // (e.g. whitelist/dewhitelist verifiers) and apply their actions.
-        let governance_actions = state.governance.execute_passed_proposals(state.epoch_index);
-        for action in governance_actions {
-            match action {
-                crate::core::governance::GovernanceAction::WhitelistVerifier(addr) => {
-                    state.ai_registry.whitelist_verifier(addr);
+        //
+        // A decision the state refuses when it comes due - an anchor vote
+        // whose expected predecessor was replaced by a competing vote, a
+        // ceiling for a domain that has since gone - is recorded as
+        // `Refused` against its proposal and the block goes on. Refusing the
+        // block instead would refuse every later block too, because the same
+        // proposal is due again in each of them: one stale vote would halt
+        // the chain.
+        let governance_actions = state.governance.take_passed_actions(state.epoch_index);
+        for (proposal_id, action) in governance_actions {
+            if let Err(reason) = Self::apply_governance_action(state, action)? {
+                tracing::warn!(
+                    "Governance proposal {proposal_id} refused when it came due: {reason}"
+                );
+                state.governance.refuse_executed(proposal_id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply one passed governance decision. The outer error stops the
+    /// block: it is reserved for a decision on a path that must never carry
+    /// it, which is a defect in this node. The inner error is a refusal by
+    /// the state the decision targets; every refusal here is checked before
+    /// anything is written.
+    fn apply_governance_action(
+        state: &mut AccountState,
+        action: crate::core::governance::GovernanceAction,
+    ) -> BudlumResult<Result<(), String>> {
+        match action {
+            crate::core::governance::GovernanceAction::WhitelistVerifier(addr) => {
+                state.ai_registry.whitelist_verifier(addr);
+            }
+            crate::core::governance::GovernanceAction::DewhitelistVerifier(addr) => {
+                state.ai_registry.dewhitelist_verifier(&addr);
+            }
+            crate::core::governance::GovernanceAction::VerifyHubApp { app_id } => {
+                // Reachable only if `take_passed_actions` starts
+                // emitting this action. Today it does not: the arm for
+                // `ProposalType::VerifyHubApp` falls through to `_ =>
+                // None`, and the badge is written by
+                // `AccountState::execute_proposal`, which reads the
+                // `ProposalType` directly and never goes through a
+                // `GovernanceAction`.
+                //
+                // Two writers for one badge is the shape that produces a
+                // double application, so this arm deliberately does not
+                // write. It refuses instead, because the alternative is
+                // an arm that looks like it applies the vote and
+                // silently does nothing, which is worse than one that
+                // stops the block.
+                return Err(BudlumError::validation(
+                    "hub_verify_wrong_path",
+                    format!(
+                        "VerifyHubApp for app {app_id} arrived as a GovernanceAction; \
+                         the badge is written by AccountState::execute_proposal, so \
+                         emitting it here would apply the same vote twice"
+                    ),
+                ));
+            }
+            crate::core::governance::GovernanceAction::SetEncryptionPolicy(policy) => {
+                // DAO parameter-only update. This cannot grant decrypt
+                // Authority or bypass user-owned AccessGrant checks.
+                if let Err(e) = state.marketplace.set_encryption_policy(policy) {
+                    return Ok(Err(format!("encryption policy: {e}")));
                 }
-                crate::core::governance::GovernanceAction::DewhitelistVerifier(addr) => {
-                    state.ai_registry.dewhitelist_verifier(&addr);
+            }
+            crate::core::governance::GovernanceAction::SetConstitutionParameter(parameter) => {
+                // Constitution Engine updates are bounded. Hard
+                // Guardrails (AI default-deny, no governance read override,
+                // Permissionless core, PoA isolation) fail closed in
+                // ConstitutionRegistry::set_parameter.
+                if let Err(e) = state.governance.constitution.set_parameter(parameter) {
+                    return Ok(Err(format!("constitution parameter: {e}")));
                 }
-                crate::core::governance::GovernanceAction::VerifyHubApp { app_id } => {
-                    // Reachable only if `execute_passed_proposals` starts
-                    // emitting this action. Today it does not: the arm for
-                    // `ProposalType::VerifyHubApp` falls through to `_ =>
-                    // None`, and the badge is written by
-                    // `AccountState::execute_proposal`, which reads the
-                    // `ProposalType` directly and never goes through a
-                    // `GovernanceAction`.
-                    //
-                    // Two writers for one badge is the shape that produces a
-                    // double application, so this arm deliberately does not
-                    // write. It refuses instead, because the alternative is
-                    // an arm that looks like it applies the vote and
-                    // silently does nothing, which is worse than one that
-                    // stops the block.
+            }
+            crate::core::governance::GovernanceAction::UnfreezeConsensusDomain {
+                domain_id,
+                expected_validator_set_hash,
+                justification_hash,
+            } => {
+                // Governance-controlled domain unfreeze: queue for Blockchain to apply to ConsensusDomainRegistry.
+                state
+                    .pending_domain_unfreezes
+                    .push(crate::core::account::PendingDomainUnfreeze {
+                        domain_id,
+                        expected_validator_set_hash,
+                        justification_hash,
+                    });
+                tracing::info!(
+                    "Queued governance domain unfreeze: domain={} expected_hash={} justification={}",
+                    domain_id,
+                    hex::encode(expected_validator_set_hash),
+                    hex::encode(justification_hash)
+                );
+            }
+            crate::core::governance::GovernanceAction::ResetConsensusDomainTip {
+                domain_id,
+                target_height,
+                target_hash,
+                justification_hash,
+            } => {
+                state
+                    .pending_domain_tip_resets
+                    .push(crate::core::account::PendingDomainTipReset {
+                        domain_id,
+                        target_height,
+                        target_hash,
+                        justification_hash,
+                    });
+                tracing::info!(
+                    "Queued governance domain tip reset: domain={} target_height={} target_hash={} justification={}",
+                    domain_id,
+                    target_height,
+                    hex::encode(target_hash),
+                    hex::encode(justification_hash)
+                );
+            }
+            crate::core::governance::GovernanceAction::PinExternalAnchor {
+                network,
+                anchor,
+                expected_previous,
+                justification_hash,
+            } => {
+                // The anchor is inside `external_intake_root`, so this arm is
+                // the only production writer and every node reaches it with
+                // the same inputs. The network name is a key in a consensus
+                // map, so the bound proposal validation applies is enforced
+                // again here: a write that reached state without it would be
+                // a key nobody bounded.
+                if network.len() > crate::core::governance::MAX_PINNED_NETWORK_BYTES {
+                    return Ok(Err(format!(
+                        "network name is {} bytes; the limit is {}",
+                        network.len(),
+                        crate::core::governance::MAX_PINNED_NETWORK_BYTES
+                    )));
+                }
+                // A vote that names the anchor it expected to find is
+                // applied only if that is what is installed: a vote taken
+                // against one sync committee or checkpoint must not land on
+                // its successor, which is what an unbound "replace whatever
+                // is there" would allow.
+                let observed = match state
+                    .settlement
+                    .external_intake
+                    .pinned_anchor_digest(anchor.family(), &network)
+                {
+                    Ok(observed) => observed,
+                    Err(e) => return Ok(Err(format!("external anchor digest: {e}"))),
+                };
+                if observed != expected_previous {
+                    return Ok(Err(format!(
+                        "the {} anchor for network {network} is {} but the vote expected {}",
+                        anchor.family().as_str(),
+                        observed.map_or_else(|| "absent".to_string(), hex::encode),
+                        expected_previous.map_or_else(|| "absent".to_string(), hex::encode)
+                    )));
+                }
+                let family: crate::cross_domain::external::intake::AnchorFamily = anchor.family();
+                state
+                    .settlement
+                    .external_intake
+                    .install_pinned_anchor(&network, anchor.clone());
+                // Read back through the family-keyed view the adapters use,
+                // not the bare map the install wrote. The two keyings agree
+                // here because `family` came off the value that was
+                // installed; a disagreement would mean the name is holding
+                // one family's anchor where another family reads.
+                let installed = state
+                    .settlement
+                    .external_intake
+                    .pinned_anchor(family, &network)
+                    .ok_or_else(|| {
+                        BudlumError::validation(
+                            "external_anchor_install_readback",
+                            format!(
+                                "the {} anchor for network {network} did not install",
+                                family.as_str()
+                            ),
+                        )
+                    })?;
+                if installed != anchor {
                     return Err(BudlumError::validation(
-                        "hub_verify_wrong_path",
+                        "external_anchor_install_mismatch",
                         format!(
-                            "VerifyHubApp for app {app_id} arrived as a GovernanceAction; \
-                             the badge is written by AccountState::execute_proposal, so \
-                             emitting it here would apply the same vote twice"
+                            "the {} anchor installed for network {network} is not the one the vote named",
+                            family.as_str()
                         ),
                     ));
                 }
-                crate::core::governance::GovernanceAction::SetEncryptionPolicy(policy) => {
-                    // DAO parameter-only update. This cannot grant decrypt
-                    // Authority or bypass user-owned AccessGrant checks.
-                    state
-                        .marketplace
-                        .set_encryption_policy(policy)
-                        .map_err(|e| BudlumError::validation("pollen_encryption_policy", e))?;
-                }
-                crate::core::governance::GovernanceAction::SetConstitutionParameter(parameter) => {
-                    // Constitution Engine updates are bounded. Hard
-                    // Guardrails (AI default-deny, no governance read override,
-                    // Permissionless core, PoA isolation) fail closed in
-                    // ConstitutionRegistry::set_parameter.
-                    state
-                        .governance
-                        .constitution
-                        .set_parameter(parameter)
-                        .map_err(|e| BudlumError::validation("constitution_parameter", e))?;
-                }
-                crate::core::governance::GovernanceAction::UnfreezeConsensusDomain {
-                    domain_id,
-                    expected_validator_set_hash,
-                    justification_hash,
-                } => {
-                    // Governance-controlled domain unfreeze: queue for Blockchain to apply to ConsensusDomainRegistry.
-                    state.pending_domain_unfreezes.push(
-                        crate::core::account::PendingDomainUnfreeze {
-                            domain_id,
-                            expected_validator_set_hash,
-                            justification_hash,
-                        },
-                    );
-                    tracing::info!(
-                        "Queued governance domain unfreeze: domain={} expected_hash={} justification={}",
-                        domain_id,
-                        hex::encode(expected_validator_set_hash),
-                        hex::encode(justification_hash)
-                    );
-                }
-                crate::core::governance::GovernanceAction::ResetConsensusDomainTip {
-                    domain_id,
-                    target_height,
-                    target_hash,
-                    justification_hash,
-                } => {
-                    state.pending_domain_tip_resets.push(
-                        crate::core::account::PendingDomainTipReset {
-                            domain_id,
-                            target_height,
-                            target_hash,
-                            justification_hash,
-                        },
-                    );
-                    tracing::info!(
-                        "Queued governance domain tip reset: domain={} target_height={} target_hash={} justification={}",
-                        domain_id,
-                        target_height,
-                        hex::encode(target_hash),
-                        hex::encode(justification_hash)
-                    );
-                }
-                crate::core::governance::GovernanceAction::PinExternalAnchor {
+                tracing::info!(
+                    "Installed external anchor: family={} network={} justification={}",
+                    family.as_str(),
                     network,
-                    anchor,
-                    expected_previous,
-                    justification_hash,
-                } => {
-                    // The anchor is inside `external_intake_root`, so this arm is
-                    // the only production writer and every node reaches it with
-                    // the same inputs. The network name is a key in a consensus
-                    // map, so the bound proposal validation applies is enforced
-                    // again here: a write that reached state without it would be
-                    // a key nobody bounded.
-                    if network.len() > crate::core::governance::MAX_PINNED_NETWORK_BYTES {
-                        return Err(BudlumError::validation(
-                            "external_anchor_network_too_long",
-                            format!(
-                                "network name is {} bytes; the limit is {}",
-                                network.len(),
-                                crate::core::governance::MAX_PINNED_NETWORK_BYTES
-                            ),
-                        ));
-                    }
-                    // A vote that names the anchor it expected to find is
-                    // applied only if that is what is installed: a vote taken
-                    // against one sync committee or checkpoint must not land on
-                    // its successor, which is what an unbound "replace whatever
-                    // is there" would allow.
-                    let observed = state
-                        .settlement
-                        .external_intake
-                        .pinned_anchor_digest(anchor.family(), &network)
-                        .map_err(|e| BudlumError::validation("external_anchor_digest", e))?;
-                    if observed != expected_previous {
-                        return Err(BudlumError::validation(
-                            "external_anchor_retargeted",
-                            format!(
-                                "the {} anchor for network {network} is {} but the vote expected {}",
-                                anchor.family().as_str(),
-                                observed.map_or_else(|| "absent".to_string(), hex::encode),
-                                expected_previous.map_or_else(|| "absent".to_string(), hex::encode)
-                            ),
-                        ));
-                    }
-                    let family: crate::cross_domain::external::intake::AnchorFamily =
-                        anchor.family();
-                    state
-                        .settlement
-                        .external_intake
-                        .install_pinned_anchor(&network, anchor.clone());
-                    // Read back through the family-keyed view the adapters use,
-                    // not the bare map the install wrote. The two keyings agree
-                    // here because `family` came off the value that was
-                    // installed; a disagreement would mean the name is holding
-                    // one family's anchor where another family reads.
-                    let installed = state
-                        .settlement
-                        .external_intake
-                        .pinned_anchor(family, &network)
-                        .ok_or_else(|| {
-                            BudlumError::validation(
-                                "external_anchor_install_readback",
-                                format!(
-                                    "the {} anchor for network {network} did not install",
-                                    family.as_str()
-                                ),
-                            )
-                        })?;
-                    if installed != anchor {
-                        return Err(BudlumError::validation(
-                            "external_anchor_install_mismatch",
-                            format!(
-                                "the {} anchor installed for network {network} is not the one the vote named",
-                                family.as_str()
-                            ),
-                        ));
-                    }
-                    tracing::info!(
-                        "Installed external anchor: family={} network={} justification={}",
-                        family.as_str(),
-                        network,
-                        hex::encode(justification_hash)
-                    );
-                }
-                crate::core::governance::GovernanceAction::BnsSetPrimarySellers { sellers } => {
-                    state
-                        .bns_registry
-                        .set_primary_sellers(sellers)
-                        .map_err(|e| BudlumError::validation("bns_primary_sellers", e))?;
-                }
-                crate::core::governance::GovernanceAction::BnsSetBaseCost { base_cost } => {
-                    state
-                        .bns_registry
-                        .set_base_cost(base_cost)
-                        .map_err(|e| BudlumError::validation("bns_base_cost", e))?;
-                }
-                crate::core::governance::GovernanceAction::InstallBridgeCeiling {
-                    domain_id,
-                    policy,
-                    justification_hash,
-                } => {
-                    if state.settlement.domains.get(domain_id).is_none() {
-                        return Err(BudlumError::validation(
-                            "bridge_ceiling",
-                            format!("domain {domain_id} is not registered"),
-                        ));
-                    }
-                    // A re-installed ceiling keeps the bond already escrowed
-                    // behind the domain, and the key its prover pinned:
-                    // dropping either would strand escrowed balance or let a
-                    // pinned prover's double root go unanswered.
-                    let mut policy = policy;
-                    let existing = state.bridge_state.economic_guard.record(domain_id);
-                    let bond = existing.and_then(|r| r.prover_bond.clone());
-                    if policy.prover_ed25519_pubkey.is_none() {
-                        policy.prover_ed25519_pubkey =
-                            existing.and_then(|r| r.policy.prover_ed25519_pubkey);
-                    }
-                    state
-                        .bridge_state
-                        .economic_guard
-                        .configure_domain(domain_id, policy, bond)
-                        .map_err(|e| BudlumError::validation("bridge_ceiling", e.to_string()))?;
-                    tracing::info!(
-                        "Installed bridge ceiling: domain={domain_id} justification={}",
-                        hex::encode(justification_hash)
-                    );
-                }
-                crate::core::governance::GovernanceAction::PoaAddAdmin { .. }
-                | crate::core::governance::GovernanceAction::PoaRemoveAdmin { .. }
-                | crate::core::governance::GovernanceAction::FreezePoaAccount { .. }
-                | crate::core::governance::GovernanceAction::UnfreezePoaAccount { .. } => {
-                    // The PoA admin and compliance decisions are applied by
-                    // `AccountState::execute_proposal`, which reads the
-                    // `ProposalType` directly, and `execute_passed_proposals`
-                    // does not emit them. A second
-                    // writer would apply the same vote twice, so an arrival
-                    // here stops the block, like `VerifyHubApp` above.
-                    return Err(BudlumError::validation(
-                        "poa_governance_wrong_path",
-                        "a PoA governance decision arrived as a GovernanceAction; it is applied \
-                         by AccountState::execute_proposal, so applying it here would run it twice",
-                    ));
+                    hex::encode(justification_hash)
+                );
+            }
+            crate::core::governance::GovernanceAction::BnsSetPrimarySellers { sellers } => {
+                if let Err(e) = state.bns_registry.set_primary_sellers(sellers) {
+                    return Ok(Err(format!("BNS primary sellers: {e}")));
                 }
             }
+            crate::core::governance::GovernanceAction::BnsSetBaseCost { base_cost } => {
+                if let Err(e) = state.bns_registry.set_base_cost(base_cost) {
+                    return Ok(Err(format!("BNS base cost: {e}")));
+                }
+            }
+            crate::core::governance::GovernanceAction::InstallBridgeCeiling {
+                domain_id,
+                policy,
+                justification_hash,
+            } => {
+                if state.settlement.domains.get(domain_id).is_none() {
+                    return Ok(Err(format!(
+                        "bridge ceiling: domain {domain_id} is not registered"
+                    )));
+                }
+                // A re-installed ceiling keeps the bond already escrowed
+                // behind the domain, and the key its prover pinned:
+                // dropping either would strand escrowed balance or let a
+                // pinned prover's double root go unanswered.
+                let mut policy = policy;
+                let existing = state.bridge_state.economic_guard.record(domain_id);
+                let bond = existing.and_then(|r| r.prover_bond.clone());
+                if policy.prover_ed25519_pubkey.is_none() {
+                    policy.prover_ed25519_pubkey =
+                        existing.and_then(|r| r.policy.prover_ed25519_pubkey);
+                }
+                if let Err(e) = state
+                    .bridge_state
+                    .economic_guard
+                    .configure_domain(domain_id, policy, bond)
+                {
+                    return Ok(Err(format!("bridge ceiling: {e}")));
+                }
+                tracing::info!(
+                    "Installed bridge ceiling: domain={domain_id} justification={}",
+                    hex::encode(justification_hash)
+                );
+            }
+            crate::core::governance::GovernanceAction::PoaAddAdmin { .. }
+            | crate::core::governance::GovernanceAction::PoaRemoveAdmin { .. }
+            | crate::core::governance::GovernanceAction::FreezePoaAccount { .. }
+            | crate::core::governance::GovernanceAction::UnfreezePoaAccount { .. } => {
+                // The PoA admin and compliance decisions are applied by
+                // `AccountState::execute_proposal`, which reads the
+                // `ProposalType` directly, and `take_passed_actions`
+                // does not emit them. A second
+                // writer would apply the same vote twice, so an arrival
+                // here stops the block, like `VerifyHubApp` above.
+                return Err(BudlumError::validation(
+                    "poa_governance_wrong_path",
+                    "a PoA governance decision arrived as a GovernanceAction; it is applied \
+                     by AccountState::execute_proposal, so applying it here would run it twice",
+                ));
+            }
         }
-
-        Ok(())
+        Ok(Ok(()))
     }
 }
 
@@ -6128,6 +6145,84 @@ mod tests {
     use crate::core::chain_config::privacy_transfers_enabled;
     use crate::core::transaction::{Transaction, TransactionType};
     use crate::execution::executor::Executor;
+
+    /// A passed decision the state refuses when it comes due is recorded as
+    /// refused and the block goes on. Two anchor votes for one network that
+    /// both expected an empty slot is an ordinary race: the first installs,
+    /// the second's expectation is stale. Before, the stale one stopped the
+    /// block, and because it is due again in every later block, it stopped
+    /// every later block too.
+    #[test]
+    fn a_passed_decision_the_state_refuses_never_stops_the_chain() {
+        use crate::core::governance::{Proposal, ProposalStatus, ProposalType};
+        use crate::cross_domain::external::intake::{AnchorFamily, PinnedExternalAnchor};
+
+        let (first, _, golden) =
+            crate::cross_domain::external::nipopow::tests::make_golden_fixture();
+        let mut second = first.clone();
+        second.min_suffix_k = second.min_suffix_k.saturating_add(1);
+        let network = golden.network.clone();
+        let proposer = Address::from([0x51; 32]);
+        let ceiling = crate::cross_domain::economic_guard::DomainCeilingPolicy {
+            backing: crate::cross_domain::external::spec::SecurityBacking::Work {
+                difficulty_bits: 20,
+            },
+            work_window_cap_atoms: 1_000_000,
+            ..crate::cross_domain::economic_guard::DomainCeilingPolicy::default()
+        };
+        let kinds = [
+            ProposalType::PinExternalAnchor {
+                network: network.clone(),
+                anchor: PinnedExternalAnchor::Nipopow(first.clone()),
+                expected_previous: None,
+                justification_hash: [1; 32],
+            },
+            ProposalType::PinExternalAnchor {
+                network: network.clone(),
+                anchor: PinnedExternalAnchor::Nipopow(second),
+                expected_previous: None,
+                justification_hash: [2; 32],
+            },
+            ProposalType::InstallBridgeCeiling {
+                domain_id: 9_999,
+                policy: ceiling,
+                justification_hash: [3; 32],
+            },
+        ];
+        let mut state = AccountState::new();
+        for (id, kind) in (1u64..).zip(kinds) {
+            let mut proposal = Proposal::new(id, proposer, kind, 0, 10);
+            proposal.status = ProposalStatus::Passed;
+            state.governance.proposals.push(proposal);
+        }
+        state.epoch_index = 50;
+
+        for block in 0..2 {
+            assert!(
+                Executor::finalize_block_checked(&mut state, &[], None).is_ok(),
+                "block {block}: a refused decision must not refuse the block"
+            );
+        }
+        let status = |id: u64| {
+            state
+                .governance
+                .proposals
+                .iter()
+                .find(|p| p.id == id)
+                .map(|p| p.status.clone())
+        };
+        assert_eq!(status(1), Some(ProposalStatus::Executed));
+        assert_eq!(status(2), Some(ProposalStatus::Refused));
+        assert_eq!(status(3), Some(ProposalStatus::Refused));
+        assert_eq!(
+            state
+                .settlement
+                .external_intake
+                .pinned_anchor(AnchorFamily::PoWSuccinct, &network),
+            Some(PinnedExternalAnchor::Nipopow(first)),
+            "the vote that applied keeps its anchor"
+        );
+    }
 
     #[test]
     fn ai_exec_dims_rejects_wide_layer() {
