@@ -699,6 +699,39 @@ mod tests {
     }
 
     #[test]
+    fn an_expired_consumed_fact_cannot_be_recorded_and_consumed_again() {
+        let (state, tree, _) = hub();
+        let fact = event_proof(&tree, 1).verify(&state).unwrap();
+        let id = fact.id();
+        let who = Address::from([1; 32]);
+        let mut ledger = crate::settlement::registries::FactLedger::default();
+        let empty_root = ledger.root();
+        assert_eq!(ledger.record(fact.clone(), who, 50, None), Ok(true));
+        ledger.consume(&id, 50).unwrap();
+        let later = 50 + crate::settlement::registries::FACT_TTL_BLOCKS;
+
+        // Expired but not swept yet: proving it again must not reopen it.
+        assert!(ledger.record(fact.clone(), who, later, None).is_err());
+        assert!(ledger.consume(&id, later).is_err());
+
+        // Swept: the record is gone, the spend is not.
+        assert_eq!(ledger.expire(later), 1);
+        assert!(ledger.get(&id).is_none());
+        assert!(!ledger.is_empty());
+        assert_ne!(ledger.root(), empty_root);
+        assert!(ledger.record(fact.clone(), who, later + 1, None).is_err());
+        assert!(ledger.consume(&id, later + 1).is_err());
+
+        // An unconsumed fact that expires may still be proven again.
+        let mut fresh = crate::settlement::registries::FactLedger::default();
+        assert_eq!(fresh.record(fact.clone(), who, 50, None), Ok(true));
+        assert_eq!(fresh.expire(later), 1);
+        assert!(fresh.is_empty());
+        assert_eq!(fresh.root(), empty_root);
+        assert_eq!(fresh.record(fact, who, later, None), Ok(true));
+    }
+
+    #[test]
     fn a_contradicting_value_for_a_live_fact_is_refused() {
         let (mut state, tree, _) = hub();
         let fact = event_proof(&tree, 1).verify(&state).unwrap();

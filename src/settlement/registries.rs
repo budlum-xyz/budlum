@@ -959,13 +959,24 @@ pub enum FactError {
 pub struct FactLedger {
     #[serde(with = "crate::core::map_keys")]
     facts: std::collections::BTreeMap<FactId, FactRecord>,
+    /// Single-use facts that were consumed and have since expired. An
+    /// expired fact is proven again from its archive, so without this set a
+    /// consumed fact came back unconsumed one TTL later and could close a
+    /// second swap or settlement with the same payment. Ids only: 32 bytes a
+    /// consumed fact, never iterated per block.
+    #[serde(default)]
+    spent: std::collections::BTreeSet<FactId>,
+    /// A running digest over `spent` in the order ids joined it, so the
+    /// ledger's root commits the set without hashing all of it every block.
+    #[serde(default)]
+    spent_digest: [u8; 32],
 }
 
 impl FactLedger {
     /// Whether no fact is recorded.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.facts.is_empty()
+        self.facts.is_empty() && self.spent.is_empty()
     }
 
     /// The number of recorded facts.
@@ -1001,6 +1012,9 @@ impl FactLedger {
         archive: Option<[u8; 32]>,
     ) -> Result<bool, FactError> {
         let id = fact.id();
+        if self.spent.contains(&id) {
+            return Err(FactError::Consumed(hex::encode(id)));
+        }
         if let Some(existing) = self.facts.get(&id) {
             if existing.live_at(height) {
                 if existing.fact.value_hash != fact.value_hash
@@ -1009,6 +1023,10 @@ impl FactLedger {
                     return Err(FactError::Contradicted(hex::encode(id)));
                 }
                 return Ok(false);
+            }
+            // Expired but not swept yet: a consumed record still refuses.
+            if existing.consumed {
+                return Err(FactError::Consumed(hex::encode(id)));
             }
         }
         self.facts.insert(
@@ -1043,9 +1061,24 @@ impl FactLedger {
     }
 
     /// Drop the facts whose time ran out at `height`. Returns how many.
+    /// A consumed fact leaves its id in `spent`, so proving it again does not
+    /// make it usable again.
     pub fn expire(&mut self, height: u64) -> usize {
         let before = self.facts.len();
-        self.facts.retain(|_, r| r.live_at(height));
+        let mut newly_spent = Vec::new();
+        self.facts.retain(|id, r| {
+            let live = r.live_at(height);
+            if !live && r.consumed {
+                newly_spent.push(*id);
+            }
+            live
+        });
+        for id in newly_spent {
+            if self.spent.insert(id) {
+                self.spent_digest =
+                    hash_fields_bytes(&[b"BDLM_FACT_SPENT_V1", &self.spent_digest, &id]);
+            }
+        }
         before - self.facts.len()
     }
 
@@ -1053,10 +1086,16 @@ impl FactLedger {
     #[must_use]
     pub fn root(&self) -> [u8; 32] {
         let rows: Vec<[u8; 32]> = self.facts.iter().map(|(id, r)| r.row(id)).collect();
-        let mut fields: Vec<&[u8]> = Vec::with_capacity(rows.len() + 1);
+        let mut fields: Vec<&[u8]> = Vec::with_capacity(rows.len() + 3);
         fields.push(b"BDLM_FACT_LEDGER_V1");
         for row in &rows {
             fields.push(row);
+        }
+        // Only once a consumed fact has expired, so the root of a ledger that
+        // never retired one is the root it always had.
+        if !self.spent.is_empty() {
+            fields.push(b"spent");
+            fields.push(&self.spent_digest);
         }
         hash_fields_bytes(&fields)
     }
