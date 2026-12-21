@@ -98,6 +98,52 @@ mod integration_tests {
         assert!(Executor::apply_transaction(&mut state, &second).is_ok());
     }
 
+    /// `bud_txPrecheck` reports the admission floor, not the bare base fee.
+    ///
+    /// With a proportional transfer cut in force, as on testnet, a transfer
+    /// that carries only the base fee is refused by the pool. The precheck
+    /// compared the fee with `base_fee` and answered that it would be
+    /// accepted.
+    #[test]
+    fn precheck_reports_a_fee_below_the_admission_floor() {
+        let mut chain = Blockchain::new(Arc::new(PoWEngine::new(0)), None, DEFAULT_CHAIN_ID, None);
+        let mut params = *chain.state.registry.params();
+        params.transfer_fee_ppm = 200;
+        chain.state.registry.set_params(params);
+        let sender_kp = KeyPair::generate().unwrap();
+        let sender = Address::from(sender_kp.public_key_bytes());
+        chain.state.add_balance(&sender, 10_000_000);
+        let signed = |fee: u64| {
+            let mut tx = Transaction::new_with_fee(
+                sender,
+                Address::from([0x6C; 32]),
+                1_000_000,
+                fee,
+                0,
+                vec![],
+            );
+            tx.sign(&sender_kp);
+            tx
+        };
+        let base_fee = chain.state.base_fee;
+        let floor = chain.state.required_fee(&signed(base_fee));
+        assert!(floor > base_fee, "the proportional cut raises the floor");
+        assert!(chain.state.validate_transaction(&signed(base_fee)).is_err());
+
+        let low = chain.tx_precheck(&signed(base_fee));
+        assert_eq!(low["accepted"], false, "{low}");
+        assert!(
+            low["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|reason| reason == "fee_too_low"),
+            "{low}"
+        );
+        let at_floor = chain.tx_precheck(&signed(floor));
+        assert_eq!(at_floor["accepted"], true, "{at_floor}");
+    }
+
     #[test]
     fn governance_proposal_fee_escalates_without_hidden_second_debit() {
         let mut state = AccountState::new();

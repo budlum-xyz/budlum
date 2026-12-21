@@ -5312,7 +5312,12 @@ impl Blockchain {
         } else if !tx.verify_in(&self.state.scheme_registry) {
             reasons.push("invalid_signature".to_string());
         }
-        if tx.fee < self.state.base_fee {
+        // The admission floor, not the bare base fee: a transfer also pays
+        // the proportional cut, a proposal the escalated fee and any
+        // transaction its attachments. `bud_estimateGas` and the admission
+        // rule both read `required_fee`; a precheck that compared against
+        // `base_fee` alone accepted a transaction the pool then refused.
+        if tx.fee < self.state.required_fee(tx) {
             reasons.push("fee_too_low".to_string());
         }
         if tx.max_fee != 0 && tx.max_fee != tx.fee {
