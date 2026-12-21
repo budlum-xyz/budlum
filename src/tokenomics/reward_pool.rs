@@ -701,6 +701,43 @@ mod tests {
         assert_eq!(state.get_balance(&pool), 660);
     }
 
+    /// A delegator's reward leaves the pool at the epoch close and reaches a
+    /// balance only when claimed. In between it is still issued supply: the
+    /// committed total and the issuance headroom stand still across the
+    /// payout and across the claim.
+    #[test]
+    fn an_unclaimed_delegator_reward_still_counts_against_the_supply_cap() {
+        let validator = addr(1);
+        let delegator = addr(2);
+        let pool = reward_pool_account();
+        let mut state = crate::core::account::AccountState::new();
+        state.add_validator(validator, 1_000);
+        state.set_validator_commission(&validator, 100_000).unwrap();
+        state.add_balance(&delegator, 100);
+        state
+            .delegate_to_validator(&delegator, &validator, 100)
+            .unwrap();
+        state.epoch_index = 1;
+        state.add_balance(&pool, 1_100);
+        let schedule = RewardPoolSchedule {
+            validation_reward_pool: 1_100,
+            validation_pool_epochs: 1,
+            treasury_pool: 0,
+            reward_pool_start_epoch: 1,
+        };
+        let committed = state.total_bud_committed();
+        let headroom = state.supply_capacity_remaining();
+        assert_eq!(pay_epoch(&mut state, &schedule, 1, TEST_CHAIN_ID), 440);
+        assert_eq!(state.registry.claimable_reward(delegator, validator), 36);
+        assert_eq!(state.total_bud_committed(), committed);
+        assert_eq!(state.supply_capacity_remaining(), headroom);
+        state
+            .claim_delegator_rewards(&delegator, &validator)
+            .unwrap();
+        assert_eq!(state.total_bud_committed(), committed);
+        assert_eq!(state.supply_capacity_remaining(), headroom);
+    }
+
     /// A reprice is prospective: a commission set in the block that closes an
     /// epoch does not tax the delegated share of rewards that already accrued.
     #[test]
