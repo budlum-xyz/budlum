@@ -7,7 +7,7 @@
 # (determinism.yml), semver (semver.yml), fuzz (fuzz-nightly.yml).
 # The MISSING "immediate" items are added here:
 #   - actionlint (workflow YAML lint)
-#   - zizmor (GitHub Actions statik analiz)
+#   - zizmor (GitHub Actions static analysis)
 #   - CodeQL for Rust (SAST)
 #   - MSRV job (1.97.1)
 #   - the cargo-hack feature matrix

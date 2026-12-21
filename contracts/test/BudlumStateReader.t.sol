@@ -96,7 +96,7 @@ contract BudlumStateReaderTest is Harness {
         out[0] = s;
     }
 
-    // -------------------------------------------------------- kabul yollari
+    // ------------------------------------------------------ acceptance paths
 
     function test_a_final_height_with_a_valid_proof_is_accepted() public {
         finality.setFinal(7, root);
@@ -117,7 +117,7 @@ contract BudlumStateReaderTest is Harness {
         assertTrue(reader.verifyBalance(finality, 3, bytes32("acct"), bytes32("asset"), 5, 9, 0, none), "balance fact");
     }
 
-    // ---------------------------------------------------------- ret yollari
+    // --------------------------------------------------------- refusal paths
 
     function test_a_zero_finality_address_is_refused() public view {
         bytes32[] memory none = new bytes32[](0);

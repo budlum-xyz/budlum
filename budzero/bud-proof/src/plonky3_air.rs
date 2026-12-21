@@ -2940,7 +2940,7 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
             // A row outside the program can lend nothing: the multiplicity can be
             // non-zero only on a real ROM row (pre_active=1).
             // Otherwise the prover could write weight to a pc absent from the program and
-            // dengeyi uydurabilirdi.
+            // fake the balance.
             builder.assert_zero(prog_mult.clone() * (one.clone() - pre_active.clone()));
             let pre_active_ext: AB::ExprEF = prog_mult.into();
 

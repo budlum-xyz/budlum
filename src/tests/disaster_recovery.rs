@@ -410,8 +410,8 @@ async fn test_chaos_v2_ultimate_byzantine_recovery() {
 /// close through `apply_epoch_close_liveness`, and because no epoch boundary is
 /// crossed in a period with no blocks, the counter still does not move - but
 /// this time for the right reason: there is no epoch to close. The test locks
-/// resume determinism; the liveness behaviour
-/// `liveness_consensus.rs`'te sabitlenir.
+/// resume determinism; the liveness behaviour is pinned in
+/// `liveness_consensus.rs`.
 #[tokio::test]
 async fn test_chaos_v2_chain_halt_full_silence_and_resume() {
     let consensus = Arc::new(PoWEngine::new(0));

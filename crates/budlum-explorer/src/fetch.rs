@@ -334,7 +334,7 @@ mod tests {
         let t = Table::with(s, b"whatever");
         let got = fetch_and_verify(&t, &Target::Ipfs(s.to_string())).unwrap();
         assert_eq!(got.evidence.weakest(), Strength::RpcClaimOnly);
-        assert!(got.is_displayable(), "yasaklamiyoruz, etiketliyoruz");
+        assert!(got.is_displayable(), "it is not forbidden, it is labelled");
     }
 
     #[test]

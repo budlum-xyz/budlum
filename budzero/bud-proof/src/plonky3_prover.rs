@@ -1083,7 +1083,7 @@ pub fn trace_matrix(
 
         let imm = step.instruction.imm;
         values[row_start + COL_IMM] = if imm < 0 {
-            // unsigned_abs(): -imm i32::MIN'de panic eder (2026-08-17).
+            // unsigned_abs(): -imm panics at i32::MIN (2026-08-17).
             Goldilocks::new(0) - Goldilocks::new(imm.unsigned_abs() as u64)
         } else {
             Goldilocks::new(imm as u64)
@@ -5890,13 +5890,13 @@ mod tests {
         // `InvalidProofShape` through `valid_shape`.
         let mutations: Vec<(&str, ProofMutation)> = vec![
             (
-                "trace_local kisaltildi",
+                "trace_local shortened",
                 Box::new(|p: &mut crate::bud_stark::Proof<MyConfig>| {
                     p.opened_values.trace_local.pop();
                 }),
             ),
             (
-                "trace_local uzatildi",
+                "trace_local lengthened",
                 Box::new(|p: &mut crate::bud_stark::Proof<MyConfig>| {
                     let v = p.opened_values.trace_local[0];
                     p.opened_values.trace_local.push(v);
@@ -5909,7 +5909,7 @@ mod tests {
                 }),
             ),
             (
-                "yardimci iz acilisi silindi",
+                "auxiliary trace opening removed",
                 Box::new(|p: &mut crate::bud_stark::Proof<MyConfig>| {
                     p.opened_values.aux_trace_local = None;
                 }),
@@ -6191,8 +6191,8 @@ mod tests {
     /// mirrored in `verifier.rs`). When one of them changes the whole challenge
     /// chain changes and the FRI queries do not hold. The binding is
     /// established in the transcript layer **before** the constraint layer;
-    /// that is exactly the property the "Last Challenge Attack" class
-    /// engellendigi yer tam burasi.
+    /// that is exactly the point where the "Last Challenge Attack" class
+    /// is blocked.
     ///
     /// The assertion therefore pins the **refusal** rather than a specific
     /// error variant: which layer catches it is an implementation detail, what
@@ -6271,13 +6271,13 @@ mod tests {
         let pp_p = setup_preprocessed(&cfg_p, &air_p, proof.degree_bits);
 
         // Control group: it must pass with the correct public inputs.
-        let durust = to_public_values(&pi);
+        let honest = to_public_values(&pi);
         assert!(
             crate::bud_stark::verify_with_preprocessed(
                 &cfg_p,
                 &air_p,
                 &proof,
-                &durust,
+                &honest,
                 pp_p.as_ref().map(|(_, v)| v),
             )
             .is_ok(),
@@ -6289,15 +6289,15 @@ mod tests {
         // bulk assertion would hide one index being entirely unbound beneath
         // the success of the others - the class of SP1's unconstrained
         // `committed_value_digest`.
-        for i in 0..durust.len() {
-            let mut bozuk = durust.clone();
-            bozuk[i] += Goldilocks::ONE;
+        for i in 0..honest.len() {
+            let mut corrupted = honest.clone();
+            corrupted[i] += Goldilocks::ONE;
 
             let result = crate::bud_stark::verify_with_preprocessed(
                 &cfg_p,
                 &air_p,
                 &proof,
-                &bozuk,
+                &corrupted,
                 pp_p.as_ref().map(|(_, v)| v),
             );
 

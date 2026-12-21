@@ -298,7 +298,7 @@ jobs:
             echo "FAIL: only $scanned manifests were scanned; the repository carries more than four, so the discovery step broke and this gate looks at nothing." >&2
             exit 1
           fi
-          echo "cargo machete: $scanned manifest tarandi."
+          echo "cargo machete: $scanned manifests scanned."
           exit "$fail"
 
       # Promoted from report to gate. `cargo shear` is a second opinion on the

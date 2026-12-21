@@ -935,7 +935,7 @@ mod tests {
         // Filled up to the ceiling. Every registration must succeed: a gate that
         // refused before the ceiling was full would block legitimate use.
         for id in 0..MAX_REGISTERED_DOMAINS {
-            let id = u32::try_from(id).expect("tavan u32'ye sigar");
+            let id = u32::try_from(id).expect("the ceiling fits in u32");
             registry
                 .register(default_domain(id, ConsensusKind::PoS, 1338, "pos", 0))
                 .expect("every registration up to the ceiling must be accepted");
@@ -961,8 +961,8 @@ mod tests {
         );
 
         // A request with an already registered id is refused for duplication,
-        // not for the ceiling: because it adds no new leaf
-        // tavanla ilgisi yok.
+        // not for the ceiling: it adds no new leaf, so the ceiling has
+        // nothing to do with it.
         let dup = registry
             .register(default_domain(0, ConsensusKind::PoS, 1338, "pos", 0))
             .expect_err("a duplicate registration must be refused");
@@ -988,12 +988,12 @@ mod tests {
         let other = [8u8; 32];
 
         // The list starts empty: the fail-closed default is preserved.
-        let domain = registry.get(5).expect("alan");
+        let domain = registry.get(5).expect("domain");
         assert!(domain.zk_program_allowlist.is_empty());
 
-        registry.allow_zk_program(5, program).expect("ekleme");
+        registry.allow_zk_program(5, program).expect("admission");
         assert_eq!(
-            registry.get(5).expect("alan").zk_program_allowlist,
+            registry.get(5).expect("domain").zk_program_allowlist,
             vec![program]
         );
 
@@ -1002,17 +1002,17 @@ mod tests {
         assert!(registry.allow_zk_program(5, program).is_err());
 
         // Revocation works and removes only the target.
-        registry.allow_zk_program(5, other).expect("ikinci ekleme");
-        registry.revoke_zk_program(5, &program).expect("geri cekme");
+        registry.allow_zk_program(5, other).expect("second");
+        registry.revoke_zk_program(5, &program).expect("withdrawal");
         assert_eq!(
-            registry.get(5).expect("alan").zk_program_allowlist,
+            registry.get(5).expect("domain").zk_program_allowlist,
             vec![other],
             "only the targeted program must be removed"
         );
 
-        // Revoking something not in the list is an error: a failed revocation
-        // reads as success, the program is still accepted while appearing removed
-        // sanilir.
+        // Revoking something not in the list is an error: otherwise a failed
+        // revocation reads as success, and the program is still accepted while it
+        // is believed removed.
         assert!(registry.revoke_zk_program(5, &program).is_err());
 
         // An unknown domain is refused on both paths.

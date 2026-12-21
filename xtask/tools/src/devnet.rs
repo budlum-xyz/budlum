@@ -68,10 +68,10 @@ pub fn prepare(root: &Path) -> Result<String, String> {
             let target = data.join(name);
             if target.is_dir() {
                 std::fs::remove_dir_all(&target)
-                    .map_err(|e| format!("{} silinemedi: {e}", target.display()))?;
+                    .map_err(|e| format!("{} could not be removed: {e}", target.display()))?;
             } else if target.is_file() {
                 std::fs::remove_file(&target)
-                    .map_err(|e| format!("{} silinemedi: {e}", target.display()))?;
+                    .map_err(|e| format!("{} could not be removed: {e}", target.display()))?;
             }
         }
     }
@@ -89,11 +89,11 @@ pub fn prepare(root: &Path) -> Result<String, String> {
     let back = std::fs::read_to_string(&validators)
         .map_err(|e| format!("{} could not be read: {e}", validators.display()))?;
     if !back.contains("validators") || !back.trim_end().ends_with('}') {
-        return Err(format!("{} bozuk yazildi", validators.display()));
+        return Err(format!("{} was not written intact", validators.display()));
     }
 
     let specs = node_specs(root);
-    let mut out = vec![format!("devnet hazir: {}", data.display())];
+    let mut out = vec![format!("devnet ready: {}", data.display())];
     out.push(String::new());
     for s in &specs {
         out.push(format!("{}:", s.label));
@@ -204,9 +204,9 @@ mod tests {
     fn a_clean_tree_is_prepared() {
         let tmp = std::env::temp_dir().join("budlum-devnet-clean");
         let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).expect("dizin");
+        std::fs::create_dir_all(&tmp).expect("directory");
         let msg = prepare(&tmp).expect("a clean tree must be prepared");
-        assert!(msg.contains("devnet hazir"), "{msg}");
+        assert!(msg.contains("devnet ready"), "{msg}");
         assert!(tmp.join("data").join("validators.json").is_file());
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -215,8 +215,8 @@ mod tests {
     fn the_observer_dials_the_validator() {
         let specs = node_specs(Path::new("/repo"));
         assert_eq!(specs.len(), 2);
-        assert!(specs[0].dial.is_none(), "validator kimseyi aramaz");
-        let dial = specs[1].dial.as_deref().expect("gozlemci aramali");
+        assert!(specs[0].dial.is_none(), "the validator dials nobody");
+        let dial = specs[1].dial.as_deref().expect("the observer must dial");
         assert!(dial.contains("4001"), "to node 1's port: {dial}");
         assert_eq!(specs[1].port, 4002, "two nodes cannot share the same port");
     }
@@ -231,7 +231,7 @@ mod tests {
             "--consensus poa",
             "--validators-file",
         ] {
-            assert!(line.contains(flag), "{flag} eksik: {line}");
+            assert!(line.contains(flag), "{flag} missing: {line}");
         }
     }
 

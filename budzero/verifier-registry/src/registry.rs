@@ -1198,7 +1198,7 @@ mod tests {
             SlashingCondition::DoubleSign,
             FIXED_POINT_SCALE,
         )
-        .expect("ilk kesme");
+        .expect("the first slash");
 
         assert!(!reg.is_active(&a, roles::RELAYER));
         assert!(

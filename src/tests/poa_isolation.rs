@@ -174,7 +174,7 @@ mod poa_isolation_tests {
             .unwrap();
         poa_reg.approve(POA_DOMAIN, admin, poa_addr).unwrap();
 
-        // Permissionless'a validator ekle
+        // Add a validator to the permissionless side
         perm_state.add_balance(&perm_addr, 10_000);
         perm_state.add_validator(perm_addr, 5_000);
 
@@ -184,7 +184,7 @@ mod poa_isolation_tests {
             "PoA member must NOT be in permissionless registry"
         );
 
-        // Permissionless validator PoA'da yok
+        // The permissionless validator is not in PoA
         assert!(
             !poa_reg.is_authorized(POA_DOMAIN, &perm_addr),
             "Permissionless validator must NOT be in PoA registry"
@@ -218,7 +218,7 @@ mod poa_isolation_tests {
 
         poa_reg.add_admin(POA_DOMAIN, admin);
 
-        // Admin PoA'da yetkili
+        // The admin is authorized in PoA
         assert!(poa_reg.is_admin(POA_DOMAIN, &admin));
 
         // But it is an ordinary account in the permissionless registry
@@ -449,9 +449,9 @@ mod poa_compliance_gate {
         bc.validate_sovereign_audit_export(&bundle)
             .expect("with no freeze the packet must pass");
 
-        // Operator dondurulur.
+        // The operator is frozen.
         bc.freeze_poa_account(11, operator, operator, [8u8; 32])
-            .expect("yetkili dondurma");
+            .expect("an authorized freeze");
 
         let err = bc
             .validate_sovereign_audit_export(&bundle)

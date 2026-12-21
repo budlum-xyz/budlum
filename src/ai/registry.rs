@@ -1326,7 +1326,7 @@ impl AiRegistry {
 
     /// Returns why a request fits under no authorized operator's ceiling.
     ///
-    /// `effort.rs` Kural 2: "a request above every declared ceiling must fail
+    /// `effort.rs` Rule 2: "a request above every declared ceiling must fail
     /// closed rather than be silently downgraded to a cheaper answer."
     /// `None` = serviceable.
     #[must_use]

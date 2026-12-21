@@ -70,9 +70,9 @@ mod tests {
         );
     }
 
-    /// Canary: `calculate_seed` deterministic + non-zero verir.
-    /// Poison path (Err→fallback hash) kodda mevcut; bu test temel
-    /// It verifies determinism. The poison itself is a separate integration
+    /// Canary: `calculate_seed` returns a deterministic, non-zero seed.
+    /// The poison path (Err→fallback hash) is in the code; this test verifies
+    /// basic determinism. The poison itself is a separate integration
     /// test.
     #[test]
     fn pos_seed_is_deterministic_and_nonzero() {

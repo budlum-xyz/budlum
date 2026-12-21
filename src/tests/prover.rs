@@ -785,7 +785,7 @@ fn a_final_root_that_is_not_the_proven_write_digest_is_refused() {
 /// Spending exactly at the ceiling is accepted: the bound was not exceeded.
 ///
 /// Writing `>=` instead of `>` would refuse an honest program that spends exactly what it
-/// reddederdi.
+/// declared.
 #[test]
 fn spending_exactly_the_declared_limit_is_allowed() {
     let mut bc = fresh_chain();

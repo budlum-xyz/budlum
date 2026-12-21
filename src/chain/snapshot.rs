@@ -2212,7 +2212,7 @@ mod tests {
 
     #[test]
     fn test_gap2_schema4_digest_includes_bns_field() {
-        // Pin: schema-4 digest bns_registry'yi kapsar. None vs Some(default)
+        // Pin: the schema-4 digest covers bns_registry. None vs Some(default):
         // A different tag (0 vs 1) -> a different digest (forgery surface closed).
         let account_state = AccountState::new();
         let mut s1 = StateSnapshotV2::from_state(
@@ -2829,8 +2829,8 @@ mod tests {
         serde_json::to_vec(&value).unwrap()
     }
 
-    /// all keys of the schema-3 and schema-4 change (stored in the blob as `hub`
-    /// serilestirilen `budlumxyz` dahil).
+    /// All keys of the schema-3 and schema-4 change (including `budlumxyz`,
+    /// which is serialised into the blob as `hub`).
     const SCHEMA3_AND_4_KEYS: &[&str] = &[
         "tokenomics",
         "tokenomics_burn",
@@ -2872,7 +2872,6 @@ mod tests {
     /// The derived set (`poa_admitted`) is NOT HERE and must not be: it is recomputed from the records
     /// at every block close. Had it been written to the snapshot, a hand-edited
     /// snapshot could carry an admission set its own records do not support.
-    /// kumesi tasiyabilirdi.
     const POA_ADMISSION_KEYS: &[&str] = &["poa_onboarding"];
 
     /// The schema-5 bump: the identity registry. Inside the digest from
@@ -3029,7 +3028,7 @@ mod tests {
             "message_root",
             "settlement_root",
             "global_header_summary",
-            // schema-3 dalgasi
+            // the schema-3 wave
             "tokenomics",
             "tokenomics_burn",
             "registry",
@@ -3047,7 +3046,7 @@ mod tests {
             "external_roots",
             "external_bond_escrow",
             "proof_market",
-            // schema-4 dalgasi
+            // the schema-4 wave
             "manifest_signer",
             "manifest_signature",
             "trust_policy",
@@ -3312,7 +3311,7 @@ mod tests {
             restored.settlement.is_none(),
             "the schema-10 settlement registries were fabricated from a blob that never carried them"
         );
-        // v2 + v3 alanlarinin tumu verisiyle tasindi.
+        // Every v2 and v3 field is carried over with its data.
         let mut preserved = SCHEMA2_FIELDS.to_vec();
         preserved.extend([
             "tokenomics",
@@ -3334,7 +3333,7 @@ mod tests {
             "proof_market",
         ]);
         assert_fields_preserved(&full, &restored, &preserved);
-        // v4 dalgasi default'a doner.
+        // The v4 wave falls back to its defaults.
         assert!(restored.manifest_signer.is_none());
         assert!(restored.manifest_signature.is_none());
         assert_eq!(restored.trust_policy, SnapshotTrustPolicy::AllowUnsigned);

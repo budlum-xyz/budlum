@@ -243,7 +243,7 @@ impl<'a> Lowerer<'a> {
         })
     }
 
-    // ── Deyim lowering ────────────────────────────────────────────────────
+    // ── Statement lowering ────────────────────────────────────────────────────
 
     fn lower_stmt(&mut self, stmt: &Stmt, ctx: &mut FnCtx) -> Result<(), LoweringError> {
         // Emitting into a terminated block.
@@ -1116,7 +1116,7 @@ mod tests {
         assert!(has_assert, "Assert instruction missing");
     }
 
-    // ── 8. Deterministik IR dump ──────────────────────────────────────────
+    // ── 8. Deterministic IR dump ──────────────────────────────────────────
     #[test]
     fn test_deterministic_dump() {
         let src = "contract T { pub fn main() -> u64 { let a = 1; return a; } }";
@@ -1151,7 +1151,7 @@ mod tests {
         );
     }
 
-    // ── 10. emit deyimi ──────────────────────────────────────────────────
+    // ── 10. emit statement ──────────────────────────────────────────────────
     #[test]
     fn test_emit_lowering() {
         let prog = lower_source("contract T { pub fn main() { let x = 42; emit Transfer(x); } }")

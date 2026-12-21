@@ -22,14 +22,14 @@
 //!
 //! Measuring at run time means running both sides, that is producing and verifying a full
 //! proof; that is already the job of the tests and it is expensive. The question here is
-//! narrower: **do the two lists have the same shape?** That question can be answered in the source and
-//! saniyeler surer.
+//! narrower: **do the two lists have the same shape?** That question can be answered in the source, and
+//! that takes seconds.
 //!
-//! # Ne yakalamaz
+//! # What it does not catch
 //!
 //! It does not check the correctness of the absorbed **value** - if both sides absorb the wrong
-//! thing in the same order the gate stays silent. What it catches is divergence, and divergence is this family's
-//! a known entry point.
+//! thing in the same order the gate stays silent. What it catches is divergence, and divergence is a
+//! known entry point for this family of bugs.
 
 use std::path::Path;
 

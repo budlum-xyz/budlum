@@ -430,8 +430,8 @@ fn main() -> ExitCode {
         eprintln!("FAIL(harness): sampling order contract broken: {reason}");
         return ExitCode::from(2);
     }
-    if let Some(neden) = welch_sentinel_self_check() {
-        eprintln!("FAIL(harness): welch_t sentinel contract broken: {neden}");
+    if let Some(reason) = welch_sentinel_self_check() {
+        eprintln!("FAIL(harness): welch_t sentinel contract broken: {reason}");
         return ExitCode::from(2);
     }
     // One batch has no variance to compare (`variance` divides by len - 1),

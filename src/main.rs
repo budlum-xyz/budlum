@@ -1628,8 +1628,8 @@ async fn async_main() {
             eprintln!("Set p2p.bootnodes in config/mainnet.toml or pass --bootstrap.");
             std::process::exit(1);
         }
-        // Genesis placeholder reddiyle (cli/commands.rs Rule 4)
-        // Symmetrically fail-closed: a peer carrying a dummy or placeholder
+        // Like the genesis placeholder refusal (cli/commands.rs Rule 4),
+        // symmetrically fail-closed: a peer carrying a dummy or placeholder
         // marker is NOT dialled on mainnet. It passes once the ceremony writes
         // the real multiaddrs.
         if let Some(bad) = budlum_core::core::chain_config::first_placeholder_peer(&bootstraps) {

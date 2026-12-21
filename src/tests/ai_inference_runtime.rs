@@ -718,7 +718,7 @@ fn tavan_ilan_edilmeden_varsayilan_baseline() {
 }
 
 #[test]
-fn stakesiz_operator_tavan_ilan_edemez() {
+fn an_operator_without_stake_cannot_declare_a_ceiling() {
     use crate::ai::registry::AiRegistry;
     use crate::ai_inference::effort::EffortTier;
 

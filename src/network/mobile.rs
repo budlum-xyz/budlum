@@ -422,7 +422,7 @@ impl ChallengePolicy {
 pub struct NatTraversalStatus {
     /// Is a relay server in use?
     pub using_relay: bool,
-    /// Relay sunucusu adresi.
+    /// The relay server address.
     pub relay_address: Option<String>,
     /// Was the NAT type detected via the STUN server?
     pub nat_detected: bool,
@@ -691,7 +691,7 @@ mod tests {
         // A fresh profile is charging, so it starts on the Full policy.
         assert_eq!(profile.challenge_policy.max_challenges_per_epoch, 100);
 
-        // Pil kritik
+        // Battery critical
         profile.update_battery(5, false, 15).unwrap();
         assert_eq!(profile.challenge_policy.max_challenges_per_epoch, 0);
         assert!(!profile.can_accept_tasks());

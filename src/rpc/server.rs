@@ -10453,7 +10453,7 @@ mod tests {
     #[test]
     fn unlisted_origin_is_denied_and_gets_no_headers() {
         let config = cors_config(&["https://budlum-explorer.example"]);
-        let req = request_from_origin("https://saldirgan.example");
+        let req = request_from_origin("https://attacker.example");
         let outcome = cors_outcome(&config, &req);
         assert_eq!(outcome, CorsOutcome::Deny);
         assert!(!matches!(outcome, CorsOutcome::Allow(_)));
@@ -10472,7 +10472,7 @@ mod tests {
     #[test]
     fn cors_wildcard_does_not_reflect_headers() {
         let config = cors_config(&["*"]);
-        let req = request_from_origin("https://saldirgan.example");
+        let req = request_from_origin("https://attacker.example");
         assert_eq!(cors_outcome(&config, &req), CorsOutcome::Allow("*".into()));
         // A named origin next to `*` still gets its own name back.
         let config = cors_config(&["*", "https://budlum-explorer.example"]);

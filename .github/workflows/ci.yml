@@ -1292,7 +1292,7 @@ jobs:
             cargo check --manifest-path mobile/ffi/Cargo.toml --locked --lib --target "$target"
           done
 
-  # ============================ Budlum Explorer (web3 tarayici cekirdegi) ============================
+  # ============================ Budlum Explorer (web3 browser core) ============================
   budlum-explorer:
     # Not on a dependency-bot pull request. A bot PR changes a version string
     # and its own diff cannot be reviewed as consensus code; making it pay for

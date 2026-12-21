@@ -94,9 +94,9 @@ impl BootstrapDomainConfig {
                 poa_authorities: vec![],
                 bft_validators: vec![],
             },
-            // PoA domain: placeholder authority adresleri (politika:
-            // Start with a placeholder; the launch ceremony turns these into
-            // real addresses.
+            // PoA domain: placeholder authority addresses (policy:
+            // start with a placeholder; the launch ceremony turns these into
+            // real addresses).
             Self {
                 id: 4,
                 kind: "poa".to_string(),
@@ -291,8 +291,8 @@ pub struct GenesisConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub work_lane: Vec<GenesisWorkMember>,
 
-    /// Bootstrap domain listesi. Her domain genesis'te otomatik
-    /// Registered when storage is empty, which means a new chain. The four
+    /// The bootstrap domain list. Every domain on it is registered
+    /// automatically at genesis, when storage is empty, which means a new chain. The four
     /// domains `PoW`, `PoS`, BFT and `PoA` are the mainnet default. The default is
     /// empty, for devnet and testnet backward compatibility.
     #[serde(default)]

@@ -17,7 +17,7 @@
 //!
 //! Running it:
 //!   Cargo bench --bench domain_throughput
-//!   Cargo bench --bench domain_throughput -- "tx_execute"  (tek grup)
+//!   Cargo bench --bench domain_throughput -- "tx_execute"  (one group)
 //!   Cargo bench --bench domain_throughput -- --save-baseline main (baseline)
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
