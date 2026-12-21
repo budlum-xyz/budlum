@@ -528,6 +528,21 @@ fn refusal_is_benign_fork_or_lag(error: &str) -> bool {
     .any(|refusal| error.contains(refusal))
 }
 
+/// Block refusals whose verdict comes from this node's own clock: a leader
+/// round the parent stamp has not reached yet by this clock, or a stamp
+/// ahead of it. Both change as the clock moves, and the block is fetched
+/// again on sync, so they say nothing about the sender. Scored as invalid
+/// blocks they let a node whose clock lags ban the honest producers it needs
+/// to catch up from; they demote instead, like a fork race.
+fn refusal_depends_on_local_clock(error: &str) -> bool {
+    [
+        "claimed before it elapsed",
+        "Block timestamp too far in the future",
+    ]
+    .iter()
+    .any(|refusal| error.contains(refusal))
+}
+
 /// The gossip topics of the aggregation layer: objects on their way to the
 /// aggregators and the frames the aggregators publish. A node joins them
 /// when it runs the aggregation side of its chain.
@@ -5771,6 +5786,7 @@ impl Node {
                                                     // banning verdict.
                                                     let unjoined = e.contains("Previous hash mismatch")
                                                         || e.contains("Block height discontinuity")
+                                                        || refusal_depends_on_local_clock(&e)
                                                         || block.index <= self.chain.get_height().await;
                                                     warn!(
                                                         peer = %peer_id,
@@ -7601,7 +7617,7 @@ impl Node {
                                                                                         fork_retry = true;
                                                                                     } else {
                                                                                         non_fork_refusal = true;
-                                                                                        {
+                                                                                        if !refusal_depends_on_local_clock(&e) {
                                                                                             let mut pm = self.peer_manager_lock();
                                                                                             pm.report_invalid_block(&peer);
                                                                                         }
@@ -7704,7 +7720,7 @@ impl Node {
                                                                                     fork_retry = true;
                                                                                 } else {
                                                                                     non_fork_refusal = true;
-                                                                                    {
+                                                                                    if !refusal_depends_on_local_clock(&e) {
                                                                                         let mut pm = self.peer_manager_lock();
                                                                                         pm.report_invalid_block(&peer);
                                                                                     }
@@ -10298,6 +10314,27 @@ mod finality_publish_tests {
         .expect("gossipsub config");
         gs.with_peer_score(score_params, gossipsub::PeerScoreThresholds::default())
             .expect("budlum topic score params must satisfy PeerScoreParams::validate");
+    }
+
+    /// A refusal this node's clock decides does not score the sender as a
+    /// producer of invalid blocks; a refusal of the block itself still does.
+    #[test]
+    fn a_refusal_decided_by_this_nodes_clock_does_not_ban_the_sender() {
+        for clock in [
+            "PoS leader round 2 claimed before it elapsed: only round 1 has been reached since the parent",
+            "PoA leader round 1 claimed before it elapsed: only round 0 has been reached since the parent",
+            "Block timestamp too far in the future. Now: 1, Block: 20000, Max drift: 15000 ms",
+        ] {
+            assert!(super::refusal_depends_on_local_clock(clock), "{clock}");
+        }
+        for invalid in [
+            "PoS leader round 2 claimed too early: block timestamp 5 < floor 9",
+            "Block timestamp not monotonic. Prev: 9, Current: 5",
+            "Block produced too fast. Min interval: 3000 ms, Got: 10 ms",
+            "Invalid block signature",
+        ] {
+            assert!(!super::refusal_depends_on_local_clock(invalid), "{invalid}");
+        }
     }
 
     #[test]
