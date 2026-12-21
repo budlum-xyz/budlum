@@ -23,7 +23,11 @@
 //!    checkpoints is stale;
 //! 6. a stake-quorum or authority domain whose signer set cannot be derived
 //!    (no signer, or no weight) has no group of its own: it falls into the
-//!    local lanes' group and adds nothing, so it is not counted.
+//!    local lanes' group and adds nothing, so it is not counted;
+//! 7. only a domain the hub's genesis seeded echoes
+//!    ([`crate::settlement::hub_echo::is_genesis_echo_domain`]): a domain any
+//!    account registers in a block chooses its own signers or difficulty, so
+//!    its echo would buy a grade rather than earn it.
 //!
 //! The echo window's root is the header's `echo_root`.
 

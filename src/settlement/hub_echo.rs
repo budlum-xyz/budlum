@@ -96,6 +96,23 @@ fn confirmations(proof: &FinalityProof) -> u64 {
     }
 }
 
+/// Whether domain `id` may raise a checkpoint's grade with its echo.
+///
+/// The grade is what a high-value exit waits for (`final_dual_family`), so
+/// the domains behind it have to be ones nobody can create for the price of
+/// a registration. Any account registers a domain in a block for the
+/// operator bond, picks its own signer keys (a fresh set intersects no lane
+/// and no counted domain, so it would be an independence group of its own)
+/// or, for a work domain, its own difficulty floor. An echo from such a
+/// domain would buy the grade instead of earning it. The echo domains are
+/// therefore the ones the hub's genesis seeds: the canonical ids, which a
+/// block never registers (`RegisterDomain` refuses them) and the launch
+/// genesis fills with its `PoW`, BFT and `PoA` echo domains.
+#[must_use]
+pub const fn is_genesis_echo_domain(id: u32) -> bool {
+    crate::core::transaction::ExternalChain::from_domain_id(id).is_some()
+}
+
 /// The echo domain record of `domain` as the eligibility rules read it. A
 /// domain of the hub's own kind runs the hub's engine (the in-tree PoS
 /// domain shares it) and is never an echo domain.
@@ -126,6 +143,12 @@ pub fn record_commitment_echo(
     };
     if !domain.is_active() {
         return EchoOutcome::NotCounted("the domain is not active".into());
+    }
+    if !is_genesis_echo_domain(domain.id) {
+        return EchoOutcome::NotCounted(
+            "only a domain the hub's genesis seeded echoes; a domain registered in a block does not"
+                .into(),
+        );
     }
     let Some(opening) = commitment.echo_opening.as_ref() else {
         return EchoOutcome::NotCounted("the echo carries no opening".into());
@@ -458,7 +481,8 @@ mod tests {
     use crate::domain::VerifiedDomainCommitment;
 
     const DEV: u64 = 45_262;
-    const DOMAIN: u32 = 9;
+    /// A genesis-seeded id: the launch genesis puts its work echo domain at 1.
+    const DOMAIN: u32 = 1;
 
     fn echo() -> HubEcho {
         HubEcho {
@@ -615,6 +639,52 @@ mod tests {
             state.settlement.ldf.echo_root(),
             crate::consensus::ldf::LdfState::default().echo_root()
         );
+    }
+
+    #[test]
+    fn a_domain_registered_in_a_block_cannot_buy_the_grade_with_its_echo() {
+        // The same deep work echo, once from the genesis-seeded domain and
+        // once from an otherwise identical domain at an id any account can
+        // register in a block.
+        let (mut state, domain) = hub();
+        let mut bought = domain.clone();
+        bought.id = 9;
+        state.settlement.domains.register(bought.clone()).unwrap();
+        let built = mined(&bought, Some(echo()), 7);
+        let outcome = record_commitment_echo(&mut state, DEV, &built.commitment, &built.proof);
+        assert!(
+            matches!(&outcome, EchoOutcome::NotCounted(why) if why.contains("genesis")),
+            "{outcome:?}"
+        );
+        assert!(state.settlement.ldf.co_finality(10).is_none_or(|record| {
+            record.grade != FinalityGrade::DualFamily && record.grade != FinalityGrade::Triple
+        }));
+        assert_eq!(
+            state.settlement.ldf.echo_root(),
+            crate::consensus::ldf::LdfState::default().echo_root()
+        );
+        // The genesis-seeded domain's echo still counts.
+        let seeded = mined(&domain, Some(echo()), 7);
+        let outcome = record_commitment_echo(&mut state, DEV, &seeded.commitment, &seeded.proof);
+        assert!(matches!(outcome, EchoOutcome::Recorded(_)), "{outcome:?}");
+        assert_eq!(
+            state.settlement.ldf.co_finality(10).unwrap().grade,
+            FinalityGrade::DualFamily
+        );
+    }
+
+    #[test]
+    fn the_echo_domains_are_the_ids_only_genesis_seeds() {
+        for id in 1..=7 {
+            assert!(is_genesis_echo_domain(id), "{id}");
+        }
+        for id in [0, 8, 9, 4_096, u32::MAX] {
+            assert!(!is_genesis_echo_domain(id), "{id}");
+        }
+        // Every launch echo domain of the shipped topology is one of them.
+        for domain in crate::chain::genesis::BootstrapDomainConfig::mainnet_defaults() {
+            assert!(is_genesis_echo_domain(domain.id), "{}", domain.id);
+        }
     }
 
     #[test]

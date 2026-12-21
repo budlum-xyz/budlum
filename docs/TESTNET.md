@@ -95,8 +95,10 @@ and the indexer speak plain HTTP on loopback. The explorer API contract is
    transaction `in_block` (lane A proposed, lane B locked; `provisional` when
    the block was accepted without a lock), then `final` (both lanes signed the
    checkpoint). After that its `grade` rises as echo domains confirm it:
-   `dual`, `dual_family`, `triple`, `triple_family`. Value is settled at
-   `final`.
+   `dual`, `dual_family`, `triple`, `triple_family`. The echo domains are the
+   ones the genesis seeds (ids 1 to 7, which no block can register); a domain
+   registered later may carry an echo in its blocks, but its echo does not
+   raise a grade. Value is settled at `final`.
 5. **Add a device.** `bud wallet device add` registers this device's own hash
    signature key in your account policy. Each device keeps its own counter.
 6. **Store content.** `bud storage put --key-file ./secrets/wallet.json <file>`

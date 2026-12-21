@@ -988,6 +988,17 @@ impl GenesisConfig {
         if !self.bootstrap_domains.iter().any(|d| d.kind == "pow") {
             return Err(format!("{network} genesis requires a PoW echo domain"));
         }
+        // Only a genesis-seeded id echoes (`is_genesis_echo_domain`): an echo
+        // domain at any other id would never raise a grade.
+        if let Some(domain) = self.bootstrap_domains.iter().find(|d| {
+            matches!(d.kind.as_str(), "pow" | "bft" | "poa")
+                && !crate::settlement::hub_echo::is_genesis_echo_domain(d.id)
+        }) {
+            return Err(format!(
+                "{network} echo domain {} ({}) is not at an id only genesis seeds (1 to 7)",
+                domain.id, domain.kind
+            ));
+        }
         let unique = |set: &[String], what: &str, id: u32| -> Result<usize, String> {
             let mut seen = std::collections::BTreeSet::new();
             for entry in set {
@@ -1768,6 +1779,35 @@ mod tests {
                     address(0x93).to_hex(),
                 ];
             }
+        }
+    }
+
+    #[test]
+    fn a_launch_echo_domain_must_sit_at_an_id_only_genesis_seeds() {
+        let mut config = mainnet_genesis();
+        for domain in &mut config.bootstrap_domains {
+            match domain.kind.as_str() {
+                "poa" => {
+                    domain.poa_authorities = (0x91..0x95).map(|b| address(b).to_hex()).collect();
+                }
+                "bft" => {
+                    domain.bft_validators = (0xA1..0xA5).map(|b| address(b).to_hex()).collect();
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(config.validate_launch_domains(Network::Testnet), Ok(()));
+        for kind in ["pow", "bft", "poa"] {
+            let mut moved = config.clone();
+            for domain in &mut moved.bootstrap_domains {
+                if domain.kind == kind {
+                    domain.id = 9;
+                }
+            }
+            let refusal = moved
+                .validate_launch_domains(Network::Testnet)
+                .expect_err("an echo domain off the genesis ids is refused");
+            assert!(refusal.contains("only genesis seeds"), "{kind}: {refusal}");
         }
     }
 
