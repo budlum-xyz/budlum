@@ -275,7 +275,7 @@ jobs:
         run: python3 .github/scripts/install_protoc.py
       # The version was unpinned: `cargo install cargo-hack --locked` built the
       # then-latest version from source on every run, which is both slow and irreproducible.
-      # sha256 indirilip hesaplandi.
+      # The sha256 below was computed over the downloaded release archive.
       - name: Install cargo-hack (version + sha256 pinned)
         run: |
           set -euo pipefail

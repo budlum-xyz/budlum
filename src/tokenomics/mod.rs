@@ -183,7 +183,7 @@ pub struct TokenomicsParams {
     /// Earn only flat transaction fees minus metabolic burn.
     pub block_reward: u64,
 
-    // Stake Yield (Pasif Getiri)
+    // Stake yield (passive income)
     // Removed hardcoded parameters in `advance_epoch` and brought them here for config-based governance.
     pub slot_duration_secs: u64,
     pub epoch_length_slots: u64,

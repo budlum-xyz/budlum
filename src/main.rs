@@ -2345,7 +2345,7 @@ async fn async_main() {
             let interval_ms = network_params
                 .slot_ms
                 .max(u64::try_from(budlum_core::consensus::MIN_BLOCK_INTERVAL_MS).unwrap_or(1_000));
-            tracing::info!("Daemon block producer aktif: {producer}");
+            tracing::info!("Daemon block producer active: {producer}");
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(std::time::Duration::from_millis(interval_ms));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
