@@ -7779,10 +7779,14 @@ impl BudlumApiServer for RpcServer {
             None
         };
 
+        let app_name = name.clone();
         let tx = crate::core::transaction::Transaction {
             from: dev_addr,
             to: Address::zero(),
-            amount: 0,
+            // The registration fee rides in the header amount: the executor
+            // refuses a registration whose amount is below it, so a template
+            // carrying zero could never be admitted.
+            amount: crate::budlumxyz::BUDLUMXYZ_REGISTER_MIN_FEE,
             fee: 500,
             max_fee: 500,
             priority_fee: 0,
@@ -7812,7 +7816,7 @@ impl BudlumApiServer for RpcServer {
 
         Ok(serde_json::json!({
             "developer": developer,
-            "name": tx.from.to_hex(),
+            "name": app_name,
             "tx_template": tx,
         }))
     }
