@@ -59,7 +59,7 @@ fn move_delegation_and_unbonding_forbid_leaving_dust_below_min_delegation_amount
     // Moving `floor` units out of `floor + 1` would leave a 1-atom dust position on v1:
     // MUST fail closed without mutating v1 or v2!
     let move_err = reg
-        .move_delegation(delegator, v1, v2, floor)
+        .move_delegation(delegator, v1, v2, floor, 1)
         .expect_err("move_delegation must not leave dust remainder below min_delegation_amount");
     assert!(
         move_err.contains("minimum") || move_err.contains("dust") || move_err.contains("at least"),

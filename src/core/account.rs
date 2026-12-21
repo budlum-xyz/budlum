@@ -1640,7 +1640,7 @@ impl AccountState {
         // The registry mutation runs after every check that can refuse, so a
         // refused redelegation leaves no half-moved position behind.
         self.registry
-            .move_delegation(*delegator, *from, *to, amount)?;
+            .move_delegation(*delegator, *from, *to, amount, self.epoch_index)?;
         // Trim the source validator's snapshotted governance vote weight on open
         // proposals down to its remaining aggregate stake, so redelegated stake
         // cannot stay counted on the source validator while also leaving it.
@@ -3625,8 +3625,46 @@ impl AccountState {
             reason,
             validator.jail_until
         );
+        // Stake moved off this validator inside its window is still this
+        // validator's to answer for.
+        penalty = penalty.saturating_add(self.slash_redelegated_stake(address, slash_ratio_fixed));
 
         Some(penalty)
+    }
+
+    /// Follow the stake redelegated away from a slashed `address` while the
+    /// move is inside its window. The registry cuts each move at its
+    /// destination; the part it cut from an active position leaves that
+    /// validator's bond here as well, with the registry mirror and the weight
+    /// of any open vote the destination cast. Returns everything the moves
+    /// lost, the part taken from exits included.
+    fn slash_redelegated_stake(&mut self, address: &Address, slash_ratio_fixed: u64) -> u64 {
+        let exits_before = self.registry.total_delegation_unbonding_supply();
+        let cuts = self
+            .registry
+            .slash_redelegations(address, slash_ratio_fixed, self.epoch_index);
+        let exits_cut =
+            exits_before.saturating_sub(self.registry.total_delegation_unbonding_supply());
+        let mut total = u64::try_from(exits_cut).unwrap_or(u64::MAX);
+        for (destination, cut) in cuts {
+            total = total.saturating_add(cut);
+            let Some(validator) = self.validators.get_mut(&destination) else {
+                continue;
+            };
+            validator.stake = validator.stake.saturating_sub(cut);
+            let remaining = validator.stake;
+            for proposal in &mut self.governance.proposals {
+                if proposal.status == crate::core::governance::ProposalStatus::Active {
+                    let snapshot = proposal.vote_weight_of(&destination);
+                    proposal.reduce_vote_weight(
+                        &destination,
+                        snapshot.saturating_sub(snapshot.min(remaining)),
+                    );
+                }
+            }
+            self.sync_validator_registration(&destination);
+        }
+        total
     }
 
     /// Apply a slashing report to the registry and, for the validator role,
@@ -3755,6 +3793,7 @@ impl AccountState {
                 );
                 self.registry
                     .slash_delegation_unbonding(&report.offender, ratio);
+                self.slash_redelegated_stake(&report.offender, ratio);
                 // A vote already cast carries weight equal to the voter's
                 // stake, while the quorum denominator (`get_total_stake`)
                 // counts only eligible stake. This report just took the
@@ -4657,16 +4696,25 @@ impl AccountState {
                             crate::registry::permissionless::SlashingCondition::DoubleSign,
                             crate::core::chain_config::FIXED_POINT_SCALE,
                         );
+                        // `(validator, penalty, stake_before)`: the cut, then
+                        // the bond it was cut from. The two were passed the
+                        // other way round, which read as a ratio of at least
+                        // one and wiped every delegation position whatever
+                        // share of the bond the slash actually took.
                         self.registry.reduce_delegated_for_slash(
                             address,
-                            stake_before,
                             slashed_active,
+                            stake_before,
                         );
                         let _ = self.registry.slash_delegation_unbonding(
                             address,
                             crate::core::chain_config::FIXED_POINT_SCALE,
                         );
                     }
+                    self.slash_redelegated_stake(
+                        address,
+                        crate::core::chain_config::FIXED_POINT_SCALE,
+                    );
                     // Measure exact drop across validator stake, unbonding queue,
                     // and delegation records so burned supply is booked once.
                     self.record_destroyed_since(committed_before);
@@ -6998,6 +7046,41 @@ mod redelegation_and_claim_tests {
             .is_err());
         assert_eq!(state.get_validator(&addr(1)).unwrap().stake, 1_100);
         assert_eq!(state.get_validator(&addr(2)).unwrap().stake, 1_000);
+    }
+
+    /// The escape: a delegator sees its validator equivocate on gossip and
+    /// moves the stake away before the evidence lands. The slash still reaches
+    /// the moved stake at the destination, in the position and in the bond,
+    /// and the destroyed supply is booked once.
+    #[test]
+    fn a_redelegation_does_not_outrun_the_slash_of_the_validator_it_left() {
+        let mut state = AccountState::new();
+        state.add_validator(addr(1), 1_000);
+        state.add_validator(addr(2), 1_000);
+        state.add_balance(&addr(9), 1_000);
+        state
+            .delegate_to_validator(&addr(9), &addr(1), 400)
+            .unwrap();
+        state
+            .redelegate_to_validator(&addr(9), &addr(1), &addr(2), 400)
+            .unwrap();
+        assert_eq!(state.get_validator(&addr(1)).unwrap().stake, 1_000);
+        assert_eq!(state.get_validator(&addr(2)).unwrap().stake, 1_400);
+
+        let half = crate::core::chain_config::FIXED_POINT_SCALE / 2;
+        let committed_before = state.total_bud_committed();
+        assert_eq!(
+            state.slash_validator(&addr(1), half, "double sign"),
+            Some(700)
+        );
+
+        // Half the source bond, and half the 400 that left it.
+        assert_eq!(state.get_validator(&addr(1)).unwrap().stake, 500);
+        assert_eq!(state.registry.delegated_amount(addr(9), addr(2)), 200);
+        assert_eq!(state.get_validator(&addr(2)).unwrap().stake, 1_200);
+        assert_eq!(committed_before - state.total_bud_committed(), 700);
+        // The destination did nothing wrong: it stays as it was.
+        assert!(!state.get_validator(&addr(2)).unwrap().slashed);
     }
 
     #[test]
