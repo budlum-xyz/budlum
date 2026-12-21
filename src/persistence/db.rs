@@ -231,6 +231,16 @@ const BUD_SYMBOL_PREFIX: &[u8; 8] = b"BUD_SYM:";
 const BUD_SYMBOL_OBJECT_END: usize = BUD_SYMBOL_PREFIX.len() + 32;
 /// The length of a verified symbol key.
 const BUD_SYMBOL_KEY_LEN: usize = BUD_SYMBOL_OBJECT_END + 32 + 8 + 4;
+/// The key prefix of the held-symbol index: one row with an empty value per
+/// persisted symbol, under the same object, holder, segment and index as the
+/// symbol's own row. The custody duty asks every slot which symbols of its
+/// share a node keeps; reading that from the symbol rows loaded every stored
+/// symbol's bytes, so a holder of a large object re-read its whole share from
+/// disk each slot. The index answers from rows that carry no symbol bytes.
+const BUD_ESI_PREFIX: &[u8; 8] = b"BUD_ESI:";
+const _: () = assert!(BUD_ESI_PREFIX.len() == BUD_SYMBOL_PREFIX.len());
+/// Set once the held-symbol index covers every persisted symbol.
+const BUD_ESI_INDEX_MARKER: &[u8] = b"BUD_ESI_INDEX_V1";
 
 impl Storage {
     /// # Errors
@@ -242,6 +252,7 @@ impl Storage {
         let storage = Self { db };
         storage.apply_migrations()?;
         storage.recover_interrupted_commit()?;
+        storage.backfill_bud_esi_index()?;
         Ok(storage)
     }
 
@@ -2042,6 +2053,35 @@ impl Storage {
         key
     }
 
+    /// The held-symbol index row of a symbol key: the same key under
+    /// [`BUD_ESI_PREFIX`].
+    fn bud_esi_key(symbol_key: &[u8]) -> Vec<u8> {
+        let mut key = symbol_key.to_vec();
+        if let Some(tag) = key.get_mut(..BUD_ESI_PREFIX.len()) {
+            tag.copy_from_slice(BUD_ESI_PREFIX);
+        }
+        key
+    }
+
+    /// Build the held-symbol index once for a database written before it
+    /// existed, so a node that restarts on such a database still knows which
+    /// symbols it keeps. Runs one full pass over the symbol keys, then marks
+    /// the index complete; later opens skip it.
+    fn backfill_bud_esi_index(&self) -> std::io::Result<()> {
+        if self.db.get(BUD_ESI_INDEX_MARKER)?.is_some() {
+            return Ok(());
+        }
+        let mut batch = sled::Batch::default();
+        for row in self.db.scan_prefix(BUD_SYMBOL_PREFIX) {
+            let (key, _) = row?;
+            batch.insert(Self::bud_esi_key(&key), sled::IVec::default());
+        }
+        batch.insert(BUD_ESI_INDEX_MARKER, sled::IVec::default());
+        self.db.apply_batch(batch)?;
+        self.db.flush()?;
+        Ok(())
+    }
+
     /// Persist B.U.D. verified symbol items (`VerifiedSymbolItem`) atomically under
     /// `(object, holder, segment, esi)` for node-local retrieval across restarts.
     ///
@@ -2062,6 +2102,7 @@ impl Storage {
         for item in items {
             let key = Self::bud_symbol_key(object, holder, segment, item.symbol.esi);
             let encoded = encode(item)?;
+            batch.insert(Self::bud_esi_key(&key), sled::IVec::default());
             batch.insert(key.as_slice(), encoded);
         }
         self.db.apply_batch(batch)?;
@@ -2101,7 +2142,8 @@ impl Storage {
     }
 
     /// The ESIs of `first_esi ..= last_esi` stored for `(holder, object,
-    /// segment)`, read from the keys alone: no item is decoded or checked.
+    /// segment)`, read from the held-symbol index: no symbol row is read, so
+    /// no item is loaded, decoded or checked.
     /// For a node asking which symbols of its own share it keeps; anything
     /// served to a reader goes through [`Self::get_bud_verified_symbols`]
     /// and is verified again.
@@ -2120,8 +2162,8 @@ impl Storage {
         if last_esi < first_esi {
             return Ok(Vec::new());
         }
-        let start = Self::bud_symbol_key(object, holder, segment, first_esi);
-        let end = Self::bud_symbol_key(object, holder, segment, last_esi);
+        let start = Self::bud_esi_key(&Self::bud_symbol_key(object, holder, segment, first_esi));
+        let end = Self::bud_esi_key(&Self::bud_symbol_key(object, holder, segment, last_esi));
         let mut out = Vec::new();
         for row in self.db.range(start.as_slice()..=end.as_slice()) {
             let (key, _) = row?;
@@ -2151,6 +2193,7 @@ impl Storage {
         let mut deleted = 0usize;
         for row in self.db.scan_prefix(prefix) {
             let (key, _) = row?;
+            batch.remove(Self::bud_esi_key(&key));
             batch.remove(key);
             deleted = deleted.saturating_add(1);
         }
@@ -3559,6 +3602,66 @@ mod storage_decode_locks {
                 .unwrap()
                 .len(),
             4
+        );
+        held_symbols_are_read_from_an_index_that_carries_no_symbol_bytes(
+            reopened, path, &holder, &obj_a, &obj_b,
+        );
+    }
+
+    /// The custody duty reads which symbols a node keeps from the held-symbol
+    /// index, never from the symbol rows: a holder of a large object used to
+    /// re-read its whole share from disk on every slot. The index rows carry
+    /// no bytes, leave with their object, and a database written before the
+    /// index existed rebuilds it on open.
+    fn held_symbols_are_read_from_an_index_that_carries_no_symbol_bytes(
+        storage: super::Storage,
+        path: &str,
+        holder: &[u8; 32],
+        deleted: &[u8; 32],
+        kept: &[u8; 32],
+    ) {
+        assert!(storage
+            .bud_symbol_esis(holder, deleted, 0, 0, 3)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            storage.bud_symbol_esis(holder, kept, 0, 0, 3).unwrap(),
+            vec![0, 1, 2, 3]
+        );
+        let mut index_rows = 0;
+        for row in storage.db.scan_prefix(super::BUD_ESI_PREFIX) {
+            let (_, value) = row.unwrap();
+            assert!(value.is_empty(), "an index row carries no symbol bytes");
+            index_rows += 1;
+        }
+        assert_eq!(index_rows, 4, "only the kept object's symbols are indexed");
+
+        // The scan does not touch the symbol rows: with them gone, the index
+        // still answers.
+        for row in storage.db.scan_prefix(super::BUD_SYMBOL_PREFIX) {
+            let (key, value) = row.unwrap();
+            storage.db.insert(key, &value[..1]).unwrap();
+        }
+        assert_eq!(
+            storage.bud_symbol_esis(holder, kept, 0, 0, 3).unwrap(),
+            vec![0, 1, 2, 3]
+        );
+
+        // A database from before the index: no index rows and no marker.
+        for row in storage.db.scan_prefix(super::BUD_ESI_PREFIX) {
+            storage.db.remove(row.unwrap().0).unwrap();
+        }
+        storage.db.remove(super::BUD_ESI_INDEX_MARKER).unwrap();
+        storage.db.flush().unwrap();
+        assert!(storage
+            .bud_symbol_esis(holder, kept, 0, 0, 3)
+            .unwrap()
+            .is_empty());
+        drop(storage);
+        let rebuilt = super::Storage::new(path).expect("storage reopens");
+        assert_eq!(
+            rebuilt.bud_symbol_esis(holder, kept, 0, 0, 3).unwrap(),
+            vec![0, 1, 2, 3]
         );
     }
 }
