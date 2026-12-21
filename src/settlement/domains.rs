@@ -151,20 +151,29 @@ impl PartialEq for SettlementTx {
 
 impl Eq for SettlementTx {}
 
-/// Mainnet refuses a quorum proof that carries only classical signatures
-/// a `PoS` or BFT proof needs the ML-DSA QC of the same
-/// signers (`FinalityProof::PoSPq`, `FinalityProof::BftPq`), and a `PoA` proof
-/// needs composite authority signatures (`FinalityProof::PoAPq`).
-fn refuse_classical_only_quorum_on_mainnet(
+/// The public networks refuse a quorum proof that carries only classical
+/// signatures: a `PoS` or BFT proof needs the ML-DSA QC of the same signers
+/// (`FinalityProof::PoSPq`, `FinalityProof::BftPq`), and a `PoA` proof needs
+/// composite authority signatures (`FinalityProof::PoAPq`).
+///
+/// `docs/pq/THREAT_MODEL.md` never accepts a classical component alone and
+/// requires Ed25519 and ML-DSA-87 together for a `PoA` authority. The rule
+/// used to stop at mainnet, so the public testnet took classical-only
+/// quorums that the model it publishes refuses; the domain producer already
+/// builds the post-quantum forms. Devnet keeps the classical forms for local
+/// work.
+fn refuse_classical_only_quorum_on_public_networks(
     chain_id: u64,
     proof: &FinalityProof,
 ) -> Result<(), SettlementTxError> {
-    let mainnet = crate::core::chain_config::Network::Mainnet
-        .chain_id()
-        .value();
-    if chain_id == mainnet && proof.is_classical_only_quorum() {
+    use crate::core::chain_config::Network;
+    let public = matches!(
+        Network::from_chain_id(chain_id),
+        Some(Network::Mainnet | Network::Testnet)
+    );
+    if public && proof.is_classical_only_quorum() {
         return Err(SettlementTxError::Refused(
-            "a classical-only PoS, BFT or PoA finality proof is refused on mainnet; send PoSPq, BftPq or PoAPq"
+            "a classical-only PoS, BFT or PoA finality proof is refused on mainnet and testnet; send PoSPq, BftPq or PoAPq"
                 .into(),
         ));
     }
@@ -2219,7 +2228,7 @@ pub fn execute_settlement_tx(
             Ok(())
         }
         SettlementTx::SubmitCommitment(payload) => {
-            refuse_classical_only_quorum_on_mainnet(ctx.chain_id, &payload.proof)?;
+            refuse_classical_only_quorum_on_public_networks(ctx.chain_id, &payload.proof)?;
             // Mandatory inclusion: a block of an in-tree domain that leaves
             // out a due hub message is invalid.
             crate::settlement::delivery::check_domain_block_delivery(
@@ -3487,11 +3496,12 @@ fn execute_proof_market_tx(
             // a failed task, not a successful receipt with a self-reported
             // hash: return the reserved reward to its creator and leave the
             // assigned prover's bond available to the slashing path.
-            if let Err(reason) = refuse_classical_only_quorum_on_mainnet(ctx.chain_id, &proof.proof)
-                .map_err(|e| e.to_string())
-                .and_then(|()| {
-                    verify_commitment_finality(state, &proof.commitment, &proof.proof, ctx.bls)
-                })
+            if let Err(reason) =
+                refuse_classical_only_quorum_on_public_networks(ctx.chain_id, &proof.proof)
+                    .map_err(|e| e.to_string())
+                    .and_then(|()| {
+                        verify_commitment_finality(state, &proof.commitment, &proof.proof, ctx.bls)
+                    })
             {
                 let creator = task.creator;
                 let reward = task.reward;
@@ -3633,6 +3643,43 @@ mod tests {
     use crate::cross_domain::external::IntakeState;
     use crate::domain::plugin::default_domain;
     use crate::domain::registry::MIN_DOMAIN_OPERATOR_BOND;
+
+    #[test]
+    fn a_classical_only_quorum_is_refused_on_both_public_networks() {
+        use crate::core::chain_config::Network;
+        let classical = FinalityProof::PoA {
+            authorities: vec![Address::from([7u8; 32])],
+            signatures: Vec::new(),
+        };
+        assert!(classical.is_classical_only_quorum());
+        for network in [Network::Testnet, Network::Mainnet] {
+            let refusal = refuse_classical_only_quorum_on_public_networks(
+                network.chain_id().value(),
+                &classical,
+            )
+            .expect_err("a classical-only quorum is refused on a public network");
+            assert!(
+                matches!(&refusal, SettlementTxError::Refused(why) if why.contains("PoAPq")),
+                "{refusal:?}"
+            );
+        }
+        assert!(refuse_classical_only_quorum_on_public_networks(
+            Network::Devnet.chain_id().value(),
+            &classical
+        )
+        .is_ok());
+        // A proof that is not a classical quorum passes the gate everywhere.
+        let work = FinalityProof::PoWHeaderChain {
+            headers: Vec::new(),
+        };
+        for network in [Network::Testnet, Network::Mainnet, Network::Devnet] {
+            assert!(refuse_classical_only_quorum_on_public_networks(
+                network.chain_id().value(),
+                &work
+            )
+            .is_ok());
+        }
+    }
 
     const FEE: u64 = 7;
 

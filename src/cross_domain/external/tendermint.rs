@@ -79,8 +79,8 @@
 //!   one.
 //! - No post-quantum half. The backing is Ed25519 only, so
 //!   [`TendermintFinalityAdapter::is_classical_only_quorum`] is `true` and the
-//!   settlement layer's mainnet gate
-//!   (`refuse_classical_only_quorum_on_mainnet`) applies to a Budlum quorum
+//!   settlement layer's public-network gate
+//!   (`refuse_classical_only_quorum_on_public_networks`) applies to a Budlum quorum
 //!   built on it. That is stated here so it cannot be discovered later.
 //!
 //! # WIRING
@@ -2020,8 +2020,8 @@ impl TendermintFinalityAdapter {
     /// The backing is Ed25519 only: no post-quantum half yet.
     ///
     /// Returned as a method rather than left implicit because the settlement
-    /// layer refuses a classical-only quorum on mainnet
-    /// (`settlement::domains::refuse_classical_only_quorum_on_mainnet`), and a
+    /// layer refuses a classical-only quorum on mainnet and testnet
+    /// (`settlement::domains::refuse_classical_only_quorum_on_public_networks`), and a
     /// caller building a Budlum quorum out of this attestation has to know
     /// that gate applies to them.
     #[must_use]
