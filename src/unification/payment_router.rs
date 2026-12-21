@@ -2274,7 +2274,7 @@ mod tests {
             "a#b",
             "a%26b",
             "a b",
-            "caf\u{e9}",
+            "terminal-\u{e9}",
         ] {
             assert!(
                 request(bad).encode_canonical().is_err(),

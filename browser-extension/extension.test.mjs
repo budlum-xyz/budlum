@@ -101,7 +101,7 @@ test("canonical budlum:pay/v1 URI roundtrip and fail-closed rejections", () => {
   assert.equal(encodePaymentRequestUri({ ...req, targetAmount: 1n << 128n }).ok, false);
   assert.equal(encodePaymentRequestUri({ ...req, callbackRef: "../escape" }).ok, false);
   // A callback cannot smuggle a second recipient or any byte the decoder refuses.
-  for (const bad of [`x&recipient=${"ee".repeat(32)}`, "a=b", "a?b", "a#b", "a%26b", "a b", "caf\u00e9"]) {
+  for (const bad of [`x&recipient=${"ee".repeat(32)}`, "a=b", "a?b", "a#b", "a%26b", "a b", "terminal-\u00e9"]) {
     assert.equal(encodePaymentRequestUri({ ...req, callbackRef: bad }).ok, false, bad);
   }
   assert.equal(parsePaymentRequestUri("javascript:alert(1)").ok, false);
