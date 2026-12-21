@@ -1920,6 +1920,38 @@ fn extract_direct_client_ip<B>(req: &HttpRequest<B>) -> Option<IpAddr> {
         .map(std::net::SocketAddr::ip)
 }
 
+/// The address an upload session is counted against: the one this server
+/// resolved for the caller's connection, never one the caller wrote.
+///
+/// The gateway caps concurrent upload sessions per client address so that
+/// one client cannot hold every session the gateway has. That cap read the
+/// address from the request's own `client_ip` field, so a caller that named
+/// a new address on each call opened as many sessions as it liked, up to
+/// the whole gateway, and every other uploader was refused until they
+/// expired. The caller's field is now dropped and replaced by the address
+/// [`RpcSecurityService`] resolved (behind a trusted proxy, the forwarded
+/// one). With no resolved address the field stays absent and the session
+/// is counted against the stated account, as before.
+fn upload_request_with_caller_ip(
+    ext: &jsonrpsee::Extensions,
+    mut request: serde_json::Value,
+) -> serde_json::Value {
+    let resolved = ext
+        .get::<ResolvedClientIp>()
+        .map(|ip| ip.0)
+        .or_else(|| ext.get::<SocketAddr>().map(SocketAddr::ip));
+    if let Some(fields) = request.as_object_mut() {
+        fields.remove("client_ip");
+        if let Some(ip) = resolved {
+            fields.insert(
+                String::from("client_ip"),
+                serde_json::Value::String(ip.to_string()),
+            );
+        }
+    }
+    request
+}
+
 fn request_came_from_trusted_proxy<B>(config: &RpcSecurityConfig, req: &HttpRequest<B>) -> bool {
     let Some(remote_ip) = extract_direct_client_ip(req) else {
         return false;
@@ -9370,9 +9402,14 @@ impl BudlumApiServer for RpcServer {
 
     async fn storage_upload_open(
         &self,
+        ext: &jsonrpsee::Extensions,
         request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        self.forward_bud("bud_storageUploadOpen", request).await
+        self.forward_bud(
+            "bud_storageUploadOpen",
+            upload_request_with_caller_ip(ext, request),
+        )
+        .await
     }
 
     async fn storage_upload_append(
@@ -10448,6 +10485,32 @@ mod tests {
             .headers()
             .get("access-control-allow-credentials")
             .is_none());
+    }
+
+    /// An upload session is counted against the address the server resolved,
+    /// whatever address the caller wrote into its request.
+    #[test]
+    fn an_upload_open_is_counted_against_the_resolved_caller_ip() {
+        let stated = serde_json::json!({
+            "account": "00".repeat(32),
+            "declared_len": 1,
+            "client_ip": "203.0.113.7",
+        });
+
+        let mut ext = jsonrpsee::Extensions::new();
+        ext.insert(ResolvedClientIp("198.51.100.4".parse().unwrap()));
+        let forwarded = upload_request_with_caller_ip(&ext, stated.clone());
+        assert_eq!(forwarded["client_ip"], "198.51.100.4");
+        assert_eq!(
+            forwarded["declared_len"], 1,
+            "the other fields pass through"
+        );
+
+        // With no resolved address the caller's claim is still dropped, so
+        // the session falls back to the account bucket instead of a bucket
+        // the caller picked.
+        let unresolved = upload_request_with_caller_ip(&jsonrpsee::Extensions::new(), stated);
+        assert!(unresolved.get("client_ip").is_none());
     }
 
     #[test]

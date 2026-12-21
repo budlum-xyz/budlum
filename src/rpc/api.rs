@@ -1706,7 +1706,9 @@ pub trait BudlumApi {
     /// object sealed on the client. Answers the session id and the gateway's
     /// limit: at most `max_upload_bytes`, never a composite (longer content
     /// is coded on the client). Refused while the delivery queue is full.
-    #[method(name = "bud_storageUploadOpen")]
+    /// `with_extensions` gives the handler the caller's address for the
+    /// per-client session cap.
+    #[method(name = "bud_storageUploadOpen", with_extensions)]
     async fn storage_upload_open(
         &self,
         request: serde_json::Value,
