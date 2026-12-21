@@ -24,6 +24,33 @@ impl std::fmt::Display for ConsensusType {
     }
 }
 
+/// Refuses a consensus engine the network's own blocks are not produced with.
+///
+/// The engine is chosen from local configuration, and the chain state reads
+/// it as `execution_domain`: identity writes and the governance path that
+/// seats a `PoA` domain's first admin are accepted only when it is `PoA`. Two
+/// nodes on one chain id with different engines therefore apply the same
+/// block differently. Testnet and mainnet hubs finalise with the two LDF
+/// lanes, which only the `PoS` engine runs, so any other engine on those
+/// chain ids is refused before the node opens its database. Devnet keeps the
+/// three engines for local work.
+///
+/// # Errors
+///
+/// Returns the reason when `engine` is not the engine `network` runs.
+pub fn check_engine_matches_network(network: Network, engine: ConsensusType) -> Result<(), String> {
+    match network {
+        Network::Mainnet | Network::Testnet if engine != ConsensusType::PoS => Err(format!(
+            "consensus engine {engine} is not the engine of {} (chain id {}): its blocks are \
+             produced and finalised by the PoS engine with the two LDF lanes, and a node with \
+             another engine would apply the same blocks to a different state",
+            network.name(),
+            network.chain_id().value()
+        )),
+        _ => Ok(()),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, clap::ValueEnum, Default)]
 pub enum PrivacyLevel {
     #[default]
@@ -1841,6 +1868,68 @@ struct ValidatorsConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hub_node_runs_only_the_engine_its_network_finalises_with() {
+        for network in [Network::Testnet, Network::Mainnet] {
+            assert_eq!(
+                check_engine_matches_network(network, ConsensusType::PoS),
+                Ok(())
+            );
+            for engine in [ConsensusType::PoA, ConsensusType::PoW] {
+                let refusal = check_engine_matches_network(network, engine)
+                    .expect_err("another engine on a hub chain id is refused");
+                assert!(refusal.contains(network.name()), "{refusal}");
+            }
+        }
+        for engine in [ConsensusType::PoA, ConsensusType::PoS, ConsensusType::PoW] {
+            assert_eq!(
+                check_engine_matches_network(Network::Devnet, engine),
+                Ok(())
+            );
+        }
+    }
+
+    /// Every shipped profile that names an engine names one its network runs,
+    /// so none of them starts a node the start-up check then refuses.
+    #[test]
+    fn the_shipped_profiles_name_an_engine_their_network_runs() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let mut checked = 0_usize;
+        for dir in ["config", "config/personas"] {
+            for entry in std::fs::read_dir(root.join(dir)).expect("profile directory") {
+                let path = entry.expect("profile entry").path();
+                if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+                    continue;
+                }
+                let raw = std::fs::read_to_string(&path).expect("profile is readable");
+                let parsed: toml::Value = toml::from_str(&raw).expect("profile is valid TOML");
+                let field = |table: &str, key: &str| {
+                    parsed
+                        .get(table)
+                        .and_then(|t| t.get(key))
+                        .and_then(toml::Value::as_str)
+                        .map(str::to_owned)
+                };
+                let Some(profile) = field("network", "profile") else {
+                    continue;
+                };
+                let Some(raw_engine) = field("consensus", "type") else {
+                    continue;
+                };
+                let engine = parse_legacy_consensus_type(&raw_engine).expect("known engine");
+                let network = network_named("a shipped profile", &profile);
+                assert_eq!(
+                    check_engine_matches_network(network, engine),
+                    Ok(()),
+                    "{} names engine {raw_engine} on {profile}",
+                    path.display()
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "no shipped profile names an engine");
+    }
 
     #[test]
     fn malformed_or_oversized_validators_file_is_an_error() {

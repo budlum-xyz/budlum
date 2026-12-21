@@ -860,6 +860,12 @@ async fn async_main() {
         budlum_core::core::chain_config::Network::Testnet => ConsensusType::PoS,
         budlum_core::core::chain_config::Network::Devnet => ConsensusType::PoW,
     });
+    if let Err(reason) =
+        budlum_core::cli::commands::check_engine_matches_network(network, consensus_type)
+    {
+        eprintln!("CRITICAL: {reason}");
+        std::process::exit(1);
+    }
     let poa_validators = if consensus_type == ConsensusType::PoA {
         config.load_validator_addresses()
     } else {
