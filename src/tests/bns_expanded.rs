@@ -417,7 +417,7 @@ fn bns_marketplace_primary_resale_cancel_expiry_and_governance() {
     state.governance.find_proposal_mut(prop_id).unwrap().status = ProposalStatus::Passed;
     let actions: Vec<crate::core::governance::GovernanceAction> = state
         .governance
-        .take_passed_actions(u64::MAX)
+        .take_passed_actions(u64::MAX, |_| true)
         .into_iter()
         .map(|(_, action)| action)
         .collect();

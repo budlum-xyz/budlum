@@ -4197,15 +4197,7 @@ impl AccountState {
             {
                 continue;
             }
-            let tallied = proposal.tallied_height.unwrap_or(0);
-            if crate::settlement::hub_gate::admit_with(
-                self,
-                proposal.p_type.gated_action(),
-                tallied,
-                |ctx| ctx.dual_lane_vote = true,
-            )
-            .is_ok()
-            {
+            if self.governance_tally_is_final(proposal) {
                 to_execute.push(proposal.clone());
             }
         }
@@ -4389,6 +4381,23 @@ impl AccountState {
                 );
             }
         }
+    }
+
+    /// Whether the block that tallied `proposal` is LDF-final, which every
+    /// passed decision waits for, on whichever path it is applied: here in
+    /// `advance_epoch`, or as a `GovernanceAction` in the block executor.
+    pub(crate) fn governance_tally_is_final(
+        &self,
+        proposal: &crate::core::governance::Proposal,
+    ) -> bool {
+        let tallied = proposal.tallied_height.unwrap_or(0);
+        crate::settlement::hub_gate::admit_with(
+            self,
+            proposal.p_type.gated_action(),
+            tallied,
+            |ctx| ctx.dual_lane_vote = true,
+        )
+        .is_ok()
     }
 
     pub(crate) fn execute_proposal(
@@ -8147,7 +8156,7 @@ mod tests {
         state.governance.proposals.push(proposal);
         let actions: Vec<crate::core::governance::GovernanceAction> = state
             .governance
-            .take_passed_actions(u64::MAX)
+            .take_passed_actions(u64::MAX, |_| true)
             .into_iter()
             .map(|(_, action)| action)
             .collect();

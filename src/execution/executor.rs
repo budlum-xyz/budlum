@@ -5765,7 +5765,23 @@ impl Executor {
         // block instead would refuse every later block too, because the same
         // proposal is due again in each of them: one stale vote would halt
         // the chain.
-        let governance_actions = state.governance.take_passed_actions(state.epoch_index);
+        //
+        // A decision is applied only once the block that tallied it is
+        // LDF-final, the same gate `advance_epoch` applies to the decisions
+        // it carries out.
+        let held: std::collections::BTreeSet<u64> = state
+            .governance
+            .proposals
+            .iter()
+            .filter(|p| {
+                p.status == crate::core::governance::ProposalStatus::Passed
+                    && !state.governance_tally_is_final(p)
+            })
+            .map(|p| p.id)
+            .collect();
+        let governance_actions = state
+            .governance
+            .take_passed_actions(state.epoch_index, |p| !held.contains(&p.id));
         for (proposal_id, action) in governance_actions {
             if let Err(reason) = Self::apply_governance_action(state, action)? {
                 tracing::warn!(
@@ -6221,6 +6237,68 @@ mod tests {
                 .pinned_anchor(AnchorFamily::PoWSuccinct, &network),
             Some(PinnedExternalAnchor::Nipopow(first)),
             "the vote that applied keeps its anchor"
+        );
+    }
+
+    /// A decision the executor applies waits for the block that tallied it to
+    /// be LDF-final, like the decisions `advance_epoch` applies. Before, the
+    /// executor applied anchor pins, bridge ceilings, domain unfreezes and
+    /// the rest as soon as their activation epoch came, final tally or not.
+    #[test]
+    fn a_decision_waits_for_its_tally_to_be_final_on_the_executor_path() {
+        use crate::consensus::ldf::lanes::{CommitteeSeat, LaneMember, LaneSet};
+        use crate::consensus::ldf::sig::{Lane, LaneSigner};
+        use crate::core::governance::{Proposal, ProposalStatus, ProposalType};
+
+        let mut state = AccountState::new();
+        let signer = LaneSigner::lms(budlum_budl::lms::LmsHeight::H5, [7; 32], [7; 16]);
+        let mut committee = LaneSet::new(Lane::B);
+        committee
+            .insert(LaneMember {
+                id: [7; 32],
+                weight: 1,
+                key: signer.key(),
+                export_key: Vec::new(),
+            })
+            .expect("one member");
+        state.settlement.ldf.committee = committee;
+        state.settlement.ldf.committee_seats = vec![CommitteeSeat {
+            seat: 0,
+            member: [7; 32],
+        }];
+
+        let verifier = Address::from([0x61; 32]);
+        let mut proposal = Proposal::new(
+            1,
+            Address::from([0x62; 32]),
+            ProposalType::WhitelistVerifier { address: verifier },
+            0,
+            10,
+        );
+        proposal.status = ProposalStatus::Passed;
+        proposal.tallied_height = Some(40);
+        state.governance.proposals.push(proposal);
+        state.epoch_index = 50;
+
+        assert!(Executor::finalize_block_checked(&mut state, &[], None).is_ok());
+        assert!(
+            !state
+                .ai_registry
+                .get_whitelisted_verifiers()
+                .contains(&verifier),
+            "the tally at height 40 is not final yet"
+        );
+        assert_eq!(state.governance.proposals[0].status, ProposalStatus::Passed);
+
+        state.settlement.ldf.final_height = 40;
+        assert!(Executor::finalize_block_checked(&mut state, &[], None).is_ok());
+        assert!(state
+            .ai_registry
+            .get_whitelisted_verifiers()
+            .contains(&verifier));
+        assert_eq!(
+            state.governance.proposals[0].status,
+            ProposalStatus::Executed
         );
     }
 
