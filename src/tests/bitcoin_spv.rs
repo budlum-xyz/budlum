@@ -116,7 +116,7 @@ fn domain_and_commitment(
         status: DomainStatus::Active,
         domain_chain_id: 77,
         operator: Some(Address::from([4u8; 32])),
-        operator_bond: 1_000_000,
+        operator_bond: crate::domain::registry::MIN_DOMAIN_OPERATOR_BOND,
         config_hash: [0; 32],
         validator_set_hash: [0; 32],
         finality_adapter: EXTERNAL_DOMAIN_FINALITY_ADAPTER.to_string(),

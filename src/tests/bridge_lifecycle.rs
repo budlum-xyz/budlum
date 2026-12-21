@@ -30,7 +30,7 @@ fn a_refused_lock_leaves_no_bridge_record() {
     for (id, operator) in [(1u32, addr(11)), (2u32, addr(12))] {
         let mut d = default_domain(id, ConsensusKind::PoW, 45262, "pow-header-chain-v1", 1);
         d.operator = Some(operator);
-        d.operator_bond = 100_000;
+        d.operator_bond = crate::domain::registry::MIN_DOMAIN_OPERATOR_BOND;
         d.bridge_enabled = true;
         bc.register_consensus_domain(d)
             .expect("domain must register");
@@ -84,7 +84,7 @@ fn bridge_lock_mint_burn_unlock_lifecycle() {
     for (id, operator) in [(1u32, addr(11)), (2u32, addr(12))] {
         let mut d = default_domain(id, ConsensusKind::PoW, 45262, "pow-header-chain-v1", 1);
         d.operator = Some(operator);
-        d.operator_bond = 100_000;
+        d.operator_bond = crate::domain::registry::MIN_DOMAIN_OPERATOR_BOND;
         d.bridge_enabled = true;
         bc.register_consensus_domain(d)
             .expect("domain must register");
@@ -177,7 +177,7 @@ fn bridge_lock_mint_burn_unlock_conserves_supply() {
     for (id, operator) in [(1u32, addr(11)), (2u32, addr(12))] {
         let mut d = default_domain(id, ConsensusKind::PoW, 45262, "pow-header-chain-v1", 1);
         d.operator = Some(operator);
-        d.operator_bond = 100_000;
+        d.operator_bond = crate::domain::registry::MIN_DOMAIN_OPERATOR_BOND;
         d.bridge_enabled = true;
         bc.register_consensus_domain(d).expect("domain");
     }
@@ -276,7 +276,7 @@ fn bridge_sweep_is_height_aware_and_idempotent() {
     for (id, operator) in [(1u32, addr(11)), (2u32, addr(12))] {
         let mut d = default_domain(id, ConsensusKind::PoW, 45262, "pow-header-chain-v1", 1);
         d.operator = Some(operator);
-        d.operator_bond = 100_000;
+        d.operator_bond = crate::domain::registry::MIN_DOMAIN_OPERATOR_BOND;
         d.bridge_enabled = true;
         bc.register_consensus_domain(d).unwrap();
     }
@@ -454,7 +454,7 @@ fn a_bridge_burn_moves_balance_in_block_and_defers_the_relay_enqueue() {
     for (id, operator) in [(1u32, addr(11)), (2u32, addr(12))] {
         let mut d = default_domain(id, ConsensusKind::PoW, 45262, "pow-header-chain-v1", 1);
         d.operator = Some(operator);
-        d.operator_bond = 100_000;
+        d.operator_bond = crate::domain::registry::MIN_DOMAIN_OPERATOR_BOND;
         d.bridge_enabled = true;
         bc.register_consensus_domain(d).expect("domain");
     }
@@ -655,7 +655,7 @@ fn a_bridge_burn_needs_the_holders_own_authorization() {
     for (id, operator) in [(1u32, addr(11)), (2u32, addr(12))] {
         let mut d = default_domain(id, ConsensusKind::PoW, 45262, "pow-header-chain-v1", 1);
         d.operator = Some(operator);
-        d.operator_bond = 100_000;
+        d.operator_bond = crate::domain::registry::MIN_DOMAIN_OPERATOR_BOND;
         d.bridge_enabled = true;
         bc.register_consensus_domain(d).expect("domain");
     }
@@ -795,7 +795,7 @@ fn a_holder_that_sends_its_own_burn_needs_no_second_signature() {
     for (id, operator) in [(1u32, addr(11)), (2u32, addr(12))] {
         let mut d = default_domain(id, ConsensusKind::PoW, 45262, "pow-header-chain-v1", 1);
         d.operator = Some(operator);
-        d.operator_bond = 100_000;
+        d.operator_bond = crate::domain::registry::MIN_DOMAIN_OPERATOR_BOND;
         d.bridge_enabled = true;
         bc.register_consensus_domain(d).expect("domain");
     }

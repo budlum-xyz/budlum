@@ -25,7 +25,7 @@ fn fixture_bridge_chain() -> Blockchain {
     for (id, operator) in [(1u32, fixture_addr(11)), (2u32, fixture_addr(12))] {
         let mut d = default_domain(id, ConsensusKind::PoW, 45262, "pow-header-chain-v1", 1);
         d.operator = Some(operator);
-        d.operator_bond = 100_000;
+        d.operator_bond = crate::domain::registry::MIN_DOMAIN_OPERATOR_BOND;
         d.bridge_enabled = true;
         bc.register_consensus_domain(d)
             .expect("domain must register");
