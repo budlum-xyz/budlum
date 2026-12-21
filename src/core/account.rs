@@ -4400,6 +4400,45 @@ impl AccountState {
         .is_ok()
     }
 
+    /// Whether governance may write the PoA admin set of `domain_id`.
+    ///
+    /// A domain in the consensus domain registry answers with its recorded
+    /// kind: a PoA domain may take admins (its first one included, which is
+    /// how a PoA domain registered after genesis gets an admission filter on
+    /// a hub that runs another engine), any other kind may not, and a retired
+    /// domain takes no writes. A domain the registry does not hold falls back
+    /// to what the state can see: a PoA chain keeps governance as the trust
+    /// root of its own domain, and a domain that already carries admins keeps
+    /// its set in governance's hands. Anything else is a permissionless
+    /// domain, which the constitution's `PermissionlessCoreNoAdminWhitelist`
+    /// keeps free of admission authority.
+    fn poa_admin_write_allowed(
+        &self,
+        domain_id: crate::domain::types::DomainId,
+    ) -> Result<(), String> {
+        match self.settlement.domains.get(domain_id) {
+            Some(domain) if domain.status == crate::domain::types::DomainStatus::Retired => {
+                Err("the domain is retired".to_string())
+            }
+            Some(domain) if domain.kind == crate::domain::ConsensusKind::PoA => Ok(()),
+            Some(domain) => Err(format!(
+                "the domain is registered as {:?}, and only a PoA domain carries admins",
+                domain.kind
+            )),
+            None if self.execution_domain == crate::domain::ConsensusKind::PoA
+                || self.poa_is_permissioned(domain_id) =>
+            {
+                Ok(())
+            }
+            None => Err(
+                "the domain is not registered, this chain is not a PoA domain and the \
+                 domain holds no admins, so the write would put admission control on a \
+                 permissionless domain"
+                    .to_string(),
+            ),
+        }
+    }
+
     pub(crate) fn execute_proposal(
         &mut self,
         proposal: &crate::core::governance::Proposal,
@@ -4531,36 +4570,18 @@ impl AccountState {
                 // CWE-269: "the domain has an admin" is what declares a domain
                 // permissioned, so an ungated write here lets a proposal create
                 // PoA admission control over a permissionless domain and hand
-                // an arbitrary address the admission door. The domain's
-                // consensus kind lives in `ConsensusDomainRegistry`, which this
-                // state machine does not own, so the gate uses what it can
-                // see: the chain's own execution domain, and whether the
-                // domain already carries admins. A PoA chain keeps governance
-                // as the trust root for its first admin; a permissioned island
-                // keeps the ability to extend or shrink its own set; and a
-                // permissionless chain can no longer mint admission authority
-                // over a domain that has none, which is the state the
-                // constitution's `PermissionlessCoreNoAdminWhitelist` forbids.
-                // `Blockchain::register_consensus_domain` refuses the reverse
-                // mismatch - admins recorded under a non-PoA kind.
+                // an arbitrary address the admission door. See
+                // `poa_admin_write_allowed` for what the gate reads.
                 if *admin == Address::zero() {
                     return Err(format!(
                         "PoaAddAdmin domain {domain_id}: the admin address is zero"
                     ));
-                } else if self.execution_domain != crate::domain::ConsensusKind::PoA
-                    && !self.poa_is_permissioned(*domain_id)
-                {
-                    return Err(format!(
-                        "PoaAddAdmin domain {domain_id}: this chain is not a PoA \
-                         domain and {domain_id} holds no admins, so the write would put \
-                         admission control on a permissionless domain"
-                    ));
-                } else {
-                    self.poa_onboarding.add_admin(*domain_id, *admin);
-                    tracing::info!(
-                        "Executing Governance: PoA domain {domain_id} admin {admin} added"
-                    );
                 }
+                if let Err(reason) = self.poa_admin_write_allowed(*domain_id) {
+                    return Err(format!("PoaAddAdmin domain {domain_id}: {reason}"));
+                }
+                self.poa_onboarding.add_admin(*domain_id, *admin);
+                tracing::info!("Executing Governance: PoA domain {domain_id} admin {admin} added");
             }
             ProposalType::PoaRemoveAdmin { domain_id, admin } => {
                 // Governance may take the last admin -
@@ -4569,21 +4590,15 @@ impl AccountState {
                 // is not PoA and has no admins has nothing to remove, and
                 // treating it as a near miss would let the write create the
                 // record it was meant to delete.
-                if self.execution_domain != crate::domain::ConsensusKind::PoA
-                    && !self.poa_is_permissioned(*domain_id)
-                {
-                    return Err(format!(
-                        "PoaRemoveAdmin domain {domain_id}: this chain is not a PoA \
-                         domain and {domain_id} holds no admins"
-                    ));
-                } else {
-                    self.poa_onboarding
-                        .registry_mut()
-                        .force_remove_admin(*domain_id, *admin);
-                    tracing::info!(
-                        "Executing Governance: PoA domain {domain_id} admin {admin} removed"
-                    );
+                if let Err(reason) = self.poa_admin_write_allowed(*domain_id) {
+                    return Err(format!("PoaRemoveAdmin domain {domain_id}: {reason}"));
                 }
+                self.poa_onboarding
+                    .registry_mut()
+                    .force_remove_admin(*domain_id, *admin);
+                tracing::info!(
+                    "Executing Governance: PoA domain {domain_id} admin {admin} removed"
+                );
             }
             ProposalType::FreezePoaAccount {
                 domain_id,
@@ -8226,6 +8241,68 @@ mod tests {
             .poa_onboarding
             .registry()
             .is_admin(domain, &Address::zero()));
+    }
+
+    /// A PoA domain registered after genesis on a hub that runs another
+    /// engine gets its first admin by governance: the gate reads the kind the
+    /// domain registry recorded. A domain registered under another kind, or
+    /// retired, takes no admin.
+    #[test]
+    fn a_pos_hub_seats_the_first_admin_of_a_registered_poa_domain() {
+        use crate::core::governance::{Proposal, ProposalType};
+        use crate::domain::plugin::default_domain;
+        use crate::domain::types::DomainStatus;
+        use crate::domain::ConsensusKind;
+
+        let mut state = AccountState::new();
+        assert_eq!(state.execution_domain, ConsensusKind::PoS);
+        let proposer = test_addr_from_byte(1u8);
+        let admin = test_addr_from_byte(2u8);
+        let add = |domain_id| {
+            Proposal::new(
+                1,
+                proposer,
+                ProposalType::PoaAddAdmin { domain_id, admin },
+                0,
+                10,
+            )
+        };
+        for (id, kind) in [(20, ConsensusKind::PoA), (21, ConsensusKind::PoS)] {
+            state
+                .settlement
+                .domains
+                .register(default_domain(
+                    id,
+                    kind,
+                    7_000 + u64::from(id),
+                    "adapter",
+                    0,
+                ))
+                .expect("registers");
+        }
+
+        assert_eq!(state.execute_proposal(&add(20)), Ok(()));
+        assert!(state.poa_onboarding.registry().is_admin(20, &admin));
+
+        assert!(state.execute_proposal(&add(21)).is_err());
+        assert!(!state.poa_is_permissioned(21));
+
+        if let Some(domain) = state.settlement.domains.get_mut(20) {
+            domain.status = DomainStatus::Retired;
+        }
+        let other = test_addr_from_byte(3u8);
+        let late = Proposal::new(
+            2,
+            proposer,
+            ProposalType::PoaAddAdmin {
+                domain_id: 20,
+                admin: other,
+            },
+            0,
+            10,
+        );
+        assert!(state.execute_proposal(&late).is_err());
+        assert!(!state.poa_onboarding.registry().is_admin(20, &other));
     }
 
     /// A passed governance slash takes the stake in the unbonding queue and
