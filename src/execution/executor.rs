@@ -4154,6 +4154,21 @@ impl Executor {
                     )),
                     _ => None,
                 };
+                // A registration into a full registry retires the dead
+                // records to make room. Their rows close inside the
+                // registry, which holds no money, so their deposits come
+                // back here: left behind, each would stay locked for good,
+                // since a retired subject can never register (or revoke) its
+                // way to that row again.
+                let subjects_before: Vec<Address> = match identity_tx {
+                    crate::registry::identity::IdentityTx::Register { .. }
+                        if state.identity.record_count()
+                            >= crate::registry::identity::MAX_IDENTITY_RECORDS =>
+                    {
+                        state.identity.subjects().copied().collect()
+                    }
+                    _ => Vec::new(),
+                };
                 if let Some((key, amount)) = &deposit_plan {
                     let full_cost = amount.checked_add(tx.fee).ok_or_else(|| {
                         BudlumError::validation(
@@ -4204,6 +4219,18 @@ impl Executor {
                     state
                         .release_pool_deposit_row(key)
                         .map_err(|r| BudlumError::validation("identity_pool_deposit_release", r))?;
+                }
+                for retired in subjects_before {
+                    if state.identity.record(&retired).is_none() {
+                        state
+                            .release_pool_deposit_row(&format!(
+                                "identity-record:{}",
+                                hex::encode(retired.as_bytes())
+                            ))
+                            .map_err(|r| {
+                                BudlumError::validation("identity_pool_deposit_release", r)
+                            })?;
+                    }
                 }
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {

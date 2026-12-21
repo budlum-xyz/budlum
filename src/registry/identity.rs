@@ -179,6 +179,10 @@ pub const MAX_IDENTITY_GUARDIANS: usize = 32;
 /// Per-credential ceiling on committed fields: `root()` re-hashes every
 /// field each block through the registry fold.
 pub const MAX_CREDENTIAL_FIELDS: usize = 64;
+/// Records the registry holds. A registration into a full registry retires
+/// the dead records (no guardian, no live method, no live credential naming
+/// them) to make room.
+pub const MAX_IDENTITY_RECORDS: usize = 65_536;
 
 /// The DID side of the registry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -615,6 +619,11 @@ impl IdentityRegistry {
         self.records.get(subject)
     }
 
+    /// The subjects that hold a record, in address order.
+    pub fn subjects(&self) -> impl Iterator<Item = &Address> {
+        self.records.keys()
+    }
+
     #[must_use]
     pub fn credential(&self, id: &[u8; 32]) -> Option<&CredentialCommitment> {
         self.credentials.get(hex32(id).as_str())
@@ -683,18 +692,23 @@ impl IdentityRegistry {
                 did: did_of(&subject),
             });
         }
-        const MAX_IDENTITY_RECORDS: usize = 65_536;
         let reclaimable: Vec<Address> = if self.records.len() >= MAX_IDENTITY_RECORDS {
+            // The accounts a live credential still names, in one pass over
+            // the credentials. Asking the credentials once per record was
+            // MAX_IDENTITY_RECORDS x 262,144 steps inside a single
+            // registration, on exactly the path a full registry takes.
+            let named: BTreeSet<&Address> = self
+                .credentials
+                .iter()
+                .filter(|(cid, cred)| !self.revoked.contains(cid.as_str()) && cred.is_live_at(now))
+                .flat_map(|(_, cred)| [&cred.subject, &cred.issuer])
+                .collect();
             self.records
                 .iter()
                 .filter(|(addr, rec)| {
                     rec.guardians.is_empty()
                         && rec.methods.iter().all(|m| !m.is_live_at(now))
-                        && !self.credentials.iter().any(|(cid, cred)| {
-                            !self.revoked.contains(cid)
-                                && cred.is_live_at(now)
-                                && (cred.subject == **addr || cred.issuer == **addr)
-                        })
+                        && !named.contains(addr)
                 })
                 .map(|(addr, _)| *addr)
                 .collect()
