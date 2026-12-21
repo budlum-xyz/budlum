@@ -5388,6 +5388,15 @@ impl Blockchain {
                 {
                     reasons.push("redelegation_exceeds_position".to_string());
                 }
+                // Execution refuses a second hop while the first is still
+                // answerable for a slash of the validator it left.
+                if self.state.registry.has_maturing_redelegation_into(
+                    tx.from,
+                    from_validator,
+                    self.state.epoch_index,
+                ) {
+                    reasons.push("redelegation_hop_inside_window".to_string());
+                }
             }
             crate::core::transaction::TransactionType::ClaimRewards { validator } => {
                 if tx.amount != 0 || tx.to != Address::zero() || !tx.data.is_empty() {

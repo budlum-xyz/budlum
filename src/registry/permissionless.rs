@@ -297,6 +297,24 @@ pub struct DelegationUnbonding {
     pub release_epoch: u64,
 }
 
+/// A redelegation still inside its unbonding window.
+///
+/// A redelegation moves voting weight at once, with no unbonding round trip.
+/// Without this record that was also a way out of a slash: a validator's
+/// delegators saw its double-signed header on gossip and moved their stake
+/// away in the next block, before the evidence landed, and the slash found
+/// only the self bond. An exit through `Undelegate` stays slashable until it
+/// is withdrawn; a move has to stay answerable for the same window, so a slash
+/// of `from` until `release_epoch` reaches the moved amount where it now sits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Redelegation {
+    delegator: Address,
+    from: Address,
+    to: Address,
+    amount: u64,
+    release_epoch: u64,
+}
+
 /// A delegator reward the epoch close credited to the delegator but that has
 /// not been claimed yet. Consensus state: the entry moves value that already
 /// left the reward pool, so every node has to agree on it exactly.
@@ -377,6 +395,12 @@ pub struct PermissionlessRegistry {
     /// whole vector is hashed into the delegation root.
     #[serde(default)]
     claimable_rewards: Vec<ClaimableReward>,
+    /// Redelegations still inside their unbonding window (see
+    /// `Redelegation`). Consensus state. Left out of the encoding while
+    /// empty, and out of both roots while empty, so a chain that never
+    /// redelegated keeps every root and snapshot digest it had.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    redelegations: Vec<Redelegation>,
 }
 
 fn permissionless_member_key(role: RoleId, account: Address) -> String {
@@ -481,6 +505,7 @@ impl PermissionlessRegistry {
             delegation_unbonding: Vec::new(),
             validator_commissions: Vec::new(),
             claimable_rewards: Vec::new(),
+            redelegations: Vec::new(),
         }
     }
 
@@ -495,6 +520,7 @@ impl PermissionlessRegistry {
             delegation_unbonding: Vec::new(),
             validator_commissions: Vec::new(),
             claimable_rewards: Vec::new(),
+            redelegations: Vec::new(),
         }
     }
 
@@ -1385,6 +1411,7 @@ impl PermissionlessRegistry {
         from: Address,
         to: Address,
         amount: u64,
+        current_epoch: u64,
     ) -> Result<(), String> {
         if amount == 0 {
             return Err("redelegation amount must be non-zero".into());
@@ -1394,6 +1421,32 @@ impl PermissionlessRegistry {
         }
         if delegator == to {
             return Err("a validator cannot delegate to itself".into());
+        }
+        // No hop while the last one is still answerable. The record of a
+        // move names the validator the stake went to; moving it on again
+        // would leave the record pointing at a position that no longer
+        // holds it, and a chain of hops would outrun every slash behind it.
+        if self.has_maturing_redelegation_into(delegator, from, current_epoch) {
+            return Err(
+                "stake redelegated to this validator cannot move again until that \
+                 redelegation leaves its unbonding window"
+                    .into(),
+            );
+        }
+        let release_epoch = current_epoch.saturating_add(self.params.delegation_unbonding_epochs);
+        let live_records = self
+            .redelegations
+            .iter()
+            .filter(|record| record.release_epoch > current_epoch)
+            .count();
+        let merges = self.redelegations.iter().any(|record| {
+            record.delegator == delegator
+                && record.from == from
+                && record.to == to
+                && record.release_epoch == release_epoch
+        });
+        if !merges && live_records >= MAX_DELEGATIONS {
+            return Err("redelegation record limit reached".into());
         }
         let source = self
             .delegation_slot(delegator, from)
@@ -1442,7 +1495,118 @@ impl PermissionlessRegistry {
             // created, so it must never be left behind either.
             self.delegations.remove(source);
         }
+        self.record_redelegation(
+            Redelegation {
+                delegator,
+                from,
+                to,
+                amount,
+                release_epoch,
+            },
+            current_epoch,
+        );
         Ok(())
+    }
+
+    /// Keep a move answerable for its window. Records past their window are
+    /// dropped here, so the table holds live records only and its size is
+    /// bounded by the moves of one unbonding window. A second move along the
+    /// same edge in the same epoch grows the record it shares a window with.
+    fn record_redelegation(&mut self, record: Redelegation, current_epoch: u64) {
+        self.redelegations
+            .retain(|existing| existing.release_epoch > current_epoch);
+        if let Some(existing) = self.redelegations.iter_mut().find(|existing| {
+            existing.delegator == record.delegator
+                && existing.from == record.from
+                && existing.to == record.to
+                && existing.release_epoch == record.release_epoch
+        }) {
+            existing.amount = existing.amount.saturating_add(record.amount);
+        } else {
+            self.redelegations.push(record);
+        }
+    }
+
+    /// Whether `delegator` moved stake to `validator` in a redelegation that is
+    /// still inside its unbonding window.
+    pub(crate) fn has_maturing_redelegation_into(
+        &self,
+        delegator: Address,
+        validator: Address,
+        current_epoch: u64,
+    ) -> bool {
+        self.redelegations.iter().any(|record| {
+            record.delegator == delegator
+                && record.to == validator
+                && record.release_epoch > current_epoch
+        })
+    }
+
+    /// Cut the stake that was redelegated away from a slashed `validator`
+    /// while its window is still open.
+    ///
+    /// Each live record loses the slash ratio of the amount it moved. The cut
+    /// is taken from the delegator's position at the destination first and
+    /// from the delegator's exits there after that, so undelegating from the
+    /// destination is not a second way out. The record keeps what the cut
+    /// left. Returns the cut taken from each destination's active positions,
+    /// in record order: that part of the destination's stake is gone, and the
+    /// account layer takes it out of the destination validator's bond.
+    pub(crate) fn slash_redelegations(
+        &mut self,
+        validator: &Address,
+        slash_ratio_fixed: u64,
+        current_epoch: u64,
+    ) -> Vec<(Address, u64)> {
+        let mut active_cuts: Vec<(Address, u64)> = Vec::new();
+        for index in 0..self.redelegations.len() {
+            let Some(record) = self.redelegations.get(index).cloned() else {
+                continue;
+            };
+            if record.from != *validator || record.release_epoch <= current_epoch {
+                continue;
+            }
+            let due = crate::core::chain_config::slash_penalty(record.amount, slash_ratio_fixed);
+            if due == 0 {
+                continue;
+            }
+            if let Some(entry) = self.redelegations.get_mut(index) {
+                entry.amount = entry.amount.saturating_sub(due);
+            }
+            let mut owed = due;
+            if let Ok(slot) = self.delegation_slot(record.delegator, record.to) {
+                if let Some(position) = self.delegations.get_mut(slot) {
+                    let cut = owed.min(position.amount);
+                    position.amount -= cut;
+                    owed -= cut;
+                    let emptied = position.amount == 0;
+                    if cut > 0 {
+                        match active_cuts.iter_mut().find(|(to, _)| *to == record.to) {
+                            Some((_, total)) => *total = total.saturating_add(cut),
+                            None => active_cuts.push((record.to, cut)),
+                        }
+                    }
+                    if emptied {
+                        self.delegations.remove(slot);
+                    }
+                }
+            }
+            if owed > 0 {
+                for exit in self.delegation_unbonding.iter_mut().filter(|exit| {
+                    exit.delegator == record.delegator && exit.validator == record.to
+                }) {
+                    let cut = owed.min(exit.amount);
+                    exit.amount -= cut;
+                    owed -= cut;
+                    if owed == 0 {
+                        break;
+                    }
+                }
+                self.delegation_unbonding.retain(|exit| exit.amount > 0);
+            }
+        }
+        self.redelegations.retain(|record| record.amount > 0);
+        active_cuts
     }
 
     /// Credit a delegator reward that the epoch close has already taken out of
@@ -1986,20 +2150,31 @@ impl PermissionlessRegistry {
             && self.delegation_unbonding.is_empty()
             && self.validator_commissions.is_empty()
             && self.claimable_rewards.is_empty()
+            && self.redelegations.is_empty()
         {
             return None;
         }
-        Some(crate::core::hash::hash_fields_bytes(&[
-            b"BDLM_DELEGATION_ROOT_V1",
-            &bincode::serialize(&self.delegations)
+        let mut fields: Vec<Vec<u8>> = vec![
+            bincode::serialize(&self.delegations)
                 .unwrap_or_else(|_| REGISTRY_SERIALIZE_FAILED.to_vec()),
-            &bincode::serialize(&self.delegation_unbonding)
+            bincode::serialize(&self.delegation_unbonding)
                 .unwrap_or_else(|_| REGISTRY_SERIALIZE_FAILED.to_vec()),
-            &bincode::serialize(&self.validator_commissions)
+            bincode::serialize(&self.validator_commissions)
                 .unwrap_or_else(|_| REGISTRY_SERIALIZE_FAILED.to_vec()),
-            &bincode::serialize(&self.claimable_rewards)
+            bincode::serialize(&self.claimable_rewards)
                 .unwrap_or_else(|_| REGISTRY_SERIALIZE_FAILED.to_vec()),
-        ]))
+        ];
+        // Only while a move is still answerable, so the root of a chain that
+        // never redelegated is the root it always had.
+        if !self.redelegations.is_empty() {
+            fields.push(
+                bincode::serialize(&self.redelegations)
+                    .unwrap_or_else(|_| REGISTRY_SERIALIZE_FAILED.to_vec()),
+            );
+        }
+        let mut parts: Vec<&[u8]> = vec![b"BDLM_DELEGATION_ROOT_V1".as_slice()];
+        parts.extend(fields.iter().map(Vec::as_slice));
+        Some(crate::core::hash::hash_fields_bytes(&parts))
     }
 
     pub fn len(&self) -> usize {
@@ -2012,6 +2187,7 @@ impl PermissionlessRegistry {
             && self.delegation_unbonding.is_empty()
             && self.validator_commissions.is_empty()
             && self.claimable_rewards.is_empty()
+            && self.redelegations.is_empty()
     }
 
     /// Framed, versioned consensus commitment. Each section has a distinct
@@ -2055,6 +2231,9 @@ impl PermissionlessRegistry {
         section!(b"validator_commissions", self.validator_commissions.iter());
         section!(b"claimable_rewards", self.claimable_rewards.iter());
         section!(b"charged_offences", self.charged_offences.iter());
+        if !self.redelegations.is_empty() {
+            section!(b"redelegations", self.redelegations.iter());
+        }
         hasher.finalize().into()
     }
 
@@ -2112,16 +2291,18 @@ mod tests {
         // positions the floor exists to prevent.
         let floor = reg.params().min_delegation_amount;
         assert!(reg
-            .move_delegation(addr(9), addr(1), addr(2), floor - 1)
+            .move_delegation(addr(9), addr(1), addr(2), floor - 1, 0)
             .is_err());
-        reg.move_delegation(addr(9), addr(1), addr(2), 100).unwrap();
+        reg.move_delegation(addr(9), addr(1), addr(2), 100, 0)
+            .unwrap();
         assert_eq!(reg.delegated_amount(addr(9), addr(1)), 150);
         assert_eq!(reg.delegated_amount(addr(9), addr(2)), 100);
         assert_eq!(reg.delegated_stake(&addr(1)), 150);
         assert_eq!(reg.delegated_stake(&addr(2)), 100);
 
         // moving the whole position retires the source row
-        reg.move_delegation(addr(9), addr(1), addr(2), 150).unwrap();
+        reg.move_delegation(addr(9), addr(1), addr(2), 150, 0)
+            .unwrap();
         assert_eq!(reg.delegated_amount(addr(9), addr(1)), 0);
         assert_eq!(reg.delegated_amount(addr(9), addr(2)), 250);
         assert_eq!(reg.delegations_for(&addr(1)).len(), 0);
@@ -2267,10 +2448,68 @@ mod tests {
         reg.register_validator(addr(2), MIN_REGISTRATION_STAKE, 0)
             .unwrap();
         reg.delegate(addr(9), addr(1), 100).unwrap();
-        assert!(reg.move_delegation(addr(9), addr(1), addr(2), 101).is_err());
-        assert!(reg.move_delegation(addr(9), addr(1), addr(1), 10).is_err());
-        assert!(reg.move_delegation(addr(9), addr(2), addr(1), 10).is_err());
+        assert!(reg
+            .move_delegation(addr(9), addr(1), addr(2), 101, 0)
+            .is_err());
+        assert!(reg
+            .move_delegation(addr(9), addr(1), addr(1), 10, 0)
+            .is_err());
+        assert!(reg
+            .move_delegation(addr(9), addr(2), addr(1), 10, 0)
+            .is_err());
         assert_eq!(reg.delegated_amount(addr(9), addr(1)), 100);
+    }
+
+    /// A move stays answerable for its window. A slash of the validator the
+    /// stake left reaches the moved amount at the destination and then the
+    /// delegator's exit there; a second hop waits for the window to close; a
+    /// record past its window answers for nothing.
+    #[test]
+    fn a_redelegation_stays_slashable_for_its_window() {
+        let mut reg = PermissionlessRegistry::new();
+        for validator in 1..=3 {
+            reg.register_validator(addr(validator), MIN_REGISTRATION_STAKE, 0)
+                .unwrap();
+        }
+        reg.delegate(addr(9), addr(1), 1_000).unwrap();
+        reg.move_delegation(addr(9), addr(1), addr(2), 1_000, 5)
+            .unwrap();
+        let window = reg.params().delegation_unbonding_epochs;
+        assert!(window > 1, "the window must span epochs for this test");
+        assert!(reg.has_maturing_redelegation_into(addr(9), addr(2), 5));
+        // The record is consensus state: both roots carry it.
+        let mut without = reg.clone();
+        without.redelegations.clear();
+        assert_ne!(reg.root(), without.root());
+        assert_ne!(reg.delegation_root(), without.delegation_root());
+
+        // No second hop while the first is answerable.
+        assert!(reg
+            .move_delegation(addr(9), addr(2), addr(3), 500, 6)
+            .is_err());
+        assert_eq!(reg.delegated_amount(addr(9), addr(2)), 1_000);
+
+        // Part of the moved stake starts leaving the destination, then the
+        // source is slashed by half: 500 is due, 400 of it from the active
+        // position and the last 100 from the exit.
+        reg.begin_delegation_unbonding(addr(9), addr(2), 600, 6)
+            .unwrap();
+        let half = crate::core::chain_config::FIXED_POINT_SCALE / 2;
+        let cuts = reg.slash_redelegations(&addr(1), half, 6);
+        assert_eq!(cuts, vec![(addr(2), 400)]);
+        assert_eq!(reg.delegated_amount(addr(9), addr(2)), 0);
+        assert_eq!(reg.total_delegation_unbonding_supply(), 500);
+
+        // The record keeps what the cut left, and a slash of a validator the
+        // stake never left touches nothing.
+        assert!(reg.slash_redelegations(&addr(3), half, 6).is_empty());
+        assert_eq!(reg.total_delegation_unbonding_supply(), 500);
+
+        // Past the window the record answers for nothing and the hop is free.
+        let matured = 5 + window;
+        assert!(!reg.has_maturing_redelegation_into(addr(9), addr(2), matured));
+        assert!(reg.slash_redelegations(&addr(1), half, matured).is_empty());
+        assert_eq!(reg.total_delegation_unbonding_supply(), 500);
     }
 
     #[test]
