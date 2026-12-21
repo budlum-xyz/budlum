@@ -264,7 +264,7 @@ fn unobserved_classical_domain_is_gated_under_quantum_alarm() {
         0,
     );
     attest_dom.bridge_enabled = true;
-    attest_dom.operator_bond = 1_000_000;
+    attest_dom.operator_bond = crate::domain::registry::MIN_DOMAIN_OPERATOR_BOND;
     bc.state
         .settlement
         .domains

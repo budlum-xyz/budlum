@@ -1176,7 +1176,7 @@ fn uol_inbound_and_stipend_gates_refuse_sentry_halted_or_refuted_domains() {
         );
         dom.validator_set_hash = [tag; 32];
         dom.operator = Some(addr(0x11));
-        dom.operator_bond = 10_000_000;
+        dom.operator_bond = crate::domain::registry::MIN_DOMAIN_OPERATOR_BOND;
         dom.last_committed_height = home_height;
         dom.last_committed_hash = block_hash;
         state

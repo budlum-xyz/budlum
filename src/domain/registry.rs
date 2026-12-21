@@ -4,7 +4,16 @@ use crate::domain::types::{ConsensusDomain, DomainId, DomainStatus, Hash32};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const MIN_DOMAIN_OPERATOR_BOND: u64 = 10_000;
+/// The bond an operator escrows to register a consensus domain: 50 BUD.
+///
+/// It was 10,000 units (0.01 BUD), so the whole [`MAX_REGISTERED_DOMAINS`]
+/// table could be held for about 41 BUD, less than one testnet faucet grant
+/// spread over a few accounts, and the domain id a bank announced could be
+/// taken before it registered. At 50 BUD one faucet grant still covers a
+/// registration and its fee, while filling the table takes about 205,000 BUD,
+/// more than two days of the faucet's whole output. The bond stays refundable.
+/// The owner approved this value.
+pub const MIN_DOMAIN_OPERATOR_BOND: u64 = 50 * crate::tokenomics::BUD_UNIT;
 
 /// Most zk programs one domain may allow at the same time. Each entry is hashed into the
 /// registry leaf and checked on proof submission.

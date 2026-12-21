@@ -20,7 +20,7 @@ use std::sync::Arc;
 /// The chain id every harness runs on (the devnet id the restart tests use).
 pub const CHAIN_ID: u64 = 45262;
 /// The sender's genesis allocation.
-pub const FUNDS: u64 = 100_000_000;
+pub const FUNDS: u64 = 1_000_000_000;
 /// The fee every harness transaction pays. Mempool admission needs at least 1.
 pub const FEE: u64 = 1_000;
 

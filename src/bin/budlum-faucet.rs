@@ -1154,6 +1154,24 @@ mod tests {
     use budlum_core::core::chain_config::Network;
     use std::net::IpAddr;
 
+    /// The faucet must not be a cheap way to fill the domain table: one grant
+    /// covers one registration's bond, but the whole table costs more than
+    /// two days of everything the faucet hands out.
+    #[test]
+    fn filling_the_domain_table_takes_more_than_two_days_of_the_faucet() {
+        use budlum_core::domain::registry::{MAX_REGISTERED_DOMAINS, MIN_DOMAIN_OPERATOR_BOND};
+        use budlum_core::tokenomics::bud;
+        let grant = bud(DEFAULT_AMOUNT_BUD);
+        assert!(MIN_DOMAIN_OPERATOR_BOND < grant, "one grant pays one bond");
+        let table = u128::from(MIN_DOMAIN_OPERATOR_BOND)
+            * u128::try_from(MAX_REGISTERED_DOMAINS).expect("fits");
+        let two_days = 2 * u128::from(bud(DEFAULT_DAILY_CAP_BUD));
+        assert!(
+            table > two_days,
+            "table {table} vs two faucet days {two_days}"
+        );
+    }
+
     fn policy() -> Policy {
         Policy::from_bud(
             DEFAULT_AMOUNT_BUD,
