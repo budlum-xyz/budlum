@@ -3415,6 +3415,16 @@ impl BudRegistry {
         if self.is_burning(nft) {
             return Err(RegistryError::Retire("a burning NFT does not move"));
         }
+        // A listing speaks for the owner that wrote it: its proceeds and its
+        // bond go to that seller, and only that seller can delist it. Moved
+        // under it, the NFT (and with it the object) would belong to an
+        // account that cannot stop the old owner selling the key, collects
+        // nothing, and cannot delete, burn or replace its own object while
+        // the listing stands. The seller delists first, as a delete or a
+        // burn must, and a sale in flight keeps the listing until it settles.
+        if self.sales.listing_of(&key).is_some() {
+            return Err(RegistryError::Sale(SaleError::AlreadyListed));
+        }
         let obj = self.objects.get(&key).ok_or(RegistryError::UnknownObject)?;
         if self.tombstones.contains_key(&key) {
             return Err(RegistryError::UnknownObject);
@@ -7759,6 +7769,32 @@ mod tests {
             })
         );
         listing_id(&addr(1), &key, &digest)
+    }
+
+    /// A listing speaks for the seller that wrote it: its proceeds and its
+    /// bond are that seller's, and only that seller delists it. The NFT of a
+    /// listed object used to move all the same, and with it the object: the
+    /// new holder could not delist, delete or burn its own object, while the
+    /// old owner kept selling the key and collecting the price. The listed
+    /// NFT now stays until its seller delists, as a delete or a burn does.
+    #[test]
+    fn a_listed_objects_nft_does_not_move_until_its_seller_delists() {
+        use super::super::tx::{apply, BudTx};
+        use crate::crypto::hpke::HpkeKeyPair;
+        let (mut r, key, nft, sale_key) = sale_fixture();
+        let seller = HpkeKeyPair::from_seed(&[0x61; 32]).unwrap();
+        let listing = list_online(&mut r, (key, nft, sale_key), &seller, (500, 500));
+
+        assert_eq!(
+            r.can_transfer_nft_reference(&nft, &addr(1), &addr(2)),
+            Err(RegistryError::Sale(SaleError::AlreadyListed))
+        );
+        assert!(r.transfer_nft_reference(&nft, &addr(1), &addr(2)).is_err());
+        assert_eq!(r.object(&key).unwrap().owner, addr(1), "nothing moved");
+
+        apply(&mut r, addr(1), BudTx::Delist { listing }, 2).unwrap();
+        r.transfer_nft_reference(&nft, &addr(1), &addr(2)).unwrap();
+        assert_eq!(r.object(&key).unwrap().owner, addr(2));
     }
 
     #[test]

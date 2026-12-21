@@ -275,6 +275,23 @@ impl VaultRegistry {
             .map(|(folder, _)| *folder)
     }
 
+    /// Drop every listing that names `token`, a token that left the NFT
+    /// registry by a path other than the burn door: a retirement that
+    /// completed, or a handover drawn at an epoch boundary. Those paths do
+    /// not ask this layer first, and a listing that outlives its token can
+    /// be undone by nobody (extracting, moving and closing all need the
+    /// holder of the folder and of the member), so a folder that listed it
+    /// would stay non-empty and the members of a folder it was would stay
+    /// locked, for good. The token leaves every folder that lists it, and a
+    /// folder it was dissolves: its members are listed nowhere through it.
+    pub fn forget_token(&mut self, token: u64) {
+        for list in self.members.values_mut() {
+            list.retain(|member| *member != token);
+        }
+        self.folders.remove(&token);
+        self.members.remove(&token);
+    }
+
     /// Whether `from`'s subtree reaches `target` - depth-first over folder
     /// members only; leaves cannot contain anything, so the walk terminates
     /// at the forest's bottom and the cycle test stays honest at its top.
@@ -579,6 +596,36 @@ mod tests {
             v.contains(b, 10),
             "the failed move must have left 10 exactly where it was"
         );
+    }
+
+    /// A token deleted by a completed retirement or a handover draw leaves
+    /// every listing: the folders that held it can close again, and a folder
+    /// it was frees its members instead of locking them for good.
+    #[test]
+    fn a_forgotten_token_leaves_every_listing() {
+        let (mut v, a, b) = two_folders();
+        v.register_folder(3).unwrap();
+        v.add_member(a, b).unwrap();
+        v.add_member(3, b).unwrap();
+        v.add_member(b, 10).unwrap();
+        v.add_member(a, 11).unwrap();
+
+        v.forget_token(b);
+
+        assert!(!v.is_folder(b), "the deleted folder token is no folder");
+        assert!(v.open(b).is_none());
+        assert_eq!(v.referenced_by(b), None, "no folder lists it any more");
+        assert_eq!(v.referenced_by(10), None, "its member is free again");
+        assert_eq!(v.open(a), Some(&[11u64][..]), "the rest stays in order");
+        v.close_folder(3).unwrap();
+        v.extract_member(a, 11).unwrap();
+        v.close_folder(a).unwrap();
+        assert!(v.is_empty());
+
+        // A token no folder names changes nothing.
+        let before = v.root();
+        v.forget_token(99);
+        assert_eq!(v.root(), before);
     }
 
     #[test]

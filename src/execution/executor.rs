@@ -4945,6 +4945,10 @@ impl Executor {
                             .nft_registry
                             .burn(id, &holder)
                             .map_err(|e| BudlumError::validation("nft_burn_failed", e.to_string()))?;
+                        // The burn door's folder checks never ran on this
+                        // path: a listing of the deleted token would lock
+                        // its folder, or a folder it was, for good.
+                        state.vault.forget_token(id);
                     }
                 }
 
