@@ -707,7 +707,7 @@ fn ai_model_register_below_fee_is_rejected_atomically() {
 // the gate works and that it is not vacuous.
 
 #[test]
-fn tavan_ilan_edilmeden_varsayilan_baseline() {
+fn an_undeclared_ceiling_defaults_to_baseline() {
     use crate::ai::registry::{AiRegistry, DEFAULT_OPERATOR_CEILING};
     use crate::ai_inference::effort::EffortTier;
 
@@ -821,7 +821,7 @@ fn tavan_state_root_a_girer() {
 }
 
 #[test]
-fn slash_tavani_da_kaldirir() {
+fn withdrawing_the_stake_also_drops_the_ceiling() {
     use crate::ai::registry::{AiRegistry, MIN_VERIFIER_STAKE};
     use crate::ai_inference::effort::EffortTier;
 

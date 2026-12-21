@@ -3765,7 +3765,7 @@ impl Executor {
                 // them cannot be verified, so a proof-required model still
                 // fails closed - but for a reason that names what is missing
                 // from the proof rather than what is missing from the node.
-                let mut stark_girisi: Option<(Vec<u64>, bud_proof::ExecutionPublicInputs)> = None;
+                let mut stark_input: Option<(Vec<u64>, bud_proof::ExecutionPublicInputs)> = None;
                 if model
                     .as_ref()
                     .is_some_and(|spec| spec.require_execution_proof)
@@ -3864,16 +3864,16 @@ impl Executor {
                     let expected_inputs = claimed_inputs.to_execution_inputs();
                     let program = crate::ai::execution::guest_program_for_model(spec)
                         .map_err(|e| BudlumError::validation("ai_exec_program_rebuild", e))?;
-                    stark_girisi = Some((program, expected_inputs));
+                    stark_input = Some((program, expected_inputs));
                 }
                 // One call for both halves. The bundle is the only shape this
                 // path can reach for, so a proof cannot clear the structural
                 // checks and skip the STARK, or clear the STARK while its
                 // commitments name a different request.
-                let giris = stark_girisi
+                let stark_args = stark_input
                     .as_ref()
                     .map(|(program, inputs)| (program.as_slice(), inputs));
-                let report = match giris {
+                let report = match stark_args {
                     Some((program, inputs)) => crate::ai::execution::verify_execution_proof_full(
                         proof,
                         &req,
@@ -4040,7 +4040,7 @@ impl Executor {
                 // finalization (`require_execution_proof`) and `require_proof`
                 // agent-payment escrow release; a structural-only attach stores
                 // evidence and nothing else.
-                let fully_verified = stark_girisi.is_some() && report.stark_ok == Some(true);
+                let fully_verified = stark_input.is_some() && report.stark_ok == Some(true);
                 state
                     .ai_registry
                     .attach_execution_proof(request_id, &tx.from, proof.clone(), fully_verified)

@@ -6390,7 +6390,7 @@ mod tests {
         // green even with the first gate deleted entirely - measured. The
         // second case, which corrupts the `opened_values` side, exercises that
         // gate on its own.
-        let vakalar: Vec<(&str, ProofMutation)> = vec![
+        let cases: Vec<(&str, ProofMutation)> = vec![
             (
                 "commitment present, opened value missing",
                 Box::new(|p: &mut crate::bud_stark::Proof<MyConfig>| {
@@ -6407,9 +6407,9 @@ mod tests {
             ),
         ];
 
-        for (ad, boz) in vakalar {
+        for (name, corrupt) in cases {
             let mut forged = base.clone();
-            boz(&mut forged);
+            corrupt(&mut forged);
 
             let reason = crate::bud_stark::verify_with_preprocessed(
                 &cfg_p,
@@ -6424,7 +6424,7 @@ mod tests {
 
             assert_eq!(
                 reason, "randomization error: FRI batch randomization does not match ZK setting",
-                "{ad}: randomness contradicting the ZK setting was not refused for the right reason"
+                "{name}: randomness contradicting the ZK setting was not refused for the right reason"
             );
         }
     }
