@@ -334,9 +334,36 @@ impl PoAOnboarding {
 
     // ---- lifecycle -------------------------------------------------------
 
+    /// Append `event` to the retained trail.
+    ///
+    /// The trail is one bounded list for every domain. It used to drop its
+    /// oldest event at capacity, whatever domain that event belonged to, and
+    /// any account may apply to any permissioned domain: applications to one
+    /// domain flushed another domain's decisions (a bank's approvals and
+    /// revocations) out of the record. At capacity the event dropped is now
+    /// the oldest one of the domain that holds the most events (on a tie, the
+    /// arriving event's own domain, else the lowest id), so a domain's volume
+    /// only ever costs that domain's own history, and a domain's trail is
+    /// never shortened while another holds more.
     fn push_audit(&mut self, event: OnboardingEvent) {
         if self.audit.len() >= MAX_POA_ONBOARDING_AUDIT_EVENTS {
-            self.audit.remove(0);
+            let mut held: BTreeMap<DomainId, usize> = BTreeMap::new();
+            for retained in &self.audit {
+                *held.entry(retained.domain).or_default() += 1;
+            }
+            let most = held.values().copied().max().unwrap_or(0);
+            let evicted = if held.get(&event.domain).copied() == Some(most) {
+                Some(event.domain)
+            } else {
+                held.iter()
+                    .find(|(_, count)| **count == most)
+                    .map(|(domain, _)| *domain)
+            };
+            if let Some(position) =
+                evicted.and_then(|domain| self.audit.iter().position(|e| e.domain == domain))
+            {
+                self.audit.remove(position);
+            }
         }
         self.audit.push(event);
     }
@@ -946,6 +973,57 @@ mod tests {
 
     fn kyc(b: u8) -> KycCommitment {
         [b; 32]
+    }
+
+    #[test]
+    fn applications_to_one_domain_never_flush_another_domains_trail() {
+        let event = |domain: DomainId, at_block: u64| OnboardingEvent {
+            domain,
+            at_block,
+            actor: addr(1),
+            decision: OnboardingDecision::Submitted {
+                applicant: addr(1),
+                kyc_commitment: kyc(1),
+            },
+        };
+        let mut onboarding = PoAOnboarding::new();
+        // The bank's domain 4 holds a short trail; domain 9 is spammed far
+        // past the capacity.
+        for at in 0..10 {
+            onboarding.push_audit(event(4, at));
+        }
+        for at in 0..(MAX_POA_ONBOARDING_AUDIT_EVENTS as u64 + 500) {
+            onboarding.push_audit(event(9, 100 + at));
+        }
+        let log = onboarding.audit_log();
+        assert_eq!(log.len(), MAX_POA_ONBOARDING_AUDIT_EVENTS);
+        let bank: Vec<u64> = log
+            .iter()
+            .filter(|e| e.domain == 4)
+            .map(|e| e.at_block)
+            .collect();
+        assert_eq!(bank, (0..10).collect::<Vec<_>>());
+        // The spammed domain lost its own oldest events and keeps its newest.
+        let spam: Vec<u64> = log
+            .iter()
+            .filter(|e| e.domain == 9)
+            .map(|e| e.at_block)
+            .collect();
+        assert_eq!(spam.len(), MAX_POA_ONBOARDING_AUDIT_EVENTS - 10);
+        assert_eq!(
+            spam.last().copied(),
+            Some(100 + MAX_POA_ONBOARDING_AUDIT_EVENTS as u64 + 499)
+        );
+        assert!(spam.windows(2).all(|w| w[0] < w[1]));
+        // A decision of the bank still lands at capacity, at the end.
+        onboarding.push_audit(event(4, 1_000_000));
+        let log = onboarding.audit_log();
+        assert_eq!(log.len(), MAX_POA_ONBOARDING_AUDIT_EVENTS);
+        assert_eq!(
+            log.last().map(|e| (e.domain, e.at_block)),
+            Some((4, 1_000_000))
+        );
+        assert_eq!(log.iter().filter(|e| e.domain == 4).count(), 11);
     }
 
     #[test]
