@@ -139,7 +139,7 @@ pub fn run(root: &Path) -> Result<String, String> {
     for (i, (a, b)) in pa.iter().zip(va.iter()).enumerate() {
         if a != b {
             return Err(format!(
-                "transcript-mirrors: {i}. emilim ayrisiyor.\n  \
+                "transcript-mirrors: absorption {i} diverges.\n  \
                  prover:   {a:?}\n  verifier: {b:?}\n  \
                  Order is Fiat-Shamir itself: absorbing the same things in a different \
                  order means producing different challenges."
@@ -184,7 +184,7 @@ pub fn self_test() -> Result<String, String> {
     let g = absorptions(good);
     if g.len() != 3 {
         return Err(format!(
-            "self_test: 3 emilim beklenirdi, {} bulundu",
+            "self_test: expected 3 absorptions, found {}",
             g.len()
         ));
     }

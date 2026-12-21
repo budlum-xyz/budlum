@@ -2072,7 +2072,7 @@ mod tests {
         assert_eq!(order1, order2);
     }
 
-    /// RBF replace her zaman kat'i pozitif bump ister.
+    /// An RBF replacement always needs a strictly positive fee bump.
     /// The old path: fee=1, 10 percent -> bump=0 -> replacement at the same
     /// fee (the churn vector).
     #[test]

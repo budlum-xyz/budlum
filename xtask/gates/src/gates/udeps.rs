@@ -125,7 +125,7 @@ pub fn self_test() -> Result<String, String> {
     ];
     if parsed != expected {
         return Err(format!(
-            "BOZUK PARSE: beklenen={expected:?} gelen={parsed:?}"
+            "BROKEN PARSE: expected={expected:?} got={parsed:?}"
         ));
     }
     // A tool that died before producing a report must not read as clean. The

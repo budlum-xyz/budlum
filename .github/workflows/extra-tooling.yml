@@ -11,8 +11,8 @@ name: Extra Tooling (security + quality)
 # which is why the bug went unnoticed.
 #
 # The SLSA job was removed rather than left as an imitation. The correct setup is a separate release
-# Workflow'u ister (job seviyesinde `uses:` + `permissions: id-token: write` +
-# with real base64-subjects generation). `hashFiles` does not produce the base64 digest
+# workflow (a job-level `uses:` + `permissions: id-token: write` +
+# real base64-subjects generation). `hashFiles` does not produce the base64 digest
 # format SLSA expects, so even if it had run it would have produced invalid
 # provenance. That would be a fake supply-chain guarantee.
 #
