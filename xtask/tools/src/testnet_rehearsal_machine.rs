@@ -118,6 +118,42 @@ fn rss_of(name: &str) -> u64 {
         .sum()
 }
 
+/// The name a node of the local stack runs under: the directory holding its
+/// `--db-path` (`validator3`, `rpc`). Every node is started with one.
+fn node_label(cmdline: &str) -> Option<String> {
+    cmdline
+        .split('\0')
+        .find_map(|arg| arg.strip_prefix("--db-path="))
+        .and_then(|db| Path::new(db).parent()?.file_name())
+        .map(|dir| dir.to_string_lossy().into_owned())
+}
+
+/// Resident and swapped KiB of each `budlum-core` process, by node, in name
+/// order. The sum says the nodes outgrew the machine; this says which one.
+fn node_memory() -> Vec<(String, u64, u64)> {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut nodes: Vec<(String, u64, u64)> = entries
+        .filter_map(Result::ok)
+        .filter(|e| {
+            fs::read_to_string(e.path().join("comm"))
+                .is_ok_and(|comm| comm.trim_end() == "budlum-core")
+        })
+        .filter_map(|e| {
+            let cmdline = fs::read_to_string(e.path().join("cmdline")).ok()?;
+            let status = fs::read_to_string(e.path().join("status")).ok()?;
+            Some((
+                node_label(&cmdline)?,
+                meminfo_kib(&status, "VmRSS").unwrap_or_default(),
+                meminfo_kib(&status, "VmSwap").unwrap_or_default(),
+            ))
+        })
+        .collect();
+    nodes.sort();
+    nodes
+}
+
 fn read_counters() -> Counters {
     let stat = fs::read_to_string("/proc/stat").unwrap_or_default();
     let (cpu_total, cpu_idle, cpu_iowait) = cpu_ticks(&stat).unwrap_or_default();
@@ -153,6 +189,8 @@ struct Gauges {
     free_kib: Option<u64>,
     rss_nodes_kib: u64,
     rss_bud_kib: u64,
+    /// `(node, resident KiB, swapped KiB)` for each node.
+    nodes: Vec<(String, u64, u64)>,
 }
 
 fn read_gauges(watched: &Path) -> Gauges {
@@ -173,6 +211,7 @@ fn read_gauges(watched: &Path) -> Gauges {
         free_kib: free_kib(watched),
         rss_nodes_kib: rss_of("budlum-core"),
         rss_bud_kib: rss_of("bud"),
+        nodes: node_memory(),
     }
 }
 
@@ -221,6 +260,21 @@ fn line(unix_secs: u64, before: Counters, after: Counters, elapsed_ms: u64, g: &
         mib(g.rss_nodes_kib),
         mib(g.rss_bud_kib)
     );
+    if !g.nodes.is_empty() {
+        let field = |pick: fn(&(String, u64, u64)) -> u64| {
+            g.nodes
+                .iter()
+                .map(|node| format!("{}:{}", node.0, mib(pick(node))))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let _ = write!(
+            out,
+            " node_rss_mib={} node_swap_mib={}",
+            field(|n| n.1),
+            field(|n| n.2)
+        );
+    }
     out
 }
 
@@ -337,13 +391,25 @@ mod tests {
             free_kib: Some(512 * 1024),
             rss_nodes_kib: 3 * 1024 * 1024,
             rss_bud_kib: 200 * 1024,
+            nodes: vec![
+                ("rpc".into(), 2048 * 1024, 0),
+                ("validator1".into(), 1024 * 1024, 300 * 1024),
+            ],
         };
         assert_eq!(
             line(42, before, after, 15_000, &gauges),
             "t=42 cpu_busy%=30.0 iowait%=60.0 idle%=10.0 disk_busy%=100.0 \
              mem_available_mib=2048 swap_used_mib=0 writeback_mib=10 free_disk_mib=512 \
-             load1=9.50 blocked=6 rss_nodes_mib=3072 rss_bud_mib=200"
+             load1=9.50 blocked=6 rss_nodes_mib=3072 rss_bud_mib=200 \
+             node_rss_mib=rpc:2048,validator1:1024 node_swap_mib=rpc:0,validator1:300"
         );
+    }
+
+    #[test]
+    fn a_node_is_named_by_the_directory_of_its_database() {
+        let cmdline = "/x/budlum-core\0--rpc-port=1\0--db-path=/tmp/work/validator3/db\0";
+        assert_eq!(node_label(cmdline).as_deref(), Some("validator3"));
+        assert_eq!(node_label("/x/budlum-core\0--rpc-port=1\0"), None);
     }
 
     #[test]
