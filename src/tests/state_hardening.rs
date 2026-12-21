@@ -344,7 +344,7 @@ fn governance_slash_syncs_permissionless_registry() {
         .find(|p| p.id == prop_id)
         .cloned()
         .expect("proposal exists");
-    state.execute_proposal(&prop);
+    assert_eq!(state.execute_proposal(&prop), Ok(()));
 
     assert_eq!(
         state.get_validator(&offender).map(|v| v.stake),

@@ -4210,10 +4210,22 @@ impl AccountState {
             }
         }
 
+        // A decision the state refuses when it comes due is recorded as
+        // `Refused`, not `Executed`: the two were indistinguishable, so a
+        // vote that changed nothing read as one that took effect.
         for proposal in to_execute {
-            self.execute_proposal(&proposal);
+            let status = match self.execute_proposal(&proposal) {
+                Ok(()) => crate::core::governance::ProposalStatus::Executed,
+                Err(reason) => {
+                    tracing::warn!(
+                        "Governance proposal {} refused when it came due: {reason}",
+                        proposal.id
+                    );
+                    crate::core::governance::ProposalStatus::Refused
+                }
+            };
             if let Some(p) = self.governance.find_proposal_mut(proposal.id) {
-                p.status = crate::core::governance::ProposalStatus::Executed;
+                p.status = status;
             }
         }
 
@@ -4379,18 +4391,18 @@ impl AccountState {
         }
     }
 
-    pub(crate) fn execute_proposal(&mut self, proposal: &crate::core::governance::Proposal) {
+    pub(crate) fn execute_proposal(
+        &mut self,
+        proposal: &crate::core::governance::Proposal,
+    ) -> Result<(), String> {
         use crate::core::governance::ProposalType;
         match &proposal.p_type {
             ProposalType::ChangeBaseFee(new_fee) => {
                 // Clamp to protocol bounds (never accept unbounded fee).
                 if *new_fee < MIN_TX_FEE || *new_fee > MAX_BASE_FEE {
-                    tracing::warn!(
-                        "Rejecting ChangeBaseFee {}: outside [{}, {}]",
-                        new_fee,
-                        MIN_TX_FEE,
-                        MAX_BASE_FEE
-                    );
+                    return Err(format!(
+                        "ChangeBaseFee {new_fee}: outside [{MIN_TX_FEE}, {MAX_BASE_FEE}]"
+                    ));
                 } else {
                     self.base_fee = *new_fee;
                     tracing::info!("Executing Governance: BaseFee changed to {new_fee}");
@@ -4398,9 +4410,9 @@ impl AccountState {
             }
             ProposalType::ChangeBlockReward(new_reward) => {
                 if *new_reward != 0 {
-                    tracing::warn!(
-                        "Rejecting ChangeBlockReward {new_reward}: validator income is fee-only"
-                    );
+                    return Err(format!(
+                        "ChangeBlockReward {new_reward}: validator income is fee-only"
+                    ));
                 } else {
                     self.tokenomics.block_reward = 0;
                 }
@@ -4497,9 +4509,9 @@ impl AccountState {
                         );
                     }
                 } else {
-                    tracing::warn!(
-                        "Rejecting SlashValidator {address}: no eligible unconsumed validator slashing record matching the committed evidence_hash"
-                    );
+                    return Err(format!(
+                        "SlashValidator {address}: no eligible unconsumed validator slashing record matching the committed evidence_hash"
+                    ));
                 }
             }
             ProposalType::PoaAddAdmin { domain_id, admin } => {
@@ -4523,17 +4535,17 @@ impl AccountState {
                 // `Blockchain::register_consensus_domain` refuses the reverse
                 // mismatch - admins recorded under a non-PoA kind.
                 if *admin == Address::zero() {
-                    tracing::warn!(
-                        "Rejecting PoaAddAdmin domain {domain_id}: the admin address is zero"
-                    );
+                    return Err(format!(
+                        "PoaAddAdmin domain {domain_id}: the admin address is zero"
+                    ));
                 } else if self.execution_domain != crate::domain::ConsensusKind::PoA
                     && !self.poa_is_permissioned(*domain_id)
                 {
-                    tracing::warn!(
-                        "Rejecting PoaAddAdmin domain {domain_id}: this chain is not a PoA \
+                    return Err(format!(
+                        "PoaAddAdmin domain {domain_id}: this chain is not a PoA \
                          domain and {domain_id} holds no admins, so the write would put \
                          admission control on a permissionless domain"
-                    );
+                    ));
                 } else {
                     self.poa_onboarding.add_admin(*domain_id, *admin);
                     tracing::info!(
@@ -4551,10 +4563,10 @@ impl AccountState {
                 if self.execution_domain != crate::domain::ConsensusKind::PoA
                     && !self.poa_is_permissioned(*domain_id)
                 {
-                    tracing::warn!(
-                        "Rejecting PoaRemoveAdmin domain {domain_id}: this chain is not a PoA \
+                    return Err(format!(
+                        "PoaRemoveAdmin domain {domain_id}: this chain is not a PoA \
                          domain and {domain_id} holds no admins"
-                    );
+                    ));
                 } else {
                     self.poa_onboarding
                         .registry_mut()
@@ -4605,7 +4617,7 @@ impl AccountState {
                     Ok(()) => {
                         tracing::info!("Executing Governance: Parameter {key} updated to {value}");
                     }
-                    Err(e) => tracing::warn!("Rejecting ParameterUpdate {key}={value}: {e}"),
+                    Err(e) => return Err(format!("ParameterUpdate {key}={value}: {e}")),
                 }
             }
             ProposalType::RecommitSegment {
@@ -4617,10 +4629,12 @@ impl AccountState {
                     "Executing Governance: B.U.D. segment {segment} of {} opened a new space at ESI {first_esi}",
                     hex::encode(object)
                 ),
-                Err(e) => tracing::warn!(
-                    "Rejecting RecommitSegment for segment {segment} of {}: {e:?}",
-                    hex::encode(object)
-                ),
+                Err(e) => {
+                    return Err(format!(
+                        "RecommitSegment for segment {segment} of {}: {e:?}",
+                        hex::encode(object)
+                    ))
+                }
             },
             ProposalType::TakedownContent {
                 content,
@@ -4633,10 +4647,12 @@ impl AccountState {
                         hex::encode(content.digest),
                         hex::encode(reason_hash)
                     ),
-                    Err(e) => tracing::warn!(
-                        "Rejecting TakedownContent for {}: {e:?}",
-                        hex::encode(content.digest)
-                    ),
+                    Err(e) => {
+                        return Err(format!(
+                            "TakedownContent for {}: {e:?}",
+                            hex::encode(content.digest)
+                        ))
+                    }
                 }
             }
             ProposalType::WhitelistVerifier { address } => {
@@ -4671,11 +4687,13 @@ impl AccountState {
                     Ok(()) => {
                         tracing::info!("Executing Governance: hub app {app_id} verified");
                     }
-                    Err(e) => tracing::warn!(
-                        "Rejecting VerifyHubApp for app {app_id}: {e}. A proposal may \
-                         pass for an app that is later removed or changed; the vote does \
-                         not create the record"
-                    ),
+                    Err(e) => {
+                        return Err(format!(
+                            "VerifyHubApp for app {app_id}: {e}. A proposal may \
+                             pass for an app that is later removed or changed; the vote does \
+                             not create the record"
+                        ))
+                    }
                 }
             }
             ProposalType::SetEncryptionPolicy(policy) => {
@@ -4684,11 +4702,12 @@ impl AccountState {
                         "Executing Governance: Encryption policy version {} updated",
                         policy.version
                     ),
-                    Err(e) => tracing::warn!(
-                        "Rejecting SetEncryptionPolicy version {}: {}",
-                        policy.version,
-                        e
-                    ),
+                    Err(e) => {
+                        return Err(format!(
+                            "SetEncryptionPolicy version {}: {e}",
+                            policy.version
+                        ))
+                    }
                 }
             }
             ProposalType::SetConstitutionParameter(parameter) => {
@@ -4701,11 +4720,12 @@ impl AccountState {
                         "Executing Governance: Constitution parameter {:?} updated",
                         parameter.key
                     ),
-                    Err(e) => tracing::warn!(
-                        "Rejecting SetConstitutionParameter {:?}: {}",
-                        parameter.key,
-                        e
-                    ),
+                    Err(e) => {
+                        return Err(format!(
+                            "SetConstitutionParameter {:?}: {e}",
+                            parameter.key
+                        ))
+                    }
                 }
             }
             ProposalType::UnfreezeConsensusDomain { domain_id, .. } => {
@@ -4729,7 +4749,7 @@ impl AccountState {
                         "Executing Governance: BNS primary sellers updated ({} entries)",
                         sellers.len()
                     ),
-                    Err(e) => tracing::warn!("Rejecting BnsSetPrimarySellers: {e}"),
+                    Err(e) => return Err(format!("BnsSetPrimarySellers: {e}")),
                 }
             }
             ProposalType::PinExternalAnchor { network, .. } => {
@@ -4755,26 +4775,30 @@ impl AccountState {
                     Ok(()) => {
                         tracing::info!("Executing Governance: BNS base cost updated to {base_cost}");
                     }
-                    Err(e) => tracing::warn!("Rejecting BnsSetBaseCost: {e}"),
+                    Err(e) => return Err(format!("BnsSetBaseCost: {e}")),
                 }
             }
             ProposalType::SchemeStep {
                 scheme,
                 to,
                 cutoff_epoch,
-            } => self.execute_scheme_step(proposal.id, *scheme, *to, *cutoff_epoch),
-            ProposalType::LiftQuantumAlarm { to_level } => self.lift_quantum_alarm(*to_level),
+            } => return self.execute_scheme_step(proposal.id, *scheme, *to, *cutoff_epoch),
+            ProposalType::LiftQuantumAlarm { to_level } => {
+                return self.lift_quantum_alarm(*to_level)
+            }
         }
+        Ok(())
     }
 
     /// Carry out a passed decision to lower the quantum curve alarm. Below
     /// Isolate the external domains the alarm isolated move to `Faulted`, so
     /// their operators may readmit them through the ordinary door; nothing is
     /// reopened by the lift itself.
-    fn lift_quantum_alarm(&mut self, to_level: u8) {
+    fn lift_quantum_alarm(&mut self, to_level: u8) -> Result<(), String> {
         let Some(level) = crate::security::quantum_canary::AlarmLevel::from_code(to_level) else {
-            tracing::warn!("Rejecting LiftQuantumAlarm: level byte {to_level} names no level");
-            return;
+            return Err(format!(
+                "LiftQuantumAlarm: level byte {to_level} names no level"
+            ));
         };
         let height = self.current_block_height;
         match self.settlement.quantum.lift(level, height) {
@@ -4791,25 +4815,33 @@ impl AccountState {
                     "Executing Governance: quantum alarm lowered to {}; {released} isolated domain(s) await readmission",
                     level.name()
                 );
+                Ok(())
             }
-            Err(e) => tracing::warn!("Rejecting LiftQuantumAlarm: {e}"),
+            Err(e) => Err(format!("LiftQuantumAlarm: {e}")),
         }
     }
 
     /// Carry out a passed scheme decision: an immediate step moves the
     /// scheme now, a forward-dated one is written down for its epoch.
-    fn execute_scheme_step(&mut self, proposal_id: u64, scheme: u16, to: u8, cutoff: Option<u64>) {
+    fn execute_scheme_step(
+        &mut self,
+        proposal_id: u64,
+        scheme: u16,
+        to: u8,
+        cutoff: Option<u64>,
+    ) -> Result<(), String> {
         let id = crate::crypto::scheme::SchemeId(scheme);
         let Some(status) = crate::crypto::scheme::SchemeStatus::from_byte(to) else {
-            tracing::warn!("Rejecting SchemeStep 0x{scheme:04x}: status byte {to} names no status");
-            return;
+            return Err(format!(
+                "SchemeStep 0x{scheme:04x}: status byte {to} names no status"
+            ));
         };
         match cutoff {
             None => match self.scheme_step_by_decision(id, status) {
                 Ok(()) => tracing::info!(
                     "Executing Governance: scheme 0x{scheme:04x} moved to {status:?}"
                 ),
-                Err(e) => tracing::warn!("Rejecting SchemeStep 0x{scheme:04x}: {e}"),
+                Err(e) => return Err(format!("SchemeStep 0x{scheme:04x}: {e}")),
             },
             Some(cutoff_epoch) => {
                 self.governance.scheduled_scheme_cutoffs.insert(
@@ -4825,6 +4857,7 @@ impl AccountState {
                 );
             }
         }
+        Ok(())
     }
 
     /// Apply every forward-dated scheme retirement whose epoch has come, in
@@ -8040,25 +8073,30 @@ mod tests {
             },
         );
         let proposer = Address::from([2; 32]);
-        state.execute_proposal(&Proposal::new(
-            1,
-            proposer,
-            ProposalType::LiftQuantumAlarm { to_level: 3 },
-            0,
-            10,
-        ));
+        assert!(state
+            .execute_proposal(&Proposal::new(
+                1,
+                proposer,
+                ProposalType::LiftQuantumAlarm { to_level: 3 },
+                0,
+                10,
+            ))
+            .is_err());
         assert_eq!(
             state.settlement.quantum.alarm().level(),
             AlarmLevel::Isolate,
             "a lift to the same level does nothing"
         );
-        state.execute_proposal(&Proposal::new(
-            2,
-            proposer,
-            ProposalType::LiftQuantumAlarm { to_level: 0 },
-            0,
-            10,
-        ));
+        assert_eq!(
+            state.execute_proposal(&Proposal::new(
+                2,
+                proposer,
+                ProposalType::LiftQuantumAlarm { to_level: 0 },
+                0,
+                10,
+            )),
+            Ok(())
+        );
         assert_eq!(state.settlement.quantum.alarm().level(), AlarmLevel::Clear);
         assert_eq!(state.settlement.quantum.alarm().lifts().len(), 1);
     }
@@ -8096,7 +8134,7 @@ mod tests {
             0,
             10,
         );
-        state.execute_proposal(&proposal);
+        assert_eq!(state.execute_proposal(&proposal), Ok(()));
         assert!(
             state.budlumxyz.apps[&app_id].verified,
             "execute_proposal is the live writer of the badge"
@@ -8147,7 +8185,7 @@ mod tests {
             0,
             10,
         );
-        state.execute_proposal(&add);
+        assert!(state.execute_proposal(&add).is_err());
         assert!(
             !state.poa_onboarding.registry().is_admin(domain, &admin),
             "a permissionless chain must not mint admission authority over a domain that has none"
@@ -8157,7 +8195,7 @@ mod tests {
         // An established permissioned island keeps its own set in
         // governance's hands: extending it is not the same write.
         state.poa_onboarding.add_admin(domain, proposer);
-        state.execute_proposal(&add);
+        assert_eq!(state.execute_proposal(&add), Ok(()));
         assert!(
             state.poa_onboarding.registry().is_admin(domain, &admin),
             "an existing PoA domain must still be able to extend its admin set"
@@ -8174,7 +8212,7 @@ mod tests {
             0,
             10,
         );
-        state.execute_proposal(&zero_admin);
+        assert!(state.execute_proposal(&zero_admin).is_err());
         assert!(!state
             .poa_onboarding
             .registry()
@@ -8232,7 +8270,7 @@ mod tests {
             .map(|entry| entry.amount)
             .sum();
         let burned_before = state.burned_total;
-        state.execute_proposal(&p);
+        assert_eq!(state.execute_proposal(&p), Ok(()));
         assert_eq!(
             state.burned_total,
             burned_before + stake_before + queued_before,
@@ -8271,16 +8309,18 @@ mod tests {
         let liveness_bytes = bincode::serialize(&liveness_report).unwrap();
         let liveness_hash: [u8; 32] = sha2::Sha256::digest(&liveness_bytes).into();
         let stake_after_liveness = state.get_validator(&who).unwrap().stake;
-        state.execute_proposal(&Proposal::new(
-            1,
-            proposer,
-            ProposalType::SlashValidator {
-                address: who,
-                evidence_hash: liveness_hash,
-            },
-            0,
-            10,
-        ));
+        assert!(state
+            .execute_proposal(&Proposal::new(
+                1,
+                proposer,
+                ProposalType::SlashValidator {
+                    address: who,
+                    evidence_hash: liveness_hash,
+                },
+                0,
+                10,
+            ))
+            .is_err());
         assert_eq!(
             state.get_validator(&who).unwrap().stake,
             stake_after_liveness,
@@ -8314,16 +8354,19 @@ mod tests {
 
         let eq_bytes = bincode::serialize(&eq_report).unwrap();
         let eq_hash: [u8; 32] = sha2::Sha256::digest(&eq_bytes).into();
-        state.execute_proposal(&Proposal::new(
-            2,
-            proposer,
-            ProposalType::SlashValidator {
-                address: who,
-                evidence_hash: eq_hash,
-            },
-            0,
-            10,
-        ));
+        assert_eq!(
+            state.execute_proposal(&Proposal::new(
+                2,
+                proposer,
+                ProposalType::SlashValidator {
+                    address: who,
+                    evidence_hash: eq_hash,
+                },
+                0,
+                10,
+            )),
+            Ok(())
+        );
         assert_eq!(
             state.get_validator(&who).unwrap().stake,
             2_500,
@@ -8332,16 +8375,18 @@ mod tests {
         assert!(state.governance.consumed_slash_evidence.contains(&eq_hash));
 
         // Second execution with the same consumed evidence_hash must leave remaining stake intact.
-        state.execute_proposal(&Proposal::new(
-            3,
-            proposer,
-            ProposalType::SlashValidator {
-                address: who,
-                evidence_hash: eq_hash,
-            },
-            0,
-            10,
-        ));
+        assert!(state
+            .execute_proposal(&Proposal::new(
+                3,
+                proposer,
+                ProposalType::SlashValidator {
+                    address: who,
+                    evidence_hash: eq_hash,
+                },
+                0,
+                10,
+            ))
+            .is_err());
         assert_eq!(
             state.get_validator(&who).unwrap().stake,
             2_500,
@@ -8361,7 +8406,7 @@ mod tests {
             0,
             10,
         );
-        state.execute_proposal(&p);
+        assert!(state.execute_proposal(&p).is_err());
         assert_eq!(state.base_fee, old, "zero fee must be rejected");
 
         let p = Proposal::new(
@@ -8371,7 +8416,7 @@ mod tests {
             0,
             10,
         );
-        state.execute_proposal(&p);
+        assert!(state.execute_proposal(&p).is_err());
         assert_eq!(state.base_fee, old, "over-max fee must be rejected");
 
         let p = Proposal::new(
@@ -8381,7 +8426,7 @@ mod tests {
             0,
             10,
         );
-        state.execute_proposal(&p);
+        assert_eq!(state.execute_proposal(&p), Ok(()));
         assert_eq!(state.base_fee, 42);
     }
 
@@ -8400,7 +8445,7 @@ mod tests {
             0,
             10,
         );
-        state.execute_proposal(&p);
+        assert!(state.execute_proposal(&p).is_err());
         assert_eq!(state.registry.params().min_stake, old);
 
         // Accept a valid increase.
@@ -8411,7 +8456,7 @@ mod tests {
             0,
             10,
         );
-        state.execute_proposal(&p);
+        assert_eq!(state.execute_proposal(&p), Ok(()));
         assert_eq!(state.registry.params().min_stake, 5000);
 
         // Reject zero unbonding.
@@ -8423,7 +8468,7 @@ mod tests {
             0,
             10,
         );
-        state.execute_proposal(&p);
+        assert!(state.execute_proposal(&p).is_err());
         assert_eq!(state.registry.params().unbonding_epochs, old_u);
     }
 
@@ -8472,7 +8517,7 @@ mod tests {
                 0,
                 10,
             );
-            state.execute_proposal(&proposal);
+            assert!(state.execute_proposal(&proposal).is_err());
             assert_eq!(state.tokenomics.block_reward, 0);
         }
     }
@@ -8505,6 +8550,46 @@ mod tests {
             state.governance.proposals[0].status,
             ProposalStatus::Executed
         );
+    }
+
+    /// A passed decision the state refuses when it comes due ends `Refused`,
+    /// not `Executed`. Both used to read `Executed`, so a vote that changed
+    /// nothing looked like one that took effect.
+    #[test]
+    fn a_decision_the_state_refuses_is_recorded_as_refused() {
+        use crate::core::governance::{Proposal, ProposalStatus, ProposalType};
+
+        let mut state = AccountState::new();
+        state.epoch_index = 11;
+        for (id, value) in [(1, "1"), (2, "5000")] {
+            let mut proposal = Proposal::new(
+                id,
+                test_addr_from_byte(4u8),
+                ProposalType::ParameterUpdate("min_stake".into(), value.into()),
+                0,
+                10,
+            );
+            proposal.status = ProposalStatus::Passed;
+            proposal.activation_epoch = Some(11);
+            state.governance.proposals.push(proposal);
+        }
+
+        state.advance_epoch(0, crate::core::transaction::DEFAULT_CHAIN_ID);
+        let status = |id: u64| {
+            state
+                .governance
+                .proposals
+                .iter()
+                .find(|p| p.id == id)
+                .map(|p| p.status.clone())
+        };
+        assert_eq!(
+            status(1),
+            Some(ProposalStatus::Refused),
+            "a minimum stake below the floor is refused, and the record says so"
+        );
+        assert_eq!(status(2), Some(ProposalStatus::Executed));
+        assert_eq!(state.registry.params().min_stake, 5000);
     }
 
     /// The `PoA` gate state is ROOTED - an
