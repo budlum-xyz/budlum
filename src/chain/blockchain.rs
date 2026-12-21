@@ -6376,10 +6376,13 @@ impl Blockchain {
         let max_base_fee = 10_000_000;
 
         if tx_count > target {
-            state.base_fee = state
-                .base_fee
-                .saturating_add(state.base_fee / 8)
-                .min(max_base_fee);
+            // The step is at least one unit. Below eight the eighth rounds to
+            // zero, so a fee of 1 (the testnet and devnet genesis value) or 7
+            // (where an idle mainnet decays to: 7 - 7/8 = 7) could never rise
+            // again, and a full block priced exactly like an empty one. A
+            // congestion price that cannot move is no spam defense.
+            let step = (state.base_fee / 8).max(1);
+            state.base_fee = state.base_fee.saturating_add(step).min(max_base_fee);
         } else if tx_count < target {
             state.base_fee = state.base_fee.saturating_sub(state.base_fee / 8).max(1);
         }
@@ -11855,6 +11858,35 @@ impl Clone for Blockchain {
 mod tests {
     use super::*;
     use crate::consensus::poa::{PoAConfig, PoAEngine};
+
+    /// A full block raises the base fee from every value, including the
+    /// testnet and devnet genesis value of 1 and the value 7 an idle mainnet
+    /// decays to. Both used to stay put forever: the eighth of either is 0.
+    #[test]
+    fn a_congested_block_raises_a_base_fee_below_eight() {
+        let mut state = AccountState::new();
+        state.base_fee = 1;
+        Blockchain::adjust_base_fee(&mut state, 51);
+        assert_eq!(state.base_fee, 2, "a fee of 1 must rise under load");
+
+        // An idle mainnet: 10 decays to 7 and stops there.
+        state.base_fee = 10;
+        for _ in 0..64 {
+            Blockchain::adjust_base_fee(&mut state, 0);
+        }
+        assert_eq!(state.base_fee, 7);
+        Blockchain::adjust_base_fee(&mut state, 51);
+        assert_eq!(state.base_fee, 8, "the decayed fee must rise again");
+
+        // Sustained load climbs to the ceiling and no further.
+        for _ in 0..512 {
+            Blockchain::adjust_base_fee(&mut state, 51);
+        }
+        assert_eq!(state.base_fee, 10_000_000);
+        // A block at the target leaves the fee alone.
+        Blockchain::adjust_base_fee(&mut state, 50);
+        assert_eq!(state.base_fee, 10_000_000);
+    }
 
     #[test]
     fn pruned_segment_witnesses_obey_the_local_retention_policy() {
