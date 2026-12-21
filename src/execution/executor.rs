@@ -5189,8 +5189,27 @@ impl Executor {
                             "Unknown bridge transfer".to_string(),
                         )
                     })?;
-                burn.verify_holder_authorization_in(&state.scheme_registry, holder, tx.chain_id)
+                // A holder that sends the burn itself has already given that
+                // consent: the transaction's own signature covers every field
+                // of the burn payload (`encode_transaction_type_payload`), and
+                // it was verified before execution - under the account policy
+                // (V9), the only form mainnet admits. The separate holder
+                // authorization only knows Ed25519-keyed addresses, which a
+                // policy account never is, so demanding it from a sender that
+                // IS the holder left every policy account unable to burn its
+                // bridged units at all. A carried authorization is still
+                // checked, whoever sends it.
+                let sent_by_holder = tx.from == holder
+                    && burn.holder_public_key.is_empty()
+                    && burn.holder_signature.is_empty();
+                if !sent_by_holder {
+                    burn.verify_holder_authorization_in(
+                        &state.scheme_registry,
+                        holder,
+                        tx.chain_id,
+                    )
                     .map_err(|e| BudlumError::validation("bridge_burn_failed", e))?;
+                }
                 // The refund window is a number of blocks past the burn, so
                 // its base is a height this chain has actually reached, not a
                 // height the payload makes up. A caller-chosen base could put

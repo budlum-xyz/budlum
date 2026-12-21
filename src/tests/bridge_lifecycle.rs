@@ -776,3 +776,103 @@ fn a_bridge_burn_needs_the_holders_own_authorization() {
     );
     assert_eq!(state.pending_bridge_burns.len(), 1);
 }
+
+/// A holder that sends its own burn needs no second signature.
+///
+/// The separate holder authorization only opens for an address that is an
+/// Ed25519 key, and an account-policy address (the only kind mainnet admits)
+/// never is one. Requiring it from a sender that IS the holder left every
+/// policy account unable to burn its bridged units. The transaction signature
+/// already covers every field of the burn payload, so it is the holder's
+/// consent; a third party that names the same transfer without the holder's
+/// authorization is still refused, and nothing moves.
+#[test]
+fn a_holder_that_sends_its_own_burn_needs_no_second_signature() {
+    use crate::core::transaction::{BridgeBurnTx, Transaction, TransactionType};
+    use crate::execution::executor::Executor;
+
+    let mut bc = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
+    for (id, operator) in [(1u32, addr(11)), (2u32, addr(12))] {
+        let mut d = default_domain(id, ConsensusKind::PoW, 45262, "pow-header-chain-v1", 1);
+        d.operator = Some(operator);
+        d.operator_bond = 100_000;
+        d.bridge_enabled = true;
+        bc.register_consensus_domain(d).expect("domain");
+    }
+    bc.register_bridge_asset(asset_id(), 1).expect("asset");
+    let owner = addr(77);
+    let holder_keys = crate::crypto::primitives::KeyPair::generate().expect("holder key");
+    let holder = Address::from(holder_keys.public_key_bytes());
+    bc.state.add_balance(&owner, 1_000);
+
+    let (_transfer, lock_event) = bc
+        .lock_bridge_transfer(1, 2, 20, 0, asset_id(), owner, holder, 400, 1_000)
+        .expect("lock");
+    let lock_message = lock_event.message.as_ref().expect("lock message").clone();
+    let params = *bc.state.registry.params();
+    let (held, _fee) = crate::cross_domain::bridge::split_bridge_fee(
+        crate::core::money::Bud::new(400),
+        params.bridge_relayer_fee_ppm,
+        params.bridge_relayer_min_fee,
+    )
+    .expect("a 400 transfer covers the fee");
+    let held = held.get();
+    bc.state.bridge_state.mint(&lock_message, 20).expect("mint");
+    let start = held + bc.state.base_fee;
+    bc.state.get_or_create(&holder).balance += start;
+
+    // No holder authorization at all: only the transaction's own signature.
+    let burn = BridgeBurnTx {
+        message_id: lock_message.message_id,
+        domain: 2,
+        domain_height: 40,
+        event_index: 0,
+        expiry_height: 0,
+        recipient_eth: [7u8; 20],
+        holder_public_key: Vec::new(),
+        holder_signature: Vec::new(),
+    };
+    let base_fee = bc.state.base_fee;
+    let chain_id = bc.chain_id;
+    let signed_by = |keys: &crate::crypto::primitives::KeyPair, burn: BridgeBurnTx| {
+        let mut tx = Transaction::new_with_chain_id(
+            Address::from(keys.public_key_bytes()),
+            Address::zero(),
+            0,
+            base_fee,
+            0,
+            Vec::new(),
+            chain_id,
+            TransactionType::BridgeBurn(burn),
+        );
+        tx.signature_version = crate::core::transaction::SIGNATURE_VERSION_V4;
+        tx.signature = Some(keys.sign(&tx.signing_hash()).to_vec());
+        tx.hash = tx.calculate_hash();
+        tx
+    };
+
+    // A third party sending the unauthorized burn is refused.
+    let stranger_keys = crate::crypto::primitives::KeyPair::generate().expect("stranger key");
+    let stranger = Address::from(stranger_keys.public_key_bytes());
+    bc.state.add_balance(&stranger, 1_000);
+    let mut state = bc.state.clone();
+    let err = Executor::apply_transaction(&mut state, &signed_by(&stranger_keys, burn.clone()))
+        .unwrap_err();
+    assert!(
+        err.contains("carries no holder authorization"),
+        "a burn the holder did not send needs the holder's authorization: {err}"
+    );
+    assert_eq!(state.get_balance(&holder), start, "nothing moved");
+    assert!(state.pending_bridge_burns.is_empty(), "no burn was applied");
+
+    // The holder sending it is the consent.
+    let mut state = bc.state.clone();
+    Executor::apply_transaction(&mut state, &signed_by(&holder_keys, burn))
+        .expect("the holder's own burn executes on its transaction signature");
+    assert_eq!(
+        state.get_balance(&holder),
+        0,
+        "the minted units and the fee leave the holder"
+    );
+    assert_eq!(state.pending_bridge_burns.len(), 1);
+}
