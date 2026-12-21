@@ -19,6 +19,14 @@ pub mod bat3;
 pub mod bns;
 pub mod bud;
 pub mod budlumxyz;
+/// The app registry under its concept-map name. The registry's state still
+/// lives in the module above, which keeps its legacy name until the rename.
+pub mod app_registry {
+    /// The anti-sybil app registration fee, consistent with the BNS
+    /// `base_cost`. A hub app registration must carry exactly this amount in
+    /// `tx.amount`; the executor takes that much and destroys it.
+    pub const REGISTRATION_FEE: u64 = 100;
+}
 pub mod chain;
 pub mod cli;
 pub mod consensus;

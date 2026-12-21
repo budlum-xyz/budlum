@@ -7818,7 +7818,7 @@ impl BudlumApiServer for RpcServer {
             // The registration fee rides in the header amount: the executor
             // refuses a registration whose amount is below it, so a template
             // carrying zero could never be admitted.
-            amount: crate::budlumxyz::BUDLUMXYZ_REGISTER_MIN_FEE,
+            amount: crate::app_registry::REGISTRATION_FEE,
             fee: 500,
             max_fee: 500,
             priority_fee: 0,

@@ -2,7 +2,7 @@
 # The binary embeds this file; the scanned tree must carry the same
 # bytes and hash to the same digest. Re-measure in the same change:
 #   cargo run --release --manifest-path xtask/gates/Cargo.toml -- gate-source-provenance --print-baseline
-digest: 3b6d909ecef23708dc215b3aab7992506bc4f8e3c33686235a9e3ebb436b9bd9
+digest: 72371b49d221d34bc15721e7985c6102aff5f1cb8d2e30278e5ec241eeec6618
 files: 191
 Cargo.lock	2c1e2b56880550632a91e9d793aa7b7d9265311b12a7146159ff68c434ce7bee
 Cargo.toml	57fec6fa2ed265f1ff40dcabd14a53866a6f199525861d51dcf68a11f0c5a407
@@ -179,7 +179,7 @@ src/gates/typos.rs	12e8f7be2974a8b45dd60bb36245339aa0bf91b8b6abbe038de3d4a3da32c
 src/gates/udeps.rs	56161df1178d3e9cd4457a67a28e573506b299f631f7be4c7224eadf9a80a5f8
 src/gates/unslashable_refusal_is_typed.rs	9a90efd1c4feea199191b9d5c3920e6d861d06c2990dfa28fccc345c9e01fdfa
 src/gates/unwired_code_is_ratcheted.rs	de1e0d3a2f7db11d808b8c46b8f37267aa31d83e80ca4501654b7702b39042b2
-src/gates/value_transfers.rs	0aebd661225d81e9843026ec1cf2c85fcc53168e6bc2297c7cde254128207222
+src/gates/value_transfers.rs	f8c36f3c7609ba174fa0dff01cd7a1b092657ca76256fbf5e1b40492c6178a90
 src/gates/wallet_core_gate.rs	836790aa3a6681c6e603481a43024d27604cdb9f873ed51f5531fa74f8a62969
 src/gates/wallet_node_address_agree.rs	58870d1653da9cbce6a24702d644c9fe6c2ba0da74e976c7970de325e85b34a3
 src/gates/wire_fields_are_signed.rs	b8e6dbb10dfda5fc3a9d55fd451a801b1451f099b06f8407fb3c62570ccda5a4

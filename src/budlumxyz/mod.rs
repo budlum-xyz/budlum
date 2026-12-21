@@ -5,12 +5,6 @@ use crate::core::address::Address;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// M5: the anti-sybil minimum app registration fee, consistent with the BNS
-/// `base_cost`. On hub app-registration transactions the executor REQUIRES
-/// this amount through `tx.amount` and deducts exactly this much, symmetrically
-/// with the H1 "exact cost" pattern.
-pub const BUDLUMXYZ_REGISTER_MIN_FEE: u64 = 100;
-
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct BudlumxyzRegistry {
     /// `App_id` -> record

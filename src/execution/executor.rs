@@ -2786,12 +2786,12 @@ impl Executor {
                 // Exact, not a floor: the debit below takes the fee, so a
                 // larger header amount would sign for value that never moves
                 // and that a reader of the transaction would count as paid.
-                if tx.amount != crate::budlumxyz::BUDLUMXYZ_REGISTER_MIN_FEE {
+                if tx.amount != crate::app_registry::REGISTRATION_FEE {
                     return Err(BudlumError::validation(
                         "hub_insufficient_fee",
                         format!(
                             "App registration requires {} fee, provided: {}",
-                            crate::budlumxyz::BUDLUMXYZ_REGISTER_MIN_FEE,
+                            crate::app_registry::REGISTRATION_FEE,
                             tx.amount
                         ),
                     ));
@@ -2818,7 +2818,7 @@ impl Executor {
                 // of get_or_create (E0502).
                 let hub_total = tx
                     .fee
-                    .checked_add(crate::budlumxyz::BUDLUMXYZ_REGISTER_MIN_FEE)
+                    .checked_add(crate::app_registry::REGISTRATION_FEE)
                     .ok_or_else(|| {
                         BudlumError::validation("cost_overflow", "hub total cost overflow")
                     })?;
@@ -2838,7 +2838,7 @@ impl Executor {
                     .ok_or_else(|| {
                         BudlumError::validation("balance_underflow", "hub fee underflow")
                     })?
-                    .checked_sub(crate::budlumxyz::BUDLUMXYZ_REGISTER_MIN_FEE)
+                    .checked_sub(crate::app_registry::REGISTRATION_FEE)
                     .ok_or_else(|| {
                         BudlumError::validation("balance_underflow", "hub register fee underflow")
                     })?;
@@ -2848,7 +2848,7 @@ impl Executor {
                 // as destroyed: debited from the developer and credited to no
                 // account, it would otherwise leave the committed supply
                 // without a trace and reopen that much issuance under the cap.
-                state.record_destroyed(u128::from(crate::budlumxyz::BUDLUMXYZ_REGISTER_MIN_FEE));
+                state.record_destroyed(u128::from(crate::app_registry::REGISTRATION_FEE));
             }
             TransactionType::BudlumxyzAttestApp { app_id } => {
                 // Ownership proof, not audit. `attest_app_as_developer`

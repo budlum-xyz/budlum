@@ -721,7 +721,7 @@ async fn wallet_gateway_passport_market_hub_and_bundle_endpoints_cover_success_a
     // fee rides in the header amount, and the answer names the app.
     assert_eq!(
         hub_ok["tx_template"]["amount"].as_u64(),
-        Some(crate::budlumxyz::BUDLUMXYZ_REGISTER_MIN_FEE)
+        Some(crate::app_registry::REGISTRATION_FEE)
     );
     assert_eq!(hub_ok["name"].as_str(), Some("Studio Directory"));
 

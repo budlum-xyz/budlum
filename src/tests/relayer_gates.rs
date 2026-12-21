@@ -5,7 +5,7 @@
 // This file encodes the end of the era in which "an emptiness check is enough":
 // - RelayerResult now carries bincode(MerkleProof) plus a result-fact leaf and a root
 //   anchoring (the executor::TransactionType::RelayerResult arm).
-// - BudlumxyzRegisterApp now carries the BUDLUMXYZ_REGISTER_MIN_FEE requirement.
+// - BudlumxyzRegisterApp now carries the app_registry::REGISTRATION_FEE requirement.
 // - The BnsBuyName exact-price check (H1, executor) is sealed as a regression.
 
 use crate::core::account::AccountState;
@@ -253,7 +253,7 @@ fn budlumxyz_tx(amount: u64, fee: u64) -> Transaction {
 fn test_hub_register_app_below_min_fee_rejected() {
     let mut state = AccountState::new();
     state.add_balance(&relayer_addr(), 10_000);
-    let tx = budlumxyz_tx(crate::budlumxyz::BUDLUMXYZ_REGISTER_MIN_FEE - 1, 1);
+    let tx = budlumxyz_tx(crate::app_registry::REGISTRATION_FEE - 1, 1);
     let err = Executor::apply_transaction(&mut state, &tx).expect_err("must reject");
     assert!(err.contains("App registration requires"));
     assert!(
@@ -269,7 +269,7 @@ fn test_hub_register_app_above_min_fee_rejected() {
     // a payment that never happens.
     let mut state = AccountState::new();
     state.add_balance(&relayer_addr(), 10_000);
-    let tx = budlumxyz_tx(crate::budlumxyz::BUDLUMXYZ_REGISTER_MIN_FEE + 1, 1);
+    let tx = budlumxyz_tx(crate::app_registry::REGISTRATION_FEE + 1, 1);
     let err = Executor::apply_transaction(&mut state, &tx).expect_err("must reject");
     assert!(err.contains("App registration requires"));
     assert!(state.budlumxyz.apps.is_empty());
@@ -280,7 +280,7 @@ fn test_hub_register_app_above_min_fee_rejected() {
 fn test_hub_register_app_exact_min_fee_deducted_and_registered() {
     let mut state = AccountState::new();
     state.add_balance(&relayer_addr(), 1_000);
-    let tx = budlumxyz_tx(crate::budlumxyz::BUDLUMXYZ_REGISTER_MIN_FEE, 1);
+    let tx = budlumxyz_tx(crate::app_registry::REGISTRATION_FEE, 1);
     Executor::apply_transaction(&mut state, &tx).expect("min fee must pass");
     assert_eq!(
         state.budlumxyz.apps.len(),
@@ -288,7 +288,7 @@ fn test_hub_register_app_exact_min_fee_deducted_and_registered() {
         "the app has to be registered"
     );
     // The H1 pattern: the exact fee plus the exact registration cost, not an approximation.
-    let expected = 1_000 - 1 - crate::budlumxyz::BUDLUMXYZ_REGISTER_MIN_FEE;
+    let expected = 1_000 - 1 - crate::app_registry::REGISTRATION_FEE;
     assert_eq!(state.get_balance(&relayer_addr()), expected);
 }
 
@@ -298,14 +298,14 @@ fn the_hub_registration_fee_is_recorded_as_destroyed() {
     state.add_balance(&relayer_addr(), 1_000);
     let burned_before = state.burned_total;
     let headroom_before = state.supply_capacity_remaining();
-    let tx = budlumxyz_tx(crate::budlumxyz::BUDLUMXYZ_REGISTER_MIN_FEE, 1);
+    let tx = budlumxyz_tx(crate::app_registry::REGISTRATION_FEE, 1);
     Executor::apply_transaction(&mut state, &tx).expect("min fee must pass");
     // The registration fee leaves the developer and enters no account. It
     // is destroyed, so the counter carries it and the issuance headroom
     // does not grow by it.
     assert_eq!(
         state.burned_total,
-        burned_before + crate::budlumxyz::BUDLUMXYZ_REGISTER_MIN_FEE,
+        burned_before + crate::app_registry::REGISTRATION_FEE,
     );
     // The transaction fee is still in flight to the block producer here,
     // so the headroom grows by that one atom alone.
