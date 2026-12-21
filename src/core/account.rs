@@ -5659,7 +5659,9 @@ impl AccountState {
     /// `AI_OPERATOR`. Excluding role bonds would make a bond look like a supply
     /// Burn and reopen false minting headroom. Delegation exits, proof-market
     /// escrow, relayer-intent escrow and `AppBinding` intent escrow are counted for the
-    /// same reason.
+    /// same reason, and so are the bonds the validator directory holds for
+    /// the non-seat classes: a Mobile or storage registration debits its bond
+    /// into the directory record and nowhere else.
     fn non_liquid_committed_atoms(&self) -> u128 {
         let total = self
             .total_staked_supply()
@@ -5672,7 +5674,8 @@ impl AccountState {
             .and_then(|v| v.checked_add(self.settlement.relayer_policy.total_escrowed_supply()))
             .and_then(|v| v.checked_add(self.settlement.app_binding.total_escrowed_supply()))
             .and_then(|v| v.checked_add(self.settlement.swaps.total_escrowed_supply()))
-            .and_then(|v| v.checked_add(self.settlement.outbox.total_escrowed_supply()));
+            .and_then(|v| v.checked_add(self.settlement.outbox.total_escrowed_supply()))
+            .and_then(|v| v.checked_add(self.validator_directory.total_bonded_stake()));
         // The cap bounds every term far below `u128::MAX`; a sum past it
         // means corrupt state. Reading it as the largest figure leaves no
         // issuance headroom, which halts minting instead of every node.

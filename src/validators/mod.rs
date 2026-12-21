@@ -492,6 +492,18 @@ impl ValidatorDirectory {
         self.records.remove(&owner.0);
     }
 
+    /// The bonds the directory holds: what each non-seat class bonded at
+    /// registration and has not moved into the consensus set. A Full
+    /// validator's record holds zero, its stake being in the consensus set.
+    /// The supply ledger counts this as committed: a bond that left its
+    /// owner's balance for a record is still issued supply.
+    #[must_use]
+    pub fn total_bonded_stake(&self) -> u128 {
+        self.records
+            .values()
+            .fold(0u128, |acc, r| acc.saturating_add(u128::from(r.stake)))
+    }
+
     /// Insert a registration. The floor for the class and the stake the
     /// transaction bonds are decided by the caller; this method owns the
     /// uniqueness rules.
