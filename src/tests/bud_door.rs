@@ -1023,6 +1023,185 @@ fn bud_public_dedup_sealed_isolation_and_dependency_rules() {
     assert!(!state.bud.is_burning(&base_nft));
 }
 
+/// A token that leaves the NFT registry through a completed retirement never
+/// passes the burn door's folder checks. It used to stay listed: the folder
+/// that held it could never close again, and the folder it was kept its
+/// members locked for good, since every way out of a listing needs the
+/// deleted token's holder. Its listings now go with it.
+#[test]
+fn a_retirement_that_deletes_a_listed_nft_frees_its_folders() {
+    use crate::bud::keys::derive_object_content_key;
+    use crate::bud::pipeline::prepare_sealed_upload;
+    use crate::socialfi::{execute_vault_tx, VaultTx};
+
+    fn id_of(state: &AccountState, owner: &Address, nft: &[u8; 32]) -> u64 {
+        state
+            .nft_registry
+            .owned_id_for_bud_nft(owner, nft)
+            .expect("the owner's token")
+    }
+
+    let alice = Address::from([71u8; 32]);
+    let mut state = AccountState::new();
+    state.add_balance(&alice, 50_000);
+    bond_custodians(&mut state, &[80, 81, 82, 83]);
+    for holder in [80u8, 81, 82, 83] {
+        state.add_balance(&Address::from([holder; 32]), 1_000);
+    }
+
+    let base = prepare_sealed_upload(
+        b"a base that a folder lists",
+        &derive_object_content_key(&[0xAA; 32], 1),
+        [0x11; 32],
+        &P,
+        &BudLimits::default(),
+        space(),
+    )
+    .unwrap();
+    let base_key = base.record.commitment;
+    apply(
+        &mut state,
+        &storage_tx(
+            alice,
+            0,
+            1,
+            0,
+            BudTx::RegisterObject {
+                record: base.record,
+                lifetime_epochs: 10,
+                gateway: None,
+            },
+        ),
+    )
+    .unwrap();
+    place(&mut state);
+    for holder in [80u8, 81, 82, 83] {
+        apply(
+            &mut state,
+            &storage_tx(
+                Address::from([holder; 32]),
+                0,
+                1,
+                0,
+                BudTx::CustodyAck { object: base_key },
+            ),
+        )
+        .unwrap();
+    }
+    let delta = prepare_sealed_upload(
+        b"a delta that stands on the base",
+        &derive_object_content_key(&[0xAA; 32], 2),
+        [0x33; 32],
+        &P,
+        &BudLimits::default(),
+        space(),
+    )
+    .unwrap();
+    let delta_key = delta.record.commitment;
+    apply(
+        &mut state,
+        &storage_tx(
+            alice,
+            1,
+            1,
+            0,
+            BudTx::RegisterObject {
+                record: delta.record,
+                lifetime_epochs: 10,
+                gateway: None,
+            },
+        ),
+    )
+    .unwrap();
+    let base_nft = mint_bud_nft(&mut state, alice, base_key);
+    apply(
+        &mut state,
+        &storage_tx(
+            alice,
+            2,
+            1,
+            0,
+            BudTx::BindNft {
+                nft: base_nft,
+                object: base_key,
+            },
+        ),
+    )
+    .unwrap();
+
+    // The base NFT sits in Alice's outer folder and is a folder itself,
+    // holding another of her tokens.
+    let outer_nft = mint_bud_nft(&mut state, alice, delta_key);
+    let inner_nft = mint_bud_nft(&mut state, alice, delta_key);
+    let base_id = id_of(&state, &alice, &base_nft);
+    let outer = id_of(&state, &alice, &outer_nft);
+    let inner = id_of(&state, &alice, &inner_nft);
+    for step in [
+        VaultTx::RegisterFolder { folder: outer },
+        VaultTx::RegisterFolder { folder: base_id },
+        VaultTx::AddMember {
+            folder: outer,
+            member: base_id,
+        },
+        VaultTx::AddMember {
+            folder: base_id,
+            member: inner,
+        },
+    ] {
+        execute_vault_tx(&mut state.vault, &state.nft_registry, &alice, step).unwrap();
+    }
+
+    // The last reference of a base with a live dependent retires it, and the
+    // NFT is deleted when the retirement completes.
+    state.bud.register_dependency(delta_key, base_key).unwrap();
+    let mut rebase = *state.bud.params();
+    rebase.reference.retire_mode = crate::bud::params::RetireMode::Rebase;
+    state.bud.set_params(rebase);
+    apply(
+        &mut state,
+        &storage_tx(alice, 3, 1, 0, BudTx::BurnReference { nft: base_nft }),
+    )
+    .unwrap();
+    assert!(state.bud.is_burning(&base_nft));
+    state.bud.detach_dependency(&delta_key, &base_key, 0);
+    apply(
+        &mut state,
+        &storage_tx(
+            alice,
+            4,
+            1,
+            0,
+            BudTx::CompleteRetire {
+                object: base_key,
+                evidence: Vec::new(),
+            },
+        ),
+    )
+    .unwrap();
+    assert!(
+        state.nft_registry.get_nft(base_id).is_none(),
+        "the completed retirement deletes the NFT"
+    );
+
+    assert!(
+        !state.vault.is_folder(base_id),
+        "the deleted token is no folder"
+    );
+    assert_eq!(state.vault.referenced_by(base_id), None);
+    assert_eq!(
+        state.vault.referenced_by(inner),
+        None,
+        "the member of the deleted folder is free again"
+    );
+    execute_vault_tx(
+        &mut state.vault,
+        &state.nft_registry,
+        &alice,
+        VaultTx::CloseFolder { folder: outer },
+    )
+    .expect("the folder that listed the deleted token closes again");
+}
+
 #[test]
 fn bud_decline_content_renews_elsewhere_and_release_shares_lowers_quota_without_penalty() {
     use crate::bud::repair::{build_segment_repair, verify_renewal_symbol};

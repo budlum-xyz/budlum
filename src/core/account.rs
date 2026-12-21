@@ -4225,8 +4225,12 @@ impl AccountState {
             let holder = crate::core::address::Address::from(holder);
             if let Some(id) = self.nft_registry.owned_id_for_bud_nft(&holder, &nft) {
                 // The id was just read as the holder's own, so the burn
-                // cannot be refused for ownership.
-                let _ = self.nft_registry.burn(id, &holder);
+                // cannot be refused for ownership. The burn door's folder
+                // checks never ran on this path, so the token's listings
+                // go with it instead of locking their folders for good.
+                if self.nft_registry.burn(id, &holder).is_ok() {
+                    self.vault.forget_token(id);
+                }
             }
         }
         // A domain whose data object lost its custody (or the object) loses
