@@ -179,13 +179,17 @@ pub fn normalize_mnemonic_nfkd(mnemonic: &str) -> zeroize::Zeroizing<String> {
     use unicode_normalization::UnicodeNormalization;
     let mut decomposed: zeroize::Zeroizing<String> =
         zeroize::Zeroizing::new(mnemonic.nfkd().collect());
-    let canonical = decomposed
-        .split_whitespace()
-        .map(str::to_ascii_lowercase)
-        .collect::<Vec<_>>()
-        .join(" ");
+    // Built in place: a lowercase copy per word would leave each secret
+    // word behind in freed memory.
+    let mut canonical = zeroize::Zeroizing::new(String::with_capacity(decomposed.len()));
+    for word in decomposed.split_whitespace() {
+        if !canonical.is_empty() {
+            canonical.push(' ');
+        }
+        canonical.extend(word.chars().map(|c| c.to_ascii_lowercase()));
+    }
     decomposed.zeroize();
-    zeroize::Zeroizing::new(canonical)
+    canonical
 }
 
 /// BIP39 mnemonic → entropy (reverse: checksum validation + entropy extraction).
@@ -203,11 +207,19 @@ pub fn mnemonic_to_entropy(mnemonic: &str) -> Result<Vec<u8>, WalletError> {
     let checksum_bits = entropy_bits / 32; // 4 or 8
     let total_bits = entropy_bits + checksum_bits;
 
-    // Convert words to indices
-    let mut bits: Vec<u8> = Vec::with_capacity(total_bits);
-    for word in &words {
-        let idx = bip39_wordlist::word_to_index(word)
-            .ok_or_else(|| WalletError::InvalidMnemonic(format!("unknown word: {word}")))?;
+    // Convert words to indices. The bits are the entropy, one byte per bit:
+    // they are wiped on drop, the refusals below included.
+    let mut bits: zeroize::Zeroizing<Vec<u8>> =
+        zeroize::Zeroizing::new(Vec::with_capacity(total_bits));
+    for (position, word) in words.iter().enumerate() {
+        // The refusal names the position, never the word: a mistyped word
+        // is most of a secret word, and an error text ends up in logs.
+        let idx = bip39_wordlist::word_to_index(word).ok_or_else(|| {
+            WalletError::InvalidMnemonic(format!(
+                "word {} is not a BIP39 English word",
+                position + 1
+            ))
+        })?;
         for i in (0u8..11).rev() {
             bits.push(((idx >> i) & 1) as u8);
         }
