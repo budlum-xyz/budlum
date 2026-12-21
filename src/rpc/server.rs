@@ -2569,7 +2569,11 @@ fn parse_pollen_asset_id(hex_str: &str) -> Result<crate::data_market::AssetId, E
 }
 
 impl RpcServer {
-    async fn hydrate_bud_target_from_peers(&self, target_key: [u8; 32]) {
+    async fn hydrate_bud_target_from_peers(
+        &self,
+        target_key: [u8; 32],
+        scope: Option<HydrationScope>,
+    ) {
         let Ok(placement) = self
             .chain
             .bud(crate::bud::registry::BudQuery::Placement(target_key))
@@ -2581,7 +2585,7 @@ impl RpcServer {
             return;
         }
         let segments = placement["segments"].as_u64().unwrap_or(0);
-        for seg in 0..segments {
+        for seg in HydrationScope::segments(scope, segments) {
             let Ok(page) = self
                 .chain
                 .bud(crate::bud::registry::BudQuery::Segment(target_key, seg))
@@ -2599,9 +2603,13 @@ impl RpcServer {
                 continue;
             };
             for (_, first_esi, symbols, holder) in parse_segment_shares(&page) {
+                let Some(range) = HydrationScope::share_range(scope, holder, first_esi, symbols)
+                else {
+                    continue;
+                };
                 self.hydrate_share_from_peer(
                     (target_key, seg),
-                    (holder, first_esi, symbols),
+                    (holder, range.0, range.1),
                     symbol_size,
                     &roots,
                 )
@@ -2672,6 +2680,15 @@ impl RpcServer {
     }
 
     async fn hydrate_bud_object_from_peers(&self, object: [u8; 32]) {
+        for target_key in self.bud_hydration_targets(object).await {
+            self.hydrate_bud_target_from_peers(target_key, None).await;
+        }
+    }
+
+    /// The objects a read of `object` hydrates: the live end of its
+    /// replacement chain, the replacement it is waiting on, and its pending
+    /// fallback commitment while custody is unconfirmed.
+    async fn bud_hydration_targets(&self, object: [u8; 32]) -> Vec<[u8; 32]> {
         let mut cur = object;
         let mut seen = std::collections::BTreeSet::from([cur]);
         let mut live_info = serde_json::Value::Null;
@@ -2681,7 +2698,7 @@ impl RpcServer {
                 .bud(crate::bud::registry::BudQuery::Object(cur))
                 .await
             else {
-                return;
+                return Vec::new();
             };
             if info["status"].as_str() == Some("replaced") {
                 let Some(next_key) = info["replaced_by"].as_str().and_then(parse_opt_hex32) else {
@@ -2712,9 +2729,69 @@ impl RpcServer {
                 }
             }
         }
-        for target_key in targets {
-            self.hydrate_bud_target_from_peers(target_key).await;
+        targets
+    }
+}
+
+/// The one symbol range a `bud_storageGetSymbols` call asks for: the only
+/// part of an object that call may pull from peers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HydrationScope {
+    holder: [u8; 32],
+    segment: u64,
+    first_esi: u32,
+    count: u32,
+}
+
+impl HydrationScope {
+    /// The range a request names, capped at one protocol page; `None` when a
+    /// field is missing or malformed (the read then answers what is held).
+    fn from_request(request: &serde_json::Value) -> Option<Self> {
+        let holder = parse_opt_hex32(request.get("holder")?.as_str()?)?;
+        let segment = request.get("segment")?.as_u64()?;
+        let first_esi = u32::try_from(request.get("first_esi")?.as_u64()?).ok()?;
+        let count = u32::try_from(request.get("count")?.as_u64()?)
+            .ok()?
+            .min(crate::bud::symbol_protocol::MAX_SYMBOLS_PER_REQUEST);
+        (count > 0).then_some(Self {
+            holder,
+            segment,
+            first_esi,
+            count,
+        })
+    }
+
+    /// The segments a hydration under `scope` visits: the scoped one (none
+    /// past the object's end), or every one when unscoped.
+    fn segments(scope: Option<Self>, segments: u64) -> std::ops::Range<u64> {
+        match scope {
+            Some(scope) if scope.segment < segments => scope.segment..scope.segment + 1,
+            Some(_) => 0..0,
+            None => 0..segments,
         }
+    }
+
+    /// The part of `holder`'s share `[first_esi, first_esi + symbols)` a
+    /// hydration under `scope` pulls, as (first esi, count): all of it when
+    /// unscoped, the overlap with the scoped range of the scoped holder
+    /// otherwise, `None` when that is empty.
+    fn share_range(
+        scope: Option<Self>,
+        holder: [u8; 32],
+        first_esi: u32,
+        symbols: u32,
+    ) -> Option<(u32, u32)> {
+        let Some(scope) = scope else {
+            return Some((first_esi, symbols));
+        };
+        if holder != scope.holder {
+            return None;
+        }
+        let start = first_esi.max(scope.first_esi);
+        let end = first_esi
+            .saturating_add(symbols)
+            .min(scope.first_esi.saturating_add(scope.count));
+        (start < end).then(|| (start, end - start))
     }
 }
 
@@ -9287,15 +9364,22 @@ impl BudlumApiServer for RpcServer {
         if !empty {
             return Ok(first);
         }
-        // Nothing held here: pull the object from its holders over the
-        // custody protocol, then answer from what arrived.
+        // Nothing held here: pull the requested range from its holder over
+        // the custody protocol, then answer from what arrived. The range
+        // alone: hydrating the whole object made one 64-symbol read of a
+        // 4 GiB object pull and store every share of every segment inside
+        // this call, which outlived the reader's deadline, and let any caller
+        // of this public method make the node fetch an object of any size.
         let object = request
             .get("object")
             .and_then(serde_json::Value::as_str)
             .map(|hex| parse_hex32_field(hex, "object"))
             .transpose()?;
-        if let Some(object) = object {
-            self.hydrate_bud_object_from_peers(object).await;
+        if let (Some(object), Some(scope)) = (object, HydrationScope::from_request(&request)) {
+            for target in self.bud_hydration_targets(object).await {
+                self.hydrate_bud_target_from_peers(target, Some(scope))
+                    .await;
+            }
             return self.forward_bud("bud_storageGetSymbols", request).await;
         }
         Ok(first)
@@ -11709,5 +11793,67 @@ mod rate_limit_tests {
             limiter.per_source.lock().unwrap().is_empty(),
             "released sources must leave zero residual entries"
         );
+    }
+}
+
+#[cfg(test)]
+mod hydration_scope_tests {
+    use super::HydrationScope;
+
+    fn request(segment: u64, first_esi: u64, count: u64) -> serde_json::Value {
+        serde_json::json!({
+            "holder": hex::encode([0xA1u8; 32]),
+            "object": hex::encode([0x0Bu8; 32]),
+            "segment": segment,
+            "first_esi": first_esi,
+            "count": count,
+        })
+    }
+
+    /// A read of one symbol range hydrates that range of that holder's share
+    /// in that segment, and nothing else of the object.
+    #[test]
+    fn a_symbol_read_hydrates_only_the_range_it_asks_for() {
+        let holder = [0xA1u8; 32];
+        let other = [0xB2u8; 32];
+        let scope = HydrationScope::from_request(&request(51, 10, 64));
+        assert!(scope.is_some());
+
+        // One segment of the object's 366, not all of them.
+        assert_eq!(HydrationScope::segments(scope, 366), 51..52);
+        assert_eq!(HydrationScope::segments(None, 366), 0..366);
+        assert!(HydrationScope::segments(scope, 51).is_empty());
+
+        // The asked holder's share, cut to the asked range.
+        assert_eq!(
+            HydrationScope::share_range(scope, holder, 0, 300),
+            Some((10, 64))
+        );
+        assert_eq!(
+            HydrationScope::share_range(scope, holder, 40, 300),
+            Some((40, 34))
+        );
+        assert_eq!(HydrationScope::share_range(scope, holder, 74, 300), None);
+        // Another holder's share is not touched.
+        assert_eq!(HydrationScope::share_range(scope, other, 0, 300), None);
+        // Unscoped (a whole-content read) keeps the whole share.
+        assert_eq!(
+            HydrationScope::share_range(None, other, 0, 300),
+            Some((0, 300))
+        );
+    }
+
+    #[test]
+    fn a_symbol_read_scope_is_one_page_and_needs_every_field() {
+        let capped = HydrationScope::from_request(&request(0, 0, 100_000)).map(|s| s.count);
+        assert_eq!(
+            capped,
+            Some(crate::bud::symbol_protocol::MAX_SYMBOLS_PER_REQUEST)
+        );
+        assert!(HydrationScope::from_request(&request(0, 0, 0)).is_none());
+        let mut missing = request(0, 0, 8);
+        missing.as_object_mut().map(|m| m.remove("holder"));
+        assert!(HydrationScope::from_request(&missing).is_none());
+        assert!(HydrationScope::from_request(&request(0, u64::MAX, 8)).is_none());
     }
 }
