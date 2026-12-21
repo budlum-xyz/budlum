@@ -92,6 +92,7 @@ mod gates {
     pub mod cross_table_checks;
     pub mod dead_pub_api;
     pub mod delivery_presence;
+    pub mod doc_named_tests_exist;
     pub mod docker_toolchain;
     pub mod domain_tags;
     pub mod economy_invariants;
@@ -388,6 +389,14 @@ const GATES: &[Gate] = &[
         run: gates::capability_modules_are_wired::run,
         run_args: None,
         self_test: gates::capability_modules_are_wired::self_test,
+        run_log: None,
+    },
+    Gate {
+        name: "doc-named-tests-exist",
+        replaces: None,
+        run: gates::doc_named_tests_exist::run,
+        run_args: None,
+        self_test: gates::doc_named_tests_exist::self_test,
         run_log: None,
     },
     Gate {
