@@ -10,7 +10,12 @@
 //! A device spends one leaf of its hash key per signature. The key file is
 //! its own sign-once store: the next leaf is written into the file, durably
 //! and by an atomic replace, before a signature is made, so a crash or a
-//! second process never signs the same leaf twice.
+//! second process never signs the same leaf twice. The read, the advance and
+//! the write happen under an exclusive lock on a sibling `<file>.lock`, so
+//! two processes that sign with one key file at the same moment are served
+//! one after the other and never both read the same counter. No writer ever
+//! moves the counter of a key file back: a re-seal carries the larger of the
+//! two counters.
 //!
 //! Legacy version 1 files named a raw ML-DSA-87 V5 address and are refused;
 //! that profile is outside AuthPolicy. Version 2 named an Address V3, which
@@ -99,8 +104,10 @@ pub fn bind_signing_chain_id(node_chain_id: u64, requested: u64) -> Result<u64, 
 pub enum WalletError {
     #[error("a mnemonic has 24 words; this one has {0} (12-word phrases are refused)")]
     WordCount(usize),
-    #[error("'{0}' is not a BIP39 English word")]
-    UnknownWord(String),
+    /// The 1-based position of the word, never the word itself: a mistyped
+    /// word is still most of a secret word, and an error ends up in logs.
+    #[error("word {0} of the mnemonic is not a BIP39 English word")]
+    UnknownWord(usize),
     #[error("the mnemonic checksum does not match: a word is wrong or out of order")]
     Checksum,
     #[error(
@@ -150,24 +157,28 @@ pub fn entropy_from_mnemonic(mnemonic: &str) -> Result<[u8; 32], WalletError> {
     if words.len() != MNEMONIC_WORDS {
         return Err(WalletError::WordCount(words.len()));
     }
-    let mut bits = Vec::with_capacity(264);
-    for word in &words {
-        let index = bip39_wordlist::word_to_index(&word.to_ascii_lowercase())
-            .ok_or_else(|| WalletError::UnknownWord((*word).to_string()))?;
+    // Every intermediate below holds the entropy bit for bit; each is wiped
+    // when it drops, on the error paths too.
+    let mut bits = zeroize::Zeroizing::new(Vec::with_capacity(264));
+    for (position, word) in words.iter().enumerate() {
+        let lower = zeroize::Zeroizing::new(word.to_ascii_lowercase());
+        let index = bip39_wordlist::word_to_index(&lower)
+            .ok_or(WalletError::UnknownWord(position.saturating_add(1)))?;
         for shift in (0..11).rev() {
             bits.push(u8::from((index >> shift) & 1 == 1));
         }
     }
-    let mut bytes = [0u8; 33];
+    let mut bytes = zeroize::Zeroizing::new([0u8; 33]);
     for (byte, chunk) in bytes.iter_mut().zip(bits.chunks(8)) {
         *byte = chunk.iter().fold(0u8, |acc, bit| (acc << 1) | bit);
     }
-    let [entropy @ .., checksum] = bytes;
-    let [expected, ..] = sha256(&[&entropy]);
+    let [entropy @ .., checksum] = *bytes;
+    let entropy = zeroize::Zeroizing::new(entropy);
+    let [expected, ..] = sha256(&[entropy.as_slice()]);
     if expected != checksum {
         return Err(WalletError::Checksum);
     }
-    Ok(entropy)
+    Ok(*entropy)
 }
 
 /// Device `device` of the policy account `(0, 0)` of `entropy`, with an empty
@@ -194,17 +205,91 @@ pub fn policy_account_from_entropy(
         .map_err(|e| WalletError::Format(format!("key derivation: {e}")))
 }
 
+/// An exclusive lock on the sign-once store of the key file at `path`,
+/// held across the read, the advance and the write of its leaf counter.
+///
+/// The lock is taken on a sibling `<file>.lock`, never on the key file: the
+/// key file is replaced by a rename on every write, and a lock on the inode
+/// that was renamed away would not exclude a process that opened the new
+/// one. The lock file holds nothing and is never removed, so every process
+/// that signs with the key file meets the same inode. The operating system
+/// releases the lock when the handle closes, a crash included, so a stale
+/// lock cannot wedge the wallet.
+struct KeyFileLock {
+    _file: std::fs::File,
+}
+
+impl KeyFileLock {
+    fn acquire(path: &std::path::Path) -> Result<Self, String> {
+        let mut name = path.as_os_str().to_owned();
+        name.push(".lock");
+        let lock_path = std::path::PathBuf::from(name);
+        if std::fs::symlink_metadata(&lock_path).is_ok_and(|meta| !meta.file_type().is_file()) {
+            return Err(format!(
+                "{} is not a regular file; refusing to sign without the sign-once lock",
+                lock_path.display()
+            ));
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let file = options.open(&lock_path).map_err(|e| {
+            format!(
+                "cannot open the sign-once lock {}: {e}",
+                lock_path.display()
+            )
+        })?;
+        file.lock().map_err(|e| {
+            format!(
+                "cannot lock {} ({e}); refusing to sign without the sign-once lock",
+                lock_path.display()
+            )
+        })?;
+        Ok(Self { _file: file })
+    }
+}
+
 /// Reserve the next leaf in the key file at `path`: the larger of
 /// `at_least` and the counter the file holds, refused at `limit` (the
 /// device's leaf count). The leaf after it is written into the file before
 /// the leaf is returned, so it is never handed out again.
 ///
+/// The whole read-advance-write runs under [`KeyFileLock`]. Without it two
+/// processes that sign at the same moment both read counter `n`, both write
+/// `n + 1` and both sign with leaf `n`: a one-time Winternitz leaf used for
+/// two messages.
+///
+/// The file must still name the account and the device the key signs as. A
+/// key file swapped for another device's would otherwise lend this key that
+/// device's counter.
+///
 /// # Errors
 ///
-/// An unreadable file, a spent tree, or a write that did not complete: the
-/// caller must not sign then.
-fn reserve_leaf(path: &std::path::Path, at_least: u32, limit: u32) -> Result<u32, String> {
+/// An unreadable file, a file that now names another account or device, a
+/// spent tree, a lock that cannot be taken, or a write that did not
+/// complete: the caller must not sign then.
+fn reserve_leaf(
+    path: &std::path::Path,
+    address: &Address,
+    device: u32,
+    at_least: u32,
+    limit: u32,
+) -> Result<u32, String> {
+    let _lock = KeyFileLock::acquire(path)?;
     let mut file = KeyFile::read(path)?;
+    if Address::from_hex(&file.address).ok().as_ref() != Some(address) || file.device != device {
+        return Err(format!(
+            "{} now names account {} device {}, not the account and device this key signs as; \
+             refusing to sign",
+            path.display(),
+            file.address,
+            file.device
+        ));
+    }
     let leaf = file.next_leaf.max(at_least);
     if leaf >= limit {
         return Err(
@@ -215,7 +300,7 @@ fn reserve_leaf(path: &std::path::Path, at_least: u32, limit: u32) -> Result<u32
     file.next_leaf = leaf
         .checked_add(1)
         .ok_or_else(|| String::from("leaf counter overflow"))?;
-    file.replace(path)?;
+    file.write_replacing(path)?;
     Ok(leaf)
 }
 
@@ -227,6 +312,8 @@ fn reserve_leaf(path: &std::path::Path, at_least: u32, limit: u32) -> Result<u32
 pub struct PolicyKey {
     address: Address,
     device: crate::crypto::auth_policy::DeviceKey,
+    /// The device number `d` the key derives from: a key file must name it.
+    device_index: u32,
     state: std::sync::Mutex<PolicyKeyState>,
     key_file: Option<std::path::PathBuf>,
 }
@@ -248,6 +335,7 @@ impl PolicyKey {
         Self {
             address: Address::from(account.address),
             device: account.signer.keys().device,
+            device_index: account.device,
             state: std::sync::Mutex::new(PolicyKeyState {
                 signer: account.signer,
                 next_leaf,
@@ -282,7 +370,13 @@ impl PolicyKey {
             .map_err(|_| String::from("the signing key lock is poisoned"))?;
         let limit = self.device.row.leaves();
         let leaf = match &self.key_file {
-            Some(path) => reserve_leaf(path, state.next_leaf, limit)?,
+            Some(path) => reserve_leaf(
+                path,
+                &self.address,
+                self.device_index,
+                state.next_leaf,
+                limit,
+            )?,
             None if state.next_leaf < limit => state.next_leaf,
             None => return Err(
                 "this device's hash key is spent: add a fresh device with `bud wallet device add`"
@@ -324,6 +418,24 @@ pub fn open_key_file(
     key_file: &std::path::Path,
     password_file: Option<&std::path::Path>,
 ) -> Result<SigningKey, String> {
+    open_key_file_with_entropy(key_file, password_file).map(|(key, _)| key)
+}
+
+/// Open a sealed key file as [`open_key_file`] does, a passkey file
+/// included, and also return the 32-byte entropy its words encode (the Data
+/// Root of the wallet's stored objects derives from it).
+///
+/// # Errors
+///
+/// As [`open_key_file`].
+pub fn open_key_file_with_entropy(
+    key_file: &std::path::Path,
+    password_file: Option<&std::path::Path>,
+) -> Result<(SigningKey, zeroize::Zeroizing<[u8; 32]>), String> {
+    // The sealed entropy is one offline password guess away from the whole
+    // account: a key file another user can read is refused, as a node key
+    // file is (`crypto::key_file::require_owner_only`).
+    crate::crypto::key_file::require_owner_only(key_file).map_err(|e| e.to_string())?;
     let raw = std::fs::read_to_string(key_file)
         .map_err(|e| format!("cannot read {}: {e}", key_file.display()))?;
     let file: KeyFile = serde_json::from_str(&raw)
@@ -332,43 +444,32 @@ pub fn open_key_file(
         let prf = zeroize::Zeroizing::new(passkey_prf_from_env()?);
         let entropy =
             zeroize::Zeroizing::new(file.open_with_passkey(&prf).map_err(|e| e.to_string())?);
-        return SigningKey::from_key_file(&file, &entropy, key_file);
+        let key = SigningKey::from_key_file(&file, &entropy, key_file)?;
+        return Ok((key, entropy));
     }
-    let password = match password_file {
+    let password = zeroize::Zeroizing::new(match password_file {
         Some(path) => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = std::fs::metadata(path)
-                    .map_err(|e| format!("cannot inspect {}: {e}", path.display()))?
-                    .permissions()
-                    .mode();
-                if mode & 0o077 != 0 {
-                    return Err(format!(
-                        "{} has mode {:03o}; use chmod 600",
-                        path.display(),
-                        mode & 0o777
-                    ));
-                }
-            }
-            std::fs::read_to_string(path)
-                .map_err(|e| format!("cannot read {}: {e}", path.display()))?
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .to_string()
+            // A symbolic link or a file another user can read is refused,
+            // the same rule as the passkey PRF file.
+            crate::crypto::key_file::require_owner_only(path).map_err(|e| e.to_string())?;
+            let text = zeroize::Zeroizing::new(
+                std::fs::read_to_string(path)
+                    .map_err(|e| format!("cannot read {}: {e}", path.display()))?,
+            );
+            text.lines().next().unwrap_or_default().to_string()
         }
         None => std::env::var("BUD_WALLET_PASSWORD").map_err(|_| {
             String::from(
                 "no wallet password: pass --password-file <path> or set BUD_WALLET_PASSWORD",
             )
         })?,
-    };
+    });
     if password.chars().count() < 8 {
         return Err("the wallet password must have at least 8 characters".into());
     }
     let entropy = zeroize::Zeroizing::new(file.open(&password).map_err(|e| e.to_string())?);
-    SigningKey::from_key_file(&file, &entropy, key_file)
+    let key = SigningKey::from_key_file(&file, &entropy, key_file)?;
+    Ok((key, entropy))
 }
 
 /// The environment variable naming an owner-only file that holds a device
@@ -581,35 +682,47 @@ impl KeyFile {
             .map_err(|e| format!("{} is not a wallet key file: {e}", path.display()))
     }
 
-    /// Replace the key file at `path` with this one, crash-safe: a sibling
-    /// file (owner-only) is written and synced, then renamed over `path`,
-    /// so the file on disk is always either the old or the new one whole.
+    /// Replace the key file at `path` with this one, crash-safe and under
+    /// the sign-once lock: a sibling file (owner-only, created fresh, never
+    /// one that was already there) is written and synced, then renamed over
+    /// `path`, so the file on disk is always either the old or the new one
+    /// whole.
+    ///
+    /// The leaf counter never moves back. When the file at `path` names the
+    /// same account and device, the larger of its counter and this one's is
+    /// written: a re-seal (a passkey, a new password) built from a copy read
+    /// before another process signed would otherwise hand that process's
+    /// leaves out a second time.
     ///
     /// # Errors
     ///
-    /// Any write, sync or rename failure.
+    /// A lock that cannot be taken, a file at `path` that cannot be read
+    /// (its counter could not be honoured), or any write, sync or rename
+    /// failure.
     pub fn replace(&self, path: &std::path::Path) -> Result<(), String> {
-        use std::io::Write as _;
-        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        let mut tmp_name = path.as_os_str().to_owned();
-        tmp_name.push(".tmp");
-        let tmp = std::path::PathBuf::from(tmp_name);
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
+        let _lock = KeyFileLock::acquire(path)?;
+        let mut merged = self.clone();
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => {
+                let current = Self::read(path)?;
+                if current.address.eq_ignore_ascii_case(&self.address)
+                    && current.device == self.device
+                {
+                    merged.next_leaf = merged.next_leaf.max(current.next_leaf);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("cannot inspect {}: {e}", path.display())),
         }
-        let mut handle = options
-            .open(&tmp)
-            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-        handle
-            .write_all(json.as_bytes())
-            .and_then(|()| handle.write_all(b"\n"))
-            .and_then(|()| handle.sync_all())
-            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, path)
+        merged.write_replacing(path)
+    }
+
+    /// Write this file over `path` atomically and owner-only. The caller
+    /// holds the [`KeyFileLock`] of `path`.
+    fn write_replacing(&self, path: &std::path::Path) -> Result<(), String> {
+        let mut json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        json.push('\n');
+        crate::crypto::key_file::write_atomic_owner_only(path, json.as_bytes())
             .map_err(|e| format!("cannot replace {}: {e}", path.display()))?;
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             if let Ok(dir) = std::fs::File::open(dir) {
@@ -871,10 +984,115 @@ mod tests {
             Err(WalletError::Checksum)
         );
         let unknown = format!("{}zzzz", "abandon ".repeat(23));
-        assert!(matches!(
+        assert_eq!(
             entropy_from_mnemonic(&unknown),
-            Err(WalletError::UnknownWord(_))
-        ));
+            Err(WalletError::UnknownWord(24))
+        );
+        // The refusal names the position, never the mistyped secret word.
+        let message = WalletError::UnknownWord(24).to_string();
+        assert!(message.contains("word 24"), "{message}");
+        assert!(!message.contains("zzzz"), "{message}");
+    }
+
+    /// Eight threads, each with its own handle on the lock file (as eight
+    /// processes would have), reserve 128 leaves from one key file: every
+    /// leaf is handed out exactly once and the file ends at the last one.
+    #[test]
+    fn concurrent_signers_never_reserve_one_leaf_twice() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("wallet.json");
+        let file = KeyFile::seal(&[0x35u8; 32], "password1234", 2).expect("seals");
+        file.replace(&path).expect("writes");
+        let address = Address::from_hex(&file.address).expect("address");
+        let leaves = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..16 {
+                        let leaf = reserve_leaf(&path, &address, 0, 0, 1024).expect("reserves");
+                        leaves.lock().expect("leaves").push(leaf);
+                    }
+                });
+            }
+        });
+        let mut leaves = leaves.into_inner().expect("leaves");
+        leaves.sort_unstable();
+        assert_eq!(leaves, (0..128).collect::<Vec<u32>>());
+        assert_eq!(KeyFile::read(&path).expect("reads").next_leaf, 128);
+    }
+
+    /// A re-seal built from a copy read before five signatures keeps those
+    /// five leaves spent, and a file of another device never inherits this
+    /// device's counter.
+    #[test]
+    fn a_reseal_never_moves_the_leaf_counter_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("wallet.json");
+        let entropy = [0x36u8; 32];
+        let stale = KeyFile::seal(&entropy, "password1234", 2).expect("seals");
+        stale.replace(&path).expect("writes");
+        let address = Address::from_hex(&stale.address).expect("address");
+        for expected in 0..5 {
+            assert_eq!(
+                reserve_leaf(&path, &address, 0, 0, 1024).expect("reserves"),
+                expected
+            );
+        }
+        let resealed =
+            KeyFile::seal_with_passkey(&entropy, &[0x09u8; 32], stale.device).expect("seals");
+        assert_eq!(resealed.next_leaf, 0);
+        resealed.replace(&path).expect("replaces");
+        let stored = KeyFile::read(&path).expect("reads");
+        assert!(stored.is_passkey());
+        assert_eq!(stored.next_leaf, 5, "the five spent leaves stay spent");
+
+        let phone = KeyFile::seal_device(&entropy, "password1234", 2, 1).expect("seals");
+        phone.replace(&path).expect("replaces");
+        assert_eq!(
+            KeyFile::read(&path).expect("reads").next_leaf,
+            0,
+            "device 1 starts its own counter"
+        );
+    }
+
+    /// A key file swapped for another device's file is refused: the key
+    /// would otherwise spend its own leaves by that device's counter.
+    #[test]
+    fn a_key_file_naming_another_device_is_refused_before_a_leaf_is_reserved() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("wallet.json");
+        let phone = KeyFile::seal_device(&[0x37u8; 32], "password1234", 2, 1).expect("seals");
+        phone.replace(&path).expect("writes");
+        let address = Address::from_hex(&phone.address).expect("address");
+        assert!(reserve_leaf(&path, &address, 0, 0, 1024).is_err());
+        assert!(reserve_leaf(&path, &Address::from([0x01u8; 32]), 1, 0, 1024).is_err());
+        assert_eq!(reserve_leaf(&path, &address, 1, 0, 1024), Ok(0));
+        assert_eq!(KeyFile::read(&path).expect("reads").next_leaf, 1);
+    }
+
+    /// The opener refuses a key file another user can read, and a password
+    /// file that is a symbolic link.
+    #[cfg(unix)]
+    #[test]
+    fn a_key_file_others_can_read_or_a_linked_password_file_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("wallet.json");
+        let password = dir.path().join("password");
+        KeyFile::seal(&[0x38u8; 32], "password1234", 2)
+            .expect("seals")
+            .replace(&path)
+            .expect("writes");
+        std::fs::write(&password, "password1234\n").expect("writes");
+        std::fs::set_permissions(&password, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod");
+        assert!(open_key_file(&path, Some(&password)).is_ok());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        assert!(open_key_file(&path, Some(&password)).is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        let link = dir.path().join("password-link");
+        std::os::unix::fs::symlink(&password, &link).expect("symlink");
+        assert!(open_key_file(&path, Some(&link)).is_err());
     }
 
     #[test]

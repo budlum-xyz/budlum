@@ -4409,14 +4409,34 @@ impl AccountState {
         // Validator yield. Validator income is exclusively the transaction fee
         // Credited by Executor::apply_block_checked.
 
+        // The release lifts the jail and nothing else. Every other path that
+        // sets `active` (stake, key registration, resume) also asks for the
+        // bond floor, the self-bond floor and no liveness suspension; this one
+        // asked only for `stake > 0`. A liveness fault cuts the bond without
+        // setting `slashed`, so a validator left below the floor by its own
+        // penalty, or still suspended for absence, came back into the active
+        // set the epoch its term ran out.
+        let full_floor = self.full_validator_stake_floor(chain_id);
+        let plain_floor = self.validator_stake_floor(chain_id);
         for (addr, validator) in &mut self.validators {
             if validator.jailed && validator.jail_until <= self.epoch_index {
                 tracing::info!("Validator {addr} released from jail");
                 validator.jailed = false;
-                validator.active = validator.stake > 0
+                let holds_seat = validator.hcle.is_some()
+                    || self
+                        .validator_directory
+                        .get(addr)
+                        .is_some_and(|record| record.class.holds_seat());
+                let floor = if holds_seat { full_floor } else { plain_floor };
+                let self_bond = validator
+                    .stake
+                    .saturating_sub(self.registry.delegated_stake(addr));
+                validator.active = validator.stake >= floor
+                    && self_bond >= floor
                     && !validator.slashed
                     && validator.is_consensus_ready()
-                    && validator.verify_pop_is_valid(chain_id);
+                    && validator.verify_pop_is_valid(chain_id)
+                    && !self.liveness.is_suspended(addr);
             }
         }
 
@@ -7774,6 +7794,48 @@ mod tests {
         assert!(!released.jailed);
         assert!(released.slashed);
         assert!(!released.active);
+    }
+
+    /// The end of a jail term lifts the jail and nothing else. A liveness
+    /// fault cuts the bond without setting `slashed`, and the release read
+    /// only `stake > 0`, so a consensus-ready validator its own penalty left
+    /// below the floor went back into the active set.
+    #[test]
+    fn a_jail_release_keeps_a_validator_below_the_floor_inactive() {
+        use crate::core::transaction::DEFAULT_CHAIN_ID;
+        let bls = crate::crypto::primitives::BlsKeypair::generate().unwrap();
+        let addr = test_addr_from_byte(6u8);
+        let mut state = AccountState::new();
+        let floor = state.validator_stake_floor(DEFAULT_CHAIN_ID);
+        assert!(floor > 1, "a floor of one leaves nothing below it");
+        state.add_validator(addr, floor);
+        let jail = |state: &mut AccountState, stake: u64, until: u64| {
+            let v = state.get_validator_mut(&addr).unwrap();
+            v.bls_public_key = bls.public_key.clone();
+            v.pop_signature = bls.generate_pop(DEFAULT_CHAIN_ID, &addr);
+            v.lane_key = vec![4; 32];
+            v.stake = stake;
+            v.slashed = false;
+            v.jailed = true;
+            v.jail_until = until;
+            v.active = false;
+        };
+
+        jail(&mut state, floor - 1, 1);
+        state.advance_epoch(0, DEFAULT_CHAIN_ID);
+        let released = state.get_validator(&addr).unwrap();
+        assert!(!released.jailed, "the term is over");
+        assert!(
+            !released.active,
+            "a bond below the floor must stay out of the active set"
+        );
+
+        // The same release with the bond at the floor takes it back.
+        jail(&mut state, floor, 2);
+        state.advance_epoch(0, DEFAULT_CHAIN_ID);
+        let released = state.get_validator(&addr).unwrap();
+        assert!(!released.jailed);
+        assert!(released.active, "a ready validator at the floor resumes");
     }
 
     /// Stake that sits in the unbonding queue is still at risk. A validator

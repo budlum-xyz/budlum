@@ -3752,9 +3752,12 @@ fn write_new_key_file(
             path.display()
         )
     })?;
+    // Synced before the address and the words are shown: a crash after the
+    // words scroll past must not leave an empty key file behind them.
     handle
         .write_all(json.as_bytes())
         .and_then(|()| handle.write_all(b"\n"))
+        .and_then(|()| handle.sync_all())
         .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
@@ -3776,7 +3779,7 @@ fn run_wallet_passkey(
             key_file.display()
         ));
     }
-    let password = wallet_password(password_file)?;
+    let password = zeroize::Zeroizing::new(wallet_password(password_file)?);
     let entropy = zeroize::Zeroizing::new(file.open(&password).map_err(|e| e.to_string())?);
     let prf = zeroize::Zeroizing::new(budlum_core::wallet::read_passkey_prf(prf_file)?);
     let mut sealed =
@@ -3784,6 +3787,8 @@ fn run_wallet_passkey(
     sealed.next_leaf = file.next_leaf;
     // The PRF output may be needed again if the replace fails midway; the
     // replace is crash-safe, so the file is either the old or the new one.
+    // `replace` takes the sign-once lock and keeps the larger counter: a
+    // process that signed after this one read the file keeps its leaves.
     sealed.replace(key_file)?;
     println!("address: 0x{}", sealed.address);
     println!(
@@ -3801,8 +3806,8 @@ fn run_wallet_create(
     use budlum_core::wallet::{
         generate_entropy, mnemonic_from_entropy, KeyFile, DEFAULT_KDF_ITERATIONS,
     };
-    let password = wallet_password(password_file)?;
-    let entropy = generate_entropy();
+    let password = zeroize::Zeroizing::new(wallet_password(password_file)?);
+    let entropy = zeroize::Zeroizing::new(generate_entropy());
     let file =
         KeyFile::seal(&entropy, &password, DEFAULT_KDF_ITERATIONS).map_err(|e| e.to_string())?;
     write_new_key_file(key_file, &file)?;
@@ -3815,7 +3820,8 @@ fn run_wallet_create(
     println!("Write these 24 words down, offline, in order. They are shown once and they");
     println!("are the only way to recover the wallet:");
     println!();
-    println!("{}", mnemonic_from_entropy(&entropy));
+    let words = zeroize::Zeroizing::new(mnemonic_from_entropy(&entropy));
+    println!("{}", words.as_str());
     Ok(())
 }
 
@@ -3825,14 +3831,16 @@ fn run_wallet_import(
 ) -> Result<(), String> {
     use budlum_core::wallet::{entropy_from_mnemonic, KeyFile, DEFAULT_KDF_ITERATIONS};
     use std::io::BufRead as _;
-    let password = wallet_password(password_file)?;
+    let password = zeroize::Zeroizing::new(wallet_password(password_file)?);
     eprintln!("Type the 24 words on one line and press enter:");
-    let mut line = String::new();
+    // The phrase is the whole wallet: every copy of it is wiped on drop.
+    let mut line = zeroize::Zeroizing::new(String::new());
     std::io::stdin()
         .lock()
         .read_line(&mut line)
         .map_err(|e| format!("cannot read the mnemonic: {e}"))?;
-    let entropy = entropy_from_mnemonic(line.trim()).map_err(|e| e.to_string())?;
+    let entropy =
+        zeroize::Zeroizing::new(entropy_from_mnemonic(line.trim()).map_err(|e| e.to_string())?);
     let file =
         KeyFile::seal(&entropy, &password, DEFAULT_KDF_ITERATIONS).map_err(|e| e.to_string())?;
     write_new_key_file(key_file, &file)?;
@@ -3897,7 +3905,7 @@ fn run_wallet_device(rpc_url: &str, action: &DeviceAction) -> Result<(), String>
             (signer, *device)
         }
     };
-    let password = wallet_password(signer.password_file.as_deref())?;
+    let password = zeroize::Zeroizing::new(wallet_password(signer.password_file.as_deref())?);
     let file = read_key_file(&signer.key_file)?;
     if file.is_legacy() {
         return Err("a legacy V5 key file has no account policy".into());
@@ -3978,17 +3986,16 @@ fn open_wallet_file(
 
 /// Open a wallet: its keys and the 32-byte entropy its words encode, from
 /// which the Data Root of its stored objects derives.
+///
+/// The one opener every signing tool shares: an owner-only key file, an
+/// owner-only password file, and a passkey file opened with its PRF output
+/// (`BUD_WALLET_PASSKEY_PRF_FILE`). This opener once took a password only,
+/// so a wallet `bud wallet passkey` had re-sealed could sign nothing.
 fn open_key_entropy(
     key_file: &std::path::Path,
     password_file: Option<&std::path::Path>,
 ) -> Result<(WalletKey, zeroize::Zeroizing<[u8; 32]>), String> {
-    let file = read_key_file(key_file)?;
-    let entropy = zeroize::Zeroizing::new(
-        file.open(&wallet_password(password_file)?)
-            .map_err(|e| e.to_string())?,
-    );
-    let key = WalletKey::from_key_file(&file, &entropy, key_file)?;
-    Ok((key, entropy))
+    budlum_core::wallet::open_key_file_with_entropy(key_file, password_file)
 }
 
 /// Sign `tx` with the wallet (its sender, nonce and chain id from the node)
