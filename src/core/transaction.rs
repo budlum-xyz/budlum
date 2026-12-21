@@ -262,6 +262,11 @@ pub struct BridgeBurnTx {
     /// carry the holder's own consent: the executor verifies it against the
     /// row's holder before anything moves. Without this, any funded account
     /// could burn somebody else's minted balance.
+    ///
+    /// Empty, together with `holder_signature`, when the holder sends the
+    /// transaction itself: its transaction signature covers this whole
+    /// payload and is the consent. That is the only way an account-policy
+    /// holder can burn, since this key opens only an Ed25519-keyed address.
     pub holder_public_key: Vec<u8>,
     /// The holder's signature over [`BridgeBurnTx::authorization_hash`].
     pub holder_signature: Vec<u8>,
