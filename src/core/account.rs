@@ -2244,6 +2244,38 @@ impl AccountState {
         Ok(withdrawn)
     }
 
+    /// Whether `addr` may take duty again once its jail or its liveness
+    /// suspension is lifted: the bond and self-bond floors of its class, the
+    /// consensus keys with a proof of possession that verifies, and no slash,
+    /// jail or suspension still holding it. The same rule the executor
+    /// applies on the stake and key-registration paths, so neither release
+    /// can admit a validator that those paths would keep out.
+    fn may_rejoin_active_set(&self, addr: &Address, chain_id: u64) -> bool {
+        let Some(validator) = self.validators.get(addr) else {
+            return false;
+        };
+        let holds_seat = validator.hcle.is_some()
+            || self
+                .validator_directory
+                .get(addr)
+                .is_some_and(|record| record.class.holds_seat());
+        let floor = if holds_seat {
+            self.full_validator_stake_floor(chain_id)
+        } else {
+            self.validator_stake_floor(chain_id)
+        };
+        let self_bond = validator
+            .stake
+            .saturating_sub(self.registry.delegated_stake(addr));
+        validator.stake >= floor
+            && self_bond >= floor
+            && !validator.slashed
+            && !validator.jailed
+            && validator.is_consensus_ready()
+            && validator.verify_pop_is_valid(chain_id)
+            && !self.liveness.is_suspended(addr)
+    }
+
     /// The effective Full-validator bond floor for `chain_id`.
     ///
     /// The permissionless registry parameter is a governance lower bound. A
@@ -4327,10 +4359,14 @@ impl AccountState {
         // the validator re-enters the active set only if it
         // still carries at least the registry and network minimum stake floor.
         // Absence itself never slashed.
-        let resume_floor = self.full_validator_stake_floor(chain_id);
+        //
+        // The same rule as the jail release below: the stake check alone let
+        // delegated stake carry a self-bond the validator had unstaked below
+        // the floor while it was suspended, which every other activation
+        // path refuses.
         for resumed in self.liveness.activate_due_resumes(self.epoch_index) {
-            if let Some(v) = self.validators.get_mut(&resumed) {
-                if !v.slashed && !v.jailed && v.stake >= resume_floor {
+            if self.may_rejoin_active_set(&resumed, chain_id) {
+                if let Some(v) = self.validators.get_mut(&resumed) {
                     v.active = true;
                 }
             }
@@ -4416,27 +4452,20 @@ impl AccountState {
         // setting `slashed`, so a validator left below the floor by its own
         // penalty, or still suspended for absence, came back into the active
         // set the epoch its term ran out.
-        let full_floor = self.full_validator_stake_floor(chain_id);
-        let plain_floor = self.validator_stake_floor(chain_id);
-        for (addr, validator) in &mut self.validators {
-            if validator.jailed && validator.jail_until <= self.epoch_index {
-                tracing::info!("Validator {addr} released from jail");
+        let released: Vec<Address> = self
+            .validators
+            .iter()
+            .filter(|(_, v)| v.jailed && v.jail_until <= self.epoch_index)
+            .map(|(addr, _)| *addr)
+            .collect();
+        for addr in released {
+            tracing::info!("Validator {addr} released from jail");
+            if let Some(validator) = self.validators.get_mut(&addr) {
                 validator.jailed = false;
-                let holds_seat = validator.hcle.is_some()
-                    || self
-                        .validator_directory
-                        .get(addr)
-                        .is_some_and(|record| record.class.holds_seat());
-                let floor = if holds_seat { full_floor } else { plain_floor };
-                let self_bond = validator
-                    .stake
-                    .saturating_sub(self.registry.delegated_stake(addr));
-                validator.active = validator.stake >= floor
-                    && self_bond >= floor
-                    && !validator.slashed
-                    && validator.is_consensus_ready()
-                    && validator.verify_pop_is_valid(chain_id)
-                    && !self.liveness.is_suspended(addr);
+            }
+            let active = self.may_rejoin_active_set(&addr, chain_id);
+            if let Some(validator) = self.validators.get_mut(&addr) {
+                validator.active = active;
             }
         }
 

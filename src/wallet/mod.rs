@@ -1084,8 +1084,7 @@ mod tests {
             .replace(&path)
             .expect("writes");
         std::fs::write(&password, "password1234\n").expect("writes");
-        std::fs::set_permissions(&password, std::fs::Permissions::from_mode(0o600))
-            .expect("chmod");
+        std::fs::set_permissions(&password, std::fs::Permissions::from_mode(0o600)).expect("chmod");
         assert!(open_key_file(&path, Some(&password)).is_ok());
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
         assert!(open_key_file(&path, Some(&password)).is_err());

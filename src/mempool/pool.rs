@@ -187,6 +187,33 @@ const OVERDUE_INCLUSION_MS: u64 = 4 * crate::core::chain_config::SLOT_MS;
 /// block, by count and by bytes, so the rest stays a fee market.
 const OVERDUE_RESERVE_DIVISOR: usize = 4;
 
+/// What a bundle admission removed from the pool, and which hashes it put in.
+///
+/// Only entries that were in the pool before the bundle started are recorded.
+/// A member that a later member of the same bundle evicted or replaced is not
+/// one of them: the rollback takes the members back out, so restoring such a
+/// member would leave part of a refused bundle in the pool, and when the
+/// member had taken the slot of a pre-existing entry it would put two entries
+/// back into the slot one of them had held. A pool at its entry ceiling then
+/// ends the rollback above `max_size`.
+#[derive(Clone, Default)]
+struct BundleJournal {
+    /// Pre-existing entries removed while the bundle was being admitted, in
+    /// removal order.
+    removed: Vec<PendingTx>,
+    /// Hashes the bundle admitted so far.
+    members: std::collections::HashSet<String>,
+}
+
+impl BundleJournal {
+    /// Record a removed entry unless the bundle itself admitted it.
+    fn record(&mut self, pending: PendingTx) {
+        if !self.members.contains(&pending.tx.hash) {
+            self.removed.push(pending);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Mempool {
     config: MempoolConfig,
@@ -232,7 +259,7 @@ pub struct Mempool {
     /// behind, which is a free deletion primitive for whoever can submit a
     /// bundle that fails at its last member. The journal is `None` outside
     /// bundle admission, so ordinary admission pays nothing for it.
-    journal: Option<Vec<PendingTx>>,
+    journal: Option<BundleJournal>,
 
     /// Per-envelope UEL and duty lanes with isolated entry/byte budgets.
     lanes: crate::mempool::lanes::MultiLaneMempool,
@@ -705,8 +732,9 @@ impl Mempool {
         }
 
         if let Some(journal) = self.journal.as_mut() {
-            journal.extend(count_victim);
-            journal.extend(duty_victims);
+            for victim in count_victim.into_iter().chain(duty_victims) {
+                journal.record(victim);
+            }
         }
 
         if let Some(existing_hash) = existing_hash {
@@ -768,7 +796,7 @@ impl Mempool {
                 }
             }
             if let Some(journal) = self.journal.as_mut() {
-                journal.push(pending.clone());
+                journal.record(pending.clone());
             }
             return Some(pending.tx);
         }
@@ -817,7 +845,7 @@ impl Mempool {
                 cause: MempoolError::InvalidTransaction("nested bundle admission".to_string()),
             });
         }
-        self.journal = Some(Vec::new());
+        self.journal = Some(BundleJournal::default());
         let mut admitted: Vec<String> = Vec::new();
         for (index, tx) in txs.into_iter().enumerate() {
             let hash = tx.hash.clone();
@@ -831,11 +859,15 @@ impl Mempool {
                 }
                 // Reverse order, so an entry recorded after another is put
                 // back first: the last removal is the one that freed the space
-                // for the removals before it.
-                for pending in journal.into_iter().rev() {
+                // for the removals before it. Only pre-existing entries are in
+                // the journal, so no member of the refused bundle comes back.
+                for pending in journal.removed.into_iter().rev() {
                     self.restore_entry(pending);
                 }
                 return Err(BundleRefusal { index, cause });
+            }
+            if let Some(journal) = self.journal.as_mut() {
+                journal.members.insert(hash.clone());
             }
             admitted.push(hash);
         }
@@ -1538,6 +1570,91 @@ mod tests {
         );
         assert!(!pool.transactions.contains_key(&replacement.hash));
         assert_eq!(pool.transactions.len(), 1);
+    }
+
+    /// A refused bundle does not leave one of its own members in the pool.
+    ///
+    /// The first member evicts a cheaper transaction from a full pool, and the
+    /// second member evicts the first. Before the journal kept only
+    /// pre-existing entries, the rollback put both the first member and the
+    /// original victim back: a member of a refused bundle stayed in the pool,
+    /// and the pool ended one entry above its own `max_size`.
+    #[test]
+    fn a_refused_bundle_restores_the_pool_even_when_a_member_evicted_another() {
+        let mut pool = Mempool::new(MempoolConfig {
+            max_size: 2,
+            min_fee: 1,
+            ..MempoolConfig::default()
+        });
+        let cheap = create_test_tx_from_seed(1, 0, 10);
+        let dear = create_test_tx_from_seed(2, 0, 50);
+        pool.add_transaction(cheap.clone()).expect("fits");
+        pool.add_transaction(dear.clone()).expect("fits");
+        let before = charged_bytes(&cheap) + charged_bytes(&dear);
+
+        // Evicts `cheap`, the only entry it outbids.
+        let first = create_test_tx_from_seed(3, 0, 20);
+        // Outbids `first` but not `dear`, so it evicts `first`.
+        let second = create_test_tx_from_seed(4, 0, 30);
+        // Below the floor: the whole bundle is refused here.
+        let refused = create_test_tx_from_seed(5, 0, 0);
+        let err = pool
+            .add_transaction_bundle(vec![first.clone(), second.clone(), refused])
+            .expect_err("the bundle fails at its third member");
+        assert_eq!(err.index, 2);
+
+        assert!(
+            pool.transactions.contains_key(&cheap.hash),
+            "victim is back"
+        );
+        assert!(pool.transactions.contains_key(&dear.hash));
+        assert!(
+            !pool.transactions.contains_key(&first.hash),
+            "no member of a refused bundle stays in the pool"
+        );
+        assert!(!pool.transactions.contains_key(&second.hash));
+        assert_eq!(pool.transactions.len(), 2, "the pool is within max_size");
+        assert_eq!(pool.resident_bytes, before, "the byte counter matches");
+        let indexed: usize = pool.by_sender.values().map(BTreeMap::len).sum();
+        assert_eq!(indexed, 2, "every entry is indexed by sender exactly once");
+        let by_fee: usize = pool.by_fee.values().map(BTreeSet::len).sum();
+        assert_eq!(by_fee, 2, "every entry is indexed by fee exactly once");
+    }
+
+    /// A member that re-admits, under the same hash, an entry an earlier
+    /// member evicted does not make the rollback lose that entry.
+    ///
+    /// The journal decides at removal time whether an entry was there before
+    /// the bundle. Deciding at rollback time, by skipping every hash the bundle
+    /// admitted, would drop `small` for good here: it was evicted as a
+    /// pre-existing entry and then admitted again as a member.
+    #[test]
+    fn a_refused_bundle_keeps_an_entry_a_member_resubmitted() {
+        let small = create_test_tx_sized(1, 0, 5, 0);
+        let large = create_test_tx_sized(2, 0, 6, 1_000);
+        let evictor = create_test_tx_sized(3, 0, 20, 5_000);
+        let refused = create_test_tx_from_seed(4, 0, 0);
+        // Room for `evictor` beside `small`, not beside `large`: admitting
+        // `evictor` evicts both, cheapest first, and `small` then fits again.
+        let mut pool = Mempool::new(MempoolConfig {
+            min_fee: 1,
+            max_pool_bytes: charged_bytes(&evictor) + charged_bytes(&small),
+            ..MempoolConfig::default()
+        });
+        pool.add_transaction(small.clone()).expect("fits");
+        pool.add_transaction(large.clone()).expect("fits");
+        let before = charged_bytes(&small) + charged_bytes(&large);
+
+        let err = pool
+            .add_transaction_bundle(vec![evictor.clone(), small.clone(), refused])
+            .expect_err("the bundle fails at its third member");
+        assert_eq!(err.index, 2, "`small` was admitted again as a member");
+
+        assert!(pool.transactions.contains_key(&small.hash));
+        assert!(pool.transactions.contains_key(&large.hash));
+        assert!(!pool.transactions.contains_key(&evictor.hash));
+        assert_eq!(pool.transactions.len(), 2);
+        assert_eq!(pool.resident_bytes, before);
     }
 
     /// A bundle whose every member is admissible admits every member.
