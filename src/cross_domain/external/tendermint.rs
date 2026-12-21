@@ -582,24 +582,9 @@ impl TendermintCommitEvidence {
                 self.commit_time_nanos
             )));
         }
-        let set_hash = validator_set_hash(&self.validators);
-        if set_hash != self.validators_hash {
-            return Err(rule(format!(
-                "the supplied validator set hashes to {} but the header's validator-set root is {}",
-                hex::encode(set_hash),
-                hex::encode(self.validators_hash)
-            )));
-        }
-        // The set must be the one the header commits to. Deliberately checked
-        // after the per-entry rules: an entry whose address is not its key, or a
-        // doubled entry, is a more precise diagnosis than "the root disagrees",
-        // and both are the same bug seen from two angles.
-        if self.commit_time_nanos >= NANOS_PER_SECOND {
-            return Err(rule(format!(
-                "commit_time carries {} nanoseconds, which is not a timestamp",
-                self.commit_time_nanos
-            )));
-        }
+        // Hashed once: the block above used to be pasted twice, so every
+        // commit hashed a set of up to `MAX_VALIDATORS` entries a second time
+        // before a single signature was read.
         let set_hash = validator_set_hash(&self.validators);
         if set_hash != self.validators_hash {
             return Err(rule(format!(
