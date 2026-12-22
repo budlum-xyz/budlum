@@ -134,3 +134,43 @@ At the testnet slot (3 s) a day has 28800 blocks. A checkpoint every 5 blocks ca
 Signature bytes only: the subjects, signer sets and headers of each record are not counted. A block lock rides in the witness section and is pruned after the retention window; only its header fields stay.
 
 <!-- pq-measure:end -->
+
+## Signature and finality thresholds
+
+The thresholds of the signature and finality directive (section 13). A row closes only with a value
+measured on a named host; a row without one says so and counts as open. Run the four harnesses with
+`cargo bench --bench <name>`; each checks itself and prints nothing when a check fails.
+
+| Measurement | Harness | Reference | Threshold | Measured | Host |
+|---|---|---|---|---|---|
+| T1 certificate verification, 100 lane A members and 22 lane B seats | `lms_verify` (lane B half) | 8 cores | at most 250 ms | not measured yet | - |
+| Signature check of a full session block, 2,098 transactions | `block_verify_full_session` | 8 cores | at most 1 s | not measured yet | - |
+| Lane key generation, per tree (2^20 leaves) | `lane_keygen` (`LANE_KEYGEN_FULL=1` for the production trees) | 8 cores | at most 30 min | not measured yet | - |
+| Device key generation, D3 | `block_verify_full_session` (D3 key generation line) | mid-range phone | at most 15 s, in the background | not measured yet | - |
+| Transaction signature bytes | `test:tx_v10_full_pinned_is_5580_bytes`, `test:tx_v10_session_is_953_bytes` | encoded transaction | exactly 5,580 and exactly 953 | 5,580 and 953 (the tests assert the encoded lengths) | any |
+| T1 certificate signature bytes, 100 lane A members | `test:t1_size_matches_budget_table` | encoded certificate | at most 160,000 | the test asserts the bound | any |
+| Lattice leg trace for the stamp | `mldsa_leg_trace` | 1 core | recorded, no threshold | not measured yet | - |
+
+A threshold that is not met is a failure: the package does not close, and the implementation is made
+faster first (more cores, vectorisation). If W=256 verification still misses its threshold, the W=16
+rows are reopened by a `ProtocolDecision`.
+
+## Stamp activation gate
+
+`AggMode` opens off on every network. A network moves it to `On` only when its record below meets
+all four conditions; the record is adopted in `RECORDED_STAMP_GATES` (`src/aggregation/stamp.rs`)
+in the same change, and the block door and `validate_params` refuse `On` without it.
+
+| Condition | Required |
+|---|---|
+| Statements one proof covers within one slot, reference machine | at least 256 |
+| Proof bytes | at most 262,144 |
+| Proven soundness (not conjectured) | at least 128 bits |
+| Independent verifiers | two, byte-for-byte agreement on a shared test set |
+| Stamped testnet blocks without a `ProofFault` | at least 30 days |
+
+| Network | Backend | Legs per proof | Proof bytes | Proven bits | Verifiers agree | Fault-free days | Passes |
+|---|---|---|---|---|---|---|---|
+| none recorded | - | - | - | - | - | - | - |
+
+BudZero v2 has no recursion, and no network has a record; `AggMode` stays off.
