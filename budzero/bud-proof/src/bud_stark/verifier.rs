@@ -21,7 +21,7 @@ use crate::bud_stark::{
 pub use p3_air::symbolic::AirLayout;
 
 /// Canonical BudAir main trace width pinned against silent circuit narrowing.
-const CANONICAL_BUD_AIR_TRACE_WIDTH: usize = 1225;
+const CANONICAL_BUD_AIR_TRACE_WIDTH: usize = 1227;
 /// Canonical BudAir preprocessed trace width.
 const CANONICAL_BUD_AIR_PREPROCESSED_WIDTH: usize = 9;
 /// Canonical BudAir public-input slot count (`ExecutionPublicInputs`).
@@ -364,7 +364,7 @@ where
     A: Air<SymbolicAirBuilder<F>>,
 {
     let with_aux = AirLayout {
-        permutation_width: 3,
+        permutation_width: crate::plonky3_air::AUX_WIDTH,
         num_permutation_challenges: 3,
         ..layout
     };
@@ -548,7 +548,11 @@ where
             return Err(VerificationError::InvalidProofShape);
         }
     }
-    let permutation_width = if has_aux_trace { 3 } else { 0 };
+    let permutation_width = if has_aux_trace {
+        crate::plonky3_air::AUX_WIDTH
+    } else {
+        0
+    };
     let layout = AirLayout {
         preprocessed_width,
         main_width: air.width(),
@@ -651,7 +655,11 @@ where
     } else {
         opened_values.trace_next.is_none()
     };
-    let permutation_width = if shape.has_aux_trace { 3 } else { 0 };
+    let permutation_width = if shape.has_aux_trace {
+        crate::plonky3_air::AUX_WIDTH
+    } else {
+        0
+    };
     let expected_aux_base_width = permutation_width * SC::Challenge::DIMENSION;
     let aux_shape_ok = aux_openings_match(
         shape.has_aux_trace,

@@ -55,10 +55,8 @@ fn run_seeded(program: &[u64], seeds: &[(usize, u64)]) -> (Vm, ExecutionPublicIn
     let receipt = vm.run_receipt(program);
     assert!(receipt.success, "{:?}", receipt.error);
     let initial_state_root = bud_proof::initial_state_root_of(
-        bud_proof::memory_image_commitment_of_reads(&bud_proof::initial_memory_reads(&vm.trace)),
-        bud_proof::register_image_commitment_of_reads(&bud_proof::initial_register_reads(
-            &vm.trace,
-        )),
+        &bud_proof::initial_memory_reads(&vm.trace),
+        &bud_proof::initial_register_reads(&vm.trace),
     );
     let pi = ExecutionPublicInputs {
         chain_id: 45261,
@@ -177,35 +175,67 @@ fn poc1_hiding_proof_leaks_private_witness() {
     println!("POC-1 recovered private witness: {rec_a:?} {rec_b:?}");
 }
 
-/// POC-2. A single private input is readable straight from the public inputs.
+/// POC-2, inverted. A private input is not readable from the public inputs.
 ///
-/// `initial_state_root` is a linear fold with public constants, so one seeded
-/// word is `root_lo - key * GAMMA (mod p)`.
+/// `initial_state_root` was a linear fold with public constants, so one
+/// seeded word was `root_lo - key * GAMMA (mod p)`. It is a Poseidon chain
+/// now: that formula no longer yields the secret, and with a salt the root of
+/// the same image differs per salt, so the root cannot be searched for the
+/// value either. The salted statement proves and verifies.
 #[test]
-fn poc2_initial_state_root_reveals_single_private_input() {
+fn initial_state_root_does_not_reveal_a_private_input() {
     let program = vec![
         inst(Opcode::Load, 2, 0, 0, WITNESS_BASE as i32),
         inst(Opcode::Load, 1, 2, 0, 0),
         inst(Opcode::Halt, 0, 0, 0, 0),
     ];
     let secret: u64 = 0x1337_4242_0000_BEEF;
-    let (_vm, pi) = run_seeded(&program, &[(WITNESS_BASE, secret)]);
+    let (vm, pi) = run_seeded(&program, &[(WITNESS_BASE, secret)]);
     let mut lo = [0u8; 8];
     lo.copy_from_slice(&pi.initial_state_root[0..8]);
     let root = u128::from(u64::from_le_bytes(lo));
     let key = (1u128 << 32) + WITNESS_BASE as u128;
-    let gamma = u128::from(bud_proof::plonky3_air::MEM_INIT_GAMMA);
+    let gamma = 0xC2B2_AE3D_27D4_EB4Fu128;
     let recovered = (root + P - (key * gamma) % P) % P;
-    assert_eq!(recovered as u64, secret);
+    assert_ne!(
+        recovered as u64, secret,
+        "the old fold inversion still works"
+    );
+    for lane in pi.initial_state_root.chunks_exact(8) {
+        assert_ne!(lane, secret.to_le_bytes(), "the root carries the secret");
+    }
+
+    let memory = bud_proof::plonky3_prover::initial_memory_reads(&vm.trace);
+    let registers = bud_proof::plonky3_prover::initial_register_reads(&vm.trace);
+    assert_eq!(memory, vec![(key as u64, secret)]);
+    let salted = |salt| bud_proof::initial_state_root_salted(salt, &memory, &registers);
+    let salt = [0x0123_4567_89AB_CDEF, 0x0FED_CBA9_8765_4321];
+    assert_ne!(salted(salt), pi.initial_state_root);
+    assert_ne!(salted(salt), salted([salt[0] + 1, salt[1]]));
+
+    let salted_pi = ExecutionPublicInputs {
+        initial_state_root: salted(salt),
+        ..pi.clone()
+    };
+    let envelope = Prover::prove_salted(&vm.trace, &salted_pi, &program, salt).unwrap();
+    Prover::verify(&envelope, &salted_pi, &program).unwrap();
+    // the salted proof is a proof of the salted statement only
+    assert!(Prover::verify(&envelope, &pi, &program).is_err());
+    // and the unsalted statement still proves on its own
+    let plain = Prover::prove(&vm.trace, &pi, &program).unwrap();
+    Prover::verify(&plain, &pi, &program).unwrap();
+    assert!(Prover::verify(&plain, &salted_pi, &program).is_err());
 }
 
-/// POC-3. `initial_state_root` does not bind the starting memory image.
+/// POC-3, inverted. `initial_state_root` binds the starting memory image.
 ///
-/// Two different seeded images with the same root, both proven and verified by
-/// the production verifier, with different storage writes. A statement
-/// "starting from root R the program produced O" holds for two different O.
+/// The two seeded images below shared a root under the old fold and produced
+/// different storage writes, so "starting from root R the program produced O"
+/// held for two different O. Their roots differ now, each run verifies under
+/// its own root, and a run of one image is refused under the root of the
+/// other, by the honest prover and through a matrix built for the wrong root.
 #[test]
-fn poc3_two_images_one_initial_root_two_outputs() {
+fn initial_state_root_binds_the_memory_image() {
     // r2 = 2048 ; r1 = mem[2048] ; r3 = mem[2056] ; S[0] = r1 ; S[1] = r3 ; halt
     let program = vec![
         inst(Opcode::Load, 2, 0, 0, WITNESS_BASE as i32),
@@ -215,7 +245,7 @@ fn poc3_two_images_one_initial_root_two_outputs() {
         inst(Opcode::SWrite, 0, 3, 0, 1),
         inst(Opcode::Halt, 0, 0, 0, 0),
     ];
-    let beta = u128::from(bud_proof::plonky3_air::MEM_INIT_BETA);
+    let beta = 0x9E37_79B9_7F4A_7C15u128;
     let (v1, v2) = (100u128, 200u128);
     let delta = 1_000_000u128;
     let v1b = (v1 + delta) % P;
@@ -229,19 +259,58 @@ fn poc3_two_images_one_initial_root_two_outputs() {
         &program,
         &[(WITNESS_BASE, v1b as u64), (WITNESS_BASE + 8, v2b as u64)],
     );
-    assert_eq!(
-        pi_a.initial_state_root, pi_b.initial_state_root,
-        "same root"
-    );
     assert_ne!(
-        pi_a.state_writes_digest, pi_b.state_writes_digest,
-        "different output"
+        pi_a.initial_state_root, pi_b.initial_state_root,
+        "two images, two roots"
     );
+    assert_ne!(pi_a.state_writes_digest, pi_b.state_writes_digest);
 
     let env_a = Prover::prove(&vm_a.trace, &pi_a, &program).expect("prove a");
     let env_b = Prover::prove(&vm_b.trace, &pi_b, &program).expect("prove b");
     Prover::verify(&env_a, &pi_a, &program).expect("verify a");
     Prover::verify(&env_b, &pi_b, &program).expect("verify b");
+
+    // image B under the root of image A: the statement the old fold let through
+    let crossed = ExecutionPublicInputs {
+        initial_state_root: pi_a.initial_state_root,
+        ..pi_b.clone()
+    };
+    assert!(Prover::verify(&env_b, &crossed, &program).is_err());
+    assert!(forged_verdict(&vm_b.trace, &program, &crossed, None).is_err());
+
+    // The strongest version: run image B, and replace the image chain rows by
+    // those of image A, so the chain really reaches root A. The entries the
+    // chain sends are then not the ones the first reads receive.
+    use bud_proof::plonky3_air::{
+        COL_IMG_ACTIVE, COL_IMG_KEY, COL_IMG_KIND, COL_IMG_VAL, COL_INIT_ROOT_0, COL_POSEIDON_END,
+        COL_POSEIDON_STATE_BASE,
+    };
+    use p3_field::PrimeField64;
+    let (matrix_a, _) = trace_matrix(&vm_a.trace, &program, &pi_a).unwrap();
+    let (mut matrix_b, n_cpu) = trace_matrix(&vm_b.trace, &program, &crossed).unwrap();
+    let width = matrix_b.width();
+    let mut columns: Vec<usize> = (COL_POSEIDON_STATE_BASE..COL_POSEIDON_END).collect();
+    columns.extend(COL_INIT_ROOT_0..COL_INIT_ROOT_0 + 8);
+    columns.extend([COL_IMG_ACTIVE, COL_IMG_KIND, COL_IMG_KEY, COL_IMG_VAL]);
+    for row in n_cpu..matrix_b.height() {
+        for &col in &columns {
+            matrix_b.values[row * width + col] = matrix_a.values[row * width + col];
+        }
+    }
+    let last = (matrix_b.height() - 1) * width;
+    let mut reached = [0u8; 32];
+    for j in 0..8 {
+        let limb = matrix_b.values[last + COL_INIT_ROOT_0 + j].as_canonical_u64() as u32;
+        reached[j * 4..j * 4 + 4].copy_from_slice(&limb.to_le_bytes());
+    }
+    assert_eq!(
+        reached, pi_a.initial_state_root,
+        "the grafted chain reaches root A"
+    );
+    let envelope =
+        bud_proof::plonky3_prover::prove_matrix_envelope(matrix_b, n_cpu, &crossed, &program)
+            .unwrap();
+    assert!(Prover::verify(&envelope, &crossed, &program).is_err());
 }
 
 /// POC-4, inverted. The event digest is a commitment to the event list.
@@ -353,10 +422,8 @@ fn inputs_of(
     program: &[u64],
 ) -> ExecutionPublicInputs {
     let initial_state_root = bud_proof::initial_state_root_of(
-        bud_proof::memory_image_commitment_of_reads(&bud_proof::initial_memory_reads(&vm.trace)),
-        bud_proof::register_image_commitment_of_reads(&bud_proof::initial_register_reads(
-            &vm.trace,
-        )),
+        &bud_proof::initial_memory_reads(&vm.trace),
+        &bud_proof::initial_register_reads(&vm.trace),
     );
     ExecutionPublicInputs {
         chain_id: 45261,

@@ -442,10 +442,8 @@ fn run_pipeline(config: ExecutionConfig) -> Result<ExecutionOutput, Box<dyn std:
     // memory or registers was unprovable and any run that seeded neither
     // happened to work because both sides were zero.
     let initial_state_root = bud_proof::initial_state_root_of(
-        bud_proof::memory_image_commitment_of_reads(&bud_proof::initial_memory_reads(&vm.trace)),
-        bud_proof::register_image_commitment_of_reads(&bud_proof::initial_register_reads(
-            &vm.trace,
-        )),
+        &bud_proof::initial_memory_reads(&vm.trace),
+        &bud_proof::initial_register_reads(&vm.trace),
     );
 
     let pi = ExecutionPublicInputs {

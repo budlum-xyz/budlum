@@ -74,10 +74,8 @@ fn working_proof() -> WorkingProof {
     k.finalize(&mut program_hash);
 
     let initial_state_root = bud_proof::initial_state_root_of(
-        bud_proof::memory_image_commitment_of_reads(&bud_proof::initial_memory_reads(&vm.trace)),
-        bud_proof::register_image_commitment_of_reads(&bud_proof::initial_register_reads(
-            &vm.trace,
-        )),
+        &bud_proof::initial_memory_reads(&vm.trace),
+        &bud_proof::initial_register_reads(&vm.trace),
     );
 
     let pi = ExecutionPublicInputs {
@@ -202,10 +200,8 @@ fn a_wrong_state_writes_digest_baked_in_before_proving_is_refused() {
     k.finalize(&mut program_hash);
 
     let initial_state_root = bud_proof::initial_state_root_of(
-        bud_proof::memory_image_commitment_of_reads(&bud_proof::initial_memory_reads(&vm.trace)),
-        bud_proof::register_image_commitment_of_reads(&bud_proof::initial_register_reads(
-            &vm.trace,
-        )),
+        &bud_proof::initial_memory_reads(&vm.trace),
+        &bud_proof::initial_register_reads(&vm.trace),
     );
 
     let honest = ExecutionPublicInputs {
@@ -285,10 +281,8 @@ fn build_pi_for_vm(
     k.finalize(&mut program_hash);
 
     let initial_state_root = bud_proof::initial_state_root_of(
-        bud_proof::memory_image_commitment_of_reads(&bud_proof::initial_memory_reads(&vm.trace)),
-        bud_proof::register_image_commitment_of_reads(&bud_proof::initial_register_reads(
-            &vm.trace,
-        )),
+        &bud_proof::initial_memory_reads(&vm.trace),
+        &bud_proof::initial_register_reads(&vm.trace),
     );
 
     ExecutionPublicInputs {

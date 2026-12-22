@@ -258,8 +258,8 @@ pub fn prove_predicate(statement: &PredicateStatement) -> Result<PredicateProof,
         chain_id: statement.chain_id,
         program_hash: hash_program(&program),
         initial_state_root: crate::initial_state_root_of(
-            crate::memory_image_commitment_of_reads(&crate::initial_memory_reads(&vm.trace)),
-            crate::register_image_commitment_of_reads(&crate::initial_register_reads(&vm.trace)),
+            &crate::initial_memory_reads(&vm.trace),
+            &crate::initial_register_reads(&vm.trace),
         ),
         final_state_root: receipt.state_writes_digest,
         sender: 0,
@@ -406,10 +406,8 @@ mod tests {
             chain_id: statement.chain_id,
             program_hash: hash_program(&program),
             initial_state_root: crate::initial_state_root_of(
-                crate::memory_image_commitment_of_reads(&crate::initial_memory_reads(&vm.trace)),
-                crate::register_image_commitment_of_reads(&crate::initial_register_reads(
-                    &vm.trace,
-                )),
+                &crate::initial_memory_reads(&vm.trace),
+                &crate::initial_register_reads(&vm.trace),
             ),
             final_state_root: receipt.state_writes_digest,
             sender: 0,

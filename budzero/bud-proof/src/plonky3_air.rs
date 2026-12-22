@@ -1,7 +1,7 @@
 use p3_air::{Air, AirBuilder, BaseAir, ExtensionBuilder, PermutationAirBuilder, WindowAccess};
 use p3_field::PrimeCharacteristicRing;
 
-pub const TRACE_WIDTH: usize = 1225;
+pub const TRACE_WIDTH: usize = 1227;
 
 /// Columns in the preprocessed (program ROM) trace: pc, raw instruction word,
 /// active flag, then the four decoded fields (opcode, rd, rs1, rs2).
@@ -102,28 +102,8 @@ pub const COL_MEM_SAME: usize = 54;
 /// address block: the row after a row of the same address cannot carry it.
 pub const COL_MEM_IS_INIT: usize = 914;
 
-/// Running fold of every initial-image row, checked against
-/// `public_inputs.initial_state_root` on the last row.
-///
-/// [`COL_MEM_IS_INIT`] is safe to exempt from the zero rule.
-/// Each flagged row folds `(addr, val)` into the accumulator, so a prover that
-/// flags a row it did not seed, or seeds a different value, lands on a
-/// different accumulator than the public input it is checked against.
-///
-/// The fold is `acc' = acc * BETA + addr * GAMMA + val`, with fixed constants
-/// rather than Fiat-Shamir challenges. That is weaker than a hash: it is a
-/// polynomial evaluation at a known point, so a prover who wants a specific
-/// accumulator can solve for a set of rows that reaches it. What it does bind
-/// is *accidental* divergence and any substitution that does not go to the
-/// trouble of solving the system - which is the difference between "the
-/// verifier holds a value nobody checks" and "the verifier holds a value the
-/// trace must reproduce". Replacing the constants with transcript challenges
-/// is the remaining step; see `docs/AI_VERIFICATION_STATUS.md`.
-pub const COL_MEM_INIT_ACC: usize = 915;
-
-/// Fold constants for [`COL_MEM_INIT_ACC`].
-pub const MEM_INIT_BETA: u64 = 0x9E37_79B9_7F4A_7C15;
-pub const MEM_INIT_GAMMA: u64 = 0xC2B2_AE3D_27D4_EB4F;
+/// Key of the image entry an image row absorbs. See [`COL_IMG_ACTIVE`].
+pub const COL_IMG_KEY: usize = 915;
 pub const COL_STACK_PTR: usize = 55;
 pub const COL_REG_SUB_CLK: usize = 56;
 
@@ -434,23 +414,8 @@ pub const COL_RD_IDX_INV: usize = 918;
 /// flag and add an entry to the folded image that no first read backs.
 pub const COL_REG_IS_INIT: usize = 919;
 
-/// Running fold of every initial register row, checked against limbs 2 and 3
-/// of `public_inputs.initial_state_root` on the last real row.
-///
-/// The memory image occupies limbs 0 and 1 of the same public input. Limbs 2
-/// and 3 were carried into the trace and compared against a column the prover
-/// filled from the public input itself, so nothing else touched them; the
-/// register image goes there. Widening the public input instead would mean
-/// changing `ExecutionPublicInputs`, which is declared twice and constructed
-/// in 62 places across the chain, the CLI, the benchmarks and the fuzz targets,
-/// for a commitment that fits in space already reserved and already carried.
-///
-/// Same fold as [`COL_MEM_INIT_ACC`], with the same caveat: fixed constants
-/// rather than transcript challenges, so it binds accidental divergence and
-/// any substitution that does not solve the system, not an adversary willing
-/// to do that work. Replacing both sets of constants with challenges is one
-/// change, not two, and is tracked with the memory one.
-pub const COL_REG_INIT_ACC: usize = 920;
+/// Value of the image entry an image row absorbs. See [`COL_IMG_ACTIVE`].
+pub const COL_IMG_VAL: usize = 920;
 
 /// Inverse witness deciding, in circuit, whether a `Load` or `Store` row
 /// addresses memory at all.
@@ -742,14 +707,30 @@ pub const PV_MEMORY_WORDS: usize = 56;
 /// Number of public values of the AIR.
 pub const NUM_PUBLIC_VALUES: usize = 58;
 
-/// Fold constants for [`COL_REG_INIT_ACC`].
+/// An image row: one link of the initial-image chain.
 ///
-/// Deliberately different from the memory constants. Sharing them would let a
-/// register row and a memory row with the same `(index, value)` produce the
-/// same contribution, so a prover could move a seeded value from one image to
-/// the other without changing either accumulator.
-pub const REG_INIT_BETA: u64 = 0xD1B5_4A32_D192_ED03;
-pub const REG_INIT_GAMMA: u64 = 0xA24B_AED4_963E_E407;
+/// `initial_state_root` is a Poseidon chain over the entries of the starting
+/// image (`bud_vm::image_chain_step`). The chain runs on rows the CPU does not
+/// use, so it shares the Poseidon gadget: an image row absorbs
+/// `(COL_IMG_KIND, COL_IMG_KEY, COL_IMG_VAL)` into the four lanes held in
+/// `COL_INIT_ROOT_0..8`, and the last row of the trace must hold the public
+/// input.
+///
+/// A fourth LogUp column links the entries to the tables: every memory or
+/// register image row sends its entry, and every row flagged
+/// [`COL_MEM_IS_INIT`] or [`COL_REG_IS_INIT`] receives one. A first read that
+/// is not zero therefore has to be an entry of the chain, and the chain has
+/// no entry the execution does not read. The fold this replaces used fixed
+/// constants and a prover could solve for a second image with the same
+/// commitment.
+pub const COL_IMG_ACTIVE: usize = 1225;
+/// Kind of the entry: `bud_vm::IMAGE_KIND_MEMORY`, `_REGISTER` or `_SALT`. A
+/// salt is absorbed and sent to no table.
+pub const COL_IMG_KIND: usize = 1226;
+/// Number of auxiliary (LogUp) columns: registers, memory, program, image.
+pub const AUX_WIDTH: usize = 4;
+/// Table id of the image bus inside the shared LogUp term.
+pub const IMAGE_BUS_ID: u64 = 9;
 
 pub struct BudAir {
     pub num_steps: usize,
@@ -1740,90 +1721,39 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
         // A `public_inputs[i]` and a `cur[COL...]` - no `<< 32j`
         // Shifts that would overflow a u64 in Rust.
 
-        // (1b) initial memory image: last real row, the fold equals the low
-        // 64 bits of `initial_state_root`.
-        //
-        // `initial_state_root` was a public input nothing constrained, every
-        // caller passed zeroes and the AIR compared them against a column the
-        // prover also filled with zeroes. It now carries the commitment to the
-        // memory image the program started from, which is what lets a
-        // host-seeded guest be proven at all.
-        //
-        // Checked on the very last row rather than on the last CPU row, for
-        // the reason spelled out under the register image below. The memory
-        // table is not the CPU table: its length is the number of memory
-        // events, and nothing in the AIR says that number is at most the
-        // number of CPU rows.
-        //
-        // It happens to be, today. Measured: three opcodes set `memory_addr`
-        // on their step (`Load`, `Store`, `VerifyMerkle`; `SumConservation`
-        // reads no memory despite carrying a memory slot in older comments)
-        // and six push an extra event from the stack or storage buffers
-        // (`Push`, `Pop`, `Call`, `Ret`, `SRead`, `SWrite`); the two sets do
-        // not intersect, so one step contributes at most one memory event and
-        // `n_mem <= n_cpu` holds. That is a property of the current opcode
-        // table, not something this AIR states, and the register table taught
-        // us what the failure looks like: three register events per step made
-        // `n_reg > n_cpu`, the accumulator was still mid-fold when the CPU
-        // side reached its Halt, and four honest proofs stopped verifying.
-        // The opcode that pairs a `memory_addr` with a stack push would do
-        // the same here, silently, to a constraint nobody was editing.
-        //
-        // The prover holds the finished fold across the padding, so the last
-        // row carries the whole commitment whichever table is longer, and
-        // moving the check costs nothing while it stays true.
         {
-            let acc_last: AB::Expr = cur[COL_MEM_INIT_ACC].into();
-            let expected = public_inputs[10].into()
-                + public_inputs[11].into() * AB::Expr::from(AB::F::from_u64(1u64 << 32));
-            builder.when_last_row().assert_eq(acc_last, expected);
-        }
-
-        // (1c) initial register image: the fold equals limbs 2 and 3 of
-        // `initial_state_root`.
-        //
-        // Limbs 0 and 1 carry the memory image. Limbs 2 and 3 were carried
-        // into the trace and compared against a column the prover filled from
-        // the public input itself, so nothing else constrained them; the
-        // register image goes there rather than widening the public input,
-        // which is declared twice and constructed in 62 places.
-        //
-        // Checked on the very last row rather than on the last CPU row. The
-        // register table is not the same length as the CPU table: one step
-        // contributes three register events, so a two-instruction program has
-        // two CPU rows and three register rows, and the accumulator is still
-        // mid-fold when the CPU side reaches its Halt. Measured by CI, which
-        // failed `d2_proves_nullifier_check_invalid_secret` on exactly that
-        // shape. The prover holds the finished value across the padding, so
-        // the last row carries the whole commitment whichever table is longer.
-        {
-            let acc_last: AB::Expr = cur[COL_REG_INIT_ACC].into();
-            let expected = public_inputs[12].into()
-                + public_inputs[13].into() * AB::Expr::from(AB::F::from_u64(1u64 << 32));
-            builder.when_last_row().assert_eq(acc_last, expected);
-        }
-
-        // (1) initial_state_root: first row, COL_INIT_ROOT_0..7 == public[10..18]
-        //
-        // Limbs 0..3 are anchored to the memory and register folds by (1b) and
-        // (1c). Limbs 4..7 correspond to `initial_state_root[16..32]` and are
-        // left zero by `initial_state_root_of`; constrain them to zero on the
-        // first row so an attacker cannot vary the upper 16 bytes unchecked.
-        for j in 0..8 {
-            builder
-                .when_first_row()
-                .assert_zero(cur[COL_INIT_ROOT_0 + j].into() - public_inputs[10 + j].into());
-        }
-
-        // (1d) Limbs 4..7 of `initial_state_root` (bytes 16..32) carry no commitment:
-        // the memory image takes limbs 0 and 1, the register image limbs 2 and 3. They
-        // were compared with a column the prover fills from the public input itself, so
-        // any value verified as free data. Pinned to zero, which is what every honest
-        // caller (`initial_state_root_of`) already supplies.
-        for j in 4..8 {
-            builder
-                .when_first_row()
-                .assert_zero(cur[COL_INIT_ROOT_0 + j].into());
+            // (1) initial_state_root: the image chain. The eight columns hold
+            // the four chain lanes entering the row, two 32-bit limbs each.
+            // The chain starts at zero, an image row replaces the lanes with
+            // the gadget output (see the gadget block), every other row hands
+            // them on, and the last row holds the public input.
+            let img: AB::Expr = cur[COL_IMG_ACTIVE].into();
+            let kind: AB::Expr = cur[COL_IMG_KIND].into();
+            builder.assert_bool(img.clone());
+            builder.assert_zero(img.clone() * cur[COL_CPU_ACTIVE].into());
+            builder.assert_zero(
+                img.clone()
+                    * kind.clone()
+                    * (kind.clone() - AB::Expr::ONE)
+                    * (kind - AB::Expr::from(AB::F::from_u64(2))),
+            );
+            for j in 0..8 {
+                builder
+                    .when_first_row()
+                    .assert_zero(cur[COL_INIT_ROOT_0 + j]);
+                builder.when_transition().assert_zero(
+                    (AB::Expr::ONE - img.clone())
+                        * (nxt[COL_INIT_ROOT_0 + j].into() - cur[COL_INIT_ROOT_0 + j].into()),
+                );
+                builder
+                    .when_last_row()
+                    .assert_zero(cur[COL_INIT_ROOT_0 + j].into() - public_inputs[10 + j].into());
+            }
+            // The LogUp sums stop one row short of the end, so nothing on the
+            // last row may take part in the image link.
+            builder.when_last_row().assert_zero(img);
+            builder.when_last_row().assert_zero(cur[COL_MEM_IS_INIT]);
+            builder.when_last_row().assert_zero(cur[COL_REG_IS_INIT]);
         }
 
         // (2) final_state_root: last real row (cpu_active=1, is_halt=1),
@@ -2360,8 +2290,8 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
         // ran, so it is a read by definition.
         builder.assert_zero(r_is_init.clone() * r_is_write.clone());
         // The flag lives on active rows, and only on the first row of a
-        // register block. The fold below is still the weak one described at
-        // `COL_REG_INIT_ACC`; the step that replaces its constants closes that.
+        // register block. A flagged row receives its entry from the image
+        // chain; see `COL_IMG_ACTIVE`.
         builder.assert_zero(r_is_init.clone() * (one.clone() - r_active.clone()));
         builder.when_transition().assert_zero(
             r_active.clone() * nr_active.clone() * r_same.clone() * nr_is_init.clone(),
@@ -2381,34 +2311,6 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
                 * (one.clone() - nr_is_init.clone())
                 * nr_val.clone(),
         );
-
-        // Fold every initial register row into the accumulator, the same shape
-        // the memory image uses:
-        //
-        //   acc' = acc                            when the next row is not seeded
-        //   acc' = acc*BETA + idx*GAMMA + val     when it is
-        //
-        // Different constants from the memory fold on purpose: shared ones
-        // would let a seeded value move between the two images without either
-        // accumulator changing.
-        {
-            let beta = AB::Expr::from(AB::F::from_u64(REG_INIT_BETA));
-            let gamma = AB::Expr::from(AB::F::from_u64(REG_INIT_GAMMA));
-            let acc: AB::Expr = cur[COL_REG_INIT_ACC].into();
-            let nacc: AB::Expr = nxt[COL_REG_INIT_ACC].into();
-            let nr_val_e: AB::Expr = nxt[COL_REG_VAL].into();
-            let nr_idx_e: AB::Expr = nxt[COL_REG_IDX].into();
-
-            builder.when_first_row().assert_eq(
-                acc.clone(),
-                r_is_init.clone() * (r_idx.clone() * gamma.clone() + r_val.clone()),
-            );
-
-            let folded = acc.clone() * beta + nr_idx_e * gamma + nr_val_e;
-            builder
-                .when_transition()
-                .assert_eq(nacc, acc.clone() + nr_is_init.clone() * (folded - acc));
-        }
 
         let m_val: AB::Expr = cur[COL_MEM_VAL].into();
         let m_active: AB::Expr = cur[COL_MEM_ACTIVE].into();
@@ -2447,7 +2349,6 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
         let m_tid: AB::Expr = cur[COL_MEM_TID].into();
         let nm_tid: AB::Expr = nxt[COL_MEM_TID].into();
         let m_key = m_tid.clone() * two_pow_32.clone() + m_addr.clone();
-        let nm_key = nm_tid.clone() * two_pow_32.clone() + nm_addr.clone();
 
         // The table is a prefix: active rows first, padding after. Every rule
         // of the table is gated by `m_active * nm_active`, so an inactive row
@@ -2640,8 +2541,8 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
         builder
             .assert_zero(m_is_init.clone() * (m_tid.clone() - AB::Expr::from(AB::F::from_u64(1))));
         // The flag lives on active rows, and only on the first row of an
-        // address block. The fold below is still the weak one described at
-        // `COL_MEM_INIT_ACC`; the step that replaces its constants closes that.
+        // address block. A flagged row receives its entry from the image
+        // chain; see `COL_IMG_ACTIVE`.
         builder.assert_zero(m_is_init.clone() * (one.clone() - m_active.clone()));
         builder.when_transition().assert_zero(
             m_active.clone() * nm_active.clone() * m_same.clone() * nm_is_init.clone(),
@@ -2662,36 +2563,6 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
                 * nm_val.clone(),
         );
 
-        // Fold every initial-image row into the accumulator.
-        //
-        //   acc' = acc                       when the next row is not seeded
-        //   acc' = acc*BETA + key*GAMMA + val    when it is
-        //
-        // The key is the sort key `tid * 2^32 + addr`, not the bare address.
-        // Memory cell 5 and storage slot 5 share an address, and a bare
-        // address would give them one term, so one root would stand for both.
-        // The first row starts the fold from zero, so an empty image gives a
-        // zero accumulator and matches an all-zero `initial_state_root` - the
-        // behaviour every existing program relies on.
-        {
-            let beta = AB::Expr::from(AB::F::from_u64(MEM_INIT_BETA));
-            let gamma = AB::Expr::from(AB::F::from_u64(MEM_INIT_GAMMA));
-            let acc: AB::Expr = cur[COL_MEM_INIT_ACC].into();
-            let nacc: AB::Expr = nxt[COL_MEM_INIT_ACC].into();
-            let nm_val_e: AB::Expr = nxt[COL_MEM_VAL].into();
-
-            // First row: acc is the fold of that row alone, or zero.
-            builder.when_first_row().assert_eq(
-                acc.clone(),
-                m_is_init.clone() * (m_key * gamma.clone() + m_val.clone()),
-            );
-
-            let folded = acc.clone() * beta + nm_key * gamma + nm_val_e;
-            builder
-                .when_transition()
-                .assert_eq(nacc, acc.clone() + nm_is_init.clone() * (folded - acc));
-        }
-
         let cur_clk: AB::Expr = cur[COL_CLK].into();
         let cur_pc: AB::Expr = cur[COL_PC].into();
         builder.when_first_row().assert_zero(cur_clk);
@@ -2701,7 +2572,7 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
         let perm_cur = perm.current_slice();
         let perm_nxt = perm.next_slice();
         let rand = builder.permutation_randomness();
-        if rand.len() >= 3 && perm_cur.len() >= 3 && perm_nxt.len() >= 3 {
+        if rand.len() >= 3 && perm_cur.len() >= AUX_WIDTH && perm_nxt.len() >= AUX_WIDTH {
             let alpha = rand[0];
             let beta = rand[1];
             let gamma = rand[2];
@@ -2987,6 +2858,58 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
             );
             builder.when_first_row().assert_zero_ext(s_mem_cur.clone());
             builder.when_last_row().assert_zero_ext(s_mem_cur);
+
+            // Image LogUp (perm_cur[3] / perm_nxt[3]): an image row sends its
+            // entry, a flagged first read receives it. A salt (kind 2) is
+            // sent nowhere: `kind * (kind - 1) / 2` is one on it and zero on
+            // the two table kinds.
+            {
+                let img_bus = AB::Expr::from(AB::F::from_u64(IMAGE_BUS_ID));
+                let img: AB::Expr = cur[COL_IMG_ACTIVE].into();
+                let kind: AB::Expr = cur[COL_IMG_KIND].into();
+                let half = AB::Expr::from(AB::F::from_u64(9_223_372_034_707_292_161));
+                let is_salt = kind.clone() * (kind.clone() - one.clone()) * half;
+                let send: AB::ExprEF = (img * (one.clone() - is_salt)).into();
+                let c_img = term(
+                    img_bus.clone(),
+                    kind,
+                    cur[COL_IMG_KEY].into(),
+                    cur[COL_IMG_VAL].into(),
+                    zero.clone(),
+                );
+                let c_mem_init = term(
+                    img_bus.clone(),
+                    AB::Expr::from(AB::F::from_u64(bud_vm::IMAGE_KIND_MEMORY)),
+                    m_key.clone(),
+                    m_val.clone(),
+                    zero.clone(),
+                );
+                let c_reg_init = term(
+                    img_bus,
+                    AB::Expr::from(AB::F::from_u64(bud_vm::IMAGE_KIND_REGISTER)),
+                    reg_idx.clone(),
+                    reg_val.clone(),
+                    zero.clone(),
+                );
+                let d_img = gamma_expr.clone() - c_img;
+                let d_mem_init = gamma_expr.clone() - c_mem_init;
+                let d_reg_init = gamma_expr.clone() - c_reg_init;
+                let recv_mem: AB::ExprEF = cur[COL_MEM_IS_INIT].into().into();
+                let recv_reg: AB::ExprEF = cur[COL_REG_IS_INIT].into().into();
+                let s_img_cur: AB::ExprEF = perm_cur[3].into();
+                let s_img_nxt: AB::ExprEF = perm_nxt[3].into();
+                builder.when_transition().assert_zero_ext(
+                    (s_img_nxt - s_img_cur.clone())
+                        * d_img.clone()
+                        * d_mem_init.clone()
+                        * d_reg_init.clone()
+                        - (send * d_mem_init.clone() * d_reg_init.clone()
+                            - recv_mem * d_img.clone() * d_reg_init
+                            - recv_reg * d_img * d_mem_init),
+                );
+                builder.when_first_row().assert_zero_ext(s_img_cur.clone());
+                builder.when_last_row().assert_zero_ext(s_img_cur);
+            }
 
             // Program CTL LogUp (perm_cur[2] / perm_nxt[2])
             let pre = builder.preprocessed();
@@ -3338,6 +3261,8 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
             let p_log: AB::Expr = is_log.clone();
             let p_sc6: AB::Expr = syscall6_flag.clone();
             let p_ev: AB::Expr = p_log.clone() + p_sc6.clone();
+            // Image chain link, on a row the CPU does not use.
+            let p_img: AB::Expr = cur[COL_IMG_ACTIVE].into();
             // Any row that needs the Poseidon gadget.
             let p: AB::Expr = p_poseidon.clone()
                 + p_inf.clone()
@@ -3346,6 +3271,9 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
                 + p_sw.clone()
                 + p_merkle.clone()
                 + p_ev.clone();
+            // An image row uses the gadget alone.
+            builder.assert_zero(p_img.clone() * p.clone());
+            let p: AB::Expr = p + p_img.clone();
 
             // Opcode ↔ selector binding (malicious prover cannot flip selector).
             let opcode_at: AB::Expr = cur[COL_OPCODE].into();
@@ -3431,6 +3359,20 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
             }
             expected[7] = expected[7].clone()
                 + p_ev.clone() * AB::Expr::from(AB::F::from_u64(bud_vm::EVENT_CHAIN_TAG));
+            // Image link lanes: [key, val, kind, acc0..3, tag].
+            let img_lane = |k: usize| {
+                cur[COL_INIT_ROOT_0 + 2 * k].into()
+                    + cur[COL_INIT_ROOT_0 + 2 * k + 1].into()
+                        * AB::Expr::from(AB::F::from_u64(1u64 << 32))
+            };
+            expected[0] = expected[0].clone() + p_img.clone() * cur[COL_IMG_KEY].into();
+            expected[1] = expected[1].clone() + p_img.clone() * cur[COL_IMG_VAL].into();
+            expected[2] = expected[2].clone() + p_img.clone() * cur[COL_IMG_KIND].into();
+            for k in 0..4 {
+                expected[3 + k] = expected[3 + k].clone() + p_img.clone() * img_lane(k);
+            }
+            expected[7] = expected[7].clone()
+                + p_img.clone() * AB::Expr::from(AB::F::from_u64(bud_vm::IMAGE_CHAIN_TAG));
             for k in 0..4 {
                 expected[k] = expected[k].clone() + p_merkle.clone() * merkle_lane(k, false);
                 expected[4 + k] = expected[4 + k].clone() + p_merkle.clone() * merkle_lane(k, true);
@@ -3522,6 +3464,12 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
                         let next_ev_hi: AB::Expr = nxt[COL_EVENT_DIGEST_0 + 2 * k + 1].into();
                         builder.when_transition().when(p_ev.clone()).assert_eq(
                             next_ev_lo + next_ev_hi * AB::Expr::from(AB::F::from_u64(1u64 << 32)),
+                            out_k.clone(),
+                        );
+                        let next_img_lo: AB::Expr = nxt[COL_INIT_ROOT_0 + 2 * k].into();
+                        let next_img_hi: AB::Expr = nxt[COL_INIT_ROOT_0 + 2 * k + 1].into();
+                        builder.when_transition().when(p_img.clone()).assert_eq(
+                            next_img_lo + next_img_hi * AB::Expr::from(AB::F::from_u64(1u64 << 32)),
                             out_k,
                         );
                     }
@@ -3944,12 +3892,8 @@ mod base_air_boundary_tests {
         program: &[u64],
     ) -> crate::adapter::ExecutionPublicInputs {
         let initial_state_root = crate::adapter::initial_state_root_of(
-            crate::adapter::memory_image_commitment_of_reads(
-                &crate::plonky3_prover::initial_memory_reads(&vm.trace),
-            ),
-            crate::adapter::register_image_commitment_of_reads(
-                &crate::plonky3_prover::initial_register_reads(&vm.trace),
-            ),
+            &crate::plonky3_prover::initial_memory_reads(&vm.trace),
+            &crate::plonky3_prover::initial_register_reads(&vm.trace),
         );
         crate::adapter::ExecutionPublicInputs {
             chain_id: 1,

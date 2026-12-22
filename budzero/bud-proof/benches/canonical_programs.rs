@@ -225,12 +225,8 @@ fn run_one_with_seed(name: &str, program: &[u64], samples: u32, seed: impl Fn(&m
         trace_rows = vm.trace.len();
 
         let initial_state_root = bud_proof::initial_state_root_of(
-            bud_proof::memory_image_commitment_of_reads(&bud_proof::initial_memory_reads(
-                &vm.trace,
-            )),
-            bud_proof::register_image_commitment_of_reads(&bud_proof::initial_register_reads(
-                &vm.trace,
-            )),
+            &bud_proof::initial_memory_reads(&vm.trace),
+            &bud_proof::initial_register_reads(&vm.trace),
         );
 
         let inputs = ExecutionPublicInputs {

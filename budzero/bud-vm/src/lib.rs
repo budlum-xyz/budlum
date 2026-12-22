@@ -1449,6 +1449,64 @@ pub fn event_chain_step(acc: [u64; 4], first: u64, second: u64, count: u64) -> [
     [out[0], out[1], out[2], out[3]]
 }
 
+/// Domain tag of an initial-image chain link ("IMAGE_CH").
+pub const IMAGE_CHAIN_TAG: u64 = 0x494D_4147_455F_4348;
+/// Image entry kinds: a memory word, a register, a salt.
+pub const IMAGE_KIND_MEMORY: u64 = 0;
+pub const IMAGE_KIND_REGISTER: u64 = 1;
+pub const IMAGE_KIND_SALT: u64 = 2;
+
+/// One link of the initial-image chain.
+///
+/// `initial_state_root` is a Poseidon chain over the entries of the starting
+/// image a program reads: one permutation per entry, four lanes of chaining
+/// state. Lanes: `[key, val, kind, acc0..3, tag]`.
+pub fn image_chain_step(acc: [u64; 4], kind: u64, key: u64, val: u64) -> [u64; 4] {
+    let mut st = [0u64; POSEIDON_WIDTH];
+    st[0] = key;
+    st[1] = val;
+    st[2] = kind;
+    st[3..7].copy_from_slice(&acc);
+    st[7] = IMAGE_CHAIN_TAG;
+    let out = poseidon_full_state(st);
+    [out[0], out[1], out[2], out[3]]
+}
+
+/// The entries of an initial image in chain order: the salt if there is one,
+/// then the registers, then the memory words, each list as given (callers
+/// pass them in ascending key order).
+pub fn initial_image_entries(
+    salt: Option<[u64; 2]>,
+    registers: &[(u64, u64)],
+    memory: &[(u64, u64)],
+) -> Vec<(u64, u64, u64)> {
+    let mut entries = Vec::with_capacity(1 + registers.len() + memory.len());
+    if let Some([a, b]) = salt {
+        entries.push((IMAGE_KIND_SALT, a, b));
+    }
+    entries.extend(registers.iter().map(|&(k, v)| (IMAGE_KIND_REGISTER, k, v)));
+    entries.extend(memory.iter().map(|&(k, v)| (IMAGE_KIND_MEMORY, k, v)));
+    entries
+}
+
+/// `initial_state_root` of an initial image: the chain over
+/// [`initial_image_entries`], starting from zero. An image with no entries
+/// has the all-zero root.
+///
+/// A salt is two field elements the prover picks. Without one the root of a
+/// small image can be searched; with one it hides the entries.
+pub fn initial_image_root(
+    salt: Option<[u64; 2]>,
+    registers: &[(u64, u64)],
+    memory: &[(u64, u64)],
+) -> [u8; 32] {
+    let mut acc = [0u64; 4];
+    for (kind, key, val) in initial_image_entries(salt, registers, memory) {
+        acc = image_chain_step(acc, kind, key % GOLDILOCKS_P, val % GOLDILOCKS_P);
+    }
+    chain_lanes_to_bytes(acc)
+}
+
 /// The four chain lanes as the 32 bytes a public input carries.
 pub fn chain_lanes_to_bytes(acc: [u64; 4]) -> [u8; 32] {
     let mut out = [0u8; 32];

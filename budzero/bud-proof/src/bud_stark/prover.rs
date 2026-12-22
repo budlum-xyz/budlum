@@ -85,7 +85,11 @@ where
         preprocessed_width,
         main_width: air.width(),
         num_public_values: air.num_public_values(),
-        permutation_width: if has_aux_trace { 3 } else { 0 },
+        permutation_width: if has_aux_trace {
+            crate::plonky3_air::AUX_WIDTH
+        } else {
+            0
+        },
         num_permutation_challenges: if has_aux_trace { 3 } else { 0 },
         ..Default::default()
     };

@@ -410,12 +410,8 @@ impl PrivateTransferSubmit {
             chain_id,
             program_hash,
             initial_state_root: bud_proof::initial_state_root_of(
-                bud_proof::memory_image_commitment_of_reads(&bud_proof::initial_memory_reads(
-                    &vm.trace,
-                )),
-                bud_proof::register_image_commitment_of_reads(&bud_proof::initial_register_reads(
-                    &vm.trace,
-                )),
+                &bud_proof::initial_memory_reads(&vm.trace),
+                &bud_proof::initial_register_reads(&vm.trace),
             ),
             final_state_root: receipt.state_writes_digest,
             sender: 0,

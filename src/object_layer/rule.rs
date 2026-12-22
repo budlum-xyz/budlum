@@ -657,8 +657,8 @@ mod tests {
         let bogus_env = ProofEnvelope {
             proof_format_version: bud_proof::adapter::PROOF_FORMAT_VERSION,
             backend: String::from("Plonky3-Keccak-Goldilocks"),
-            p3_version: String::from("0.5.2"),
-            fri_params_id: String::from("test_fri_params"),
+            p3_version: String::from("0.8.0"),
+            fri_params_id: String::from("fri-blowup8-q76-pow16"),
             public_inputs_hash: bogus_inputs.hash(),
             proof_bytes: vec![0xFFu8; 8],
             degree_bits: 17,
@@ -843,8 +843,8 @@ mod tests {
         let env = ProofEnvelope {
             proof_format_version: bud_proof::adapter::PROOF_FORMAT_VERSION,
             backend: String::from("Plonky3-Keccak-Goldilocks"),
-            p3_version: String::from("0.5.2"),
-            fri_params_id: String::from("test_fri_params"),
+            p3_version: String::from("0.8.0"),
+            fri_params_id: String::from("fri-blowup8-q76-pow16"),
             public_inputs_hash: inputs.hash(),
             proof_bytes: vec![0xFFu8; 8],
             degree_bits: 17,

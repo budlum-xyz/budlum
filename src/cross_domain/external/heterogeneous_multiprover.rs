@@ -1147,12 +1147,8 @@ mod tests {
         let receipt = vm.run_receipt(&program);
         assert!(receipt.success, "rollup batch guest must halt cleanly");
         let pre_root = bud_proof::initial_state_root_of(
-            bud_proof::memory_image_commitment_of_reads(&bud_proof::initial_memory_reads(
-                &vm.trace,
-            )),
-            bud_proof::register_image_commitment_of_reads(&bud_proof::initial_register_reads(
-                &vm.trace,
-            )),
+            &bud_proof::initial_memory_reads(&vm.trace),
+            &bud_proof::initial_register_reads(&vm.trace),
         );
         assert_ne!(
             pre_root, [0u8; 32],
@@ -1516,15 +1512,16 @@ mod tests {
         );
     }
 
-    /// With the switch in its production position the STARK leg is verified
-    /// but not counted: STARK plus one other family is one counted family, and
-    /// two are required.
+    /// With the switch closed the STARK leg is verified but not counted: STARK
+    /// plus one other family is one counted family, and two are required. The
+    /// production position is open.
     #[test]
-    fn multiprover_stark_leg_is_not_counted_on_public_networks() {
+    fn multiprover_stark_leg_is_not_counted_while_admission_is_closed() {
         assert!(
-            !super::super::stark_admission::stark_continuity_admission_open(),
-            "the production position of the switch is closed"
+            super::super::stark_admission::stark_continuity_admission_open(),
+            "the production position of the switch is open"
         );
+        let _closed = super::super::stark_admission::ClosedStarkContinuityForTest::new();
         let fx = make_fixture();
         let committee = sign_committee_leg(&fx, fx.claim.post_state_root, fx.claim.withdrawal_root);
         let bundle = MultiProverEvidence {

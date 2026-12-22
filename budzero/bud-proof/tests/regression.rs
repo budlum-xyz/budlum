@@ -45,12 +45,8 @@ fn honest_inputs(vm: &Vm, program: &[u64], events: &[u64]) -> ExecutionPublicInp
         chain_id: 1,
         program_hash: program_hash(program),
         initial_state_root: bud_proof::initial_state_root_of(
-            bud_proof::memory_image_commitment_of_reads(&bud_proof::initial_memory_reads(
-                &vm.trace,
-            )),
-            bud_proof::register_image_commitment_of_reads(&bud_proof::initial_register_reads(
-                &vm.trace,
-            )),
+            &bud_proof::initial_memory_reads(&vm.trace),
+            &bud_proof::initial_register_reads(&vm.trace),
         ),
         final_state_root: [0u8; 32],
         sender: vm.context.sender,

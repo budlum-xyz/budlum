@@ -61,12 +61,8 @@ fn main() {
         // register file it did not write. The AIR requires the public inputs
         // to commit to that, so the root is folded from the trace.
         let initial_state_root = bud_proof::initial_state_root_of(
-            bud_proof::memory_image_commitment_of_reads(&bud_proof::initial_memory_reads(
-                &vm.trace,
-            )),
-            bud_proof::register_image_commitment_of_reads(&bud_proof::initial_register_reads(
-                &vm.trace,
-            )),
+            &bud_proof::initial_memory_reads(&vm.trace),
+            &bud_proof::initial_register_reads(&vm.trace),
         );
 
         let inputs = ExecutionPublicInputs {

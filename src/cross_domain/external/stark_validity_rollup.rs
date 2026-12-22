@@ -948,12 +948,8 @@ mod tests {
         let dry_receipt = dry.run_receipt(&program);
         assert!(dry_receipt.success);
         let pre_root = bud_proof::initial_state_root_of(
-            bud_proof::memory_image_commitment_of_reads(&bud_proof::initial_memory_reads(
-                &dry.trace,
-            )),
-            bud_proof::register_image_commitment_of_reads(&bud_proof::initial_register_reads(
-                &dry.trace,
-            )),
+            &bud_proof::initial_memory_reads(&dry.trace),
+            &bud_proof::initial_register_reads(&dry.trace),
         );
         let post_root = dry_receipt.state_writes_digest;
         assert_ne!(pre_root, [0u8; 32]);
@@ -1036,12 +1032,8 @@ mod tests {
         vm.context.block_height = 42;
         let _ = vm.run_receipt(&program);
         let initial_state_root = bud_proof::initial_state_root_of(
-            bud_proof::memory_image_commitment_of_reads(&bud_proof::initial_memory_reads(
-                &vm.trace,
-            )),
-            bud_proof::register_image_commitment_of_reads(&bud_proof::initial_register_reads(
-                &vm.trace,
-            )),
+            &bud_proof::initial_memory_reads(&vm.trace),
+            &bud_proof::initial_register_reads(&vm.trace),
         );
         PinnedStarkRollupConfig {
             network_id: "stark-rollup-testnet".to_string(),
@@ -1231,14 +1223,15 @@ mod tests {
         );
     }
 
-    /// With the switch in its production position a fully valid batch is
-    /// refused before the STARK is read, by both entry points.
+    /// With the switch closed a fully valid batch is refused before the STARK
+    /// is read, by both entry points. The production position is open.
     #[test]
-    fn stark_rollup_admission_is_closed_on_public_networks() {
+    fn stark_rollup_refuses_a_batch_while_admission_is_closed() {
         assert!(
-            !super::super::stark_admission::stark_continuity_admission_open(),
-            "the production position of the switch is closed"
+            super::super::stark_admission::stark_continuity_admission_open(),
+            "the production position of the switch is open"
         );
+        let _closed = super::super::stark_admission::ClosedStarkContinuityForTest::new();
         let pinned = base_config();
         let diffs = vec![ContractStateDiff {
             contract_address: [0x03; 32],

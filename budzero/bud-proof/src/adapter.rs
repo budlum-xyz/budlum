@@ -13,7 +13,20 @@ use tiny_keccak::{Hasher, Keccak};
 /// Version 2: the challenge field is the cubic extension of Goldilocks and the
 /// FRI query count is 76. Version 1 proofs (quadratic extension, 100 queries) gave less
 /// than 128 bits provable and are refused.
-pub const PROOF_FORMAT_VERSION: u32 = 2;
+///
+/// Version 3: the statement changed. `trace_len` is counted, a fault is a
+/// proven row, `memory_words` is a public input, the event digest and the
+/// initial-image root are Poseidon chains, and the trace carries a fourth
+/// LogUp column. A version 2 proof is a proof of a weaker statement and is
+/// refused.
+pub const PROOF_FORMAT_VERSION: u32 = 3;
+
+/// The Plonky3 release the proof system is built on, as the envelope labels it.
+pub const P3_VERSION: &str = "0.8.0";
+
+/// The FRI parameter set, as the envelope labels it: blowup 8, 76 queries,
+/// 16 bits of grinding on the commit and on the query phase.
+pub const FRI_PARAMS_ID: &str = "fri-blowup8-q76-pow16";
 
 /// A proof larger than this is refused before it is deserialized or hashed:
 /// the allocation cap that closes the parse-time side of a bloated-proof DoS
@@ -79,91 +92,56 @@ pub fn event_digest_from_events(events: &[u64]) -> [u8; 32] {
     bud_vm::event_digest_from_events(events)
 }
 
-/// Commitment to the parts of the initial memory image a program actually
-/// reads.
+/// Commitment to the memory words of the initial image a program reads, on
+/// their own.
 ///
-/// Folds `(addr, value)` for each seeded word the trace reads before anything
-/// writes it, in ascending address order, matching `COL_MEM_INIT_ACC` in the
-/// AIR. An image nothing reads folds to zero, so programs that seed nothing
-/// keep an all-zero `initial_state_root` and are unaffected.
+/// A Poseidon chain over `(key, value)` for each seeded word the trace reads
+/// before anything writes it, in ascending key order: the memory entries of
+/// [`initial_state_root_of`] chained from zero, without the registers. A
+/// consumer that only pins what a guest read from memory (model weights, for
+/// one) compares this; the proof itself binds `initial_state_root`.
 ///
 /// **It commits to what was read, not to the whole image.** Bytes the host
-/// wrote and the program never touched are outside it, they cannot influence
-/// the execution, so binding them would only make the commitment depend on
-/// padding. What it does bind is every value the program consumed: change a
-/// weight the guest reads and the commitment moves, so a proof produced for
-/// one set of weights cannot be presented as a proof for another.
-///
-/// Callers hand it the addresses the trace read; see
-/// [`ProverAdapter::initial_memory_commitment`].
+/// wrote and the program never touched cannot influence the execution. What
+/// it binds is every value the program consumed.
 pub fn memory_image_commitment_of_reads(reads: &[(u64, u64)]) -> [u8; 32] {
-    const P: u128 = 18_446_744_069_414_584_321;
-    const BETA: u128 = 0x9E37_79B9_7F4A_7C15;
-    const GAMMA: u128 = 0xC2B2_AE3D_27D4_EB4F;
-
-    let mut acc: u128 = 0;
-    for (i, (addr, val)) in reads.iter().enumerate() {
-        let term = ((*addr as u128) * GAMMA + *val as u128) % P;
-        acc = if i == 0 {
-            term
-        } else {
-            (acc * BETA + term) % P
-        };
-    }
-
-    let mut out = [0u8; 32];
-    out[0..8].copy_from_slice(&(acc as u64).to_le_bytes());
-    out
+    bud_vm::initial_image_root(None, &[], reads)
 }
 
-/// The starting register file a trace read, folded into bytes 8..16 of
-/// `initial_state_root`.
-///
-/// The register companion to [`memory_image_commitment_of_reads`]. Both halves
-/// live in the same public input because widening it would mean changing
-/// `ExecutionPublicInputs`, which is declared twice and constructed in 62
-/// places across the chain, the CLI, the benchmarks and the fuzz targets, for a
-/// commitment that fits in bytes the struct already carries and the AIR
-/// already compares.
-///
-/// Different fold constants from the memory side, deliberately. Sharing them
-/// would let a seeded value move between the two images without either
-/// accumulator changing, and "the register file is whatever memory says" is
-/// not a property worth shipping.
-///
-/// Like the memory commitment, this covers **what was read**, not the whole
-/// register file. A register the program never touches cannot influence the
-/// execution, so binding it would only make the commitment depend on padding.
+/// The register companion to [`memory_image_commitment_of_reads`]: the chain
+/// over the starting registers a trace read, on their own.
 pub fn register_image_commitment_of_reads(reads: &[(u64, u64)]) -> [u8; 32] {
-    const P: u128 = 18_446_744_069_414_584_321;
-    const BETA: u128 = 0xD1B5_4A32_D192_ED03;
-    const GAMMA: u128 = 0xA24B_AED4_963E_E407;
-
-    let mut acc: u128 = 0;
-    for (i, (idx, val)) in reads.iter().enumerate() {
-        let term = ((*idx as u128) * GAMMA + *val as u128) % P;
-        acc = if i == 0 {
-            term
-        } else {
-            (acc * BETA + term) % P
-        };
-    }
-
-    let mut out = [0u8; 32];
-    out[8..16].copy_from_slice(&(acc as u64).to_le_bytes());
-    out
+    bud_vm::initial_image_root(None, reads, &[])
 }
 
-/// Combine the memory and register halves into one `initial_state_root`.
+/// `initial_state_root` of the starting image a trace read.
 ///
-/// The two commitments occupy disjoint byte ranges, so this is a byte-wise
-/// merge rather than a hash. Callers that seed neither can keep passing
-/// `[0u8; 32]`: both folds are empty and both halves are zero.
-pub fn initial_state_root_of(memory: [u8; 32], registers: [u8; 32]) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    out[0..8].copy_from_slice(&memory[0..8]);
-    out[8..16].copy_from_slice(&registers[8..16]);
-    out
+/// One Poseidon chain, four lanes wide, over the registers and then the
+/// memory words, each in ascending key order (the order
+/// `initial_register_reads` and `initial_memory_reads` return). The AIR runs
+/// the same chain and links every entry to the row where the execution first
+/// reads it, so the root is a collision-resistant commitment to the image:
+/// two different images do not share a root. A program that seeds nothing has
+/// the all-zero root.
+pub fn initial_state_root_of(
+    memory_reads: &[(u64, u64)],
+    register_reads: &[(u64, u64)],
+) -> [u8; 32] {
+    bud_vm::initial_image_root(None, register_reads, memory_reads)
+}
+
+/// [`initial_state_root_of`] with a salt absorbed first.
+///
+/// The unsalted root of a small image can be searched: one private word has
+/// as many candidate roots as it has candidate values. Two random field
+/// elements in front make the root hide the image. Prove with
+/// `Plonky3Adapter::prove_salted` and the same salt.
+pub fn initial_state_root_salted(
+    salt: [u64; 2],
+    memory_reads: &[(u64, u64)],
+    register_reads: &[(u64, u64)],
+) -> [u8; 32] {
+    bud_vm::initial_image_root(Some(salt), register_reads, memory_reads)
 }
 
 /// Convenience: number of 64-bit little-endian words carrying a 256-bit Budlum sender.
@@ -374,8 +352,8 @@ mod envelope_bounds_tests {
         ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: [0u8; 32],
             proof_bytes: vec![0u8; 64],
             degree_bits: 16,

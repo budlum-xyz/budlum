@@ -4,8 +4,7 @@
 //! `src/aggregation/tests/phase3` exercise single-node `BudAir` merge proofs.
 
 use bud_proof::adapter::{
-    initial_state_root_of, memory_image_commitment_of_reads, register_image_commitment_of_reads,
-    ExecutionPublicInputs, ProofEnvelope, ProverAdapter,
+    initial_state_root_of, ExecutionPublicInputs, ProofEnvelope, ProverAdapter,
 };
 use bud_proof::chips::batch::{absorb_states, keccak_f};
 use bud_proof::chips::keccak::{prove_bound_keccak_f, verify_bound_keccak_f, BoundKeccakProof};
@@ -143,9 +142,10 @@ pub fn run_agg_merge(
             receipt.exit_code
         )));
     }
-    let init_mem = memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace));
-    let init_reg = register_image_commitment_of_reads(&initial_register_reads(&vm.trace));
-    let initial_state_root = initial_state_root_of(init_mem, init_reg);
+    let initial_state_root = initial_state_root_of(
+        &initial_memory_reads(&vm.trace),
+        &initial_register_reads(&vm.trace),
+    );
 
     Ok(AggMergeRun {
         merge_pi: computed_merge_pi,
@@ -180,9 +180,10 @@ pub fn prove_agg_merge(
 
     let steps = vm.trace.len();
     let trace_rows = steps.next_power_of_two().max(16);
-    let init_mem = memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace));
-    let init_reg = register_image_commitment_of_reads(&initial_register_reads(&vm.trace));
-    let initial_state_root = initial_state_root_of(init_mem, init_reg);
+    let initial_state_root = initial_state_root_of(
+        &initial_memory_reads(&vm.trace),
+        &initial_register_reads(&vm.trace),
+    );
 
     let public_inputs = ExecutionPublicInputs {
         chain_id,

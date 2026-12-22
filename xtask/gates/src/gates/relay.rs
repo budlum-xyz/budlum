@@ -597,8 +597,8 @@ fn st_live_report(digest: &[u8; 32]) -> Result<(), String> {
   "proof": {{
     "proof_format_version": 1,
     "backend": "Plonky3-Keccak-Goldilocks",
-    "p3_version": "0.5.2",
-    "fri_params_id": "test_fri_params",
+    "p3_version": "0.8.0",
+    "fri_params_id": "fri-blowup8-q76-pow16",
     "degree_bits": 16,
     "public_inputs_hash": "{}",
     "proof_bytes_len": 1234
@@ -623,7 +623,7 @@ fn st_live_report(digest: &[u8; 32]) -> Result<(), String> {
     p.extend_from_slice(&16u32.to_le_bytes());
     p.extend_from_slice(&[0xcd_u8; 32]);
     p.extend_from_slice(&1234u32.to_le_bytes());
-    for s in ["Plonky3-Keccak-Goldilocks", "0.5.2", "test_fri_params"] {
+    for s in ["Plonky3-Keccak-Goldilocks", "0.8.0", "fri-blowup8-q76-pow16"] {
         p.extend_from_slice(s.as_bytes());
         p.push(0);
     }

@@ -490,8 +490,8 @@ fn reexecute_transfer(program: &[u64]) -> TransferReexecution {
     let receipt = vm.run_receipt(program);
     let event_digest = receipt.event_digest;
     let init_root = crate::initial_state_root_of(
-        crate::memory_image_commitment_of_reads(&crate::initial_memory_reads(&vm.trace)),
-        crate::register_image_commitment_of_reads(&crate::initial_register_reads(&vm.trace)),
+        &crate::initial_memory_reads(&vm.trace),
+        &crate::initial_register_reads(&vm.trace),
     );
     TransferReexecution {
         receipt,
@@ -732,8 +732,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: crate::adapter::PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: [0u8; 32],
             proof_bytes: vec![0u8; 8],
             degree_bits: 4,
@@ -1135,7 +1135,7 @@ mod tests {
             proof: ProofFingerprint {
                 proof_format_version: 1,
                 backend: "Plonky3-Keccak-Goldilocks".into(),
-                p3_version: "0.5.2".into(),
+                p3_version: "0.8.0".into(),
                 fri_params_id: "prod".into(),
                 degree_bits: 4,
                 public_inputs_hash: [0x22u8; 32],

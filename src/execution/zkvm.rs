@@ -516,10 +516,8 @@ fn build_public_inputs_for_chain(
     // bytes 8..16 the register file. Programs that seed neither fold to zero
     // and keep the old value.
     let initial_state_root = bud_proof::initial_state_root_of(
-        bud_proof::memory_image_commitment_of_reads(&bud_proof::initial_memory_reads(&vm.trace)),
-        bud_proof::register_image_commitment_of_reads(&bud_proof::initial_register_reads(
-            &vm.trace,
-        )),
+        &bud_proof::initial_memory_reads(&vm.trace),
+        &bud_proof::initial_register_reads(&vm.trace),
     );
     // Public inputs must match BudZero AIR bindings.
     // `event_digest` is NOT a keccak of events, the AIR binds an additive

@@ -306,10 +306,7 @@ pub fn verify_bud_air_algebra_u64(
     }
     let num_rows = usize::try_from(expected_inputs.trace_len)
         .ok()
-        .and_then(|n| n.checked_mul(3))
-        .and_then(|n| n.checked_add(1))
-        .and_then(usize::checked_next_power_of_two)
-        .map(|n| n.max(16))
+        .and_then(bud_air_rows)
         .ok_or_else(|| "trace length exceeds verifier limit".to_string())?;
     if num_rows > MAX_PROVER_WITNESS_ROWS {
         return Err(format!(
@@ -389,10 +386,7 @@ pub fn extract_bud_envelope_pcs(
     }
     let num_rows = usize::try_from(expected_inputs.trace_len)
         .ok()
-        .and_then(|n| n.checked_mul(3))
-        .and_then(|n| n.checked_add(1))
-        .and_then(usize::checked_next_power_of_two)
-        .map(|n| n.max(16))
+        .and_then(bud_air_rows)
         .ok_or_else(|| "trace length exceeds verifier limit".to_string())?;
     if num_rows > MAX_PROVER_WITNESS_ROWS {
         return Err(format!(
@@ -866,12 +860,26 @@ pub fn initial_memory_reads(trace: &[Step]) -> Vec<(u64, u64)> {
 /// base witness matrix at ~1.12 GiB instead of allowing multi-gigabyte OOM allocations.
 pub const MAX_PROVER_WITNESS_ROWS: usize = 1 << 17;
 
-fn checked_trace_rows(steps: usize) -> Result<usize, ProverError> {
-    let rows = steps
+/// Rows the image chain may need beyond the three per step the register
+/// table needs: a salt, the registers, and one row that is not an image row.
+const IMAGE_ROW_RESERVE: usize = 35;
+
+/// Height of the `BudAir` trace of an execution of `steps` steps.
+///
+/// The register table needs up to three rows per step. The image chain runs
+/// on the rows after the last step and needs one per image entry: at most one
+/// memory word per step, plus [`IMAGE_ROW_RESERVE`]. Prover and verifier both
+/// derive the height from here, so the proof cannot choose it.
+pub fn bud_air_rows(steps: usize) -> Option<usize> {
+    steps
         .checked_mul(3)
-        .and_then(|n| n.checked_add(1))
+        .and_then(|n| n.checked_add(1 + IMAGE_ROW_RESERVE))
         .and_then(usize::checked_next_power_of_two)
-        .map(|n| n.max(16))
+        .map(|n| n.max(64))
+}
+
+fn checked_trace_rows(steps: usize) -> Result<usize, ProverError> {
+    let rows = bud_air_rows(steps)
         .ok_or_else(|| ProverError::TraceGenerationError("trace length overflow".to_string()))?;
     if rows > MAX_PROVER_WITNESS_ROWS {
         return Err(ProverError::TraceGenerationError(format!(
@@ -951,6 +959,59 @@ pub fn trace_matrix(
     trace: &[Step],
     program: &[u64],
     public_inputs: &ExecutionPublicInputs,
+) -> Result<(RowMajorMatrix<Goldilocks>, usize), ProverError> {
+    trace_matrix_salted(trace, program, public_inputs, None)
+}
+
+/// Run the Poseidon gadget of one row on `init` and fill its columns.
+fn fill_gadget_row(values: &mut [Goldilocks], row_start: usize, init: [u64; POSEIDON_WIDTH]) {
+    const P: u128 = 18_446_744_069_414_584_321;
+    use bud_vm::{POSEIDON_MDS as mds, POSEIDON_RC_FULL as rc};
+    let mut s = init;
+    for r in 0..POSEIDON_ROUNDS {
+        for i in 0..POSEIDON_WIDTH {
+            values[row_start + COL_POSEIDON_STATE_BASE + r * POSEIDON_WIDTH + i] =
+                Goldilocks::new(s[i]);
+        }
+        let lanes = poseidon_sbox_lanes(r);
+        let sbox_off = poseidon_sbox_offset(r);
+        let mut sbox = [0u64; POSEIDON_WIDTH];
+        for i in 0..POSEIDON_WIDTH {
+            let s_rc = (u128::from(s[i]) + u128::from(rc[r][i])) % P;
+            if i < lanes {
+                let x2 = s_rc * s_rc % P;
+                let x4 = x2 * x2 % P;
+                values[row_start + COL_POSEIDON_X2_BASE + sbox_off + i] =
+                    Goldilocks::new(x2 as u64);
+                values[row_start + COL_POSEIDON_X4_BASE + sbox_off + i] =
+                    Goldilocks::new(x4 as u64);
+                sbox[i] = (x4 * x2 % P * s_rc % P) as u64;
+            } else {
+                sbox[i] = s_rc as u64;
+            }
+        }
+        if r + 1 < POSEIDON_ROUNDS {
+            let mut next = [0u64; POSEIDON_WIDTH];
+            for (i, lane) in next.iter_mut().enumerate() {
+                let mut sum: u128 = 0;
+                for j in 0..POSEIDON_WIDTH {
+                    sum = (sum + u128::from(mds[i][j]) * u128::from(sbox[j])) % P;
+                }
+                *lane = sum as u64;
+            }
+            s = next;
+        }
+    }
+}
+
+/// [`trace_matrix`] with a salt for the initial-image chain. The salt is the
+/// first entry of the chain; `public_inputs.initial_state_root` has to be the
+/// salted root (`initial_state_root_salted`).
+pub fn trace_matrix_salted(
+    trace: &[Step],
+    program: &[u64],
+    public_inputs: &ExecutionPublicInputs,
+    image_salt: Option<[u64; 2]>,
 ) -> Result<(RowMajorMatrix<Goldilocks>, usize), ProverError> {
     let n_cpu = trace.len();
     for (i, step) in trace.iter().enumerate() {
@@ -1059,12 +1120,6 @@ pub fn trace_matrix(
         // Row, but we update it on every real row so the AIR can check
         // It on the last row as well).
         if i == 0 {
-            for j in 0..8 {
-                let mut word = [0u8; 4];
-                word.copy_from_slice(&public_inputs.initial_state_root[j * 4..j * 4 + 4]);
-                let limb = u32::from_le_bytes(word);
-                values[row_start + COL_INIT_ROOT_0 + j] = Goldilocks::new(limb as u64);
-            }
             // Gas_limit: bound to public_inputs[32,33] on the first
             // Real row. The AIR checks `COL_GAS_LIMIT == public.gas_limit`
             // Via `when_first_row`; we simply record the value here so
@@ -1890,39 +1945,51 @@ pub fn trace_matrix(
         }
     }
 
-    // Fold the initial-image rows, then hold the final value on every
-    // remaining row so the last real row carries the whole commitment.
+    // The image chain: one row per entry of the starting image, on the rows
+    // after the last step. Every row holds the lanes entering it; an image
+    // row runs the gadget and the next row starts from its output.
     {
-        let beta = Goldilocks::new(MEM_INIT_BETA);
-        let gamma = Goldilocks::new(MEM_INIT_GAMMA);
-        let mut acc = Goldilocks::ZERO;
-        for (i, e) in mem_events.iter().enumerate() {
-            if e.is_init {
-                let term = Goldilocks::new(mem_key(e.tid, e.addr)) * gamma + Goldilocks::new(e.val);
-                acc = if i == 0 { term } else { acc * beta + term };
+        let register_reads: Vec<(u64, u64)> = events
+            .iter()
+            .filter(|e| e.is_init)
+            .map(|e| (e.idx, e.val))
+            .collect();
+        let memory_reads: Vec<(u64, u64)> = mem_events
+            .iter()
+            .filter(|e| e.is_init)
+            .map(|e| (mem_key(e.tid, e.addr), e.val))
+            .collect();
+        let entries = bud_vm::initial_image_entries(image_salt, &register_reads, &memory_reads);
+        if n_cpu + entries.len() >= num_rows {
+            return Err(ProverError::TraceGenerationError(
+                "the initial image does not fit the trace".to_string(),
+            ));
+        }
+        let mut acc = [0u64; 4];
+        let mut next_entry = 0usize;
+        for i in n_cpu..num_rows {
+            let row_start = i * TRACE_WIDTH;
+            for k in 0..4 {
+                values[row_start + COL_INIT_ROOT_0 + 2 * k] = Goldilocks::new(acc[k] & 0xFFFF_FFFF);
+                values[row_start + COL_INIT_ROOT_0 + 2 * k + 1] = Goldilocks::new(acc[k] >> 32);
             }
-            values[i * TRACE_WIDTH + COL_MEM_INIT_ACC] = acc;
-        }
-        for r in mem_events.len()..num_rows {
-            values[r * TRACE_WIDTH + COL_MEM_INIT_ACC] = acc;
-        }
-    }
-
-    // Same fold for the starting register file, into its own accumulator with
-    // its own constants.
-    {
-        let beta = Goldilocks::new(REG_INIT_BETA);
-        let gamma = Goldilocks::new(REG_INIT_GAMMA);
-        let mut acc = Goldilocks::ZERO;
-        for (i, e) in events.iter().enumerate() {
-            if e.is_init {
-                let term = Goldilocks::new(e.idx) * gamma + Goldilocks::new(e.val);
-                acc = if i == 0 { term } else { acc * beta + term };
+            if let Some(&(kind, key, val)) = entries.get(next_entry) {
+                next_entry += 1;
+                let key = key % bud_vm::GOLDILOCKS_P;
+                let val = val % bud_vm::GOLDILOCKS_P;
+                values[row_start + COL_IMG_ACTIVE] = Goldilocks::new(1);
+                values[row_start + COL_IMG_KIND] = Goldilocks::new(kind);
+                values[row_start + COL_IMG_KEY] = Goldilocks::new(key);
+                values[row_start + COL_IMG_VAL] = Goldilocks::new(val);
+                let mut lanes = [0u64; POSEIDON_WIDTH];
+                lanes[0] = key;
+                lanes[1] = val;
+                lanes[2] = kind;
+                lanes[3..7].copy_from_slice(&acc);
+                lanes[7] = bud_vm::IMAGE_CHAIN_TAG;
+                fill_gadget_row(&mut values, row_start, lanes);
+                acc = bud_vm::image_chain_step(acc, kind, key, val);
             }
-            values[i * TRACE_WIDTH + COL_REG_INIT_ACC] = acc;
-        }
-        for r in events.len()..num_rows {
-            values[r * TRACE_WIDTH + COL_REG_INIT_ACC] = acc;
         }
     }
 
@@ -1974,7 +2041,7 @@ fn aux_trace_generator(
 ) -> Box<dyn FnOnce(&[MyExtensionField]) -> RowMajorMatrix<Goldilocks>> {
     Box::new(move |random_challenges| {
         let num_rows = main_trace.height();
-        let mut aux_values = vec![MyExtensionField::ZERO; num_rows * 3]; // Reg, Mem, Prog
+        let mut aux_values = vec![MyExtensionField::ZERO; num_rows * AUX_WIDTH]; // Reg, Mem, Prog, Image
         let alpha = random_challenges[0];
         let beta = random_challenges[1];
         let gamma = random_challenges[2];
@@ -1990,6 +2057,7 @@ fn aux_trace_generator(
         let mut s_reg = MyExtensionField::ZERO;
         let mut s_mem = MyExtensionField::ZERO;
         let mut s_prog = MyExtensionField::ZERO;
+        let mut s_img = MyExtensionField::ZERO;
 
         aux_values[0] = s_reg;
         aux_values[1] = s_mem;
@@ -2325,12 +2393,56 @@ fn aux_trace_generator(
                 }
             }
 
-            aux_values[(i + 1) * 3] = s_reg;
-            aux_values[(i + 1) * 3 + 1] = s_mem;
-            aux_values[(i + 1) * 3 + 2] = s_prog;
+            // Image LogUp: an image row sends its entry (a salt goes
+            // nowhere), a flagged first read receives it.
+            let image_bus = Goldilocks::new(IMAGE_BUS_ID);
+            if row[COL_IMG_ACTIVE] != Goldilocks::ZERO
+                && row[COL_IMG_KIND] != Goldilocks::new(bud_vm::IMAGE_KIND_SALT)
+            {
+                let c = register_term(
+                    alpha,
+                    beta,
+                    image_bus,
+                    row[COL_IMG_KIND],
+                    row[COL_IMG_KEY],
+                    row[COL_IMG_VAL],
+                    Goldilocks::ZERO,
+                );
+                s_img += (gamma - c).inverse();
+            }
+            if row[COL_MEM_IS_INIT] != Goldilocks::ZERO {
+                let key = row[COL_MEM_TID] * Goldilocks::new(1u64 << 32) + row[COL_MEM_ADDR];
+                let c = register_term(
+                    alpha,
+                    beta,
+                    image_bus,
+                    Goldilocks::new(bud_vm::IMAGE_KIND_MEMORY),
+                    key,
+                    row[COL_MEM_VAL],
+                    Goldilocks::ZERO,
+                );
+                s_img -= (gamma - c).inverse();
+            }
+            if row[COL_REG_IS_INIT] != Goldilocks::ZERO {
+                let c = register_term(
+                    alpha,
+                    beta,
+                    image_bus,
+                    Goldilocks::new(bud_vm::IMAGE_KIND_REGISTER),
+                    row[COL_REG_IDX],
+                    row[COL_REG_VAL],
+                    Goldilocks::ZERO,
+                );
+                s_img -= (gamma - c).inverse();
+            }
+
+            aux_values[(i + 1) * AUX_WIDTH] = s_reg;
+            aux_values[(i + 1) * AUX_WIDTH + 1] = s_mem;
+            aux_values[(i + 1) * AUX_WIDTH + 2] = s_prog;
+            aux_values[(i + 1) * AUX_WIDTH + 3] = s_img;
         }
 
-        RowMajorMatrix::new(aux_values, 3).flatten_to_base()
+        RowMajorMatrix::new(aux_values, AUX_WIDTH).flatten_to_base()
     })
 }
 
@@ -2395,11 +2507,24 @@ pub fn to_public_values(pi: &ExecutionPublicInputs) -> Vec<Goldilocks> {
     vals
 }
 
-impl ProverAdapter for Plonky3Adapter {
-    fn prove(
+impl Plonky3Adapter {
+    /// Prove with a salted initial image: `public_inputs.initial_state_root`
+    /// is `initial_state_root_salted(salt, ..)`, and the root then hides the
+    /// image entries from a reader of the public inputs.
+    pub fn prove_salted(
         trace: &[Step],
         public_inputs: &ExecutionPublicInputs,
         program: &[u64],
+        salt: [u64; 2],
+    ) -> Result<ProofEnvelope, ProverError> {
+        Self::prove_with_image_salt(trace, public_inputs, program, Some(salt))
+    }
+
+    fn prove_with_image_salt(
+        trace: &[Step],
+        public_inputs: &ExecutionPublicInputs,
+        program: &[u64],
+        image_salt: Option<[u64; 2]>,
     ) -> Result<ProofEnvelope, ProverError> {
         let Some(last) = trace.last() else {
             return Err(ProverError::TraceGenerationError(
@@ -2420,8 +2545,18 @@ impl ProverAdapter for Plonky3Adapter {
         // allocate a matrix it promised to refuse.
         checked_trace_rows(trace.len())?;
         info!(trace_len = trace.len(), "Building trace matrix");
-        let (matrix, trace_len) = trace_matrix(trace, program, public_inputs)?;
+        let (matrix, trace_len) = trace_matrix_salted(trace, program, public_inputs, image_salt)?;
         prove_matrix_envelope(matrix, trace_len, public_inputs, program)
+    }
+}
+
+impl ProverAdapter for Plonky3Adapter {
+    fn prove(
+        trace: &[Step],
+        public_inputs: &ExecutionPublicInputs,
+        program: &[u64],
+    ) -> Result<ProofEnvelope, ProverError> {
+        Self::prove_with_image_salt(trace, public_inputs, program, None)
     }
 
     /// Verify under the default activation state, in which the staged
@@ -2494,8 +2629,8 @@ pub fn prove_matrix_envelope(
     Ok(ProofEnvelope {
         proof_format_version: PROOF_FORMAT_VERSION,
         backend: "Plonky3-Keccak-Goldilocks".to_string(),
-        p3_version: "0.5.2".to_string(),
-        fri_params_id: "test_fri_params".to_string(),
+        p3_version: crate::adapter::P3_VERSION.to_string(),
+        fri_params_id: crate::adapter::FRI_PARAMS_ID.to_string(),
         public_inputs_hash: public_inputs.hash(),
         proof_bytes,
         degree_bits: degree_bits as u32,
@@ -2525,6 +2660,22 @@ fn has_canonical_scalars(pi: &ExecutionPublicInputs) -> bool {
         && pi.gas_used <= pi.gas_limit
         && pi.memory_words <= bud_vm::MAX_MEMORY_BYTES / 8
         && pi.exit_code <= 1
+        // The three chain digests are four field elements each. A lane at or
+        // above the modulus is a second spelling of a smaller one, and a
+        // digest must have one spelling.
+        && [
+            &pi.initial_state_root,
+            &pi.event_digest,
+            &pi.state_writes_digest,
+        ]
+        .iter()
+        .all(|digest| {
+            digest.chunks_exact(8).all(|lane| {
+                let mut word = [0u8; 8];
+                word.copy_from_slice(lane);
+                u64::from_le_bytes(word) < bud_vm::GOLDILOCKS_P
+            })
+        })
 }
 
 impl Plonky3Adapter {
@@ -2576,12 +2727,12 @@ impl Plonky3Adapter {
                 "Unsupported backend".to_string(),
             ));
         }
-        if envelope.p3_version != "0.5.2" {
+        if envelope.p3_version != crate::adapter::P3_VERSION {
             return Err(VerifyError::InvalidEnvelope(
                 "Unsupported Plonky3 version".to_string(),
             ));
         }
-        if envelope.fri_params_id != "test_fri_params" {
+        if envelope.fri_params_id != crate::adapter::FRI_PARAMS_ID {
             return Err(VerifyError::InvalidEnvelope(
                 "Unsupported FRI parameters".to_string(),
             ));
@@ -2606,10 +2757,7 @@ impl Plonky3Adapter {
 
         let num_rows = usize::try_from(expected_inputs.trace_len)
             .ok()
-            .and_then(|n| n.checked_mul(3))
-            .and_then(|n| n.checked_add(1))
-            .and_then(usize::checked_next_power_of_two)
-            .map(|n| n.max(16))
+            .and_then(bud_air_rows)
             .ok_or_else(|| {
                 VerifyError::InvalidEnvelope("trace length exceeds verifier limit".to_string())
             })?;
@@ -2840,8 +2988,8 @@ mod tests {
         // program that seeds nothing folds to zero and lands on the same
         // all-zero root as before.
         let initial_root = crate::adapter::initial_state_root_of(
-            crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-            crate::adapter::register_image_commitment_of_reads(&initial_register_reads(&vm.trace)),
+            &initial_memory_reads(&vm.trace),
+            &initial_register_reads(&vm.trace),
         );
         // The AIR ties the final root to the storage-writes fold (2a), so
         // the honest final root is the receipt's write digest - the same
@@ -2938,10 +3086,8 @@ mod tests {
             chain_id: 1,
             program_hash,
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             ),
             // The AIR ties the final root to the storage-writes fold, so an
             // honest run of a writing program carries that digest as both.
@@ -3060,10 +3206,8 @@ mod tests {
             chain_id: 1,
             program_hash,
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(
-                    &memory_reads.unwrap_or_else(|| initial_memory_reads(trace)),
-                ),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(trace)),
+                &memory_reads.unwrap_or_else(|| initial_memory_reads(trace)),
+                &initial_register_reads(trace),
             ),
             final_state_root: [0u8; 32],
             sender: 0,
@@ -3115,8 +3259,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -3467,8 +3611,8 @@ mod tests {
         // program that seeds nothing folds to zero and lands on the same
         // all-zero root as before.
         let initial_root = crate::adapter::initial_state_root_of(
-            crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-            crate::adapter::register_image_commitment_of_reads(&initial_register_reads(&vm.trace)),
+            &initial_memory_reads(&vm.trace),
+            &initial_register_reads(&vm.trace),
         );
         // As in `prove_and_verify_full`: the honest final root is the
         // storage-writes fold the AIR binds (2a).
@@ -3714,81 +3858,40 @@ mod tests {
         );
     }
 
-    /// The memory-image fold uses fixed constants, and a collision is one
-    /// subtraction away.
-    ///
-    /// `COL_MEM_INIT_ACC` folds the starting memory image with
-    /// `acc' = acc * BETA + addr * GAMMA + val` at constants baked into the
-    /// AIR. The module doc is honest that this is weaker than a hash. This
-    /// test measures *how much* weaker, because "weaker" without a number
-    /// invites someone to read it as "still hard".
-    ///
-    /// It is not hard. Two initial-memory entries collide when
-    /// `a1 * GAMMA + v1 == a2 * GAMMA + v2`, so for any address a prover
-    /// wants to move a value to, the value that keeps the accumulator
-    /// unchanged is `v2 = v1 + (a1 - a2) * GAMMA`, in one field operation.
-    ///
-    /// The fix is Fiat-Shamir: derive BETA and GAMMA from a transcript over
-    /// the trace commitment, so the prover cannot solve for them before
-    /// committing. That is a protocol change, not a constant swap, which is
-    /// why this test states the exposure rather than pretending it is closed.
+    /// The image commitments are Poseidon chains. The two read lists the
+    /// fixed-constant fold could not tell apart, a moved address with the
+    /// value absorbing the difference, have different commitments now, in the
+    /// memory image, the register image and the combined root.
     #[test]
-    fn the_memory_fold_constants_are_solvable_and_this_is_measured() {
-        // Goldilocks. The fold runs in this field, so the arithmetic below is
-        // the arithmetic the AIR does.
+    fn image_commitments_separate_the_lists_the_old_fold_merged() {
         const P: u128 = 0xFFFF_FFFF_0000_0001;
-        let gamma = u128::from(MEM_INIT_GAMMA);
-
-        let term = |addr: u128, val: u128| (addr * gamma + val) % P;
-
-        let (a1, v1) = (100u128, 42u128);
-        let a2 = 200u128;
-        // v2 = v1 + (a1 - a2) * GAMMA, computed without going negative.
-        let v2 = (v1 + (P - (a2 - a1) % P) * gamma) % P;
-
-        assert_ne!((a1, v1), (a2, v2), "the two entries must actually differ");
-        assert_eq!(
-            term(a1, v1),
-            term(a2, v2),
-            "a different address and value reach the same fold term, which is \
-             what fixed constants allow and a transcript challenge would not"
-        );
-    }
-
-    /// The register-image fold has the same shape and the same exposure.
-    ///
-    /// Recorded separately because the two accumulators carry their own
-    /// constants, and a fix applied to one and not the other would leave this
-    /// one standing while the first test went green.
-    #[test]
-    fn the_register_fold_shares_the_memory_fold_weakness() {
-        const P: u128 = 0xFFFF_FFFF_0000_0001;
-        let gamma = u128::from(REG_INIT_GAMMA);
-
+        for gamma in [0xC2B2_AE3D_27D4_EB4Fu128, 0xA24B_AED4_963E_E407] {
+            let (k1, v1) = (2u128, 20u128);
+            let k2 = 3u128;
+            let v2 = (v1 + (P - (k2 - k1) % P) * gamma) % P;
+            let first = (1u64, 10u64);
+            let a = [first, (k1 as u64, v1 as u64)];
+            let b = [first, (k2 as u64, v2 as u64)];
+            assert_ne!(
+                crate::adapter::memory_image_commitment_of_reads(&a),
+                crate::adapter::memory_image_commitment_of_reads(&b)
+            );
+            assert_ne!(
+                crate::adapter::register_image_commitment_of_reads(&a),
+                crate::adapter::register_image_commitment_of_reads(&b)
+            );
+            assert_ne!(
+                crate::adapter::initial_state_root_of(&a, &[]),
+                crate::adapter::initial_state_root_of(&b, &[])
+            );
+        }
+        // a value does not move between the two images for free
         assert_ne!(
-            REG_INIT_BETA, MEM_INIT_BETA,
-            "the register fold keeps its own beta"
+            crate::adapter::initial_state_root_of(&[(5, 9)], &[]),
+            crate::adapter::initial_state_root_of(&[], &[(5, 9)])
         );
-        assert_ne!(
-            REG_INIT_GAMMA, MEM_INIT_GAMMA,
-            "the register fold keeps its own gamma"
-        );
-
-        // Same first read. The second read moves from register 2 to register 3
-        // and the value absorbs the difference: v2 = v1 + (i1 - i2) * GAMMA.
-        let (i1, v1) = (2u128, 20u128);
-        let i2 = 3u128;
-        let v2 = (v1 + (P - (i2 - i1) % P) * gamma) % P;
-        let first = (1u64, 10u64);
-        let reads_a = [first, (i1 as u64, v1 as u64)];
-        let reads_b = [first, (i2 as u64, v2 as u64)];
-
-        assert_ne!(reads_a, reads_b, "the two read lists must differ");
-        assert_eq!(
-            crate::adapter::register_image_commitment_of_reads(&reads_a),
-            crate::adapter::register_image_commitment_of_reads(&reads_b),
-            "two different register read lists reach one production commitment"
-        );
+        // an empty image keeps the all-zero root
+        assert_eq!(crate::adapter::initial_state_root_of(&[], &[]), [0u8; 32]);
     }
 
     /// Read the stack pointer out of the column the constraint reads.
@@ -4145,10 +4248,8 @@ mod tests {
             chain_id: 1,
             program_hash,
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             ),
             final_state_root: [0u8; 32],
             sender: 0,
@@ -4216,8 +4317,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -4286,10 +4387,8 @@ mod tests {
             chain_id: 1,
             program_hash,
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             ),
             final_state_root: [0u8; 32],
             sender: 0,
@@ -4333,8 +4432,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -4715,10 +4814,8 @@ mod tests {
             chain_id: 1,
             program_hash,
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             ),
             final_state_root: [0u8; 32],
             sender: 0,
@@ -4781,8 +4878,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -4834,12 +4931,8 @@ mod tests {
                 chain_id: 1,
                 program_hash,
                 initial_state_root: crate::adapter::initial_state_root_of(
-                    crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(
-                        &vm.trace,
-                    )),
-                    crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                        &vm.trace,
-                    )),
+                    &initial_memory_reads(&vm.trace),
+                    &initial_register_reads(&vm.trace),
                 ),
                 final_state_root: [0u8; 32],
                 sender: vm.context.sender,
@@ -4910,10 +5003,8 @@ mod tests {
             chain_id: 1,
             program_hash,
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             ),
             final_state_root: [0u8; 32],
             sender: vm.context.sender,
@@ -4979,10 +5070,8 @@ mod tests {
             chain_id: 1,
             program_hash,
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             ),
             final_state_root: [0u8; 32],
             sender: 0,
@@ -5044,8 +5133,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -5119,10 +5208,8 @@ mod tests {
             chain_id: 1,
             program_hash,
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             ),
             final_state_root: [0u8; 32],
             sender: 0,
@@ -5173,8 +5260,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -5210,10 +5297,8 @@ mod tests {
             chain_id: 1,
             program_hash,
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             ),
             final_state_root: [0u8; 32],
             sender: 0,
@@ -5442,10 +5527,8 @@ mod tests {
             chain_id: 1,
             program_hash,
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             ),
             final_state_root: [0u8; 32],
             sender: 0,
@@ -5504,8 +5587,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -5561,10 +5644,8 @@ mod tests {
             chain_id: 1,
             program_hash,
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             ),
             final_state_root: [0u8; 32],
             sender: 0,
@@ -5643,8 +5724,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -5741,10 +5822,8 @@ mod tests {
             chain_id: 1,
             program_hash,
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             ),
             final_state_root: [0u8; 32],
             sender: 0,
@@ -5797,8 +5876,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -5851,10 +5930,8 @@ mod tests {
             chain_id: 1,
             program_hash,
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             ),
             final_state_root: [0u8; 32],
             sender: vm.context.sender,
@@ -5933,10 +6010,8 @@ mod tests {
             chain_id: 1,
             program_hash,
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             ),
             final_state_root: [0u8; 32],
             sender: 0,
@@ -6165,10 +6240,8 @@ mod tests {
             chain_id: 1,
             program_hash,
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             ),
             final_state_root: [0u8; 32],
             sender: 0,
@@ -6320,10 +6393,8 @@ mod tests {
             chain_id: 1,
             program_hash,
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             ),
             final_state_root: [0u8; 32],
             sender: 0,
@@ -6419,10 +6490,8 @@ mod tests {
             chain_id: 1,
             program_hash,
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             ),
             final_state_root: [0u8; 32],
             sender: 0,
@@ -6533,10 +6602,8 @@ mod tests {
             chain_id: 1,
             program_hash,
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             ),
             final_state_root: [0u8; 32],
             sender: 0,
@@ -6579,8 +6646,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: [0u8; 32],
             proof_bytes: vec![1, 2, 3, 4],
             degree_bits: 4,
@@ -7307,8 +7374,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -7429,8 +7496,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -7536,8 +7603,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -7735,8 +7802,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -7794,8 +7861,8 @@ mod tests {
         // something else while presenting this root, which is the whole point:
         // the starting register file is now part of what the proof states.
         let honest_root = crate::adapter::initial_state_root_of(
-            crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-            crate::adapter::register_image_commitment_of_reads(&initial_register_reads(&vm.trace)),
+            &initial_memory_reads(&vm.trace),
+            &initial_register_reads(&vm.trace),
         );
         assert_ne!(
             honest_root, [0u8; 32],
@@ -7897,8 +7964,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -7956,8 +8023,8 @@ mod tests {
             chain_id: 1,
             program_hash,
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&reg_reads),
+                &initial_memory_reads(&vm.trace),
+                &reg_reads,
             ),
             final_state_root: [0u8; 32],
             sender: 0,
@@ -8116,8 +8183,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -8376,8 +8443,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -8504,8 +8571,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -9770,10 +9837,9 @@ mod tests {
     /// The starting-image flag marks the first row of a cell block and nothing
     /// else. Here the read after the write of memory cell 0 carries it.
     ///
-    /// The flag moves the fold, so the forged matrix carries the new
-    /// accumulator on the rows after the read, and the public root is the root
-    /// of that one starting read. The fold, the root and the cell rules hold.
-    /// Only the rule on the flag inside a block is left to refuse the table.
+    /// The public root is the root of that one starting read. The rule on the
+    /// flag inside a block refuses the table, and so does the image link: the
+    /// flagged row receives an entry no image row sent.
     #[test]
     fn rejects_memory_init_flag_inside_a_block() {
         let program = memory_zero_round_trip_program();
@@ -9800,11 +9866,7 @@ mod tests {
                 assert_eq!(read, write + 1);
                 assert_eq!(values[at(write, COL_MEM_SAME)].as_canonical_u64(), 1);
                 values[at(read, COL_MEM_IS_INIT)] = Goldilocks::new(1);
-                // The fold of one starting read with value 0: key * gamma.
-                let acc = Goldilocks::new(key) * Goldilocks::new(MEM_INIT_GAMMA);
-                for row in read..rows {
-                    values[at(row, COL_MEM_INIT_ACC)] = acc;
-                }
+                let _ = rows;
             },
         );
         assert!(
@@ -9959,8 +10021,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -10090,8 +10152,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -10230,8 +10292,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -10313,10 +10375,8 @@ mod tests {
                 program_hash
             },
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             ),
             final_state_root: [0u8; 32],
             sender: 0,
@@ -10377,8 +10437,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -10442,10 +10502,8 @@ mod tests {
             chain_id: 1,
             program_hash,
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             ),
             final_state_root: [0u8; 32],
             sender: 0,
@@ -10653,10 +10711,8 @@ mod tests {
                 program_hash
             },
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             ),
             final_state_root: [0u8; 32],
             sender: 0,
@@ -10709,8 +10765,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -10844,8 +10900,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -10933,10 +10989,8 @@ mod tests {
                 .any(|s| s.instruction.opcode == Opcode::VerifyInference));
 
             let initial_root = crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             );
             let program_bytes: Vec<u8> = program
                 .iter()
@@ -11138,8 +11192,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes: postcard::to_allocvec(&p3_proof).unwrap(),
             degree_bits: degree_bits as u32,
@@ -11267,8 +11321,8 @@ mod tests {
         let env = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes: vec![0u8; 32],
             degree_bits: 18,
@@ -11313,8 +11367,8 @@ mod tests {
         let env = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes: vec![0xFFu8; 8],
             degree_bits: 17,
@@ -11384,8 +11438,8 @@ mod tests {
             let env = ProofEnvelope {
                 proof_format_version: PROOF_FORMAT_VERSION,
                 backend: "Plonky3-Keccak-Goldilocks".to_string(),
-                p3_version: "0.5.2".to_string(),
-                fri_params_id: "test_fri_params".to_string(),
+                p3_version: "0.8.0".to_string(),
+                fri_params_id: "fri-blowup8-q76-pow16".to_string(),
                 public_inputs_hash: pi.hash(),
                 proof_bytes: vec![0xFFu8; 8],
                 degree_bits: 4,
@@ -11421,10 +11475,8 @@ mod tests {
             chain_id: 45261,
             program_hash: crate::canonical_set::program_hash_of(&sys6_prog),
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm6.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm6.trace,
-                )),
+                &initial_memory_reads(&vm6.trace),
+                &initial_register_reads(&vm6.trace),
             ),
             final_state_root: [0u8; 32],
             sender: vm6.context.sender,

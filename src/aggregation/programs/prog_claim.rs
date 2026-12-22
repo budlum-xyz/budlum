@@ -18,8 +18,7 @@ use std::io::Write;
 
 use bincode::Options;
 use bud_proof::adapter::{
-    initial_state_root_of, memory_image_commitment_of_reads, register_image_commitment_of_reads,
-    ExecutionPublicInputs, ProofEnvelope, ProverAdapter,
+    initial_state_root_of, ExecutionPublicInputs, ProofEnvelope, ProverAdapter,
 };
 use bud_proof::plonky3_prover::{initial_memory_reads, initial_register_reads, Plonky3Adapter};
 use bud_vm::{Vm, VmError};
@@ -280,9 +279,10 @@ pub fn prove_vm_program(
     }
 
     let steps = vm.trace.len();
-    let init_mem = memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace));
-    let init_reg = register_image_commitment_of_reads(&initial_register_reads(&vm.trace));
-    let initial_state_root = initial_state_root_of(init_mem, init_reg);
+    let initial_state_root = initial_state_root_of(
+        &initial_memory_reads(&vm.trace),
+        &initial_register_reads(&vm.trace),
+    );
 
     let public_inputs = ExecutionPublicInputs {
         chain_id: u64::from(domain),
