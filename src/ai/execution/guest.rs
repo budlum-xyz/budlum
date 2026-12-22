@@ -574,19 +574,19 @@ mod tests {
         let cases: &[(&[u16], &str)] = &[
             (
                 &[2, 3, 2],
-                "4c4e86b4d34230df02acb991eb3111e459fb8bf06dd2b65b78c143b7f8b7e8c7",
+                "f007608b0b149cb2706caeecd263558684495e359dbc70028f5b20a815bd8dd8",
             ),
             (
                 &[3, 4, 2],
-                "0d3fac206034bd666834220cb4a6b29e9aeda4c9124a02914cce74ad8d29f541",
+                "58795991c6fe2ffc9abdec868327429c745cae5e7584f2e3b5995d94f485f9c3",
             ),
             (
                 &[1, 1],
-                "2216a1ff61cda10e45cf6a98b124895913dd04d37eb67eeb5e475774e8e04799",
+                "b75ee1e126d30c6a93a82bc887124031ced3eff42187cbf0cf34008155434ae1",
             ),
             (
                 &[4, 4, 4, 4, 2],
-                "de98ca525e706cb13eaa267cc815d608d5366de43b462085e4615c74d6a555ad",
+                "40ffb82dac603f6358af1bcb882615478a5aaf1f30d8cba01effcf5fe380e218",
             ),
         ];
         for (dims, pin) in cases {

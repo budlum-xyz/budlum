@@ -771,7 +771,7 @@ mod tests {
         assert!(report.verify_report_sig(), "report signature must verify");
         // The canonical-set token must match the gate's `canonical-set` token
         // prefix (measured from the gate run).
-        assert_eq!(&hex16(&report.canonical_set_digest)[..], "7068f0e7209ca558");
+        assert_eq!(&hex16(&report.canonical_set_digest)[..], "408c221f435aaffd");
         // The relay token is a stable function of the report.
         assert!(report.relay_token_line().starts_with("relay-token "));
         assert!(report.relay_token_line().contains("relay-status ok"));

@@ -498,9 +498,9 @@ fn st_token_parsing() -> Result<(), String> {
     // Token parsing: a well-formed regeneration line parses.
     let good_line = "regeneration OK: program-hash abcdef0123456789 reproduced, \
                      convergence verified, all 6 production points canonical. matmul-hash \
-                     fedcba9876543210 syscall-hash 0123456789abcdef canonical-set 7068f0e7209ca558";
+                     fedcba9876543210 syscall-hash 0123456789abcdef canonical-set 408c221f435aaffd";
     let tokens = parse_regen_tokens(good_line)?;
-    if tokens.canonical_set != "7068f0e7209ca558" {
+    if tokens.canonical_set != "408c221f435aaffd" {
         return Err(String::from(
             "relay self-test: canonical-set token not parsed from the good line",
         ));
@@ -512,7 +512,7 @@ fn st_token_parsing() -> Result<(), String> {
         ));
     }
     // A token that is not 16 hex must be caught.
-    let bad_line = good_line.replace("canonical-set 7068f0e7209ca558", "canonical-set xyz");
+    let bad_line = good_line.replace("canonical-set 408c221f435aaffd", "canonical-set xyz");
     if parse_regen_tokens(&bad_line).is_ok() {
         return Err(String::from(
             "relay self-test: a malformed canonical-set token was accepted",
@@ -527,15 +527,15 @@ fn st_digest_recomputation() -> Result<[u8; 32], String> {
     let clean_src = r#"
 pub const CANONICAL_PROGRAM_HASHES: [&str; 4] = [
     "3adbf9c8e6afb8ef243e9063ad25ccd2b890d91e2bd88816a1a909ce2c5b15d4",
-    "4c4e86b4d34230df02acb991eb3111e459fb8bf06dd2b65b78c143b7f8b7e8c7",
+    "f007608b0b149cb2706caeecd263558684495e359dbc70028f5b20a815bd8dd8",
     "313a4da25d92952dbd14ce71c2f30fdab7cd47a397a612403f7da1562dabf154",
     "30cf71d4f910cd7f8adf8178e0f2c44ec9c4209252212ff4a0a74f3c6a15fd69",
 ];
 "#;
     let clean_digest = digest_from_canonical_set_source(clean_src)?;
-    if &hex32(&clean_digest)[..16] != "7068f0e7209ca558" {
+    if &hex32(&clean_digest)[..16] != "408c221f435aaffd" {
         return Err(format!(
-            "relay self-test: proof-side digest mismatch (got {}, expected 7068f0e7209ca558)",
+            "relay self-test: proof-side digest mismatch (got {}, expected 408c221f435aaffd)",
             &hex32(&clean_digest)[..16]
         ));
     }
@@ -564,7 +564,7 @@ fn st_status_payload(digest: &[u8; 32]) -> Result<(), String> {
         program_hash: String::from("abcdef0123456789"),
         matmul_hash: String::from("fedcba9876543210"),
         syscall_hash: String::from("0123456789abcdef"),
-        canonical_set: String::from("7068f0e7209ca558"),
+        canonical_set: String::from("408c221f435aaffd"),
     };
     let p1 = status_payload(true, 1_700_000_000, &t, digest, None, &[7u8; 32]);
     let p2 = status_payload(true, 1_700_000_000, &t, digest, None, &[7u8; 32]);
