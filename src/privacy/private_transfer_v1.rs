@@ -108,7 +108,6 @@ const R_POW32: u8 = 3;
 const R_T0: u8 = 4;
 const R_T1: u8 = 5;
 const R_T2: u8 = 6;
-const R_T3: u8 = 7;
 const R_A0: u8 = 8;
 const R_A1: u8 = 9;
 const R_A2: u8 = 10;
@@ -131,6 +130,8 @@ const R_VAL: u8 = 26;
 const R_POS: u8 = 27;
 const R_POW2: u8 = 28;
 const R_TAG: u8 = 29;
+/// Holds the constant 8, the length of every `hash4` preimage in this circuit.
+const R_EIGHT: u8 = 30;
 const R_SCRATCH: u8 = 31;
 
 /// Errors returned by `private_transfer_v1` construction, proving, verification,
@@ -786,11 +787,11 @@ fn emit_assert_eq(prog: &mut Vec<u64>, lhs: u8, rhs: u8) {
     prog.push(enc(Opcode::Assert, 0, R_SCRATCH, 0, 0));
 }
 
-/// Emit `Assert(reg in {0, 1})` via `reg * (1 - reg) == 0`.
+/// Emit `Assert(reg in {0, 1})` via `reg * reg == reg`: in a field the only
+/// roots of `x^2 - x` are 0 and 1.
 fn emit_assert_bit(prog: &mut Vec<u64>, bit_reg: u8) {
-    prog.push(enc(Opcode::Sub, R_T2, R_ONE, bit_reg, 0));
-    prog.push(enc(Opcode::Mul, R_T2, bit_reg, R_T2, 0));
-    emit_assert_eq(prog, R_T2, R_ZERO);
+    prog.push(enc(Opcode::Mul, R_T2, bit_reg, bit_reg, 0));
+    emit_assert_eq(prog, R_T2, bit_reg);
 }
 
 /// Emit strict 59-bit range check verifying that `val_reg` equals the weighted
@@ -800,18 +801,20 @@ fn emit_range_check_59(
     val_reg: u8,
     word_cursor: &mut usize,
 ) -> Result<(), PrivateTransferV1Error> {
-    // R_T0 = reconstructed sum (0), R_POW2 = 2^0 (1).
+    // The witness holds the bits least significant first. They are read most
+    // significant first and folded by Horner's rule, `sum = 2 * sum + bit`,
+    // which needs no running power of two. Every partial sum is below 2^59,
+    // so no step wraps the field.
+    let base = *word_cursor;
     prog.push(enc(Opcode::Add, R_T0, R_ZERO, R_ZERO, 0));
-    prog.push(enc(Opcode::Add, R_POW2, R_ONE, R_ZERO, 0));
-    for bit in 0..NOTE_VALUE_BITS {
-        emit_read_word(prog, R_T1, word_cursor)?;
+    for bit in (0..NOTE_VALUE_BITS).rev() {
+        let mut at = base + bit;
+        emit_read_word(prog, R_T1, &mut at)?;
         emit_assert_bit(prog, R_T1);
-        prog.push(enc(Opcode::Mul, R_T3, R_T1, R_POW2, 0));
-        prog.push(enc(Opcode::Add, R_T0, R_T0, R_T3, 0));
-        if bit + 1 < NOTE_VALUE_BITS {
-            prog.push(enc(Opcode::Add, R_POW2, R_POW2, R_POW2, 0));
-        }
+        prog.push(enc(Opcode::Add, R_T0, R_T0, R_T0, 0));
+        prog.push(enc(Opcode::Add, R_T0, R_T0, R_T1, 0));
     }
+    *word_cursor = base + NOTE_VALUE_BITS;
     emit_assert_eq(prog, val_reg, R_T0);
     Ok(())
 }
@@ -823,9 +826,13 @@ fn emit_range_check_59(
 /// sequence is [`bud_vm::hash4`] over eight words.
 fn emit_wide_compress4(prog: &mut Vec<u64>, tag: u64) {
     emit_const_u64(prog, R_TAG, tag);
-    prog.push(enc(Opcode::Load, R_SCRATCH, 0, 0, 8));
+    emit_wide_compress4_tagged(prog);
+}
+
+/// [`emit_wide_compress4`] with the tag already in `R_TAG`, which is kept.
+fn emit_wide_compress4_tagged(prog: &mut Vec<u64>) {
     prog.push(enc(Opcode::HashInit, 0, 0, 0, 0));
-    prog.push(enc(Opcode::HashAbsorb, 0, R_TAG, R_SCRATCH, 0));
+    prog.push(enc(Opcode::HashAbsorb, 0, R_TAG, R_EIGHT, 0));
     prog.push(enc(Opcode::HashAbsorb, 0, R_A0, R_A1, 0));
     prog.push(enc(Opcode::HashAbsorb, 0, R_A2, R_A3, 0));
     prog.push(enc(Opcode::HashAbsorb, 0, R_B0, R_B1, 0));
@@ -903,6 +910,7 @@ fn build_transfer_v1_circuit(
     prog.push(enc(Opcode::Add, R_POW32, R_POW32, R_POW32, 0));
     prog.push(enc(Opcode::Add, R_SUM_IN, R_ZERO, R_ZERO, 0));
     prog.push(enc(Opcode::Add, R_SUM_OUT, R_ZERO, R_ZERO, 0));
+    prog.push(enc(Opcode::Load, R_EIGHT, 0, 0, 8));
     let mut rolling_log = Transcript::new();
     emit_absorb_public_word(&mut prog, DOMAIN_TRANSCRIPT, &mut rolling_log);
 
@@ -992,6 +1000,9 @@ fn build_transfer_v1_circuit(
         // 5. Depth-32 branchless Merkle fold + exact leaf_position reconstruction.
         prog.push(enc(Opcode::Add, R_POS, R_ZERO, R_ZERO, 0));
         prog.push(enc(Opcode::Add, R_POW2, R_ONE, R_ZERO, 0));
+        // The level tag is DOMAIN_MERKLE_LEVEL_BASE + lvl: loaded once and
+        // stepped by one per level.
+        emit_const_u64(&mut prog, R_TAG, DOMAIN_MERKLE_LEVEL_BASE);
         for lvl in 0..NOTE_TREE_DEPTH {
             // Read direction bit `dir` into R_VAL and constrain dir in {0, 1}.
             emit_read_word(&mut prog, R_VAL, &mut cursor)?;
@@ -1020,8 +1031,10 @@ fn build_transfer_v1_circuit(
                 prog.push(enc(Opcode::Add, left_r, cur_r, R_T1, 0));
                 prog.push(enc(Opcode::Sub, right_r, R_T0, R_T1, 0));
             }
-            let level_tag = DOMAIN_MERKLE_LEVEL_BASE.saturating_add(lvl as u64);
-            emit_wide_compress4(&mut prog, level_tag);
+            emit_wide_compress4_tagged(&mut prog);
+            if lvl + 1 < NOTE_TREE_DEPTH {
+                prog.push(enc(Opcode::Add, R_TAG, R_TAG, R_ONE, 0));
+            }
         }
         // Assert computed root == public anchor_root and bind into transcript.
         emit_assert_and_log_digest4(&mut prog, &parsed.anchor, &mut rolling_log);
@@ -1625,6 +1638,17 @@ mod tests {
     use super::*;
     use crate::core::chain_config::Network;
 
+    /// The two tests below each prove hiding transfers of 16384 rows, about
+    /// 8.5 GB at the peak. Run side by side they exceed a 16 GB runner, so
+    /// they take this lock and run one after the other.
+    static HIDING_PROOF_MEMORY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn one_hiding_prover_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+        HIDING_PROOF_MEMORY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn sample_digest(seed: u64) -> Digest4 {
         Digest4::try_new([
             seed.wrapping_add(11),
@@ -1637,6 +1661,7 @@ mod tests {
 
     #[test]
     fn depth32_tree_and_two_hop_private_transfer_with_note_paid_fee() {
+        let _memory = one_hiding_prover_at_a_time();
         let devnet = Network::Devnet.chain_id().value();
         let testnet = Network::Testnet.chain_id().value();
         let mainnet = Network::Mainnet.chain_id().value();
@@ -1781,6 +1806,7 @@ mod tests {
 
     #[test]
     fn refuses_range_overflow_wrong_key_bad_path_unbalanced_and_open_proof() {
+        let _memory = one_hiding_prover_at_a_time();
         let devnet = Network::Devnet.chain_id().value();
         let mut pool = ShieldedPoolV1::new();
         let sk = sample_digest(1);
