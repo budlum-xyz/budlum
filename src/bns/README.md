@@ -216,17 +216,20 @@
     `bindings_are_wired` stays false for that reason. The wasm-bindgen
     export is real.
   - The gateway binary reads verified header roots and epochs from the
-    `[[checkpoints]]` of its configuration and from an optional
-    `checkpoints_file` it re-reads when the file changes. It judges expiry
-    against that epoch, never against the epoch a node answer carries. A
-    height with no checkpoint is unknown and answers 502. The binary does
-    not follow headers itself: another process has to keep the file
-    current. Its content source is the network (`[bud]`, by default
-    decoding each object from its holders' symbols, with the paid decode
-    as the fallback) or a local directory for rehearsals; its content
-    cache is in memory and under `cache_dir`. Cache misses have their own per-client limit
-    (`fill_per_minute`), and the process logs its counters once a minute. `serve`
-    and `tls` live in the binary, not in `src/web_gateway/`.
+    `[[checkpoints]]` of its configuration and from a `checkpoints_file` it
+    re-reads when the file changes. It asks every name at the newest of these
+    heights and judges expiry against that epoch, never against the epoch a
+    node answer carries. Without a checkpoint every name answers 502. The
+    binary does not follow headers itself: `budlum-light follow` keeps the
+    file current. It walks from the published genesis file through the
+    chain's finality and takes the registry root of a checkpoint only when it
+    opens the state root both lanes certified (`docs/LIGHT_CLIENT.md`). The
+    gateway's content source is the network (`[bud]`, by default decoding
+    each object from its holders' symbols, with the paid decode as the
+    fallback) or a local directory for rehearsals; its content cache is in
+    memory and under `cache_dir`. Cache misses have their own per-client
+    limit (`fill_per_minute`), and the process logs its counters once a
+    minute. `serve` and `tls` live in the binary, not in `src/web_gateway/`.
 
 ### Proof hardening (cryptographic invariants)
 

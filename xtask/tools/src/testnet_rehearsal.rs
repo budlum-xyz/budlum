@@ -43,7 +43,7 @@ const RPC_OPERATOR_PORT: u16 = 28546;
 const FAUCET_PORT: u16 = 28600;
 const INDEXER_PORT: u16 = 28700;
 /// The `--local` name gateway: plain HTTP on loopback, the suffix it
-/// answers for, and the checkpoint file the storage steps keep for it.
+/// answers for, and the checkpoint file the light client keeps for it.
 const GATEWAY_PORT: u16 = 28900;
 const GATEWAY_SUFFIX: &str = "budlum.test";
 const GATEWAY_CHECKPOINTS: &str = "gateway-checkpoints.toml";
@@ -559,6 +559,7 @@ impl LocalStack {
             "budlum-faucet",
             "budlum-indexer",
             "budlum-gateway",
+            "budlum-light",
         ] {
             let path = bin_dir.join(bin);
             if !path.is_file() {
@@ -621,6 +622,7 @@ impl LocalStack {
         stack.wait_until_ready(&all)?;
         stack.spawn_rpc_node(root)?;
         stack.spawn_faucet_and_indexer(root)?;
+        stack.spawn_light_client(root)?;
         stack.spawn_gateway(root)?;
         Ok(stack)
     }
@@ -1245,15 +1247,39 @@ impl LocalStack {
         Ok(())
     }
 
+    /// The light client that verifies the headers the gateway reads names
+    /// from. It starts from the ceremony's genesis file and takes proofs from
+    /// the RPC node, as an operator's `budlum-light.service` does.
+    fn spawn_light_client(&mut self, root: &Path) -> Result<(), String> {
+        let log = fs::File::create(self.work_dir.join("logs/light.log"))
+            .map_err(|e| format!("cannot create light.log: {e}"))?;
+        let err = log
+            .try_clone()
+            .map_err(|e| format!("cannot clone light.log: {e}"))?;
+        let child = Command::new(self.bin_dir.join("budlum-light"))
+            .args(["follow", "--poll-secs", "2", "--rpc"])
+            .arg(format!("http://127.0.0.1:{RPC_PORT}"))
+            .arg("--genesis")
+            .arg(self.ceremony_dir.join("genesis.json"))
+            .arg("--trust")
+            .arg(self.work_dir.join("light-trust.json"))
+            .arg("--checkpoints")
+            .arg(self.work_dir.join(GATEWAY_CHECKPOINTS))
+            .current_dir(root)
+            .stdout(Stdio::from(log))
+            .stderr(Stdio::from(err))
+            .spawn()
+            .map_err(|e| format!("cannot spawn budlum-light: {e}"))?;
+        self.services.push(child);
+        Ok(())
+    }
+
     /// The name gateway, reading sites through the RPC node in `symbols`
-    /// mode. It trusts the headers the checkpoint file names; the storage
-    /// steps write that file from the RPC node, the one source a local
-    /// stack's operator has.
+    /// mode. It checks names against the headers of the checkpoint file, and
+    /// only the light client writes that file.
     fn spawn_gateway(&mut self, root: &Path) -> Result<(), String> {
         let config = self.work_dir.join("gateway.toml");
         let checkpoints = self.work_dir.join(GATEWAY_CHECKPOINTS);
-        fs::write(&checkpoints, "checkpoints = []\n")
-            .map_err(|e| format!("cannot write {}: {e}", checkpoints.display()))?;
         let cache = self.work_dir.join("gateway-cache");
         fs::create_dir_all(&cache)
             .map_err(|e| format!("cannot create {}: {e}", cache.display()))?;

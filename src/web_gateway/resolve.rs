@@ -54,6 +54,10 @@ pub trait StateRoots {
     /// term ended. `None` means there is no verified epoch for that height, so
     /// no expiry verdict can be made.
     fn verified_epoch(&self, height: u64) -> Option<u64>;
+
+    /// The newest height with a verified root: where names are asked at.
+    /// `None` while no header is verified.
+    fn latest_height(&self) -> Option<u64>;
 }
 
 /// One RPC answer: a height, the proof it claims for a name, and the epoch.
@@ -75,13 +79,14 @@ pub struct NameProof {
 
 /// A BNS proof source, normally one of several RPC nodes.
 pub trait NameProver {
-    /// Ask `name` for a proof.
+    /// Ask for the proof of `name` at `height`, a checkpoint the light client
+    /// verified.
     ///
     /// # Errors
     ///
     /// An opaque message. The gateway treats every error as a 502 unless every
     /// configured node agrees, in which case the name is a 404.
-    fn proof_for(&self, name: &str) -> Result<NameProof, String>;
+    fn proof_for(&self, name: &str, height: u64) -> Result<NameProof, String>;
 }
 
 /// A site body source: the B.U.D. object the manifest route names.
@@ -139,8 +144,11 @@ pub enum GatewayError {
     NoSuchSubdomain(String),
     /// The proof did not fold to the root the light client trusts.
     ProofFailed(String),
-    /// The node answered with a height the light client has not seen.
+    /// The node answered with a height it was not asked for, or one the light
+    /// client has no root and epoch of.
     UnknownHeight(u64),
+    /// The light client has verified no header yet.
+    NoVerifiedHeight,
     /// Every configured node failed, so there is nothing to compare.
     NoProverAnswered,
     /// The nodes disagree. Serving either answer would pick a side.
@@ -161,6 +169,7 @@ impl GatewayError {
             | Self::NoProverAnswered
             | Self::ProversDisagree
             | Self::UnknownHeight(_)
+            | Self::NoVerifiedHeight
             | Self::ContentUnavailable(_) => PROOF_FAILED_STATUS,
             Self::Site(RouteError::Malformed) => 400,
             Self::Site(RouteError::DisallowedMime) => 415,
@@ -169,11 +178,12 @@ impl GatewayError {
     }
 }
 
-/// Ask every prover for `name` and require them to agree.
+/// Ask every prover for `name` at `height` and require them to agree.
 ///
 /// One prover answering is enough, because the proof is checked against a root
-/// the light client verified: agreement is a second opinion about *which
-/// height* answered, not about whether the answer is true. Disagreement is
+/// the light client verified: agreement is a second opinion about the node,
+/// not about whether the answer is true. All are asked at one height, so nodes
+/// whose tips differ still give one answer. Disagreement is
 /// still a refusal rather than a majority vote, because a gateway that picked
 /// the answer with the most votes would be a consensus of nodes instead of a
 /// consensus of chain.
@@ -182,10 +192,14 @@ impl GatewayError {
 ///
 /// [`GatewayError::NoProverAnswered`] when no prover produced a proof, and
 /// [`GatewayError::ProversDisagree`] when two produced different ones.
-fn agreed_proof<P: NameProver>(provers: &[P], name: &str) -> Result<NameProof, GatewayError> {
+fn agreed_proof<P: NameProver>(
+    provers: &[P],
+    name: &str,
+    height: u64,
+) -> Result<NameProof, GatewayError> {
     let mut agreed: Option<NameProof> = None;
     for prover in provers {
-        let Ok(answer) = prover.proof_for(name) else {
+        let Ok(answer) = prover.proof_for(name, height) else {
             continue;
         };
         match &agreed {
@@ -245,16 +259,17 @@ fn verified_branch<'a>(
 
 /// Resolve `target` through a proof the light client has already checked.
 ///
-/// Steps, in order: agree a proof across the configured nodes, take the state
-/// root and the epoch of the proof's height from the light client (never from
-/// the answer), require the proof to fold to that root, read the record from
+/// Steps, in order: take the newest height the light client verified, agree a
+/// proof at it across the configured nodes, take the state root and the epoch
+/// of that height from the light client (never from the answer), require the proof to fold to that root, read the record from
 /// the folded branch, refuse a record that is expired at that epoch, then take
 /// the subdomain's content when a subdomain was asked for and the name's own
 /// content otherwise.
 ///
 /// # Errors
 ///
-/// [`GatewayError::UnknownHeight`], [`GatewayError::ProofFailed`],
+/// [`GatewayError::NoVerifiedHeight`], [`GatewayError::UnknownHeight`],
+/// [`GatewayError::ProofFailed`],
 /// [`GatewayError::NotFound`], [`GatewayError::Expired`],
 /// [`GatewayError::NoSuchSubdomain`] or [`GatewayError::NoContent`], in that
 /// order of precedence.
@@ -263,7 +278,10 @@ pub fn resolve_verified<P: NameProver, R: StateRoots + ?Sized>(
     roots: &R,
     target: &Target,
 ) -> Result<Resolved, GatewayError> {
-    let answer = agreed_proof(provers, &target.name)?;
+    let height = roots
+        .latest_height()
+        .ok_or(GatewayError::NoVerifiedHeight)?;
+    let answer = agreed_proof(provers, &target.name, height)?;
     // Bind the prover's proof strictly to the requested name: verifying an
     // unrelated name's valid Merkle branch against the trusted header root
     // would let a hostile prover serve its own site for any requested `.bud`.
@@ -273,12 +291,15 @@ pub fn resolve_verified<P: NameProver, R: StateRoots + ?Sized>(
             answer.proof.name, target.name
         )));
     }
+    if answer.height != height {
+        return Err(GatewayError::UnknownHeight(answer.height));
+    }
     let root = roots
-        .verified_state_root(answer.height)
-        .ok_or(GatewayError::UnknownHeight(answer.height))?;
+        .verified_state_root(height)
+        .ok_or(GatewayError::UnknownHeight(height))?;
     let epoch = roots
-        .verified_epoch(answer.height)
-        .ok_or(GatewayError::UnknownHeight(answer.height))?;
+        .verified_epoch(height)
+        .ok_or(GatewayError::UnknownHeight(height))?;
     let branch = verified_branch(&answer, &root, epoch)?;
     if branch.name != target.name {
         return Err(GatewayError::ProofFailed(format!(
@@ -299,7 +320,7 @@ pub fn resolve_verified<P: NameProver, R: StateRoots + ?Sized>(
     }
     Ok(Resolved {
         branch: branch.clone(),
-        height: answer.height,
+        height,
     })
 }
 
@@ -487,8 +508,17 @@ mod tests {
     }
 
     impl NameProver for FakeProver {
-        fn proof_for(&self, _name: &str) -> Result<NameProof, String> {
+        fn proof_for(&self, _name: &str, _height: u64) -> Result<NameProof, String> {
             self.answer.clone()
+        }
+    }
+
+    /// A node that proves names at every height it is asked for.
+    struct NodeAtTip<'a>(&'a BnsRegistry);
+
+    impl NameProver for NodeAtTip<'_> {
+        fn proof_for(&self, name: &str, height: u64) -> Result<NameProof, String> {
+            Ok(proof_from(self.0, name, height, 100))
         }
     }
 
@@ -502,6 +532,10 @@ mod tests {
 
         fn verified_epoch(&self, height: u64) -> Option<u64> {
             self.0.get(&height).map(|(_, epoch)| *epoch)
+        }
+
+        fn latest_height(&self) -> Option<u64> {
+            self.0.keys().next_back().copied()
         }
     }
 
@@ -562,6 +596,24 @@ mod tests {
             resolve_verified(&[prover], &roots, &target(None)),
             Err(GatewayError::UnknownHeight(9))
         );
+    }
+
+    /// The nodes are asked at the newest verified header, not wherever their
+    /// tips are, so two of them give the same answer; without a verified header
+    /// nobody is asked.
+    #[test]
+    fn a_name_is_asked_at_the_newest_verified_height() {
+        let reg = registry_with(None);
+        let roots = Roots(BTreeMap::from([
+            (45u64, ([0xab; 32], 99)),
+            (50, (reg.root(), 100)),
+        ]));
+        let nodes = [NodeAtTip(&reg), NodeAtTip(&reg)];
+        let resolved = resolve_verified(&nodes, &roots, &target(None)).unwrap();
+        assert_eq!(resolved.height, 50);
+        let err = resolve_verified(&nodes, &Roots(BTreeMap::new()), &target(None)).unwrap_err();
+        assert_eq!(err, GatewayError::NoVerifiedHeight);
+        assert_eq!(err.status(), PROOF_FAILED_STATUS);
     }
 
     #[test]
@@ -658,6 +710,10 @@ mod tests {
 
             fn verified_epoch(&self, _height: u64) -> Option<u64> {
                 None
+            }
+
+            fn latest_height(&self) -> Option<u64> {
+                Some(7)
             }
         }
 

@@ -147,6 +147,32 @@ pub fn trust_at(
     }
 }
 
+/// The trust of a client that starts from a genesis file: the lane sets every
+/// node derives from it. It needs no node, so nobody but the publisher of the
+/// file has to be believed.
+///
+/// # Errors
+///
+/// The genesis seats no lane A or no committee, so no checkpoint of its chain
+/// can be certified.
+pub fn trust_from_genesis(
+    genesis: &crate::chain::genesis::GenesisConfig,
+) -> Result<LdfTrust, String> {
+    let state = genesis.build_state();
+    let ldf = &state.settlement.ldf;
+    if ldf.lane_a.members.is_empty() || ldf.committee.members.is_empty() {
+        return Err("the genesis seats no lane A validator or no work committee".into());
+    }
+    Ok(trust_at(
+        genesis.chain_id,
+        &LdfParams::for_chain(genesis.chain_id),
+        0,
+        &ldf.lane_a,
+        &ldf.committee,
+        None,
+    ))
+}
+
 /// Verify a checkpoint proof the way a client without a node does.
 ///
 /// # Errors

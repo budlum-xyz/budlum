@@ -28,8 +28,8 @@
 //! holds the resident peak of each command under [`PEAK_LIMIT_KIB`].
 
 use super::{
-    call, line_value, quantity, rpc, Backend, Wallets, BNS_NAME, GATEWAY_CHECKPOINTS, GATEWAY_PORT,
-    GATEWAY_SUFFIX, PAUSE,
+    call, line_value, quantity, rpc, Backend, Wallets, BNS_NAME, GATEWAY_PORT, GATEWAY_SUFFIX,
+    PAUSE,
 };
 use crate::json::Value;
 use std::fs;
@@ -717,20 +717,14 @@ fn site_page(version: u32) -> String {
     format!("<!doctype html><html><body><h1>rehearsal site v{version}</h1></body></html>")
 }
 
-/// Pin the header the name's proof reads from, as the gateway's operator:
-/// the height, the BNS root and the epoch the RPC node answers. Every
-/// height pinned so far stays, so a cached resolution keeps its root.
-fn pin_checkpoint(file: &std::path::Path, pinned: &mut Vec<String>) -> Result<(), String> {
-    let proof = call("bud_bnsGetProof", &format!("[\"{BNS_NAME}\"]"))
-        .ok_or("bud_bnsGetProof did not answer")?;
-    let height = number(&proof, "height").ok_or("the proof names no height")?;
-    let epoch = number(&proof, "epoch").ok_or("the proof names no epoch")?;
-    let root = text(&proof, "bns_root").ok_or("the proof names no bns_root")?;
-    let entry = format!("[[checkpoints]]\nheight = {height}\nroot = \"{root}\"\nepoch = {epoch}\n");
-    if !pinned.contains(&entry) {
-        pinned.push(entry);
-    }
-    fs::write(file, pinned.join("\n")).map_err(|e| format!("cannot write {}: {e}", file.display()))
+/// The last lines the light client printed, for a step that failed on it.
+fn light_client_said(work_dir: &std::path::Path) -> String {
+    let log = fs::read_to_string(work_dir.join("logs/light.log")).unwrap_or_default();
+    let lines: Vec<&str> = log.lines().collect();
+    lines
+        .get(lines.len().saturating_sub(3)..)
+        .unwrap_or_default()
+        .join(" | ")
 }
 
 /// The site publisher's wait must cover the same three-epoch placement
@@ -766,12 +760,10 @@ pub(super) fn scenario_site(backend: &Backend<'_>, wallets: &Wallets) -> Result<
     };
     let site = stack.work_dir.join("site");
     fs::create_dir_all(&site).map_err(|e| format!("cannot create {}: {e}", site.display()))?;
-    let checkpoints = stack.work_dir.join(GATEWAY_CHECKPOINTS);
     let label = BNS_NAME.trim_end_matches(".bud");
     let host = format!("{label}.{GATEWAY_SUFFIX}");
     let site_path = site.display().to_string();
     let wait_secs = (u64::from(STORAGE_TRIES) * PAUSE.as_secs()).to_string();
-    let mut pinned = Vec::new();
     let mut said = Vec::new();
     for version in 1..=2 {
         let page = site_page(version);
@@ -787,7 +779,6 @@ pub(super) fn scenario_site(backend: &Backend<'_>, wallets: &Wallets) -> Result<
         said.push(out.lines().last().unwrap_or_default().trim().to_string());
         let mut last = String::new();
         let served = wait_long(|| {
-            pin_checkpoint(&checkpoints, &mut pinned).ok()?;
             match rpc::get_with_host(GATEWAY_PORT, &host, "/", Duration::from_secs(30)) {
                 Ok(reply) if reply.is_success() && reply.body == page => Some(()),
                 Ok(reply) => {
@@ -806,12 +797,15 @@ pub(super) fn scenario_site(backend: &Backend<'_>, wallets: &Wallets) -> Result<
         });
         if served.is_none() {
             return Err(format!(
-                "the gateway did not serve version {version} of {BNS_NAME}; last answer: {last}"
+                "the gateway did not serve version {version} of {BNS_NAME}; last answer: {last}; \
+                 the light client said: {}",
+                light_client_said(&stack.work_dir)
             ));
         }
     }
     Ok(format!(
-        "{BNS_NAME} published twice ({}); the gateway served each version from its symbols",
+        "{BNS_NAME} published twice ({}); the gateway served each version from its symbols, \
+         under registry roots the light client verified from genesis",
         said.join(" ; ")
     ))
 }

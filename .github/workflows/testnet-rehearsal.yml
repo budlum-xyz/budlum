@@ -77,7 +77,7 @@ jobs:
           CARGO_PROFILE_DEV_OPT_LEVEL: "1"
         run: |
           set -euo pipefail
-          cargo build --locked --bin budlum-core --bin bud --bin budlum-faucet --bin budlum-indexer --bin budlum-gateway
+          cargo build --locked --bin budlum-core --bin bud --bin budlum-faucet --bin budlum-indexer --bin budlum-gateway --bin budlum-light
           cargo build --release --locked --manifest-path xtask/tools/Cargo.toml
       - name: Rehearsal tool canary
         run: ./xtask/tools/target/release/budlum-tools --self-test

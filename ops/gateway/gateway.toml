@@ -61,19 +61,25 @@ resolve_ttl_secs = 10
 # Content fetches that miss the cache, per minute, per client address.
 fill_per_minute = 30
 
-# Verified headers. A proof is checked against the registry root and the epoch
-# listed here and against nothing a node answers. With no checkpoint, every
-# name answers 502.
+# Verified headers. Names are asked at the newest height listed here, and a
+# proof is checked against its registry root and epoch and against nothing a
+# node answers. With no checkpoint, every name answers 502.
+#
+# A node proves names at its newest 32 certified checkpoints only, so a height
+# pinned by hand serves for minutes. The file below is what keeps a gateway
+# running.
 #
 # [[checkpoints]]
 # height = 0
 # root = "0000000000000000000000000000000000000000000000000000000000000000"
 # epoch = 0
 
-# A file of further `[[checkpoints]]` entries, re-read whenever it changes. The
-# process that follows headers writes it. A file that does not parse leaves
-# its heights unknown.
-# checkpoints_file = "/var/lib/budlum-gateway/checkpoints.toml"
+# A file of further `[[checkpoints]]` entries, re-read whenever it changes.
+# `budlum-light follow` writes it (`budlum-light.service`): it starts from the
+# published genesis file, follows the chain's finality and lists the registry
+# root of each checkpoint it verified. A file that does not parse leaves its
+# heights unknown.
+checkpoints_file = "/var/lib/budlum-gateway/checkpoints.toml"
 
 # The payer and the receipt of the gateway's `BudTx::PayFallbackView`; the
 # zeros here pay for nothing, so with them only the symbols path serves.
