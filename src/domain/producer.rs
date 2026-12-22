@@ -174,31 +174,58 @@ pub fn build_pow_commitment(spec: &PowChainSpec) -> Result<VerifiedDomainCommitm
             .ok_or_else(|| "PoW header height overflows".to_string())?;
     }
 
-    check_delivered(target.hub_echo.as_ref(), &target.delivered)?;
-    let echo_opening = target
-        .hub_echo
-        .and(headers.first().cloned())
-        .map(crate::domain::types::EchoOpening::PowHeader);
+    let mut built = work_commitment(
+        &spec.domain,
+        headers,
+        target_hash,
+        target.hub_echo,
+        target.delivered.clone(),
+    )?;
+    built.commitment.sequence = spec.sequence;
+    built.commitment.producer = spec.producer;
+    Ok(built)
+}
+
+/// The commitment of the first of `headers`, a mined chain of `domain`:
+/// `target_hash` is its hash, `hub_echo` the echo whose digest it carries and
+/// `delivered` the hub messages it takes in.
+///
+/// # Errors
+///
+/// An empty chain, a list the echo does not commit, or a proof that does not
+/// encode.
+pub(crate) fn work_commitment(
+    domain: &ConsensusDomain,
+    headers: Vec<PoWHeader>,
+    target_hash: Hash32,
+    hub_echo: Option<crate::domain::types::HubEcho>,
+    delivered: Vec<crate::cross_domain::message::MessageId>,
+) -> Result<VerifiedDomainCommitment, String> {
+    check_delivered(hub_echo.as_ref(), &delivered)?;
+    let target = headers
+        .first()
+        .cloned()
+        .ok_or("a PoW commitment needs at least its target block")?;
     let proof = FinalityProof::PoWHeaderChain { headers };
     let finality_proof_hash = hash_finality_proof(&proof).map_err(|e| e.to_string())?;
     let commitment = DomainCommitment {
-        domain_id: spec.domain.id,
-        domain_height: spec.height,
+        domain_id: domain.id,
+        domain_height: target.height,
         domain_block_hash: target_hash,
-        parent_domain_block_hash: spec.parent_hash,
+        parent_domain_block_hash: target.parent_hash,
         state_root: target.state_root,
         tx_root: target.tx_root,
         event_root: target.event_root,
         finality_proof_hash,
-        consensus_kind: spec.domain.kind.clone(),
-        validator_set_hash: spec.domain.validator_set_hash,
+        consensus_kind: domain.kind.clone(),
+        validator_set_hash: domain.validator_set_hash,
         timestamp_ms: target.timestamp_ms,
-        sequence: spec.sequence,
-        producer: spec.producer,
+        sequence: 0,
+        producer: None,
         state_updates: std::collections::BTreeMap::new(),
-        hub_echo: target.hub_echo,
-        echo_opening,
-        delivered: target.delivered.clone(),
+        hub_echo,
+        echo_opening: hub_echo.map(|_| crate::domain::types::EchoOpening::PowHeader(target)),
+        delivered,
     };
     Ok(VerifiedDomainCommitment { commitment, proof })
 }
@@ -928,7 +955,7 @@ fn sign_authority_quorum(
 }
 
 /// The digest the authorities of the domain of `spec` sign for its block.
-fn poa_block_digest(spec: &QuorumBlockSpec) -> Hash32 {
+pub(crate) fn poa_block_digest(spec: &QuorumBlockSpec) -> Hash32 {
     crate::domain::finality_adapter::poa_commit_digest(
         spec.domain.domain_chain_id,
         spec.domain.id,

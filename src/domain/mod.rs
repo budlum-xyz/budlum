@@ -1,6 +1,7 @@
 pub mod commitment_registry;
 pub mod finality_adapter;
 pub mod finality_proof_model;
+pub mod follow;
 pub mod fork_choice;
 pub mod plugin;
 pub mod plugin_registry;

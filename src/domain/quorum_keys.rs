@@ -28,7 +28,7 @@ use crate::crypto::authority::{AuthorityKeypair, AuthorityPublicKey};
 use crate::crypto::primitives::BlsKeypair;
 use crate::domain::finality_adapter::PoAAuthorityKey;
 use crate::domain::producer::BftMember;
-use crate::domain::types::Hash32;
+use crate::domain::types::{DomainId, Hash32};
 
 /// The epoch window of a domain validator's lane key, in domain blocks. The
 /// hub takes one commitment per domain height, so a wider window would sign
@@ -556,7 +556,8 @@ struct SpentLeaf {
     message: String,
 }
 
-/// The leaves the lane keys of a key file spent, kept in `<file>.spent`.
+/// The leaves the lane keys of a key file spent and the heights its `PoA`
+/// authorities signed, kept in `<file>.spent`.
 ///
 /// A leaf is written before the signature exists, so a crash loses a leaf,
 /// never its one-time property. The same block may be signed again: the
@@ -564,7 +565,7 @@ struct SpentLeaf {
 /// signs with a key file at a time.
 ///
 /// exposed for: `budlum-domain-producer`, which holds the one
-/// [`bft_members`] returns until its block is signed.
+/// [`bft_members`] or [`poa_signers`] returns until its block is signed.
 #[derive(Debug)]
 pub struct LaneJournal {
     path: PathBuf,
@@ -635,6 +636,33 @@ impl LaneJournal {
             _ => self.record(name, leaf, digest)?,
         }
         Ok(leaf.checked_sub(1))
+    }
+
+    /// Reserve `height` of the domain `domain` for the block whose commitment
+    /// digest is `digest`. An authority key signs as often as it is asked, and
+    /// two finalized blocks at one height freeze the domain: whoever collects
+    /// the signatures must not get both from an honest authority.
+    fn reserve_authority(
+        &mut self,
+        domain: DomainId,
+        authority: &Address,
+        height: u64,
+        digest: &Hash32,
+    ) -> Result<(), String> {
+        let name = format!("authority/{domain}/{authority}");
+        let at = u32::try_from(height).map_err(|_| "the domain height is out of range")?;
+        let message = journal_digest(digest);
+        match self.spent.get(&name) {
+            Some(last) if last.leaf > at => Err(format!(
+                "authority {authority} already signed block {} of domain {domain}",
+                last.leaf
+            )),
+            Some(last) if last.leaf == at && last.message != message => Err(format!(
+                "authority {authority} already signed another block at height {height} of domain {domain}"
+            )),
+            Some(last) if last.leaf == at => Ok(()),
+            _ => self.record(name, at, message),
+        }
     }
 
     /// Reserve one of the [`rotation_leaves`] of `key` for `message`, a change
@@ -796,6 +824,23 @@ fn held_members(
     Ok(held)
 }
 
+/// The addresses of the validators of `entries` whose keys the file at
+/// `key_file` holds.
+///
+/// # Errors
+///
+/// A key file that does not load, or one that holds no key of the set.
+pub fn held_validators(
+    key_file: &Path,
+    entries: &[ValidatorEntry],
+) -> Result<Vec<Address>, String> {
+    let held = held_members(&QuorumKeys::load(key_file)?, entries)?;
+    Ok(held
+        .iter()
+        .filter_map(|(index, _, _)| entries.get(*index).map(|entry| entry.address))
+        .collect())
+}
+
 /// The members of a BFT set whose keys the file at `key_file` holds, ready to
 /// sign the checkpoint at domain height `height`. A file may hold one
 /// member's keys or several; a member outside `signers` is left out. The leaf
@@ -844,6 +889,39 @@ pub fn bft_members(
         return Err("the key file holds the keys of no signer the job names".into());
     }
     Ok((members, journal))
+}
+
+/// The `PoA` authorities whose keys the file at `key_file` holds, ready to
+/// sign the block of `spec`. The block's height is reserved for it in the
+/// journal first; the caller holds the journal until it has signed.
+///
+/// # Errors
+///
+/// A key file that does not load, or an authority that signed another block
+/// at the height or a later one.
+pub fn poa_signers(
+    key_file: &Path,
+    spec: &crate::domain::producer::QuorumBlockSpec,
+) -> Result<(Vec<AuthorityKeypair>, LaneJournal), String> {
+    let mut journal = LaneJournal::open(key_file)?;
+    let signers = QuorumKeys::load(key_file)?.authority_keypairs()?;
+    let digest = crate::domain::producer::poa_block_digest(spec);
+    for signer in &signers {
+        let authority = Address::from(signer.public_key().ed);
+        journal.reserve_authority(spec.domain.id, &authority, spec.height, &digest)?;
+    }
+    Ok((signers, journal))
+}
+
+/// The blocks the lane key of `entry` signs after the domain height `height`,
+/// before the domain needs a set with new keys. `None` for a key that signs no
+/// domain block.
+#[must_use]
+pub fn lane_blocks_left(entry: &ValidatorEntry, height: u64) -> Option<u64> {
+    let map = LaneKey::from_bytes(&entry.lane_key).ok()?.leaf_map()?;
+    let last = map.leaves.checked_sub(rotation_leaves(map.leaves))?;
+    let leaf = u64::from(map.leaf_at(height).ok()?);
+    last.checked_sub(leaf.checked_add(1)?)
 }
 
 /// The signature of every validator of `entries` whose keys the file at
@@ -953,6 +1031,46 @@ mod tests {
         assert!(journal.reserve(&key, 4, b"other block 4").is_err());
         assert!(journal.reserve(&key, 3, b"block 3").is_err());
         assert_eq!(journal.reserve(&key, 5, b"block 5"), Ok(Some(4)));
+    }
+
+    #[test]
+    fn an_authority_signs_one_block_per_height() {
+        use crate::domain::follow::{quorum_block, FinalCheckpoint};
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("poa.keys");
+        let (keys, _) = generate_poa(3, CHAIN).expect("generates");
+        keys.write_new(&file, None).expect("writes");
+        let mut domain = crate::domain::plugin::default_domain(
+            4,
+            crate::domain::types::ConsensusKind::PoA,
+            CHAIN,
+            "poa-authority-quorum",
+            1,
+        );
+        let checkpoint = FinalCheckpoint {
+            hub_chain_id: CHAIN,
+            height: 5,
+            block_hash: [1; 32],
+            certificate_digest: [2; 32],
+        };
+        let sign = |domain: &crate::domain::types::ConsensusDomain, at: u128| {
+            let block = quorum_block(domain, &checkpoint, &[], at).expect("builds");
+            poa_signers(&file, &block).map(|(signers, _journal)| signers.len())
+        };
+        domain.last_committed_height = 6;
+        assert_eq!(sign(&domain, 1), Ok(3));
+        assert_eq!(sign(&domain, 1), Ok(3), "the same block signs again");
+        assert!(sign(&domain, 2)
+            .expect_err("another block at the height")
+            .contains("already signed another block"));
+        domain.last_committed_height = 5;
+        assert!(sign(&domain, 1).is_err(), "a height below the last one");
+        domain.last_committed_height = 7;
+        assert_eq!(sign(&domain, 2), Ok(3));
+        // Another domain has heights of its own.
+        domain.id = 9;
+        domain.last_committed_height = 0;
+        assert_eq!(sign(&domain, 2), Ok(3));
     }
 
     #[test]

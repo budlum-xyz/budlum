@@ -32,7 +32,7 @@ use crate::domain::types::DomainId;
 const DELIVERY_DEADLINE_CHECKPOINTS: u64 = 8;
 
 /// Messages a single domain commitment may name as delivered.
-const MAX_DELIVERIES_PER_COMMITMENT: usize = 256;
+pub(crate) const MAX_DELIVERIES_PER_COMMITMENT: usize = 256;
 
 /// Messages waiting for their in-tree target domain to take them in.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
