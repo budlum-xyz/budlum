@@ -1801,45 +1801,15 @@ pub fn submit_zk_proof(
                 .to_string(),
         );
     }
-    fn chained_zk_writes_digest(prev_root: &Hash32, batch_digest: u64) -> Hash32 {
-        use bud_vm::{poseidon_full_state, POSEIDON_WIDTH};
+    /// The event digest of a chained transition from `prev_root`: one `Log`
+    /// per 32-bit limb of the root, in order, exactly as the VM chains a
+    /// plain `Log` (`event_chain_step(acc, value, 0, 1)`).
+    fn chained_zk_event_digest(prev_root: &Hash32) -> Hash32 {
         let mut acc = [0u64; 4];
-        for (slot, chunk) in prev_root.as_chunks::<4>().0.iter().enumerate() {
-            let limb = u32::from_le_bytes(*chunk);
-            let mut st = [0u64; POSEIDON_WIDTH];
-            if let Some(s0) = st.get_mut(0) {
-                *s0 = u64::try_from(slot).unwrap_or(0);
-            }
-            if let Some(s1) = st.get_mut(1) {
-                *s1 = u64::from(limb);
-            }
-            for (dst, src) in st.iter_mut().skip(2).zip(acc.iter()) {
-                *dst = *src;
-            }
-            let out = poseidon_full_state(st);
-            for (dst, src) in acc.iter_mut().zip(out.iter()) {
-                *dst = *src;
-            }
+        for chunk in prev_root.as_chunks::<4>().0 {
+            acc = bud_vm::event_chain_step(acc, u64::from(u32::from_le_bytes(*chunk)), 0, 1);
         }
-        let mut st = [0u64; POSEIDON_WIDTH];
-        if let Some(s0) = st.get_mut(0) {
-            *s0 = 8;
-        }
-        if let Some(s1) = st.get_mut(1) {
-            *s1 = batch_digest;
-        }
-        for (dst, src) in st.iter_mut().skip(2).zip(acc.iter()) {
-            *dst = *src;
-        }
-        let out = poseidon_full_state(st);
-        for (dst, src) in acc.iter_mut().zip(out.iter()) {
-            *dst = *src;
-        }
-        let mut res = [0u8; 32];
-        for (chunk, lane) in res.as_chunks_mut::<8>().0.iter_mut().zip(acc.iter()) {
-            chunk.copy_from_slice(&lane.to_le_bytes());
-        }
-        res
+        bud_vm::chain_lanes_to_bytes(acc)
     }
     let parent_state_root = if claim_height > domain.last_committed_height {
         if domain.last_committed_height == 0 && domain.last_committed_hash == [0u8; 32] {
@@ -1857,18 +1827,13 @@ pub fn submit_zk_proof(
     } else {
         domain.genesis_state_root
     };
+    // A chained transition logs the eight 32-bit limbs of the root it starts
+    // from, and nothing else, so its 256-bit event digest is a function of
+    // the parent root alone. The digest used to carry one raw 64-bit value
+    // that the writes digest was recomputed from; under the event chain that
+    // value is hashed, so the parent root is bound through the events.
     let is_chained_transition = pi.final_state_root != [0u8; 32]
-        && pi.event_digest.get(8..32) == Some([0u8; 24].as_slice())
-        && pi
-            .event_digest
-            .get(0..8)
-            .and_then(|s| <[u8; 8]>::try_from(s).ok())
-            .map(u64::from_le_bytes)
-            .is_some_and(|batch_digest| {
-                batch_digest != 0
-                    && pi.state_writes_digest
-                        == chained_zk_writes_digest(&parent_state_root, batch_digest)
-            });
+        && pi.event_digest == chained_zk_event_digest(&parent_state_root);
 
     if !is_chained_transition {
         // Unchained legacy genesis proofs only carry the 16-byte Horner fold in

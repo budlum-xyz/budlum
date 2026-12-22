@@ -831,6 +831,42 @@ fn spending_exactly_the_declared_limit_is_allowed() {
     );
 }
 
+/// A chained transition binds its parent root through its events: one `Log`
+/// per limb of the root it read. A proof chained from any other root carries
+/// another event digest and is refused as an unanchored advance.
+#[test]
+fn zk_chained_transition_from_another_root_is_refused() {
+    let (chained_prog, chained_hash) = crate::prover::build_chained_zk_transition_program();
+    let mut domain = crate::domain::plugin::default_domain(
+        11,
+        crate::domain::ConsensusKind::Zk,
+        45262 + 11,
+        "zk-proof-verification",
+        0,
+    );
+    domain.genesis_state_root = [0x42; 32];
+    domain.zk_program_allowlist.push(chained_hash);
+    let mut bc = fresh_chain();
+    bc.state.settlement.domains.register(domain).unwrap();
+    let prover = addr(0x33);
+    let fee = bc.state.registry.params().proof_submission_fee;
+    bc.state.add_balance(&prover, fee * 4);
+
+    let (proof, pi) =
+        crate::prover::prove_chained_zk_transition(&chained_prog, &[0x43; 32], 1, bc.chain_id)
+            .expect("prove a chained transition from another root");
+    let err = bc
+        .submit_zk_proof(submission(prover, 11, 1, &proof, &pi, &chained_prog))
+        .expect_err("a transition chained from another root must be refused");
+    assert!(err.contains("starts from"), "{err}");
+
+    let (proof, pi) =
+        crate::prover::prove_chained_zk_transition(&chained_prog, &[0x42; 32], 1, bc.chain_id)
+            .expect("prove a chained transition from the genesis root");
+    bc.submit_zk_proof(submission(prover, 11, 1, &proof, &pi, &chained_prog))
+        .expect("the transition chained from the genesis root advances the domain");
+}
+
 #[test]
 fn zk_domain_first_claim_must_match_genesis_state_root_and_reject_unanchored_advance() {
     let mut bc = fresh_chain();

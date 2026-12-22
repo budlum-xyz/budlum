@@ -485,14 +485,17 @@ pub(crate) fn build_chained_zk_transition_program() -> (Vec<u64>, Hash32) {
         inst(Opcode::Assert, 0, 4, 0, 0),
         inst(Opcode::Add, 8, 5, 0, 0),
     ];
+    // Each limb of the parent root is range checked, logged and written, so
+    // the event digest is a function of the parent root alone and the
+    // settlement recomputes it from the domain's tip.
     for i in 0..8i32 {
         prog.push(inst(Opcode::Load, 1, 30, 0, i * 8));
         prog.push(inst(Opcode::Lt, 3, 1, 6, 0));
         prog.push(inst(Opcode::Assert, 0, 3, 0, 0));
         prog.push(inst(Opcode::Poseidon, 8, 8, 1, 0));
+        prog.push(inst(Opcode::Log, 0, 1, 0, 0));
         prog.push(inst(Opcode::SWrite, 0, 1, 0, i));
     }
-    prog.push(inst(Opcode::Log, 0, 8, 0, 0));
     prog.push(inst(Opcode::SWrite, 0, 8, 0, 8));
     prog.push(inst(Opcode::Halt, 0, 0, 0, 0));
 
