@@ -6,7 +6,12 @@
 //! Winternitz arithmetic, recorded so an auditor does not have to re-derive:
 //! with `w = 16` (nibbles) and digest size `N` bytes,
 //! `LEN1 = 8N / 4 = 2N` message digits, and the checksum needs
-//! `LEN2 = floor(log16(LEN1 * 15)) + 1` digits. `LEN = LEN1 + LEN2`.
+//! `LEN2 = floor(log16(LEN1 * 15)) + 1` digits. With `w = 256` (bytes),
+//! `LEN1 = N` and `LEN2 = floor(log256(LEN1 * 255)) + 1 = 2` for every
+//! `N <= 32`. `LEN = LEN1 + LEN2`.
+//!
+//! Signature layout for every row:
+//! `4 (leaf) + 16 (randomizer) + LEN * N + T_LOG2 * N`.
 //! The runtime double-check that the literal constants equal the formula
 //! lives in this module's tests.
 
@@ -16,11 +21,11 @@ pub trait BudlParams:
 {
     /// Digest length in bytes (same for message, chain elements, node values).
     const N: usize;
-    /// Winternitz chain base: 16 (nibble chains).
+    /// Winternitz chain base: 16 (nibble chains) or 256 (byte chains).
     const WIN: u32;
-    /// Message digits (`2 * N` at `w = 16`).
+    /// Message digits (`2 * N` at `w = 16`, `N` at `w = 256`).
     const LEN1: usize;
-    /// Checksum digits (`floor(log16(LEN1 * 15)) + 1`).
+    /// Checksum digits (`floor(log_w(LEN1 * (w - 1))) + 1`).
     const LEN2: usize;
     /// Total chain count per epoch key (`LEN1 + LEN2`).
     const LEN: usize;
@@ -53,14 +58,19 @@ pub(crate) fn ensure_valid_params<P: BudlParams>() -> Result<(), crate::error::B
             "BUDL lane width N must lie in 16..=32 bytes",
         ));
     }
-    if P::WIN != 16 {
+    if P::WIN != 16 && P::WIN != 256 {
         return Err(crate::error::BudlError::Malformed(
-            "BUDL Winternitz base WIN must equal 16",
+            "BUDL Winternitz base WIN must equal 16 or 256",
         ));
     }
-    if P::LEN1 != 2 * P::N {
+    if P::LEN1 != digits_per_message(P::N, P::WIN) {
         return Err(crate::error::BudlError::Malformed(
-            "BUDL LEN1 must equal 2 * N",
+            "BUDL LEN1 must equal 2 * N at WIN 16 and N at WIN 256",
+        ));
+    }
+    if P::LEN2 != checksum_digits(P::LEN1, P::WIN) {
+        return Err(crate::error::BudlError::Malformed(
+            "BUDL LEN2 does not match the checksum digit count",
         ));
     }
     if P::LEN2 == 0 || P::LEN != P::LEN1 + P::LEN2 || P::LEN > 256 {
@@ -68,9 +78,9 @@ pub(crate) fn ensure_valid_params<P: BudlParams>() -> Result<(), crate::error::B
             "BUDL LEN / LEN2 checksum geometry is out of bounds",
         ));
     }
-    if P::T_LOG2 == 0 || P::T_LOG2 > 16 {
+    if P::T_LOG2 == 0 || P::T_LOG2 > MAX_T_LOG2 {
         return Err(crate::error::BudlError::Malformed(
-            "BUDL tree height T_LOG2 must lie in 1..=16",
+            "BUDL tree height T_LOG2 must lie in 1..=20",
         ));
     }
     if P::Q_MAX != 1 {
@@ -80,7 +90,7 @@ pub(crate) fn ensure_valid_params<P: BudlParams>() -> Result<(), crate::error::B
     }
     if P::IS_PRODUCTION && !P::IS_DEVICE && P::T_LOG2 < 16 {
         return Err(crate::error::BudlError::Malformed(
-            "production BUDL parameter rows require T_LOG2 == 16",
+            "production BUDL committee rows require T_LOG2 in 16..=20",
         ));
     }
     if P::IS_DEVICE && (!P::IS_PRODUCTION || P::T_LOG2 < DEVICE_T_LOG2) {
@@ -91,7 +101,46 @@ pub(crate) fn ensure_valid_params<P: BudlParams>() -> Result<(), crate::error::B
     Ok(())
 }
 
-/// Canonical set: NIST level-5 budget. Signature
+/// The tallest tree any row may carry: `2^20` leaves (the lane rows).
+pub const MAX_T_LOG2: usize = 20;
+
+/// Message digits of an `n`-byte digest at Winternitz base `win`.
+#[must_use]
+pub const fn digits_per_message(n: usize, win: u32) -> usize {
+    if win == 256 {
+        n
+    } else {
+        2 * n
+    }
+}
+
+/// Checksum digits for `len1` message digits at base `win`:
+/// `floor(log_win(len1 * (win - 1))) + 1`.
+#[must_use]
+pub const fn checksum_digits(len1: usize, win: u32) -> usize {
+    let mut value = len1 as u64 * (win as u64 - 1);
+    let mut digits = 1usize;
+    while value >= win as u64 {
+        value /= win as u64;
+        digits += 1;
+    }
+    digits
+}
+
+/// The encoded signature length of a row:
+/// `4 (leaf) + 16 (randomizer) + LEN * N + T_LOG2 * N`.
+#[must_use]
+pub const fn signature_len<P: BudlParams>() -> usize {
+    4 + 16 + P::LEN * P::N + P::T_LOG2 * P::N
+}
+
+/// The encoded public key length of a row: `P (16) || root (N)`.
+#[must_use]
+pub const fn public_key_len<P: BudlParams>() -> usize {
+    16 + P::N
+}
+
+/// Reserved W=16 row (scheme 0x0411, `BUDL2_L5`): NIST level-5 budget. Signature
 /// `4 (epoch) + 16 (randomizer) + 67 * 32 (chains) + 16 * 32 (path)` ≈ 2.7 KB.
 ///
 /// LEN1 = 2·32 = 64; LEN2 = floor(log16(64·15)) + 1 = floor(2.47) + 1 = 3.
@@ -116,7 +165,7 @@ impl BudlParams for ParamsL5 {
 /// The smallest tree a device row may carry: 1024 leaves.
 const DEVICE_T_LOG2: usize = 10;
 
-/// The account device row: the level-5 Winternitz shape of [`ParamsL5`] on a
+/// Reserved W=16 device row (scheme 0x0412, `BUDL2_L5_DEVICE`): the level-5 Winternitz shape of [`ParamsL5`] on a
 /// 1024-leaf tree. A device signs one transaction per leaf, and a spent tree
 /// is handed over to a fresh device key through the account policy, so the
 /// key is minted in a second on the device instead of in a ceremony.
@@ -136,7 +185,7 @@ impl BudlParams for ParamsL5Device {
     const NAME: &'static str = "budl-l5-device";
 }
 
-/// Carried set: NIST level-3 budget (2026-09-19 "dual-budget" decision:
+/// Reserved W=16 row (scheme 0x0413, `BUDL2_L3`): NIST level-3 budget (2026-09-19 "dual-budget" decision:
 /// written once, transportable).
 ///
 /// LEN1 = 2·24 = 48; LEN2 = floor(log16(48·15)) + 1 = floor(2.37) + 1 = 3.
@@ -156,6 +205,101 @@ impl BudlParams for ParamsL3 {
     const T_LOG2: usize = 16;
     const IS_PRODUCTION: bool = true;
     const NAME: &'static str = "budl-l3-research";
+}
+
+/// Lane row `BUDL2_L5_W8` (scheme 0x0415): lane A primary and lane B
+/// standby. NIST level 5, byte digits, `2^20` leaves (one era is `2^19`
+/// slots with two roles per slot).
+///
+/// LEN1 = 32; LEN2 = floor(log256(32 * 255)) + 1 = 2; LEN = 34.
+/// Signature `4 + 16 + 34 * 32 + 20 * 32 = 1748` bytes; public key
+/// `16 + 32 = 48` bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ParamsL5W8;
+
+impl BudlParams for ParamsL5W8 {
+    const N: usize = 32;
+    const WIN: u32 = 256;
+    const LEN1: usize = 32;
+    const LEN2: usize = 2;
+    const LEN: usize = 34;
+    const T_LOG2: usize = 20;
+    const IS_PRODUCTION: bool = true;
+    const NAME: &'static str = "budl2-l5-w8";
+}
+
+/// Device row `BUDL2_L5_DEVICE_W8` (scheme 0x0416, D5): the level-5 byte
+/// digit shape on a 1024-leaf tree, for vault and institutional accounts.
+/// Signature `4 + 16 + 34 * 32 + 10 * 32 = 1428` bytes; public key 48 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ParamsL5DeviceW8;
+
+impl BudlParams for ParamsL5DeviceW8 {
+    const N: usize = 32;
+    const WIN: u32 = 256;
+    const LEN1: usize = 32;
+    const LEN2: usize = 2;
+    const LEN: usize = 34;
+    const T_LOG2: usize = DEVICE_T_LOG2;
+    const IS_PRODUCTION: bool = true;
+    const IS_DEVICE: bool = true;
+    const NAME: &'static str = "budl2-l5-device-w8";
+}
+
+/// Device row `BUDL2_L3_DEVICE_W8` (scheme 0x0417, D3, the default device
+/// row): 192-bit digests, byte digits, 1024 leaves. The 192-bit width is
+/// defensible only because every digest binds the signer parameter and the
+/// position (see `SECURITY-ARGUMENT.md`).
+///
+/// LEN1 = 24; LEN2 = floor(log256(24 * 255)) + 1 = 2; LEN = 26.
+/// Signature `4 + 16 + 26 * 24 + 10 * 24 = 884` bytes; public key
+/// `16 + 24 = 40` bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ParamsL3DeviceW8;
+
+impl BudlParams for ParamsL3DeviceW8 {
+    const N: usize = 24;
+    const WIN: u32 = 256;
+    const LEN1: usize = 24;
+    const LEN2: usize = 2;
+    const LEN: usize = 26;
+    const T_LOG2: usize = DEVICE_T_LOG2;
+    const IS_PRODUCTION: bool = true;
+    const IS_DEVICE: bool = true;
+    const NAME: &'static str = "budl2-l3-device-w8";
+}
+
+/// Small-tree byte-digit row for the test battery: the `ParamsL5W8` shape on
+/// a 16-leaf tree. Not a parameter row; never accepted by a production
+/// verifier.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ParamsTestFastW8;
+
+impl BudlParams for ParamsTestFastW8 {
+    const N: usize = 32;
+    const WIN: u32 = 256;
+    const LEN1: usize = 32;
+    const LEN2: usize = 2;
+    const LEN: usize = 34;
+    const T_LOG2: usize = 4;
+    const NAME: &'static str = "budl2-fast-w8-test-only";
+}
+
+/// Small-tree 192-bit byte-digit row for the test battery: the
+/// `ParamsL3DeviceW8` shape on a 16-leaf tree.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ParamsTestFastL3W8;
+
+impl BudlParams for ParamsTestFastL3W8 {
+    const N: usize = 24;
+    const WIN: u32 = 256;
+    const LEN1: usize = 24;
+    const LEN2: usize = 2;
+    const LEN: usize = 26;
+    const T_LOG2: usize = 4;
+    const NAME: &'static str = "budl2-fast-l3-w8-test-only";
 }
 
 /// Small-tree set for the test battery: identical Winternitz shape, same
@@ -186,17 +330,39 @@ mod params_tests {
     use super::*;
 
     fn formula_len1<P: BudlParams>() -> usize {
-        2 * P::N
+        digits_per_message(P::N, P::WIN)
     }
 
     fn formula_len2<P: BudlParams>() -> usize {
-        let mut value = formula_len1::<P>() as u64 * (P::WIN as u64 - 1);
-        let mut digits = 1usize;
-        while value >= P::WIN as u64 {
-            value /= P::WIN as u64;
-            digits += 1;
+        checksum_digits(formula_len1::<P>(), P::WIN)
+    }
+
+    #[test]
+    fn win256_rows_match_size_table() {
+        assert_eq!(signature_len::<ParamsL5W8>(), 1748);
+        assert_eq!(signature_len::<ParamsL5DeviceW8>(), 1428);
+        assert_eq!(signature_len::<ParamsL3DeviceW8>(), 884);
+        assert_eq!(public_key_len::<ParamsL5W8>(), 48);
+        assert_eq!(public_key_len::<ParamsL5DeviceW8>(), 48);
+        assert_eq!(public_key_len::<ParamsL3DeviceW8>(), 40);
+        assert_eq!(ParamsL5W8::LEN, 34);
+        assert_eq!(ParamsL3DeviceW8::LEN, 26);
+        assert_eq!(ParamsL5W8::T_LOG2, 20);
+        for (len1, len2) in [
+            (ParamsL5W8::LEN1, ParamsL5W8::LEN2),
+            (ParamsL5DeviceW8::LEN1, ParamsL5DeviceW8::LEN2),
+            (ParamsL3DeviceW8::LEN1, ParamsL3DeviceW8::LEN2),
+        ] {
+            assert_eq!(len2, checksum_digits(len1, 256));
         }
-        digits
+        assert!(ensure_valid_params::<ParamsL5W8>().is_ok());
+        assert!(ensure_valid_params::<ParamsL5DeviceW8>().is_ok());
+        assert!(ensure_valid_params::<ParamsL3DeviceW8>().is_ok());
+        assert!(ensure_valid_params::<ParamsTestFastW8>().is_ok());
+        assert!(ensure_valid_params::<ParamsTestFastL3W8>().is_ok());
+        // The reserved W=16 rows keep their sizes.
+        assert_eq!(signature_len::<ParamsL5>(), 2676);
+        assert_eq!(signature_len::<ParamsL5Device>(), 2484);
     }
 
     #[test]
