@@ -206,11 +206,44 @@ pub fn policy_account_from_entropy(
     device_nonce: &[u8; 32],
     next_leaf: u32,
 ) -> Result<crate::crypto::key_derivation::PolicyAccount, WalletError> {
+    policy_account_in_era(entropy, device, device_nonce, 0, next_leaf)
+}
+
+/// As [`policy_account_from_entropy`], the device signing with the tree that
+/// starts at seed-chain position `era_start` (after its handovers).
+///
+/// # Errors
+///
+/// [`WalletError::Format`] when a key component cannot be derived.
+pub fn policy_account_in_era(
+    entropy: &[u8; 32],
+    device: u32,
+    device_nonce: &[u8; 32],
+    era_start: u64,
+    next_leaf: u32,
+) -> Result<crate::crypto::key_derivation::PolicyAccount, WalletError> {
     crate::crypto::key_derivation::RootSecret::derive(entropy, "")
         .and_then(|root| {
-            root.policy_account(0, 0, device, device_nonce, WALLET_DEVICE_ROW, next_leaf)
+            root.policy_account_in_era(
+                0,
+                0,
+                device,
+                device_nonce,
+                WALLET_DEVICE_ROW,
+                era_start,
+                next_leaf,
+            )
         })
         .map_err(|e| WalletError::Format(format!("key derivation: {e}")))
+}
+
+/// The leaf from which a device asks the chain to hand it over to the next
+/// tree of its seed chain: 900 of a 1024-leaf tree, the same share of a
+/// smaller one.
+#[must_use]
+pub const fn handover_from_leaf(row: crate::crypto::auth_policy::DeviceRow) -> u32 {
+    // 900 / 1024 = 225 / 256; a tree has at most 2^20 leaves.
+    row.leaves() / 256 * 225 + row.leaves() % 256 * 225 / 256
 }
 
 /// A fresh device nonce from the operating system's generator. It is made
@@ -287,6 +320,7 @@ impl KeyFileLock {
 /// An unreadable file, a file that now names another account or device, a
 /// spent tree, a lock that cannot be taken, or a write that did not
 /// complete: the caller must not sign then.
+#[cfg(test)]
 fn reserve_leaf(
     path: &std::path::Path,
     address: &Address,
@@ -295,18 +329,67 @@ fn reserve_leaf(
     at_least: u32,
     limit: u32,
 ) -> Result<u32, String> {
+    let id = KeyIdentity {
+        address,
+        device,
+        device_nonce,
+        era_start: 0,
+    };
+    reserve_leaf_of(path, &id, at_least, limit)
+}
+
+/// What a key file must name for a key to sign with it: the account, the
+/// device, its nonce and the tree it signs with.
+struct KeyIdentity<'a> {
+    address: &'a Address,
+    device: u32,
+    device_nonce: &'a str,
+    era_start: u64,
+}
+
+impl KeyIdentity<'_> {
+    /// The file read under the lock, refused unless it names this key.
+    fn check(&self, path: &std::path::Path, file: &KeyFile) -> Result<(), String> {
+        if Address::from_hex(&file.address).ok().as_ref() != Some(self.address)
+            || file.device != self.device
+            || file.device_nonce != self.device_nonce
+        {
+            return Err(format!(
+                "{} now names account {} device {}, not the account and device this key signs \
+                 as; refusing to sign",
+                path.display(),
+                file.address,
+                file.device
+            ));
+        }
+        if file.era_start != self.era_start {
+            return Err(format!(
+                "{} signs with another tree of device {} now (a handover moved it); open it \
+                 again",
+                path.display(),
+                file.device
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Record leaf `max(file counter, at_least)` spent in the key file at
+/// `path` and return it: the counter is on disk before any signature with
+/// the leaf exists, so a crash burns a leaf and never reuses one.
+fn reserve_leaf_of(
+    path: &std::path::Path,
+    id: &KeyIdentity<'_>,
+    at_least: u32,
+    limit: u32,
+) -> Result<u32, String> {
     let _lock = KeyFileLock::acquire(path)?;
     let mut file = KeyFile::read(path)?;
-    if Address::from_hex(&file.address).ok().as_ref() != Some(address)
-        || file.device != device
-        || file.device_nonce != device_nonce
-    {
+    id.check(path, &file)?;
+    if file.next_leaf > WALLET_DEVICE_ROW.leaves() {
         return Err(format!(
-            "{} now names account {} device {}, not the account and device this key signs as; \
-             refusing to sign",
-            path.display(),
-            file.address,
-            file.device
+            "{} holds a leaf counter past its device tree; refusing to sign",
+            path.display()
         ));
     }
     let leaf = file.next_leaf.max(at_least);
@@ -323,6 +406,24 @@ fn reserve_leaf(
     Ok(leaf)
 }
 
+/// Record the handover leaf of the key's tree spent in the key file at
+/// `path`, before the handover is signed. It signs once: a second request
+/// is refused, whatever it would carry.
+fn reserve_handover_leaf(path: &std::path::Path, id: &KeyIdentity<'_>) -> Result<(), String> {
+    let _lock = KeyFileLock::acquire(path)?;
+    let mut file = KeyFile::read(path)?;
+    id.check(path, &file)?;
+    if file.handover_signed {
+        return Err(HANDOVER_SPENT.into());
+    }
+    file.handover_signed = true;
+    file.write_replacing(path)
+}
+
+/// The refusal of a second handover from one tree.
+const HANDOVER_SPENT: &str = "this device's handover leaf is spent: wait until the chain hands \
+     the device over, or list a fresh device with `bud wallet device add`";
+
 /// This type is exposed for holders of `SigningKey::Policy`, which carries it.
 ///
 /// One device of a policy account, ready to sign: its signer and the next
@@ -330,7 +431,6 @@ fn reserve_leaf(
 /// signatures.
 pub struct PolicyKey {
     address: Address,
-    device: crate::crypto::auth_policy::DeviceKey,
     /// Whether this device opened the account: it carries the opening keys
     /// on the account's first transaction (nonce 0).
     opener: bool,
@@ -345,6 +445,12 @@ pub struct PolicyKey {
 struct PolicyKeyState {
     signer: crate::crypto::auth_policy::PolicySigner,
     next_leaf: u32,
+    /// The device's hash key: the tree it signs with now.
+    device: crate::crypto::auth_policy::DeviceKey,
+    /// The seed-chain position of that tree's first leaf.
+    era_start: u64,
+    /// Whether the tree's handover leaf is spent.
+    handover_signed: bool,
 }
 
 impl PolicyKey {
@@ -361,18 +467,58 @@ impl PolicyKey {
             Some((path, nonce)) => (Some(path), nonce),
             None => (None, String::new()),
         };
+        let device = account.signer.device();
         Self {
             address: Address::from(account.address),
-            device: account.signer.keys().device,
             opener: account.is_opener(),
             device_index: account.device,
             device_nonce,
             state: std::sync::Mutex::new(PolicyKeyState {
+                era_start: device.era_start,
+                device,
                 signer: account.signer,
                 next_leaf,
+                handover_signed: false,
             }),
             key_file,
         }
+    }
+
+    /// The same key with the handover leaf of its tree already spent, as
+    /// its key file records.
+    #[must_use]
+    pub fn with_handover_signed(self, signed: bool) -> Self {
+        if let Ok(mut state) = self.state.lock() {
+            state.handover_signed = signed;
+        }
+        self
+    }
+
+    fn state(&self) -> Result<std::sync::MutexGuard<'_, PolicyKeyState>, String> {
+        self.state
+            .lock()
+            .map_err(|_| String::from("the signing key lock is poisoned"))
+    }
+
+    fn identity<'a>(&'a self, era_start: u64) -> KeyIdentity<'a> {
+        KeyIdentity {
+            address: &self.address,
+            device: self.device_index,
+            device_nonce: &self.device_nonce,
+            era_start,
+        }
+    }
+
+    /// The device number, which is also the device's tag.
+    #[must_use]
+    pub fn device_index(&self) -> u32 {
+        self.device_index
+    }
+
+    /// The key file this key records its leaves in, if any.
+    #[must_use]
+    pub fn key_file(&self) -> Option<&std::path::Path> {
+        self.key_file.as_deref()
     }
 
     /// The account address (Address V5).
@@ -381,10 +527,91 @@ impl PolicyKey {
         self.address
     }
 
-    /// The device's hash key.
+    /// The device's hash key: the tree it signs with now.
+    ///
+    /// # Panics
+    ///
+    /// Never: a poisoned lock still holds the key.
     #[must_use]
     pub fn device(&self) -> crate::crypto::auth_policy::DeviceKey {
-        self.device
+        match self.state.lock() {
+            Ok(state) => state.device,
+            Err(poisoned) => poisoned.into_inner().device,
+        }
+    }
+
+    /// The policy change that hands this device over to the next tree of its
+    /// seed chain, once the device has signed past
+    /// [`handover_from_leaf`] and its handover leaf is unspent. A wallet
+    /// sends it as the account's next transaction; the device signs it with
+    /// its handover leaf and needs no root key.
+    ///
+    /// # Errors
+    ///
+    /// A poisoned lock or a successor tree that cannot be derived.
+    pub fn handover_change(
+        &self,
+    ) -> Result<Option<crate::core::transaction::TransactionType>, String> {
+        use crate::account_abstraction::auth_policy::{AuthPolicyTx, PolicyChange};
+        let state = self.state()?;
+        if state.handover_signed || state.next_leaf < handover_from_leaf(state.device.row) {
+            return Ok(None);
+        }
+        let successor = state.signer.successor().map_err(|e| e.to_string())?;
+        Ok(Some(crate::core::transaction::TransactionType::AuthPolicy(
+            Box::new(AuthPolicyTx {
+                account: self.address,
+                opening: None,
+                change: PolicyChange::DeviceHandover {
+                    device_tag: self.device_index,
+                    successor_root: successor.root,
+                },
+                root_key: Vec::new(),
+                root_signature: Vec::new(),
+            }),
+        )))
+    }
+
+    /// The digest of the tree this device moves to on its handover, once
+    /// the handover is signed.
+    fn successor_digest(&self) -> Result<Option<[u8; 32]>, String> {
+        let state = self.state()?;
+        if !state.handover_signed {
+            return Ok(None);
+        }
+        Ok(Some(
+            state.signer.successor().map_err(|e| e.to_string())?.digest(),
+        ))
+    }
+
+    /// Move to the next tree of the seed chain once the chain lists it: the
+    /// key file first (its tree, a counter at zero, the opening named by
+    /// digest), then the signer.
+    fn advance_era(&self, opening: [u8; 32]) -> Result<(), String> {
+        let mut state = self.state()?;
+        let leaves = u64::from(state.device.row.leaves());
+        let next_era = state
+            .era_start
+            .checked_add(leaves)
+            .ok_or("the device's seed chain is exhausted")?;
+        if let Some(path) = &self.key_file {
+            let _lock = KeyFileLock::acquire(path)?;
+            let mut file = KeyFile::read(path)?;
+            self.identity(state.era_start).check(path, &file)?;
+            file.era_start = next_era;
+            file.next_leaf = 0;
+            file.handover_signed = false;
+            if file.opening_device.is_none() {
+                file.opening_device = Some(hex::encode(opening));
+            }
+            file.write_replacing(path)?;
+        }
+        state.signer.hand_over().map_err(|e| e.to_string())?;
+        state.device = state.signer.device();
+        state.era_start = next_era;
+        state.next_leaf = 0;
+        state.handover_signed = false;
+        Ok(())
     }
 
     /// Sign `tx` with the next leaf, after the key file has recorded it
@@ -395,31 +622,40 @@ impl PolicyKey {
     /// A key file that cannot be written, a spent tree, or a component that
     /// cannot sign.
     pub fn sign(&self, tx: &mut crate::core::transaction::Transaction) -> Result<(), String> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| String::from("the signing key lock is poisoned"))?;
-        // The last leaf is the device handover's: an ordinary transaction
-        // never spends it.
-        let limit = self.device.row.handover_leaf();
-        let leaf = match &self.key_file {
-            Some(path) => reserve_leaf(
-                path,
-                &self.address,
-                self.device_index,
-                &self.device_nonce,
-                state.next_leaf,
-                limit,
-            )?,
-            None if state.next_leaf < limit => state.next_leaf,
-            None => return Err(
-                "this device's hash key is spent: add a fresh device with `bud wallet device add`"
-                    .into(),
-            ),
+        let mut state = self.state()?;
+        let handover = self.is_own_handover(tx, &state)?;
+        let leaf = if handover {
+            // The handover leaf signs once, recorded before it signs.
+            if state.handover_signed {
+                return Err(HANDOVER_SPENT.into());
+            }
+            if let Some(path) = &self.key_file {
+                reserve_handover_leaf(path, &self.identity(state.era_start))?;
+            }
+            state.handover_signed = true;
+            state.device.row.handover_leaf()
+        } else {
+            // The last leaf is the device handover's: an ordinary
+            // transaction never spends it.
+            let limit = state.device.row.handover_leaf();
+            let leaf = match &self.key_file {
+                Some(path) => reserve_leaf_of(
+                    path,
+                    &self.identity(state.era_start),
+                    state.next_leaf,
+                    limit,
+                )?,
+                None if state.next_leaf < limit => state.next_leaf,
+                None => return Err(
+                    "this device's hash key is spent: add a fresh device with `bud wallet device add`"
+                        .into(),
+                ),
+            };
+            state.next_leaf = leaf
+                .checked_add(1)
+                .ok_or_else(|| String::from("leaf counter overflow"))?;
+            leaf
         };
-        state.next_leaf = leaf
-            .checked_add(1)
-            .ok_or_else(|| String::from("leaf counter overflow"))?;
         let mut rnd = [0u8; 32];
         {
             use rand::Rng;
@@ -437,6 +673,72 @@ impl PolicyKey {
             );
         }
         tx.sign_v10(&mut state.signer, leaf, opening, &rnd)
+    }
+
+    /// Sign `tx` in `SESSION` mode under the account's open session
+    /// `session_id`: Ed25519 and this device's hash key, no lattice
+    /// signature. The leaf is recorded before it signs, as in
+    /// [`Self::sign`]. The chain holds the session's budget, expiry and
+    /// classes; a transaction outside them is refused there.
+    ///
+    /// # Errors
+    ///
+    /// The account's first transaction (it opens the policy and needs a
+    /// `FULL` signature), a policy change (never in a session), a key file
+    /// that cannot be written, a spent tree, or a component that cannot sign.
+    pub fn sign_in_session(
+        &self,
+        tx: &mut crate::core::transaction::Transaction,
+        session_id: u32,
+    ) -> Result<(), String> {
+        if tx.nonce == 0 {
+            return Err("the account's first transaction opens its policy: sign it in full".into());
+        }
+        if crate::account_abstraction::auth_policy::session_class(&tx.tx_type).is_none() {
+            return Err("this transaction type is never carried by a session".into());
+        }
+        let mut state = self.state()?;
+        let limit = state.device.row.handover_leaf();
+        let leaf = match &self.key_file {
+            Some(path) => {
+                reserve_leaf_of(path, &self.identity(state.era_start), state.next_leaf, limit)?
+            }
+            None if state.next_leaf < limit => state.next_leaf,
+            None => return Err("this device's hash key is spent".into()),
+        };
+        state.next_leaf = leaf
+            .checked_add(1)
+            .ok_or_else(|| String::from("leaf counter overflow"))?;
+        tx.from = self.address;
+        tx.sign_v10_session(&mut state.signer, leaf, session_id)
+    }
+
+    /// Whether `tx` hands this device over. A handover of this device that
+    /// names another successor tree is refused: the leaf would sign it.
+    fn is_own_handover(
+        &self,
+        tx: &crate::core::transaction::Transaction,
+        state: &PolicyKeyState,
+    ) -> Result<bool, String> {
+        use crate::account_abstraction::auth_policy::PolicyChange;
+        let crate::core::transaction::TransactionType::AuthPolicy(change) = &tx.tx_type else {
+            return Ok(false);
+        };
+        let PolicyChange::DeviceHandover {
+            device_tag,
+            successor_root,
+        } = &change.change
+        else {
+            return Ok(false);
+        };
+        if *device_tag != self.device_index {
+            return Ok(false);
+        }
+        let successor = state.signer.successor().map_err(|e| e.to_string())?;
+        if successor.root != *successor_root {
+            return Err("the handover names a tree this device does not move to".into());
+        }
+        Ok(true)
     }
 }
 
@@ -598,11 +900,14 @@ impl SigningKey {
         let account = file
             .policy_account(entropy, file.next_leaf)
             .map_err(|e| e.to_string())?;
-        Ok(Self::Policy(Box::new(PolicyKey::new(
-            account,
-            file.next_leaf,
-            Some((key_file.to_path_buf(), file.device_nonce.clone())),
-        ))))
+        Ok(Self::Policy(Box::new(
+            PolicyKey::new(
+                account,
+                file.next_leaf,
+                Some((key_file.to_path_buf(), file.device_nonce.clone())),
+            )
+            .with_handover_signed(file.handover_signed),
+        )))
     }
 
     /// The sender address the key signs for.
@@ -610,6 +915,32 @@ impl SigningKey {
     pub fn address(&self) -> Address {
         match self {
             Self::Policy(key) => key.address(),
+        }
+    }
+
+    /// Sign `tx` as its sender under the account's open session
+    /// `session_id` ([`PolicyKey::sign_in_session`]).
+    ///
+    /// # Errors
+    ///
+    /// A zero chain id, another sender, or the policy signer's refusal.
+    pub fn sign_in_session(
+        &self,
+        tx: &mut crate::core::transaction::Transaction,
+        session_id: u32,
+    ) -> Result<(), String> {
+        if tx.chain_id == 0 {
+            return Err("refusing to sign transaction with chain_id 0".into());
+        }
+        if tx.from != self.address() {
+            return Err(format!(
+                "transaction sender {} does not match wallet address {}",
+                tx.from.to_hex(),
+                self.address().to_hex()
+            ));
+        }
+        match self {
+            Self::Policy(key) => key.sign_in_session(tx, session_id),
         }
     }
 
@@ -679,6 +1010,14 @@ pub struct KeyFile {
     /// The device the file moved away from, until the chain dropped it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub predecessor: Option<u32>,
+    /// The seed-chain position of the first leaf of the tree the device signs
+    /// with: zero until its first handover (`PolicyChange::DeviceHandover`).
+    #[serde(default)]
+    pub era_start: u64,
+    /// Whether the handover leaf of that tree is spent. Written before the
+    /// handover is signed; it signs once.
+    #[serde(default)]
+    pub handover_signed: bool,
 }
 
 impl KeyFile {
@@ -751,6 +1090,8 @@ impl KeyFile {
             successor: None,
             successor_nonce: None,
             predecessor: None,
+            era_start: 0,
+            handover_signed: false,
         }
         .named(entropy)
     }
@@ -801,7 +1142,17 @@ impl KeyFile {
                             self.device
                         ));
                     }
-                    merged.next_leaf = merged.next_leaf.max(current.next_leaf);
+                    // A tree further along the seed chain wins whole: the
+                    // older one's leaves are gone with it.
+                    if current.era_start > merged.era_start {
+                        merged.era_start = current.era_start;
+                        merged.next_leaf = current.next_leaf;
+                        merged.handover_signed = current.handover_signed;
+                        merged.opening_device.clone_from(&current.opening_device);
+                    } else if current.era_start == merged.era_start {
+                        merged.next_leaf = merged.next_leaf.max(current.next_leaf);
+                        merged.handover_signed |= current.handover_signed;
+                    }
                     merged.successor = current.successor;
                     merged.successor_nonce = current.successor_nonce;
                     merged.predecessor = current.predecessor;
@@ -871,8 +1222,13 @@ impl KeyFile {
         entropy: &[u8; 32],
         next_leaf: u32,
     ) -> Result<crate::crypto::key_derivation::PolicyAccount, WalletError> {
-        let account =
-            policy_account_from_entropy(entropy, self.device, &self.device_nonce()?, next_leaf)?;
+        let account = policy_account_in_era(
+            entropy,
+            self.device,
+            &self.device_nonce()?,
+            self.era_start,
+            next_leaf,
+        )?;
         Ok(match self.opening_device()? {
             Some(first) => account.joined(first),
             None => account,
@@ -1008,6 +1364,8 @@ impl KeyFile {
             successor: from.successor,
             successor_nonce: from.successor_nonce.clone(),
             predecessor: from.predecessor,
+            era_start: from.era_start,
+            handover_signed: from.handover_signed,
         }
         .named(entropy)
     }

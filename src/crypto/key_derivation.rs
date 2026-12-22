@@ -256,16 +256,38 @@ impl RootSecret {
         row: DeviceRow,
         next_leaf: u32,
     ) -> Result<PolicySigner, KdfError> {
+        self.policy_device_in_era(account, index, device, device_nonce, row, 0, next_leaf)
+    }
+
+    /// As [`Self::policy_device`], for the device tree that starts at
+    /// seed-chain position `era_start`: the tree a device signs with after
+    /// its handovers (`PolicyChange::DeviceHandover`).
+    ///
+    /// # Errors
+    ///
+    /// [`KdfError`] when a component cannot be derived.
+    #[allow(clippy::too_many_arguments)]
+    pub fn policy_device_in_era(
+        &self,
+        account: u32,
+        index: u32,
+        device: u32,
+        device_nonce: &[u8; 32],
+        row: DeviceRow,
+        era_start: u64,
+        next_leaf: u32,
+    ) -> Result<PolicySigner, KdfError> {
         let root_seed = self.seed_slh_dsa_256s(account, index);
         let root_public_key =
             pq::slh_dsa_public_key(SchemeId::SLH_DSA_SHAKE_256S, root_seed.as_slice())?;
         let lock = auth_policy::recovery_lock(&self.recovery_secret(account, index, 0));
-        Ok(PolicySigner::resume(
+        Ok(PolicySigner::resume_in_era(
             &self.seed_ed25519(account, index),
             &self.xi_mldsa87(account, index),
             *self.seed_budl_device(account, index, device, device_nonce),
             row,
             auth_policy::key_digest(&root_public_key),
+            era_start,
             next_leaf,
         )?
         .with_tag(device)
@@ -290,10 +312,40 @@ impl RootSecret {
         row: DeviceRow,
         next_leaf: u32,
     ) -> Result<PolicyAccount, KdfError> {
+        self.policy_account_in_era(account, index, device, device_nonce, row, 0, next_leaf)
+    }
+
+    /// As [`Self::policy_account`], the device signing with the tree that
+    /// starts at seed-chain position `era_start`. Past the first tree the
+    /// address no longer follows from this device's own key: the caller
+    /// names it with [`PolicyAccount::joined`] and the opening digest.
+    ///
+    /// # Errors
+    ///
+    /// [`KdfError`] when a component cannot be derived.
+    #[allow(clippy::too_many_arguments)]
+    pub fn policy_account_in_era(
+        &self,
+        account: u32,
+        index: u32,
+        device: u32,
+        device_nonce: &[u8; 32],
+        row: DeviceRow,
+        era_start: u64,
+        next_leaf: u32,
+    ) -> Result<PolicyAccount, KdfError> {
         let root_seed = self.seed_slh_dsa_256s(account, index);
         let root_public_key =
             pq::slh_dsa_public_key(SchemeId::SLH_DSA_SHAKE_256S, root_seed.as_slice())?;
-        let signer = self.policy_device(account, index, device, device_nonce, row, next_leaf)?;
+        let signer = self.policy_device_in_era(
+            account,
+            index,
+            device,
+            device_nonce,
+            row,
+            era_start,
+            next_leaf,
+        )?;
         let first_device = signer.keys().device.digest();
         let address = signer.address();
         Ok(PolicyAccount {

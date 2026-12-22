@@ -925,6 +925,13 @@ enum WalletAction {
         #[command(subcommand)]
         action: DeviceAction,
     },
+    /// Open, close or list the account's sessions: a bounded authority one
+    /// device signs with two legs (Ed25519 and its hash key) until its
+    /// budget is spent or it expires.
+    Session {
+        #[command(subcommand)]
+        action: SessionAction,
+    },
     /// Sign in with Budlum: re-seal the wallet in place so a device passkey
     /// unlocks it instead of a password. The passkey only unlocks the
     /// wallet; every transaction is still signed by the account policy. The
@@ -939,6 +946,49 @@ enum WalletAction {
         /// hex characters), as the platform authenticator returns it.
         #[arg(long, required = true)]
         prf_file: std::path::PathBuf,
+    },
+}
+
+/// The budget a session opens with unless `--budget-bud` names another, in
+/// whole BUD. A wallet's choice, not the protocol's: the budget is what a
+/// thief of the device files could spend.
+const DEFAULT_SESSION_BUDGET_BUD: u64 = 25;
+
+#[derive(Subcommand)]
+enum SessionAction {
+    /// Show the terms of a session and, with `--yes`, open it with a full
+    /// signature of this device.
+    Open {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// The value plus fees the session may spend, in whole BUD
+        /// (default 25).
+        #[arg(long)]
+        budget_bud: Option<u64>,
+        /// How many blocks the session lasts (default and limit: the
+        /// network's longest session, 24 hours).
+        #[arg(long)]
+        blocks: Option<u64>,
+        /// The classes it may carry: transfer, contract-call, bns, nft, data,
+        /// ai (default: transfer).
+        #[arg(long, value_delimiter = ',', default_value = "transfer")]
+        classes: Vec<String>,
+        /// Open it; without this the terms are only shown.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Close a session with a full signature of this device.
+    Close {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// The session's id (`bud wallet session show`).
+        #[arg(long, required = true)]
+        session_id: u32,
+    },
+    /// Print the account's open sessions.
+    Show {
+        #[arg(long, required = true)]
+        key_file: std::path::PathBuf,
     },
 }
 
@@ -1811,7 +1861,7 @@ enum TxAction {
         #[arg(long)]
         nonce: Option<u64>,
         /// A wallet key file. With it the transfer is signed under the
-        /// wallet's account policy (version 9: Ed25519, ML-DSA-87 and this
+        /// wallet's account policy (version 10: Ed25519, ML-DSA-87 and this
         /// device's hash signature key); without it the retired Ed25519 seed
         /// (`--priv-key-file`) signs.
         #[arg(long, conflicts_with = "priv_key_file")]
@@ -1819,6 +1869,11 @@ enum TxAction {
         /// A file holding the wallet password; else `BUD_WALLET_PASSWORD`.
         #[arg(long, requires = "key_file")]
         password_file: Option<std::path::PathBuf>,
+        /// Sign under the account's open session with this id
+        /// (`bud wallet session open`): Ed25519 and the device's hash key
+        /// only, inside the session's budget, expiry and classes.
+        #[arg(long, requires = "key_file")]
+        session: Option<u32>,
     },
     /// Submit a signed transaction bundle (`bud_sendTxBundle`).
     ///
@@ -4275,6 +4330,127 @@ fn auth_policy_state(rpc_url: &str, account: &str, tag: u32) -> Result<Option<(u
     Ok(Some((version, listed)))
 }
 
+/// The class bits of the names `bud wallet session open` takes.
+fn session_classes(names: &[String]) -> Result<u32, String> {
+    use budlum_core::account_abstraction::auth_policy::SessionClass;
+    let mut bits = 0u32;
+    for name in names {
+        let class = match name.trim() {
+            "transfer" => SessionClass::Transfer,
+            "contract-call" => SessionClass::ContractCall,
+            "bns" => SessionClass::Bns,
+            "nft" => SessionClass::Nft,
+            "data" => SessionClass::Data,
+            "ai" => SessionClass::Ai,
+            other => {
+                return Err(format!(
+                    "unknown session class {other:?}: transfer, contract-call, bns, nft, data, ai"
+                ))
+            }
+        };
+        bits |= class as u32;
+    }
+    if bits == 0 {
+        return Err("a session carries at least one class".into());
+    }
+    Ok(bits)
+}
+
+fn run_wallet_session(rpc_url: &str, action: &SessionAction) -> Result<(), String> {
+    use budlum_core::account_abstraction::auth_policy::{
+        session_max_blocks, AuthPolicyTx, PolicyChange,
+    };
+    let (signer, change) = match action {
+        SessionAction::Show { key_file } => {
+            let file = read_key_file(key_file)?;
+            let policy = auth_policy_of(rpc_url, &file.address)?;
+            let sessions = policy
+                .as_ref()
+                .and_then(|p| p.get("sessions").cloned())
+                .unwrap_or_else(|| serde_json::json!([]));
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&sessions).map_err(|e| e.to_string())?
+            );
+            return Ok(());
+        }
+        SessionAction::Close { signer, session_id } => (
+            signer,
+            PolicyChange::CloseSession {
+                session_id: *session_id,
+            },
+        ),
+        SessionAction::Open {
+            signer,
+            budget_bud,
+            blocks,
+            classes,
+            yes,
+        } => {
+            let chain_id = node_chain_id(rpc_url)?;
+            let longest = session_max_blocks(chain_id);
+            let blocks = blocks.unwrap_or(longest);
+            if blocks == 0 || blocks > longest {
+                return Err(format!(
+                    "a session lasts from 1 to {longest} blocks on this network"
+                ));
+            }
+            let latest = rpc_call(rpc_url, "bud_blockNumber", serde_json::json!([]))?;
+            let height = parse_rpc_u64(&latest, "bud_blockNumber")?;
+            let budget_bud = budget_bud.unwrap_or(DEFAULT_SESSION_BUDGET_BUD);
+            let budget = budget_bud
+                .checked_mul(10u64.pow(budlum_core::tokenomics::BUD_DECIMALS))
+                .ok_or("the budget is out of range")?;
+            let class_bits = session_classes(classes)?;
+            let file = read_key_file(&signer.key_file)?;
+            let expires_height = height
+                .checked_add(blocks)
+                .ok_or("the expiry height is out of range")?;
+            println!("Session terms for 0x{} (device {})", file.address, file.device);
+            println!(
+                "  budget:  {budget_bud} BUD (value plus fees){}",
+                if budget_bud == DEFAULT_SESSION_BUDGET_BUD {
+                    "  [default]"
+                } else {
+                    ""
+                }
+            );
+            println!("  expires: at height {expires_height} ({blocks} blocks from {height})");
+            println!("  classes: {}", classes.join(", "));
+            println!(
+                "  a thief of this device's key file could spend up to the budget until then"
+            );
+            if !yes {
+                println!("nothing sent: run again with --yes to open the session");
+                return Ok(());
+            }
+            (
+                signer,
+                PolicyChange::OpenSession {
+                    device_tag: file.device,
+                    expires_height,
+                    budget,
+                    classes: class_bits,
+                },
+            )
+        }
+    };
+    let key = open_wallet_file(&signer.key_file, signer.password_file.as_deref())?;
+    let policy_tx = AuthPolicyTx {
+        account: key.address(),
+        opening: None,
+        change,
+        root_key: Vec::new(),
+        root_signature: Vec::new(),
+    };
+    let tx = v5_template(
+        TransactionType::AuthPolicy(Box::new(policy_tx)),
+        0,
+        signer.fee,
+    );
+    send_v5(rpc_url, &key, tx, None)
+}
+
 fn run_wallet_device(rpc_url: &str, action: &DeviceAction) -> Result<(), String> {
     use budlum_core::account_abstraction::auth_policy::{
         AuthPolicyTx, DeviceRecord, PolicyChange, PolicyOpening,
@@ -4551,8 +4727,20 @@ fn send_v5(
 fn send_v5_hash(
     rpc_url: &str,
     key: &WalletKey,
+    tx: Transaction,
+    nonce: Option<u64>,
+) -> Result<String, String> {
+    send_v5_with(rpc_url, key, tx, nonce, None)
+}
+
+/// As [`send_v5_hash`], signed in `SESSION` mode under `session` when
+/// given.
+fn send_v5_with(
+    rpc_url: &str,
+    key: &WalletKey,
     mut tx: Transaction,
     nonce: Option<u64>,
+    session: Option<u32>,
 ) -> Result<String, String> {
     let from = key.address();
     // Checked before anything is signed, so a wallet transfer is valid on the
@@ -4582,7 +4770,45 @@ fn send_v5_hash(
     key.catch_up(&budlum_core::wallet::handover::ListedDevices::from_json(
         &policy,
     )?)?;
-    key.sign(&mut tx)?;
+    // Past leaf 900 of its tree the device hands itself over to the next
+    // tree of its seed chain, signed with its own handover leaf: no root key.
+    // It goes first, with the account's next nonce; an explicit nonce is the
+    // caller's to place and is left alone.
+    if nonce.is_none() {
+        if let Some(change) = key.handover_change()? {
+            let mut handover = Transaction::new_with_chain_id(
+                from,
+                Address::zero(),
+                0,
+                0,
+                tx.nonce,
+                Vec::new(),
+                chain_id,
+                change,
+            );
+            let fee = resolve_network_fee(rpc_url, None, Some(&handover))?;
+            handover.fee = fee;
+            handover.max_fee = fee;
+            key.sign(&mut handover)?;
+            println!(
+                "device handover (the device key is nearly spent): {}",
+                handover.hash
+            );
+            rpc_call(
+                rpc_url,
+                "bud_sendRawTransaction",
+                serde_json::json!([handover]),
+            )?;
+            tx.nonce = tx
+                .nonce
+                .checked_add(1)
+                .ok_or("the account nonce is exhausted")?;
+        }
+    }
+    match session {
+        Some(id) => key.sign_in_session(&mut tx, id)?,
+        None => key.sign(&mut tx)?,
+    }
     println!(
         "tx hash (signed, version {}): {}",
         tx.signature_version, tx.hash
@@ -6033,6 +6259,7 @@ fn main() {
                 nonce,
                 key_file: Some(key_file),
                 password_file,
+                session,
             } => open_wallet_file(key_file, password_file.as_deref()).and_then(|key| {
                 let draft = build_transfer(
                     Address::zero(),
@@ -6051,7 +6278,7 @@ fn main() {
                     0,
                     0,
                 );
-                send_v5(&cli.rpc_url, &key, tx, *nonce)
+                send_v5_with(&cli.rpc_url, &key, tx, *nonce, *session).map(|_| ())
             }),
             TxAction::Send {
                 to,
@@ -6061,6 +6288,7 @@ fn main() {
                 nonce,
                 key_file: None,
                 password_file: _,
+                session: _,
             } => run_tx_send(
                 &cli.rpc_url,
                 to,
@@ -6200,6 +6428,7 @@ fn main() {
                 println!("0x{}", file.address);
             }),
             WalletAction::Device { action } => run_wallet_device(&cli.rpc_url, action),
+            WalletAction::Session { action } => run_wallet_session(&cli.rpc_url, action),
             WalletAction::Passkey {
                 key_file,
                 password_file,

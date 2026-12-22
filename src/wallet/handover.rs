@@ -129,7 +129,9 @@ impl ListedDevices {
 }
 
 impl SigningKey {
-    /// Bring the key file up to the leaves the chain has seen from its device.
+    /// Bring the key file up to the leaves the chain has seen from its device,
+    /// and move it to the next tree of its seed chain once the chain carried
+    /// its handover.
     ///
     /// A key file restored from the 24 words or from a backup counts from an
     /// earlier leaf. Signing on from there would use one-time keys a second
@@ -145,8 +147,16 @@ impl SigningKey {
         if listed.devices.is_empty() {
             return Ok(());
         }
+        let current = key.device();
         let seen = match listed.devices.get(&key.device_index) {
-            Some(listed) if listed.digest == key.device.digest() => listed.next_leaf,
+            Some(listed) if listed.digest == current.digest() => listed.next_leaf,
+            Some(listed) if Some(listed.digest) == key.successor_digest()? => {
+                // The handover landed. Past the first tree the address is named
+                // by the opening device's digest: in the first tree of the
+                // device that opened the account, that is this tree.
+                key.advance_era(current.digest())?;
+                return self.catch_up_leaves(listed.next_leaf);
+            }
             Some(_) => {
                 return Err(format!(
                     "the chain lists device {} of this account with another hash key: the key \
@@ -163,23 +173,43 @@ impl SigningKey {
                 ))
             }
         };
-        let mut state = key
-            .state
-            .lock()
-            .map_err(|_| String::from("the signing key lock is poisoned"))?;
+        self.catch_up_leaves(seen)
+    }
+
+    /// Move the leaf counter above `seen`, the chain's counter of this
+    /// device's current tree.
+    fn catch_up_leaves(&self, seen: u32) -> Result<(), String> {
+        let Self::Policy(key) = self;
+        let mut state = key.state()?;
         let Some(path) = &key.key_file else {
             state.next_leaf = state.next_leaf.max(seen);
             return Ok(());
         };
         let _lock = super::KeyFileLock::acquire(path)?;
         let mut file = KeyFile::read(path)?;
-        if file.device != key.device_index || seen <= file.next_leaf {
+        if file.device != key.device_index
+            || file.era_start != state.era_start
+            || seen <= file.next_leaf
+        {
             return Ok(());
         }
         file.next_leaf = seen.saturating_add(UNSEEN_LEAVES);
         file.write_replacing(path)?;
         state.next_leaf = file.next_leaf;
         Ok(())
+    }
+}
+
+impl SigningKey {
+    /// The device handover this key asks for next, as
+    /// [`super::PolicyKey::handover_change`] gives it.
+    ///
+    /// # Errors
+    ///
+    /// As [`super::PolicyKey::handover_change`].
+    pub fn handover_change(&self) -> Result<Option<TransactionType>, String> {
+        let Self::Policy(key) = self;
+        key.handover_change()
     }
 }
 
@@ -239,7 +269,7 @@ impl ServiceKey {
 
     fn device(&self) -> (u32, DeviceKey) {
         let SigningKey::Policy(key) = &self.key;
-        (key.device_index, key.device)
+        (key.device_index, key.device())
     }
 
     /// The key file, which has to name the device this key signs as.
@@ -686,6 +716,171 @@ mod tests {
         };
         let error = key.handover(&listed, CHAIN).expect_err("refused");
         assert!(error.contains("old copy"), "{error}");
+    }
+
+    fn open_key(path: &Path, password: &Path) -> SigningKey {
+        super::super::open_key_file(path, Some(password)).expect("opens")
+    }
+
+    fn transfer(key: &SigningKey, nonce: u64) -> Transaction {
+        let mut tx = Transaction::new_with_chain_id(
+            key.address(),
+            Address::from([0x77; 32]),
+            1,
+            1,
+            nonce,
+            Vec::new(),
+            CHAIN,
+            TransactionType::Transfer,
+        );
+        key.sign(&mut tx).expect("signs");
+        tx
+    }
+
+    /// The leaf counter is on disk before the signature leaves the key.
+    #[test]
+    fn counter_persisted_before_signature_release() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (path, password) = key_file(dir.path(), 0);
+        let key = open_key(&path, &password);
+        for expected in 0..3 {
+            let tx = transfer(&key, u64::from(expected));
+            assert_eq!(leaf_of(&tx), expected);
+            assert_eq!(
+                KeyFile::read(&path).expect("reads").next_leaf,
+                expected + 1,
+                "the file counts the leaf the released signature used"
+            );
+        }
+    }
+
+    /// A crash after the counter is written and before the signature exists
+    /// burns that leaf: the next signature never uses it.
+    #[test]
+    fn crash_between_persist_and_sign_burns_leaf() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (path, password) = key_file(dir.path(), 0);
+        let file = KeyFile::read(&path).expect("reads");
+        let address = Address::from_hex(&file.address).expect("address");
+        // The reservation of a signature that never came out.
+        let burned = super::super::reserve_leaf(&path, &address, 0, &file.device_nonce, 0, 1023)
+            .expect("reserves");
+        assert_eq!(burned, 0);
+        let key = open_key(&path, &password);
+        assert_eq!(leaf_of(&transfer(&key, 0)), 1, "leaf 0 stays burned");
+    }
+
+    /// On start a key signs above both its own counter and the chain's.
+    #[test]
+    fn startup_takes_max_of_local_and_chain() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (path, password) = key_file(dir.path(), 7);
+        let key = open_key(&path, &password);
+        let SigningKey::Policy(policy) = &key;
+        let digest = policy.device().digest();
+        let chain_at = |next_leaf| ListedDevices {
+            version: 1,
+            devices: BTreeMap::from([(0, ListedDevice { digest, next_leaf })]),
+        };
+        // The chain is behind the file: the file's counter stands.
+        key.catch_up(&chain_at(2)).expect("level");
+        assert_eq!(leaf_of(&transfer(&key, 0)), 7);
+        // The chain is ahead: the key signs above it.
+        key.catch_up(&chain_at(40)).expect("catches up");
+        let leaf = leaf_of(&transfer(&key, 1));
+        assert!(leaf >= 40, "{leaf}");
+        assert_eq!(KeyFile::read(&path).expect("reads").next_leaf, leaf + 1);
+    }
+
+    /// A counter that does not read, or reads past the tree, signs nothing.
+    #[test]
+    fn corrupt_counter_refuses_to_sign() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (path, password) = key_file(dir.path(), 0);
+        let key = open_key(&path, &password);
+
+        let mut file = KeyFile::read(&path).expect("reads");
+        file.next_leaf = super::super::WALLET_DEVICE_ROW.leaves() + 5;
+        file.write_replacing(&path).expect("writes");
+        let mut tx = Transaction::new_with_chain_id(
+            key.address(),
+            Address::from([0x77; 32]),
+            1,
+            1,
+            0,
+            Vec::new(),
+            CHAIN,
+            TransactionType::Transfer,
+        );
+        assert!(key.sign(&mut tx).is_err(), "a counter past the tree");
+        assert!(tx.signature.is_none());
+
+        std::fs::write(&path, b"{ not a key file").expect("writes");
+        assert!(key.sign(&mut tx).is_err(), "a counter that does not read");
+        assert!(tx.signature.is_none());
+    }
+
+    /// Past leaf 900 a device asks for its own handover, signs it with its
+    /// handover leaf alone (no root key), and once the chain carries it signs
+    /// on from the first leaf of its next tree, under the same address.
+    #[test]
+    fn a_device_hands_itself_over_past_leaf_900() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let from = super::super::handover_from_leaf(super::super::WALLET_DEVICE_ROW);
+        assert_eq!(from, 900);
+        let (path, password) = key_file(dir.path(), from - 1);
+        let key = open_key(&path, &password);
+        let address = key.address();
+        let mut hub = Hub::new();
+        let carry = |hub: &mut Hub, tx: &Transaction| hub.carry(tx);
+
+        assert!(key.handover_change().expect("asks").is_none(), "below 900");
+        let first = transfer(&key, hub.1);
+        carry(&mut hub, &first);
+        let change = key
+            .handover_change()
+            .expect("asks")
+            .expect("from leaf 900 on");
+        let mut handover = Transaction::new_with_chain_id(
+            address,
+            Address::zero(),
+            0,
+            1,
+            hub.1,
+            Vec::new(),
+            CHAIN,
+            change.clone(),
+        );
+        key.sign(&mut handover).expect("signs");
+        assert_eq!(
+            leaf_of(&handover),
+            super::super::WALLET_DEVICE_ROW.handover_leaf()
+        );
+        assert!(KeyFile::read(&path).expect("reads").handover_signed);
+        // The handover leaf signs once.
+        let mut again = handover.clone();
+        again.fee = 2;
+        assert!(key.sign(&mut again).is_err());
+        assert!(key.handover_change().expect("asks").is_none());
+        carry(&mut hub, &handover);
+
+        key.catch_up(&ListedDevices::of(hub.0.policy(&address)))
+            .expect("moves to the next tree");
+        let file = KeyFile::read(&path).expect("reads");
+        assert_eq!(
+            file.era_start,
+            u64::from(super::super::WALLET_DEVICE_ROW.leaves())
+        );
+        assert_eq!((file.next_leaf, file.handover_signed), (0, false));
+        let next = transfer(&key, hub.1);
+        assert_eq!(leaf_of(&next), 0);
+        carry(&mut hub, &next);
+
+        // The file opens again on the new tree and names the same account.
+        let reopened = open_key(&path, &password);
+        assert_eq!(reopened.address(), address);
+        let last = transfer(&reopened, hub.1);
+        carry(&mut hub, &last);
     }
 
     #[test]
