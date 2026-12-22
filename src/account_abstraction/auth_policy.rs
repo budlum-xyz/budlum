@@ -743,6 +743,24 @@ impl AuthPolicyRegistry {
         self.policies.get(account)
     }
 
+    /// What the registry says about `account` once a waiting transaction with
+    /// the opening `opening` has run: the policy it opens, and nothing else.
+    ///
+    /// # Errors
+    ///
+    /// Bytes that are no opening, and [`AuthPolicyError::OpeningMismatch`]
+    /// when the opening does not derive the account.
+    pub(crate) fn opened_by(account: &Address, opening: &[u8]) -> Result<Self, AuthPolicyError> {
+        let opening = policy_keys::PolicyOpening::decode(opening)?;
+        if Address::from(opening.address()) != *account {
+            return Err(AuthPolicyError::OpeningMismatch);
+        }
+        Ok(Self {
+            policies: BTreeMap::from([(*account, AccountPolicy::of_opening(&opening))]),
+            recovery_commits: BTreeMap::new(),
+        })
+    }
+
     /// The recovery commitment `commitment` and its height.
     #[must_use]
     pub fn recovery_commit(&self, commitment: &[u8; 32]) -> Option<u64> {
@@ -1525,15 +1543,28 @@ mod tests {
     }
 
     fn signed(account: Address, change: PolicyChange, version: u64) -> AuthPolicyTx {
+        signed_by(&ROOT_SEED, account, change, version)
+    }
+
+    fn signed_by(
+        root_seed: &[u8],
+        account: Address,
+        change: PolicyChange,
+        version: u64,
+    ) -> AuthPolicyTx {
         let mut tx = AuthPolicyTx {
             account,
             opening: None,
             change,
-            root_key: root_key(),
+            root_key: crate::crypto::pq::slh_dsa_public_key(
+                SchemeId::SLH_DSA_SHAKE_256S,
+                root_seed,
+            )
+            .unwrap(),
             root_signature: Vec::new(),
         };
         tx.root_signature =
-            policy_keys::sign_root(&ROOT_SEED, &tx.change_digest(DEVNET, version)).unwrap();
+            policy_keys::sign_root(root_seed, &tx.change_digest(DEVNET, version)).unwrap();
         tx
     }
 
@@ -1919,8 +1950,10 @@ mod tests {
         let from = Address::from(opener.address());
         let tx = full_tx(&mut opener, true, TransactionType::Transfer, 1, 0);
         run(&mut reg, &genesis(), &tx, &from, 1).unwrap();
+        // The words give the account's root key.
+        let root_seed = root.seed_slh_dsa_256s(0, 0);
+        let signed = |change, version| signed_by(root_seed.as_slice(), from, change, version);
         let add = signed(
-            from,
             PolicyChange::AddDevice {
                 tag: 1,
                 device: DeviceRecord::of(&restored.device()),
@@ -1940,7 +1973,7 @@ mod tests {
         reg.apply(
             &genesis(),
             &ctx,
-            &signed(from, PolicyChange::RemoveDevice { tag: 0 }, 1),
+            &signed(PolicyChange::RemoveDevice { tag: 0 }, 1),
         )
         .unwrap();
         let mut restored = restored.with_tag(1).with_first_device(0, first_key);
@@ -1951,7 +1984,7 @@ mod tests {
             reg.apply(
                 &genesis(),
                 &ctx,
-                &signed(from, PolicyChange::RemoveDevice { tag: 1 }, 2)
+                &signed(PolicyChange::RemoveDevice { tag: 1 }, 2)
             ),
             Err(AuthPolicyError::LastDevice)
         );

@@ -6544,11 +6544,18 @@ impl Blockchain {
         }
 
         let (expected_nonce, spendable_balance) = self.projected_sender_state(tx);
+        let next = self.state.get_nonce(&tx.from);
+        let first = (tx.nonce > next)
+            .then(|| self.mempool.sender_transaction(&tx.from, next))
+            .flatten();
         self.state.validate_transaction_with_context(
             tx,
             expected_nonce,
             spendable_balance,
-            crate::core::account::TxAuthority::Inline,
+            first.map_or(
+                crate::core::account::TxAuthority::Inline,
+                crate::core::account::TxAuthority::InlineBehind,
+            ),
         )?;
         crate::network::proto_conversions::check_wire_form(tx)
     }
@@ -7289,8 +7296,11 @@ impl Blockchain {
             if !tx.verify_in(&self.state.scheme_registry) {
                 return Err(ObjectRefusal::BadWitness);
             }
-            TxAuthority::Inline
+            node.waiting(&tx.from, self.state.get_nonce(&tx.from))
+                .filter(|first| first.nonce < tx.nonce)
+                .map_or(TxAuthority::Inline, TxAuthority::InlineBehind)
         };
+        let claimed = matches!(authority, TxAuthority::ClaimChecked);
         if tx.chain_id != self.chain_id {
             return Err(ObjectRefusal::Transaction(format!(
                 "Invalid Chain ID: expected {}, got {}",
@@ -7320,12 +7330,12 @@ impl Blockchain {
         crate::settlement::domains::check_ingest_garden_domain_reservation(&tx)
             .map_err(ObjectRefusal::Transaction)?;
         let registry = &self.state.scheme_registry;
-        match (self.agg_node.as_mut(), authority) {
-            (Some(node), TxAuthority::ClaimChecked) => {
+        match self.agg_node.as_mut() {
+            Some(node) if claimed => {
                 node.admit_with_auth(envelope, tx, auth_program_hash, registry)
             }
-            (Some(node), TxAuthority::Inline) => node.admit_inline(envelope, tx, registry),
-            (None, _) => Err(ObjectRefusal::NoAggregator),
+            Some(node) => node.admit_inline(envelope, tx, registry),
+            None => Err(ObjectRefusal::NoAggregator),
         }
     }
 

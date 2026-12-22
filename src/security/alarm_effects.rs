@@ -169,15 +169,6 @@ pub fn apply_to_state(state: &mut AccountState) -> AlarmEffectReport {
             alarm.level() >= AlarmLevel::Isolate,
         )
     };
-    for scheme in opened {
-        if state.scheme_registry.scheme_status(scheme) == Some(SchemeStatus::Reserved)
-            && state
-                .scheme_transition_from_alarm(scheme, SchemeStatus::Active)
-                .is_ok()
-        {
-            report.schemes_activated.push(scheme);
-        }
-    }
     for scheme in schemes {
         let mut moved = false;
         while let Some(status) = state.scheme_registry.scheme_status(scheme) {
@@ -194,6 +185,17 @@ pub fn apply_to_state(state: &mut AccountState) -> AlarmEffectReport {
         }
         if moved {
             report.schemes_disabled.push(scheme);
+        }
+    }
+    // The spare opens behind the break: the registry takes this activation
+    // only once a row it replaces is closed.
+    for scheme in opened {
+        if state.scheme_registry.scheme_status(scheme) == Some(SchemeStatus::Reserved)
+            && state
+                .scheme_transition_from_alarm(scheme, SchemeStatus::Active)
+                .is_ok()
+        {
+            report.schemes_activated.push(scheme);
         }
     }
     if isolate {

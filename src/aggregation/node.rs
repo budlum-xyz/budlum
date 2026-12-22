@@ -218,6 +218,13 @@ impl AggNode {
         self.transactions.contains_key(tx_hash)
     }
 
+    /// The pending transaction of `sender` with the nonce `nonce`.
+    #[must_use]
+    pub fn waiting(&self, sender: &Address, nonce: u64) -> Option<&Transaction> {
+        self.transactions
+            .get(self.by_sender.get(sender)?.get(&nonce)?)
+    }
+
     /// What the pending transactions of `sender` add to its account, seen
     /// from the nonce `next` of the state: the nonce after the unbroken run
     /// of pending transactions that starts there, and what that run spends.
@@ -226,13 +233,7 @@ impl AggNode {
     pub fn projected(&self, sender: &Address, next: u64) -> (u64, u64) {
         let mut nonce = next;
         let mut spent = 0u64;
-        let Some(pending) = self.by_sender.get(sender) else {
-            return (nonce, spent);
-        };
-        while let Some(tx) = pending
-            .get(&nonce)
-            .and_then(|hash| self.transactions.get(hash))
-        {
+        while let Some(tx) = self.waiting(sender, nonce) {
             spent = spent.saturating_add(tx.amount).saturating_add(tx.fee);
             nonce = nonce.saturating_add(1);
         }

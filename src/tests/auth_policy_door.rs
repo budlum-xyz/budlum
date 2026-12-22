@@ -364,3 +364,49 @@ fn a_restored_wallet_lists_a_new_device_with_the_root_key_alone() {
         .contains("not listed"));
     admit_and_apply(&mut state, &transfer(&mut restored, to, 3, 1, false)).unwrap();
 }
+
+/// A new account sends twice before its first transaction is in a block. The
+/// pool counted the nonce and the balance behind the first one and asked the
+/// state for the policy, which had none yet: it refused the second one, and the
+/// precheck, which runs the first one before it, had called it good.
+#[test]
+fn a_new_account_queues_behind_the_transaction_that_opens_it() {
+    use crate::chain::blockchain::Blockchain;
+    use crate::chain::genesis::GenesisConfig;
+    use crate::consensus::pow::PoWEngine;
+    let root = RootSecret::derive(&[0x54; 32], "").unwrap();
+    let mut first = device(&root, 0);
+    let mut stranger = device(&root, 1);
+    let account = Address::from(first.address);
+    let to = Address::from([9u8; 32]);
+    let genesis = GenesisConfig::new(DEFAULT_CHAIN_ID).with_allocation(account, 100 * FEE);
+    let mut node = Blockchain::new_with_genesis(
+        std::sync::Arc::new(PoWEngine::new(0)),
+        None,
+        DEFAULT_CHAIN_ID,
+        None,
+        Some(genesis),
+    );
+    let opens = transfer(&mut first, to, 0, 0, true);
+    let second = transfer(&mut first, to, 1, 1, false);
+    let third = transfer(&mut first, to, 2, 2, false);
+
+    // Nothing opens the account yet.
+    assert!(node.add_transaction(second.clone()).is_err());
+    node.add_transaction(opens).unwrap();
+    assert_eq!(node.tx_precheck(&second)["accepted"], true);
+    node.add_transaction(second).unwrap();
+    // The policy the first one opens is the one that is asked.
+    let unlisted = transfer(&mut stranger, to, 2, 0, false);
+    let refusal = node.add_transaction(unlisted).unwrap_err();
+    assert!(refusal.contains("not listed"), "{refusal}");
+    let again = transfer(&mut device(&root, 0), to, 2, 3, true);
+    let refusal = node.add_transaction(again).unwrap_err();
+    assert!(refusal.contains("already has a policy"), "{refusal}");
+    node.add_transaction(third).unwrap();
+
+    let block = node.produce_block(Address::from([7; 32])).expect("block");
+    assert_eq!(block.transactions.len(), 3);
+    assert_eq!(node.state.get_nonce(&account), 3);
+    assert_eq!(node.state.get_balance(&to), 30);
+}

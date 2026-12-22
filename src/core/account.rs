@@ -1065,16 +1065,42 @@ pub(crate) fn enforce_classical_message_intake(
 }
 
 /// Who vouches for the sender of a transaction that is being validated.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TxAuthority {
+#[derive(Debug, Clone, Copy)]
+pub enum TxAuthority<'a> {
     /// The transaction carries its own witness; it is verified here.
     Inline,
+    /// As `Inline`, behind the sender's next transaction, which waits in a
+    /// pool. When that one opens the account's policy, the witness is checked
+    /// against the policy it opens.
+    InlineBehind(&'a Transaction),
     /// The claim that stands for the witness was checked by the caller: the
     /// claim frame of the block, or the object behind the claim.
     ClaimChecked,
 }
 
 impl AccountState {
+    /// The policies a transaction of `sender` meets behind `first`, its next
+    /// transaction, when that one opens the account; `None` when the state
+    /// already says what the policy is.
+    fn policies_behind(
+        &self,
+        sender: &Address,
+        first: &Transaction,
+    ) -> Option<crate::account_abstraction::auth_policy::AuthPolicyRegistry> {
+        if self.auth_policies.policy(sender).is_some()
+            || first.from != *sender
+            || first.nonce != self.get_nonce(sender)
+            || first.signature_version != crate::core::transaction::SIGNATURE_VERSION_V10
+        {
+            return None;
+        }
+        crate::account_abstraction::auth_policy::AuthPolicyRegistry::opened_by(
+            sender,
+            &first.signer_public_key,
+        )
+        .ok()
+    }
+
     /// Whether the quantum alarm stands at `Restrict` or above: sessions are
     /// suspended and every account transaction needs a full signature.
     #[must_use]
@@ -2740,13 +2766,14 @@ impl AccountState {
     /// any other zero-address transaction fails here.
     ///
     /// `authority` says who vouches for the sender: the witness the
-    /// transaction carries, or a claim frame the caller already checked.
+    /// transaction carries, alone or behind one that waits, or a claim frame
+    /// the caller already checked.
     pub fn validate_transaction_with_context(
         &self,
         tx: &Transaction,
         expected_nonce: u64,
         spendable_balance: u64,
-        authority: TxAuthority,
+        authority: TxAuthority<'_>,
     ) -> Result<(), String> {
         if tx.from == Address::zero() {
             if tx.verify_in(&self.scheme_registry) {
@@ -2835,7 +2862,7 @@ impl AccountState {
                     return Err("claimed transaction carries a witness or a wrong id".into());
                 }
             }
-            TxAuthority::Inline => {
+            TxAuthority::Inline | TxAuthority::InlineBehind(_) => {
                 if self.auth_program_hash(&tx.from).is_some() {
                     return Err("Program account requires an aggregated authorization claim".into());
                 }
@@ -2845,8 +2872,12 @@ impl AccountState {
                 // A V10 witness is complete only against the sender's policy
                 // in state: every live leg, the device leaves, the session.
                 if tx.signature_version == crate::core::transaction::SIGNATURE_VERSION_V10 {
+                    let opened = match authority {
+                        TxAuthority::InlineBehind(first) => self.policies_behind(&tx.from, first),
+                        _ => None,
+                    };
                     tx.check_policy(
-                        &self.auth_policies,
+                        opened.as_ref().unwrap_or(&self.auth_policies),
                         &self.scheme_registry,
                         self.current_block_height,
                         self.quantum_alarm_restricts(),
@@ -6550,16 +6581,14 @@ impl AccountState {
         }
     }
 
-    /// The body digest of the state root: every committed field, with the
-    /// global header summary written as zeros. See
-    /// [`Self::root_from_opening`].
-    /// Retire a scheme one rung because the quantum canary alarm accepted a
-    /// proof in this block. The alarm never activates.
+    /// Move a scheme one rung because the quantum canary alarm accepted a
+    /// proof in this block. The alarm retires; the one row it opens is the LMS
+    /// device spare, once a BUDL-2 device row is closed.
     ///
     /// # Errors
     ///
     /// [`crate::crypto::scheme::SchemeError`] when the step is not one rung
-    /// forward or would activate.
+    /// forward or would activate another row.
     pub fn scheme_transition_from_alarm(
         &mut self,
         id: crate::crypto::scheme::SchemeId,
@@ -6843,6 +6872,9 @@ impl AccountState {
         }
     }
 
+    /// The body digest of the state root: every committed field, with the
+    /// global header summary written as zeros. See
+    /// [`Self::root_from_opening`].
     pub fn state_root_body(&mut self) -> [u8; 32] {
         let accounts_root_bytes = self.consensus_accounts_root();
         Self::body_from_roots(&accounts_root_bytes, &self.module_tree_root())

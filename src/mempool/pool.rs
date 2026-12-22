@@ -1103,6 +1103,13 @@ impl Mempool {
         self.transactions.get(hash).map(|p| &p.tx)
     }
 
+    /// The transaction of `sender` with the nonce `nonce`, when it is held.
+    #[must_use]
+    pub fn sender_transaction(&self, sender: &Address, nonce: u64) -> Option<&Transaction> {
+        let hash = self.by_sender.get(sender)?.get(&nonce)?;
+        self.transactions.get(hash).map(|pending| &pending.tx)
+    }
+
     #[must_use]
     pub fn sender_transactions(&self, sender: &Address) -> Vec<Transaction> {
         self.by_sender
