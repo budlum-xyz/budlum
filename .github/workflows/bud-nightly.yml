@@ -67,12 +67,12 @@ jobs:
   bud-rehearsal-large:
     name: B.U.D. large round trips on a running chain (64 MiB + 1, 4 GiB sealed)
     runs-on: ubuntu-24.04
-    # The native rehearsal with its storage steps (about two hours on debug
-    # binaries, less on release), then 4 GiB written, coded, delivered to
-    # every holder and read back. The 4 GiB put and get are about 55,000
-    # calls through one door, which takes 600 a minute from one address:
-    # at least an hour and a half on their own. The rehearsal step stops
-    # first, so the steps after it still keep what it left.
+    # The native rehearsal with its storage steps, then 4 GiB written, coded,
+    # delivered to every holder and read back. The 4 GiB put and get are about
+    # 55,000 calls through one door, which takes 600 a minute from one
+    # address: at least an hour and a half on their own. The rehearsal step
+    # stops first, so the steps after it still keep what it left. The ceremony
+    # keys come from the cache or are made in their own step.
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -92,12 +92,31 @@ jobs:
           set -euo pipefail
           cargo build --release --locked --bin budlum-core --bin bud --bin budlum-faucet --bin budlum-indexer --bin budlum-gateway --bin budlum-light
           cargo build --release --locked --manifest-path xtask/tools/Cargo.toml
-      - name: Native rehearsal with the large round trips
-        timeout-minutes: 320
+      - name: Prepared ceremony keys
+        id: keys
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/budlum-ceremony-keys
+          key: ceremony-keys-${{ hashFiles('crates/budl/src/**', 'src/consensus/ldf/params.rs', 'src/consensus/ldf/sig.rs', 'src/consensus/ldf/leaf_rows.rs', 'src/consensus/ldf/work_key.rs', 'src/crypto/key_file.rs', 'src/crypto/primitives.rs', 'src/chain/genesis_ceremony.rs', 'src/domain/quorum_keys.rs', 'xtask/tools/src/testnet_rehearsal_keys.rs') }}
+      - name: Make the ceremony keys that are missing
         run: |
           set -euo pipefail
           ./xtask/tools/target/release/budlum-tools testnet-rehearsal \
-            --local --large --bin-dir target/release --report target/testnet-large-rehearsal.md
+            --prepare /tmp/budlum-ceremony-keys --bin-dir target/release
+      # Saved before the scenarios: a red scenario must not cost the next run
+      # the keys.
+      - name: Keep the ceremony keys for the next run
+        if: steps.keys.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/budlum-ceremony-keys
+          key: ${{ steps.keys.outputs.cache-primary-key }}
+      - name: Native rehearsal with the large round trips
+        timeout-minutes: 240
+        run: |
+          set -euo pipefail
+          ./xtask/tools/target/release/budlum-tools testnet-rehearsal \
+            --local --large --bin-dir target/release --ceremony /tmp/budlum-ceremony-keys --report target/testnet-large-rehearsal.md
       - name: Keep the large rehearsal report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
