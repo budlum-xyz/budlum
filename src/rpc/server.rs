@@ -2930,6 +2930,7 @@ impl BudlumApiServer for RpcServer {
             })
             .collect();
         Ok(serde_json::json!({
+            "format": "V5",
             "version": policy.version,
             "classical": hex::encode(policy.classical),
             "c_scheme": policy.c_scheme,
@@ -3635,6 +3636,15 @@ impl BudlumApiServer for RpcServer {
             .await
             .map_err(|e| ErrorObjectOwned::owned(-32004, e, None::<()>))?;
         serde_json::to_value(proof)
+            .map_err(|e| ErrorObjectOwned::owned(-32603, e.to_string(), None::<()>))
+    }
+
+    async fn get_lane_status(&self) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let status =
+            self.chain.get_lane_status().await.ok_or_else(|| {
+                ErrorObjectOwned::owned(-32603, "chain actor dropped", None::<()>)
+            })?;
+        serde_json::to_value(status)
             .map_err(|e| ErrorObjectOwned::owned(-32603, e.to_string(), None::<()>))
     }
 

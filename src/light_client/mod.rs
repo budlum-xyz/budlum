@@ -32,6 +32,8 @@
 pub mod export_profile;
 /// Checkpoint proofs and trust anchors for clients that run no node.
 pub mod ldf_proof;
+/// Succession proofs (one-lane mode) for clients that run no node.
+pub mod succession;
 
 use std::collections::BTreeMap;
 use std::fmt;

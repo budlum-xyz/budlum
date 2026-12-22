@@ -119,6 +119,20 @@ pub enum LaneState {
     Returning,
 }
 
+impl LaneState {
+    /// The wire name of the state.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Healthy => "healthy",
+            Self::Silent => "silent",
+            Self::Leaking => "leaking",
+            Self::Dead => "dead",
+            Self::Returning => "returning",
+        }
+    }
+}
+
 /// One lane's signature set over a checkpoint: what an anchor carries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HalfCertificate {

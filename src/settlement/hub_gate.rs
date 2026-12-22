@@ -61,6 +61,74 @@ pub fn grade_at(state: &AccountState, height: u64) -> FinalityGrade {
         .map_or(FinalityGrade::Dual, |record| record.grade)
 }
 
+/// What `bud_getLaneStatus` reports: the grade of the newest final height,
+/// each lane's state, one-lane mode, whether both lanes share a hash family
+/// and the heir ledger position the chain has replayed.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LaneStatusView {
+    /// The newest LDF-final hub height.
+    pub final_height: u64,
+    /// Its grade (`succession` below `dual`).
+    pub grade: &'static str,
+    /// Lane A's state.
+    pub lane_a: &'static str,
+    /// Lane B's state.
+    pub lane_b: &'static str,
+    /// Whether the chain runs on one lane.
+    pub one_lane_mode: bool,
+    /// Whether both lanes sign with one hash family now.
+    pub lane_family_shared: bool,
+    /// Heir ledger entries replayed.
+    pub heir_cursor_count: u64,
+    /// The digest chain over them, hex.
+    pub heir_cursor_acc: String,
+    /// Succession certificates issued.
+    pub successions: usize,
+    /// Return certificates issued.
+    pub returns: usize,
+    /// The account policy format transactions open (`V5`).
+    pub policy_format: &'static str,
+    /// Whether session transactions are admitted (an alarm at `Restrict`
+    /// or above suspends them).
+    pub sessions_allowed: bool,
+    /// Whether the stamp is closed by an alarm (only full and session
+    /// witnesses are admitted).
+    pub stamp_closed: bool,
+}
+
+/// The lane status at chain height `height` of `chain_id`.
+#[must_use]
+pub fn lane_status(state: &AccountState, chain_id: u64, height: u64) -> LaneStatusView {
+    use crate::consensus::ldf::sig::Lane;
+    let ldf = &state.settlement.ldf;
+    let succession = &ldf.succession;
+    let params = crate::consensus::ldf::params::LdfParams::for_chain(chain_id);
+    let final_height = succession
+        .successions
+        .iter()
+        .map(|s| s.height)
+        .max()
+        .unwrap_or(0)
+        .max(ldf.final_height);
+    LaneStatusView {
+        final_height,
+        grade: grade_at(state, final_height).label(),
+        lane_a: succession.lane_state(Lane::A, &params).label(),
+        lane_b: succession.lane_state(Lane::B, &params).label(),
+        one_lane_mode: succession.one_lane_mode(),
+        lane_family_shared: ldf.lane_family_shared(height),
+        heir_cursor_count: succession.cursor.count,
+        heir_cursor_acc: hex::encode(succession.cursor.acc),
+        successions: succession.successions.len(),
+        returns: succession.returns.len(),
+        policy_format: "V5",
+        sessions_allowed: !state.quantum_alarm_restricts(),
+        stamp_closed: crate::security::alarm_effects::stamp_closed(
+            state.settlement.quantum.alarm(),
+        ),
+    }
+}
+
 /// Whether any echo domain attested one of the last `stale` certified
 /// checkpoints.
 #[must_use]
