@@ -17,10 +17,10 @@
 //! back to an earlier one.
 //!
 //! Authorities sign with their composite keys, validators with their lane A
-//! keys alone. A lane key signs once per leaf and a domain block takes the
-//! leaf of its height, so the last leaves of every key are kept for this door
-//! (`domain::quorum_keys::rotation_height`): a domain whose keys have no block
-//! leaf left can still name its next set.
+//! keys alone. A lane key has two one-time leaves for each height: a domain
+//! block takes one, and this door takes the other one of the key's last
+//! heights (`domain::quorum_keys::rotation_height`). A domain whose keys signed
+//! their last block can still name its next set.
 //!
 //! A set that handed over has no power left: its signatures neither finalize
 //! nor freeze anything. A block it signs twice after the change is refused as
@@ -44,7 +44,7 @@ use crate::domain::finality_adapter::{
 use crate::domain::quorum_keys::{
     bft_validator_set_hash, check_authority_key, check_validator_entry, poa_authority_keys,
     rotation_height, sign_set_change, signs_block_at, DomainQuorumRecord, DomainValidatorRecord,
-    QuorumKeys, AUTHORITY_SET_SIZES, VALIDATOR_SET_SIZES,
+    QuorumKeys, AUTHORITY_SET_SIZES, SET_CHANGE_ROLE, VALIDATOR_SET_SIZES,
 };
 use crate::domain::types::{ConsensusDomain, ConsensusKind, DomainId, DomainStatus, Hash32};
 use crate::settlement::domains::{SettlementTxContext, SettlementTxError};
@@ -66,7 +66,7 @@ pub enum SignerSet {
 pub struct SetChangeSignature {
     pub member: Address,
     /// Which of the leaves the key keeps for set changes signed: slot 0 is
-    /// the last leaf. Each signer picks its own, so a proposal that never
+    /// the one of the key's last height. Each signer picks its own, so a proposal that never
     /// finished costs only those who signed it a slot.
     pub slot: u32,
     /// The lane A signature over [`lane_message`].
@@ -290,7 +290,7 @@ fn check_validator_signatures(
                     attestation.slot
                 )
             })?;
-        key.verify(height, message, &attestation.signature)
+        key.verify_role(SET_CHANGE_ROLE, height, message, &attestation.signature)
             .map_err(|_| format!("the signature of validator {member} does not verify"))?;
         stake += u128::from(entry.stake);
     }

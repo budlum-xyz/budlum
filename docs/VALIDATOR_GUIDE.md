@@ -175,9 +175,10 @@ share holds signatures only.
 
 Keep `<key file>.spent` with the key file, never restore an
 older copy of it, and never run two copies of the keys. The
-`<key file>.*.leaves` files hold public leaf rows that save deriving a tree of
-65,536 keys for each block; the producer rebuilds a missing one. A key signs
-65,520 domain blocks. Its last 16 leaves sign changes of the signer set.
+`<key file>.*.leaves` files hold public leaf rows that save deriving the whole
+key tree for each block; the producer rebuilds a missing one. A key has two
+one-time leaves for each domain height: one signs the block, the other one
+changes of the signer set. The producer warns when a key nears its last block.
 
 ### Changing the signer set
 
@@ -201,7 +202,7 @@ it: the old set finalizes nothing afterwards, and its blocks that wait above
 the domain's tip are dropped. A frozen domain may change its set, and stays
 frozen until governance opens it. A plan is good for one change; after another
 change of the same domain, make a new plan. Each plan a BFT signer signs costs
-it one of its 16 change leaves.
+it one of the 16 changes its key can sign.
 
 ## 1. What a lane A validator does
 

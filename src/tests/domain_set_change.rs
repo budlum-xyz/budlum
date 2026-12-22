@@ -387,13 +387,13 @@ fn bft_hub(set: &BftSet, tip: u64) -> AccountState {
 
 #[test]
 fn a_bft_domain_out_of_one_time_keys_names_its_next_set() {
-    // A test key has sixteen leaves: twelve sign the blocks 0 to 11, the last
-    // four are kept for set changes.
+    // A test key has sixteen leaves: one of each height signs the blocks 0 to
+    // 7, the other one set changes.
     let old = BftSet::from(0);
-    let mut state = bft_hub(&old, 11);
+    let mut state = bft_hub(&old, 7);
     let refusal = old
         .build(&domain(&state, BFT))
-        .expect_err("block 12 has no leaf");
+        .expect_err("block 8 has no leaf");
     assert!(refusal.contains("the domain needs new keys"), "{refusal}");
 
     let plan_to = |state: &AccountState, next: &BftSet| {
@@ -409,23 +409,23 @@ fn a_bft_domain_out_of_one_time_keys_names_its_next_set() {
     let stale = BftSet::from(0);
     assert!(plan_to(&state, &stale)
         .expect_err("spent on arrival")
-        .contains("has no leaf for block 12"));
+        .contains("has no leaf for block 8"));
 
-    let next = BftSet::from(12);
+    let next = BftSet::from(8);
     let plan = plan_to(&state, &next).expect("a plan the hub takes");
     let share = plan.sign(&old.file).expect("the kept leaves sign");
     // Signing the same plan again repeats the signatures, slot for slot.
     assert_eq!(plan.sign(&old.file).expect("signs again"), share);
     let signed = plan.complete(vec![share]).expect("a quorum");
     change(&mut state, devnet(), signed).expect("the hub takes it");
-    let built = next.build(&domain(&state, BFT)).expect("signs block 12");
+    let built = next.build(&domain(&state, BFT)).expect("signs block 8");
     send(
         &mut state,
         devnet(),
         SettlementTx::SubmitCommitment(Box::new(built)),
     )
     .expect("the domain goes on");
-    assert_eq!(domain(&state, BFT).last_committed_height, 12);
+    assert_eq!(domain(&state, BFT).last_committed_height, 8);
     drop((old.dir, next.dir, stale.dir));
 }
 
@@ -439,8 +439,8 @@ fn a_proposal_nobody_finished_costs_a_signer_one_slot() {
         }
         SetApproval::Authorities(_) => Vec::new(),
     };
-    // Four kept leaves, four proposals; the fifth finds none.
-    for expected in 0..5u32 {
+    // One change leaf for each of eight heights; the ninth proposal finds none.
+    for expected in 0..9u32 {
         let next = BftSet::from(4);
         let plan = SetChangePlan::new(
             devnet(),
@@ -451,13 +451,15 @@ fn a_proposal_nobody_finished_costs_a_signer_one_slot() {
         )
         .expect("a plan");
         let signed = plan.sign(&old.file);
-        if expected < 4 {
+        if expected < 8 {
             assert_eq!(slots(signed.expect("a free leaf")), vec![expected; 4]);
         } else {
-            assert!(signed.expect_err("none left").contains("reserved leaves"));
+            assert!(signed
+                .expect_err("none left")
+                .contains("has no leaf for another"));
         }
     }
-    // Blocks below them are still signed.
+    // Blocks are still signed.
     assert!(old.build(&domain(&state, BFT)).is_ok());
 }
 

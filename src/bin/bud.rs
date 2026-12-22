@@ -3351,12 +3351,12 @@ fn run_domain_quorum_init(
         let set = generate_bft(
             count,
             chain_id,
-            budlum_core::consensus::ldf::sig::BudlRow::L5,
+            budlum_core::domain::quorum_keys::production_row(),
             from_height,
         )?;
         set.keys.write_new(keys_out, seal)?;
-        // The producer signs from these rows instead of deriving a tree of
-        // 65,536 keys for every block.
+        // The producer signs from these rows instead of deriving the whole
+        // tree of a key for every block.
         let rows = LeafRowCache::beside(keys_out);
         for signer in &set.signers {
             rows.store(signer)?;

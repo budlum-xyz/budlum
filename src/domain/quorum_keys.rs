@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
 use crate::chain::finality::{ValidatorEntry, ValidatorSetSnapshot};
-use crate::consensus::ldf::sig::{BudlRow, LaneKey, LaneSigner};
+use crate::consensus::ldf::sig::{BudlRow, LaneKey, LaneRole, LaneSigner};
 use crate::consensus::ldf::work_key::SigningLock;
 use crate::core::address::Address;
 use crate::crypto::authority::{AuthorityKeypair, AuthorityPublicKey};
@@ -46,38 +46,47 @@ pub const AUTHORITY_SET_SIZES: std::ops::RangeInclusive<usize> = 3..=16;
 /// fault, and what a set change fits into one transaction.
 pub const VALIDATOR_SET_SIZES: std::ops::RangeInclusive<usize> = 4..=48;
 
-/// The leaves of a domain lane key that sign no block. They sign changes of
-/// the domain's set ([`crate::settlement::set_rotation`]), so a domain whose
-/// keys have no block leaf left can still name its next set. A signer that
-/// signed a proposal nobody finished has the other ones left.
+/// A lane key has two leaves for each domain height. The finality leaf signs
+/// the block of the height.
+const BLOCK_ROLE: LaneRole = LaneRole::Finality;
+
+/// The block leaf signs changes of the domain's set
+/// ([`crate::settlement::set_rotation`]) and never a block, so a domain whose
+/// keys signed their last block can still name its next set.
+pub const SET_CHANGE_ROLE: LaneRole = LaneRole::Block;
+
+/// The set changes one lane key signs. A signer that signed a proposal nobody
+/// finished has the other ones left.
+const SET_CHANGE_SLOTS: u32 = 16;
+
+/// The lane A row the domain keys of a public network use: the row of the
+/// network's own lane A keys.
 #[must_use]
-const fn rotation_leaves(leaves: u64) -> u64 {
-    if leaves / 4 < 16 {
-        leaves / 4
-    } else {
-        16
-    }
+pub fn production_row() -> BudlRow {
+    crate::consensus::ldf::params::LdfParams::lane_a_row(
+        crate::core::chain_config::Network::Mainnet
+            .chain_id()
+            .value(),
+    )
 }
 
 /// Whether the lane A key behind `map` may sign the domain block at `height`:
-/// the height has a leaf of its own, and it is not one of the last ones, which
-/// sign set changes.
+/// the height has a leaf of its own.
 #[must_use]
 pub fn signs_block_at(map: &budlum_budl::LeafMap, height: u64) -> bool {
-    map.window.0 == DOMAIN_LANE_WINDOW
-        && map
-            .leaf_at(height)
-            .is_ok_and(|leaf| u64::from(leaf) < map.leaves - rotation_leaves(map.leaves))
+    map.window.0 == DOMAIN_LANE_WINDOW && map.leaf_for(height, BLOCK_ROLE.index()).is_ok()
 }
 
-/// The domain height whose leaf signs a set change in `slot`: slot 0 is the
-/// last leaf of the key. `None` for a slot the key does not reserve.
+/// The domain height whose [`SET_CHANGE_ROLE`] leaf signs a set change in
+/// `slot`: slot 0 is the last height of the key. `None` for a slot the key
+/// does not have.
 #[must_use]
 pub fn rotation_height(map: &budlum_budl::LeafMap, slot: u32) -> Option<u64> {
-    let slot = u64::from(slot);
-    (map.window.0 == DOMAIN_LANE_WINDOW && slot < rotation_leaves(map.leaves))
-        .then(|| map.era_end().checked_sub(1 + slot))
-        .flatten()
+    (map.window.0 == DOMAIN_LANE_WINDOW
+        && slot < SET_CHANGE_SLOTS
+        && u64::from(slot) < map.era_epochs())
+    .then(|| map.era_end().checked_sub(1 + u64::from(slot)))
+    .flatten()
 }
 
 /// The largest key file or record file this module reads.
@@ -177,9 +186,9 @@ pub fn check_validator_entry(
             "BFT validator {address} names a lane key with an epoch window of {window} blocks; a domain signs every block, so the window is {DOMAIN_LANE_WINDOW}"
         ));
     }
-    if production && *row != BudlRow::L5 {
+    if production && *row != production_row() {
         return Err(format!(
-            "BFT validator {address} names a test lane key; this network takes the production row"
+            "BFT validator {address} names a lane key on another row; this network takes the production row"
         ));
     }
     Ok(key)
@@ -479,8 +488,8 @@ pub struct GeneratedBftSet {
 /// `from_height` on: 0 for a new domain, a later height for the next set of
 /// a running one.
 ///
-/// Deriving one production lane key takes about a minute of one core; the
-/// keys are derived in parallel.
+/// Deriving a production lane key hashes its whole tree; the keys are derived
+/// in parallel.
 ///
 /// # Errors
 ///
@@ -600,7 +609,7 @@ impl LaneJournal {
     ///
     /// # Errors
     ///
-    /// The height has no leaf for a block, the leaf is below the last one
+    /// The height has no leaf, the leaf is below the last one
     /// spent, it signed another message, or the journal cannot be written.
     pub fn reserve(
         &mut self,
@@ -609,15 +618,14 @@ impl LaneJournal {
         message: &[u8],
     ) -> Result<Option<u32>, String> {
         let map = key.leaf_map().ok_or("not a lane A key")?;
-        let leaf = map
-            .leaf_at(height)
-            .map_err(|e| format!("lane key at height {height}: {e:?}"))?;
         if !signs_block_at(&map, height) {
             return Err(format!(
-                "lane key at height {height}: leaf {leaf} is kept for a change of the domain's set; \
-                 the domain needs new keys"
+                "the lane key has no leaf for height {height}; the domain needs new keys"
             ));
         }
+        let leaf = map
+            .leaf_for(height, BLOCK_ROLE.index())
+            .map_err(|e| format!("lane key at height {height}: {e:?}"))?;
         let name = tree_name(key)?;
         let digest = journal_digest(message);
         match self.spent.get(&name) {
@@ -665,7 +673,7 @@ impl LaneJournal {
         }
     }
 
-    /// Reserve one of the [`rotation_leaves`] of `key` for `message`, a change
+    /// Reserve one of the [`SET_CHANGE_SLOTS`] of `key` for `message`, a change
     /// of the domain's set, and return its slot. The same change gets the
     /// slot it had before.
     ///
@@ -676,22 +684,23 @@ impl LaneJournal {
         let map = key.leaf_map().ok_or("not a lane A key")?;
         let tree = tree_name(key)?;
         let digest = journal_digest(message);
-        for slot in 0..u32::try_from(rotation_leaves(map.leaves)).unwrap_or(0) {
+        let mut slot = 0;
+        while let Some(height) = rotation_height(&map, slot) {
             let name = format!("{tree}/set-change/{slot}");
             match self.spent.get(&name) {
                 Some(last) if last.message == digest => return Ok(slot),
-                Some(_) => {}
+                Some(_) => slot += 1,
                 None => {
-                    let leaf = rotation_height(&map, slot)
-                        .and_then(|height| map.leaf_at(height).ok())
-                        .ok_or("the lane key has no leaf for a set change")?;
+                    let leaf = map
+                        .leaf_for(height, SET_CHANGE_ROLE.index())
+                        .map_err(|e| format!("lane key at height {height}: {e:?}"))?;
                     self.record(name, leaf, digest)?;
                     return Ok(slot);
                 }
             }
         }
         Err(format!(
-            "lane key {tree} signed a change in every one of its reserved leaves"
+            "lane key {tree} signed {slot} set changes, and it has no leaf for another"
         ))
     }
 
@@ -919,9 +928,7 @@ pub fn poa_signers(
 #[must_use]
 pub fn lane_blocks_left(entry: &ValidatorEntry, height: u64) -> Option<u64> {
     let map = LaneKey::from_bytes(&entry.lane_key).ok()?.leaf_map()?;
-    let last = map.leaves.checked_sub(rotation_leaves(map.leaves))?;
-    let leaf = u64::from(map.leaf_at(height).ok()?);
-    last.checked_sub(leaf.checked_add(1)?)
+    signs_block_at(&map, height).then(|| map.era_end().saturating_sub(height.saturating_add(1)))
 }
 
 /// The signature of every validator of `entries` whose keys the file at
@@ -932,7 +939,7 @@ pub fn lane_blocks_left(entry: &ValidatorEntry, height: u64) -> Option<u64> {
 /// # Errors
 ///
 /// A key file that does not load or holds no key of the set, a member without
-/// a lane key, or a key whose reserved leaves are spent.
+/// a lane key, or a key that signed all the set changes it can.
 pub fn sign_set_change(
     key_file: &Path,
     entries: &[ValidatorEntry],
@@ -953,12 +960,12 @@ pub fn sign_set_change(
         let map = key.leaf_map().ok_or("not a lane A key")?;
         let height = rotation_height(&map, slot).ok_or("the slot has no leaf")?;
         let spent = map
-            .leaf_at(height)
+            .leaf_for(height, SET_CHANGE_ROLE.index())
             .map_err(|e| format!("lane key at height {height}: {e:?}"))?
             .checked_sub(1);
         let signature = rows
             .signer(&key, &seed, spent)
-            .and_then(|mut signer| signer.sign(height, message))
+            .and_then(|mut signer| signer.sign_role(height, SET_CHANGE_ROLE, message))
             .map_err(|e| format!("validator {}: {e}", entry.address))?;
         signatures.push(crate::settlement::set_rotation::SetChangeSignature {
             member: entry.address,
@@ -994,7 +1001,7 @@ mod tests {
             assert!(record
                 .verified_entry(CHAIN, true)
                 .expect_err("a public network takes the production row")
-                .contains("test lane key"));
+                .contains("another row"));
         }
         let mut wide = set.record.bft_validators[0].clone();
         wide.lane_key = hex::encode(
@@ -1023,14 +1030,44 @@ mod tests {
                 LaneJournal::open(&file).is_err(),
                 "one process signs at a time"
             );
-            assert_eq!(journal.reserve(&key, 4, b"block 4"), Ok(Some(3)));
+            // Height 4 has the leaves 8 and 9; its block takes the second.
+            assert_eq!(journal.reserve(&key, 4, b"block 4"), Ok(Some(8)));
         }
         let mut journal = LaneJournal::open(&file).expect("opens again");
         // The same block signs again, another one at the height does not.
-        assert_eq!(journal.reserve(&key, 4, b"block 4"), Ok(Some(3)));
+        assert_eq!(journal.reserve(&key, 4, b"block 4"), Ok(Some(8)));
         assert!(journal.reserve(&key, 4, b"other block 4").is_err());
         assert!(journal.reserve(&key, 3, b"block 3").is_err());
-        assert_eq!(journal.reserve(&key, 5, b"block 5"), Ok(Some(4)));
+        assert_eq!(journal.reserve(&key, 5, b"block 5"), Ok(Some(10)));
+    }
+
+    /// A one-time leaf that signs a block and a set change gives a third
+    /// signature away, so no block height and no change slot share one.
+    #[test]
+    fn a_set_change_never_spends_the_leaf_of_a_block() {
+        for row in [BudlRow::TestFast, BudlRow::TestFastW8] {
+            for from in [0, 12] {
+                let map =
+                    LaneSigner::lane_a_from_chain(row, [3; 32], DOMAIN_LANE_WINDOW, from, None)
+                        .expect("a test key")
+                        .key()
+                        .leaf_map()
+                        .expect("a lane A key");
+                let blocks: BTreeSet<u32> = (0..64)
+                    .filter(|height| signs_block_at(&map, *height))
+                    .map(|height| map.leaf_for(height, BLOCK_ROLE.index()).expect("a leaf"))
+                    .collect();
+                let changes: BTreeSet<u32> = (0..64)
+                    .filter_map(|slot| rotation_height(&map, slot))
+                    .map(|height| {
+                        map.leaf_for(height, SET_CHANGE_ROLE.index())
+                            .expect("a leaf")
+                    })
+                    .collect();
+                assert_eq!((blocks.len(), changes.len()), (8, 8));
+                assert!(blocks.is_disjoint(&changes));
+            }
+        }
     }
 
     #[test]
