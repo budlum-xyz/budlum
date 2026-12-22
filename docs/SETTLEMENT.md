@@ -328,6 +328,13 @@ six confirmations or more, and two rival roots at one height are never
 accepted as equivalent. `tests/pow_reorg_after_settlement_tests.rs` pins each
 of these.
 
+The freeze protects value, and work names no signer who could be held to it.
+A work domain whose bridge is off carries no value, and its difficulty floor
+is one its own producer meets in seconds (the testnet work echo domain: 20
+leading zero bits). There a freeze would be a switch anybody could buy, so the
+first finalized block stands and a rival is refused: at a committed height, on
+another branch, or as an echo that names another certificate.
+
 An external proof-of-work domain follows the same rule through its own door:
 an accepted Bitcoin SPV attestation that the network out-works by the
 registered depth is withdrawn by a `WorkReorg` fault proof, and the domain

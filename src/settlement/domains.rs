@@ -1332,6 +1332,21 @@ impl CommitmentAttestation {
     }
 }
 
+/// Whether a rival of a committed block is evidence against `domain` and
+/// freezes it.
+///
+/// Signers answer for two blocks at one height. Work names nobody: whoever
+/// spends the domain's difficulty floor writes a rival, so on a work domain a
+/// freeze is a switch anyone can buy. Where value rests on the domain (its
+/// bridge is on) the switch still closes the value path, and the floor there
+/// prices it. A work domain with the bridge off carries no value and its floor
+/// is one its own producer meets in seconds: the first finalized block stands
+/// and its rival is refused.
+#[must_use]
+pub(crate) fn rival_freezes(domain: &ConsensusDomain) -> bool {
+    domain.kind != ConsensusKind::PoW || domain.bridge_enabled
+}
+
 /// Freeze a domain for contradicting its committed history. A pending
 /// governance unfreeze of the same domain is withdrawn: the contradiction is
 /// newer than the vote.
@@ -1415,10 +1430,21 @@ pub fn accept_commitment(
             && (!attested.event_root || bool::from(prev.event_root.ct_eq(&cand.event_root)))
     };
 
+    let freezes = rival_freezes(&domain);
+    let refused_rival = || {
+        Err(format!(
+            "Domain {} height {}: another block is committed at this height and stands",
+            commitment.domain_id, commitment.domain_height
+        ))
+    };
+
     if commitment.domain_height <= domain.last_committed_height {
         if let Some(ref existing) = existing {
             if agrees_on_attested(existing, &commitment) {
                 return Ok(CommitmentOutcome::Idempotent);
+            }
+            if !freezes {
+                return refused_rival();
             }
             return Ok(freeze_domain(
                 state,
@@ -1447,6 +1473,9 @@ pub fn accept_commitment(
         // (`state_root`, `tx_root`, `event_root`) is cryptographic equivocation.
         if agrees_on_attested(existing, &commitment) {
             return Ok(CommitmentOutcome::Idempotent);
+        }
+        if !freezes {
+            return refused_rival();
         }
         return Ok(freeze_domain(
             state,
@@ -1480,14 +1509,20 @@ pub fn accept_commitment(
         // the parent, so a relayer can submit a genuine certificate for the
         // next height with any parent it likes; storing that commitment would
         // make the honest one a same-height conflict and freeze the domain.
-        // Refused before the store is touched.
-        if !CommitmentAttestation::for_domain(&domain).parent
-            && domain.last_committed_hash != [0u8; 32]
-            && commitment.parent_domain_block_hash != domain.last_committed_hash
-        {
+        // Refused before the store is touched. So is a block on another branch
+        // of a work domain that carries no value ([`rival_freezes`]).
+        let broken_parent = domain.last_committed_hash != [0u8; 32]
+            && commitment.parent_domain_block_hash != domain.last_committed_hash;
+        if broken_parent && !attested.parent {
             return Err(format!(
                 "Domain {} height {}: parent link is not attested by a {} finality proof",
                 commitment.domain_id, commitment.domain_height, domain.finality_adapter
+            ));
+        }
+        if broken_parent && !freezes {
+            return Err(format!(
+                "Domain {} height {}: the block does not continue the committed tip",
+                commitment.domain_id, commitment.domain_height
             ));
         }
     }
@@ -1516,14 +1551,15 @@ pub fn accept_commitment(
 /// Advance a domain through every stored commitment that continues its
 /// committed tip. Each step checks the parent link, then validates and
 /// applies the commitment's nonce writes, then moves the tip. A broken
-/// parent link freezes the domain.
+/// parent link freezes the domain when its proof binds the parent and
+/// [`rival_freezes`] holds, and drops the commitment otherwise.
 fn apply_pending_commitments(
     state: &mut AccountState,
     domain_id: DomainId,
 ) -> Result<CommitmentOutcome, String> {
     let mut advanced = false;
     loop {
-        let (last_height, last_hash, attest_parent) = {
+        let (last_height, last_hash, break_freezes) = {
             let domain = state
                 .settlement
                 .domains
@@ -1532,7 +1568,7 @@ fn apply_pending_commitments(
             (
                 domain.last_committed_height,
                 domain.last_committed_hash,
-                CommitmentAttestation::for_domain(domain).parent,
+                CommitmentAttestation::for_domain(domain).parent && rival_freezes(domain),
             )
         };
         let next_height = last_height.saturating_add(1);
@@ -1548,18 +1584,18 @@ fn apply_pending_commitments(
                 .settlement
                 .commitments
                 .remove(domain_id, next_height, com.sequence);
-            if attest_parent {
+            if break_freezes {
                 return Ok(freeze_domain(
                     state,
                     domain_id,
                     format!("domain {domain_id} parent hash mismatch at height {next_height}"),
                 ));
             }
-            // The proof never bound this parent, so the mismatch says nothing
-            // about the domain: the commitment was submitted out of order with
-            // a parent the submitter chose. Dropping it (rather than freezing)
-            // leaves the domain free to advance on the honest commitment at
-            // this height.
+            // The proof never bound this parent, or anyone could mine the
+            // block, so the mismatch says nothing about the domain: the
+            // commitment was submitted out of order with a parent the
+            // submitter chose. Dropping it (rather than freezing) leaves the
+            // domain free to advance on the honest commitment at this height.
             break;
         }
         validate_commitment_state_updates(state, &com)?;
@@ -5490,6 +5526,87 @@ mod tests {
             state.settlement.domains.get(1).unwrap().status,
             DomainStatus::Active
         );
+    }
+
+    /// The testnet work domain echoes and carries no value, and its difficulty
+    /// floor is one anybody meets in seconds. A rival at a committed height, a
+    /// block on another branch and a stored one that the tip then passes by
+    /// are refused or dropped; none of them takes the domain down. The same
+    /// rivals freeze a work domain whose bridge carries value.
+    #[test]
+    fn a_rival_block_does_not_freeze_a_work_domain_that_carries_no_value() {
+        for carries_value in [false, true] {
+            let genesis = "00".repeat(32);
+            let mut domain = pow(1);
+            domain.bridge_enabled = carries_value;
+            let one = block(1, &genesis, 1);
+            let two = block(2, &one.hash, 2);
+            let rivals = [
+                (
+                    "a committed height",
+                    commitment(&domain, &block(1, &genesis, 9), 1),
+                ),
+                (
+                    "the tip's height",
+                    commitment(&domain, &block(2, &one.hash, 9), 1),
+                ),
+                (
+                    "another branch",
+                    commitment(&domain, &block(3, &genesis, 9), 0),
+                ),
+            ];
+            for (what, rival) in rivals {
+                let mut state = AccountState::new();
+                register_domain(&mut state, domain.clone()).unwrap();
+                for blk in [&one, &two] {
+                    assert_eq!(
+                        accept_commitment(&mut state, commitment(&domain, blk, 0)).unwrap(),
+                        CommitmentOutcome::Advanced
+                    );
+                }
+                let answer = accept_commitment(&mut state, rival);
+                let stored = state.settlement.domains.get(1).unwrap();
+                assert_eq!(stored.last_committed_height, 2, "{what}");
+                if carries_value {
+                    assert!(matches!(answer, Ok(CommitmentOutcome::Frozen(_))), "{what}");
+                    assert_eq!(stored.status, DomainStatus::Frozen, "{what}");
+                    continue;
+                }
+                assert!(answer.is_err(), "{what}: {answer:?}");
+                assert_eq!(stored.status, DomainStatus::Active, "{what}");
+                // The domain's own next block still lands.
+                let three = block(3, &two.hash, 3);
+                assert_eq!(
+                    accept_commitment(&mut state, commitment(&domain, &three, 0)).unwrap(),
+                    CommitmentOutcome::Advanced,
+                    "{what}"
+                );
+            }
+
+            // Stored ahead of its parent, and the honest parent is another
+            // block than the one it names.
+            let mut state = AccountState::new();
+            register_domain(&mut state, domain.clone()).unwrap();
+            let ahead = commitment(&domain, &block(2, &"ab".repeat(32), 9), 0);
+            assert_eq!(
+                accept_commitment(&mut state, ahead).unwrap(),
+                CommitmentOutcome::Stored
+            );
+            let answer = accept_commitment(&mut state, commitment(&domain, &one, 0)).unwrap();
+            let status = state.settlement.domains.get(1).unwrap().status;
+            if carries_value {
+                assert!(matches!(answer, CommitmentOutcome::Frozen(_)));
+                assert_eq!(status, DomainStatus::Frozen);
+                continue;
+            }
+            assert_eq!(answer, CommitmentOutcome::Advanced);
+            assert_eq!(status, DomainStatus::Active);
+            assert_eq!(
+                accept_commitment(&mut state, commitment(&domain, &two, 0)).unwrap(),
+                CommitmentOutcome::Advanced,
+                "the stored rival left the store with its broken parent"
+            );
+        }
     }
 
     #[test]

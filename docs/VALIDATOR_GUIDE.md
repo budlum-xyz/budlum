@@ -101,7 +101,8 @@ echo commits another delivery list, is refused, and a domain block that
 leaves out an overdue hub message is invalid. Write an echo only for a
 checkpoint whose LDF certificate you verified yourself. The hub checks every
 echo against its own LDF window: an echo that names another certificate or
-another block for a checkpoint the hub recorded freezes the domain.
+another block for a checkpoint the hub recorded freezes the domain (a work
+domain whose bridge is off is not frozen by it; the echo does not count).
 
 The signers of a PoA or BFT domain make their keys with
 
