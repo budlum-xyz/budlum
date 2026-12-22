@@ -109,6 +109,8 @@ and the indexer speak plain HTTP on loopback. The explorer API contract is
    `bud storage get --key-file ./secrets/wallet.json <commitment> --out <file>`
    brings it back. See `docs/BUD.md`.
 7. **Become a validator.** Choose a lane and follow `docs/VALIDATOR_GUIDE.md`.
+   `bud validator exit` takes the stake out again, and `bud validator status`
+   shows a seat's stake, jail and slash record.
 8. **Delegate.** `bud --rpc-url http://127.0.0.1:18545 --signing-chain-id 45261
    delegate --key-file ./secrets/wallet.json --validator <validator>
    --amount-bud <amount>` signs from that wallet; `bud undelegate` starts the

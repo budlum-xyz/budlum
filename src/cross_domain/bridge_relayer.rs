@@ -195,13 +195,13 @@ impl<'a> BridgeRelayerPipeline<'a> {
 
         // Register the cross-domain message
         let Some(message) = event.message.clone() else {
-            self.bridge.unwind_lock(&transfer.message_id, source_domain);
+            self.bridge.unwind_lock(&transfer.message_id);
             return Err(PipelineError::Relayer(RelayerError::Other(
                 "lock event missing message".into(),
             )));
         };
         if let Err(e) = self.messages.insert(message.clone()) {
-            self.bridge.unwind_lock(&message.message_id, source_domain);
+            self.bridge.unwind_lock(&message.message_id);
             return Err(PipelineError::MessageRegistry(e));
         }
 
@@ -212,7 +212,7 @@ impl<'a> BridgeRelayerPipeline<'a> {
             .enqueue_relay(event.clone(), &message, source_height)
         {
             self.messages.remove(&message.message_id);
-            self.bridge.unwind_lock(&transfer.message_id, source_domain);
+            self.bridge.unwind_lock(&transfer.message_id);
             return Err(PipelineError::Relayer(e));
         }
 
@@ -399,16 +399,12 @@ impl<'a> BridgeRelayerPipeline<'a> {
             .ok_or(PipelineError::MissingCorrelationId)?;
         self.bridge
             .verify_burn_message_matches_transfer(&transfer_id, message)?;
-        let bridge_before = self.bridge.clone();
+        self.bridge
+            .check_burn_message_processable(message, current_height)?;
         self.bridge
             .unlock(transfer_id, source_domain, current_height)?;
-        if let Err(err) = self
-            .bridge
-            .record_burn_message_processed(message, current_height)
-        {
-            *self.bridge = bridge_before;
-            return Err(PipelineError::Bridge(err));
-        }
+        self.bridge
+            .record_burn_message_processed(message, current_height)?;
         Ok(())
     }
 

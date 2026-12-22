@@ -153,7 +153,8 @@ pub(super) enum BridgeAction {
         #[arg(long)]
         recipient_eth: Option<String>,
         /// Hub blocks until the burn expires and the units return to you. 0
-        /// makes the burn final: units whose event is never proven are gone.
+        /// makes the burn final, which only a burn with `--recipient-eth` may
+        /// be: the units are then that address's claim and nobody else's.
         #[arg(long, default_value_t = DEFAULT_LIFE_BLOCKS)]
         expires_in: u64,
         #[command(flatten)]
@@ -290,6 +291,14 @@ pub(super) fn run(rpc_url: &str, action: &BridgeAction) -> Result<(), String> {
                 Some(text) => hex_bytes(text, "--recipient-eth")?
                     .try_into()
                     .map_err(|_| "--recipient-eth must be 20 bytes of hex")?,
+                None if *expires_in == 0 => {
+                    return Err(
+                        "a burn without --recipient-eth is released on the hub and needs \
+                                an expiry: --expires-in 0 would leave the units with nobody if \
+                                its event is never proven"
+                            .into(),
+                    )
+                }
                 None => [0; 20],
             };
             let door = signer.open()?;

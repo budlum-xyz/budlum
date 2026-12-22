@@ -13,7 +13,7 @@ use budlum_core::domain::sovereign::{
     AuditExportBundle, ComplianceEvidence, DomainLifecycleState, SovereignDomainClass,
     SovereignDomainTemplate,
 };
-use budlum_core::domain::{ConsensusDomain, ConsensusKind};
+use budlum_core::domain::{default_domain, ConsensusDomain, ConsensusKind};
 use budlum_core::execution::zkvm::{
     prove_bytecode_with_memory_context, TxContext, DEFAULT_CONTRACT_GAS_LIMIT,
 };
@@ -155,9 +155,45 @@ pub(super) struct ZkProofArgs {
     /// The domain height the proof reaches; else the one after the tip.
     #[arg(long)]
     height: Option<u64>,
+    /// Values for the program's `witness` fields, as a JSON list of numbers.
+    /// The first eight fields are always the root the domain stands on, as
+    /// 32-bit numbers, lowest bytes first; the file holds the ones after them.
+    /// Only a program that reads that root takes the domain past its first
+    /// proof. The proof does not hide these values.
+    #[arg(long)]
+    witness_file: Option<PathBuf>,
     /// The gas the run may use.
     #[arg(long, default_value_t = DEFAULT_CONTRACT_GAS_LIMIT)]
     gas_limit: u64,
+}
+
+/// `bud domain register-zk`.
+#[derive(clap::Args, Clone, Debug)]
+pub(super) struct RegisterZkArgs {
+    #[command(flatten)]
+    signer: DoorSigner,
+    /// The domain id to claim.
+    #[arg(long, required = true)]
+    id: u32,
+    /// The domain's own chain id.
+    #[arg(long, required = true)]
+    chain_id: u64,
+    #[command(flatten)]
+    start: ZkStart,
+}
+
+/// The state a zk domain starts from.
+#[derive(clap::Args, Clone, Debug)]
+#[group(required = true, multiple = false)]
+struct ZkStart {
+    /// The root the domain starts from (32 bytes, hex), for a program that
+    /// reads the root it continues.
+    #[arg(long)]
+    genesis_root: Option<String>,
+    /// The compiled program (`.budc`) whose own start the domain takes, for a
+    /// program that reads no root. It is run and proven here once.
+    #[arg(long)]
+    bytecode: Option<PathBuf>,
 }
 
 #[derive(clap::Args, Clone, Debug)]
@@ -296,6 +332,83 @@ fn program_words(bytecode: &[u8]) -> Vec<u64> {
         .collect()
 }
 
+/// The memory a program starts with: nothing, or its witness fields.
+type Witness = Option<Vec<u64>>;
+
+/// The witness of a program that continues `root`: the root as eight 32-bit
+/// numbers, then `rest`.
+fn witness_of(root: &[u8; 32], rest: &[u64]) -> Result<Vec<u64>, String> {
+    let mut words: Vec<u64> = root
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|limb| u64::from(u32::from_le_bytes(*limb)))
+        .collect();
+    words.extend(rest);
+    if words.len() > bud_vm::MAX_WITNESS_WORDS {
+        return Err(format!(
+            "a program reads at most {} witness values, {} of them its own",
+            bud_vm::MAX_WITNESS_WORDS,
+            bud_vm::MAX_WITNESS_WORDS - 8
+        ));
+    }
+    match words.iter().find(|word| **word >= bud_vm::GOLDILOCKS_P) {
+        Some(word) => Err(format!(
+            "the witness value {word} is no field element: it has to be below {}",
+            bud_vm::GOLDILOCKS_P
+        )),
+        None => Ok(words),
+    }
+}
+
+/// The root the next proof of `record` continues.
+fn standing_root(record: &ConsensusDomain) -> [u8; 32] {
+    if record.last_committed_height == 0 && record.last_committed_hash == [0; 32] {
+        record.genesis_state_root
+    } else {
+        record.last_committed_hash
+    }
+}
+
+/// `bud domain register-zk`: a domain that advances by validity proofs of the
+/// programs its operator allows.
+pub(super) fn run_register_zk(rpc_url: &str, args: &RegisterZkArgs) -> Result<(), String> {
+    let door = args.signer.open()?;
+    let genesis_state_root = match (&args.start.genesis_root, &args.start.bytecode) {
+        (Some(root), _) => hex32(root, "--genesis-root")?,
+        (None, Some(path)) => {
+            let bytecode = read_bytecode(path)?;
+            let limit = DEFAULT_CONTRACT_GAS_LIMIT;
+            let hub = node_chain_id(rpc_url)?;
+            prove(&bytecode, limit, hub, args.id, 1, door.address(), None)?
+                .public_inputs
+                .initial_state_root
+        }
+        (None, None) => return Err("name the start: --genesis-root or --bytecode".into()),
+    };
+    println!(
+        "domain {} starts from 0x{}",
+        args.id,
+        hex::encode(genesis_state_root)
+    );
+    let domain = zk_domain(args.id, args.chain_id, door.address(), genesis_state_root);
+    let write = SettlementTx::RegisterDomain(Box::new(domain));
+    door.send(rpc_url, TransactionType::Settlement(write))
+        .map(|_| ())
+}
+
+fn zk_domain(
+    id: u32,
+    chain_id: u64,
+    operator: Address,
+    genesis_state_root: [u8; 32],
+) -> ConsensusDomain {
+    let mut domain = default_domain(id, ConsensusKind::Zk, chain_id, "zk-proof-verification", 1);
+    domain.operator = Some(operator);
+    domain.genesis_state_root = genesis_state_root;
+    domain
+}
+
 /// `bud domain zk-program`.
 pub(super) fn run_zk_program(rpc_url: &str, args: &ZkProgramArgs) -> Result<(), String> {
     let program = match (&args.program_hash, &args.bytecode) {
@@ -331,6 +444,13 @@ pub(super) fn run_zk_proof(rpc_url: &str, args: &ZkProofArgs) -> Result<(), Stri
         ));
     }
     let height = proof_height(&record, args.height)?;
+    let witness = match &args.witness_file {
+        Some(path) => {
+            let own: Vec<u64> = read_public_json(path, "a list of witness values")?;
+            Some(witness_of(&standing_root(&record), &own)?)
+        }
+        None => None,
+    };
     let submission = prove(
         &bytecode,
         args.gas_limit,
@@ -338,6 +458,7 @@ pub(super) fn run_zk_proof(rpc_url: &str, args: &ZkProofArgs) -> Result<(), Stri
         args.domain,
         height,
         door.address(),
+        witness,
     )?;
     println!(
         "domain {} height {height}: root 0x{}",
@@ -369,13 +490,25 @@ fn prove(
     domain: u32,
     height: u64,
     submitter: Address,
+    witness: Witness,
 ) -> Result<ZkProofSubmission, String> {
+    let stage = |memory: &mut [u8]| {
+        let base = usize::try_from(bud_vm::WITNESS_BASE).map_err(|e| e.to_string())?;
+        for (index, word) in witness.iter().flatten().enumerate() {
+            let at = base + index * 8;
+            memory
+                .get_mut(at..at + 8)
+                .ok_or("the witness does not fit the machine's memory")?
+                .copy_from_slice(&word.to_le_bytes());
+        }
+        Ok(())
+    };
     let (proof, public_inputs, program) = prove_bytecode_with_memory_context(
         bytecode,
         gas_limit,
         chain_id,
         TxContext::default(),
-        |_| Ok(()),
+        stage,
     )?;
     let payload_hash =
         ZkProofSubmission::payload_binding_hash(&proof, &public_inputs, &program, domain, height);
@@ -422,7 +555,6 @@ pub(super) fn run_deliver(rpc_url: &str, args: &DeliverArgs) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use budlum_core::domain::default_domain;
 
     const HUB: u64 = 45_261;
 
@@ -497,17 +629,73 @@ mod tests {
         };
         let bytecode = [line(Opcode::Load, 1, 7), line(Opcode::Halt, 0, 0)].concat();
         let me = Address::from([5; 32]);
-        let built = prove(&bytecode, DEFAULT_CONTRACT_GAS_LIMIT, HUB, 7, 3, me).expect("proves");
+        let built =
+            prove(&bytecode, DEFAULT_CONTRACT_GAS_LIMIT, HUB, 7, 3, me, None).expect("proves");
         assert_eq!(built.public_inputs.chain_id, HUB);
         assert_eq!(built.message.payload_hash, built.expected_payload_hash());
         assert_eq!((built.domain(), built.target_height()), (7, 3));
         assert_eq!(built.submitter(), me);
         assert_eq!(built.program, program_words(&bytecode));
 
-        let mut zk = default_domain(7, ConsensusKind::Zk, HUB, "budzero-stark-v1", 1);
+        let mut zk = zk_domain(7, HUB, me, built.public_inputs.initial_state_root);
+        budlum_core::settlement::domains::validate_domain_registration(&zk).expect("a zk domain");
+        assert_eq!(standing_root(&zk), built.public_inputs.initial_state_root);
+        zk.last_committed_hash = [4; 32];
         zk.last_committed_height = 5;
+        assert_eq!(standing_root(&zk), [4; 32]);
         assert_eq!(proof_height(&zk, None), Ok(6));
         assert!(proof_height(&zk, Some(5)).is_err());
         assert!(proof_height(&zk, Some(5 + MAX_ZK_CLAIM_ADVANCE + 1)).is_err());
+    }
+
+    /// A program reads the root it continues from its first eight witness
+    /// fields, and another start is another statement.
+    #[test]
+    fn a_program_reads_the_root_it_continues() {
+        use bud_isa::{Instruction, Opcode};
+        let mut root = [0u8; 32];
+        root[28] = 7;
+        let words = witness_of(&root, &[41]).expect("a witness");
+        assert_eq!(words, [0, 0, 0, 0, 0, 0, 0, 7, 41]);
+        assert!(witness_of(&root, &[bud_vm::GOLDILOCKS_P]).is_err());
+        assert!(witness_of(&root, &[0; bud_vm::MAX_WITNESS_WORDS]).is_err());
+
+        let line = |opcode, rd, rs1, imm| {
+            Instruction {
+                opcode,
+                rd,
+                rs1,
+                rs2: 0,
+                imm,
+            }
+            .encode()
+            .to_le_bytes()
+        };
+        // Load the last limb of the root and store it as the state.
+        let at = i32::try_from(bud_vm::WITNESS_BASE).expect("an address") + 56;
+        let bytecode = [
+            line(Opcode::Load, 2, 0, at),
+            line(Opcode::Load, 1, 2, 0),
+            line(Opcode::SWrite, 0, 1, 0),
+            line(Opcode::Halt, 0, 0, 0),
+        ]
+        .concat();
+        let me = Address::from([5; 32]);
+        let run = |witness| {
+            prove(
+                &bytecode,
+                DEFAULT_CONTRACT_GAS_LIMIT,
+                HUB,
+                7,
+                1,
+                me,
+                witness,
+            )
+            .expect("proves")
+            .public_inputs
+        };
+        let (seven, zero) = (run(Some(words)), run(None));
+        assert_ne!(seven.final_state_root, zero.final_state_root);
+        assert_ne!(seven.initial_state_root, zero.initial_state_root);
     }
 }

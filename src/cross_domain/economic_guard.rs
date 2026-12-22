@@ -9,7 +9,9 @@
 //!
 //! 1. **Backing-derived window ceiling ([`effective_ceiling_atoms`])**:
 //!    - [`SecurityBacking::None`] and unbonded [`SecurityBacking::Authority`]
-//!      yield **zero** (`0` atoms) unconditionally.
+//!      yield **zero** (`0` atoms) unconditionally. An authority quorum has
+//!      no stake to lose, so what a bank's domain moves is bounded by the
+//!      bond of the prover that answers for it with a pinned key.
 //!    - Slashable [`SecurityBacking::SignatureSet`] is divided by
 //!      `max(1, shared_consumer_count)` (over-leverage haircut) and scaled by
 //!      `stake_haircut_bps / 10_000` (default `3_333` bps, matching the `1/3`
@@ -1068,6 +1070,13 @@ pub fn effective_ceiling_atoms(record: &DomainEconomicRecord) -> u128 {
 /// strict `0` ceiling in that block so bridge outflows halt immediately when a
 /// domain leaves the `Established` bucket.
 ///
+/// A quorum with nothing of its own at stake - an authority set - admits no
+/// value by itself. It moves value on a prover's bond alone, and only a bond
+/// that can be taken: the prover has pinned the key a contradiction is proven
+/// against. Its ceiling was zero whatever stood behind it, so a bank's domain
+/// could be given a ceiling and never move an atom, and units minted on it
+/// had no way back.
+///
 /// WIRING: enforced by [`BridgeEconomicGuard::check_and_record_flow_with_certificate`] on every bridge mint and unlock.
 #[must_use]
 pub fn effective_ceiling_from_certificate_row(
@@ -1086,10 +1095,14 @@ pub fn effective_ceiling_from_certificate_row(
     ) {
         return 0;
     }
-    if !entry.guarantee.admits_cross_domain_value() {
-        return 0;
-    }
     let policy_cap = effective_ceiling_atoms(record);
+    if !entry.guarantee.admits_cross_domain_value() {
+        return if entry.guarantee.moves_value_on_a_bond() {
+            policy_cap.min(answerable_bond_cap(record))
+        } else {
+            0
+        };
+    }
     let cert_bound = crate::consensus::universal_finality::EconomicSecurityBound::derive(
         &entry.guarantee,
         entry.bond_atoms,
@@ -1098,6 +1111,32 @@ pub fn effective_ceiling_from_certificate_row(
     // Weakest link: a row whose bond derives a zero outflow ceiling admits
     // nothing, rather than falling back to the looser policy cap.
     policy_cap.min(cert_bound.safe_value_outflow_ceiling_atoms)
+}
+
+/// The ceiling the bridge doors hold `record`'s domain to under
+/// `certificate`: its certificate row's, or the policy's own where the
+/// certificate has no row for it.
+#[must_use]
+pub fn ceiling_under(
+    record: &DomainEconomicRecord,
+    domain_id: DomainId,
+    certificate: Option<&crate::consensus::universal_finality::GlobalFinalityCertificate>,
+) -> u128 {
+    match certificate.and_then(|certificate| certificate.prove_domain(domain_id)) {
+        Some(proof) => effective_ceiling_from_certificate_row(record, &proof.entry),
+        None => effective_ceiling_atoms(record),
+    }
+}
+
+/// The haircut bond of a prover whose key is pinned; zero without either, as
+/// a bond no evidence reaches backs nothing.
+fn answerable_bond_cap(record: &DomainEconomicRecord) -> u128 {
+    if record.policy.prover_ed25519_pubkey.is_none() {
+        return 0;
+    }
+    record.prover_bond.as_ref().map_or(0, |bond| {
+        mul_bps_floor(bond.live_atoms(), record.policy.bond_haircut_bps)
+    })
 }
 
 /// Consensus-deterministic adaptive escrow ceiling and contradiction slashing
@@ -1749,10 +1788,7 @@ impl BridgeEconomicGuard {
         } else {
             0
         };
-        let ceiling = match certificate.prove_domain(domain_id) {
-            Some(proof) => effective_ceiling_from_certificate_row(rec, &proof.entry),
-            None => effective_ceiling_atoms(rec),
-        };
+        let ceiling = ceiling_under(rec, domain_id, Some(certificate));
         let Some(next_used) = used.checked_add(amount_atoms) else {
             return Err(EconomicGuardError::CeilingExceeded {
                 domain_id,
@@ -3690,6 +3726,75 @@ mod tests {
                 sx_out.evidence_digest
             ))
         );
+    }
+
+    /// An authority quorum moves value on its prover's bond, and only on one
+    /// evidence can reach. A ceiling whose policy names something else does
+    /// not stand in for the bond.
+    #[test]
+    fn an_authority_domain_moves_value_on_a_bond_with_a_pinned_key() {
+        use crate::consensus::universal_finality::{
+            compose, DomainFinalityEntry, FinalityBinds, FinalityGuarantee, FinalityVerdict,
+        };
+        use crate::domain::types::ConsensusKind;
+
+        let domain_id = 4_242u32;
+        let row = |kind: ConsensusKind, confirmations: u64| {
+            let domain = crate::domain::plugin::default_domain(
+                domain_id,
+                kind,
+                4_242,
+                "under-test",
+                confirmations,
+            );
+            DomainFinalityEntry {
+                domain_id,
+                height: 12,
+                checkpoint_height: 50,
+                state_root: [0x11; 32],
+                adapter_id: domain.finality_adapter.clone(),
+                adapter_version: 1,
+                finality_proof_hash: [0x22; 32],
+                guarantee_backing_hash: [0x33; 32],
+                bond_atoms: 300_000,
+                binds: FinalityBinds::ALL,
+                guarantee: FinalityGuarantee::for_domain(&domain),
+                independence_group_id: None,
+                verdict: FinalityVerdict::Established,
+            }
+        };
+        let ceiling = |policy: DomainCeilingPolicy, bond: Option<ProverBond>, row| {
+            let mut guard = BridgeEconomicGuard::new();
+            guard.configure_domain(domain_id, policy, bond).unwrap();
+            let certificate = compose(&[row]).expect("an established row");
+            ceiling_under(
+                guard.record(domain_id).unwrap(),
+                domain_id,
+                Some(&certificate),
+            )
+        };
+        let authority = |pinned: bool| DomainCeilingPolicy {
+            backing: SecurityBacking::Authority { count: 3 },
+            prover_ed25519_pubkey: pinned.then_some([7; 32]),
+            ..DomainCeilingPolicy::default()
+        };
+        let bond = || Some(make_bond(Address::from([0xB4; 32]), 10_000));
+        let bank = || row(ConsensusKind::PoA, 1);
+
+        assert_eq!(ceiling(authority(true), None, bank()), 0);
+        assert_eq!(ceiling(authority(false), bond(), bank()), 0);
+        assert_eq!(ceiling(authority(true), bond(), bank()), 9_000);
+        // A work cap is no backing for a quorum, with or without the bond.
+        let work = |pinned: bool| DomainCeilingPolicy {
+            backing: SecurityBacking::Work { difficulty_bits: 1 },
+            work_window_cap_atoms: 50_000,
+            min_work_difficulty_bits: 0,
+            ..authority(pinned)
+        };
+        assert_eq!(ceiling(work(true), None, bank()), 0);
+        assert_eq!(ceiling(work(true), bond(), bank()), 9_000);
+        // Shallow work is no quorum: a bond does not make up for its depth.
+        assert_eq!(ceiling(work(true), bond(), row(ConsensusKind::PoW, 1)), 0);
     }
 
     #[test]

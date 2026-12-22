@@ -673,6 +673,13 @@ mod tests {
             );
         }
         assert_eq!(unbonding_epochs_for_chain_id(1_337), 120);
+        // The guides an operator plans an exit with name the same window.
+        for guide in [
+            include_str!("../../docs/VALIDATOR_GUIDE.md"),
+            include_str!("../../docs/DELEGATION.md"),
+        ] {
+            assert!(guide.contains("| 1,152 epochs (48 hours)"));
+        }
     }
 
     #[test]

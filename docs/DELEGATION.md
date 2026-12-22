@@ -46,7 +46,7 @@ leaving matters most exactly then.
 | Validator self-bond floor for accepting delegation | `min_stake` (1,000 BUD) | `RegistryParams::min_stake` |
 | Maximum commission | 200,000 ppm (20 percent), TESTNET-DEFAULT | `max_validator_commission_ppm` |
 | Maximum commission change per epoch | 10,000 ppm (one point), TESTNET-DEFAULT | `max_commission_change_ppm_per_epoch` |
-| Delegation unbonding | 100 epochs, TESTNET-DEFAULT | `delegation_unbonding_epochs` |
+| Delegation unbonding | 1,152 epochs (48 hours), as the validator's own stake | `delegation_unbonding_epochs` |
 | Positions and exits held in state | 100,000 each | `MAX_DELEGATIONS` |
 | Smallest new position | 100 base units, TESTNET-DEFAULT | `min_delegation_amount` |
 | Positions one validator may carry | 1,000, TESTNET-DEFAULT | `max_delegations_per_validator` |
@@ -115,7 +115,7 @@ client refuses to sign when the node answers with a different chain id.
 
 | RPC | Returns |
 |---|---|
-| `bud_validatorProfile(address)` | Stake, self stake, delegated stake, delegator count, pending exits, commission, the epoch its current rate starts pricing and when it last changed, jail and slash record, missed checkpoints |
+| `bud_validatorProfile(address)` | Stake, self stake, delegated stake, delegator count, pending exits of delegators and of the validator itself, commission, the epoch its current rate starts pricing and when it last changed, jail and slash record, missed checkpoints |
 | `bud_validatorList()` | Every validator's profile, in address order |
 | `bud_getValidatorDelegations(address)` | The positions and pending exits of one validator |
 

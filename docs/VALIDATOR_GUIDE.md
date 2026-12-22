@@ -226,7 +226,7 @@ it one of the 16 changes its key can sign.
 | Minimum stake | 1,000 BUD | `Network::Testnet` in `src/core/chain_config.rs` |
 | Epoch | 50 slots of 3 s (150 s) | same |
 | Finality checkpoint | every 5 blocks | same |
-| Unbonding | 7 epochs (`UNBONDING_EPOCHS`) | `src/core/account.rs` |
+| Unbonding | 1,152 epochs (48 hours) | `Network::Testnet` in `src/core/chain_config.rs` |
 | Keys | signing key, BLS key with proof of possession, lane A key (BUDL-2), HCLE chain (derived from the lane seed) | `bud validator init --lane a` |
 
 Hardware figures are not published yet: they have not been measured (see
@@ -325,7 +325,10 @@ deleted.
 ## 6. Join a running testnet
 
 1. Get BUD from the faucet (`bud faucet request --url <faucet url>
-   --address <address>`) or from another holder. Joining needs the minimum stake plus two fees.
+   --address <address>`) or from another holder. Joining needs the minimum
+   stake plus two fees; one faucet grant (100 BUD) pays fees and not a stake.
+   Keep some BUD in the validator's account after joining: governance votes and
+   the lane A handover (section 7) are transactions of that account.
 2. Bond the stake and register the keys:
 
    ```
@@ -387,9 +390,22 @@ bud --rpc-url http://127.0.0.1:18545 --signing-chain-id 45261 \
 
 ## 8. Leave
 
-Send an `Unstake` transaction. The stake enters the unbonding queue and is
-released after the unbonding period. Stake in the queue stays slashable: a
-fault proven during unbonding cuts the queue entry by the same ratio.
+```bash
+bud --rpc-url <node> --signing-chain-id 45261 validator exit --key-file validator.key
+bud --rpc-url <node> validator status --address <validator address>
+```
+
+`exit` unbonds the validator's whole own stake, or `--amount-bud` of it, with
+an `Unstake` transaction. Delegated stake is not the validator's to take out.
+The stake enters the unbonding queue and is released to the validator's account
+after the unbonding period; `status` shows each entry with its release epoch
+(`pendingSelfExit`). Stake in the queue stays slashable: a fault proven during
+unbonding cuts the queue entry by the same ratio. A jailed validator cannot
+exit until its jail ends (`jailUntilEpoch`).
+
+Rewards and released stake arrive in the account of the key set.
+`bud validator send --key-file validator.key --to <wallet> --amount <base units>`
+moves them to a wallet.
 
 ## 9. Faults
 

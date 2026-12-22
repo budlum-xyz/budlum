@@ -92,6 +92,25 @@ impl ReplayNonceStore {
         nonce
     }
 
+    /// Take back the nonce [`Self::next_nonce`] just handed out for
+    /// `(source, target, sender, nonce)`, when the step that asked for it is
+    /// refused and undone as a whole. Only the last nonce of the channel can
+    /// go back, so no nonce a message carries is ever handed out again.
+    pub(crate) fn take_back(
+        &mut self,
+        (source, target, sender, nonce): (DomainId, DomainId, Address, u64),
+    ) {
+        let key = (source, target, sender);
+        if self.outbound_nonces.get(&key) != Some(&nonce.saturating_add(1)) {
+            return;
+        }
+        if nonce == 0 {
+            self.outbound_nonces.remove(&key);
+        } else {
+            self.outbound_nonces.insert(key, nonce);
+        }
+    }
+
     /// Has this direction already processed `nonce` for `sender`?
     #[must_use]
     pub fn is_processed(
@@ -118,6 +137,29 @@ impl ReplayNonceStore {
     /// Returns an error if the operation fails.
     pub fn mark_processed_at(
         &mut self,
+        source_domain: DomainId,
+        target_domain: DomainId,
+        sender: &Address,
+        nonce: u64,
+        current_height: u64,
+    ) -> Result<(), String> {
+        self.check_processed_at(source_domain, target_domain, sender, nonce, current_height)?;
+        self.processed_high_water.insert(
+            (source_domain, target_domain, *sender),
+            (nonce, current_height),
+        );
+        Ok(())
+    }
+
+    /// Whether [`Self::mark_processed_at`] would take the nonce, without
+    /// writing: a caller that has something else to do first asks here, so
+    /// the mark cannot refuse a step that is already half done.
+    ///
+    /// # Errors
+    ///
+    /// The refusal the mark would give.
+    pub(crate) fn check_processed_at(
+        &self,
         source_domain: DomainId,
         target_domain: DomainId,
         sender: &Address,
@@ -160,8 +202,6 @@ impl ReplayNonceStore {
                 ));
             }
         }
-        self.processed_high_water
-            .insert(key, (nonce, current_height));
         Ok(())
     }
 
@@ -220,6 +260,27 @@ mod tests {
             store.mark_processed_at(1, 2, &s, 0, 2),
             Err("Cross-domain message was already processed".to_string())
         );
+    }
+
+    /// The last nonce goes back when its step is undone, and only the last:
+    /// a nonce some message still carries is never handed out twice.
+    #[test]
+    fn only_the_last_nonce_of_a_channel_is_taken_back() {
+        let mut store = ReplayNonceStore::new();
+        let s = sender(7);
+        let empty = store.root();
+        assert_eq!(store.next_nonce(1, 2, s), 0);
+        store.take_back((1, 2, s, 0));
+        assert_eq!(store.root(), empty);
+
+        assert_eq!(store.next_nonce(1, 2, s), 0);
+        let after_one = store.root();
+        assert_eq!(store.next_nonce(1, 2, s), 1);
+        store.take_back((1, 2, s, 0));
+        assert_ne!(store.root(), after_one, "nonce 1 is still out");
+        store.take_back((1, 2, s, 1));
+        assert_eq!(store.root(), after_one);
+        assert_eq!(store.next_nonce(1, 2, s), 1);
     }
 
     #[test]

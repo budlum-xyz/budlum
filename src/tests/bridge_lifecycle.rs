@@ -288,17 +288,10 @@ fn bridge_sweep_is_height_aware_and_idempotent() {
     bc.fund_development_account(&owner).expect("devnet faucet");
     bc.state.add_balance(&owner, 1_000_000);
 
-    // Two locks: one expiring at 100, one at 500.
+    // Two locks of one asset: one expiring at 100, one at 500.
     bc.lock_bridge_transfer(1, 2, 20, 0, asset_id(), owner, recipient, 100, 100)
         .unwrap();
     bc.lock_bridge_transfer(1, 2, 21, 0, asset_id(), owner, recipient, 50, 500)
-        .expect_err("asset must be Locked → second lock of the same asset must fail");
-
-    // Re-register the asset to get a fresh one for the second lock:
-    // The sweep test is simpler with two distinct assets.
-    let asset_b = crate::cross_domain::AssetId([43u8; 32]);
-    bc.register_bridge_asset(asset_b, 1).unwrap();
-    bc.lock_bridge_transfer(1, 2, 21, 0, asset_b, owner, recipient, 50, 500)
         .unwrap();
 
     // At height 99, neither lock has expired.
@@ -316,11 +309,10 @@ fn bridge_sweep_is_height_aware_and_idempotent() {
     assert_eq!(r[0].0, owner);
     assert_eq!(r[0].1.get(), 100);
 
-    // The 100-expiry lock is now Active and the asset is reusable,
-    // But the second lock (expiry=500) still holds asset_b as Locked.
+    // A third lock of the asset stands beside the one that is still open.
     let r2 = bc
-        .lock_bridge_transfer(1, 2, 22, 0, asset_id(), owner, recipient, 10, 200)
-        .expect("asset_id must be reusable after sweep");
+        .lock_bridge_transfer(1, 2, 22, 0, asset_id(), owner, recipient, 11, 200)
+        .expect("the asset stays open to new locks");
     assert!(matches!(
         r2.1.kind,
         crate::cross_domain::DomainEventKind::BridgeLocked
@@ -330,17 +322,13 @@ fn bridge_sweep_is_height_aware_and_idempotent() {
     let r_dup = bc.apply_bridge_sweep(100);
     assert_eq!(r_dup.len(), 0, "sweep is idempotent at the same height");
 
-    // At height 500, the second lock (expiry=500) releases; the
-    // Re-locked asset_id (expiry=200) is also past its expiry at
-    // Height 500, so it releases too. We assert >= 1 (the asset_b
-    // Release is the contract-bearing observation) and that asset_b
-    // Is among the released set.
+    // At height 500 both open locks are past their expiry and each gives
+    // back its own units.
     let r3 = bc.apply_bridge_sweep(500);
-    // Returns owner addresses; asset_b lock owner is `owner`.
-    assert!(
-        r3.iter().any(|(a, amt)| *a == owner && amt.get() == 50),
-        "owner must be refunded 50 for asset_b lock at height 500: {r3:?}"
-    );
+    let mut released: Vec<u64> = r3.iter().map(|(_, amount)| amount.get()).collect();
+    released.sort_unstable();
+    assert_eq!(released, vec![11, 50]);
+    assert!(r3.iter().all(|(address, _)| *address == owner));
 }
 
 /// (security audit) bridge mint MUST reject calls that pass

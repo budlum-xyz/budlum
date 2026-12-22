@@ -22,6 +22,8 @@ mod door_signer;
 mod external_cli;
 #[path = "support/faucet_client.rs"]
 mod faucet_client;
+#[path = "support/governance_draft.rs"]
+mod governance_draft;
 #[path = "support/identity_cli.rs"]
 mod identity_cli;
 #[path = "support/party_cli.rs"]
@@ -32,6 +34,8 @@ mod poa_cli;
 mod settlement_cli;
 #[path = "support/storage_cli.rs"]
 mod storage_cli;
+#[path = "support/validator_cli.rs"]
+mod validator_cli;
 
 use budlum_core::core::address::Address;
 use budlum_core::core::transaction::{Transaction, TransactionType};
@@ -379,6 +383,12 @@ enum GovernanceAction {
         #[arg(long, required = true)]
         duration: u64,
     },
+    /// Write the proposal file of a decision about a domain, a bridge ceiling
+    /// or a trust anchor. Nothing is sent.
+    Draft {
+        #[command(subcommand)]
+        action: governance_draft::DraftAction,
+    },
     /// Vote on a proposal: for, or against with `--against`.
     Vote {
         #[command(flatten)]
@@ -598,6 +608,43 @@ enum ValidatorAction {
         /// Fee (base units; defaults to the network base fee).
         #[arg(long, value_parser = parse_positive_fee)]
         fee: Option<u64>,
+    },
+    /// Leave the set, or take out a part of the stake (`Unstake`). The stake
+    /// is released after the unbonding delay and stays slashable until then;
+    /// a rest below the network's minimum ends the seat with the epoch.
+    Exit {
+        /// The key set `bud validator init` wrote.
+        #[arg(long, required = true)]
+        key_file: std::path::PathBuf,
+        /// Whole BUD to unbond; the validator's whole own stake when omitted.
+        #[arg(long)]
+        amount_bud: Option<u64>,
+        /// Fee (base units; defaults to the network base fee).
+        #[arg(long, value_parser = parse_positive_fee)]
+        fee: Option<u64>,
+    },
+    /// Send base units from the validator's own account, where its rewards
+    /// and a released stake arrive, to a wallet.
+    Send {
+        /// The key set `bud validator init` wrote.
+        #[arg(long, required = true)]
+        key_file: std::path::PathBuf,
+        /// The receiving address (hex).
+        #[arg(long, required = true)]
+        to: String,
+        /// Base units to send.
+        #[arg(long, required = true)]
+        amount: u64,
+        /// Fee (base units; defaults to the network base fee).
+        #[arg(long, value_parser = parse_positive_fee)]
+        fee: Option<u64>,
+    },
+    /// What the chain holds about a validator: stake, jail and slash record,
+    /// missed checkpoints, exits under way.
+    Status {
+        /// The validator's address (hex).
+        #[arg(long, required = true)]
+        address: String,
     },
     /// Relay the heir's ledger (one-lane mode): read the `BudlumHeirLog`
     /// entries and the storage proof of its `count` and `acc` at the heir
@@ -965,6 +1012,9 @@ enum DomainAction {
         #[command(subcommand)]
         action: settlement_cli::TemplateAction,
     },
+    /// Register a domain whose state advances by validity proofs of the
+    /// programs you allow (`zk-program`), with the wallet as its operator.
+    RegisterZk(settlement_cli::RegisterZkArgs),
     /// Allow a zk program to advance your zk domain, or take it off the list.
     ZkProgram(settlement_cli::ZkProgramArgs),
     /// Advance a zk domain with a proof of an allowed program.
@@ -2859,6 +2909,7 @@ fn run_governance(rpc_url: &str, action: &GovernanceAction) -> Result<(), String
             proposal_file,
             duration,
         } => send_vote(rpc_url, signer, proposal_payload(proposal_file, *duration)?),
+        GovernanceAction::Draft { action } => governance_draft::run(rpc_url, action),
         GovernanceAction::Vote {
             signer,
             proposal,
@@ -6518,6 +6569,20 @@ fn main() {
             Some(ValidatorAction::Standby { key_file, fee }) => {
                 run_validator_standby(&cli.rpc_url, key_file, *fee)
             }
+            Some(ValidatorAction::Exit {
+                key_file,
+                amount_bud,
+                fee,
+            }) => validator_cli::exit(&cli.rpc_url, key_file, *amount_bud, *fee),
+            Some(ValidatorAction::Send {
+                key_file,
+                to,
+                amount,
+                fee,
+            }) => validator_cli::send(&cli.rpc_url, key_file, to, *amount, *fee),
+            Some(ValidatorAction::Status { address }) => {
+                validator_cli::status(&cli.rpc_url, address)
+            }
             Some(ValidatorAction::HeirSync {
                 key_file,
                 eth_rpc,
@@ -6640,6 +6705,7 @@ fn main() {
             DomainAction::Poa { action } => poa_cli::run(&cli.rpc_url, action),
             DomainAction::Template { action } => settlement_cli::run_template(&cli.rpc_url, action),
             DomainAction::ZkProgram(args) => settlement_cli::run_zk_program(&cli.rpc_url, args),
+            DomainAction::RegisterZk(args) => settlement_cli::run_register_zk(&cli.rpc_url, args),
             DomainAction::ZkProof(args) => settlement_cli::run_zk_proof(&cli.rpc_url, args),
             DomainAction::Deliver(args) => settlement_cli::run_deliver(&cli.rpc_url, args),
             DomainAction::External { action } => external_cli::run(&cli.rpc_url, action),

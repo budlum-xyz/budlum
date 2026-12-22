@@ -3754,8 +3754,17 @@ impl Blockchain {
     )> {
         let guard = &self.state.bridge_state.economic_guard;
         let record = guard.record(domain)?.clone();
-        let ceiling = crate::cross_domain::economic_guard::effective_ceiling_atoms(&record);
         let tip = self.chain.last().map_or(0, |b| b.index);
+        // The ceiling the doors apply, not the policy's alone: a reader that
+        // saw the policy's was told of room the next mint did not have.
+        let ceiling = crate::cross_domain::economic_guard::ceiling_under(
+            &record,
+            domain,
+            self.state
+                .settlement
+                .universal_finality_certificate(tip)
+                .as_ref(),
+        );
         Some((record, ceiling, guard.window_breach_block_lag(domain, tip)))
     }
 
