@@ -737,18 +737,36 @@ pub struct BudAir {
     pub program: Vec<u64>,
 }
 
+/// Rows the image chain may need beyond the three per step the register
+/// table needs: a salt, the registers, and one row that is not an image row.
+const IMAGE_ROW_RESERVE: usize = 35;
+
+/// Height of the `BudAir` trace of an execution of `steps` steps.
+///
+/// The register table needs up to three rows per step. The image chain runs
+/// on the rows after the last step and needs one per image entry: at most one
+/// memory word per step, plus [`IMAGE_ROW_RESERVE`]. Prover and verifier both
+/// derive the height from here, so the proof cannot choose it.
+pub const fn bud_air_rows(steps: usize) -> Option<usize> {
+    let Some(n) = steps.checked_mul(3) else {
+        return None;
+    };
+    let Some(n) = n.checked_add(1 + IMAGE_ROW_RESERVE) else {
+        return None;
+    };
+    let Some(n) = n.checked_next_power_of_two() else {
+        return None;
+    };
+    Some(if n < 64 { 64 } else { n })
+}
+
 impl<F: p3_field::Field> BaseAir<F> for BudAir {
     fn width(&self) -> usize {
         TRACE_WIDTH
     }
 
     fn preprocessed_trace(&self) -> Option<p3_matrix::dense::RowMajorMatrix<F>> {
-        let degree = self
-            .num_steps
-            .checked_mul(3)
-            .and_then(|rows| rows.checked_add(1))
-            .and_then(usize::checked_next_power_of_two)
-            .map(|rows| rows.max(16))?;
+        let degree = bud_air_rows(self.num_steps)?;
         let total_cells = degree.checked_mul(PREPROCESSED_WIDTH)?;
         // PC, RAW_INST, IS_ACTIVE, then the decoded fields OPCODE, RD, RS1,
         // RS2, IMM.
@@ -3567,24 +3585,24 @@ mod base_air_boundary_tests {
             program: vec![Opcode::Halt as u64],
         };
         assert_eq!(BaseAir::<Goldilocks>::width(&air), TRACE_WIDTH);
-        assert_eq!(BaseAir::<Goldilocks>::num_public_values(&air), 56);
+        assert_eq!(
+            BaseAir::<Goldilocks>::num_public_values(&air),
+            NUM_PUBLIC_VALUES
+        );
         assert!(
             BaseAir::<Goldilocks>::preprocessed_next_row_columns(&air).is_empty(),
             "preprocessed trace looks up current-row tuples only; next-row columns must stay empty"
         );
 
-        // Degree law: `(3 * num_steps + 1).next_power_of_two().max(16)`.
-        // `num_steps = 11` exercises the `3 * 11 = 33` straddle: `33 + 1 = 34 -> 64`
-        // whereas `33 - 1 = 32 -> 32`.
+        // Degree law: `bud_air_rows`, `(3 * num_steps + 36).next_power_of_two().max(64)`.
+        // `num_steps = 9` gives 63 -> 64 and `num_steps = 10` gives 66 -> 128.
         for (num_steps, expected_height) in [
-            (0usize, 16usize),
-            (1, 16),
-            (5, 16),
-            (6, 32),
-            (10, 32),
-            (11, 64),
-            (21, 64),
-            (22, 128),
+            (0usize, 64usize),
+            (1, 64),
+            (9, 64),
+            (10, 128),
+            (30, 128),
+            (31, 256),
         ] {
             let trace = BaseAir::<Goldilocks>::preprocessed_trace(&BudAir {
                 num_steps,

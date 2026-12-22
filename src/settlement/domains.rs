@@ -1954,12 +1954,11 @@ pub fn submit_zk_proof(
 
     let max_witness_rows =
         u64::try_from(bud_proof::plonky3_prover::MAX_PROVER_WITNESS_ROWS).unwrap_or(u64::MAX);
-    let trace_rows_within_limit = pi
-        .trace_len
-        .checked_mul(3)
-        .and_then(|n| n.checked_add(1))
-        .and_then(u64::checked_next_power_of_two)
-        .is_some_and(|rows| rows.max(16) <= max_witness_rows);
+    let trace_rows_within_limit = usize::try_from(pi.trace_len)
+        .ok()
+        .and_then(bud_proof::plonky3_prover::bud_air_rows)
+        .and_then(|rows| u64::try_from(rows).ok())
+        .is_some_and(|rows| rows <= max_witness_rows);
     if !trace_rows_within_limit {
         return Ok(ProofAcceptance::Rejected);
     }

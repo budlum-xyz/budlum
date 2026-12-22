@@ -435,12 +435,9 @@ fn check_degree_bits(
     envelope: &ProofEnvelope,
     pi: &ExecutionPublicInputs,
 ) -> Result<(), VerifyError> {
-    let rows = pi
-        .trace_len
-        .checked_mul(3)
-        .and_then(|n| n.checked_add(1))
-        .and_then(u64::checked_next_power_of_two)
-        .map(|n| n.max(16));
+    let rows = usize::try_from(pi.trace_len)
+        .ok()
+        .and_then(crate::plonky3_air::bud_air_rows);
     match rows {
         Some(n) if n.trailing_zeros() == envelope.degree_bits => Ok(()),
         _ => Err(VerifyError::InvalidEnvelope(

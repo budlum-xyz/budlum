@@ -11,7 +11,7 @@ use sha3::{Digest, Keccak256};
 /// bounded independently by `bud_vm::MAX_CONTRACT_TRACE_STEPS` (`2^14`), which
 /// every execution entry point applies through `with_step_limit`, and by
 /// `MAX_PROVER_WITNESS_ROWS` (`2^17`) inside the prover. Witness rows are
-/// `next_pow2(3 * steps + 1)`, so the step cap holds one call at `2^16` rows,
+/// `bud_proof::plonky3_prover::bud_air_rows(steps)`, so the step cap holds one call at `2^16` rows,
 /// inside the prover ceiling, whatever the gas budget is. Setting this constant
 /// to the step count does not make proving safer; it only misprices a call.
 ///
@@ -31,8 +31,10 @@ const _: () = assert!(
 );
 
 const _: () = assert!(
-    (3 * bud_vm::MAX_CONTRACT_TRACE_STEPS + 1).next_power_of_two()
-        <= bud_proof::plonky3_prover::MAX_PROVER_WITNESS_ROWS,
+    matches!(
+        bud_proof::plonky3_prover::bud_air_rows(bud_vm::MAX_CONTRACT_TRACE_STEPS),
+        Some(rows) if rows <= bud_proof::plonky3_prover::MAX_PROVER_WITNESS_ROWS
+    ),
     "MAX_CONTRACT_TRACE_STEPS must stay within MAX_PROVER_WITNESS_ROWS"
 );
 
@@ -66,12 +68,14 @@ const _: () = assert!(
 
 /// The witness matrix rows one call can materialise must fit the prover cap.
 ///
-/// `next_pow2(3 * steps + 1)` is the shape `trace_matrix` produces, so a step
+/// `bud_air_rows(steps)` is the shape `trace_matrix` produces, so a step
 /// cap above `MAX_PROVER_WITNESS_ROWS` would let a single `ContractCall` ask
 /// the prover for a matrix it refuses to build (prover OOM).
 const _: () = assert!(
-    (3 * bud_vm::MAX_CONTRACT_TRACE_STEPS + 1).next_power_of_two()
-        <= bud_proof::plonky3_prover::MAX_PROVER_WITNESS_ROWS,
+    matches!(
+        bud_proof::plonky3_prover::bud_air_rows(bud_vm::MAX_CONTRACT_TRACE_STEPS),
+        Some(rows) if rows <= bud_proof::plonky3_prover::MAX_PROVER_WITNESS_ROWS
+    ),
     "MAX_CONTRACT_TRACE_STEPS must stay within MAX_PROVER_WITNESS_ROWS"
 );
 

@@ -860,23 +860,7 @@ pub fn initial_memory_reads(trace: &[Step]) -> Vec<(u64, u64)> {
 /// base witness matrix at ~1.12 GiB instead of allowing multi-gigabyte OOM allocations.
 pub const MAX_PROVER_WITNESS_ROWS: usize = 1 << 17;
 
-/// Rows the image chain may need beyond the three per step the register
-/// table needs: a salt, the registers, and one row that is not an image row.
-const IMAGE_ROW_RESERVE: usize = 35;
-
-/// Height of the `BudAir` trace of an execution of `steps` steps.
-///
-/// The register table needs up to three rows per step. The image chain runs
-/// on the rows after the last step and needs one per image entry: at most one
-/// memory word per step, plus [`IMAGE_ROW_RESERVE`]. Prover and verifier both
-/// derive the height from here, so the proof cannot choose it.
-pub fn bud_air_rows(steps: usize) -> Option<usize> {
-    steps
-        .checked_mul(3)
-        .and_then(|n| n.checked_add(1 + IMAGE_ROW_RESERVE))
-        .and_then(usize::checked_next_power_of_two)
-        .map(|n| n.max(64))
-}
+pub use crate::plonky3_air::bud_air_rows;
 
 fn checked_trace_rows(steps: usize) -> Result<usize, ProverError> {
     let rows = bud_air_rows(steps)
@@ -2792,11 +2776,7 @@ impl Plonky3Adapter {
             }
         }
 
-        let degree_bits = log2_strict_usize(
-            (3 * expected_inputs.trace_len as usize + 1)
-                .next_power_of_two()
-                .max(16),
-        );
+        let degree_bits = log2_strict_usize(num_rows);
         if envelope.degree_bits != degree_bits as u32 {
             return Err(VerifyError::InvalidEnvelope(format!(
                 "envelope degree_bits {} disagrees with expected trace degree_bits {}",
@@ -2942,7 +2922,7 @@ mod tests {
         // A height that is not the trace degree (the old `assert_eq!`).
         assert!(setup_preprocessed(&config, &air, 3).is_none());
         // Control: the degree the verifier derives for this program is accepted.
-        let honest = log2_strict_usize((3usize * 2 + 1).next_power_of_two().max(16));
+        let honest = log2_strict_usize(bud_air_rows(2).expect("small trace"));
         assert!(setup_preprocessed(&config, &air, honest).is_some());
     }
 
