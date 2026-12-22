@@ -55,6 +55,17 @@ groups:
         annotations:
           summary: "Nodes disagree on the chain height by {{ $value }} blocks"
 
+      - alert: BudlumNodesDisagreeOnFinality
+        # Two nodes finalized different blocks at one height. The block hash
+        # commits the state root, so this is a split of the finalized state
+        # and cannot heal by itself: it pages at once.
+        expr: (max(budlum_finalized_hash_prefix) != min(budlum_finalized_hash_prefix)) and (max(budlum_finalized_height) == min(budlum_finalized_height))
+        labels:
+          severity: critical
+        annotations:
+          summary: "Nodes finalized different blocks at one height"
+          description: "Stop value-bearing services, keep every node's database and compare bud_getBlockByNumber at the finalized height."
+
       - alert: BudlumLockLagHigh
         # Each block normally carries a lane B lock over its parent, so the
         # head runs one or two blocks past the last locked block. Twenty

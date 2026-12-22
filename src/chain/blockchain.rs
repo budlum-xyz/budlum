@@ -444,6 +444,21 @@ impl Blockchain {
         m.lane_b_leaves_total.set(i64::from(total));
     }
 
+    /// Export the finalized checkpoint: its height and the leading 52 bits
+    /// of its block hash. The hash commits the state root, so nodes that
+    /// export one height and two prefixes hold two finalized states. A
+    /// Prometheus sample is a double and carries 52 bits exactly.
+    fn emit_finalized_checkpoint(&self, m: &crate::core::metrics::Metrics) {
+        let prefix = self
+            .finalized_hash
+            .get(..13)
+            .and_then(|digits| i64::from_str_radix(digits, 16).ok())
+            .unwrap_or_default();
+        m.finalized_hash_prefix.set(prefix);
+        m.finalized_height
+            .set(i64::try_from(self.finalized_height).unwrap_or(i64::MAX));
+    }
+
     pub(crate) fn emit_chain_metrics(&self) {
         if let Some(ref m) = self.metrics {
             let height = self.chain.len() as i64;
@@ -463,7 +478,7 @@ impl Blockchain {
                 .set(i64::try_from(fee_params.app_fee_share_ppm).unwrap_or(i64::MAX));
             m.bridge_relayer_fee_ppm
                 .set(i64::try_from(fee_params.bridge_relayer_fee_ppm).unwrap_or(i64::MAX));
-            m.finalized_height.set(self.finalized_height as i64);
+            self.emit_finalized_checkpoint(m);
             m.active_validators.set(
                 i64::try_from(
                     self.state
@@ -2999,8 +3014,7 @@ impl Blockchain {
             crate::core::chain_config::finality_checkpoint_interval_for_chain_id(self.chain_id),
         );
         if let Some(ref m) = self.metrics {
-            m.finalized_height
-                .set(i64::try_from(self.finalized_height).unwrap_or(i64::MAX));
+            self.emit_finalized_checkpoint(m);
             m.finality_lag.set(
                 i64::try_from(head_height.saturating_sub(self.finalized_height))
                     .unwrap_or(i64::MAX),

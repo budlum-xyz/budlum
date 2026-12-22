@@ -200,6 +200,24 @@ fn state_root_mismatch_is_counted_at_the_refusal() {
         .contains("budlum_state_root_mismatch_total 1"));
 }
 
+/// The finalized checkpoint is exported as a height and a hash prefix, so a
+/// monitor sees two nodes that finalized different blocks at one height.
+#[test]
+fn nodes_that_finalized_different_blocks_export_different_prefixes() {
+    let exported = |hash: &str| {
+        let (mut bc, metrics) = chain_with_metrics(45_262);
+        bc.finalized_height = 30;
+        bc.finalized_hash = hash.to_string();
+        bc.emit_chain_metrics();
+        assert_eq!(metrics.finalized_height.get(), 30);
+        metrics.finalized_hash_prefix.get()
+    };
+    let hash = format!("0123456789abc{}", "d".repeat(51));
+    assert_eq!(exported(&hash), 0x0123_4567_89ab_c);
+    assert_eq!(exported(&"f".repeat(64)), (1 << 52) - 1);
+    assert_ne!(exported(&hash), exported(&"a".repeat(64)));
+}
+
 /// The B.U.D. health series read the rooted registry.
 ///
 /// Custody is split by validator class because the mobile floor is a promise
