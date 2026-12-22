@@ -784,8 +784,13 @@ fn check_handover(
     if *next_start <= now {
         return Err(H("the next era must start after the current chain epoch"));
     }
-    if *next_start > map.era_end() {
-        return Err(H("the next era must start before the current one ends"));
+    // A validator that was away when its era ended has no start left inside
+    // it: the first era it can still derive is taken, or its seat would stay
+    // silent until it left the set.
+    if !super::lane_era::usable_starts(&map, now).contains(next_start) {
+        return Err(H(
+            "the next era must start before the current one ends, or right after it when that is too close",
+        ));
     }
     if lane_a_key_held_elsewhere(state, &ctx.sender, next) {
         return Err(H("another member holds the next key"));
@@ -998,20 +1003,18 @@ pub fn derived_lane_a(state: &AccountState) -> super::lanes::LaneSet {
     derived_lane_a_at(state, None)
 }
 
-/// [`derived_lane_a`] for the set committed at the epoch boundary
-/// `boundary` (the last checkpoint height of an epoch): a member's
-/// registered next-era key replaces its current key once the era of the next
-/// key covers the first checkpoint the set signs, `boundary` plus one
-/// window.
+/// [`derived_lane_a`] for the set whose first checkpoint is at height
+/// `first_signed`: a member's registered next-era key replaces its current
+/// key once the era of the next key covers that checkpoint.
 #[must_use]
-fn derived_lane_a_at(state: &AccountState, boundary: Option<u64>) -> super::lanes::LaneSet {
+fn derived_lane_a_at(state: &AccountState, first_signed: Option<u64>) -> super::lanes::LaneSet {
     let work = &state.settlement.work_lane;
     let mut set = super::lanes::LaneSet::new(Lane::A);
     for (address, v) in &state.validators {
         if !v.active || v.slashed || v.jailed || v.stake == 0 {
             continue;
         }
-        let handover = boundary.and_then(|height| {
+        let handover = first_signed.and_then(|height| {
             state
                 .settlement
                 .ldf
@@ -1019,8 +1022,7 @@ fn derived_lane_a_at(state: &AccountState, boundary: Option<u64>) -> super::lane
                 .get(&address.0)
                 .filter(|next| {
                     next.leaf_map().is_some_and(|map| {
-                        map.chain_epoch(height)
-                            .is_ok_and(|e| e.saturating_add(1) >= map.era_start)
+                        map.chain_epoch(height).is_ok_and(|e| e >= map.era_start)
                     })
                 })
                 .cloned()
@@ -1069,8 +1071,10 @@ pub fn prospective_sets(
     if !LaneFlags::positional(height, chain_id).has(LaneFlags::EPOCH_LAST) {
         return None;
     }
+    let first_signed =
+        height.saturating_add(super::params::LdfParams::for_chain(chain_id).checkpoint_blocks);
     state.settlement.ldf.prospective_sets(
-        derived_lane_a_at(state, Some(height)),
+        derived_lane_a_at(state, Some(first_signed)),
         &state.settlement.work_lane,
         chain_id,
         height,
@@ -1663,12 +1667,13 @@ mod tests {
         )
         .unwrap();
 
-        // Before the last boundary of the era the set keeps the current key.
-        let before = derived_lane_a_at(&state, Some((era_end - 2) * w));
+        // A set whose first checkpoint is still in the current era keeps
+        // the current key.
+        let before = derived_lane_a_at(&state, Some((era_end - 1) * w));
         assert_eq!(before.get(&who.0).map(|m| &m.key), Some(&current));
-        // The boundary whose next slot opens the new era commits the new
-        // key with its standby.
-        let at_end = derived_lane_a_at(&state, Some((era_end - 1) * w));
+        // The set committed at the epoch end whose first checkpoint opens
+        // the new era carries the new key with its standby.
+        let at_end = derived_lane_a_at(&state, Some(era_end * w));
         let member = at_end.get(&who.0).unwrap();
         assert_eq!(member.key, next);
         assert_eq!(member.standby.as_ref(), Some(&next_standby));
@@ -1721,15 +1726,13 @@ mod tests {
         .unwrap();
         let work = &state.settlement.work_lane;
         assert_eq!(
-            work.seatable_set_at(9, era_end - 2)
+            work.seatable_set_at(9, era_end - 1)
                 .get(&who.0)
                 .map(|m| &m.key),
             Some(&current)
         );
         assert_eq!(
-            work.seatable_set_at(9, era_end - 1)
-                .get(&who.0)
-                .map(|m| &m.key),
+            work.seatable_set_at(9, era_end).get(&who.0).map(|m| &m.key),
             Some(&next_at(era_end))
         );
         state.settlement.work_lane.promote_handovers(era_end);
@@ -1773,6 +1776,121 @@ mod tests {
             state.settlement.work_lane.members[&who.0].standby.as_ref(),
             Some(&standby_key)
         );
+    }
+
+    /// The test-row lane A key of `seed` for the era from `era_start`.
+    fn test_lane_a_key(seed: u8, window: u64, era_start: u64) -> LaneKey {
+        LaneSigner::lane_a_from_chain(
+            crate::consensus::ldf::sig::BudlRow::TestFast,
+            [seed; 32],
+            window,
+            era_start,
+            None,
+        )
+        .expect("the test row")
+        .key()
+    }
+
+    /// An active validator with stake and the lane A key `key`.
+    fn lane_a_validator(state: &mut AccountState, who: Address, key: &LaneKey) {
+        let mut v = crate::core::account::Validator::new(who, 1_000);
+        v.active = true;
+        v.lane_key = key.to_bytes();
+        state.validators.insert(who, v);
+    }
+
+    /// The next era's key is taken for a start the current one still reaches,
+    /// signs from the first set whose checkpoints it covers, and replaces the
+    /// registered key at its first slot.
+    #[test]
+    fn a_lane_a_era_hands_over_inside_the_set_and_the_record() {
+        use crate::consensus::ldf::params::LdfParams;
+        let who = Address([4; 32]);
+        let window = LdfParams::lane_a_window(CHAIN);
+        let checkpoint = LdfParams::for_chain(CHAIN).checkpoint_blocks;
+        let key = |start| test_lane_a_key(4, window, start);
+        let (first, end) = (key(0), key(0).era_end());
+        let mut state = AccountState::new();
+        lane_a_validator(&mut state, who, &first);
+        let mut at = ctx(who, 0);
+        at.height = 2 * window;
+        let hand = |next: LaneKey| LaneTx::HandoverLaneA {
+            next_key: next,
+            next_standby: None,
+        };
+
+        for start in [0, 1, 2] {
+            assert_eq!(
+                apply(&mut state, &at, &hand(key(start))),
+                Err(LaneTxError::Handover(if start == 0 {
+                    "the next key is the current key"
+                } else {
+                    "the next era must start after the current chain epoch"
+                }))
+            );
+        }
+        let next = key(end - 2);
+        apply(&mut state, &at, &hand(next.clone())).unwrap();
+        assert_eq!(state.settlement.ldf.lane_a_next.get(&who.0), Some(&next));
+
+        let covers = (end - 2) * window;
+        let signs = |state: &AccountState, height| {
+            derived_lane_a_at(state, Some(height))
+                .get(&who.0)
+                .expect("a member")
+                .key
+                .clone()
+        };
+        assert_eq!(signs(&state, covers - checkpoint.min(covers)), first);
+        assert_eq!(signs(&state, covers), next);
+
+        promote_lane_handovers(&mut state, covers - 1);
+        assert_eq!(state.validators[&who].lane_key, first.to_bytes());
+        promote_lane_handovers(&mut state, covers);
+        assert_eq!(state.validators[&who].lane_key, next.to_bytes());
+        assert!(state.settlement.ldf.lane_a_next.is_empty());
+    }
+
+    /// A validator that was away when its era ended had no way back: every
+    /// start inside the old era had passed, and the chain took no other. Its
+    /// stake stayed in the set as weight that never signs.
+    #[test]
+    fn a_validator_whose_era_ended_hands_over_to_a_later_one() {
+        use crate::consensus::ldf::lane_era::LATE_HANDOVER_SLOTS;
+        use crate::consensus::ldf::params::LdfParams;
+        let who = Address([5; 32]);
+        let window = LdfParams::lane_a_window(CHAIN);
+        let key = |start| test_lane_a_key(5, window, start);
+        let mut state = AccountState::new();
+        lane_a_validator(&mut state, who, &key(0));
+        let now = key(0).era_end() + 7;
+        let mut at = ctx(who, 0);
+        at.height = now * window;
+        for start in [now, now + LATE_HANDOVER_SLOTS + 1] {
+            assert!(matches!(
+                apply(
+                    &mut state,
+                    &at,
+                    &LaneTx::HandoverLaneA {
+                        next_key: key(start),
+                        next_standby: None,
+                    }
+                ),
+                Err(LaneTxError::Handover(_))
+            ));
+        }
+        let next_key = key(now + 3);
+        apply(
+            &mut state,
+            &at,
+            &LaneTx::HandoverLaneA {
+                next_key: next_key.clone(),
+                next_standby: None,
+            },
+        )
+        .unwrap();
+        promote_lane_handovers(&mut state, (now + 3) * window);
+        assert_eq!(state.validators[&who].lane_key, next_key.to_bytes());
     }
 
     #[test]

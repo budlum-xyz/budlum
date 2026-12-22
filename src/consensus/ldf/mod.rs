@@ -41,8 +41,10 @@ pub mod aggregate;
 pub mod certificate;
 pub mod deep_lock;
 pub mod echo;
+pub mod lane_era;
 pub mod lane_tx;
 pub mod lanes;
+pub mod leaf_rows;
 pub mod leak;
 pub mod lock;
 pub mod params;
@@ -885,7 +887,10 @@ impl LdfState {
         let params = params::LdfParams::for_chain(chain_id);
         let epoch_blocks = params.epoch_blocks().max(1);
         let next_epoch = checkpoint / epoch_blocks + 1;
-        let lane_b = work_lane.seatable_set_at(next_epoch, checkpoint);
+        let lane_b = work_lane.seatable_set_at(
+            next_epoch,
+            checkpoint.saturating_add(params.checkpoint_blocks),
+        );
         let seats = if lane_b.is_empty() {
             Vec::new()
         } else {
@@ -920,11 +925,14 @@ impl LdfState {
     pub fn spent_leaf(&self, member: &[u8; 32], key: &sig::LaneKey) -> Option<u32> {
         let map = key.leaf_map()?;
         let last = *self.lane_a_leaves.get(member)?;
-        let leaf = last.checked_sub(map.era_start)?;
-        if leaf >= map.leaves {
-            return u32::try_from(map.leaves.saturating_sub(1)).ok();
-        }
-        u32::try_from(leaf).ok()
+        // A slot has one leaf for each role and the map counts slots: every
+        // leaf of the last slot is behind the signer.
+        let behind = last
+            .checked_sub(map.era_start)?
+            .saturating_add(1)
+            .saturating_mul(map.roles)
+            .min(map.leaves);
+        u32::try_from(behind.checked_sub(1)?).ok()
     }
 
     /// The root of the lane A leaf map.
@@ -1474,6 +1482,30 @@ mod tests {
     use crate::consensus::ldf::certificate::tests::{certify, lanes, lanes_with_window, subject};
     use crate::consensus::ldf::lanes::WorkMember;
     use crate::consensus::universal_finality::FinalityFamily;
+
+    /// The leaf map counts slots and a slot has two leaves: a signer resumed
+    /// at the bare slot number stood in the middle of the leaves the chain had
+    /// already taken from its key.
+    #[test]
+    fn a_resumed_lane_a_signer_stands_behind_every_leaf_of_the_last_slot() {
+        use crate::consensus::ldf::sig::{BudlRow, LaneRole, LaneSigner};
+        let member = [6; 32];
+        let signer = |spent| {
+            LaneSigner::lane_a_from_chain(BudlRow::TestFast, [6; 32], 1, 10, spent).unwrap()
+        };
+        let key = signer(None).key();
+        let mut state = LdfState::default();
+        assert_eq!(state.spent_leaf(&member, &key), None);
+        state.lane_a_leaves.insert(member, 9);
+        assert_eq!(state.spent_leaf(&member, &key), None, "of the era before");
+        state.lane_a_leaves.insert(member, 12);
+        assert_eq!(state.spent_leaf(&member, &key), Some(5));
+        let mut resumed = signer(state.spent_leaf(&member, &key));
+        assert!(resumed.sign_role(12, LaneRole::Finality, b"again").is_err());
+        assert!(resumed.sign_role(13, LaneRole::Block, b"next").is_ok());
+        state.lane_a_leaves.insert(member, 400);
+        assert_eq!(state.spent_leaf(&member, &key), Some(15));
+    }
 
     mod block_lock_rule {
         use super::super::lock::{

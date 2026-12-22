@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
 use crate::chain::finality::{ValidatorEntry, ValidatorSetSnapshot};
+use crate::consensus::ldf::leaf_rows::LeafRowCache;
 use crate::consensus::ldf::sig::{BudlRow, LaneKey, LaneRole, LaneSigner};
 use crate::consensus::ldf::work_key::SigningLock;
 use crate::core::address::Address;
@@ -728,89 +729,6 @@ fn journal_digest(message: &[u8]) -> String {
     ]))
 }
 
-/// The leaf rows of a key file's lane keys, each in `<file>.<key>.leaves`:
-/// public data, so a producer signs a block without deriving a whole tree
-/// again. A row is used only after it folds to the registered root
-/// ([`LaneSigner::lane_a_from_row`]); a missing or damaged row is derived
-/// from the seed and written again.
-pub struct LeafRowCache {
-    key_file: PathBuf,
-}
-
-impl LeafRowCache {
-    /// The cache beside `key_file`.
-    #[must_use]
-    pub fn beside(key_file: &Path) -> Self {
-        Self {
-            key_file: key_file.to_path_buf(),
-        }
-    }
-
-    fn path(&self, key: &LaneKey) -> PathBuf {
-        sibling(
-            &self.key_file,
-            &format!(".{}.leaves", hex::encode(key.digest())),
-        )
-    }
-
-    /// Store the leaf row of `signer`.
-    ///
-    /// # Errors
-    ///
-    /// A file that cannot be written.
-    pub fn store(&self, signer: &LaneSigner) -> Result<(), String> {
-        let path = self.path(&signer.key());
-        let bytes: Vec<u8> = signer.leaf_row().iter().flatten().copied().collect();
-        crate::crypto::key_file::write_atomic_owner_only(&path, &bytes)
-            .map_err(|e| format!("cannot write {}: {e}", path.display()))
-    }
-
-    fn load(&self, key: &LaneKey) -> Option<Vec<[u8; 32]>> {
-        let leaves = usize::try_from(key.leaf_map()?.leaves).ok()?;
-        let bytes = std::fs::read(self.path(key)).ok()?;
-        if bytes.len() != leaves.checked_mul(32)? {
-            return None;
-        }
-        let (rows, _) = bytes.as_chunks::<32>();
-        Some(rows.to_vec())
-    }
-
-    /// The signer of the registered `key` from `seed`, resuming above
-    /// `spent_through`.
-    ///
-    /// # Errors
-    ///
-    /// A key that is not lane A, or a seed that does not derive it.
-    pub fn signer(
-        &self,
-        key: &LaneKey,
-        seed: &[u8; 32],
-        spent_through: Option<u32>,
-    ) -> Result<LaneSigner, String> {
-        if let Some(row) = self.load(key) {
-            if let Ok(signer) = LaneSigner::lane_a_from_row(key, *seed, row, spent_through) {
-                return Ok(signer);
-            }
-        }
-        let LaneKey::Budl {
-            row,
-            window,
-            era_start,
-            ..
-        } = key
-        else {
-            return Err("not a lane A key".into());
-        };
-        let signer =
-            LaneSigner::lane_a_from_chain(*row, *seed, *window, *era_start, spent_through)?;
-        if signer.key() != *key {
-            return Err("the lane seed does not derive the registered lane key".into());
-        }
-        self.store(&signer)?;
-        Ok(signer)
-    }
-}
-
 /// The position in `entries` of every validator whose BLS key `keys` holds,
 /// with that key and the index of its seeds.
 fn held_members(
@@ -1108,28 +1026,6 @@ mod tests {
         domain.id = 9;
         domain.last_committed_height = 0;
         assert_eq!(sign(&domain, 2), Ok(3));
-    }
-
-    #[test]
-    fn a_cached_leaf_row_gives_the_registered_signer() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let file = dir.path().join("keys.json");
-        let cache = LeafRowCache::beside(&file);
-        let seed = [4u8; 32];
-        let mut derived = LaneSigner::budl_test(seed, DOMAIN_LANE_WINDOW).expect("a test key");
-        let key = derived.key();
-        // The first call derives and stores the row, the second reads it.
-        assert!(!cache.path(&key).exists());
-        let mut first = cache.signer(&key, &seed, None).expect("derives");
-        assert!(cache.path(&key).exists());
-        let mut second = cache.signer(&key, &seed, None).expect("reads the row");
-        let expected = derived.sign(2, b"m").expect("signs");
-        assert_eq!(first.sign(2, b"m").expect("signs"), expected);
-        assert_eq!(second.sign(2, b"m").expect("signs"), expected);
-        // A damaged row is replaced, a foreign seed is refused.
-        std::fs::write(cache.path(&key), vec![0u8; 16 * 32]).expect("writes");
-        assert!(cache.signer(&key, &seed, None).is_ok());
-        assert!(cache.signer(&key, &[5u8; 32], None).is_err());
     }
 
     #[test]

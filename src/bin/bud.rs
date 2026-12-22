@@ -2731,8 +2731,11 @@ fn run_validator_init(
             key_file.display()
         ));
     }
+    // The record below names the lane A key, so its tree is derived here; the
+    // node starts from the leaves this stores beside the key file.
     let keys = budlum_core::crypto::primitives::ValidatorKeys::generate()
-        .map_err(|e| format!("key generation: {e}"))?;
+        .map_err(|e| format!("key generation: {e}"))?
+        .with_lane_rows_beside(key_file);
     let record = budlum_core::chain::genesis_ceremony::OperatorRecord {
         validator: keys.address(),
         registration: keys
@@ -3454,8 +3457,9 @@ fn run_domain_quorum_init(
     record_out: &std::path::Path,
     plaintext: bool,
 ) -> Result<(), String> {
+    use budlum_core::consensus::ldf::leaf_rows::LeafRowCache;
     use budlum_core::domain::quorum_keys::{
-        generate_bft, generate_poa, LeafRowCache, AUTHORITY_SET_SIZES, VALIDATOR_SET_SIZES,
+        generate_bft, generate_poa, AUTHORITY_SET_SIZES, VALIDATOR_SET_SIZES,
     };
     let most = match kind {
         "poa" => *AUTHORITY_SET_SIZES.end(),
@@ -4143,7 +4147,7 @@ fn run_work_init(
     plaintext: bool,
 ) -> Result<(), String> {
     use budlum_core::consensus::ldf::lanes::WorkHcleChain;
-    use budlum_core::consensus::ldf::sig::LaneSigner;
+    use budlum_core::consensus::ldf::leaf_rows::LeafRowCache;
     use budlum_core::consensus::ldf::work_key::{hcle_chain_length, hcle_seed, lms_identifier};
     use rand::Rng;
     let lms_height = match height {
@@ -4158,7 +4162,11 @@ fn run_work_init(
     let address = parse_address(member.strip_prefix("0x").unwrap_or(member))?;
     let mut seed = [0u8; 32];
     rand::rng().fill_bytes(&mut seed);
-    let key = LaneSigner::lms(lms_height, seed, lms_identifier(&seed)).key();
+    // The node and `bud work join` read the leaves this stores beside the key
+    // file instead of deriving the tree again.
+    let key = LeafRowCache::beside(key_file)
+        .lms(lms_height, &seed, lms_identifier(&seed), 0, None)?
+        .key();
     let head =
         WorkHcleChain::new(address.0, hcle_seed(&seed), hcle_chain_length(lms_height)).commitment();
     let password = key_password(plaintext)?;

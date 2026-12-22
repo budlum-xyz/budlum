@@ -250,33 +250,32 @@ impl LdfParams {
         }
     }
 
-    /// Whether `chain_id` is a public network (testnet or mainnet), whose
-    /// lane keys are production keys.
-    fn is_public(chain_id: u64) -> bool {
-        crate::core::chain_config::Network::from_chain_id(chain_id)
-            .is_some_and(|network| network.is_public_network())
-    }
-
     /// The BUDL row lane A keys use on the network with `chain_id`: the
     /// hardened W=256 production row `BUDL2_L5_W8` (2^20 leaves, 2^19 slots
     /// an era) on testnet and mainnet, the test row on every other (devnet
     /// and test chains, where a key must be generated in milliseconds).
     #[must_use]
     pub fn lane_a_row(chain_id: u64) -> crate::consensus::ldf::sig::BudlRow {
-        if Self::is_public(chain_id) {
+        use crate::core::chain_config::Network;
+        if chain_id == Network::Mainnet.chain_id().value()
+            || chain_id == Network::Testnet.chain_id().value()
+        {
             crate::consensus::ldf::sig::BudlRow::L5W8
         } else {
             crate::consensus::ldf::sig::BudlRow::TestFast
         }
     }
 
-    /// Blocks per lane A BUDL slot. A production key moves one slot per
-    /// block (`leaf = 2 * (slot - era_start) + role`), so its era is 2^19
-    /// blocks; a test chain keeps one slot per checkpoint, so the sixteen
-    /// leaves of a test key last more than a few blocks.
+    /// Blocks per lane A BUDL epoch on the network with `chain_id`. One on
+    /// testnet and mainnet: every block height is a slot with its own pair of
+    /// leaves, one for the block and one for finality
+    /// ([`LaneKey::is_production`]). One checkpoint on every other chain,
+    /// whose test row holds sixteen leaves.
+    ///
+    /// [`LaneKey::is_production`]: crate::consensus::ldf::sig::LaneKey::is_production
     #[must_use]
     pub fn lane_a_window(chain_id: u64) -> u64 {
-        if Self::is_public(chain_id) {
+        if Self::lane_a_row(chain_id).is_production() {
             1
         } else {
             Self::for_chain(chain_id).checkpoint_blocks

@@ -1207,14 +1207,16 @@ async fn async_main() {
                         keys.as_ref()
                             .and_then(|k| k.hcle_chain(config.network.chain_id().0).ok())
                     });
-            // The lane A signer is derived before the node starts, on its
-            // own thread beside the work-lane key load: a production-row
-            // tree takes seconds, and a node that met that cost at its
-            // first checkpoint did so holding the chain, with every other
-            // task of the node waiting on it.
+            // The lane A signer is ready before the node starts, built on
+            // its own thread beside the work-lane key load. Its tree comes
+            // from the leaves `bud validator init` stored beside the key
+            // file; without them it is derived here, which takes minutes, and
+            // stored. A node that met that cost at its first checkpoint did
+            // so holding the chain, with every other task of the node waiting
+            // on it.
             let lane_a_chain_id = config.network.chain_id().0;
             let lane_a_derivation = keys.clone().map(|k| {
-                tracing::info!("Deriving the lane A signer before the node starts");
+                tracing::info!("Building the lane A signer before the node starts");
                 std::thread::spawn(move || k.lane_signer(lane_a_chain_id))
             });
             let engine = if let Some(signer) = hsm_signer {

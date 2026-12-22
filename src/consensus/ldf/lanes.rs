@@ -751,18 +751,17 @@ impl WorkLaneState {
         }
     }
 
-    /// [`Self::seatable_set`] for the committee the checkpoint at height
-    /// `boundary`, the last of its epoch, commits: a member's next-era keys
-    /// replace its current ones once their era covers the first block the
-    /// committee signs, `boundary + 1`.
+    /// [`Self::seatable_set`] for the committee whose first checkpoint is
+    /// at height `first_signed`: a member's next-era keys replace its current
+    /// ones once their era covers that checkpoint, as lane A's do.
     #[must_use]
-    pub fn seatable_set_at(&self, epoch: u64, boundary: u64) -> LaneSet {
+    pub fn seatable_set_at(&self, epoch: u64, first_signed: u64) -> LaneSet {
         let mut set = self.seatable_set(epoch);
         for (id, member) in &mut set.members {
             if let Some(next) = self
                 .next_keys
                 .get(id)
-                .filter(|next| Self::handover_due(next, boundary.saturating_add(1)))
+                .filter(|next| Self::handover_due(next, first_signed))
             {
                 member.key = next.key.clone();
                 if let Some(standby) = &next.standby {

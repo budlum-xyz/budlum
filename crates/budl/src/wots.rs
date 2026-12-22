@@ -22,7 +22,7 @@
 use alloc::vec::Vec;
 
 use crate::domains;
-use crate::hash::BudlHash;
+use crate::hash::{BudlHash, FourChains};
 use crate::params::BudlParams;
 
 /// The public context every hash of one one-time key binds: the signer
@@ -107,6 +107,26 @@ fn chain_walk<H: BudlHash, P: BudlParams>(
     cur
 }
 
+/// The ends of the chains `first .. first + 4` from their roots, walked side
+/// by side: what four [`chain_walk`]s over the whole chain give.
+fn four_chain_ends<H: BudlHash, P: BudlParams>(
+    tweak: &Tweak,
+    roots: &[[u8; 32]; 4],
+    first: u32,
+) -> [[u8; 32]; 4] {
+    H::walk_four(
+        &FourChains {
+            domain: domains::WOTS_CHAIN_STEP,
+            param: tweak.param,
+            position: tweak.position.to_le_bytes(),
+            numbers: core::array::from_fn(|i| first.saturating_add(i as u32).to_le_bytes()),
+            width: P::N,
+            steps: max_digit::<P>(),
+        },
+        &roots.map(|root| lane::<P>(&root)),
+    )
+}
+
 /// The largest digit of the row: `w - 1`.
 const fn max_digit<P: BudlParams>() -> u32 {
     P::WIN - 1
@@ -168,8 +188,18 @@ pub fn vk_of_chains<H: BudlHash, P: BudlParams>(
     chains: &[[u8; 32]; 256],
 ) -> [u8; 32] {
     let mut heads = [[0u8; 32]; 256];
-    for (i, head) in heads.iter_mut().take(P::LEN).enumerate() {
-        *head = chain_walk::<H, P>(tweak, &chains[i], max_digit::<P>() as usize, i as u32, 0);
+    let rows = heads[..P::LEN]
+        .chunks_mut(4)
+        .zip(chains[..P::LEN].chunks(4));
+    for (row, (ends, roots)) in rows.enumerate() {
+        // The last row of a length that is no multiple of four walks zero
+        // chains in the empty places; nothing reads their ends.
+        let mut four = [[0u8; 32]; 4];
+        four[..roots.len()].copy_from_slice(roots);
+        let walked = four_chain_ends::<H, P>(tweak, &four, (row * 4) as u32);
+        ends.copy_from_slice(&walked[..ends.len()]);
+        four.fill([0u8; 32]);
+        core::hint::black_box(&mut four);
     }
     vk_compress::<H, P>(tweak, &heads)
 }
@@ -276,12 +306,12 @@ mod wots_tests {
             param: [6u8; 16],
             ..TW
         };
-        let other_position = Tweak {
-            position: 4,
-            ..TW
-        };
+        let other_position = Tweak { position: 4, ..TW };
         assert_ne!(base, chain_step::<Sha3_256Hash, P>(&other_signer, &x, 1, 2));
-        assert_ne!(base, chain_step::<Sha3_256Hash, P>(&other_position, &x, 1, 2));
+        assert_ne!(
+            base,
+            chain_step::<Sha3_256Hash, P>(&other_position, &x, 1, 2)
+        );
         assert_ne!(base, chain_step::<Sha3_256Hash, P>(&TW, &x, 2, 2));
         assert_ne!(base, chain_step::<Sha3_256Hash, P>(&TW, &x, 1, 3));
         let chains = test_chains();
@@ -312,6 +342,26 @@ mod wots_tests {
         let rebuilt = verify_chains::<Sha3_256Hash, P>(&TW, &sig, &[0x33; 32]);
         let expected = vk_of_chains::<Sha3_256Hash, P>(&TW, &chains);
         assert_ne!(rebuilt, expected);
+    }
+
+    #[test]
+    fn chains_walked_four_at_a_time_end_where_each_ends_alone() {
+        fn holds<H: BudlHash, Q: BudlParams>() {
+            let chains = epoch_secret_chains::<H, Q>(&[7u8; 32]);
+            let mut heads = [[0u8; 32]; 256];
+            for (i, head) in heads.iter_mut().take(Q::LEN).enumerate() {
+                *head = chain_walk::<H, Q>(&TW, &chains[i], max_digit::<Q>() as usize, i as u32, 0);
+            }
+            assert_eq!(
+                vk_of_chains::<H, Q>(&TW, &chains),
+                vk_compress::<H, Q>(&TW, &heads)
+            );
+        }
+        holds::<Sha3_256Hash, P>();
+        holds::<Sha3_256Hash, ParamsTestFastL3W8>();
+        holds::<crate::shake256::Shake256Hash, P>();
+        holds::<crate::shake256::Shake256Hash, ParamsTestFastW8>();
+        holds::<crate::shake256::Shake256Hash, ParamsTestFastL3W8>();
     }
 
     #[test]

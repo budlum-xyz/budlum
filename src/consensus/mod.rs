@@ -493,12 +493,13 @@ pub trait ConsensusEngine: Send + Sync {
     ) -> Result<(), String> {
         Ok(())
     }
-    /// The lane A key this node would hand over to for the era starting at
-    /// chain epoch `era_start`, for the operator's handover notice.
+    /// The lane A key this node hands over to under `plan`: one it derived,
+    /// or is deriving, for a start the chain still takes, else the key of the
+    /// planned start. `None` while the tree behind it is not ready.
     fn lane_a_handover_key(
         &self,
         _chain_id: u64,
-        _era_start: u64,
+        _plan: &crate::consensus::ldf::lane_era::EraPlan,
     ) -> Option<crate::consensus::ldf::sig::LaneKey> {
         None
     }

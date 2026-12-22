@@ -519,6 +519,43 @@ impl LaneKey {
     }
 }
 
+/// The signer parameter of the BUDL keys of `seed`: public, the same in every
+/// era of one signer.
+#[must_use]
+pub(super) fn budl_param(seed: &[u8; 32]) -> [u8; 16] {
+    budlum_budl::sign::signer_param::<CanonicalHash>(seed)
+}
+
+/// The leaves `range` of the lane A tree of `row` for the era starting at slot
+/// `era_start`. The leaves are independent: a caller derives them in parts.
+///
+/// # Errors
+///
+/// A range or an era outside the tree, as text.
+pub(super) fn budl_leaves(
+    row: BudlRow,
+    seed: [u8; 32],
+    window: u64,
+    era_start: u64,
+    range: std::ops::Range<u32>,
+) -> Result<Vec<[u8; 32]>, String> {
+    let window = EpochWindow(window);
+    macro_rules! leaves {
+        ($params:ty) => {
+            BudlSigner::<$params, CanonicalHash>::derive_leaves(
+                seed, window, era_start, LANE_ROLES, range,
+            )
+        };
+    }
+    match row {
+        BudlRow::L5 => leaves!(ParamsL5),
+        BudlRow::TestFast => leaves!(ParamsTestFast),
+        BudlRow::L5W8 => leaves!(ParamsL5W8),
+        BudlRow::TestFastW8 => leaves!(ParamsTestFastW8),
+    }
+    .map_err(|e| format!("{e:?}"))
+}
+
 /// One BUDL lane signer, by row.
 enum BudlLaneSigner {
     L5(Box<BudlSigner<ParamsL5, CanonicalHash>>),
@@ -566,6 +603,37 @@ impl BudlLaneSigner {
                     .map_err(err)?,
             )),
         })
+    }
+
+    /// The signer over a leaf row this process derived with [`budl_leaves`].
+    fn from_derived(
+        row: BudlRow,
+        seed: [u8; 32],
+        window: u64,
+        era_start: u64,
+        leaves: Vec<[u8; 32]>,
+        spent: Option<u32>,
+    ) -> Result<Self, String> {
+        macro_rules! signer {
+            ($variant:ident) => {
+                BudlSigner::from_derived_leaves(
+                    seed,
+                    EpochWindow(window),
+                    era_start,
+                    LANE_ROLES,
+                    leaves,
+                    spent,
+                )
+                .map(|signer| Self::$variant(Box::new(signer)))
+            };
+        }
+        match row {
+            BudlRow::L5 => signer!(L5),
+            BudlRow::TestFast => signer!(TestFast),
+            BudlRow::L5W8 => signer!(L5W8),
+            BudlRow::TestFastW8 => signer!(TestFastW8),
+        }
+        .map_err(|e| format!("{e:?}"))
     }
 
     fn from_row(
@@ -763,13 +831,44 @@ impl LaneSigner {
         })
     }
 
-    /// The leaf row of a BUDL signer's tree: public data that
-    /// [`Self::lane_a_from_row`] takes back. Empty for LMS.
+    /// The lane A signer of `row` over a leaf row this process derived with
+    /// [`budl_leaves`] from the same arguments.
+    ///
+    /// # Errors
+    ///
+    /// A row of the wrong length or another seed, or a spent era, as text.
+    pub(super) fn lane_a_from_derived(
+        row: BudlRow,
+        seed: [u8; 32],
+        (window, era_start): (u64, u64),
+        leaves: Vec<[u8; 32]>,
+        spent_through: Option<u32>,
+    ) -> Result<Self, String> {
+        BudlLaneSigner::from_derived(row, seed, window, era_start, leaves, spent_through).map(
+            |signer| Self {
+                inner: LaneSignerInner::Budl(signer),
+            },
+        )
+    }
+
+    /// The lane signer around an LMS signer whose leaf 0 signs slot
+    /// `era_start`.
+    pub(super) fn from_lms(signer: LmsSigner, era_start: u64) -> Self {
+        Self {
+            inner: LaneSignerInner::Lms {
+                signer: Box::new(signer),
+                era_start,
+            },
+        }
+    }
+
+    /// The leaf row of the signer's tree: public data that a
+    /// [`super::leaf_rows::LeafRowCache`] stores and gives back.
     #[must_use]
     pub fn leaf_row(&self) -> &[[u8; 32]] {
         match &self.inner {
             LaneSignerInner::Budl(s) => s.leaf_row(),
-            LaneSignerInner::Lms { .. } => &[],
+            LaneSignerInner::Lms { signer, .. } => signer.leaf_row(),
         }
     }
 
@@ -798,6 +897,9 @@ impl LaneSigner {
     /// `spent_through` is the highest leaf the crash-safe record holds: the
     /// signer refuses it and every leaf below it. There is no counter: the
     /// leaf of each signature follows from its slot and role.
+    ///
+    /// exposed for: the lane key test battery and [`Self::lms`]; a node opens
+    /// its lane B key through the stored leaf row (`LeafRowCache::lms`).
     #[must_use]
     pub fn lms_in_era(
         height: LmsHeight,

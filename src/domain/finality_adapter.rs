@@ -836,8 +836,8 @@ pub trait DomainFinalityAdapter: Send + Sync {
 }
 
 /// The schemes a BLS finality certificate rests on: the BLS12-381 aggregate
-/// always, and BUDL L5 when every signer's validator entry binds a lane A
-/// key. The LDF certificate that carries the lane signatures themselves is
+/// always, and the scheme of the lane A keys when every signer's validator
+/// entry binds one. The LDF certificate that carries the lane signatures themselves is
 /// checked on the chain's own import path, not here; what this adapter has
 /// verified is the set hash, which commits to both keys of each validator.
 fn certificate_schemes(
@@ -845,7 +845,7 @@ fn certificate_schemes(
     snapshot: &ValidatorSetSnapshot,
 ) -> Vec<ObservedScheme> {
     let mut schemes = vec![ObservedScheme::Scheme(SchemeId::BLS12381_MINSIG)];
-    let mut signers = snapshot
+    let lanes: Option<std::collections::BTreeSet<SchemeId>> = snapshot
         .validators
         .iter()
         .enumerate()
@@ -854,12 +854,13 @@ fn certificate_schemes(
                 .get(index / 8)
                 .is_some_and(|byte| byte & (1 << (index % 8)) != 0)
         })
-        .peekable();
-    let all_bound =
-        signers.peek().is_some() && signers.all(|(_, validator)| !validator.lane_key.is_empty());
-    if all_bound {
-        schemes.push(ObservedScheme::Scheme(SchemeId::BUDL2_L5));
-    }
+        .map(|(_, validator)| {
+            crate::consensus::ldf::sig::LaneKey::from_bytes(&validator.lane_key)
+                .ok()
+                .map(|key| key.scheme_id())
+        })
+        .collect();
+    schemes.extend(lanes.into_iter().flatten().map(ObservedScheme::Scheme));
     schemes
 }
 
@@ -4836,7 +4837,18 @@ mod tests {
                 stake: 100,
                 bls_public_key: vec![i as u8 + 1; 96],
                 pop_signature: Vec::new(),
-                lane_key: if *has_pq { vec![9u8; 8] } else { Vec::new() },
+                lane_key: if *has_pq {
+                    crate::consensus::ldf::sig::LaneKey::Budl {
+                        row: crate::consensus::ldf::sig::BudlRow::L5W8,
+                        param: [i as u8 + 1; 16],
+                        root: [i as u8 + 1; 32],
+                        window: 1,
+                        era_start: 0,
+                    }
+                    .to_bytes()
+                } else {
+                    Vec::new()
+                },
             })
             .collect();
         ValidatorSetSnapshot::new(0, validators)
@@ -4855,14 +4867,14 @@ mod tests {
         }
     }
 
-    /// the native `PoS` and BFT adapters name BLS12-381 and BUDL L5.
-    /// BUDL L5 is named only when every signer's entry binds a lane A key; a
-    /// signer without one leaves BLS as the only fact.
+    /// The native `PoS` and BFT adapters name BLS12-381 and the scheme of the
+    /// signers' lane A keys. That one is named only when every signer's entry
+    /// binds a lane A key; a signer without one leaves BLS as the only fact.
     #[test]
-    fn native_certificates_report_bls_and_budl_l5() {
+    fn native_certificates_report_bls_and_the_lane_a_scheme() {
         use crate::crypto::facts::{CryptoFacts, ObservedScheme, QuantumClass};
         let bls = ObservedScheme::Scheme(SchemeId::BLS12381_MINSIG);
-        let lane = ObservedScheme::Scheme(SchemeId::BUDL2_L5);
+        let lane = ObservedScheme::Scheme(SchemeId::BUDL2_L5_W8);
 
         let bound = snapshot_with_pq_keys(&[true, true, true]);
         let cert = cert_with_bitmap(&bound, vec![0b0000_0111]);

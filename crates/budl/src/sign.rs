@@ -516,6 +516,81 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
         Ok(leaf)
     }
 
+    /// The leaves `range` of the tree a root seed gives for the era starting
+    /// at `era_start`, with `roles` leaves a chain epoch.
+    ///
+    /// Every leaf is independent once its seed-chain link is known, and a walk
+    /// along the chain costs one hash a link, so a caller with threads splits
+    /// the row of a production tree over its cores and hands the parts to
+    /// [`BudlSigner::from_derived_leaves`]. The local copy of the seed and
+    /// every secret on the way are wiped.
+    ///
+    /// exposed for: the lane signer of the node crate, which has threads; this
+    /// crate has none.
+    ///
+    /// # Errors
+    ///
+    /// [`BudlError::Malformed`] for a range past the tree or an era past the
+    /// chain epoch range.
+    pub fn derive_leaves(
+        mut root_seed: [u8; 32],
+        window: EpochWindow,
+        era_start: u64,
+        roles: u64,
+        range: core::ops::Range<u32>,
+    ) -> Result<Vec<[u8; 32]>, BudlError> {
+        crate::params::ensure_valid_params::<P>()?;
+        let mut walker = SeedChain::start::<H>(&root_seed);
+        let param = signer_param::<H>(&root_seed);
+        root_seed.fill(0);
+        core::hint::black_box(&mut root_seed);
+        if u64::from(range.end) > 1u64 << P::T_LOG2 {
+            return Err(BudlError::Malformed("a leaf past the tree"));
+        }
+        let base =
+            BudlPublicKey::<P>::from_parts_in_era(param, [0u8; 32], window, P::NAME, era_start)
+                .with_roles(roles)
+                .leaf_map()
+                .position_base();
+        base.checked_add(1u64 << P::T_LOG2)
+            .ok_or(BudlError::Malformed(
+                "the era is past the chain epoch range",
+            ))?;
+        range
+            .map(|leaf| Self::derive_leaf(&param, &mut walker, base + u64::from(leaf)))
+            .collect()
+    }
+
+    /// The signer whose whole leaf row the caller derived with
+    /// [`BudlSigner::derive_leaves`] from the same arguments. Its key is what
+    /// the row folds to: a row from anywhere else goes through
+    /// [`BudlSigner::from_leaf_row`], which holds it against a known key.
+    ///
+    /// exposed for: the lane signer of the node crate, as above.
+    ///
+    /// # Errors
+    ///
+    /// [`BudlError::Malformed`] for a row of the wrong length, and the errors
+    /// of [`BudlSigner::from_leaf_row`].
+    pub fn from_derived_leaves(
+        root_seed: [u8; 32],
+        window: EpochWindow,
+        era_start: u64,
+        roles: u64,
+        leaf_row: Vec<[u8; 32]>,
+        spent_through: Option<u32>,
+    ) -> Result<Self, BudlError> {
+        let public = BudlPublicKey::from_parts_in_era(
+            signer_param::<H>(&root_seed),
+            [0u8; 32],
+            window,
+            P::NAME,
+            era_start,
+        )
+        .with_roles(roles);
+        Self::from_row(root_seed, public, None, leaf_row, spent_through)
+    }
+
     /// The signer of `public` from the root seed and a stored leaf row,
     /// without deriving the tree again.
     ///
@@ -535,8 +610,26 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
     /// [`BudlError::Malformed`] for a row that does not fold to the root of
     /// `public`, a seed that does not derive the row, or a spent era.
     pub fn from_leaf_row(
-        mut root_seed: [u8; 32],
+        root_seed: [u8; 32],
         public: &BudlPublicKey<P>,
+        leaf_row: Vec<[u8; 32]>,
+        spent_through: Option<u32>,
+    ) -> Result<Self, BudlError> {
+        Self::from_row(
+            root_seed,
+            public.clone(),
+            Some(public.root),
+            leaf_row,
+            spent_through,
+        )
+    }
+
+    /// The signer of `public` over `leaf_row`. The row must fold to
+    /// `registered_root` when there is one; else its root becomes the key's.
+    fn from_row(
+        mut root_seed: [u8; 32],
+        public: BudlPublicKey<P>,
+        registered_root: Option<[u8; 32]>,
         leaf_row: Vec<[u8; 32]>,
         spent_through: Option<u32>,
     ) -> Result<Self, BudlError> {
@@ -556,7 +649,7 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
             ));
         }
         let (root, levels) = merkle::fold_leaves::<H, P>(&public.place(), leaf_row)?;
-        if root != public.root {
+        if registered_root.is_some_and(|registered| registered != root) {
             return Err(BudlError::Malformed(
                 "the stored leaf row does not fold to the registered root",
             ));
@@ -566,7 +659,7 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
         let mut signer = BudlSigner {
             levels,
             chain,
-            public: public.clone(),
+            public: BudlPublicKey { root, ..public },
             per_epoch_counts: alloc::collections::BTreeMap::new(),
             quota_known: false,
             highest_epoch_minted: None,
@@ -1436,6 +1529,38 @@ mod sign_tests {
         );
         let last = u32::try_from(row.len() - 1).unwrap_or_else(|e| panic!("{e}"));
         assert!(BudlSigner::<P, H>::from_leaf_row([5u8; 32], &public, row, Some(last)).is_err());
+    }
+
+    #[test]
+    fn a_row_derived_in_parts_is_the_row_of_the_whole_tree() {
+        type S = BudlSigner<P, H>;
+        let window = EpochWindow(1);
+        let mut whole = S::lane_key_in_window([5u8; 32], window, 3, Some(4))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let leaves = u32::try_from(whole.leaf_row().len()).unwrap_or_else(|e| panic!("{e}"));
+        let mut row = Vec::new();
+        for range in [0..1, 1..7, 7..leaves] {
+            row.extend(
+                S::derive_leaves([5u8; 32], window, 3, 2, range).unwrap_or_else(|e| panic!("{e}")),
+            );
+        }
+        assert_eq!(row, whole.leaf_row());
+        let mut parts = S::from_derived_leaves([5u8; 32], window, 3, 2, row.clone(), Some(4))
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(parts.public(), whole.public());
+        assert!(parts.sign_role(5, 0, b"m").is_err(), "leaf 4 is spent");
+        let sign = |signer: &mut S| {
+            signer
+                .sign_role(5, 1, b"m")
+                .unwrap_or_else(|e| panic!("{e}"))
+                .to_bytes()
+        };
+        assert_eq!(sign(&mut parts), sign(&mut whole));
+        // A leaf past the tree, a short row and a row of another seed.
+        assert!(S::derive_leaves([5u8; 32], window, 3, 2, 0..leaves + 1).is_err());
+        let short = row[1..].to_vec();
+        assert!(S::from_derived_leaves([5u8; 32], window, 3, 2, short, None).is_err());
+        assert!(S::from_derived_leaves([6u8; 32], window, 3, 2, row, None).is_err());
     }
 
     #[test]

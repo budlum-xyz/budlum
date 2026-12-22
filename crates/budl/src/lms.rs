@@ -417,15 +417,112 @@ impl LmsSigner {
         identifier: [u8; 16],
         next_leaf: u32,
     ) -> Self {
+        let row = Self::derive_leaves(ots, height, &seed, &identifier, 0..height.leaves());
+        Self::fold(ots, height, seed, identifier, next_leaf, &row)
+    }
+
+    /// The leaf nodes `range` of the tree. Every leaf is independent, so a
+    /// caller with threads splits the row of a production tree over its cores
+    /// and hands the parts to [`LmsSigner::from_derived_leaves`].
+    ///
+    /// exposed for: the lane signer of the node crate, which has threads; this
+    /// crate has none.
+    #[must_use]
+    pub fn derive_leaves(
+        ots: LmotsType,
+        height: LmsHeight,
+        seed: &[u8; 32],
+        identifier: &[u8; 16],
+        range: core::ops::Range<u32>,
+    ) -> Vec<[u8; N]> {
+        let leaves = height.leaves();
+        (range.start..range.end.min(leaves))
+            .map(|q| {
+                leaf_node(
+                    identifier,
+                    leaves + q,
+                    &ots_public_hash(ots, identifier, q, seed),
+                )
+            })
+            .collect()
+    }
+
+    /// The signer whose whole leaf row the caller derived with
+    /// [`LmsSigner::derive_leaves`] from the same arguments; `None` for a row
+    /// of the wrong length. A row from anywhere else goes through
+    /// [`LmsSigner::from_leaf_row`].
+    ///
+    /// exposed for: the lane signer of the node crate, as above.
+    #[must_use]
+    pub fn from_derived_leaves(
+        ots: LmotsType,
+        height: LmsHeight,
+        seed: [u8; 32],
+        identifier: [u8; 16],
+        next_leaf: u32,
+        leaf_row: &[[u8; N]],
+    ) -> Option<Self> {
+        (leaf_row.len() == height.leaves() as usize)
+            .then(|| Self::fold(ots, height, seed, identifier, next_leaf, leaf_row))
+    }
+
+    /// The signer of `public` from its seed and a stored leaf row, without
+    /// deriving the tree again; `None` for a row that does not fold to the
+    /// root of `public`, or a seed that does not derive the first leaf the
+    /// signer may still sign (the last leaf of a key that has none left). The
+    /// row is public data.
+    ///
+    /// exposed for: the lane signer of the node crate, as above.
+    #[must_use]
+    pub fn from_leaf_row(
+        public: &LmsPublicKey,
+        seed: [u8; 32],
+        next_leaf: u32,
+        leaf_row: &[[u8; N]],
+    ) -> Option<Self> {
+        let first = next_leaf.min(public.height.leaves().saturating_sub(1));
+        let derived = Self::derive_leaves(
+            public.ots,
+            public.height,
+            &seed,
+            &public.identifier,
+            first..first.checked_add(1)?,
+        );
+        if derived.first() != Some(leaf_row.get(first as usize)?) {
+            return None;
+        }
+        let signer = Self::from_derived_leaves(
+            public.ots,
+            public.height,
+            seed,
+            public.identifier,
+            next_leaf,
+            leaf_row,
+        )?;
+        (signer.public == *public).then_some(signer)
+    }
+
+    /// The leaf nodes of the tree: public data that
+    /// [`LmsSigner::from_leaf_row`] takes back.
+    #[must_use]
+    pub fn leaf_row(&self) -> &[[u8; N]] {
+        self.nodes
+            .get(self.public.height.leaves() as usize..)
+            .unwrap_or(&[])
+    }
+
+    fn fold(
+        ots: LmotsType,
+        height: LmsHeight,
+        seed: [u8; 32],
+        identifier: [u8; 16],
+        next_leaf: u32,
+        leaf_row: &[[u8; N]],
+    ) -> Self {
         let leaves = height.leaves();
         let mut nodes = alloc::vec![[0u8; N]; 2 * leaves as usize];
-        for q in 0..leaves {
-            let r = leaves + q;
-            nodes[r as usize] = leaf_node(
-                &identifier,
-                r,
-                &ots_public_hash(ots, &identifier, q, &seed),
-            );
+        for (node, leaf) in nodes.iter_mut().skip(leaves as usize).zip(leaf_row) {
+            *node = *leaf;
         }
         for r in (1..leaves).rev() {
             let left = nodes[2 * r as usize];
@@ -635,6 +732,37 @@ mod tests {
             assert_eq!(signature_leaf(&sig), Ok(q));
         }
         assert_eq!(s.sign(b"one more"), Err(LmsError::Exhausted));
+    }
+
+    /// A signer from a stored leaf row, or from a row derived in parts, is the
+    /// signer of the whole derivation; a row of another key is refused.
+    #[test]
+    fn a_stored_leaf_row_signs_like_the_derived_tree() {
+        let (ots, height) = (LmotsType::W8, LmsHeight::H5);
+        let mut whole = LmsSigner::resume_with(ots, height, [7; 32], [9; 16], 4);
+        let mut row = Vec::new();
+        for range in [0..3, 3..4, 4..99] {
+            row.extend(LmsSigner::derive_leaves(
+                ots, height, &[7; 32], &[9; 16], range,
+            ));
+        }
+        assert_eq!(row, whole.leaf_row());
+        let public = *whole.public();
+        let mut parts =
+            LmsSigner::from_derived_leaves(ots, height, [7; 32], [9; 16], 4, &row).unwrap();
+        let mut stored = LmsSigner::from_leaf_row(&public, [7; 32], 4, &row).unwrap();
+        let expected = whole.sign(b"m").unwrap();
+        assert_eq!(parts.sign(b"m").unwrap(), expected);
+        assert_eq!(stored.sign(b"m").unwrap(), expected);
+        assert_eq!(verify(&public, b"m", &expected), Ok(4));
+
+        let mut bent = row.clone();
+        bent[20][0] ^= 1;
+        assert!(LmsSigner::from_leaf_row(&public, [7; 32], 4, &bent).is_none());
+        assert!(LmsSigner::from_leaf_row(&public, [8; 32], 4, &row).is_none());
+        let spent = LmsSigner::from_leaf_row(&public, [7; 32], 32, &row).unwrap();
+        assert_eq!(spent.remaining(), 0);
+        assert!(LmsSigner::from_leaf_row(&public, [7; 32], 4, &row[1..]).is_none());
     }
 
     /// A signer goes forward to a leaf and never back, and past its last leaf
