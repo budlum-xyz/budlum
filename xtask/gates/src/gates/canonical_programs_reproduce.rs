@@ -1435,10 +1435,11 @@ mod tests {
         assert_eq!(l.act_out, 19 + GUEST_MAX_MLP_WIDTH);
         assert_eq!(l.output, 19 + 2 * GUEST_MAX_MLP_WIDTH);
         let prog = regenerate_matmul_guest_program(&[2, 3, 2]).unwrap();
-        // 11 (prologue) + 45 (hidden layer 2x3) + 32 (final layer 3x2) + 2 (Log, Halt)
+        // 10 (prologue) + 45 (hidden layer 2x3) + 32 (final layer 3x2, one Log
+        // per output) + 1 (Halt)
         assert_eq!(
             prog.len(),
-            90,
+            88,
             "the reproduced stream length must match the estimate"
         );
     }

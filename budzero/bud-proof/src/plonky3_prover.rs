@@ -685,7 +685,7 @@ fn fri_parameters<M>(mmcs: M, class_tag: u64) -> (p3_fri::FriParameters<M>, Vec<
         query_proof_of_work_bits: 16,
         mmcs,
     };
-    let mut security = vec![
+    let security = vec![
         fri_params.log_blowup as u64,
         fri_params.max_log_arity as u64,
         fri_params.log_final_poly_len as u64,
@@ -696,8 +696,7 @@ fn fri_parameters<M>(mmcs: M, class_tag: u64) -> (p3_fri::FriParameters<M>, Vec<
     ];
     // The class tag is a domain separator, not a FRI parameter: it follows the
     // parameters in the transcript so the classes derive different challenges.
-    security.push(class_tag);
-    (fri_params, security)
+    (fri_params, [security, vec![class_tag]].concat())
 }
 
 fn new_challenger() -> MyChallenger {
@@ -1099,6 +1098,34 @@ fn checked_trace_rows(steps: usize) -> Result<usize, ProverError> {
     Ok(rows)
 }
 
+/// The AIR's flag column of a fault kind, by the AIR's own names, or `None`
+/// for a fault the AIR cannot prove. The VM numbers the kinds too
+/// ([`bud_vm::FaultKind::column`]); the two have to agree, and a debug build
+/// checks that they do.
+fn fault_flag_column(kind: bud_vm::FaultKind) -> Option<usize> {
+    use crate::plonky3_air::{
+        FAULT_ASSERT, FAULT_MEM_ALIGN, FAULT_MEM_BOUND, FAULT_MEM_HIGH, FAULT_OUT_OF_GAS,
+        FAULT_STACK_OVER, FAULT_STACK_UNDER,
+    };
+    use bud_vm::FaultKind as K;
+    let column = match kind {
+        K::OutOfGas => Some(FAULT_OUT_OF_GAS),
+        K::AssertionFailed => Some(FAULT_ASSERT),
+        K::StackOverflow => Some(FAULT_STACK_OVER),
+        K::StackUnderflow => Some(FAULT_STACK_UNDER),
+        K::MemoryMisaligned => Some(FAULT_MEM_ALIGN),
+        K::MemoryHigh => Some(FAULT_MEM_HIGH),
+        K::MemoryOutOfBounds => Some(FAULT_MEM_BOUND),
+        K::Unprovable => None,
+    };
+    debug_assert_eq!(
+        column,
+        kind.column(),
+        "the VM and the AIR number {kind:?} differently"
+    );
+    column
+}
+
 /// Fill the fault block of the terminal row of a faulted execution.
 ///
 /// The values are the honest witness of `kind`. When the trace does not
@@ -1112,7 +1139,7 @@ fn write_fault_witness(
     public_inputs: &ExecutionPublicInputs,
 ) {
     use bud_vm::FaultKind as K;
-    let Some(column) = kind.column() else {
+    let Some(column) = fault_flag_column(kind) else {
         return;
     };
     row[COL_FAULT_KIND_BASE + column] = Goldilocks::ONE;
@@ -1436,8 +1463,10 @@ pub fn trace_matrix_class(
                 }
             }
             // The caller-word syscalls, `imm = 10 + k`.
-            for k in 0..4usize {
-                let number = bud_isa::SYSCALL_SENDER_WORD_FIRST as u64 + k as u64;
+            let sender_word_syscalls =
+                bud_isa::SYSCALL_SENDER_WORD_FIRST..=bud_isa::SYSCALL_SENDER_WORD_LAST;
+            for (k, number) in sender_word_syscalls.enumerate() {
+                let number = number as u64;
                 let d = bud_vm::field_sub_goldilocks(imm_field, number);
                 if d == 0 {
                     values[row_start + COL_SYSCALL_IS_SENDER_WORD_BASE + k] = Goldilocks::new(1);
@@ -2774,10 +2803,12 @@ pub fn to_public_values(pi: &ExecutionPublicInputs) -> Vec<Goldilocks> {
     vals.push(Goldilocks::from_u64(pi.memory_words & 0xFFFF_FFFF));
     vals.push(Goldilocks::from_u64(pi.memory_words >> 32));
     // sender_words: four words, two u32 limbs each -> public_inputs[58..66].
+    debug_assert_eq!(vals.len(), crate::plonky3_air::PV_SENDER_WORDS);
     for word in pi.sender_words {
         vals.push(Goldilocks::from_u64(word & 0xFFFF_FFFF));
         vals.push(Goldilocks::from_u64(word >> 32));
     }
+    debug_assert_eq!(vals.len(), crate::plonky3_air::NUM_PUBLIC_VALUES);
 
     vals
 }
