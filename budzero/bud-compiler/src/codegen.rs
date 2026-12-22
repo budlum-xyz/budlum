@@ -1198,7 +1198,7 @@ impl Codegen {
         let lane = size;
         for i in 0..4 {
             self.emit(Opcode::HashSqueeze, lane, 0, 0, 0);
-            self.emit(Opcode::Store, 0, ptr, lane, (i * 8) as i32);
+            self.emit(Opcode::Store, 0, ptr, lane, i * 8);
         }
         let res = if saved_next_reg < 31 {
             saved_next_reg

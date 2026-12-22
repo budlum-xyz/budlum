@@ -734,9 +734,9 @@ mod tests {
             fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: [0u8; 32],
             proof_bytes: vec![0u8; 8],
-            degree_bits: 4,
+            degree_bits: 6,
         };
-        assert!(pi.trace_len < 5, "the specimen must fit the 16 row floor");
+        assert!(pi.trace_len < 10, "the specimen must fit the 64 row floor");
         assert!(check_degree_bits(&envelope, &pi).is_ok());
         let mut wrong = envelope.clone();
         wrong.degree_bits = 22;

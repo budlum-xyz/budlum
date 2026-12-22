@@ -18,7 +18,7 @@
 
 /// Whether the initial-image public input is a collision-resistant commitment
 /// to the starting image. `false` closes STARK continuity admission.
-pub const INITIAL_IMAGE_IS_COLLISION_RESISTANT: bool = true;
+const INITIAL_IMAGE_IS_COLLISION_RESISTANT: bool = true;
 
 #[cfg(test)]
 thread_local! {

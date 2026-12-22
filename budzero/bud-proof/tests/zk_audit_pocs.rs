@@ -371,7 +371,7 @@ fn initial_state_root_binds_the_memory_image() {
     }
     assert_eq!(
         reached, pi_a.initial_state_root,
-        "the grafted chain reaches root A"
+        "the spliced chain reaches root A"
     );
     let envelope =
         bud_proof::plonky3_prover::prove_matrix_envelope(matrix_b, n_cpu, &crossed, &program)
@@ -629,8 +629,11 @@ fn assert_fault_is_provable(mut vm: Vm, program: &[u64], kind: bud_vm::FaultKind
     assert_eq!(receipt.exit_code, 1);
     assert_eq!(vm.trace.last().and_then(|s| s.fault), Some(kind));
     let pi = inputs_of(&vm, &receipt, program);
-    let envelope = Prover::prove(&vm.trace, &pi, program).expect("a real fault proves");
-    Prover::verify(&envelope, &pi, program).expect("a real fault verifies");
+    let envelope = Prover::prove(&vm.trace, &pi, program)
+        .unwrap_or_else(|e| panic!("a real fault proves: {e:?}"));
+    if let Err(e) = Prover::verify(&envelope, &pi, program) {
+        panic!("a real fault verifies: {e:?}");
+    }
 
     // the same trace does not verify as a clean exit
     let clean = ExecutionPublicInputs {

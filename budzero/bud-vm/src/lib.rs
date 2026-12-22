@@ -908,8 +908,8 @@ impl Vm {
                         ((u128::from(self.context.block_height) % p + u128::from(src1_val) % p) % p)
                             as u64
                     }
-                    bud_isa::SYSCALL_SENDER_WORD_FIRST..=bud_isa::SYSCALL_SENDER_WORD_LAST
-                        if self.mainnet_mode || self.context.sender_words != [0u64; 4] =>
+                    imm if bud_isa::is_sender_word_syscall(imm)
+                        && (self.mainnet_mode || self.context.sender_words != [0u64; 4]) =>
                     {
                         let words = self.syscall_sender_words();
                         let idx = (inst.imm - bud_isa::SYSCALL_SENDER_WORD_FIRST) as usize;

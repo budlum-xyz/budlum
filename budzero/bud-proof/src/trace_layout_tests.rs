@@ -337,6 +337,98 @@ fn all_ranges() -> Vec<ColRange> {
             start: COL_MEM_ORD_BITS_BASE,
             end: COL_MEM_ORD_BITS_BASE + MEM_ORD_BITS,
         },
+        // Proven fault rows: kind flags, cost, inverses and range witnesses.
+        ColRange {
+            name: "fault_kind",
+            start: crate::plonky3_air::COL_FAULT_KIND_BASE,
+            end: crate::plonky3_air::COL_FAULT_KIND_BASE + crate::plonky3_air::FAULT_KINDS,
+        },
+        ColRange {
+            name: "inst_cost",
+            start: crate::plonky3_air::COL_INST_COST,
+            end: crate::plonky3_air::COL_INST_COST + 1,
+        },
+        ColRange {
+            name: "fault_inv",
+            start: crate::plonky3_air::COL_FAULT_INV,
+            end: crate::plonky3_air::COL_FAULT_INV + 1,
+        },
+        ColRange {
+            name: "fault_addr_bits",
+            start: crate::plonky3_air::COL_FAULT_ADDR_BITS_BASE,
+            end: crate::plonky3_air::COL_FAULT_ADDR_BITS_BASE + crate::plonky3_air::FAULT_ADDR_BITS,
+        },
+        ColRange {
+            name: "fault_addr_hi_inv",
+            start: crate::plonky3_air::COL_FAULT_ADDR_HI_INV,
+            end: crate::plonky3_air::COL_FAULT_ADDR_HI_INV + 1,
+        },
+        ColRange {
+            name: "fault_range_bits",
+            start: crate::plonky3_air::COL_FAULT_RANGE_BITS_BASE,
+            end: crate::plonky3_air::COL_FAULT_RANGE_BITS_BASE
+                + crate::plonky3_air::FAULT_RANGE_BITS,
+        },
+        // Memory bound and stack pointer range witnesses.
+        ColRange {
+            name: "mem_bound_bits",
+            start: crate::plonky3_air::COL_MEM_BOUND_BITS_BASE,
+            end: crate::plonky3_air::COL_MEM_BOUND_BITS_BASE + crate::plonky3_air::MEM_BOUND_BITS,
+        },
+        ColRange {
+            name: "stack_ptr_bits",
+            start: crate::plonky3_air::COL_STACK_PTR_BITS_BASE,
+            end: crate::plonky3_air::COL_STACK_PTR_BITS_BASE + crate::plonky3_air::STACK_PTR_BITS,
+        },
+        // Syscall number inverses (1, 2, 3, 6).
+        ColRange {
+            name: "syscall_inv",
+            start: crate::plonky3_air::COL_SYSCALL_INV_BASE,
+            end: crate::plonky3_air::COL_SYSCALL_INV_BASE + 4,
+        },
+        // Image chain rows.
+        ColRange {
+            name: "img_active",
+            start: crate::plonky3_air::COL_IMG_ACTIVE,
+            end: crate::plonky3_air::COL_IMG_ACTIVE + 1,
+        },
+        ColRange {
+            name: "img_kind",
+            start: crate::plonky3_air::COL_IMG_KIND,
+            end: crate::plonky3_air::COL_IMG_KIND + 1,
+        },
+        // Wide hash selectors and the four-lane accumulator.
+        ColRange {
+            name: "is_hash_init",
+            start: crate::plonky3_air::COL_IS_HASH_INIT,
+            end: crate::plonky3_air::COL_IS_HASH_INIT + 1,
+        },
+        ColRange {
+            name: "is_hash_absorb",
+            start: crate::plonky3_air::COL_IS_HASH_ABSORB,
+            end: crate::plonky3_air::COL_IS_HASH_ABSORB + 1,
+        },
+        ColRange {
+            name: "is_hash_squeeze",
+            start: crate::plonky3_air::COL_IS_HASH_SQUEEZE,
+            end: crate::plonky3_air::COL_IS_HASH_SQUEEZE + 1,
+        },
+        ColRange {
+            name: "hash_acc",
+            start: crate::plonky3_air::COL_HASH_ACC_BASE,
+            end: crate::plonky3_air::COL_HASH_ACC_BASE + 4,
+        },
+        // Caller-word syscalls 10 to 13: flags and inverses.
+        ColRange {
+            name: "syscall_is_sender_word",
+            start: crate::plonky3_air::COL_SYSCALL_IS_SENDER_WORD_BASE,
+            end: crate::plonky3_air::COL_SYSCALL_IS_SENDER_WORD_BASE + 4,
+        },
+        ColRange {
+            name: "syscall_sender_inv",
+            start: crate::plonky3_air::COL_SYSCALL_SENDER_INV_BASE,
+            end: crate::plonky3_air::COL_SYSCALL_SENDER_INV_BASE + 4,
+        },
     ]
 }
 

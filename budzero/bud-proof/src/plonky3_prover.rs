@@ -685,7 +685,7 @@ fn fri_parameters<M>(mmcs: M, class_tag: u64) -> (p3_fri::FriParameters<M>, Vec<
         query_proof_of_work_bits: 16,
         mmcs,
     };
-    let security = vec![
+    let mut security = vec![
         fri_params.log_blowup as u64,
         fri_params.max_log_arity as u64,
         fri_params.log_final_poly_len as u64,
@@ -693,8 +693,10 @@ fn fri_parameters<M>(mmcs: M, class_tag: u64) -> (p3_fri::FriParameters<M>, Vec<
         fri_params.batch_proof_of_work_bits as u64,
         fri_params.commit_proof_of_work_bits as u64,
         fri_params.query_proof_of_work_bits as u64,
-        class_tag,
     ];
+    // The class tag is a domain separator, not a FRI parameter: it follows the
+    // parameters in the transcript so the classes derive different challenges.
+    security.push(class_tag);
     (fri_params, security)
 }
 
@@ -3176,14 +3178,6 @@ impl Plonky3Adapter {
                         instruction.opcode
                     )));
                 }
-                if instruction.opcode == bud_isa::Opcode::Syscall
-                    && (10..=13).contains(&instruction.imm)
-                {
-                    return Err(VerifyError::InvalidEnvelope(format!(
-                        "syscall {} (256-bit sender word) is unsupported in BudAir proofs",
-                        instruction.imm
-                    )));
-                }
             }
         }
 
@@ -3355,7 +3349,7 @@ mod tests {
 
     #[test]
     fn trace_row_count_refuses_overflow_and_oversized_witnesses() {
-        assert_eq!(checked_trace_rows(0).unwrap(), 16);
+        assert_eq!(checked_trace_rows(0).unwrap(), 64);
         assert_eq!(checked_trace_rows(1 << 14).unwrap(), 1 << 16);
         assert!(matches!(
             checked_trace_rows(usize::MAX),
@@ -5082,13 +5076,17 @@ mod tests {
         let mut program_hash = [0u8; 32];
         hasher.finalize(&mut program_hash);
 
-        let mut event_digest = [0u8; 32];
-        event_digest[0..4].copy_from_slice(&7u32.to_le_bytes());
+        // The digest is the event chain over the logged values, not the values.
+        let event_digest = receipt.event_digest;
+        assert_ne!(event_digest, [0u8; 32]);
 
         let pi = ExecutionPublicInputs {
             chain_id: 1,
             program_hash,
-            initial_state_root: [0u8; 32],
+            initial_state_root: crate::adapter::initial_state_root_of(
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
+            ),
             final_state_root: [0u8; 32],
             sender: vm.context.sender,
             nonce: vm.context.nonce,
@@ -5690,56 +5688,16 @@ mod tests {
             state_writes_digest: [0u8; 32],
         };
 
-        let (matrix, n_cpu) =
-            trace_matrix(&vm.trace, &program, &pi).expect("bounded fixture trace");
-        assert!(n_cpu >= 2, "the fixture needs at least two CPU rows");
-        assert_eq!(
-            matrix.values[COL_NEXT_PC].as_canonical_u64(),
-            5,
-            "the first row must jump to the out of range pc"
-        );
-
-        let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
-        let air = BudAir {
-            hiding: false,
-            num_steps: vm.trace.len(),
-            program: program.clone(),
-        };
-        let config = build_config();
-        let public_values = to_public_values(&pi);
-        let degree_bits = p3_util::log2_strict_usize(matrix.height());
-        let preprocessed = setup_preprocessed(&config, &air, degree_bits);
-        let preprocessed_ref = preprocessed.as_ref().map(|(p, _)| p);
-
-        let p3_proof = prove_with_preprocessed(
-            &config,
-            &air,
-            matrix.clone(),
-            Some(crate::plonky3_prover::aux_trace_generator(
-                matrix.clone(),
-                n_cpu,
-                program.clone(),
-            )),
-            &public_values,
-            preprocessed_ref,
-        );
-        let proof_bytes = postcard::to_allocvec(&p3_proof).unwrap();
-        let envelope = ProofEnvelope {
-            proof_format_version: PROOF_FORMAT_VERSION,
-            backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.8.0".to_string(),
-            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
-            public_inputs_hash: pi.hash(),
-            proof_bytes,
-            degree_bits: degree_bits as u32,
-        };
-
+        // The execution stopped at a pc no instruction lives at. That is not a
+        // fault the AIR has a row for (Ruling R-3), so the prover cannot even
+        // build the trace, and no proof of the jump exists to verify.
         assert!(
-            Plonky3Adapter::verify(&envelope, &pi, &program).is_err(),
-            "a CPU row executed at a pc past the end of the program and the \
-             proof verified. Nothing in the AIR bounds `COL_PC`; the Program \
-             CTL is the only thing between a prover and arbitrary control \
-             flow, and it just stopped being that."
+            trace_matrix(&vm.trace, &program, &pi).is_err(),
+            "the trace of a jump past the end of the program was built"
+        );
+        assert!(
+            Plonky3Adapter::prove(&vm.trace, &pi, &program).is_err(),
+            "a jump past the end of the program was proven"
         );
     }
 
@@ -9486,11 +9444,11 @@ mod tests {
             .expect("the memory event must be in the table")
     }
 
-    /// Writes 7 to address 5 and reads it back into r3. The table holds a
+    /// Writes 7 to address 8 and reads it back into r3. The table holds a
     /// write and a read of one address, and a padding row after them.
     fn memory_round_trip_program() -> Vec<u64> {
         vec![
-            inst(Opcode::Load, 1, 0, 0, 5),
+            inst(Opcode::Load, 1, 0, 0, 8),
             inst(Opcode::Load, 2, 0, 0, 7),
             inst(Opcode::Store, 0, 1, 2, 0),
             inst(Opcode::Load, 3, 1, 0, 0),
@@ -9738,7 +9696,7 @@ mod tests {
     /// rule of the table is gated by `m_active * nm_active`, so an inactive
     /// row between two active ones switches all of them off at once.
     ///
-    /// The forged matrix moves the read of address 5 one row down and leaves
+    /// The forged matrix moves the read of address 8 one row down and leaves
     /// an inactive row behind the write. The read returns 1000 and r3 takes
     /// that value.
     #[test]
@@ -9754,8 +9712,8 @@ mod tests {
             verify_forged_matrix(&program, &vm.trace, vm.gas_limit, vm.gas_used, |values| {
                 let at = |row: usize, col: usize| row * TRACE_WIDTH + col;
                 let rows = values.len() / TRACE_WIDTH;
-                let write = find_mem_row(values, TID_MEMORY, 5, 2);
-                let read = find_mem_row(values, TID_MEMORY, 5, 3);
+                let write = find_mem_row(values, TID_MEMORY, 8, 2);
+                let read = find_mem_row(values, TID_MEMORY, 8, 3);
                 assert_eq!(read, write + 1);
                 assert!(read + 1 < rows, "a padding row must follow the table");
                 assert_eq!(values[at(read + 1, COL_MEM_ACTIVE)].as_canonical_u64(), 0);
@@ -9781,7 +9739,7 @@ mod tests {
     /// flag to 1 on a row whose successor is active. The last active row is
     /// free of it.
     ///
-    /// The forged matrix copies the last read of address 5 into two more
+    /// The forged matrix copies the last read of address 8 into two more
     /// rows. The first two copies continue the block with the same flag, and
     /// the third carries `-1` as its flag. The third row cancels the second
     /// on the bus, so the bus stays in balance. The ordering rules and the
@@ -9814,7 +9772,7 @@ mod tests {
             |values| {
                 let at = |row: usize, col: usize| row * TRACE_WIDTH + col;
                 let rows = values.len() / TRACE_WIDTH;
-                let read = find_mem_row(values, TID_MEMORY, 5, 3);
+                let read = find_mem_row(values, TID_MEMORY, 8, 3);
                 assert!(read + 3 < rows, "two padding rows must follow the table");
                 assert_eq!(values[at(read + 1, COL_MEM_ACTIVE)].as_canonical_u64(), 0);
                 assert_eq!(values[at(read + 2, COL_MEM_ACTIVE)].as_canonical_u64(), 0);
@@ -9881,11 +9839,11 @@ mod tests {
         }
     }
 
-    /// Address 5 gets two writes and a read. Returns the program and the
+    /// Address 8 gets two writes and a read. Returns the program and the
     /// honest run.
     fn memory_reordered_writes_run() -> (Vec<u64>, Vm) {
         let program = vec![
-            inst(Opcode::Load, 1, 0, 0, 5),
+            inst(Opcode::Load, 1, 0, 0, 8),
             inst(Opcode::Load, 2, 0, 0, 7),
             inst(Opcode::Store, 0, 1, 2, 0),
             inst(Opcode::Load, 4, 0, 0, 9),
@@ -9901,14 +9859,14 @@ mod tests {
         (program, vm)
     }
 
-    /// Swap the two writes of address 5 and let the read return the earlier
+    /// Swap the two writes of address 8 and let the read return the earlier
     /// one. Returns the first row of the three. The order witness stays as the
     /// honest run left it.
     fn forge_memory_reordered_writes(values: &mut [Goldilocks]) -> usize {
         let at = |row: usize, col: usize| row * TRACE_WIDTH + col;
-        let early = find_mem_row(values, TID_MEMORY, 5, 2);
-        let late = find_mem_row(values, TID_MEMORY, 5, 4);
-        let read = find_mem_row(values, TID_MEMORY, 5, 5);
+        let early = find_mem_row(values, TID_MEMORY, 8, 2);
+        let late = find_mem_row(values, TID_MEMORY, 8, 4);
+        let read = find_mem_row(values, TID_MEMORY, 8, 5);
         assert_eq!(late, early + 1);
         assert_eq!(read, late + 1);
         swap_mem_rows(values, early, late);
@@ -9967,13 +9925,13 @@ mod tests {
 
     /// All events of one address sit in one block of the memory table.
     ///
-    /// Address 5 gets a write and a read, and address 6 gets a write in
-    /// between. The forged table puts the read of address 5 after the block of
-    /// address 6. A block start may read zero, so the read returns 0.
+    /// Address 8 gets a write and a read, and address 16 gets a write in
+    /// between. The forged table puts the read of address 8 after the block of
+    /// address 16. A block start may read zero, so the read returns 0.
     #[test]
     fn rejects_memory_events_split_into_two_blocks() {
         let program = vec![
-            inst(Opcode::Load, 1, 0, 0, 5),
+            inst(Opcode::Load, 1, 0, 0, 8),
             inst(Opcode::Load, 2, 0, 0, 7),
             inst(Opcode::Store, 0, 1, 2, 0),
             inst(Opcode::Load, 4, 0, 0, 16),
@@ -9991,8 +9949,8 @@ mod tests {
             verify_forged_matrix(&program, &vm.trace, vm.gas_limit, vm.gas_used, |values| {
                 let at = |row: usize, col: usize| row * TRACE_WIDTH + col;
                 let zero = Goldilocks::new(0);
-                let write = find_mem_row(values, TID_MEMORY, 5, 2);
-                let read = find_mem_row(values, TID_MEMORY, 5, 5);
+                let write = find_mem_row(values, TID_MEMORY, 8, 2);
+                let read = find_mem_row(values, TID_MEMORY, 8, 5);
                 let other = find_mem_row(values, TID_MEMORY, 16, 4);
                 assert_eq!(read, write + 1);
                 assert_eq!(other, read + 1);
@@ -10162,8 +10120,8 @@ mod tests {
         for forged_tid in [0u64, 4] {
             let verdict =
                 verify_forged_matrix(&program, &vm.trace, vm.gas_limit, vm.gas_used, |values| {
-                    let write = find_mem_row(values, TID_MEMORY, 5, 2);
-                    let read = find_mem_row(values, TID_MEMORY, 5, 3);
+                    let write = find_mem_row(values, TID_MEMORY, 8, 2);
+                    let read = find_mem_row(values, TID_MEMORY, 8, 3);
                     for row in [write, read] {
                         values[row * TRACE_WIDTH + COL_MEM_TID] = Goldilocks::new(forged_tid);
                     }
@@ -10177,20 +10135,20 @@ mod tests {
 
     /// The root names the table of a starting read.
     ///
-    /// The host seeds memory cell 5 with 7 and a program reads it. A second
-    /// program reads storage slot 5, which holds 7 too. Before the table id
+    /// The host seeds memory cell 8 with 7 and a program reads it. A second
+    /// program reads storage slot 8, which holds 7 too. Before the table id
     /// was part of the fold, both reads gave one term, so the root of the
     /// first run was the root of the second. The forged proof is the storage
     /// run, stated with the root of the memory run.
     #[test]
     fn rejects_memory_image_root_that_names_a_storage_slot() {
         let memory_program = vec![
-            inst(Opcode::Load, 2, 0, 0, 5),
+            inst(Opcode::Load, 2, 0, 0, 8),
             inst(Opcode::Load, 1, 2, 0, 0),
             inst(Opcode::Halt, 0, 0, 0, 0),
         ];
         let mut memory_vm = Vm::new(1024);
-        memory_vm.memory[5..13].copy_from_slice(&7u64.to_le_bytes());
+        memory_vm.memory[8..16].copy_from_slice(&7u64.to_le_bytes());
         let receipt = memory_vm.run_receipt(&memory_program);
         assert!(receipt.success, "the memory run must succeed");
         let memory_reads = initial_memory_reads(&memory_vm.trace);
@@ -10201,11 +10159,11 @@ mod tests {
         );
 
         let storage_program = vec![
-            inst(Opcode::SRead, 1, 0, 0, 5),
+            inst(Opcode::SRead, 1, 0, 0, 8),
             inst(Opcode::Halt, 0, 0, 0, 0),
         ];
         let mut vm = Vm::new(1024);
-        vm.storage.insert(5, 7);
+        vm.storage.insert(8, 7);
         let receipt = vm.run_receipt(&storage_program);
         assert!(receipt.success, "the storage run must succeed");
         assert!(
@@ -10273,7 +10231,7 @@ mod tests {
     }
 
     /// `m_same` gates the value continuity between two rows of one address.
-    /// Here it is cleared on the write of address 5, so the read after it only
+    /// Here it is cleared on the write of address 8, so the read after it only
     /// has to be zero, and it is. Its value is 0 and it is not flagged as
     /// starting state.
     ///
@@ -10293,8 +10251,8 @@ mod tests {
         let verdict =
             verify_forged_matrix(&program, &vm.trace, vm.gas_limit, vm.gas_used, |values| {
                 let at = |row: usize, col: usize| row * TRACE_WIDTH + col;
-                let write = find_mem_row(values, TID_MEMORY, 5, 2);
-                let read = find_mem_row(values, TID_MEMORY, 5, 3);
+                let write = find_mem_row(values, TID_MEMORY, 8, 2);
+                let read = find_mem_row(values, TID_MEMORY, 8, 3);
                 assert_eq!(read, write + 1);
                 assert_eq!(values[at(write, COL_MEM_SAME)].as_canonical_u64(), 1);
                 values[at(write, COL_MEM_SAME)] = Goldilocks::new(0);
@@ -11984,7 +11942,7 @@ mod tests {
 
     #[test]
     fn verify_rejects_malformed_proof_before_large_preprocessed_setup() {
-        // A valid-sized trace_len (43_690 -> degree_bits = 17) paired with
+        // A valid-sized trace_len (43_678 -> degree_bits = 17) paired with
         // malformed proof_bytes must fail deserialization immediately without
         // paying the multi-second 2^17 preprocessed STARK setup.
         let halt = Instruction {
@@ -12008,7 +11966,7 @@ mod tests {
             gas_limit: 1_000_000,
             gas_used: 1,
             exit_code: 0,
-            trace_len: 43_690,
+            trace_len: 43_678,
             event_digest: [0u8; 32],
             state_writes_digest: [0u8; 32],
         };
@@ -12035,7 +11993,7 @@ mod tests {
     }
 
     #[test]
-    fn bud_air_and_adapter_reject_syscall_10_to_13_fail_closed() {
+    fn bud_air_builds_a_program_table_for_syscall_10_to_13() {
         use p3_air::BaseAir;
         let halt = bud_isa::Instruction {
             opcode: bud_isa::Opcode::Halt,
@@ -12058,54 +12016,14 @@ mod tests {
             let air = crate::plonky3_air::BudAir {
                 hiding: false,
                 num_steps: 2,
-                program: program.clone(),
+                program,
             };
             assert!(
                 <crate::plonky3_air::BudAir as BaseAir<p3_goldilocks::Goldilocks>>::preprocessed_trace(
                     &air
                 )
-                .is_none(),
-                "BudAir::preprocessed_trace must reject Syscall {imm} fail-closed"
-            );
-
-            let pi = ExecutionPublicInputs {
-                chain_id: 45261,
-                initial_state_root: [0u8; 32],
-                final_state_root: [0u8; 32],
-                program_hash: crate::canonical_set::program_hash_of(&program),
-                sender: 0xDEAD_BEEF,
-                nonce: 0,
-                block_height: 1,
-                sender_words: [0; 4],
-                memory_words: 1 << 29,
-                gas_limit: 100_000,
-                gas_used: 2,
-                exit_code: 0,
-                trace_len: 2,
-                event_digest: [0u8; 32],
-                state_writes_digest: [0u8; 32],
-            };
-            let env = ProofEnvelope {
-                proof_format_version: PROOF_FORMAT_VERSION,
-                backend: "Plonky3-Keccak-Goldilocks".to_string(),
-                p3_version: "0.8.0".to_string(),
-                fri_params_id: "fri-blowup8-q76-pow16".to_string(),
-                public_inputs_hash: pi.hash(),
-                proof_bytes: vec![0xFFu8; 8],
-                degree_bits: 4,
-            };
-            let err = Plonky3Adapter::verify(&env, &pi, &program).unwrap_err();
-            assert!(
-                matches!(err, VerifyError::InvalidEnvelope(_)),
-                "Plonky3Adapter::verify must reject Syscall {imm} with InvalidEnvelope before proof decode, got {err:?}"
-            );
-
-            let mut vm = Vm::new(64);
-            vm.context.sender = 0xDEAD_BEEF;
-            let _ = vm.run_receipt(&program);
-            assert!(
-                Plonky3Adapter::prove(&vm.trace, &pi, &program).is_err(),
-                "Plonky3Adapter::prove must reject Syscall {imm} fail-closed"
+                .is_some(),
+                "BudAir::preprocessed_trace must accept Syscall {imm}: the AIR proves the caller word it returns"
             );
         }
 

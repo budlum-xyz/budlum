@@ -1,4 +1,4 @@
-//! Every public value of a BudAir proof has a stated binding, and the
+//! Every public value of a `BudAir` proof has a stated binding, and the
 //! statement is true of the source.
 //!
 //! Gate code: `K-PUBLIC-INPUTS-ARE-BOUND`. A finding or a document that names this code resolves here.
@@ -82,7 +82,7 @@ fn binding_field(row: &str) -> Option<String> {
     let at = row.find(marker)?;
     let name: String = row[at + marker.len()..]
         .chars()
-        .take_while(|c| c.is_ascii_alphanumeric())
+        .take_while(char::is_ascii_alphanumeric)
         .collect();
     (!name.is_empty()).then_some(name)
 }
@@ -136,6 +136,58 @@ fn squeeze(text: &str) -> String {
 /// # Errors
 ///
 /// Returns the list of violated claims.
+/// The problems of one table row against the AIR and the verifier.
+fn check_row(row: &Row, air_code: &str, verifier_code: &str, problems: &mut Vec<String>) {
+    let anchor = squeeze(&row.anchor);
+    match row.binding.as_str() {
+        "TraceConstrained" => {
+            if anchor.is_empty() || !anchor.contains("public_inputs[") {
+                problems.push(format!(
+                    "`{}` is TraceConstrained and its anchor names no `public_inputs[..]` \
+                     expression.",
+                    row.name
+                ));
+            } else if !air_code.contains(&anchor) {
+                problems.push(format!(
+                    "`{}` is TraceConstrained by `{}`, and that expression is not in the \
+                     AIR. Either the constraint was removed, and the public value is now \
+                     whatever the prover states, or the table is out of date.",
+                    row.name, row.anchor
+                ));
+            }
+        }
+        "VerifierRecomputed" => {
+            if anchor.is_empty() || !verifier_code.contains(&anchor) {
+                problems.push(format!(
+                    "`{}` is VerifierRecomputed by `{}`, and the verifier has no such \
+                     comparison.",
+                    row.name, row.anchor
+                ));
+            }
+        }
+        "TranscriptOnly" => {
+            if !anchor.is_empty() {
+                problems.push(format!(
+                    "`{}` is TranscriptOnly and names an anchor. A value some constraint \
+                     binds is not transcript only.",
+                    row.name
+                ));
+            }
+            if row.note.trim().len() < 20 {
+                problems.push(format!(
+                    "`{}` is TranscriptOnly with no reason. The proof proves nothing about \
+                     this value; the row has to say why a consumer can live with that.",
+                    row.name
+                ));
+            }
+        }
+        other => problems.push(format!(
+            "`{}` has the binding `{other}`, which this gate does not know.",
+            row.name
+        )),
+    }
+}
+
 pub fn run(root: &Path) -> Result<String, String> {
     let read = |rel: &str| -> Result<String, String> {
         let f = root.join(rel);
@@ -168,54 +220,7 @@ pub fn run(root: &Path) -> Result<String, String> {
             problems.push(format!("`{}` covers no public value.", row.name));
         }
         next = row.first + row.len;
-        let anchor = squeeze(&row.anchor);
-        match row.binding.as_str() {
-            "TraceConstrained" => {
-                if anchor.is_empty() || !anchor.contains("public_inputs[") {
-                    problems.push(format!(
-                        "`{}` is TraceConstrained and its anchor names no `public_inputs[..]` \
-                         expression.",
-                        row.name
-                    ));
-                } else if !air_code.contains(&anchor) {
-                    problems.push(format!(
-                        "`{}` is TraceConstrained by `{}`, and that expression is not in the \
-                         AIR. Either the constraint was removed, and the public value is now \
-                         whatever the prover states, or the table is out of date.",
-                        row.name, row.anchor
-                    ));
-                }
-            }
-            "VerifierRecomputed" => {
-                if anchor.is_empty() || !verifier_code.contains(&anchor) {
-                    problems.push(format!(
-                        "`{}` is VerifierRecomputed by `{}`, and the verifier has no such \
-                         comparison.",
-                        row.name, row.anchor
-                    ));
-                }
-            }
-            "TranscriptOnly" => {
-                if !anchor.is_empty() {
-                    problems.push(format!(
-                        "`{}` is TranscriptOnly and names an anchor. A value some constraint \
-                         binds is not transcript only.",
-                        row.name
-                    ));
-                }
-                if row.note.trim().len() < 20 {
-                    problems.push(format!(
-                        "`{}` is TranscriptOnly with no reason. The proof proves nothing about \
-                         this value; the row has to say why a consumer can live with that.",
-                        row.name
-                    ));
-                }
-            }
-            other => problems.push(format!(
-                "`{}` has the binding `{other}`, which this gate does not know.",
-                row.name
-            )),
-        }
+        check_row(row, &air_code, &verifier_code, &mut problems);
     }
     if next != count {
         problems.push(format!(

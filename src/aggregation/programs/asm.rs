@@ -299,7 +299,7 @@ impl Asm {
     }
 
     /// `rd` = the next lane of the hash accumulator.
-    pub fn hash_squeeze(&mut self, rd: Reg) {
+    fn hash_squeeze(&mut self, rd: Reg) {
         self.op(Opcode::HashSqueeze, rd, ZERO, ZERO);
     }
 

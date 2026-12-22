@@ -115,6 +115,9 @@ pub fn memory_image_commitment_of_reads(reads: &[(u64, u64)]) -> [u8; 32] {
 
 /// The register companion to [`memory_image_commitment_of_reads`]: the chain
 /// over the starting registers a trace read, on their own.
+///
+/// Convenience: exposed for consumers that pin the register image apart from
+/// the memory image.
 pub fn register_image_commitment_of_reads(reads: &[(u64, u64)]) -> [u8; 32] {
     bud_vm::initial_image_root(None, reads, &[])
 }

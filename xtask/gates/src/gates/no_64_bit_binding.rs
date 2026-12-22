@@ -2,7 +2,7 @@
 //!
 //! Gate code: `K-NO-64-BIT-BINDING`. A finding or a document that names this code resolves here.
 //!
-//! The BudZero audit (directive T4, finding F2/F3) found commitments,
+//! The `BudZero` audit (directive T4, finding F2/F3) found commitments,
 //! nullifiers, Merkle nodes and sponges that were called 256-bit and were
 //! chained through the 64-bit `Poseidon` output one limb pair at a time, so a
 //! single 64-bit collision (about 2^32 work) collided the whole value. It also

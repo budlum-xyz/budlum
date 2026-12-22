@@ -667,6 +667,8 @@ pub const MEM_ORD_BITS: usize = 34;
 // above 2^32, word outside memory.
 pub const COL_FAULT_KIND_BASE: usize = 1073;
 pub const FAULT_KINDS: usize = 7;
+// Convenience: the kind indices are exposed for trace builders and tests that
+// name a fault kind; the AIR reads the flags by `COL_FAULT_KIND_BASE + k`.
 pub const FAULT_OUT_OF_GAS: usize = 0;
 pub const FAULT_ASSERT: usize = 1;
 pub const FAULT_STACK_OVER: usize = 2;
@@ -700,9 +702,13 @@ pub const STACK_PTR_BITS: usize = 10;
 /// without them a prover could leave every flag off and prove that the
 /// syscall returned zero.
 pub const COL_SYSCALL_INV_BASE: usize = 1221;
+/// Convenience: exposed for tests that walk the pinned syscall numbers.
 pub const SYSCALL_NUMBERS: [u64; 4] = [1, 2, 3, 6];
 
 /// Index of the first public value of `memory_words` (two 32-bit limbs).
+///
+/// Convenience: the public value layout is exposed for verifiers and tools that
+/// index the public values of a `BudAir` proof.
 pub const PV_MEMORY_WORDS: usize = 56;
 /// Index of the first public value of `sender_words`: four words, two 32-bit
 /// limbs each, the values `Syscall` 10 to 13 return.
@@ -744,6 +750,9 @@ pub const COL_IMG_ACTIVE: usize = 1225;
 pub const COL_IMG_KIND: usize = 1226;
 
 /// How a public value is tied to the execution it describes.
+///
+/// Convenience: exposed for the `public-inputs-are-bound` gate and for
+/// reviewers; the table is data, read by the gate from this source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PublicInputBinding {
     /// A constraint of this AIR relates the value to trace cells. A proof
@@ -760,6 +769,8 @@ pub enum PublicInputBinding {
 }
 
 /// One entry of [`PUBLIC_INPUT_BINDINGS`].
+///
+/// Convenience: exposed with the table for the gate and for reviewers.
 #[derive(Debug, Clone, Copy)]
 pub struct PublicInputRow {
     pub name: &'static str,
@@ -777,6 +788,8 @@ pub struct PublicInputRow {
 }
 
 /// The binding of every public value, by index.
+///
+/// Convenience: exposed for the `public-inputs-are-bound` gate and reviewers.
 ///
 /// One table, read by the `public-inputs-are-bound` gate: it has to cover
 /// every index once, and every anchor has to be in the source. A public value
@@ -1263,7 +1276,7 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
         // program table like any fetched row. Every other Halt row is a real
         // `Halt` instruction.
         let selector_opcode_binding =
-            is_halt.clone() * (one.clone() - fault_here.clone()) * (opcode_here.clone() - op(0x00))
+            is_halt.clone() * (opcode_here.clone() - op(0x00)) * (one.clone() - fault_here.clone())
                 + is_add.clone() * (opcode_here.clone() - op(0x01))
                 + is_sub.clone() * (opcode_here.clone() - op(0x02))
                 + is_mul.clone() * (opcode_here.clone() - op(0x03))
@@ -3995,7 +4008,7 @@ mod base_air_boundary_tests {
             program: program.clone(),
         };
         let trace = BaseAir::<Goldilocks>::preprocessed_trace(&air).expect("preprocessed trace");
-        assert_eq!(trace.height(), 16);
+        assert_eq!(trace.height(), 64);
 
         let cell = |row: usize, col: usize| trace.values[row * PREPROCESSED_WIDTH + col];
 
@@ -4304,53 +4317,56 @@ mod base_air_boundary_tests {
             "clean Halt -> padding transition must enforce exact gas step instead of skipping it"
         );
 
-        // 2. Synthetic fault Halt (OutOfGas) + wide 64-bit gas_used (> 2^32):
-        //    - Active synth-halt transition skips the +1 Halt gas step so `gas_used` lands in padding;
-        //    - Padding->padding transitions (cpu_active=0, COL_EXIT_CODE=1) still enforce gas constancy;
-        //    - Last row reconstructs `public_inputs[34] + public_inputs[35] * 2^32`.
+        // 2. Proven fault Halt (OutOfGas): the fault row carries the gas the
+        //    VM used, padding rows with `exit_code == 1` conserve it, and a
+        //    statement that claims more gas than the fault row allows is
+        //    refused (the fault is proven, so `gas_used` is no longer free).
         let mut fault_vm = bud_vm::Vm::with_gas_limit(64, 0);
         let fault_receipt = fault_vm.run_receipt(&program);
         assert!(!fault_receipt.success);
         assert_eq!(fault_receipt.exit_code, 1);
-
-        let mut wide_fault_pi = inputs_for_vm(&fault_vm, &fault_receipt, &program);
-        let wide_gas = (1u64 << 32) + 7;
-        wide_fault_pi.gas_used = wide_gas;
-        wide_fault_pi.gas_limit = wide_gas + 100;
+        let fault_pi = inputs_for_vm(&fault_vm, &fault_receipt, &program);
 
         let (fault_matrix, fault_len) =
-            trace_matrix(&fault_vm.trace, &program, &wide_fault_pi).expect("fault trace matrix");
+            trace_matrix(&fault_vm.trace, &program, &fault_pi).expect("fault trace matrix");
         let fault_air = BudAir {
             hiding: false,
             num_steps: fault_len,
             program: program.clone(),
         };
         assert!(
-            base_constraints_satisfied(
-                &fault_air,
-                &fault_matrix,
-                &to_public_values(&wide_fault_pi),
-            ),
-            "honest synthetic fault Halt with wide 64-bit gas_used must satisfy all base constraints"
+            base_constraints_satisfied(&fault_air, &fault_matrix, &to_public_values(&fault_pi)),
+            "an honest out-of-gas fault must satisfy all base constraints"
         );
 
-        // Corrupt a single padding row on the synthetic-halt matrix (`cpu_active = 0, exit_code = 1`).
+        // Corrupt a single padding row after the fault row.
         let mut drifted_padding_matrix = fault_matrix.clone();
         drifted_padding_matrix.values[fault_len * TRACE_WIDTH + COL_GAS_USED] =
-            Goldilocks::from_u64(wide_gas + 1);
+            Goldilocks::from_u64(fault_pi.gas_used + 1);
         assert!(
             !base_constraints_satisfied(
                 &fault_air,
                 &drifted_padding_matrix,
-                &to_public_values(&wide_fault_pi),
+                &to_public_values(&fault_pi),
             ),
             "inactive padding rows carrying exit_code == 1 must still conserve COL_GAS_USED"
         );
 
-        let envelope = Plonky3Adapter::prove(&fault_vm.trace, &wide_fault_pi, &program)
-            .expect("synthetic fault Halt with wide gas_used must prove");
-        Plonky3Adapter::verify(&envelope, &wide_fault_pi, &program)
-            .expect("synthetic fault Halt with wide gas_used must verify");
+        // A wide claimed gas_used (> 2^32) is not what the fault row proves.
+        let mut wide_fault_pi = fault_pi.clone();
+        wide_fault_pi.gas_used = (1u64 << 32) + 7;
+        wide_fault_pi.gas_limit = wide_fault_pi.gas_used + 100;
+        if let Ok(wide) = Plonky3Adapter::prove(&fault_vm.trace, &wide_fault_pi, &program) {
+            assert!(
+                Plonky3Adapter::verify(&wide, &wide_fault_pi, &program).is_err(),
+                "a fault Halt cannot claim gas the trace did not use"
+            );
+        }
+
+        let envelope = Plonky3Adapter::prove(&fault_vm.trace, &fault_pi, &program)
+            .expect("an honest fault Halt must prove");
+        Plonky3Adapter::verify(&envelope, &fault_pi, &program)
+            .expect("an honest fault Halt must verify");
     }
 
     #[test]
