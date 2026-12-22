@@ -269,8 +269,9 @@ fn unsupported_public_inputs_are_refused() {
 
 #[test]
 fn sorted_table_soundness_refuses_tampered_trace() {
+    // Address 104: memory words are aligned to 8 bytes.
     let program = vec![
-        inst(Opcode::Load, 1, 0, 0, 100),
+        inst(Opcode::Load, 1, 0, 0, 104),
         inst(Opcode::Load, 2, 0, 0, 42),
         inst(Opcode::Store, 0, 1, 2, 0),
         inst(Opcode::Load, 3, 1, 0, 0),

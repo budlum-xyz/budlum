@@ -1757,11 +1757,12 @@ mod tests {
     /// difference between a rejected proof and a halted node.
     #[test]
     fn verify_merkle_refuses_an_address_whose_window_wraps() {
-        // -1 as i32 sign-extends to usize::MAX, and usize::MAX + 520 wraps to
-        // 518, which is below any sane memory length. Before the fix this
-        // compared as in range and then indexed at the unwrapped address.
+        // -8 as i32 sign-extends to usize::MAX - 7 (aligned, so the window
+        // check is reached), and adding the window length wraps to a small
+        // number below any sane memory length. Before the fix this compared
+        // as in range and then indexed at the unwrapped address.
         let program = vec![
-            inst(Opcode::VerifyMerkle, 1, 2, 3, -1),
+            inst(Opcode::VerifyMerkle, 1, 2, 3, -8),
             inst(Opcode::Halt, 0, 0, 0, 0),
         ];
         let mut vm = Vm::new(8192);
@@ -1784,8 +1785,8 @@ mod tests {
     fn verify_merkle_refuses_a_window_that_runs_past_the_end() {
         let memory = 8192usize;
         // The window is `8 * MERKLE_WINDOW_WORDS` bytes, so the last address that
-        // fits is memory minus that. One past it must not be read.
-        let too_far = i32::try_from(memory - 8 * MERKLE_WINDOW_WORDS + 1).expect("fits in i32");
+        // fits is memory minus that. One word past it must not be read.
+        let too_far = i32::try_from(memory - 8 * MERKLE_WINDOW_WORDS + 8).expect("fits in i32");
         let program = vec![
             inst(Opcode::VerifyMerkle, 1, 2, 3, too_far),
             inst(Opcode::Halt, 0, 0, 0, 0),
@@ -2157,13 +2158,13 @@ mod tests {
 
     #[test]
     fn test_memory_oob_safety() {
-        let program_load_oob = vec![inst(Opcode::Load, 1, 1, 0, 100)];
+        let program_load_oob = vec![inst(Opcode::Load, 1, 1, 0, 104)];
         let mut vm = Vm::new(64);
         let receipt = vm.run_receipt(&program_load_oob);
         assert!(!receipt.success);
         assert_eq!(receipt.error, Some(VmError::InvalidMemoryAccess));
 
-        let program_store_oob = vec![inst(Opcode::Store, 0, 1, 2, 100)];
+        let program_store_oob = vec![inst(Opcode::Store, 0, 1, 2, 104)];
         let mut vm2 = Vm::new(64);
         let receipt2 = vm2.run_receipt(&program_store_oob);
         assert!(!receipt2.success);
