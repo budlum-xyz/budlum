@@ -1927,6 +1927,27 @@ fn no_checkpoint_finalizes_without_its_ldf_certificate() -> Result<(), String> {
     Ok(())
 }
 
+/// A reorg judges the certificates that wait for their lane certificate again.
+/// They used to go with the old fork, though the checkpoint may lie below it.
+#[test]
+fn a_certificate_that_waits_for_the_lanes_waits_on_when_it_is_judged_again() -> Result<(), String> {
+    let mut harness = PqPrecommitHarness::with_committee()?;
+    harness.drive_prevotes()?;
+    for index in 0..3 {
+        let vote = harness.precommit(index)?;
+        harness.node.handle_precommit(vote)?;
+    }
+    for _ in 0..2 {
+        assert_eq!(harness.node.pending_finality_certs.len(), 1);
+        assert_eq!(harness.node.finalized_height, 0);
+        harness.node.retry_pending_finality_certs();
+    }
+    harness.attest_lane_b(3)?;
+    assert_eq!(harness.node.finalized_height, harness.height);
+    assert!(harness.node.pending_finality_certs.is_empty());
+    Ok(())
+}
+
 #[test]
 fn a_valid_hybrid_quorum_still_finalizes() -> Result<(), String> {
     let mut harness = PqPrecommitHarness::with_committee()?;

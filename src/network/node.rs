@@ -5051,8 +5051,12 @@ impl Node {
                     for evidence in self.chain.drain_slashing_evidence().await {
                         let topic = gossipsub::IdentTopic::new("blocks");
                         let msg = NetworkMessage::SlashingEvidence(Box::new(evidence));
-                        if let Err(e) = self.swarm.behaviour_mut().gossipsub.publish(topic, msg.to_bytes()) {
-                            warn!("Failed to gossip slashing evidence: {e}");
+                        match self.swarm.behaviour_mut().gossipsub.publish(topic, msg.to_bytes()) {
+                            Ok(_) => {}
+                            // The mesh holds it already: this beat sends the
+                            // pending evidence again until a block carries it.
+                            Err(e) if publish_reached_the_mesh(&e) => {}
+                            Err(e) => warn!("Failed to gossip slashing evidence: {e}"),
                         }
                     }
                 }
@@ -6114,18 +6118,17 @@ impl Node {
                                         }
                                     }
                                     NetworkMessage::SlashingEvidence(evidence) => {
-                                        match self.chain.submit_slashing_evidence((*evidence).clone()).await {
-                                            Ok(_) => {
+                                        match self.chain.submit_slashing_evidence(*evidence).await {
+                                            Ok(true) => {
                                                 info!("Accepted slashing evidence from {peer_id}");
-                                                {
-                                                    let mut pm = self.peer_manager_lock();
-                                                    pm.report_good_behavior(&peer_id);
-                                                }
-                                                let topic = gossipsub::IdentTopic::new("blocks");
-                                                let _ = self.swarm.behaviour_mut().gossipsub.publish(
-                                                    topic,
-                                                    NetworkMessage::SlashingEvidence(evidence).to_bytes(),
-                                                );
+                                                self.peer_manager_lock().report_good_behavior(&peer_id);
+                                            }
+                                            Ok(false) => {
+                                                // Known, or of no use to this
+                                                // node: the relay did nothing
+                                                // wrong.
+                                                self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
+                                                continue;
                                             }
                                             Err(e) => {
                                                 warn!("Rejected slashing evidence from {peer_id}: {e}");

@@ -462,6 +462,10 @@ pub trait ConsensusEngine: Send + Sync {
     fn lane_b_leaves(&self) -> Option<(u32, u32)> {
         None
     }
+    /// Move this node's lane B signer above leaf `spent_through`, the highest
+    /// leaf the chain took from `key`. A signer of another key, or one
+    /// already above that leaf, is left alone.
+    fn resume_lane_b(&self, _key: &crate::consensus::ldf::sig::LaneKey, _spent_through: u32) {}
     /// The lane A member id of this node (its validator address), when it
     /// holds validator keys.
     fn lane_a_member(&self) -> Option<[u8; 32]> {

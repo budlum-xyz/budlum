@@ -12,12 +12,13 @@ use std::sync::Arc;
 use budlum_budl::lms::LmsHeight;
 
 use crate::chain::blockchain::Blockchain;
+use crate::consensus::ldf::aggregate::LdfAttestation;
 use crate::consensus::ldf::lanes::{
     committee_set, select_committee, LaneMember, WorkHcleChain, MIN_WORK_BOND,
 };
 use crate::consensus::ldf::lock::LaneFlags;
 use crate::consensus::ldf::params::LdfParams;
-use crate::consensus::ldf::sig::LaneSigner;
+use crate::consensus::ldf::sig::{Lane, LaneSigner};
 use crate::consensus::pos::{PoSConfig, PoSEngine};
 use crate::core::account::Validator;
 use crate::core::address::Address;
@@ -322,7 +323,6 @@ fn a_block_whose_certificate_was_dropped_from_the_body_is_refused() {
 #[test]
 fn a_conflicting_certificate_becomes_evidence_that_slashes_both_lanes() {
     use crate::consensus::ldf::certificate::{LaneAttestation, LdfCertificate};
-    use crate::consensus::ldf::sig::Lane;
     use crate::core::transaction::TransactionType;
 
     let keys = ValidatorKeys::generate().unwrap();
@@ -574,6 +574,125 @@ fn a_lock_over_the_sibling_of_the_tip_is_no_fault() {
     forged.signature[10] ^= 0xFF;
     assert!(follower.handle_block_lock(forged).is_err());
     assert_eq!(follower.handle_block_lock(lock), Ok(true));
+}
+
+/// The member's lane B signer from the start of its key again: what a restored
+/// copy of the key file holds.
+fn first_copy_of_the_key() -> LaneSigner {
+    LaneSigner::lms(LmsHeight::H5, [0x51; 32], [1; 16])
+}
+
+/// A reorg put another block at the height a pooled lock covers. The lock of
+/// the new tip was refused as no better in rank, so the next block had none
+/// and waited for its provisional round. And one leader that signed both is
+/// kept as evidence, once, without a word against the peer that relayed it.
+#[test]
+fn a_lock_over_the_tip_replaces_one_over_the_block_a_reorg_dropped() {
+    let keys = ValidatorKeys::generate().unwrap();
+    let (mut leader, _) = chain(&keys, true);
+    let (mut follower, _) = chain(&keys, false);
+    let lock = leader.produce_block_lock().unwrap();
+    let mut dropped = lock.clone();
+    dropped.proposal_commit = [0xEE; 32];
+    dropped.signature = first_copy_of_the_key()
+        .sign(lock.height, &dropped.message())
+        .unwrap();
+    for _ in 0..2 {
+        follower
+            .pending_block_locks
+            .insert(lock.height, dropped.clone());
+        assert_eq!(follower.handle_block_lock(lock.clone()), Ok(true));
+        assert_eq!(follower.pending_block_locks.get(&lock.height), Some(&lock));
+        assert_eq!(follower.pending_lock_equivocations.len(), 1);
+    }
+    // The other way round the tip's lock stays.
+    assert_eq!(follower.handle_block_lock(dropped), Ok(false));
+    assert_eq!(follower.pending_block_locks.get(&lock.height), Some(&lock));
+    assert_eq!(follower.pending_lock_equivocations.len(), 1);
+}
+
+/// A key file restored from a backup starts behind the chain. Each signature
+/// it made opened a leaf a second time: no block took any of them, and two
+/// messages under one leaf give the key away.
+#[test]
+fn a_restored_work_key_signs_above_the_leaves_the_chain_took() {
+    let keys = ValidatorKeys::generate().unwrap();
+    let (mut leader, producer) = chain(&keys, true);
+    let (mut restored, _) = chain_as(&keys, Role::WorkerOnly);
+    for _ in 0..3 {
+        let block = leader.produce_block(producer).unwrap();
+        restored.validate_and_add_block(block).unwrap();
+    }
+    let spent = |node: &Blockchain| {
+        node.state.settlement.work_lane.members[&MEMBER]
+            .last_leaf
+            .expect("every block carried a lock")
+    };
+    let taken = spent(&restored);
+    let lock = restored.produce_block_lock().expect("it leads the tip");
+    let leaf = budlum_budl::lms::signature_leaf(&lock.signature).unwrap();
+    assert!(leaf > taken, "leaf {leaf} with {taken} spent");
+    assert_eq!(leader.handle_block_lock(lock.clone()), Ok(true));
+    let block = leader.produce_block(producer).unwrap();
+    assert_eq!(block.parent_lock.as_ref(), Some(&lock));
+    assert_eq!(spent(&leader), leaf);
+    // Now the first machine is the one behind.
+    let block = leader.produce_block(producer).unwrap();
+    assert!(block.parent_lock.is_some());
+    assert!(spent(&leader) > leaf);
+}
+
+/// The signature verifies and its leaf was taken long ago. The round counted
+/// it, reached a quorum with it, and every block that carried the certificate
+/// was refused.
+#[test]
+fn an_attestation_with_a_spent_leaf_enters_no_round() {
+    let (mut node, _, interval) = leader_at_a_checkpoint();
+    let subject = node.ldf_subjects[&interval].clone();
+    let signature = first_copy_of_the_key()
+        .sign(interval, &subject.message(Lane::B))
+        .unwrap();
+    let refused = node
+        .handle_ldf_attestation(LdfAttestation {
+            lane: Lane::B,
+            checkpoint_height: interval,
+            subject_digest: subject.digest(),
+            member: MEMBER,
+            signature,
+        })
+        .unwrap_err();
+    assert!(
+        Blockchain::ldf_refusal_is_a_view_difference(&refused),
+        "{refused}"
+    );
+    assert!(node.ldf_rounds.is_empty());
+    assert!(node.produce_lane_b_attestation(interval).is_some());
+    assert_eq!(node.ldf_rounds.len(), 1);
+}
+
+/// The deep lock record and a client's proof are made from the certificate a
+/// node holds. A node that was catching up while the lanes attested held none.
+#[test]
+fn a_node_holds_the_certificate_of_a_block_it_synced() {
+    let keys = ValidatorKeys::generate().unwrap();
+    let (mut leader, producer) = chain(&keys, true);
+    let (mut follower, _) = chain(&keys, false);
+    let interval = LdfParams::for_chain(DEV).checkpoint_blocks;
+    for _ in 0..interval {
+        let block = leader.produce_block(producer).unwrap();
+        follower.validate_and_add_block(block).unwrap();
+    }
+    let checkpoint = leader.chain[usize::try_from(interval).unwrap()].clone();
+    leader
+        .sign_precommit(checkpoint.epoch, interval, &checkpoint.hash, &producer)
+        .unwrap();
+    leader.produce_lane_b_attestation(interval).unwrap();
+    let carrying = leader.produce_block(producer).unwrap();
+    let certificate = carrying.ldf_certificate.as_deref().cloned();
+    assert!(certificate.is_some());
+    assert_eq!(follower.get_ldf_certificate(interval), None);
+    follower.validate_and_add_block(carrying).unwrap();
+    assert_eq!(follower.get_ldf_certificate(interval), certificate);
 }
 
 /// The open round says who votes in it. A node used to ask the validator set

@@ -8,6 +8,7 @@
 //! tags. The next unused leaf lives in the key file itself (its `next_leaf`
 //! line) and is written, by a crash-safe replace of the whole file, before
 //! every signature, so a restart never signs with a leaf it already spent.
+//! One process signs with a key file at a time ([`load_for_signing`]).
 
 use std::path::{Path, PathBuf};
 
@@ -20,8 +21,62 @@ use crate::core::hash::hash_fields_bytes;
 /// The environment variable that names the work-lane key file.
 pub const WORK_LANE_KEY_FILE_ENV: &str = "BUDLUM_WORK_LANE_KEY_FILE";
 
-/// HCLE links one key file's chain holds.
-pub const WORK_HCLE_CHAIN_LENGTH: usize = 4_096;
+/// The fewest HCLE links a key file's chain holds.
+const MIN_HCLE_CHAIN_LENGTH: usize = 4_096;
+
+/// The HCLE links the chain of a key of `height` holds: one for every leaf of
+/// the key.
+///
+/// A block lock spends one link and one leaf, so the chain never runs out
+/// before the key. Every chain used to hold 4,096 links: a testnet member
+/// leads some 1,800 locks a day, so it stopped locking after two or three
+/// days, with months of leaves left in its key. A key file made then keeps
+/// working: the longer chain from its seed holds the head it registered.
+#[must_use]
+pub fn hcle_chain_length(height: LmsHeight) -> usize {
+    usize::try_from(height.leaves())
+        .unwrap_or(usize::MAX)
+        .max(MIN_HCLE_CHAIN_LENGTH)
+}
+
+/// The lock that keeps a second process from signing with a key file. The
+/// operating system releases it when the process ends, a crash included.
+///
+/// It is taken on a sibling `<file>.lock`: the key file itself is replaced by
+/// a rename at every signature, and a lock on the inode that was renamed away
+/// excludes nobody.
+#[derive(Debug)]
+pub struct SigningLock {
+    _file: std::fs::File,
+}
+
+impl SigningLock {
+    fn take(path: &Path) -> Result<Self, String> {
+        let mut name = path.as_os_str().to_owned();
+        name.push(".lock");
+        let lock_path = PathBuf::from(name);
+        if std::fs::symlink_metadata(&lock_path).is_ok_and(|meta| !meta.file_type().is_file()) {
+            return Err(format!("{} is not a regular file", lock_path.display()));
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let file = options
+            .open(&lock_path)
+            .map_err(|e| format!("cannot open {}: {e}", lock_path.display()))?;
+        file.try_lock().map_err(|e| {
+            format!(
+                "cannot lock {} ({e}): does another node sign with this key file?",
+                lock_path.display()
+            )
+        })?;
+        Ok(Self { _file: file })
+    }
+}
 
 /// A loaded work-lane key.
 #[derive(Debug)]
@@ -35,6 +90,9 @@ pub struct WorkLaneKey {
     /// The sign-once store: the key file, whose `next_leaf` line holds the
     /// counter.
     pub counter_path: PathBuf,
+    /// Held by the process that signs with the file; `None` in a key that was
+    /// only read ([`load`]).
+    pub lock: Option<SigningLock>,
 }
 
 fn hex32(value: &str, what: &str) -> Result<[u8; 32], String> {
@@ -67,14 +125,15 @@ fn field_name(line: &str) -> Option<&str> {
 
 /// Write `next` into the key file at `path` durably: the file is rewritten
 /// whole to an owner-only sibling, synced, and renamed over itself, so it is
-/// always either the old or the new file. The counter never moves back: a
-/// lower `next` than the file holds keeps the file's.
+/// always either the old or the new file, and the directory is synced after
+/// it: without that a power cut could bring the old file, and with it the
+/// spent leaf, back. The counter never moves back: a lower `next` than the
+/// file holds keeps the file's.
 ///
 /// # Errors
 ///
 /// Any I/O error: the caller must not sign then.
 pub fn write_next_leaf(path: &Path, next: u32) -> std::io::Result<()> {
-    use std::io::Write;
     let text = std::fs::read_to_string(path)?;
     let mut stored = 0u32;
     let mut out = String::new();
@@ -90,22 +149,16 @@ pub fn write_next_leaf(path: &Path, next: u32) -> std::io::Result<()> {
         out.push('\n');
     }
     out.push_str(&format!("next_leaf={}\n", next.max(stored)));
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        let mut f = options.open(&tmp)?;
-        f.write_all(out.as_bytes())?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, path)
+    let out = zeroize::Zeroizing::new(out);
+    crate::crypto::key_file::write_atomic_owner_only(path, out.as_bytes())?;
+    #[cfg(unix)]
+    std::fs::File::open(
+        path.parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new(".")),
+    )?
+    .sync_all()?;
+    Ok(())
 }
 
 /// The leaf counter a key file's clear lines hold, 0 when none.
@@ -162,10 +215,27 @@ pub fn write_new(path: &Path, body: &str, password: Option<&str>) -> Result<(), 
         .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
+/// [`load`] for the process that signs with the key: it holds the file's
+/// [`SigningLock`] for as long as it holds the key.
+///
+/// Two nodes on one key file, such as an old service that did not stop, both
+/// read leaf `n` and both sign with it: one leaf over two messages, which
+/// costs the member its bond.
+///
+/// # Errors
+///
+/// Another process signs with the file, or any error of [`load`].
+pub fn load_for_signing(path: &Path) -> Result<WorkLaneKey, String> {
+    let lock = SigningLock::take(path)?;
+    let mut key = load(path)?;
+    key.lock = Some(lock);
+    Ok(key)
+}
+
 /// Load the key file at `path`.
 ///
 /// The secret part holds `member=<64 hex>`, `seed=<64 hex>` and, optionally,
-/// `height=<5|10|15>` (15 by default), one per line. On the testnet it is
+/// `height=<5|20>` (20 by default), one per line. On the testnet it is
 /// sealed (`crypto::key_file`) and opened with the node key password; the
 /// `next_leaf=<n>` counter (0 by default) is a clear line of the same file
 /// either way, so the counter is written without the password.
@@ -227,8 +297,9 @@ fn load_text(text: &str, password: Option<&str>, path: &Path) -> Result<WorkLane
     Ok(WorkLaneKey {
         member,
         signer: LaneSigner::lms_resume(height, seed, lms_identifier(&seed), next_leaf),
-        hcle: WorkHcleChain::new(member, hcle_seed(&seed), WORK_HCLE_CHAIN_LENGTH),
+        hcle: WorkHcleChain::new(member, hcle_seed(&seed), hcle_chain_length(height)),
         counter_path,
+        lock: None,
     })
 }
 
@@ -294,6 +365,46 @@ mod tests {
         let fresh = dir.path().join("fresh.key");
         write_new(&fresh, &body, None).unwrap();
         assert!(write_new(&fresh, &body, None).is_err(), "never overwritten");
+    }
+
+    /// A chain of 4,096 links lasted a testnet member two or three days while
+    /// its key had months of leaves left. It now holds a link for every leaf,
+    /// and still opens the head a key file made before registered.
+    #[test]
+    fn the_hcle_chain_lasts_as_long_as_the_key() {
+        assert_eq!(hcle_chain_length(LmsHeight::H20), 1 << 20);
+        assert_eq!(hcle_chain_length(LmsHeight::H5), MIN_HCLE_CHAIN_LENGTH);
+        let (member, seed) = ([0x11; 32], hcle_seed(&[0x22; 32]));
+        let old = WorkHcleChain::new(member, seed, 4_096).commitment();
+        let longer = WorkHcleChain::new(member, seed, 3 * 4_096);
+        let reveal = longer.reveal_for(&old).expect("the old head opens");
+        assert!(super::super::lanes::work_hcle_opens(&member, &old, &reveal));
+    }
+
+    /// Two processes that sign with one key file sign two messages with one
+    /// leaf. The second one is refused until the first lets go; reading the
+    /// file, as the wallet commands do, needs no lock.
+    #[test]
+    fn one_process_signs_with_a_key_file_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("work.key");
+        std::fs::write(
+            &path,
+            format!(
+                "member={}\nseed={}\nheight=5\n",
+                "11".repeat(32),
+                "22".repeat(32)
+            ),
+        )
+        .unwrap();
+        let first = load_for_signing(&path).unwrap();
+        assert!(first.lock.is_some());
+        // A signature replaces the key file; the lock outlives that.
+        write_next_leaf(&path, 1).unwrap();
+        assert!(load_for_signing(&path).unwrap_err().contains("cannot lock"));
+        assert!(load(&path).unwrap().lock.is_none());
+        drop(first);
+        assert_eq!(load_for_signing(&path).unwrap().signer.next_leaf(), Some(1));
     }
 
     #[test]

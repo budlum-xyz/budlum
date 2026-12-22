@@ -159,14 +159,10 @@ fn the_honest_checkpoint_still_finalizes_and_the_attacker_cannot_overwrite_it() 
     assert_eq!(s.certificates.get(&10), Some(&honest.digest()));
 }
 
-/// The certificate a block carries is the chain's record of who signed the
-/// checkpoint. A node keeps adding the members that signed after the quorum,
-/// and a peer's bare quorum of the same subject pushes none of them out.
-#[test]
-fn a_held_certificate_gains_late_signers_and_loses_none() {
+/// A chain at its first checkpoint, whose lanes are four members each.
+fn a_chain_at_a_checkpoint_of_four() -> (crate::chain::blockchain::Blockchain, Lanes, u64) {
     use crate::chain::blockchain::Blockchain;
     use crate::consensus::global_block::LaneSetRoots;
-    use crate::consensus::ldf::aggregate::LdfAttestation;
     use crate::consensus::ldf::certificate::tests::lanes_with_window;
     use crate::core::address::Address;
     use crate::core::transaction::DEFAULT_CHAIN_ID;
@@ -178,19 +174,64 @@ fn a_held_certificate_gains_late_signers_and_loses_none() {
     for _ in 0..interval {
         chain.produce_block(Address::from([1; 32])).unwrap();
     }
-    let mut l = lanes_with_window(4, interval);
+    let l = lanes_with_window(4, interval);
     chain
         .state
         .settlement
         .ldf
         .rotate_lanes(l.a.clone(), l.b.clone(), Vec::new());
-    let mut subject = chain.ldf_subjects[&interval].clone();
-    subject.lane_set_roots = LaneSetRoots {
+    chain
+        .ldf_subjects
+        .get_mut(&interval)
+        .expect("the checkpoint has a subject")
+        .lane_set_roots = LaneSetRoots {
         lane_a: l.a.root(),
         lane_b: l.b.root(),
     };
-    chain.ldf_subjects.insert(interval, subject.clone());
+    (chain, l, interval)
+}
 
+/// Once a block carried a checkpoint's certificate the chain has recorded its
+/// digest. The deep lock record and a client's proof are made from the
+/// certificate a node holds, and only the recorded one fits them: a node that
+/// gathered other signers takes it over, and no other view replaces it.
+#[test]
+fn the_recorded_certificate_replaces_every_other_view_of_its_checkpoint() {
+    let (mut chain, mut l, interval) = a_chain_at_a_checkpoint_of_four();
+    let subject = chain.ldf_subjects[&interval].clone();
+    let everyone = certify(&mut l, subject, 4, 4);
+    // Three of four in both lanes, without the member at `left_out`.
+    let view = |left_out: usize| {
+        let mut cert = everyone.clone();
+        cert.lane_a.remove(left_out);
+        cert.lane_b.remove(left_out);
+        cert
+    };
+    let (ours, recorded) = (view(3), view(0));
+    chain.import_ldf_certificate(ours.clone()).unwrap();
+    assert_eq!(chain.get_ldf_certificate(interval), Some(ours.clone()));
+
+    let certificates = &mut chain.state.settlement.ldf.certificates;
+    certificates.insert(interval, recorded.digest());
+    for _ in 0..2 {
+        chain.import_ldf_certificate(recorded.clone()).unwrap();
+        for other in [&ours, &everyone] {
+            chain.import_ldf_certificate(other.clone()).unwrap();
+            assert_eq!(chain.get_ldf_certificate(interval), Some(recorded.clone()));
+        }
+    }
+}
+
+/// The certificate a block carries is the chain's record of who signed the
+/// checkpoint. A node keeps adding the members that signed after the quorum,
+/// and a peer's bare quorum of the same subject pushes none of them out.
+#[test]
+fn a_held_certificate_gains_late_signers_and_loses_none() {
+    use crate::chain::blockchain::Blockchain;
+    use crate::consensus::ldf::aggregate::LdfAttestation;
+
+    let (mut chain, mut l, interval) = a_chain_at_a_checkpoint_of_four();
+    let subject = chain.ldf_subjects[&interval].clone();
     let everyone = certify(&mut l, subject.clone(), 4, 4);
     let attest = |lane, index: usize| {
         let list = match lane {

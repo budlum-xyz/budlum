@@ -1245,7 +1245,9 @@ async fn async_main() {
                         );
                         std::process::exit(1);
                     }
-                    match budlum_core::consensus::ldf::work_key::load(std::path::Path::new(&path)) {
+                    match budlum_core::consensus::ldf::work_key::load_for_signing(
+                        std::path::Path::new(&path),
+                    ) {
                         Ok(key) => engine.with_work_lane_key(key),
                         Err(e) => {
                             eprintln!("CRITICAL: work-lane key not loaded: {e}; refusing to start");

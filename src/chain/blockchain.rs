@@ -2132,7 +2132,28 @@ impl Blockchain {
         applied
     }
 
-    pub fn submit_slashing_evidence(&mut self, evidence: SlashingEvidence) -> Result<(), String> {
+    /// Take double-sign evidence for a later block of this node. `Ok(true)`
+    /// when the pool did not hold any against the offender yet: that is what
+    /// is worth relaying.
+    ///
+    /// `Ok(false)` when it adds nothing here: the offender is no validator in
+    /// this node's state or is slashed already, the pool holds evidence
+    /// against it, or the pool is full. That is no fault of the peer that sent
+    /// it. A node that is catching up does not know every validator yet, and
+    /// scoring the relay as an invalid block cut it off from the honest peers
+    /// it was catching up from.
+    ///
+    /// One piece of evidence per offender is enough: a validator is slashed
+    /// once, whatever else is proven against it. With room for every pair of
+    /// blocks it signed, one equivocating validator could fill the pool and
+    /// keep the evidence against the others out.
+    ///
+    /// # Errors
+    ///
+    /// Evidence no node can use: signed for another chain, larger than a block
+    /// carries, or without two valid signatures over two blocks of one leader
+    /// round.
+    pub fn submit_slashing_evidence(&mut self, evidence: SlashingEvidence) -> Result<bool, String> {
         // Cheap checks first. Any peer can sign headers with a throwaway key,
         // so the producer must be a known validator and the headers must be
         // for this chain, and the pool is bounded.
@@ -2140,26 +2161,20 @@ impl Blockchain {
         {
             return Err("Slashing evidence is for another chain".into());
         }
-        let is_validator = evidence
-            .header1
-            .producer
-            .is_some_and(|producer| self.state.get_validator(&producer).is_some());
-        if !is_validator {
-            return Err("Slashing evidence producer is not a validator".into());
+        let Some(offender) = evidence.header1.producer else {
+            return Err("Slashing evidence names no producer".into());
+        };
+        if !Self::is_slashable(&self.state, &offender)
+            || self.pending_slashing_evidence.len() >= MAX_PENDING_SLASHING_EVIDENCE
+            || self
+                .pending_slashing_evidence
+                .iter()
+                .any(|held| held.header1.producer == Some(offender))
+        {
+            return Ok(false);
         }
         if !Self::verify_slashing_evidence(&evidence) {
             return Err("Invalid slashing evidence".into());
-        }
-        if self.pending_slashing_evidence.iter().any(|existing| {
-            existing.header1.hash == evidence.header1.hash
-                && existing.header2.hash == evidence.header2.hash
-                && existing.signature1 == evidence.signature1
-                && existing.signature2 == evidence.signature2
-        }) {
-            return Ok(());
-        }
-        if self.pending_slashing_evidence.len() >= MAX_PENDING_SLASHING_EVIDENCE {
-            return Err("Slashing evidence pool is full".into());
         }
         // A peer can pad a header far beyond what a block can carry, and the
         // structural proof check does not bound the field lengths. Such an
@@ -2173,22 +2188,60 @@ impl Blockchain {
             ));
         }
         self.pending_slashing_evidence.push(evidence);
-        Ok(())
+        Ok(true)
     }
 
+    /// Whether a block can still punish a double sign of `offender`: a
+    /// validator is slashed once, whatever else is proven against it.
+    fn is_slashable(state: &AccountState, offender: &Address) -> bool {
+        state
+            .get_validator(offender)
+            .is_some_and(|validator| !validator.slashed)
+    }
+
+    /// Move the evidence the engine gathered into the pool a block draws
+    /// from, and return the pool: what the peers should hear of.
     pub fn drain_local_slashing_evidence(&mut self) -> Vec<SlashingEvidence> {
-        let mut evidence = self
+        let gathered = self
             .consensus
             .drain_slashing_evidence()
             .unwrap_or_else(|e| {
                 tracing::warn!("Failed to drain consensus slashing evidence: {e}");
                 Vec::new()
             });
-        for item in &evidence {
-            let _ = self.submit_slashing_evidence(item.clone());
+        for item in gathered {
+            if let Err(e) = self.submit_slashing_evidence(item) {
+                warn!("Double-sign evidence of this node was not taken: {e}");
+            }
         }
-        evidence.extend(self.pending_slashing_evidence.clone());
-        evidence
+        self.pending_slashing_evidence.clone()
+    }
+
+    /// Let go of the evidence and the reports the committed `block` settled:
+    /// what it carried, and evidence against a validator that is slashed now.
+    ///
+    /// Everything else stays. That is what makes a deferred proof survive a
+    /// slot it did not fit into: the queue is the only copy the node has once
+    /// the gossip loop has drained the consensus pool, so clearing it
+    /// wholesale threw away every proof a fuller block had to leave behind.
+    ///
+    /// Only the producer of a block did this. Every other node kept what the
+    /// block had settled, went on gossiping it, and put it into its own next
+    /// block again, where it bought nothing.
+    fn drop_settled_offences(&mut self, block: &Block) {
+        let state = &self.state;
+        self.pending_slashing_evidence.retain(|pending| {
+            let carried = block
+                .slashing_evidence
+                .as_ref()
+                .is_some_and(|committed| committed.contains(pending));
+            let offender = pending.header1.producer;
+            !carried && offender.is_some_and(|offender| Self::is_slashable(state, &offender))
+        });
+        if let Some(committed) = &block.slashing_reports {
+            self.pending_registry_slashing_reports
+                .retain(|pending| !committed.contains(pending));
+        }
     }
 
     fn verify_slashing_evidence(evidence: &SlashingEvidence) -> bool {
@@ -4149,10 +4202,15 @@ impl Blockchain {
     /// after the chain recorded the certificate of its checkpoint.
     const RECORDED_CHECKPOINT: &str = "The certificate is recorded for checkpoint";
 
+    /// How [`Self::handle_ldf_attestation`] refuses a committee member's
+    /// attestation the chain would not take the one-time leaf of.
+    const SPENT_LANE_B_LEAF: &str = "The chain does not take the leaf of the lane B attestation";
+
     /// Whether a refusal from [`Self::handle_ldf_attestation`] says only that
     /// this node sees the checkpoint differently from the attestation: no
     /// subject for the height yet, a certificate the chain has recorded
-    /// already, or another subject at the height (a node that has not applied
+    /// already, a leaf this node's state counts as spent, or another subject
+    /// at the height (a node that has not applied
     /// the checkpoint, or sits on the other side of a fork). That
     /// is no evidence against the peer that sent or relayed it, so the
     /// network layer ignores the message instead of scoring the peer: on the
@@ -4165,11 +4223,32 @@ impl Blockchain {
     pub fn ldf_refusal_is_a_view_difference(error: &str) -> bool {
         error.starts_with("No checkpoint subject")
             || error.starts_with(Self::RECORDED_CHECKPOINT)
+            || error.starts_with(Self::SPENT_LANE_B_LEAF)
             || error
                 == format!(
                     "LDF attestation refused: {:?}",
                     crate::consensus::ldf::aggregate::AggregateError::WrongSubject
                 )
+    }
+
+    /// Why no certificate on this chain can carry the lane B attestation
+    /// `att`: its signer sits on the committee, but its membership ended or
+    /// it signed with a leaf the chain has taken already. `None` for every
+    /// other attestation, one that names no leaf included.
+    ///
+    /// A certificate that counted such a signature would reach its quorum here
+    /// and be refused in every block.
+    fn refused_lane_b_leaf(
+        &self,
+        att: &crate::consensus::ldf::aggregate::LdfAttestation,
+    ) -> Option<crate::consensus::ldf::lanes::LaneError> {
+        let settlement = &self.state.settlement;
+        if att.lane != crate::consensus::ldf::sig::Lane::B {
+            return None;
+        }
+        settlement.ldf.committee.get(&att.member)?;
+        let leaf = budlum_budl::lms::signature_leaf(&att.signature).ok()?;
+        settlement.work_lane.check_leaf(&att.member, leaf).err()
     }
 
     /// Take one lane attestation into the round of its checkpoint, and import
@@ -4180,9 +4259,10 @@ impl Blockchain {
     ///
     /// # Errors
     ///
-    /// A checkpoint whose certificate the chain has recorded, no subject for
-    /// the height yet, an attestation of another subject, a signer outside
-    /// its lane, or a signature that does not verify.
+    /// A checkpoint whose certificate the chain has recorded, a lane B leaf
+    /// the chain does not take, no subject for the height yet, an attestation
+    /// of another subject, a signer outside its lane, or a signature that does
+    /// not verify.
     pub fn handle_ldf_attestation(
         &mut self,
         att: crate::consensus::ldf::aggregate::LdfAttestation,
@@ -4195,6 +4275,9 @@ impl Blockchain {
         // checked for it.
         if height <= self.state.settlement.ldf.final_height {
             return Err(format!("{} {height}", Self::RECORDED_CHECKPOINT));
+        }
+        if let Some(refused) = self.refused_lane_b_leaf(&att) {
+            return Err(format!("{}: {refused:?}", Self::SPENT_LANE_B_LEAF));
         }
         if self.verified_ldf_certificates.contains_key(&height) {
             self.add_late_attestation(&att);
@@ -4396,6 +4479,25 @@ impl Blockchain {
         true
     }
 
+    /// This node's lane B signature over `message` at `height`, with a leaf
+    /// above every one the chain has taken from its key.
+    ///
+    /// The leaf counter lives in the key file. A file restored from a backup
+    /// starts behind the chain: each of its signatures opened a leaf a second
+    /// time, and no block took any of them.
+    fn lane_b_sign(&self, height: u64, message: &[u8]) -> Result<([u8; 32], Vec<u8>), String> {
+        let spent = self
+            .consensus
+            .lane_b_member()
+            .and_then(|member| self.state.settlement.work_lane.spent_leaf(&member));
+        if let Some((key, leaf)) = spent {
+            self.consensus.resume_lane_b(key, leaf);
+        }
+        let lane = crate::consensus::ldf::sig::Lane::B;
+        self.consensus
+            .lane_sign(lane, self.chain_id, height, message)
+    }
+
     /// This node's lane attestation of the subject of `height` in `lane`:
     /// the one it already gave, or a new signature. `None` when it holds no
     /// subject or no key for the lane, or already signed another subject at
@@ -4425,20 +4527,22 @@ impl Blockchain {
             self.ldf_signed.insert((height, lane), signed.clone());
             return Some(signed);
         }
-        if lane == crate::consensus::ldf::sig::Lane::A && !self.prepare_lane_a(height) {
-            return None;
-        }
-        let (member, signature) =
-            match self
-                .consensus
-                .lane_sign(lane, self.chain_id, height, &subject.message(lane))
-            {
-                Ok(signed) => signed,
-                Err(e) => {
-                    tracing::debug!(height, ?lane, "no lane attestation from this node: {e}");
-                    return None;
-                }
-            };
+        let message = subject.message(lane);
+        let signed = match lane {
+            crate::consensus::ldf::sig::Lane::A if !self.prepare_lane_a(height) => return None,
+            crate::consensus::ldf::sig::Lane::A => {
+                self.consensus
+                    .lane_sign(lane, self.chain_id, height, &message)
+            }
+            crate::consensus::ldf::sig::Lane::B => self.lane_b_sign(height, &message),
+        };
+        let (member, signature) = match signed {
+            Ok(signed) => signed,
+            Err(e) => {
+                tracing::debug!(height, ?lane, "no lane attestation from this node: {e}");
+                return None;
+            }
+        };
         let signed = crate::consensus::ldf::aggregate::LdfAttestation {
             lane,
             checkpoint_height: height,
@@ -4556,9 +4660,12 @@ impl Blockchain {
         height: u64,
     ) -> Option<crate::consensus::ldf::aggregate::LdfAttestation> {
         // Only a seated committee member attests, and only its signature
-        // spends a leaf of its key.
+        // spends a leaf of its key. The seat of a member that was slashed or
+        // has withdrawn stands until the lanes hand over, but no certificate
+        // can carry what it signs.
         let member = self.consensus.lane_b_member()?;
         self.state.settlement.ldf.committee.get(&member)?;
+        self.state.settlement.work_lane.key_of(&member)?;
         let att = self.sign_lane_attestation(crate::consensus::ldf::sig::Lane::B, height)?;
         self.take_own_attestation(att.clone());
         Some(att)
@@ -4639,10 +4746,7 @@ impl Blockchain {
                 signature: signature.clone(),
             });
         }
-        let (member, signature) = self
-            .consensus
-            .lane_sign(Lane::B, self.chain_id, height, &message)
-            .ok()?;
+        let (member, signature) = self.lane_b_sign(height, &message).ok()?;
         let att = crate::consensus::ldf::aggregate::LdfAttestation {
             lane: Lane::B,
             checkpoint_height: height,
@@ -4914,6 +5018,19 @@ impl Blockchain {
         let Some(sender) = self.consensus.validator_address() else {
             return false;
         };
+        // The record is final once it is assembled, so one the deep lock rule
+        // refuses now is refused in every block: a checkpoint certified only
+        // by the quorum of the leak makes no deep lock, and the next one does.
+        let params = crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id);
+        if let Err(e) = self.state.settlement.ldf.clone().apply_deep_lock(
+            &lock,
+            params.deep_lock_interval,
+            params.finality_policy_id,
+        ) {
+            warn!(height, "no block would take this deep lock: {e:?}");
+            self.deep_locks_submitted.insert(height);
+            return false;
+        }
         let nonce = self
             .state
             .get_nonce(&sender)
@@ -5032,12 +5149,14 @@ impl Blockchain {
     /// its leader and the peer that relayed it sit on the other side of a
     /// fork, which is no fault of theirs. A second lock by the same leader
     /// for the same height and round over another proposal is equivocation:
-    /// both are kept as evidence.
+    /// both are kept as evidence. That is the leader's fault and not the
+    /// relay's, so the lock itself is judged like any other: over the tip it
+    /// takes the place of a lock over a block that is no longer the tip.
     ///
     /// # Errors
     ///
-    /// A lock of another chain, the second half of an equivocation, or a lock
-    /// over the tip that does not verify against this node's state.
+    /// A lock of another chain, or a lock over the tip that does not verify
+    /// against this node's state.
     pub fn handle_block_lock(
         &mut self,
         lock: crate::consensus::ldf::lock::BlockLock,
@@ -5052,6 +5171,7 @@ impl Blockchain {
         if lock.height != tip.index {
             return Ok(false);
         }
+        let covers_the_tip = lock.proposal_commit == tip.proposal_commit;
         if let Some(existing) = self.pending_block_locks.get(&lock.height) {
             if *existing == lock {
                 return Ok(false);
@@ -5062,22 +5182,12 @@ impl Blockchain {
             {
                 let evidence = LockEquivocation {
                     first: existing.clone(),
-                    second: lock,
+                    second: lock.clone(),
                 };
-                let committee = &self.state.settlement.ldf.committee;
-                if evidence.verify(committee).is_ok()
-                    && !self.pending_lock_equivocations.contains(&evidence)
-                {
-                    warn!(
-                        height = evidence.first.height,
-                        "lane B lock equivocation recorded"
-                    );
-                    self.pending_lock_equivocations.push(evidence);
-                }
-                return Err("Equivocating block lock".into());
+                self.record_lock_equivocation(evidence);
             }
         }
-        if lock.proposal_commit != tip.proposal_commit {
+        if !covers_the_tip {
             return Ok(false);
         }
         let settlement = &self.state.settlement;
@@ -5085,14 +5195,43 @@ impl Blockchain {
             .ldf
             .check_lock(&settlement.work_lane, &lock)
             .map_err(|e| e.to_string())?;
+        // A lock over the block a reorg replaced can no longer be carried,
+        // whatever its rank.
         let better = self
             .pending_block_locks
             .get(&lock.height)
-            .is_none_or(|existing| lock.rank < existing.rank);
+            .is_none_or(|existing| {
+                existing.proposal_commit != lock.proposal_commit || lock.rank < existing.rank
+            });
         if better {
             self.pending_block_locks.insert(lock.height, lock);
         }
         Ok(better)
+    }
+
+    /// Keep two locks of one leader over two proposals of one height for a
+    /// later block. One piece per leader is enough: it ends the membership the
+    /// next one would be about.
+    fn record_lock_equivocation(
+        &mut self,
+        evidence: crate::consensus::ldf::lock::LockEquivocation,
+    ) {
+        let held = &self.pending_lock_equivocations;
+        if held.len() >= MAX_PENDING_SLASHING_EVIDENCE
+            || held
+                .iter()
+                .any(|known| known.first.leader == evidence.first.leader)
+            || evidence
+                .verify(&self.state.settlement.ldf.committee)
+                .is_err()
+        {
+            return;
+        }
+        warn!(
+            height = evidence.first.height,
+            "lane B lock equivocation recorded"
+        );
+        self.pending_lock_equivocations.push(evidence);
     }
 
     /// This node's lane B lock over the tip, when it holds a work-lane key,
@@ -5150,18 +5289,14 @@ impl Blockchain {
         let Some(reveal) = self.consensus.lane_b_hcle_reveal(&head) else {
             warn!(
                 height,
-                "work-lane HCLE chain cannot open its head; register a new chain"
+                "work-lane HCLE chain cannot open its head, so this member leads no lock: \
+                 exit and join again with a new key file"
             );
             return None;
         };
         let mut lock =
             ldf.unsigned_lock(self.chain_id, height, proposal_commit, rank, member, reveal);
-        let (signer, signature) = match self.consensus.lane_sign(
-            crate::consensus::ldf::sig::Lane::B,
-            self.chain_id,
-            height,
-            &lock.message(),
-        ) {
+        let (signer, signature) = match self.lane_b_sign(height, &lock.message()) {
             Ok(signed) => signed,
             Err(e) => {
                 tracing::debug!(height, "no block lock from this node: {e}");
@@ -5206,11 +5341,17 @@ impl Blockchain {
             .map(|_| lock.clone())
     }
 
-    /// The LDF certificate the block at `index` carries: the lowest one this
-    /// node holds that continues the chain's certificate chain, names the
-    /// checkpoint block this chain holds, sits within the certificate window
-    /// and verifies against the current lanes.
-    fn take_block_certificate(&self, index: u64) -> Option<LdfCertificate> {
+    /// The LDF certificate the block at `index` carries next to `parent_lock`:
+    /// the lowest one this node holds that continues the chain's certificate
+    /// chain, names the checkpoint block this chain holds, sits within the
+    /// certificate window and verifies against the current lanes, without the
+    /// signatures the state no longer takes
+    /// ([`crate::consensus::ldf::LdfState::carriable_certificate`]).
+    fn take_block_certificate(
+        &self,
+        index: u64,
+        parent_lock: Option<&crate::consensus::ldf::lock::BlockLock>,
+    ) -> Option<LdfCertificate> {
         let ldf = &self.state.settlement.ldf;
         let params = crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id);
         let window = params
@@ -5236,18 +5377,27 @@ impl Blockchain {
                 }
             }
         }
-        candidates.into_iter().find(|cert| {
+        // The block records the leaf of its lock before it reads its
+        // certificate, so the certificate is cut to what that leaves open.
+        let mut work_lane = self.state.settlement.work_lane.clone();
+        if let Some(lock) = parent_lock {
+            if let Ok(leaf) = budlum_budl::lms::signature_leaf(&lock.signature) {
+                let _ = work_lane.accept_leaf(&lock.leader, leaf);
+            }
+        }
+        candidates.into_iter().find_map(|cert| {
             let height = cert.subject.height;
-            cert.subject.chain_id == self.chain_id
+            let next_of_the_chain = cert.subject.chain_id == self.chain_id
                 && cert.subject.prev_certificate == ldf.last_certificate
                 && !ldf.certificates.contains_key(&height)
                 && self
                     .chain
                     .get(usize::try_from(height).unwrap_or(usize::MAX))
-                    .is_some_and(|b| b.hash == cert.block_hash_hex())
-                && ldf
-                    .verify_certificate(cert, params.finality_policy_id)
-                    .is_ok()
+                    .is_some_and(|b| b.hash == cert.block_hash_hex());
+            if !next_of_the_chain {
+                return None;
+            }
+            ldf.carriable_certificate(&cert, &work_lane, params.finality_policy_id)
         })
     }
 
@@ -5311,13 +5461,19 @@ impl Blockchain {
         let verified = ldf
             .verify_certificate(&cert, policy)
             .map_err(|e| format!("LDF certificate refused: {e:?}"))?;
+        // Once a block carried the certificate of this checkpoint, the chain
+        // has recorded its digest. The deep lock record and every proof for a
+        // client are made from that one, so it stays as it is.
+        let recorded = ldf.certificates.get(&height).copied();
         // Two certificates of one subject are two views of one signer set.
         // Keeping the last one to arrive let a peer trim the held one down to
         // a bare quorum of its choice, and whoever it left out was missing
         // from the chain's record of the checkpoint.
         let cert = match self.get_ldf_certificate(height) {
-            Some(held) if held.digest() == verified.digest => return Ok(()),
-            Some(held) if held.subject == cert.subject => {
+            Some(held) if held.digest() == verified.digest || recorded == Some(held.digest()) => {
+                return Ok(())
+            }
+            Some(held) if held.subject == cert.subject && recorded != Some(verified.digest) => {
                 let merged = held.merged(&cert, crate::consensus::MAX_BLOCK_LDF_ATTESTATIONS);
                 if merged.digest() == held.digest() {
                     return Ok(());
@@ -5326,23 +5482,55 @@ impl Blockchain {
             }
             _ => cert,
         };
-        self.verified_ldf_certificates.insert(height, cert.clone());
-        self.prune_verified_ldf_certificates();
+        self.hold_ldf_certificate(cert);
+        Ok(())
+    }
+
+    /// Keep a verified LDF certificate, in memory and on disk, in place of any
+    /// other view of its signers this node holds.
+    fn hold_ldf_certificate(&mut self, cert: LdfCertificate) {
+        let height = cert.subject.height;
         if let Some(store) = &self.storage {
             if let Err(e) = store.save_ldf_certificate(height, &cert) {
                 tracing::error!("Failed to persist LDF certificate: {e}");
             }
         }
-        // The certificate is imported before this point. A pending BLS
-        // certificate at this height failing is separate bookkeeping, not a
-        // reason to report the peer that delivered a good certificate.
+        self.verified_ldf_certificates.insert(height, cert);
+        self.prune_verified_ldf_certificates();
+        // A pending BLS certificate at this height failing is separate
+        // bookkeeping: the LDF certificate is held either way.
         if let Err(e) = self.process_pending_finality_certs(height) {
             tracing::warn!(
                 height,
-                "LDF certificate imported, but the pending finality cert at this height did not apply: {e}"
+                "LDF certificate held, but the pending finality cert at this height did not apply: {e}"
             );
         }
-        Ok(())
+    }
+
+    /// Hold the LDF certificates the committed blocks from `from` on carry.
+    /// Applying a block verified the certificate it carries.
+    ///
+    /// The deep lock record and the proofs for clients are made from the
+    /// certificate a node holds, and only the one whose digest the chain
+    /// recorded fits. A node held the certificate it gathered itself: another
+    /// set of signers than the one a block carried, or none at all on a node
+    /// that was catching up while the lanes attested. A deep lock checkpoint
+    /// whose carried certificate no validator held got no deep lock.
+    fn hold_carried_certificates(&mut self, from: usize) {
+        let carried: Vec<LdfCertificate> = self
+            .chain
+            .iter()
+            .skip(from)
+            .filter_map(|block| block.ldf_certificate.as_deref().cloned())
+            .collect();
+        for cert in carried {
+            let held = self
+                .get_ldf_certificate(cert.subject.height)
+                .is_some_and(|held| held.digest() == cert.digest());
+            if !held {
+                self.hold_ldf_certificate(cert);
+            }
+        }
     }
 
     /// Record `cert` as evidence when this node holds another certificate for
@@ -5387,6 +5575,7 @@ impl Blockchain {
             .work_lane
             .used_evidence
             .contains(&digest)
+            || self.pending_certificate_conflicts.len() >= MAX_PENDING_SLASHING_EVIDENCE
             || self
                 .pending_certificate_conflicts
                 .iter()
@@ -5406,7 +5595,9 @@ impl Blockchain {
     /// Turn the lane evidence this node recorded (lock equivocations and
     /// conflicting certificates) into lane transactions from its validator
     /// account and admit them to the pool. Evidence the pool refuses stays
-    /// recorded for the next try. Returns how many went in.
+    /// recorded for the next try, unless no block can take it any more
+    /// ([`crate::consensus::ldf::lane_tx::LaneEvidence::bonded_offenders`]).
+    /// Returns how many went in.
     fn submit_lane_evidence(&mut self) -> usize {
         use crate::consensus::ldf::lane_tx::{LaneEvidence, LaneTx};
         let Some(sender) = self.consensus.validator_address() else {
@@ -5426,13 +5617,8 @@ impl Blockchain {
         nonce = nonce.saturating_add(self.mempool.sender_transactions(&sender).len() as u64);
         let mut submitted = 0;
         for item in evidence {
-            if self
-                .state
-                .settlement
-                .work_lane
-                .used_evidence
-                .contains(&item.digest())
-            {
+            let used = &self.state.settlement.work_lane.used_evidence;
+            if used.contains(&item.digest()) || item.bonded_offenders(&self.state).is_err() {
                 continue;
             }
             let mut tx = Transaction::new_lane(
@@ -7635,14 +7821,17 @@ impl Blockchain {
         // (`submit_slashing_evidence`) already refuses those; this sweep only
         // catches a queue filled by an older build or by a test, and keeps the
         // guarantee that one un-embeddable entry cannot wedge production.
+        // Evidence against a validator that was slashed since goes as well.
         let mut unembeddable_evidence = 0usize;
+        let state = &self.state;
         self.pending_slashing_evidence.retain(|evidence| {
             let fits = serde_json::to_vec(evidence).map_or(usize::MAX, |bytes| bytes.len())
                 <= crate::consensus::MAX_SLASHING_EVIDENCE_BYTES;
             if !fits {
                 unembeddable_evidence = unembeddable_evidence.saturating_add(1);
             }
-            fits
+            let offender = evidence.header1.producer;
+            fits && offender.is_some_and(|offender| Self::is_slashable(state, &offender))
         });
         if unembeddable_evidence > 0 {
             tracing::warn!(
@@ -7799,7 +7988,7 @@ impl Blockchain {
         block.hub_echo = None;
         // The certificate (T1): the next LDF certificate of the chain this
         // node holds, carried in the body, its digest in the header.
-        if let Some(cert) = self.take_block_certificate(block.index) {
+        if let Some(cert) = self.take_block_certificate(block.index, block.parent_lock.as_ref()) {
             block.ldf_certificate_digest = Some(cert.digest());
             block.ldf_certificate = Some(Box::new(cert));
         }
@@ -7919,19 +8108,7 @@ impl Blockchain {
         self.consensus
             .note_block_seen(&block.hash, crate::consensus::now_millis());
         self.persist_round_price_sightings();
-        // Only what this block actually carried leaves the queues. Retaining
-        // the rest is what makes a deferred proof survive a slot it did not
-        // fit into: the queue is the only copy the node has once the gossip
-        // loop has drained the consensus pool, so clearing it wholesale threw
-        // away every proof a fuller block had to leave behind.
-        if let Some(committed) = &block.slashing_evidence {
-            self.pending_slashing_evidence
-                .retain(|pending| !committed.contains(pending));
-        }
-        if let Some(committed) = &block.slashing_reports {
-            self.pending_registry_slashing_reports
-                .retain(|pending| !committed.contains(pending));
-        }
+        self.drop_settled_offences(&block);
 
         if let Some(last_block) = self.chain.last() {
             // (security audit) the trait-level `record_block`
@@ -7960,6 +8137,7 @@ impl Blockchain {
         }
         self.drop_settled_deep_locks();
         self.drop_spent_nonces();
+        self.hold_carried_certificates(self.chain.len().saturating_sub(1));
         // A block this node made is committed like one it received: the
         // snapshot that is due is written, and old bodies go behind it. Only
         // received blocks did this, so a node that made its own blocks wrote
@@ -8565,6 +8743,7 @@ impl Blockchain {
         let committed_hash = block.hash.clone();
         let committed_state_root = block.state_root.clone();
         self.emit_applied_tx_metrics(&block.transactions, ai_outcomes_before);
+        self.drop_settled_offences(&block);
         self.chain.push(block);
         self.aggregation_after_commit(self.chain.len().saturating_sub(1));
         self.maybe_record_reorg_anchor(
@@ -8600,6 +8779,7 @@ impl Blockchain {
         }
         self.drop_settled_deep_locks();
         self.drop_spent_nonces();
+        self.hold_carried_certificates(self.chain.len().saturating_sub(1));
 
         self.snapshot_after_commit();
 
@@ -9200,6 +9380,22 @@ impl Blockchain {
         self.try_reorg(candidate)
     }
 
+    /// Show the engine the block a candidate chain has where this chain has
+    /// another one. A producer that signed both is slashable, whichever chain
+    /// wins, and a rival block that comes by sync passes no other door that
+    /// would notice.
+    fn observe_fork(&self, candidate: &[Block]) {
+        let rival = self
+            .find_fork_point(candidate)
+            .filter(|at| *at > 0 && *at < self.chain.len())
+            .and_then(|at| candidate.get(at));
+        if let Some(rival) = rival {
+            if let Err(error) = self.consensus.observe_received_block(rival) {
+                tracing::debug!("Rival block of a fork was not observed: {error}");
+            }
+        }
+    }
+
     /// WIRING: chain surface - the block/snapshot paths that read it land with their wiring.
     /// The fork choice. Once lane B locks blocks (either tip carries a
     /// ladder index), the LDF rule decides: a fork that would revert an
@@ -9239,6 +9435,7 @@ impl Blockchain {
     /// and for the tests in `src/aggregation/tests/chain.rs`, `src/tests/chaos.rs`.
     ///
     pub fn try_reorg(&mut self, new_chain: Vec<Block>) -> Result<bool, String> {
+        self.observe_fork(&new_chain);
         if !self.prefers_candidate(&new_chain) {
             return Ok(false);
         }
@@ -9332,10 +9529,8 @@ impl Blockchain {
         // external intake) are not among them: they live in the account state
         // the replay of the new chain just produced.
         self.global_headers = Vec::new();
-        self.pending_finality_certs = BTreeMap::new();
-        self.pending_slashing_evidence = Vec::new();
-        self.pending_registry_slashing_reports = Vec::new();
         self.local_invalid_votes = crate::registry::InvalidVoteTracker::new();
+        self.requeue_offences(&old_chain[fork_point..]);
 
         // Reload the node-local structures from storage if available. The
         // bridge state, the message registry and the relayer are account
@@ -9462,9 +9657,59 @@ impl Blockchain {
             self.consensus
                 .record_block_with_chain(last_block, &self.chain, self.storage.as_ref());
         }
+        // The engine compares a rival block with the one it recorded of the
+        // same producer and height. The blocks a reorg commits are recorded
+        // like the ones the tip took, or a rival of theirs goes unnoticed.
+        for block in self.chain.iter().skip(fork_point) {
+            if let Err(e) = self.consensus.record_block(block, self.storage.as_ref()) {
+                warn!("Engine record block error at height {}: {e}", block.index);
+            }
+        }
         self.prune_unregistered_bud_symbols();
         self.mempool.set_min_fee(self.state.base_fee);
+        self.hold_carried_certificates(fork_point);
+        self.retry_pending_finality_certs();
         Ok(true)
+    }
+
+    /// Judge the finality certificates that wait for their lane certificate
+    /// again, on the chain a reorg left. One that is still good goes on
+    /// waiting. All of them used to be thrown away here, and a checkpoint both
+    /// chains share waited until a peer sent its certificate once more.
+    pub(crate) fn retry_pending_finality_certs(&mut self) {
+        for cert in std::mem::take(&mut self.pending_finality_certs)
+            .into_values()
+            .flatten()
+        {
+            if let Err(e) = self.handle_finality_cert(cert) {
+                tracing::debug!("Pending finality certificate after the reorg: {e}");
+            }
+        }
+    }
+
+    /// Queue again what this node knows of double signs and invalid votes
+    /// after a reorg replaced the blocks `orphaned`.
+    ///
+    /// An offence does not depend on the fork, but its punishment does: with
+    /// the block that carried the proof goes the slash. A producer that signed
+    /// two blocks at one height makes the very fork this reorg settles, and
+    /// both queues used to be emptied here, so its proof was gone the moment
+    /// it was needed. Each entry is judged again on the state that won.
+    fn requeue_offences(&mut self, orphaned: &[Block]) {
+        let mut evidence = std::mem::take(&mut self.pending_slashing_evidence);
+        let mut reports = std::mem::take(&mut self.pending_registry_slashing_reports);
+        for block in orphaned {
+            evidence.extend(block.slashing_evidence.iter().flatten().cloned());
+            reports.extend(block.slashing_reports.iter().flatten().cloned());
+        }
+        for item in evidence {
+            if let Err(e) = self.submit_slashing_evidence(item) {
+                tracing::debug!("Double-sign evidence not kept over the reorg: {e}");
+            }
+        }
+        for report in reports {
+            self.enqueue_pending_slashing_report(report);
+        }
     }
 
     /// Replays `chain[fork_point..]` on the state at the fork point and checks
@@ -10255,6 +10500,11 @@ impl Blockchain {
                 role = ?report.role,
                 "Dropping a slashing report that does not accuse the validator role"
             );
+            return;
+        }
+        // The block door refuses the whole block over a report about somebody
+        // it does not know as a validator.
+        if !self.state.validators.contains_key(&report.offender) {
             return;
         }
         if self.pending_registry_slashing_reports.len() >= MAX_PENDING_SLASHING_REPORTS {
@@ -12694,7 +12944,7 @@ mod tests {
         );
     }
 
-    fn double_sign_evidence(
+    pub(super) fn double_sign_evidence(
         keys: &crate::crypto::primitives::ValidatorKeys,
         index: u64,
     ) -> SlashingEvidence {
@@ -12769,8 +13019,9 @@ mod tests {
         assert!(state.get_validator(&producer).unwrap().slashed);
     }
 
-    /// Evidence from a key that is not a validator is refused, and
-    /// the pool has an upper bound.
+    /// Evidence against a key that is no validator here is left alone, and
+    /// the pool has an upper bound. Neither is held against the peer that
+    /// relayed the evidence.
     #[test]
     fn slashing_evidence_pool_needs_a_validator_and_is_bounded() {
         let mut bc = Blockchain::new(
@@ -12779,26 +13030,69 @@ mod tests {
             45262,
             None,
         );
-        let outsider = crate::crypto::primitives::ValidatorKeys::generate().unwrap();
-        assert!(bc
-            .submit_slashing_evidence(double_sign_evidence(&outsider, 10))
-            .is_err());
+        let new_keys = || crate::crypto::primitives::ValidatorKeys::generate().unwrap();
+        let outsider = new_keys();
+        assert_eq!(
+            bc.submit_slashing_evidence(double_sign_evidence(&outsider, 10)),
+            Ok(false)
+        );
         assert!(bc.pending_slashing_evidence.is_empty());
 
-        let insider = crate::crypto::primitives::ValidatorKeys::generate().unwrap();
-        let insider_addr = Address::from(insider.sig_key.public_key_bytes());
-        bc.state.add_validator(insider_addr, 2000);
-        for height in 0..MAX_PENDING_SLASHING_EVIDENCE as u64 {
-            bc.submit_slashing_evidence(double_sign_evidence(&insider, 10 + height))
-                .unwrap();
+        for _ in 0..=MAX_PENDING_SLASHING_EVIDENCE {
+            let offender = new_keys();
+            bc.state
+                .add_validator(Address::from(offender.sig_key.public_key_bytes()), 2000);
+            let room = bc.pending_slashing_evidence.len() < MAX_PENDING_SLASHING_EVIDENCE;
+            assert_eq!(
+                bc.submit_slashing_evidence(double_sign_evidence(&offender, 10)),
+                Ok(room)
+            );
         }
         assert_eq!(
             bc.pending_slashing_evidence.len(),
             MAX_PENDING_SLASHING_EVIDENCE
         );
-        assert!(bc
-            .submit_slashing_evidence(double_sign_evidence(&insider, 1000))
-            .is_err());
+    }
+
+    /// One equivocating validator takes one place in the pool, however many
+    /// rival blocks it signed, and none once it is slashed. Evidence that does
+    /// not verify is still an error.
+    #[test]
+    fn one_equivocator_cannot_fill_the_evidence_pool() {
+        let mut bc = Blockchain::new(
+            Arc::new(crate::consensus::pow::PoWEngine::new(0)),
+            None,
+            45262,
+            None,
+        );
+        let keys = crate::crypto::primitives::ValidatorKeys::generate().unwrap();
+        let offender = Address::from(keys.sig_key.public_key_bytes());
+        bc.state.add_validator(offender, 2000);
+
+        let mut forged = double_sign_evidence(&keys, 9);
+        forged.signature2[0] ^= 0xFF;
+        assert!(bc.submit_slashing_evidence(forged).is_err());
+        let mut foreign = double_sign_evidence(&keys, 9);
+        foreign.header2.chain_id += 1;
+        assert!(bc.submit_slashing_evidence(foreign).is_err());
+
+        let first = double_sign_evidence(&keys, 10);
+        assert_eq!(bc.submit_slashing_evidence(first.clone()), Ok(true));
+        for height in 10..20 {
+            assert_eq!(
+                bc.submit_slashing_evidence(double_sign_evidence(&keys, height)),
+                Ok(false)
+            );
+        }
+        assert_eq!(bc.pending_slashing_evidence, [first]);
+
+        bc.pending_slashing_evidence.clear();
+        bc.state.slash_validator(&offender, 100_000, "test");
+        assert_eq!(
+            bc.submit_slashing_evidence(double_sign_evidence(&keys, 30)),
+            Ok(false)
+        );
+        assert!(bc.pending_slashing_evidence.is_empty());
     }
 
     /// An invalid vote that names a far future epoch must not move
@@ -15911,6 +16205,77 @@ mod bond_and_reorg_tests {
         }
         assert!(left.try_reorg(right.chain).unwrap());
         assert!(left.mempool.get(&tx_hash).is_some());
+    }
+
+    /// The punishment goes with the block a reorg drops; the offence does not.
+    /// Both queues used to be emptied here, so a producer that signed two
+    /// blocks at one height was let off by the very fork it made.
+    #[test]
+    fn a_reorg_queues_the_offences_of_the_dropped_blocks_again() {
+        use crate::registry::evidence::{DoubleSignKind, SlashingProof, SlashingReport};
+
+        let keys = crate::crypto::primitives::ValidatorKeys::generate().unwrap();
+        let offender = Address::from(keys.sig_key.public_key_bytes());
+        let node = || {
+            Blockchain::new_with_genesis(
+                Arc::new(crate::consensus::pow::PoWEngine::new(0)),
+                None,
+                45262,
+                None,
+                Some(GenesisConfig::new(45262).with_validator(offender)),
+            )
+        };
+        let slashed = |node: &Blockchain| node.state.get_validator(&offender).unwrap().slashed;
+        let (mut left, mut right) = (node(), node());
+        let common = left.produce_block(Address::from([1; 32])).unwrap();
+        right.validate_and_add_block(common).unwrap();
+
+        let evidence = super::tests::double_sign_evidence(&keys, 1);
+        assert_eq!(left.submit_slashing_evidence(evidence.clone()), Ok(true));
+        let dropped = left.produce_block(Address::from([2; 32])).unwrap();
+        assert_eq!(dropped.slashing_evidence, Some(vec![evidence.clone()]));
+        assert!(slashed(&left) && left.pending_slashing_evidence.is_empty());
+
+        for _ in 0..2 {
+            right.produce_block(Address::from([3; 32])).unwrap();
+        }
+        assert!(left.try_reorg(right.chain.clone()).unwrap());
+        assert!(!slashed(&left));
+        assert_eq!(
+            left.pending_slashing_evidence,
+            std::slice::from_ref(&evidence)
+        );
+
+        // The next block slashes again. A node that only imports it lets go of
+        // its own copy as well, instead of putting it into its next block.
+        assert_eq!(right.submit_slashing_evidence(evidence), Ok(true));
+        let block = left.produce_block(Address::from([2; 32])).unwrap();
+        right.validate_and_add_block(block).unwrap();
+        for node in [&left, &right] {
+            assert!(slashed(node) && node.pending_slashing_evidence.is_empty());
+        }
+
+        // Reports ride the same way. One about somebody the state does not
+        // know as a validator would fail the block that carries it.
+        let report = |offender: Address| {
+            SlashingReport::consensus_double_sign(
+                offender,
+                SlashingProof::DoubleSign {
+                    height: 10,
+                    kind: DoubleSignKind::Prevote,
+                    epoch: Some(0),
+                    block_hash_1: "a".into(),
+                    block_hash_2: "b".into(),
+                    signature_1: vec![1],
+                    signature_2: vec![2],
+                },
+                None,
+            )
+        };
+        let mut orphan = Block::new(2, "prev".into(), vec![]);
+        orphan.slashing_reports = Some(vec![report(offender), report(Address([9; 32]))]);
+        left.requeue_offences(&[orphan]);
+        assert_eq!(left.pending_registry_slashing_reports, [report(offender)]);
     }
 
     #[test]

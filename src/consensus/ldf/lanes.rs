@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroize as _;
 
 use super::params::{LdfParams, WORK_SEATS_PER_VALIDATOR};
 use super::sig::{Lane, LaneKey};
@@ -284,7 +285,9 @@ pub struct WorkMember {
     pub recent_leaves: Vec<u32>,
     /// Work credit earned by locks and attestations.
     pub work_credit: u128,
-    /// The epoch it joined.
+    /// The epoch it joined; 0 for a genesis member. A member that joins by
+    /// transaction is recorded from epoch 1 on, so 0 always means the member
+    /// was fixed before any seed existed ([`WorkLaneState::seatable_set`]).
     pub joined_epoch: u64,
 }
 
@@ -292,7 +295,49 @@ pub struct WorkMember {
 /// is still taken (once).
 const LEAF_REORDER_WINDOW: u32 = 64;
 
+/// How many epochs after it joined a member can first be drawn into the
+/// committee.
+///
+/// The committee of epoch `n` is drawn during epoch `n - 1` with that
+/// epoch's seed, which hashes the reveals of epoch
+/// `n - 1 - SEED_LOOKBACK_EPOCHS`. A member that joins once those reveals are
+/// public can try account addresses until the draw favours them, so it has to
+/// have joined in an earlier epoch than the reveals.
+const WORK_SEAT_DELAY_EPOCHS: u64 = crate::consensus::epoch_seed::SEED_LOOKBACK_EPOCHS + 2;
+
+/// Whether `leaf` may still be taken from a member whose highest accepted
+/// LMS leaf is `last` and whose other leaves of the reorder window are
+/// `recent`: once only, above the highest or a little below it.
+fn leaf_is_open(last: u32, recent: &[u32], leaf: u32) -> bool {
+    leaf > last
+        || (leaf != last
+            && last - leaf < LEAF_REORDER_WINDOW
+            && recent.binary_search(&leaf).is_err())
+}
+
+/// Record an open `leaf` as spent.
+fn spend_leaf(last: &mut Option<u32>, recent: &mut Vec<u32>, leaf: u32) {
+    let highest = match *last {
+        None => leaf,
+        Some(highest) if leaf > highest => {
+            recent.push(highest);
+            leaf
+        }
+        Some(highest) => {
+            let at = recent.partition_point(|l| *l < leaf);
+            recent.insert(at, leaf);
+            highest
+        }
+    };
+    *last = Some(highest);
+    recent.retain(|l| highest - *l < LEAF_REORDER_WINDOW);
+}
+
 /// A member that left the work lane, waiting for its bond.
+///
+/// It keeps its seat until the lanes hand over, and what it attests until
+/// then still counts: its bond answers for it. So the chain goes on keeping
+/// its leaf record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkExit {
     /// The bond, still slashable.
@@ -301,6 +346,23 @@ pub struct WorkExit {
     pub key: LaneKey,
     /// The epoch from which the bond can be withdrawn.
     pub release_epoch: u64,
+    /// The highest LMS leaf the chain accepted from it.
+    #[serde(default)]
+    pub last_leaf: Option<u32>,
+    /// The other leaves of the reorder window, as [`WorkMember`] keeps them.
+    #[serde(default)]
+    pub recent_leaves: Vec<u32>,
+}
+
+/// This type is exposed for readers of the `next_hcle` field(s) that carry it.
+///
+/// The head of a fresh HCLE chain, waiting for the epoch it takes effect in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingWorkHcle {
+    /// The new head.
+    pub commitment: [u8; 32],
+    /// The epoch from which locks open it.
+    pub from_epoch: u64,
 }
 
 /// A slashed work bond waiting to be destroyed.
@@ -334,6 +396,16 @@ pub struct WorkLaneState {
     /// Digests of evidence already used.
     #[serde(default)]
     pub used_evidence: std::collections::BTreeSet<[u8; 32]>,
+    /// New HCLE heads by member, each waiting for the epoch after the one it
+    /// was registered in.
+    #[serde(default)]
+    #[serde(with = "crate::core::map_keys")]
+    pub next_hcle: BTreeMap<[u8; 32], PendingWorkHcle>,
+    /// Digests of the lane keys whose membership ended, by withdrawal or by
+    /// slashing. The leaf record went with the membership, so such a key
+    /// never signs for another one: its spent leaves would be open again.
+    #[serde(default)]
+    pub retired_keys: BTreeSet<[u8; 32]>,
 }
 
 /// This constant is exposed for the tests in `src/consensus/ldf/lane_tx.rs`, `src/consensus/ldf/mod.rs` and 1 more.
@@ -398,45 +470,138 @@ impl WorkLaneState {
         Ok(())
     }
 
-    /// Accept LMS leaf `leaf` from `member`: once only, and either above
-    /// the highest leaf taken so far or within `LEAF_REORDER_WINDOW` below
-    /// it.
+    /// Whether the chain would take LMS leaf `leaf` from `member`, a member
+    /// or one on its way out: once only, and either above the highest leaf
+    /// taken so far or within `LEAF_REORDER_WINDOW` below it.
     ///
     /// # Errors
     ///
     /// [`LaneError::Unknown`] or [`LaneError::LeafReused`] for a leaf taken
     /// before or too far below the highest.
-    pub fn accept_leaf(&mut self, member: &[u8; 32], leaf: u32) -> Result<(), LaneError> {
-        let m = self
-            .members
-            .get_mut(member)
-            .ok_or(LaneError::Unknown(*member))?;
-        match m.last_leaf {
-            None => m.last_leaf = Some(leaf),
-            Some(last) if leaf > last => {
-                m.recent_leaves.push(last);
-                m.last_leaf = Some(leaf);
-            }
-            Some(last)
-                if leaf != last
-                    && last - leaf < LEAF_REORDER_WINDOW
-                    && m.recent_leaves.binary_search(&leaf).is_err() =>
-            {
-                let at = m.recent_leaves.partition_point(|l| *l < leaf);
-                m.recent_leaves.insert(at, leaf);
-            }
-            Some(last) => {
-                return Err(LaneError::LeafReused {
-                    member: *member,
-                    last,
-                    got: leaf,
-                })
-            }
+    pub fn check_leaf(&self, member: &[u8; 32], leaf: u32) -> Result<(), LaneError> {
+        let (last, recent) = match (self.members.get(member), self.exits.get(member)) {
+            (Some(m), _) => (m.last_leaf, &m.recent_leaves),
+            (None, Some(e)) => (e.last_leaf, &e.recent_leaves),
+            (None, None) => return Err(LaneError::Unknown(*member)),
+        };
+        match last {
+            Some(last) if !leaf_is_open(last, recent, leaf) => Err(LaneError::LeafReused {
+                member: *member,
+                last,
+                got: leaf,
+            }),
+            _ => Ok(()),
         }
-        if let Some(last) = m.last_leaf {
-            m.recent_leaves.retain(|l| last - *l < LEAF_REORDER_WINDOW);
+    }
+
+    /// Accept LMS leaf `leaf` from `member` ([`Self::check_leaf`]) and record
+    /// it as spent.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::check_leaf`].
+    pub fn accept_leaf(&mut self, member: &[u8; 32], leaf: u32) -> Result<(), LaneError> {
+        self.check_leaf(member, leaf)?;
+        if let Some(m) = self.members.get_mut(member) {
+            spend_leaf(&mut m.last_leaf, &mut m.recent_leaves, leaf);
+        } else if let Some(e) = self.exits.get_mut(member) {
+            spend_leaf(&mut e.last_leaf, &mut e.recent_leaves, leaf);
         }
         Ok(())
+    }
+
+    /// The key of `member`, a member or one on its way out, and the highest
+    /// LMS leaf the chain took from it: what a restored signer of that key
+    /// resumes above. `None` before its first leaf.
+    #[must_use]
+    pub fn spent_leaf(&self, member: &[u8; 32]) -> Option<(&LaneKey, u32)> {
+        match (self.members.get(member), self.exits.get(member)) {
+            (Some(m), _) => m.last_leaf.map(|leaf| (&m.key, leaf)),
+            (None, Some(e)) => e.last_leaf.map(|leaf| (&e.key, leaf)),
+            (None, None) => None,
+        }
+    }
+
+    /// Register the head of a fresh HCLE chain for `member` in `epoch`. It
+    /// takes effect with the next epoch ([`Self::open_epoch`]): the reveals of
+    /// an epoch feed a later seed, and a head set while they come in could be
+    /// chosen to steer it.
+    ///
+    /// # Errors
+    ///
+    /// [`LaneError::Unknown`].
+    pub fn refresh_hcle(
+        &mut self,
+        member: &[u8; 32],
+        commitment: [u8; 32],
+        epoch: u64,
+    ) -> Result<(), LaneError> {
+        if !self.members.contains_key(member) {
+            return Err(LaneError::Unknown(*member));
+        }
+        self.next_hcle.insert(
+            *member,
+            PendingWorkHcle {
+                commitment,
+                from_epoch: epoch.saturating_add(1),
+            },
+        );
+        Ok(())
+    }
+
+    /// Open `epoch`: every registered HCLE head that was waiting for it
+    /// becomes its member's head.
+    pub fn open_epoch(&mut self, epoch: u64) {
+        let members = &mut self.members;
+        self.next_hcle.retain(|id, next| {
+            let Some(m) = members.get_mut(id) else {
+                return false;
+            };
+            if next.from_epoch > epoch {
+                return true;
+            }
+            m.hcle_commitment = next.commitment;
+            false
+        });
+    }
+
+    /// Move `member` out of the lane: its bond waits until `release_epoch`,
+    /// and its key and leaf record stay with it. Returns whether there was
+    /// such a member.
+    pub fn exit(&mut self, member: &[u8; 32], release_epoch: u64) -> bool {
+        let Some(m) = self.members.remove(member) else {
+            return false;
+        };
+        self.next_hcle.remove(member);
+        self.exits.insert(
+            *member,
+            WorkExit {
+                bond: m.bond,
+                key: m.key,
+                release_epoch,
+                last_leaf: m.last_leaf,
+                recent_leaves: m.recent_leaves,
+            },
+        );
+        true
+    }
+
+    /// End the membership of `member`, seated or on its way out, and retire
+    /// its key. Returns the bond it held.
+    pub fn end_membership(&mut self, member: &[u8; 32]) -> Option<u128> {
+        self.next_hcle.remove(member);
+        let (bond, key) = match self.members.remove(member) {
+            Some(m) => (m.bond, m.key),
+            None => self.exits.remove(member).map(|e| (e.bond, e.key))?,
+        };
+        self.retired_keys.insert(key.digest());
+        Some(bond)
+    }
+
+    /// Whether `key` signed for a membership that has ended.
+    #[must_use]
+    pub fn key_is_retired(&self, key: &LaneKey) -> bool {
+        self.retired_keys.contains(&key.digest())
     }
 
     /// Advance `member`'s HCLE commitment to `reveal` after a lock it led.
@@ -469,11 +634,6 @@ impl WorkLaneState {
         }
     }
 
-    /// Remove `member` (exit or slash to zero).
-    pub fn remove(&mut self, member: &[u8; 32]) -> Option<WorkMember> {
-        self.members.remove(member)
-    }
-
     /// Lane B as a lane set, weighted by bond.
     #[must_use]
     pub fn lane_set(&self) -> LaneSet {
@@ -491,6 +651,22 @@ impl WorkLaneState {
                 );
             }
         }
+        set
+    }
+
+    /// The members the committee of `epoch` is drawn from: lane B without the
+    /// members that joined after the draw's seed could be known
+    /// (`WORK_SEAT_DELAY_EPOCHS`). Genesis members can be drawn from the
+    /// start.
+    #[must_use]
+    pub fn seatable_set(&self, epoch: u64) -> LaneSet {
+        let mut set = self.lane_set();
+        set.members.retain(|id, _| {
+            self.members.get(id).is_some_and(|m| {
+                m.joined_epoch == 0
+                    || m.joined_epoch.saturating_add(WORK_SEAT_DELAY_EPOCHS) <= epoch
+            })
+        });
         set
     }
 
@@ -512,6 +688,21 @@ impl WorkLaneState {
     /// The `work_lane_v1` leaf.
     #[must_use]
     pub fn root(&self) -> [u8; 32] {
+        let highest = |last: Option<u32>| {
+            last.map_or([0xFF; 5], |l| {
+                let mut b = [0u8; 5];
+                for (slot, byte) in b.iter_mut().skip(1).zip(l.to_le_bytes()) {
+                    *slot = byte;
+                }
+                b
+            })
+        };
+        let recent = |leaves: &[u32]| {
+            leaves
+                .iter()
+                .flat_map(|l| l.to_le_bytes())
+                .collect::<Vec<u8>>()
+        };
         let mut tree = KeyedMerkle::new(b"BDLM_WORK_LANE_V1");
         for (id, m) in &self.members {
             tree.insert(
@@ -520,19 +711,10 @@ impl WorkLaneState {
                     &m.bond.to_le_bytes(),
                     &m.key.digest(),
                     &m.hcle_commitment,
-                    &m.last_leaf.map_or([0xFF; 5], |l| {
-                        let mut b = [0u8; 5];
-                        for (slot, byte) in b.iter_mut().skip(1).zip(l.to_le_bytes()) {
-                            *slot = byte;
-                        }
-                        b
-                    }),
+                    &highest(m.last_leaf),
                     &m.work_credit.to_le_bytes(),
                     &m.joined_epoch.to_le_bytes(),
-                    &m.recent_leaves
-                        .iter()
-                        .flat_map(|l| l.to_le_bytes())
-                        .collect::<Vec<u8>>(),
+                    &recent(&m.recent_leaves),
                 ]),
             );
         }
@@ -545,8 +727,23 @@ impl WorkLaneState {
                     &e.bond.to_le_bytes(),
                     &e.key.digest(),
                     &e.release_epoch.to_le_bytes(),
+                    &highest(e.last_leaf),
+                    &recent(&e.recent_leaves),
                 ]),
             );
+        }
+        for (id, next) in &self.next_hcle {
+            let mut key = b"hcle/".to_vec();
+            key.extend_from_slice(id);
+            tree.insert(
+                key,
+                hash_fields_bytes(&[&next.commitment, &next.from_epoch.to_le_bytes()]),
+            );
+        }
+        for digest in &self.retired_keys {
+            let mut key = b"retired/".to_vec();
+            key.extend_from_slice(digest);
+            tree.insert(key, *digest);
         }
         for (i, slash) in self.slashes.iter().enumerate() {
             let mut key = b"slash/".to_vec();
@@ -670,24 +867,57 @@ pub fn work_hcle_opens(member: &[u8; 32], commitment: &[u8; 32], reveal: &[u8; 3
     work_hcle_link(member, reveal) == *commitment
 }
 
+/// The distance between two links a [`WorkHcleChain`] keeps.
+const WORK_HCLE_STRIDE: usize = 1_024;
+
 /// A work-lane member's SHA-256 HCLE chain.
 ///
 /// `x_N` is the seed and `x_i = work_hcle_link(member, x_{i+1})`; the
 /// member registers `x_0`, and each lock it leads opens the preimage of its
 /// current head, which becomes the new head. The chain holds `length` locks.
-#[derive(Clone)]
+///
+/// A chain as long as an LMS key has leaves is a million links, so only every
+/// `WORK_HCLE_STRIDE`th one is kept and the stretch in use is hashed again.
+/// A longer chain from the same seed holds every head of a shorter one.
 pub struct WorkHcleChain {
     member: [u8; 32],
-    /// `links[i]` is `x_i`; `links[0]` is the registered commitment.
+    /// `x_0`, the registered commitment.
+    commitment: [u8; 32],
+    length: usize,
+    /// `kept[k]` is the link `k * WORK_HCLE_STRIDE` hashes above the seed;
+    /// `kept[0]` is the seed.
+    kept: Vec<[u8; 32]>,
+    /// Where the last head was found.
+    cursor: std::sync::Mutex<HcleCursor>,
+}
+
+/// The stretch of a [`WorkHcleChain`] in use.
+struct HcleCursor {
+    /// Which stretch `links` holds.
+    stretch: usize,
+    /// The links from `kept[stretch]` up to and including the next kept one,
+    /// or up to `x_0`. Empty until the first search.
     links: Vec<[u8; 32]>,
+    /// The last head no stretch held, so a member that asks again on every
+    /// tick does not hash the whole chain each time.
+    absent: Option<[u8; 32]>,
 }
 
 impl std::fmt::Debug for WorkHcleChain {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WorkHcleChain")
             .field("member", &self.member)
-            .field("length", &self.links.len().saturating_sub(1))
+            .field("length", &self.length)
             .finish_non_exhaustive()
+    }
+}
+
+impl Drop for WorkHcleChain {
+    fn drop(&mut self) {
+        self.kept.zeroize();
+        if let Ok(cursor) = self.cursor.get_mut() {
+            cursor.links.zeroize();
+        }
     }
 }
 
@@ -695,17 +925,43 @@ impl WorkHcleChain {
     /// The chain of `member` from `seed`, with room for `length` locks.
     #[must_use]
     pub fn new(member: [u8; 32], seed: [u8; 32], length: usize) -> Self {
-        // Built from the seed toward the first lock, then turned around:
-        // links.first() is the deepest hash, links.last() the seed.
-        let mut links = Vec::with_capacity(length.saturating_add(1));
-        let mut cur = seed;
-        links.push(cur);
-        for _ in 0..length {
-            cur = work_hcle_link(&member, &cur);
-            links.push(cur);
+        let mut kept = vec![seed];
+        let mut link = seed;
+        for i in 1..=length {
+            link = work_hcle_link(&member, &link);
+            if i % WORK_HCLE_STRIDE == 0 {
+                kept.push(link);
+            }
         }
-        links.reverse();
-        Self { member, links }
+        Self {
+            member,
+            commitment: link,
+            length,
+            kept,
+            cursor: std::sync::Mutex::new(HcleCursor {
+                stretch: length.div_ceil(WORK_HCLE_STRIDE).saturating_sub(1),
+                links: Vec::new(),
+                absent: None,
+            }),
+        }
+    }
+
+    /// The links of `stretch`, from its kept link up.
+    fn stretch(&self, stretch: usize) -> Vec<[u8; 32]> {
+        let Some(mut link) = self.kept.get(stretch).copied() else {
+            return Vec::new();
+        };
+        let above = self
+            .length
+            .saturating_sub(stretch.saturating_mul(WORK_HCLE_STRIDE))
+            .min(WORK_HCLE_STRIDE);
+        let mut links = Vec::with_capacity(above.saturating_add(1));
+        links.push(link);
+        for _ in 0..above {
+            link = work_hcle_link(&self.member, &link);
+            links.push(link);
+        }
+        links
     }
 
     /// The member this chain belongs to.
@@ -716,16 +972,38 @@ impl WorkHcleChain {
 
     /// The commitment the member registers (`x_0`).
     #[must_use]
-    pub fn commitment(&self) -> [u8; 32] {
-        self.links[0]
+    pub const fn commitment(&self) -> [u8; 32] {
+        self.commitment
     }
 
     /// The reveal that opens `head`: the next link, if `head` is a link of
     /// this chain and not its seed.
     #[must_use]
     pub fn reveal_for(&self, head: &[u8; 32]) -> Option<[u8; 32]> {
-        let i = self.links.iter().position(|x| x == head)?;
-        self.links.get(i + 1).copied()
+        let mut cursor = self.cursor.lock().ok()?;
+        if cursor.absent == Some(*head) {
+            return None;
+        }
+        let stretches = self.length.div_ceil(WORK_HCLE_STRIDE);
+        let held = cursor.stretch;
+        // A head moves toward the seed, one link per lock: the stretch in
+        // use, the ones below it, and last the ones above it, for a chain a
+        // reorganization or a fresh node took back.
+        for stretch in (0..=held)
+            .rev()
+            .chain((held.saturating_add(1)..stretches).rev())
+        {
+            if cursor.stretch != stretch || cursor.links.is_empty() {
+                cursor.links.zeroize();
+                cursor.links = self.stretch(stretch);
+                cursor.stretch = stretch;
+            }
+            if let Some(below) = cursor.links.iter().skip(1).position(|x| x == head) {
+                return cursor.links.get(below).copied();
+            }
+        }
+        cursor.absent = Some(*head);
+        None
     }
 }
 
@@ -747,6 +1025,157 @@ mod tests {
         assert!(chain.reveal_for(&head).is_none());
         assert!(chain.reveal_for(&[0u8; 32]).is_none());
     }
+
+    /// A chain keeps one link in a thousand and hashes the rest again. Every
+    /// head still opens, across the kept links and on a chain whose length is
+    /// not a multiple of their distance, and a longer chain from the seed
+    /// opens the heads a shorter one registered.
+    #[test]
+    fn a_sparse_work_hcle_chain_opens_every_head_of_the_plain_one() {
+        let member = [7u8; 32];
+        let seed = [9u8; 32];
+        let length = 2 * WORK_HCLE_STRIDE + 5;
+        let mut plain = vec![seed];
+        for i in 0..length {
+            plain.push(work_hcle_link(&member, &plain[i]));
+        }
+        let chain = WorkHcleChain::new(member, seed, length);
+        assert_eq!(chain.commitment(), plain[length]);
+        for i in (1..=length).rev() {
+            assert_eq!(chain.reveal_for(&plain[i]), Some(plain[i - 1]), "link {i}");
+        }
+        assert_eq!(chain.reveal_for(&seed), None, "nothing is left to open");
+        // A head this chain does not hold, asked twice, and the first head
+        // again after it: a reorganization can bring an earlier head back.
+        assert_eq!(chain.reveal_for(&[1; 32]), None);
+        assert_eq!(chain.reveal_for(&[1; 32]), None);
+        assert_eq!(chain.reveal_for(&plain[length]), Some(plain[length - 1]));
+
+        let short = WorkHcleChain::new(member, seed, WORK_HCLE_STRIDE);
+        assert_eq!(
+            chain.reveal_for(&short.commitment()),
+            Some(plain[WORK_HCLE_STRIDE - 1])
+        );
+        // An empty chain has a head and opens nothing.
+        let empty = WorkHcleChain::new(member, seed, 0);
+        assert_eq!(empty.commitment(), seed);
+        assert_eq!(empty.reveal_for(&seed), None);
+        assert_eq!(empty.reveal_for(&[1; 32]), None);
+    }
+
+    /// The leaf record follows a member out of the lane: what it attests from
+    /// the seat it still holds is taken once, as from a member, and nothing is
+    /// taken from an account the lane does not know. Withdrawing ends the
+    /// record, so the key stays retired.
+    #[test]
+    fn an_exit_keeps_the_leaf_record_and_its_end_retires_the_key() {
+        let mut work = WorkLaneState::default();
+        let id = [3u8; 32];
+        let key = lms_key(3);
+        let lane_a = LaneSet::new(Lane::A);
+        work.register(id, MIN_WORK_BOND, key.clone(), [4; 32], 1, &lane_a)
+            .unwrap();
+        for leaf in [0, 2, 5] {
+            work.accept_leaf(&id, leaf).unwrap();
+        }
+        let seated = work.root();
+        assert!(work.exit(&id, 9));
+        assert!(!work.exit(&id, 9), "it left already");
+        assert_ne!(work.root(), seated);
+
+        assert_eq!(
+            work.accept_leaf(&id, 2),
+            Err(LaneError::LeafReused {
+                member: id,
+                last: 5,
+                got: 2
+            })
+        );
+        let before = work.root();
+        work.accept_leaf(&id, 3).unwrap();
+        assert_ne!(work.root(), before, "the exit row commits its leaves");
+        work.accept_leaf(&id, 6).unwrap();
+        assert!(work.check_leaf(&id, 3).is_err());
+        assert!(work.check_leaf(&id, 6).is_err());
+        assert_eq!(work.check_leaf(&id, 7), Ok(()));
+        assert_eq!(
+            work.check_leaf(&[8; 32], 0),
+            Err(LaneError::Unknown([8; 32]))
+        );
+
+        assert!(!work.key_is_retired(&key));
+        assert_eq!(work.end_membership(&id), Some(MIN_WORK_BOND));
+        assert_eq!(work.end_membership(&id), None);
+        assert!(work.key_is_retired(&key));
+        assert!(!work.key_is_retired(&lms_key(4)));
+        assert_eq!(work.accept_leaf(&id, 7), Err(LaneError::Unknown(id)));
+    }
+
+    /// A fresh HCLE head waits for the next epoch: the last leader of an epoch
+    /// could otherwise pick the reveal that steers a later seed. A head whose
+    /// member has left goes with it.
+    #[test]
+    fn a_fresh_hcle_head_takes_effect_with_the_next_epoch() {
+        let mut work = WorkLaneState::default();
+        let (id, other) = ([3u8; 32], [4u8; 32]);
+        let lane_a = LaneSet::new(Lane::A);
+        for (id, seed) in [(id, 3), (other, 4)] {
+            work.register(id, MIN_WORK_BOND, lms_key(seed), [1; 32], 1, &lane_a)
+                .unwrap();
+        }
+        let before = work.root();
+        work.refresh_hcle(&id, [2; 32], 7).unwrap();
+        work.refresh_hcle(&other, [2; 32], 7).unwrap();
+        assert_eq!(
+            work.refresh_hcle(&[9; 32], [2; 32], 7),
+            Err(LaneError::Unknown([9; 32]))
+        );
+        assert_ne!(work.root(), before, "the waiting head is committed");
+        work.open_epoch(7);
+        assert_eq!(work.members[&id].hcle_commitment, [1; 32]);
+        assert!(work.exit(&other, 20));
+        assert!(!work.next_hcle.contains_key(&other));
+        work.open_epoch(8);
+        assert_eq!(work.members[&id].hcle_commitment, [2; 32]);
+        assert!(work.next_hcle.is_empty());
+    }
+
+    /// The committee of an epoch is drawn with a seed that is public well
+    /// before the draw. A member that could join after that seed was known and
+    /// still be drawn would pick its account address to win both seats.
+    #[test]
+    fn a_member_is_drawn_only_if_it_joined_before_the_seed_could_be_known() {
+        let mut work = WorkLaneState::default();
+        let lane_a = LaneSet::new(Lane::A);
+        for (id, joined) in [(1u8, 0), (2, 6), (3, 7)] {
+            work.register(
+                [id; 32],
+                MIN_WORK_BOND,
+                lms_key(id),
+                [0; 32],
+                joined,
+                &lane_a,
+            )
+            .unwrap();
+        }
+        let seatable = |epoch: u64| {
+            work.seatable_set(epoch)
+                .members
+                .keys()
+                .map(|id| id[0])
+                .collect::<Vec<_>>()
+        };
+        // The seed of the draw for epoch 10 hashes the reveals of epoch 7.
+        assert_eq!(
+            10 - 1 - crate::consensus::epoch_seed::SEED_LOOKBACK_EPOCHS,
+            7
+        );
+        assert_eq!(seatable(9), [1]);
+        assert_eq!(seatable(10), [1, 2]);
+        assert_eq!(seatable(11), [1, 2, 3]);
+        assert_eq!(work.lane_set().len(), 3);
+    }
+
     use crate::consensus::ldf::sig::LaneSigner;
     use budlum_budl::lms::LmsHeight;
 

@@ -97,6 +97,12 @@ type SignedRounds = HashMap<(u64, u64, u64, u64, String), String>;
 /// member id; `None` on a node outside the work lane.
 type LaneBSeat = Option<([u8; 32], crate::consensus::ldf::sig::LaneSigner)>;
 
+/// The key file that holds the lane B leaf counter, and the lock on it.
+type LaneBStore = (
+    std::path::PathBuf,
+    Option<crate::consensus::ldf::work_key::SigningLock>,
+);
+
 /// The answer a lane A derivation gives while its thread still runs.
 const LANE_A_STILL_DERIVING: &str = "the lane A signer is still being derived off the event loop";
 
@@ -243,9 +249,20 @@ pub struct PoSEngine {
     /// link.
     lane_b_hcle: Option<Arc<crate::consensus::ldf::lanes::WorkHcleChain>>,
     /// The sign-once store of the lane B leaf counter, written before every
-    /// lane B signature.
-    lane_b_store: Option<std::path::PathBuf>,
+    /// lane B signature, and the lock that keeps a second process from
+    /// signing with it for as long as this engine lives.
+    lane_b_store: Option<LaneBStore>,
 }
+
+/// How far above the chain's highest leaf a lane B signer resumes when its
+/// own counter is not above it.
+///
+/// The chain knows the leaves of the signatures blocks carried. The key can
+/// have spent more on locks and attestations no block took, so the signer
+/// passes over some leaves instead of guessing which ones are free. A small
+/// test key passes over a sixteenth of its leaves, or it would have none left.
+const LANE_B_RESUME_GAP: u32 = 64;
+
 impl PoSEngine {
     /// `PoSConfig::epoch_length` is a public field and nothing rejects zero
     /// at construction; the division paths below must refuse it explicitly
@@ -365,12 +382,11 @@ impl PoSEngine {
 
     /// Lock and attest for the work lane with a loaded work-lane key; its
     /// leaf counter is written to the key's sign-once store before every
-    /// signature.
+    /// signature, and the key file stays locked for this process.
     #[must_use]
     pub fn with_work_lane_key(self, key: crate::consensus::ldf::work_key::WorkLaneKey) -> Self {
-        let store = key.counter_path.clone();
         let mut engine = self.with_lane_b_signer(key.member, key.signer, key.hcle);
-        engine.lane_b_store = Some(store);
+        engine.lane_b_store = Some((key.counter_path, key.lock));
         engine
     }
 
@@ -416,6 +432,32 @@ impl PoSEngine {
 
     pub fn verify_evidence(&self, evidence: &SlashingEvidence) -> bool {
         slashing_evidence_is_valid(evidence)
+    }
+
+    /// Put double-sign evidence into the pool: one piece per producer, and
+    /// none that no block can carry.
+    ///
+    /// The first piece slashes the producer, and nothing can be slashed twice.
+    /// Every rival block a producer signed used to add an entry, so whoever
+    /// signed ten thousand of them for one height made every node that heard
+    /// them hold ten thousand pairs of headers.
+    fn keep_evidence(&self, evidence: SlashingEvidence) -> Result<(), ConsensusError> {
+        let bytes = serde_json::to_vec(&evidence).map_or(usize::MAX, |bytes| bytes.len());
+        if bytes > crate::consensus::MAX_SLASHING_EVIDENCE_BYTES {
+            warn!("Double-sign evidence of {bytes} bytes dropped: no block can carry it");
+            return Ok(());
+        }
+        let mut pool = self
+            .slashing_evidence
+            .write()
+            .map_err(|_| ConsensusError("Lock error on slashing_evidence".into()))?;
+        if pool
+            .iter()
+            .all(|held| held.header1.producer != evidence.header1.producer)
+        {
+            pool.push(evidence);
+        }
+        Ok(())
     }
 
     /// Prune old slashing evidence to prevent unbounded growth.
@@ -957,13 +999,24 @@ impl PoSEngine {
                                 );
                             let mut taken = Vec::new();
                             let mut used = 0usize;
-                            for evidence in evidences.iter() {
+                            let slashable = |evidence: &&SlashingEvidence| {
+                                evidence.header1.producer.is_some_and(|producer| {
+                                    state
+                                        .get_validator(&producer)
+                                        .is_some_and(|validator| !validator.slashed)
+                                })
+                            };
+                            for evidence in evidences.iter().filter(slashable) {
                                 let encoded = serde_json::to_vec(evidence)
                                     .map_or(usize::MAX, |bytes| bytes.len());
+                                // The signatures come last: they are the
+                                // costly part, and an entry they refuse would
+                                // make this node refuse its own block.
                                 if encoded <= crate::consensus::MAX_SLASHING_EVIDENCE_BYTES
                                     && used.saturating_add(encoded)
                                         <= crate::consensus::MAX_SLASHING_EVIDENCE_BYTES
                                     && encoded <= remaining
+                                    && self.verify_evidence(evidence)
                                 {
                                     used = used.saturating_add(encoded);
                                     remaining = remaining.saturating_sub(encoded);
@@ -1404,7 +1457,7 @@ impl ConsensusEngine for PoSEngine {
                 // Write-ahead: the leaf is marked spent on disk before it
                 // signs, so a crash between the two loses a leaf, never
                 // reuses one.
-                if let (Some(store), Some(next)) = (&self.lane_b_store, signer.next_leaf()) {
+                if let (Some((store, _)), Some(next)) = (&self.lane_b_store, signer.next_leaf()) {
                     crate::consensus::ldf::work_key::write_next_leaf(store, next.saturating_add(1))
                         .map_err(|e| format!("cannot record the lane B leaf: {e}"))?;
                 }
@@ -1424,6 +1477,26 @@ impl ConsensusEngine for PoSEngine {
             .lock()
             .ok()
             .and_then(|slot| slot.as_ref().map(|(member, _)| *member))
+    }
+    fn resume_lane_b(&self, key: &crate::consensus::ldf::sig::LaneKey, spent_through: u32) {
+        let Ok(mut slot) = self.lane_b.lock() else {
+            return;
+        };
+        let Some((_, signer)) = slot.as_mut() else {
+            return;
+        };
+        let behind = signer.next_leaf().filter(|next| *next <= spent_through);
+        if let Some(next) = behind.filter(|_| signer.key() == *key) {
+            let leaves = signer.lms_leaves().map_or(0, |(_, total)| total);
+            let resume = spent_through
+                .saturating_add(1)
+                .saturating_add(LANE_B_RESUME_GAP.min(leaves / 16));
+            warn!(
+                "The work-lane key would sign with leaf {next}, but the chain took leaf \
+                 {spent_through} from it: the key file is an old copy. Resuming at leaf {resume}"
+            );
+            signer.skip_to_leaf(resume);
+        }
     }
     fn lane_a_member(&self) -> Option<[u8; 32]> {
         self.validator_keys.as_ref().map(|keys| keys.address().0)
@@ -1595,11 +1668,11 @@ impl ConsensusEngine for PoSEngine {
             // evidence across restarts, so the FIRST header must stay
             // the durable one.
             let evidence = SlashingEvidence::new(existing.0, header, existing.1, signature);
-            let mut slashing_evidence = self
-                .slashing_evidence
-                .write()
-                .map_err(|_| ConsensusError("Lock error on slashing_evidence".into()))?;
-            slashing_evidence.push(evidence);
+            // A proof that does not hold would take the one place its
+            // producer has in the pool.
+            if self.verify_evidence(&evidence) {
+                self.keep_evidence(evidence)?;
+            }
         } else if !identical_seen {
             if block.index > 0 && block.index.is_multiple_of(epoch_length) {
                 // The boundary block is parked, not checkpointed.
@@ -1756,14 +1829,7 @@ impl ConsensusEngine for PoSEngine {
             "DOUBLE-SIGN: {} signed two blocks for height {}",
             producer, evidence.header2.index
         );
-        let mut pool = self
-            .slashing_evidence
-            .write()
-            .map_err(|_| ConsensusError("Lock error on slashing_evidence".into()))?;
-        if !pool.contains(&evidence) {
-            pool.push(evidence);
-        }
-        Ok(())
+        self.keep_evidence(evidence)
     }
 
     fn record_block_with_chain(
@@ -2079,6 +2145,37 @@ mod tests {
         forged.signature = Some(vec![0u8; 64]);
         assert!(engine.observe_received_block(&forged).is_err());
         assert_eq!(engine.slashing_evidence.read().unwrap().len(), 1);
+    }
+
+    /// However many rival blocks one producer signs, the pool keeps one pair
+    /// of them: the first slashes it, and nothing is slashed twice. Another
+    /// producer has a place of its own.
+    #[test]
+    fn a_producer_of_many_rivals_takes_one_place_in_the_pool() {
+        let engine = PoSEngine::new(PoSConfig::default(), None);
+        let signed = |keys: &KeyPair, index: u64, delay: u128| {
+            let mut block = Block::new(index, "prev".into(), vec![]);
+            block.timestamp = 1_000 + delay;
+            block.sign(keys);
+            block
+        };
+        let (alice, bob) = (KeyPair::generate().unwrap(), KeyPair::generate().unwrap());
+        for keys in [&alice, &bob] {
+            for index in [10, 11] {
+                engine.record_block(&signed(keys, index, 0), None).unwrap();
+                for delay in 1..20 {
+                    engine
+                        .observe_received_block(&signed(keys, index, delay))
+                        .unwrap();
+                }
+                // The same conflict found while committing a block.
+                engine.record_block(&signed(keys, index, 50), None).unwrap();
+            }
+        }
+        let pool = engine.slashing_evidence.read().unwrap().clone();
+        assert_eq!(pool.len(), 2);
+        assert_ne!(pool[0].header1.producer, pool[1].header1.producer);
+        assert!(pool.iter().all(|evidence| engine.verify_evidence(evidence)));
     }
 
     /// An unsigned block must fail on the cheap signature check,

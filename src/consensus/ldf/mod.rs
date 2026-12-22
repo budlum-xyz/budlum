@@ -424,25 +424,20 @@ impl LdfState {
         if self.certificates.get(&cert.subject.height) == Some(&verified.digest) {
             return Ok(verified.digest);
         }
+        if let Some((_, _, refused)) = self
+            .refused_signers(&verified, work_lane)
+            .into_iter()
+            .next()
+        {
+            return Err(LdfError::Lane(refused));
+        }
         let mut lanes = work_lane.clone();
         for (member, leaf) in &verified.lms_leaves {
             lanes.accept_leaf(member, *leaf).map_err(LdfError::Lane)?;
         }
-        let mut leaf_map = self.lane_a_leaves.clone();
-        for (member, epoch) in &verified.budl_epochs {
-            if let Some(last) = leaf_map.get(member) {
-                if epoch <= last {
-                    return Err(LdfError::Lane(LaneError::EpochSpent {
-                        member: *member,
-                        last: *last,
-                        got: *epoch,
-                    }));
-                }
-            }
-            leaf_map.insert(*member, *epoch);
-        }
         self.record_certificate(cert.subject.height, verified.digest)?;
-        self.lane_a_leaves = leaf_map;
+        self.lane_a_leaves
+            .extend(verified.budl_epochs.iter().copied());
         let interval = params::LdfParams::for_chain(cert.subject.chain_id).deep_lock_interval;
         if interval > 0 && cert.subject.height.is_multiple_of(interval) {
             self.pending_deep_lock = Some(PendingDeepLock {
@@ -460,6 +455,69 @@ impl LdfState {
         }
         *work_lane = lanes;
         Ok(verified.digest)
+    }
+
+    /// The signers of a verified certificate whose one-time key the chain does
+    /// not take: a lane B member whose membership ended or whose leaf is
+    /// spent, a lane A member whose chain epoch is spent.
+    fn refused_signers(
+        &self,
+        verified: &certificate::VerifiedCertificate,
+        work_lane: &WorkLaneState,
+    ) -> Vec<(Lane, [u8; 32], LaneError)> {
+        let leaves = verified.lms_leaves.iter().filter_map(|(member, leaf)| {
+            work_lane
+                .check_leaf(member, *leaf)
+                .err()
+                .map(|refused| (Lane::B, *member, refused))
+        });
+        let epochs = verified.budl_epochs.iter().filter_map(|(member, epoch)| {
+            let last = *self.lane_a_leaves.get(member)?;
+            (*epoch <= last).then_some((
+                Lane::A,
+                *member,
+                LaneError::EpochSpent {
+                    member: *member,
+                    last,
+                    got: *epoch,
+                },
+            ))
+        });
+        leaves.chain(epochs).collect()
+    }
+
+    /// The part of `cert` that a block on this state can carry: all of it, or
+    /// what is left without the signatures this state refuses. `None` when
+    /// that reaches no quorum.
+    ///
+    /// A certificate is collected on the state of its checkpoint and carried
+    /// by a later block. A member that is slashed or withdraws in between, or
+    /// that spends a higher leaf far above the one it attested with, makes
+    /// [`Self::apply_certificate`] refuse the whole certificate and with it
+    /// the block. A producer that kept such a certificate built one invalid
+    /// block after another for as long as its window was open.
+    #[must_use]
+    pub fn carriable_certificate(
+        &self,
+        cert: &LdfCertificate,
+        work_lane: &WorkLaneState,
+        policy_id: u32,
+    ) -> Option<LdfCertificate> {
+        let verified = self.verify_certificate(cert, policy_id).ok()?;
+        let refused = self.refused_signers(&verified, work_lane);
+        if refused.is_empty() {
+            return Some(cert.clone());
+        }
+        let keeps = |lane: Lane, member: &[u8; 32]| {
+            !refused
+                .iter()
+                .any(|(from, signer, _)| *from == lane && signer == member)
+        };
+        let mut kept = cert.clone();
+        kept.lane_a.retain(|att| keeps(Lane::A, &att.member));
+        kept.lane_b.retain(|att| keeps(Lane::B, &att.member));
+        self.verify_certificate(&kept, policy_id).ok()?;
+        Some(kept)
     }
 
     /// Verify `cert` against the current lanes with the leak this state is
@@ -780,9 +838,11 @@ impl LdfState {
     }
 
     /// The sets the last checkpoint of the epoch at `checkpoint` commits:
-    /// lane A from `derived_lane_a` and the committee drawn from the work
-    /// lane for the next epoch. A lane whose new set would be empty keeps
-    /// its current set. `None` when both lanes stay empty.
+    /// lane A from `derived_lane_a` and the committee drawn for the next
+    /// epoch from the work-lane members that joined before the draw's seed
+    /// could be known ([`WorkLaneState::seatable_set`]). A lane whose new set
+    /// would be empty keeps its current set. `None` when both lanes stay
+    /// empty.
     #[must_use]
     pub fn prospective_sets(
         &self,
@@ -794,7 +854,7 @@ impl LdfState {
         let params = params::LdfParams::for_chain(chain_id);
         let epoch_blocks = params.epoch_blocks().max(1);
         let next_epoch = checkpoint / epoch_blocks + 1;
-        let lane_b = work_lane.lane_set();
+        let lane_b = work_lane.seatable_set(next_epoch);
         let seats = if lane_b.is_empty() {
             Vec::new()
         } else {
@@ -1070,22 +1130,30 @@ impl LdfState {
     }
 
     /// Verify `lock` against this state: the lock order of the epoch's
-    /// committee, the latest lock and ladder, the leader's HCLE head and its
-    /// LMS key. Returns the LMS leaf the lock used. The caller checks what
-    /// the lock covers.
+    /// committee, the latest lock and ladder, the leader's HCLE head, its LMS
+    /// key and its leaf record. Returns the LMS leaf the lock used. The
+    /// caller checks what the lock covers.
+    ///
+    /// A lock that passes is one the next block can carry, so a producer that
+    /// takes it from its pool does not build a block the lock rule refuses.
     ///
     /// # Errors
     ///
     /// [`lock::BlockLockRuleError::LocksInactive`] without a seat,
     /// [`lock::BlockLockRuleError::UnknownLeader`] for a leader outside the
-    /// work lane, and [`lock::BlockLockRuleError::Lock`] for a lock that does
-    /// not verify.
+    /// work lane, [`lock::BlockLockRuleError::Lock`] for a lock that does not
+    /// verify, and [`lock::BlockLockRuleError::Lane`] for a leaf the leader
+    /// has spent.
     pub fn check_lock(
         &self,
         work_lane: &WorkLaneState,
         lock: &BlockLock,
     ) -> Result<u32, lock::BlockLockRuleError> {
-        self.check_lock_with(work_lane, lock, lock::verify_lock)
+        let leaf = self.check_lock_with(work_lane, lock, lock::verify_lock)?;
+        work_lane
+            .check_leaf(&lock.leader, leaf)
+            .map_err(lock::BlockLockRuleError::Lane)?;
+        Ok(leaf)
     }
 
     /// [`Self::check_lock`] with the lock verified by `verify`.
@@ -1140,7 +1208,7 @@ impl LdfState {
         BlockLock {
             chain_id,
             height,
-            round: 0,
+            round: lock::LOCK_ROUND,
             proposal_commit,
             parent_lock_hash,
             ladder_index,
@@ -1153,12 +1221,18 @@ impl LdfState {
         }
     }
 
-    /// The rank of `member` in the lock order of `height` (round 0), if it
-    /// is one of the ranked leaders.
+    /// The rank of `member` in the lock order of `height`, if it is one of
+    /// the ranked leaders.
     #[must_use]
     pub fn lock_rank(&self, chain_id: u64, height: u64, member: &[u8; 32]) -> Option<u8> {
         let params = params::LdfParams::for_chain(chain_id);
-        let order = lock::lock_order(&self.committee_seats, &self.epoch_seed, height, 0, &params);
+        let order = lock::lock_order(
+            &self.committee_seats,
+            &self.epoch_seed,
+            height,
+            lock::LOCK_ROUND,
+            &params,
+        );
         order
             .iter()
             .position(|m| m == member)
@@ -1451,6 +1525,40 @@ mod tests {
             );
             // Nothing was written by the refusals.
             assert_eq!(l.ldf.last_lock_hash(), [0; 32]);
+        }
+
+        /// The gossip door and the producer ask `check_lock` before a lock goes
+        /// into a block. A lock that passes there and is refused by the block
+        /// rule costs its producer the whole block, over and over.
+        #[test]
+        fn a_lock_with_a_spent_leaf_or_another_round_is_refused_before_a_block() {
+            let mut l = lanes_with_seats();
+            let lock = sign_lock(&mut l, 2, [0x22; 32]);
+            let leaf = l.ldf.check_lock(&l.work, &lock).unwrap();
+            let mut spent = l.work.clone();
+            spent.accept_leaf(&lock.leader, leaf).unwrap();
+            assert!(matches!(
+                l.ldf.check_lock(&spent, &lock),
+                Err(E::Lane(LaneError::LeafReused { .. }))
+            ));
+
+            // A leader does not pick the round, and with it the order it is
+            // ranked in.
+            for round in [1, 7, u32::MAX] {
+                let mut other = lock.clone();
+                other.round = round;
+                let (signer, _) = l.keys.get_mut(&lock.leader).unwrap();
+                other.signature = signer.sign(2, &other.message()).unwrap();
+                assert_eq!(
+                    l.ldf.check_lock(&l.work, &other),
+                    Err(E::Lock(LockError::WrongRound { round }))
+                );
+                let v = view(&l, 3, 0, Some(&other));
+                assert_eq!(
+                    apply(&mut l, &v, Some(&parent(2, [0x22; 32]))),
+                    Err(E::Lock(LockError::WrongRound { round }))
+                );
+            }
         }
 
         #[test]
@@ -1887,6 +1995,60 @@ mod tests {
             Err(BlockCertificateError::OutsideWindow { .. })
         ));
         assert_eq!(s.final_height, iv);
+    }
+
+    /// A member that attested a checkpoint can be slashed, withdraw or spend
+    /// a much higher leaf before a block carries the certificate. The state
+    /// refuses the whole certificate then, so the producer carries the rest of
+    /// it while that is a quorum, and none once it is not.
+    #[test]
+    fn a_certificate_is_carried_without_the_signers_the_state_refuses() {
+        let mut l = lanes(4);
+        let (state, work) = state_with(&l);
+        let cert = {
+            let sub = subject(&l, 20, 1);
+            certify(&mut l, sub, 4, 4)
+        };
+        let ids: Vec<_> = l.b.members.keys().copied().collect();
+        let accepts = |cert: &LdfCertificate, work: &WorkLaneState| {
+            state
+                .clone()
+                .apply_certificate(cert, &mut work.clone(), P)
+                .is_ok()
+        };
+        assert_eq!(
+            state.carriable_certificate(&cert, &work, P),
+            Some(cert.clone())
+        );
+        assert!(accepts(&cert, &work));
+
+        let mut gone = work.clone();
+        assert!(gone.end_membership(&ids[0]).is_some());
+        assert!(!accepts(&cert, &gone));
+        let kept = state.carriable_certificate(&cert, &gone, P).unwrap();
+        assert_eq!(kept.lane_a, cert.lane_a);
+        assert_eq!(kept.lane_b.len(), 3);
+        assert!(kept.lane_b.iter().all(|att| att.member != ids[0]));
+        assert!(accepts(&kept, &gone));
+
+        let mut ahead = work.clone();
+        ahead.members.get_mut(&ids[1]).unwrap().last_leaf = Some(500);
+        assert!(!accepts(&cert, &ahead));
+        let kept = state.carriable_certificate(&cert, &ahead, P).unwrap();
+        assert!(kept.lane_b.iter().all(|att| att.member != ids[1]));
+        assert!(accepts(&kept, &ahead));
+
+        // Two of four are no two thirds.
+        assert!(gone.end_membership(&ids[1]).is_some());
+        assert_eq!(state.carriable_certificate(&cert, &gone, P), None);
+        // An exit keeps the leaf record, so its signature still counts.
+        let mut leaving = work;
+        assert!(leaving.exit(&ids[0], 9));
+        assert_eq!(
+            state.carriable_certificate(&cert, &leaving, P),
+            Some(cert.clone())
+        );
+        assert!(accepts(&cert, &leaving));
     }
 
     #[test]

@@ -22,7 +22,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::certificate::LdfCertificate;
-use super::lanes::{LaneError, WorkExit, WorkLaneState, WorkSlash};
+use super::lanes::{LaneError, WorkLaneState, WorkSlash};
 use super::lock::{LockEquivocation, LockError};
 use super::sig::{Lane, LaneKey};
 use crate::core::account::AccountState;
@@ -44,11 +44,13 @@ pub enum LaneTx {
         key: LaneKey,
         hcle_commitment: [u8; 32],
     },
-    /// Replace the member's HCLE chain head with the head of a fresh chain.
+    /// Replace the member's HCLE chain head with the head of a fresh chain,
+    /// from the next epoch on.
     RefreshWorkHcle { hcle_commitment: [u8; 32] },
-    /// Leave the work lane: the member stops locking and attesting at once,
-    /// and its bond returns after the registry's unbonding window, the same one
-    /// lane A stake waits.
+    /// Leave the work lane: the member leads no further block lock. A
+    /// committee seat it still holds attests until the lanes hand over, and
+    /// the bond answers for it: it returns after the registry's unbonding
+    /// window, the same one lane A stake waits.
     ExitWork,
     /// Withdraw a matured work-lane exit.
     WithdrawWork,
@@ -279,6 +281,32 @@ impl LaneEvidence {
             }
         }
     }
+
+    /// Verify the evidence and return the offenders when at least one of them
+    /// still has a bond to lose. This is the whole of what a block asks of it
+    /// beside its use, so a node that holds evidence can tell when no block
+    /// will take it any more.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::verify`], and [`LaneTxError::Evidence`] when
+    /// every offender was slashed already or has withdrawn.
+    pub fn bonded_offenders(&self, state: &AccountState) -> Result<Vec<Offender>, LaneTxError> {
+        let offenders = self.verify(state)?;
+        let work = &state.settlement.work_lane;
+        let bonded = |o: &Offender| match o.lane {
+            Lane::B => work.members.contains_key(&o.member) || work.exits.contains_key(&o.member),
+            Lane::A => state
+                .validators
+                .get(&Address(o.member))
+                .is_some_and(|v| !v.slashed),
+        };
+        if offenders.iter().any(bonded) {
+            Ok(offenders)
+        } else {
+            Err(LaneTxError::Evidence("offender holds no bond"))
+        }
+    }
 }
 
 /// The key a conflicting-certificate signer is checked against.
@@ -407,7 +435,8 @@ pub fn apply(
                     bond,
                     key.clone(),
                     *hcle_commitment,
-                    ctx.epoch,
+                    // Epoch 0 marks a genesis member.
+                    ctx.epoch.max(1),
                     &lane_a,
                 )
                 .map_err(LaneTxError::Lane)?;
@@ -418,29 +447,18 @@ pub fn apply(
                 .ok_or(LaneTxError::BondTooLow)?;
             Ok(())
         }
-        LaneTx::RefreshWorkHcle { hcle_commitment } => {
-            let m = state
-                .settlement
-                .work_lane
-                .members
-                .get_mut(&member)
-                .ok_or(LaneTxError::NotMember)?;
-            m.hcle_commitment = *hcle_commitment;
-            Ok(())
-        }
+        LaneTx::RefreshWorkHcle { hcle_commitment } => state
+            .settlement
+            .work_lane
+            .refresh_hcle(&member, *hcle_commitment, ctx.epoch)
+            .map_err(|_| LaneTxError::NotMember),
         LaneTx::ExitWork => {
-            let work = &mut state.settlement.work_lane;
-            let m = work.members.remove(&member).ok_or(LaneTxError::NotMember)?;
-            work.exits.insert(
-                member,
-                WorkExit {
-                    bond: m.bond,
-                    key: m.key,
-                    release_epoch: ctx
-                        .epoch
-                        .saturating_add(state.registry.params().unbonding_epochs),
-                },
-            );
+            let release_epoch = ctx
+                .epoch
+                .saturating_add(state.registry.params().unbonding_epochs);
+            if !state.settlement.work_lane.exit(&member, release_epoch) {
+                return Err(LaneTxError::NotMember);
+            }
             drop_lane_b_votes(state, &ctx.sender);
             Ok(())
         }
@@ -457,7 +475,7 @@ pub fn apply(
                 .get_balance(&ctx.sender)
                 .checked_add(bond)
                 .ok_or(LaneTxError::BalanceOverflow)?;
-            state.settlement.work_lane.exits.remove(&member);
+            state.settlement.work_lane.end_membership(&member);
             state.get_or_create(&ctx.sender).balance = credited;
             Ok(())
         }
@@ -476,24 +494,11 @@ pub fn apply(
             if state.settlement.work_lane.used_evidence.contains(&digest) {
                 return Err(LaneTxError::EvidenceReplay);
             }
-            let offenders = evidence.verify(state)?;
+            let offenders = evidence.bonded_offenders(state)?;
             if let LaneEvidence::ConflictingCertificates(c) = evidence.as_ref() {
                 if c.first.subject.chain_id != ctx.chain_id {
                     return Err(LaneTxError::Evidence("another chain"));
                 }
-            }
-            let held = |state: &AccountState, o: &Offender| match o.lane {
-                Lane::B => {
-                    let work = &state.settlement.work_lane;
-                    work.members.contains_key(&o.member) || work.exits.contains_key(&o.member)
-                }
-                Lane::A => state
-                    .validators
-                    .get(&Address(o.member))
-                    .is_some_and(|v| !v.slashed),
-            };
-            if !offenders.iter().any(|o| held(state, o)) {
-                return Err(LaneTxError::Evidence("offender holds no bond"));
             }
             let lane_a_ratio = state
                 .registry
@@ -503,12 +508,8 @@ pub fn apply(
                 match offender.lane {
                     Lane::B => {
                         let work = &mut state.settlement.work_lane;
-                        let bond = match work.members.remove(&offender.member) {
-                            Some(m) => m.bond,
-                            None => match work.exits.remove(&offender.member) {
-                                Some(e) => e.bond,
-                                None => continue,
-                            },
+                        let Some(bond) = work.end_membership(&offender.member) else {
+                            continue;
                         };
                         work.slashes.push(WorkSlash {
                             member: offender.member,
@@ -549,7 +550,7 @@ fn drop_lane_b_votes(state: &mut AccountState, member: &Address) {
 }
 
 /// Refuse a work-lane key that cannot sign, that the network does not take,
-/// or that another member holds.
+/// that another member holds, or that signed for a membership that ended.
 ///
 /// The genesis ceremony always held its work members to these rules; the
 /// transaction door checked the lane alone. An attestation names its member
@@ -557,7 +558,10 @@ fn drop_lane_b_votes(state: &mut AccountState, member: &Address) {
 /// registered somebody else's public key was counted, with its own bond, by
 /// every signature the real holder made: committee weight nobody behind it
 /// could answer for. An exiting member's key counts as held too, because its
-/// bond still answers for what that key signs.
+/// bond still answers for what that key signs. Once the membership is over the
+/// chain no longer holds the leaves the key spent, so the key stays retired:
+/// registered again it would start from leaf zero, and one leaf over two
+/// messages gives an LMS key away.
 fn check_work_key(
     state: &AccountState,
     ctx: &LaneTxContext,
@@ -587,6 +591,9 @@ fn check_work_key(
         .chain(work.exits.values().map(|e| &e.key));
     if held.any(|k| k.same_signer(key)) {
         return Err(K("another member holds the key"));
+    }
+    if work.key_is_retired(key) {
+        return Err(K("the key signed for a membership that ended"));
     }
     Ok(())
 }
@@ -932,6 +939,44 @@ mod tests {
         );
     }
 
+    /// The leaf record goes with the membership, so the key goes too: joined
+    /// again it would sign from leaf zero, and a second message under one leaf
+    /// gives an LMS key away.
+    #[test]
+    fn a_work_key_serves_one_membership() {
+        let mut state = AccountState::new();
+        let who = Address([3; 32]);
+        let (signer, chain) = register(&mut state, who, 3);
+        // Epoch 0 marks a genesis member, whatever epoch a member joins in.
+        let joined = state.settlement.work_lane.members[&who.0].joined_epoch;
+        assert_eq!(joined, 1);
+        let release = 1 + state.registry.params().unbonding_epochs;
+        apply(&mut state, &ctx(who, 1), &LaneTx::ExitWork).unwrap();
+        apply(&mut state, &ctx(who, release), &LaneTx::WithdrawWork).unwrap();
+        let join = |state: &mut AccountState, key: LaneKey| {
+            apply(
+                state,
+                &LaneTxContext {
+                    amount: 20_000,
+                    ..ctx(who, release)
+                },
+                &LaneTx::RegisterWork {
+                    key,
+                    hcle_commitment: chain.commitment(),
+                },
+            )
+        };
+        assert_eq!(
+            join(&mut state, signer.key()),
+            Err(LaneTxError::WorkKey(
+                "the key signed for a membership that ended"
+            ))
+        );
+        assert_eq!(state.get_balance(&who), 50_000);
+        let fresh = LaneSigner::lms(LmsHeight::H5, [4; 32], [4; 16]).key();
+        assert_eq!(join(&mut state, fresh), Ok(()));
+    }
+
     /// A work-lane vote is weighted by the member's bond, and lane B's
     /// eligible weight is the bonds of the current members. A member that
     /// voted and then exited kept its whole bond in the tally while the bond
@@ -1133,11 +1178,16 @@ mod tests {
             .ldf
             .unsigned_lock(45_262, 7, [2; 32], 0, who.0, reveal);
         two.signature = signer.sign(7, &two.message()).unwrap();
-        let evidence =
-            LaneTx::SubmitEvidence(Box::new(LaneEvidence::LockEquivocation(LockEquivocation {
-                first: one.clone(),
-                second: two.clone(),
-            })));
+        let equivocation = LaneEvidence::LockEquivocation(LockEquivocation {
+            first: one.clone(),
+            second: two.clone(),
+        });
+        let leader = Offender {
+            lane: Lane::B,
+            member: who.0,
+        };
+        assert_eq!(equivocation.bonded_offenders(&state), Ok(vec![leader]));
+        let evidence = LaneTx::SubmitEvidence(Box::new(equivocation.clone()));
         let reporter = Address([9; 32]);
         let burned_before = state.burned_total;
         // The slashed bond is the lane's until it burns, so what was issued
@@ -1149,6 +1199,13 @@ mod tests {
         assert!(!state.settlement.work_lane.members.contains_key(&who.0));
         assert_eq!(state.settlement.work_lane.slashes.len(), 1);
         assert_eq!(issued(&state), issued_before);
+        // The proof still holds and there is no bond left for it: a node that
+        // keeps another piece about this leader learns that no block takes it.
+        assert_eq!(equivocation.verify(&state).map(|o| o.len()), Ok(1));
+        assert_eq!(
+            equivocation.bonded_offenders(&state),
+            Err(LaneTxError::Evidence("offender holds no bond"))
+        );
         // The same offence, halves swapped, is a replay.
         let swapped =
             LaneTx::SubmitEvidence(Box::new(LaneEvidence::LockEquivocation(LockEquivocation {

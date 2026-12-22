@@ -826,7 +826,8 @@ enum WorkAction {
         plaintext: bool,
     },
     /// Join the work lane (`RegisterWork`): bond and register the key file's
-    /// LMS key and HCLE head. The wallet must be the key file's member.
+    /// LMS key and HCLE head. The wallet must be the key file's member. The
+    /// committee is drawn from it from the fourth epoch after this one.
     Join {
         #[command(flatten)]
         signer: V5Signer,
@@ -838,13 +839,15 @@ enum WorkAction {
         #[arg(long, required = true)]
         bond_bud: u64,
     },
-    /// Leave the work lane (`ExitWork`): the member stops at once and the
-    /// bond returns after the unbonding delay.
+    /// Leave the work lane (`ExitWork`): the member draws no further seat and
+    /// the bond returns after the unbonding delay. Keep its node running until
+    /// the epoch ends: until then it holds the seats it was drawn for.
     Exit {
         #[command(flatten)]
         signer: V5Signer,
     },
-    /// Withdraw a matured work-lane exit (`WithdrawWork`).
+    /// Withdraw a matured work-lane exit (`WithdrawWork`). The key file is
+    /// spent then: joining again needs a new one (`bud work init`).
     Withdraw {
         #[command(flatten)]
         signer: V5Signer,
@@ -3617,7 +3620,6 @@ fn read_json_records<T: serde::de::DeserializeOwned>(
     Ok(records)
 }
 
-/// `bud work init`: a fresh LMS seed, the key file and the public record.
 /// The node key password for a new key file: `None` only with `--plaintext`.
 fn key_password(plaintext: bool) -> Result<Option<zeroize::Zeroizing<String>>, String> {
     if plaintext {
@@ -3628,6 +3630,7 @@ fn key_password(plaintext: bool) -> Result<Option<zeroize::Zeroizing<String>>, S
         .map_err(|e| format!("{e}; or pass --plaintext for a devnet key file"))
 }
 
+/// `bud work init`: a fresh LMS seed, the key file and the public record.
 fn run_work_init(
     member: &str,
     key_file: &std::path::Path,
@@ -3638,9 +3641,7 @@ fn run_work_init(
 ) -> Result<(), String> {
     use budlum_core::consensus::ldf::lanes::WorkHcleChain;
     use budlum_core::consensus::ldf::sig::LaneSigner;
-    use budlum_core::consensus::ldf::work_key::{
-        hcle_seed, lms_identifier, WORK_HCLE_CHAIN_LENGTH,
-    };
+    use budlum_core::consensus::ldf::work_key::{hcle_chain_length, hcle_seed, lms_identifier};
     use rand::Rng;
     let lms_height = match height {
         20 => budlum_budl::lms::LmsHeight::H20,
@@ -3655,7 +3656,8 @@ fn run_work_init(
     let mut seed = [0u8; 32];
     rand::rng().fill_bytes(&mut seed);
     let key = LaneSigner::lms(lms_height, seed, lms_identifier(&seed)).key();
-    let head = WorkHcleChain::new(address.0, hcle_seed(&seed), WORK_HCLE_CHAIN_LENGTH).commitment();
+    let head =
+        WorkHcleChain::new(address.0, hcle_seed(&seed), hcle_chain_length(lms_height)).commitment();
     let password = key_password(plaintext)?;
     let body = zeroize::Zeroizing::new(format!(
         "member={}\nseed={}\nheight={height}\n",

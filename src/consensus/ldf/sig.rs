@@ -418,6 +418,15 @@ impl LaneSigner {
         }
     }
 
+    /// Make a lane B signer continue at `leaf`, unless it is above it
+    /// already. A lane A signer is left alone: its leaf follows from the
+    /// height.
+    pub fn skip_to_leaf(&mut self, leaf: u32) {
+        if let Self::Lms(s) = self {
+            s.skip_to(leaf);
+        }
+    }
+
     /// `(left, total)` LMS leaves of a lane B signer; `None` for lane A.
     /// A leaf signs once, so `left` is the number of lane B signatures this
     /// key can still give before the member must register a new one.

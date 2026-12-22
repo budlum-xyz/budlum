@@ -342,6 +342,15 @@ impl LmsSigner {
         self.next_leaf
     }
 
+    /// Continue at `leaf`, for a signer that learns its key signed elsewhere
+    /// up to there. A signer already above `leaf` stays where it is: a spent
+    /// leaf is never opened again.
+    pub const fn skip_to(&mut self, leaf: u32) {
+        if leaf > self.next_leaf {
+            self.next_leaf = leaf;
+        }
+    }
+
     /// Signatures left.
     #[must_use]
     pub const fn remaining(&self) -> u32 {
@@ -472,6 +481,23 @@ mod tests {
             assert_eq!(verify(&pk, b"checkpoint", &sig), Ok(q));
             assert_eq!(signature_leaf(&sig), Ok(q));
         }
+        assert_eq!(s.sign(b"one more"), Err(LmsError::Exhausted));
+    }
+
+    /// A signer goes forward to a leaf and never back, and past its last leaf
+    /// it signs nothing.
+    #[test]
+    fn a_signer_skips_forward_only() {
+        let mut s = signer();
+        s.skip_to(5);
+        assert_eq!(signature_leaf(&s.sign(b"checkpoint").unwrap()), Ok(5));
+        for behind in [0, 5, 6] {
+            s.skip_to(behind);
+            assert_eq!(s.next_leaf(), 6);
+        }
+        assert_eq!(s.remaining(), LmsHeight::H5.leaves() - 6);
+        s.skip_to(u32::MAX);
+        assert_eq!(s.remaining(), 0);
         assert_eq!(s.sign(b"one more"), Err(LmsError::Exhausted));
     }
 

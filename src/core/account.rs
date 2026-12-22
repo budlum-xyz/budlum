@@ -4532,6 +4532,7 @@ impl AccountState {
             .settlement
             .ldf
             .open_seed_epoch(chain_id, self.epoch_index);
+        self.settlement.work_lane.open_epoch(self.epoch_index);
         self.advance_bud_epoch(selection_seed);
 
         // B13: drop the names whose grace window closed at or before this

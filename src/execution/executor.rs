@@ -882,13 +882,15 @@ impl Executor {
                 validator.pop_signature = registration.pop_signature.clone();
                 validator.lane_key = registration.lane_key.clone();
                 let self_bond = validator.stake.saturating_sub(delegated_stake);
-                // Same jail, suspension, and self-bond rule as the stake paths:
-                // registering consensus keys cannot lift a penalty or shield a
-                // sub-floor self-bond behind delegated stake.
+                // Same slash, jail, suspension, and self-bond rule as the
+                // stake paths: registering consensus keys cannot lift a penalty
+                // or shield a sub-floor self-bond behind delegated stake. The
+                // jail of a slashed validator ends; the slash does not.
                 validator.active = validator.stake >= min_stake
                     && self_bond >= min_stake
                     && validator.is_consensus_ready()
                     && validator.verify_pop_is_valid(tx.chain_id)
+                    && !validator.slashed
                     && !validator.jailed
                     && !liveness_suspended;
                 crate::consensus::ldf::lane_tx::release_unbonded_lane_a_key(

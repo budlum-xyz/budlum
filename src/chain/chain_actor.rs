@@ -152,7 +152,7 @@ pub enum ChainCommand {
     ProduceBlockLock(oneshot::Sender<Option<crate::consensus::ldf::lock::BlockLock>>),
     SubmitSlashingEvidence(
         Box<crate::consensus::pos::SlashingEvidence>,
-        oneshot::Sender<Result<(), String>>,
+        oneshot::Sender<Result<bool, String>>,
     ),
     GetRegistryMember(
         crate::core::address::Address,
@@ -1216,7 +1216,7 @@ impl ChainHandle {
     pub async fn submit_slashing_evidence(
         &self,
         evidence: crate::consensus::pos::SlashingEvidence,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let (res_tx, res_rx) = oneshot::channel();
         let _ = self
             .tx

@@ -10,7 +10,8 @@
 //!   ranked by `SHA-256(tag, randomness, height, round, seat, member)`; the
 //!   first [`super::params::LdfParams::max_lock_ranks`] distinct members are
 //!   the lock leaders in rank order. Rank `r` may lock once rank `r - 1` has
-//!   had `lock_rank_timeout_ms` without a lock.
+//!   had `lock_rank_timeout_ms` without a lock. A height has one lock round,
+//!   [`LOCK_ROUND`]: a leader does not pick the order it is ranked in.
 //! * **HCLE reveal.** The lock opens one link of the leader's SHA-256 HCLE
 //!   chain; the chain advances the leader's commitment to the reveal.
 //! * **Ladder.** Each locked block extends a sequential SHA-256 ladder:
@@ -51,6 +52,16 @@ use sha2::{Digest, Sha256};
 use super::lanes::{work_hcle_opens, CommitteeSeat, LaneMember, LaneSet};
 use super::params::LdfParams;
 use super::sig::Lane;
+
+/// The round every block lock names.
+///
+/// A height that gets no lock waits out its block rounds and goes
+/// provisional; its lock leaders are ranked once. No header field says which
+/// round a lock was made in, so nothing else holds the lock to a round: with
+/// any round accepted, a committee member looked for one that ranked it first
+/// and led every lock it wanted, and two locks over one height counted as no
+/// equivocation when they named two rounds.
+pub const LOCK_ROUND: u32 = 0;
 
 /// Header flags of the lock state of a block.
 #[derive(
@@ -254,6 +265,11 @@ pub enum LockError {
     UnknownLeader,
     /// The signature did not verify.
     BadSignature,
+    /// The lock names a round other than [`LOCK_ROUND`].
+    WrongRound {
+        /// The round it names.
+        round: u32,
+    },
     /// A block without a lock before `provisional_min_round`.
     MissingLock { round: u32 },
 }
@@ -421,8 +437,9 @@ pub struct LockContext<'a> {
 ///
 /// # Errors
 ///
-/// [`LockError`] for the wrong leader, a broken parent or ladder link, an
-/// HCLE reveal that does not open `hcle_commitment`, or a bad signature.
+/// [`LockError`] for another round, the wrong leader, a broken parent or
+/// ladder link, an HCLE reveal that does not open `hcle_commitment`, or a bad
+/// signature.
 pub fn verify_lock(
     lock: &BlockLock,
     ctx: &LockContext<'_>,
@@ -470,11 +487,14 @@ fn verify_lock_fields<'c>(
     ctx: &LockContext<'c>,
     hcle_commitment: &[u8; 32],
 ) -> Result<&'c LaneMember, LockError> {
+    if lock.round != LOCK_ROUND {
+        return Err(LockError::WrongRound { round: lock.round });
+    }
     let order = lock_order(
         ctx.committee,
         ctx.randomness,
         lock.height,
-        lock.round,
+        LOCK_ROUND,
         ctx.params,
     );
     if order.get(lock.rank as usize) != Some(&lock.leader) {

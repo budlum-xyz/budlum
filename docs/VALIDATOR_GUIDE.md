@@ -15,7 +15,9 @@ separately.
 Every hub validator serves exactly one lane. An address cannot be in both
 lanes: the chain refuses a work-lane registration from a lane A member, and
 the lane A set leaves out every work-lane member. Switching takes effect at
-the next epoch boundary.
+the next epoch boundary. A new lane B member can hold a committee seat from
+the fourth epoch after the one it joined in: the seed that draws a committee
+is fixed by then, so nobody can pick an address that draws well.
 
 | | Lane A (proof of stake) | Lane B (work lane) |
 |---|---|---|
@@ -38,9 +40,13 @@ writes one for a devnet only.
 Hash signature keys are stateful. The work-lane node keeps the LMS leaf
 counter in the key file itself (its `next_leaf` line, outside the sealed
 part) and replaces the whole file crash-safely before every signature. The lane A node resumes above the
-last leaf the chain accepted from its key (section 7). Never copy a key file
-to a second machine and never restore an old copy of a work key: signing
-twice with one leaf is slashable.
+last leaf the chain accepted from its key (section 7). A work-lane node whose
+counter is behind the chain, as after a restored backup, passes over the 64
+leaves above the highest one the chain took from it. That is a safety net and
+not a backup plan: the chain does not know what the node signed and no block
+carried.
+Never copy a key file to a second machine and never restore an old copy of a
+work key: signing twice with one leaf is slashable.
 
 ## Lane A duties
 
@@ -79,8 +85,11 @@ BUDLUM_WORK_LANE_KEY_FILE=./secrets/work-lane.key budlum-core --config config/te
 
 The work key file holds the LMS seed sealed, mode 0600; the node reads it
 only from `BUDLUM_WORK_LANE_KEY_FILE`, never from the config or a log.
-`bud work exit` leaves the lane at once; `bud work withdraw` returns the bond
-after the unbonding delay.
+`bud work exit` leaves the lane: the member draws no further seat, and it
+keeps the seats it holds until the epoch ends, so keep its node running until
+then. `bud work withdraw` returns the bond after the unbonding delay. The key
+file is spent with that: the chain drops the leaf record of the membership and
+refuses its key from then on, so joining again needs a fresh `bud work init`.
 
 ## Domain producer
 
