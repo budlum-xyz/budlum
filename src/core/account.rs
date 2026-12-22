@@ -6486,6 +6486,18 @@ impl AccountState {
         self.poa_admitted.get(&domain).cloned().unwrap_or_default()
     }
 
+    /// The authorities whose signature counts for `domain`: `None` for a domain
+    /// without admins, whose registered set counts as a whole, and the live
+    /// admitted ones, possibly none, for a permissioned domain.
+    #[must_use]
+    pub fn poa_admission(
+        &self,
+        domain: crate::domain::types::DomainId,
+    ) -> Option<BTreeSet<Address>> {
+        self.poa_is_permissioned(domain)
+            .then(|| self.poa_live_admitted(domain))
+    }
+
     /// Live admitted `PoA` authorities for `domain` at `self.current_block_height`
     /// (administratively approved and within KYC validity horizon).
     #[must_use]

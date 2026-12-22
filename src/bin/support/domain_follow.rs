@@ -23,7 +23,7 @@
 //! A block commits the bridge events the hub recorded for its height. A block
 //! without any sends the messages of `--outbox` (`outbox_dir`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -124,17 +124,25 @@ struct Hub<'a> {
     seen: Option<FinalCheckpoint>,
 }
 
+/// The domain as the hub holds it.
+struct Held {
+    record: ConsensusDomain,
+    /// The quantum class the hub derives for it.
+    class: QuantumClass,
+    /// The authorities whose signature counts; `None` for the whole set.
+    admitted: Option<BTreeSet<Address>>,
+}
+
 impl Hub<'_> {
     async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
         rpc_call(&self.client, self.url, method, params).await
     }
 
     async fn record(&self) -> Result<ConsensusDomain, String> {
-        self.record_and_class().await.map(|(record, _)| record)
+        self.held().await.map(|held| held.record)
     }
 
-    /// The domain's record and the quantum class the hub derives for it.
-    async fn record_and_class(&self) -> Result<(ConsensusDomain, QuantumClass), String> {
+    async fn held(&self) -> Result<Held, String> {
         let info = self.call("bud_getDomainInfo", json!([self.domain])).await?;
         let record = info
             .get("record")
@@ -146,7 +154,24 @@ impl Hub<'_> {
             .into_iter()
             .find(|class| info.get("quantumClass").and_then(Value::as_str) == Some(class.as_str()))
             .ok_or("bud_getDomainInfo names no quantum class")?;
-        Ok((record, class))
+        let admitted = info
+            .get("admittedAuthorities")
+            .filter(|list| !list.is_null())
+            .map(|list| {
+                let list = list
+                    .as_array()
+                    .ok_or("bud_getDomainInfo: admittedAuthorities is no list")?;
+                list.iter()
+                    .map(|entry| Address::from_hex(entry.as_str().unwrap_or_default()))
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| format!("bud_getDomainInfo: admittedAuthorities: {e}"))
+            })
+            .transpose()?;
+        Ok(Held {
+            record,
+            class,
+            admitted,
+        })
     }
 
     /// The bridge events the hub recorded for block `height` of the domain.
@@ -337,7 +362,7 @@ impl Work {
         interval: u64,
         wallet: &Wallet,
     ) -> Result<Pass, String> {
-        let (record, class) = hub.record_and_class().await?;
+        let Held { record, class, .. } = hub.held().await?;
         require_active(&record)?;
         if let Some(outbox) = self.outbox.as_mut() {
             outbox.set_class(class);
@@ -463,13 +488,19 @@ impl Members {
         }
     }
 
-    /// The signatures of the keys in `key_file` over `block`.
-    fn sign(&self, key_file: &Path, block: &QuorumBlockSpec) -> Result<BlockShare, String> {
+    /// The signatures of the keys in `key_file` over `block`, the admitted
+    /// authorities' alone when the domain admits its authorities.
+    fn sign(
+        &self,
+        key_file: &Path,
+        block: &QuorumBlockSpec,
+        admitted: Option<&BTreeSet<Address>>,
+    ) -> Result<BlockShare, String> {
         match self {
             Self::Poa(authorities) => {
                 // The journal keeps the key file locked until the block is
                 // signed.
-                let (signers, _journal) = poa_signers(key_file, block)?;
+                let (signers, _journal) = poa_signers(key_file, block, admitted)?;
                 sign_poa_shares(block, authorities, &signers).map(BlockShare::Poa)
             }
             Self::Bft(entries) => {
@@ -493,11 +524,14 @@ impl Members {
 
     /// The commitment of `block` from the signatures in `shares`. A signature
     /// that does not belong to the block is left out: it came from a file
-    /// anyone with access to the directory may write.
+    /// anyone with access to the directory may write. So is one of an
+    /// authority the domain admits no longer: the hub refuses a block that
+    /// carries it.
     fn combine(
         &self,
         block: &QuorumBlockSpec,
         shares: Vec<BlockShare>,
+        admitted: Option<&BTreeSet<Address>>,
     ) -> Result<VerifiedDomainCommitment, String> {
         match self {
             Self::Poa(authorities) => {
@@ -510,7 +544,10 @@ impl Members {
                         BlockShare::Bft(_) => None,
                     })
                     .flatten()
-                    .filter(|signature| combine(std::slice::from_ref(signature)).is_ok())
+                    .filter(|signature| {
+                        admitted.is_none_or(|admitted| admitted.contains(&signature.authority))
+                            && combine(std::slice::from_ref(signature)).is_ok()
+                    })
                     .map(|signature| (signature.authority, signature))
                     .collect();
                 combine(&good.into_values().collect::<Vec<_>>())
@@ -542,7 +579,7 @@ impl Members {
                 combine(&good.into_values().collect::<Vec<_>>())
             }
         }
-        .and_then(|built| finalized(&block.domain, built))
+        .and_then(|built| finalized(&block.domain, built, admitted))
     }
 
     /// The fewest blocks a lane key of the set still signs after `height`.
@@ -733,7 +770,11 @@ impl Quorum<'_> {
         interval: u64,
         wallet: Option<&Wallet>,
     ) -> Result<Pass, String> {
-        let (record, class) = hub.record_and_class().await?;
+        let Held {
+            record,
+            class,
+            admitted,
+        } = hub.held().await?;
         require_active(&record)?;
         if let Some(outbox) = self.outbox.as_mut() {
             outbox.set_class(class);
@@ -772,14 +813,28 @@ impl Quorum<'_> {
                 block
             }
         };
-        let signed = self.sign(hub, &record, &block).await?;
+        let holds_counted = self.signer.as_ref().is_none_or(|signer| {
+            let counts = |member| admitted.as_ref().is_none_or(|set| set.contains(member));
+            signer.members.iter().any(counts)
+        });
+        let signed = if holds_counted {
+            self.sign(hub, &record, admitted.as_ref(), &block).await?
+        } else if wallet.is_some() {
+            // The others may finalize the block without this process's keys.
+            Pass::Idle(None)
+        } else {
+            Pass::Idle(Some(format!(
+                "block {height} is not signed: the domain admits no authority of the key file"
+            )))
+        };
         let Some(wallet) = wallet else {
             return Ok(signed);
         };
         if let Pass::Idle(Some(note)) = signed {
             return Ok(Pass::Idle(Some(note)));
         }
-        match self.members.combine(&block, self.dir.shares(&block)?) {
+        let shares = self.dir.shares(&block)?;
+        match self.members.combine(&block, shares, admitted.as_ref()) {
             Err(why) => Ok(Pass::Idle(Some(format!(
                 "block {height} waits for signatures: {why}"
             )))),
@@ -829,12 +884,13 @@ impl Quorum<'_> {
         Ok(None)
     }
 
-    /// Sign `block` with this process's keys once two thirds of the set are
-    /// ready to.
+    /// Sign `block` with this process's keys once two thirds of the signers
+    /// that count are ready to.
     async fn sign(
         &mut self,
         hub: &mut Hub<'_>,
         record: &ConsensusDomain,
+        admitted: Option<&BTreeSet<Address>>,
         block: &QuorumBlockSpec,
     ) -> Result<Pass, String> {
         let done = |signer: &Signer<'_>| signer.signed == Some(block.block_hash);
@@ -856,7 +912,8 @@ impl Quorum<'_> {
             self.dir.say_ready(block, &signer.members, now)?;
             signer.ready_at = Some((block.block_hash, now));
         }
-        let set = self.members.addresses();
+        let mut set = self.members.addresses();
+        set.retain(|member| admitted.is_none_or(|admitted| admitted.contains(member)));
         let ready = self.dir.ready(block, &set, now)?;
         let needed = (set.len() * 2).div_ceil(3);
         if ready < needed {
@@ -867,7 +924,7 @@ impl Quorum<'_> {
         if let Some(outbox) = self.outbox.as_mut() {
             outbox.note(height, block.block_hash, &block.sent)?;
         }
-        let share = self.members.sign(signer.key_file, block)?;
+        let share = self.members.sign(signer.key_file, block, admitted)?;
         let owner = share_owner(&share).ok_or("the key file signed nothing")?;
         let name = format!("{}{owner}.json", WorkDir::prefix("share", block));
         self.dir.write(&self.dir.0.join(name), &share)?;
@@ -976,7 +1033,7 @@ pub(super) async fn run(cli: &Cli, id: u32) -> Result<(), String> {
         domain: id,
         seen: None,
     };
-    let (record, class) = hub.record_and_class().await?;
+    let Held { record, class, .. } = hub.held().await?;
     let outbox = args
         .outbox
         .as_deref()

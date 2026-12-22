@@ -258,6 +258,10 @@ enum BlockShare {
 struct PoaJob {
     block: budlum_core::domain::producer::QuorumBlockSpec,
     authorities: Vec<budlum_core::domain::finality_adapter::PoAAuthorityKey>,
+    /// A domain with admins: the authorities the hub admits now
+    /// (`admittedAuthorities` of `bud_getDomainInfo`). Only they sign.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    admitted: Option<std::collections::BTreeSet<Address>>,
 }
 
 /// A DAG commitment job: causal round plus the authority set.
@@ -349,8 +353,11 @@ fn sign_poa(
     job: &PoaJob,
 ) -> Result<Vec<budlum_core::domain::finality_adapter::PoAAuthoritySignature>, String> {
     // The journal keeps the key file locked until the block is signed.
-    let (signers, _journal) =
-        budlum_core::domain::quorum_keys::poa_signers(quorum_key_file(cli)?, &job.block)?;
+    let (signers, _journal) = budlum_core::domain::quorum_keys::poa_signers(
+        quorum_key_file(cli)?,
+        &job.block,
+        job.admitted.as_ref(),
+    )?;
     budlum_core::domain::producer::sign_poa_shares(&job.block, &job.authorities, &signers)
 }
 
@@ -379,7 +386,7 @@ fn build_bft(
         &job.members,
         &shares,
     )?;
-    budlum_core::domain::producer::finalized(&job.block.domain, built)
+    budlum_core::domain::producer::finalized(&job.block.domain, built, None)
 }
 
 /// `--write-share`: the signatures of this machine's keys over the job.
@@ -435,7 +442,7 @@ fn build_poa(
         &job.authorities,
         &signatures,
     )?;
-    budlum_core::domain::producer::finalized(&job.block.domain, built)
+    budlum_core::domain::producer::finalized(&job.block.domain, built, job.admitted.as_ref())
 }
 
 fn build_dag(
@@ -1058,6 +1065,7 @@ mod tests {
             serde_json::to_vec(&PoaJob {
                 block: block(poa_domain),
                 authorities,
+                admitted: None,
             })
             .unwrap(),
         )
@@ -1718,6 +1726,90 @@ mod tests {
                     budlum_core::settlement::delivery::pending_deliveries_json(state, CHAIN, 1);
                 assert!(waiting.to_string().contains(&hex::encode(id)), "{waiting}");
             });
+            server.stop().unwrap();
+        }
+
+        /// A bank revokes one authority. Its signature would make the hub
+        /// refuse the whole block, so it stays out, and the authorities that
+        /// remain finalize the domain's blocks. While the domain admits
+        /// nobody, nobody signs.
+        #[tokio::test]
+        async fn a_revoked_authority_does_not_stop_its_domain() {
+            use budlum_core::core::address::Address;
+            let set = quorum(ConsensusKind::PoA);
+            let record = DomainQuorumRecord::load(&set.record()).unwrap();
+            let authorities: Vec<Address> = poa_authority_keys(&record.poa_authority_keys)
+                .unwrap()
+                .iter()
+                .map(|key| key.authority)
+                .collect();
+            let held = QuorumKeys::load(&set.key_files[0]).unwrap();
+            let revoked = Address::from(held.authority_keypairs().unwrap()[0].public_key().ed);
+            let admin = Address::from([7; 32]);
+            let hub = EchoHub::new(set.domain.clone());
+            hub.with_state(|state| state.poa_onboarding.add_admin(4, admin));
+            let (url, server) = hub.serve().await;
+            let files = Files::new();
+            let (record, work) = (set.record(), set.work_dir());
+            let run = |more: Vec<&str>| {
+                let fixed = [
+                    "--follow",
+                    "4",
+                    "--blocks",
+                    "2",
+                    "--quorum-record",
+                    text(&record),
+                    "--work-dir",
+                    text(&work),
+                ];
+                let args: Vec<String> = fixed.into_iter().chain(more).map(str::to_owned).collect();
+                let url = url.clone();
+                async move { follow(&url, &args.iter().map(String::as_str).collect::<Vec<_>>()).await }
+            };
+            let two = || vec!["--quorum-keys", text(&set.key_files[1])];
+            // One machine signs and carries: the hub counts one of its two
+            // authorities.
+            let one = || {
+                vec![
+                    "--quorum-keys",
+                    text(&set.key_files[0]),
+                    "--key-file",
+                    text(&files.key),
+                    "--password-file",
+                    text(&files.password),
+                ]
+            };
+            let nobody = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+                tokio::join!(run(one()), run(two()))
+            })
+            .await;
+            assert!(nobody.is_err(), "both go on waiting");
+            assert_eq!(hub.domain().last_committed_height, 0);
+            assert!(!std::fs::read_dir(&work).unwrap().any(|entry| entry
+                .unwrap()
+                .file_name()
+                .into_string()
+                .unwrap()
+                .starts_with("share-")));
+
+            hub.with_state(|state| {
+                let onboarding = &mut state.poa_onboarding;
+                for authority in &authorities {
+                    onboarding
+                        .submit_application(4, *authority, [1; 32], 1)
+                        .unwrap();
+                    onboarding.approve(4, admin, *authority, 1, 1_000).unwrap();
+                }
+                onboarding
+                    .revoke(4, admin, revoked, 1, "left the bank")
+                    .unwrap();
+            });
+            let (one, two) =
+                while_the_hub_runs(&hub, async { tokio::join!(run(one()), run(two())) }).await;
+            one.unwrap();
+            two.unwrap();
+            assert_eq!(hub.refused(), Vec::<String>::new());
+            assert_eq!(hub.domain().last_committed_height, 2);
             server.stop().unwrap();
         }
 

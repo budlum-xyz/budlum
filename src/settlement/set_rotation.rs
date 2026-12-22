@@ -674,8 +674,9 @@ fn verified_next_hash(
     if next == domain.validator_set_hash {
         return Err(format!("domain {id} has this set already"));
     }
-    let admitted = (domain.kind == ConsensusKind::PoA && state.poa_is_permissioned(id))
-        .then(|| state.poa_live_admitted(id));
+    let admitted = state
+        .poa_admission(id)
+        .filter(|_| domain.kind == ConsensusKind::PoA);
     check_approval(
         &state.scheme_registry,
         domain,

@@ -813,6 +813,7 @@ mod rpc_tests {
 
         let info = server.get_domain_info(7).await.expect("the domain");
         assert_eq!(info["signerSetChanges"], "0x0");
+        assert!(info["admittedAuthorities"].is_null(), "no admins");
         let record: crate::domain::ConsensusDomain =
             serde_json::from_str(info["record"].as_str().expect("a record")).expect("reads back");
         assert_eq!(record, domain);
@@ -2049,6 +2050,15 @@ mod rpc_tests {
             .poa_onboarding
             .submit_application(4, applicant, [7u8; 32], 0)
             .unwrap();
+        blockchain
+            .register_consensus_domain(crate::domain::plugin::default_domain(
+                4,
+                crate::domain::ConsensusKind::PoA,
+                45262,
+                "poa-authority-quorum",
+                1,
+            ))
+            .unwrap();
         let ids = blockchain
             .state
             .governance
@@ -2086,6 +2096,10 @@ mod rpc_tests {
         assert_eq!(record["members"][0]["status"], "Pending");
         assert_eq!(record["members"][0]["live"], false);
         assert_eq!(record["audit"].as_array().unwrap().len(), 1);
+        // An application admits nobody: the empty list says no signature
+        // counts, where null would say the registered set counts.
+        let info = server.get_domain_info(4).await.unwrap();
+        assert_eq!(info["admittedAuthorities"], serde_json::json!([]));
         let empty = server.get_poa_onboarding(5).await.unwrap();
         assert!(empty["members"].as_array().unwrap().is_empty());
     }

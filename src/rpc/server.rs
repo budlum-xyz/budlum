@@ -9768,7 +9768,11 @@ impl BudlumApiServer for RpcServer {
             })
             .unwrap_or(serde_json::Value::Null);
         match self.chain.get_consensus_domain(domain_id).await {
-            Some((domain, signer_set_changes)) => {
+            Some(crate::chain::chain_actor::DomainView {
+                domain,
+                signer_set_changes,
+                admitted,
+            }) => {
                 let hub = crate::consensus::universal_finality::FinalityGuarantee::settlement_hub();
                 let guarantee =
                     crate::consensus::universal_finality::FinalityGuarantee::for_domain(&domain);
@@ -9797,6 +9801,14 @@ impl BudlumApiServer for RpcServer {
                     "lastCommittedHash": Self::bytes32_to_0x(domain.last_committed_hash),
                     "validatorSetHash": Self::bytes32_to_0x(domain.validator_set_hash),
                     "signerSetChanges": Self::to_hex(signer_set_changes),
+                    // Null: the domain has no admins and its registered set
+                    // counts as a whole. A list: only these authorities count.
+                    "admittedAuthorities": admitted.map(|members| {
+                        members
+                            .into_iter()
+                            .map(|member| Self::to_0x_hash(member.to_hex()))
+                            .collect::<Vec<_>>()
+                    }),
                     // The record as JSON text, as a producer's job and a set
                     // change plan carry it (`bud domain record`): a 128-bit
                     // work floor has no JSON value form.

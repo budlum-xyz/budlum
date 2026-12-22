@@ -46,6 +46,17 @@ pub type AccountProofReply = (
     u64,
 );
 
+/// A registered domain as `bud_getDomainInfo` answers it.
+#[derive(Debug, Clone)]
+pub struct DomainView {
+    pub domain: crate::domain::ConsensusDomain,
+    /// How often the domain changed its signer set.
+    pub signer_set_changes: u64,
+    /// The authorities whose signature counts; `None` without admission
+    /// control ([`crate::core::account::AccountState::poa_admission`]).
+    pub admitted: Option<std::collections::BTreeSet<crate::core::address::Address>>,
+}
+
 #[derive(Debug)]
 pub enum ChainCommand {
     GetHeight(oneshot::Sender<u64>),
@@ -350,10 +361,7 @@ pub enum ChainCommand {
     GetDomainCommitments(oneshot::Sender<Vec<crate::domain::DomainCommitment>>),
     GetConsensusDomains(oneshot::Sender<Vec<crate::domain::ConsensusDomain>>),
     /// One domain's record and how often it changed its signer set.
-    GetConsensusDomain(
-        crate::domain::DomainId,
-        oneshot::Sender<Option<(crate::domain::ConsensusDomain, u64)>>,
-    ),
+    GetConsensusDomain(crate::domain::DomainId, oneshot::Sender<Option<DomainView>>),
     GetAppBindingApplication(
         [u8; 32],
         oneshot::Sender<Option<crate::settlement::app_binding::AppBindingApp>>,
@@ -2022,7 +2030,7 @@ impl ChainHandle {
     pub async fn get_consensus_domain(
         &self,
         domain_id: crate::domain::DomainId,
-    ) -> Option<(crate::domain::ConsensusDomain, u64)> {
+    ) -> Option<DomainView> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
@@ -3965,12 +3973,13 @@ impl ChainActor {
                     let _ = tx.send(self.blockchain.state.settlement.domains.domains());
                 }
                 ChainCommand::GetConsensusDomain(domain_id, tx) => {
-                    let domains = &self.blockchain.state.settlement.domains;
-                    let _ = tx.send(
-                        domains
-                            .get(domain_id)
-                            .map(|domain| (domain.clone(), domains.signer_set_changes(domain_id))),
-                    );
+                    let state = &self.blockchain.state;
+                    let domains = &state.settlement.domains;
+                    let _ = tx.send(domains.get(domain_id).map(|domain| DomainView {
+                        domain: domain.clone(),
+                        signer_set_changes: domains.signer_set_changes(domain_id),
+                        admitted: state.poa_admission(domain_id),
+                    }));
                 }
                 ChainCommand::GetAppBindingPaymentProof(payment_id, tx) => {
                     let _ = tx.send(self.blockchain.app_binding_payment_proof(&payment_id));

@@ -231,9 +231,11 @@ impl EchoHub {
         module
             .register_method("bud_getDomainInfo", |_, hub, _| {
                 let domain = hub.domain();
+                let admitted = hub.with_state(|state| state.poa_admission(domain.id));
                 json!({
                     "record": serde_json::to_string(&domain).unwrap(),
                     "quantumClass": hub.class(&domain).as_str(),
+                    "admittedAuthorities": admitted,
                 })
             })
             .unwrap();
