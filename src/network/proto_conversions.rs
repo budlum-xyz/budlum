@@ -86,7 +86,7 @@ fn decode_lock_fields(
     })
 }
 
-/// Ceiling for one encoded block lock: the fixed fields and an LMS H10
+/// Ceiling for one encoded block lock: the fixed fields and an LMS H20
 /// signature, with room to spare.
 const MAX_BLOCK_LOCK_BYTES: usize = 16 * 1024;
 /// The most attestations (both lanes) of the LDF certificate a block

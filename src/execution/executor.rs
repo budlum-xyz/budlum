@@ -842,6 +842,9 @@ impl Executor {
                 registration
                     .validate(tx.from, tx.chain_id)
                     .map_err(|error| BudlumError::validation("invalid_consensus_keys", error))?;
+                state
+                    .check_lane_a_key_free(&tx.from, &registration.lane_key)
+                    .map_err(|error| BudlumError::validation("lane_key_in_use", error))?;
 
                 let delegated_stake = state.registry.delegated_stake(&tx.from);
                 let min_stake = if delegated_stake > 0 {
@@ -892,6 +895,11 @@ impl Executor {
                     && validator.verify_pop_is_valid(tx.chain_id)
                     && !validator.jailed
                     && !liveness_suspended;
+                crate::consensus::ldf::lane_tx::release_unbonded_lane_a_key(
+                    state,
+                    &tx.from,
+                    &registration.lane_key,
+                );
 
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {

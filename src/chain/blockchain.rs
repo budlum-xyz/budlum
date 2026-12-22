@@ -5770,6 +5770,12 @@ impl Blockchain {
                 }
                 if registration.validate(tx.from, tx.chain_id).is_err() {
                     reasons.push("invalid_consensus_keys".to_string());
+                } else if self
+                    .state
+                    .check_lane_a_key_free(&tx.from, &registration.lane_key)
+                    .is_err()
+                {
+                    reasons.push("lane_key_in_use".to_string());
                 }
             }
             crate::core::transaction::TransactionType::AiOperatorBond => {

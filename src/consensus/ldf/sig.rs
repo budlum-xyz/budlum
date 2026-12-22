@@ -219,6 +219,17 @@ impl LaneKey {
         }
     }
 
+    /// Whether both records name one signing tree, whatever window or era
+    /// each of them claims for it.
+    #[must_use]
+    pub fn same_signer(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Budl { root: a, .. }, Self::Budl { root: b, .. }) => a == b,
+            (Self::Lms { public_key: a }, Self::Lms { public_key: b }) => a == b,
+            _ => false,
+        }
+    }
+
     /// Verify `signature` over `message` for chain height `height`.
     ///
     /// Returns the LMS leaf for a lane B signature (the chain keeps each
