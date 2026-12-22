@@ -85,6 +85,8 @@ BUDLUM_WORK_LANE_KEY_FILE=./secrets/work-lane.key budlum-core --config config/te
 
 The work key file holds the LMS seed sealed, mode 0600; the node reads it
 only from `BUDLUM_WORK_LANE_KEY_FILE`, never from the config or a log.
+The leaves of its tree are kept in `<key file>.*.leaves` like those of the
+lane A key (section 5).
 `bud work exit` leaves the lane: the member draws no further seat, and it
 keeps the seats it holds until the epoch ends, so keep its node running until
 then. `bud work withdraw` returns the bond after the unbonding delay. The key
@@ -308,6 +310,17 @@ budlum-core --config config/testnet.toml \
 loopback RPC listeners. Add your peers to `bootnodes` or pass `--bootstrap`;
 a node with no peer source refuses to start. `bud_getStatus` reports the
 tip (`blockNumber`) and the finalized height (`finalizedHeight`).
+
+`bud validator init` derives the whole one-time key tree of the lane key and
+stores its leaves in `<key file>.<signer>.<row>.<window>.<era start>.leaves`,
+32 bytes a leaf; the node reads them at every start. Copy these files with
+the key file when it moves to another machine. They hold public data only: a
+backup may leave them out, and a node that finds none, or a damaged one,
+derives the tree again on every core before it joins the network and stores
+it. That takes minutes for a testnet key, so do it before the machine takes
+over, not while the validator is offline. `bud validator handover` stores the
+tree of the next era the same way; the files of an era that ended may be
+deleted.
 
 ## 6. Join a running testnet
 

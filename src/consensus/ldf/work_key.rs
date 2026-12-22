@@ -9,7 +9,8 @@
 //! `2 * (slot - era_start) + role`. The key file keeps a crash-safe record of
 //! the highest leaf it signed (its `next_leaf` line), written by a crash-safe
 //! replace of the whole file before every signature, so a restart never signs
-//! with a leaf it already spent and waits for the next slot.
+//! with a leaf it already spent and waits for the next slot. The leaves of
+//! the tree are public and stored beside the file ([`super::leaf_rows`]).
 //! One process signs with a key file at a time ([`load_for_signing`]).
 
 use std::path::{Path, PathBuf};
@@ -17,6 +18,7 @@ use std::path::{Path, PathBuf};
 use budlum_budl::lms::LmsHeight;
 
 use super::lanes::WorkHcleChain;
+use super::leaf_rows::LeafRowCache;
 use super::sig::LaneSigner;
 use crate::core::hash::hash_fields_bytes;
 
@@ -313,13 +315,13 @@ fn load_text(text: &str, password: Option<&str>, path: &Path) -> Result<WorkLane
         // The leaf of each signature follows from its slot; the record only
         // says which leaves are spent, so a restored node never signs one of
         // them again and waits for the next slot.
-        signer: LaneSigner::lms_in_era(
+        signer: LeafRowCache::beside(path).lms(
             height,
-            seed,
+            &seed,
             lms_identifier(&seed),
             era_start,
             next_leaf.checked_sub(1),
-        ),
+        )?,
         hcle: WorkHcleChain::new(member, hcle_seed(&seed), hcle_chain_length(height)),
         counter_path,
         lock: None,

@@ -274,6 +274,9 @@ pub struct ValidatorKeys {
     /// tree is derived from it on start; the seed is wiped on drop.
     pub lane_seed: Option<Zeroizing<[u8; 32]>>,
     pub bls_key: Option<BlsKeypair>,
+    /// Where the leaves of the lane A trees are kept: beside the key file the
+    /// set came from, nowhere for a set without one.
+    lane_rows: crate::consensus::ldf::leaf_rows::LeafRowCache,
 }
 
 /// Bytes of the lane seed block in a validator key file.
@@ -364,8 +367,27 @@ impl ValidatorKeys {
             sig_key,
             lane_seed: Some(seed),
             bls_key,
+            lane_rows: crate::consensus::ldf::leaf_rows::LeafRowCache::default(),
         })
     }
+
+    /// These keys, with the leaves of their lane A trees kept beside
+    /// `key_file`: the file they are about to be saved to, so that the first
+    /// start of a node reads the tree its key was made from.
+    #[must_use]
+    pub fn with_lane_rows_beside(mut self, key_file: &Path) -> Self {
+        self.lane_rows = crate::consensus::ldf::leaf_rows::LeafRowCache::beside(key_file);
+        self
+    }
+
+    /// These keys for a node that already runs: a lane A tree it has to derive
+    /// takes one core.
+    #[must_use]
+    pub(crate) fn deriving_on_one_core(mut self) -> Self {
+        self.lane_rows = self.lane_rows.on_one_core();
+        self
+    }
+
     /// The validator's account address, derived from its signing key.
     #[must_use]
     pub fn address(&self) -> crate::core::address::Address {
@@ -384,17 +406,7 @@ impl ValidatorKeys {
         &self,
         chain_id: u64,
     ) -> Result<crate::consensus::ldf::sig::LaneSigner, CryptoError> {
-        use crate::consensus::ldf::params::LdfParams;
-        let seed = self
-            .lane_seed
-            .as_ref()
-            .ok_or_else(|| CryptoError::InvalidKey("the key set holds no lane seed".into()))?;
-        crate::consensus::ldf::sig::LaneSigner::lane_a(
-            LdfParams::lane_a_row(chain_id),
-            **seed,
-            LdfParams::for_chain(chain_id).lane_a_window(),
-        )
-        .map_err(CryptoError::InvalidKey)
+        self.lane_signer_in_era(chain_id, 0, None)
     }
 
     /// The lane A signer of this key set for the era starting at chain
@@ -417,14 +429,15 @@ impl ValidatorKeys {
             .lane_seed
             .as_ref()
             .ok_or_else(|| CryptoError::InvalidKey("the key set holds no lane seed".into()))?;
-        crate::consensus::ldf::sig::LaneSigner::lane_a_from_chain(
-            LdfParams::lane_a_row(chain_id),
-            **seed,
-            LdfParams::for_chain(chain_id).lane_a_window(),
-            era_start,
-            spent_through,
-        )
-        .map_err(CryptoError::InvalidKey)
+        self.lane_rows
+            .lane_a(
+                LdfParams::lane_a_row(chain_id),
+                seed,
+                LdfParams::for_chain(chain_id).lane_a_window(),
+                era_start,
+                spent_through,
+            )
+            .map_err(CryptoError::InvalidKey)
     }
 
     /// The lane A signer of `key`, the key the active lane A set holds for
@@ -441,29 +454,13 @@ impl ValidatorKeys {
         key: &crate::consensus::ldf::sig::LaneKey,
         spent_through: Option<u32>,
     ) -> Result<crate::consensus::ldf::sig::LaneSigner, CryptoError> {
-        use crate::consensus::ldf::sig::{LaneKey, LaneSigner};
-        let LaneKey::Budl {
-            row,
-            window,
-            era_start,
-            ..
-        } = key
-        else {
-            return Err(CryptoError::InvalidKey("not a lane A key".into()));
-        };
         let seed = self
             .lane_seed
             .as_ref()
             .ok_or_else(|| CryptoError::InvalidKey("the key set holds no lane seed".into()))?;
-        let signer =
-            LaneSigner::lane_a_from_chain(*row, **seed, *window, *era_start, spent_through)
-                .map_err(CryptoError::InvalidKey)?;
-        if signer.key() != *key {
-            return Err(CryptoError::InvalidKey(
-                "the lane seed does not derive the registered lane A key".into(),
-            ));
-        }
-        Ok(signer)
+        self.lane_rows
+            .signer(key, seed, spent_through)
+            .map_err(CryptoError::InvalidKey)
     }
 
     /// The canonical lane A key of these keys on `chain_id`, or `None` for
@@ -604,11 +601,13 @@ impl ValidatorKeys {
         let bytes = Zeroizing::new(
             std::fs::read(path.as_ref()).map_err(|e| CryptoError::Io(e.to_string()))?,
         );
-        if super::key_file::is_sealed(&bytes) {
+        let keys = if super::key_file::is_sealed(&bytes) {
             let password = super::key_file::node_key_password().map_err(CryptoError::InvalidKey)?;
-            return Self::load_sealed_bytes(&bytes, &password);
-        }
-        Self::from_key_bytes(&bytes)
+            Self::load_sealed_bytes(&bytes, &password)?
+        } else {
+            Self::from_key_bytes(&bytes)?
+        };
+        Ok(keys.with_lane_rows_beside(path.as_ref()))
     }
 
     /// Open the sealed key file bytes `bytes` with `password`.
@@ -663,6 +662,7 @@ impl ValidatorKeys {
             sig_key,
             lane_seed,
             bls_key,
+            lane_rows: crate::consensus::ldf::leaf_rows::LeafRowCache::default(),
         })
     }
 

@@ -151,8 +151,8 @@ impl LaneAWant {
 }
 
 /// One expensive derivation run on its own thread, so the caller never
-/// waits for it. A production lane A tree is `2^16` one-time keys: about
-/// 20 seconds of hashing on one core, and far longer on a loaded host. Run
+/// waits for it. A production lane A tree whose leaves are not stored yet is
+/// minutes of hashing on one core, and far longer on a loaded host. Run
 /// where the node's event loop holds the chain, that stalled every task of
 /// the node, the network included, for that long: in the testnet rehearsal
 /// every validator froze for 90 seconds at its first checkpoint, missed
@@ -345,9 +345,10 @@ impl PoSEngine {
     }
 
     /// Sign for lane A with `signer`, derived from these validator keys
-    /// before the node starts: a production-row tree takes seconds to
-    /// derive, and the node should not meet that cost at its first
-    /// checkpoint. [`ValidatorKeys::lane_signer`] derives it.
+    /// before the node starts: a production-row tree takes minutes to
+    /// derive when its leaves are not stored beside the key file, and the
+    /// node should not meet that cost at its first checkpoint.
+    /// [`ValidatorKeys::lane_signer`] gives it.
     #[must_use]
     pub fn with_lane_a_signer(self, signer: crate::consensus::ldf::sig::LaneSigner) -> Self {
         if let Ok(mut slot) = self.lane_a.lock() {
@@ -372,7 +373,7 @@ impl PoSEngine {
         if want.row() == crate::consensus::ldf::sig::BudlRow::TestFast {
             return want.build(keys);
         }
-        let keys = keys.clone();
+        let keys = keys.clone().deriving_on_one_core();
         let job = want.clone();
         deriving
             .lock()

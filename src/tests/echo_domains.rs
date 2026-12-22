@@ -4,6 +4,7 @@
 
 use crate::chain::genesis::{testnet_genesis, GenesisConfig};
 use crate::chain::genesis_ceremony::fixtures::{self, seat_echo_domains};
+use crate::consensus::ldf::leaf_rows::LeafRowCache;
 use crate::consensus::ldf::sig::BudlRow;
 use crate::consensus::universal_finality::co_finality::FinalityGrade;
 use crate::core::account::AccountState;
@@ -16,8 +17,7 @@ use crate::domain::producer::{
     sign_poa_shares, PowBlockContent, PowChainSpec, QuorumBlockSpec,
 };
 use crate::domain::quorum_keys::{
-    bft_members, generate_bft, generate_poa, poa_authority_keys, DomainQuorumRecord, LeafRowCache,
-    QuorumKeys,
+    bft_members, generate_bft, generate_poa, poa_authority_keys, DomainQuorumRecord, QuorumKeys,
 };
 use crate::domain::types::{ConsensusDomain, HubEcho};
 use crate::domain::VerifiedDomainCommitment;

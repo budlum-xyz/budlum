@@ -43,6 +43,7 @@ pub mod deep_lock;
 pub mod echo;
 pub mod lane_tx;
 pub mod lanes;
+pub mod leaf_rows;
 pub mod leak;
 pub mod lock;
 pub mod params;
