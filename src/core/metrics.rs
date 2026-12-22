@@ -280,7 +280,7 @@ pub struct Metrics {
     pub pollen_purchase_rows: IntGauge,
     /// Stored objects bound to Pollen paywalls.
     pub pollen_protected_content_rows: IntGauge,
-    /// Budlumxyz app records retained in account state.
+    /// App registry records retained in account state.
     pub budlumxyz_app_rows: IntGauge,
     /// DID identity records retained in account state.
     pub identity_record_rows: IntGauge,

@@ -719,7 +719,7 @@ pub struct StateSnapshotV2 {
     #[serde(default)]
     pub invalid_votes: Option<crate::registry::InvalidVoteTracker>,
 
-    // --- BNS/NFT/budlumxyz/Marketplace persistence
+    // --- BNS/NFT/app registry/Marketplace persistence
     // BNS registry was previously NOT round-tripped, so names were lost on restart from snapshot.
     // Now persisted with #[serde(default)] for backwards compatibility (old snapshots -> empty).
     #[serde(default)]

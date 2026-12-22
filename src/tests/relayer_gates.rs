@@ -1,5 +1,5 @@
 // (Q-A 2026-07-16) chain relayer proof
-// Cryptographic verification, the M5 budlumxyz anti-sybil fee and the M4 BNS fee
+// Cryptographic verification, the app registry anti-sybil fee and the M4 BNS fee
 // regression.
 //
 // This file encodes the end of the era in which "an emptiness check is enough":
