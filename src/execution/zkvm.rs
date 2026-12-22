@@ -543,6 +543,7 @@ fn build_public_inputs_for_chain(
         sender: vm.context.sender,
         nonce: vm.context.nonce,
         block_height: vm.context.block_height,
+        memory_words: vm.memory_words(),
         gas_limit: vm.gas_limit,
         gas_used: receipt.gas_used,
         exit_code: receipt.exit_code,

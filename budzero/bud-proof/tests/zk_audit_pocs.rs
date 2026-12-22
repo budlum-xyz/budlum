@@ -68,6 +68,7 @@ fn run_seeded(program: &[u64], seeds: &[(usize, u64)]) -> (Vm, ExecutionPublicIn
         sender: 0,
         nonce: 0,
         block_height: 0,
+        memory_words: vm.memory_words(),
         gas_limit: vm.gas_limit,
         gas_used: receipt.gas_used,
         exit_code: receipt.exit_code,
@@ -327,13 +328,65 @@ fn writes_digest(writes: &[(u64, u64)]) -> [u8; 32] {
     d
 }
 
-/// POC-6. A prover can stop any execution at any step, call it a fault
-/// (`exit_code = 1`) and choose `gas_used` freely.
+/// Public inputs of whatever `vm` did with `program`, success or fault.
+fn inputs_of(
+    vm: &Vm,
+    receipt: &bud_vm::ExecutionReceipt,
+    program: &[u64],
+) -> ExecutionPublicInputs {
+    let initial_state_root = bud_proof::initial_state_root_of(
+        bud_proof::memory_image_commitment_of_reads(&bud_proof::initial_memory_reads(&vm.trace)),
+        bud_proof::register_image_commitment_of_reads(&bud_proof::initial_register_reads(
+            &vm.trace,
+        )),
+    );
+    ExecutionPublicInputs {
+        chain_id: 45261,
+        program_hash: program_hash(program),
+        initial_state_root,
+        final_state_root: receipt.state_writes_digest,
+        sender: 0,
+        nonce: 0,
+        block_height: 0,
+        memory_words: vm.memory_words(),
+        gas_limit: vm.gas_limit,
+        gas_used: receipt.gas_used,
+        exit_code: receipt.exit_code,
+        trace_len: receipt.trace_len,
+        event_digest: bud_proof::event_digest_from_events(&receipt.events),
+        state_writes_digest: receipt.state_writes_digest,
+    }
+}
+
+/// Prove and verify a forged trace through the lower-level prover, as a
+/// malicious prover would. `Err` means the forgery was refused somewhere.
+fn forged_verdict(
+    trace: &[bud_vm::Step],
+    program: &[u64],
+    pi: &ExecutionPublicInputs,
+    claimed_padding_gas: Option<u64>,
+) -> Result<(), String> {
+    let (mut m, trace_len) = trace_matrix(trace, program, pi).map_err(|e| format!("{e:?}"))?;
+    if let Some(gas) = claimed_padding_gas {
+        let w = m.width();
+        for r in trace.len()..m.height() {
+            m.values[r * w + bud_proof::plonky3_air::COL_GAS_USED] = Goldilocks::from_u64(gas);
+        }
+    }
+    let env = bud_proof::plonky3_prover::prove_matrix_envelope(m, trace_len, pi, program)
+        .map_err(|e| format!("{e:?}"))?;
+    Prover::verify(&env, pi, program).map_err(|e| format!("{e:?}"))
+}
+
+/// POC-6, inverted. A fault is proven, not claimed.
 ///
-/// The program below never fails. The forged proof says it failed after the
-/// first storage write and burned 54_321 gas. The production verifier accepts.
+/// The program below never fails. The original attack cut it after the first
+/// storage write, appended a fault row and chose the gas. The fault row now
+/// fetches its instruction from the program table and has to satisfy one of
+/// the fault conditions; the instruction at pc 2 is a `Load` immediate, which
+/// cannot fault, so no kind is accepted, and the gas after the row is bound.
 #[test]
-fn poc6_forged_failure_with_partial_writes_and_free_gas() {
+fn fault_halt_requires_a_real_fault() {
     let program = vec![
         inst(Opcode::Load, 1, 0, 0, 7),
         inst(Opcode::SWrite, 0, 1, 0, 0),
@@ -344,57 +397,204 @@ fn poc6_forged_failure_with_partial_writes_and_free_gas() {
     let mut vm = Vm::new(8192);
     let honest = vm.run_receipt(&program);
     assert!(honest.success && honest.exit_code == 0);
+    let real_gas: u64 = vm.trace[..2]
+        .iter()
+        .map(|s| Vm::gas_cost(s.instruction.opcode))
+        .sum();
 
-    // keep the first two steps, then a fault Halt at pc 2 (the ROM word there is Load)
-    let mut trace: Vec<bud_vm::Step> = vm.trace[..2].to_vec();
-    let mut fault = trace[1].clone();
-    fault.pc = 2;
-    fault.next_pc = 2;
-    fault.instruction = Instruction {
+    let partial = writes_digest(&[(0, 7)]);
+    let kinds = [
+        bud_vm::FaultKind::OutOfGas,
+        bud_vm::FaultKind::AssertionFailed,
+        bud_vm::FaultKind::StackOverflow,
+        bud_vm::FaultKind::StackUnderflow,
+        bud_vm::FaultKind::MemoryMisaligned,
+        bud_vm::FaultKind::MemoryHigh,
+        bud_vm::FaultKind::MemoryOutOfBounds,
+    ];
+    let halt = Instruction {
         opcode: Opcode::Halt,
         rd: 0,
         rs1: 0,
         rs2: 0,
         imm: 0,
     };
-    fault.src1_idx = 0;
-    fault.src2_idx = 0;
-    fault.dst_idx = 0;
-    fault.src1_val = 0;
-    fault.src2_val = 0;
-    fault.dst_val = 0;
-    fault.memory_addr = None;
-    fault.memory_val = None;
-    fault.is_memory_write = false;
-    trace.push(fault);
+    let real = Instruction::decode_any(program[2]).expect("decode");
+    for kind in kinds {
+        // once with the instruction the program holds at pc 2, once with the
+        // bare Halt the original attack wrote there
+        for claimed_inst in [real, halt] {
+            for claimed_gas in [real_gas, 54_321u64] {
+                let mut trace: Vec<bud_vm::Step> = vm.trace[..2].to_vec();
+                let mut fault = trace[1].clone();
+                fault.pc = 2;
+                fault.next_pc = 2;
+                fault.instruction = claimed_inst;
+                fault.src1_idx = claimed_inst.rs1;
+                fault.src2_idx = claimed_inst.rs2;
+                fault.dst_idx = claimed_inst.rd;
+                fault.src1_val = 0;
+                fault.src2_val = 0;
+                fault.dst_val = 0;
+                fault.memory_addr = None;
+                fault.memory_val = None;
+                fault.is_memory_write = false;
+                fault.fault = Some(kind);
+                trace.push(fault);
 
-    let claimed_gas = 54_321u64;
-    let partial = writes_digest(&[(0, 7)]);
-    let pi = ExecutionPublicInputs {
-        chain_id: 45261,
-        program_hash: program_hash(&program),
-        initial_state_root: [0u8; 32],
-        final_state_root: partial,
-        sender: 0,
-        nonce: 0,
-        block_height: 0,
-        gas_limit: vm.gas_limit,
-        gas_used: claimed_gas,
-        exit_code: 1,
-        trace_len: trace.len() as u64,
-        event_digest: [0u8; 32],
-        state_writes_digest: partial,
-    };
-    let (mut m, trace_len) = trace_matrix(&trace, &program, &pi).expect("matrix");
-    let w = m.width();
-    let fault_row = trace.len() - 1;
-    for r in (fault_row + 1)..m.height() {
-        m.values[r * w + bud_proof::plonky3_air::COL_GAS_USED] = Goldilocks::from_u64(claimed_gas);
+                let pi = ExecutionPublicInputs {
+                    chain_id: 45261,
+                    program_hash: program_hash(&program),
+                    initial_state_root: [0u8; 32],
+                    final_state_root: partial,
+                    sender: 0,
+                    nonce: 0,
+                    block_height: 0,
+                    memory_words: vm.memory_words(),
+                    gas_limit: vm.gas_limit,
+                    gas_used: claimed_gas,
+                    exit_code: 1,
+                    trace_len: trace.len() as u64,
+                    event_digest: [0u8; 32],
+                    state_writes_digest: partial,
+                };
+                let verdict = forged_verdict(&trace, &program, &pi, Some(claimed_gas));
+                assert!(
+                    verdict.is_err(),
+                    "a run that never fails verified as {kind:?} at pc 2 \
+                     (instruction {claimed_inst:?}, gas {claimed_gas})"
+                );
+            }
+        }
     }
-    let env = bud_proof::plonky3_prover::prove_matrix_envelope(m, trace_len, &pi, &program)
-        .expect("prove");
-    Prover::verify(&env, &pi, &program)
-        .expect("a run that never fails verifies as a fault with chosen gas");
+}
+
+/// Runs `program`, expects the fault `kind`, proves it and verifies the proof.
+fn assert_fault_is_provable(mut vm: Vm, program: &[u64], kind: bud_vm::FaultKind) {
+    let receipt = vm.run_receipt(program);
+    assert!(!receipt.success);
+    assert_eq!(receipt.exit_code, 1);
+    assert_eq!(vm.trace.last().and_then(|s| s.fault), Some(kind));
+    let pi = inputs_of(&vm, &receipt, program);
+    let envelope = Prover::prove(&vm.trace, &pi, program).expect("a real fault proves");
+    Prover::verify(&envelope, &pi, program).expect("a real fault verifies");
+
+    // the same trace does not verify as a clean exit
+    let clean = ExecutionPublicInputs {
+        exit_code: 0,
+        ..pi.clone()
+    };
+    assert!(forged_verdict(&vm.trace, program, &clean, None).is_err());
+}
+
+#[test]
+fn out_of_gas_fault_is_proven() {
+    let program = vec![
+        inst(Opcode::Load, 1, 0, 0, 5),
+        inst(Opcode::Add, 2, 1, 1, 0),
+        inst(Opcode::Add, 3, 2, 2, 0),
+        inst(Opcode::Add, 4, 3, 3, 0),
+        inst(Opcode::Halt, 0, 0, 0, 0),
+    ];
+    assert_fault_is_provable(
+        Vm::with_gas_limit(8192, 2),
+        &program,
+        bud_vm::FaultKind::OutOfGas,
+    );
+}
+
+#[test]
+fn failed_assert_fault_is_proven() {
+    let program = vec![
+        inst(Opcode::Load, 1, 0, 0, 0),
+        inst(Opcode::Assert, 0, 1, 0, 0),
+        inst(Opcode::Halt, 0, 0, 0, 0),
+    ];
+    assert_fault_is_provable(Vm::new(8192), &program, bud_vm::FaultKind::AssertionFailed);
+}
+
+#[test]
+fn stack_underflow_fault_is_proven() {
+    let program = vec![
+        inst(Opcode::Load, 1, 0, 0, 3),
+        inst(Opcode::Pop, 2, 0, 0, 0),
+        inst(Opcode::Halt, 0, 0, 0, 0),
+    ];
+    assert_fault_is_provable(Vm::new(8192), &program, bud_vm::FaultKind::StackUnderflow);
+}
+
+#[test]
+fn stack_overflow_fault_is_proven() {
+    // push forever: the push that would be entry 1025 faults
+    let program = vec![
+        inst(Opcode::Load, 1, 0, 0, 9),
+        inst(Opcode::Push, 0, 1, 0, 0),
+        inst(Opcode::Jmp, 0, 0, 0, -1),
+        inst(Opcode::Halt, 0, 0, 0, 0),
+    ];
+    assert_fault_is_provable(Vm::new(8192), &program, bud_vm::FaultKind::StackOverflow);
+}
+
+#[test]
+fn misaligned_store_fault_is_proven() {
+    let program = vec![
+        inst(Opcode::Load, 1, 0, 0, 2049),
+        inst(Opcode::Load, 2, 0, 0, 0xAB),
+        inst(Opcode::Store, 0, 1, 2, 0),
+        inst(Opcode::Halt, 0, 0, 0, 0),
+    ];
+    assert_fault_is_provable(Vm::new(8192), &program, bud_vm::FaultKind::MemoryMisaligned);
+}
+
+#[test]
+fn high_address_load_fault_is_proven() {
+    // r3 = 3 * 0x7FFF_FFF8 = 0x1_7FFF_FFE8: aligned and above 2^32
+    let program = vec![
+        inst(Opcode::Load, 1, 0, 0, 0x7FFF_FFF8),
+        inst(Opcode::Add, 2, 1, 1, 0),
+        inst(Opcode::Add, 3, 2, 1, 0),
+        inst(Opcode::Load, 4, 3, 0, 0),
+        inst(Opcode::Halt, 0, 0, 0, 0),
+    ];
+    assert_fault_is_provable(Vm::new(8192), &program, bud_vm::FaultKind::MemoryHigh);
+}
+
+#[test]
+fn out_of_bounds_store_fault_is_proven() {
+    let program = vec![
+        inst(Opcode::Load, 1, 0, 0, 8192),
+        inst(Opcode::Load, 2, 0, 0, 0xAB),
+        inst(Opcode::Store, 0, 1, 2, 0),
+        inst(Opcode::Halt, 0, 0, 0, 0),
+    ];
+    assert_fault_is_provable(
+        Vm::new(8192),
+        &program,
+        bud_vm::FaultKind::MemoryOutOfBounds,
+    );
+}
+
+/// The proof accepts no access outside the memory the statement names: a run
+/// proven against a VM of 8192 bytes does not verify for a statement that
+/// names a smaller memory than the run touched.
+#[test]
+fn memory_bound_is_part_of_the_statement() {
+    let program = vec![
+        inst(Opcode::Load, 1, 0, 0, 4096),
+        inst(Opcode::Load, 2, 0, 0, 0xAB),
+        inst(Opcode::Store, 0, 1, 2, 0),
+        inst(Opcode::Halt, 0, 0, 0, 0),
+    ];
+    let (vm, pi) = run_seeded(&program, &[]);
+    let honest = Prover::prove(&vm.trace, &pi, &program).expect("prove");
+    Prover::verify(&honest, &pi, &program).expect("verify");
+
+    let small = ExecutionPublicInputs {
+        memory_words: 512,
+        ..pi.clone()
+    };
+    assert!(Prover::verify(&honest, &small, &program).is_err());
+    assert!(forged_verdict(&vm.trace, &program, &small, None).is_err());
 }
 
 /// POC-7, inverted. The VM and the AIR agree on memory: both are word aligned.

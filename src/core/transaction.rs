@@ -8176,6 +8176,7 @@ mod v29_signing_tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: 1 << 29,
             gas_limit: 1_000,
             gas_used: 500,
             exit_code: 0,

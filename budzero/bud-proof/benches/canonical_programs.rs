@@ -242,6 +242,7 @@ fn run_one_with_seed(name: &str, program: &[u64], samples: u32, seed: impl Fn(&m
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: receipt.exit_code,

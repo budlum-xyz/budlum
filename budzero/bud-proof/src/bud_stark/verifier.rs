@@ -21,11 +21,11 @@ use crate::bud_stark::{
 pub use p3_air::symbolic::AirLayout;
 
 /// Canonical BudAir main trace width pinned against silent circuit narrowing.
-const CANONICAL_BUD_AIR_TRACE_WIDTH: usize = 1073;
+const CANONICAL_BUD_AIR_TRACE_WIDTH: usize = 1221;
 /// Canonical BudAir preprocessed trace width.
-const CANONICAL_BUD_AIR_PREPROCESSED_WIDTH: usize = 8;
+const CANONICAL_BUD_AIR_PREPROCESSED_WIDTH: usize = 9;
 /// Canonical BudAir public-input slot count (`ExecutionPublicInputs`).
-const CANONICAL_BUD_AIR_PUBLIC_VALUES: usize = 56;
+const CANONICAL_BUD_AIR_PUBLIC_VALUES: usize = 58;
 /// Minimum FRI blowup log factor required for BudAir 128-bit PQ soundness.
 const CANONICAL_BUD_AIR_MIN_LOG_BLOWUP: usize = 3;
 /// Minimum FRI query count required alongside `log_blowup = 3`.

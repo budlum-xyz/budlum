@@ -997,6 +997,7 @@ mod tests {
             sender: sender_word,
             nonce: nonce_word,
             block_height: batch_number,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,

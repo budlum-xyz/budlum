@@ -127,6 +127,7 @@ fuzz_target!(|data: &[u8]| {
         sender: take_u64(data, &mut i),
         nonce: take_u64(data, &mut i),
         block_height: take_u64(data, &mut i),
+        memory_words: take_u64(data, &mut i),
         gas_limit: take_u64(data, &mut i),
         gas_used: take_u64(data, &mut i),
         exit_code: take_u64(data, &mut i),

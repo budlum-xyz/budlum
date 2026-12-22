@@ -750,6 +750,10 @@ pub struct AiExecutionPublicInputs {
     pub trace_len: u64,
     pub event_digest: [u8; 32],
     pub state_writes_digest: [u8; 32],
+    /// Size of the guest VM memory in 8-byte words; see
+    /// `bud_proof::ExecutionPublicInputs::memory_words`.
+    #[serde(default)]
+    pub memory_words: u64,
 }
 
 impl AiExecutionPublicInputs {
@@ -763,6 +767,7 @@ impl AiExecutionPublicInputs {
             sender: pi.sender,
             nonce: pi.nonce,
             block_height: pi.block_height,
+            memory_words: pi.memory_words,
             gas_limit: pi.gas_limit,
             gas_used: pi.gas_used,
             exit_code: pi.exit_code,
@@ -782,6 +787,7 @@ impl AiExecutionPublicInputs {
             sender: self.sender,
             nonce: self.nonce,
             block_height: self.block_height,
+            memory_words: self.memory_words,
             gas_limit: self.gas_limit,
             gas_used: self.gas_used,
             exit_code: self.exit_code,

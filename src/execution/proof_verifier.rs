@@ -17,7 +17,6 @@
 //!   Proofs cost more gas, preventing `DoS` via huge proofs.
 
 use bud_proof::ProverAdapter;
-use sha3::{Digest, Keccak256};
 
 /// Maximum proof size in bytes (prevents `DoS` via oversized proofs).
 pub const MAX_PROOF_BYTES: usize = 1 << 20; // 1 MB
@@ -107,98 +106,12 @@ pub struct VerifiedProof {
     pub trace_len: u64,
 }
 
-/// Envelope structure for a ZKVM proof (matches `bud-proof::ProofEnvelope`).
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct ProofEnvelope {
-    pub proof_format_version: u32,
-    pub backend: String,
-    pub p3_version: String,
-    pub fri_params_id: String,
-    pub public_inputs_hash: [u8; 32],
-    pub proof_bytes: Vec<u8>,
-    pub degree_bits: u32,
-}
-
-/// Public inputs for the execution proof.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct ExecutionPublicInputs {
-    pub chain_id: u64,
-    pub program_hash: [u8; 32],
-    pub initial_state_root: [u8; 32],
-    pub final_state_root: [u8; 32],
-    pub sender: u64,
-    pub nonce: u64,
-    pub block_height: u64,
-    pub gas_limit: u64,
-    pub gas_used: u64,
-    pub exit_code: u64,
-    pub trace_len: u64,
-    pub event_digest: [u8; 32],
-    pub state_writes_digest: [u8; 32],
-}
-
-impl ExecutionPublicInputs {
-    /// Canonical serialization for hashing.
-    #[must_use]
-    pub fn to_canonical_bytes(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(176);
-        bytes.extend_from_slice(&self.chain_id.to_le_bytes());
-        bytes.extend_from_slice(&self.program_hash);
-        bytes.extend_from_slice(&self.initial_state_root);
-        bytes.extend_from_slice(&self.final_state_root);
-        bytes.extend_from_slice(&self.sender.to_le_bytes());
-        bytes.extend_from_slice(&self.nonce.to_le_bytes());
-        bytes.extend_from_slice(&self.block_height.to_le_bytes());
-        bytes.extend_from_slice(&self.gas_limit.to_le_bytes());
-        bytes.extend_from_slice(&self.gas_used.to_le_bytes());
-        bytes.extend_from_slice(&self.exit_code.to_le_bytes());
-        bytes.extend_from_slice(&self.trace_len.to_le_bytes());
-        bytes.extend_from_slice(&self.event_digest);
-        bytes.extend_from_slice(&self.state_writes_digest);
-        bytes
-    }
-
-    /// Keccak-256 hash of canonical bytes, aligned with `bud_proof`.
-    #[must_use]
-    pub fn hash(&self) -> [u8; 32] {
-        let bytes = self.to_canonical_bytes();
-        let mut hasher = Keccak256::new();
-        hasher.update(&bytes);
-        hasher.finalize().into()
-    }
-
-    fn to_bud_proof(&self) -> bud_proof::ExecutionPublicInputs {
-        bud_proof::ExecutionPublicInputs {
-            chain_id: self.chain_id,
-            program_hash: self.program_hash,
-            initial_state_root: self.initial_state_root,
-            final_state_root: self.final_state_root,
-            sender: self.sender,
-            nonce: self.nonce,
-            block_height: self.block_height,
-            gas_limit: self.gas_limit,
-            gas_used: self.gas_used,
-            exit_code: self.exit_code,
-            trace_len: self.trace_len,
-            event_digest: self.event_digest,
-            state_writes_digest: self.state_writes_digest,
-        }
-    }
-}
-
-impl ProofEnvelope {
-    fn to_bud_proof(&self) -> bud_proof::ProofEnvelope {
-        bud_proof::ProofEnvelope {
-            proof_format_version: self.proof_format_version,
-            backend: self.backend.clone(),
-            p3_version: self.p3_version.clone(),
-            fri_params_id: self.fri_params_id.clone(),
-            public_inputs_hash: self.public_inputs_hash,
-            proof_bytes: self.proof_bytes.clone(),
-            degree_bits: self.degree_bits,
-        }
-    }
-}
+/// The proof envelope and the public inputs of an execution proof.
+///
+/// These are the library's own types. The chain used to keep a second copy of
+/// both structs and convert between them; a field added to one and not the
+/// other would have changed what the hash commits to on only one side.
+pub use bud_proof::{ExecutionPublicInputs, ProofEnvelope};
 
 /// The proof verifier - stateless, deterministic.
 pub struct ProofVerifier;
@@ -266,9 +179,7 @@ impl ProofVerifier {
         }
 
         // 6. Backend-specific STARK verification through `bud_proof`.
-        let converted_envelope = envelope.to_bud_proof();
-        let converted_inputs = expected_inputs.to_bud_proof();
-        bud_proof::DefaultAdapter::verify(&converted_envelope, &converted_inputs, program)
+        bud_proof::DefaultAdapter::verify(envelope, expected_inputs, program)
             .map_err(|e| ProofVerifyError::InvalidProof(format!("{e:?}")))?;
 
         Ok(VerifiedProof {
@@ -349,6 +260,7 @@ mod tests {
             sender: 100,
             nonce: 1,
             block_height: 50,
+            memory_words: 1 << 29,
             gas_limit: 1_000_000,
             gas_used: 50_000,
             exit_code: 0,
@@ -422,6 +334,7 @@ mod tests {
                 sender: inputs.sender,
                 nonce: inputs.nonce,
                 block_height: inputs.block_height,
+                memory_words: inputs.memory_words,
                 gas_limit: inputs.gas_limit,
                 gas_used: inputs.gas_used,
                 exit_code: inputs.exit_code,

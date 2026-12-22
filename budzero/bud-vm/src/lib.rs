@@ -25,6 +25,68 @@ pub enum VmError {
     MisalignedAccess,
 }
 
+/// Why an execution stopped with a non-zero exit code, as the proof sees it.
+///
+/// A fault is part of the statement: the AIR accepts `exit_code = 1` only on
+/// a row that fetches the faulting instruction from the program table and
+/// satisfies the condition of one of the provable kinds below. A run that
+/// stopped for any other reason is [`FaultKind::Unprovable`]: the receipt
+/// still reports the failure, but no proof of it can be produced.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum FaultKind {
+    /// `gas_used + cost(instruction) > gas_limit`.
+    OutOfGas,
+    /// `Assert` on a zero operand.
+    AssertionFailed,
+    /// `Push` or `Call` with [`STACK_LIMIT`] entries on the stack.
+    StackOverflow,
+    /// `Pop` or `Ret` on an empty stack.
+    StackUnderflow,
+    /// `Load` or `Store` at an address that is not a multiple of eight.
+    MemoryMisaligned,
+    /// `Load` or `Store` at an address of `2^32` or more.
+    MemoryHigh,
+    /// `Load` or `Store` at an address below `2^32` whose word does not fit
+    /// in memory.
+    MemoryOutOfBounds,
+    /// Any other stop: an invalid pc or opcode, a host step cap, a refused
+    /// storage access, a memory word that is not a canonical field element.
+    Unprovable,
+}
+
+impl FaultKind {
+    /// Position of the kind's flag among the fault columns of the AIR, or
+    /// `None` for [`FaultKind::Unprovable`].
+    pub fn column(self) -> Option<usize> {
+        match self {
+            Self::OutOfGas => Some(0),
+            Self::AssertionFailed => Some(1),
+            Self::StackOverflow => Some(2),
+            Self::StackUnderflow => Some(3),
+            Self::MemoryMisaligned => Some(4),
+            Self::MemoryHigh => Some(5),
+            Self::MemoryOutOfBounds => Some(6),
+            Self::Unprovable => None,
+        }
+    }
+}
+
+/// Number of provable fault kinds, the width of the fault flag block.
+pub const FAULT_KINDS: usize = 7;
+
+/// Most entries the call and data stack holds.
+pub const STACK_LIMIT: usize = 1024;
+
+/// The memory address `base + imm` as the AIR computes it: in the field.
+///
+/// The proof adds the register value and the immediate as Goldilocks
+/// elements, so the VM does the same. An integer sum would disagree with the
+/// proof whenever it leaves `[0, P)`.
+pub fn field_address(base: u64, imm: i32) -> u64 {
+    let p = i128::from(GOLDILOCKS_P);
+    (i128::from(base) % p + i128::from(imm)).rem_euclid(p) as u64
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecutionReceipt {
     pub success: bool,
@@ -167,6 +229,11 @@ pub struct Step {
     pub inference_output_commitment: Option<u64>,
     pub inference_proof_round: Option<u8>,
     pub inference_is_expand: bool,
+    /// Set on the terminal step of a run that stopped with a non-zero exit
+    /// code. The step then carries the faulting instruction and the operand
+    /// values it read, not a synthetic `Halt`, so the proof can show which
+    /// instruction failed and why.
+    pub fault: Option<FaultKind>,
 }
 
 pub fn field_inverse_goldilocks(val: u64) -> u64 {
@@ -650,7 +717,7 @@ impl Vm {
                 (0, target)
             }
             Opcode::Call => {
-                if self.stack.len() >= 1024 {
+                if self.stack.len() >= STACK_LIMIT {
                     self.halted = true;
                     self.error = Some(VmError::StackOverflow);
                     return Err(VmError::StackOverflow);
@@ -673,7 +740,7 @@ impl Vm {
                 (target as u64, target)
             }
             Opcode::Push => {
-                if self.stack.len() >= 1024 {
+                if self.stack.len() >= STACK_LIMIT {
                     self.halted = true;
                     self.error = Some(VmError::StackOverflow);
                     return Err(VmError::StackOverflow);
@@ -959,6 +1026,7 @@ impl Vm {
             inference_output_commitment,
             inference_proof_round: None,
             inference_is_expand: false,
+            fault: None,
         });
 
         // A `VerifyMerkle` is followed by one expansion row per word of its path
@@ -1014,6 +1082,7 @@ impl Vm {
                         inference_output_commitment: None,
                         inference_proof_round: None,
                         inference_is_expand: false,
+                        fault: None,
                     });
                 }
             }
@@ -1052,59 +1121,61 @@ impl Vm {
             }
         }
 
-        // (security audit) when the program terminates with an
-        // Error (OutOfGas, StackUnderflow, InvalidMemoryAccess, ...),
-        // `Vm::step` returns before pushing the failing step to `self.trace`.
-        // We still need a terminal row in the trace so that the AIR's
-        // `cpu_active` transition lands on a Halt row, matching
-        // Termination constraint. Synthesize a synthetic Halt step here.
-        // The synthetic step is byte-identical to a real Halt (pc = current
-        // Pc, dst_val = 0, all other fields zeroed / derived from the VM
-        // State) and is *only* appended when the program ended on an error
-        // (i.e. there is no real Halt in the trace yet).
-        if error.is_some() {
-            let last_is_halt = self
-                .trace
-                .last()
-                .map(|s| matches!(s.instruction.opcode, Opcode::Halt))
-                .unwrap_or(false);
-            if !last_is_halt {
-                let cur_pc = self.pc;
-                let inst = Instruction {
+        // A run that ends on an error still needs a terminal row: the failing
+        // step returned before it was recorded. The terminal step carries the
+        // faulting instruction and the operands it read, with `fault` set to
+        // the kind the proof has to show. The AIR treats the row as a Halt
+        // whose exit code is one, fetches the instruction from the program
+        // table and checks the fault condition, so a fault cannot be claimed
+        // at a step that would have run. When the stop has no provable kind
+        // (or there is no instruction to fetch) the step is a bare `Halt`
+        // marked `Unprovable` and the prover refuses the trace.
+        if let Some(err) = &error {
+            let cur_pc = self.pc;
+            let fetched = program
+                .get(cur_pc)
+                .and_then(|raw| decode_instruction(*raw, self.mainnet_mode).ok());
+            let kind = fetched
+                .as_ref()
+                .map_or(FaultKind::Unprovable, |inst| self.classify_fault(inst, err));
+            let inst = match (&fetched, kind) {
+                (Some(inst), k) if k != FaultKind::Unprovable => *inst,
+                _ => Instruction {
                     opcode: Opcode::Halt,
                     rd: 0,
                     rs1: 0,
                     rs2: 0,
                     imm: 0,
-                };
-                self.trace.push(Step {
-                    pc: cur_pc,
-                    next_pc: cur_pc,
-                    instruction: inst,
-                    src1_idx: 0,
-                    src2_idx: 0,
-                    dst_idx: 0,
-                    src1_val: 0,
-                    src2_val: 0,
-                    dst_val: 0,
-                    registers: self.registers,
-                    memory_addr: None,
-                    memory_val: None,
-                    is_memory_write: false,
-                    stack_pointer: self.stack.len(),
-                    merkle_key: None,
-                    merkle_current: None,
-                    merkle_sibling: None,
-                    merkle_word: None,
-                    merkle_round: None,
-                    merkle_is_expand: false,
-                    inference_model_commitment: None,
-                    inference_input_commitment: None,
-                    inference_output_commitment: None,
-                    inference_proof_round: None,
-                    inference_is_expand: false,
-                });
-            }
+                },
+            };
+            self.trace.push(Step {
+                pc: cur_pc,
+                next_pc: cur_pc,
+                instruction: inst,
+                src1_idx: inst.rs1,
+                src2_idx: inst.rs2,
+                dst_idx: inst.rd,
+                src1_val: self.registers[inst.rs1 as usize],
+                src2_val: self.registers[inst.rs2 as usize],
+                dst_val: 0,
+                registers: self.registers,
+                memory_addr: None,
+                memory_val: None,
+                is_memory_write: false,
+                stack_pointer: self.stack.len(),
+                merkle_key: None,
+                merkle_current: None,
+                merkle_sibling: None,
+                merkle_word: None,
+                merkle_round: None,
+                merkle_is_expand: false,
+                inference_model_commitment: None,
+                inference_input_commitment: None,
+                inference_output_commitment: None,
+                inference_proof_round: None,
+                inference_is_expand: false,
+                fault: Some(kind),
+            });
         }
 
         // HIGH CWE-345 (2026-08-17): state-write digest is a Poseidon
@@ -1137,24 +1208,67 @@ impl Vm {
         }
     }
 
-    /// True when `base + imm` is not a multiple of eight.
+    /// True when the field address `base + imm` is not a multiple of eight.
     ///
     /// Checked before the bounds, so an unaligned address is always reported
     /// as [`VmError::MisalignedAccess`] whether or not it also falls outside
     /// memory.
     fn is_misaligned(base: u64, imm: i32) -> bool {
-        (i128::from(base) + i128::from(imm)) & 7 != 0
+        field_address(base, imm) & 7 != 0
     }
 
+    /// The byte offset of the word at field address `base + imm`, or `None`
+    /// when the address is `2^32` or more or the word does not fit in the
+    /// whole words of memory.
     fn memory_word_addr(base: u64, imm: i32, memory_len: usize) -> Option<usize> {
-        let addr = i128::from(base) + i128::from(imm);
-        if addr < 0 {
+        let addr = field_address(base, imm);
+        if addr > u64::from(u32::MAX) {
             return None;
         }
-
         let addr = usize::try_from(addr).ok()?;
         let end = addr.checked_add(8)?;
-        (end <= memory_len).then_some(addr)
+        (end <= memory_len - memory_len % 8).then_some(addr)
+    }
+
+    /// Number of whole 8-byte words in memory: the `memory_words` public
+    /// input of a proof of this VM's execution.
+    pub fn memory_words(&self) -> u64 {
+        (self.memory.len() / 8) as u64
+    }
+
+    /// Classify the error a step returned as the proof sees it.
+    ///
+    /// Called with the VM in the state the failing step found (the step
+    /// wrapper restores the gas, and no failing arm changes a register, the
+    /// stack or the pc).
+    fn classify_fault(&self, inst: &Instruction, error: &VmError) -> FaultKind {
+        let is_word_access = matches!(inst.opcode, Opcode::Store)
+            || (matches!(inst.opcode, Opcode::Load) && inst.rs1 != 0);
+        match error {
+            VmError::OutOfGas => {
+                if self.gas_used.saturating_add(Self::gas_cost(inst.opcode)) > self.gas_limit {
+                    FaultKind::OutOfGas
+                } else {
+                    FaultKind::Unprovable
+                }
+            }
+            VmError::AssertionFailed => FaultKind::AssertionFailed,
+            VmError::StackOverflow => FaultKind::StackOverflow,
+            VmError::StackUnderflow => FaultKind::StackUnderflow,
+            VmError::MisalignedAccess if is_word_access => FaultKind::MemoryMisaligned,
+            VmError::InvalidMemoryAccess if is_word_access => {
+                let addr = field_address(self.registers[inst.rs1 as usize], inst.imm);
+                let whole = (self.memory.len() - self.memory.len() % 8) as u64;
+                if addr > u64::from(u32::MAX) {
+                    FaultKind::MemoryHigh
+                } else if addr.saturating_add(8) > whole {
+                    FaultKind::MemoryOutOfBounds
+                } else {
+                    FaultKind::Unprovable
+                }
+            }
+            _ => FaultKind::Unprovable,
+        }
     }
 
     pub fn gas_cost(opcode: Opcode) -> u64 {

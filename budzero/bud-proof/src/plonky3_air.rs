@@ -1,7 +1,7 @@
 use p3_air::{Air, AirBuilder, BaseAir, ExtensionBuilder, PermutationAirBuilder, WindowAccess};
 use p3_field::PrimeCharacteristicRing;
 
-pub const TRACE_WIDTH: usize = 1073;
+pub const TRACE_WIDTH: usize = 1221;
 
 /// Columns in the preprocessed (program ROM) trace: pc, raw instruction word,
 /// active flag, then the four decoded fields (opcode, rd, rs1, rs2).
@@ -23,7 +23,7 @@ pub const TRACE_WIDTH: usize = 1073;
 /// preprocessed side therefore applies the same reinterpretation the VM does,
 /// through `bud_isa::decode_any`, rather than reproducing the arithmetic here.
 /// One decoder, one answer.
-pub const PREPROCESSED_WIDTH: usize = 8;
+pub const PREPROCESSED_WIDTH: usize = 9;
 
 pub const COL_CLK: usize = 0;
 pub const COL_PC: usize = 1;
@@ -691,6 +691,50 @@ pub const COL_MEM_TOP_SAME_INV: usize = 1038;
 pub const COL_MEM_ORD_BITS_BASE: usize = 1039;
 pub const MEM_ORD_BITS: usize = 34;
 
+// Fault block. An execution that stops with `exit_code = 1` ends on a row
+// that keeps the Halt selector, fetches the faulting instruction from the
+// program table and raises exactly one of the kind flags below. Each kind has
+// a condition on the fetched instruction and the machine state; a fault can
+// only be proven where the VM faults.
+//
+// Order of the flags (`bud_vm::FaultKind::column`): out of gas, failed
+// assert, stack overflow, stack underflow, misaligned word, address at or
+// above 2^32, word outside memory.
+pub const COL_FAULT_KIND_BASE: usize = 1073;
+pub const FAULT_KINDS: usize = 7;
+pub const FAULT_OUT_OF_GAS: usize = 0;
+pub const FAULT_ASSERT: usize = 1;
+pub const FAULT_STACK_OVER: usize = 2;
+pub const FAULT_STACK_UNDER: usize = 3;
+pub const FAULT_MEM_ALIGN: usize = 4;
+pub const FAULT_MEM_HIGH: usize = 5;
+pub const FAULT_MEM_BOUND: usize = 6;
+/// Gas cost of the row's instruction, bound to the program table.
+pub const COL_INST_COST: usize = 1080;
+/// Inverse witness of the misaligned and the high-address kinds.
+pub const COL_FAULT_INV: usize = 1081;
+/// Canonical 64-bit decomposition of the faulting address `rs1 + imm`.
+pub const COL_FAULT_ADDR_BITS_BASE: usize = 1082;
+pub const FAULT_ADDR_BITS: usize = 64;
+/// Inverse witness of the canonical-form check on the faulting address.
+pub const COL_FAULT_ADDR_HI_INV: usize = 1146;
+/// 32-bit range witness shared by the out-of-gas and out-of-bounds kinds.
+pub const COL_FAULT_RANGE_BITS_BASE: usize = 1147;
+pub const FAULT_RANGE_BITS: usize = 32;
+/// 32-bit range witness of `memory_bytes - 8 - addr` on byte-addressed
+/// memory rows: every access the proof accepts lies inside memory.
+pub const COL_MEM_BOUND_BITS_BASE: usize = 1179;
+pub const MEM_BOUND_BITS: usize = 32;
+/// Bits of the stack pointer on `Push` and `Call` rows: at most
+/// `STACK_LIMIT - 1` entries before the push.
+pub const COL_STACK_PTR_BITS_BASE: usize = 1211;
+pub const STACK_PTR_BITS: usize = 10;
+
+/// Index of the first public value of `memory_words` (two 32-bit limbs).
+pub const PV_MEMORY_WORDS: usize = 56;
+/// Number of public values of the AIR.
+pub const NUM_PUBLIC_VALUES: usize = 58;
+
 /// Fold constants for [`COL_REG_INIT_ACC`].
 ///
 /// Deliberately different from the memory constants. Sharing them would let a
@@ -778,6 +822,8 @@ impl<F: p3_field::Field> BaseAir<F> for BudAir {
             values[i * PREPROCESSED_WIDTH + 5] = F::from_u64((inst >> 13) & 0x1F);
             values[i * PREPROCESSED_WIDTH + 6] = F::from_u64((inst >> 18) & 0x1F);
             values[i * PREPROCESSED_WIDTH + 7] = imm_field;
+            values[i * PREPROCESSED_WIDTH + 8] =
+                F::from_u64(decoded.map_or(0, |d| bud_vm::Vm::gas_cost(d.opcode)));
         }
         Some(p3_matrix::dense::RowMajorMatrix::new(
             values,
@@ -790,7 +836,7 @@ impl<F: p3_field::Field> BaseAir<F> for BudAir {
     }
 
     fn num_public_values(&self) -> usize {
-        56
+        NUM_PUBLIC_VALUES
     }
 }
 
@@ -964,41 +1010,55 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
         // forces the opcode to match. A new selector added without a line here
         // makes `is_cpu` sum to one while contributing nothing to the sum, and
         // `check-air-selectors-are-opcode-bound.sh` fails the build for it.
+        // Fault flags: boolean, and their sum is one exactly on an active
+        // row whose exit code is one (bound below, next to the exit code).
+        let fault_kind = |k: usize| -> AB::Expr { cur[COL_FAULT_KIND_BASE + k].into() };
+        let mut fault_here: AB::Expr = AB::Expr::ZERO;
+        for k in 0..FAULT_KINDS {
+            builder.assert_bool(fault_kind(k));
+            fault_here += fault_kind(k);
+        }
+
         let opcode_here: AB::Expr = cur[COL_OPCODE].into();
         let op = |v: u64| AB::Expr::from(AB::F::from_u64(v));
-        let selector_opcode_binding = is_halt.clone() * (opcode_here.clone() - op(0x00))
-            + is_add.clone() * (opcode_here.clone() - op(0x01))
-            + is_sub.clone() * (opcode_here.clone() - op(0x02))
-            + is_mul.clone() * (opcode_here.clone() - op(0x03))
-            + is_div.clone() * (opcode_here.clone() - op(0x04))
-            + is_inv.clone() * (opcode_here.clone() - op(0x05))
-            + is_and.clone() * (opcode_here.clone() - op(0x06))
-            + is_not.clone() * (opcode_here.clone() - op(0x09))
-            + is_eq.clone() * (opcode_here.clone() - op(0x0A))
-            + is_neq.clone() * (opcode_here.clone() - op(0x0B))
-            + is_lt.clone() * (opcode_here.clone() - op(0x0C))
-            + is_gt.clone() * (opcode_here.clone() - op(0x0D))
-            + is_lte.clone() * (opcode_here.clone() - op(0x0E))
-            + is_gte.clone() * (opcode_here.clone() - op(0x0F))
-            + is_jmp.clone() * (opcode_here.clone() - op(0x10))
-            + is_jnz.clone() * (opcode_here.clone() - op(0x11))
-            + is_call.clone() * (opcode_here.clone() - op(0x12))
-            + is_ret.clone() * (opcode_here.clone() - op(0x13))
-            + is_load.clone() * (opcode_here.clone() - op(0x14))
-            + is_store.clone() * (opcode_here.clone() - op(0x15))
-            + is_push.clone() * (opcode_here.clone() - op(0x16))
-            + is_pop.clone() * (opcode_here.clone() - op(0x17))
-            + is_assert.clone() * (opcode_here.clone() - op(0x18))
-            + is_poseidon.clone() * (opcode_here.clone() - op(0x19))
-            + is_log.clone() * (opcode_here.clone() - op(0x1A))
-            + is_sread.clone() * (opcode_here.clone() - op(0x1B))
-            + is_swrite.clone() * (opcode_here.clone() - op(0x1C))
-            + is_syscall.clone() * (opcode_here.clone() - op(0x1D))
-            + is_verify_merkle.clone() * (opcode_here.clone() - op(0x1E))
-            + is_verify_inference.clone() * (opcode_here.clone() - op(0x1F))
-            + is_privacy_commit.clone() * (opcode_here.clone() - op(0x20))
-            + is_nullifier_check.clone() * (opcode_here.clone() - op(0x21))
-            + is_sum_conservation.clone() * (opcode_here.clone() - op(0x22));
+        // A fault row keeps the Halt selector (it ends the execution) while
+        // its opcode column holds the faulting instruction, bound by the
+        // program table like any fetched row. Every other Halt row is a real
+        // `Halt` instruction.
+        let selector_opcode_binding =
+            is_halt.clone() * (one.clone() - fault_here.clone()) * (opcode_here.clone() - op(0x00))
+                + is_add.clone() * (opcode_here.clone() - op(0x01))
+                + is_sub.clone() * (opcode_here.clone() - op(0x02))
+                + is_mul.clone() * (opcode_here.clone() - op(0x03))
+                + is_div.clone() * (opcode_here.clone() - op(0x04))
+                + is_inv.clone() * (opcode_here.clone() - op(0x05))
+                + is_and.clone() * (opcode_here.clone() - op(0x06))
+                + is_not.clone() * (opcode_here.clone() - op(0x09))
+                + is_eq.clone() * (opcode_here.clone() - op(0x0A))
+                + is_neq.clone() * (opcode_here.clone() - op(0x0B))
+                + is_lt.clone() * (opcode_here.clone() - op(0x0C))
+                + is_gt.clone() * (opcode_here.clone() - op(0x0D))
+                + is_lte.clone() * (opcode_here.clone() - op(0x0E))
+                + is_gte.clone() * (opcode_here.clone() - op(0x0F))
+                + is_jmp.clone() * (opcode_here.clone() - op(0x10))
+                + is_jnz.clone() * (opcode_here.clone() - op(0x11))
+                + is_call.clone() * (opcode_here.clone() - op(0x12))
+                + is_ret.clone() * (opcode_here.clone() - op(0x13))
+                + is_load.clone() * (opcode_here.clone() - op(0x14))
+                + is_store.clone() * (opcode_here.clone() - op(0x15))
+                + is_push.clone() * (opcode_here.clone() - op(0x16))
+                + is_pop.clone() * (opcode_here.clone() - op(0x17))
+                + is_assert.clone() * (opcode_here.clone() - op(0x18))
+                + is_poseidon.clone() * (opcode_here.clone() - op(0x19))
+                + is_log.clone() * (opcode_here.clone() - op(0x1A))
+                + is_sread.clone() * (opcode_here.clone() - op(0x1B))
+                + is_swrite.clone() * (opcode_here.clone() - op(0x1C))
+                + is_syscall.clone() * (opcode_here.clone() - op(0x1D))
+                + is_verify_merkle.clone() * (opcode_here.clone() - op(0x1E))
+                + is_verify_inference.clone() * (opcode_here.clone() - op(0x1F))
+                + is_privacy_commit.clone() * (opcode_here.clone() - op(0x20))
+                + is_nullifier_check.clone() * (opcode_here.clone() - op(0x21))
+                + is_sum_conservation.clone() * (opcode_here.clone() - op(0x22));
         builder.assert_zero(selector_opcode_binding);
 
         builder
@@ -1639,10 +1699,11 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
             .assert_zero(cur[COL_GAS_USED].into());
         let cur_gas: AB::Expr = cur[COL_GAS_USED].into();
         let nxt_gas: AB::Expr = nxt[COL_GAS_USED].into();
-        let is_active_synth_halt: AB::Expr = cpu_active.clone() * cur[COL_EXIT_CODE].into();
+        // No row is exempt. A fault row is a Halt row, so it costs nothing and
+        // the gas it reports is the gas the execution had used when the
+        // faulting instruction was reached.
         builder
             .when_transition()
-            .when(one.clone() - is_active_synth_halt)
             .assert_zero(nxt_gas - cur_gas.clone() - gas_cost);
 
         let expected_gas = public_inputs[34].into()
@@ -1994,6 +2055,132 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
             .when(is_halt.clone())
             .when(cpu_active.clone())
             .assert_bool(cur[COL_EXIT_CODE]);
+
+        // (6c) A non-zero exit code is a proven fault. Exactly one kind flag
+        // is raised on the active row whose exit code is one and none
+        // anywhere else; each kind binds the instruction the row fetched from
+        // the program table and the machine state to the VM's fault rule.
+        {
+            builder
+                .assert_zero(fault_here.clone() - cpu_active.clone() * cur[COL_EXIT_CODE].into());
+            let k_gas = fault_kind(FAULT_OUT_OF_GAS);
+            let k_assert = fault_kind(FAULT_ASSERT);
+            let k_over = fault_kind(FAULT_STACK_OVER);
+            let k_under = fault_kind(FAULT_STACK_UNDER);
+            let k_align = fault_kind(FAULT_MEM_ALIGN);
+            let k_high = fault_kind(FAULT_MEM_HIGH);
+            let k_bound = fault_kind(FAULT_MEM_BOUND);
+            let k_mem = k_align.clone() + k_high.clone() + k_bound.clone();
+            let two_pow_32 = AB::Expr::from(AB::F::from_u64(1u64 << 32));
+
+            // Shared 32-bit range witness.
+            let mut range = AB::Expr::ZERO;
+            for i in 0..FAULT_RANGE_BITS {
+                let bit: AB::Expr = cur[COL_FAULT_RANGE_BITS_BASE + i].into();
+                builder.assert_bool(bit.clone());
+                range += bit * AB::Expr::from(AB::F::from_u64(1u64 << i));
+            }
+
+            // Out of gas: gas_used + cost > gas_limit, with the cost taken
+            // from the program table. The verifier checks `gas_used <=
+            // gas_limit` on the public inputs, so the difference is small and
+            // a 32-bit witness cannot hide a wrap.
+            let gas_limit =
+                public_inputs[32].into() + public_inputs[33].into() * two_pow_32.clone();
+            builder.assert_zero(
+                k_gas
+                    * (cur[COL_GAS_USED].into() + cur[COL_INST_COST].into()
+                        - gas_limit
+                        - one.clone()
+                        - range.clone()),
+            );
+
+            // Failed assert: an `Assert` whose operand is zero.
+            builder.assert_zero(k_assert.clone() * (opcode_here.clone() - op(0x18)));
+            builder.assert_zero(k_assert * rs1_val.clone());
+
+            // Stack overflow: `Push` or `Call` on a full stack.
+            builder.assert_zero(
+                k_over.clone()
+                    * (opcode_here.clone() - op(0x16))
+                    * (opcode_here.clone() - op(0x12)),
+            );
+            builder.assert_zero(k_over * (cur_stack_ptr.clone() - op(bud_vm::STACK_LIMIT as u64)));
+
+            // Stack underflow: `Pop` or `Ret` on an empty stack.
+            builder.assert_zero(
+                k_under.clone()
+                    * (opcode_here.clone() - op(0x17))
+                    * (opcode_here.clone() - op(0x13)),
+            );
+            builder.assert_zero(k_under * cur_stack_ptr.clone());
+
+            // Memory kinds: a `Store`, or a `Load` through a register (a
+            // `Load` with `rs1 = r0` is the immediate form and reads nothing).
+            builder.assert_zero(
+                k_mem.clone() * (opcode_here.clone() - op(0x14)) * (opcode_here.clone() - op(0x15)),
+            );
+            let rs1_is_reg: AB::Expr = cur[COL_RS1_IDX].into() * cur[COL_RS1_IDX_INV].into();
+            builder.assert_zero(
+                k_mem.clone() * (opcode_here.clone() - op(0x15)) * (one.clone() - rs1_is_reg),
+            );
+            // Canonical decomposition of the address `rs1 + imm`.
+            let mut addr_lo = AB::Expr::ZERO;
+            let mut addr_hi = AB::Expr::ZERO;
+            for i in 0..32 {
+                let coeff = AB::Expr::from(AB::F::from_u64(1u64 << i));
+                let lo: AB::Expr = cur[COL_FAULT_ADDR_BITS_BASE + i].into();
+                let hi: AB::Expr = cur[COL_FAULT_ADDR_BITS_BASE + 32 + i].into();
+                builder.assert_bool(lo.clone());
+                builder.assert_bool(hi.clone());
+                addr_lo += lo * coeff.clone();
+                addr_hi += hi * coeff;
+            }
+            builder.assert_zero(
+                k_mem.clone()
+                    * (rs1_val.clone() + imm.clone()
+                        - addr_lo.clone()
+                        - addr_hi.clone() * two_pow_32),
+            );
+            {
+                let hi_gap = AB::Expr::from(AB::F::from_u64(0xFFFF_FFFF)) - addr_hi.clone();
+                let is_hi_max = one.clone() - hi_gap.clone() * cur[COL_FAULT_ADDR_HI_INV].into();
+                builder.assert_zero(k_mem.clone() * hi_gap * is_hi_max.clone());
+                builder.assert_zero(k_mem * is_hi_max * addr_lo.clone());
+            }
+            let fault_inv: AB::Expr = cur[COL_FAULT_INV].into();
+            // Misaligned: the low three address bits are not all zero.
+            let low3: AB::Expr = cur[COL_FAULT_ADDR_BITS_BASE].into()
+                + cur[COL_FAULT_ADDR_BITS_BASE + 1].into() * op(2)
+                + cur[COL_FAULT_ADDR_BITS_BASE + 2].into() * op(4);
+            builder.assert_zero(k_align * (low3 * fault_inv.clone() - one.clone()));
+            // High: the address is 2^32 or more.
+            builder.assert_zero(k_high * (addr_hi.clone() * fault_inv - one.clone()));
+            // Out of bounds: below 2^32 and the word ends past memory,
+            // addr >= memory_bytes - 7.
+            let memory_bytes = (public_inputs[PV_MEMORY_WORDS].into()
+                + public_inputs[PV_MEMORY_WORDS + 1].into()
+                    * AB::Expr::from(AB::F::from_u64(1u64 << 32)))
+                * op(8);
+            builder.assert_zero(k_bound.clone() * addr_hi);
+            builder.assert_zero(k_bound * (addr_lo - memory_bytes + op(7) - range));
+        }
+
+        // (6d) The stack never holds more than `STACK_LIMIT` entries: a
+        // `Push` or `Call` the proof accepts starts below the limit. (A `Pop`
+        // or `Ret` on an empty stack addresses slot -1, which the stack table
+        // refuses.)
+        {
+            let mut sp_bits = AB::Expr::ZERO;
+            for i in 0..STACK_PTR_BITS {
+                let bit: AB::Expr = cur[COL_STACK_PTR_BITS_BASE + i].into();
+                builder.assert_bool(bit.clone());
+                sp_bits += bit * AB::Expr::from(AB::F::from_u64(1u64 << i));
+            }
+            builder.assert_zero(
+                (is_push.clone() + is_call.clone()) * (cur_stack_ptr.clone() - sp_bits),
+            );
+        }
 
         // (7) chain_id: first row, COL_CHAIN_ID == public[0] (low 32 bits)
         {
@@ -2405,6 +2592,28 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
                     * bit,
             );
         }
+        // Bounds. Every byte-addressed row lies inside the memory the
+        // statement names: `memory_bytes - 8 - addr` fits 32 bits. The VM
+        // faults on an access outside its memory, and the fault block is the
+        // only way to prove that outcome.
+        {
+            let memory_bytes = (public_inputs[PV_MEMORY_WORDS].into()
+                + public_inputs[PV_MEMORY_WORDS + 1].into()
+                    * AB::Expr::from(AB::F::from_u64(1u64 << 32)))
+                * AB::Expr::from(AB::F::from_u64(8));
+            let mut room = AB::Expr::ZERO;
+            for i in 0..MEM_BOUND_BITS {
+                let bit: AB::Expr = cur[COL_MEM_BOUND_BITS_BASE + i].into();
+                builder.assert_bool(bit.clone());
+                room += bit * AB::Expr::from(AB::F::from_u64(1u64 << i));
+            }
+            builder.assert_zero(
+                m_active.clone()
+                    * (m_tid.clone() - AB::Expr::from(AB::F::from_u64(2)))
+                    * (m_tid.clone() - AB::Expr::from(AB::F::from_u64(3)))
+                    * (memory_bytes - AB::Expr::from(AB::F::from_u64(8)) - m_addr.clone() - room),
+            );
+        }
         {
             let hi_gap = AB::Expr::from(AB::F::from_u64(0xFFFF_FFFF)) - m_addr_hi.clone();
             let hi_inv: AB::Expr = cur[COL_MEM_HI_MAX_INV].into();
@@ -2598,6 +2807,7 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
             let b5 = b4.clone() * beta_expr.clone();
             let b6 = b5.clone() * beta_expr.clone();
             let b7 = b6.clone() * beta_expr.clone();
+            let b8 = b7.clone() * beta_expr.clone();
 
             let term = |table_id: AB::Expr,
                         clk: AB::Expr,
@@ -2731,8 +2941,11 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
             // were never supplied.)
             let is_expand_ext_reg: AB::ExprEF =
                 (cur[COL_VM_MERKLE_IS_EXPAND].into() + cur[COL_INFERENCE_IS_EXPAND].into()).into();
+            // A fault row reads its operands like any instruction: the fault
+            // conditions are statements about real register values.
+            let fault_ext: AB::ExprEF = fault_here.clone().into();
             let is_reg_active: AB::ExprEF =
-                is_real_op_ext.clone() * (AB::ExprEF::ONE - is_expand_ext_reg);
+                (is_real_op_ext.clone() + fault_ext) * (AB::ExprEF::ONE - is_expand_ext_reg);
             builder.when_transition().assert_zero_ext(
                 (s_reg_nxt.clone() - s_reg_cur.clone()) * d_total
                     - (is_reg_active * (d_rs1 + d_rs2 + d_rd) - r_active_ext * d_reg),
@@ -2874,6 +3087,8 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
             let pre_rs1: AB::Expr = pre_cur[5].into();
             let pre_rs2: AB::Expr = pre_cur[6].into();
             let pre_imm: AB::Expr = pre_cur[7].into();
+            let pre_cost: AB::Expr = pre_cur[8].into();
+            let cost_col: AB::Expr = cur[COL_INST_COST].into();
             let opcode_col: AB::Expr = cur[COL_OPCODE].into();
             let rd_idx_col: AB::Expr = cur[COL_RD_IDX].into();
             let rs1_idx_col: AB::Expr = cur[COL_RS1_IDX].into();
@@ -2894,6 +3109,8 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
             let pre_rs2_ext: AB::ExprEF = pre_rs2.into();
             let imm_ext: AB::ExprEF = imm_col.into();
             let pre_imm_ext: AB::ExprEF = pre_imm.into();
+            let cost_ext: AB::ExprEF = cost_col.into();
+            let pre_cost_ext: AB::ExprEF = pre_cost.into();
 
             // Tuple is (pc, raw_inst, opcode, rd, rs1, rs2): the whole decode.
             //
@@ -2936,7 +3153,8 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
                 + b4.clone() * rd_ext
                 + b5.clone() * rs1_ext
                 + b6.clone() * rs2_ext
-                + b7.clone() * imm_ext;
+                + b7.clone() * imm_ext
+                + b8.clone() * cost_ext;
             let term_pre_prog = alpha_expr.clone()
                 + beta_expr.clone() * pre_pc_ext
                 + b2.clone() * pre_inst_ext
@@ -2944,7 +3162,8 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
                 + b4.clone() * pre_rd_ext
                 + b5.clone() * pre_rs1_ext
                 + b6.clone() * pre_rs2_ext
-                + b7.clone() * pre_imm_ext;
+                + b7.clone() * pre_imm_ext
+                + b8.clone() * pre_cost_ext;
 
             let diff_cpu_prog: AB::ExprEF = gamma_expr.clone() - term_cpu_prog;
             let diff_pre_prog: AB::ExprEF = gamma_expr.clone() - term_pre_prog;
@@ -2962,9 +3181,11 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
             // 1 original + 8 expansion rows map to 1 preprocessed ROM row;
             // without COL_INFERENCE_IS_EXPAND here the LogUp multiplicity
             // never balances and every VerifyInference proof is InvalidProof.
-            let is_non_prog_fetch: AB::Expr = cur[COL_VM_MERKLE_IS_EXPAND].into()
-                + cur[COL_INFERENCE_IS_EXPAND].into()
-                + cur[COL_EXIT_CODE].into();
+            // Every active row fetches its instruction except the expansion
+            // rows of a multi-row instruction. That includes the fault row:
+            // the instruction that failed is the one the program holds there.
+            let is_non_prog_fetch: AB::Expr =
+                cur[COL_VM_MERKLE_IS_EXPAND].into() + cur[COL_INFERENCE_IS_EXPAND].into();
             let prog_active: AB::Expr = cpu_active.clone() * (one.clone() - is_non_prog_fetch);
             let prog_active_ext: AB::ExprEF = prog_active.into();
             // A row outside the program can lend nothing: the multiplicity can be
@@ -3790,6 +4011,7 @@ mod base_air_boundary_tests {
             sender: vm.context.sender,
             nonce: vm.context.nonce,
             block_height: vm.context.block_height,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: receipt.gas_used,
             exit_code: receipt.exit_code,

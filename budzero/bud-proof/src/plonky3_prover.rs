@@ -677,7 +677,9 @@ fn register_events(trace: &[Step]) -> Vec<RegEvent> {
             sub_clk: 2,
             is_init: false,
         });
-        let writes_rd = opcode_writes_rd(step.instruction.opcode);
+        // A fault row reads its destination register like any row that does
+        // not write it: the instruction never ran.
+        let writes_rd = step.fault.is_none() && opcode_writes_rd(step.instruction.opcode);
         events.push(RegEvent {
             clk,
             idx: step.dst_idx as u64,
@@ -745,6 +747,10 @@ fn memory_events(trace: &[Step]) -> Vec<MemEvent> {
             });
         }
 
+        if step.fault.is_some() {
+            // The faulting instruction touched no memory, stack or storage.
+            continue;
+        }
         let opcode = step.instruction.opcode;
         match opcode {
             bud_isa::Opcode::Push => {
@@ -875,6 +881,66 @@ fn checked_trace_rows(steps: usize) -> Result<usize, ProverError> {
     Ok(rows)
 }
 
+/// Fill the fault block of the terminal row of a faulted execution.
+///
+/// The values are the honest witness of `kind`. When the trace does not
+/// actually satisfy the kind's condition (a forged fault), the differences
+/// below wrap and the AIR refuses the row.
+fn write_fault_witness(
+    row: &mut [Goldilocks],
+    step: &Step,
+    kind: bud_vm::FaultKind,
+    gas_before: u64,
+    public_inputs: &ExecutionPublicInputs,
+) {
+    use bud_vm::FaultKind as K;
+    let Some(column) = kind.column() else {
+        return;
+    };
+    row[COL_FAULT_KIND_BASE + column] = Goldilocks::ONE;
+    let inverse = |v: u64| {
+        if v == 0 {
+            0
+        } else {
+            bud_vm::field_inverse_goldilocks(v)
+        }
+    };
+    let mut range = 0u64;
+    match kind {
+        K::OutOfGas => {
+            range = gas_before
+                .wrapping_add(Vm::gas_cost(step.instruction.opcode))
+                .wrapping_sub(public_inputs.gas_limit)
+                .wrapping_sub(1);
+        }
+        K::MemoryMisaligned | K::MemoryHigh | K::MemoryOutOfBounds => {
+            let addr = bud_vm::field_address(step.src1_val, step.instruction.imm);
+            for b in 0..FAULT_ADDR_BITS {
+                row[COL_FAULT_ADDR_BITS_BASE + b] = Goldilocks::new((addr >> b) & 1);
+            }
+            let hi = addr >> 32;
+            row[COL_FAULT_ADDR_HI_INV] = Goldilocks::new(inverse(0xFFFF_FFFF - hi));
+            match kind {
+                K::MemoryMisaligned => {
+                    row[COL_FAULT_INV] = Goldilocks::new(inverse(addr & 7));
+                }
+                K::MemoryHigh => {
+                    row[COL_FAULT_INV] = Goldilocks::new(inverse(hi));
+                }
+                _ => {
+                    range = (addr & 0xFFFF_FFFF)
+                        .wrapping_add(7)
+                        .wrapping_sub(public_inputs.memory_words.wrapping_mul(8));
+                }
+            }
+        }
+        K::AssertionFailed | K::StackOverflow | K::StackUnderflow | K::Unprovable => {}
+    }
+    for b in 0..FAULT_RANGE_BITS {
+        row[COL_FAULT_RANGE_BITS_BASE + b] = Goldilocks::new((range >> b) & 1);
+    }
+}
+
 /// Construct a witness only after checking its row and element counts.
 ///
 /// # Errors
@@ -887,6 +953,25 @@ pub fn trace_matrix(
     public_inputs: &ExecutionPublicInputs,
 ) -> Result<(RowMajorMatrix<Goldilocks>, usize), ProverError> {
     let n_cpu = trace.len();
+    for (i, step) in trace.iter().enumerate() {
+        match step.fault {
+            None => {}
+            Some(bud_vm::FaultKind::Unprovable) => {
+                return Err(ProverError::TraceGenerationError(
+                    "the execution stopped for a reason the proof cannot show \
+                     (invalid pc or opcode, host step cap, refused storage access \
+                     or non-canonical memory word)"
+                        .to_string(),
+                ));
+            }
+            Some(_) if i + 1 != n_cpu => {
+                return Err(ProverError::TraceGenerationError(
+                    "a fault step must be the last step of the trace".to_string(),
+                ));
+            }
+            Some(_) => {}
+        }
+    }
     let num_rows = checked_trace_rows(n_cpu)?;
     let elements = num_rows.checked_mul(TRACE_WIDTH).ok_or_else(|| {
         ProverError::TraceGenerationError("trace element count overflow".to_string())
@@ -907,7 +992,7 @@ pub fn trace_matrix(
     {
         let prog_len = program.len();
         let mut mult = vec![0u64; prog_len];
-        for (step_idx, step) in trace.iter().enumerate() {
+        for step in trace.iter() {
             // Expansion rows reuse the same (pc, raw_inst) tuple as the
             // original step; because the CTL excludes them via `is_expand`
             // they do not join the multiplicity either. If they did, a single
@@ -915,12 +1000,8 @@ pub fn trace_matrix(
             if step.merkle_is_expand || step.inference_is_expand {
                 continue;
             }
-            if step_idx + 1 == trace.len()
-                && matches!(step.instruction.opcode, bud_isa::Opcode::Halt)
-                && public_inputs.exit_code != 0
-            {
-                continue;
-            }
+            // The fault row fetches too: the instruction that failed is the
+            // one the program holds at its pc.
             if step.pc < prog_len {
                 mult[step.pc] += 1;
             }
@@ -936,7 +1017,15 @@ pub fn trace_matrix(
 
     for (i, step) in trace.iter().enumerate() {
         let row_start = i * TRACE_WIDTH;
-        let op = step.instruction.opcode as u8;
+        // A fault row keeps the Halt selector and runs nothing; its decode
+        // columns still hold the faulting instruction (`real_op` below).
+        let real_op = step.instruction.opcode as u8;
+        let effective = if step.fault.is_some() {
+            bud_isa::Opcode::Halt
+        } else {
+            step.instruction.opcode
+        };
+        let op = effective as u8;
         // HIGH CWE-345 (2026-08-17): state-write accumulator. Row 0
         // starts at zero. A row after an SWrite row holds the value that
         // row wrote into it; every other row carries the value of the row
@@ -958,7 +1047,11 @@ pub fn trace_matrix(
         }
         values[row_start + COL_CLK] = Goldilocks::new(i as u64);
         values[row_start + COL_PC] = Goldilocks::new(step.pc as u64);
-        values[row_start + COL_OPCODE] = Goldilocks::new(op as u64);
+        values[row_start + COL_OPCODE] = Goldilocks::new(real_op as u64);
+        if !step.merkle_is_expand && !step.inference_is_expand {
+            values[row_start + COL_INST_COST] =
+                Goldilocks::new(Vm::gas_cost(step.instruction.opcode));
+        }
 
         // (security audit) first-row initial-state binding
         // And trace-length counter (only meaningful on the first real
@@ -1051,12 +1144,13 @@ pub fn trace_matrix(
         // where it belongs, on the register bus, gated by COL_RD_IDX_INV.
         // An opcode that writes no register reads `rd` at its current value,
         // which is what the register bus expects of it.
-        values[row_start + COL_RD_VAL_NEW] =
-            Goldilocks::new(if opcode_writes_rd(step.instruction.opcode) {
+        values[row_start + COL_RD_VAL_NEW] = Goldilocks::new(
+            if step.fault.is_none() && opcode_writes_rd(step.instruction.opcode) {
                 step.dst_val
             } else {
                 rd_value_kept(step)
-            });
+            },
+        );
         // Inverse witness deciding, in circuit, whether this row writes to r0.
         values[row_start + COL_RD_IDX_INV] = Goldilocks::new(if step.dst_idx == 0 {
             0
@@ -1073,13 +1167,28 @@ pub fn trace_matrix(
         values[row_start + COL_NEXT_PC] = Goldilocks::new(step.next_pc as u64);
         values[row_start + COL_CPU_ACTIVE] = Goldilocks::new(1);
 
-        let opcode = step.instruction.opcode;
+        let opcode = effective;
         let cur_stack_ptr = match opcode {
             bud_isa::Opcode::Push | bud_isa::Opcode::Call => step.stack_pointer - 1,
             bud_isa::Opcode::Pop | bud_isa::Opcode::Ret => step.stack_pointer + 1,
             _ => step.stack_pointer,
         };
         values[row_start + COL_STACK_PTR] = Goldilocks::new(cur_stack_ptr as u64);
+        if matches!(opcode, bud_isa::Opcode::Push | bud_isa::Opcode::Call) {
+            for b in 0..STACK_PTR_BITS {
+                values[row_start + COL_STACK_PTR_BITS_BASE + b] =
+                    Goldilocks::new((cur_stack_ptr as u64 >> b) & 1);
+            }
+        }
+        if let Some(kind) = step.fault {
+            write_fault_witness(
+                &mut values[row_start..row_start + TRACE_WIDTH],
+                step,
+                kind,
+                running_gas,
+                public_inputs,
+            );
+        }
 
         let imm = step.instruction.imm;
         values[row_start + COL_IMM] = if imm < 0 {
@@ -1618,11 +1727,7 @@ pub fn trace_matrix(
             values[row_start + COL_EXIT_CODE] = values[last_start + COL_EXIT_CODE];
             values[row_start + COL_TRACE_LEN_CTR] = values[last_start + COL_TRACE_LEN_CTR];
         }
-        values[row_start + COL_GAS_USED] = if public_inputs.exit_code != 0 {
-            Goldilocks::new(public_inputs.gas_used)
-        } else {
-            Goldilocks::new(running_gas)
-        };
+        values[row_start + COL_GAS_USED] = Goldilocks::new(running_gas);
         values[row_start + COL_RAW_INST] = Goldilocks::new(
             bud_isa::Instruction {
                 opcode: bud_isa::Opcode::Halt,
@@ -1732,6 +1837,18 @@ pub fn trace_matrix(
         };
         values[row_start + COL_MEM_ACTIVE] = Goldilocks::new(1);
         values[row_start + COL_MEM_IS_INIT] = Goldilocks::new(u64::from(e.is_init));
+        if e.tid == TID_MEMORY {
+            // In range for every access the VM performed; a forged access
+            // outside memory wraps to a value no 32-bit witness reaches.
+            let room = public_inputs
+                .memory_words
+                .wrapping_mul(8)
+                .wrapping_sub(8)
+                .wrapping_sub(canon_addr);
+            for b in 0..MEM_BOUND_BITS {
+                values[row_start + COL_MEM_BOUND_BITS_BASE + b] = Goldilocks::new((room >> b) & 1);
+            }
+        }
 
         if i < n_mem - 1 {
             let next = &mem_events[i + 1];
@@ -1867,6 +1984,7 @@ fn aux_trace_generator(
         let b5 = b4 * beta;
         let b6 = b5 * beta;
         let b7 = b6 * beta;
+        let b8 = b7 * beta;
 
         let mut s_reg = MyExtensionField::ZERO;
         let mut s_mem = MyExtensionField::ZERO;
@@ -2036,7 +2154,9 @@ fn aux_trace_generator(
                 reg_is_write,
             );
 
-            if is_real_op != Goldilocks::ZERO {
+            let is_fault_row =
+                (0..FAULT_KINDS).any(|k| row[COL_FAULT_KIND_BASE + k] != Goldilocks::ZERO);
+            if is_real_op != Goldilocks::ZERO || is_fault_row {
                 s_reg += (gamma - c_rs1).inverse()
                     + (gamma - c_rs2).inverse()
                     + (gamma - c_rd).inverse();
@@ -2142,7 +2262,8 @@ fn aux_trace_generator(
                 + b4 * MyExtensionField::from(rd_col)
                 + b5 * MyExtensionField::from(rs1_col)
                 + b6 * MyExtensionField::from(rs2_col)
-                + b7 * MyExtensionField::from(imm_col);
+                + b7 * MyExtensionField::from(imm_col)
+                + b8 * MyExtensionField::from(row[COL_INST_COST]);
 
             let pre_pc = Goldilocks::from_u64(i as u64);
             let pre_inst_word = program.get(i).copied().unwrap_or(0);
@@ -2156,6 +2277,12 @@ fn aux_trace_generator(
             let pre_imm_signed = bud_isa::Instruction::decode_any(pre_inst_word)
                 .map(|d| d.imm)
                 .unwrap_or(0);
+            let pre_cost = Goldilocks::from_u64(
+                bud_isa::Instruction::decode_any(pre_inst_word)
+                    .ok()
+                    .filter(|_| i < program.len())
+                    .map_or(0, |d| Vm::gas_cost(d.opcode)),
+            );
             let pre_imm = if pre_imm_signed < 0 {
                 Goldilocks::ZERO - Goldilocks::from_u64((-(pre_imm_signed as i64)) as u64)
             } else {
@@ -2168,7 +2295,8 @@ fn aux_trace_generator(
                 + b4 * MyExtensionField::from(pre_rd)
                 + b5 * MyExtensionField::from(pre_rs1)
                 + b6 * MyExtensionField::from(pre_rs2)
-                + b7 * MyExtensionField::from(pre_imm);
+                + b7 * MyExtensionField::from(pre_imm)
+                + b8 * MyExtensionField::from(pre_cost);
 
             let diff_cpu_prog = gamma - term_cpu_prog;
             let diff_pre_prog = gamma - term_pre_prog;
@@ -2180,8 +2308,7 @@ fn aux_trace_generator(
             // COL_INFERENCE_IS_EXPAND here, 8 phantom demands per step were
             // added to the program LogUp partial sum while the AIR excluded
             // them, and every clean VerifyInference proof failed at OOD.
-            let is_non_prog_fetch =
-                row[COL_VM_MERKLE_IS_EXPAND] + row[COL_INFERENCE_IS_EXPAND] + row[COL_EXIT_CODE];
+            let is_non_prog_fetch = row[COL_VM_MERKLE_IS_EXPAND] + row[COL_INFERENCE_IS_EXPAND];
             if i < trace_len && is_non_prog_fetch == Goldilocks::ZERO {
                 s_prog += diff_cpu_prog.inverse();
             }
@@ -2274,6 +2401,9 @@ pub fn to_public_values(pi: &ExecutionPublicInputs) -> Vec<Goldilocks> {
         let val = u32::from_le_bytes(chunk.try_into().unwrap_or([0u8; 4]));
         vals.push(Goldilocks::from_u64(val as u64));
     }
+    // memory_words: two u32 limbs -> public_inputs[56..58].
+    vals.push(Goldilocks::from_u64(pi.memory_words & 0xFFFF_FFFF));
+    vals.push(Goldilocks::from_u64(pi.memory_words >> 32));
 
     vals
 }
@@ -2289,23 +2419,11 @@ impl ProverAdapter for Plonky3Adapter {
                 "cannot prove an empty trace".to_string(),
             ));
         };
-        let rom_word_is_halt = program
-            .get(last.pc)
-            .and_then(|&w| bud_isa::Instruction::decode_any(w).ok())
-            .is_some_and(|inst| matches!(inst.opcode, bud_isa::Opcode::Halt));
-        let is_synthetic_halt = matches!(last.instruction.opcode, bud_isa::Opcode::Halt)
-            && (!rom_word_is_halt || public_inputs.gas_used > public_inputs.gas_limit);
-        if is_synthetic_halt {
-            if public_inputs.exit_code != 1 {
-                return Err(ProverError::TraceGenerationError(format!(
-                    "synthetic fault Halt requires exit_code == 1, got {}",
-                    public_inputs.exit_code
-                )));
-            }
-        } else if public_inputs.exit_code != 0 {
+        // The exit code is one exactly when the trace ends on a fault step.
+        if last.fault.is_some() != (public_inputs.exit_code == 1) || public_inputs.exit_code > 1 {
             return Err(ProverError::TraceGenerationError(format!(
-                "clean execution requires exit_code == 0, got {}",
-                public_inputs.exit_code
+                "exit_code {} does not match the terminal step (fault: {:?})",
+                public_inputs.exit_code, last.fault
             )));
         }
 
@@ -2412,6 +2530,14 @@ fn has_canonical_scalars(pi: &ExecutionPublicInputs) -> bool {
     ]
     .iter()
     .all(|&v| v < bud_vm::GOLDILOCKS_P)
+        // Statement rules the AIR relies on and cannot state itself: gas is
+        // monotone, so the final `gas_used` bounds every row; the fault block
+        // reads the difference to `gas_limit` through a 32-bit witness. The
+        // memory the statement names fits the 2^32 byte address space. The
+        // exit code is a flag.
+        && pi.gas_used <= pi.gas_limit
+        && pi.memory_words <= bud_vm::MAX_MEMORY_BYTES / 8
+        && pi.exit_code <= 1
 }
 
 impl Plonky3Adapter {
@@ -2753,6 +2879,7 @@ mod tests {
             sender: vm.context.sender,
             nonce: vm.context.nonce,
             block_height: vm.context.block_height,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -2835,6 +2962,7 @@ mod tests {
             sender: vm.context.sender,
             nonce: vm.context.nonce,
             block_height: vm.context.block_height,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -2954,6 +3082,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: 1 << 29,
             gas_limit,
             gas_used,
             exit_code: 0,
@@ -3374,6 +3503,7 @@ mod tests {
             sender: vm.context.sender,
             nonce: vm.context.nonce,
             block_height: vm.context.block_height,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -3703,6 +3833,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -4036,6 +4167,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -4176,6 +4308,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -4309,6 +4442,7 @@ mod tests {
             sender: vm.context.sender,
             nonce: vm.context.nonce,
             block_height: vm.context.block_height,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -4368,6 +4502,7 @@ mod tests {
             sender: vm.context.sender,
             nonce: vm.context.nonce,
             block_height: vm.context.block_height,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -4415,6 +4550,7 @@ mod tests {
             sender: vm.context.sender,
             nonce: vm.context.nonce,
             block_height: vm.context.block_height,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -4602,6 +4738,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -4722,6 +4859,7 @@ mod tests {
                 sender: vm.context.sender,
                 nonce: vm.context.nonce,
                 block_height: vm.context.block_height,
+                memory_words: vm.memory_words(),
                 gas_limit: vm.gas_limit,
                 gas_used: vm.gas_used,
                 exit_code: 0,
@@ -4795,6 +4933,7 @@ mod tests {
             sender: vm.context.sender,
             nonce: vm.context.nonce,
             block_height: vm.context.block_height,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -4863,6 +5002,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -5002,6 +5142,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -5092,6 +5233,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -5169,6 +5311,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -5322,6 +5465,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -5440,6 +5584,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -5613,6 +5758,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -5728,6 +5874,7 @@ mod tests {
             sender: vm.context.sender,
             nonce: vm.context.nonce,
             block_height: vm.context.block_height,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -5809,6 +5956,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -6040,6 +6188,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -6194,6 +6343,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -6292,6 +6442,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -6405,6 +6556,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -6456,6 +6608,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: 1 << 29,
             gas_limit: 1000000,
             gas_used: 0,
             exit_code: 0,
@@ -6549,6 +6702,7 @@ mod tests {
             sender: 100, // Expected sender
             nonce: 5,
             block_height: 10,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -6599,6 +6753,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -7107,6 +7262,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -7231,6 +7387,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -7336,6 +7493,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -7473,6 +7631,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -7666,6 +7825,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -7817,6 +7977,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -7886,6 +8047,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -8025,6 +8187,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -8114,6 +8277,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -8289,6 +8453,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -8417,6 +8582,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -9731,6 +9897,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -9867,6 +10034,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -10009,6 +10177,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -10167,6 +10336,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: 1 << 29,
             gas_limit: 1000000,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -10295,6 +10465,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -10505,6 +10676,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: 1 << 29,
             gas_limit: 1000000,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -10629,6 +10801,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -10729,6 +10902,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: 1 << 29,
             gas_limit,
             gas_used,
             exit_code: 0,
@@ -10794,6 +10968,7 @@ mod tests {
                 sender: 0,
                 nonce: 0,
                 block_height: 0,
+                memory_words: vm.memory_words(),
                 gas_limit: vm.gas_limit,
                 gas_used: vm.gas_used,
                 exit_code: 0,
@@ -10924,6 +11099,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -11086,6 +11262,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: 1 << 29,
             gas_limit: 1_000_000,
             gas_used: 1,
             exit_code: 0,
@@ -11139,6 +11316,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: 1 << 29,
             gas_limit: 1_000_000,
             gas_used: 1,
             exit_code: 0,
@@ -11209,6 +11387,7 @@ mod tests {
                 sender: 0xDEAD_BEEF,
                 nonce: 0,
                 block_height: 1,
+                memory_words: 1 << 29,
                 gas_limit: 100_000,
                 gas_used: 2,
                 exit_code: 0,
@@ -11265,6 +11444,7 @@ mod tests {
             sender: vm6.context.sender,
             nonce: vm6.context.nonce,
             block_height: vm6.context.block_height,
+            memory_words: vm6.memory_words(),
             gas_limit: vm6.gas_limit,
             gas_used: vm6.gas_used,
             exit_code: 0,

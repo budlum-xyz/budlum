@@ -556,6 +556,7 @@ fn bench_proof(c: &mut Criterion) {
         sender: 100,
         nonce: 1,
         block_height: 50,
+        memory_words: 1 << 29,
         gas_limit: 1_000_000,
         gas_used: 50_000,
         exit_code: 0,

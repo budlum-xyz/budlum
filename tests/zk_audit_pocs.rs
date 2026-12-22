@@ -91,6 +91,7 @@ fn settlement_refuses_a_fault_proof_as_a_state_transition() {
         sender: 0,
         nonce: 0,
         block_height: 0,
+        memory_words: vm.memory_words(),
         gas_limit: vm.gas_limit,
         gas_used: 1,
         exit_code: 1,

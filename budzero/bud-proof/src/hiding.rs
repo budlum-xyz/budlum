@@ -299,6 +299,7 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
