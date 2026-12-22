@@ -3953,8 +3953,16 @@ impl AccountState {
         let mut released: Vec<(Address, u64)> = Vec::new();
         let mut deferred_overflow: Vec<UnbondingEntry> = Vec::new();
         let balances = &self.accounts;
+        // A validator that left whole keeps its seat in lane A while the lane
+        // cannot spare it (`lanes::hold_floor`). Its signature counts as long
+        // as it sits there, so what it can lose for it stays with it.
+        let seats = &self.settlement.ldf.lane_a.members;
+        let validators = &self.validators;
+        let still_seated = |address: &Address| {
+            seats.contains_key(&address.0) && validators.get(address).is_none_or(|v| v.stake == 0)
+        };
         self.unbonding_queue.retain(|entry| {
-            if entry.release_epoch <= current_epoch {
+            if entry.release_epoch <= current_epoch && !still_seated(&entry.address) {
                 let balance = balances
                     .get(&entry.address)
                     .map_or(0, |account| account.balance);

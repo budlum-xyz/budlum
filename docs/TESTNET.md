@@ -158,13 +158,20 @@ open or closed, is proved by a test named in
 The testnet is a multi-device network. There is no single-device mode, and
 Garden also needs more than one device. The smallest healthy network is eight
 lane A validators, eight lane B validators, four PoA authorities, four BFT
-validators and at least one PoW miner, each on its own machine.
+validators and at least one PoW miner, each on its own machine. Eight per lane
+is also the least a certificate counts, so a network of that size has nobody to
+spare: a member that leaves or is suspended keeps its seat and its stake until
+another one joins. Start with more than eight in each lane.
 
 ## Known limits
 
 - No independent audit yet. Locked Dual Finality is new.
 - Finality needs both lanes. If either lane loses quorum, blocks continue as
-  provisional and finality pauses until the lane returns; silent weight leaks.
+  provisional and finality pauses until two thirds of the lane sign again. Lane
+  A also proposes the blocks: without it there are none. The weight of a silent
+  member does not leak on the testnet, and the one-lane mode of `BUDLUM.md` does
+  not start: a lane that loses more than a third of its weight for good does not
+  become final again.
 - BudZero proofs start as open blobs; proof compression gains authority only
   after its soundness and recursion criteria pass. A proof is never the only
   safeguard.

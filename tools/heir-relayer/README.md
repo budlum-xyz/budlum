@@ -1,6 +1,13 @@
 # Heir relayer
 
-One-lane mode (signature directive, section 10) reads the heir's ledger,
+Status: this relay does not work on testnet or mainnet yet. The chain checks a
+sync against the state root it anchored for the heir domain, and no domain of a
+public genesis anchors the root of an Ethereum chain, so every sync is refused.
+No node writes to the ledger either. The genesis names the contract all the
+same, because the address is genesis data. What a silent lane means until then
+is in [BUDLUM.md](../../BUDLUM.md), "Finality".
+
+One-lane mode reads the heir's ledger,
 `contracts/BudlumHeirLog.sol`, deployed on Ethereum (Sepolia for testnet,
 mainnet for mainnet). The genesis names its address (`heir.ledger_address`,
 `bud genesis assemble --heir-ledger`).

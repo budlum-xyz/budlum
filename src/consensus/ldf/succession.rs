@@ -1,6 +1,13 @@
 //! One-lane mode: the heir's ledger, the anchor chain, the witnessed leak,
 //! the alive mark, death, succession finality, the door and the return
-//! (section 10 of the signature directive).
+//! (`BUDLUM.md`, "Finality").
+//!
+//! Status: the rules below run on a development chain and in the tests. On a
+//! public network the mode does not start, and a silent lane pauses finality
+//! until it returns. Three parts are missing: no domain of a public genesis
+//! anchors the state root of the heir's ledger, so every [`HeirSync`] is
+//! refused; no node writes anchors, alive marks or door entries to the ledger;
+//! and no lane B member proposes a block in the place of a silent lane A.
 //!
 //! A section opens at the first checkpoint that passes without a
 //! certificate. From then on the chain reads the heir's ledger through

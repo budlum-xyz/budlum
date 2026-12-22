@@ -16,7 +16,7 @@
 //! LDF lanes.
 //!
 //! The recovery committee drawn from the presence records of the available
-//! chain is gone (signature directive, section 10): each side of a long
+//! chain is gone (`BUDLUM.md`, "Finality"): each side of a long
 //! partition could derive its own committee and finalize conflicting
 //! checkpoints (`R-03`). A lane that stays silent is handled by one-lane mode
 //! instead ([`crate::consensus::ldf::succession`]): the heir's canonical

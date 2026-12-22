@@ -1,4 +1,4 @@
-//! One-lane mode scenarios (directive section 10): the heir's ledger, the
+//! One-lane mode scenarios (`BUDLUM.md`, "Finality"): the heir's ledger, the
 //! anchor chain, the witnessed leak, the alive mark, death, succession
 //! finality, the door, the return and the fallback proposer.
 //!

@@ -1,5 +1,5 @@
 //! The stamp (`Pul`): one proof stands for the lattice legs of a block's
-//! stamped transactions (signature directive, section 8).
+//! stamped transactions (`BUDLUM.md`, "The stamp").
 //!
 //! A stamped transaction keeps its classical and device legs in the lean
 //! block, open to every node. Its ML-DSA-87 signature goes to the raw annex,

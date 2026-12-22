@@ -791,7 +791,7 @@
       "x-listener": "public"
     },
     {
-      "description": "The lane status (signature directive, section 10): the grade of the\nnewest final height (`succession` below `dual`), each lane's state\n(`healthy`, `silent`, `leaking`, `dead`, `returning`), one-lane mode,\n`lane_family_shared` and the heir ledger position replayed.",
+      "description": "The lane status (`BUDLUM.md`, \"Finality\"): the grade of the\nnewest final height (`succession` below `dual`), each lane's state\n(`healthy`, `silent`, `leaking`, `dead`, `returning`), one-lane mode,\n`lane_family_shared` and the heir ledger position replayed.",
       "name": "bud_getLaneStatus",
       "paramStructure": "by-position",
       "params": [],
@@ -799,7 +799,7 @@
         "name": "result",
         "schema": {}
       },
-      "summary": "The lane status (signature directive, section 10): the grade of the newest final height (`succession` below `dual`), each lane's state (`healthy`, `silent`, `leaking`, `dead`, `returning`), one-lane mode, `lane_family_shared` and the heir ledger position replayed.",
+      "summary": "The lane status (`BUDLUM.md`, \"Finality\"): the grade of the newest final height (`succession` below `dual`), each lane's state (`healthy`, `silent`, `leaking`, `dead`, `returning`), one-lane mode, `lane_family_shared` and the heir ledger position replayed.",
       "x-effect": "read",
       "x-listener": "public"
     },

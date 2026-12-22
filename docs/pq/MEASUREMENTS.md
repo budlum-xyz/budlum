@@ -137,7 +137,7 @@ Signature bytes only: the subjects, signer sets and headers of each record are n
 
 ## Signature and finality thresholds
 
-The thresholds of the signature and finality directive (section 13). A row closes only with a value
+The thresholds the design has to meet (`BUDLUM.md`). A row closes only with a value
 measured on a named host; a row without one says so and counts as open. Run the four harnesses with
 `cargo bench --bench <name>`; each checks itself and prints nothing when a check fails.
 

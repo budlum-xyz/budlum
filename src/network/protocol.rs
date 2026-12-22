@@ -194,7 +194,7 @@ pub enum NetworkMessage {
 pub const TOPIC_AGG_OBJECT: &str = "agg/object";
 /// Topic of the claim frames the aggregators publish.
 pub const TOPIC_AGG_FRAME: &str = "agg/frame";
-/// Topic of the raw stamp annexes (signature directive, section 8): the
+/// Topic of the raw stamp annexes (`BUDLUM.md`, "The stamp"): the
 /// ML-DSA-87 signatures a stamped block keeps out of its lean form. Lane B
 /// members and witness nodes take it; the lean block travels on `blocks`.
 /// WIRING: no node subscribes while the stamp is closed (`AggMode` off on

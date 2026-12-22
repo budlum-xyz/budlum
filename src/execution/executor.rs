@@ -341,7 +341,7 @@ impl Executor {
     }
 
     /// Execute the door entries the heir sync just passed, in ledger order
-    /// (directive section 10). Each is a whole transaction with its own full
+    /// (`BUDLUM.md`, "Finality"). Each is a whole transaction with its own full
     /// signature, checked as at the ingest gate; one that does not decode,
     /// verify or apply is void and leaves no trace, and the next runs. The
     /// chain cannot skip a door entry: the sync that passes it executes it.

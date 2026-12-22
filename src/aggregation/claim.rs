@@ -153,8 +153,7 @@ pub enum Claim {
         /// The value at the point.
         value: Ext,
     },
-    /// The account-policy leg statement of the stamp (signature directive,
-    /// section 8): the `scheme` key whose digest is `key_digest` signed
+    /// The account-policy leg statement of the stamp (`BUDLUM.md`, "The stamp"): the `scheme` key whose digest is `key_digest` signed
     /// `msg` under the context `ctx`. Only the lattice leg (`ML_DSA_87`) is
     /// ever provable; see `stamp::provable`.
     Leg {

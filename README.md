@@ -128,8 +128,8 @@ same way, each through its own adapter.
 There is no single-lane "final". If lane B cannot lock, blocks are marked
 `provisional`: transactions keep flowing, finality pauses, and operations that
 need finality wait. When the lane returns, a catch-up lock closes the
-provisional stretch; a lane that stays silent loses weight until quorum
-returns.
+provisional stretch. A lane that stays away keeps finality paused until two
+thirds of it sign again.
 
 Operations that create or release value, delete data or release keys take
 effect only at `final`. High-value releases to other chains also ask for an

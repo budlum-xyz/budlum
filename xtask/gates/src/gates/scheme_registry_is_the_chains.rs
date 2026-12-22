@@ -58,11 +58,6 @@ const INITIAL_STATE: &[(&str, &str, &str)] = &[
         "the launch check reads the genesis file under the statuses the first block starts from",
     ),
     (
-        "src/chain/genesis.rs",
-        "validate_launch_lanes",
-        "a launch genesis is checked before any block exists, so the statuses are the genesis ones; it verifies no signature",
-    ),
-    (
         "src/crypto/authority.rs",
         "sign",
         "a signer with no chain at hand (a ceremony or a domain tool) signs both halves; it verifies nothing, and the chain verifies under its own registry",
