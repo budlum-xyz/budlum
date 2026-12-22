@@ -347,7 +347,7 @@ fn fixture(scheme: SchemeId) -> Fixture {
     Fixture {
         scheme,
         pk: and_role_ml_dsa_public_key(&seed).unwrap(),
-        sig: and_role_ml_dsa_sign(&seed, &msg, ctx::TX_V9, &[0u8; 32]).unwrap(),
+        sig: and_role_ml_dsa_sign(&seed, &msg, ctx::TX_V10, &[0u8; 32]).unwrap(),
         msg,
     }
 }
@@ -360,7 +360,7 @@ fn schemes() -> [SchemeId; 1] {
 /// disagreeing.
 fn assert_refused(f: &Fixture, sig: &[u8], what: &str) {
     for backend in [MlDsaBackend::RustCrypto, MlDsaBackend::Libcrux] {
-        let verdict = verify_ml_dsa_single(backend, f.scheme, &f.pk, &f.msg, ctx::TX_V9, sig)
+        let verdict = verify_ml_dsa_single(backend, f.scheme, &f.pk, &f.msg, ctx::TX_V10, sig)
             .unwrap_or(false);
         assert!(
             !verdict,
@@ -372,7 +372,7 @@ fn assert_refused(f: &Fixture, sig: &[u8], what: &str) {
             &SchemeStatusRegistry::genesis(),
             &f.pk,
             &f.msg,
-            ctx::TX_V9,
+            ctx::TX_V10,
             sig
         ),
         Err(PqError::Rejected),
@@ -406,7 +406,7 @@ fn pq_vectors_bug_control_signature_verifies() {
                 &SchemeStatusRegistry::genesis(),
                 &f.pk,
                 &f.msg,
-                ctx::TX_V9,
+                ctx::TX_V10,
                 &f.sig
             ),
             Ok(())
@@ -497,14 +497,14 @@ fn pq_vectors_bug_wrong_lengths() {
                     &SchemeStatusRegistry::genesis(),
                     &f.pk,
                     &f.msg,
-                    ctx::TX_V9,
+                    ctx::TX_V10,
                     &sig
                 ),
                 Err(PqError::SignatureLength { .. })
             ));
             for backend in [MlDsaBackend::RustCrypto, MlDsaBackend::Libcrux] {
                 assert!(
-                    verify_ml_dsa_single(backend, scheme, &f.pk, &f.msg, ctx::TX_V9, &sig).is_err()
+                    verify_ml_dsa_single(backend, scheme, &f.pk, &f.msg, ctx::TX_V10, &sig).is_err()
                 );
             }
         }
@@ -517,7 +517,7 @@ fn pq_vectors_bug_wrong_lengths() {
                     &SchemeStatusRegistry::genesis(),
                     &pk,
                     &f.msg,
-                    ctx::TX_V9,
+                    ctx::TX_V10,
                     &f.sig
                 ),
                 Err(PqError::PublicKeyLength { .. })
@@ -610,7 +610,7 @@ fn pq_vectors_differential_random_inputs() {
             let msg: Vec<u8> = (0..(8 + usize::from(i) * 31))
                 .map(|j| u8::try_from(j & 0xff).unwrap() ^ i)
                 .collect();
-            let ctx = ctx::TX_V9.to_vec();
+            let ctx = ctx::TX_V10.to_vec();
             let rnd = [i; 32];
             let sig = and_role_ml_dsa_sign(&seed, &msg, &ctx, &rnd).unwrap();
             pool.push((

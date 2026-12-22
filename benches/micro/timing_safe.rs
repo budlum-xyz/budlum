@@ -366,7 +366,7 @@ fn pq_signer_classes() -> Result<(), ExitCode> {
                         SchemeId::SLH_DSA_SHAKE_256S,
                         seed,
                         msg,
-                        ctx::AUTH_POLICY_V1,
+                        ctx::AUTH_POLICY_V2,
                         None,
                     )
                     .unwrap(),

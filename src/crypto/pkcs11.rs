@@ -1831,7 +1831,7 @@ mod pkcs11_pq_tests {
         let token = Pkcs11PqToken::open(&module, slot, PIN_ENV).expect("token opens");
         let algorithm = HsmPqAlgorithm::SlhDsaShake256s;
         let scheme = SchemeId::SLH_DSA_SHAKE_256S;
-        let ctx = crate::crypto::ctx::AUTH_POLICY_V1;
+        let ctx = crate::crypto::ctx::AUTH_POLICY_V2;
         let label = "recovery-0";
         let key = token
             .generate_key(label, algorithm)

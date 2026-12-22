@@ -7,7 +7,7 @@
 // default depth of 128; the depth is raised instead of splitting the reply, so
 // no client has to learn a second shape.
 #![recursion_limit = "256"]
-/// Account abstraction. ML-DSA-87 is permitted only as the TX_V9 AuthPolicy
+/// Account abstraction. ML-DSA-87 is permitted only as the TX_V10 AuthPolicy
 /// component; legacy wallet, threshold, TEE, and application-role profiles
 /// fail closed. The registry is consensus state (folded into the block state
 /// root and snapshot digest), so this module is always compiled.

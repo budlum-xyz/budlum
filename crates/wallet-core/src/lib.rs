@@ -697,14 +697,14 @@ mod tests {
         let hash = transfer.signing_hash_v9();
         let signature = account
             .signer
-            .sign(crypto::ctx::TX_V9, &hash, 0, &[7u8; 32])
+            .sign(crypto::ctx::TX_V10, &hash, 0, &[7u8; 32])
             .unwrap();
         let keys = account.signer.keys().clone();
-        assert!(crypto::auth_policy::verify(&keys, crypto::ctx::TX_V9, &hash, &signature).is_ok());
+        assert!(crypto::auth_policy::verify(&keys, crypto::ctx::TX_V10, &hash, &signature).is_ok());
         let mut other = hash;
         other[0] ^= 1;
         assert!(
-            crypto::auth_policy::verify(&keys, crypto::ctx::TX_V9, &other, &signature).is_err()
+            crypto::auth_policy::verify(&keys, crypto::ctx::TX_V10, &other, &signature).is_err()
         );
     }
 }
