@@ -8193,6 +8193,7 @@ mod v29_signing_tests {
             gas_used: 500,
             weights_digest: Some([1u8; 32]),
             public_inputs: Some(public_inputs),
+            model_weights: None,
         };
 
         let mut tx = signed_variant(TransactionType::AiAttachExecutionProof {

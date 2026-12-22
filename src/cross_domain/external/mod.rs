@@ -161,6 +161,7 @@ pub mod simplex_bft;
 pub mod slot_validity;
 pub mod solana_tower_bft;
 pub mod spec;
+pub mod stark_admission;
 pub mod stark_validity_rollup;
 pub mod stellar_fba;
 pub mod tendermint;

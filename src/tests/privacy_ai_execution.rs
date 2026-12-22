@@ -738,6 +738,7 @@ fn ai_execution_proof_is_open_on_devnet() {
         gas_used: 1,
         weights_digest: None,
         public_inputs: None,
+        model_weights: None,
     };
     let tx_devnet = signed_tx(
         &kp,

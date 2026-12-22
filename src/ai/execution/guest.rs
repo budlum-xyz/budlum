@@ -428,6 +428,10 @@ pub fn prove_mlp_inference_with_context(
         gas_used: pi.gas_used,
         weights_digest: Some(weights_digest(spec)),
         public_inputs: Some(crate::ai::types::AiExecutionPublicInputs::from_execution_inputs(&pi)),
+        model_weights: Some(crate::ai::types::AiExecutionWeights {
+            weights: spec.weights.clone(),
+            biases: spec.biases.clone(),
+        }),
     };
     Ok((proof, host_output))
 }
@@ -492,6 +496,10 @@ pub fn prove_mlp_inference(
         // *commitment*, not the input) cannot rebuild `initial_state_root` or
         // the gas counters, and so cannot check the proof at all.
         public_inputs: Some(crate::ai::types::AiExecutionPublicInputs::from_execution_inputs(&pi)),
+        model_weights: Some(crate::ai::types::AiExecutionWeights {
+            weights: spec.weights.clone(),
+            biases: spec.biases.clone(),
+        }),
     };
     Ok((proof, host_output))
 }

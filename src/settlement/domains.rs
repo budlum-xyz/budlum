@@ -1770,6 +1770,18 @@ pub fn submit_zk_proof(
         ));
     }
     let pi = &submission.public_inputs;
+    // A fault proof is not a state transition. A run that stopped with a
+    // non-zero exit code committed only the writes it reached, so its digest
+    // is a root the allowlisted program never produces on success. Refused
+    // before the fee: the protocol rejects the shape, not the submitter's
+    // honesty. The block execution proof is the only consumer that handles a
+    // failed run, because a reverted transaction still pays its fee.
+    if pi.exit_code != 0 {
+        return Err(format!(
+            "zk proof for domain {claimed_domain} reports exit code {}; a faulted execution cannot advance a domain state root",
+            pi.exit_code
+        ));
+    }
     if claim_height == domain.last_committed_height
         && pi.final_state_root != domain.last_committed_hash
     {

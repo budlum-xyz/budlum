@@ -702,6 +702,30 @@ pub struct AiExecutionProof {
     /// structurally verifiable but cannot reach STARK verification.
     #[serde(default)]
     pub public_inputs: Option<AiExecutionPublicInputs>,
+    /// The weights and biases the guest ran on, in registration order.
+    ///
+    /// The chain registers a digest of the weights, not the weights. A
+    /// verifier that holds only the digest cannot rebuild the memory image the
+    /// guest started from, so it cannot derive the initial-image public input
+    /// itself and would have to take the prover's value. Carrying the weights
+    /// here closes that: the verifier checks them against
+    /// `AiModelSpec::execution_weights_digest`, rebuilds the image from them
+    /// and the request input, and compares its own initial-image value with
+    /// the proof's.
+    ///
+    /// Not part of `calculate_leaf`: the leaf already binds `weights_digest`,
+    /// and these are accepted only when they hash to the registered digest.
+    #[serde(default)]
+    pub model_weights: Option<AiExecutionWeights>,
+}
+
+/// The weights and biases of a fixed-point MLP, as a proof carries them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AiExecutionWeights {
+    /// Row-major weights, layer by layer.
+    pub weights: Vec<i32>,
+    /// Biases, layer by layer.
+    pub biases: Vec<i32>,
 }
 
 /// `bud_proof::ExecutionPublicInputs` in a form that crosses the wire.
@@ -1620,6 +1644,7 @@ mod tests {
             gas_used: 6,
             weights_digest: None,
             public_inputs: None,
+            model_weights: None,
         }
     }
 

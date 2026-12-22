@@ -832,6 +832,12 @@ impl From<&Transaction> for pb::ProtoTransaction {
                                 state_writes_digest: pi.state_writes_digest.to_vec(),
                             }
                         }),
+                        model_weights: proof.model_weights.as_ref().map(|w| {
+                            pb::ProtoAiExecutionWeights {
+                                weights: w.weights.clone(),
+                                biases: w.biases.clone(),
+                            }
+                        }),
                     },
                 )),
             ),
@@ -2191,6 +2197,12 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                                 )?,
                             }),
                         },
+                        model_weights: payload.model_weights.map(|w| {
+                            crate::ai::types::AiExecutionWeights {
+                                weights: w.weights,
+                                biases: w.biases,
+                            }
+                        }),
                     },
                 }
             }

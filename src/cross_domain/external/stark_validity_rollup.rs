@@ -574,6 +574,16 @@ fn verify_rollup_batch(
         });
     }
 
+    // Continuity rests on the proof's initial-image public input. Until that
+    // input is a collision-resistant commitment, a verified STARK does not
+    // say which parent state it started from, so admission stays closed.
+    if !super::stark_admission::stark_continuity_admission_open() {
+        return Err(AdapterError::ConsensusRule {
+            rule: "StarkRollup initial image is not bound by a collision-resistant commitment; STARK admission is closed"
+                .into(),
+        });
+    }
+
     // Cheap execution-input, activation, and program checks before FRI verification.
     if ev.inputs.exit_code != 0 {
         return Err(AdapterError::ConsensusRule {
@@ -1046,6 +1056,7 @@ mod tests {
 
     #[test]
     fn stark_validity_rollup_passes_selftest_and_observes_pure_hash_post_quantum() {
+        let _open = super::super::stark_admission::OpenStarkContinuityForTest::new();
         let pinned = base_config();
         let diffs = vec![
             ContractStateDiff {
@@ -1102,6 +1113,7 @@ mod tests {
 
     #[test]
     fn stark_validity_rollup_rejects_censorship_lag_unsorted_diffs_and_forged_queue() {
+        let _open = super::super::stark_admission::OpenStarkContinuityForTest::new();
         let pinned = base_config();
         let good_diffs = vec![
             ContractStateDiff {
@@ -1216,5 +1228,39 @@ mod tests {
             ),
             "plaintext downgrade of oldest_pending_forced_lag without re-proving STARK must be refused"
         );
+    }
+
+    /// With the switch in its production position a fully valid batch is
+    /// refused before the STARK is read, by both entry points.
+    #[test]
+    fn stark_rollup_admission_is_closed_on_public_networks() {
+        assert!(
+            !super::super::stark_admission::stark_continuity_admission_open(),
+            "the production position of the switch is closed"
+        );
+        let pinned = base_config();
+        let diffs = vec![ContractStateDiff {
+            contract_address: [0x03; 32],
+            storage_key: [0x01; 32],
+            previous_value: [0x00; 32],
+            new_value: [0x11; 32],
+        }];
+        let (ev, raw) = prove_rollup_batch(&pinned, diffs, Vec::new(), 0);
+        let adapter = StarkValidityRollupAdapter::new("stark-rollup-testnet", Some(pinned.clone()));
+        let policy = VerificationPolicy::proven(50);
+        let err = adapter.verify(&raw, &policy).unwrap_err();
+        assert!(
+            matches!(&err, AdapterError::ConsensusRule { rule } if rule.contains("STARK admission is closed")),
+            "a valid batch must be refused while the switch is closed: {err:?}"
+        );
+        let err = advance_stark_rollup_anchor(&pinned, &ev).unwrap_err();
+        assert!(
+            matches!(&err, AdapterError::ConsensusRule { rule } if rule.contains("STARK admission is closed")),
+            "the anchor must not advance while the switch is closed: {err:?}"
+        );
+        // The same batch is admitted once the switch is open, so the refusal
+        // above is the switch and nothing else.
+        let _open = super::super::stark_admission::OpenStarkContinuityForTest::new();
+        adapter.verify(&raw, &policy).expect("admitted when open");
     }
 }

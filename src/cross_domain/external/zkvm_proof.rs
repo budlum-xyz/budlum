@@ -1289,4 +1289,48 @@ mod tests {
             Err(AdapterError::ConsensusRule { .. })
         ));
     }
+
+    /// Every production constructor leaves ZkVm admission closed: a valid
+    /// proof of the pinned canonical program, under the pinned chain id, with
+    /// or without the continuity and data-availability pins, is refused. The
+    /// canonical programs do not encode a domain state transition, so there
+    /// is nothing for an attestation to mean until registered transition
+    /// circuits replace them.
+    #[test]
+    fn zkvm_adapter_admission_is_closed_on_public_networks() {
+        let canonical = bud_vm::syscall_context::build_syscall_context_check_program()
+            .expect("canonical build");
+        let pinned_hash = bud_proof::canonical_set::program_hash_of(&canonical);
+        let opened = ZkVmFinalityAdapter::new("testnet", Some(pinned_hash), Some(1))
+            .with_air_chain_id_binding_for_test();
+        let evidence = honest_evidence(&opened, canonical);
+        // The evidence is good: the test-only opening admits it.
+        opened
+            .verify(&evidence, &VerificationPolicy::proven(10))
+            .expect("the evidence itself verifies");
+        let decoded = ZkFinalityEvidence::decode(&evidence.payload).expect("decodes");
+        let production = [
+            ZkVmFinalityAdapter::new("testnet", Some(pinned_hash), Some(1)),
+            ZkVmFinalityAdapter::new("testnet", Some(pinned_hash), Some(1))
+                .with_expected_da_commitment(decoded.inputs.state_writes_digest),
+            ZkVmFinalityAdapter::new("testnet", Some(pinned_hash), Some(1))
+                .with_golden(evidence.clone()),
+        ];
+        for adapter in production {
+            let err = adapter
+                .verify(&evidence, &VerificationPolicy::proven(10))
+                .unwrap_err();
+            assert!(
+                matches!(&err, AdapterError::ConsensusRule { rule } if rule.contains("admission is closed")
+                    || rule.contains("data-availability")),
+                "a production adapter must refuse: {err:?}"
+            );
+        }
+        // An adapter with nothing pinned is closed as well.
+        let unpinned = ZkVmFinalityAdapter::new("testnet", None, None);
+        assert!(!unpinned.has_pinned_trust_anchor());
+        assert!(unpinned
+            .verify(&evidence, &VerificationPolicy::proven(10))
+            .is_err());
+    }
 }

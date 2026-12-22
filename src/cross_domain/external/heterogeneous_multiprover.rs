@@ -899,10 +899,20 @@ impl HeterogeneousMultiProverAdapter {
         }
 
         let legs = verify_present_legs(&self.network, pinned, &bundle, policy.now)?;
-        if legs.len() < REQUIRED_PROVER_FAMILIES {
+        // The STARK leg reads the batch parent through the proof's
+        // initial-image public input. While that input is not a
+        // collision-resistant commitment the leg is not an independent family:
+        // it is still verified and must still agree with the claim, but it is
+        // not counted toward the quorum. The other two families settle alone.
+        let stark_counts = super::stark_admission::stark_continuity_admission_open();
+        let counted = legs
+            .iter()
+            .filter(|l| stark_counts || l.family != ProverFamily::HashStark)
+            .count();
+        if counted < REQUIRED_PROVER_FAMILIES {
             return Err(AdapterError::ConsensusRule {
                 rule: format!(
-                    "MultiProver requires >= {REQUIRED_PROVER_FAMILIES} independent verified legs; got {}",
+                    "MultiProver requires >= {REQUIRED_PROVER_FAMILIES} independent verified legs; got {counted} counted of {} present",
                     legs.len()
                 ),
             });
@@ -931,7 +941,7 @@ impl HeterogeneousMultiProverAdapter {
         }
 
         let transition_digest = bundle.claim.transition_digest(&self.network);
-        let has_stark = legs.iter().any(|l| l.family == ProverFamily::HashStark);
+        let has_stark = stark_counts && legs.iter().any(|l| l.family == ProverFamily::HashStark);
         let security = if has_stark {
             SecurityBacking::Zk {
                 system: ProofSystem::BudlumZkVm,
@@ -1312,6 +1322,7 @@ mod tests {
 
     #[test]
     fn multiprover_settles_instant_stark_plus_classical_committee_and_passes_admission() {
+        let _open = super::super::stark_admission::OpenStarkContinuityForTest::new();
         let fx = make_fixture();
         let committee = sign_committee_leg(&fx, fx.claim.post_state_root, fx.claim.withdrawal_root);
         let bundle = MultiProverEvidence {
@@ -1370,6 +1381,7 @@ mod tests {
 
     #[test]
     fn multiprover_refuses_single_leg_premature_fault_window_and_halts_on_disagreement() {
+        let _open = super::super::stark_admission::OpenStarkContinuityForTest::new();
         let fx = make_fixture();
         let adapter = HeterogeneousMultiProverAdapter::new(NET, Some(fx.pinned.clone()));
 
@@ -1501,5 +1513,50 @@ mod tests {
             ),
             "require_slashable=true must fail closed with UnslashableBacking"
         );
+    }
+
+    /// With the switch in its production position the STARK leg is verified
+    /// but not counted: STARK plus one other family is one counted family, and
+    /// two are required.
+    #[test]
+    fn multiprover_stark_leg_is_not_counted_on_public_networks() {
+        assert!(
+            !super::super::stark_admission::stark_continuity_admission_open(),
+            "the production position of the switch is closed"
+        );
+        let fx = make_fixture();
+        let committee = sign_committee_leg(&fx, fx.claim.post_state_root, fx.claim.withdrawal_root);
+        let bundle = MultiProverEvidence {
+            claim: fx.claim.clone(),
+            stark_leg: Some(fx.stark.clone()),
+            fault_leg: None,
+            committee_leg: Some(committee),
+        };
+        let raw = RawConsensusEvidence {
+            adapter: AdapterId::from_name(ADAPTER_NAME),
+            network: NET.into(),
+            evidence_version: EVIDENCE_VERSION,
+            declared_height: fx.claim.batch_index,
+            declared_root: fx.claim.post_state_root,
+            payload: encode_multiprover_evidence(&bundle).unwrap(),
+            submitter: crate::core::address::Address([0x09; 32]),
+        };
+        let adapter = HeterogeneousMultiProverAdapter::new(NET, Some(fx.pinned));
+        let policy = VerificationPolicy {
+            min_depth: 0,
+            max_age: 3_600,
+            now: BATCH_TS + 12,
+            require_declared_match: true,
+            require_slashable: false,
+        };
+        let err = adapter.verify(&raw, &policy).unwrap_err();
+        assert!(
+            matches!(&err, AdapterError::ConsensusRule { rule } if rule.contains("1 counted of 2 present")),
+            "the STARK leg must not count toward the quorum: {err:?}"
+        );
+        // The same bundle settles once the switch is open, so the refusal
+        // above is the switch and nothing else.
+        let _open = super::super::stark_admission::OpenStarkContinuityForTest::new();
+        adapter.verify(&raw, &policy).expect("settles when counted");
     }
 }

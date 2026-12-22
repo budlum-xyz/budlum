@@ -3436,6 +3436,7 @@ mod tests {
             gas_used: 50000,
             weights_digest: None,
             public_inputs: None,
+            model_weights: None,
         };
         let err = registry
             .attach_execution_proof(&req_id, &v1, proof, false)
@@ -3555,6 +3556,7 @@ mod tests {
             gas_used: 50000,
             weights_digest: None,
             public_inputs: None,
+            model_weights: None,
         };
         let attached = registry.attach_execution_proof(&req_id, &v1, proof, false);
         assert!(attached.is_err());
@@ -4330,6 +4332,7 @@ mod tests {
             gas_used: 50000,
             weights_digest: None,
             public_inputs: None,
+            model_weights: None,
         };
 
         // Attach proof successfully
@@ -4363,6 +4366,7 @@ mod tests {
             gas_used: 50000,
             weights_digest: None,
             public_inputs: None,
+            model_weights: None,
         };
 
         let result = registry.attach_execution_proof(&req_id, &v1, proof, false);
@@ -4390,6 +4394,7 @@ mod tests {
             gas_used: 50000,
             weights_digest: None,
             public_inputs: None,
+            model_weights: None,
         };
 
         let result = registry.attach_execution_proof(&req_id, &v1, proof, false);
@@ -4492,6 +4497,7 @@ mod tests {
             gas_used: 50000,
             weights_digest: None,
             public_inputs: None,
+            model_weights: None,
         };
         registry
             .attach_execution_proof(&req_id, &v1, proof, false)
@@ -4570,6 +4576,7 @@ mod tests {
             gas_used: 50000,
             weights_digest: None,
             public_inputs: None,
+            model_weights: None,
         };
 
         let payer =
@@ -5131,6 +5138,7 @@ mod tests {
             gas_used: 50000,
             weights_digest: Some([0xBB; 32]),
             public_inputs: None,
+            model_weights: None,
         };
         let mut reg_structural = reg.clone();
         let mut reg_verified = reg;

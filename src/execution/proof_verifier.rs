@@ -28,8 +28,10 @@ pub const MAX_DEGREE_BITS: u32 = 24; // 2^24 = 16M rows
 /// Gas cost per degree bit (linear scaling).
 pub const GAS_PER_DEGREE_BIT: u64 = 1000;
 
-/// Minimum proof format version accepted.
-pub const MIN_PROOF_FORMAT_VERSION: u32 = 1;
+/// The proof format version accepted. Read from the proof library, which is
+/// the only place the number is written: the library refuses every other
+/// version, so a second copy here could only disagree with it.
+pub const MIN_PROOF_FORMAT_VERSION: u32 = bud_proof::adapter::PROOF_FORMAT_VERSION;
 
 /// Errors during proof verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -303,6 +305,12 @@ impl ProofVerifier {
                 min: MIN_PROOF_FORMAT_VERSION,
             });
         }
+        if envelope.proof_format_version > MIN_PROOF_FORMAT_VERSION {
+            return Err(ProofVerifyError::InvalidProof(format!(
+                "proof format version {} is newer than the supported version {MIN_PROOF_FORMAT_VERSION}",
+                envelope.proof_format_version
+            )));
+        }
         if envelope.backend.is_empty() {
             return Err(ProofVerifyError::UnsupportedBackend("empty".into()));
         }
@@ -352,7 +360,7 @@ mod tests {
 
     fn make_envelope(inputs: &ExecutionPublicInputs) -> ProofEnvelope {
         ProofEnvelope {
-            proof_format_version: 1,
+            proof_format_version: MIN_PROOF_FORMAT_VERSION,
             backend: crate::execution::executor::AI_EXECUTION_BACKEND_PLONKY3.into(),
             p3_version: "0.6".into(),
             fri_params_id: "test-fri".into(),
@@ -689,5 +697,29 @@ mod tests {
         let env_over = make_envelope(&overrun);
         let err_over = ProofVerifier::verify(&env_over, &overrun, &[], 1_000_000).unwrap_err();
         assert!(matches!(err_over, ProofVerifyError::InvalidProof(_)));
+    }
+
+    /// The structural gate and the proof library agree on exactly one format
+    /// version, because the gate reads the library's constant. A version on
+    /// either side of it is refused before any proof byte is read.
+    #[test]
+    fn accepted_format_version_is_the_library_version() {
+        assert_eq!(
+            MIN_PROOF_FORMAT_VERSION,
+            bud_proof::adapter::PROOF_FORMAT_VERSION
+        );
+        let inputs = make_inputs();
+        let mut envelope = make_envelope(&inputs);
+        ProofVerifier::validate_envelope_structure(&envelope).expect("the library version passes");
+        envelope.proof_format_version = bud_proof::adapter::PROOF_FORMAT_VERSION - 1;
+        assert!(matches!(
+            ProofVerifier::validate_envelope_structure(&envelope),
+            Err(ProofVerifyError::FormatVersionTooOld { .. })
+        ));
+        envelope.proof_format_version = bud_proof::adapter::PROOF_FORMAT_VERSION + 1;
+        assert!(matches!(
+            ProofVerifier::validate_envelope_structure(&envelope),
+            Err(ProofVerifyError::InvalidProof(_))
+        ));
     }
 }

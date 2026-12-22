@@ -9,7 +9,6 @@ use budlum_core::cross_domain::message::{CrossDomainMessage, CrossDomainMessageP
 use budlum_core::cross_domain::MessageKind;
 use budlum_core::domain::plugin::default_domain;
 use budlum_core::domain::types::ConsensusKind;
-use budlum_core::prover::ProofAcceptance;
 use budlum_core::prover::{zk_program_hash, ZkProofSubmission};
 use budlum_core::settlement::domains::submit_zk_proof;
 
@@ -41,11 +40,13 @@ fn writes_digest(writes: &[(u64, u64)]) -> [u8; 32] {
     d
 }
 
-/// POC-8. `submit_zk_proof` never reads `exit_code`. A ZK domain whose
-/// allowlisted program never fails is advanced by a forged "fault" proof that
-/// stops after the first storage write; the domain commits the partial root.
+/// POC-8, inverted. `submit_zk_proof` used to ignore `exit_code`: a ZK domain
+/// whose allowlisted program never fails was advanced by a "fault" proof that
+/// stops after the first storage write, and the domain committed the partial
+/// root. A proof that reports a non-zero exit code is now refused before the
+/// fee is charged, and the domain does not move.
 #[test]
-fn poc8_settlement_accepts_a_forged_fault_proof_as_a_state_transition() {
+fn settlement_refuses_a_fault_proof_as_a_state_transition() {
     let program = vec![
         inst(Opcode::Load, 1, 0, 0, 7),
         inst(Opcode::SWrite, 0, 1, 0, 0),
@@ -97,17 +98,18 @@ fn poc8_settlement_accepts_a_forged_fault_proof_as_a_state_transition() {
         event_digest: [0u8; 32],
         state_writes_digest: partial_root,
     };
-    let (mut m, trace_len) =
-        bud_proof::plonky3_prover::trace_matrix(&trace, &program, &pi).expect("matrix");
-    let w = m.width;
-    let rows = m.values.len() / w;
-    // a padding Halt cell holds the field element one
-    let one = m.values[(rows - 1) * w + bud_proof::plonky3_air::COL_IS_HALT];
-    for r in trace.len()..rows {
-        m.values[r * w + bud_proof::plonky3_air::COL_GAS_USED] = one;
-    }
-    let proof = bud_proof::plonky3_prover::prove_matrix_envelope(m, trace_len, &pi, &program)
-        .expect("prove");
+    // The fault proof is refused on its public inputs, before any proof byte
+    // is read, so the refusal does not depend on whether such a proof can be
+    // produced. The bytes below are never verified.
+    let proof = bud_proof::ProofEnvelope {
+        proof_format_version: bud_proof::adapter::PROOF_FORMAT_VERSION,
+        backend: "plonky3".to_string(),
+        p3_version: String::new(),
+        fri_params_id: String::new(),
+        public_inputs_hash: pi.hash(),
+        proof_bytes: vec![0u8; 64],
+        degree_bits: 4,
+    };
 
     let domain_id = 901u32;
     let mut state = AccountState::new();
@@ -138,14 +140,20 @@ fn poc8_settlement_accepts_a_forged_fault_proof_as_a_state_transition() {
         public_inputs: pi,
         program,
     };
-    let verdict = submit_zk_proof(&mut state, &sub, chain_id, 10, 0).expect("submission");
-    assert!(
-        matches!(verdict, ProofAcceptance::Accepted { .. }),
-        "a fault proof was accepted as a state transition: {verdict:?}"
+    let balance_before = state.get_balance(&submitter);
+    let burned_before = state.burned_total;
+    let err = submit_zk_proof(&mut state, &sub, chain_id, 10, 0)
+        .expect_err("a fault proof is not a state transition");
+    assert!(err.contains("exit code 1"), "{err}");
+    assert_eq!(
+        state.get_balance(&submitter),
+        balance_before,
+        "refused before the fee"
     );
+    assert_eq!(state.burned_total, burned_before);
     let d = state.settlement.domains.get(domain_id).expect("domain");
-    assert_eq!(d.last_committed_height, 1);
-    assert_eq!(d.last_committed_hash, partial_root);
+    assert_eq!(d.last_committed_height, 0, "the domain did not move");
+    assert_ne!(d.last_committed_hash, partial_root);
     assert_ne!(d.last_committed_hash, honest_root);
 }
 
