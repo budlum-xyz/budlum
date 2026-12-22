@@ -1950,6 +1950,9 @@ jobs:
             zk_verifier
             budl_compile
             vm_execute
+            # VM against AIR: each iteration proves and verifies one short
+            # program, so the count is low and the corpus cache carries it.
+            vm_air_differential
             # BUDL WOTS chain-walk refusal safety (crates/budl, M2 fuzz
             # harness): two chain-set builds per iteration, far inside the
             # 60 second budget; long coverage in fuzz-nightly.

@@ -159,6 +159,15 @@ test = false
 doc = false
 bench = false
 
+# The VM and the AIR on the same program: every execution the VM performs has
+# to be one the prover proves and the verifier accepts, a fault included.
+[[bin]]
+name = "vm_air_differential"
+path = "fuzz_targets/vm_air_differential.rs"
+test = false
+doc = false
+bench = false
+
 # WOTS chain-walk refusal safety for the BUDL research line (see the harness
 # header for the two checked properties and the iteration-cost budget).
 [[bin]]
