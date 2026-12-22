@@ -83,6 +83,8 @@ pub mod ethereum_real_finality;
 #[cfg(test)]
 pub mod evm_ldf_fixture;
 #[cfg(test)]
+pub mod execution_chaos;
+#[cfg(test)]
 pub mod finality_adversarial;
 #[cfg(test)]
 pub mod finality_live_path;
@@ -121,6 +123,8 @@ pub mod migration_v2;
 #[cfg(test)]
 pub mod multi_consensus_locks;
 pub mod network_hardening_locks;
+#[cfg(test)]
+pub mod node_chaos;
 #[cfg(test)]
 pub mod payload_chaos;
 #[cfg(test)]
