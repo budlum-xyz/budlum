@@ -5399,6 +5399,15 @@ mod rpc_tests {
             .expect("bud_getLdfTrust answers");
         assert_eq!(trust["chainId"], 45262);
         assert_eq!(trust["height"], 0);
+        assert_eq!(trust["lane_family_shared"], false);
+
+        let lanes = server
+            .get_lane_status()
+            .await
+            .expect("bud_getLaneStatus answers");
+        assert_eq!(lanes["lane_a"], "healthy");
+        assert_eq!(lanes["lane_b"], "healthy");
+        assert_eq!(lanes["one_lane_mode"], false);
 
         let proof = server
             .get_ldf_checkpoint_proof(Some(10))

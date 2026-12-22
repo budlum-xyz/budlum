@@ -475,6 +475,8 @@ impl Blockchain {
             .collect();
         m.echo_domains_in_window
             .set(to_gauge(u64::try_from(domains.len()).unwrap_or(u64::MAX)));
+        m.validator_suspended
+            .set(i64::from(self.own_validator_suspended()));
         let (left, total) = self.consensus.lane_b_leaves().unwrap_or((0, 0));
         m.lane_b_leaves_left.set(i64::from(left));
         m.lane_b_leaves_total.set(i64::from(total));
@@ -4873,6 +4875,42 @@ impl Blockchain {
         }
     }
 
+    /// Whether the validator of this node is suspended: it missed its duties
+    /// for the whole liveness window, and has no part in any later one until
+    /// its operator asks for its seat back.
+    fn own_validator_suspended(&self) -> bool {
+        self.consensus
+            .validator_address()
+            .is_some_and(|own| self.state.liveness.is_suspended(&own))
+    }
+
+    /// Tell the operator, at every epoch, that this validator is suspended. A
+    /// suspended validator that runs and follows the chain looks healthy from
+    /// outside, and nothing but its own request brings it back.
+    fn warn_of_a_suspension(&self) {
+        let height = self.chain.last().map_or(0, |block| block.index);
+        let epoch_blocks = crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id)
+            .epoch_blocks()
+            .max(1);
+        if !height.is_multiple_of(epoch_blocks) {
+            return;
+        }
+        let Some(own) = self.consensus.validator_address() else {
+            return;
+        };
+        if !self.state.liveness.is_suspended(&own) {
+            return;
+        }
+        match self.state.liveness.resume_epoch(&own) {
+            Some(epoch) => info!(height, epoch, "this validator returns from its suspension"),
+            None => warn!(
+                height,
+                "this validator is suspended after its missed epochs and has no duties: \
+                 run `bud validator resume` with its key file"
+            ),
+        }
+    }
+
     /// Register this validator's next lane A key once its era is about to
     /// end: derive the key off this thread, and send the handover from the
     /// validator account when it is ready. Returns whether one went into the
@@ -8955,6 +8993,7 @@ impl Blockchain {
         self.mempool
             .sync_duty_validators(self.active_duty_validators());
         self.emit_chain_metrics();
+        self.warn_of_a_suspension();
         self.emit_tx_processed(block.transactions.len() as u64);
         self.emit_applied_tx_metrics(&block.transactions, ai_outcomes_before);
         Some(block)
@@ -9595,6 +9634,7 @@ impl Blockchain {
             );
         }
         self.emit_chain_metrics();
+        self.warn_of_a_suspension();
         self.emit_tx_processed(applied_tx_count);
         Ok(())
     }

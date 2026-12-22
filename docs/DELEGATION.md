@@ -115,7 +115,8 @@ client refuses to sign when the node answers with a different chain id.
 
 | RPC | Returns |
 |---|---|
-| `bud_validatorProfile(address)` | Stake, self stake, delegated stake, delegator count, pending exits of delegators and of the validator itself, commission, the epoch its current rate starts pricing and when it last changed, jail and slash record, missed checkpoints |
+| `bud_validatorProfile(address)` | Stake, self stake, delegated stake, delegator count, pending exits of delegators and of the validator itself, commission, the epoch its current rate starts pricing and when it last changed, jail and slash record, suspension and the epoch it ends, missed epochs, and the lane A key with its era |
+| `bud_workMemberProfile(address)` | A work-lane member's bond, its current and registered eras, committee seat, HCLE head, or its pending exit |
 | `bud_validatorList()` | Every validator's profile, in address order |
 | `bud_getValidatorDelegations(address)` | The positions and pending exits of one validator |
 

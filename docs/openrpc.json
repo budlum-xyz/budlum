@@ -2125,7 +2125,7 @@
       "x-listener": "public"
     },
     {
-      "description": "The facts the chain holds about one validator: bond, delegation,\ncommission, jail and slash record, missed checkpoints. No score.",
+      "description": "The facts the chain holds about one validator: bond, delegation,\ncommission, jail and slash record, missed epochs and suspension, lane\nkeys. No score.",
       "name": "bud_validatorProfile",
       "paramStructure": "by-position",
       "params": [
@@ -2142,7 +2142,7 @@
         "name": "result",
         "schema": {}
       },
-      "summary": "The facts the chain holds about one validator: bond, delegation, commission, jail and slash record, missed checkpoints.",
+      "summary": "The facts the chain holds about one validator: bond, delegation, commission, jail and slash record, missed epochs and suspension, lane keys.",
       "x-effect": "read",
       "x-listener": "public"
     },
@@ -2156,6 +2156,28 @@
         "schema": {}
       },
       "summary": "Every validator's profile, in address order (bounded list).",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
+      "description": "The facts the chain holds about one work-lane member: bond, the eras of\nits lane keys, its committee seat and HCLE head, or its pending exit.",
+      "name": "bud_workMemberProfile",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "member",
+          "required": true,
+          "schema": {
+            "title": "Address",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "The facts the chain holds about one work-lane member: bond, the eras of its lane keys, its committee seat and HCLE head, or its pending exit.",
       "x-effect": "read",
       "x-listener": "public"
     },

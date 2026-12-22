@@ -1,5 +1,4 @@
-//! Succession proofs for clients that run no node (signature directive,
-//! sections 10 and 12, IP-13).
+//! Succession proofs for clients that run no node.
 //!
 //! In one-lane mode a checkpoint is final at grade `succession`: one lane's
 //! two-thirds half certificate, anchored in the heir's ledger. A client that

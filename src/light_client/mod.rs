@@ -35,7 +35,7 @@ pub mod ldf_proof;
 /// Succession proofs (one-lane mode) for clients that run no node.
 pub mod succession;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::chain::finality::{FinalityCert, ValidatorSetSnapshot};
@@ -271,6 +271,9 @@ pub struct LightClient {
     lane_roots: Option<LaneSetRoots>,
     /// The finality policy the client's chain runs.
     policy_id: u32,
+    /// The lane schemes the hub has disabled, pinned with the trust anchor
+    /// ([`Self::with_disabled_schemes`]).
+    disabled_schemes: BTreeSet<u16>,
     /// The newest finality certificate whose rows the client has reported.
     /// A later certificate must continue it: it may not be older, and it may
     /// not report a domain it certified at a lower height.
@@ -328,6 +331,7 @@ impl LightClient {
             linked: BTreeMap::new(),
             lane_roots: None,
             policy_id: crate::consensus::global_block::FINALITY_POLICY_ID,
+            disabled_schemes: BTreeSet::new(),
             accepted_certificate: None,
         })
     }
@@ -352,6 +356,23 @@ impl LightClient {
     pub const fn with_lane_roots(mut self, roots: LaneSetRoots) -> Self {
         self.lane_roots = Some(roots);
         self
+    }
+
+    /// Trust that the hub has disabled these lane schemes: a member whose
+    /// primary key is one of them signs with its standby. The list comes from
+    /// the trust anchor, never from the export. A standby is from the hash
+    /// family of the other lane, so a client that took it on an exporter's
+    /// word would count one broken family in both lanes.
+    #[must_use]
+    pub fn with_disabled_schemes(mut self, schemes: BTreeSet<u16>) -> Self {
+        self.disabled_schemes = schemes;
+        self
+    }
+
+    /// The lane schemes this client trusts to be disabled.
+    #[must_use]
+    pub const fn disabled_schemes(&self) -> &BTreeSet<u16> {
+        &self.disabled_schemes
     }
 
     /// The pinned lane set roots, if any.
@@ -449,7 +470,7 @@ impl LightClient {
                 "the LDF certificate names another state root".into(),
             ));
         }
-        ldf.verify(lane_a, committee, self.policy_id)
+        ldf.verify_live(lane_a, committee, self.policy_id, &self.disabled_schemes)
             .map_err(|e| LightClientError::VerificationFailed(format!("LDF certificate: {e:?}")))?;
         Ok(())
     }

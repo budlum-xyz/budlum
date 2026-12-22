@@ -569,7 +569,7 @@ pub struct GenesisConfig {
 }
 
 /// The mainnet bounty of one quantum canary: 1,000 BUD.
-pub const MAINNET_CANARY_BOUNTY_ATOMS: u64 = 1_000 * crate::tokenomics::BUD_UNIT;
+const MAINNET_CANARY_BOUNTY_ATOMS: u64 = 1_000 * crate::tokenomics::BUD_UNIT;
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
 const fn is_zero_u64(value: &u64) -> bool {

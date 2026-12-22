@@ -1086,3 +1086,35 @@ async fn a_node_with_only_a_work_lane_key_locks_and_attests_over_gossip() {
         task.abort();
     }
 }
+
+/// A suspended validator that runs and follows the chain looks healthy from
+/// outside. Its own node says so, and stops saying it once the seat is back.
+#[test]
+fn a_node_reports_the_suspension_of_its_own_validator() {
+    let keys = ValidatorKeys::generate().expect("keys");
+    let (chain, own) = chain(&keys, true);
+    let metrics = std::sync::Arc::new(crate::core::metrics::Metrics::new().expect("metrics"));
+    let mut node = chain.with_metrics(metrics.clone());
+    let absent = Address::from([0x5A; 32]);
+    let suspend = |node: &mut Blockchain, epoch, who| {
+        let params = crate::registry::params::RegistryParams {
+            liveness_max_missed_epochs: 1,
+            ..Default::default()
+        };
+        let away = node
+            .state
+            .liveness
+            .record_epoch(epoch, &[who], |_| false, &params);
+        assert_eq!(away, vec![who]);
+        node.emit_chain_metrics();
+    };
+    suspend(&mut node, 1, absent);
+    assert_eq!(metrics.validator_suspended.get(), 0, "another validator's");
+    suspend(&mut node, 2, own);
+    assert_eq!(metrics.validator_suspended.get(), 1);
+
+    node.state.liveness.request_resume(&own, 2);
+    assert_eq!(node.state.liveness.activate_due_resumes(3), vec![own]);
+    node.emit_chain_metrics();
+    assert_eq!(metrics.validator_suspended.get(), 0);
+}
