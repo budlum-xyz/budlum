@@ -1,11 +1,12 @@
-//! Policy (version 9) transfers: the only transfer this wallet signs.
+//! Policy (`TxV10`) transfers: the only transfer this wallet signs.
 
 use crate::crypto::key_derivation::PolicyAccount;
 use sha3::{Digest, Sha3_256};
 
 /// The signature version of a transaction signed under the sender's account
-/// policy: Ed25519, ML-DSA-87 and a device BUDL key, all three.
-pub const SIGNATURE_VERSION_V9: u32 = 9;
+/// policy (`TxV10`): every live leg of the policy, Ed25519, ML-DSA-87 and a
+/// device BUDL-2 key.
+pub const SIGNATURE_VERSION_V10: u32 = 10;
 /// The node's type tag of `TransactionType::Transfer`.
 const TRANSFER_TAG: u8 = 0;
 
@@ -101,13 +102,13 @@ impl UnsignedTransfer {
         Ok(())
     }
 
-    /// The hash of the policy transaction (`BDLM_TX_V9`).
+    /// The hash of the policy transaction (`BDLM_TX_V10`).
     ///
     /// This method is exposed for callers that sign a policy transfer with
     /// their own signer, and for the tests in `lib.rs`.
     #[must_use]
-    pub fn signing_hash_v9(&self) -> [u8; 32] {
-        self.signing_hash_for(SIGNATURE_VERSION_V9, b"BDLM_TX_V9")
+    pub fn signing_hash_v10(&self) -> [u8; 32] {
+        self.signing_hash_for(SIGNATURE_VERSION_V10, b"BDLM_TX_V10")
     }
 
     fn signing_hash_for(&self, version: u32, domain: &[u8]) -> [u8; 32] {
@@ -142,10 +143,12 @@ fn byte_array(bytes: &[u8]) -> String {
     format!("[{}]", items.join(","))
 }
 
-/// Sign `transfer` under the account policy (version 9) with the device leaf
-/// `leaf` and return the JSON `bud_sendRawTransaction` takes. The sender is
-/// the account's Address V4, whatever `transfer.from` held. `rnd` is 32 fresh
-/// random bytes for the hedged ML-DSA-87 signature.
+/// Sign `transfer` under the account policy (`TxV10`, `FULL` mode) with the
+/// device leaf `leaf` and return the JSON `bud_sendRawTransaction` takes. The
+/// sender is the account's Address V5, whatever `transfer.from` held. `rnd`
+/// is 32 fresh random bytes for the hedged ML-DSA-87 signature. The
+/// account's first transaction (nonce 0) opens its policy and carries the
+/// opening keys; only the device that opened the account signs it.
 ///
 /// The caller owns the leaf counter: it records `leaf + 1` as the next leaf
 /// before the JSON leaves the device, so a crash can skip a leaf but never
@@ -156,7 +159,7 @@ fn byte_array(bytes: &[u8]) -> String {
 /// The signing error text for zero randomness, invalid fields, or a spent or
 /// out-of-range leaf.
 /// exposed for: the wallet crate's SDK surface - browser and mobile hosts call these directly.
-pub fn signed_transfer_v9_json(
+pub fn signed_transfer_v10_json(
     account: &mut PolicyAccount,
     transfer: &UnsignedTransfer,
     leaf: u32,
@@ -168,12 +171,31 @@ pub fn signed_transfer_v9_json(
     let mut transfer = transfer.clone();
     transfer.from = account.address;
     transfer.validate_fields()?;
-    let hash = transfer.signing_hash_v9();
-    let signature = account
+    let opening = transfer.nonce == 0;
+    if opening && !account.is_opener() {
+        return Err(
+            "the account's first transaction is signed by the device that opened it".into(),
+        );
+    }
+    let hash = transfer.signing_hash_v10();
+    let address = account.address;
+    let witness = account
         .signer
-        .sign(crate::crypto::ctx::TX_V10, &hash, leaf, rnd)
+        .sign_full(
+            crate::crypto::ctx::TX_V10,
+            transfer.chain_id,
+            &address,
+            &hash,
+            leaf,
+            opening,
+            rnd,
+        )
         .map_err(|e| e.to_string())?;
-    let public_key = account.signer.keys().encode();
+    let public_key = if opening {
+        account.signer.keys().encode()
+    } else {
+        Vec::new()
+    };
     Ok(format!(
         concat!(
             "{{\"from\":\"{from}\",\"to\":\"{to}\",\"amount\":{amount},\"fee\":{fee},",
@@ -192,10 +214,10 @@ pub fn signed_transfer_v9_json(
         nonce = transfer.nonce,
         timestamp = transfer.timestamp_ms,
         hash = hex::encode(hash),
-        signature = byte_array(&signature.encode()),
+        signature = byte_array(&witness),
         public_key = byte_array(&public_key),
         chain_id = transfer.chain_id,
-        version = SIGNATURE_VERSION_V9,
+        version = SIGNATURE_VERSION_V10,
     ))
 }
 
@@ -249,12 +271,12 @@ pub fn signed_transfer_after_simulation(
             amount,
             human_countersigned,
         )?;
-        let json = signed_transfer_v9_json(account, transfer, leaf, rnd)
+        let json = signed_transfer_v10_json(account, transfer, leaf, rnd)
             .map_err(crate::tx_safety::TxSafetyError::SigningFailed)?;
         *guard = trial;
         return Ok(json);
     }
-    signed_transfer_v9_json(account, transfer, leaf, rnd)
+    signed_transfer_v10_json(account, transfer, leaf, rnd)
         .map_err(crate::tx_safety::TxSafetyError::SigningFailed)
 }
 
@@ -294,7 +316,7 @@ mod tests {
     #[test]
     fn signing_after_simulation_signs_fresh_state_and_refuses_stale_state() {
         let wallet = crate::wallet_v3::WalletV3::from_entropy(&[4u8; 32], "").unwrap();
-        let mut account = wallet.account(0, 0, 0, 0).unwrap();
+        let mut account = wallet.account(0, 0, 0, &[1; 32], 0).unwrap();
         let transfer = UnsignedTransfer {
             from: account.address,
             to: [0x33; 32],
@@ -317,7 +339,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(json.contains("\"signature_version\":9"));
+        assert!(json.contains("\"signature_version\":10"));
 
         let (sim, mut stale) = simulated(45_261, 2);
         stale.current_nonce = 3;
@@ -350,7 +372,7 @@ mod tests {
     #[test]
     fn an_agent_spend_over_its_cap_is_not_signed_and_not_counted() {
         let wallet = crate::wallet_v3::WalletV3::from_entropy(&[5u8; 32], "").unwrap();
-        let mut account = wallet.account(0, 0, 0, 0).unwrap();
+        let mut account = wallet.account(0, 0, 0, &[1; 32], 0).unwrap();
         let transfer = UnsignedTransfer {
             from: account.address,
             to: [0x44; 32],
@@ -384,9 +406,9 @@ mod tests {
         assert_eq!(guard.epoch_spent_atoms(), 0);
     }
 
-    /// The policy (version 9) vector the node pins in `src/wallet/mod.rs`.
+    /// The policy (version 10) vector the node pins in `src/wallet/mod.rs`.
     #[test]
-    fn the_v9_signing_hash_matches_the_node_vector() {
+    fn the_v10_signing_hash_matches_the_node_vector() {
         let transfer = UnsignedTransfer {
             from: [0x11; 32],
             to: [0x22; 32],
@@ -399,8 +421,8 @@ mod tests {
             chain_id: 45_261,
         };
         assert_eq!(
-            hex::encode(transfer.signing_hash_v9()),
-            "6dcfefac2a12cd3b43a8d317c163a13220d629744863e488d8a84a918fd152f2"
+            hex::encode(transfer.signing_hash_v10()),
+            "9502699a0c6d2855a86e3157a661bd70b834987dfa2812e0ed910b1672767101"
         );
     }
 
@@ -511,12 +533,12 @@ mod tests {
     }
 
     #[test]
-    fn a_signed_policy_transfer_names_the_v4_address_and_version_9() {
+    fn a_signed_policy_transfer_names_the_v5_address_and_version_10() {
         use crate::crypto::auth_policy::DeviceRow;
         use crate::crypto::key_derivation::RootSecret;
         let mut account = RootSecret::derive(&[7u8; 32], "")
             .unwrap()
-            .policy_account(0, 0, 0, DeviceRow::TestFast, 0)
+            .policy_account(0, 0, 0, &[0; 32], DeviceRow::TestFast, 0)
             .unwrap();
         let transfer = UnsignedTransfer {
             from: [0u8; 32],
@@ -529,15 +551,19 @@ mod tests {
             timestamp_ms: 1,
             chain_id: 45_261,
         };
-        let json = signed_transfer_v9_json(&mut account, &transfer, 0, &[1u8; 32]).unwrap();
+        let json = signed_transfer_v10_json(&mut account, &transfer, 0, &[1u8; 32]).unwrap();
         assert!(json.contains(&format!("\"from\":\"{}\"", hex::encode(account.address))));
-        assert!(json.contains("\"signature_version\":9"));
+        assert!(json.contains("\"signature_version\":10"));
+        assert!(!json.contains("\"signer_public_key\":[]"), "nonce 0 opens");
         let mut named = transfer.clone();
         named.from = account.address;
-        assert!(json.contains(&hex::encode(named.signing_hash_v9())));
+        assert!(json.contains(&hex::encode(named.signing_hash_v10())));
         // A leaf signs once: the same leaf is refused for the next transfer.
-        assert!(signed_transfer_v9_json(&mut account, &transfer, 0, &[1u8; 32]).is_err());
-        assert!(signed_transfer_v9_json(&mut account, &transfer, 1, &[1u8; 32]).is_ok());
+        assert!(signed_transfer_v10_json(&mut account, &transfer, 0, &[1u8; 32]).is_err());
+        let mut next = transfer.clone();
+        next.nonce = 1;
+        let json = signed_transfer_v10_json(&mut account, &next, 1, &[1u8; 32]).unwrap();
+        assert!(json.contains("\"signer_public_key\":[]"), "an open account carries no keys");
     }
 
     #[test]
@@ -547,7 +573,7 @@ mod tests {
         use crate::crypto::key_derivation::RootSecret;
         let mut account = RootSecret::derive(&[7u8; 32], "")
             .unwrap()
-            .policy_account(0, 0, 0, DeviceRow::TestFast, 0)
+            .policy_account(0, 0, 0, &[0; 32], DeviceRow::TestFast, 0)
             .unwrap();
         let valid = UnsignedTransfer {
             from: [0u8; 32],
@@ -560,13 +586,13 @@ mod tests {
             timestamp_ms: 1,
             chain_id: 45_261,
         };
-        assert!(signed_transfer_v9_json(&mut account, &valid, 0, &[1u8; 32]).is_ok());
+        assert!(signed_transfer_v10_json(&mut account, &valid, 0, &[1u8; 32]).is_ok());
 
         // 1. Zero recipient address must be refused.
         let mut zero_to = valid.clone();
         zero_to.to = [0u8; 32];
         assert!(
-            signed_transfer_v9_json(&mut account, &zero_to, 1, &[1u8; 32]).is_err(),
+            signed_transfer_v10_json(&mut account, &zero_to, 1, &[1u8; 32]).is_err(),
             "zero recipient burn must be refused"
         );
 
@@ -574,7 +600,7 @@ mod tests {
         let mut zero_chain = valid.clone();
         zero_chain.chain_id = 0;
         assert!(
-            signed_transfer_v9_json(&mut account, &zero_chain, 1, &[1u8; 32]).is_err(),
+            signed_transfer_v10_json(&mut account, &zero_chain, 1, &[1u8; 32]).is_err(),
             "chain_id == 0 must be refused"
         );
 
@@ -583,7 +609,7 @@ mod tests {
         bad_max.fee = 10;
         bad_max.max_fee = 5;
         assert!(
-            signed_transfer_v9_json(&mut account, &bad_max, 1, &[1u8; 32]).is_err(),
+            signed_transfer_v10_json(&mut account, &bad_max, 1, &[1u8; 32]).is_err(),
             "max_fee < fee must be refused"
         );
 
@@ -592,7 +618,7 @@ mod tests {
         bad_prio.priority_fee = 3;
         bad_prio.max_fee = 2;
         assert!(
-            signed_transfer_v9_json(&mut account, &bad_prio, 1, &[1u8; 32]).is_err(),
+            signed_transfer_v10_json(&mut account, &bad_prio, 1, &[1u8; 32]).is_err(),
             "priority_fee > max_fee must be refused"
         );
 
@@ -602,13 +628,13 @@ mod tests {
         overflow.fee = 1;
         overflow.max_fee = 1;
         assert!(
-            signed_transfer_v9_json(&mut account, &overflow, 1, &[1u8; 32]).is_err(),
+            signed_transfer_v10_json(&mut account, &overflow, 1, &[1u8; 32]).is_err(),
             "amount + max_fee overflow must be refused"
         );
 
         // 6. All-zero hedged signing randomness `rnd` must be refused.
         assert!(
-            signed_transfer_v9_json(&mut account, &valid, 1, &[0u8; 32]).is_err(),
+            signed_transfer_v10_json(&mut account, &valid, 1, &[0u8; 32]).is_err(),
             "all-zero rnd must be refused"
         );
 

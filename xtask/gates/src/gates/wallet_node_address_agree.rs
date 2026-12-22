@@ -1,6 +1,6 @@
 //! The wallet and the node must derive the same address from the same keys.
 //!
-//! An account's address is its Address V4: `address_v4(policy_commitment(..))`
+//! An account's address is its Address V5: `address_v5(policy_commitment(..))`
 //! in `src/crypto/auth_policy.rs`, and its keys come from the mnemonic through
 //! `src/crypto/key_derivation.rs`. The wallet is a separate workspace built as
 //! a `cdylib`, so the compiler cannot see a second copy drift from the node's.
@@ -14,8 +14,8 @@
 //! and no failing test: both sides work perfectly and disagree. One file
 //! cannot disagree with itself, so the gate holds the single-source shape:
 //!
-//!   * the node file defines `pub fn address_v4` and absorbs the recorded
-//!     `BDLM_ADDRESS_V4` tag before the policy commitment,
+//!   * the node file defines `pub fn address_v5` and absorbs the recorded
+//!     `BDLM_ADDR_V5` tag before the policy commitment,
 //!   * wallet-core mounts that file and `key_derivation.rs` by path,
 //!   * no wallet-core source carries an address tag of its own (a second
 //!     derivation is the drift this gate exists to stop),
@@ -27,13 +27,13 @@
 use std::fs;
 use std::path::Path;
 
-/// The one Address V4 derivation.
+/// The one Address V5 derivation.
 const NODE_FILE: &str = "src/crypto/auth_policy.rs";
-const NODE_FN: &str = "pub fn address_v4";
+const NODE_FN: &str = "pub fn address_v5";
 /// The recorded tag: changing it moves every address in the system.
 // The declaration, with or without `pub`: the wallet mounts this very file,
 // so the bytes are shared whatever the visibility.
-const ADDRESS_TAG_DECL: &str = "const ADDRESS_TAG: &[u8] = b\"BDLM_ADDRESS_V4\";";
+const ADDRESS_TAG_DECL: &str = "const ADDRESS_TAG: &[u8] = b\"BDLM_ADDR_V5\";";
 
 /// The wallet's mount of the node's files.
 const MOUNT_FILE: &str = "crates/wallet-core/src/crypto.rs";
@@ -44,7 +44,7 @@ const MOUNTS: &[&str] = &[
 /// The wallet's own sources, which must not carry a second derivation.
 const WALLET_SRC: &str = "crates/wallet-core/src";
 /// Byte-string prefixes that would start an address derivation of its own.
-const ADDRESS_TAG_PREFIXES: &[&str] = &["b\"BDLM_ADDRESS_", "b\"BUDLUM_ADDRESS_"];
+const ADDRESS_TAG_PREFIXES: &[&str] = &["b\"BDLM_ADDR", "b\"BUDLUM_ADDR"];
 
 /// The retired V2 derivation: present only as a refusal.
 const RETIRED_FILE: &str = "src/crypto/primitives.rs";
@@ -255,8 +255,8 @@ fn write(root: &Path, rel: &str, body: &str) -> Result<(), String> {
     fs::write(&path, body).map_err(|e| format!("cannot write {rel}: {e}"))
 }
 
-const GOOD_NODE: &str = "pub const ADDRESS_TAG: &[u8] = b\"BDLM_ADDRESS_V4\";\n\
-pub fn address_v4(policy: &[u8; 32]) -> [u8; 32] {\n    fields(&[ADDRESS_TAG, policy])\n}\n";
+const GOOD_NODE: &str = "pub const ADDRESS_TAG: &[u8] = b\"BDLM_ADDR_V5\";\n\
+pub fn address_v5(policy: &[u8; 32]) -> [u8; 32] {\n    fields(&[ADDRESS_TAG, policy])\n}\n";
 
 fn good_mount() -> String {
     MOUNTS.iter().fold(String::new(), |mut out, m| {
@@ -322,7 +322,7 @@ pub fn self_test() -> Result<String, String> {
             &dir,
             GOOD_NODE,
             &good_mount,
-            Some("pub fn address(k: &[u8]) -> [u8; 32] { h(&[b\"BDLM_ADDRESS_V4\", k]) }\n"),
+            Some("pub fn address(k: &[u8]) -> [u8; 32] { h(&[b\"BDLM_ADDR_V5\", k]) }\n"),
         )?;
         if run(&dir).is_ok() {
             return Err("canary: a second wallet-side derivation passed".into());

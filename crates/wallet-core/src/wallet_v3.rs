@@ -139,9 +139,14 @@ impl WalletV3 {
         &self.mnemonic
     }
 
-    /// The policy keys and Address V4 of `(account, index)` as device
-    /// `device` holds them, on the production device row, its signer resumed
-    /// at `next_leaf` (the counter the host keeps with the key file).
+    /// The policy keys and Address V5 of `(account, index)` as device
+    /// `device` holds them, on the production device row (BUDL-2 L3, W8),
+    /// salted with the device's own nonce (32 random bytes the host made on
+    /// the device and keeps with its key file, never in the words), its
+    /// signer resumed at `next_leaf` (the counter the host keeps with the
+    /// key file). The account named is the one this device opens; a device
+    /// that joined an account another device opened names it with
+    /// [`PolicyAccount::joined`].
     ///
     /// # Errors
     ///
@@ -152,27 +157,38 @@ impl WalletV3 {
         account: u32,
         index: u32,
         device: u32,
+        device_nonce: &[u8; 32],
         next_leaf: u32,
     ) -> Result<PolicyAccount, WalletError> {
         self.root
-            .policy_account(account, index, device, DeviceRow::L5, next_leaf)
+            .policy_account(account, index, device, device_nonce, DeviceRow::D3W8, next_leaf)
             .map_err(|_| WalletError::InvalidSeed)
     }
 
-    /// The addresses of `count` indices of one account: the export a
-    /// watch-only wallet imports. It carries no key material.
+    /// The addresses of `count` indices of one account, each opened by
+    /// device 0 with `opening_nonce`: the export a watch-only wallet imports.
+    /// It carries no key material. The words alone do not name an address:
+    /// the device that opens it salts it with its nonce.
     ///
     /// # Errors
     ///
     /// [`WalletError::InvalidSeed`] when `count` exceeds the export bound or a
     /// component cannot be derived.
     /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
-    pub fn address_list(&self, account: u32, count: u32) -> Result<Vec<[u8; 32]>, WalletError> {
+    pub fn address_list(
+        &self,
+        account: u32,
+        count: u32,
+        opening_nonce: &[u8; 32],
+    ) -> Result<Vec<[u8; 32]>, WalletError> {
         if count > MAX_ADDRESS_LIST_COUNT {
             return Err(WalletError::InvalidSeed);
         }
         (0..count)
-            .map(|index| self.account(account, index, 0, 0).map(|a| a.address))
+            .map(|index| {
+                self.account(account, index, 0, opening_nonce, 0)
+                    .map(|a| a.address)
+            })
             .collect()
     }
 }
@@ -187,13 +203,18 @@ mod tests {
         assert_eq!(wallet.mnemonic().split_whitespace().count(), 24);
         let again = WalletV3::from_mnemonic(wallet.mnemonic(), "").unwrap();
         assert_eq!(
-            wallet.address_list(0, 2).unwrap(),
-            again.address_list(0, 2).unwrap()
+            wallet.address_list(0, 2, &[1; 32]).unwrap(),
+            again.address_list(0, 2, &[1; 32]).unwrap()
+        );
+        // The device nonce salts the address the opening device names.
+        assert_ne!(
+            wallet.address_list(0, 1, &[1; 32]).unwrap(),
+            again.address_list(0, 1, &[2; 32]).unwrap()
         );
         let with_password = WalletV3::from_mnemonic(wallet.mnemonic(), "pw").unwrap();
         assert_ne!(
-            wallet.account(0, 0, 0, 0).unwrap().address,
-            with_password.account(0, 0, 0, 0).unwrap().address
+            wallet.account(0, 0, 0, &[1; 32], 0).unwrap().address,
+            with_password.account(0, 0, 0, &[1; 32], 0).unwrap().address
         );
     }
 
@@ -213,12 +234,18 @@ mod tests {
     #[test]
     fn the_address_list_holds_no_key_material() {
         let wallet = WalletV3::from_entropy(&[9u8; 32], "").unwrap();
-        let list = wallet.address_list(3, 3).unwrap();
+        let list = wallet.address_list(3, 3, &[1; 32]).unwrap();
         assert_eq!(list.len(), 3);
         assert_ne!(list[0], list[1]);
-        assert_eq!(list[1], wallet.account(3, 1, 0, 0).unwrap().address);
-        // A second device names the same address: it commits to device 0.
-        assert_eq!(list[1], wallet.account(3, 1, 1, 0).unwrap().address);
+        let opener = wallet.account(3, 1, 0, &[1; 32], 0).unwrap();
+        assert_eq!(list[1], opener.address);
+        // A second device, with its own nonce, joins the same address: it
+        // commits to the device that opened it.
+        let joined = wallet
+            .account(3, 1, 1, &[2; 32], 0)
+            .unwrap()
+            .joined(opener.first_device);
+        assert_eq!(list[1], joined.address);
     }
 
     #[test]
@@ -270,12 +297,12 @@ mod tests {
         // 3. Unbounded address_list count must fail closed immediately instead of OOM/CPU DoS.
         assert!(
             matches!(
-                wallet.address_list(0, MAX_ADDRESS_LIST_COUNT + 1),
+                wallet.address_list(0, MAX_ADDRESS_LIST_COUNT + 1, &[1; 32]),
                 Err(WalletError::InvalidSeed)
             ),
             "address_list count above bound must be refused"
         );
-        assert!(wallet.address_list(0, 0).unwrap().is_empty());
+        assert!(wallet.address_list(0, 0, &[1; 32]).unwrap().is_empty());
 
         // 4. Debug output must redact the mnemonic and root secret.
         let dbg = format!("{wallet:?}");

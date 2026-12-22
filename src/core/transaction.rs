@@ -19,13 +19,13 @@ use tracing::debug;
 /// See `Network::chain_id` for why the three ids moved.
 pub const DEFAULT_CHAIN_ID: u64 = 45262;
 /// Version tags carried by transaction wire data. V4 (Ed25519) remains a
-/// dev/test compatibility format and V9 is the account-policy form. Legacy V5
+/// dev/test compatibility format and V10 is the account-policy form. Legacy V5
 /// raw ML-DSA-87 and V6 standalone multisig tags remain identifiable but are
 /// rejected by admission: ML-DSA-87 is permitted only inside AuthPolicy.
 ///
 /// There is no downgrade between active forms: a V4 signature verifies only
-/// against `from` read as an Ed25519 public key, while V9 binds all three
-/// account-policy domains and the device leaf.
+/// against `from` read as an Ed25519 public key, while V10 is checked against
+/// the sender's account policy in state.
 pub const SIGNATURE_VERSION_V4: u32 = 4;
 pub const SIGNATURE_VERSION_V5: u32 = 5;
 /// The transaction form that carries multisig authorization.
@@ -41,15 +41,18 @@ pub const SIGNATURE_VERSION_V5: u32 = 5;
 /// which set spends is bound to the address itself; an attacker cannot spend
 /// somebody else's address with their own owner set.
 pub const SIGNATURE_VERSION_V6: u32 = 6;
-/// The account policy form (`crate::crypto::auth_policy`).
+/// The account policy form, `TxV10` (`crate::crypto::auth_policy`).
 ///
-/// `signer_public_key` carries the policy keys the signature reveals (the
-/// Ed25519 key, the ML-DSA-87 key, the signing device's BUDL key and the root
-/// key digest) and `signature` carries one signature in each of the three
-/// domains with the device leaf it spends. The signature is checked here on
-/// its own; the account state holds the keys to the sender's policy and the
-/// leaf to the device's counter (`AuthPolicyRegistry::check`).
-pub const SIGNATURE_VERSION_V9: u32 = 9;
+/// `signature` carries the policy witness (`FULL`, `SESSION`, `STAMPED`,
+/// `ROOT` or `RECOVERY`); the keys it is checked against are the sender's
+/// policy in state. `signer_public_key` is empty, except on the account's
+/// first transaction, where it carries the opening keys that derive the
+/// sender's Address V5. A witness is complete only against the state:
+/// [`Transaction::verify_in`] checks its shape (and an opening transaction
+/// in full), and `AccountState::validate_transaction_with_context` and the
+/// executor check every leg against the policy
+/// (`AuthPolicyRegistry::check_tx`).
+pub const SIGNATURE_VERSION_V10: u32 = 10;
 /// This constant is exposed for the tests in `src/network/proto_conversions.rs`.
 ///
 /// Legacy V6 wire label. V6 is disabled because standalone ML-DSA-87
@@ -1016,9 +1019,9 @@ pub struct MultisigAuthorizationV6 {
 /// a block commits to the exact witnesses without the body.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TxWitness {
-    /// The V5 key, or the V9 policy keys.
+    /// The V5 key, or the opening keys of a V10 account's first transaction.
     pub signer_public_key: Vec<u8>,
-    /// The single signature (V4, V5, V9) or empty.
+    /// The single signature (V4, V5) or the V10 policy witness, or empty.
     pub signature: Vec<u8>,
     /// The V6 owner signatures, empty for other versions.
     #[serde(deserialize_with = "deserialize_bounded_signatures")]
@@ -1387,8 +1390,8 @@ impl Transaction {
         }
 
         let mut hasher = Sha3_256::new();
-        let domain = if self.signature_version == SIGNATURE_VERSION_V9 {
-            b"BDLM_TX_V9".as_slice()
+        let domain = if self.signature_version == SIGNATURE_VERSION_V10 {
+            b"BDLM_TX_V10".as_slice()
         } else if self.signature_version == SIGNATURE_VERSION_V6 {
             b"BDLM_TX_V6".as_slice()
         } else if self.signature_version == SIGNATURE_VERSION_V5 {
@@ -1444,7 +1447,7 @@ impl Transaction {
     /// Sign with a legacy Ed25519 keypair. Produces a V4 transaction whose
     /// `from` is the 32-byte Ed25519 public key. Retained so existing
     /// validator/test helpers continue to work; wallets sign with
-    /// [`Transaction::sign_v9`].
+    /// [`Transaction::sign_v10`].
     pub fn sign(&mut self, keypair: &KeyPair) {
         let expected_from = Address::from(keypair.public_key_bytes());
         if self.from != expected_from {
@@ -1463,77 +1466,225 @@ impl Transaction {
         self.hash = self.calculate_hash();
     }
 
-    /// Sign under the sender's account policy (V9) with the device leaf
-    /// `leaf`. `from` is kept: the caller names the account (its Address V4),
-    /// and the account state holds the revealed keys to it.
+    /// Sign under the sender's account policy (`TxV10`, `FULL` mode) with
+    /// the device leaf `leaf`. `from` is kept: the caller names the account
+    /// (its Address V5). `opening` says the account has no policy yet: the
+    /// transaction then carries the opening keys, and the lattice key travels
+    /// there instead of in the witness.
     ///
     /// # Errors
     ///
     /// A message when the leaf is spent or out of range, or a component
     /// cannot sign.
-    pub fn sign_v9(
+    pub fn sign_v10(
         &mut self,
         signer: &mut crate::crypto::auth_policy::PolicySigner,
         leaf: u32,
+        opening: bool,
         rnd: &[u8; 32],
     ) -> Result<(), String> {
-        self.signature_version = SIGNATURE_VERSION_V9;
+        self.signature_version = SIGNATURE_VERSION_V10;
         self.authorization = None;
-        self.signer_public_key = signer.keys().encode();
+        self.signer_public_key = if opening {
+            signer.keys().encode()
+        } else {
+            Vec::new()
+        };
         let signing_hash = self.signing_hash();
-        let signature = signer
-            .sign(crate::crypto::ctx::TX_V10, &signing_hash, leaf, rnd)
+        let witness = signer
+            .sign_full(
+                crate::crypto::ctx::TX_V10,
+                self.chain_id,
+                self.from.as_bytes(),
+                &signing_hash,
+                leaf,
+                opening,
+                rnd,
+            )
             .map_err(|e| e.to_string())?;
-        self.signature = Some(signature.encode());
+        self.signature = Some(witness);
         self.hash = self.calculate_hash();
         Ok(())
     }
 
-    /// The policy keys and the device leaf of a V9 transaction, `None` for any
-    /// other form or a malformed witness.
-    #[must_use]
-    pub fn policy_witness(&self) -> Option<(crate::crypto::auth_policy::PolicyKeys, u32)> {
-        use crate::crypto::auth_policy::{PolicyKeys, PolicySignature};
-        if self.signature_version != SIGNATURE_VERSION_V9 {
-            return None;
-        }
-        let keys = PolicyKeys::decode(&self.signer_public_key).ok()?;
-        let signature = PolicySignature::decode(self.signature.as_deref()?).ok()?;
-        Some((keys, signature.leaf))
+    /// Sign with the account's SLH-DSA-SHAKE-256s root key (`TxV10`,
+    /// `ROOT` mode): the witness signs the whole transaction, fee and nonce
+    /// included. Only a root change of the sender's own policy stands under
+    /// it; it is how a wallet restored from its words lists its new device.
+    ///
+    /// # Errors
+    ///
+    /// A root seed of the wrong length.
+    pub fn sign_v10_root(&mut self, root_seed: &[u8]) -> Result<(), String> {
+        self.signature_version = SIGNATURE_VERSION_V10;
+        self.authorization = None;
+        self.signer_public_key = Vec::new();
+        let signing_hash = self.signing_hash();
+        let digest = crate::crypto::auth_policy::root_tx_digest(
+            self.chain_id,
+            self.from.as_bytes(),
+            &signing_hash,
+        );
+        let signature =
+            crate::crypto::auth_policy::sign_root(root_seed, &digest).map_err(|e| e.to_string())?;
+        let mut witness = Vec::with_capacity(1 + signature.len());
+        witness.push(crate::crypto::auth_policy::Mode::Root as u8);
+        witness.extend_from_slice(&signature);
+        self.signature = Some(witness);
+        self.hash = self.calculate_hash();
+        Ok(())
     }
 
-    /// The V9 verifier: the three domain signatures over the signing hash,
-    /// all required. A public network refuses the test device row.
-    fn verify_v9(&self, registry: &crate::crypto::scheme::SchemeStatusRegistry) -> bool {
-        use crate::crypto::auth_policy::{verify_in, DeviceRow, PolicyKeys, PolicySignature};
+    /// Sign under open session `session_id` of the signer's device
+    /// (`TxV10`, `SESSION` mode).
+    ///
+    /// # Errors
+    ///
+    /// A message when the leaf is spent or out of range.
+    pub fn sign_v10_session(
+        &mut self,
+        signer: &mut crate::crypto::auth_policy::PolicySigner,
+        leaf: u32,
+        session_id: u32,
+    ) -> Result<(), String> {
+        self.signature_version = SIGNATURE_VERSION_V10;
+        self.authorization = None;
+        self.signer_public_key = Vec::new();
+        let signing_hash = self.signing_hash();
+        let witness = signer
+            .sign_session(
+                crate::crypto::ctx::TX_V10,
+                self.chain_id,
+                self.from.as_bytes(),
+                &signing_hash,
+                leaf,
+                session_id,
+            )
+            .map_err(|e| e.to_string())?;
+        self.signature = Some(witness);
+        self.hash = self.calculate_hash();
+        Ok(())
+    }
+
+    /// Check a V10 transaction against its sender's policy in `policies`
+    /// without changing anything: the opening, the mode, the session rules
+    /// and every live leg.
+    ///
+    /// # Errors
+    ///
+    /// The policy's refusal, or a message for a transaction of another form.
+    pub fn check_policy(
+        &self,
+        policies: &crate::account_abstraction::auth_policy::AuthPolicyRegistry,
+        schemes: &crate::crypto::scheme::SchemeStatusRegistry,
+        height: u64,
+        alarm_restrict: bool,
+    ) -> Result<crate::account_abstraction::auth_policy::Authorized, String> {
+        let hash = self.signing_hash();
+        let auth = self.policy_auth(&hash, height, alarm_restrict)?;
+        policies.check_tx(schemes, &auth).map_err(|e| e.to_string())
+    }
+
+    /// Check a V10 transaction and commit it to `policies`: open the policy
+    /// on the first transaction, move the signing devices past their leaves,
+    /// charge the session.
+    ///
+    /// # Errors
+    ///
+    /// As [`Transaction::check_policy`].
+    pub fn authorize_policy(
+        &self,
+        policies: &mut crate::account_abstraction::auth_policy::AuthPolicyRegistry,
+        schemes: &crate::crypto::scheme::SchemeStatusRegistry,
+        height: u64,
+        alarm_restrict: bool,
+    ) -> Result<crate::account_abstraction::auth_policy::Authorized, String> {
+        let hash = self.signing_hash();
+        let auth = self.policy_auth(&hash, height, alarm_restrict)?;
+        policies
+            .authorize_tx(schemes, &auth)
+            .map_err(|e| e.to_string())
+    }
+
+    fn policy_auth<'a>(
+        &'a self,
+        hash: &'a [u8; 32],
+        height: u64,
+        alarm_restrict: bool,
+    ) -> Result<crate::account_abstraction::auth_policy::TxAuth<'a>, String> {
+        if self.signature_version != SIGNATURE_VERSION_V10 {
+            return Err("not a policy transaction".into());
+        }
+        Ok(crate::account_abstraction::auth_policy::TxAuth {
+            from: &self.from,
+            chain_id: self.chain_id,
+            signing_hash: hash,
+            opening: &self.signer_public_key,
+            witness: self.signature.as_deref().unwrap_or_default(),
+            tx_type: &self.tx_type,
+            amount: self.amount,
+            fee: self.fee,
+            height,
+            alarm_restrict,
+            // A stamped block proves the lattice leg of its transactions;
+            // stamps are checked with the block, so a transaction alone
+            // never stands as stamped.
+            stamped: false,
+        })
+    }
+
+    /// The V10 check a transaction meets on its own: a witness of a known
+    /// mode within the size bound, no multisig authorization, and, on the
+    /// account's first transaction, the whole signature against the policy
+    /// its opening creates. Every other V10 witness is complete only against
+    /// the state (`AuthPolicyRegistry::check_tx`).
+    fn verify_v10(&self, registry: &crate::crypto::scheme::SchemeStatusRegistry) -> bool {
+        use crate::crypto::auth_policy::{PolicyOpening, PolicyWitness, VerifyRequest};
+        /// The largest witness: a mode byte and an SLH-DSA-SHAKE-256s
+        /// signature.
+        const MAX_WITNESS: usize =
+            1 + crate::account_abstraction::auth_policy::ROOT_SIGNATURE_LEN;
         if self.authorization.is_some() {
-            debug!("a V9 transaction carries no multisig authorization");
+            debug!("a V10 transaction carries no multisig authorization");
             return false;
         }
-        let Ok(keys) = PolicyKeys::decode(&self.signer_public_key) else {
-            debug!("V9 policy keys are malformed");
+        let Some(witness) = self.signature.as_deref() else {
+            debug!("V10 transaction carries no witness");
             return false;
         };
-        let Some(Ok(signature)) = self.signature.as_deref().map(PolicySignature::decode) else {
-            debug!("V9 policy signature is missing or malformed");
+        if witness.len() > MAX_WITNESS || PolicyWitness::mode_of(witness).is_err() {
+            debug!("V10 witness is malformed");
+            return false;
+        }
+        if self.signer_public_key.is_empty() {
+            return true;
+        }
+        let Ok(opening) = PolicyOpening::decode(&self.signer_public_key) else {
+            debug!("V10 opening keys are malformed");
             return false;
         };
-        if keys.device.row == DeviceRow::TestFast
+        if Address::from(opening.address()) != self.from {
+            debug!("V10 opening keys do not derive the sender");
+            return false;
+        }
+        if opening.device.row.is_test()
             && crate::account_abstraction::auth_policy::is_public_network(self.chain_id)
         {
             debug!("a public network refuses the test device row");
             return false;
         }
-        match verify_in(
-            registry,
-            &keys,
+        let hash = self.signing_hash();
+        let mut req = VerifyRequest::full(
             crate::crypto::ctx::TX_V10,
-            &self.signing_hash(),
-            &signature,
-        ) {
-            Ok(()) => true,
+            self.chain_id,
+            self.from.as_bytes(),
+            &hash,
+        );
+        req.opening_lattice = Some(&opening.ml_dsa_87);
+        match crate::crypto::auth_policy::verify_v5(registry, &opening.view(), &req, witness) {
+            Ok(_) => true,
             Err(e) => {
-                debug!("V9 policy signature refused: {e}");
+                debug!("V10 opening signature refused: {e}");
                 false
             }
         }
@@ -1649,7 +1800,7 @@ impl Transaction {
         // free, so a crafted zero-address transaction with a recomputed hash
         // passed here with no signature at all.
         let canonical_genesis = self.from == Address::zero() && *self == Self::genesis();
-        if self.signature_version != SIGNATURE_VERSION_V9
+        if self.signature_version != SIGNATURE_VERSION_V10
             && self.signature_version != SIGNATURE_VERSION_V4
             && !canonical_genesis
         {
@@ -1673,7 +1824,7 @@ impl Transaction {
         // (Ed25519), V5 (raw ML-DSA-87) and V6 (ML-DSA-87 multisig) do not
         // meet the policy's three-domain rule; V5/V6 are rejected above and
         // V4 is refused on mainnet here.
-        if self.signature_version != SIGNATURE_VERSION_V9
+        if self.signature_version != SIGNATURE_VERSION_V10
             && crate::core::chain_config::Network::from_chain_id(self.chain_id)
                 == Some(crate::core::chain_config::Network::Mainnet)
         {
@@ -1683,8 +1834,8 @@ impl Transaction {
             );
             return false;
         }
-        if self.signature_version == SIGNATURE_VERSION_V9 {
-            return self.verify_v9(registry);
+        if self.signature_version == SIGNATURE_VERSION_V10 {
+            return self.verify_v10(registry);
         }
         // Legacy authorization payloads have no active signer profile. V4
         // transactions cannot carry a second authority source.
@@ -2300,31 +2451,70 @@ mod tests {
     #[test]
     fn auth_policy_encoding_is_its_bincode() {
         use crate::account_abstraction::auth_policy::{
-            AuthPolicyTx, DeviceRecord, PolicyChange, PolicyOpening,
+            AuthPolicyTx, DeviceRecord, PolicyChange, PolicyOpening, RecoveredPolicy,
         };
         let device = DeviceRecord {
-            row: 3,
+            scheme: 0x0417,
             param: [6; 16],
             root: [7; 32],
+            era_start: 1_024,
         };
         let openings = [
             None,
             Some(PolicyOpening {
                 ed25519: [1; 32],
                 ml_dsa_87_digest: [2; 32],
+                device_tag: 3,
                 first_device: device,
+                recovery_lock: [4; 32],
             }),
         ];
         let changes = [
-            PolicyChange::AddDevice(device),
-            PolicyChange::RemoveDevice([0; 32]),
-            PolicyChange::RemoveDevice([4; 32]),
+            PolicyChange::AddDevice { tag: 2, device },
+            PolicyChange::RemoveDevice { tag: 0 },
+            PolicyChange::RemoveDevice { tag: 9 },
             PolicyChange::ReplaceKeys {
-                ed25519: [8; 32],
-                ml_dsa_87_digest: [9; 32],
+                classical: Some((1, [8; 32])),
+                lattice: None,
+            },
+            PolicyChange::ReplaceKeys {
+                classical: None,
+                lattice: Some((0x0103, [9; 32])),
             },
             PolicyChange::ReplaceRoot {
                 root_digest: [10; 32],
+            },
+            PolicyChange::SetRecoveryLock { lock: [11; 32] },
+            PolicyChange::SetThreshold { threshold: 2 },
+            PolicyChange::OpenSession {
+                device_tag: 1,
+                expires_height: 99,
+                budget: 1_000,
+                classes: 0b11,
+            },
+            PolicyChange::CloseSession { session_id: 4 },
+            PolicyChange::PinLatticeKey { key: vec![5; 40] },
+            PolicyChange::UnpinLatticeKey,
+            PolicyChange::DeviceHandover {
+                device_tag: 1,
+                successor_root: [12; 32],
+            },
+            PolicyChange::RecoveryCommit {
+                commitment: [13; 32],
+            },
+            PolicyChange::RecoveryReveal {
+                secret: [14; 32],
+                new_policy: RecoveredPolicy {
+                    c_scheme: 1,
+                    classical: [15; 32],
+                    l_scheme: 0x0103,
+                    lattice_digest: [16; 32],
+                    root_digest: [17; 32],
+                    recovery_lock: [18; 32],
+                    device_tag: 5,
+                    device,
+                    max_fee: 77,
+                },
             },
         ];
         for opening in &openings {
@@ -2554,11 +2744,11 @@ mod tests {
     }
 
     /// A V4 (Ed25519) signature verifies only against `from` read as an
-    /// Ed25519 public key; a policy account's `from` is the Address V4 hash
-    /// of its first policy, so no V4 signature spends it.
+    /// Ed25519 public key; a policy account's `from` is the Address V5 hash
+    /// of its opening policy, so no V4 signature spends it.
     #[test]
     fn a_v4_signature_cannot_spend_a_policy_account() {
-        let account = Address::from(crate::crypto::auth_policy::address_v4(&[0x5A; 32]));
+        let account = Address::from(crate::crypto::auth_policy::address_v5(&[0x5A; 32]));
         let ed = KeyPair::generate().unwrap();
         let mut tx = Transaction::new_with_fee(account, test_addr_from_byte(7u8), 5, 1, 0, vec![]);
         tx.sign(&ed);
@@ -2632,13 +2822,29 @@ fn encode_auth_policy_tx(
     out: &mut Vec<u8>,
 ) {
     use crate::account_abstraction::auth_policy::{
-        AuthPolicyTx, DeviceRecord, PolicyChange, PolicyOpening,
+        AuthPolicyTx, DeviceRecord, PolicyChange, PolicyOpening, RecoveredPolicy,
     };
     fn device(record: &DeviceRecord, body: &mut Vec<u8>) {
-        let DeviceRecord { row, param, root } = record;
-        put_u8(body, *row);
+        let DeviceRecord {
+            scheme,
+            param,
+            root,
+            era_start,
+        } = record;
+        put_fixed(body, &scheme.to_le_bytes());
         put_fixed(body, param);
         put_fixed(body, root);
+        put_u64(body, *era_start);
+    }
+    fn slot(value: &Option<(u16, [u8; 32])>, body: &mut Vec<u8>) {
+        match value {
+            None => put_u8(body, 0),
+            Some((scheme, key)) => {
+                put_u8(body, 1);
+                put_fixed(body, &scheme.to_le_bytes());
+                put_fixed(body, key);
+            }
+        }
     }
     // Naming every field makes a new one a compile error here until someone
     // decides how it is signed. Each is then read as `policy_tx.<field>`, so
@@ -2658,34 +2864,101 @@ fn encode_auth_policy_tx(
         Some(PolicyOpening {
             ed25519,
             ml_dsa_87_digest,
+            device_tag,
             first_device,
+            recovery_lock,
         }) => {
             put_u8(&mut body, 1);
             put_fixed(&mut body, ed25519);
             put_fixed(&mut body, ml_dsa_87_digest);
+            put_u32(&mut body, *device_tag);
             device(first_device, &mut body);
+            put_fixed(&mut body, recovery_lock);
         }
     }
     match &policy_tx.change {
-        PolicyChange::AddDevice(record) => {
+        PolicyChange::AddDevice { tag, device: record } => {
             put_u32(&mut body, 0);
+            put_u32(&mut body, *tag);
             device(record, &mut body);
         }
-        PolicyChange::RemoveDevice(digest) => {
+        PolicyChange::RemoveDevice { tag } => {
             put_u32(&mut body, 1);
-            put_fixed(&mut body, digest);
+            put_u32(&mut body, *tag);
         }
-        PolicyChange::ReplaceKeys {
-            ed25519,
-            ml_dsa_87_digest,
-        } => {
+        PolicyChange::ReplaceKeys { classical, lattice } => {
             put_u32(&mut body, 2);
-            put_fixed(&mut body, ed25519);
-            put_fixed(&mut body, ml_dsa_87_digest);
+            slot(classical, &mut body);
+            slot(lattice, &mut body);
         }
         PolicyChange::ReplaceRoot { root_digest } => {
             put_u32(&mut body, 3);
             put_fixed(&mut body, root_digest);
+        }
+        PolicyChange::SetRecoveryLock { lock } => {
+            put_u32(&mut body, 4);
+            put_fixed(&mut body, lock);
+        }
+        PolicyChange::SetThreshold { threshold } => {
+            put_u32(&mut body, 5);
+            put_u8(&mut body, *threshold);
+        }
+        PolicyChange::OpenSession {
+            device_tag,
+            expires_height,
+            budget,
+            classes,
+        } => {
+            put_u32(&mut body, 6);
+            put_u32(&mut body, *device_tag);
+            put_u64(&mut body, *expires_height);
+            put_u64(&mut body, *budget);
+            put_u32(&mut body, *classes);
+        }
+        PolicyChange::CloseSession { session_id } => {
+            put_u32(&mut body, 7);
+            put_u32(&mut body, *session_id);
+        }
+        PolicyChange::PinLatticeKey { key } => {
+            put_u32(&mut body, 8);
+            put_bytes(&mut body, key);
+        }
+        PolicyChange::UnpinLatticeKey => put_u32(&mut body, 9),
+        PolicyChange::DeviceHandover {
+            device_tag,
+            successor_root,
+        } => {
+            put_u32(&mut body, 10);
+            put_u32(&mut body, *device_tag);
+            put_fixed(&mut body, successor_root);
+        }
+        PolicyChange::RecoveryCommit { commitment } => {
+            put_u32(&mut body, 11);
+            put_fixed(&mut body, commitment);
+        }
+        PolicyChange::RecoveryReveal { secret, new_policy } => {
+            let RecoveredPolicy {
+                c_scheme,
+                classical,
+                l_scheme,
+                lattice_digest,
+                root_digest,
+                recovery_lock,
+                device_tag,
+                device: record,
+                max_fee,
+            } = new_policy;
+            put_u32(&mut body, 12);
+            put_fixed(&mut body, secret);
+            put_fixed(&mut body, &c_scheme.to_le_bytes());
+            put_fixed(&mut body, classical);
+            put_fixed(&mut body, &l_scheme.to_le_bytes());
+            put_fixed(&mut body, lattice_digest);
+            put_fixed(&mut body, root_digest);
+            put_fixed(&mut body, recovery_lock);
+            put_u32(&mut body, *device_tag);
+            device(record, &mut body);
+            put_u64(&mut body, *max_fee);
         }
     }
     put_bytes(&mut body, &policy_tx.root_key);
@@ -8708,35 +8981,44 @@ mod relayer_result_leaf_tests {
 }
 
 #[cfg(test)]
-mod v9_tests {
+mod v10_tests {
     use super::*;
-    use crate::crypto::auth_policy::DeviceRow;
+    use crate::account_abstraction::auth_policy::AuthPolicyRegistry;
+    use crate::crypto::auth_policy::{DeviceRow, PolicySigner};
     use crate::crypto::key_derivation::RootSecret;
     use crate::crypto::scheme::{SchemeId, SchemeStatus, SchemeStatusRegistry, TransitionSource};
 
-    fn signed(chain_id: u64, row: DeviceRow) -> Transaction {
-        let mut account = RootSecret::derive(&[7u8; 32], "")
+    fn signer(row: DeviceRow) -> PolicySigner {
+        RootSecret::derive(&[7u8; 32], "")
             .unwrap()
-            .policy_account(0, 0, 0, row, 0)
-            .unwrap();
-        let mut tx = Transaction::new_with_chain_id(
-            Address::from(account.address),
+            .policy_device(0, 0, 0, &[0xD0; 32], row, 0)
+            .unwrap()
+    }
+
+    fn transfer(signer: &PolicySigner, chain_id: u64, nonce: u64) -> Transaction {
+        Transaction::new_with_chain_id(
+            Address::from(signer.address()),
             test_addr_from_byte(9),
             5,
             1,
-            0,
+            nonce,
             vec![],
             chain_id,
             TransactionType::Transfer,
-        );
-        tx.sign_v9(&mut account.signer, 0, &[3u8; 32]).unwrap();
+        )
+    }
+
+    fn signed(chain_id: u64, row: DeviceRow) -> Transaction {
+        let mut s = signer(row);
+        let mut tx = transfer(&s, chain_id, 0);
+        tx.sign_v10(&mut s, 0, true, &[3u8; 32]).unwrap();
         tx
     }
 
     #[test]
-    fn a_v9_transaction_verifies_and_its_id_ignores_the_witness() {
+    fn a_v10_opening_verifies_and_its_id_ignores_the_witness() {
         let tx = signed(DEFAULT_CHAIN_ID, DeviceRow::TestFast);
-        assert_eq!(tx.signature_version, SIGNATURE_VERSION_V9);
+        assert_eq!(tx.signature_version, SIGNATURE_VERSION_V10);
         assert!(tx.verify());
         let id = tx.hash.clone();
         let (body, witness) = tx.clone().split_witness();
@@ -8746,21 +9028,18 @@ mod v9_tests {
         rejoined.attach_witness(witness.clone());
         assert_eq!(rejoined, tx);
         assert!(rejoined.verify());
-        // The witness hash binds the id.
         let txid = tx.signing_hash();
         assert_ne!(witness.hash(&txid), witness.hash(&[0u8; 32]));
     }
 
     #[test]
-    fn a_v9_transaction_refuses_a_tampered_body_signature_or_key() {
+    fn a_v10_opening_refuses_a_tampered_body_signature_or_key() {
         let tx = signed(DEFAULT_CHAIN_ID, DeviceRow::TestFast);
         let mut body = tx.clone();
         body.amount += 1;
         body.hash = body.calculate_hash();
         assert!(!body.verify());
-
-        // One byte in each domain: Ed25519, ML-DSA-87, the device leaf
-        // signature.
+        // One byte in each leg: classical, lattice, the device signature.
         for at in [1usize, 100, 0] {
             let mut sig = tx.clone();
             if let Some(s) = &mut sig.signature {
@@ -8769,19 +9048,47 @@ mod v9_tests {
             }
             assert!(!sig.verify(), "a flipped signature byte at {at}");
         }
-
         let mut other = tx.clone();
         other.from = test_addr_from_byte(1);
         other.hash = other.calculate_hash();
         assert!(!other.verify());
-
-        let mut key = tx.clone();
+        let mut key = tx;
         key.signer_public_key[40] ^= 1;
         assert!(!key.verify());
     }
 
     #[test]
-    fn a_v9_transaction_is_refused_when_ml_dsa_is_disabled() {
+    fn a_v10_witness_is_checked_against_the_policy_in_state() {
+        let mut s = signer(DeviceRow::TestFast);
+        let schemes = SchemeStatusRegistry::genesis();
+        let mut policies = AuthPolicyRegistry::default();
+        let mut first = transfer(&s, DEFAULT_CHAIN_ID, 0);
+        first.sign_v10(&mut s, 0, true, &[0; 32]).unwrap();
+        first
+            .authorize_policy(&mut policies, &schemes, 1, false)
+            .unwrap();
+        // The second transaction carries no keys at all.
+        let mut second = transfer(&s, DEFAULT_CHAIN_ID, 1);
+        second.sign_v10(&mut s, 1, false, &[0; 32]).unwrap();
+        assert!(second.signer_public_key.is_empty());
+        assert!(second.verify(), "its shape stands on its own");
+        assert!(second.check_policy(&policies, &schemes, 2, false).is_ok());
+        // A forged witness of the right shape is refused by the state.
+        let mut forged = second.clone();
+        if let Some(w) = &mut forged.signature {
+            w[10] ^= 1;
+        }
+        assert!(forged.verify(), "the shape check cannot see the keys");
+        assert!(forged.check_policy(&policies, &schemes, 2, false).is_err());
+        second
+            .authorize_policy(&mut policies, &schemes, 2, false)
+            .unwrap();
+        // The leaf is spent: the same transaction does not authorize twice.
+        assert!(second.check_policy(&policies, &schemes, 3, false).is_err());
+    }
+
+    #[test]
+    fn a_v10_opening_is_refused_when_ml_dsa_is_disabled() {
         let tx = signed(DEFAULT_CHAIN_ID, DeviceRow::TestFast);
         let mut registry = SchemeStatusRegistry::genesis();
         assert!(tx.verify_in(&registry));
@@ -8790,6 +9097,8 @@ mod v9_tests {
                 .transition_scheme(SchemeId::ML_DSA_87, to, TransitionSource::CanaryAlarm)
                 .unwrap();
         }
+        // The lattice leg is dead: a witness that still carries it is a
+        // reject (the dead-leg rule).
         assert!(!tx.verify_in(&registry));
     }
 
@@ -8798,12 +9107,11 @@ mod v9_tests {
         let mainnet = crate::core::chain_config::Network::Mainnet
             .chain_id()
             .value();
-        assert!(signed(mainnet, DeviceRow::L5).verify());
+        assert!(signed(mainnet, DeviceRow::D3W8).verify());
         assert!(
             !signed(mainnet, DeviceRow::TestFast).verify(),
             "the test device row never signs on a public network"
         );
-
         let kp = KeyPair::generate().unwrap();
         let mut v4 = Transaction::new_with_chain_id(
             Address::from(kp.public_key_bytes()),
@@ -8826,7 +9134,7 @@ mod v9_tests {
     }
 
     #[test]
-    fn a_v9_transaction_cannot_carry_a_multisig_authorization_or_a_short_key() {
+    fn a_v10_transaction_cannot_carry_a_multisig_authorization_or_a_short_key() {
         let tx = signed(DEFAULT_CHAIN_ID, DeviceRow::TestFast);
         let mut with_auth = tx.clone();
         with_auth.authorization = Some(MultisigAuthorizationV6 {

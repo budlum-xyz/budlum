@@ -7,7 +7,7 @@
 //! key and a per-device hash key, all three over the same message
 //! ([`crypto::auth_policy`], the node's own file mounted by path). The wallet
 //! is [`wallet_v3::WalletV3`]; a transfer is signed with
-//! [`transfer::signed_transfer_v9_json`] and verified by the node with the same
+//! [`transfer::signed_transfer_v10_json`] and verified by the node with the same
 //! policy code. There is no standalone single-key signature in this crate.
 //!
 //! **Permissionless relayer rule (see README):** this crate is a WALLET,
@@ -22,7 +22,7 @@
 //! // Fixed entropy is suitable only for deterministic examples and tests.
 //! let wallet = WalletV3::from_entropy(&[1u8; 32], "").unwrap();
 //! assert_eq!(wallet.mnemonic().split_whitespace().count(), 24);
-//! assert_eq!(wallet.address_list(0, 1).unwrap().len(), 1);
+//! assert_eq!(wallet.address_list(0, 1, &[7u8; 32]).unwrap().len(), 1);
 //! ```
 
 #[cfg(test)]
@@ -46,11 +46,11 @@ mod privacy_crypto;
 /// JSON-RPC bodies and answers for the node's public listener.
 #[cfg(feature = "rpc")]
 pub mod rpc;
-/// V5 transfers the node accepts, and the policy (version 9) transfer.
+/// The policy (`TxV10`) transfer.
 pub mod transfer;
 /// Pre-sign stale simulation guard, agent spending caps, and sender-bound proof nullifiers.
 pub mod tx_safety;
-/// The V3 wallet: 24 words, SHAKE256 branches, Address V4.
+/// The V3 wallet: 24 words, SHAKE256 branches, Address V5.
 pub mod wallet_v3;
 
 pub use privacy_crypto::{
@@ -382,7 +382,7 @@ pub mod wasm_bindings {
     /// This type is exposed for callers of `new`, which name it in their signatures.
     ///
     /// A browser wallet: one account-policy account of a V3 wallet, signing
-    /// policy (version 9) transfers with its three keys.
+    /// policy (`TxV10`) transfers with its three keys.
     #[wasm_bindgen]
     pub struct BrowserWallet {
         account: crate::crypto::key_derivation::PolicyAccount,
@@ -391,30 +391,48 @@ pub mod wasm_bindings {
     #[wasm_bindgen]
     impl BrowserWallet {
         /// Open account `account`, index `index` of the wallet the mnemonic
-        /// and password restore, as device `device` holds it, its device
-        /// key resumed at `next_leaf` (the counter the page keeps).
+        /// and password restore, as device `device` holds it: its device
+        /// nonce (`device_nonce_hex`, 32 bytes the page made on this device
+        /// and keeps, never in the words), the digest of the device that
+        /// opened the account (`opening_device_hex`, empty when this device
+        /// opened it), its device key resumed at `next_leaf` (the counter
+        /// the page keeps).
         ///
         /// # Errors
         ///
-        /// An invalid mnemonic, or a key that cannot be derived.
+        /// An invalid mnemonic, a nonce or opening digest that is not 32
+        /// bytes of hex, or a key that cannot be derived.
         #[wasm_bindgen(constructor)]
+        #[allow(clippy::too_many_arguments)]
         pub fn new(
             mnemonic: &str,
             password: &str,
             account: u32,
             index: u32,
             device: u32,
+            device_nonce_hex: &str,
+            opening_device_hex: &str,
             next_leaf: u32,
         ) -> Result<BrowserWallet, JsError> {
+            let bytes32 = |hex_text: &str, what: &str| {
+                hex::decode(hex_text.trim_start_matches("0x"))
+                    .ok()
+                    .and_then(|bytes| <[u8; 32]>::try_from(bytes.as_slice()).ok())
+                    .ok_or_else(|| JsError::new(&format!("the {what} is not 32 bytes of hex")))
+            };
+            let nonce = bytes32(device_nonce_hex, "device nonce")?;
             let wallet = crate::wallet_v3::WalletV3::from_mnemonic(mnemonic, password)
                 .map_err(|e| JsError::new(&e.to_string()))?;
-            let account = wallet
-                .account(account, index, device, next_leaf)
+            let mut account = wallet
+                .account(account, index, device, &nonce, next_leaf)
                 .map_err(|e| JsError::new(&e.to_string()))?;
+            if !opening_device_hex.is_empty() {
+                account = account.joined(bytes32(opening_device_hex, "opening device")?);
+            }
             Ok(Self { account })
         }
 
-        /// The account's Address V4, 64 hex characters.
+        /// The account's Address V5, 64 hex characters.
         #[must_use]
         pub fn address(&self) -> String {
             hex::encode(self.account.address)
@@ -463,7 +481,7 @@ pub mod wasm_bindings {
                 timestamp_ms: u128::from(timestamp_ms),
                 chain_id,
             };
-            super::transfer::signed_transfer_v9_json(&mut self.account, &transfer, leaf, &rnd)
+            super::transfer::signed_transfer_v10_json(&mut self.account, &transfer, leaf, &rnd)
                 .map_err(|e| JsError::new(&e))
         }
     }
@@ -682,7 +700,7 @@ mod tests {
     #[test]
     fn a_policy_transfer_signs_and_verifies_with_the_node_policy_code() {
         let wallet = wallet_v3::WalletV3::from_entropy(&[9u8; 32], "").unwrap();
-        let mut account = wallet.account(0, 0, 0, 0).unwrap();
+        let mut account = wallet.account(0, 0, 0, &[1; 32], 0).unwrap();
         let transfer = transfer::UnsignedTransfer {
             from: account.address,
             to: [0x22; 32],
@@ -694,17 +712,23 @@ mod tests {
             timestamp_ms: 1,
             chain_id: 45_261,
         };
-        let hash = transfer.signing_hash_v9();
-        let signature = account
+        let hash = transfer.signing_hash_v10();
+        let address = account.address;
+        let witness = account
             .signer
-            .sign(crypto::ctx::TX_V10, &hash, 0, &[7u8; 32])
+            .sign_full(crypto::ctx::TX_V10, 45_261, &address, &hash, 0, true, &[7u8; 32])
             .unwrap();
-        let keys = account.signer.keys().clone();
-        assert!(crypto::auth_policy::verify(&keys, crypto::ctx::TX_V10, &hash, &signature).is_ok());
+        let opening = account.signer.keys().clone();
+        let registry = crypto::scheme::SchemeStatusRegistry::genesis();
+        let check = |payload: &[u8; 32]| {
+            let mut req =
+                crypto::auth_policy::VerifyRequest::full(crypto::ctx::TX_V10, 45_261, &address, payload);
+            req.opening_lattice = Some(&opening.ml_dsa_87);
+            crypto::auth_policy::verify_v5(&registry, &opening.view(), &req, &witness)
+        };
+        assert!(check(&hash).is_ok());
         let mut other = hash;
         other[0] ^= 1;
-        assert!(
-            crypto::auth_policy::verify(&keys, crypto::ctx::TX_V10, &other, &signature).is_err()
-        );
+        assert!(check(&other).is_err());
     }
 }

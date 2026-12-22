@@ -1075,6 +1075,14 @@ pub enum TxAuthority {
 }
 
 impl AccountState {
+    /// Whether the quantum alarm stands at `Restrict` or above: sessions are
+    /// suspended and every account transaction needs a full signature.
+    #[must_use]
+    pub fn quantum_alarm_restricts(&self) -> bool {
+        self.settlement.quantum.alarm().level()
+            >= crate::security::quantum_canary::AlarmLevel::Restrict
+    }
+
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -2834,16 +2842,16 @@ impl AccountState {
                 if !tx.verify_in(&self.scheme_registry) {
                     return Err("Invalid signature".into());
                 }
-                // A policy signature verified on its own; the state holds its
-                // keys to the sender's policy and its leaf to the device's
-                // counter.
-                if tx.signature_version == crate::core::transaction::SIGNATURE_VERSION_V9 {
-                    let (keys, leaf) = tx
-                        .policy_witness()
-                        .ok_or_else(|| "malformed policy witness".to_string())?;
-                    self.auth_policies
-                        .check(&tx.from, &keys, leaf, tx.chain_id)
-                        .map_err(|e| format!("account policy: {e}"))?;
+                // A V10 witness is complete only against the sender's policy
+                // in state: every live leg, the device leaves, the session.
+                if tx.signature_version == crate::core::transaction::SIGNATURE_VERSION_V10 {
+                    tx.check_policy(
+                        &self.auth_policies,
+                        &self.scheme_registry,
+                        self.current_block_height,
+                        self.quantum_alarm_restricts(),
+                    )
+                    .map_err(|e| format!("account policy: {e}"))?;
                 }
             }
         }

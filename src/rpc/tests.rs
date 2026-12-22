@@ -3577,15 +3577,27 @@ mod rpc_tests {
         let mut blockchain = Blockchain::new(consensus, None, 45262, None);
         let root =
             crate::crypto::key_derivation::RootSecret::derive(&[0x71; 32], "").expect("root");
-        let device = root
-            .policy_account(0, 0, 0, crate::crypto::auth_policy::DeviceRow::TestFast, 0)
+        let mut device = root
+            .policy_account(0, 0, 0, &[0; 32], crate::crypto::auth_policy::DeviceRow::TestFast, 0)
             .expect("device");
         let account = Address::from(device.address);
-        let keys = device.signer.keys();
-        blockchain
-            .state
-            .auth_policies
-            .authorize(&account, keys, 0, 45262)
+        let keys = device.signer.keys().clone();
+        let mut opening = crate::core::transaction::Transaction::new_with_chain_id(
+            account,
+            Address::from([9u8; 32]),
+            1,
+            1,
+            0,
+            Vec::new(),
+            45262,
+            crate::core::transaction::TransactionType::Transfer,
+        );
+        opening
+            .sign_v10(&mut device.signer, 0, true, &[0; 32])
+            .expect("signs");
+        let schemes = blockchain.state.scheme_registry.clone();
+        opening
+            .authorize_policy(&mut blockchain.state.auth_policies, &schemes, 1, false)
             .expect("open the policy");
         let (server, _chain) = setup_with_blockchain(blockchain).await;
 
@@ -3600,7 +3612,9 @@ mod rpc_tests {
             .expect("policy read");
         assert_eq!(policy["version"], 0);
         assert_eq!(policy["devices"][0]["next_leaf"], 1);
-        assert_eq!(policy["ed25519"], hex::encode(keys.ed25519));
+        assert_eq!(policy["classical"], hex::encode(keys.ed25519));
+        assert_eq!(policy["opening_device"], hex::encode(keys.device.digest()));
+        assert_eq!(policy["devices"][0]["tag"], 0);
     }
 
     #[tokio::test]

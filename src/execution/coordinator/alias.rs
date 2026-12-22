@@ -1,7 +1,7 @@
 //! Unified account identities and deterministic per-environment aliases.
 //!
 //! Implements:
-//! - Native accounts (32-byte PQ Address V3)
+//! - Native accounts (32-byte Address V5 of an account policy)
 //! - Foreign accounts (`BDLM_FOREIGN_ACCOUNT_V1`, classical Compatibility Lane)
 //! - Contract accounts (`BDLM_CONTRACT_ACCOUNT_V1`, deployed code)
 //! - Deterministic aliases for EVM (`BDLM_EVM_ALIAS_V1`), WASM (`bud1...`),
@@ -42,7 +42,7 @@ pub enum ForeignScheme {
 /// Quantum security classification of an account in the unified model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AccountQuantumClass {
-    /// Post-quantum native Budlum account (ML-DSA / Address V3).
+    /// Native Budlum account: the Address V5 of its account policy.
     PostQuantum,
     /// Classical foreign account restricted to Compatibility Lane holdings.
     Classical,

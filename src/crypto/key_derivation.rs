@@ -10,13 +10,17 @@
 //! seed_ed(a, i)    = SHAKE256("BDLM_KDF_ED25519_V1"    || E || u32 a || u32 i, 32)
 //! seed_slh(a, i)   = SHAKE256("BDLM_KDF_SLHDSA256S_V1" || E || u32 a || u32 i, 96)
 //! seed_xwing(a, i) = SHAKE256("BDLM_KDF_XWING_V1"      || E || u32 a || u32 i, 32)
-//! seed_dev(a, i, d) = SHAKE256("BDLM_KDF_BUDL_DEVICE_V1" || E || u32 a || u32 i || u32 d, 32)
+//! seed_dev(a, i, d) = SHAKE256("BDLM_KDF_BUDL_DEVICE_V2" || E || u32 a || u32 i || u32 d || nonce, 32)
+//! rec(a, i, g)     = SHAKE256("BDLM_KDF_RECOVERY_V1"   || E || u32 a || u32 i || u32 g, 64)
 //! ```
 //!
 //! An account signs under its policy (`super::auth_policy`): the Ed25519 and
 //! ML-DSA-87 keys of `(a, i)`, the BUDL key of device `d`, and the SLH-DSA
-//! root key of `(a, i)`. Every device has its own hash key; the address
-//! commits to device 0, the device the policy was opened with.
+//! root key of `(a, i)`. Every device has its own hash key, salted with a
+//! 32-byte nonce made on the device and never backed up: a restore from the
+//! mnemonic makes a new device and adds it through the root. The address
+//! commits to the device the policy was opened with, and to the recovery
+//! lock `recovery_lock(recovery_secret(rec(a, i, 0)))`.
 //!
 //! `a` is the account and `i` the index (both `u32`, big endian). No branch is
 //! derived from the secret key of another branch, so one leaked branch seed
@@ -30,7 +34,7 @@
 //! This file has no dependency on the rest of the node. `crates/wallet-core`
 //! mounts the same source.
 
-use super::auth_policy::{self, DeviceKey, DeviceRow, PolicyError, PolicySigner, ED25519_SEED_LEN};
+use super::auth_policy::{self, DeviceRow, PolicyError, PolicySigner, ED25519_SEED_LEN};
 use super::pq::{self, PqError};
 use super::scheme::SchemeId;
 use shake::{ExtendableOutput, Shake256, Update, XofReader};
@@ -66,7 +70,9 @@ pub const SLHDSA256S_TAG: &[u8] = b"BDLM_KDF_SLHDSA256S_V1";
 pub const XWING_TAG: &[u8] = b"BDLM_KDF_XWING_V1";
 
 /// The tag of a device's BUDL seed.
-const BUDL_DEVICE_TAG: &[u8] = b"BDLM_KDF_BUDL_DEVICE_V1";
+const BUDL_DEVICE_TAG: &[u8] = b"BDLM_KDF_BUDL_DEVICE_V2";
+/// The tag of an account's recovery input.
+const RECOVERY_TAG: &[u8] = b"BDLM_KDF_RECOVERY_V1";
 
 /// The longest passphrase [`RootSecret::derive`] accepts, in bytes.
 const MAX_PASSPHRASE_BYTES: usize = 1_024;
@@ -195,23 +201,82 @@ impl RootSecret {
         self.branch::<32>(XWING_TAG, account, index)
     }
 
-    /// The BUDL seed of device `device` of `(account, index)`.
+    /// The BUDL seed of device `device` of `(account, index)`, salted with
+    /// the device's own nonce: 32 random bytes made on the device and never
+    /// backed up. A restore from the mnemonic therefore cannot rebuild a
+    /// device key whose leaves may already be spent; it makes a new device.
     #[must_use]
-    fn seed_budl_device(&self, account: u32, index: u32, device: u32) -> Zeroizing<[u8; 32]> {
+    fn seed_budl_device(
+        &self,
+        account: u32,
+        index: u32,
+        device: u32,
+        device_nonce: &[u8; 32],
+    ) -> Zeroizing<[u8; 32]> {
         shake::<32>(&[
             BUDL_DEVICE_TAG,
             self.0.as_slice(),
             &account.to_be_bytes(),
             &index.to_be_bytes(),
             &device.to_be_bytes(),
+            device_nonce,
         ])
     }
 
-    /// The policy keys, the root key and the Address V4 of `(account, index)`
-    /// as device `device` holds them, its signer resumed at `next_leaf`.
+    /// The recovery secret `x` of `(account, index)` at lock generation
+    /// `generation`. Each recovery opens its lock once and must set the next
+    /// generation's lock. The input the directive calls the mnemonic entropy
+    /// is taken per account from the root, so revealing one account's secret
+    /// opens no other account's lock.
+    #[must_use]
+    pub fn recovery_secret(&self, account: u32, index: u32, generation: u32) -> Zeroizing<[u8; 32]> {
+        let input = shake::<64>(&[
+            RECOVERY_TAG,
+            self.0.as_slice(),
+            &account.to_be_bytes(),
+            &index.to_be_bytes(),
+            &generation.to_be_bytes(),
+        ]);
+        auth_policy::recovery_secret(input.as_slice())
+    }
+
+    /// The signer of device `device` of `(account, index)`, resumed at
+    /// `next_leaf`, tagged `device` and opening its own policy: its opening
+    /// names the root key and the generation-0 recovery lock of the account.
     ///
-    /// The address commits to device 0, so a later device derives device 0's
-    /// key once to name the address.
+    /// # Errors
+    ///
+    /// [`KdfError`] when a component cannot be derived.
+    pub fn policy_device(
+        &self,
+        account: u32,
+        index: u32,
+        device: u32,
+        device_nonce: &[u8; 32],
+        row: DeviceRow,
+        next_leaf: u32,
+    ) -> Result<PolicySigner, KdfError> {
+        let root_seed = self.seed_slh_dsa_256s(account, index);
+        let root_public_key =
+            pq::slh_dsa_public_key(SchemeId::SLH_DSA_SHAKE_256S, root_seed.as_slice())?;
+        let lock = auth_policy::recovery_lock(&self.recovery_secret(account, index, 0));
+        Ok(PolicySigner::resume(
+            &self.seed_ed25519(account, index),
+            &self.xi_mldsa87(account, index),
+            *self.seed_budl_device(account, index, device, device_nonce),
+            row,
+            auth_policy::key_digest(&root_public_key),
+            next_leaf,
+        )?
+        .with_tag(device)
+        .with_recovery_lock(lock))
+    }
+
+    /// The policy keys, the root key and the Address V5 of `(account,
+    /// index)` as device `device` holds them, its signer resumed at
+    /// `next_leaf`. The account is the one this device opens; a device that
+    /// joins an account another device opened names it with
+    /// [`PolicyAccount::join`].
     ///
     /// # Errors
     ///
@@ -221,43 +286,16 @@ impl RootSecret {
         account: u32,
         index: u32,
         device: u32,
+        device_nonce: &[u8; 32],
         row: DeviceRow,
         next_leaf: u32,
     ) -> Result<PolicyAccount, KdfError> {
         let root_seed = self.seed_slh_dsa_256s(account, index);
         let root_public_key =
             pq::slh_dsa_public_key(SchemeId::SLH_DSA_SHAKE_256S, root_seed.as_slice())?;
-        let root_digest = auth_policy::key_digest(&root_public_key);
-        let ed_seed = self.seed_ed25519(account, index);
-        let ml_dsa_seed = self.xi_mldsa87(account, index);
-        let signer = PolicySigner::resume(
-            &ed_seed,
-            &ml_dsa_seed,
-            *self.seed_budl_device(account, index, device),
-            row,
-            root_digest,
-            next_leaf,
-        )?;
-        let first_device = if device == 0 {
-            signer.keys().device
-        } else {
-            PolicySigner::fresh(
-                &ed_seed,
-                &ml_dsa_seed,
-                *self.seed_budl_device(account, index, 0),
-                row,
-                root_digest,
-            )?
-            .keys()
-            .device
-        };
-        let keys = signer.keys();
-        let address = auth_policy::address_v4(&auth_policy::policy_commitment(
-            &keys.ed25519,
-            &keys.ml_dsa_87_digest(),
-            &root_digest,
-            &first_device.digest(),
-        ));
+        let signer = self.policy_device(account, index, device, device_nonce, row, next_leaf)?;
+        let first_device = signer.keys().device.digest();
+        let address = signer.address();
         Ok(PolicyAccount {
             account,
             index,
@@ -277,7 +315,7 @@ pub struct PolicyAccount {
     pub account: u32,
     /// The index `i`.
     pub index: u32,
-    /// The device number `d`.
+    /// The device number `d`, also its tag.
     pub device: u32,
     /// The device's signer: the shared Ed25519 and ML-DSA-87 keys and the
     /// device's own BUDL key.
@@ -287,10 +325,37 @@ pub struct PolicyAccount {
     pub root_seed: Zeroizing<[u8; SLH_SEED_LEN]>,
     /// The root public key.
     pub root_public_key: Vec<u8>,
-    /// The device the policy was opened with.
-    pub first_device: DeviceKey,
-    /// The Address V4.
+    /// The digest of the device the policy was opened with.
+    pub first_device: [u8; 32],
+    /// The Address V5.
     pub address: [u8; 32],
+}
+
+impl PolicyAccount {
+    /// The same device as a member of the account another device opened,
+    /// the one whose key digest is `first_device`: it signs under its own
+    /// key and tag, and names that account's address. A joined device never
+    /// signs an opening.
+    #[must_use]
+    pub fn joined(mut self, first_device: [u8; 32]) -> Self {
+        let keys = self.signer.keys();
+        self.address = auth_policy::address_v5(&auth_policy::policy_commitment(
+            &keys.ed25519,
+            &keys.ml_dsa_87_digest(),
+            &keys.root_digest,
+            &first_device,
+            &keys.recovery_lock,
+        ));
+        self.first_device = first_device;
+        self
+    }
+
+    /// Whether this device opened the account: only it may carry the
+    /// opening on the account's first transaction.
+    #[must_use]
+    pub fn is_opener(&self) -> bool {
+        self.signer.keys().device.digest() == self.first_device
+    }
 }
 
 #[cfg(test)]
@@ -368,15 +433,39 @@ mod tests {
     #[test]
     fn every_device_of_an_account_names_the_same_address() {
         let r = root("");
-        let first = r.policy_account(0, 0, 0, DeviceRow::TestFast, 0).unwrap();
-        let second = r.policy_account(0, 0, 1, DeviceRow::TestFast, 0).unwrap();
+        let first = r
+            .policy_account(0, 0, 0, &[1; 32], DeviceRow::TestFast, 0)
+            .unwrap();
+        let second = r
+            .policy_account(0, 0, 1, &[2; 32], DeviceRow::TestFast, 0)
+            .unwrap()
+            .joined(first.first_device);
         assert_eq!(first.address, second.address);
         assert_eq!(first.first_device, second.first_device);
-        assert_ne!(first.signer.keys().device, second.signer.keys().device);
-        assert_eq!(first.signer.keys().opening_address(), first.address);
-        assert_ne!(second.signer.keys().opening_address(), second.address);
-        let other = r.policy_account(0, 1, 0, DeviceRow::TestFast, 0).unwrap();
+        assert_ne!(first.signer.device(), second.signer.device());
+        assert_eq!(second.signer.device_tag(), 1);
+        assert_eq!(first.signer.address(), first.address);
+        assert!(first.is_opener());
+        assert!(!second.is_opener());
+        let other = r
+            .policy_account(0, 1, 0, &[1; 32], DeviceRow::TestFast, 0)
+            .unwrap();
         assert_ne!(other.address, first.address);
+    }
+
+    #[test]
+    fn the_device_nonce_salts_the_device_key_only() {
+        let r = root("");
+        let a = r.policy_device(0, 0, 0, &[1; 32], DeviceRow::TestFast, 0).unwrap();
+        let b = r.policy_device(0, 0, 0, &[2; 32], DeviceRow::TestFast, 0).unwrap();
+        assert_ne!(a.device(), b.device());
+        assert_eq!(a.keys().ed25519, b.keys().ed25519);
+        assert_eq!(a.keys().ml_dsa_87, b.keys().ml_dsa_87);
+        assert_eq!(a.keys().root_digest, b.keys().root_digest);
+        assert_eq!(a.keys().recovery_lock, b.keys().recovery_lock);
+        // Each account and each generation has its own recovery secret.
+        assert_ne!(*r.recovery_secret(0, 0, 0), *r.recovery_secret(0, 0, 1));
+        assert_ne!(*r.recovery_secret(0, 0, 0), *r.recovery_secret(0, 1, 0));
     }
 
     #[test]

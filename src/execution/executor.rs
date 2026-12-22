@@ -482,17 +482,23 @@ impl Executor {
         // arm can debit funds, touch a registry or escrow value.
         Self::checked_next_nonce(state.get_nonce(&tx.from))?;
 
-        // A policy-signed transaction spends its device leaf here, in the
-        // same copy of the state as the nonce: the policy opens on the
-        // account's first transaction and the device counter moves past the
-        // leaf. The signature itself was checked at admission.
-        if tx.auth_claim.is_none() {
-            if let Some((keys, leaf)) = tx.policy_witness() {
-                state
-                    .auth_policies
-                    .authorize(&tx.from, &keys, leaf, tx.chain_id)
-                    .map_err(|e| BudlumError::validation("auth_policy", e.to_string()))?;
-            }
+        // A policy-signed transaction is checked against the sender's policy
+        // and spends its device leaves here, in the same copy of the state as
+        // the nonce: the policy opens on the account's first transaction, the
+        // device counters move past their leaves and a session pays from its
+        // budget. Every leg is checked again here, so no admission path can
+        // leave a witness unchecked.
+        let mut policy_authority = None;
+        if tx.auth_claim.is_none()
+            && tx.signature_version == crate::core::transaction::SIGNATURE_VERSION_V10
+        {
+            let schemes = state.scheme_registry.clone();
+            let height = state.current_block_height;
+            let restrict = state.quantum_alarm_restricts();
+            let authorized = tx
+                .authorize_policy(&mut state.auth_policies, &schemes, height, restrict)
+                .map_err(|e| BudlumError::validation("auth_policy", e))?;
+            policy_authority = Some(authorized.authority);
         }
 
         match tx.tx_type {
@@ -3486,7 +3492,7 @@ impl Executor {
                     // chain id, the sender and the nonce, and a second policy
                     // signature would spend a second leaf for nothing. The
                     // separate field stays empty.
-                    crate::core::transaction::SIGNATURE_VERSION_V9 => {
+                    crate::core::transaction::SIGNATURE_VERSION_V10 => {
                         sub.authorization_sig.is_empty()
                     }
                     // The Ed25519 key of `from` authorizes only on V4, a devnet format that
@@ -4912,9 +4918,27 @@ impl Executor {
                     ));
                 }
                 let registry = state.scheme_registry.clone();
+                // A change carried by a transaction of another form (or a
+                // claimed one) has no policy authority of its sender: only a
+                // root signature inside the change can then make it.
+                let authority = policy_authority.clone().unwrap_or(
+                    crate::account_abstraction::auth_policy::Authority::Policy {
+                        mode: crate::crypto::auth_policy::Mode::Session,
+                        leaves: Vec::new(),
+                        session: None,
+                    },
+                );
+                let ctx = crate::account_abstraction::auth_policy::ChangeContext {
+                    chain_id: tx.chain_id,
+                    from: &tx.from,
+                    authority: &authority,
+                    height: state.current_block_height,
+                    alarm_restrict: state.quantum_alarm_restricts(),
+                    fee: tx.fee,
+                };
                 state
                     .auth_policies
-                    .apply(&registry, tx.chain_id, policy_tx)
+                    .apply(&registry, &ctx, policy_tx)
                     .map_err(|e| BudlumError::validation("auth_policy_refused", e.to_string()))?;
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
@@ -5104,7 +5128,7 @@ impl Executor {
                 // consent: the transaction's own signature covers every field
                 // of the burn payload (`encode_transaction_type_payload`), and
                 // it was verified before execution - under the account policy
-                // (V9), the only form mainnet admits. The separate holder
+                // (`TxV10`), the only form mainnet admits. The separate holder
                 // authorization only knows Ed25519-keyed addresses, which a
                 // policy account never is, so demanding it from a sender that
                 // IS the holder left every policy account unable to burn its

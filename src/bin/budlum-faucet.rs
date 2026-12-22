@@ -1525,7 +1525,7 @@ mod tests {
         assert!(rpc_u64(&serde_json::json!(42), "x").is_err());
     }
 
-    /// The faucet signs a policy (V9) transfer the node's own verifier
+    /// The faucet signs a policy (`TxV10`) transfer the node's own verifier
     /// accepts, from the address its key file names, and records the spent
     /// leaf in the key file before the signature exists.
     #[cfg(unix)]
@@ -1549,7 +1549,7 @@ mod tests {
         key.sign(&mut tx).unwrap();
         assert_eq!(
             tx.signature_version,
-            budlum_core::core::transaction::SIGNATURE_VERSION_V9
+            budlum_core::core::transaction::SIGNATURE_VERSION_V10
         );
         assert_eq!(tx.from, key.address());
         assert!(tx.verify_in(&budlum_core::crypto::scheme::SchemeStatusRegistry::genesis()));
@@ -1559,8 +1559,14 @@ mod tests {
         let mut second = tx.clone();
         second.nonce = 1;
         reopened.sign(&mut second).unwrap();
-        let (_, first_leaf) = tx.policy_witness().unwrap();
-        let (_, second_leaf) = second.policy_witness().unwrap();
+        // The device signature ends the witness; its first four bytes are
+        // the leaf, little endian.
+        let leaf_of = |t: &budlum_core::core::transaction::Transaction| {
+            let w = t.signature.as_deref().unwrap();
+            let sig = &w[w.len() - budlum_core::wallet::WALLET_DEVICE_ROW.signature_len()..];
+            u32::from_le_bytes(sig[..4].try_into().unwrap())
+        };
+        let (first_leaf, second_leaf) = (leaf_of(&tx), leaf_of(&second));
         assert_ne!(first_leaf, second_leaf, "a restart never reuses a leaf");
     }
 

@@ -1,10 +1,20 @@
 //! The authority signature of a proof-of-authority domain.
 //!
 //! An authority of a `PoA` domain signs with two fixed keys: Ed25519 and
-//! ML-DSA-87, both over one message representative and both required. There
-//! is no suite byte and no table: the pair is the only form, so nothing is
-//! read from a length and nothing selects a weaker pair. The authority's
-//! address stays its Ed25519 public key.
+//! ML-DSA-87, both over one message representative. There is no suite byte
+//! and no table: the pair is the only form, so nothing is read from a length
+//! and nothing selects a weaker pair. The authority's address stays its
+//! Ed25519 public key.
+//!
+//! # The dead-half rule
+//!
+//! Which half is expected is read from the chain's scheme statuses, never
+//! from the signature. While both schemes verify, both halves are required.
+//! When the chain has disabled one scheme (an alarm killed it), that half is
+//! dead: it is skipped, the living half alone signs, and the dead half's
+//! bytes must be all zero, so a forger who can make signatures of the broken
+//! scheme cannot vary the signature's bytes. When both schemes are dead no
+//! authority signature verifies and the domain stops.
 //!
 //! ```text
 //! M'   = SHA3-256(len "BDLM_AUTHORITY_SIG_V1" || len ctx || len payload)
@@ -47,6 +57,10 @@ pub enum AuthorityError {
     BadContext,
     /// The Ed25519 key is invalid or weak.
     BadEd25519Key,
+    /// Both schemes of the pair are dead on this chain: the domain stops.
+    BothHalvesDead,
+    /// A dead half carries bytes other than zero.
+    DeadHalfNotZero,
     /// The Ed25519 half did not verify, or the scheme no longer verifies.
     Ed25519,
     /// The ML-DSA-87 half was refused.
@@ -59,6 +73,10 @@ impl std::fmt::Display for AuthorityError {
             Self::Malformed(what) => write!(f, "malformed authority {what}"),
             Self::BadContext => write!(f, "an authority signs under the PoA context only"),
             Self::BadEd25519Key => write!(f, "invalid Ed25519 authority key"),
+            Self::BothHalvesDead => {
+                write!(f, "both halves of the authority pair are dead; the domain stops")
+            }
+            Self::DeadHalfNotZero => write!(f, "a dead half of the authority signature is not zero"),
             Self::Ed25519 => write!(f, "the Ed25519 half of the authority signature failed"),
             Self::MlDsa(e) => write!(f, "the ML-DSA-87 half of the authority signature: {e}"),
         }
@@ -204,8 +222,9 @@ impl AuthorityKeypair {
         &self.public
     }
 
-    /// Sign `payload` under `ctx`. `rnd` is 32 bytes of randomness for the
-    /// hedged ML-DSA-87 signature (all zero is the deterministic variant).
+    /// Sign `payload` under `ctx` with both halves, as at genesis, where
+    /// both schemes live. `rnd` is 32 bytes of randomness for the hedged
+    /// ML-DSA-87 signature (all zero is the deterministic variant).
     ///
     /// # Errors
     ///
@@ -216,23 +235,66 @@ impl AuthorityKeypair {
         payload: &[u8],
         rnd: &[u8; 32],
     ) -> Result<AuthoritySignature, AuthorityError> {
+        self.sign_in(&SchemeStatusRegistry::genesis(), ctx, payload, rnd)
+    }
+
+    /// Sign `payload` under `ctx` as the chain's scheme statuses ask: a dead
+    /// half is skipped and left zero, the living half signs.
+    ///
+    /// # Errors
+    ///
+    /// [`AuthorityError::BadContext`], [`AuthorityError::BothHalvesDead`],
+    /// or an ML-DSA-87 signing failure.
+    pub fn sign_in(
+        &self,
+        registry: &SchemeStatusRegistry,
+        ctx: &[u8],
+        payload: &[u8],
+        rnd: &[u8; 32],
+    ) -> Result<AuthoritySignature, AuthorityError> {
         check_context(ctx)?;
+        let (ed_live, pq_live) = live_halves(registry)?;
         let message = representative(ctx, payload);
-        let pq = pq::and_role_ml_dsa_sign(&self.pq_seed, &message, ctx, rnd)
-            .map_err(AuthorityError::MlDsa)?;
-        let ed = SigningKey::from_bytes(&self.ed_seed)
-            .sign(&message)
-            .to_bytes();
+        let pq = if pq_live {
+            pq::and_role_ml_dsa_sign(&self.pq_seed, &message, ctx, rnd)
+                .map_err(AuthorityError::MlDsa)?
+        } else {
+            vec![0; ML_DSA_87_SIGNATURE_LEN]
+        };
+        let ed = if ed_live {
+            SigningKey::from_bytes(&self.ed_seed)
+                .sign(&message)
+                .to_bytes()
+        } else {
+            [0; ED25519_SIGNATURE_LEN]
+        };
         Ok(AuthoritySignature { ed, pq })
     }
 }
 
-/// Verify an authority signature under the scheme statuses of a chain. Both
-/// halves are checked, each even when the other already failed.
+/// Which halves of the pair live on a chain: `(ed25519, ml_dsa_87)`.
 ///
 /// # Errors
 ///
-/// The first refusal in order: context, Ed25519, ML-DSA-87.
+/// [`AuthorityError::BothHalvesDead`] when neither scheme verifies.
+fn live_halves(registry: &SchemeStatusRegistry) -> Result<(bool, bool), AuthorityError> {
+    let ed = registry.scheme_verifies(SchemeId::ED25519);
+    let pq = registry.scheme_verifies(SchemeId::ML_DSA_87);
+    if !ed && !pq {
+        return Err(AuthorityError::BothHalvesDead);
+    }
+    Ok((ed, pq))
+}
+
+/// Verify an authority signature under the scheme statuses of a chain. Every
+/// living half is checked, each even when the other already failed; a dead
+/// half is skipped and must be all zero (the dead-half rule).
+///
+/// # Errors
+///
+/// [`AuthorityError::BothHalvesDead`] when neither scheme verifies, else the
+/// first refusal in order: context, a dead half that is not zero, Ed25519,
+/// ML-DSA-87.
 pub fn verify_in(
     registry: &SchemeStatusRegistry,
     public: &AuthorityPublicKey,
@@ -241,8 +303,16 @@ pub fn verify_in(
     signature: &AuthoritySignature,
 ) -> Result<(), AuthorityError> {
     check_context(ctx)?;
+    let (ed_live, pq_live) = live_halves(registry)?;
+    if (!ed_live && signature.ed.iter().any(|&b| b != 0))
+        || (!pq_live && signature.pq.iter().any(|&b| b != 0))
+    {
+        return Err(AuthorityError::DeadHalfNotZero);
+    }
     let message = representative(ctx, payload);
-    let ed = if registry.scheme_verifies(SchemeId::ED25519) {
+    let ed = if !ed_live {
+        Ok(())
+    } else if registry.scheme_verifies(SchemeId::ED25519) {
         VerifyingKey::from_bytes(&public.ed)
             .map_err(|_| AuthorityError::BadEd25519Key)
             .and_then(|key| {
@@ -255,8 +325,12 @@ pub fn verify_in(
     } else {
         Err(AuthorityError::Ed25519)
     };
-    let ml = pq::verify_and_role_in(registry, &public.pq, &message, ctx, &signature.pq)
-        .map_err(AuthorityError::MlDsa);
+    let ml = if pq_live {
+        pq::verify_and_role_in(registry, &public.pq, &message, ctx, &signature.pq)
+            .map_err(AuthorityError::MlDsa)
+    } else {
+        Ok(())
+    };
     ed?;
     ml
 }
@@ -355,5 +429,75 @@ mod tests {
         assert!(verify_in(&registry, keypair(3).public_key(), ctx, b"digest", &sig).is_err());
         assert!(AuthoritySignature::decode(&sig.encode()[1..]).is_err());
         assert!(AuthorityPublicKey::decode(&[0u8; PUBLIC_KEY_LEN + 1]).is_err());
+    }
+
+    /// The dead-half rule: when the chain disables one scheme, that half is
+    /// skipped and must be zero, the living half alone signs; with both dead
+    /// nothing signs or verifies.
+    #[test]
+    fn authority_pair_skips_dead_half() {
+        use super::super::scheme::{SchemeId, SchemeStatus, SchemeStatusRegistry, TransitionSource};
+        let kp = keypair(4);
+        let ctx = super::super::ctx::POA_V2;
+        let dead = |ids: &[SchemeId]| {
+            let mut registry = SchemeStatusRegistry::genesis();
+            for id in ids {
+                for to in [SchemeStatus::Deprecated, SchemeStatus::Disabled] {
+                    registry
+                        .transition_scheme(*id, to, TransitionSource::CanaryAlarm)
+                        .unwrap();
+                }
+            }
+            registry
+        };
+        for (killed, registry) in [
+            (SchemeId::ED25519, dead(&[SchemeId::ED25519])),
+            (SchemeId::ML_DSA_87, dead(&[SchemeId::ML_DSA_87])),
+        ] {
+            let sig = kp.sign_in(&registry, ctx, b"digest", &[0; 32]).unwrap();
+            assert_eq!(sig.encode().len(), SIGNATURE_LEN, "the length never moves");
+            if killed == SchemeId::ED25519 {
+                assert!(sig.ed.iter().all(|&b| b == 0));
+            } else {
+                assert!(sig.pq.iter().all(|&b| b == 0));
+            }
+            assert!(verify_in(&registry, kp.public_key(), ctx, b"digest", &sig).is_ok());
+            // The living half is still checked.
+            let mut bad = sig.clone();
+            if killed == SchemeId::ED25519 {
+                bad.pq[0] ^= 1;
+            } else {
+                bad.ed[0] ^= 1;
+            }
+            assert!(verify_in(&registry, kp.public_key(), ctx, b"digest", &bad).is_err());
+            // A dead half that carries bytes is refused: no malleable copies.
+            let full = kp.sign(ctx, b"digest", &[0; 32]).unwrap();
+            assert_eq!(
+                verify_in(&registry, kp.public_key(), ctx, b"digest", &full),
+                Err(AuthorityError::DeadHalfNotZero)
+            );
+            // The genesis chain still wants both halves.
+            assert!(verify_in(
+                &SchemeStatusRegistry::genesis(),
+                kp.public_key(),
+                ctx,
+                b"digest",
+                &sig
+            )
+            .is_err());
+        }
+        let both = dead(&[SchemeId::ED25519, SchemeId::ML_DSA_87]);
+        assert_eq!(
+            kp.sign_in(&both, ctx, b"digest", &[0; 32]).unwrap_err(),
+            AuthorityError::BothHalvesDead
+        );
+        let zero = AuthoritySignature {
+            ed: [0; ED25519_SIGNATURE_LEN],
+            pq: vec![0; ML_DSA_87_SIGNATURE_LEN],
+        };
+        assert_eq!(
+            verify_in(&both, kp.public_key(), ctx, b"digest", &zero),
+            Err(AuthorityError::BothHalvesDead)
+        );
     }
 }

@@ -493,6 +493,7 @@ fn adopt_moves_holdings_once() {
     let (policy_keys, policy_signature) = crate::execution::coordinator::test_policy_statement(
         &pq_seed,
         crate::crypto::ctx::ADOPT_FOREIGN_V1,
+        BUDLUM_EVM_CHAIN_ID,
         &digest,
     );
 

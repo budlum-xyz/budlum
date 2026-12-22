@@ -557,7 +557,7 @@ async fn wallet_gateway_passport_market_hub_and_bundle_endpoints_cover_success_a
     // Fund a policy account so its signed bundle is admitted atomically.
     let mut acct = RootSecret::derive(&[0x39; 32], "")
         .expect("derive root secret")
-        .policy_account(0, 0, 0, crate::crypto::auth_policy::DeviceRow::TestFast, 0)
+        .policy_account(0, 0, 0, &[0; 32], crate::crypto::auth_policy::DeviceRow::TestFast, 0)
         .expect("derive policy account");
     let sender_addr = Address::from(acct.address);
     let sender_hex = format!("0x{}", sender_addr.to_hex());
@@ -665,7 +665,7 @@ async fn wallet_gateway_passport_market_hub_and_bundle_endpoints_cover_success_a
             TEST_CHAIN_ID,
             TransactionType::Transfer,
         );
-        tx.sign_v9(&mut acct.signer, leaf, &[0x11; 32])
+        tx.sign_v10(&mut acct.signer, leaf, tx.nonce == 0, &[0x11; 32])
             .expect("sign bundle member");
         tx
     };

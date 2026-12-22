@@ -260,7 +260,7 @@ fn a_signed_recovery_cannot_bypass_the_domain_gate_through_the_executor() {
     let guardian = |seed: u8| {
         crate::crypto::key_derivation::RootSecret::derive(&[seed; 32], "")
             .unwrap()
-            .policy_account(0, 0, 0, crate::crypto::auth_policy::DeviceRow::TestFast, 0)
+            .policy_account(0, 0, 0, &[0; 32], crate::crypto::auth_policy::DeviceRow::TestFast, 0)
             .unwrap()
     };
     let subject = addr(1);
@@ -300,14 +300,23 @@ fn a_signed_recovery_cannot_bypass_the_domain_gate_through_the_executor() {
         state.identity.recovery_nonce_of(&subject),
     );
     let approve = |account: &mut crate::crypto::key_derivation::PolicyAccount| {
-        let signature = account
+        let address = account.address;
+        let witness = account
             .signer
-            .sign(crate::crypto::ctx::IDENTITY_V2, &digest, 0, &[0u8; 32])
+            .sign_full(
+                crate::crypto::ctx::IDENTITY_V2,
+                DEFAULT_CHAIN_ID,
+                &address,
+                &digest,
+                0,
+                true,
+                &[0u8; 32],
+            )
             .unwrap();
         GuardianApproval {
-            account: Address::from(account.address),
+            account: Address::from(address),
             public_key: account.signer.keys().encode(),
-            signature: signature.encode(),
+            signature: witness,
         }
     };
     let approvals = vec![approve(&mut guardian_one), approve(&mut guardian_two)];
