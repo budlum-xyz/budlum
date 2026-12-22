@@ -1174,7 +1174,8 @@ async fn burn_events_in_block(client: &BudlumClient, height: u64) -> Result<Vec<
     let block = client
         .rpc_call("bud_getBlockByNumber", block_by_number_params(height))
         .await?;
-    Ok(burn_hashes_from_block(&block))
+    burn_hashes_from_block(&block)
+        .ok_or_else(|| format!("the node holds no transactions for block {height}"))
 }
 
 /// Positional parameters of `bud_getBlockByNumber`: exactly one `u64`.
@@ -1189,15 +1190,17 @@ fn block_by_number_params(height: u64) -> serde_json::Value {
 /// `TransactionType::Bridge(BridgeTx::BurnWithEvent(..))`).
 const BURN_TX_TYPE_PREFIX: &str = "Bridge(BurnWithEvent(";
 
-/// Burn transaction hashes in a block payload.
+/// Burn transaction hashes in a block payload, or `None` when the payload
+/// lists no transactions at all: a missing block, or one whose body the node
+/// pruned. Read as an empty block, either moved the scan past burns nobody
+/// relayed.
 ///
 /// Split from the RPC call so the filter can be tested without a node: the
 /// part that can be wrong here is the matching, not the HTTP.
-fn burn_hashes_from_block(block: &serde_json::Value) -> Vec<String> {
-    let Some(txs) = block.get("transactions").and_then(|t| t.as_array()) else {
-        return Vec::new();
-    };
-    txs.iter()
+fn burn_hashes_from_block(block: &serde_json::Value) -> Option<Vec<String>> {
+    let txs = block.get("transactions")?.as_array()?;
+    let hashes = txs
+        .iter()
         .filter(|tx| {
             tx.get("type").and_then(|t| t.as_str()).is_some_and(|ty| {
                 // Three shapes: the in-block `BridgeBurn(..)` transaction that
@@ -1217,7 +1220,8 @@ fn burn_hashes_from_block(block: &serde_json::Value) -> Vec<String> {
                 .unwrap_or("<no hash>")
                 .to_string()
         })
-        .collect()
+        .collect();
+    Some(hashes)
 }
 
 /// Parse a hex block height as returned by `bud_blockNumber`.
@@ -1402,7 +1406,7 @@ mod tests {
     #[test]
     fn a_burn_transaction_is_found() {
         let b = block_with(&["Transfer", "Bridge(BurnWithEvent(BurnRequest))", "Transfer"]);
-        assert_eq!(burn_hashes_from_block(&b), vec!["0x01".to_string()]);
+        assert_eq!(burn_hashes_from_block(&b), Some(vec!["0x01".to_string()]));
     }
 
     /// A variant rendered with its fields still has to match: `{:?}` prints
@@ -1411,14 +1415,14 @@ mod tests {
     #[test]
     fn a_burn_rendered_with_fields_is_found() {
         let b = block_with(&["BridgeBurn(BridgeBurnTx { domain: 2 })"]);
-        assert_eq!(burn_hashes_from_block(&b).len(), 1);
+        assert_eq!(burn_hashes_from_block(&b), Some(vec!["0x00".to_string()]));
     }
 
     /// The door the burn moved to: an in-block `BridgeBurn` transaction.
     #[test]
     fn the_in_block_burn_transaction_is_found() {
         let b = block_with(&["Transfer", "BridgeBurn(BridgeBurnTx)", "Transfer"]);
-        assert_eq!(burn_hashes_from_block(&b), vec!["0x01".to_string()]);
+        assert_eq!(burn_hashes_from_block(&b), Some(vec!["0x01".to_string()]));
     }
 
     /// A node on an older build still renders the old name, and a relayer that
@@ -1426,7 +1430,7 @@ mod tests {
     #[test]
     fn the_legacy_render_is_still_found() {
         let b = block_with(&["BurnBridgeTransferWithEvent"]);
-        assert_eq!(burn_hashes_from_block(&b).len(), 1);
+        assert_eq!(burn_hashes_from_block(&b), Some(vec!["0x00".to_string()]));
     }
 
     /// A near-miss name must not count. Matching too loosely would report
@@ -1438,14 +1442,26 @@ mod tests {
             "Bridge(Lock(LockRequest))",
             "Transfer",
         ]);
-        assert!(burn_hashes_from_block(&b).is_empty());
+        assert_eq!(burn_hashes_from_block(&b), Some(Vec::new()));
     }
 
     #[test]
-    fn a_block_without_transactions_yields_nothing() {
-        assert!(burn_hashes_from_block(&serde_json::json!({})).is_empty());
-        assert!(burn_hashes_from_block(&serde_json::Value::Null).is_empty());
-        assert!(burn_hashes_from_block(&block_with(&[])).is_empty());
+    fn an_empty_block_yields_nothing() {
+        assert_eq!(burn_hashes_from_block(&block_with(&[])), Some(Vec::new()));
+    }
+
+    /// A missing block and one whose body the node pruned list no
+    /// transactions. Read as an empty block, each moved the scan past burns
+    /// nobody had seen.
+    #[test]
+    fn a_payload_without_a_transaction_list_is_not_an_empty_block() {
+        for payload in [
+            serde_json::json!({}),
+            serde_json::Value::Null,
+            serde_json::json!({ "transactions": null, "bodyPruned": true }),
+        ] {
+            assert_eq!(burn_hashes_from_block(&payload), None, "{payload}");
+        }
     }
 
     #[test]

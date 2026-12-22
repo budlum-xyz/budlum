@@ -148,7 +148,8 @@ Budlum uses a trait-based storage abstraction (`BlockchainStorage`) currently im
 - **Prefixes**:
   - `ACCT:<addr>`: Account data. A commit writes the rows its block changed.
   - `BRIDGE_STATE_AT:<height>`: Bridge state of the tip and of its parent, for the rollback of an interrupted commit.
-  - `BLOCK:<hash>`: Full block data.
+  - `BLOCK:<hash>`: Full block data; on a pruned node, the header alone for old blocks.
+  - `BODIES_PRUNED_THROUGH`: The height through which a pruned node holds only headers. Absent on a node that never pruned.
   - `DOMAIN:<id>`: Domain configuration and state.
   - `DOMAIN_COMMITMENT:<id>:<height>:<seq>`: Archived commitments.
   - `LDF_CERT:<height>`: LDF certificates (both lanes) of checkpoints.

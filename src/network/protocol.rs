@@ -205,6 +205,31 @@ impl NetworkMessage {
         proto_msg.encode_to_vec()
     }
 
+    /// Encode a batch of blocks or headers with as many of them, from the
+    /// first on, as one message carries.
+    ///
+    /// The batch limit counts blocks of [`MAX_BLOCK_SIZE`] and a checkpoint
+    /// certificate travels outside that size. Nine large blocks with one
+    /// certificate were more than the transport writes: the answer was
+    /// dropped, and the follower asked for the same nine again for good. A
+    /// shorter batch is an answer it can use.
+    #[must_use]
+    pub fn to_batch_bytes(mut self) -> Vec<u8> {
+        loop {
+            let bytes = self.to_bytes();
+            if bytes.len() <= MAX_MESSAGE_SIZE {
+                return bytes;
+            }
+            match &mut self {
+                Self::Blocks(blocks) if blocks.len() > 1 => blocks.truncate(blocks.len() / 2),
+                Self::Headers(headers) if headers.len() > 1 => {
+                    headers.truncate(headers.len() / 2);
+                }
+                _ => return bytes,
+            }
+        }
+    }
+
     /// Performs the requested operation.
     ///
     /// # Errors
@@ -1181,6 +1206,44 @@ mod tests {
             "range-sync worst-case payload must stay below one transport frame"
         );
         assert_eq!(MAX_SNAP_BATCH, MAX_CHAIN_SYNC_BLOCKS as u64);
+    }
+
+    /// What a block carries outside its size limit (a checkpoint certificate)
+    /// can push a full batch over the transport limit. The answer is cut to
+    /// fewer blocks; dropped whole, it left the follower asking for good.
+    #[test]
+    fn a_batch_over_the_transport_limit_is_cut_from_its_end() {
+        use crate::core::address::Address;
+        use crate::network::proto_conversions::pb;
+        use prost::Message as _;
+        let blocks: Vec<Block> = (1..=9)
+            .map(|index| {
+                let tx = Transaction::new(
+                    Address::from([1; 32]),
+                    Address::from([2; 32]),
+                    1,
+                    vec![0; 1_500_000],
+                );
+                Block::new(index, "0".repeat(64), vec![tx])
+            })
+            .collect();
+        assert!(NetworkMessage::Blocks(blocks.clone()).to_bytes().len() > MAX_MESSAGE_SIZE);
+
+        let bytes = NetworkMessage::Blocks(blocks.clone()).to_batch_bytes();
+        assert!(bytes.len() <= MAX_MESSAGE_SIZE);
+        let message = pb::ProtoNetworkMessage::decode(bytes.as_slice()).expect("decodes");
+        let held: Vec<u64> = match message.payload {
+            Some(pb::proto_network_message::Payload::Blocks(batch)) => {
+                batch.blocks.iter().map(|block| block.index).collect()
+            }
+            other => panic!("expected blocks, got {other:?}"),
+        };
+        assert_eq!(held, vec![1, 2, 3, 4]);
+
+        // A batch that fits goes out as it is.
+        let small: Vec<Block> = blocks.into_iter().take(2).collect();
+        let message = NetworkMessage::Blocks(small);
+        assert_eq!(message.to_bytes(), message.clone().to_batch_bytes());
     }
 
     /// The transport bound must stay looser than the consensus bound.

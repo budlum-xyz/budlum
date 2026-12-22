@@ -47,6 +47,22 @@ The node writes verified backups of its database on a schedule
 A backup is not the only way back: the chain is replayed from blocks, so a
 node can also resync from peers. A backup saves the time a full replay takes.
 
+### Pruned nodes
+
+`--features-pruning` keeps the headers of old blocks and drops their bodies,
+1 000 blocks behind the tip and never above finality. The node cannot replay
+what it dropped, so three things follow:
+
+- It starts from a file in `snapshot_dir`. Back that directory up together with
+  the database: the database alone does not start a pruned node. The newest
+  usable snapshot and two older ones are kept.
+- Pruning stays on. Started without it, the node refuses and says so.
+- It serves no block below the pruned height. Keep at least one node with every
+  block (no pruning, or `--features-archive-mode`), or no new node can sync from
+  genesis. Run the indexer and the relayer against such a node too.
+
+`bud_pruneStatus` reports the height as `bodies_pruned_through`.
+
 ## 3. Restore
 
 1. Stop the node.
@@ -134,7 +150,7 @@ key stops the node at start.
 | `BudlumFinalityLagHigh` | `budlum_finality_lag` in blocks against the block time; one node or all | The blocks-based companion of the checkpoint rule, kept for a chain whose interval is unknown to the reader. If the checkpoint rule is green and this one is red, the node's own emit path is behind, not the network. |
 | `BudlumMempoolNearFull` | `budlum_rpc_rate_limited_total`; senders | Spam is bounded per sender (200) and evicted by fee; raise nothing in config without review. |
 | `BudlumMempoolEvicting` | `budlum_mempool_evictions`, fee floor | Eviction by fee is normal under load; eviction of everything is a floor set too low for the market. |
-| `BudlumDiskFillingUp` | Data directory size | Add disk; enable pruning only on non-archive nodes. |
+| `BudlumDiskFillingUp` | Data directory size | Add disk; enable pruning only on non-archive nodes, and see "Pruned nodes" in section 2 first: a pruned node cannot go back. |
 | `BudlumNodeExporterUnavailable` | Host node_exporter on port 9100 and Prometheus `up{job="node"}` | Restore host exporter and verify the filesystem gauges before trusting disk alerts. |
 | `BudlumFinalityRecoveryThreshold` | `budlum_finality_lag_checkpoints`, which validator last voted, whether the committee still has two thirds of the stake | Treat this as the operator recovery threshold; inspect the live committee and presence records. Do not restart the node as a first move; a restart loses nothing here and tells you nothing. |
 | `BudlumFinalityLagCheckpoints` | The same series at half the trigger | Growing on every node is a network problem; growing on one is that node's view. Compare `bud_getStatus` across nodes before touching anything. |

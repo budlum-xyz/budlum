@@ -1740,7 +1740,7 @@ mod integration_tests {
         let v2 = StateSnapshotV2::from_state(&state, params);
         pm.save_snapshot_v2(&v2).unwrap();
 
-        let loaded = pm.load_latest_snapshot_v2().unwrap().unwrap();
+        let loaded = pm.load_latest_snapshot_v2(u64::MAX).unwrap().unwrap();
         assert_eq!(loaded.height, 100);
         assert_eq!(loaded.chain_id, 45262);
         assert!(loaded.verify());

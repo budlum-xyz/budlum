@@ -427,9 +427,9 @@ pub struct NodeConfig {
     #[arg(long)]
     pub features_verify_merkle: bool,
 
-    /// Archive node: snapshots still run, but the pruning manager never
-    /// deletes block history (only meaningful together with the pruning
-    /// feature; without it there is nothing to suppress).
+    /// Archive node: snapshots still run, but every block keeps its body
+    /// (only meaningful together with the pruning feature; without it there
+    /// is nothing to suppress).
     #[arg(long)]
     pub features_archive_mode: bool,
     // --- Outbound bridge (relayer) ---
@@ -1345,7 +1345,7 @@ impl NodeConfig {
             pruning_enabled: self.features_pruning,
             finalized_snapshot_retention: self.snapshot_dir.is_some(),
             retention_blocks: if self.features_pruning {
-                100_000
+                crate::persistence::pruning::PRUNED_NODE_RETENTION_BLOCKS
             } else {
                 u64::MAX
             },

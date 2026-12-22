@@ -1525,6 +1525,15 @@ impl RpcServer {
         // a block whose witnesses were pruned says so, so a client
         // does not read an empty signature as an unsigned transaction.
         let witness_pruned = b.witness_is_stripped();
+        // A block held as a header only has no transaction list. `null` says
+        // that; an empty list would say the block had no transactions.
+        let body_pruned = b.body_is_pruned();
+        let transactions = (!body_pruned).then(|| {
+            b.transactions
+                .into_iter()
+                .map(Self::tx_to_json)
+                .collect::<Vec<_>>()
+        });
         // The claim frame of the block, when it carries one: what it proves
         // and who proved it. The proof itself can be a quarter of a megabyte
         // and is not part of this view; its size is.
@@ -1543,10 +1552,11 @@ impl RpcServer {
             "frameHash": b.frame_hash.map(|hash| format!("0x{}", hex::encode(hash))),
             "claimFrame": claim_frame,
             "witnessPruned": witness_pruned,
+            "bodyPruned": body_pruned,
             "hash": Self::to_0x_hash(b.hash),
             "parentHash": Self::to_0x_hash(b.previous_hash),
             "timestamp": Self::to_hex(b.timestamp as u64),
-            "transactions": b.transactions.into_iter().map(Self::tx_to_json).collect::<Vec<_>>(),
+            "transactions": transactions,
             "producer": b.producer.map(|p| p.to_string()),
             "signature": b.signature.map(|s| format!("0x{}", hex::encode(s))),
             "stateRoot": if b.state_root.is_empty() { serde_json::Value::Null } else { serde_json::json!(Self::to_0x_hash(b.state_root)) },

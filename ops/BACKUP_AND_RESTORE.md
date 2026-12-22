@@ -14,7 +14,7 @@ database directory.
 | `./data/<network>/banned-peers.json` | `src/network/node.rs` | where `security.persist_banned_peers` is set | **no**: copy it |
 | faucet `--state-file` | `src/bin/budlum-faucet.rs` | when the faucet is enabled | **no**: copy it with the funding-key backup |
 | `relayer-pending.json` beside the relayer cursor | `src/relayer/worker.rs` | when the relayer is enabled | **no**: copy it before restarting external actions |
-| `<storage.snapshot_dir>` | the snapshot task | only when configured | no: a snapshot is derived, not state |
+| `<storage.snapshot_dir>` | the snapshot task | only when configured | no: a snapshot is derived, not state. **On a pruned node copy it**: the blocks it was derived from are gone, and the node does not start without it |
 | `<storage.backup_dir>` | `--backup-now` | yes | no: this is the destination |
 
 The vote history is the one that matters. A restored node without its vote
