@@ -77,6 +77,29 @@ pub const HIDING_RANDOM_CODEWORDS: usize = 4;
 pub const PROOF_CLASS_TAG_OPEN: u64 = 0;
 pub const PROOF_CLASS_TAG_HIDING: u64 = 1;
 
+/// The post-quantum proof profile. `stark-soundness` reads these constants and
+/// requires its quantum reading (Grover halves every search term, the Merkle
+/// collision term counts a third of the hash output) to reach 128 bits. The
+/// profile is a specification: no prover in this crate builds proofs with it yet,
+/// because it needs a degree 5 challenge field and a 512 bit Merkle hash. A
+/// 256 bit hash caps the quantum collision term at 85 bits, below the target, so
+/// the profile cannot be met by the current Keccak-256 commitments.
+pub const PQ_PROFILE_EXT_DEGREE: u32 = 5;
+/// `log2(1 / rho)` of the profile.
+pub const PQ_PROFILE_LOG_BLOWUP: u32 = 4;
+/// `log2` of the folding factor of the profile.
+pub const PQ_PROFILE_MAX_LOG_ARITY: u32 = 2;
+/// `log2` of the final polynomial length of the profile.
+pub const PQ_PROFILE_LOG_FINAL_POLY_LEN: u32 = 0;
+/// Query count of the profile: the smallest that reaches 128 quantum bits.
+pub const PQ_PROFILE_NUM_QUERIES: u32 = 122;
+/// Commit-phase grinding of the profile.
+pub const PQ_PROFILE_COMMIT_POW_BITS: u32 = 16;
+/// Query-phase grinding of the profile.
+pub const PQ_PROFILE_QUERY_POW_BITS: u32 = 16;
+/// Merkle hash output of the profile, in bits.
+pub const PQ_PROFILE_MERKLE_HASH_BITS: u32 = 512;
+
 /// Backend label of an open proof.
 pub const BACKEND_OPEN: &str = "Plonky3-Keccak-Goldilocks";
 /// Backend label of a hiding proof.
