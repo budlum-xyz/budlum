@@ -434,6 +434,12 @@ pub fn validate_params(params: &AggParams, chain_id: u64) -> Result<(), String> 
         Some(Network::Mainnet) => {
             return Err("aggregation: the main network does not turn the layer on yet".into());
         }
+        Some(Network::Testnet) if !crate::aggregation::stamp::gate_recorded(Network::Testnet) => {
+            return Err(
+                "aggregation: the public testnet rejects mode `on` until the stamp activation gate is recorded (use `off` or `shadow`)"
+                    .into(),
+            );
+        }
         Some(Network::Testnet) if !params.testnet_ladder_ready() => {
             return Err(
                 "aggregation: the public testnet rejects mode `on` until rung-4 conditions (positive activation_height and require_proven_ticks) are set (use `off` or `shadow`)"
@@ -553,6 +559,14 @@ pub fn check_block_with_backend_and_airs<B: AggBackend>(
                 );
             }
             Some(Network::Testnet) => {
+                // The activation gate (signature directive, section 8): the
+                // four conditions measured and recorded for this network.
+                if !crate::aggregation::stamp::gate_recorded(Network::Testnet) {
+                    return Err(
+                        "aggregation: mode `on` is closed on Testnet until the stamp activation gate is recorded"
+                            .into(),
+                    );
+                }
                 if !params.testnet_ladder_ready() {
                     return Err(
                         "aggregation: mode `on` is closed on Testnet until rung-4 conditions (positive activation_height and require_proven_ticks) are set"
@@ -586,6 +600,16 @@ pub fn check_block_with_backend_and_airs<B: AggBackend>(
     {
         effective_params.mode = AggMode::Off;
     }
+    // The stamp's block door (signature directive, section 8): stamped
+    // transactions and an annex root only while the stamp is open, never in
+    // one-lane mode, and never without a frame.
+    let one_lane = accounts.is_some_and(|state| state.settlement.ldf.succession.one_lane_mode());
+    crate::aggregation::stamp::admit_stamped_block(
+        block,
+        one_lane,
+        effective_params.mode == AggMode::On,
+    )
+    .map_err(|e| format!("aggregation: stamp refused: {e}"))?;
     if effective_params.mode == AggMode::On && backend.requires_bonded_aggregators() {
         if let Some(frame) = block.claim_frame.as_ref() {
             let state = accounts.ok_or_else(|| {

@@ -43,6 +43,7 @@ pub mod params;
 pub mod pool;
 pub mod programs;
 pub mod schemes;
+pub mod stamp;
 pub mod stark;
 pub mod universal_light_proof;
 
