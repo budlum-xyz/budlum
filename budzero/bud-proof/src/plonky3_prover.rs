@@ -112,7 +112,7 @@ const TID_MEMORY: u64 = 1;
 const TID_STACK: u64 = 2;
 const TID_STORAGE: u64 = 3;
 
-/// The field fold tag of a memory event in `COL_MEM_INIT_ACC`, matching
+/// The key of a memory event on the image bus, matching
 /// `m_tid * 2^32 + m_addr` in Goldilocks arithmetic.
 fn mem_key(tid: u64, addr: u64) -> u64 {
     (Goldilocks::new(tid) * Goldilocks::new(1u64 << 32) + Goldilocks::new(addr)).as_canonical_u64()
@@ -9288,7 +9288,7 @@ mod tests {
     /// `opcode_writes_rd`, and the AIR sums selectors for the same set. The VM
     /// is the truth. If the VM starts to write `rd` for another opcode, or
     /// stops for one on the list, the honest trace no longer matches the
-    /// register table, so the two must agree for all 33 opcodes.
+    /// register table, so the two must agree for all 36 opcodes.
     #[test]
     fn opcode_writes_rd_matches_what_the_vm_does() {
         const OLD: u64 = 0xDEAD_BEEF;
@@ -9315,11 +9315,11 @@ mod tests {
                 "{op:?}: the VM and `opcode_writes_rd` disagree on whether rd is written"
             );
         }
-        assert_eq!(seen, 33, "the opcode set changed; extend this test");
+        assert_eq!(seen, 36, "the opcode set changed; extend this test");
     }
 
     /// The register table columns that describe one event. Moving a row means
-    /// moving all of them. `COL_REG_INIT_ACC` is a running sum, so it stays.
+    /// moving all of them.
     const REG_TABLE_COLS: [usize; 9] = [
         COL_REG_CLK,
         COL_REG_IDX,
@@ -9346,9 +9346,8 @@ mod tests {
     }
 
     /// The memory table columns that describe one event, with the bits of its
-    /// address. Moving a row means moving all of them. `COL_MEM_INIT_ACC` is a
-    /// running sum, so it stays. The order witness describes the step to the
-    /// next row, not the event, so it stays too.
+    /// address. Moving a row means moving all of them. The order witness
+    /// describes the step to the next row, not the event, so it stays.
     const MEM_TABLE_COLS: [usize; 12 + MEM_ADDR_BITS] = {
         let head = [
             COL_MEM_CLK,
@@ -11683,8 +11682,11 @@ mod tests {
         );
     }
 
-    fn wide_hash_program() -> Vec<u64> {
-        vec![
+    /// `HashInit`, `HashAbsorb` and `HashSqueeze` compute `bud_vm::hash4` in
+    /// the VM, and the AIR proves the run.
+    #[test]
+    fn proves_the_wide_hash_and_matches_the_native_function() {
+        let program = vec![
             inst(Opcode::Load, 1, 0, 0, 7),
             inst(Opcode::Load, 2, 0, 0, 9),
             inst(Opcode::Load, 3, 0, 0, 5),
@@ -11701,14 +11703,7 @@ mod tests {
             inst(Opcode::HashAbsorb, 0, 1, 1, 0),
             inst(Opcode::HashSqueeze, 14, 0, 0, 0),
             inst(Opcode::Halt, 0, 0, 0, 0),
-        ]
-    }
-
-    /// `HashInit`, `HashAbsorb` and `HashSqueeze` compute `bud_vm::hash4` in
-    /// the VM, and the AIR proves the run.
-    #[test]
-    fn proves_the_wide_hash_and_matches_the_native_function() {
-        let program = wide_hash_program();
+        ];
         let mut vm = Vm::new(64);
         let receipt = vm.run_receipt(&program);
         assert!(receipt.success);
@@ -11728,7 +11723,24 @@ mod tests {
     /// does not verify.
     #[test]
     fn rejects_a_forged_wide_hash() {
-        let program = wide_hash_program();
+        let program = vec![
+            inst(Opcode::Load, 1, 0, 0, 7),
+            inst(Opcode::Load, 2, 0, 0, 9),
+            inst(Opcode::Load, 3, 0, 0, 5),
+            inst(Opcode::Load, 4, 0, 0, 2),
+            inst(Opcode::HashInit, 0, 0, 0, 0),
+            inst(Opcode::HashAbsorb, 0, 3, 4, 0),
+            inst(Opcode::HashAbsorb, 0, 1, 2, 0),
+            inst(Opcode::HashSqueeze, 10, 0, 0, 0),
+            inst(Opcode::HashSqueeze, 11, 0, 0, 0),
+            inst(Opcode::HashSqueeze, 12, 0, 0, 0),
+            inst(Opcode::HashSqueeze, 13, 0, 0, 0),
+            // a second hash starts from a cleared accumulator
+            inst(Opcode::HashInit, 0, 0, 0, 0),
+            inst(Opcode::HashAbsorb, 0, 1, 1, 0),
+            inst(Opcode::HashSqueeze, 14, 0, 0, 0),
+            inst(Opcode::Halt, 0, 0, 0, 0),
+        ];
         let mut vm = Vm::new(64);
         let receipt = vm.run_receipt(&program);
         assert!(receipt.success);

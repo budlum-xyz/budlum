@@ -728,6 +728,185 @@ pub const COL_IMG_ACTIVE: usize = 1225;
 /// salt is absorbed and sent to no table.
 pub const COL_IMG_KIND: usize = 1226;
 
+/// How a public value is tied to the execution it describes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublicInputBinding {
+    /// A constraint of this AIR relates the value to trace cells. A proof
+    /// that states another value does not verify.
+    TraceConstrained,
+    /// The verifier computes the value itself from data it holds (the
+    /// program) and refuses a statement that disagrees.
+    VerifierRecomputed,
+    /// The value is absorbed into the transcript and nothing else. The proof
+    /// is a proof about this statement, and it proves nothing about the
+    /// value: a consumer must not read it as a fact the execution
+    /// established.
+    TranscriptOnly,
+}
+
+/// One entry of [`PUBLIC_INPUT_BINDINGS`].
+#[derive(Debug, Clone, Copy)]
+pub struct PublicInputRow {
+    pub name: &'static str,
+    /// First public value index of the field.
+    pub first: usize,
+    /// Number of public values the field takes.
+    pub len: usize,
+    pub binding: PublicInputBinding,
+    /// Source text that has to exist for the binding to be true: an
+    /// expression of this file for `TraceConstrained`, of the verifier in
+    /// `plonky3_prover.rs` for `VerifierRecomputed`. Empty for
+    /// `TranscriptOnly`.
+    pub anchor: &'static str,
+    pub note: &'static str,
+}
+
+/// The binding of every public value, by index.
+///
+/// One table, read by the `public-inputs-are-bound` gate: it has to cover
+/// every index once, and every anchor has to be in the source. A public value
+/// added without a row here stops the build (`public_input_table_is_total`),
+/// and a row whose constraint was removed stops the gate.
+pub const PUBLIC_INPUT_BINDINGS: &[PublicInputRow] = &[
+    PublicInputRow {
+        name: "chain_id (low limb)",
+        first: 0,
+        len: 1,
+        binding: PublicInputBinding::TraceConstrained,
+        anchor: "cur[COL_CHAIN_ID].into() - public_inputs[0].into()",
+        note: "first row",
+    },
+    PublicInputRow {
+        name: "chain_id (high limb)",
+        first: 1,
+        len: 1,
+        binding: PublicInputBinding::TranscriptOnly,
+        anchor: "",
+        note: "no program reads the chain id; the statement names the chain and replay \
+               protection is the consumer comparing it",
+    },
+    PublicInputRow {
+        name: "program_hash",
+        first: 2,
+        len: 8,
+        binding: PublicInputBinding::VerifierRecomputed,
+        anchor: "computed_prog_hash != expected_inputs.program_hash",
+        note: "the verifier hashes the program it builds the preprocessed trace from",
+    },
+    PublicInputRow {
+        name: "initial_state_root",
+        first: 10,
+        len: 8,
+        binding: PublicInputBinding::TraceConstrained,
+        anchor: "cur[COL_INIT_ROOT_0 + j].into() - public_inputs[10 + j].into()",
+        note: "last row; the image chain",
+    },
+    PublicInputRow {
+        name: "final_state_root",
+        first: 18,
+        len: 8,
+        binding: PublicInputBinding::TraceConstrained,
+        anchor: "cur[COL_FINAL_ROOT_0 + j].into() - public_inputs[18 + j].into()",
+        note: "last CPU row",
+    },
+    PublicInputRow {
+        name: "sender",
+        first: 26,
+        len: 2,
+        binding: PublicInputBinding::TranscriptOnly,
+        anchor: "",
+        note: "a Syscall 1 row is constrained to return it, so it is proven for a program \
+               that reads it and for no other",
+    },
+    PublicInputRow {
+        name: "nonce",
+        first: 28,
+        len: 2,
+        binding: PublicInputBinding::TranscriptOnly,
+        anchor: "",
+        note: "a Syscall 3 row is constrained to return it; proven only for a program that \
+               reads it",
+    },
+    PublicInputRow {
+        name: "block_height",
+        first: 30,
+        len: 2,
+        binding: PublicInputBinding::TranscriptOnly,
+        anchor: "",
+        note: "a Syscall 2 row is constrained to return it; proven only for a program that \
+               reads it",
+    },
+    PublicInputRow {
+        name: "gas_limit",
+        first: 32,
+        len: 2,
+        binding: PublicInputBinding::TraceConstrained,
+        anchor: "public_inputs[32].into() + public_inputs[33].into()",
+        note: "the out-of-gas fault and the gas bound compare against it",
+    },
+    PublicInputRow {
+        name: "gas_used",
+        first: 34,
+        len: 2,
+        binding: PublicInputBinding::TraceConstrained,
+        anchor: "public_inputs[34].into()",
+        note: "last CPU row, against the running gas column",
+    },
+    PublicInputRow {
+        name: "exit_code",
+        first: 36,
+        len: 2,
+        binding: PublicInputBinding::TraceConstrained,
+        anchor: "public_inputs[36].into()",
+        note: "one exactly when the last CPU row is a proven fault row",
+    },
+    PublicInputRow {
+        name: "trace_len",
+        first: 38,
+        len: 2,
+        binding: PublicInputBinding::TraceConstrained,
+        anchor: "public_inputs[38].into()",
+        note: "counted from the first row",
+    },
+    PublicInputRow {
+        name: "event_digest",
+        first: 40,
+        len: 8,
+        binding: PublicInputBinding::TraceConstrained,
+        anchor: "cur[COL_EVENT_DIGEST_0 + j].into() - public_inputs[40 + j].into()",
+        note: "the event chain",
+    },
+    PublicInputRow {
+        name: "state_writes_digest",
+        first: 48,
+        len: 8,
+        binding: PublicInputBinding::TraceConstrained,
+        anchor: "cur[COL_STATE_WRITES_0 + j].into() - public_inputs[48 + j].into()",
+        note: "the storage write chain",
+    },
+    PublicInputRow {
+        name: "memory_words",
+        first: 56,
+        len: 2,
+        binding: PublicInputBinding::TraceConstrained,
+        anchor: "public_inputs[PV_MEMORY_WORDS].into()",
+        note: "every memory address is range checked below it",
+    },
+];
+
+// The table covers every public value once, in order.
+const _: () = {
+    let mut next = 0;
+    let mut i = 0;
+    while i < PUBLIC_INPUT_BINDINGS.len() {
+        assert!(PUBLIC_INPUT_BINDINGS[i].first == next);
+        assert!(PUBLIC_INPUT_BINDINGS[i].len > 0);
+        next += PUBLIC_INPUT_BINDINGS[i].len;
+        i += 1;
+    }
+    assert!(next == NUM_PUBLIC_VALUES);
+};
+
 /// Selectors of the wide-hash opcodes: `HashInit` (0x23), `HashAbsorb` (0x24)
 /// and `HashSqueeze` (0x25).
 pub const COL_IS_HASH_INIT: usize = 1227;
@@ -1112,26 +1291,31 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
         // The hash accumulator. `HashAbsorb` is constrained with the gadget
         // below; every other row is constrained here.
         {
-            let acc = |k: usize| -> AB::Expr { cur[COL_HASH_ACC_BASE + k].into() };
-            let nxt_acc = |k: usize| -> AB::Expr { nxt[COL_HASH_ACC_BASE + k].into() };
             let carries = one.clone()
                 - is_hash_init.clone()
                 - is_hash_absorb.clone()
                 - is_hash_squeeze.clone();
             for k in 0..4 {
-                builder.when_first_row().assert_zero(acc(k));
+                builder
+                    .when_first_row()
+                    .assert_zero(cur[COL_HASH_ACC_BASE + k]);
                 builder
                     .when_transition()
-                    .assert_zero(is_hash_init.clone() * nxt_acc(k));
-                builder
-                    .when_transition()
-                    .assert_zero(is_hash_squeeze.clone() * (nxt_acc(k) - acc((k + 1) % 4)));
-                builder
-                    .when_transition()
-                    .assert_zero(carries.clone() * (nxt_acc(k) - acc(k)));
+                    .assert_zero(is_hash_init.clone() * nxt[COL_HASH_ACC_BASE + k].into());
+                builder.when_transition().assert_zero(
+                    is_hash_squeeze.clone()
+                        * (nxt[COL_HASH_ACC_BASE + k].into()
+                            - cur[COL_HASH_ACC_BASE + (k + 1) % 4].into()),
+                );
+                builder.when_transition().assert_zero(
+                    carries.clone()
+                        * (nxt[COL_HASH_ACC_BASE + k].into() - cur[COL_HASH_ACC_BASE + k].into()),
+                );
             }
             // `HashSqueeze` writes lane 0 to `rd`.
-            builder.assert_zero(is_hash_squeeze.clone() * (rd_val_new.clone() - acc(0)));
+            builder.assert_zero(
+                is_hash_squeeze.clone() * (rd_val_new.clone() - cur[COL_HASH_ACC_BASE].into()),
+            );
         }
 
         builder

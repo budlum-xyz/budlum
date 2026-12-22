@@ -623,7 +623,11 @@ fn st_live_report(digest: &[u8; 32]) -> Result<(), String> {
     p.extend_from_slice(&16u32.to_le_bytes());
     p.extend_from_slice(&[0xcd_u8; 32]);
     p.extend_from_slice(&1234u32.to_le_bytes());
-    for s in ["Plonky3-Keccak-Goldilocks", "0.8.0", "fri-blowup8-q76-pow16"] {
+    for s in [
+        "Plonky3-Keccak-Goldilocks",
+        "0.8.0",
+        "fri-blowup8-q76-pow16",
+    ] {
         p.extend_from_slice(s.as_bytes());
         p.push(0);
     }

@@ -171,6 +171,7 @@ mod gates {
     pub mod pq_scan;
     pub mod proof_deps_are_exactly_pinned;
     pub mod proof_hash_width;
+    pub mod public_inputs_are_bound;
     pub mod quantum_account;
     pub mod readme_claims_are_wired;
     pub mod readme_definition_block_is_verbatim;
@@ -254,6 +255,14 @@ struct Gate {
 }
 
 const GATES: &[Gate] = &[
+    Gate {
+        name: "public-inputs-are-bound",
+        replaces: None,
+        run: gates::public_inputs_are_bound::run,
+        run_log: None,
+        run_args: None,
+        self_test: gates::public_inputs_are_bound::self_test,
+    },
     Gate {
         name: "zkvm-refuses-untrusted-proofs",
         replaces: None,
