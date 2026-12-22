@@ -36,7 +36,7 @@
 //!    Keccak-256 enforced by Program CTL) and logged into `event_digest`.
 
 use bud_isa::{Instruction, Opcode};
-use bud_proof::hiding::{prove_hiding, verify_with_class, HidingProofPackage, ProofClass};
+use bud_proof::hiding::{prove_hiding_salted, verify_with_class, HidingProofPackage, ProofClass};
 use bud_proof::ExecutionPublicInputs;
 use bud_vm::{poseidon4_hash, Vm, GOLDILOCKS_P};
 use budlum_note_packing::{CommitmentHash, Digest4, HashTaggedCommitment};
@@ -1307,10 +1307,10 @@ pub fn prove_private_transfer_v1(
     let stark_inputs = ExecutionPublicInputs {
         chain_id,
         program_hash: stark_program_hash(&program),
-        initial_state_root: bud_proof::initial_state_root_of(
-            &bud_proof::initial_memory_reads(&vm.trace),
-            &bud_proof::initial_register_reads(&vm.trace),
-        ),
+        // The witness image holds the spend keys, values and blindings. The
+        // root is salted so that it hides them; the plain root of a small
+        // image can be searched.
+        initial_state_root: bud_proof::hiding::salted_initial_state_root(&vm.trace, blinding_salt),
         final_state_root: receipt.state_writes_digest,
         sender: 0,
         nonce: 0,
@@ -1323,7 +1323,7 @@ pub fn prove_private_transfer_v1(
         event_digest,
         state_writes_digest: receipt.state_writes_digest,
     };
-    let hiding_package = prove_hiding(&vm.trace, &stark_inputs, &program, blinding_salt)
+    let hiding_package = prove_hiding_salted(&vm.trace, &stark_inputs, &program, blinding_salt)
         .map_err(|e| PrivateTransferV1Error::ProofRejected(format!("{e:?}")))?;
 
     Ok((

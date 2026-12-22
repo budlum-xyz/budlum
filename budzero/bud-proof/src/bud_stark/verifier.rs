@@ -1145,6 +1145,7 @@ mod tests {
     #[test]
     fn bud_air_requires_the_aux_trace() {
         let air = BudAir {
+            hiding: false,
             num_steps: 1,
             program: vec![0],
         };
@@ -1321,6 +1322,7 @@ mod tests {
         // 3. process_preprocessed_trace must refuse a VK whose width disagrees with the AIR's
         // declared preprocessed_trace() width.
         let air = BudAir {
+            hiding: false,
             num_steps: 1,
             program: vec![bud_isa::Instruction {
                 opcode: bud_isa::Opcode::Halt,
@@ -1433,6 +1435,7 @@ mod tests {
         type SC = crate::plonky3_prover::ChipStarkConfig;
         let config = crate::plonky3_prover::build_config();
         let air = BudAir {
+            hiding: false,
             num_steps: 2,
             program: vec![0u64],
         };

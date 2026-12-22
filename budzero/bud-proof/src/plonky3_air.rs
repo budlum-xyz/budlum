@@ -733,8 +733,27 @@ pub const AUX_WIDTH: usize = 4;
 pub const IMAGE_BUS_ID: u64 = 9;
 
 pub struct BudAir {
+    /// The hiding class commits to a taller trace; see [`bud_air_rows_for`].
+    pub hiding: bool,
     pub num_steps: usize,
     pub program: Vec<u64>,
+}
+
+/// Smallest trace of the hiding class.
+///
+/// The hiding PCS masks every opened value with random rows, and it can only
+/// do so while the trace has more rows than the proof opens: two points per
+/// column over the cubic extension plus one per FRI query, doubled. With 76
+/// queries that is 164, so the hiding class starts at 256 rows.
+pub const HIDING_MIN_ROWS: usize = 256;
+
+/// Height of the trace for a proof class: [`bud_air_rows`], and at least
+/// [`HIDING_MIN_ROWS`] for the hiding class.
+pub const fn bud_air_rows_for(steps: usize, hiding: bool) -> Option<usize> {
+    match bud_air_rows(steps) {
+        Some(rows) if hiding && rows < HIDING_MIN_ROWS => Some(HIDING_MIN_ROWS),
+        other => other,
+    }
 }
 
 /// Rows the image chain may need beyond the three per step the register
@@ -766,7 +785,7 @@ impl<F: p3_field::Field> BaseAir<F> for BudAir {
     }
 
     fn preprocessed_trace(&self) -> Option<p3_matrix::dense::RowMajorMatrix<F>> {
-        let degree = bud_air_rows(self.num_steps)?;
+        let degree = bud_air_rows_for(self.num_steps, self.hiding)?;
         let total_cells = degree.checked_mul(PREPROCESSED_WIDTH)?;
         // PC, RAW_INST, IS_ACTIVE, then the decoded fields OPCODE, RD, RS1,
         // RS2, IMM.
@@ -3581,6 +3600,7 @@ mod base_air_boundary_tests {
     #[test]
     fn base_air_metadata_and_degree_boundaries_are_exact_and_overflow_safe() {
         let air = BudAir {
+            hiding: false,
             num_steps: 2,
             program: vec![Opcode::Halt as u64],
         };
@@ -3605,6 +3625,7 @@ mod base_air_boundary_tests {
             (31, 256),
         ] {
             let trace = BaseAir::<Goldilocks>::preprocessed_trace(&BudAir {
+                hiding: false,
                 num_steps,
                 program: vec![Opcode::Halt as u64],
             })
@@ -3615,11 +3636,13 @@ mod base_air_boundary_tests {
 
         // Arithmetic overflow on extreme `num_steps` returns `None` instead of panicking.
         assert!(BaseAir::<Goldilocks>::preprocessed_trace(&BudAir {
+            hiding: false,
             num_steps: usize::MAX,
             program: Vec::new(),
         })
         .is_none());
         assert!(BaseAir::<Goldilocks>::preprocessed_trace(&BudAir {
+            hiding: false,
             num_steps: (usize::MAX / 3) + 1,
             program: Vec::new(),
         })
@@ -3676,6 +3699,7 @@ mod base_air_boundary_tests {
 
         let program = vec![i_zero, i_pos, i_neg_one, i_min, i_halt];
         let air = BudAir {
+            hiding: false,
             num_steps: 2,
             program: program.clone(),
         };
@@ -3734,6 +3758,7 @@ mod base_air_boundary_tests {
 
         // An empty program has zero active rows, including row 0.
         let empty_trace = BaseAir::<Goldilocks>::preprocessed_trace(&BudAir {
+            hiding: false,
             num_steps: 1,
             program: Vec::new(),
         })
@@ -3758,6 +3783,7 @@ mod base_air_boundary_tests {
         };
         for imm in [9, 10, 11, 12, 13, 14] {
             let air = BudAir {
+                hiding: false,
                 num_steps: 2,
                 program: program_with(imm),
             };
@@ -3965,6 +3991,7 @@ mod base_air_boundary_tests {
         let (clean_matrix, clean_len) =
             trace_matrix(&clean_vm.trace, &program, &clean_pi).expect("clean trace matrix");
         let clean_air = BudAir {
+            hiding: false,
             num_steps: clean_len,
             program: program.clone(),
         };
@@ -4005,6 +4032,7 @@ mod base_air_boundary_tests {
         let (fault_matrix, fault_len) =
             trace_matrix(&fault_vm.trace, &program, &wide_fault_pi).expect("fault trace matrix");
         let fault_air = BudAir {
+            hiding: false,
             num_steps: fault_len,
             program: program.clone(),
         };
@@ -4090,6 +4118,7 @@ mod base_air_boundary_tests {
         let (matrix, trace_len) =
             trace_matrix(&vm.trace, &program, &pi).expect("wide context trace matrix");
         let air = BudAir {
+            hiding: false,
             num_steps: trace_len,
             program: program.clone(),
         };
@@ -4197,6 +4226,7 @@ mod base_air_boundary_tests {
         let (matrix, trace_len) =
             trace_matrix(&vm.trace, &branch_stack_prog, &pi).expect("branch+stack matrix");
         let air = BudAir {
+            hiding: false,
             num_steps: trace_len,
             program: branch_stack_prog.clone(),
         };
@@ -4250,6 +4280,7 @@ mod base_air_boundary_tests {
         let (jmp_mat, jmp_len) =
             trace_matrix(&jmp_vm.trace, &jmp_prog, &jmp_pi).expect("jmp matrix");
         let jmp_air = BudAir {
+            hiding: false,
             num_steps: jmp_len,
             program: jmp_prog,
         };
@@ -4297,6 +4328,7 @@ mod base_air_boundary_tests {
         let mpi = inputs_for_vm(&mvm, &mrec, &merkle_prog);
         let (mut mmat, mlen) = trace_matrix(&mvm.trace, &merkle_prog, &mpi).expect("merkle matrix");
         let mair = BudAir {
+            hiding: false,
             num_steps: mlen,
             program: merkle_prog,
         };

@@ -393,6 +393,7 @@ fn oversized_degree_bits_and_preprocessed_setup_refused() {
     oversized_claims_are_refused_not_fatal();
     let cfg = bud_proof::plonky3_prover::build_config();
     let air = BudAir {
+        hiding: false,
         num_steps: 4,
         program: vec![0; 4],
     };
@@ -431,6 +432,7 @@ fn preprocessed_setup_and_stark_config_bounds_enforced() {
     use bud_proof::plonky3_air::BudAir;
     let cfg = bud_proof::plonky3_prover::build_config();
     let air = BudAir {
+        hiding: false,
         num_steps: 4,
         program: vec![0; 4],
     };

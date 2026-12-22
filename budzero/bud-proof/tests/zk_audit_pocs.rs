@@ -1,9 +1,8 @@
 // ZK audit proofs of concept (2026-12-22).
 //
-// Each test here PASSES on the audited tree because the weakness it measures is
-// present. The fix directive turns every one of them into its inverse: once the
-// weakness is closed the assertion below must fail, so the test is rewritten to
-// assert the refusal instead (red -> green).
+// Each test here was written to PASS on the audited tree, because the weakness
+// it measured was present. With the weakness closed the test is inverted: it
+// asserts the refusal, and keeps the attack as the thing being refused.
 
 use bud_isa::{Instruction, Opcode};
 use bud_proof::adapter::{ExecutionPublicInputs, ProverAdapter};
@@ -110,15 +109,50 @@ fn eval_column(col: &[Goldilocks], x: ChipExtensionField, w: Goldilocks) -> Chip
         .sum()
 }
 
-/// POC-1. A `ProofClass::Hiding` proof gives its private inputs away.
+/// The observer's attack on the `rd_val_new` column: from the openings at
+/// `zeta` and `zeta * w`, and a baseline column that agrees with the proven
+/// one everywhere except rows 1 and 2, solve the 2x2 system for those rows.
+fn solve_two_secrets(
+    base_col: &[Goldilocks],
+    zeta: ChipExtensionField,
+    w: Goldilocks,
+    t_z: ChipExtensionField,
+    t_zn: ChipExtensionField,
+) -> (ChipExtensionField, ChipExtensionField) {
+    let n = base_col.len();
+    let zeta_next = zeta * ChipExtensionField::from(w);
+    let d0 = t_z - eval_column(base_col, zeta, w);
+    let d1 = t_zn - eval_column(base_col, zeta_next, w);
+    let (a11, a12) = (lagrange_at(zeta, 1, n, w), lagrange_at(zeta, 2, n, w));
+    let (a21, a22) = (
+        lagrange_at(zeta_next, 1, n, w),
+        lagrange_at(zeta_next, 2, n, w),
+    );
+    let det = a11 * a22 - a12 * a21;
+    (
+        (d0 * a22 - a12 * d1) * det.inverse(),
+        (a11 * d1 - a21 * d0) * det.inverse(),
+    )
+}
+
+/// POC-1, inverted. A `ProofClass::Hiding` proof does not give its private
+/// inputs away.
 ///
 /// The prover keeps two words private (memory-seeded witness, the same way the
-/// shielded transfer feeds spend keys, values and blindings). The verifier-side
-/// observer holds only what travels: the hiding package, the public inputs and
-/// the program. From the out-of-domain openings `T(zeta)` and `T(zeta*w)` of the
-/// `rd_val_new` column it solves a 2x2 linear system and prints both secrets.
+/// shielded transfer feeds spend keys, values and blindings). The observer
+/// holds only what travels: the package, the public inputs and the program,
+/// and is handed a baseline trace that matches the proven one in every cell
+/// except the two secrets. From the out-of-domain openings `T(zeta)` and
+/// `T(zeta*w)` of the `rd_val_new` column it solves a 2x2 linear system.
+///
+/// Against an open proof of the same run that solve returns both secrets,
+/// which is the control: the attack in this test works. Against the hiding
+/// proof it returns neither, because the committed polynomial is the trace
+/// interleaved with random rows and its openings are not evaluations of the
+/// trace. The hiding statement uses the salted root, so the public inputs do
+/// not help either.
 #[test]
-fn poc1_hiding_proof_leaks_private_witness() {
+fn hiding_proof_does_not_leak_private_witness() {
     let program = two_secret_program();
     let secret_a: u64 = 0x0DEC_AF00_1234_5678 % (P as u64);
     let secret_b: u64 = 0x0BAD_C0DE_8765_4321 % (P as u64);
@@ -126,12 +160,16 @@ fn poc1_hiding_proof_leaks_private_witness() {
         &program,
         &[(WITNESS_BASE, secret_a), (WITNESS_BASE + 8, secret_b)],
     );
-    let pkg = prove_hiding(&vm.trace, &pi, &program, &[0x5Au8; 32]).expect("hiding prove");
-    verify_with_class(&pkg, &pi, &program, ProofClass::Hiding).expect("hiding verify");
+    let want_a = ChipExtensionField::from(Goldilocks::new(secret_a));
+    let want_b = ChipExtensionField::from(Goldilocks::new(secret_b));
+    // Baseline: the same program with the secrets set to zero. Every cell of
+    // the rd_val_new column that does not hold a secret is identical.
+    let (vm0, pi0) = run_seeded(&program, &[]);
 
-    // ---- observer side: only pkg.envelope, pi and program from here on ----
+    // ---- control: the open class leaks, and this attack finds it ----
+    let open = Prover::prove(&vm.trace, &pi, &program).expect("open prove");
     let (proof, shape, pvs, pre_bytes) =
-        extract_bud_envelope_pcs(&pkg.envelope, &program, &pi).expect("extract");
+        extract_bud_envelope_pcs(&open, &program, &pi).expect("extract");
     let pvs_f: Vec<Goldilocks> = pvs.iter().map(|&v| Goldilocks::new(v)).collect();
     let pre_commit = chip_commitment_from_bytes(pre_bytes);
     let zeta_limbs = verify_chip_pcs_openings(&PcsOpeningStatement {
@@ -145,34 +183,61 @@ fn poc1_hiding_proof_leaks_private_witness() {
     })
     .expect("the honest proof opens");
     let zeta = chip_ext_from_limbs(zeta_limbs).expect("zeta");
-    let n = 1usize << proof.degree_bits;
-    let w = Goldilocks::two_adic_generator(proof.degree_bits);
-    let zeta_next = zeta * ChipExtensionField::from(w);
-
-    // Baseline: the same program with the secrets set to zero. Every cell of
-    // the rd_val_new column that does not hold a secret is identical.
-    let (vm0, pi0) = run_seeded(&program, &[]);
     let (base, _) = trace_matrix(&vm0.trace, &program, &pi0).expect("baseline trace");
-    assert_eq!(base.height(), n);
-    let base_col = column(&base, COL_RD_VAL_NEW);
-
-    let t_z = proof.opened_values.trace_local[COL_RD_VAL_NEW];
-    let t_zn = proof.opened_values.trace_next.as_ref().expect("next row")[COL_RD_VAL_NEW];
-    let d0 = t_z - eval_column(&base_col, zeta, w);
-    let d1 = t_zn - eval_column(&base_col, zeta_next, w);
-    // rows 1 and 2 hold the two loads
-    let (a11, a12) = (lagrange_at(zeta, 1, n, w), lagrange_at(zeta, 2, n, w));
-    let (a21, a22) = (
-        lagrange_at(zeta_next, 1, n, w),
-        lagrange_at(zeta_next, 2, n, w),
+    assert_eq!(base.height(), 1usize << proof.degree_bits);
+    let (rec_a, rec_b) = solve_two_secrets(
+        &column(&base, COL_RD_VAL_NEW),
+        zeta,
+        Goldilocks::two_adic_generator(proof.degree_bits),
+        proof.opened_values.trace_local[COL_RD_VAL_NEW],
+        proof.opened_values.trace_next.as_ref().expect("next row")[COL_RD_VAL_NEW],
     );
-    let det = a11 * a22 - a12 * a21;
-    let rec_a = (d0 * a22 - a12 * d1) * det.inverse();
-    let rec_b = (a11 * d1 - a21 * d0) * det.inverse();
+    assert_eq!((rec_a, rec_b), (want_a, want_b), "the control attack works");
 
-    assert_eq!(rec_a, ChipExtensionField::from(Goldilocks::new(secret_a)));
-    assert_eq!(rec_b, ChipExtensionField::from(Goldilocks::new(secret_b)));
-    println!("POC-1 recovered private witness: {rec_a:?} {rec_b:?}");
+    // ---- the hiding class: only the package, pi and program from here on ----
+    let blinding = [0x5Au8; 32];
+    let hiding_pi = ExecutionPublicInputs {
+        initial_state_root: bud_proof::hiding::salted_initial_state_root(&vm.trace, &blinding),
+        ..pi.clone()
+    };
+    let pkg = bud_proof::hiding::prove_hiding_salted(&vm.trace, &hiding_pi, &program, &blinding)
+        .expect("hiding prove");
+    verify_with_class(&pkg, &hiding_pi, &program, ProofClass::Hiding).expect("hiding verify");
+    // the plain prover entry also hides the trace (the root is then unsalted)
+    let plain = prove_hiding(&vm.trace, &pi, &program, &blinding).expect("hiding prove");
+    verify_with_class(&plain, &pi, &program, ProofClass::Hiding).expect("hiding verify");
+
+    // an observer cannot even read it as an open proof
+    assert!(extract_bud_envelope_pcs(&pkg.envelope, &program, &hiding_pi).is_err());
+
+    for (package, statement) in [(&pkg, &hiding_pi), (&plain, &pi)] {
+        let view =
+            bud_proof::plonky3_prover::hiding_observer_view(&package.envelope, &program, statement)
+                .expect("the hiding proof opens");
+        let (base_hiding, _) =
+            bud_proof::plonky3_prover::trace_matrix_class(&vm0.trace, &program, &pi0, None, true)
+                .expect("baseline trace");
+        assert_eq!(base_hiding.height(), 1usize << view.base_degree_bits);
+        let (rec_a, rec_b) = solve_two_secrets(
+            &column(&base_hiding, COL_RD_VAL_NEW),
+            view.zeta,
+            Goldilocks::two_adic_generator(view.base_degree_bits),
+            view.trace_local[COL_RD_VAL_NEW],
+            view.trace_next[COL_RD_VAL_NEW],
+        );
+        assert_ne!(rec_a, want_a, "the hiding proof gave the first secret away");
+        assert_ne!(
+            rec_b, want_b,
+            "the hiding proof gave the second secret away"
+        );
+    }
+
+    // the salted root is not the plain one, and moves with the salt
+    assert_ne!(hiding_pi.initial_state_root, pi.initial_state_root);
+    assert_ne!(
+        hiding_pi.initial_state_root,
+        bud_proof::hiding::salted_initial_state_root(&vm.trace, &[0x5Bu8; 32])
+    );
 }
 
 /// POC-2, inverted. A private input is not readable from the public inputs.

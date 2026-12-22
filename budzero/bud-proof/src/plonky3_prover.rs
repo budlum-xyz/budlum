@@ -41,6 +41,47 @@ type MyPcs = TwoAdicFriPcs<Goldilocks, Radix2DitParallel<Goldilocks>, MyMmcs, My
 type MyChallenger = SerializingChallenger64<Goldilocks, HashChallenger<u8, Keccak256Hash, 32>>;
 type MyConfig = StarkConfig<MyPcs, MyExtensionField, MyChallenger>;
 
+/// Generator behind the masks and salts of the hiding class.
+pub type HidingRng = rand::rngs::StdRng;
+/// Salt elements per Merkle leaf of the hiding class: four Goldilocks
+/// elements, 256 bits.
+const HIDING_SALT_ELEMS: usize = 4;
+type HidingMmcs = p3_merkle_tree::MerkleTreeHidingMmcs<
+    Goldilocks,
+    u8,
+    MyHasher,
+    MyCompress,
+    HidingRng,
+    2,
+    32,
+    HIDING_SALT_ELEMS,
+>;
+type HidingChallengeMmcs = ExtensionMmcs<Goldilocks, MyExtensionField, HidingMmcs>;
+type HidingPcs = p3_fri::HidingFriPcs<
+    Goldilocks,
+    Radix2DitParallel<Goldilocks>,
+    HidingMmcs,
+    HidingChallengeMmcs,
+    HidingRng,
+>;
+/// STARK configuration of the hiding class.
+pub type HidingStarkConfig = StarkConfig<HidingPcs, MyExtensionField, MyChallenger>;
+
+/// Random codewords the hiding PCS adds to every committed batch. The
+/// challenge field is the cubic extension, so three are needed to mask the
+/// batched FRI polynomial; one more is margin.
+pub const HIDING_RANDOM_CODEWORDS: usize = 4;
+
+/// Class tags absorbed into the transcript with the FRI parameters, so a
+/// proof of one class derives the challenges of that class only.
+pub const PROOF_CLASS_TAG_OPEN: u64 = 0;
+pub const PROOF_CLASS_TAG_HIDING: u64 = 1;
+
+/// Backend label of an open proof.
+pub const BACKEND_OPEN: &str = "Plonky3-Keccak-Goldilocks";
+/// Backend label of a hiding proof.
+pub const BACKEND_HIDING: &str = "Plonky3-Keccak-Goldilocks-Hiding";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RegEvent {
     clk: u64,
@@ -253,6 +294,80 @@ pub fn verify_chip_pcs_openings_u64(
     verify_chip_pcs_openings(&stmt)
 }
 
+/// What a reader of a hiding proof holds about the main trace: the
+/// out-of-domain point both sides derive and the openings the proof claims
+/// there. For audits of the hiding property; the openings are checked against
+/// the commitments before they are returned.
+#[doc(hidden)]
+pub struct HidingObserverView {
+    pub zeta: ChipExtensionField,
+    pub trace_local: Vec<ChipExtensionField>,
+    pub trace_next: Vec<ChipExtensionField>,
+    /// Base-2 logarithm of the height of the trace before randomization.
+    pub base_degree_bits: usize,
+}
+
+/// Read a hiding envelope the way an observer can: decode it, check its
+/// openings and return [`HidingObserverView`].
+///
+/// # Errors
+///
+/// Returns an error string when the envelope does not decode or its openings
+/// do not verify.
+#[doc(hidden)]
+pub fn hiding_observer_view(
+    envelope: &ProofEnvelope,
+    program: &[u64],
+    expected_inputs: &ExecutionPublicInputs,
+) -> Result<HidingObserverView, String> {
+    let (proof, trailing): (crate::bud_stark::Proof<HidingStarkConfig>, &[u8]) =
+        postcard::take_from_bytes(&envelope.proof_bytes).map_err(|e| e.to_string())?;
+    if !trailing.is_empty() {
+        return Err("trailing bytes after the hiding proof".to_string());
+    }
+    let trace_len = usize::try_from(expected_inputs.trace_len)
+        .map_err(|_| "trace_len overflows usize".to_string())?;
+    let rows = bud_air_rows_for(trace_len, true)
+        .ok_or_else(|| "trace length exceeds verifier limit".to_string())?;
+    let base_degree_bits = log2_strict_usize(rows);
+    let air = BudAir {
+        hiding: true,
+        num_steps: trace_len,
+        program: program.to_vec(),
+    };
+    let config = hiding_setup_config();
+    let (_prover_data, vk) = setup_preprocessed(&config, &air, base_degree_bits)
+        .ok_or_else(|| "preprocessed setup failed".to_string())?;
+    let shape = crate::bud_stark::shape_for_air(
+        &config,
+        &air,
+        proof.degree_bits,
+        proof.commitments.aux_trace.is_some(),
+        PREPROCESSED_WIDTH,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    let public_values = to_public_values(expected_inputs);
+    let transcript = crate::bud_stark::verify_pcs_openings(
+        &config,
+        &crate::bud_stark::PcsOpeningStatement {
+            shape,
+            commitments: &proof.commitments,
+            opened_values: &proof.opened_values,
+            opening_proof: &proof.opening_proof,
+            degree_bits: proof.degree_bits,
+            public_values: &public_values,
+            preprocessed_commit: Some(&vk.commitment),
+        },
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    Ok(HidingObserverView {
+        zeta: transcript.zeta,
+        trace_local: proof.opened_values.trace_local.clone(),
+        trace_next: proof.opened_values.trace_next.clone().unwrap_or_default(),
+        base_degree_bits,
+    })
+}
+
 /// Maximum `BudVM` program length accepted by split-STARK (`VerifyStark`)
 /// Stage 2 verification and `PcsOpeningObject` extraction so an attacker
 /// cannot force unbounded preprocessed trace allocation.
@@ -322,6 +437,7 @@ pub fn verify_bud_air_algebra_u64(
         ));
     }
     let air = BudAir {
+        hiding: false,
         num_steps: trace_len,
         program: program.to_vec(),
     };
@@ -403,6 +519,7 @@ pub fn extract_bud_envelope_pcs(
     let trace_len = usize::try_from(expected_inputs.trace_len)
         .map_err(|_| "trace_len overflows usize".to_string())?;
     let air = BudAir {
+        hiding: false,
         num_steps: trace_len,
         program: program.to_vec(),
     };
@@ -527,12 +644,11 @@ where
         .map_err(|e| format!("{e:?}"))
 }
 
-/// Build the canonical Goldilocks/Keccak STARK configuration.
-pub fn build_config() -> ChipStarkConfig {
-    let hash = MyHasher::new(Keccak256Hash {});
-    let compress = MyCompress::new(Keccak256Hash {});
-    let val_mmcs = MyMmcs::new(hash, compress, 0);
-    let challenge_mmcs = MyChallengeMmcs::new(val_mmcs.clone());
+/// The FRI parameter set both classes prove under, and the values both sides
+/// absorb into the transcript, read back out of the same struct handed to the
+/// PCS rather than written a second time. A hand-written copy is a second
+/// source of truth that can drift from the one that governs the proof.
+fn fri_parameters<M>(mmcs: M, class_tag: u64) -> (p3_fri::FriParameters<M>, Vec<u64>) {
     let fri_params = p3_fri::FriParameters {
         log_blowup: 3,
         max_log_arity: 2,
@@ -544,13 +660,8 @@ pub fn build_config() -> ChipStarkConfig {
         batch_proof_of_work_bits: 0,
         commit_proof_of_work_bits: 16,
         query_proof_of_work_bits: 16,
-        mmcs: challenge_mmcs,
+        mmcs,
     };
-    // The parameters both sides absorb into the transcript, read back out of
-    // the same value handed to the PCS rather than written a second time. A
-    // hand-written copy is a second source of truth that can drift from the
-    // one that governs the proof, which is the whole failure this binding
-    // exists to prevent.
     let security = vec![
         fri_params.log_blowup as u64,
         fri_params.max_log_arity as u64,
@@ -559,12 +670,101 @@ pub fn build_config() -> ChipStarkConfig {
         fri_params.batch_proof_of_work_bits as u64,
         fri_params.commit_proof_of_work_bits as u64,
         fri_params.query_proof_of_work_bits as u64,
+        class_tag,
     ];
-    let inner_challenger = HashChallenger::<u8, Keccak256Hash, 32>::new(vec![], Keccak256Hash {});
-    let challenger = MyChallenger::new(inner_challenger);
+    (fri_params, security)
+}
+
+fn new_challenger() -> MyChallenger {
+    MyChallenger::new(HashChallenger::<u8, Keccak256Hash, 32>::new(
+        vec![],
+        Keccak256Hash {},
+    ))
+}
+
+/// Build the canonical Goldilocks/Keccak STARK configuration.
+pub fn build_config() -> ChipStarkConfig {
+    let hash = MyHasher::new(Keccak256Hash {});
+    let compress = MyCompress::new(Keccak256Hash {});
+    let val_mmcs = MyMmcs::new(hash, compress, 0);
+    let challenge_mmcs = MyChallengeMmcs::new(val_mmcs.clone());
+    let (fri_params, security) = fri_parameters(challenge_mmcs, PROOF_CLASS_TAG_OPEN);
     let dft = Radix2DitParallel::default();
     let pcs = MyPcs::new(dft, val_mmcs, fri_params);
-    MyConfig::new_with_security(pcs, challenger, security)
+    MyConfig::new_with_security(pcs, new_challenger(), security)
+}
+
+/// A generator for the hiding class, seeded by the operating system.
+///
+/// Every mask and every Merkle salt of a hiding proof comes out of this
+/// generator. A seed a caller can predict is a proof whose masks can be
+/// subtracted, so the seed is not a parameter: it is read from the system
+/// here, and the prover has no other way to obtain a generator.
+///
+/// `extra` is hashed into the seed next to the system's 32 bytes. It can
+/// only add entropy: a caller that holds a secret of its own (a blinding
+/// salt) stays hidden even on a machine whose system generator is weak, and
+/// a caller that passes nothing loses nothing.
+///
+/// # Errors
+///
+/// Returns the system's error when it cannot supply entropy.
+pub fn hiding_rng_from_os(extra: &[u8]) -> Result<HidingRng, ProverError> {
+    use rand::rand_core::TryRng;
+    use rand::SeedableRng;
+    let mut system = [0u8; 32];
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut system)
+        .map_err(|e| {
+            ProverError::TraceGenerationError(format!("the system supplied no entropy: {e}"))
+        })?;
+    let mut keccak = Keccak::v256();
+    keccak.update(b"BDLM_HIDING_RNG_SEED_V1");
+    keccak.update(&system);
+    keccak.update(&(extra.len() as u64).to_le_bytes());
+    keccak.update(extra);
+    let mut seed = [0u8; 32];
+    keccak.finalize(&mut seed);
+    Ok(HidingRng::from_seed(seed))
+}
+
+/// The hiding configuration both sides commit the preprocessed trace under.
+///
+/// The preprocessed trace is the program: public, and recomputed by the
+/// verifier, who compares commitments. The hiding MMCS salts every leaf from
+/// its generator, so the two sides agree on that commitment only when the
+/// salts agree. Both therefore commit it under this configuration, whose
+/// generator is fixed, and whose first commitment it has to be. Nothing
+/// private is committed under it: the witness is committed under the
+/// configuration [`hiding_rng_from_os`] seeds.
+fn hiding_setup_config() -> HidingStarkConfig {
+    use rand::SeedableRng;
+    build_hiding_config(HidingRng::from_seed([0u8; 32]))
+}
+
+/// Build the STARK configuration of the hiding class around `rng`.
+///
+/// Same hash, field and FRI parameters as [`build_config`]. The differences
+/// are the ones that hide the witness: every committed matrix is extended
+/// with [`HIDING_RANDOM_CODEWORDS`] random columns and interleaved with
+/// random rows, every Merkle leaf is salted, and the batched FRI polynomial
+/// is masked by a committed random polynomial.
+///
+/// The prover passes [`hiding_rng_from_os`] for everything that touches the
+/// witness. The preprocessed trace is committed under a fixed generator on
+/// both sides.
+pub fn build_hiding_config(mut rng: HidingRng) -> HidingStarkConfig {
+    use rand::SeedableRng;
+    let hash = MyHasher::new(Keccak256Hash {});
+    let compress = MyCompress::new(Keccak256Hash {});
+    let val_mmcs = HidingMmcs::new(hash, compress, 0, HidingRng::from_rng(&mut rng));
+    let challenge_mmcs = HidingChallengeMmcs::new(val_mmcs.clone());
+    let (fri_params, mut security) = fri_parameters(challenge_mmcs, PROOF_CLASS_TAG_HIDING);
+    security.push(HIDING_RANDOM_CODEWORDS as u64);
+    security.push(HIDING_SALT_ELEMS as u64);
+    let dft = Radix2DitParallel::default();
+    let pcs = HidingPcs::new(dft, val_mmcs, fri_params, HIDING_RANDOM_CODEWORDS, rng);
+    HidingStarkConfig::new_with_security(pcs, new_challenger(), security)
 }
 
 /// Whether the VM writes `rd` for this opcode. The AIR sums 22 selectors into
@@ -997,6 +1197,18 @@ pub fn trace_matrix_salted(
     public_inputs: &ExecutionPublicInputs,
     image_salt: Option<[u64; 2]>,
 ) -> Result<(RowMajorMatrix<Goldilocks>, usize), ProverError> {
+    trace_matrix_class(trace, program, public_inputs, image_salt, false)
+}
+
+/// The main trace of a proof class. The hiding class has a minimum height
+/// ([`HIDING_MIN_ROWS`]); nothing else differs.
+pub fn trace_matrix_class(
+    trace: &[Step],
+    program: &[u64],
+    public_inputs: &ExecutionPublicInputs,
+    image_salt: Option<[u64; 2]>,
+    hiding: bool,
+) -> Result<(RowMajorMatrix<Goldilocks>, usize), ProverError> {
     let n_cpu = trace.len();
     for (i, step) in trace.iter().enumerate() {
         match step.fault {
@@ -1017,7 +1229,7 @@ pub fn trace_matrix_salted(
             Some(_) => {}
         }
     }
-    let num_rows = checked_trace_rows(n_cpu)?;
+    let num_rows = checked_trace_rows(n_cpu)?.max(if hiding { HIDING_MIN_ROWS } else { 0 });
     let elements = num_rows.checked_mul(TRACE_WIDTH).ok_or_else(|| {
         ProverError::TraceGenerationError("trace element count overflow".to_string())
     })?;
@@ -2504,12 +2716,37 @@ impl Plonky3Adapter {
         Self::prove_with_image_salt(trace, public_inputs, program, Some(salt))
     }
 
-    fn prove_with_image_salt(
+    /// Prove in the hiding class: the proof reveals nothing about the trace
+    /// beyond the statement. See [`build_hiding_config`].
+    ///
+    /// The statement is the same as an open proof's. Pass an `image_salt`
+    /// and the salted root when the initial image is itself private: the
+    /// proof hides the trace, and the salt keeps the public root from being
+    /// searched for a small image.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`ProverAdapter::prove`] does, and when the system supplies
+    /// no entropy. `extra_entropy` is mixed into the generator's seed; see
+    /// [`hiding_rng_from_os`].
+    pub fn prove_hiding(
         trace: &[Step],
         public_inputs: &ExecutionPublicInputs,
         program: &[u64],
         image_salt: Option<[u64; 2]>,
+        extra_entropy: &[u8],
     ) -> Result<ProofEnvelope, ProverError> {
+        Self::check_terminal_step(trace, public_inputs)?;
+        checked_trace_rows(trace.len())?;
+        let (matrix, trace_len) =
+            trace_matrix_class(trace, program, public_inputs, image_salt, true)?;
+        prove_matrix_envelope_hiding(matrix, trace_len, public_inputs, program, extra_entropy)
+    }
+
+    fn check_terminal_step(
+        trace: &[Step],
+        public_inputs: &ExecutionPublicInputs,
+    ) -> Result<(), ProverError> {
         let Some(last) = trace.last() else {
             return Err(ProverError::TraceGenerationError(
                 "cannot prove an empty trace".to_string(),
@@ -2522,6 +2759,16 @@ impl Plonky3Adapter {
                 public_inputs.exit_code, last.fault
             )));
         }
+        Ok(())
+    }
+
+    fn prove_with_image_salt(
+        trace: &[Step],
+        public_inputs: &ExecutionPublicInputs,
+        program: &[u64],
+        image_salt: Option<[u64; 2]>,
+    ) -> Result<ProofEnvelope, ProverError> {
+        Self::check_terminal_step(trace, public_inputs)?;
 
         // Refuse an oversized witness before the matrix is built. The step cap
         // in the VM is the first line of defence; this is the prover's own
@@ -2575,6 +2822,7 @@ pub fn prove_matrix_envelope(
     let config = build_config();
 
     let air = BudAir {
+        hiding: false,
         num_steps: trace_len,
         program: program.to_vec(),
     };
@@ -2612,7 +2860,54 @@ pub fn prove_matrix_envelope(
 
     Ok(ProofEnvelope {
         proof_format_version: PROOF_FORMAT_VERSION,
-        backend: "Plonky3-Keccak-Goldilocks".to_string(),
+        backend: BACKEND_OPEN.to_string(),
+        p3_version: crate::adapter::P3_VERSION.to_string(),
+        fri_params_id: crate::adapter::FRI_PARAMS_ID.to_string(),
+        public_inputs_hash: public_inputs.hash(),
+        proof_bytes,
+        degree_bits: degree_bits as u32,
+    })
+}
+
+/// [`prove_matrix_envelope`] in the hiding class. The matrix has the height
+/// of the hiding class (`trace_matrix_class(.., true)`).
+#[doc(hidden)]
+pub fn prove_matrix_envelope_hiding(
+    matrix: RowMajorMatrix<Goldilocks>,
+    trace_len: usize,
+    public_inputs: &ExecutionPublicInputs,
+    program: &[u64],
+    extra_entropy: &[u8],
+) -> Result<ProofEnvelope, ProverError> {
+    let config = build_hiding_config(hiding_rng_from_os(extra_entropy)?);
+    let air = BudAir {
+        hiding: true,
+        num_steps: trace_len,
+        program: program.to_vec(),
+    };
+    let degree_bits = log2_strict_usize(matrix.height());
+    let Some((preprocessed_prover, _)) =
+        setup_preprocessed(&hiding_setup_config(), &air, degree_bits)
+    else {
+        return Err(ProverError::TraceGenerationError(
+            "BudAir preprocessed ROM rejected program (unsupported ZK syscall or oversized trace)"
+                .to_string(),
+        ));
+    };
+    let public_values = to_public_values(public_inputs);
+    let p3_proof = prove_with_preprocessed(
+        &config,
+        &air,
+        matrix.clone(),
+        Some(aux_trace_generator(matrix, trace_len, program.to_vec())),
+        &public_values,
+        Some(&preprocessed_prover),
+    );
+    let proof_bytes = postcard::to_allocvec(&p3_proof)
+        .map_err(|e| ProverError::SerializationError(e.to_string()))?;
+    Ok(ProofEnvelope {
+        proof_format_version: PROOF_FORMAT_VERSION,
+        backend: BACKEND_HIDING.to_string(),
         p3_version: crate::adapter::P3_VERSION.to_string(),
         fri_params_id: crate::adapter::FRI_PARAMS_ID.to_string(),
         public_inputs_hash: public_inputs.hash(),
@@ -2677,6 +2972,44 @@ impl Plonky3Adapter {
         program: &[u64],
         activation: bud_isa::MainnetActivation,
     ) -> Result<(), VerifyError> {
+        Self::verify_class_with_activation(envelope, expected_inputs, program, activation, false)
+    }
+
+    /// Verify a proof of the hiding class. An open proof is refused here and
+    /// a hiding proof is refused by [`Plonky3Adapter::verify_with_activation`]:
+    /// the class is part of the envelope label, of the transcript and of the
+    /// proof shape, so one cannot be presented as the other.
+    pub fn verify_hiding_with_activation(
+        envelope: &ProofEnvelope,
+        expected_inputs: &ExecutionPublicInputs,
+        program: &[u64],
+        activation: bud_isa::MainnetActivation,
+    ) -> Result<(), VerifyError> {
+        Self::verify_class_with_activation(envelope, expected_inputs, program, activation, true)
+    }
+
+    /// [`Plonky3Adapter::verify_hiding_with_activation`] under the default
+    /// activation state.
+    pub fn verify_hiding(
+        envelope: &ProofEnvelope,
+        expected_inputs: &ExecutionPublicInputs,
+        program: &[u64],
+    ) -> Result<(), VerifyError> {
+        Self::verify_hiding_with_activation(
+            envelope,
+            expected_inputs,
+            program,
+            bud_isa::MainnetActivation::default(),
+        )
+    }
+
+    fn verify_class_with_activation(
+        envelope: &ProofEnvelope,
+        expected_inputs: &ExecutionPublicInputs,
+        program: &[u64],
+        activation: bud_isa::MainnetActivation,
+        hiding: bool,
+    ) -> Result<(), VerifyError> {
         debug!(
             version = envelope.proof_format_version,
             proof_len = envelope.proof_bytes.len(),
@@ -2706,7 +3039,7 @@ impl Plonky3Adapter {
                 "Unsupported proof format version".to_string(),
             ));
         }
-        if envelope.backend != "Plonky3-Keccak-Goldilocks" {
+        if envelope.backend != (if hiding { BACKEND_HIDING } else { BACKEND_OPEN }) {
             return Err(VerifyError::InvalidEnvelope(
                 "Unsupported backend".to_string(),
             ));
@@ -2741,7 +3074,7 @@ impl Plonky3Adapter {
 
         let num_rows = usize::try_from(expected_inputs.trace_len)
             .ok()
-            .and_then(bud_air_rows)
+            .and_then(|steps| bud_air_rows_for(steps, hiding))
             .ok_or_else(|| {
                 VerifyError::InvalidEnvelope("trace length exceeds verifier limit".to_string())
             })?;
@@ -2791,6 +3124,9 @@ impl Plonky3Adapter {
             .proof_bytes
             .len()
             .min(crate::adapter::MAX_ENVELOPE_PROOF_BYTES)];
+        if hiding {
+            return Self::verify_hiding_stark(bounded_bytes, expected_inputs, program, degree_bits);
+        }
         // One proof must have one encoding: trailing bytes after the proof
         // would give a single valid proof many distinct byte strings, and
         // the relay fingerprint hashes and signs those bytes.
@@ -2806,6 +3142,7 @@ impl Plonky3Adapter {
 
         let config = build_config();
         let air = BudAir {
+            hiding: false,
             num_steps: expected_inputs.trace_len as usize,
             program: program.to_vec(),
         };
@@ -2839,6 +3176,56 @@ impl Plonky3Adapter {
 }
 
 impl Plonky3Adapter {
+    /// The STARK check of a hiding proof, after the envelope checks both
+    /// classes share.
+    fn verify_hiding_stark(
+        bounded_bytes: &[u8],
+        expected_inputs: &ExecutionPublicInputs,
+        program: &[u64],
+        degree_bits: usize,
+    ) -> Result<(), VerifyError> {
+        let (p3_proof, trailing): (crate::bud_stark::Proof<HidingStarkConfig>, &[u8]) =
+            postcard::take_from_bytes(bounded_bytes)
+                .map_err(|e| VerifyError::DeserializationError(e.to_string()))?;
+        if !trailing.is_empty() {
+            return Err(VerifyError::DeserializationError(format!(
+                "{} trailing bytes after the proof",
+                trailing.len()
+            )));
+        }
+        // The verifier draws from the generator only to recompute the
+        // commitment to the public preprocessed trace.
+        let config = hiding_setup_config();
+        let air = BudAir {
+            hiding: true,
+            num_steps: expected_inputs.trace_len as usize,
+            program: program.to_vec(),
+        };
+        let Some((_, preprocessed_vk)) = setup_preprocessed(&config, &air, degree_bits) else {
+            return Err(VerifyError::InvalidEnvelope(
+                "BudAir preprocessed ROM rejected program".to_string(),
+            ));
+        };
+        crate::bud_stark::verify_bud_air_vk_pin::<HidingStarkConfig, BudAir>(
+            &air,
+            Some(&preprocessed_vk),
+            3,
+            76,
+            None,
+            &crate::bud_stark::BudStarkVkPin::canonical_bud_air(),
+        )
+        .map_err(|_| VerifyError::InvalidProof)?;
+        let public_values = to_public_values(expected_inputs);
+        stark_verify_with_preprocessed(
+            &config,
+            &air,
+            &p3_proof,
+            &public_values,
+            Some(&preprocessed_vk),
+        )
+        .map_err(|_| VerifyError::InvalidProof)
+    }
+
     /// Verify a proof exactly as [`ProverAdapter::verify`] does, and
     /// additionally require the proven program to be part of the canonical
     /// set ([`crate::canonical_set`]).
@@ -2909,6 +3296,7 @@ mod tests {
     fn setup_preprocessed_refuses_bad_degrees_instead_of_panicking() {
         let config = build_config();
         let air = BudAir {
+            hiding: false,
             num_steps: 2,
             program: vec![
                 inst(Opcode::Load, 1, 0, 0, 7),
@@ -3206,6 +3594,7 @@ mod tests {
         edit(&mut matrix.values);
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
         let air = BudAir {
+            hiding: false,
             num_steps: trace.len(),
             program: program.to_vec(),
         };
@@ -4272,6 +4661,7 @@ mod tests {
 
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -4387,6 +4777,7 @@ mod tests {
             trace_matrix(&vm.trace, &program, &pi).expect("bounded fixture trace");
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -4833,6 +5224,7 @@ mod tests {
 
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -5088,6 +5480,7 @@ mod tests {
 
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -5215,6 +5608,7 @@ mod tests {
 
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -5542,6 +5936,7 @@ mod tests {
 
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -5679,6 +6074,7 @@ mod tests {
 
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -5831,6 +6227,7 @@ mod tests {
 
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -6114,6 +6511,7 @@ mod tests {
             // distinction the test stayed green even with the shape check
             // removed entirely - measured, and it did.
             let air_p = BudAir {
+                hiding: false,
                 num_steps: vm.trace.len(),
                 program: program.clone(),
             };
@@ -6273,6 +6671,7 @@ mod tests {
             mutate(&mut forged_proof);
 
             let air_p = BudAir {
+                hiding: false,
                 num_steps: vm.trace.len(),
                 program: program.clone(),
             };
@@ -6395,6 +6794,7 @@ mod tests {
             postcard::from_bytes(&envelope.proof_bytes).expect("the real proof must decode");
 
         let air_p = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -6492,6 +6892,7 @@ mod tests {
             postcard::from_bytes(&envelope.proof_bytes).expect("the real proof must decode");
 
         let air_p = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -7329,6 +7730,7 @@ mod tests {
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
 
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -7451,6 +7853,7 @@ mod tests {
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
 
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -7558,6 +7961,7 @@ mod tests {
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
 
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -7757,6 +8161,7 @@ mod tests {
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
 
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -7919,6 +8324,7 @@ mod tests {
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
 
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -8138,6 +8544,7 @@ mod tests {
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
 
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -8398,6 +8805,7 @@ mod tests {
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
 
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -8526,6 +8934,7 @@ mod tests {
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
 
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -9976,6 +10385,7 @@ mod tests {
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
 
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -10107,6 +10517,7 @@ mod tests {
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
 
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -10247,6 +10658,7 @@ mod tests {
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
 
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -10391,6 +10803,7 @@ mod tests {
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
 
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -10717,6 +11130,7 @@ mod tests {
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
 
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -10855,6 +11269,7 @@ mod tests {
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
 
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -11149,6 +11564,7 @@ mod tests {
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
 
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -11190,22 +11606,6 @@ mod tests {
         );
     }
 
-    /// Budlum's STARK is sound and succinct, but it is NOT hiding: the PCS is
-    /// `TwoAdicFriPcs`, whose `Pcs::ZK` is `false`, so the prover never commits
-    /// a randomization polynomial and the witness is not protected.
-    ///
-    /// That is the intended trade - these proofs attest that a computation
-    /// happened, they do not keep its inputs secret. This test exists so the
-    /// trade stays deliberate. If a future PCS swap flips `ZK` to `true`, this
-    /// fails, and whoever flipped it has to say so in the same change rather
-    /// than letting a privacy property appear (or a privacy claim become
-    /// true-by-accident) without review.
-    ///
-    /// The check sits in a `const` block on purpose: the flag is an associated
-    /// constant, so a plain `assert!` is constant-valued and clippy's
-    /// `assertions_on_constants` rejects it. In a `const` block the same
-    /// assertion is evaluated at compile time, which is strictly stronger -
-    /// a PCS that starts claiming ZK stops the build instead of failing a run.
     #[test]
     fn proves_poseidon_derived_wide_dynamic_storage_slot() {
         // Mimics compiled `Map<K, V>` codegen: hash `(base_slot, key)` via
@@ -11245,16 +11645,40 @@ mod tests {
         );
     }
 
+    /// The open class does not hide the witness and the hiding class does,
+    /// and each says so in its PCS. The flag decides whether the prover
+    /// commits a randomization polynomial and whether the verifier demands
+    /// one, so a class whose flag changed is a class whose privacy claim
+    /// changed. Whoever changes either has to do it here, in the same change.
+    ///
+    /// The check sits in a `const` block on purpose: the flag is an associated
+    /// constant, so a plain `assert!` is constant-valued and clippy's
+    /// `assertions_on_constants` rejects it. In a `const` block the same
+    /// assertion is evaluated at compile time, which is strictly stronger.
     #[test]
-    fn zk_flag_is_pinned() {
+    fn zk_flag_is_pinned_per_class() {
         const {
             assert!(
                 !<MyPcs as p3_commit::UnivariateStarkPcs<MyExtensionField, MyChallenger>>::ZK,
-                "the proof system PCS now claims ZK. Budlum's docs and the \
-                 bud_stark prover both state that these proofs do not hide the \
-                 witness; update that story before pinning the new value here."
+                "the open class now claims ZK; it is documented as not hiding"
+            );
+            assert!(
+                <HidingPcs as p3_commit::UnivariateStarkPcs<MyExtensionField, MyChallenger>>::ZK,
+                "the hiding class no longer claims ZK; it is documented as hiding"
+            );
+            assert!(
+                HIDING_RANDOM_CODEWORDS >= 3,
+                "the cubic challenge field needs three random codewords"
             );
         }
+        // The two classes absorb different transcript prefixes.
+        use crate::bud_stark::StarkGenericConfig;
+        use rand::SeedableRng;
+        let open = build_config().security_parameters();
+        let hiding = build_hiding_config(HidingRng::from_seed([0u8; 32])).security_parameters();
+        assert_ne!(open, hiding);
+        assert_eq!(open[7], Goldilocks::new(PROOF_CLASS_TAG_OPEN));
+        assert_eq!(hiding[7], Goldilocks::new(PROOF_CLASS_TAG_HIDING));
     }
 
     #[test]
@@ -11388,6 +11812,7 @@ mod tests {
             .encode();
             let program = vec![sys, halt];
             let air = crate::plonky3_air::BudAir {
+                hiding: false,
                 num_steps: 2,
                 program: program.clone(),
             };

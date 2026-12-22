@@ -327,24 +327,18 @@ where
     // TODO(upstream p3-uni-stark 0.7.0): this approach is only statistically
     // zk; perfect zk would need `R` to truly be an extension field polynomial.
     //
-    // DORMANT HERE, and the reason is worth stating plainly. Budlum configures
-    // the PCS as `TwoAdicFriPcs`, whose `Pcs::ZK` is `false` (p3-fri 0.7.0).
-    // The branch below is therefore never taken and no randomization
-    // polynomial is ever committed. So the gap in this proof system is not
-    // "statistical instead of perfect zero-knowledge" - it is that there is NO
-    // zero-knowledge at all. These proofs are succinct and sound; they do not
-    // hide the witness, and anyone holding a proof plus the public inputs
-    // should assume the execution trace is recoverable.
+    // Taken by the hiding class only. Budlum has two proof classes and they
+    // differ exactly here. The open class configures the PCS as
+    // `TwoAdicFriPcs`, whose `Pcs::ZK` is `false`: no randomization polynomial
+    // is committed, and a holder of such a proof plus the public inputs should
+    // assume the execution trace is recoverable. That is the right trade for
+    // storage and finality proofs, where the claim is "this computation
+    // happened". The hiding class configures `HidingFriPcs`, whose `Pcs::ZK`
+    // is `true`: the branch below commits the randomization polynomial, and
+    // the PCS masks every committed matrix.
     //
-    // That is the correct trade for what Budlum uses STARKs for - storage and
-    // finality proofs, where the claim is "this computation happened", not
-    // "and you learn nothing else". It is written down because the names
-    // around it (`BudZero`, "ZK domain", "zk program allowlist") invite the
-    // opposite assumption, and a reader should not have to infer the absence
-    // of a privacy property from a `const` three crates away.
-    //
-    // `zk_flag_is_pinned` below fails if the PCS ever starts claiming `ZK`,
-    // so turning hiding on cannot happen quietly.
+    // `zk_flag_is_pinned_per_class` fails if either class changes its claim,
+    // so neither a privacy property nor its absence can appear quietly.
     let (opt_r_commit, opt_r_data) = if SC::Pcs::ZK {
         // Read the option instead of asserting that `Pcs::ZK` implies it: the
         // flag and the commitment come from different impls, so a mismatch
