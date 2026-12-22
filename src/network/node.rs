@@ -10750,7 +10750,8 @@ mod identity_file_tests {
         // A peer on this side of the split is still there, so the retry for
         // a node without any peer does not apply.
         let near = PeerId::random();
-        node.peer_manager_lock().note_connected(near, None::<[u8; 3]>);
+        node.peer_manager_lock()
+            .note_connected(near, None::<[u8; 3]>);
         let dials = |node: &Node| {
             node.swarm
                 .network_info()
