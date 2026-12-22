@@ -99,6 +99,10 @@ const MAX_EARLY_FINALITY_VOTES: usize = 64;
 
 type ValidatorCacheRow = (Address, u64, Vec<u8>, Vec<u8>, Vec<u8>);
 type CurrentEpochValidatorKey = (u64, u64, Vec<ValidatorCacheRow>);
+/// This type is exposed for readers of the `deep_lock_bridges` field that carry it.
+///
+/// A deep lock height and the digest of the bridge message signed there.
+pub type DeepLockBridgeKey = (u64, [u8; 32]);
 
 /// Domain tag for deriving the Budlum domain id of a Garden.
 #[cfg(test)]
@@ -175,9 +179,14 @@ pub struct Blockchain {
     pub ldf_subjects: BTreeMap<u64, crate::consensus::ldf::certificate::CheckpointSubject>,
     /// The LDF rounds in progress, by checkpoint height.
     pub ldf_rounds: BTreeMap<u64, crate::consensus::ldf::aggregate::LdfRound>,
-    /// Heights this node signed a lane attestation for, with the subject it
-    /// signed: a one-time key never signs a second subject at one height.
-    pub ldf_signed: BTreeMap<u64, [u8; 32]>,
+    /// This node's own checkpoint attestations, by height and lane. A
+    /// one-time key signs a checkpoint once: a vote that goes out again
+    /// carries the signature kept here, and a second subject is never signed
+    /// at a height that holds one.
+    pub ldf_signed: BTreeMap<
+        (u64, crate::consensus::ldf::sig::Lane),
+        crate::consensus::ldf::aggregate::LdfAttestation,
+    >,
     /// Verified lane B locks over recent blocks, by the height they cover:
     /// the next producer carries the one over its parent.
     pub pending_block_locks: BTreeMap<u64, crate::consensus::ldf::lock::BlockLock>,
@@ -198,9 +207,10 @@ pub struct Blockchain {
     /// (from gossip) for its next block: the proposer carries them itself,
     /// as signed settlement transactions, with no relayer in between.
     pub pending_carriage: Vec<crate::domain::VerifiedDomainCommitment>,
-    /// Bridge signatures gathered for the pending deep lock, by height and
-    /// member: the previous deep lock's committee signing the hand-over.
-    pub deep_lock_bridges: BTreeMap<u64, BTreeMap<[u8; 32], Vec<u8>>>,
+    /// Bridge signatures gathered for the pending deep lock, by bridge
+    /// message and member: the previous deep lock's committee signing the
+    /// hand-over.
+    pub deep_lock_bridges: BTreeMap<DeepLockBridgeKey, BTreeMap<[u8; 32], Vec<u8>>>,
     /// The deep lock heights this node already submitted a record for.
     pub deep_locks_submitted: BTreeSet<u64>,
     pub validator_snapshots: BTreeMap<u64, ValidatorSetSnapshot>,
@@ -1299,6 +1309,18 @@ impl Blockchain {
             }
         }
 
+        // The live path records the subject of a checkpoint when it commits
+        // the block. A start has to do the same for the blocks it takes from
+        // disk: without the subject this node can neither attest nor take an
+        // attestation of the checkpoint the network is still voting on.
+        let subject_floor = (chain_len as u64).saturating_sub(Self::LDF_ROUND_WINDOW);
+        let mut ldf_subjects: BTreeMap<_, _> = chain_vec
+            .get(start_index.saturating_sub(1))
+            .and_then(|block| Self::ldf_subject_of(chain_id, block, &state.settlement.ldf))
+            .map(|subject| (subject.height, subject))
+            .into_iter()
+            .collect();
+
         let aggregation = resolved_genesis_config.aggregation_or_default();
         for (position, block) in chain_vec.iter().enumerate().skip(start_index) {
             let preceding = match Self::checked_replay_prefix(&chain_vec, position) {
@@ -1333,6 +1355,12 @@ impl Blockchain {
                 state.epoch_index,
                 Self::build_validator_snapshot_from_state(state.epoch_index, &state, chain_id),
             );
+            if block.index >= subject_floor {
+                if let Some(subject) = Self::ldf_subject_of(chain_id, block, &state.settlement.ldf)
+                {
+                    ldf_subjects.insert(subject.height, subject);
+                }
+            }
             if block.index > 0
                 && block.index.is_multiple_of(50)
                 && state.calculate_state_root() == block.state_root
@@ -1506,7 +1534,7 @@ impl Blockchain {
             genesis_time: 0,
             verified_ldf_certificates: BTreeMap::new(),
             max_ldf_certificates: 1000,
-            ldf_subjects: BTreeMap::new(),
+            ldf_subjects,
             ldf_rounds: BTreeMap::new(),
             ldf_signed: BTreeMap::new(),
             pending_block_locks: BTreeMap::new(),
@@ -4058,7 +4086,9 @@ impl Blockchain {
         let floor = block.index.saturating_sub(Self::LDF_ROUND_WINDOW);
         self.ldf_subjects = self.ldf_subjects.split_off(&floor);
         self.ldf_rounds = self.ldf_rounds.split_off(&floor);
-        self.ldf_signed = self.ldf_signed.split_off(&floor);
+        self.ldf_signed = self
+            .ldf_signed
+            .split_off(&(floor, crate::consensus::ldf::sig::Lane::A));
     }
 
     /// The checkpoint subject of `block` as of the end of the block, given
@@ -4115,10 +4145,15 @@ impl Blockchain {
         self.ldf_subjects = self.ldf_subjects.split_off(&floor);
     }
 
+    /// How [`Self::handle_ldf_attestation`] refuses an attestation that comes
+    /// after the chain recorded the certificate of its checkpoint.
+    const RECORDED_CHECKPOINT: &str = "The certificate is recorded for checkpoint";
+
     /// Whether a refusal from [`Self::handle_ldf_attestation`] says only that
     /// this node sees the checkpoint differently from the attestation: no
-    /// subject for the height yet, or another subject at it (a node that has
-    /// not applied the checkpoint, or sits on the other side of a fork). That
+    /// subject for the height yet, a certificate the chain has recorded
+    /// already, or another subject at the height (a node that has not applied
+    /// the checkpoint, or sits on the other side of a fork). That
     /// is no evidence against the peer that sent or relayed it, so the
     /// network layer ignores the message instead of scoring the peer: on the
     /// rehearsal network a node that had just reorged banned the RPC node
@@ -4129,6 +4164,7 @@ impl Blockchain {
     #[must_use]
     pub fn ldf_refusal_is_a_view_difference(error: &str) -> bool {
         error.starts_with("No checkpoint subject")
+            || error.starts_with(Self::RECORDED_CHECKPOINT)
             || error
                 == format!(
                     "LDF attestation refused: {:?}",
@@ -4139,10 +4175,14 @@ impl Blockchain {
     /// Take one lane attestation into the round of its checkpoint, and import
     /// the certificate the moment both lanes reach two thirds.
     ///
+    /// A deep lock bridge signature comes the same way and is taken first:
+    /// the checkpoint it names has its certificate on the chain already.
+    ///
     /// # Errors
     ///
-    /// No subject for the height yet, an attestation of another subject, a
-    /// signer outside its lane, or a signature that does not verify.
+    /// A checkpoint whose certificate the chain has recorded, no subject for
+    /// the height yet, an attestation of another subject, a signer outside
+    /// its lane, or a signature that does not verify.
     pub fn handle_ldf_attestation(
         &mut self,
         att: crate::consensus::ldf::aggregate::LdfAttestation,
@@ -4150,6 +4190,11 @@ impl Blockchain {
         let height = att.checkpoint_height;
         if self.take_deep_lock_bridge(&att)? {
             return Ok(None);
+        }
+        // Nobody joins a certificate a block has carried: no signature is
+        // checked for it.
+        if height <= self.state.settlement.ldf.final_height {
+            return Err(format!("{} {height}", Self::RECORDED_CHECKPOINT));
         }
         if self.verified_ldf_certificates.contains_key(&height) {
             self.add_late_attestation(&att);
@@ -4273,6 +4318,11 @@ impl Blockchain {
         if hex::encode(subject.block_hash) != vote.checkpoint_hash {
             return Err("Precommit names another checkpoint block than its subject".into());
         }
+        // The chain holds the certificate of this checkpoint: the lane half
+        // has nothing to add to it, and the BLS half still counts.
+        if vote.checkpoint_height <= self.state.settlement.ldf.final_height {
+            return Ok(());
+        }
         let att = crate::consensus::ldf::aggregate::LdfAttestation {
             lane: crate::consensus::ldf::sig::Lane::A,
             checkpoint_height: vote.checkpoint_height,
@@ -4346,9 +4396,14 @@ impl Blockchain {
         true
     }
 
-    /// This node's lane signature over the subject of `height` in `lane`,
-    /// or `None` when it holds no subject or no key for the lane, or already
-    /// signed another subject at that height.
+    /// This node's lane attestation of the subject of `height` in `lane`:
+    /// the one it already gave, or a new signature. `None` when it holds no
+    /// subject or no key for the lane, or already signed another subject at
+    /// that height.
+    ///
+    /// The lane A key signs a checkpoint once and refuses the second time.
+    /// Asking the key again for every vote that goes out again left the lane
+    /// half empty in each of them, and the peers refused those votes.
     fn sign_lane_attestation(
         &mut self,
         lane: crate::consensus::ldf::sig::Lane,
@@ -4356,12 +4411,19 @@ impl Blockchain {
     ) -> Option<crate::consensus::ldf::aggregate::LdfAttestation> {
         let subject = self.ldf_subjects.get(&height)?.clone();
         let digest = subject.digest();
-        if self.ldf_signed.get(&height).is_some_and(|d| *d != digest) {
+        if let Some(signed) = self.ldf_signed.get(&(height, lane)) {
+            if signed.subject_digest == digest {
+                return Some(signed.clone());
+            }
             warn!(
                 height,
                 "refusing to sign a second LDF subject at one height"
             );
             return None;
+        }
+        if let Some(signed) = self.certified_lane_attestation(lane, height, digest) {
+            self.ldf_signed.insert((height, lane), signed.clone());
+            return Some(signed);
         }
         if lane == crate::consensus::ldf::sig::Lane::A && !self.prepare_lane_a(height) {
             return None;
@@ -4377,29 +4439,128 @@ impl Blockchain {
                     return None;
                 }
             };
-        self.ldf_signed.insert(height, digest);
-        Some(crate::consensus::ldf::aggregate::LdfAttestation {
+        let signed = crate::consensus::ldf::aggregate::LdfAttestation {
             lane,
             checkpoint_height: height,
             subject_digest: digest,
             member,
             signature,
+        };
+        self.ldf_signed.insert((height, lane), signed.clone());
+        Some(signed)
+    }
+
+    /// This node's signature over the subject `digest`, out of the LDF
+    /// certificate it holds for `height`. A process that restarted has no
+    /// other copy, and the lane A key must not sign once the chain counts its
+    /// epoch as spent.
+    fn certified_lane_attestation(
+        &self,
+        lane: crate::consensus::ldf::sig::Lane,
+        height: u64,
+        digest: [u8; 32],
+    ) -> Option<crate::consensus::ldf::aggregate::LdfAttestation> {
+        use crate::consensus::ldf::sig::Lane;
+        let member = match lane {
+            Lane::A => self.consensus.lane_a_member()?,
+            Lane::B => self.consensus.lane_b_member()?,
+        };
+        let certificate = self
+            .get_ldf_certificate(height)
+            .filter(|cert| cert.subject.digest() == digest)?;
+        let signers = match lane {
+            Lane::A => certificate.lane_a,
+            Lane::B => certificate.lane_b,
+        };
+        let own = signers.into_iter().find(|held| held.member == member)?;
+        Some(crate::consensus::ldf::aggregate::LdfAttestation {
+            lane,
+            checkpoint_height: height,
+            subject_digest: digest,
+            member,
+            signature: own.signature,
         })
+    }
+
+    /// The lane A half of this node's precommit for the checkpoint block
+    /// `hash` at `height`: its BUDL signature over the checkpoint subject. A
+    /// seated member's goes into this node's own LDF round as well.
+    ///
+    /// The half is attached without a lane A seat too. A validator votes from
+    /// the epoch it joined in and gets its seat with the next rotation, and
+    /// no round counts the vote of a voter with a registered lane key that
+    /// comes without this half. Empty only for a voter without such a key.
+    ///
+    /// # Errors
+    ///
+    /// The voter needs the half and there is no signature to attach: no
+    /// subject for that block yet, a lane key still being derived, or another
+    /// subject signed at this height. Every peer refuses such a vote, so none
+    /// is cast.
+    fn own_lane_a_half(
+        &mut self,
+        height: u64,
+        hash: &str,
+        voter_id: &Address,
+    ) -> Result<Vec<u8>, String> {
+        let lane_a = &self.state.settlement.ldf.lane_a;
+        let seated = lane_a.get(&voter_id.0).is_some();
+        let required = (seated && self.ldf_required())
+            || self
+                .state
+                .validators
+                .get(voter_id)
+                .is_some_and(|voter| !voter.lane_key.is_empty());
+        let names_its_subject = self
+            .ldf_subjects
+            .get(&height)
+            .is_some_and(|subject| hex::encode(subject.block_hash) == hash);
+        let attestation = if names_its_subject {
+            self.sign_lane_attestation(crate::consensus::ldf::sig::Lane::A, height)
+        } else {
+            None
+        };
+        let Some(attestation) = attestation else {
+            return if required {
+                Err(format!(
+                    "no lane A attestation for checkpoint {height} yet: the vote waits for it"
+                ))
+            } else {
+                Ok(Vec::new())
+            };
+        };
+        let signature = attestation.signature.clone();
+        if seated {
+            self.take_own_attestation(attestation);
+        }
+        Ok(signature)
+    }
+
+    /// Take a lane attestation of this node into its own round. That the
+    /// chain already holds the certificate is no news to its author.
+    fn take_own_attestation(&mut self, att: crate::consensus::ldf::aggregate::LdfAttestation) {
+        let (height, lane) = (att.checkpoint_height, att.lane);
+        if let Err(e) = self.handle_ldf_attestation(att) {
+            if !Self::ldf_refusal_is_a_view_difference(&e) {
+                warn!(height, ?lane, "own lane attestation was not taken: {e}");
+            }
+        }
     }
 
     /// This node's lane B (work lane committee) attestation of the
     /// checkpoint at `height`, taken into its own round as well. `None` when
-    /// the node is not on the committee or holds no subject yet.
+    /// the node is not on the committee or holds no subject yet. Asked again,
+    /// it gives the same attestation, so one the mesh lost can go out again.
     pub fn produce_lane_b_attestation(
         &mut self,
         height: u64,
     ) -> Option<crate::consensus::ldf::aggregate::LdfAttestation> {
+        // Only a seated committee member attests, and only its signature
+        // spends a leaf of its key.
+        let member = self.consensus.lane_b_member()?;
+        self.state.settlement.ldf.committee.get(&member)?;
         let att = self.sign_lane_attestation(crate::consensus::ldf::sig::Lane::B, height)?;
-        // Only a seated committee member attests.
-        self.state.settlement.ldf.committee.get(&att.member)?;
-        if let Err(e) = self.handle_ldf_attestation(att.clone()) {
-            warn!(height, "own lane B attestation was not taken: {e}");
-        }
+        self.take_own_attestation(att.clone());
         Some(att)
     }
 
@@ -4421,21 +4582,30 @@ impl Blockchain {
         else {
             return Ok(false);
         };
-        if att.lane != Lane::B
-            || att.checkpoint_height != height
-            || att.subject_digest != crate::core::hash::hash_fields_bytes(&[&message])
-        {
+        let digest = crate::core::hash::hash_fields_bytes(&[&message]);
+        if att.lane != Lane::B || att.checkpoint_height != height || att.subject_digest != digest {
             return Ok(false);
         }
         let member = committee
             .get(&att.member)
             .ok_or("deep lock bridge signer is not on the previous committee")?;
+        if self
+            .deep_lock_bridges
+            .get(&(height, digest))
+            .is_some_and(|signed| signed.contains_key(&att.member))
+        {
+            return Ok(true);
+        }
         member
             .key
             .verify(height, &message, &att.signature)
             .map_err(|_| "deep lock bridge signature does not verify".to_string())?;
+        // One deep lock waits at a time: a node that submits none itself has
+        // no other place to let go of the earlier ones.
         self.deep_lock_bridges
-            .entry(height)
+            .retain(|(gathered, _), _| *gathered >= height);
+        self.deep_lock_bridges
+            .entry((height, digest))
             .or_default()
             .insert(att.member, att.signature.clone());
         Ok(true)
@@ -4444,6 +4614,10 @@ impl Blockchain {
     /// This node's bridge signature for the pending deep lock, when its work
     /// lane key sat on the previous deep lock's committee. The signature is
     /// taken into this node's own bridge set as well.
+    ///
+    /// Asked again, it gives the same signature: block production asks first
+    /// and has nobody to send it to, and the mesh can lose it. A second
+    /// message at the height is never signed.
     pub fn produce_deep_lock_bridge(
         &mut self,
     ) -> Option<crate::consensus::ldf::aggregate::LdfAttestation> {
@@ -4451,12 +4625,19 @@ impl Blockchain {
         let member = self.consensus.lane_b_member()?;
         let (height, message, committee) = self.state.settlement.ldf.deep_lock_bridge()?;
         committee.get(&member)?;
-        if self
+        let digest = crate::core::hash::hash_fields_bytes(&[&message]);
+        let own = self
             .deep_lock_bridges
-            .get(&height)
-            .is_some_and(|signed| signed.contains_key(&member))
-        {
-            return None;
+            .range((height, [0; 32])..=(height, [0xFF; 32]))
+            .find_map(|((_, signed), members)| Some((*signed, members.get(&member)?)));
+        if let Some((signed, signature)) = own {
+            return (signed == digest).then(|| crate::consensus::ldf::aggregate::LdfAttestation {
+                lane: Lane::B,
+                checkpoint_height: height,
+                subject_digest: digest,
+                member,
+                signature: signature.clone(),
+            });
         }
         let (member, signature) = self
             .consensus
@@ -4465,7 +4646,7 @@ impl Blockchain {
         let att = crate::consensus::ldf::aggregate::LdfAttestation {
             lane: Lane::B,
             checkpoint_height: height,
-            subject_digest: crate::core::hash::hash_fields_bytes(&[&message]),
+            subject_digest: digest,
             member,
             signature,
         };
@@ -4699,10 +4880,11 @@ impl Blockchain {
                 bridge: Vec::new(),
             });
         };
-        let committee = ldf.deep_lock_committee.as_ref()?;
+        let (height, message, committee) = ldf.deep_lock_bridge()?;
+        let digest = crate::core::hash::hash_fields_bytes(&[&message]);
         let bridge: Vec<LaneAttestation> = self
             .deep_lock_bridges
-            .get(&pending.height)?
+            .get(&(height, digest))?
             .iter()
             .map(|(member, signature)| LaneAttestation {
                 member: *member,
@@ -4757,7 +4939,8 @@ impl Blockchain {
             Ok(()) => {
                 info!(height, "deep lock submitted");
                 self.deep_locks_submitted.insert(height);
-                self.deep_lock_bridges.retain(|h, _| *h >= height);
+                self.deep_lock_bridges
+                    .retain(|(gathered, _), _| *gathered >= height);
                 true
             }
             Err(e) => {
@@ -4845,15 +5028,16 @@ impl Blockchain {
     ///
     /// A lock covers the tip: the next block carries it. A lock below the tip
     /// is stale and ignored; a lock above it waits for a block this node has
-    /// not applied and is ignored too. A second lock by the same leader for
-    /// the same height and round over another proposal is equivocation: both
-    /// are kept as evidence.
+    /// not applied and is ignored too. So is a lock over the tip's sibling:
+    /// its leader and the peer that relayed it sit on the other side of a
+    /// fork, which is no fault of theirs. A second lock by the same leader
+    /// for the same height and round over another proposal is equivocation:
+    /// both are kept as evidence.
     ///
     /// # Errors
     ///
-    /// A lock of another chain, a lock that does not verify against this
-    /// node's state, or one over a proposal other than the tip's (unless it
-    /// is the second half of an equivocation, which is recorded).
+    /// A lock of another chain, the second half of an equivocation, or a lock
+    /// over the tip that does not verify against this node's state.
     pub fn handle_block_lock(
         &mut self,
         lock: crate::consensus::ldf::lock::BlockLock,
@@ -4894,7 +5078,7 @@ impl Blockchain {
             }
         }
         if lock.proposal_commit != tip.proposal_commit {
-            return Err("Block lock over another proposal than the tip".into());
+            return Ok(false);
         }
         let settlement = &self.state.settlement;
         settlement
@@ -10888,6 +11072,8 @@ impl Blockchain {
         voter_id: &Address,
     ) -> Result<Precommit, String> {
         self.refuse_vote_ahead(checkpoint_height)?;
+        // The half that can be missing comes first.
+        let lane_sig = self.own_lane_a_half(checkpoint_height, checkpoint_hash, voter_id)?;
         let msg = crate::chain::finality::checkpoint_signing_message(
             self.chain_id,
             epoch,
@@ -10916,25 +11102,6 @@ impl Blockchain {
                 .map_err(|e| format!("BLS signer backend failed: {e}"))?
         } else {
             return Err("No BLS signing capability available".to_string());
-        };
-
-        // The lane A half of the vote: the BUDL signature over the
-        // checkpoint subject, when this node is a lane A member and holds the
-        // subject. Taken into this node's own LDF round as well.
-        let lane_sig = match self
-            .sign_lane_attestation(crate::consensus::ldf::sig::Lane::A, checkpoint_height)
-        {
-            Some(att) if self.state.settlement.ldf.lane_a.get(&att.member).is_some() => {
-                let signature = att.signature.clone();
-                if let Err(e) = self.handle_ldf_attestation(att) {
-                    warn!(
-                        height = checkpoint_height,
-                        "own lane A attestation was not taken: {e}"
-                    );
-                }
-                signature
-            }
-            _ => Vec::new(),
         };
 
         Ok(Precommit {
@@ -11445,11 +11612,18 @@ impl Blockchain {
         Ok(table)
     }
 
+    /// The open finality round, and whether this node votes in it.
     pub fn get_aggregator_state(&self) -> crate::chain::finality::AggregatorState {
-        self.finality_aggregator.as_ref().map_or_else(
-            crate::chain::finality::AggregatorState::inactive,
-            super::finality::FinalityAggregator::get_state,
-        )
+        let Some(round) = self.finality_aggregator.as_ref() else {
+            return crate::chain::finality::AggregatorState::inactive();
+        };
+        let counted = &round.validator_snapshot.validators;
+        let mut state = round.get_state();
+        state.voter = self
+            .consensus
+            .validator_address()
+            .filter(|address| counted.iter().any(|entry| entry.address == *address));
+        state
     }
 
     pub fn consensus(&self) -> &dyn ConsensusEngine {
