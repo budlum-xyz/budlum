@@ -338,11 +338,10 @@ fn min_signers_for_quorum<I: IntoIterator<Item = u64>>(weights: I, total_stake: 
     sorted.sort_unstable_by(|a, b| b.cmp(a));
     let mut acc = 0u128;
     let mut count = 0u64;
-    let two_thirds = total_stake.saturating_mul(2);
     for w in sorted {
         acc = acc.saturating_add(u128::from(w));
         count = count.saturating_add(1);
-        if acc.saturating_mul(3) > two_thirds {
+        if crate::consensus::quorum_math::has_strict_two_thirds(acc, total_stake) {
             return count;
         }
     }
@@ -596,7 +595,7 @@ impl BullsharkDagAdapter {
                 rule: "opened causal parents do not match anchor.parent_digests exactly".into(),
             });
         }
-        if parent_stake.saturating_mul(3) <= total_stake.saturating_mul(2) {
+        if !crate::consensus::quorum_math::has_strict_two_thirds(parent_stake, total_stake) {
             return Err(AdapterError::ConsensusRule {
                 rule: format!(
                     "DAG anchor causal parent stake {parent_stake}/{total_stake} does not exceed 2/3"
@@ -635,7 +634,7 @@ impl BullsharkDagAdapter {
             all_pq &= pq_ok;
             cert_stake = cert_stake.saturating_add(u128::from(member.voting_weight));
         }
-        if cert_stake.saturating_mul(3) <= total_stake.saturating_mul(2) {
+        if !crate::consensus::quorum_math::has_strict_two_thirds(cert_stake, total_stake) {
             return Err(AdapterError::ConsensusRule {
                 rule: format!(
                     "DAG anchor availability stake {cert_stake}/{total_stake} does not exceed 2/3"
@@ -706,7 +705,7 @@ impl BullsharkDagAdapter {
             all_pq &= pq_ok;
             vote_stake = vote_stake.saturating_add(u128::from(member.voting_weight));
         }
-        if vote_stake.saturating_mul(3) <= total_stake.saturating_mul(2) {
+        if !crate::consensus::quorum_math::has_strict_two_thirds(vote_stake, total_stake) {
             return Err(AdapterError::ConsensusRule {
                 rule: format!(
                     "Bullshark wave voter stake {vote_stake}/{total_stake} does not exceed 2/3"
@@ -1154,7 +1153,7 @@ pub fn verify_indirect_dag_wave_commit(
         )?;
         parent_stake = parent_stake.saturating_add(u128::from(m.voting_weight));
     }
-    if parent_stake.saturating_mul(3) <= total_stake.saturating_mul(2) {
+    if !crate::consensus::quorum_math::has_strict_two_thirds(parent_stake, total_stake) {
         return Err(AdapterError::ConsensusRule {
             rule: "indirect target DAG causal parent stake does not exceed 2/3".into(),
         });
@@ -1183,7 +1182,7 @@ pub fn verify_indirect_dag_wave_commit(
         )?;
         cert_stake = cert_stake.saturating_add(u128::from(m.voting_weight));
     }
-    if cert_stake.saturating_mul(3) <= total_stake.saturating_mul(2) {
+    if !crate::consensus::quorum_math::has_strict_two_thirds(cert_stake, total_stake) {
         return Err(AdapterError::ConsensusRule {
             rule: "indirect target DAG anchor certificate stake does not exceed 2/3".into(),
         });

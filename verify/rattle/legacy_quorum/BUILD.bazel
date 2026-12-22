@@ -1,0 +1,5 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# The thresholds as Budlum wrote them before the fix, under the same contracts
+# as //quorum. This crate is expected to FAIL: the failing goals are the bug.
+rattle_library(name = "legacy_quorum", deps = ["@rattle//library/std"], tags = ["manual"])

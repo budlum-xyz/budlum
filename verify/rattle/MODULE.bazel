@@ -1,0 +1,12 @@
+"""Budlum's formally verified kernels, checked by the Rattle compiler.
+
+`check.sh` links Rattle's checkout here as `.rattle` before it runs Bazel.
+"""
+
+module(name = "budlum_verify")
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = ".rattle",
+)
