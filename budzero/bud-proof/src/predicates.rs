@@ -270,7 +270,7 @@ pub fn prove_predicate(statement: &PredicateStatement) -> Result<PredicateProof,
         gas_used: vm.gas_used,
         exit_code: 0,
         trace_len: vm.trace.len() as u64,
-        event_digest: crate::event_digest_from_events(&receipt.events),
+        event_digest: receipt.event_digest,
         state_writes_digest: receipt.state_writes_digest,
     };
     let envelope = crate::Plonky3Adapter::prove(&vm.trace, &pi, &program)
@@ -420,7 +420,7 @@ mod tests {
             gas_used: vm.gas_used,
             exit_code: 0,
             trace_len: vm.trace.len() as u64,
-            event_digest: crate::event_digest_from_events(&receipt.events),
+            event_digest: receipt.event_digest,
             state_writes_digest: receipt.state_writes_digest,
         };
         let envelope = crate::Plonky3Adapter::prove(&vm.trace, &pi, &program)

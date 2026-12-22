@@ -97,6 +97,10 @@ pub struct ExecutionReceipt {
     pub final_pc: u64,
     pub trace_len: u64,
     pub state_writes_digest: [u8; 32],
+    /// Poseidon chain over the emitted events, one link per emitting
+    /// instruction ([`event_chain_step`]): the `event_digest` public input.
+    #[serde(default)]
+    pub event_digest: [u8; 32],
 }
 
 // Mainnet decoding reads `MainnetActivation::default()`: testnet keeps both
@@ -130,6 +134,9 @@ pub struct Vm {
     pub memory: Vec<u8>,
     pub storage: std::collections::HashMap<u64, u64>,
     pub events: Vec<u64>,
+    /// Running event chain ([`event_chain_step`]); the receipt reports it as
+    /// `event_digest`.
+    pub event_acc: [u64; 4],
     pub context: Context,
     pub trace: Vec<Step>,
     pub halted: bool,
@@ -351,6 +358,7 @@ impl Vm {
             memory: vec![0; memory_size],
             storage: std::collections::HashMap::new(),
             events: Vec::new(),
+            event_acc: [0; 4],
             context: Context {
                 sender: 0,
                 sender_words: [0u64; 4],
@@ -847,6 +855,7 @@ impl Vm {
             Opcode::Log => {
                 let val = src1_val;
                 self.events.push(val);
+                self.event_acc = event_chain_step(self.event_acc, val, 0, 1);
                 self.pc += 1;
                 (0, cur_pc + 1)
             }
@@ -856,8 +865,10 @@ impl Vm {
                     2 => self.context.block_height,
                     3 => self.context.nonce,
                     6 => {
-                        self.events.push(0x00A1_00A1);
+                        self.events.push(AI_REQUEST_EVENT_MARKER);
                         self.events.push(src1_val);
+                        self.event_acc =
+                            event_chain_step(self.event_acc, AI_REQUEST_EVENT_MARKER, src1_val, 2);
                         let p = u128::from(GOLDILOCKS_P);
                         ((u128::from(self.context.block_height) % p + u128::from(src1_val) % p) % p)
                             as u64
@@ -1205,6 +1216,7 @@ impl Vm {
             final_pc: self.pc as u64,
             trace_len: self.trace.len() as u64,
             state_writes_digest,
+            event_digest: chain_lanes_to_bytes(self.event_acc),
         }
     }
 
@@ -1410,6 +1422,66 @@ pub const POSEIDON_ROUNDS_IN_USE: usize = POSEIDON_FULL_ROUNDS + POSEIDON_PARTIA
 /// four output lanes.
 pub fn poseidon_full_state(s: [u64; POSEIDON_WIDTH]) -> [u64; POSEIDON_WIDTH] {
     budlum_note_packing::poseidon::permute(s)
+}
+
+/// Marker event a `Syscall` with `imm = 6` emits before its operand.
+pub const AI_REQUEST_EVENT_MARKER: u64 = 0x00A1_00A1;
+
+/// Lane 7 of every event-chain permutation: separates the event chain from
+/// every other use of the permutation.
+pub const EVENT_CHAIN_TAG: u64 = 0x4556_454E_545F_4348;
+
+/// One link of the event chain.
+///
+/// The event digest is a Poseidon chain over the events in execution order,
+/// four lanes wide like the state-write digest. One permutation absorbs the
+/// events of one instruction: a `Log` emits one (`count = 1`, `second = 0`),
+/// a `Syscall` 6 emits the marker and its operand together (`count = 2`).
+/// The count lane keeps a pair apart from two single events.
+pub fn event_chain_step(acc: [u64; 4], first: u64, second: u64, count: u64) -> [u64; 4] {
+    let mut st = [0u64; POSEIDON_WIDTH];
+    st[0] = first;
+    st[1] = second;
+    st[2] = count;
+    st[3..7].copy_from_slice(&acc);
+    st[7] = EVENT_CHAIN_TAG;
+    let out = poseidon_full_state(st);
+    [out[0], out[1], out[2], out[3]]
+}
+
+/// The four chain lanes as the 32 bytes a public input carries.
+pub fn chain_lanes_to_bytes(acc: [u64; 4]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (chunk, limb) in out.chunks_exact_mut(8).zip(acc) {
+        chunk.copy_from_slice(&limb.to_le_bytes());
+    }
+    out
+}
+
+/// The event digest of an event list.
+///
+/// The list is grouped the way the VM emits it: [`AI_REQUEST_EVENT_MARKER`]
+/// followed by another event is the pair of one `Syscall` 6, every other
+/// event is one `Log`. A program that logs the marker value itself, followed
+/// by another event, emits a list this function groups differently from the
+/// execution; [`ExecutionReceipt::event_digest`] is the digest of the
+/// execution in every case.
+pub fn event_digest_from_events(events: &[u64]) -> [u8; 32] {
+    let mut acc = [0u64; 4];
+    let mut i = 0;
+    while let Some(&event) = events.get(i) {
+        match events.get(i + 1) {
+            Some(&operand) if event == AI_REQUEST_EVENT_MARKER => {
+                acc = event_chain_step(acc, event, operand, 2);
+                i += 2;
+            }
+            _ => {
+                acc = event_chain_step(acc, event, 0, 1);
+                i += 1;
+            }
+        }
+    }
+    chain_lanes_to_bytes(acc)
 }
 
 /// The permutation collapsed to lane 0, the value the `Poseidon` opcode writes.

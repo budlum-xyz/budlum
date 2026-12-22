@@ -21,7 +21,7 @@ use crate::bud_stark::{
 pub use p3_air::symbolic::AirLayout;
 
 /// Canonical BudAir main trace width pinned against silent circuit narrowing.
-const CANONICAL_BUD_AIR_TRACE_WIDTH: usize = 1221;
+const CANONICAL_BUD_AIR_TRACE_WIDTH: usize = 1225;
 /// Canonical BudAir preprocessed trace width.
 const CANONICAL_BUD_AIR_PREPROCESSED_WIDTH: usize = 9;
 /// Canonical BudAir public-input slot count (`ExecutionPublicInputs`).

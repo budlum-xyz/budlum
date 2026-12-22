@@ -1297,7 +1297,7 @@ pub fn prove_private_transfer_v1(
             receipt.error
         )));
     }
-    let event_digest = bud_proof::event_digest_from_events(&receipt.events);
+    let event_digest = receipt.event_digest;
     if event_digest != expected_event {
         return Err(PrivateTransferV1Error::ProofRejected(
             "circuit transcript event digest mismatch".into(),

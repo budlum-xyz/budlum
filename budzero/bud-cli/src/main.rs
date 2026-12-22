@@ -432,7 +432,7 @@ fn run_pipeline(config: ExecutionConfig) -> Result<ExecutionOutput, Box<dyn std:
     // The AIR binds an additive u32-limb accumulator, not a hash of the event
     // list. Hashing here produced proofs that always failed verification with
     // OodEvaluationMismatch, which made `prove` and `run` unusable.
-    let event_digest = bud_proof::event_digest_from_events(&receipt.events);
+    let event_digest = receipt.event_digest;
 
     // `initial_state_root` is the AIR's commitment to the state the program
     // started from, not the state tree root. It carries the memory image in

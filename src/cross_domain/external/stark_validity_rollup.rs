@@ -1002,7 +1002,7 @@ mod tests {
             gas_used: vm.gas_used,
             exit_code: 0,
             trace_len: u64::try_from(vm.trace.len()).expect("fits u64"),
-            event_digest: bud_proof::event_digest_from_events(&receipt.events),
+            event_digest: receipt.event_digest,
             state_writes_digest: post_root,
         };
         let envelope =

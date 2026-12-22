@@ -401,7 +401,7 @@ impl PrivateTransferSubmit {
         if !receipt.success {
             return Err(format!("hiding transfer VM failed: {:?}", receipt.error));
         }
-        let event_digest = bud_proof::event_digest_from_events(&receipt.events);
+        let event_digest = receipt.event_digest;
         if event_digest != expected_event_digest {
             return Err("hiding transfer VM event digest mismatch".into());
         }
@@ -821,7 +821,7 @@ mod tests {
             gas_used: vm.gas_used,
             exit_code: 0,
             trace_len: vm.trace.len() as u64,
-            event_digest: bud_proof::event_digest_from_events(&receipt.events),
+            event_digest: receipt.event_digest,
             state_writes_digest: [0u8; 32],
         };
         let halt_pkg = bud_proof::hiding::prove_hiding(&vm.trace, &halt_pi, &halt_prog, &salt)

@@ -823,7 +823,7 @@ mod tests {
             gas_used: vm.gas_used,
             exit_code: 0,
             trace_len: vm.trace.len() as u64,
-            event_digest: bud_proof::event_digest_from_events(&receipt.events),
+            event_digest: receipt.event_digest,
             state_writes_digest: [0; 32],
         };
         let envelope =
@@ -1194,7 +1194,7 @@ mod tests {
             gas_used: seeded_vm.gas_used,
             exit_code: 0,
             trace_len: u64::try_from(seeded_vm.trace.len()).expect("fits"),
-            event_digest: bud_proof::event_digest_from_events(&seeded_receipt.events),
+            event_digest: seeded_receipt.event_digest,
             state_writes_digest: seeded_receipt.state_writes_digest,
         };
         let seeded_env =

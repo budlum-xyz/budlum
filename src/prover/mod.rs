@@ -510,7 +510,6 @@ pub(crate) fn prepare_chained_zk_trace(
     use bud_proof::adapter::{
         initial_state_root_of, memory_image_commitment_of_reads, register_image_commitment_of_reads,
     };
-    use bud_proof::event_digest_from_events;
     use bud_proof::plonky3_prover::{initial_memory_reads, initial_register_reads};
     use bud_vm::Vm;
 
@@ -537,7 +536,7 @@ pub(crate) fn prepare_chained_zk_trace(
     let init_mem = memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace));
     let init_reg = register_image_commitment_of_reads(&initial_register_reads(&vm.trace));
     let initial_state_root = initial_state_root_of(init_mem, init_reg);
-    let event_digest = event_digest_from_events(&receipt.events);
+    let event_digest = receipt.event_digest;
 
     let public_inputs = ExecutionPublicInputs {
         chain_id,

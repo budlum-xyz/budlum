@@ -48,18 +48,13 @@ pub struct ExecutionPublicInputs {
     pub gas_used: u64,
     pub exit_code: u64,
     pub trace_len: u64,
-    /// Event accumulator bound by the AIR, **not** a hash.
+    /// Event digest: a four-lane Poseidon chain over the events in execution
+    /// order (`bud_vm::event_chain_step`), packed as four little-endian
+    /// 64-bit lanes. The AIR runs the chain on every `Log` and `Syscall` 6
+    /// row and binds its last value to `public_inputs[40..48]`.
     ///
-    /// The STARK trace carries eight little-endian `u32` limbs
-    /// (`COL_EVENT_DIGEST_0..8`). Every `Log` row adds the low 32 bits of its
-    /// `rs1` operand into limb 0; limbs 1..8 are reserved and stay zero. The
-    /// AIR binds the last real row of that accumulator to
-    /// `public_inputs[40..48]`, so a caller that puts anything else here (for
-    /// example `keccak256(events)`) produces a proof that fails verification
-    /// with `OodEvaluationMismatch`.
-    ///
-    /// Build this field with [`event_digest_from_events`] rather than hashing
-    /// the event list.
+    /// Build this field with [`event_digest_from_events`] or take it from
+    /// `ExecutionReceipt::event_digest`.
     pub event_digest: [u8; 32],
     /// Post-execution storage-write digest, bound by the AIR at
     /// `public_inputs[48..56]` (HIGH CWE-345, 2026-08-17). The VM
@@ -76,29 +71,12 @@ pub struct ExecutionPublicInputs {
     pub memory_words: u64,
 }
 
-/// Build the AIR-compatible event accumulator from a receipt's event list.
-///
-/// Mirrors the witness generator in `plonky3_prover::trace_matrix`: limb 0 is
-/// the wrapping `u32` sum of the low 32 bits of every logged value, the
-/// remaining limbs stay zero.
+/// The event digest of a receipt's event list: a four-lane Poseidon chain
+/// with one link per emitting instruction. See
+/// [`bud_vm::event_digest_from_events`] for the grouping rule;
+/// `ExecutionReceipt::event_digest` is the same value computed by the VM.
 pub fn event_digest_from_events(events: &[u64]) -> [u8; 32] {
-    // Sum in the field, then pack the canonical representative as eight u32
-    // limbs. The AIR adds each `Log` row's full `rs1` into limb 0, so anything
-    // narrower here disagrees with it as soon as a logged value reaches 2^32 -
-    // and a Poseidon output always does.
-    const P: u128 = 18_446_744_069_414_584_321;
-    let mut acc: u128 = 0;
-    for &e in events {
-        acc = (acc + e as u128) % P;
-    }
-    // Limb 0 carries the whole field element. The AIR compares
-    // `COL_EVENT_DIGEST_0` against `public_inputs[40]` directly, and that
-    // column holds a full Goldilocks value, so splitting the sum across two
-    // u32 limbs here would compare a truncated number against an untruncated
-    // one. Limbs 1..8 stay zero and are asserted so by the AIR.
-    let mut digest = [0u8; 32];
-    digest[0..8].copy_from_slice(&(acc as u64).to_le_bytes());
-    digest
+    bud_vm::event_digest_from_events(events)
 }
 
 /// Commitment to the parts of the initial memory image a program actually
@@ -577,67 +555,61 @@ mod event_digest_tests {
     use super::*;
 
     #[test]
-    fn empty_event_list_yields_all_zero_accumulator() {
-        // keccak256("") starts 0xc5d24601 - if that ever comes back, a caller
-        // is hashing instead of accumulating.
+    fn empty_event_list_is_the_zero_chain() {
         assert_eq!(event_digest_from_events(&[]), [0u8; 32]);
     }
 
+    /// The digest is a chain, not a sum: the two lists the additive
+    /// accumulator could not tell apart have different digests, and so do a
+    /// list and its reordering.
     #[test]
-    fn single_event_lands_in_limb_zero_little_endian() {
-        let d = event_digest_from_events(&[7]);
-        assert_eq!(&d[0..8], &7u64.to_le_bytes());
-        assert!(d[8..].iter().all(|&b| b == 0), "limbs 1..8 must stay zero");
-    }
-
-    /// The accumulator carries the whole logged value, not its low 32 bits.
-    ///
-    /// The AIR constrains `nxt_event_0 - cur_event_0 - is_log * nxt_rs1 == 0`
-    /// and `nxt_rs1` is the full register. Masking here agreed with that only
-    /// while every logged value stayed under 2^32.
-    #[test]
-    fn events_accumulate_over_the_whole_value() {
-        let d = event_digest_from_events(&[1, 2, (1u64 << 32) | 3]);
-        let expected = 1u64 + 2 + ((1u64 << 32) | 3);
-        assert_eq!(&d[0..8], &expected.to_le_bytes());
-        assert!(d[8..].iter().all(|&b| b == 0));
-    }
-
-    /// A Poseidon output is the case that exposed the mismatch: always above
-    /// 2^32, so truncation and the AIR disagree on every one of them.
-    #[test]
-    fn a_large_event_is_not_truncated() {
-        let big = 13_669_935_575_198_700_787u64;
-        assert!(big > u32::MAX as u64);
-        let d = event_digest_from_events(&[big]);
-        assert_eq!(&d[0..8], &big.to_le_bytes());
-        // The old implementation kept only the low 32 bits, so bytes 4..8
-        // were zero. They are not any more, and that is the whole difference.
+    fn lists_with_the_same_sum_have_different_digests() {
         assert_ne!(
-            &d[4..8],
-            &[0u8; 4],
-            "the high half must survive; zeroing it is what the AIR rejected"
+            event_digest_from_events(&[7, 993]),
+            event_digest_from_events(&[500, 500])
+        );
+        assert_ne!(
+            event_digest_from_events(&[1, 2]),
+            event_digest_from_events(&[2, 1])
+        );
+        assert_ne!(
+            event_digest_from_events(&[3]),
+            event_digest_from_events(&[3, 0])
         );
     }
 
-    /// Summation is modulo the field, not modulo 2^32 and not saturating.
+    /// One link per emitting instruction: a single event is one permutation
+    /// with count one, the marker and its operand are one permutation with
+    /// count two.
     #[test]
-    fn accumulator_reduces_in_the_field() {
-        const P: u64 = 18_446_744_069_414_584_321;
-        let d = event_digest_from_events(&[P - 1, 2]);
-        assert_eq!(&d[0..8], &1u64.to_le_bytes(), "(P-1) + 2 == 1 mod P");
+    fn digest_follows_the_chain_step() {
+        let single = bud_vm::event_chain_step([0; 4], 7, 0, 1);
+        assert_eq!(
+            event_digest_from_events(&[7]),
+            bud_vm::chain_lanes_to_bytes(single)
+        );
+        let pair = bud_vm::event_chain_step(single, bud_vm::AI_REQUEST_EVENT_MARKER, 9, 2);
+        assert_eq!(
+            event_digest_from_events(&[7, bud_vm::AI_REQUEST_EVENT_MARKER, 9]),
+            bud_vm::chain_lanes_to_bytes(pair)
+        );
+        // a trailing marker has no operand to pair with
+        let alone = bud_vm::event_chain_step([0; 4], bud_vm::AI_REQUEST_EVENT_MARKER, 0, 1);
+        assert_eq!(
+            event_digest_from_events(&[bud_vm::AI_REQUEST_EVENT_MARKER]),
+            bud_vm::chain_lanes_to_bytes(alone)
+        );
     }
 
-    /// Every value the accumulator produces has to be a canonical field
-    /// element, otherwise the public input cannot equal the trace column.
+    /// Every lane is a canonical field element, so the public input can equal
+    /// the trace columns.
     #[test]
-    fn accumulator_stays_canonical() {
-        const P: u64 = 18_446_744_069_414_584_321;
-        let d = event_digest_from_events(&[u64::MAX, u64::MAX, u64::MAX]);
-        let acc = u64::from_le_bytes(d[0..8].try_into().unwrap());
-        assert!(
-            acc < P,
-            "accumulator {acc} is not a canonical field element"
-        );
+    fn digest_lanes_are_canonical() {
+        let d = event_digest_from_events(&[u64::MAX % bud_vm::GOLDILOCKS_P, 1, 2]);
+        for lane in d.chunks_exact(8) {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(lane);
+            assert!(u64::from_le_bytes(word) < bud_vm::GOLDILOCKS_P);
+        }
     }
 }

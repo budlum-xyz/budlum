@@ -247,7 +247,7 @@ fn run_one_with_seed(name: &str, program: &[u64], samples: u32, seed: impl Fn(&m
             gas_used: vm.gas_used,
             exit_code: receipt.exit_code,
             trace_len: vm.trace.len() as u64,
-            event_digest: bud_proof::event_digest_from_events(&receipt.events),
+            event_digest: receipt.event_digest,
             state_writes_digest: receipt.state_writes_digest,
         };
 

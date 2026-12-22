@@ -870,7 +870,7 @@ mod tests {
             gas_used: vm.gas_used,
             exit_code: 0,
             trace_len: vm.trace.len() as u64,
-            event_digest: bud_proof::event_digest_from_events(&receipt.events),
+            event_digest: receipt.event_digest,
             state_writes_digest: [0; 32],
         };
         let envelope = bud_proof::DefaultAdapter::prove(&vm.trace, &inputs, &program).unwrap();

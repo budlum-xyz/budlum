@@ -488,7 +488,7 @@ struct TransferReexecution {
 fn reexecute_transfer(program: &[u64]) -> TransferReexecution {
     let mut vm = bud_vm::Vm::new(64);
     let receipt = vm.run_receipt(program);
-    let event_digest = crate::event_digest_from_events(&receipt.events);
+    let event_digest = receipt.event_digest;
     let init_root = crate::initial_state_root_of(
         crate::memory_image_commitment_of_reads(&crate::initial_memory_reads(&vm.trace)),
         crate::register_image_commitment_of_reads(&crate::initial_register_reads(&vm.trace)),
@@ -974,7 +974,7 @@ mod tests {
             "canonical verdicts [conservation, nullifier]"
         );
         let mut pi = dummy_pi(&vm, &program);
-        pi.event_digest = crate::event_digest_from_events(&receipt.events);
+        pi.event_digest = receipt.event_digest;
         let envelope = Plonky3Adapter::prove(&vm.trace, &pi, &program).unwrap();
         (envelope, pi, program)
     }

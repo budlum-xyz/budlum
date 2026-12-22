@@ -93,7 +93,7 @@ fn working_proof() -> WorkingProof {
         gas_used: vm.gas_used,
         exit_code: 0,
         trace_len: vm.trace.len() as u64,
-        event_digest: bud_proof::event_digest_from_events(&receipt.events),
+        event_digest: receipt.event_digest,
         state_writes_digest: [0u8; 32],
     };
 
@@ -223,7 +223,7 @@ fn a_wrong_state_writes_digest_baked_in_before_proving_is_refused() {
         gas_used: vm.gas_used,
         exit_code: 0,
         trace_len: vm.trace.len() as u64,
-        event_digest: bud_proof::event_digest_from_events(&receipt.events),
+        event_digest: receipt.event_digest,
         state_writes_digest: receipt.state_writes_digest,
     };
 

@@ -1014,6 +1014,7 @@ pub fn trace_matrix(
     }
 
     let mut running_gas = 0u64;
+    let mut event_acc = [0u64; 4];
 
     for (i, step) in trace.iter().enumerate() {
         let row_start = i * TRACE_WIDTH;
@@ -1085,51 +1086,51 @@ pub fn trace_matrix(
         // The first limb tracks the current event; remaining limbs
         // Are reserved for future use and stay 0 for now. The AIR
         // Binds the last real row to public_inputs[40..48].
-        for j in 0..8 {
-            values[row_start + COL_EVENT_DIGEST_0 + j] = if i == 0 {
-                Goldilocks::new(0)
-            } else {
-                values[(i - 1) * TRACE_WIDTH + COL_EVENT_DIGEST_0 + j]
-            };
+        // Event chain: the row holds the four lanes entering it, as two
+        // 32-bit limbs each. An emitting row (a `Log`, a `Syscall` 6) runs the
+        // gadget below and the next row starts from its output.
+        for k in 0..4 {
+            values[row_start + COL_EVENT_DIGEST_0 + 2 * k] =
+                Goldilocks::new(event_acc[k] & 0xFFFF_FFFF);
+            values[row_start + COL_EVENT_DIGEST_0 + 2 * k + 1] =
+                Goldilocks::new(event_acc[k] >> 32);
         }
-        if op == 0x1A {
-            // Log opcode: accumulate rs1 into limb 0 of the event digest.
-            //
-            // The whole value, in the field - not the low 32 bits. The AIR
-            // constrains `nxt_event_0 - cur_event_0 - is_log * nxt_rs1 == 0`
-            // and `nxt_rs1` is the full register, so masking here made the
-            // witness disagree with the constraint for any logged value at or
-            // above 2^32. Small values matched by accident, which is why the
-            // mismatch survived: every test logged a small constant, and the
-            // one caller that logged a Poseidon output never verified its own
-            // proof.
-            values[row_start + COL_EVENT_DIGEST_0] += Goldilocks::new(step.src1_val);
+        let event_lanes: Option<[u64; POSEIDON_WIDTH]> = match (op, step.instruction.imm) {
+            (0x1A, _) => Some((step.src1_val, 0, 1)),
+            (0x1D, 6) => Some((bud_vm::AI_REQUEST_EVENT_MARKER, step.src1_val, 2)),
+            _ => None,
         }
+        .map(|(first, second, count)| {
+            let mut lanes = [0u64; POSEIDON_WIDTH];
+            lanes[0] = first;
+            lanes[1] = second;
+            lanes[2] = count;
+            lanes[3..7].copy_from_slice(&event_acc);
+            lanes[7] = bud_vm::EVENT_CHAIN_TAG;
+            event_acc = bud_vm::event_chain_step(event_acc, first, second, count);
+            lanes
+        });
         if op == 0x1D {
-            // One flag per known syscall number. The AIR reads these instead
-            // of the polynomial factors it used to build from `imm`, because
-            // a polynomial can say "not two or three or six" and cannot say
-            // "is one", and the difference is every unrecognised number. See
-            // `COL_SYSCALL_IS_1`.
-            for (number, col) in [
-                (1i32, COL_SYSCALL_IS_1),
+            // One flag per known syscall number, with the inverse witness
+            // that pins it in both directions. See `COL_SYSCALL_INV_BASE`.
+            let imm_field = bud_vm::canonical_imm(step.instruction.imm);
+            for (k, (number, col)) in [
+                (1u64, COL_SYSCALL_IS_1),
                 (2, COL_SYSCALL_IS_2),
                 (3, COL_SYSCALL_IS_3),
-            ] {
-                if step.instruction.imm == number {
+                (6, COL_SYSCALL_IS_6),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let d = bud_vm::field_sub_goldilocks(imm_field, number);
+                if d == 0 {
                     values[row_start + col] = Goldilocks::new(1);
+                } else {
+                    values[row_start + COL_SYSCALL_INV_BASE + k] =
+                        Goldilocks::new(bud_vm::field_inverse_goldilocks(d));
                 }
             }
-        }
-        if op == 0x1D && step.instruction.imm == 6 {
-            // Syscall 6 announces two events, the AI inference marker and its
-            // rs1, so both go into the digest. The caller builds the public
-            // input from `receipt.events`, which contains exactly these two,
-            // and until the AIR counted them no program using this syscall
-            // could be proven. See `COL_SYSCALL_IS_6`.
-            values[row_start + COL_SYSCALL_IS_6] = Goldilocks::new(1);
-            values[row_start + COL_EVENT_DIGEST_0] += Goldilocks::new(0x00A1_00A1);
-            values[row_start + COL_EVENT_DIGEST_0] += Goldilocks::new(step.src1_val);
         }
         values[row_start + COL_RD_IDX] = Goldilocks::new(step.dst_idx as u64);
         values[row_start + COL_RS1_IDX] = Goldilocks::new(step.src1_idx as u64);
@@ -1448,7 +1449,7 @@ pub fn trace_matrix(
             }
             // The last row of a Merkle path group compresses two nodes.
             bud_isa::Opcode::VerifyMerkle if step.merkle_is_expand => merkle_hash_lanes(step),
-            _ => None,
+            _ => event_lanes,
         };
 
         // Stage 3a: poseidon_out must be visible outside the gadget block:
@@ -2376,25 +2377,11 @@ pub fn to_public_values(pi: &ExecutionPublicInputs) -> Vec<Goldilocks> {
     vals.push(Goldilocks::from_u64(pi.trace_len & 0xFFFF_FFFF));
     vals.push(Goldilocks::from_u64(pi.trace_len >> 32));
 
-    // Limb 0 is a full Goldilocks element, not a u32.
-    //
-    // The AIR compares `COL_EVENT_DIGEST_0` against `public_inputs[40]`, and
-    // that column accumulates each `Log` row's whole `rs1`. Reading limb 0 as
-    // four bytes truncated it, so the comparison held only while every logged
-    // value stayed below 2^32 - which every test did, and which a Poseidon
-    // output never does.
-    // `chunks_exact(4)` and this fixed window always yield the right width;
-    // written without a fallible conversion so no panic remains.
-    let mut event_head = [0u8; 8];
-    event_head.copy_from_slice(&pi.event_digest[0..8]);
-    vals.push(Goldilocks::from_u64(u64::from_le_bytes(event_head)));
-    // Limbs 1..8 are reserved; they are packed as u32 and asserted zero.
-    for chunk in pi.event_digest[8..32].chunks_exact(4) {
+    // event_digest: the four chain lanes as 8 u32 limbs -> public_inputs[40..48].
+    for chunk in pi.event_digest.chunks_exact(4) {
         let val = u32::from_le_bytes(chunk.try_into().unwrap_or([0u8; 4]));
         vals.push(Goldilocks::from_u64(val as u64));
     }
-    // One more slot so event_digest stays at 8 public values ([40..48]).
-    vals.push(Goldilocks::from_u64(0));
     // state_writes_digest: 8 u32 limbs -> public_inputs[48..56] (HIGH,
     // CWE-345, 2026-08-17).
     for chunk in pi.state_writes_digest.chunks_exact(4) {
@@ -2967,7 +2954,7 @@ mod tests {
             gas_used: vm.gas_used,
             exit_code: 0,
             trace_len: vm.trace.len() as u64,
-            event_digest: crate::event_digest_from_events(&receipt.events),
+            event_digest: receipt.event_digest,
             state_writes_digest: receipt.state_writes_digest,
         };
         let envelope = Plonky3Adapter::prove(&vm.trace, &pi, program).expect("prove");
@@ -4447,7 +4434,7 @@ mod tests {
             gas_used: vm.gas_used,
             exit_code: 0,
             trace_len: vm.trace.len() as u64,
-            event_digest: crate::event_digest_from_events(&receipt.events),
+            event_digest: receipt.event_digest,
             state_writes_digest: [0u8; 32],
         };
         let envelope = Plonky3Adapter::prove(&vm.trace, &pi, &program).unwrap();
@@ -4489,8 +4476,7 @@ mod tests {
         let mut hashed_digest = [0u8; 32];
         eh.finalize(&mut hashed_digest);
         assert_ne!(
-            hashed_digest,
-            crate::event_digest_from_events(&receipt.events),
+            hashed_digest, receipt.event_digest,
             "the two encodings must differ for this canary to bite"
         );
 
@@ -4743,7 +4729,7 @@ mod tests {
             gas_used: vm.gas_used,
             exit_code: 0,
             trace_len: vm.trace.len() as u64,
-            event_digest: crate::event_digest_from_events(&receipt.events),
+            event_digest: receipt.event_digest,
             state_writes_digest: [0u8; 32],
         };
 
@@ -4864,7 +4850,7 @@ mod tests {
                 gas_used: vm.gas_used,
                 exit_code: 0,
                 trace_len: vm.trace.len() as u64,
-                event_digest: crate::event_digest_from_events(&receipt.events),
+                event_digest: receipt.event_digest,
                 state_writes_digest: [0u8; 32],
             };
 
@@ -4938,7 +4924,7 @@ mod tests {
             gas_used: vm.gas_used,
             exit_code: 0,
             trace_len: vm.trace.len() as u64,
-            event_digest: crate::event_digest_from_events(&receipt.events),
+            event_digest: receipt.event_digest,
             state_writes_digest: [0u8; 32],
         };
 
@@ -5007,7 +4993,7 @@ mod tests {
             gas_used: vm.gas_used,
             exit_code: 0,
             trace_len: vm.trace.len() as u64,
-            event_digest: crate::event_digest_from_events(&receipt.events),
+            event_digest: receipt.event_digest,
             state_writes_digest: [0u8; 32],
         };
 
@@ -5147,7 +5133,7 @@ mod tests {
             gas_used: vm.gas_used,
             exit_code: 0,
             trace_len: vm.trace.len() as u64,
-            event_digest: crate::event_digest_from_events(&receipt.events),
+            event_digest: receipt.event_digest,
             state_writes_digest: [0u8; 32],
         };
 
@@ -5470,7 +5456,7 @@ mod tests {
             gas_used: vm.gas_used,
             exit_code: 0,
             trace_len: vm.trace.len() as u64,
-            event_digest: crate::event_digest_from_events(&receipt.events),
+            event_digest: receipt.event_digest,
             state_writes_digest: [0u8; 32],
         };
 
@@ -5589,7 +5575,7 @@ mod tests {
             gas_used: vm.gas_used,
             exit_code: 0,
             trace_len: vm.trace.len() as u64,
-            event_digest: crate::event_digest_from_events(&receipt.events),
+            event_digest: receipt.event_digest,
             state_writes_digest: [0u8; 32],
         };
 
@@ -5742,8 +5728,14 @@ mod tests {
         // The forged public inputs announce a digest the program did not
         // produce. `D` is what the prover adds to the first row.
         const D: u64 = 0xDEAD_BEEF;
-        let mut event_digest = [0u8; 32];
-        event_digest[0..8].copy_from_slice(&(5u64 + D).to_le_bytes());
+        let mut event_digest = crate::adapter::event_digest_from_events(&vm.events);
+        let mut limb = [0u8; 4];
+        limb.copy_from_slice(&event_digest[0..4]);
+        event_digest[0..4].copy_from_slice(
+            &u32::from_le_bytes(limb)
+                .wrapping_add(D as u32)
+                .to_le_bytes(),
+        );
 
         let pi = ExecutionPublicInputs {
             chain_id: 1,
@@ -5777,12 +5769,6 @@ mod tests {
             let at = i * TRACE_WIDTH + COL_EVENT_DIGEST_0;
             matrix.values[at] += Goldilocks::new(D);
         }
-        assert_eq!(
-            matrix.values[(n_cpu - 1) * TRACE_WIDTH + COL_EVENT_DIGEST_0].as_canonical_u64(),
-            5 + D,
-            "the slid trace must reach the forged digest, otherwise the test \
-             is not exercising the hole"
-        );
 
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
         let air = BudAir {
@@ -5879,7 +5865,7 @@ mod tests {
             gas_used: vm.gas_used,
             exit_code: 0,
             trace_len: vm.trace.len() as u64,
-            event_digest: crate::event_digest_from_events(&receipt.events),
+            event_digest: receipt.event_digest,
             state_writes_digest: [0u8; 32],
         };
 

@@ -73,7 +73,7 @@ fn run_seeded(program: &[u64], seeds: &[(usize, u64)]) -> (Vm, ExecutionPublicIn
         gas_used: receipt.gas_used,
         exit_code: receipt.exit_code,
         trace_len: receipt.trace_len,
-        event_digest: bud_proof::event_digest_from_events(&receipt.events),
+        event_digest: receipt.event_digest,
         state_writes_digest: receipt.state_writes_digest,
     };
     (vm, pi)
@@ -244,10 +244,14 @@ fn poc3_two_images_one_initial_root_two_outputs() {
     Prover::verify(&env_b, &pi_b, &program).expect("verify b");
 }
 
-/// POC-4. The event digest is a field sum: two different event lists, one digest,
-/// both proven and verified.
+/// POC-4, inverted. The event digest is a commitment to the event list.
+///
+/// The lists (7, 993) and (500, 500) have the same sum and used to share a
+/// digest. The digest is now a four-lane Poseidon chain: the two lists have
+/// different digests, each run verifies only against its own, and a proof for
+/// one list does not verify for the other.
 #[test]
-fn poc4_event_digest_is_not_a_commitment() {
+fn event_digest_binds_the_event_list() {
     let prog = |a: i32, b: i32| {
         vec![
             inst(Opcode::Load, 1, 0, 0, a),
@@ -257,14 +261,28 @@ fn poc4_event_digest_is_not_a_commitment() {
             inst(Opcode::Halt, 0, 0, 0, 0),
         ]
     };
-    // events (7, 993) and (500, 500): different lists, same sum
     let pa = prog(7, 993);
     let pb = prog(500, 500);
     let (vma, pia) = run_seeded(&pa, &[]);
     let (vmb, pib) = run_seeded(&pb, &[]);
-    assert_eq!(pia.event_digest, pib.event_digest);
-    Prover::verify(&Prover::prove(&vma.trace, &pia, &pa).unwrap(), &pia, &pa).unwrap();
-    Prover::verify(&Prover::prove(&vmb.trace, &pib, &pb).unwrap(), &pib, &pb).unwrap();
+    assert_ne!(pia.event_digest, pib.event_digest);
+    assert_eq!(
+        pia.event_digest,
+        bud_vm::chain_lanes_to_bytes(vma.event_acc),
+        "the list digest is the digest the VM chained"
+    );
+    let env_a = Prover::prove(&vma.trace, &pia, &pa).unwrap();
+    let env_b = Prover::prove(&vmb.trace, &pib, &pb).unwrap();
+    Prover::verify(&env_a, &pia, &pa).unwrap();
+    Prover::verify(&env_b, &pib, &pb).unwrap();
+
+    // the same run under the other list's digest is refused
+    let swapped = ExecutionPublicInputs {
+        event_digest: pib.event_digest,
+        ..pia.clone()
+    };
+    assert!(Prover::verify(&env_a, &swapped, &pa).is_err());
+    assert!(forged_verdict(&vma.trace, &pa, &swapped, None).is_err());
 }
 
 /// POC-5, inverted. `trace_len` is counted by the AIR.
@@ -353,7 +371,7 @@ fn inputs_of(
         gas_used: receipt.gas_used,
         exit_code: receipt.exit_code,
         trace_len: receipt.trace_len,
-        event_digest: bud_proof::event_digest_from_events(&receipt.events),
+        event_digest: receipt.event_digest,
         state_writes_digest: receipt.state_writes_digest,
     }
 }

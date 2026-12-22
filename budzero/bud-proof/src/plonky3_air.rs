@@ -1,7 +1,7 @@
 use p3_air::{Air, AirBuilder, BaseAir, ExtensionBuilder, PermutationAirBuilder, WindowAccess};
 use p3_field::PrimeCharacteristicRing;
 
-pub const TRACE_WIDTH: usize = 1221;
+pub const TRACE_WIDTH: usize = 1225;
 
 /// Columns in the preprocessed (program ROM) trace: pc, raw instruction word,
 /// active flag, then the four decoded fields (opcode, rd, rs1, rs2).
@@ -246,7 +246,7 @@ pub const COL_STORAGE_SLOT_INV: usize = COL_INFERENCE_MODEL_COMMIT;
 
 pub const COL_TRACE_LEN_CTR: usize = 878; // 1 column - running count of cpu_active=1 rows
 pub const COL_GAS_LIMIT: usize = 879; // 1 column - vm.gas_limit, first row
-pub const COL_EVENT_DIGEST_0: usize = 880; // 380..387 - event_digest accumulator (8 × u32 limbs, additive)
+pub const COL_EVENT_DIGEST_0: usize = 880; // 8 columns: the four event-chain lanes, two 32-bit limbs each
 pub const COL_EXIT_CODE: usize = 888; // 1 column - 0=normal Halt, 1=error (set on Halt row)
 pub const COL_CHAIN_ID: usize = 889; // 1 column - vm.gas_limit sibling; chain_id is bound via first-row public input
                                      // HIGH CWE-345 (2026-08-17): post-execution storage-write digest.
@@ -729,6 +729,13 @@ pub const MEM_BOUND_BITS: usize = 32;
 /// `STACK_LIMIT - 1` entries before the push.
 pub const COL_STACK_PTR_BITS_BASE: usize = 1211;
 pub const STACK_PTR_BITS: usize = 10;
+
+/// Inverse witnesses of `imm - n` for the syscall numbers 1, 2, 3 and 6, in
+/// that order. They force a syscall flag on when the immediate is its number;
+/// without them a prover could leave every flag off and prove that the
+/// syscall returned zero.
+pub const COL_SYSCALL_INV_BASE: usize = 1221;
+pub const SYSCALL_NUMBERS: [u64; 4] = [1, 2, 3, 6];
 
 /// Index of the first public value of `memory_words` (two 32-bit limbs).
 pub const PV_MEMORY_WORDS: usize = 56;
@@ -1933,104 +1940,22 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
                 .assert_zero(cur[COL_EVENT_DIGEST_0 + j].into() - public_inputs[40 + j].into());
         }
 
-        // (5b) event_digest transition:
-        // Prover writes the updated accumulator ON the Log row itself
-        // (copy prev, then += log val). Therefore the constraint must
-        // Use the *next* row's Log flag and rs1 value:
-        //   Digest[i+1] = digest[i] + is_log[i+1] * rs1[i+1]
-        // The previous formulation used cur is_log/rs1, which forced
-        // Digest to update one row late and rejected every Log program
-        // (InvalidProof) - that also broke budlum's CI pin rebind.
+        // (5b) event_digest chain. The eight columns hold the four chain
+        // lanes (two 32-bit limbs each) entering the row. A `Log` row and a
+        // `Syscall` 6 row run the Poseidon gadget on their events and the
+        // lanes (see the gadget block); the next row starts from the output.
+        // Every other row hands its lanes on unchanged. The chain starts at
+        // zero.
         {
-            let nxt_event_0: AB::Expr = nxt[COL_EVENT_DIGEST_0].into();
-            let cur_event_0: AB::Expr = cur[COL_EVENT_DIGEST_0].into();
-            let nxt_is_log: AB::Expr = nxt[COL_IS_LOG].into();
-            let nxt_rs1: AB::Expr = nxt[COL_RS1_VAL].into();
-            // Syscall 6 announces two events, `0x00A1_00A1` and its `rs1`, so
-            // it contributes both. Without this the digest counted only `Log`
-            // rows while the caller built the public input from
-            // `receipt.events`, and no program using the syscall could be
-            // proven. See `COL_SYSCALL_IS_6`.
-            let nxt_syscall6: AB::Expr = nxt[COL_SYSCALL_IS_6].into();
-            let ai_marker = AB::Expr::from(AB::F::from_u64(0x00A1_00A1));
-            builder
-                .when_transition()
-                .when(cpu_active.clone())
-                .assert_zero(
-                    nxt_event_0
-                        - cur_event_0.clone()
-                        - nxt_is_log * nxt_rs1.clone()
-                        - nxt_syscall6 * (ai_marker + nxt_rs1),
-                );
-
-            // The accumulator starts at zero.
-            //
-            // Without this the transition above only fixes the *differences*
-            // between consecutive rows, never the starting point, so the whole
-            // sequence slides: a prover writes `D` on the first row, every
-            // transition still holds because each one is relative, and the
-            // last row carries `D + sum(logged values)`. The proof then states
-            // an `event_digest` for events the program never emitted, with `D`
-            // chosen freely.
-            //
-            // That field is not decorative. `storage_deal.rs` puts its whole
-            // replay context in it, deal and challenge and responder and epoch
-            // and chain, precisely so one shard proof cannot answer a
-            // different challenge. An unconstrained starting value is a prover
-            // choosing that context.
-            //
-            // Every other accumulator in this AIR already had its first row
-            // pinned: the memory image fold, the register image fold, `clk`,
-            // `pc`, and all three LogUp running sums. This one was the
-            // exception, and the sequence it accumulates is the one the chain
-            // reads back as "what this execution announced".
-            // The first row folds its own contribution in the same way, for
-            // the same reason the Log term is here: the prover writes row
-            // zero's own events into the accumulator rather than starting at
-            // zero and catching up on the next row.
-            {
-                let cur_syscall6: AB::Expr = cur[COL_SYSCALL_IS_6].into();
-                let ai_marker_first = AB::Expr::from(AB::F::from_u64(0x00A1_00A1));
-                builder.when_first_row().assert_zero(
-                    cur_event_0
-                        - cur[COL_IS_LOG].into() * cur[COL_RS1_VAL].into()
-                        - cur_syscall6 * (ai_marker_first + cur[COL_RS1_VAL].into()),
-                );
-            }
-
-            // Limbs 1..7 are constant for the whole trace (the transition
-            // rule below) and bound to `public_inputs[41..48]` on the last
-            // row, but nothing pinned the value they start from: a prover
-            // that filled them with arbitrary constants satisfied every
-            // constraint, and the last row carried those constants into the
-            // bound public input. Only limb 0 tracks execution, so without
-            // this the 32 byte event digest is bound in its first 8 bytes and
-            // free in the remaining 24 - which is the value an attested event
-            // root is taken from. The honest witness writes zero into every
-            // limb on row zero (`event_digest_from_events`), so this is what
-            // the last-row binding already assumed.
-            for j in 1..8 {
+            let emits: AB::Expr = is_log.clone() + cur[COL_SYSCALL_IS_6].into();
+            for j in 0..8 {
                 builder
                     .when_first_row()
                     .assert_zero(cur[COL_EVENT_DIGEST_0 + j]);
-            }
-
-            // The old comment here claimed a bounds check was unnecessary
-            // because `public_inputs[40]` is a u32, so an out-of-range
-            // accumulator would surface at the last-row binding. That stopped
-            // being true when `to_public_values` was corrected to read limb 0
-            // as a full 64-bit element: a Poseidon output logged by a contract
-            // exceeds 2^32 and truncating it made honest proofs fail. Limb 0
-            // is now a field element on both sides and there is no width to
-            // disagree about, which is why no range check is needed rather
-            // than the argument that was written here.
-            for j in 1..8 {
-                let nxt_e: AB::Expr = nxt[COL_EVENT_DIGEST_0 + j].into();
-                let cur_e: AB::Expr = cur[COL_EVENT_DIGEST_0 + j].into();
-                builder
-                    .when_transition()
-                    .when(cpu_active.clone())
-                    .assert_zero(nxt_e - cur_e);
+                builder.when_transition().assert_zero(
+                    (one.clone() - emits.clone())
+                        * (nxt[COL_EVENT_DIGEST_0 + j].into() - cur[COL_EVENT_DIGEST_0 + j].into()),
+                );
             }
         }
 
@@ -2215,22 +2140,6 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
         // The second is what stops a prover declining to count the events its
         // syscall emitted.
         let syscall6_flag: AB::Expr = cur[COL_SYSCALL_IS_6].into();
-        {
-            let six_for_flag = AB::Expr::from(AB::F::from_u64(6));
-            let d = imm.clone() - six_for_flag;
-            let z = one.clone() - syscall6_flag.clone();
-            builder.when(is_syscall.clone()).assert_bool(z.clone());
-            builder
-                .when(is_syscall.clone())
-                .assert_zero(d.clone() * (one.clone() - z));
-            builder
-                .when(is_syscall.clone())
-                .assert_zero(syscall6_flag.clone() * d);
-            // Off on every row that is not a syscall at all.
-            builder
-                .when(one.clone() - is_syscall.clone())
-                .assert_zero(syscall6_flag.clone());
-        }
 
         // One boolean per known syscall number, each pinned in both
         // directions, then the unknown case as one minus their sum.
@@ -2254,16 +2163,25 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
             (cur[COL_SYSCALL_IS_2].into(), 2),
             (cur[COL_SYSCALL_IS_3].into(), 3),
         ];
-        for (flag, number) in &syscall_flags {
+        // Both directions, for the four numbers the machine knows. With
+        // `d = imm - n` and the inverse witness `inv`:
+        //   flag == 1 - d * inv     (d == 0 forces the flag on)
+        //   flag * d == 0           (d != 0 forces the flag off)
+        // The first line is the one that was missing: `d * flag == 0` alone
+        // is satisfied by a zero flag whatever the immediate is.
+        let all_syscall_flags: [(AB::Expr, u64); 4] = [
+            (syscall_flags[0].0.clone(), 1),
+            (syscall_flags[1].0.clone(), 2),
+            (syscall_flags[2].0.clone(), 3),
+            (syscall6_flag.clone(), 6),
+        ];
+        for (k, (flag, number)) in all_syscall_flags.iter().enumerate() {
+            debug_assert_eq!(SYSCALL_NUMBERS[k], *number);
             let d = imm.clone() - AB::Expr::from(AB::F::from_u64(*number));
-            let z = one.clone() - flag.clone();
-            builder.when(is_syscall.clone()).assert_bool(z.clone());
-            // A different immediate forces the flag off.
+            let inv: AB::Expr = cur[COL_SYSCALL_INV_BASE + k].into();
             builder
                 .when(is_syscall.clone())
-                .assert_zero(d.clone() * (one.clone() - z));
-            // This immediate forces the flag on, so a prover cannot decline a
-            // rule by declining to admit which syscall it ran.
+                .assert_zero(flag.clone() - one.clone() + d.clone() * inv);
             builder
                 .when(is_syscall.clone())
                 .assert_zero(flag.clone() * d);
@@ -3415,13 +3333,19 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
             let p_sw: AB::Expr = is_swrite.clone();
             // The last row of a Merkle path group: the gadget compresses two nodes.
             let p_merkle: AB::Expr = cur[COL_MERKLE_HASH].into();
+            // Event chain link: a `Log` (one event) or a `Syscall` 6 (the
+            // marker and its operand).
+            let p_log: AB::Expr = is_log.clone();
+            let p_sc6: AB::Expr = syscall6_flag.clone();
+            let p_ev: AB::Expr = p_log.clone() + p_sc6.clone();
             // Any row that needs the Poseidon gadget.
             let p: AB::Expr = p_poseidon.clone()
                 + p_inf.clone()
                 + p_commit.clone()
                 + p_null.clone()
                 + p_sw.clone()
-                + p_merkle.clone();
+                + p_merkle.clone()
+                + p_ev.clone();
 
             // Opcode ↔ selector binding (malicious prover cannot flip selector).
             let opcode_at: AB::Expr = cur[COL_OPCODE].into();
@@ -3489,6 +3413,24 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
             expected[3] = p_sw.clone() * acc_lane(1) + p_inf.clone() * imm.clone();
             expected[4] = p_sw.clone() * acc_lane(2);
             expected[5] = p_sw.clone() * acc_lane(3);
+            // Event link lanes: [first, second, count, acc0..3, tag].
+            let ev_lane = |k: usize| {
+                cur[COL_EVENT_DIGEST_0 + 2 * k].into()
+                    + cur[COL_EVENT_DIGEST_0 + 2 * k + 1].into()
+                        * AB::Expr::from(AB::F::from_u64(1u64 << 32))
+            };
+            expected[0] = expected[0].clone()
+                + p_log.clone() * rs1_val.clone()
+                + p_sc6.clone() * AB::Expr::from(AB::F::from_u64(bud_vm::AI_REQUEST_EVENT_MARKER));
+            expected[1] = expected[1].clone() + p_sc6.clone() * rs1_val.clone();
+            expected[2] = expected[2].clone()
+                + p_log.clone()
+                + p_sc6.clone() * AB::Expr::from(AB::F::from_u64(2));
+            for k in 0..4 {
+                expected[3 + k] = expected[3 + k].clone() + p_ev.clone() * ev_lane(k);
+            }
+            expected[7] = expected[7].clone()
+                + p_ev.clone() * AB::Expr::from(AB::F::from_u64(bud_vm::EVENT_CHAIN_TAG));
             for k in 0..4 {
                 expected[k] = expected[k].clone() + p_merkle.clone() * merkle_lane(k, false);
                 expected[4 + k] = expected[4 + k].clone() + p_merkle.clone() * merkle_lane(k, true);
@@ -3574,6 +3516,12 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
                         builder.when_transition().when(is_swrite.clone()).assert_eq(
                             next_limb_lo
                                 + next_limb_hi * AB::Expr::from(AB::F::from_u64(1u64 << 32)),
+                            out_k.clone(),
+                        );
+                        let next_ev_lo: AB::Expr = nxt[COL_EVENT_DIGEST_0 + 2 * k].into();
+                        let next_ev_hi: AB::Expr = nxt[COL_EVENT_DIGEST_0 + 2 * k + 1].into();
+                        builder.when_transition().when(p_ev.clone()).assert_eq(
+                            next_ev_lo + next_ev_hi * AB::Expr::from(AB::F::from_u64(1u64 << 32)),
                             out_k,
                         );
                     }
@@ -4016,7 +3964,7 @@ mod base_air_boundary_tests {
             gas_used: receipt.gas_used,
             exit_code: receipt.exit_code,
             trace_len: vm.trace.len() as u64,
-            event_digest: crate::adapter::event_digest_from_events(&receipt.events),
+            event_digest: receipt.event_digest,
             state_writes_digest: receipt.state_writes_digest,
         }
     }
