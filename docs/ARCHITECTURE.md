@@ -595,6 +595,14 @@ root of every domain the certificate carries, and each read prints the
 `--trusted-finality-checkpoint` / `--trusted-finality-digest` pair that
 `bud finality show` and `bud finality route` require.
 
+On a running chain `budlum-light follow` needs no export. It starts from the
+published genesis file (`budlum-light trust --genesis <file>`), walks the lane
+set hand-overs and deep locks with proofs any node serves, and reads the
+`.bud` registry root of each newest checkpoint out of the certified state
+root. It writes those roots to the checkpoint file `budlum-gateway` checks
+name proofs against. The browser extension walks the same way
+(`docs/LIGHT_CLIENT.md`).
+
 ## 18. Registry: complete stake + slash + unbond state machine
 
 ```mermaid

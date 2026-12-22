@@ -116,6 +116,43 @@ fn rehearsal_ceremony_assembles_eight_full_validators_deterministically() {
     assert_eq!(alloc_sum, BUD_TOTAL_SUPPLY);
 }
 
+/// The trust a light client reads from the published genesis file is the one a
+/// node started from that file serves, and a genesis no checkpoint can be
+/// certified under gives none.
+#[test]
+fn a_client_reads_from_the_genesis_file_the_trust_its_nodes_serve() {
+    use crate::light_client::ldf_proof::trust_from_genesis;
+    let chain_id = Network::Testnet.chain_id().value();
+    let genesis = assemble(
+        Network::Testnet,
+        CeremonyInputs {
+            operators: (0..4).map(make_operator_record).collect(),
+            tokenomics_addresses: rehearsal_destinations(),
+            timestamp_ms: Some(1_800_000_000_000),
+            allocations: Vec::new(),
+            bns_primary_sellers: Vec::new(),
+            work_members: crate::chain::genesis_ceremony::fixtures::work_members(),
+            echo_domains: crate::chain::genesis_ceremony::fixtures::echo_domains(chain_id),
+        },
+    )
+    .expect("a testnet ceremony assembles");
+    let trust = trust_from_genesis(&genesis).expect("the genesis seats both lanes");
+    let node = crate::chain::blockchain::Blockchain::new_with_genesis(
+        std::sync::Arc::new(crate::consensus::pow::PoWEngine::new(0)),
+        None,
+        chain_id,
+        None,
+        Some(genesis.clone()),
+    );
+    assert_eq!(trust, node.ldf_trust());
+    assert_eq!(trust.epoch_blocks, 50);
+    assert!(!trust.committee.is_empty());
+
+    let mut unseated = genesis;
+    unseated.work_lane.clear();
+    assert!(trust_from_genesis(&unseated).is_err());
+}
+
 #[test]
 fn drill_t1_and_t4_mobile_departure_and_one_epoch_activation() {
     // T-1: When all Mobile validators stop simultaneously, the rule still

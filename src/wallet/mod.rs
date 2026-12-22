@@ -38,6 +38,7 @@ use crate::core::address::Address;
 use crate::crypto::hmac::{hmac_sha256, pbkdf2_sha256, sha256};
 use serde::{Deserialize, Serialize};
 
+pub mod handover;
 pub mod identity_profile;
 
 #[path = "../../crates/wallet-core/src/bip39_wordlist.rs"]
@@ -398,7 +399,9 @@ impl PolicyKey {
             .state
             .lock()
             .map_err(|_| String::from("the signing key lock is poisoned"))?;
-        let limit = self.device.row.leaves();
+        // The last leaf is the device handover's: an ordinary transaction
+        // never spends it.
+        let limit = self.device.row.handover_leaf();
         let leaf = match &self.key_file {
             Some(path) => reserve_leaf(
                 path,
@@ -567,7 +570,7 @@ impl SigningKey {
     /// The key of `entropy`: device 0 of the policy account `(0, 0)` from its
     /// first leaf with no sign-once store, under the all-zero device nonce
     /// (a key with no file has nowhere to keep one). This function is exposed
-    /// for the tests of the faucet binary (`src/bin/budlum-faucet.rs`).
+    /// for the tests in `tests/wallet_sealing_hardening.rs`.
     ///
     /// # Errors
     ///
@@ -665,6 +668,17 @@ pub struct KeyFile {
     /// device opened it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opening_device: Option<String>,
+    /// The device a running handover ([`handover`]) moves this file to. Noted
+    /// before the chain is asked to list it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub successor: Option<u32>,
+    /// The device nonce (hex) of [`KeyFile::successor`], made on this device
+    /// when the successor was drawn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub successor_nonce: Option<String>,
+    /// The device the file moved away from, until the chain dropped it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predecessor: Option<u32>,
 }
 
 impl KeyFile {
@@ -734,6 +748,9 @@ impl KeyFile {
             next_leaf: 0,
             device_nonce: hex::encode(generate_device_nonce()),
             opening_device: opening_device.map(hex::encode),
+            successor: None,
+            successor_nonce: None,
+            predecessor: None,
         }
         .named(entropy)
     }
@@ -760,24 +777,34 @@ impl KeyFile {
     /// same account and device, the larger of its counter and this one's is
     /// written: a re-seal (a passkey, a new password) built from a copy read
     /// before another process signed would otherwise hand that process's
-    /// leaves out a second time.
+    /// leaves out a second time. A handover that process started goes on, and
+    /// a file it moved to another device is left alone.
     ///
     /// # Errors
     ///
     /// A lock that cannot be taken, a file at `path` that cannot be read
-    /// (its counter could not be honoured), or any write, sync or rename
-    /// failure.
+    /// (its counter could not be honoured) or that signs as another device of
+    /// the same account, or any write, sync or rename failure.
     pub fn replace(&self, path: &std::path::Path) -> Result<(), String> {
         let _lock = KeyFileLock::acquire(path)?;
         let mut merged = self.clone();
         match std::fs::symlink_metadata(path) {
             Ok(_) => {
                 let current = Self::read(path)?;
-                if current.address.eq_ignore_ascii_case(&self.address)
-                    && current.device == self.device
-                    && current.device_nonce == self.device_nonce
-                {
+                if current.address.eq_ignore_ascii_case(&self.address) {
+                    if current.device != self.device || current.device_nonce != self.device_nonce
+                    {
+                        return Err(format!(
+                            "{} signs as device {} of this account, not {}; it is left as it is",
+                            path.display(),
+                            current.device,
+                            self.device
+                        ));
+                    }
                     merged.next_leaf = merged.next_leaf.max(current.next_leaf);
+                    merged.successor = current.successor;
+                    merged.successor_nonce = current.successor_nonce;
+                    merged.predecessor = current.predecessor;
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -978,6 +1005,9 @@ impl KeyFile {
             next_leaf: from.next_leaf,
             device_nonce: from.device_nonce.clone(),
             opening_device: from.opening_device.clone(),
+            successor: from.successor,
+            successor_nonce: from.successor_nonce.clone(),
+            predecessor: from.predecessor,
         }
         .named(entropy)
     }
@@ -1163,8 +1193,8 @@ mod tests {
     }
 
     /// A re-seal built from a copy read before five signatures keeps those
-    /// five leaves spent, and a file of another device never inherits this
-    /// device's counter.
+    /// five leaves spent, and a file of another device does not replace the
+    /// file that knows about them.
     #[test]
     fn a_reseal_never_moves_the_leaf_counter_back() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1187,16 +1217,13 @@ mod tests {
         assert!(stored.is_passkey());
         assert_eq!(stored.next_leaf, 5, "the five spent leaves stay spent");
 
+        // Writing another device over it would forget those five leaves.
         let opener = stale.policy_account(&entropy, 0).expect("derives").first_device;
         let phone =
             KeyFile::seal_device(&entropy, "password1234", 2, 1, Some(opener)).expect("seals");
         assert_eq!(phone.address, stale.address);
-        phone.replace(&path).expect("replaces");
-        assert_eq!(
-            KeyFile::read(&path).expect("reads").next_leaf,
-            0,
-            "device 1 starts its own counter"
-        );
+        assert!(phone.replace(&path).is_err());
+        assert_eq!(KeyFile::read(&path).expect("reads"), stored);
     }
 
     /// A key file swapped for another device's file is refused: the key

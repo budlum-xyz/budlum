@@ -60,11 +60,30 @@ fn default_reserved_labels() -> BTreeSet<String> {
     RESERVED_LABELS.iter().map(|s| (*s).to_string()).collect()
 }
 
+/// Records as they were before a write, by name: `None` for a name that was
+/// not held.
+pub type NameJournal = BTreeMap<String, Option<NameRecord>>;
+
+/// The committed names at one moment, for the proofs asked for later.
+///
+/// The tree shares its nodes with the live one, so a view costs the paths
+/// written since, not a copy of the registry. The records stay in the
+/// registry: a proof takes one from the journals of the views after this one
+/// when it was written since, and from the registry when it was not.
+#[derive(Debug, Clone)]
+pub struct NamesView {
+    tree: smt::Tree,
+    meta_digest: [u8; 32],
+}
+
 #[derive(Debug, Clone, Default)]
 struct NameTreeState {
     built: bool,
     tree: smt::Tree,
     stale: BTreeSet<String>,
+    /// What the names written since the last [`BnsRegistry::take_view`] held
+    /// at that view.
+    journal: NameJournal,
 }
 
 /// The sparse tree behind the names root, kept in step with the name table.
@@ -89,8 +108,9 @@ impl Clone for NameTree {
 }
 
 impl NameTree {
-    /// Mark `name` as written. Every write to the name table calls this.
-    fn touch(&mut self, name: &str) {
+    /// Mark `name` as written, with the record it held before the write.
+    /// Every write to the name table calls this.
+    fn touch(&mut self, name: &str, before: Option<&NameRecord>) {
         let state = self
             .0
             .get_mut()
@@ -98,6 +118,28 @@ impl NameTree {
         if state.built {
             state.stale.insert(name.to_string());
         }
+        if !state.journal.contains_key(name) {
+            state.journal.insert(name.to_string(), before.cloned());
+        }
+    }
+
+    /// The records written since the last call, as they were then.
+    fn take_journal(&mut self) -> NameJournal {
+        let state = self
+            .0
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut state.journal)
+    }
+
+    /// What `name` held at the last [`Self::take_journal`], when it was
+    /// written since.
+    fn journaled(&self, name: &str) -> Option<Option<NameRecord>> {
+        let state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.journal.get(name).cloned()
     }
 
     /// Bring the tree up to date with `names` and read it.
@@ -252,7 +294,7 @@ impl BnsRegistry {
     /// leave a stale row that breaks `max_names` enforcement and causes live
     /// nodes to diverge from snapshot-rebuilt nodes.
     fn insert_record(&mut self, name: String, record: NameRecord) {
-        self.name_tree.touch(&name);
+        self.name_tree.touch(&name, self.names.get(&name));
         let new_grace_end = grace_end_of(&record);
         if let Some(old) = self.names.insert(name.clone(), record) {
             self.expired_by_grace_end
@@ -278,8 +320,17 @@ impl BnsRegistry {
         tree: &mut NameTree,
         name: &str,
     ) -> Option<&'a mut NameRecord> {
-        tree.touch(name);
+        tree.touch(name, names.get(name));
         names.get_mut(name)
+    }
+
+    /// Hold `name` for `owner` until `expires_at`, whatever it held before.
+    #[cfg(test)]
+    pub(crate) fn force_record_for_tests(&mut self, name: &str, owner: Address, expires_at: u64) {
+        self.insert_record(
+            name.to_string(),
+            NameRecord::new(name.to_string(), owner, expires_at),
+        );
     }
 
     /// A record a test edits in place, with the tree told about the write.
@@ -306,7 +357,7 @@ impl BnsRegistry {
     /// B13: delete `name` and its index row together.
     fn remove_record(&mut self, name: &str) -> Option<NameRecord> {
         let removed = self.names.remove(name)?;
-        self.name_tree.touch(name);
+        self.name_tree.touch(name, Some(&removed));
         self.expired_by_grace_end
             .remove(&(grace_end_of(&removed), name.to_string()));
         self.clear_primary_names_for_record(name, &removed);
@@ -353,9 +404,9 @@ impl BnsRegistry {
             });
             if expired_match {
                 if let Some(record) = self.names.remove(&name) {
+                    self.name_tree.touch(&name, Some(&record));
                     self.clear_primary_names_for_record(&name, &record);
                 }
-                self.name_tree.touch(&name);
                 removed += 1;
                 self.expired_by_grace_end.remove(&(grace_end, name));
             } else if !self
@@ -1641,21 +1692,31 @@ impl BnsRegistry {
     #[must_use]
     pub fn prove_name(&self, name: &str, current_epoch: u64) -> BnsStateProof {
         let meta_digest = self.meta_digest();
-        let key = smt::key_of(name);
-        let (names_root, path) = self
-            .name_tree
-            .read(&self.names, |tree| (tree.root(), tree.prove(&key)));
+        self.name_tree.read(&self.names, |tree| {
+            Self::proof_in(tree, meta_digest, name, self.names.get(name), current_epoch)
+        })
+    }
+
+    /// The state proof of `name` in `tree`, whose record there is `record`.
+    fn proof_in(
+        tree: &smt::Tree,
+        meta_digest: [u8; 32],
+        name: &str,
+        record: Option<&NameRecord>,
+        epoch: u64,
+    ) -> BnsStateProof {
+        let path = tree.prove(&smt::key_of(name));
         let mut proof = BnsStateProof {
             name: name.to_string(),
             included: false,
-            bns_root: Self::root_from_parts(meta_digest, names_root),
+            bns_root: Self::root_from_parts(meta_digest, tree.root()),
             meta_digest,
-            names_count: self.names.len() as u64,
-            epoch: current_epoch,
+            names_count: tree.len() as u64,
+            epoch,
             entry: None,
             absence: None,
         };
-        match (path.terminal, self.names.get(name)) {
+        match (path.terminal, record) {
             (smt::Terminal::Leaf(leaf), Some(rec)) => {
                 proof.included = true;
                 proof.entry = Some(BnsMerkleBranch {
@@ -1685,6 +1746,52 @@ impl BnsRegistry {
             }
         }
         proof
+    }
+
+    /// The committed names as they are now, with the records written since
+    /// the last call as they were at that call: what a caller that keeps the
+    /// view before this one needs to prove a name against it.
+    pub fn take_view(&mut self) -> (NamesView, NameJournal) {
+        let meta_digest = self.meta_digest();
+        let tree = self.name_tree.read(&self.names, Clone::clone);
+        (
+            NamesView { tree, meta_digest },
+            self.name_tree.take_journal(),
+        )
+    }
+
+    /// The state proof of `name` against `view`, a view this registry gave.
+    /// `later` are the journals of the views taken after it, oldest first.
+    /// `None` when the record of that view is no longer known, so no proof of
+    /// another record is ever given in its place.
+    #[must_use]
+    pub fn prove_name_in<'a>(
+        &self,
+        view: &NamesView,
+        later: impl IntoIterator<Item = &'a NameJournal>,
+        name: &str,
+        epoch: u64,
+    ) -> Option<BnsStateProof> {
+        let written = later
+            .into_iter()
+            .find_map(|journal| journal.get(name).cloned())
+            .or_else(|| self.name_tree.journaled(name));
+        let record = match written {
+            Some(record) => record,
+            None => self.names.get(name).cloned(),
+        };
+        if let smt::Terminal::Leaf(leaf) = view.tree.prove(&smt::key_of(name)).terminal {
+            if record.as_ref().map(Self::record_leaf_digest) != Some(leaf) {
+                return None;
+            }
+        }
+        Some(Self::proof_in(
+            &view.tree,
+            view.meta_digest,
+            name,
+            record.as_ref(),
+            epoch,
+        ))
     }
 
     /// Verify a [`BnsStateProof`] against `expected_bns_root` at `current_epoch`,

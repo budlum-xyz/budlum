@@ -695,6 +695,51 @@ fn a_node_holds_the_certificate_of_a_block_it_synced() {
     assert_eq!(follower.get_ldf_certificate(interval), certificate);
 }
 
+/// A client that verified a checkpoint reads the chain's state at it: the
+/// certificate gives the state root, the module proof opens the name registry
+/// root under it and the name proof opens the name under that. A node used to
+/// prove names at the tip only, which no certificate covers.
+#[test]
+fn a_name_is_proven_under_the_state_root_a_certificate_signs() {
+    let keys = ValidatorKeys::generate().unwrap();
+    let (mut leader, producer) = chain(&keys, true);
+    let interval = LdfParams::for_chain(DEV).checkpoint_blocks;
+    let owner = Address::from([0x77; 32]);
+    leader
+        .state
+        .bns_registry
+        .force_record_for_tests("alpha.bud", owner, 1_000);
+    let trust = leader.ldf_trust();
+    for _ in 0..interval {
+        leader.produce_block(producer).unwrap();
+    }
+    let checkpoint = leader.last_block().clone();
+    assert!(leader.module_proof("bns_v1", None).is_err());
+    leader
+        .sign_precommit(checkpoint.epoch, interval, &checkpoint.hash, &producer)
+        .unwrap();
+    leader.produce_lane_b_attestation(interval).unwrap();
+    leader.produce_block(producer).unwrap();
+
+    let proof = leader.ldf_checkpoint_proof(Some(interval)).unwrap();
+    let (trust, verified) = budlum_types::ldf::follow_checkpoint(&trust, &proof).unwrap();
+    let module = leader.module_proof("bns_v1", None).unwrap();
+    let root = module
+        .verified_root("bns_v1", verified.height, &verified.state_root)
+        .expect("the module proof opens the certified state root");
+    let named = leader.prove_name_at("alpha.bud", Some(interval)).unwrap();
+    assert_eq!(named.height, interval);
+    assert_eq!(named.state_root, checkpoint.state_root);
+    assert_eq!(trust.epoch_of(interval), Some(named.proof.epoch));
+    let entry = crate::bns::BnsRegistry::verify_state_proof(&named.proof, &root, 0)
+        .unwrap()
+        .expect("the name is held");
+    assert_eq!(entry.owner, owner);
+    assert!(leader
+        .prove_name_at("alpha.bud", Some(interval + 1))
+        .is_err());
+}
+
 /// The open round says who votes in it. A node used to ask the validator set
 /// once, and went on voting after it had left the set.
 #[test]

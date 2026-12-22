@@ -47,6 +47,9 @@ pub const BLS_SCHEME: &str = "BLS_SIG_BLS12381G1_XMD:SHA-256_SSWU_RO_POP_";
 const BLOCK_TAG: &[u8] = b"BDLM_BLOCK_V5";
 /// The field that opens a block's lock fields.
 const LOCK_TAG: &[u8] = b"BDLM_BLOCK_LOCK_FIELDS_V1";
+/// The index of the previous block's hash, as hex text, in a block hash
+/// preimage.
+const PREIMAGE_PREVIOUS_HASH: usize = 3;
 /// This constant is exposed for the tests in `src/light_client/export_profile.rs`, which check it against the node's own in `src/core/block.rs`.
 ///
 /// The index of the lock bytes in a block hash preimage.
@@ -327,6 +330,36 @@ pub fn next_lane_set_root(
     ])
 }
 
+/// The fields of a block hash preimage that hashes to `block_hash`.
+fn block_preimage<'a>(
+    fields: &'a [HexBytes],
+    block_hash: &[u8; 32],
+) -> Result<Vec<&'a [u8]>, ExportError> {
+    let refs: Vec<&[u8]> = fields.iter().map(|f| f.0.as_slice()).collect();
+    if refs.first().copied() != Some(BLOCK_TAG) {
+        return Err(ExportError::Rotation("not a block hash preimage"));
+    }
+    if hash_fields(&refs) != *block_hash {
+        return Err(ExportError::Rotation(
+            "the preimage does not hash to the block",
+        ));
+    }
+    Ok(refs)
+}
+
+/// The hash of the block before the one whose hash preimage `fields` is.
+pub(crate) fn previous_block_hash(
+    fields: &[HexBytes],
+    block_hash: &[u8; 32],
+) -> Result<[u8; 32], ExportError> {
+    let mut previous = [0u8; 32];
+    block_preimage(fields, block_hash)?
+        .get(PREIMAGE_PREVIOUS_HASH)
+        .and_then(|text| hex::decode_to_slice(text, &mut previous).ok())
+        .ok_or(ExportError::Rotation("the preimage names no block before"))?;
+    Ok(previous)
+}
+
 /// This function is exposed for the tests in `src/light_client/export_profile.rs`, through its re-export.
 ///
 /// Read the `next_lane_set_root` from a block hash preimage that hashes to
@@ -337,15 +370,7 @@ pub fn next_lane_set_root(
 /// [`ExportError::Rotation`] when the fields do not hash to the block, the
 /// lock field is short, or it carries no root.
 pub fn rotation_root(fields: &[HexBytes], block_hash: &[u8; 32]) -> Result<[u8; 32], ExportError> {
-    let refs: Vec<&[u8]> = fields.iter().map(|f| f.0.as_slice()).collect();
-    if refs.first().copied() != Some(BLOCK_TAG) {
-        return Err(ExportError::Rotation("not a block hash preimage"));
-    }
-    if hash_fields(&refs) != *block_hash {
-        return Err(ExportError::Rotation(
-            "the preimage does not hash to the block",
-        ));
-    }
+    let refs = block_preimage(fields, block_hash)?;
     let lock = refs
         .get(PREIMAGE_LOCK_FIELD)
         .ok_or(ExportError::Rotation("no lock fields"))?;

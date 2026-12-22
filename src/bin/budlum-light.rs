@@ -50,6 +50,12 @@
 //! A full node can export this from its own state; the transport that fills
 //! the same structures from `GetHeaders` / `GetLdfCertificate` wire messages is
 //! spelled out by `LightClient::sync_plan`.
+//!
+//! Two subcommands work on a running chain (`support/light_follow.rs`):
+//! `budlum-light trust --genesis <file>` prints the trust a client starts from,
+//! and `budlum-light follow` walks from a stored trust to the newest certified
+//! checkpoints of a node and writes the registry roots it verified to the
+//! checkpoint file the gateway reads.
 
 use std::fs;
 use std::path::PathBuf;
@@ -92,12 +98,26 @@ impl Network {
     }
 }
 
+#[path = "support/light_follow.rs"]
+mod light_follow;
+
 #[derive(Parser)]
 #[command(
     name = "budlum-light",
-    about = "Succinct light-client verifier bootstrapped from one trusted validator-set commitment"
+    about = "Succinct light-client verifier bootstrapped from one trusted validator-set commitment",
+    args_conflicts_with_subcommands = true,
+    arg_required_else_help = true
 )]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<light_follow::Command>,
+    #[command(flatten)]
+    export: Option<ExportArgs>,
+}
+
+/// The flags of the chain export verifier, the program without a subcommand.
+#[derive(clap::Args)]
+struct ExportArgs {
     /// `JSON` chain export (snapshot, headers, `certificates`,
     /// `ldf_certificates` and the two lane sets).
     #[arg(long)]
@@ -486,7 +506,23 @@ fn pinned_lane_roots(lane_a: &str, lane_b: &str) -> Result<LaneSetRoots, String>
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    match (cli.command, cli.export) {
+        (Some(command), _) => match light_follow::run(command) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        },
+        (None, Some(export)) => verify_export(export),
+        (None, None) => {
+            eprintln!("name a chain export or a subcommand (--help)");
+            ExitCode::FAILURE
+        }
+    }
+}
 
+fn verify_export(cli: ExportArgs) -> ExitCode {
     if let Err(e) = check_interval(cli.checkpoint_interval) {
         eprintln!("{e}");
         return ExitCode::FAILURE;

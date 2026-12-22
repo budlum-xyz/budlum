@@ -1,46 +1,19 @@
 // Copyright budlum-xyz (https://github.com/budlum-xyz)
 // Licensed under PolyForm Shield License 1.0.0.
 
+import { trustRefusal } from "./light_client.js";
+
 const rpcsEl = document.getElementById("rpcs");
-const headersEl = document.getElementById("headers");
+const trustEl = document.getElementById("trust");
 const namesEl = document.getElementById("names");
 const saveBtn = document.getElementById("save");
 const savedEl = document.getElementById("saved");
 
 async function load() {
-  const data = await chrome.storage.local.get(["rpcEndpoints", "trustedHeaders", "trustedNames"]);
+  const data = await chrome.storage.local.get(["rpcEndpoints", "ldfTrust", "trustedNames"]);
   rpcsEl.value = (data.rpcEndpoints || []).join("\n");
   namesEl.value = (data.trustedNames || []).join("\n");
-  headersEl.value = JSON.stringify(data.trustedHeaders || [], null, 2);
-}
-
-const ROOT_HEX = /^(0x)?[0-9a-fA-F]{64}$/;
-
-function isWholeNumber(value) {
-  return (
-    (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) ||
-    (typeof value === "string" && /^(0|[1-9][0-9]*)$/.test(value))
-  );
-}
-
-// A trusted header is the root every proof is checked against: one that is
-// malformed is refused here, not discovered by the resolver later.
-function checkHeaders(headers) {
-  if (!Array.isArray(headers)) {
-    return "trusted headers must be a JSON array";
-  }
-  for (const [i, h] of headers.entries()) {
-    if (!h || typeof h !== "object") {
-      return `header ${i + 1} is not an object`;
-    }
-    if (!isWholeNumber(h.height) || !isWholeNumber(h.epoch)) {
-      return `header ${i + 1} needs a whole-number height and epoch`;
-    }
-    if (typeof h.bns_root !== "string" || !ROOT_HEX.test(h.bns_root)) {
-      return `header ${i + 1} needs a bns_root of 64 hex characters`;
-    }
-  }
-  return null;
+  trustEl.value = data.ldfTrust || "";
 }
 
 // Endpoints are fetched with POST; only http(s) URLs are kept.
@@ -70,16 +43,10 @@ saveBtn.addEventListener("click", async () => {
     return;
   }
 
-  let trustedHeaders;
-  try {
-    trustedHeaders = JSON.parse(headersEl.value || "[]");
-  } catch (err) {
-    savedEl.textContent = "Invalid JSON: " + err.message;
-    return;
-  }
-  const headerError = checkHeaders(trustedHeaders);
-  if (headerError) {
-    savedEl.textContent = "Not saved: " + headerError;
+  const ldfTrust = trustEl.value.trim();
+  const trustError = ldfTrust === "" ? null : trustRefusal(ldfTrust);
+  if (trustError) {
+    savedEl.textContent = "Not saved: " + trustError;
     return;
   }
 
@@ -88,7 +55,7 @@ saveBtn.addEventListener("click", async () => {
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
 
-  await chrome.storage.local.set({ rpcEndpoints, trustedHeaders, trustedNames });
+  await chrome.storage.local.set({ rpcEndpoints, ldfTrust, trustedNames });
   savedEl.textContent = "Saved";
 });
 

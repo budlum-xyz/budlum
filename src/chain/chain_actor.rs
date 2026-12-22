@@ -32,7 +32,8 @@ pub struct BudSymbolPage {
 #[derive(Debug, Clone)]
 pub struct BnsAnchoredProof {
     pub proof: crate::bns::types::BnsStateProof,
-    /// The height of the tip block the registry state belongs to.
+    /// The height of the block the registry state belongs to: the tip, or the
+    /// checkpoint that was asked for.
     pub height: u64,
     /// The state root in that block's header.
     pub state_root: String,
@@ -295,6 +296,17 @@ pub enum ChainCommand {
         Option<u64>,
         oneshot::Sender<Result<budlum_types::ldf::LdfCheckpointProof, String>>,
     ),
+    /// The next certified checkpoint that hands a client the next lane sets.
+    GetLdfRotationProof(
+        u64,
+        oneshot::Sender<Result<Option<budlum_types::ldf::LdfCheckpointProof>, String>>,
+    ),
+    /// One module root proven against a checkpoint's state root.
+    GetModuleProof {
+        tag: String,
+        height: Option<u64>,
+        response: oneshot::Sender<Result<budlum_types::module_proof::ModuleProof, String>>,
+    },
     /// The LDF trust a client without a node starts from.
     GetLdfTrust(oneshot::Sender<budlum_types::ldf::LdfTrust>),
     /// The account policy of one address, if it has opened one.
@@ -579,9 +591,11 @@ pub enum ChainCommand {
         name: String,
         response: oneshot::Sender<crate::bns::types::BnsStateProof>,
     },
-    BnsProveNameAtTip {
+    /// A name proof at a checkpoint this node still holds, or at the tip.
+    BnsProveNameAt {
         name: String,
-        response: oneshot::Sender<BnsAnchoredProof>,
+        height: Option<u64>,
+        response: oneshot::Sender<Result<BnsAnchoredProof, String>>,
     },
     /// The scheme statuses of the chain's current state.
     SchemeRegistry {
@@ -1768,6 +1782,47 @@ impl ChainHandle {
             .unwrap_or_else(|_| Err("Actor dropped".to_string()))
     }
 
+    /// The first certified checkpoint above `after` that hands a client the
+    /// next lane sets.
+    ///
+    /// # Errors
+    ///
+    /// Every refusal of `Blockchain::ldf_rotation_proof`.
+    pub async fn get_ldf_rotation_proof(
+        &self,
+        after: u64,
+    ) -> Result<Option<budlum_types::ldf::LdfCheckpointProof>, String> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::GetLdfRotationProof(after, tx))
+            .await;
+        rx.await
+            .unwrap_or_else(|_| Err("Actor dropped".to_string()))
+    }
+
+    /// The root of module `tag` at the checkpoint `height`, or at the newest
+    /// certified one.
+    ///
+    /// # Errors
+    ///
+    /// Every refusal of `Blockchain::module_proof`.
+    pub async fn get_module_proof(
+        &self,
+        tag: String,
+        height: Option<u64>,
+    ) -> Result<budlum_types::module_proof::ModuleProof, String> {
+        let (response, rx) = oneshot::channel();
+        let command = ChainCommand::GetModuleProof {
+            tag,
+            height,
+            response,
+        };
+        let _ = self.tx.send(command).await;
+        rx.await
+            .unwrap_or_else(|_| Err("Actor dropped".to_string()))
+    }
+
     /// The export proof of the checkpoint at `height` for `profile`.
     ///
     /// # Errors
@@ -2698,13 +2753,25 @@ impl ChainHandle {
     /// The proof of `name` together with the block it was read at: the
     /// height and the state root of the tip. A light client checks the
     /// header at that height before it trusts the root the proof folds to.
-    pub async fn bns_prove_name_at_tip(&self, name: String) -> Option<BnsAnchoredProof> {
-        let (tx, rx) = oneshot::channel();
-        let _ = self
-            .tx
-            .send(ChainCommand::BnsProveNameAtTip { name, response: tx })
-            .await;
-        rx.await.ok()
+    /// The proof of `name` at the checkpoint `height`, or at the tip.
+    ///
+    /// # Errors
+    ///
+    /// The checkpoint's state is not held, or the chain did not answer.
+    pub async fn bns_prove_name_at(
+        &self,
+        name: String,
+        height: Option<u64>,
+    ) -> Result<BnsAnchoredProof, String> {
+        let (response, rx) = oneshot::channel();
+        let command = ChainCommand::BnsProveNameAt {
+            name,
+            height,
+            response,
+        };
+        let _ = self.tx.send(command).await;
+        rx.await
+            .unwrap_or_else(|_| Err("Actor dropped".to_string()))
     }
 
     pub async fn bns_prove_name(&self, name: String) -> Option<crate::bns::types::BnsStateProof> {
@@ -3728,6 +3795,16 @@ impl ChainActor {
                 ChainCommand::GetLdfCheckpointProof(height, tx) => {
                     let _ = tx.send(self.blockchain.ldf_checkpoint_proof(height));
                 }
+                ChainCommand::GetLdfRotationProof(after, tx) => {
+                    let _ = tx.send(self.blockchain.ldf_rotation_proof(after));
+                }
+                ChainCommand::GetModuleProof {
+                    tag,
+                    height,
+                    response,
+                } => {
+                    let _ = response.send(self.blockchain.module_proof(&tag, height));
+                }
                 ChainCommand::GetLdfTrust(tx) => {
                     let _ = tx.send(self.blockchain.ldf_trust());
                 }
@@ -4293,17 +4370,12 @@ impl ChainActor {
                             .list_names_by_owner(&owner, self.blockchain.state.epoch_index),
                     );
                 }
-                ChainCommand::BnsProveNameAtTip { name, response } => {
-                    let tip = self.blockchain.last_block();
-                    let _ = response.send(BnsAnchoredProof {
-                        proof: self
-                            .blockchain
-                            .state
-                            .bns_registry
-                            .prove_name(&name, self.blockchain.state.epoch_index),
-                        height: tip.index,
-                        state_root: tip.state_root.clone(),
-                    });
+                ChainCommand::BnsProveNameAt {
+                    name,
+                    height,
+                    response,
+                } => {
+                    let _ = response.send(self.blockchain.prove_name_at(&name, height));
                 }
                 ChainCommand::BnsProveName { name, response } => {
                     let _ = response.send(

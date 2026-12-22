@@ -14,6 +14,7 @@ import {
   encodePaymentRequestUri,
   formatPaymentPrompt,
 } from "./payment_uri.js";
+import { followChain, trustRefusal } from "./light_client.js";
 
 test("rejects punycode and RFC 5891 R-LDH homograph labels", () => {
   assert.equal(isValidLabel("xn--pypal-4ve", 3), false);
@@ -122,4 +123,72 @@ test("the resolver refuses a lookalike of a trusted or reserved name and resolve
   assert.equal(reserved?.similarTo, "budlum.bud");
   assert.equal(confusableRefusal("paypal.bud", "paypal", trusted), null);
   assert.equal(confusableRefusal("coffee.bud", "coffee", "not a list"), null);
+});
+
+// A follower that asks for two proofs and gives a header at height 20, the
+// way the WASM one does; `refuse` makes it refuse the answer to that step.
+function fakeWasm(refuse = -1) {
+  return {
+    BrowserHeaderFollower: class {
+      constructor(trust, module) {
+        this.seen = [];
+        this.start = trust;
+        this.module = JSON.parse(module);
+      }
+      request() {
+        return this.seen.length < 2 ? JSON.stringify({ step: this.seen.length }) : undefined;
+      }
+      answer(text) {
+        if (this.seen.length === refuse) {
+          throw new Error("refused");
+        }
+        this.seen.push(JSON.parse(text));
+      }
+      trust() {
+        return this.start + "+" + this.seen.length;
+      }
+      trust_header(book) {
+        book.push(this.module.height);
+        return BigInt(this.module.height);
+      }
+    },
+  };
+}
+
+function fakeNode(posted) {
+  return async (_endpoint, { body }) => {
+    posted.push(JSON.parse(body));
+    const result = posted.length === 1 ? { height: 20 } : null;
+    return { ok: true, json: async () => ({ jsonrpc: "2.0", id: 1, result }) };
+  };
+}
+
+test("the light client sends what the follower asks for and keeps the trust it reached", async () => {
+  const posted = [];
+  const book = [];
+  const walked = await followChain(fakeWasm(), book, "http://node", "T", fakeNode(posted));
+  assert.deepEqual(walked, { trust: "T+2", height: 20, error: null });
+  assert.deepEqual(book, [20]);
+  assert.equal(posted[0].method, "bud_getModuleProof");
+  assert.deepEqual(posted[0].params, ["bns_v1"]);
+  assert.deepEqual(posted.slice(1), [{ step: 0 }, { step: 1 }]);
+});
+
+test("a refused step gives no header and still keeps the steps before it", async () => {
+  const book = [];
+  const walked = await followChain(fakeWasm(1), book, "http://node", "T", fakeNode([]));
+  assert.equal(walked.height, null);
+  assert.equal(walked.trust, "T+1");
+  assert.match(walked.error, /refused/);
+  assert.deepEqual(book, []);
+});
+
+test("the popup refuses a trust that names no lane sets or no epoch", () => {
+  const root = "ab".repeat(32);
+  const trust = { chainId: 45261, epochBlocks: 50, laneARoot: root, laneBRoot: root };
+  assert.equal(trustRefusal(JSON.stringify(trust)), null);
+  assert.match(trustRefusal("nonsense"), /not JSON/);
+  assert.match(trustRefusal("[]"), /object/);
+  assert.match(trustRefusal(JSON.stringify({ ...trust, laneBRoot: "ab" })), /laneBRoot/);
+  assert.match(trustRefusal(JSON.stringify({ ...trust, epochBlocks: 0 })), /epochBlocks/);
 });

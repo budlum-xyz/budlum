@@ -8,14 +8,16 @@
 //! [`LdfTrust`](budlum_types::ldf::LdfTrust) a client starts from. The tests below check every digest the
 //! client recomputes against the node's own.
 
+use budlum_types::export::HexBytes;
 use budlum_types::ldf::{
     DeepLockWire, LaneMemberWire, LaneSignature, LdfCertificateWire, LdfCheckpointProof,
-    LdfSubject, LdfTrust, LdfVerifyError, VerifiedLdfCheckpoint,
+    LdfRotationWire, LdfSubject, LdfTrust, LdfVerifyError, VerifiedLdfCheckpoint,
 };
 
 use crate::consensus::ldf::certificate::{CheckpointSubject, LaneAttestation, LdfCertificate};
 use crate::consensus::ldf::deep_lock::DeepLock;
 use crate::consensus::ldf::lanes::LaneSet;
+use crate::consensus::ldf::params::LdfParams;
 
 /// This function is exposed for the tests in `src/light_client/export_profile.rs`.
 ///
@@ -88,7 +90,32 @@ pub fn checkpoint_proof(
             previous: d.previous,
             bridge: signatures_wire(&d.bridge),
         }),
+        rotation: None,
     }
+}
+
+/// The next lane sets `blocks[0]` commits, opened from the hash of the last
+/// of `blocks`, a run of consecutive blocks. `None` for an empty run.
+#[must_use]
+pub fn rotation_wire(
+    blocks: &[crate::core::block::Block],
+    next: &crate::chain::client_proofs::LaneRotation,
+) -> Option<LdfRotationWire> {
+    let preimage = |block: &crate::core::block::Block| -> Vec<HexBytes> {
+        block
+            .hash_preimage_fields()
+            .into_iter()
+            .map(HexBytes)
+            .collect()
+    };
+    let (committing, above) = blocks.split_first()?;
+    Some(LdfRotationWire {
+        links: above.iter().rev().map(preimage).collect(),
+        header_fields: preimage(committing),
+        next_lane_a_root: next.lane_a_root,
+        next_lane_b_root: next.lane_b_root,
+        seats_root: next.seats_root,
+    })
 }
 
 /// The trust a client starts from: the lane sets of genesis (no deep lock
@@ -98,8 +125,7 @@ pub fn checkpoint_proof(
 #[must_use]
 pub fn trust_at(
     chain_id: u64,
-    policy_id: u32,
-    deep_lock_interval: u64,
+    params: &LdfParams,
     height: u64,
     lane_a: &LaneSet,
     committee: &LaneSet,
@@ -107,14 +133,44 @@ pub fn trust_at(
 ) -> LdfTrust {
     LdfTrust {
         chain_id,
-        policy_id,
-        deep_lock_interval,
+        policy_id: params.finality_policy_id,
+        deep_lock_interval: params.deep_lock_interval,
         height,
         lane_a_root: lane_a.root(),
         lane_b_root: committee.root(),
         deep_lock,
         committee: lane_set_wire(committee),
+        epoch_blocks: params.epoch_blocks(),
+        verified_height: height,
+        current_sets: None,
+        next_sets: None,
     }
+}
+
+/// The trust of a client that starts from a genesis file: the lane sets every
+/// node derives from it. It needs no node, so nobody but the publisher of the
+/// file has to be believed.
+///
+/// # Errors
+///
+/// The genesis seats no lane A or no committee, so no checkpoint of its chain
+/// can be certified.
+pub fn trust_from_genesis(
+    genesis: &crate::chain::genesis::GenesisConfig,
+) -> Result<LdfTrust, String> {
+    let state = genesis.build_state();
+    let ldf = &state.settlement.ldf;
+    if ldf.lane_a.members.is_empty() || ldf.committee.members.is_empty() {
+        return Err("the genesis seats no lane A validator or no work committee".into());
+    }
+    Ok(trust_at(
+        genesis.chain_id,
+        &LdfParams::for_chain(genesis.chain_id),
+        0,
+        &ldf.lane_a,
+        &ldf.committee,
+        None,
+    ))
 }
 
 /// Verify a checkpoint proof the way a client without a node does.
@@ -184,7 +240,12 @@ mod tests {
     #[test]
     fn a_node_certificate_and_its_deep_locks_verify_on_the_client() {
         let mut l = lanes(3);
-        let trust = trust_at(1, P, 20, 0, &l.a, &l.b, None);
+        let params = LdfParams {
+            finality_policy_id: P,
+            deep_lock_interval: 20,
+            ..LdfParams::for_chain(1)
+        };
+        let trust = trust_at(1, &params, 0, &l.a, &l.b, None);
 
         let s = subject(&l, 15, 1);
         let c = certify(&mut l, s, 2, 2);

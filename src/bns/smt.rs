@@ -16,6 +16,8 @@
 //! empty subtree (absence), or the leaf of another key that shares the path
 //! so far (absence: the slot is taken by a different name).
 
+use std::sync::Arc;
+
 use sha2::{Digest, Sha256};
 
 /// The digest of an empty subtree.
@@ -133,8 +135,8 @@ enum Node {
         hash: [u8; 32],
     },
     Inner {
-        left: Option<Box<Self>>,
-        right: Option<Box<Self>>,
+        left: Option<Arc<Self>>,
+        right: Option<Arc<Self>>,
         hash: [u8; 32],
     },
 }
@@ -146,17 +148,17 @@ impl Node {
         }
     }
 
-    fn leaf(key: [u8; 32], value: [u8; 32]) -> Box<Self> {
-        Box::new(Self::Leaf {
+    fn leaf(key: [u8; 32], value: [u8; 32]) -> Arc<Self> {
+        Arc::new(Self::Leaf {
             key,
             value,
             hash: leaf_node(&key, &value),
         })
     }
 
-    fn inner(left: Option<Box<Self>>, right: Option<Box<Self>>) -> Box<Self> {
+    fn inner(left: Option<Arc<Self>>, right: Option<Arc<Self>>) -> Arc<Self> {
         let hash = inner_node(&hash_of(left.as_deref()), &hash_of(right.as_deref()));
-        Box::new(Self::Inner { left, right, hash })
+        Arc::new(Self::Inner { left, right, hash })
     }
 }
 
@@ -164,71 +166,66 @@ fn hash_of(node: Option<&Node>) -> [u8; 32] {
     node.map_or(EMPTY, Node::hash)
 }
 
-/// Put `(key, value)` into the subtree rooted at `depth`.
-fn insert_at(node: Option<Box<Node>>, key: [u8; 32], value: [u8; 32], depth: usize) -> Box<Node> {
-    match node.map(|boxed| *boxed) {
+/// The subtree rooted at `depth` with `(key, value)` in it. Nodes off the
+/// path of `key` are shared with `node`, not copied.
+fn insert_at(node: Option<&Arc<Node>>, key: [u8; 32], value: [u8; 32], depth: usize) -> Arc<Node> {
+    match node.map(AsRef::as_ref) {
         None => Node::leaf(key, value),
         Some(Node::Leaf {
             key: held,
             value: held_value,
             ..
         }) => {
-            if held == key || depth >= MAX_DEPTH {
+            if *held == key || depth >= MAX_DEPTH {
                 return Node::leaf(key, value);
             }
             // Two names now share this subtree. The one that was here goes
             // one level down on its own side, then the new one is added.
-            let moved = Some(Node::leaf(held, held_value));
-            let split = if bit(&held, depth) {
+            let moved = Some(Node::leaf(*held, *held_value));
+            let split = if bit(held, depth) {
                 Node::inner(None, moved)
             } else {
                 Node::inner(moved, None)
             };
-            insert_at(Some(split), key, value, depth)
+            insert_at(Some(&split), key, value, depth)
         }
         Some(Node::Inner { left, right, .. }) => {
             if bit(&key, depth) {
-                let right = insert_at(right, key, value, depth.saturating_add(1));
-                Node::inner(left, Some(right))
+                let right = insert_at(right.as_ref(), key, value, depth.saturating_add(1));
+                Node::inner(left.clone(), Some(right))
             } else {
-                let left = insert_at(left, key, value, depth.saturating_add(1));
-                Node::inner(Some(left), right)
+                let left = insert_at(left.as_ref(), key, value, depth.saturating_add(1));
+                Node::inner(Some(left), right.clone())
             }
         }
     }
 }
 
-/// Take `key` out of the subtree rooted at `depth`. The flag says whether a
-/// leaf was removed.
-fn remove_at(node: Option<Box<Node>>, key: &[u8; 32], depth: usize) -> (Option<Box<Node>>, bool) {
-    match node.map(|boxed| *boxed) {
-        None => (None, false),
-        Some(Node::Leaf {
-            key: held,
-            value,
-            hash,
-        }) => {
-            if held == *key {
+/// The subtree rooted at `depth` without `key`. The flag says whether a leaf
+/// was removed.
+fn remove_at(node: Option<&Arc<Node>>, key: &[u8; 32], depth: usize) -> (Option<Arc<Node>>, bool) {
+    let Some(node) = node else {
+        return (None, false);
+    };
+    match node.as_ref() {
+        Node::Leaf { key: held, .. } => {
+            if held == key {
                 (None, true)
             } else {
-                (
-                    Some(Box::new(Node::Leaf {
-                        key: held,
-                        value,
-                        hash,
-                    })),
-                    false,
-                )
+                (Some(Arc::clone(node)), false)
             }
         }
-        Some(Node::Inner { left, right, .. }) => {
+        Node::Inner { left, right, .. } => {
             let (left, right, removed) = if bit(key, depth) {
-                let (right, removed) = remove_at(right, key, depth.saturating_add(1));
-                (left, right, removed)
+                let (right, removed) = remove_at(right.as_ref(), key, depth.saturating_add(1));
+                (left.clone(), right, removed)
             } else {
-                let (left, removed) = remove_at(left, key, depth.saturating_add(1));
-                (left, right, removed)
+                let (left, removed) = remove_at(left.as_ref(), key, depth.saturating_add(1));
+                (left, right.clone(), removed)
             };
+            if !removed {
+                return (Some(Arc::clone(node)), false);
+            }
             // A subtree left with one name is that name's leaf again, and
             // an empty one is nothing: the shape follows the set of names.
             let collapsed = match (left, right) {
@@ -237,15 +234,18 @@ fn remove_at(node: Option<Box<Node>>, key: &[u8; 32], depth: usize) -> (Option<B
                 (None, Some(only)) if matches!(*only, Node::Leaf { .. }) => Some(only),
                 (left, right) => Some(Node::inner(left, right)),
             };
-            (collapsed, removed)
+            (collapsed, true)
         }
     }
 }
 
 /// The sparse tree over a set of `(key, value)` pairs.
+///
+/// A clone shares every node: it costs one reference, and a later write to
+/// either copy re-makes only the nodes on the path it touches.
 #[derive(Debug, Clone, Default)]
 pub struct Tree {
-    root: Option<Box<Node>>,
+    root: Option<Arc<Node>>,
     len: usize,
 }
 
@@ -274,7 +274,7 @@ impl Tree {
             self.prove(&key).terminal,
             Terminal::Empty | Terminal::Other(..)
         );
-        self.root = Some(insert_at(self.root.take(), key, value, 0));
+        self.root = Some(insert_at(self.root.as_ref(), key, value, 0));
         if fresh {
             self.len = self.len.saturating_add(1);
         }
@@ -282,7 +282,7 @@ impl Tree {
 
     /// Remove `key`. Removing a key the tree does not hold changes nothing.
     pub fn remove(&mut self, key: &[u8; 32]) {
-        let (root, removed) = remove_at(self.root.take(), key, 0);
+        let (root, removed) = remove_at(self.root.as_ref(), key, 0);
         self.root = root;
         if removed {
             self.len = self.len.saturating_sub(1);

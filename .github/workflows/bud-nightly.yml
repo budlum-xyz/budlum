@@ -90,7 +90,7 @@ jobs:
       - name: Build release binaries and tools
         run: |
           set -euo pipefail
-          cargo build --release --locked --bin budlum-core --bin bud --bin budlum-faucet --bin budlum-indexer --bin budlum-gateway
+          cargo build --release --locked --bin budlum-core --bin bud --bin budlum-faucet --bin budlum-indexer --bin budlum-gateway --bin budlum-light
           cargo build --release --locked --manifest-path xtask/tools/Cargo.toml
       - name: Native rehearsal with the large round trips
         timeout-minutes: 320

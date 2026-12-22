@@ -585,9 +585,9 @@ pub fn domain_checkpoint_lane_message(
 /// A lane key signs once per leaf and a domain commits every height, so a key
 /// whose epoch window covers more than one block is refused: its member would
 /// sign several blocks with one one-time key, and two such signatures let
-/// anybody sign a third. The last leaves of a key sign no block: they are kept
-/// for the change of the domain's set
-/// ([`crate::domain::quorum_keys::signs_block_at`]). The key's scheme must
+/// anybody sign a third. The signature is the finality leaf of the block's
+/// height; the other leaf of a height signs changes of the domain's set
+/// ([`crate::domain::quorum_keys::SET_CHANGE_ROLE`]). The key's scheme must
 /// still verify on this chain.
 ///
 /// # Errors

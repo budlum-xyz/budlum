@@ -726,6 +726,57 @@
       "x-listener": "public"
     },
     {
+      "description": "The next checkpoint a client that verified the chain up to `after`\nmust follow to keep knowing the lane sets: the first certified one at\nor above the next block that commits a set change, with the change\nopened from its hash. `null` when no later change is certified yet. A\nclient asks again with the height it followed until the answer is\n`null`, and then verifies any newer checkpoint.",
+      "name": "bud_getLdfRotationProof",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "after",
+          "required": true,
+          "schema": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "The next checkpoint a client that verified the chain up to `after` must follow to keep knowing the lane sets: the first certified one at or above the next block that commits a set change, with the change opened from its hash.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
+      "description": "The root of one state module (`bns_v1`, the `.bud` name registry, for\nexample) at a checkpoint, with its path to the state root the\ncheckpoint's certificate signs. `height` is a recent checkpoint; when\nomitted, the newest certified one this node holds.",
+      "name": "bud_getModuleProof",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "tag",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "height",
+          "required": false,
+          "schema": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "The root of one state module (`bns_v1`, the `.bud` name registry, for example) at a checkpoint, with its path to the state root the checkpoint's certificate signs.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
       "description": "The LDF trust a client starts from: the lane sets of the latest deep\nlock and its digest, or the genesis sets before the first one. A\nclient confirms it out of band before relying on it.",
       "name": "bud_getLdfTrust",
       "paramStructure": "by-position",
@@ -2689,7 +2740,7 @@
       "x-listener": "public"
     },
     {
-      "description": "Generate a compact $O(\\log N)$ per-name Merkle inclusion or non-existence proof\nagainst `BnsRegistry::root()` (`BDLM_BNS_REGISTRY_V3`).",
+      "description": "Generate a compact $O(\\log N)$ per-name Merkle inclusion or non-existence proof\nagainst `BnsRegistry::root()` (`BDLM_BNS_REGISTRY_V3`). `height` is a\nrecent checkpoint, whose registry root `bud_getModuleProof` proves\nunder tag `bns_v1`; when omitted, the proof is taken at the tip, which\nno certificate covers yet.",
       "name": "bud_bnsGetProof",
       "paramStructure": "by-position",
       "params": [
@@ -2698,6 +2749,14 @@
           "required": true,
           "schema": {
             "type": "string"
+          }
+        },
+        {
+          "name": "height",
+          "required": false,
+          "schema": {
+            "minimum": 0,
+            "type": "integer"
           }
         }
       ],
@@ -2720,6 +2779,14 @@
           "schema": {
             "type": "string"
           }
+        },
+        {
+          "name": "height",
+          "required": false,
+          "schema": {
+            "minimum": 0,
+            "type": "integer"
+          }
         }
       ],
       "result": {
@@ -2731,7 +2798,7 @@
       "x-listener": "public"
     },
     {
-      "description": "A site's verifiable bundle: the name's state proof at the tip, the\ncontent its leaf binds (the site manifest object), that object's\nrecord, the isolation policy the name's `app.policy` record binds and\nthe bundle digest. A client checks it against the BNS root of the\nheader at `height` it trusts.",
+      "description": "A site's verifiable bundle: the name's state proof at the checkpoint\n`height` (at the tip when omitted), the content its leaf binds (the\nsite manifest object), that object's record, the isolation policy the\nname's `app.policy` record binds and the bundle digest. A client\nchecks it against the BNS root of the header at `height` it trusts.",
       "name": "bud_bnsGetAppBundle",
       "paramStructure": "by-position",
       "params": [
@@ -2741,13 +2808,21 @@
           "schema": {
             "type": "string"
           }
+        },
+        {
+          "name": "height",
+          "required": false,
+          "schema": {
+            "minimum": 0,
+            "type": "integer"
+          }
         }
       ],
       "result": {
         "name": "result",
         "schema": {}
       },
-      "summary": "A site's verifiable bundle: the name's state proof at the tip, the content its leaf binds (the site manifest object), that object's record, the isolation policy the name's `app.policy` record binds and the bundle digest.",
+      "summary": "A site's verifiable bundle: the name's state proof at the checkpoint `height` (at the tip when omitted), the content its leaf binds (the site manifest object), that object's record, the isolation policy the name's `app.policy` record binds and the bundle digest.",
       "x-effect": "read",
       "x-listener": "public"
     },

@@ -224,6 +224,29 @@ pub trait BudlumApi {
         height: Option<u64>,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
+    /// The next checkpoint a client that verified the chain up to `after`
+    /// must follow to keep knowing the lane sets: the first certified one at
+    /// or above the next block that commits a set change, with the change
+    /// opened from its hash. `null` when no later change is certified yet. A
+    /// client asks again with the height it followed until the answer is
+    /// `null`, and then verifies any newer checkpoint.
+    #[method(name = "bud_getLdfRotationProof")]
+    async fn get_ldf_rotation_proof(
+        &self,
+        after: u64,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// The root of one state module (`bns_v1`, the `.bud` name registry, for
+    /// example) at a checkpoint, with its path to the state root the
+    /// checkpoint's certificate signs. `height` is a recent checkpoint; when
+    /// omitted, the newest certified one this node holds.
+    #[method(name = "bud_getModuleProof")]
+    async fn get_module_proof(
+        &self,
+        tag: String,
+        height: Option<u64>,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
     /// The LDF trust a client starts from: the lane sets of the latest deep
     /// lock and its digest, or the genesis sets before the first one. A
     /// client confirms it out of band before relying on it.
@@ -901,24 +924,38 @@ pub trait BudlumApi {
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
     /// Generate a compact $O(\log N)$ per-name Merkle inclusion or non-existence proof
-    /// against `BnsRegistry::root()` (`BDLM_BNS_REGISTRY_V3`).
+    /// against `BnsRegistry::root()` (`BDLM_BNS_REGISTRY_V3`). `height` is a
+    /// recent checkpoint, whose registry root `bud_getModuleProof` proves
+    /// under tag `bns_v1`; when omitted, the proof is taken at the tip, which
+    /// no certificate covers yet.
     #[method(name = "bud_bnsGetProof")]
-    async fn bns_get_proof(&self, name: String) -> Result<serde_json::Value, ErrorObjectOwned>;
+    async fn bns_get_proof(
+        &self,
+        name: String,
+        height: Option<u64>,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
     /// The same proof as `bud_bnsGetProof`, under the short name: the
     /// record, the proof path, the state root and the block height, or a
     /// proof that the name is absent.
     #[method(name = "bud_bnsProof")]
-    async fn bns_proof(&self, name: String) -> Result<serde_json::Value, ErrorObjectOwned>;
+    async fn bns_proof(
+        &self,
+        name: String,
+        height: Option<u64>,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// A site's verifiable bundle: the name's state proof at the tip, the
-    /// content its leaf binds (the site manifest object), that object's
-    /// record, the isolation policy the name's `app.policy` record binds and
-    /// the bundle digest. A client checks it against the BNS root of the
-    /// header at `height` it trusts.
+    /// A site's verifiable bundle: the name's state proof at the checkpoint
+    /// `height` (at the tip when omitted), the content its leaf binds (the
+    /// site manifest object), that object's record, the isolation policy the
+    /// name's `app.policy` record binds and the bundle digest. A client
+    /// checks it against the BNS root of the header at `height` it trusts.
     #[method(name = "bud_bnsGetAppBundle")]
-    async fn bns_get_app_bundle(&self, name: String)
-        -> Result<serde_json::Value, ErrorObjectOwned>;
+    async fn bns_get_app_bundle(
+        &self,
+        name: String,
+        height: Option<u64>,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
     /// Prepare a signed `BnsSetAddress` forwarding/target update transaction.
     #[method(name = "bud_bnsPrepareSetAddress")]

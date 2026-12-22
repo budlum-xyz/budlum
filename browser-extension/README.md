@@ -5,10 +5,24 @@ Gateway-free cryptographic resolver for `.bud` and `*.budlum.xyz` names.
 ## Architecture
 
 - **Host interception (`rules.json`)**: Uses Manifest V3 `declarativeNetRequest` to route `*.bud` and non-reserved `*.budlum.xyz` main-frame navigations to `resolver.html`. Every label in `src/registry/params.rs::RESERVED_LABELS` is explicitly excluded so core Budlum endpoints (`api`, `rpc`, `docs`, `explorer`, `gateway`, etc.) are never hijacked.
-- **Local proof verification (`resolver.js`)**: Queries configured Budlum RPC endpoints via `bud_bnsGetProof` and verifies Merkle inclusion/absence proofs inside the browser using `crates/wallet-core` compiled to WebAssembly (`BrowserHeaderBook`, `verify_bns_proof`, `resolve_bns`).
-- **Site bundle check (`resolver.js`)**: for a name that serves a site, fetches its app bundle (`bud_bnsGetAppBundle`) and the name's proof at the same height, verifies the bundle with `verify_app_bundle` (the content the name's leaf binds, the manifest record, the policy its `app.policy` record binds, the window) and compares the digest with the `x-bud-app-bundle` header the gateway answered with. A gateway that serves another manifest than the chain binds is reported, not trusted.
-- **Fail-closed boundary**: Unverified RPC answers are never rendered. If no trusted light-client header root is pinned or no proof matches a trusted root, resolution refuses cleanly.
+- **Light client (`light_client.js`)**: keeps an LDF trust (the lane sets that certify the chain) in extension storage and walks from it to the checkpoint a node proves names at: `bud_getModuleProof` names the checkpoint and the registry root, `BrowserHeaderFollower` asks for the checkpoint, the lane set hand-overs and the deep locks it needs and verifies each one. The registry root is used only when it opens the state root both lanes certified.
+- **Local proof verification (`resolver.js`)**: Queries configured Budlum RPC endpoints via `bud_bnsGetProof` at that checkpoint and verifies Merkle inclusion/absence proofs inside the browser using `crates/wallet-core` compiled to WebAssembly (`BrowserHeaderBook`, `verify_bns_proof`, `resolve_bns`).
+- **Site bundle check (`resolver.js`)**: for a name that serves a site, fetches its app bundle (`bud_bnsGetAppBundle`) and the name's proof at the verified checkpoint, verifies the bundle with `verify_app_bundle` (the content the name's leaf binds, the manifest record, the policy its `app.policy` record binds, the window) and compares the digest with the `x-bud-app-bundle` header the gateway answered with. A gateway that serves another manifest than the chain binds is reported, not trusted.
+- **Fail-closed boundary**: Unverified RPC answers are never rendered. Without a trust, when no endpoint leads from the trust to a certified checkpoint, or when no proof matches the registry root of that checkpoint, resolution refuses cleanly.
 - **Sealed content sovereignty**: Decryption keys for Sealed B.U.D. objects stay strictly inside browser memory and are never sent to any gateway or RPC server.
+
+## The first trust
+
+Every later step is checked against the lane sets the extension starts from, so
+the first ones must not come from the node it asks. Print them from the
+published genesis file and paste the output into the popup:
+
+```bash
+budlum-light trust --genesis genesis.json
+```
+
+The extension replaces the trust with the one it reached each time it follows
+the chain.
 
 ## Building the local WASM bundle
 

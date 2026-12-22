@@ -120,6 +120,20 @@ fn leading<const N: usize>(digest: &Hash32) -> [u8; N] {
     out
 }
 
+/// The last checkpoint of `epoch`: the block that commits the lane sets of
+/// the next one. `None` for an epoch without a checkpoint of its own.
+fn last_checkpoint_of_epoch(
+    params: &crate::consensus::ldf::params::LdfParams,
+    epoch: u64,
+) -> Option<u64> {
+    let end = epoch.checked_add(1)?.checked_mul(params.epoch_blocks())?;
+    let last = end.checked_sub(1)?;
+    let checkpoint = last - last.checked_rem(params.checkpoint_blocks)?;
+    params
+        .is_epoch_last_checkpoint(checkpoint)
+        .then_some(checkpoint)
+}
+
 /// The Budlum domain id under which a Garden registers.
 ///
 /// Every validator derives the same id from the chain id, because the id is
@@ -226,6 +240,9 @@ pub struct Blockchain {
     /// This bounds entries, not only distinct checkpoint-height buckets.
     pub max_pending_certs: usize,
     pub global_headers: Vec<GlobalBlockHeader>,
+    /// The checkpoint state, the lane sets and the set changes this node
+    /// proves to clients that run no node.
+    pub client_proofs: crate::chain::client_proofs::ClientProofs,
     /// The state root opening of the checkpoint block behind each archived
     /// header, by global height: node-local proof material for
     /// `bud_getGlobalHeaderProof`.
@@ -1551,6 +1568,7 @@ impl Blockchain {
             pending_finality_certs: BTreeMap::new(),
             max_pending_certs: 100, // Keep last 100 pending cert batches
             global_headers,
+            client_proofs: crate::chain::client_proofs::ClientProofs::default(),
             global_header_openings,
             app_binding_payment_windows: BTreeMap::new(),
             plugin_registry: DomainPluginRegistry::new(),
@@ -2618,13 +2636,14 @@ impl Blockchain {
     /// deep lock of the state to the canonical source of state recovery.
     fn observe_committed_global_headers(&mut self, block: &Block) {
         self.record_ldf_subject(block);
+        self.record_lane_history(block);
         let added = Self::reconcile_global_header_archive(&mut self.global_headers, &self.state);
         for header in &added {
             // The opening of the block that built the header: the committed
             // state is the state at its end. Recorded only when it reopens to
             // the block's own state root.
             if header.checkpoint_height == block.index {
-                let body = self.state.state_root_body();
+                let body = self.client_proofs.record_view(block.index, &mut self.state);
                 let summary = header.calculate_hash_bytes();
                 let app_binding = &self.state.settlement.app_binding;
                 if header.app_binding_root.is_some()
@@ -2654,6 +2673,8 @@ impl Blockchain {
                             tracing::error!("global header opening not persisted: {e}");
                         }
                     }
+                } else {
+                    self.client_proofs.clear_views();
                 }
             }
             if let Some(metrics) = &self.metrics {
@@ -2661,6 +2682,176 @@ impl Blockchain {
             }
             self.feed_ldf_to_pq_source();
         }
+    }
+
+    /// Keep the lane sets that certify the checkpoint `block` is and, on the
+    /// last checkpoint block of an epoch, the next sets it commits: what a
+    /// client walks the certificates with after the chain moved on.
+    fn record_lane_history(&mut self, block: &Block) {
+        if !crate::chain::finality::is_checkpoint_height_for_chain(block.index, self.chain_id) {
+            return;
+        }
+        let ldf = &self.state.settlement.ldf;
+        for set in [&ldf.lane_a, &ldf.committee] {
+            if !self.client_proofs.record_lane_set(block.index, set) {
+                continue;
+            }
+            if let Some(store) = &self.storage {
+                if let Err(e) = store.save_lane_set(set) {
+                    tracing::error!("lane set not persisted: {e}");
+                }
+            }
+        }
+        let Some(pending) = ldf
+            .pending_sets
+            .as_ref()
+            .filter(|p| p.checkpoint == block.index && block.next_lane_set_root.is_some())
+        else {
+            return;
+        };
+        let rotation = crate::chain::client_proofs::LaneRotation {
+            lane_a_root: pending.lane_a.root(),
+            lane_b_root: pending.committee.root(),
+            seats_root: crate::consensus::ldf::seats_root(&pending.seats),
+        };
+        self.client_proofs.record_rotation(block.index, rotation);
+        if let Some(store) = &self.storage {
+            if let Err(e) = store.save_lane_rotation(block.index, &rotation) {
+                tracing::error!("lane rotation not persisted: {e}");
+            }
+        }
+    }
+
+    /// The lane set with this root, from the state, the sets held for clients
+    /// or the store.
+    fn lane_set_by_root(&self, root: &[u8; 32]) -> Option<crate::consensus::ldf::lanes::LaneSet> {
+        let ldf = &self.state.settlement.ldf;
+        let pending = ldf.pending_deep_lock.as_ref();
+        if let Some(set) = self.client_proofs.lane_set(root) {
+            return Some(set.clone());
+        }
+        [
+            Some(&ldf.lane_a),
+            Some(&ldf.committee),
+            pending.map(|p| &p.lane_a),
+            pending.map(|p| &p.committee),
+            ldf.deep_lock_committee.as_ref(),
+            ldf.pending_sets.as_ref().map(|p| &p.lane_a),
+            ldf.pending_sets.as_ref().map(|p| &p.committee),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|set| set.root() == *root)
+        .cloned()
+        .or_else(|| {
+            self.storage
+                .as_ref()
+                .and_then(|store| store.get_lane_set(root).unwrap_or(None))
+        })
+    }
+
+    /// The rotation the block at `height` committed, with that block. `None`
+    /// when the block commits none or this node does not hold the roots it
+    /// commits to.
+    fn lane_rotation_at(
+        &self,
+        height: u64,
+    ) -> Option<(&Block, crate::chain::client_proofs::LaneRotation)> {
+        let block = usize::try_from(height)
+            .ok()
+            .and_then(|at| self.chain.get(at))
+            .filter(|b| b.index == height)?;
+        let committed = block.next_lane_set_root?;
+        let rotation = self.client_proofs.rotation(height).or_else(|| {
+            self.storage
+                .as_ref()
+                .and_then(|store| store.get_lane_rotation(height).unwrap_or(None))
+        })?;
+        let root = budlum_types::export::next_lane_set_root(
+            &rotation.lane_a_root,
+            &rotation.lane_b_root,
+            &rotation.seats_root,
+        );
+        (root == committed).then_some((block, rotation))
+    }
+
+    /// The checkpoint a client reads this node's state at: `height` when the
+    /// node still holds that checkpoint's state, else the newest held one
+    /// with an LDF certificate.
+    ///
+    /// # Errors
+    ///
+    /// The checkpoint is not held, or none is certified yet.
+    fn client_checkpoint(&self, height: Option<u64>) -> Result<u64, String> {
+        let mut held = self.client_proofs.heights();
+        match height {
+            Some(h) if held.any(|at| at == h) => Ok(h),
+            Some(h) => Err(format!(
+                "the state of checkpoint {h} is not held; ask for a later certified checkpoint"
+            )),
+            None => held
+                .find(|h| {
+                    self.verified_ldf_certificates.contains_key(h)
+                        || self.state.settlement.ldf.certificates.contains_key(h)
+                })
+                .ok_or_else(|| "no checkpoint this node holds is certified yet".to_string()),
+        }
+    }
+
+    /// The root of the state module `tag` at the checkpoint `height` (the
+    /// newest certified one this node holds when `None`), proven against that
+    /// checkpoint's state root (`bud_getModuleProof`).
+    ///
+    /// # Errors
+    ///
+    /// The checkpoint is not held, or the state has no such module.
+    pub fn module_proof(
+        &self,
+        tag: &str,
+        height: Option<u64>,
+    ) -> Result<budlum_types::module_proof::ModuleProof, String> {
+        let height = self.client_checkpoint(height)?;
+        self.client_proofs
+            .module_proof(height, tag)
+            .ok_or_else(|| format!("the state has no module `{tag}`"))
+    }
+
+    /// The proof of a `.bud` name at the checkpoint `height`, or at the tip
+    /// when `None`. The tip is certified by nobody yet: a client that checks
+    /// the proof against a checkpoint it verified names that checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// The checkpoint is not held.
+    pub fn prove_name_at(
+        &self,
+        name: &str,
+        height: Option<u64>,
+    ) -> Result<crate::chain::chain_actor::BnsAnchoredProof, String> {
+        let registry = &self.state.bns_registry;
+        let (proof, block) = match height {
+            None => (
+                registry.prove_name(name, self.state.epoch_index),
+                self.last_block(),
+            ),
+            Some(_) => {
+                let height = self.client_checkpoint(height)?;
+                let block = usize::try_from(height)
+                    .ok()
+                    .and_then(|at| self.chain.get(at))
+                    .ok_or_else(|| format!("block {height} is not held"))?;
+                let proof = self
+                    .client_proofs
+                    .name_proof(height, name, registry)
+                    .ok_or_else(|| format!("the record of {name} at {height} is not held"))?;
+                (proof, block)
+            }
+        };
+        Ok(crate::chain::chain_actor::BnsAnchoredProof {
+            proof,
+            height: block.index,
+            state_root: block.state_root.clone(),
+        })
     }
 
     /// Hand the LDF certificates and the deep lock the state recorded to the
@@ -4535,15 +4726,13 @@ impl Blockchain {
         let message = subject.message(lane);
         let signed = match lane {
             crate::consensus::ldf::sig::Lane::A if !self.prepare_lane_a(height) => return None,
-            crate::consensus::ldf::sig::Lane::A => {
-                self.consensus.lane_sign(
-                    lane,
-                    crate::consensus::ldf::sig::LaneRole::Finality,
-                    self.chain_id,
-                    height,
-                    &message,
-                )
-            }
+            crate::consensus::ldf::sig::Lane::A => self.consensus.lane_sign(
+                lane,
+                crate::consensus::ldf::sig::LaneRole::Finality,
+                self.chain_id,
+                height,
+                &message,
+            ),
             crate::consensus::ldf::sig::Lane::B => self.lane_b_sign(
                 crate::consensus::ldf::sig::LaneRole::Finality,
                 height,
@@ -4793,9 +4982,16 @@ impl Blockchain {
         if let Some(lock) = ldf.deep_lock.as_ref().filter(|l| l.height() == height) {
             return Some(lock.clone());
         }
+        // The next deep lock names this one, so this one was taken before it.
+        let interval = crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id)
+            .deep_lock_interval
+            .max(1);
+        let from = usize::try_from(height.saturating_add(1)).unwrap_or(usize::MAX);
+        let window = usize::try_from(interval.saturating_mul(2)).unwrap_or(usize::MAX);
         self.chain
             .iter()
-            .filter(|b| b.index > height)
+            .skip(from)
+            .take(window)
             .flat_map(|b| b.transactions.iter())
             .find_map(|tx| match &tx.tx_type {
                 TransactionType::Settlement(SettlementTx::DeepLock(lock))
@@ -4840,40 +5036,119 @@ impl Blockchain {
         } else {
             None
         };
-        Ok(crate::light_client::ldf_proof::checkpoint_proof(
+        let mut proof = crate::light_client::ldf_proof::checkpoint_proof(
             &certificate,
-            lane_a,
-            committee,
+            &lane_a,
+            &committee,
             deep_lock.as_ref(),
-        ))
+        );
+        proof.rotation = self.pending_rotation(&certificate.subject).unwrap_or(None);
+        Ok(proof)
     }
 
-    /// The two lane sets that signed `certificate`, among the ones the state
-    /// holds: the current sets, the pending deep lock's and the last deep
-    /// lock's committee.
+    /// The first certified checkpoint above `after` that hands a client the
+    /// next lane sets: the first one certified at or above the next block
+    /// that commits a rotation. `None` when no later one is certified yet. A
+    /// client asks with the highest checkpoint it verified and follows the
+    /// answers until none is left; after that it knows the sets of every
+    /// newer checkpoint (`bud_getLdfRotationProof`).
+    ///
+    /// # Errors
+    ///
+    /// This node does not hold the lane sets of that time.
+    pub fn ldf_rotation_proof(
+        &self,
+        after: u64,
+    ) -> Result<Option<budlum_types::ldf::LdfCheckpointProof>, String> {
+        let params = crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id);
+        let last = self.state.settlement.ldf.final_height;
+        let step = usize::try_from(params.checkpoint_blocks.max(1)).unwrap_or(usize::MAX);
+        let mut epoch = after / params.epoch_blocks().max(1);
+        loop {
+            let Some(commits) =
+                last_checkpoint_of_epoch(&params, epoch).filter(|commits| *commits <= last)
+            else {
+                return Ok(None);
+            };
+            epoch = epoch.saturating_add(1);
+            if commits <= after {
+                continue;
+            }
+            // Certified by this epoch's own checkpoint, or by the first one
+            // certified after it and before the next epoch's.
+            let until = last_checkpoint_of_epoch(&params, epoch).map_or(last, |next| {
+                last.min(next.saturating_sub(params.checkpoint_blocks))
+            });
+            let Some(certificate) = (commits..=until)
+                .step_by(step)
+                .find_map(|height| self.get_ldf_certificate(height))
+            else {
+                continue;
+            };
+            if self.pending_rotation(&certificate.subject)?.is_some() {
+                return self
+                    .ldf_checkpoint_proof(Some(certificate.subject.height))
+                    .map(Some);
+            }
+        }
+    }
+
+    /// The lane sets this chain committed at or below the checkpoint of
+    /// `subject` that `subject` was not certified by yet, opened from its
+    /// block hash. `None` when the sets that certified it are the last ones
+    /// committed.
+    ///
+    /// # Errors
+    ///
+    /// This node does not hold the roots the block commits to.
+    fn pending_rotation(
+        &self,
+        subject: &crate::consensus::ldf::certificate::CheckpointSubject,
+    ) -> Result<Option<budlum_types::ldf::LdfRotationWire>, String> {
+        let params = crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id);
+        let epoch = subject.height / params.epoch_blocks().max(1);
+        let Some(commits) = last_checkpoint_of_epoch(&params, epoch)
+            .filter(|commits| *commits <= subject.height)
+            .or_else(|| last_checkpoint_of_epoch(&params, epoch.checked_sub(1)?))
+        else {
+            return Ok(None);
+        };
+        let index = |height: u64| usize::try_from(height).unwrap_or(usize::MAX);
+        let blocks = self
+            .chain
+            .get(index(commits)..=index(subject.height))
+            .unwrap_or_default();
+        if blocks
+            .first()
+            .is_none_or(|block| block.next_lane_set_root.is_none())
+        {
+            return Ok(None);
+        }
+        let (_, next) = self.lane_rotation_at(commits).ok_or_else(|| {
+            format!("the lane sets block {commits} committed are not held by this node")
+        })?;
+        let roots = subject.lane_set_roots;
+        if next.lane_a_root == roots.lane_a && next.lane_b_root == roots.lane_b {
+            return Ok(None);
+        }
+        Ok(crate::light_client::ldf_proof::rotation_wire(blocks, &next))
+    }
+
+    /// The two lane sets that signed `certificate`, by the roots its subject
+    /// names.
     fn ldf_sets_of(
         &self,
         certificate: &crate::consensus::ldf::certificate::LdfCertificate,
     ) -> Result<
         (
-            &crate::consensus::ldf::lanes::LaneSet,
-            &crate::consensus::ldf::lanes::LaneSet,
+            crate::consensus::ldf::lanes::LaneSet,
+            crate::consensus::ldf::lanes::LaneSet,
         ),
         String,
     > {
-        let ldf = &self.state.settlement.ldf;
         let roots = certificate.subject.lane_set_roots;
-        let mut candidates: Vec<(&crate::consensus::ldf::lanes::LaneSet, _)> =
-            vec![(&ldf.lane_a, &ldf.committee)];
-        if let Some(p) = ldf.pending_deep_lock.as_ref() {
-            candidates.push((&p.lane_a, &p.committee));
-        }
-        if let Some(c) = ldf.deep_lock_committee.as_ref() {
-            candidates.push((&ldf.lane_a, c));
-        }
-        candidates
-            .into_iter()
-            .find(|(a, b)| a.root() == roots.lane_a && b.root() == roots.lane_b)
+        self.lane_set_by_root(&roots.lane_a)
+            .zip(self.lane_set_by_root(&roots.lane_b))
             .ok_or_else(|| {
                 format!(
                     "the lane sets that certified height {} are no longer held; \
@@ -4913,37 +5188,26 @@ impl Blockchain {
         let snapshot = self
             .validator_snapshot_for_epoch(bls_cert.epoch)
             .ok_or_else(|| format!("no validator snapshot for epoch {}", bls_cert.epoch))?;
-        let bls = bls_quorum_from(&bls_cert, &snapshot, lane_a)?;
-        let ldf = &self.state.settlement.ldf;
-        let block = self.chain.iter().find(|b| b.index == height);
-        let rotation = block.and_then(|b| {
-            let root = b.next_lane_set_root?;
-            let (next_a, next_b, seats) = match ldf.pending_sets.as_ref() {
-                Some(p) if p.commitments().1 == root => (&p.lane_a, &p.committee, &p.seats),
-                _ => {
-                    let (_, current) = crate::consensus::ldf::set_commitments(
-                        &ldf.lane_a,
-                        &ldf.committee,
-                        &ldf.committee_seats,
-                    );
-                    if current != root {
-                        return None;
-                    }
-                    (&ldf.lane_a, &ldf.committee, &ldf.committee_seats)
-                }
-            };
+        let bls = bls_quorum_from(&bls_cert, &snapshot, &lane_a)?;
+        let rotation = self.lane_rotation_at(height).and_then(|(block, next)| {
             Some(ExportRotation {
-                header_fields: b.hash_preimage_fields().into_iter().map(HexBytes).collect(),
-                next_lane_a: export_lane_a(next_a),
-                next_lane_b: crate::light_client::ldf_proof::lane_set_wire(next_b),
-                seats_root: crate::consensus::ldf::seats_root(seats),
+                header_fields: block
+                    .hash_preimage_fields()
+                    .into_iter()
+                    .map(HexBytes)
+                    .collect(),
+                next_lane_a: export_lane_a(&self.lane_set_by_root(&next.lane_a_root)?),
+                next_lane_b: crate::light_client::ldf_proof::lane_set_wire(
+                    &self.lane_set_by_root(&next.lane_b_root)?,
+                ),
+                seats_root: next.seats_root,
             })
         });
         Ok(export_proof(
             profile,
             &certificate,
-            lane_a,
-            committee,
+            &lane_a,
+            &committee,
             bls,
             rotation,
         ))
@@ -4961,26 +5225,46 @@ impl Blockchain {
             (Some(lock), Some(committee)) => {
                 let mut trust = crate::light_client::ldf_proof::trust_at(
                     self.chain_id,
-                    params.finality_policy_id,
-                    params.deep_lock_interval,
+                    &params,
                     lock.height(),
                     &ldf.lane_a,
                     committee,
                     Some(lock.digest()),
                 );
-                trust.lane_a_root = lock.certificate.subject.lane_set_roots.lane_a;
+                let subject = &lock.certificate.subject;
+                trust.lane_a_root = subject.lane_set_roots.lane_a;
+                trust.next_sets = self
+                    .pending_rotation(subject)
+                    .unwrap_or(None)
+                    .map(|rotation| budlum_types::ldf::EpochSets {
+                        checkpoint: subject.height,
+                        lane_a_root: rotation.next_lane_a_root,
+                        lane_b_root: rotation.next_lane_b_root,
+                    });
                 trust
             }
-            _ => crate::light_client::ldf_proof::trust_at(
-                self.chain_id,
-                params.finality_policy_id,
-                params.deep_lock_interval,
-                0,
-                &ldf.lane_a,
-                &ldf.committee,
-                None,
-            ),
+            _ => self.genesis_ldf_trust(),
         }
+    }
+
+    /// The trust of a client that starts from genesis: the lane sets the
+    /// genesis block's state holds. The current sets stand in for them while
+    /// this node does not hold the genesis sets.
+    fn genesis_ldf_trust(&self) -> budlum_types::ldf::LdfTrust {
+        let ldf = &self.state.settlement.ldf;
+        let params = crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id);
+        // The first certified checkpoint of the first epoch is signed by the
+        // genesis sets: the lanes rotate at the first block of a later epoch
+        // at the earliest.
+        let step = usize::try_from(params.checkpoint_blocks.max(1)).unwrap_or(usize::MAX);
+        let genesis = (params.checkpoint_blocks..params.epoch_blocks())
+            .step_by(step)
+            .find_map(|height| self.get_ldf_certificate(height))
+            .and_then(|first| self.ldf_sets_of(&first).ok());
+        let (lane_a, committee) = genesis
+            .as_ref()
+            .map_or((&ldf.lane_a, &ldf.committee), |(a, b)| (a, b));
+        crate::light_client::ldf_proof::trust_at(self.chain_id, &params, 0, lane_a, committee, None)
     }
 
     /// The deep lock record of the pending deep lock checkpoint, once this
@@ -12714,6 +12998,7 @@ impl Clone for Blockchain {
             pending_finality_certs: self.pending_finality_certs.clone(),
             max_pending_certs: self.max_pending_certs,
             global_headers: self.global_headers.clone(),
+            client_proofs: self.client_proofs.clone(),
             global_header_openings: self.global_header_openings.clone(),
             app_binding_payment_windows: self.app_binding_payment_windows.clone(),
             plugin_registry: DomainPluginRegistry::new(),

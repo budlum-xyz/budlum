@@ -3593,6 +3593,33 @@ impl BudlumApiServer for RpcServer {
             .map_err(|e| ErrorObjectOwned::owned(-32603, e.to_string(), None::<()>))
     }
 
+    async fn get_ldf_rotation_proof(
+        &self,
+        after: u64,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let proof = self
+            .chain
+            .get_ldf_rotation_proof(after)
+            .await
+            .map_err(|e| ErrorObjectOwned::owned(-32004, e, None::<()>))?;
+        serde_json::to_value(proof)
+            .map_err(|e| ErrorObjectOwned::owned(-32603, e.to_string(), None::<()>))
+    }
+
+    async fn get_module_proof(
+        &self,
+        tag: String,
+        height: Option<u64>,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let proof = self
+            .chain
+            .get_module_proof(tag, height)
+            .await
+            .map_err(|e| ErrorObjectOwned::owned(-32004, e, None::<()>))?;
+        serde_json::to_value(proof)
+            .map_err(|e| ErrorObjectOwned::owned(-32603, e.to_string(), None::<()>))
+    }
+
     async fn get_ldf_export_proof(
         &self,
         height: u64,
@@ -6074,13 +6101,18 @@ impl BudlumApiServer for RpcServer {
         }))
     }
 
-    async fn bns_proof(&self, name: String) -> Result<serde_json::Value, ErrorObjectOwned> {
-        self.bns_get_proof(name).await
+    async fn bns_proof(
+        &self,
+        name: String,
+        height: Option<u64>,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.bns_get_proof(name, height).await
     }
 
     async fn bns_get_app_bundle(
         &self,
         name: String,
+        height: Option<u64>,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
         use crate::bud::app_bundle::{AppBundle, AppIsolationPolicy, APP_BUNDLE_VERSION};
         let refuse = |msg: String| ErrorObjectOwned::owned(-32602, msg, None::<()>);
@@ -6091,11 +6123,9 @@ impl BudlumApiServer for RpcServer {
         }
         let anchored = self
             .chain
-            .bns_prove_name_at_tip(name.clone())
+            .bns_prove_name_at(name.clone(), height)
             .await
-            .ok_or_else(|| {
-                ErrorObjectOwned::owned(-32000, "Failed to query BNS state proof", None::<()>)
-            })?;
+            .map_err(|e| ErrorObjectOwned::owned(-32004, e, None::<()>))?;
         let entry = anchored
             .proof
             .entry
@@ -6149,7 +6179,11 @@ impl BudlumApiServer for RpcServer {
         self.bns_reverse_resolve(address).await
     }
 
-    async fn bns_get_proof(&self, name: String) -> Result<serde_json::Value, ErrorObjectOwned> {
+    async fn bns_get_proof(
+        &self,
+        name: String,
+        height: Option<u64>,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
         if !crate::bns::BnsRegistry::is_valid_name(&name) {
             return Err(ErrorObjectOwned::owned(
                 -32602,
@@ -6159,11 +6193,9 @@ impl BudlumApiServer for RpcServer {
         }
         let anchored = self
             .chain
-            .bns_prove_name_at_tip(name)
+            .bns_prove_name_at(name, height)
             .await
-            .ok_or_else(|| {
-                ErrorObjectOwned::owned(-32000, "Failed to query BNS state proof", None::<()>)
-            })?;
+            .map_err(|e| ErrorObjectOwned::owned(-32004, e, None::<()>))?;
         let proof = anchored.proof;
         let extras_json = |e: &crate::bns::types::BnsBranchExtras| -> serde_json::Value {
             serde_json::json!({
@@ -6201,9 +6233,9 @@ impl BudlumApiServer for RpcServer {
             "meta_digest": format!("0x{}", hex::encode(proof.meta_digest)),
             "names_count": proof.names_count,
             "epoch": proof.epoch,
-            // The block the registry was read at. A client checks the header
-            // at `height` and takes the registry root from a source it
-            // trusts for that header; it never takes `bns_root` from here.
+            // The block the registry was read at. A client takes the
+            // registry root at `height` from a checkpoint it verified and
+            // that checkpoint's module proof, never from `bns_root` here.
             "height": anchored.height,
             "state_root": anchored.state_root,
             "entry": proof.entry.as_ref().map(branch_json),

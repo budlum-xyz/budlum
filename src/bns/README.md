@@ -105,7 +105,8 @@
     slot or in another name's leaf. `verify_state_proof` checks both.
     `bud_bnsProof` (alias `bud_bnsGetProof`) returns the record, the path,
     `state_root` and `height`, and `absence {siblings, occupant}` for a name
-    the registry does not hold. `budlum-wallet-core` has `verify_bns_proof`,
+    the registry does not hold. It answers at the tip, or at one of the
+    newest certified checkpoints when the call names its height. `budlum-wallet-core` has `verify_bns_proof`,
     which reads that answer, checks it against a header the host trusts
     (`BnsHeaderBook`) and returns the record or the absence. It is exported
     with wasm-bindgen (`BrowserHeaderBook`, `verify_bns_proof`) and through
@@ -210,28 +211,25 @@
   - `bud_bnsResolveContent` returns `bytes: null` with a `view_error` on a
     node that holds no symbols of the object: the RPC node has no symbol
     transport of its own. The reference in `content` is always answered.
-  - `bns_v1` enters the block `state_root` through one flat hash with the
-    other registries, so the registry root cannot be opened from a header
-    alone. A light client needs the registry root of a height from a source
-    it trusts for that header. `bud_bnsProof` returns `state_root` and
-    `height` so the answer names its header; it does not make the root
-    derivable.
   - The `uniffi_bindings` module is plain Rust: the crate has no UniFFI
     dependency and no `.udl`, so Kotlin and Swift code is not generated yet.
     `bindings_are_wired` stays false for that reason. The wasm-bindgen
     export is real.
   - The gateway binary reads verified header roots and epochs from the
-    `[[checkpoints]]` of its configuration and from an optional
-    `checkpoints_file` it re-reads when the file changes. It judges expiry
-    against that epoch, never against the epoch a node answer carries. A
-    height with no checkpoint is unknown and answers 502. The binary does
-    not follow headers itself: another process has to keep the file
-    current. Its content source is the network (`[bud]`, by default
-    decoding each object from its holders' symbols, with the paid decode
-    as the fallback) or a local directory for rehearsals; its content
-    cache is in memory and under `cache_dir`. Cache misses have their own per-client limit
-    (`fill_per_minute`), and the process logs its counters once a minute. `serve`
-    and `tls` live in the binary, not in `src/web_gateway/`.
+    `[[checkpoints]]` of its configuration and from a `checkpoints_file` it
+    re-reads when the file changes. It asks every name at the newest of these
+    heights and judges expiry against that epoch, never against the epoch a
+    node answer carries. Without a checkpoint every name answers 502. The
+    binary does not follow headers itself: `budlum-light follow` keeps the
+    file current. It walks from the published genesis file through the
+    chain's finality and takes the registry root of a checkpoint only when it
+    opens the state root both lanes certified (`docs/LIGHT_CLIENT.md`). The
+    gateway's content source is the network (`[bud]`, by default decoding
+    each object from its holders' symbols, with the paid decode as the
+    fallback) or a local directory for rehearsals; its content cache is in
+    memory and under `cache_dir`. Cache misses have their own per-client
+    limit (`fill_per_minute`), and the process logs its counters once a
+    minute. `serve` and `tls` live in the binary, not in `src/web_gateway/`.
 
 ### Proof hardening (cryptographic invariants)
 

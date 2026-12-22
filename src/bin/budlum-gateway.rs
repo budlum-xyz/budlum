@@ -421,10 +421,10 @@ fn verified_bundle_digest(
 const APP_BUNDLE_HEADER: &str = "x-bud-app-bundle";
 
 impl NameProver for RpcProver {
-    fn proof_for(&self, name: &str) -> Result<NameProof, String> {
+    fn proof_for(&self, name: &str, height: u64) -> Result<NameProof, String> {
         // The verifier is synchronous and the client is not: `call` drives
         // the request to completion on this worker.
-        let answer = self.call("bud_bnsGetProof", serde_json::json!([name]))?;
+        let answer = self.call("bud_bnsGetProof", serde_json::json!([name, height]))?;
         let parsed = decode_proof_result(&answer)?;
         if parsed.proof.name != name {
             return Err(format!(
@@ -662,6 +662,15 @@ impl FollowedCheckpoints {
     /// heights it used to name are unknown again, which is a 502 and never a
     /// stale root.
     fn at(&self, height: u64) -> Option<([u8; 32], u64)> {
+        self.table().get(&height).copied()
+    }
+
+    /// The newest height of the file, re-read the same way.
+    fn latest(&self) -> Option<u64> {
+        self.table().keys().next_back().copied()
+    }
+
+    fn table(&self) -> RootTable {
         let modified = std::fs::metadata(&self.path)
             .and_then(|meta| meta.modified())
             .ok();
@@ -672,7 +681,7 @@ impl FollowedCheckpoints {
         if modified.is_none() {
             // No file: nothing is followed, and nothing read earlier is kept.
             *seen = (None, RootTable::new());
-            return None;
+            return RootTable::new();
         }
         if seen.0 != modified {
             let table = std::fs::read_to_string(&self.path)
@@ -691,7 +700,7 @@ impl FollowedCheckpoints {
                 }
             };
         }
-        seen.1.get(&height).copied()
+        seen.1.clone()
     }
 }
 
@@ -712,6 +721,12 @@ impl StateRoots for PinnedHeaderRoots {
 
     fn verified_epoch(&self, height: u64) -> Option<u64> {
         self.at(height).map(|(_, epoch)| epoch)
+    }
+
+    fn latest_height(&self) -> Option<u64> {
+        let pinned = self.pinned.keys().next_back().copied();
+        let followed = self.followed.as_ref().and_then(FollowedCheckpoints::latest);
+        pinned.max(followed)
     }
 }
 
@@ -1468,6 +1483,21 @@ impl hyper::body::Body for BoxBody {
     }
 }
 
+/// The slowest a client may read a streamed answer, in bytes a second.
+const MIN_STREAM_RATE: u64 = 64 * 1024;
+
+impl BoxBody {
+    /// The seconds a streamed answer gets on top of the lifetime of every
+    /// connection. An object view can be far longer than what a client reads
+    /// in that lifetime; a client slower than [`MIN_STREAM_RATE`] is cut.
+    const fn stream_seconds(&self) -> u64 {
+        match self {
+            Self::Whole(_) => 0,
+            Self::Stream { len, .. } => len.div_ceil(MIN_STREAM_RATE),
+        }
+    }
+}
+
 /// The writer a streamed answer is written to from a blocking thread: each
 /// write goes to the response body, and a client that left ends it.
 struct ChannelWriter {
@@ -1542,6 +1572,7 @@ fn error_response(error: &GatewayError) -> Response<BoxBody> {
         GatewayError::NoSuchSubdomain(_) => "no such subdomain",
         GatewayError::ProofFailed(_) => "the proof did not verify",
         GatewayError::UnknownHeight(_) => "no verified header at that height",
+        GatewayError::NoVerifiedHeight => "no verified header yet",
         GatewayError::NoProverAnswered => "no proof source answered",
         GatewayError::ProversDisagree => "the proof sources disagree",
         GatewayError::Site(RouteErrorKind::Malformed) => "malformed path",
@@ -2069,7 +2100,10 @@ fn resolve_name(
     let bundle = if target.sub.is_none() {
         state.provers.iter().find_map(|prover| {
             let answer = prover
-                .call("bud_bnsGetAppBundle", serde_json::json!([name]))
+                .call(
+                    "bud_bnsGetAppBundle",
+                    serde_json::json!([name, proved.height]),
+                )
                 .ok()?;
             verified_bundle_digest(&answer, name, &content, state.roots.as_ref())
         })
@@ -2225,8 +2259,14 @@ async fn main() -> Result<(), String> {
     tracing::info!(%listen, suffix = %state.suffix, "budlum gateway listening on plain HTTP; a terminator puts TLS in front");
     tracing::info!(
         cache_dir = %state.config.cache_dir.display(),
-        "the content cache is held in memory; nothing is written under cache_dir yet"
+        "bodies read from the network are kept under cache_dir"
     );
+    if state.roots.latest_height().is_none() {
+        tracing::warn!(
+            "no verified header yet: every name answers 502 until the checkpoint file has one \
+             (`budlum-light follow` writes it)"
+        );
+    }
     let counted = Arc::clone(&state);
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_mins(1));
@@ -2252,9 +2292,19 @@ async fn main() -> Result<(), String> {
         tokio::spawn(async move {
             let _permit = permit;
             let io = TokioIo::new(stream);
+            // Keep-alive is off, so one connection carries one answer.
+            let extra = Arc::new(AtomicU64::new(0));
+            let granted = Arc::clone(&extra);
             let service = service_fn(move |request| {
                 let state = Arc::clone(&state);
-                async move { handle(request, state, peer).await }
+                let granted = Arc::clone(&granted);
+                async move {
+                    let answered = handle(request, state, peer).await;
+                    if let Ok(response) = &answered {
+                        granted.store(response.body().stream_seconds(), Ordering::Relaxed);
+                    }
+                    answered
+                }
             });
             let mut builder = hyper::server::conn::http1::Builder::new();
             builder
@@ -2262,8 +2312,14 @@ async fn main() -> Result<(), String> {
                 .header_read_timeout(http_support::HEADER_TIMEOUT)
                 .max_buf_size(http_support::MAX_HEADER_BYTES)
                 .keep_alive(false);
-            let connection = builder.serve_connection(io, service);
-            match tokio::time::timeout(http_support::CONNECTION_LIFETIME, connection).await {
+            let mut connection = std::pin::pin!(builder.serve_connection(io, service));
+            let lifetime = http_support::CONNECTION_LIFETIME;
+            let mut ended = tokio::time::timeout(lifetime, connection.as_mut()).await;
+            let extra = std::time::Duration::from_secs(extra.load(Ordering::Relaxed));
+            if ended.is_err() && !extra.is_zero() {
+                ended = tokio::time::timeout(extra, connection).await;
+            }
+            match ended {
                 Ok(Err(e)) => tracing::debug!(error = %e, "connection ended"),
                 Err(_) => tracing::debug!(%peer, "connection timed out"),
                 Ok(Ok(())) => {}
@@ -2430,6 +2486,7 @@ mod tests {
         assert_eq!(roots.verified_state_root(1_000_000), None);
         assert_eq!(roots.verified_epoch(0), None);
         assert_eq!(roots.verified_epoch(1_000_000), None);
+        assert_eq!(roots.latest_height(), None);
     }
 
     #[test]
@@ -2450,7 +2507,7 @@ mod tests {
         budlum_core::crypto::tls::install_default_provider();
         let prover = RpcProver::new("http://127.0.0.1:1".into()).unwrap();
         assert!(
-            prover.proof_for("ayaz.bud").is_err(),
+            prover.proof_for("ayaz.bud", 5).is_err(),
             "a failed RPC is an ordinary refused proof, not a runtime panic"
         );
     }
@@ -2638,6 +2695,7 @@ mod tests {
         // No file yet: only the pinned height is known.
         assert_eq!(roots.verified_epoch(7), Some(100));
         assert_eq!(roots.verified_state_root(9), None);
+        assert_eq!(roots.latest_height(), Some(7));
 
         let entry = |height: u64, byte: &str, epoch: u64| {
             format!(
@@ -2648,6 +2706,7 @@ mod tests {
         write(&entry(9, "cd", 120), 1);
         assert_eq!(roots.verified_state_root(9), Some([0xcd; 32]));
         assert_eq!(roots.verified_epoch(9), Some(120));
+        assert_eq!(roots.latest_height(), Some(9));
 
         // The file cannot move a height the operator pinned.
         write(&(entry(7, "ee", 1) + &entry(11, "ef", 130)), 2);
@@ -2659,6 +2718,20 @@ mod tests {
         write("this is not a checkpoint file", 3);
         assert_eq!(roots.verified_state_root(11), None);
         assert_eq!(roots.verified_state_root(7), Some([0xab; 32]));
+    }
+
+    /// A streamed object view longer than the connection lifetime gets the time
+    /// its length needs; every other answer keeps the common lifetime.
+    #[test]
+    fn a_streamed_answer_gets_the_time_its_length_needs() {
+        let stream = |len| {
+            let (_, rx) = tokio::sync::mpsc::channel(1);
+            BoxBody::Stream { rx, len }
+        };
+        assert_eq!(BoxBody::from(Bytes::from("page")).stream_seconds(), 0);
+        assert_eq!(stream(0).stream_seconds(), 0);
+        assert_eq!(stream(1).stream_seconds(), 1);
+        assert_eq!(stream(1 << 30).stream_seconds(), 16_384);
     }
 
     #[test]
@@ -3679,6 +3752,9 @@ mod tests {
             }
             fn verified_epoch(&self, height: u64) -> Option<u64> {
                 (height == 7).then_some(self.1)
+            }
+            fn latest_height(&self) -> Option<u64> {
+                Some(7)
             }
         }
 

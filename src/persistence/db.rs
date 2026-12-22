@@ -1019,6 +1019,7 @@ impl Storage {
         block.strip_body();
         batch.insert(block.hash.as_bytes(), encode(&block)?);
         batch.remove(format!("LDF_CERT:{height}").as_bytes());
+        batch.remove(format!("LANE_ROTATION:{height}").as_bytes());
         batch.remove(format!("WITNESS_PRUNED:{height}").as_bytes());
         Ok(())
     }
@@ -1056,6 +1057,7 @@ impl Storage {
         batch.remove(format!("STATE_ROOT:{height}").as_bytes());
         batch.remove(format!("FINALITY_CERT:{height}").as_bytes());
         batch.remove(format!("LDF_CERT:{height}").as_bytes());
+        batch.remove(format!("LANE_ROTATION:{height}").as_bytes());
         batch.remove(format!("WITNESS_PRUNED:{height}").as_bytes());
         Ok(())
     }
@@ -1128,6 +1130,79 @@ impl Storage {
         self.db.flush()?;
         Ok(())
     }
+    /// Persist a lane set under its root: what the certificates it signed
+    /// are checked against by a client that comes later. A set already held is
+    /// not written again.
+    ///
+    /// # Errors
+    ///
+    /// The set does not encode, or the database error.
+    pub fn save_lane_set(
+        &self,
+        set: &crate::consensus::ldf::lanes::LaneSet,
+    ) -> std::io::Result<()> {
+        let key = format!("LANE_SET:{}", hex::encode(set.root()));
+        if !self.db.contains_key(key.as_bytes())? {
+            self.db.insert(key.as_bytes(), encode(set)?)?;
+        }
+        Ok(())
+    }
+
+    /// The stored lane set with this root, if any.
+    ///
+    /// # Errors
+    ///
+    /// A row that does not decode or is another set.
+    pub fn get_lane_set(
+        &self,
+        root: &[u8; 32],
+    ) -> std::io::Result<Option<crate::consensus::ldf::lanes::LaneSet>> {
+        let key = format!("LANE_SET:{}", hex::encode(root));
+        let Some(row) = self.db.get(key.as_bytes())? else {
+            return Ok(None);
+        };
+        let set: crate::consensus::ldf::lanes::LaneSet = decode(&row)?;
+        if set.root() != *root {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "stored lane set has another root",
+            ));
+        }
+        Ok(Some(set))
+    }
+
+    /// Persist the next lane sets the checkpoint block at `height` committed.
+    ///
+    /// # Errors
+    ///
+    /// The database error.
+    pub fn save_lane_rotation(
+        &self,
+        height: u64,
+        rotation: &crate::chain::client_proofs::LaneRotation,
+    ) -> std::io::Result<()> {
+        let key = format!("LANE_ROTATION:{height}");
+        self.db.insert(key.as_bytes(), encode(rotation)?)?;
+        Ok(())
+    }
+
+    /// The stored rotation of the checkpoint block at `height`, if any. The
+    /// caller checks it against the root the block commits.
+    ///
+    /// # Errors
+    ///
+    /// A row that does not decode.
+    pub fn get_lane_rotation(
+        &self,
+        height: u64,
+    ) -> std::io::Result<Option<crate::chain::client_proofs::LaneRotation>> {
+        let key = format!("LANE_ROTATION:{height}");
+        self.db
+            .get(key.as_bytes())?
+            .map(|row| decode(&row))
+            .transpose()
+    }
+
     /// Persist the validator set for `epoch`.
     ///
     /// `Blockchain::validator_snapshots` keeps the last 100 epochs in memory

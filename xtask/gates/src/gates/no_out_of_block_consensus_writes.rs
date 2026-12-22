@@ -84,7 +84,11 @@ const CALLS: &[(&str, Class)] = &[
     // Light-client proofs and the trust root they start from: `&self`.
     ("ldf_checkpoint_proof", Read),
     ("ldf_export_proof", Read),
+    ("ldf_rotation_proof", Read),
     ("ldf_trust", Read),
+    // State module roots and name proofs at a certified checkpoint: `&self`.
+    ("module_proof", Read),
+    ("prove_name_at", Read),
     // The lock and bridge pools: a received lock or equivocation, this
     // node's own lock and the heights it signed, and its deep-lock bridge
     // signature. Each waits in a node-local pool; a block carries it into the
@@ -120,7 +124,6 @@ const CALLS: &[(&str, Class)] = &[
     ("handle_ldf_attestation", NodeLocal),
     ("vote_is_from_registered_validator", Read),
     ("import_ldf_certificate", NodeLocal),
-    ("last_block", Read),
     ("produce_block", BlockPath),
     ("produce_lane_b_attestation", NodeLocal),
     // Reduces blocks past the retention to their headers in this node's
