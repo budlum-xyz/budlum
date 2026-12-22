@@ -26,7 +26,7 @@
 #![no_main]
 
 use budlum_budl::params::ParamsTestFast;
-use budlum_budl::wots::{epoch_secret_chains, sign_chains, verify_chains, vk_of_chains};
+use budlum_budl::wots::{epoch_secret_chains, sign_chains, verify_chains, vk_of_chains, Tweak};
 use budlum_budl::Sha3_256Hash;
 use libfuzzer_sys::fuzz_target;
 
@@ -42,12 +42,18 @@ fuzz_target!(|data: &[u8]| {
     let mut msg = [0u8; 32];
     msg.copy_from_slice(&data[33..65]);
 
+    let mut param = [0u8; 16];
+    param.copy_from_slice(&seed[..16]);
+    let tweak = Tweak {
+        param,
+        position: u64::from(selector),
+    };
     let secret = epoch_secret_chains::<Sha3_256Hash, ParamsTestFast>(&seed);
-    let vk = vk_of_chains::<Sha3_256Hash, ParamsTestFast>(&secret);
-    let mut sig = sign_chains::<Sha3_256Hash, ParamsTestFast>(&secret, &msg);
+    let vk = vk_of_chains::<Sha3_256Hash, ParamsTestFast>(&tweak, &secret);
+    let mut sig = sign_chains::<Sha3_256Hash, ParamsTestFast>(&tweak, &secret, &msg);
 
     // Property 1: honesty canary, checked BEFORE any mutation applies.
-    let rebuilt = verify_chains::<Sha3_256Hash, ParamsTestFast>(&sig, &msg);
+    let rebuilt = verify_chains::<Sha3_256Hash, ParamsTestFast>(&tweak, &sig, &msg);
     assert_eq!(rebuilt, vk, "honest BUDL signature must always verify");
 
     // Property 2: apply fuzz-driven bit damage across the revealed segments
@@ -65,5 +71,5 @@ fuzz_target!(|data: &[u8]| {
             break; // ~2KB of sparse damage per case is plenty for this walk
         }
     }
-    let _ = verify_chains::<Sha3_256Hash, ParamsTestFast>(&sig, &msg);
+    let _ = verify_chains::<Sha3_256Hash, ParamsTestFast>(&tweak, &sig, &msg);
 });

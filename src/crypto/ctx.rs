@@ -41,7 +41,9 @@ const HANDOFF_V1: &[u8] = b"BDLM/HANDOFF/V1";
 const ANCHOR_V2: &[u8] = b"BDLM/ANCHOR/V2";
 /// This constant is exposed for the `pq_measure` example, which prints the size table.
 ///
-/// Retired with the Root Seal. Kept for the frozen table indices.
+/// Retired with the Root Seal and removed in the new genesis
+/// ([`REMOVED`]). Kept for the frozen table indices; [`is_registered`]
+/// refuses it.
 pub const SEAL_V1: &[u8] = b"BDLM/SEAL/V1";
 /// Retired with the cold committee. Kept for the frozen table indices.
 const COLD_V1: &[u8] = b"BDLM/COLD/V1";
@@ -62,9 +64,11 @@ pub const POLLEN_V2: &[u8] = b"BDLM/POLLEN/V2";
 pub const IDENTITY_V2: &[u8] = b"BDLM/IDENTITY/V2";
 /// Peer identity.
 const PEER_V1: &[u8] = b"BDLM/PEER/V1";
-/// Retired with the composite recovery key; the account policy root key signs
-/// under [`AUTH_POLICY_V1`]. Kept for the frozen table indices.
-const RECOVERY_V1: &[u8] = b"BDLM/RECOVERY/V1";
+/// The recovery lock: the commitment and the reveal that replace a policy
+/// whose every live leg is gone (`RecoveryCommit`, `RecoveryReveal`). The
+/// frozen table already held this string for the retired composite recovery
+/// key; the slot is reused, so the table indices do not move.
+pub const RECOVERY_V1: &[u8] = b"BDLM/RECOVERY/V1";
 /// HCLE commitment record.
 /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
 pub const HCLE_V1: &[u8] = b"BDLM/HCLE/V1";
@@ -123,18 +127,35 @@ pub const IDENTITY_ADDR_LINK_V1: &[u8] = b"BDLM/IDENTITY_ADDR_LINK/V1";
 /// A payer's policy signature over a pre-authorized offline spend voucher
 /// (`unification::payment_router::SignedOfflineVoucher`).
 pub const OFFLINE_VOUCHER_V1: &[u8] = b"BDLM/OFFLINE_VOUCHER/V1";
-/// A transaction signed under the sender's account policy (`TxV9`): Ed25519,
-/// ML-DSA-87 and a device BUDL key, all three.
-pub const TX_V9: &[u8] = b"BDLM/TX/V9";
-/// A root-key (SLH-DSA-SHAKE-256s) signature over an account policy change.
-pub const AUTH_POLICY_V1: &[u8] = b"BDLM/AUTH_POLICY/V1";
+/// A transaction signed under the sender's account policy (`TxV10`):
+/// Ed25519, ML-DSA-87 and a device BUDL-2 key, every leg that is not
+/// disabled. `BDLM/TX/V9` is removed in the new genesis.
+pub const TX_V10: &[u8] = b"BDLM/TX/V10";
+/// A root or policy signature over an account policy change, a session key
+/// or a device handover. `BDLM/AUTH_POLICY/V1` is removed in the new
+/// genesis.
+pub const AUTH_POLICY_V2: &[u8] = b"BDLM/AUTH_POLICY/V2";
+/// LDF lane signature, role 0: the A seal and the B lock over a header.
+pub const LDF_SEAL_V2: &[u8] = b"BDLM/LDF/SEAL/V2";
+/// LDF lane signature, role 1: a checkpoint and the deep-lock bridge.
+pub const LDF_ATTEST_V2: &[u8] = b"BDLM/LDF/ATTEST/V2";
+/// LDF lane signature, role 1: the liveness beacon.
+pub const LDF_ALIVE_V1: &[u8] = b"BDLM/LDF/ALIVE/V1";
+/// The stamp statement tag (`Claim::Leg`). A stamp is a statement, not a
+/// signature; the tag is registered so it can never be reused as a context.
+pub const AGG_LEG_V1: &[u8] = b"BDLM/AGG/LEG/V1";
+
+/// Contexts removed in the new genesis. Never registered again: a signature
+/// made under one of them does not verify anywhere.
+pub const REMOVED: &[&[u8]] = &[b"BDLM/TX/V9", b"BDLM/AUTH_POLICY/V1", SEAL_V1];
 
 /// The only contexts ML-DSA-87 signs under. It is never a signature on its
 /// own: it is one part of an AND signature, either of an account policy
 /// ([`ACCOUNT_POLICY`]) or of a proof-of-authority domain's authority pair
 /// with Ed25519 ([`POA_V2`]).
-pub const ML_DSA_87_AND_ROLES: [&[u8]; 9] = [
-    TX_V9,
+pub const ML_DSA_87_AND_ROLES: [&[u8]; 10] = [
+    TX_V10,
+    AUTH_POLICY_V2,
     KEY_BINDING_V1,
     UEL_TX_V1,
     ADOPT_FOREIGN_V1,
@@ -153,8 +174,9 @@ pub const ML_DSA_87_AND_ROLES: [&[u8]; 9] = [
 /// a DID recovery, an offline spend voucher, a Data Market purchase). The
 /// context is bound into every domain's signature, so a signature under one
 /// is never a signature under another.
-pub const ACCOUNT_POLICY: [&[u8]; 8] = [
-    TX_V9,
+pub const ACCOUNT_POLICY: [&[u8]; 9] = [
+    TX_V10,
+    AUTH_POLICY_V2,
     KEY_BINDING_V1,
     UEL_TX_V1,
     ADOPT_FOREIGN_V1,
@@ -209,14 +231,18 @@ pub const EXTRAS: &[&[u8]] = &[
     AGG_SEGMENT_V1,
     IDENTITY_ADDR_LINK_V1,
     OFFLINE_VOUCHER_V1,
-    TX_V9,
-    AUTH_POLICY_V1,
+    TX_V10,
+    AUTH_POLICY_V2,
+    LDF_SEAL_V2,
+    LDF_ATTEST_V2,
+    LDF_ALIVE_V1,
+    AGG_LEG_V1,
 ];
 
 /// Whether `ctx` is a registered context string.
 #[must_use]
 pub fn is_registered(ctx: &[u8]) -> bool {
-    TABLE.contains(&ctx) || EXTRAS.contains(&ctx)
+    !REMOVED.contains(&ctx) && (TABLE.contains(&ctx) || EXTRAS.contains(&ctx))
 }
 
 #[cfg(test)]
@@ -254,7 +280,35 @@ mod tests {
     fn ctx_is_registered_accepts_only_the_registry() {
         assert!(is_registered(TX_V5));
         assert!(!is_registered(b""));
-        assert!(is_registered(TX_V9));
-        assert!(!is_registered(b"BDLM/TX/V10"));
+        assert!(is_registered(TX_V10));
+        assert!(is_registered(AUTH_POLICY_V2));
+        assert!(is_registered(RECOVERY_V1));
+        assert!(!is_registered(b"BDLM/TX/V11"));
+    }
+
+    #[test]
+    fn removed_contexts_never_register() {
+        for ctx in REMOVED {
+            assert!(!is_registered(ctx), "{}", String::from_utf8_lossy(ctx));
+            assert!(!EXTRAS.contains(ctx));
+        }
+        assert!(!is_registered(b"BDLM/TX/V9"));
+        assert!(!is_registered(b"BDLM/AUTH_POLICY/V1"));
+        assert!(!is_registered(SEAL_V1));
+    }
+
+    #[test]
+    fn directive_contexts_are_registered() {
+        for ctx in [
+            &b"BDLM/TX/V10"[..],
+            b"BDLM/AUTH_POLICY/V2",
+            b"BDLM/RECOVERY/V1",
+            b"BDLM/LDF/SEAL/V2",
+            b"BDLM/LDF/ATTEST/V2",
+            b"BDLM/LDF/ALIVE/V1",
+            b"BDLM/AGG/LEG/V1",
+        ] {
+            assert!(is_registered(ctx), "{}", String::from_utf8_lossy(ctx));
+        }
     }
 }

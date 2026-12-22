@@ -221,16 +221,16 @@ fn timings_table(out: &mut String) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     let keys = policy.keys().clone();
     let policy_sig = policy
-        .sign(ctx::TX_V9, message, 0, &rnd)
+        .sign(ctx::TX_V10, message, 0, &rnd)
         .map_err(|e| e.to_string())?;
     let mut leaf = 1u32;
     timing_row(out, "account policy sign (device row)", 50, || {
-        let _ = policy.sign(ctx::TX_V9, message, leaf, &rnd);
+        let _ = policy.sign(ctx::TX_V10, message, leaf, &rnd);
         leaf += 1;
     });
     let genesis = budlum_core::crypto::scheme::SchemeStatusRegistry::genesis();
     timing_row(out, "account policy verify (device row)", 200, || {
-        let _ = auth_policy::verify_in(&genesis, &keys, ctx::TX_V9, message, &policy_sig);
+        let _ = auth_policy::verify_in(&genesis, &keys, ctx::TX_V10, message, &policy_sig);
     });
     let kp = AuthorityKeypair::from_seeds(&[3u8; 32], &[4u8; 32]).map_err(|e| e.to_string())?;
     let auth_sig = kp

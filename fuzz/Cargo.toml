@@ -314,3 +314,17 @@ path = "fuzz_targets/network_message_decode.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_budl_verify"
+path = "fuzz_targets/fuzz_budl_verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_lms_verify"
+path = "fuzz_targets/fuzz_lms_verify.rs"
+test = false
+doc = false
+bench = false

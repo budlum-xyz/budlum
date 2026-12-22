@@ -214,14 +214,14 @@ fn the_canonical_backend_is_shake256() {
     // The canonical label names the FIPS 202 XOF member. The alias must
     // compute exactly SHAKE-256 and must not be the SHA3-256 cross-check.
     let framed: [&[u8]; 2] = [&[0u8; 16], b"x"];
-    let canonical = crate::CanonicalHash::digest32(crate::domains::MESSAGE_BIND_V1, &framed);
+    let canonical = crate::CanonicalHash::digest32(crate::domains::MESSAGE_BIND_V2, &framed);
     assert_eq!(
         canonical,
-        Shake256Hash::digest32(crate::domains::MESSAGE_BIND_V1, &framed)
+        Shake256Hash::digest32(crate::domains::MESSAGE_BIND_V2, &framed)
     );
     assert_ne!(
         canonical,
-        Sha3_256Hash::digest32(crate::domains::MESSAGE_BIND_V1, &framed)
+        Sha3_256Hash::digest32(crate::domains::MESSAGE_BIND_V2, &framed)
     );
 }
 
@@ -229,8 +229,8 @@ fn the_canonical_backend_is_shake256() {
 fn backends_are_two_distinct_functions() {
     // One framing, one payload, two different digests: proves the battery
     // above is not comparing one function to itself under two names.
-    let a = Sha3_256Hash::digest32(crate::domains::MESSAGE_BIND_V1, &[&[0u8; 16], b"x"]);
-    let b = Shake256Hash::digest32(crate::domains::MESSAGE_BIND_V1, &[&[0u8; 16], b"x"]);
+    let a = Sha3_256Hash::digest32(crate::domains::MESSAGE_BIND_V2, &[&[0u8; 16], b"x"]);
+    let b = Shake256Hash::digest32(crate::domains::MESSAGE_BIND_V2, &[&[0u8; 16], b"x"]);
     assert_ne!(a, b);
 }
 
@@ -298,7 +298,16 @@ fn kat_compute<H: BudlHash>() -> ([u8; 32], [u8; 32]) {
 }
 
 #[test]
-fn kat_rows_are_frozen() {
+fn kat_vectors_regenerated_for_v1_domains() {
+    // The KAT rows are computed under the hardened domain tags: the
+    // signer-and-position bound chain, key, leaf and node tags at v1 and the
+    // message binding at v2.
+    assert_eq!(crate::domains::WOTS_CHAIN_STEP, b"BUDL-WOTS-CHAIN-STEP-v1");
+    assert_eq!(crate::domains::WOTS_VK_COMPRESS, b"BUDL-WOTS-VK-COMPRESS-v1");
+    assert_eq!(crate::domains::MERKLE_LEAF, b"BUDL-MERKLE-LEAF-v1");
+    assert_eq!(crate::domains::MERKLE_NODE, b"BUDL-MERKLE-NODE-v1");
+    assert_eq!(crate::domains::MESSAGE_BIND_V2, b"BUDL-MESSAGE-BIND-v2");
+    assert_eq!(crate::domains::SIGNER_PARAM, b"BUDL2-SIGNER-PARAM-v1");
     let computed: [([u8; 32], [u8; 32]); 2] =
         [kat_compute::<Sha3_256Hash>(), kat_compute::<Shake256Hash>()];
     for (row, (root, sig_digest)) in KAT_ROWS.iter().zip(computed.iter()) {
@@ -328,10 +337,12 @@ fn kat_file_writer() {
         [kat_compute::<Sha3_256Hash>(), kat_compute::<Shake256Hash>()];
     std::println!("# Budlum-BUDL known-answer vectors v1 (milestone M2, 2026-09-22;");
     std::println!("#       regenerated 2026-12-06 for the BUDL-2 forward-secure seed chain,");
-    std::println!("#       regenerated 2026-12-15 when every domain tag was renamed to BUDL)");
+    std::println!("#       regenerated 2026-12-15 when every domain tag was renamed to BUDL,");
+    std::println!("#       regenerated 2026-12-22 for the signer-and-position hardening)");
     std::println!("# construction: epoch-chained Winternitz (one-time per epoch, q_max=1,");
     std::println!("#       PRF-derived 16B randomizer keyed by the absolute position,");
-    std::println!("#       MESSAGE_BIND_V1, chain steps bound to their absolute position,");
+    std::println!("#       MESSAGE_BIND_V2, every chain step, key, leaf and node bound to");
+    std::println!("#       the signer parameter P and the absolute position,");
     std::println!("#       leaf seeds drawn from the forward-secure seed chain)");
     std::println!("# row: ParamsTestFast lane (N=32, LEN=67, T_LOG2=4) - identical hash");
     std::println!("#      discipline to the canonical L5/L3 rows, ceremony depth pruned.");

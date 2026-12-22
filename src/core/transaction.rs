@@ -1482,7 +1482,7 @@ impl Transaction {
         self.signer_public_key = signer.keys().encode();
         let signing_hash = self.signing_hash();
         let signature = signer
-            .sign(crate::crypto::ctx::TX_V9, &signing_hash, leaf, rnd)
+            .sign(crate::crypto::ctx::TX_V10, &signing_hash, leaf, rnd)
             .map_err(|e| e.to_string())?;
         self.signature = Some(signature.encode());
         self.hash = self.calculate_hash();
@@ -1527,7 +1527,7 @@ impl Transaction {
         match verify_in(
             registry,
             &keys,
-            crate::crypto::ctx::TX_V9,
+            crate::crypto::ctx::TX_V10,
             &self.signing_hash(),
             &signature,
         ) {

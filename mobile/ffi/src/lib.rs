@@ -1050,7 +1050,7 @@ mod tests {
         )
         .expect("address mismatch"));
         let transaction_signature = signer
-            .sign(ctx::TX_V9, &message, 1, &[0u8; 32])
+            .sign(ctx::TX_V10, &message, 1, &[0u8; 32])
             .expect("sign in transaction context")
             .encode();
         assert!(!verify_owner_wallet_proof(

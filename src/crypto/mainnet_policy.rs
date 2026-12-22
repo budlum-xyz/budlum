@@ -221,6 +221,95 @@ pub fn check_mainnet_validator_key_policy(
     Ok(())
 }
 
+
+/// The role a key plays on a mainnet genesis, for [`check_mainnet_scheme`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MainnetKeyRole {
+    /// Lane A primary key: BUDL-2 L5 W8.
+    LaneAPrimary,
+    /// Lane A spare key: LMS W8 (the other hash family).
+    LaneASpare,
+    /// Lane B primary key: LMS W8.
+    LaneBPrimary,
+    /// Lane B spare key: BUDL-2 L5 W8.
+    LaneBSpare,
+    /// A device key of an account policy.
+    Device,
+    /// The root key of an account policy, a release or a service key.
+    Root,
+}
+
+/// Why a scheme is refused for a role on mainnet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MainnetSchemeViolation {
+    /// The 16-leaf test row, or another row no network genesis carries.
+    TestRow(crate::crypto::scheme::SchemeId),
+    /// The scheme does not fill this role.
+    WrongRole(crate::crypto::scheme::SchemeId, MainnetKeyRole),
+    /// The registry does not let a new key register under the scheme.
+    NotActive(crate::crypto::scheme::SchemeId),
+}
+
+impl std::fmt::Display for MainnetSchemeViolation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TestRow(id) => write!(f, "scheme 0x{:04x} is a test row; mainnet refuses it", id.0),
+            Self::WrongRole(id, role) => {
+                write!(f, "scheme 0x{:04x} does not fill the {role:?} role", id.0)
+            }
+            Self::NotActive(id) => write!(f, "scheme 0x{:04x} is not active", id.0),
+        }
+    }
+}
+
+impl std::error::Error for MainnetSchemeViolation {}
+
+/// Whether a mainnet genesis may register a key of scheme `id` in `role`.
+///
+/// The two lanes stand on two hash families: lane A's primary is BUDL-2 and
+/// its spare is LMS, lane B the other way round. A device key is a BUDL-2
+/// device row (or the LMS device spare once the canary opened it). The test
+/// row never reaches mainnet, and a reserved or retired row never registers.
+///
+/// # Errors
+///
+/// The first [`MainnetSchemeViolation`].
+pub fn check_mainnet_scheme(
+    registry: &crate::crypto::scheme::SchemeStatusRegistry,
+    role: MainnetKeyRole,
+    id: crate::crypto::scheme::SchemeId,
+) -> Result<(), MainnetSchemeViolation> {
+    use crate::crypto::scheme::SchemeId;
+    if id == SchemeId::BUDL2_TEST {
+        return Err(MainnetSchemeViolation::TestRow(id));
+    }
+    let fits = match role {
+        MainnetKeyRole::LaneAPrimary | MainnetKeyRole::LaneBSpare => {
+            matches!(id, SchemeId::BUDL2_L5_W8 | SchemeId::BUDL2_L5)
+        }
+        MainnetKeyRole::LaneBPrimary | MainnetKeyRole::LaneASpare => {
+            matches!(id, SchemeId::LMS_SHA256_W8 | SchemeId::LMS_SHA256)
+        }
+        MainnetKeyRole::Device => matches!(
+            id,
+            SchemeId::BUDL2_L3_DEVICE_W8
+                | SchemeId::BUDL2_L5_DEVICE_W8
+                | SchemeId::BUDL2_L5_DEVICE
+                | SchemeId::LMS_SHA256_W8_DEVICE
+        ),
+        MainnetKeyRole::Root => {
+            matches!(id, SchemeId::SLH_DSA_SHAKE_256S | SchemeId::SLH_DSA_LIMITED)
+        }
+    };
+    if !fits {
+        return Err(MainnetSchemeViolation::WrongRole(id, role));
+    }
+    if !registry.scheme_signs(id) {
+        return Err(MainnetSchemeViolation::NotActive(id));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -470,6 +559,41 @@ mod tests {
         assert_eq!(
             check_mainnet_validator_key_policy(&c),
             Err(MainnetKeyPolicyViolation::SoftwareHsmBackend)
+        );
+    }
+
+    #[test]
+    fn mainnet_schemes_follow_the_directive_roles() {
+        use crate::crypto::scheme::{SchemeId, SchemeStatusRegistry};
+        let reg = SchemeStatusRegistry::genesis();
+        for (role, id) in [
+            (MainnetKeyRole::LaneAPrimary, SchemeId::BUDL2_L5_W8),
+            (MainnetKeyRole::LaneBSpare, SchemeId::BUDL2_L5_W8),
+            (MainnetKeyRole::LaneBPrimary, SchemeId::LMS_SHA256_W8),
+            (MainnetKeyRole::LaneASpare, SchemeId::LMS_SHA256_W8),
+            (MainnetKeyRole::Device, SchemeId::BUDL2_L3_DEVICE_W8),
+            (MainnetKeyRole::Device, SchemeId::BUDL2_L5_DEVICE_W8),
+            (MainnetKeyRole::Root, SchemeId::SLH_DSA_SHAKE_256S),
+        ] {
+            assert_eq!(check_mainnet_scheme(&reg, role, id), Ok(()), "{role:?}");
+        }
+        assert_eq!(
+            check_mainnet_scheme(&reg, MainnetKeyRole::LaneAPrimary, SchemeId::BUDL2_TEST),
+            Err(MainnetSchemeViolation::TestRow(SchemeId::BUDL2_TEST))
+        );
+        // Lane A never stands on LMS alone, lane B never on BUDL-2 alone.
+        assert!(check_mainnet_scheme(&reg, MainnetKeyRole::LaneAPrimary, SchemeId::LMS_SHA256_W8)
+            .is_err());
+        assert!(check_mainnet_scheme(&reg, MainnetKeyRole::LaneBPrimary, SchemeId::BUDL2_L5_W8)
+            .is_err());
+        // Reserved W16 and W4 rows do not register until a decision opens them.
+        assert_eq!(
+            check_mainnet_scheme(&reg, MainnetKeyRole::LaneAPrimary, SchemeId::BUDL2_L5),
+            Err(MainnetSchemeViolation::NotActive(SchemeId::BUDL2_L5))
+        );
+        assert_eq!(
+            check_mainnet_scheme(&reg, MainnetKeyRole::Device, SchemeId::LMS_SHA256_W8_DEVICE),
+            Err(MainnetSchemeViolation::NotActive(SchemeId::LMS_SHA256_W8_DEVICE))
         );
     }
 }

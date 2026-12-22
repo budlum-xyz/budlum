@@ -834,7 +834,7 @@ fn offline_voucher_signature_profile_is_refused_outside_account_policy() {
     };
     let digest = voucher.signing_payload();
     let policy_signature = payer_signer
-        .sign(crate::crypto::ctx::TX_V9, &digest, 0, &[0x55; 32])
+        .sign(crate::crypto::ctx::TX_V10, &digest, 0, &[0x55; 32])
         .expect("a normal account-policy transaction signature is allowed");
     voucher.signature = policy_signature.encode();
 
@@ -1383,7 +1383,7 @@ fn identity_profile_linked_account_requires_ownership_signature_or_external_doma
     let digest = claim.binding_digest();
     let sig = owner
         .signer
-        .sign(crate::crypto::ctx::TX_V9, &digest, 0, &[0x88; 32])
+        .sign(crate::crypto::ctx::TX_V10, &digest, 0, &[0x88; 32])
         .expect("normal account-policy signing is allowed");
     let refused_card = evaluate_linked_account_evidence(
         &claim,

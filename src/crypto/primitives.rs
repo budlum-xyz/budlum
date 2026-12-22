@@ -1490,22 +1490,22 @@ mod disabled_signature_profile_tests {
         assert!(!registry.scheme_verifies(scheme));
         assert!(!registry.scheme_signs(scheme));
         assert!(pq::ml_dsa_public_key(scheme, &[7u8; 32]).is_err());
-        assert!(pq::ml_dsa_sign(scheme, &[7u8; 32], b"m", ctx::TX_V9, &[0u8; 32]).is_err());
-        assert!(pq::verify(scheme, &[], b"m", ctx::TX_V9, &[]).is_err());
+        assert!(pq::ml_dsa_sign(scheme, &[7u8; 32], b"m", ctx::TX_V10, &[0u8; 32]).is_err());
+        assert!(pq::verify(scheme, &[], b"m", ctx::TX_V10, &[]).is_err());
     }
 
     #[test]
     fn generic_disabled_profile_fails_closed() {
         let profile = DisabledSignatureProfile;
         assert!(profile.public_key_bytes().is_empty());
-        assert!(profile.sign(ctx::TX_V9, b"m").is_err());
+        assert!(profile.sign(ctx::TX_V10, b"m").is_err());
         assert!(DisabledSignatureProfile::from_bytes(&[], &[]).is_err());
         assert!(DisabledSignatureProfile::validate_public_key(&[]).is_err());
-        assert!(DisabledSignatureProfile::verify(&[], ctx::TX_V9, b"m", &[]).is_err());
+        assert!(DisabledSignatureProfile::verify(&[], ctx::TX_V10, b"m", &[]).is_err());
         assert!(DisabledSignatureProfile::verify_in(
             &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
             &[],
-            ctx::TX_V9,
+            ctx::TX_V10,
             b"m",
             &[],
         )

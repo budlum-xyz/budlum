@@ -96,6 +96,8 @@ jobs:
           # BUDL WOTS chain-walk refusal safety (crates/budl). Runs the
           # quick gate too; here it gets the deep budget.
           - budl_wots_reject
+          - fuzz_budl_verify
+          - fuzz_lms_verify
           - evm_mpt_verify
           - evm_deployment_proof
           - uel_foreign_envelopes

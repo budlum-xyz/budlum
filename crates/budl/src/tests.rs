@@ -8,10 +8,9 @@
 //! shows up as a digest change the reviewer diffs. The frozen constant is
 //! carried plainly so "regenerate & paste" is a deliberate, reviewable edit.
 
-use crate::domains;
 use crate::epoch::{epoch_of, EpochWindow};
 use crate::error::BudlError;
-use crate::hash::{BudlHash, Sha3_256Hash};
+use crate::hash::Sha3_256Hash;
 use crate::params::{BudlParams, ParamsL3, ParamsL5, ParamsTestFast};
 use crate::seed_chain::SeedChain;
 use crate::sign::{keygen_root, verify_at_height, BudlSigner, BudlVerifierLog};
@@ -97,11 +96,15 @@ fn epoch_chain_derivation_is_message_independent() {
     link.advance_to::<H>(5).unwrap_or_else(|e| panic!("{e}"));
     let seed = link.epoch_seed::<H>();
     let chains = wots::epoch_secret_chains::<H, ParamsTestFast>(&seed);
-    let vk = wots::vk_of_chains::<H, ParamsTestFast>(&chains);
+    let tweak = wots::Tweak {
+        param: [3u8; 16],
+        position: 5,
+    };
+    let vk = wots::vk_of_chains::<H, ParamsTestFast>(&tweak, &chains);
     for msg in [&b"one"[..], &b"two"[..]] {
-        let bound = Sha3_256Hash::digest32(domains::MESSAGE_BIND_V1, &[&[0u8; 16], msg]);
-        let sig = wots::sign_chains::<H, ParamsTestFast>(&chains, &bound);
-        let rebuilt = wots::verify_chains::<H, ParamsTestFast>(&sig, &bound);
+        let bound = crate::sign::message_digest::<H>(&tweak, &[0u8; 16], msg);
+        let sig = wots::sign_chains::<H, ParamsTestFast>(&tweak, &chains, &bound);
+        let rebuilt = wots::verify_chains::<H, ParamsTestFast>(&tweak, &sig, &bound);
         assert_eq!(rebuilt, vk, "any message must rebuild the same leaf");
     }
 }
@@ -185,7 +188,11 @@ fn budl_l3_noncanonical_lane_never_panics_and_verify_refuses() {
         lane[31] = 0x55;
     }
     // Direct WOTS walk must never trip a debug assertion on untrusted bytes.
-    let _ = wots::verify_chains::<H, ParamsFastL3>(&sig.chains, &[0xFF; 32]);
+    let tweak = wots::Tweak {
+        param: signer.public().param,
+        position: 2,
+    };
+    let _ = wots::verify_chains::<H, ParamsFastL3>(&tweak, &sig.chains, &[0xFF; 32]);
     // Public signature verification must refuse non-canonical lane padding in
     // both debug and release builds.
     let err = verify_at_height::<H, ParamsFastL3>(signer.public(), 8, b"one-time-signing-l3", &sig)

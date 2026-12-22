@@ -705,7 +705,7 @@ pub fn sign_root(root_seed: &[u8], change_digest: &[u8; 32]) -> Result<Vec<u8>, 
         SchemeId::SLH_DSA_SHAKE_256S,
         root_seed,
         change_digest,
-        super::ctx::AUTH_POLICY_V1,
+        super::ctx::AUTH_POLICY_V2,
         None,
     )
     .map_err(|e| PolicyError::Signing(e.to_string()))
@@ -728,7 +728,7 @@ pub fn verify_root_in(
         SchemeId::SLH_DSA_SHAKE_256S,
         root_key,
         change_digest,
-        super::ctx::AUTH_POLICY_V1,
+        super::ctx::AUTH_POLICY_V2,
         signature,
     )
     .map_err(PolicyError::MlDsa)
@@ -738,7 +738,7 @@ pub fn verify_root_in(
 mod tests {
     use super::*;
 
-    const CTX: &[u8] = super::super::ctx::TX_V9;
+    const CTX: &[u8] = super::super::ctx::TX_V10;
 
     fn signer(device_seed: u8) -> PolicySigner {
         PolicySigner::fresh(

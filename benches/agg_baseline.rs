@@ -164,12 +164,12 @@ fn hash_row(scheme: SchemeId) -> SchemeRow {
     let signed: Vec<(Vec<u8>, Vec<u8>)> = (0..HASH_SAMPLES)
         .map(|i| {
             let msg = message(i);
-            let sig = pq::slh_dsa_sign(scheme, &seed, &msg, ctx::AUTH_POLICY_V1, None)
+            let sig = pq::slh_dsa_sign(scheme, &seed, &msg, ctx::AUTH_POLICY_V2, None)
                 .unwrap_or_else(|_| fail("SLH-DSA signing failed"));
             (msg, sig)
         })
         .collect();
-    measure_scheme(scheme, ctx::AUTH_POLICY_V1, &public_key, &signed)
+    measure_scheme(scheme, ctx::AUTH_POLICY_V2, &public_key, &signed)
 }
 
 #[derive(Clone, Copy)]

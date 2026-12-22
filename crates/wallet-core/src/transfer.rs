@@ -171,7 +171,7 @@ pub fn signed_transfer_v9_json(
     let hash = transfer.signing_hash_v9();
     let signature = account
         .signer
-        .sign(crate::crypto::ctx::TX_V9, &hash, leaf, rnd)
+        .sign(crate::crypto::ctx::TX_V10, &hash, leaf, rnd)
         .map_err(|e| e.to_string())?;
     let public_key = account.signer.keys().encode();
     Ok(format!(

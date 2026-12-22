@@ -19,17 +19,33 @@ use crate::domains;
 use crate::epoch::{EpochWindow, LeafMap};
 use crate::error::BudlError;
 use crate::hash::BudlHash;
-use crate::merkle;
+use crate::merkle::{self, AuthPath, TreePlace};
 use crate::params::BudlParams;
 use crate::seed_chain::SeedChain;
-use crate::wots;
+use crate::wots::{self, Tweak};
 
-/// The member's public anchor: the tree root, the epoch window the
-/// signatures are read against and the chain epoch of leaf 0. All three
-/// travel with the keybook entry; the verifier needs no other setup.
+/// The signer parameter `P` of a root seed:
+/// `H(SIGNER_PARAM, root_seed)[0..16]`. Public; the same for every era of
+/// the signer.
+#[must_use]
+pub fn signer_param<H: BudlHash>(root_seed: &[u8; 32]) -> [u8; 16] {
+    let wide = H::digest32(domains::SIGNER_PARAM, &[root_seed]);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&wide[..16]);
+    out
+}
+
+/// The member's public anchor: the signer parameter, the tree root, the
+/// epoch window the signatures are read against, the chain epoch of leaf 0
+/// and the number of roles per chain epoch. All of them travel with the
+/// keybook entry; the verifier needs no other setup. The wire form of the
+/// key is `P || root` ([`BudlPublicKey::to_bytes`]); window, era and roles
+/// are fixed by the registration that carries it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BudlPublicKey<P: BudlParams> {
-    /// Merkle root over this member's per-epoch verification digests
+    /// The 16-byte public signer parameter.
+    pub param: [u8; 16],
+    /// Merkle root over this member's per-position verification digests
     /// (meaningful prefix: `P::N` bytes).
     pub root: [u8; 32],
     /// Blocks per epoch; verifier-side tempo contract.
@@ -40,57 +56,112 @@ pub struct BudlPublicKey<P: BudlParams> {
     /// The chain epoch leaf 0 signs: the start of the key's era. Zero for a
     /// key that starts with the chain.
     pub era_start: u64,
+    /// Leaves per chain epoch: 1 for a device key, 2 for a lane key.
+    pub roles: u64,
     _private: core::marker::PhantomData<P>,
 }
 
 impl<P: BudlParams> BudlPublicKey<P> {
-    /// Construct from parts, in the era that starts with the chain.
-    pub fn from_parts(root: [u8; 32], window: EpochWindow, params_name: &'static str) -> Self {
-        Self::from_parts_in_era(root, window, params_name, 0)
+    /// Construct from parts, a one-role key in the era that starts with the
+    /// chain.
+    pub fn from_parts(
+        param: [u8; 16],
+        root: [u8; 32],
+        window: EpochWindow,
+        params_name: &'static str,
+    ) -> Self {
+        Self::from_parts_in_era(param, root, window, params_name, 0)
     }
 
-    /// Construct from parts, for the era that starts at chain epoch
-    /// `era_start`.
+    /// Construct from parts, a one-role key for the era that starts at
+    /// chain epoch `era_start`.
     pub fn from_parts_in_era(
+        param: [u8; 16],
         root: [u8; 32],
         window: EpochWindow,
         params_name: &'static str,
         era_start: u64,
     ) -> Self {
         BudlPublicKey {
+            param,
             root,
             window,
             params_name,
             era_start,
+            roles: 1,
             _private: core::marker::PhantomData,
         }
     }
 
-    /// The key's leaf map: which leaf signs at which height.
+    /// The same key read as a two-role slot key (a lane key): one chain
+    /// epoch per slot, role 0 for block messages, role 1 for finality
+    /// messages.
+    #[must_use]
+    pub fn with_roles(mut self, roles: u64) -> Self {
+        self.roles = roles;
+        self
+    }
+
+    /// The key's leaf map: which leaf signs at which height and role.
     #[must_use]
     pub const fn leaf_map(&self) -> LeafMap {
         LeafMap {
             window: self.window,
             era_start: self.era_start,
             leaves: 1u64 << P::T_LOG2,
+            roles: self.roles,
         }
+    }
+
+    /// The public place of the key's tree: its signer parameter and the
+    /// seed-chain position of leaf 0.
+    #[must_use]
+    pub const fn place(&self) -> TreePlace {
+        TreePlace {
+            param: self.param,
+            era_start: self.leaf_map().position_base(),
+        }
+    }
+
+    /// The wire form `P (16) || root (N)`.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16 + P::N);
+        out.extend_from_slice(&self.param);
+        out.extend_from_slice(&self.root[..P::N]);
+        out
+    }
+
+    /// Split the wire form `P || root` into its parts.
+    ///
+    /// # Errors
+    ///
+    /// [`BudlError::Malformed`] for a wrong length.
+    pub fn split_bytes(bytes: &[u8]) -> Result<([u8; 16], [u8; 32]), BudlError> {
+        if bytes.len() != 16 + P::N {
+            return Err(BudlError::Malformed("public key length"));
+        }
+        let mut param = [0u8; 16];
+        param.copy_from_slice(&bytes[..16]);
+        let mut root = [0u8; 32];
+        root[..P::N].copy_from_slice(&bytes[16..]);
+        Ok((param, root))
     }
 }
 
-/// A BUDL signature. The epoch is carried explicitly (the verifier refuses
+/// A BUDL signature. The leaf is carried explicitly (the verifier refuses
 /// any discrepancy with its own derivation - see
 /// [`BudlError::EpochMismatch`]), the Winternitz segments prove knowledge of
-/// the epoch secret chains, and the auth path binds the epoch to the
-/// committee member's long-term root.
+/// the leaf's secret chains, and the auth path binds the leaf to the
+/// member's long-term root.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BudlSignature<P: BudlParams> {
-    /// The leaf the signature was minted with: the chain epoch of its height
-    /// less the key's era start ([`LeafMap::leaf_at`]).
+    /// The leaf the signature was minted with ([`LeafMap::leaf_for`]).
     pub epoch: u32,
-    /// Per-call randomizer (2026-09-22, bar-1 record): 16 bytes derived as
-    /// `H(RANDOMIZER, epoch_seed || position_le || count_le || msg)`, bound into
-    /// the signed digest (`MESSAGE_BIND_V1`). It is PRF-derived, not
-    /// entropy-fresh: deterministic per (signer, epoch, count, message),
+    /// Per-call randomizer: 16 bytes derived as
+    /// `H(RANDOMIZER, seed || position_le || count_le || msg)`, bound into
+    /// the signed digest (`MESSAGE_BIND_V2`). It is PRF-derived, not
+    /// entropy-fresh: deterministic per (signer, position, count, message),
     /// so an adaptive attacker steering payloads cannot evaluate the
     /// randomization in advance, while replay/KAT determinism survives.
     pub randomizer: [u8; 16],
@@ -99,15 +170,15 @@ pub struct BudlSignature<P: BudlParams> {
     /// `P::N` bytes; the rest is zero padding (module contract, `wots`).
     pub chains: [[u8; 32]; 256],
     /// Auth path, LSB-first; the first `P::T_LOG2` entries are used.
-    pub path: [[u8; 32]; 16],
+    pub path: AuthPath,
     _private: core::marker::PhantomData<P>,
 }
 
 impl<P: BudlParams> BudlSignature<P> {
-    /// Encoded length: `u32 epoch || randomizer(16) || LEN * N || T_LOG2 * N`.
+    /// Encoded length: `u32 leaf || randomizer(16) || LEN * N || T_LOG2 * N`.
     #[must_use]
     pub const fn encoded_len() -> usize {
-        4 + 16 + P::LEN * P::N + P::T_LOG2 * P::N
+        crate::params::signature_len::<P>()
     }
 
     /// The compact encoding: only the used prefix of every used lane.
@@ -139,7 +210,7 @@ impl<P: BudlParams> BudlSignature<P> {
         let mut randomizer = [0u8; 16];
         randomizer.copy_from_slice(&bytes[4..20]);
         let mut chains = [[0u8; 32]; 256];
-        let mut path = [[0u8; 32]; 16];
+        let mut path = [[0u8; 32]; crate::params::MAX_T_LOG2];
         let mut at = 20;
         for lane in chains.iter_mut().take(P::LEN) {
             lane[..P::N].copy_from_slice(&bytes[at..at + P::N]);
@@ -163,62 +234,69 @@ impl<P: BudlParams> BudlSignature<P> {
 /// materialized tree of its era.
 pub struct BudlSigner<P: BudlParams, H: BudlHash> {
     levels: merkle::Levels,
-    /// The forward-secure seed chain, at the next position this device may
-    /// sign. The root seed is not kept: every link below this position is
-    /// gone, so a device taken now cannot sign an earlier leaf.
+    /// The forward-secure seed chain, at the lowest position this device may
+    /// still sign. The root seed is not kept: every link below this position
+    /// is gone, so a device taken now cannot sign an earlier leaf.
     chain: SeedChain,
     public: BudlPublicKey<P>,
     /// Signatures minted per leaf. The WOTS one-time property per leaf is
     /// only safe if a leaf is never reused, and a caller-held count nothing
     /// persists could not promise that. The device keeps its own counters,
-    /// and `sign_at_height` takes `&mut self`.
+    /// and the sign calls take `&mut self`.
     ///
     /// THE DUPLICATE HAZARD THIS MAP CANNOT SOLVE BY ITSELF: the map lives in
     /// process memory, so a device that restarts and is rebuilt from the root
     /// seed would start every leaf at zero and draw a one-time Winternitz key
     /// it has already published. The requirement is therefore *durable* quota
-    /// state: the device log ([`BudlSigner::resume`]) or the chain's own leaf
-    /// map ([`BudlSigner::from_chain_log`]) hands it back before the device
-    /// mints again.
+    /// state: the device log ([`BudlSigner::resume`]), the chain's own leaf
+    /// map ([`BudlSigner::from_chain_log`]) or, for a lane key, the slot
+    /// clock (a restarted lane signer waits for the next slot).
     ///
     /// `quota_known` is how the signer fails closed when that obligation is
     /// forgotten: a signer that came straight from the seed does not know
     /// whether it has minted, so it refuses to sign at all.
     per_epoch_counts: alloc::collections::BTreeMap<u32, u32>,
     /// Whether the durable quota state above has been supplied.
-    /// `ceremonial_keygen` leaves it false: minting from a seed alone is the
-    /// exact restart pattern that reuses a leaf.
     quota_known: bool,
     /// The highest leaf this signer has minted with. Kept so a resumed signer
-    /// cannot walk backwards into a leaf whose quota state was lost.
+    /// cannot walk back into an earlier chain epoch whose quota state was
+    /// lost.
     highest_epoch_minted: Option<u32>,
     _hash: core::marker::PhantomData<H>,
 }
 
 impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
     /// Build the tree of the era starting at chain epoch `era_start` from a
-    /// chain at or below that position. The chain the signer keeps sits at
-    /// `era_start`; the walk that derives the leaves uses its own copy and
-    /// wipes every seed it derived.
+    /// chain at or below that era's first position. The chain the signer
+    /// keeps sits at that position; the walk that derives the leaves uses its
+    /// own copy and wipes every seed it derived.
     fn build_from_chain(
         mut walker: SeedChain,
+        param: [u8; 16],
         window: EpochWindow,
         era_start: u64,
+        roles: u64,
     ) -> Result<Self, BudlError> {
         crate::params::ensure_valid_params::<P>()?;
-        let era_end = era_start
+        let public =
+            BudlPublicKey::from_parts_in_era(param, [0u8; 32], window, P::NAME, era_start)
+                .with_roles(roles);
+        let map = public.leaf_map();
+        let base = map.position_base();
+        let era_end = base
             .checked_add(1u64 << P::T_LOG2)
             .ok_or(BudlError::Malformed(
                 "the era is past the chain epoch range",
             ))?;
-        walker.advance_to::<H>(era_start)?;
+        walker.advance_to::<H>(base)?;
         let chain = walker.fork();
         let mut vks = Vec::with_capacity(1usize << P::T_LOG2);
-        for position in era_start..era_end {
+        for position in base..era_end {
             walker.advance_to::<H>(position)?;
+            let tweak = Tweak { param, position };
             let mut seed = walker.epoch_seed::<H>();
             let mut chains = wots::epoch_secret_chains::<H, P>(&seed);
-            vks.push(wots::vk_of_chains::<H, P>(&chains));
+            vks.push(wots::vk_of_chains::<H, P>(&tweak, &chains));
             seed.fill(0);
             core::hint::black_box(&mut seed);
             for lane in &mut chains {
@@ -226,8 +304,8 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
             }
             core::hint::black_box(&mut chains);
         }
-        let (root, levels) = merkle::build_tree::<H, P>(&vks)?;
-        let public = BudlPublicKey::from_parts_in_era(root, window, P::NAME, era_start);
+        let (root, levels) = merkle::build_tree::<H, P>(&public.place(), &vks)?;
+        let public = BudlPublicKey { root, ..public };
         Ok(BudlSigner {
             levels,
             chain,
@@ -240,56 +318,67 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
     }
 
     /// The tree of the era starting at `era_start`, from the root seed. The
-    /// local copy of the seed is wiped once the chain's first link exists.
+    /// local copy of the seed is wiped once the chain's first link and the
+    /// signer parameter exist.
     fn build_from_seed(
         mut root_seed: [u8; 32],
         window: EpochWindow,
         era_start: u64,
+        roles: u64,
     ) -> Result<Self, BudlError> {
         let walker = SeedChain::start::<H>(&root_seed);
+        let param = signer_param::<H>(&root_seed);
         root_seed.fill(0);
         core::hint::black_box(&mut root_seed);
-        Self::build_from_chain(walker, window, era_start)
+        Self::build_from_chain(walker, param, window, era_start, roles)
     }
 
     /// Mint the member key of the first era. Offline ceremony cost:
-    /// `2^T_LOG2` epoch-key derivations plus the tree fold. The caller is a
-    /// ceremony harness that must also log the chosen [`EpochWindow`] into
-    /// the keybook.
+    /// `2^T_LOG2` one-time key derivations plus the tree fold.
     ///
-    /// The returned signer cannot mint yet. Deriving the tree from the seed
-    /// says nothing about how many signatures this device has already spent -
-    /// that is exactly what a restart loses - so the quota starts out
-    /// *unknown* and `sign_at_height` refuses until the caller supplies it
-    /// through [`BudlSigner::resume`] (or declares a never-minted device with
-    /// [`BudlSigner::fresh_device`]).
+    /// The returned signer cannot mint yet: deriving the tree from the seed
+    /// says nothing about how many signatures this device has already spent,
+    /// so the quota starts out *unknown* and the sign calls refuse until the
+    /// caller supplies it through [`BudlSigner::resume`] (or declares a
+    /// never-minted device with [`BudlSigner::fresh_device`]).
     fn ceremonial_keygen(root_seed: [u8; 32], window: EpochWindow) -> Result<Self, BudlError> {
-        Self::build_from_seed(root_seed, window, 0)
+        Self::build_from_seed(root_seed, window, 0, 1)
     }
 
-    /// The explicit never-minted declaration: the ceremony harness has read
-    /// the device log it keeps beside the key and found no signature for this
-    /// member under any leaf.
-    ///
-    /// This is the only honest way to start `per_epoch_counts` at zero. It is
-    /// separate from [`BudlSigner::ceremonial_keygen`] on purpose, so the
-    /// assumption is written in the code that makes it and cannot be reached
-    /// by accident from the seed alone.
+    /// The explicit never-minted declaration for a one-role key: the
+    /// harness has read the device log it keeps beside the key and found no
+    /// signature for this member under any leaf.
     pub fn fresh_device(root_seed: [u8; 32], window: EpochWindow) -> Result<Self, BudlError> {
         let mut signer = Self::ceremonial_keygen(root_seed, window)?;
         signer.quota_known = true;
         Ok(signer)
     }
 
-    /// The signer of the era starting at chain epoch `era_start`, with the
-    /// chain's leaf map as its durable quota log: `spent_through` is the
-    /// highest leaf of this key the chain has accepted, `None` when it has
+    /// A lane key: a two-role slot key of the era starting at slot
+    /// `era_start` (`leaf = 2 * (slot - era_start) + role`). The leaf comes
+    /// from the slot clock, never from a counter file; `spent_through`
+    /// names the highest leaf the signer's crash-safe record holds (`None`
+    /// when it holds none), and the signer refuses every leaf at or below
+    /// it and every slot before it.
+    ///
+    /// # Errors
+    ///
+    /// The key generation error.
+    pub fn lane_key(
+        root_seed: [u8; 32],
+        era_start: u64,
+        spent_through: Option<u32>,
+    ) -> Result<Self, BudlError> {
+        let mut signer = Self::build_from_seed(root_seed, EpochWindow(1), era_start, 2)?;
+        signer.mark_spent_through(spent_through)?;
+        Ok(signer)
+    }
+
+    /// The one-role signer of the era starting at chain epoch `era_start`,
+    /// with the chain's leaf map as its durable quota log: `spent_through` is
+    /// the highest leaf of this key the chain has accepted, `None` when it has
     /// accepted none. Every leaf up to it is spent, and the links that derive
     /// them are wiped before the signer is returned.
-    ///
-    /// A validator restarts through here. The chain is the log every node
-    /// shares, so a restarted device never draws a leaf the chain already
-    /// holds a signature for.
     ///
     /// # Errors
     ///
@@ -301,17 +390,16 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
         era_start: u64,
         spent_through: Option<u32>,
     ) -> Result<Self, BudlError> {
-        let mut signer = Self::build_from_seed(root_seed, window, era_start)?;
+        let mut signer = Self::build_from_seed(root_seed, window, era_start, 1)?;
         signer.mark_spent_through(spent_through)?;
         Ok(signer)
     }
 
-    /// Rebuild a signer from its persisted state, without the root seed: the
-    /// chain link and its position, and the leaf row of the tree (public
-    /// data). The leaves from the link's position on are derived again and
-    /// must match the row, so a link and a row of two different keys are
-    /// refused rather than mixed. `spent_through` is as in
-    /// [`BudlSigner::from_chain_log`].
+    /// Rebuild a one-role signer from its persisted state, without the root
+    /// seed: the signer parameter, the chain link and its position, and the
+    /// leaf row of the tree (public data). The leaves from the link's
+    /// position on are derived again and must match the row, so a link and a
+    /// row of two different keys are refused rather than mixed.
     ///
     /// exposed for: a device that keeps the link instead of the root seed
     /// (the forward-secure key file), and for the era handover test battery.
@@ -320,7 +408,9 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
     ///
     /// [`BudlError::Malformed`] for a row of the wrong length, a link outside
     /// the era or a link that does not derive the row.
+    #[allow(clippy::too_many_arguments)]
     pub fn resume_from_link(
+        param: [u8; 16],
         link: [u8; 32],
         position: u64,
         leaf_row: Vec<[u8; 32]>,
@@ -329,12 +419,15 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
         spent_through: Option<u32>,
     ) -> Result<Self, BudlError> {
         crate::params::ensure_valid_params::<P>()?;
-        let era_end = era_start
+        let skeleton =
+            BudlPublicKey::<P>::from_parts_in_era(param, [0u8; 32], window, P::NAME, era_start);
+        let base = skeleton.leaf_map().position_base();
+        let era_end = base
             .checked_add(1u64 << P::T_LOG2)
             .ok_or(BudlError::Malformed(
                 "the era is past the chain epoch range",
             ))?;
-        if position < era_start || position > era_end {
+        if position < base || position > era_end {
             return Err(BudlError::Malformed("the link is outside the key's era"));
         }
         if leaf_row.len() != 1usize << P::T_LOG2 {
@@ -344,28 +437,28 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
         }
         let mut walker = SeedChain::from_link(link, position);
         let chain = walker.fork();
-        for (at, stored) in (era_start..era_end).zip(leaf_row.iter()) {
+        for (at, stored) in (base..era_end).zip(leaf_row.iter()) {
             if at < position {
                 continue;
             }
-            if Self::derive_leaf(&mut walker, at)? != *stored {
+            if Self::derive_leaf(&param, &mut walker, at)? != *stored {
                 return Err(BudlError::Malformed(
                     "the stored link does not derive the stored leaf row",
                 ));
             }
         }
-        let (root, levels) = merkle::fold_leaves::<H, P>(leaf_row)?;
+        let (root, levels) = merkle::fold_leaves::<H, P>(&skeleton.place(), leaf_row)?;
         let mut signer = BudlSigner {
             levels,
             chain,
-            public: BudlPublicKey::from_parts_in_era(root, window, P::NAME, era_start),
+            public: BudlPublicKey { root, ..skeleton },
             per_epoch_counts: alloc::collections::BTreeMap::new(),
             quota_known: false,
             highest_epoch_minted: None,
             _hash: core::marker::PhantomData,
         };
         signer.mark_spent_through(spent_through)?;
-        if let Some(leaf) = signer.chain.position().checked_sub(era_start) {
+        if let Some(leaf) = signer.chain.position().checked_sub(base) {
             // Leaves below the link are spent whatever the log says: their
             // seeds are gone.
             if let Some(below) = leaf.checked_sub(1) {
@@ -379,13 +472,25 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
         Ok(signer)
     }
 
-    /// The leaf of the tree at chain epoch `position`, derived from `walker`,
+    /// The leaf of the tree at seed-chain `position`, derived from `walker`,
     /// which moves there. Every secret on the way is wiped.
-    fn derive_leaf(walker: &mut SeedChain, position: u64) -> Result<[u8; 32], BudlError> {
+    fn derive_leaf(
+        param: &[u8; 16],
+        walker: &mut SeedChain,
+        position: u64,
+    ) -> Result<[u8; 32], BudlError> {
         walker.advance_to::<H>(position)?;
+        let tweak = Tweak {
+            param: *param,
+            position,
+        };
         let mut seed = walker.epoch_seed::<H>();
         let mut chains = wots::epoch_secret_chains::<H, P>(&seed);
-        let leaf = merkle::leaf::<H, P>(&wots::vk_of_chains::<H, P>(&chains));
+        let leaf = merkle::leaf::<H, P>(
+            param,
+            position,
+            &wots::vk_of_chains::<H, P>(&tweak, &chains),
+        );
         seed.fill(0);
         core::hint::black_box(&mut seed);
         for lane in &mut chains {
@@ -398,16 +503,16 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
     /// The signer of `public` from the root seed and a stored leaf row,
     /// without deriving the tree again.
     ///
-    /// Deriving a production tree walks every one of its leaves, which takes
-    /// about a minute on one core. The leaf row is public data, so a device
-    /// that signs from a new process each time stores it once and folds it
-    /// here. The row is not trusted: it must fold to the registered root, and
-    /// the seed must derive the first leaf the device may still sign, so a
-    /// row or a seed of another key is refused before anything is signed.
-    /// `spent_through` is as in [`BudlSigner::from_chain_log`].
+    /// Deriving a production tree walks every one of its leaves. The leaf
+    /// row is public data, so a device that signs from a new process each
+    /// time stores it once and folds it here. The row is not trusted: it must
+    /// fold to the registered root, the seed must give the registered signer
+    /// parameter, and the seed must derive the first leaf the device may still
+    /// sign, so a row or a seed of another key is refused before anything is
+    /// signed. `spent_through` is as in [`BudlSigner::from_chain_log`].
     ///
-    /// exposed for: the domain producer, which signs each block from a
-    /// process of its own.
+    /// exposed for: the domain producer and the lane signer, which sign from
+    /// a process of their own.
     ///
     /// # Errors
     ///
@@ -421,20 +526,27 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
     ) -> Result<Self, BudlError> {
         crate::params::ensure_valid_params::<P>()?;
         let mut chain = SeedChain::start::<H>(&root_seed);
+        let param = signer_param::<H>(&root_seed);
         root_seed.fill(0);
         core::hint::black_box(&mut root_seed);
+        if param != public.param {
+            return Err(BudlError::Malformed(
+                "the seed does not give the registered signer parameter",
+            ));
+        }
         if leaf_row.len() != 1usize << P::T_LOG2 {
             return Err(BudlError::Malformed(
                 "the stored leaf row does not match the parameter row",
             ));
         }
-        let (root, levels) = merkle::fold_leaves::<H, P>(leaf_row)?;
+        let (root, levels) = merkle::fold_leaves::<H, P>(&public.place(), leaf_row)?;
         if root != public.root {
             return Err(BudlError::Malformed(
                 "the stored leaf row does not fold to the registered root",
             ));
         }
-        chain.advance_to::<H>(public.era_start)?;
+        let base = public.leaf_map().position_base();
+        chain.advance_to::<H>(base)?;
         let mut signer = BudlSigner {
             levels,
             chain,
@@ -447,11 +559,11 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
         signer.mark_spent_through(spent_through)?;
         let position = signer.chain.position();
         let stored = position
-            .checked_sub(public.era_start)
+            .checked_sub(base)
             .and_then(|leaf| usize::try_from(leaf).ok())
             .and_then(|leaf| signer.leaf_row().get(leaf).copied())
             .ok_or(BudlError::Malformed("every leaf of the era is spent"))?;
-        if Self::derive_leaf(&mut signer.chain.fork(), position)? != stored {
+        if Self::derive_leaf(&param, &mut signer.chain.fork(), position)? != stored {
             return Err(BudlError::Malformed(
                 "the seed does not derive the stored leaf row",
             ));
@@ -462,26 +574,49 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
     /// The signer of the next era: the tree whose leaf 0 signs the first
     /// chain epoch past this one. It is derived from this signer's chain, not
     /// from the root seed, so a device that wiped its root seed can still
-    /// hand over; its public key is what the era handover registers.
-    ///
-    /// exposed for: a device that keeps only its link and so cannot rebuild
-    /// the next era from the root seed (the node holds the root seed and
-    /// derives the next era directly).
+    /// hand over; its public key is what the era handover registers. The
+    /// signer parameter is unchanged.
     ///
     /// # Errors
     ///
     /// The key generation error.
     pub fn next_era(&self) -> Result<Self, BudlError> {
         let next_start = self.public.leaf_map().era_end();
-        let mut signer = Self::build_from_chain(self.chain.fork(), self.public.window, next_start)?;
+        let mut signer = Self::build_from_chain(
+            self.chain.fork(),
+            self.public.param,
+            self.public.window,
+            next_start,
+            self.public.roles,
+        )?;
+        signer.quota_known = true;
+        Ok(signer)
+    }
+
+    /// The signer of an overlapping era: the tree whose leaf 0 signs chain
+    /// epoch `era_start`, which may lie inside this era. The seed chain is
+    /// absolute, so a position covered by both trees has one seed and one
+    /// Winternitz digest under both keys: signing one message there under
+    /// either key spends one one-time key, never two.
+    ///
+    /// # Errors
+    ///
+    /// The key generation error, and [`BudlError::Malformed`] for an era that
+    /// starts before this signer's chain position.
+    pub fn era_at(&self, era_start: u64) -> Result<Self, BudlError> {
+        let mut signer = Self::build_from_chain(
+            self.chain.fork(),
+            self.public.param,
+            self.public.window,
+            era_start,
+            self.public.roles,
+        )?;
         signer.quota_known = true;
         Ok(signer)
     }
 
     /// The leaf row of the tree: public data a device persists beside its
     /// link (see [`BudlSigner::resume_from_link`]).
-    ///
-    /// exposed for: the forward-secure key file.
     #[must_use]
     pub fn leaf_row(&self) -> &[[u8; 32]] {
         self.levels.first().map_or(&[], Vec::as_slice)
@@ -489,8 +624,6 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
 
     /// The device's place on the seed chain: the position and its link. The
     /// link is secret (see [`SeedChain::link`]).
-    ///
-    /// exposed for: the forward-secure key file.
     #[must_use]
     pub fn link_state(&self) -> (u64, [u8; 32]) {
         (self.chain.position(), self.chain.link())
@@ -504,12 +637,14 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
                     "the chain's leaf map names a leaf beyond the tree",
                 ));
             }
+            // Leaves below `leaf` need no entry: the chain moves past them
+            // and their links are gone, so nothing can sign them again.
             self.per_epoch_counts.insert(leaf, P::Q_MAX);
             self.highest_epoch_minted = Some(leaf);
             let next = self
                 .public
-                .era_start
-                .saturating_add(u64::from(leaf))
+                .leaf_map()
+                .position_of(leaf)
                 .saturating_add(1);
             if next > self.chain.position() {
                 self.chain.advance_to::<H>(next)?;
@@ -519,20 +654,13 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
         Ok(())
     }
 
-    /// Rebuild the signer for an existing key of the first era, restoring
-    /// the per-leaf counts the device already spent.
-    ///
-    /// This is the restart entry point of a device that keeps its own log.
-    /// `ceremonial_keygen` derives the tree again from the root seed and
-    /// starts its quota at zero, which is only correct for a device that has
-    /// never minted. A device that has signed, restarts and signs again must
-    /// come through here with the counters it persisted, or it draws the same
-    /// one-time Winternitz key twice - the one outcome the quota exists to
-    /// prevent.
+    /// Rebuild the signer for an existing one-role key of the first era,
+    /// restoring the per-leaf counts the device already spent.
     ///
     /// `counts` is `(leaf, used)`; an entry for a leaf beyond the tree, or a
     /// count above `Q_MAX`, is refused rather than clamped. An empty list is
-    /// refused too: see the check at the end of the function.
+    /// refused too: a never-minted device has to say so through
+    /// [`BudlSigner::fresh_device`].
     pub fn resume(
         root_seed: [u8; 32],
         window: EpochWindow,
@@ -546,7 +674,7 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
                     "duplicate epoch entry in resumed quota state",
                 ));
             }
-            if epoch >= (1u32 << P::T_LOG2) {
+            if u64::from(epoch) >= (1u64 << P::T_LOG2) {
                 return Err(BudlError::Malformed(
                     "resumed quota names an epoch beyond the tree's headroom",
                 ));
@@ -565,12 +693,6 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
                 );
             }
         }
-        // An empty list is not a resume, it is the absence of one. Accepting it
-        // would let a restarted device that forgot to read its log re-open the
-        // one-time property it just lost, which is the whole defect this API
-        // exists to prevent: a never-minted device has to say so through
-        // `fresh_device`, which is a different statement from "I read the log
-        // and it is empty".
         if signer.per_epoch_counts.is_empty() {
             return Err(BudlError::Malformed(
                 "resume needs the spent epochs; a device that has never minted uses `fresh_device`",
@@ -580,9 +702,7 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
         Ok(signer)
     }
 
-    /// The per-epoch counters, sorted by leaf. Tests read them; a validator
-    /// does not persist them, it restarts from the chain log
-    /// ([`Self::from_chain_log`]), which every node shares.
+    /// The per-leaf counters, sorted by leaf. Tests read them.
     #[cfg(test)]
     fn epoch_counts(&self) -> Vec<(u32, u32)> {
         self.per_epoch_counts
@@ -591,32 +711,50 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
             .collect()
     }
 
-    /// Sign `msg` with the leaf of `height`, consuming it.
+    /// Sign `msg` with the role-0 leaf of `height`, consuming it.
     ///
-    /// The device counts its own signatures per leaf and refuses the next
-    /// mint once `Q_MAX` is reached, so two messages can never draw the same
-    /// Winternitz key twice. Before signing, the seed chain moves to the
-    /// leaf's position; once the leaf is spent it moves one further, so the
-    /// link that derives a spent leaf does not outlive the signature.
+    /// # Errors
+    ///
+    /// As [`BudlSigner::sign_role`].
     pub fn sign_at_height(
         &mut self,
         height: u64,
         msg: &[u8],
     ) -> Result<BudlSignature<P>, BudlError> {
-        // Fail closed: a signer that was not told what the device has already
-        // spent cannot promise the one-time property for this leaf, and a
-        // zero count is exactly the wrong guess after a restart.
+        self.sign_role(height, 0, msg)
+    }
+
+    /// Sign `msg` with the leaf of `role` at `height`, consuming it.
+    ///
+    /// The device counts its own signatures per leaf and refuses the next
+    /// mint once `Q_MAX` is reached, so two messages can never draw the same
+    /// Winternitz key twice. It also refuses a leaf of an earlier chain epoch
+    /// than the latest one it signed, so a device whose counters were lost
+    /// cannot walk back. Before signing, the seed chain moves to the lowest
+    /// position of the leaf's chain epoch that is still unspent; once every
+    /// leaf of that epoch is spent it moves past the epoch, so the link that
+    /// derives a spent leaf does not outlive the chain epoch.
+    ///
+    /// # Errors
+    ///
+    /// [`BudlError::QuotaStateUnknown`] before the quota is known,
+    /// [`BudlError::QuotaExceeded`] for a spent leaf and
+    /// [`BudlError::Malformed`] for a leaf the key cannot sign.
+    pub fn sign_role(
+        &mut self,
+        height: u64,
+        role: u64,
+        msg: &[u8],
+    ) -> Result<BudlSignature<P>, BudlError> {
         if !self.quota_known {
             return Err(BudlError::QuotaStateUnknown);
         }
-        let epoch = self.public.leaf_map().leaf_at(height)?;
-        // Monotonic guard (durable-quota regression): a resumed device that
-        // lost a leaf's counters must not walk back into it. Refusing a
-        // lower leaf outright is cheaper than trusting a counter that may
-        // have been forgotten.
+        let map = self.public.leaf_map();
+        let epoch = map.leaf_for(height, role)?;
+        let roles = map.roles;
         if self
             .highest_epoch_minted
-            .is_some_and(|highest| epoch < highest)
+            .is_some_and(|highest| u64::from(epoch) / roles < u64::from(highest) / roles)
         {
             return Err(BudlError::Malformed(
                 "epoch is below the highest epoch already minted; the resumed quota state is stale",
@@ -626,14 +764,29 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
         if used >= P::Q_MAX {
             return Err(BudlError::QuotaExceeded {
                 epoch,
-                // Saturating: `used + 1` overflowed at u32::MAX and
-                // aborted a build that promised never to panic.
                 attempted: used.saturating_add(1),
             });
         }
-        let position = self.public.era_start.saturating_add(u64::from(epoch));
-        self.chain.advance_to::<H>(position)?;
-        let mut epoch_seed = self.chain.epoch_seed::<H>();
+        let position = map.position_of(epoch);
+        // The first position of the leaf's chain epoch: the chain may move
+        // there, never past an unspent leaf of the same epoch.
+        let epoch_first = map.position_of(epoch - (u64::from(epoch) % roles) as u32);
+        if epoch_first > self.chain.position() {
+            self.chain.advance_to::<H>(epoch_first)?;
+        }
+        if position < self.chain.position() {
+            return Err(BudlError::Malformed(
+                "the seed chain is past this leaf; its link is gone",
+            ));
+        }
+        let mut walker = self.chain.fork();
+        walker.advance_to::<H>(position)?;
+        let tweak = Tweak {
+            param: self.public.param,
+            position,
+        };
+        let mut epoch_seed = walker.epoch_seed::<H>();
+        drop(walker);
         let mut chains = wots::epoch_secret_chains::<H, P>(&epoch_seed);
         // Keyed by the absolute position, not the leaf: two keys whose eras
         // overlap share the seed of a position, and one message at one
@@ -649,9 +802,9 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
         );
         let mut randomizer = [0u8; 16];
         randomizer.copy_from_slice(&r_wide[..16]);
-        let bound = H::digest32(domains::MESSAGE_BIND_V1, &[&randomizer, msg]);
+        let bound = message_digest::<H>(&tweak, &randomizer, msg);
         let path_res = merkle::auth_path::<P>(&self.levels, epoch as usize);
-        let signed_chains = wots::sign_chains::<H, P>(&chains, &bound);
+        let signed_chains = wots::sign_chains::<H, P>(&tweak, &chains, &bound);
         epoch_seed.fill(0);
         core::hint::black_box(&mut epoch_seed);
         for lane in &mut chains {
@@ -676,9 +829,20 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
             self.highest_epoch_minted
                 .map_or(epoch, |highest| highest.max(epoch)),
         );
-        if spent >= P::Q_MAX {
-            // Forward security: the leaf is spent, so its link goes too.
-            self.chain.advance_to::<H>(position.saturating_add(1))?;
+        // Forward security: move the chain to the lowest position of this
+        // chain epoch that is still unspent, or past the epoch.
+        let epoch_end = epoch_first.saturating_add(roles);
+        let mut next = self.chain.position();
+        while next < epoch_end {
+            let leaf = next.saturating_sub(map.position_base());
+            let leaf = u32::try_from(leaf).unwrap_or(u32::MAX);
+            if self.per_epoch_counts.get(&leaf).copied().unwrap_or(0) < P::Q_MAX {
+                break;
+            }
+            next = next.saturating_add(1);
+        }
+        if next > self.chain.position() {
+            self.chain.advance_to::<H>(next)?;
         }
         Ok(signature)
     }
@@ -687,6 +851,21 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
     pub fn public(&self) -> &BudlPublicKey<P> {
         &self.public
     }
+}
+
+/// The digest the Winternitz chains sign:
+/// `H(MESSAGE_BIND_V2, P, position, randomizer, msg)`.
+#[must_use]
+pub fn message_digest<H: BudlHash>(tweak: &Tweak, randomizer: &[u8; 16], msg: &[u8]) -> [u8; 32] {
+    H::digest32(
+        domains::MESSAGE_BIND_V2,
+        &[
+            &tweak.param,
+            &tweak.position.to_le_bytes(),
+            randomizer,
+            msg,
+        ],
+    )
 }
 
 /// This function is exposed for the crate's tests and the `bench_differential` example, through the root re-export.
@@ -727,15 +906,9 @@ fn check_canonical<P: BudlParams>(sig: &BudlSignature<P>) -> Result<(), BudlErro
     Ok(())
 }
 
-/// Verify `sig` over `msg` at chain `height` against `public`. The verifier
-/// re-derives the leaf from the key's leaf map (self-timestamping), continues every Winternitz
-/// segment to its head, and walks the auth path back to the member's root.
-/// Parameter-row misreads (`params_name` mismatch) are refused before any
-/// bytes are trusted.
-pub fn verify_at_height<H: BudlHash, P: BudlParams>(
+/// Check the key and the shape of a signature before any chain is walked.
+fn check_key_and_shape<P: BudlParams>(
     public: &BudlPublicKey<P>,
-    height: u64,
-    msg: &[u8],
     sig: &BudlSignature<P>,
 ) -> Result<(), BudlError> {
     crate::params::ensure_valid_params::<P>()?;
@@ -750,38 +923,123 @@ pub fn verify_at_height<H: BudlHash, P: BudlParams>(
     if public.root.iter().take(P::N).all(|b| *b == 0) {
         return Err(BudlError::Malformed("all-zero public key root"));
     }
-    let expected_epoch = public.leaf_map().leaf_at(height)?;
+    if u64::from(sig.epoch) >= (1u64 << P::T_LOG2) {
+        return Err(BudlError::Malformed("epoch beyond tree headroom"));
+    }
+    check_canonical::<P>(sig)
+}
+
+/// Walk the signature of the leaf it carries back to the key's root.
+fn verify_leaf_walk<H: BudlHash, P: BudlParams>(
+    public: &BudlPublicKey<P>,
+    msg: &[u8],
+    sig: &BudlSignature<P>,
+) -> Result<(), BudlError> {
+    let position = public.leaf_map().position_of(sig.epoch);
+    let tweak = Tweak {
+        param: public.param,
+        position,
+    };
+    let bound = message_digest::<H>(&tweak, &sig.randomizer, msg);
+    let rebuilt = wots::verify_chains::<H, P>(&tweak, &sig.chains, &bound);
+    merkle::verify_path::<H, P>(
+        &public.place(),
+        &rebuilt,
+        sig.epoch as usize,
+        &sig.path,
+        &public.root,
+    )
+}
+
+/// Verify `sig` over `msg` at chain `height` (role 0) against `public`.
+///
+/// # Errors
+///
+/// As [`verify_role`].
+pub fn verify_at_height<H: BudlHash, P: BudlParams>(
+    public: &BudlPublicKey<P>,
+    height: u64,
+    msg: &[u8],
+    sig: &BudlSignature<P>,
+) -> Result<(), BudlError> {
+    verify_role::<H, P>(public, height, 0, msg, sig)
+}
+
+/// Verify `sig` over `msg` for `role` at chain `height` against `public`.
+/// The verifier re-derives the leaf from the key's leaf map
+/// (self-timestamping), continues every Winternitz segment to its head, and
+/// walks the auth path back to the member's root. Parameter-row misreads
+/// (`params_name` mismatch) are refused before any bytes are trusted.
+///
+/// # Errors
+///
+/// [`BudlError::EpochMismatch`] for a leaf other than the one the height
+/// and role give, [`BudlError::BadAuthPath`] for a signature that does not
+/// verify and [`BudlError::Malformed`] for a malformed key or signature.
+pub fn verify_role<H: BudlHash, P: BudlParams>(
+    public: &BudlPublicKey<P>,
+    height: u64,
+    role: u64,
+    msg: &[u8],
+    sig: &BudlSignature<P>,
+) -> Result<(), BudlError> {
+    crate::params::ensure_valid_params::<P>()?;
+    let expected_epoch = public.leaf_map().leaf_for(height, role)?;
     if sig.epoch != expected_epoch {
         return Err(BudlError::EpochMismatch {
             expected: expected_epoch,
             in_signature: sig.epoch,
         });
     }
-    if sig.epoch >= (1u32 << P::T_LOG2) {
-        return Err(BudlError::Malformed("epoch beyond tree headroom"));
-    }
-    check_canonical::<P>(sig)?;
-    let bound = H::digest32(domains::MESSAGE_BIND_V1, &[&sig.randomizer, msg]);
-    let rebuilt = wots::verify_chains::<H, P>(&sig.chains, &bound);
-    merkle::verify_path::<H, P>(&rebuilt, sig.epoch as usize, &sig.path, &public.root)
+    check_key_and_shape::<P>(public, sig)?;
+    verify_leaf_walk::<H, P>(public, msg, sig)
 }
 
-/// Stateful verifier-side ceremony log enforcing one-time epoch consumption
+/// Verify a slot signature of `role` whose slot lies in
+/// `[min_slot, max_slot]`, and return that slot.
+///
+/// This is the lane verifier of the leaf rule: from the leaf `q` the
+/// signature carries it computes `slot(q) = era_start + (q - role) / 2` and
+/// requires the subject's slot `<= slot(q) <=` the carrying block's slot.
+///
+/// # Errors
+///
+/// [`BudlError::Malformed`] for a leaf of another role or a slot outside
+/// the range, and the errors of [`verify_role`].
+pub fn verify_in_slot_range<H: BudlHash, P: BudlParams>(
+    public: &BudlPublicKey<P>,
+    role: u64,
+    min_slot: u64,
+    max_slot: u64,
+    msg: &[u8],
+    sig: &BudlSignature<P>,
+) -> Result<u64, BudlError> {
+    let (slot, leaf_role) = public.leaf_map().epoch_and_role_of(sig.epoch)?;
+    if leaf_role != role {
+        return Err(BudlError::Malformed("the leaf belongs to another role"));
+    }
+    if slot < min_slot || slot > max_slot {
+        return Err(BudlError::Malformed(
+            "the leaf's slot is outside the subject and the carrying block",
+        ));
+    }
+    check_key_and_shape::<P>(public, sig)?;
+    verify_leaf_walk::<H, P>(public, msg, sig)?;
+    Ok(slot)
+}
+
+/// Stateful verifier-side ceremony log enforcing one-time leaf consumption
 /// (`Q_MAX = 1`) and refusing non-production parameter rows unless
 /// explicitly constructed for tests.
-///
-/// WIRING: anchor family verifier log for research line F2.
 #[derive(Clone, Debug, Default)]
 pub struct BudlVerifierLog {
-    seen_epochs: alloc::collections::BTreeSet<([u8; 32], &'static str, u64, u32)>,
+    seen_epochs: alloc::collections::BTreeSet<([u8; 16], [u8; 32], &'static str, u64, u32)>,
     allow_test_params: bool,
 }
 
 impl BudlVerifierLog {
     /// Create a production verifier log that refuses non-production parameter
-    /// rows (`ParamsTestFast`, benchmark rows) and records spent epochs.
-    ///
-    /// WIRING: cold-committee anchor verification state.
+    /// rows (`ParamsTestFast`, benchmark rows) and records spent leaves.
     #[must_use]
     pub const fn new_production() -> Self {
         Self {
@@ -790,10 +1048,8 @@ impl BudlVerifierLog {
         }
     }
 
-    /// Create a test-capable verifier log that still enforces one-time epoch
+    /// Create a test-capable verifier log that still enforces one-time leaf
     /// consumption while permitting small-tree test parameter rows.
-    ///
-    /// WIRING: exposed for small-tree unit and integration batteries.
     #[must_use]
     pub const fn new_allow_test_params() -> Self {
         Self {
@@ -802,11 +1058,13 @@ impl BudlVerifierLog {
         }
     }
 
-    /// Verify `sig` at `height` and atomically record `(public.root, sig.epoch)`
-    /// as spent so any second signature under the same key and epoch is refused.
+    /// Verify `sig` at `height` and atomically record the spent leaf so any
+    /// second signature under the same key and leaf is refused.
     ///
-    /// WIRING: stateful verifier entry point pairing `verify_at_height` with
-    /// one-time epoch tracking.
+    /// # Errors
+    ///
+    /// The verification error, or [`BudlError::QuotaExceeded`] for a leaf
+    /// already recorded.
     pub fn accept_at_height<H: BudlHash, P: BudlParams>(
         &mut self,
         public: &BudlPublicKey<P>,
@@ -820,10 +1078,13 @@ impl BudlVerifierLog {
             ));
         }
         verify_at_height::<H, P>(public, height, msg, sig)?;
-        if !self
-            .seen_epochs
-            .insert((public.root, P::NAME, public.window.0, sig.epoch))
-        {
+        if !self.seen_epochs.insert((
+            public.param,
+            public.root,
+            P::NAME,
+            public.window.0,
+            sig.epoch,
+        )) {
             return Err(BudlError::QuotaExceeded {
                 epoch: sig.epoch,
                 attempted: 2,
@@ -1095,6 +1356,7 @@ mod sign_tests {
         let (position, link) = device.link_state();
         let row = device.leaf_row().to_vec();
         let mut resumed = BudlSigner::<P, H>::resume_from_link(
+            device.public().param,
             link,
             position,
             row.clone(),
@@ -1116,6 +1378,7 @@ mod sign_tests {
             .unwrap_or_else(|e| panic!("{e}"));
         let (_, other_link) = stranger.link_state();
         assert!(BudlSigner::<P, H>::resume_from_link(
+            device.public().param,
             other_link,
             position,
             row,
@@ -1221,7 +1484,7 @@ mod sign_tests {
             epoch: 0,
             randomizer: [0u8; 16],
             chains: [[0u8; 32]; 256],
-            path: [[0u8; 32]; 16],
+            path: [[0u8; 32]; crate::params::MAX_T_LOG2],
             _private: core::marker::PhantomData,
         };
         assert_eq!(check_canonical::<ParamsL3>(&sig), Ok(()));
@@ -1230,6 +1493,176 @@ mod sign_tests {
         sig.chains[0][ParamsL3::N] = 0;
         sig.path[0][31] = 1;
         assert!(check_canonical::<ParamsL3>(&sig).is_err());
+    }
+
+    #[test]
+    fn message_digest_binds_signer_and_position() {
+        let a = Tweak {
+            param: [1u8; 16],
+            position: 7,
+        };
+        let b = Tweak {
+            param: [2u8; 16],
+            ..a
+        };
+        let c = Tweak { position: 8, ..a };
+        let r = [9u8; 16];
+        let base = message_digest::<H>(&a, &r, b"m");
+        assert_ne!(base, message_digest::<H>(&b, &r, b"m"));
+        assert_ne!(base, message_digest::<H>(&c, &r, b"m"));
+        assert_ne!(base, message_digest::<H>(&a, &[8u8; 16], b"m"));
+        assert_ne!(base, message_digest::<H>(&a, &r, b"n"));
+    }
+
+    #[test]
+    fn the_signer_parameter_is_public_and_era_independent() {
+        let era0 = committee();
+        let era1 = era0.next_era().unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(era0.public().param, signer_param::<H>(&[42u8; 32]));
+        assert_eq!(era0.public().param, era1.public().param);
+        let other = BudlSigner::<P, H>::fresh_device([43u8; 32], EpochWindow(8))
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_ne!(era0.public().param, other.public().param);
+        let bytes = era0.public().to_bytes();
+        assert_eq!(bytes.len(), 16 + P::N);
+        assert_eq!(
+            BudlPublicKey::<P>::split_bytes(&bytes),
+            Ok((era0.public().param, era0.public().root))
+        );
+    }
+
+    /// Two keys whose eras overlap sign one message at one position with one
+    /// Winternitz digest: the seed chain and the signer parameter are shared,
+    /// so one position is one one-time key whichever tree carries it.
+    #[test]
+    fn overlapping_eras_sign_one_digest() {
+        let mut era0 = committee();
+        let half = (1u64 << P::T_LOG2) / 2;
+        let mut overlap = era0.era_at(half).unwrap_or_else(|e| panic!("{e}"));
+        assert_ne!(overlap.public().root, era0.public().root);
+        let height = (half + 2) * 8;
+        let a = era0
+            .sign_at_height(height, b"one message")
+            .unwrap_or_else(|e| panic!("{e}"));
+        let b = overlap
+            .sign_at_height(height, b"one message")
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_ne!(a.epoch, b.epoch, "different leaves of different trees");
+        assert_eq!(a.randomizer, b.randomizer);
+        assert_eq!(
+            a.chains, b.chains,
+            "one position signs one Winternitz digest under both keys"
+        );
+        verify_at_height::<H, P>(era0.public(), height, b"one message", &a)
+            .unwrap_or_else(|e| panic!("{e}"));
+        verify_at_height::<H, P>(overlap.public(), height, b"one message", &b)
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    fn lane() -> BudlSigner<P, H> {
+        BudlSigner::<P, H>::lane_key([77u8; 32], 100, None).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    #[test]
+    fn lane_leaf_is_twice_slot_offset_plus_role() {
+        let mut signer = lane();
+        let public = signer.public().clone();
+        assert_eq!(public.roles, 2);
+        let seal = signer
+            .sign_role(103, 0, b"block")
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(seal.epoch, 6);
+        let attest = signer
+            .sign_role(103, 1, b"checkpoint")
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(attest.epoch, 7);
+        verify_role::<H, P>(&public, 103, 0, b"block", &seal).unwrap_or_else(|e| panic!("{e}"));
+        verify_role::<H, P>(&public, 103, 1, b"checkpoint", &attest)
+            .unwrap_or_else(|e| panic!("{e}"));
+        // The wrong role and the wrong slot are refused.
+        assert!(verify_role::<H, P>(&public, 103, 1, b"block", &seal).is_err());
+        assert!(verify_role::<H, P>(&public, 102, 0, b"block", &seal).is_err());
+        // The range verifier returns the slot of the leaf.
+        assert_eq!(
+            verify_in_slot_range::<H, P>(&public, 1, 101, 105, b"checkpoint", &attest),
+            Ok(103)
+        );
+        assert!(verify_in_slot_range::<H, P>(&public, 1, 104, 105, b"checkpoint", &attest).is_err());
+        assert!(verify_in_slot_range::<H, P>(&public, 0, 101, 105, b"checkpoint", &attest).is_err());
+        // A second message on a spent leaf is refused by the signer.
+        assert!(matches!(
+            signer.sign_role(103, 0, b"other block"),
+            Err(BudlError::QuotaExceeded { .. })
+        ));
+        // An earlier slot is gone.
+        assert!(signer.sign_role(102, 1, b"late").is_err());
+    }
+
+    #[test]
+    fn a_lane_signer_may_sign_the_finality_role_before_the_block_role() {
+        let mut signer = lane();
+        let public = signer.public().clone();
+        let attest = signer
+            .sign_role(101, 1, b"checkpoint")
+            .unwrap_or_else(|e| panic!("{e}"));
+        let seal = signer
+            .sign_role(101, 0, b"block")
+            .unwrap_or_else(|e| panic!("{e}"));
+        verify_role::<H, P>(&public, 101, 0, b"block", &seal).unwrap_or_else(|e| panic!("{e}"));
+        verify_role::<H, P>(&public, 101, 1, b"checkpoint", &attest)
+            .unwrap_or_else(|e| panic!("{e}"));
+        // Both leaves of slot 101 are spent: the chain moved past the slot.
+        assert_eq!(signer.link_state().0, public.leaf_map().position_of(4));
+    }
+
+    /// A restarted lane signer resumes from its crash-safe record: every
+    /// leaf at or below the recorded one is refused, so the restart waits for
+    /// the next free leaf of the slot clock.
+    #[test]
+    fn restart_waits_for_next_slot() {
+        let mut first = lane();
+        let seal = first
+            .sign_role(104, 0, b"block")
+            .unwrap_or_else(|e| panic!("{e}"));
+        let mut restarted = BudlSigner::<P, H>::lane_key([77u8; 32], 100, Some(seal.epoch))
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(restarted.public(), first.public());
+        assert!(restarted.sign_role(104, 0, b"another block").is_err());
+        assert!(restarted.sign_role(103, 1, b"late").is_err());
+        assert!(restarted.sign_role(104, 1, b"checkpoint").is_ok());
+        assert!(restarted.sign_role(105, 0, b"next block").is_ok());
+    }
+
+    #[test]
+    fn win16_rows_still_verify() {
+        // The reserved W=16 shape signs and verifies under the hardened
+        // hashing on its small-tree row.
+        let mut signer = committee();
+        let sig = signer
+            .sign_at_height(8, b"w16")
+            .unwrap_or_else(|e| panic!("{e}"));
+        verify_at_height::<H, P>(signer.public(), 8, b"w16", &sig).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(sig.to_bytes().len(), 4 + 16 + 67 * 32 + 4 * 32);
+    }
+
+    #[test]
+    fn win256_rows_sign_and_verify() {
+        use crate::params::{ParamsTestFastL3W8, ParamsTestFastW8};
+        let mut w8 = BudlSigner::<ParamsTestFastW8, H>::fresh_device([3u8; 32], EpochWindow(1))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let sig = w8.sign_at_height(5, b"w8").unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(sig.to_bytes().len(), 4 + 16 + 34 * 32 + 4 * 32);
+        verify_at_height::<H, ParamsTestFastW8>(w8.public(), 5, b"w8", &sig)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let mut l3 = BudlSigner::<ParamsTestFastL3W8, H>::fresh_device([4u8; 32], EpochWindow(1))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let sig3 = l3.sign_at_height(2, b"d3").unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(sig3.to_bytes().len(), 4 + 16 + 26 * 24 + 4 * 24);
+        verify_at_height::<H, ParamsTestFastL3W8>(l3.public(), 2, b"d3", &sig3)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let decoded = BudlSignature::<ParamsTestFastL3W8>::from_bytes(&sig3.to_bytes())
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(decoded, sig3);
     }
 }
 
@@ -1258,7 +1691,7 @@ mod tests {
             epoch: 0,
             randomizer: [0u8; 16],
             chains: [[0u8; 32]; 256],
-            path: [[0u8; 32]; 16],
+            path: [[0u8; 32]; crate::params::MAX_T_LOG2],
             _private: core::marker::PhantomData,
         }
     }
@@ -1318,7 +1751,12 @@ mod tests {
             Err(BudlError::Malformed(_))
         ));
         let zero_pk =
-            BudlPublicKey::<ParamsTestFast>::from_parts([0u8; 32], window, ParamsTestFast::NAME);
+            BudlPublicKey::<ParamsTestFast>::from_parts(
+                [0u8; 16],
+                [0u8; 32],
+                window,
+                ParamsTestFast::NAME,
+            );
         assert!(matches!(
             verify_at_height::<H, ParamsTestFast>(&zero_pk, 0, b"m", &signed_fast()),
             Err(BudlError::Malformed(_))

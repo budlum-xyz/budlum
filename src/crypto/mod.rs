@@ -24,7 +24,8 @@ pub use domain_tags::{
 };
 
 pub use mainnet_policy::{
-    check_mainnet_validator_key_policy, MainnetKeyPolicyViolation, MainnetValidatorKeyConfig,
+    check_mainnet_scheme, check_mainnet_validator_key_policy, MainnetKeyPolicyViolation,
+    MainnetKeyRole, MainnetSchemeViolation, MainnetValidatorKeyConfig,
 };
 
 pub use pkcs11::{HsmPqKey, Pkcs11Signer, Pkcs11VendorCapabilities};
