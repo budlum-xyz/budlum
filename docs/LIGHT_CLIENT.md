@@ -153,6 +153,21 @@ root. The proof carries that header's fields and, when the certificate came at
 a later checkpoint, the headers in between, so a missed certificate does not
 strand a client.
 
+### A proof file for a reader without a node
+
+```
+budlum-light export --rpc <node> --genesis <file> --out proof.json
+budlum-light verify --genesis <file> --export proof.json
+```
+
+`export` walks from the published genesis (or from a stored `--trust`) to the
+newest certified checkpoint and writes every proof it used, with the root of
+one state module (`--module`, the `.bud` registry by default) under that
+checkpoint's state root. `verify` walks the file again and prints the height
+and the two roots. It takes the reader's own genesis or trust file, never one
+from the export, and refuses a file that differs in any byte from what
+`export` wrote.
+
 ### What the client checks
 
 - `verify_ldf_checkpoint(trust, proof)` accepts a checkpoint only when its
