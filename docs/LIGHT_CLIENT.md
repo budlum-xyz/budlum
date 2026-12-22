@@ -75,7 +75,8 @@ follows it through `next_lane_set_root`, and the LDF certificate of the
 checkpoint that carries the change is signed by the outgoing lanes over a
 subject that commits the new roots. A client follows the change by
 re-pinning the roots the certified subject names; a set change no certified
-subject commits is never followed.
+subject commits is never followed. A client without the header chain takes the
+commit from the hand-over a checkpoint proof carries (see the last section).
 
 ### Finality reads: a verified inclusion is not finality
 
@@ -128,44 +129,83 @@ and deep locks with the node's own code and check that the client recomputes
 every digest and accepts and refuses the same records.
 
 What the client stores is an `LdfTrust`: the chain id, the finality policy,
-the deep lock interval, the anchor height, the two lane set roots, the digest
-of the last deep lock followed (none at genesis) and the work-lane committee
-whose bridge the next deep lock needs. `bud_getLdfTrust` returns the trust at
-the latest deep lock, or the genesis sets before the first one; the client
-confirms it out of band (the genesis file, or the deep lock digest a header it
-already trusts carries) before relying on it.
+the deep lock and epoch lengths, the anchor (its height, its two lane set
+roots, the digest of the deep lock it is and the work-lane committee whose
+bridge the next deep lock needs) and what it learned since: the newest
+checkpoint it verified, the lane set roots in force there and the ones that
+follow. `bud_getLdfTrust` returns the trust at the latest deep lock, or the
+genesis sets before the first one. The first trust must not come from the node
+the client then asks: `budlum-light trust --genesis <file>` prints it from the
+published genesis file.
 
-`bud_getLdfCheckpointProof(height)` answers with the certificate and both
-lanes' signatures, the two member lists that signed it and, at a deep lock
-height, the deep lock's link to the previous one and its bridge.
+### The proofs a node answers
+
+| Call | Answer |
+|---|---|
+| `bud_getLdfCheckpointProof(height)` | the certificate with both lanes' signatures, the two member lists that signed it, the hand-over that waits at that height and, at a deep lock height, the link to the previous deep lock and its bridge |
+| `bud_getLdfRotationProof(after)` | the first certified checkpoint above `after` that hands over the lane sets, or `null` |
+| `bud_getModuleProof(tag, height)` | the root of one state module at a certified checkpoint and its path to the state root the certificate signs |
+| `bud_bnsGetProof(name, height)` | a name proof against the registry root at that checkpoint |
+
+A hand-over is committed by the last checkpoint block of an epoch: its header
+carries `next_lane_set_root`, a digest over the two set roots and the seats
+root. The proof carries that header's fields and, when the certificate came at
+a later checkpoint, the headers in between, so a missed certificate does not
+strand a client.
+
+### What the client checks
 
 - `verify_ldf_checkpoint(trust, proof)` accepts a checkpoint only when its
-  chain and policy match, both member lists hash to the trusted roots, each
-  lane holds two thirds (BUDL over SHAKE-256 for lane A, LMS over SHA-256 for
-  lane B), and the height is at or above the anchor.
-- `follow_deep_lock(trust, proof)` moves the trust to a deep lock. The deep
-  lock must sit at a multiple of the interval above the anchor and name the
-  trusted deep lock. Its bridge needs more than a third of the trusted
-  committee over `BDLM_DEEP_LOCK_BRIDGE_V1 || previous || subject digest`. The
-  first deep lock after genesis carries no bridge and must be certified by the
-  genesis sets.
-- `MobileLightClient::advance(proof)` runs both. A proof that carries a deep
-  lock moves the lane sets first. Nothing moves on an error, and there is no
-  way to hand the client a checkpoint someone else verified.
+  chain and policy match, both member lists hash to roots the trust holds (the
+  anchor's, the ones in force, or the ones that wait), each lane holds two
+  thirds (BUDL over SHAKE-256 for lane A, LMS over SHA-256 for lane B), and
+  the height is at or above the anchor.
+- `follow_checkpoint(trust, proof)` verifies the checkpoint and moves the
+  trust with it: the sets that certified it are in force, and the hand-over it
+  carries becomes the sets that wait. The hand-over counts only when the
+  header chain hashes from the certified block hash to the block that commits
+  it.
+- `follow_deep_lock(trust, proof)` moves the anchor to the next deep lock. It
+  must sit at a multiple of the interval above the anchor and name the trusted
+  deep lock. Its bridge needs more than a third of the trusted committee over
+  `BDLM_DEEP_LOCK_BRIDGE_V1 || previous || subject digest`. The first deep
+  lock after genesis carries no bridge and must be certified by the genesis
+  sets.
+- `adopt_deep_lock(trust, proof)` takes a deep lock the client reached through
+  the epochs as its anchor: the sets the client already admits certified it,
+  so it needs no bridge.
+- `MobileLightClient::advance(proof)` runs these. Nothing moves on an error,
+  and there is no way to hand the client a checkpoint someone else verified.
+
+`LdfFollower` (`budlum_types::follow`) puts them together. It names the proof
+to fetch next and checks each answer: the wanted checkpoint first, then the
+deep locks ahead of the anchor (one per interval), then the hand-overs (one
+per epoch). It fetches nothing itself, so the command line client, the wallet
+core and a browser page walk the chain the same way.
+
+A state module root read with `ModuleProof::verified_root` counts only when it
+opens the state root of a checkpoint the client verified. That is how a wallet
+gets the `.bud` registry root a name proof is checked against
+(`HeaderFollower` in the wallet core).
 
 The wallet exposes the same checks as JSON functions
-(`verify_ldf_checkpoint_json`, `follow_deep_lock_json`) and through its UniFFI
-bindings. The phone app gets them from `mobile/ffi` (`verify_ldf_checkpoint`,
+(`verify_ldf_checkpoint_json`, `follow_checkpoint_json`,
+`follow_deep_lock_json`), through its UniFFI bindings and, with the walk, as
+`BrowserHeaderFollower` in its WASM build. The phone app gets them from
+`mobile/ffi` (`verify_ldf_checkpoint`, `follow_ldf_checkpoint`,
 `follow_ldf_deep_lock`).
 
 Limits, stated rather than hidden:
 
-- Between two deep locks the client verifies only checkpoints certified by the
-  sets it trusts. A checkpoint after an epoch rotation is refused with
-  `SetsNotTrusted` until the client follows the next deep lock.
-- A node answers a proof only while it holds the lane sets that signed the
-  checkpoint (the current sets, the pending deep lock's, the last deep lock's
-  committee). A client that slept past several set changes asks for each deep
-  lock while a node still holds it, or re-seeds its trust out of band.
-- If the sets rotate before the first deep lock, a client seeded from genesis
-  cannot follow that deep lock. It seeds from the first deep lock instead.
+- A checkpoint certified by sets the trust does not hold is refused with
+  `SetsNotTrusted` until the client followed the hand-overs or a deep lock up
+  to it.
+- A checkpoint that finalized after melted weight (the offline ladder) carries
+  a certificate below two thirds of the full sets. A client does not follow
+  the ladder and refuses it with `NoQuorum`; it goes on with the next
+  checkpoint that has a full quorum.
+- A node answers a hand-over and a deep lock for the heights it holds. A
+  pruned node that no longer has them answers nothing, and the client asks
+  another one or re-seeds its trust out of band.
+- State module roots and name proofs are answered for the newest checkpoints
+  only (32, `CHECKPOINT_VIEWS`): a proof of the state now, not of its history.

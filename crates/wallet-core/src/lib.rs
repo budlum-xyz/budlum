@@ -40,6 +40,8 @@ pub mod consent_screen;
 pub mod crypto;
 /// B.U.D. data keys under the Data Root, the same bytes the node derives.
 pub mod data_root;
+/// The walk from a stored trust to the checkpoint a node proves names at.
+pub mod follow;
 /// Dual-lane finality checkpoints and deep locks, verified without a node.
 pub mod ldf;
 mod privacy_crypto;
@@ -358,6 +360,16 @@ pub mod uniffi_bindings {
         crate::ldf::verify_ldf_checkpoint_json(trust_json, proof_json)
     }
 
+    /// Verify a checkpoint, move the trust with it and return the trust to
+    /// store in place of the old one.
+    ///
+    /// # Errors
+    ///
+    /// Every refusal of [`crate::ldf::follow_checkpoint_json`].
+    pub fn follow_checkpoint(trust_json: &str, proof_json: &str) -> Result<String, String> {
+        crate::ldf::follow_checkpoint_json(trust_json, proof_json)
+    }
+
     /// Follow a deep lock and return the trust to store in place of the old
     /// one.
     ///
@@ -513,6 +525,72 @@ pub mod wasm_bindings {
                 epoch,
             });
             Ok(())
+        }
+    }
+
+    /// One walk from the trust a page stores to the checkpoint a node proves
+    /// names at. The page sends every `request()` body to the node and hands
+    /// the answer to `answer()` until `request()` is undefined, stores
+    /// `trust()` and calls `trust_header()`.
+    /// exposed for: the browser extension (`browser-extension/light_client.js`).
+    #[wasm_bindgen]
+    pub struct BrowserHeaderFollower {
+        inner: crate::follow::HeaderFollower,
+    }
+
+    #[wasm_bindgen]
+    impl BrowserHeaderFollower {
+        /// Start from the stored trust and the node's `bud_getModuleProof`
+        /// answer for `bns_v1`.
+        ///
+        /// # Errors
+        ///
+        /// Every refusal of [`crate::follow::HeaderFollower::new`].
+        #[wasm_bindgen(constructor)]
+        pub fn new(
+            trust_json: &str,
+            module_answer: &str,
+        ) -> Result<BrowserHeaderFollower, JsError> {
+            crate::follow::HeaderFollower::new(trust_json, module_answer)
+                .map(|inner| Self { inner })
+                .map_err(|e| JsError::new(&e))
+        }
+
+        /// The JSON-RPC body to send next; undefined when the walk is over.
+        #[must_use]
+        pub fn request(&self) -> Option<String> {
+            self.inner.request()
+        }
+
+        /// Take the node's answer to the last request.
+        ///
+        /// # Errors
+        ///
+        /// Every refusal of [`crate::follow::HeaderFollower::answer`].
+        pub fn answer(&mut self, answer: &str) -> Result<(), JsError> {
+            self.inner.answer(answer).map_err(|e| JsError::new(&e))
+        }
+
+        /// The trust to store in place of the old one.
+        ///
+        /// # Errors
+        ///
+        /// The trust does not encode.
+        pub fn trust(&self) -> Result<String, JsError> {
+            self.inner.trust_json().map_err(|e| JsError::new(&e))
+        }
+
+        /// Put the verified registry root into `headers` and return its
+        /// height, the one to ask name proofs at.
+        /// exposed for: the browser extension (`browser-extension/light_client.js`).
+        ///
+        /// # Errors
+        ///
+        /// Every refusal of [`crate::follow::HeaderFollower::header`].
+        pub fn trust_header(&self, headers: &mut BrowserHeaderBook) -> Result<u64, JsError> {
+            let header = self.inner.header().map_err(|e| JsError::new(&e))?;
+            headers.inner.trust(header);
+            Ok(header.height)
         }
     }
 

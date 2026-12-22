@@ -1890,13 +1890,19 @@ mod rpc_tests {
             .unwrap_err()
             .message()
             .contains("Invalid owner address"));
-        let proof_val = server.bns_get_proof("bids.bud".to_string()).await.unwrap();
+        let proof_val = server
+            .bns_get_proof("bids.bud".to_string(), None)
+            .await
+            .unwrap();
         assert_eq!(proof_val["included"], false);
         // The short names answer exactly as the long ones do.
-        let short_proof = server.bns_proof("bids.bud".to_string()).await.unwrap();
+        let short_proof = server
+            .bns_proof("bids.bud".to_string(), None)
+            .await
+            .unwrap();
         assert_eq!(short_proof, proof_val);
         assert!(server
-            .bns_proof("bids".to_string())
+            .bns_proof("bids".to_string(), None)
             .await
             .unwrap_err()
             .message()
@@ -1920,7 +1926,7 @@ mod rpc_tests {
             .message()
             .contains("Invalid BNS name"));
         assert!(server
-            .bns_get_proof("bids".to_string())
+            .bns_get_proof("bids".to_string(), None)
             .await
             .unwrap_err()
             .message()
@@ -2321,10 +2327,13 @@ mod rpc_tests {
         // proof, its owner and the record it serves. A malformed name is
         // refused before the chain is asked.
         let livebud = String::from("livebud.bud");
-        let bundle = pub_server.bns_get_app_bundle(livebud).await.unwrap();
+        let bundle = pub_server.bns_get_app_bundle(livebud, None).await.unwrap();
         assert_eq!(bundle["name"], "livebud.bud");
         let malformed = String::from("Not A Name");
-        assert!(pub_server.bns_get_app_bundle(malformed).await.is_err());
+        assert!(pub_server
+            .bns_get_app_bundle(malformed, None)
+            .await
+            .is_err());
 
         let full_hex = format!("0x{}", hex::encode(holder_first));
         let mob_hex = format!("0x{}", hex::encode(holder_second));
@@ -5232,6 +5241,52 @@ mod rpc_tests {
         );
     }
 
+    /// The doors a client follows a chain it runs no node of through: the
+    /// checkpoint that hands over the next lane sets, and a module root and a
+    /// name at a certified checkpoint. A node that no longer holds the sets of
+    /// that time says so instead of answering that there is no later change.
+    #[tokio::test]
+    async fn rotation_module_and_name_doors_answer_at_a_checkpoint_and_refuse() {
+        use crate::chain::client_proofs::tests::{chain_over_an_epoch, two_lane_sets};
+        let (mut first, mut next) = two_lane_sets();
+        let mut blockchain = chain_over_an_epoch(&mut first, &mut next, &[10, 90], &[110]);
+        blockchain
+            .client_proofs
+            .record_view(110, &mut blockchain.state);
+        let mut forgetful = blockchain.clone();
+        forgetful.client_proofs = crate::chain::client_proofs::ClientProofs::default();
+
+        let (server, _chain) = setup_with_blockchain(blockchain).await;
+        let rotation = server.get_ldf_rotation_proof(10).await.unwrap();
+        assert_eq!(rotation["certificate"]["subject"]["height"], 90);
+        assert!(rotation["rotation"]["headerFields"].is_array());
+        let module = server
+            .get_module_proof("bns_v1".to_string(), None)
+            .await
+            .unwrap();
+        assert_eq!(module["height"], 110);
+        let named = server
+            .bns_get_proof("bids.bud".to_string(), Some(110))
+            .await
+            .unwrap();
+        assert_eq!(named["height"], 110);
+        assert_eq!(
+            named["bns_root"]
+                .as_str()
+                .and_then(|r| r.strip_prefix("0x")),
+            module["moduleRoot"].as_str()
+        );
+        let refused = server
+            .get_module_proof("no_such_module".to_string(), Some(110))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), -32004);
+
+        let (server, _chain) = setup_with_blockchain(forgetful).await;
+        let refused = server.get_ldf_rotation_proof(10).await.unwrap_err();
+        assert_eq!(refused.code(), -32004);
+    }
+
     /// The doors a client without a node reads the LDF checkpoints through:
     /// the trust it starts from, a checkpoint proof and an export proof for a
     /// certified height, and the refusals of an uncertified height, an unknown
@@ -5296,6 +5351,30 @@ mod rpc_tests {
                 .get_ldf_checkpoint_proof(Some(11))
                 .await
                 .expect_err("bud_getLdfCheckpointProof refuses an uncertified height")
+                .code(),
+            -32004
+        );
+
+        // No later rotation is certified: the client knows every set there
+        // is. The tip is not a certified checkpoint whose state is held.
+        assert!(server
+            .get_ldf_rotation_proof(10)
+            .await
+            .expect("bud_getLdfRotationProof answers")
+            .is_null());
+        assert_eq!(
+            server
+                .get_module_proof("bns_v1".to_string(), None)
+                .await
+                .expect_err("bud_getModuleProof refuses before a held checkpoint is certified")
+                .code(),
+            -32004
+        );
+        assert_eq!(
+            server
+                .bns_get_proof("bids.bud".to_string(), Some(11))
+                .await
+                .expect_err("bud_bnsGetProof refuses a height that is no held checkpoint")
                 .code(),
             -32004
         );

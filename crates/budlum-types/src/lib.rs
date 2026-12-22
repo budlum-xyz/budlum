@@ -38,7 +38,9 @@
 pub mod checkpoint;
 pub mod class;
 pub mod export;
+pub mod follow;
 pub mod ldf;
+pub mod module_proof;
 pub mod presence;
 
 pub use class::{

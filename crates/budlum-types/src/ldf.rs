@@ -12,12 +12,21 @@
 //!
 //! * [`verify_ldf_checkpoint`] verifies one checkpoint certified by the
 //!   trusted sets (an intermediate checkpoint, on demand).
-//! * [`follow_deep_lock`] moves the trust to the next hourly deep lock: the
+//! * [`follow_checkpoint`] verifies one checkpoint and moves the trust with
+//!   it: the last checkpoint block of an epoch commits the next epoch's lane
+//!   sets in its hash, so a certificate over that hash, or over a later block
+//!   whose headers lead back to it, is the hand-over. A client that follows
+//!   the first certified checkpoint after every such block never loses the
+//!   sets.
+//! * [`follow_deep_lock`] moves the anchor to the next hourly deep lock: the
 //!   deep lock's certificate verifies against the sets its subject names,
 //!   and its bridge carries signatures of more than one third of the
-//!   trusted committee. This is the only way the trusted sets change, so a
-//!   checkpoint certified by sets the client has not reached through a deep
-//!   lock is refused until it follows the next one.
+//!   committee of the anchor. It is how a client that missed the epochs in
+//!   between catches up.
+//!
+//! The trusted sets change in these two ways only: a checkpoint certified by
+//! sets the client reached through neither is refused. [`crate::follow`] walks
+//! both ways from a node's answers.
 //!
 //! Every digest here is byte-identical to the node's (`src/consensus/ldf`);
 //! the node's tests verify node-built certificates and deep locks with this
@@ -25,6 +34,8 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use crate::export::{next_lane_set_root, previous_block_hash, rotation_root, HexBytes};
 
 /// The keyed tree domain of a lane set root.
 pub const LANE_SET_DOMAIN: &[u8] = b"BDLM_LANE_SET_V1";
@@ -281,6 +292,58 @@ pub struct LdfCheckpointProof {
     /// Present when the checkpoint is a deep lock.
     #[serde(default)]
     pub deep_lock: Option<DeepLockWire>,
+    /// The next lane sets, when this chain committed ones at or below the
+    /// checkpoint that the checkpoint was not yet certified by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<LdfRotationWire>,
+}
+
+/// The lane sets the last checkpoint block of an epoch commits, opened from
+/// its hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LdfRotationWire {
+    /// The hash preimages of the blocks from the certified one down to the
+    /// one above the block that commits the sets, newest first. Empty when
+    /// the certified block commits them itself. That block's own checkpoint
+    /// can have missed its certificate, and the first one certified after it
+    /// is then the hand-over.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<Vec<HexBytes>>,
+    /// The hash preimage of the block that commits the sets.
+    pub header_fields: Vec<HexBytes>,
+    /// The next lane A set root.
+    #[serde(with = "hex32")]
+    pub next_lane_a_root: [u8; 32],
+    /// The next committee set root.
+    #[serde(with = "hex32")]
+    pub next_lane_b_root: [u8; 32],
+    /// The root of the next committee seat table.
+    #[serde(with = "hex32")]
+    pub seats_root: [u8; 32],
+}
+
+/// Two lane set roots and the certified checkpoint they were reached through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EpochSets {
+    /// That checkpoint. The sets certify only above it.
+    pub checkpoint: u64,
+    /// Lane A's set root.
+    #[serde(with = "hex32")]
+    pub lane_a_root: [u8; 32],
+    /// The committee's set root.
+    #[serde(with = "hex32")]
+    pub lane_b_root: [u8; 32],
+}
+
+impl EpochSets {
+    /// Whether these sets may certify `subject`.
+    fn certify(&self, subject: &LdfSubject) -> bool {
+        subject.height > self.checkpoint
+            && subject.lane_a_root == self.lane_a_root
+            && subject.lane_b_root == self.lane_b_root
+    }
 }
 
 /// What a client trusts.
@@ -306,6 +369,49 @@ pub struct LdfTrust {
     pub deep_lock: Option<[u8; 32]>,
     /// The committee whose bridge the next deep lock needs.
     pub committee: Vec<LaneMemberWire>,
+    /// Blocks per epoch (zero when the trust does not say).
+    #[serde(default)]
+    pub epoch_blocks: u64,
+    /// The highest checkpoint [`follow_checkpoint`] or [`follow_deep_lock`]
+    /// verified.
+    #[serde(default)]
+    pub verified_height: u64,
+    /// The sets in force since a rotation took them past the anchor's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_sets: Option<EpochSets>,
+    /// The sets the chain committed for the next epoch, not yet seen to
+    /// certify: it hands over to them once the checkpoint that committed them
+    /// is final on chain, which can be a few checkpoints later, so the sets
+    /// in force stay good until the first checkpoint these certify.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_sets: Option<EpochSets>,
+}
+
+impl LdfTrust {
+    /// Whether the client reached the sets that certified `subject`: the ones
+    /// in force, the ones the chain is about to hand over to, or the anchor's
+    /// for a checkpoint before the first rotation the client followed.
+    fn admits(&self, subject: &LdfSubject) -> bool {
+        let anchored =
+            subject.lane_a_root == self.lane_a_root && subject.lane_b_root == self.lane_b_root;
+        self.current_sets.map_or(anchored, |sets| {
+            sets.certify(subject) || (anchored && subject.height <= sets.checkpoint)
+        }) || self.next_sets.is_some_and(|sets| sets.certify(subject))
+    }
+
+    /// The lane A set root in force as far as the client followed the chain.
+    /// exposed for: `mobile/core`, which binds its anchor's set hash to it.
+    #[must_use]
+    pub fn lane_a_in_force(&self) -> [u8; 32] {
+        self.current_sets
+            .map_or(self.lane_a_root, |sets| sets.lane_a_root)
+    }
+
+    /// The epoch of `height`, when the trust names the epoch length.
+    #[must_use]
+    pub const fn epoch_of(&self, height: u64) -> Option<u64> {
+        height.checked_div(self.epoch_blocks)
+    }
 }
 
 /// A checkpoint that verified.
@@ -348,6 +454,11 @@ pub enum LdfVerifyError {
     NotDeepLock,
     /// The deep lock does not name the trusted one, or misses its bridge.
     BrokenChain,
+    /// The next lane sets are not the ones the certified block commits.
+    BadRotation,
+    /// A node served nothing that leads from the trusted sets to the
+    /// checkpoint.
+    Unreachable,
 }
 
 impl core::fmt::Display for LdfVerifyError {
@@ -368,6 +479,10 @@ impl core::fmt::Display for LdfVerifyError {
             Self::NotDeepLock => "the proof is not a deep lock at a deep lock height",
             Self::BrokenChain => {
                 "the deep lock does not follow the trusted one or misses its bridge"
+            }
+            Self::BadRotation => "the next lane sets are not the ones the certified block commits",
+            Self::Unreachable => {
+                "the node serves nothing that leads from the trusted lane sets to the checkpoint"
             }
         })
     }
@@ -531,9 +646,7 @@ impl LaneKeyWire {
                     BudlRowWire::TestFast => {
                         budl_verify::<ParamsTestFast>(key, height, message, signature)
                     }
-                    BudlRowWire::L5W8 => {
-                        budl_verify::<ParamsL5W8>(key, height, message, signature)
-                    }
+                    BudlRowWire::L5W8 => budl_verify::<ParamsL5W8>(key, height, message, signature),
                     BudlRowWire::TestFastW8 => {
                         budl_verify::<ParamsTestFastW8>(key, height, message, signature)
                     }
@@ -567,17 +680,11 @@ fn budl_verify<P: budlum_budl::BudlParams>(
     use budlum_budl::sign::{verify_role, BudlPublicKey, BudlSignature};
     use budlum_budl::{CanonicalHash, EpochWindow};
     let (param, root, window, era_start) = key;
-    let pk = BudlPublicKey::<P>::from_parts_in_era(
-        param,
-        root,
-        EpochWindow(window),
-        P::NAME,
-        era_start,
-    )
-    .with_roles(LANE_ROLES);
-    BudlSignature::<P>::from_bytes(signature).is_ok_and(|sig| {
-        verify_role::<CanonicalHash, P>(&pk, height, 1, message, &sig).is_ok()
-    })
+    let pk =
+        BudlPublicKey::<P>::from_parts_in_era(param, root, EpochWindow(window), P::NAME, era_start)
+            .with_roles(LANE_ROLES);
+    BudlSignature::<P>::from_bytes(signature)
+        .is_ok_and(|sig| verify_role::<CanonicalHash, P>(&pk, height, 1, message, &sig).is_ok())
 }
 
 /// A keyed Merkle root (the node's `KeyedMerkle`): leaves in key order,
@@ -769,7 +876,7 @@ pub fn verify_ldf_checkpoint(
     if subject.chain_id != trust.chain_id || subject.policy_id != trust.policy_id {
         return Err(LdfVerifyError::WrongChain);
     }
-    if subject.lane_a_root != trust.lane_a_root || subject.lane_b_root != trust.lane_b_root {
+    if !trust.admits(subject) {
         return Err(LdfVerifyError::SetsNotTrusted);
     }
     if subject.height < trust.height {
@@ -785,15 +892,81 @@ pub fn verify_ldf_checkpoint(
     })
 }
 
-/// Move the trust to the next deep lock.
+/// Verify one checkpoint and move the trust with it: a checkpoint the next
+/// sets certified puts them in force, and the rotation it carries makes the
+/// committed sets the next ones. A checkpoint below the highest one verified
+/// so far is verified and moves nothing.
+///
+/// A client that follows the first certified checkpoint after every block
+/// that commits a rotation (`bud_getLdfRotationProof`) before it jumps ahead
+/// reaches every set the chain hands over to.
+///
+/// # Errors
+///
+/// Every refusal of [`verify_ldf_checkpoint`], and
+/// [`LdfVerifyError::BadRotation`] when the rotation is not the one the
+/// certified block, or a block its headers lead back to, commits.
+pub fn follow_checkpoint(
+    trust: &LdfTrust,
+    proof: &LdfCheckpointProof,
+) -> Result<(LdfTrust, VerifiedLdfCheckpoint), LdfVerifyError> {
+    let verified = verify_ldf_checkpoint(trust, proof)?;
+    let subject = &proof.certificate.subject;
+    let committed = proof
+        .rotation
+        .as_ref()
+        .map(|rotation| committed_sets(subject, rotation))
+        .transpose()?;
+    let mut next = trust.clone();
+    if verified.height <= trust.verified_height {
+        return Ok((next, verified));
+    }
+    next.verified_height = verified.height;
+    if let Some(reached) = trust.next_sets.filter(|sets| sets.certify(subject)) {
+        next.current_sets = Some(reached);
+        next.next_sets = None;
+    }
+    if committed.is_some() {
+        next.next_sets = committed;
+    }
+    Ok((next, verified))
+}
+
+/// The sets a rotation opens from the block hash the certificate signs.
+fn committed_sets(
+    subject: &LdfSubject,
+    rotation: &LdfRotationWire,
+) -> Result<EpochSets, LdfVerifyError> {
+    let mut block_hash = subject.block_hash;
+    for link in &rotation.links {
+        block_hash =
+            previous_block_hash(link, &block_hash).map_err(|_| LdfVerifyError::BadRotation)?;
+    }
+    let root = rotation_root(&rotation.header_fields, &block_hash)
+        .map_err(|_| LdfVerifyError::BadRotation)?;
+    let (lane_a_root, lane_b_root) = (rotation.next_lane_a_root, rotation.next_lane_b_root);
+    if next_lane_set_root(&lane_a_root, &lane_b_root, &rotation.seats_root) != root {
+        return Err(LdfVerifyError::BadRotation);
+    }
+    Ok(EpochSets {
+        checkpoint: subject.height,
+        lane_a_root,
+        lane_b_root,
+    })
+}
+
+/// Move the anchor to the next deep lock. The sets the client reached
+/// through rotations past the deep lock stay in force, and a deep lock ahead
+/// of everything verified brings the rotation the chain waits for with it.
 ///
 /// # Errors
 ///
 /// Not a deep lock, a height that does not move forward, a broken link to the
 /// trusted deep lock, a bridge without more than one third of the trusted
-/// committee, or a certificate that does not verify against the sets it
-/// names. The first deep lock (trust at genesis) must be certified by the
-/// trusted sets and carries no bridge.
+/// committee, a certificate that does not verify against the sets it names,
+/// or a rotation its block does not commit. The first deep lock (trust at
+/// genesis) must be certified by sets the client reached from genesis and
+/// carries no bridge.
 pub fn follow_deep_lock(
     trust: &LdfTrust,
     proof: &LdfCheckpointProof,
@@ -820,8 +993,7 @@ pub fn follow_deep_lock(
             if deep.previous.is_some() || !deep.bridge.is_empty() {
                 return Err(LdfVerifyError::BrokenChain);
             }
-            if subject.lane_a_root != trust.lane_a_root || subject.lane_b_root != trust.lane_b_root
-            {
+            if !trust.admits(subject) {
                 return Err(LdfVerifyError::SetsNotTrusted);
             }
         }
@@ -842,16 +1014,84 @@ pub fn follow_deep_lock(
             )?;
         }
     }
+    let committed = proof
+        .rotation
+        .as_ref()
+        .map(|rotation| committed_sets(subject, rotation))
+        .transpose()?;
+    // A deep lock the client already walked past says nothing new about the
+    // sets in force now. One ahead of it is the state of the chain at `h`:
+    // its own sets, and the committed ones it does not certify with yet.
+    let (current_sets, next_sets) = if trust.verified_height >= h {
+        (trust.current_sets, trust.next_sets)
+    } else {
+        let waiting = trust
+            .next_sets
+            .filter(|sets| trust.admits(subject) && !sets.certify(subject));
+        (None, committed.or(waiting))
+    };
     Ok(LdfTrust {
-        chain_id: trust.chain_id,
-        policy_id: trust.policy_id,
-        deep_lock_interval: trust.deep_lock_interval,
-        height: h,
+        current_sets,
+        next_sets,
+        ..anchored_at(trust, proof, &certificate_digest, deep.previous)
+    })
+}
+
+/// Take a deep lock as the anchor on the strength of its certificate alone:
+/// the sets that signed it are ones the client reached itself, so it needs no
+/// bridge. A client that follows every epoch keeps its anchor fresh this way
+/// and can follow the next deep locks after an absence.
+///
+/// The deep lock before it is the node's word, which no lane set signs. A
+/// false one costs the client that short way and nothing else: no later deep
+/// lock follows the anchor, and the client walks the epochs.
+///
+/// # Errors
+///
+/// Every refusal of [`verify_ldf_checkpoint`], [`LdfVerifyError::NotDeepLock`]
+/// for a checkpoint without a deep lock record and
+/// [`LdfVerifyError::NotForward`] for one that is not past the anchor.
+pub fn adopt_deep_lock(
+    trust: &LdfTrust,
+    proof: &LdfCheckpointProof,
+) -> Result<LdfTrust, LdfVerifyError> {
+    let h = proof.certificate.subject.height;
+    let deep = proof
+        .deep_lock
+        .as_ref()
+        .ok_or(LdfVerifyError::NotDeepLock)?;
+    if trust.deep_lock_interval == 0 || !h.is_multiple_of(trust.deep_lock_interval) {
+        return Err(LdfVerifyError::NotDeepLock);
+    }
+    if h <= trust.height {
+        return Err(LdfVerifyError::NotForward);
+    }
+    let (next, verified) = follow_checkpoint(trust, proof)?;
+    Ok(anchored_at(
+        &next,
+        proof,
+        &verified.certificate_digest,
+        deep.previous,
+    ))
+}
+
+/// `trust` with the deep lock of `proof` as its anchor.
+fn anchored_at(
+    trust: &LdfTrust,
+    proof: &LdfCheckpointProof,
+    certificate_digest: &[u8; 32],
+    previous: Option<[u8; 32]>,
+) -> LdfTrust {
+    let subject = &proof.certificate.subject;
+    LdfTrust {
+        height: subject.height,
         lane_a_root: subject.lane_a_root,
         lane_b_root: subject.lane_b_root,
-        deep_lock: Some(deep_lock_digest(&certificate_digest, deep.previous)),
+        deep_lock: Some(deep_lock_digest(certificate_digest, previous)),
         committee: proof.lane_b_set.clone(),
-    })
+        verified_height: trust.verified_height.max(subject.height),
+        ..trust.clone()
+    }
 }
 
 #[cfg(test)]
@@ -912,11 +1152,11 @@ mod tests {
             LaneKeyWire::decode(&budl),
             Some(LaneKeyWire::Budl {
                 row: BudlRowWire::L5W8,
-                param: [4u8; 16],
+                param,
                 window: 40,
                 era_start: 7,
                 ..
-            })
+            }) if param == [4u8; 16]
         ));
         let mut bad_row = budl.clone();
         bad_row[4] = 9;
@@ -946,6 +1186,7 @@ mod tests {
             lane_a_set: Vec::new(),
             lane_b_set: Vec::new(),
             deep_lock: None,
+            rotation: None,
         };
         let mut trust = LdfTrust {
             chain_id: 2,
@@ -956,6 +1197,10 @@ mod tests {
             lane_b_root: [5; 32],
             deep_lock: None,
             committee: Vec::new(),
+            epoch_blocks: 0,
+            verified_height: 0,
+            current_sets: None,
+            next_sets: None,
         };
         assert_eq!(
             verify_ldf_checkpoint(&trust, &proof),

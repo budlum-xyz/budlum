@@ -512,6 +512,8 @@ impl From<LdfVerifyError> for MobileError {
             LdfVerifyError::NotForward => "mobile_ldf_not_forward",
             LdfVerifyError::NotDeepLock => "mobile_ldf_not_deep_lock",
             LdfVerifyError::BrokenChain => "mobile_ldf_broken_chain",
+            LdfVerifyError::BadRotation => "mobile_ldf_bad_rotation",
+            LdfVerifyError::Unreachable => "mobile_ldf_unreachable",
         };
         Self::refused(code, &error.to_string())
     }
@@ -570,6 +572,28 @@ pub fn follow_ldf_deep_lock(trust_json: String, proof_json: String) -> Result<St
     let trust = ldf_trust_from_json(&trust_json)?;
     let proof = ldf_proof_from_json(&proof_json)?;
     let next = budlum_mobile_core::light_client::follow_deep_lock(&trust, &proof)?;
+    serde_json::to_string(&next)
+        .map_err(|e| MobileError::refused("mobile_ldf_trust_json", &e.to_string()))
+}
+
+/// Verify a checkpoint (`bud_getLdfRotationProof` or
+/// `bud_getLdfCheckpointProof`), move the trust with it and return the trust to
+/// store in place of the old one. The lane sets can change every epoch: an app
+/// follows the rotation answers until there is none, and then verifies any
+/// newer checkpoint.
+///
+/// # Errors
+///
+/// [`MobileError::Refused`] when the trust or the proof does not decode, or the
+/// checkpoint does not verify.
+#[uniffi::export]
+pub fn follow_ldf_checkpoint(
+    trust_json: String,
+    proof_json: String,
+) -> Result<String, MobileError> {
+    let trust = ldf_trust_from_json(&trust_json)?;
+    let proof = ldf_proof_from_json(&proof_json)?;
+    let (next, _) = budlum_mobile_core::light_client::follow_checkpoint(&trust, &proof)?;
     serde_json::to_string(&next)
         .map_err(|e| MobileError::refused("mobile_ldf_trust_json", &e.to_string()))
 }
