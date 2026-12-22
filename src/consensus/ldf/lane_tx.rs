@@ -1120,7 +1120,8 @@ fn check_handover_b(
     let eras = work
         .next_keys
         .get(&ctx.sender.0)
-        .map_or(&[][..], Vec::as_slice);
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     let place = eras
         .iter()
         .position(|era| era.key.era_start() == start)
@@ -1328,6 +1329,8 @@ pub fn execute_matured_slashes(state: &mut AccountState, epoch: u64) {
 /// An heir whose domain the quantum alarm froze (a classical finality the
 /// curve canaries broke, frozen at Isolate) is no longer eligible: its root
 /// proves nothing, and no succession reads it.
+///
+/// exposed for: the alarm tests in `src/security/alarm_effects.rs`.
 #[must_use]
 pub fn eligible_heir_root(state: &AccountState, chain_id: u64) -> Option<[u8; 32]> {
     super::heir::heir_for_chain(chain_id)

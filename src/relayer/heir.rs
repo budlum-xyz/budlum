@@ -42,18 +42,21 @@ fn hex32(value: &Value, what: &str) -> Result<[u8; 32], String> {
     Ok(out)
 }
 
+/// The field `name` of an answer; `null` when it holds none.
+fn field<'a>(answer: &'a Value, name: &str) -> &'a Value {
+    answer.get(name).unwrap_or(&Value::Null)
+}
+
 fn word_u64(word: &[u8]) -> Result<u64, String> {
-    if word.len() != 32 || word[..24] != [0u8; 24] {
-        return Err("an ABI word does not hold a u64".into());
-    }
-    let mut b = [0u8; 8];
-    b.copy_from_slice(&word[24..]);
-    Ok(u64::from_be_bytes(b))
+    word.split_last_chunk::<8>()
+        .filter(|(high, _)| *high == [0u8; 24])
+        .map(|(_, low)| u64::from_be_bytes(*low))
+        .ok_or_else(|| "an ABI word does not hold a u64".into())
 }
 
 /// One decoded `Entry` event.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LedgerEntry {
+struct LedgerEntry {
     /// Its position.
     pub sequence: u64,
     /// The digest chain after it.
@@ -68,21 +71,24 @@ pub struct LedgerEntry {
 ///
 /// The log is not an `Entry` event or its data is not ABI-encoded as
 /// `(bytes32, bytes)`.
-pub fn decode_entry(log: &Value) -> Result<LedgerEntry, String> {
-    let topics = log["topics"]
+fn decode_entry(log: &Value) -> Result<LedgerEntry, String> {
+    let topics = field(log, "topics")
         .as_array()
         .ok_or("the log carries no topics")?;
-    if topics.len() != 2 || hex32(&topics[0], "topic 0")? != entry_topic() {
+    let [topic, sequence] = topics.as_slice() else {
+        return Err("the log is not an Entry event".into());
+    };
+    if hex32(topic, "topic 0")? != entry_topic() {
         return Err("the log is not an Entry event".into());
     }
-    let sequence = word_u64(&hex32(&topics[1], "the sequence topic")?)?;
-    let data = hex_bytes(&log["data"], "the log data")?;
-    if data.len() < 96 {
-        return Err("the log data is too short".into());
-    }
-    let mut acc = [0u8; 32];
-    acc.copy_from_slice(&data[..32]);
-    let offset = usize::try_from(word_u64(&data[32..64])?).map_err(|_| "offset")?;
+    let sequence = word_u64(&hex32(sequence, "the sequence topic")?)?;
+    let data = hex_bytes(field(log, "data"), "the log data")?;
+    let (acc, rest) = data
+        .split_first_chunk::<32>()
+        .ok_or("the log data is too short")?;
+    let acc = *acc;
+    let offset = rest.get(..32).ok_or("the log data is too short")?;
+    let offset = usize::try_from(word_u64(offset)?).map_err(|_| "offset")?;
     let len_end = offset.checked_add(32).ok_or("offset overflow")?;
     let len = usize::try_from(word_u64(data.get(offset..len_end).ok_or("bad offset")?)?)
         .map_err(|_| "length")?;
@@ -104,7 +110,7 @@ pub fn decode_entry(log: &Value) -> Result<LedgerEntry, String> {
 ///
 /// A log does not decode, an entry is missing or repeated, or the digest
 /// chain disagrees with the events.
-pub fn entries_between(
+fn entries_between(
     logs: &[Value],
     cursor_count: u64,
     cursor_acc: [u8; 32],
@@ -140,7 +146,7 @@ pub fn entries_between(
 /// # Errors
 ///
 /// The answer is malformed or does not hold both slots.
-pub fn proof_from_get_proof(answer: &Value) -> Result<(HeirProof, u64, [u8; 32]), String> {
+fn proof_from_get_proof(answer: &Value) -> Result<(HeirProof, u64, [u8; 32]), String> {
     let nodes = |v: &Value, what: &str| -> Result<Vec<Vec<u8>>, String> {
         v.as_array()
             .ok_or_else(|| format!("{what} is not a list"))?
@@ -148,16 +154,16 @@ pub fn proof_from_get_proof(answer: &Value) -> Result<(HeirProof, u64, [u8; 32])
             .map(|n| hex_bytes(n, what))
             .collect()
     };
-    let account_proof = nodes(&answer["accountProof"], "accountProof")?;
-    let storage = answer["storageProof"]
+    let account_proof = nodes(field(answer, "accountProof"), "accountProof")?;
+    let storage = field(answer, "storageProof")
         .as_array()
         .ok_or("storageProof is not a list")?;
     let mut count = None;
     let mut acc = None;
     for slot in storage {
-        let key = hex32(&slot["key"], "the storage key")?;
-        let value = hex32(&slot["value"], "the storage value")?;
-        let proof = nodes(&slot["proof"], "the storage proof")?;
+        let key = hex32(field(slot, "key"), "the storage key")?;
+        let value = hex32(field(slot, "value"), "the storage value")?;
+        let proof = nodes(field(slot, "proof"), "the storage proof")?;
         if key == COUNT_SLOT {
             count = Some((word_u64(&value)?, proof));
         } else if key == ACC_SLOT {

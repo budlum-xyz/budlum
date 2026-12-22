@@ -40,6 +40,8 @@ impl SchemeId {
     /// opened only by a protocol decision once FIPS 206 is final, two
     /// independent verifiers agree on the NIST vectors and the wallet signer
     /// is constant time.
+    ///
+    /// exposed for: the policy tests of a second lattice row.
     pub const FN_DSA_1024: Self = Self(0x0104);
     /// SLH-DSA-SHAKE-256s, FIPS 205.
     pub const SLH_DSA_SHAKE_256S: Self = Self(0x0203);
@@ -118,14 +120,14 @@ impl SchemeId {
     /// Whether the identifier names a finality domain: a rule no source may
     /// ever disable (INV-S2).
     #[must_use]
-    pub const fn is_finality_domain(self) -> bool {
+    const fn is_finality_domain(self) -> bool {
         self.0 == Self::LDF_PAIR_SEAL.0 || self.0 == Self::LDF_SUCCESSION_SEAL.0
     }
 
     /// Whether the identifier is a stateful hash row (BUDL-2 or LMS). Only
     /// the canary alarm may disable one.
     #[must_use]
-    pub const fn is_hash_row(self) -> bool {
+    const fn is_hash_row(self) -> bool {
         matches!(
             self.0,
             0x0210..=0x0212 | 0x0411..=0x0417
@@ -805,7 +807,7 @@ impl SchemeStatusRegistry {
 
     /// The account families none of whose schemes verifies any more.
     #[must_use]
-    pub fn account_families_down(&self) -> std::collections::BTreeSet<AccountFamily> {
+    fn account_families_down(&self) -> std::collections::BTreeSet<AccountFamily> {
         [
             AccountFamily::Classical,
             AccountFamily::Lattice,

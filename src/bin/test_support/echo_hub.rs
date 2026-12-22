@@ -187,6 +187,8 @@ impl EchoHub {
     }
 
     /// The echo domains recorded for `checkpoint`.
+    ///
+    /// Convenience: read by the follow tests of this binary.
     pub fn echoed_by(&self, checkpoint: u64) -> Vec<u32> {
         let hub = self.0.lock().unwrap();
         let counted = hub.state.settlement.ldf.counted_echo_domains(checkpoint);

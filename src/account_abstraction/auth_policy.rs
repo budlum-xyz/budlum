@@ -43,13 +43,13 @@ const ROOT_KEY_LEN: usize = 64;
 /// The SLH-DSA-SHAKE-256s signature length a `ROOT` witness carries.
 pub const ROOT_SIGNATURE_LEN: usize = 29_792;
 /// The blocks a recovery commitment must age before its reveal.
-pub const RECOVERY_MIN_AGE: u64 = 1_200;
+const RECOVERY_MIN_AGE: u64 = 1_200;
 /// The blocks after which a recovery commitment expires.
-pub const RECOVERY_COMMIT_TTL: u64 = 14_400;
+const RECOVERY_COMMIT_TTL: u64 = 14_400;
 /// The longest session on mainnet: 24 hours of 6-second blocks.
-pub const SESSION_MAX_BLOCKS_MAINNET: u64 = 14_400;
+const SESSION_MAX_BLOCKS_MAINNET: u64 = 14_400;
 /// The longest session on every other network.
-pub const SESSION_MAX_BLOCKS_OTHER: u64 = 28_800;
+const SESSION_MAX_BLOCKS_OTHER: u64 = 28_800;
 
 const ROOT_TAG: &[u8] = b"BDLM_AUTH_POLICY_ROOT_V5";
 const CHANGE_TAG: &[u8] = b"BDLM_AUTH_POLICY_CHANGE_V2";
@@ -102,6 +102,8 @@ impl DeviceRecord {
 }
 
 /// One device of a policy and its leaf counter.
+///
+/// exposed for: the type of a policy row's device list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceState {
     /// The device tag.
@@ -370,6 +372,8 @@ pub enum PolicyChange {
 }
 
 /// Which authority a change needs.
+///
+/// exposed for: the return type of `PolicyChange::kind`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChangeKind {
     /// The root key.
@@ -458,7 +462,7 @@ pub enum SessionClass {
 }
 
 /// Every class bit a session may open.
-pub const SESSION_CLASS_MASK: u32 = (1 << 6) - 1;
+const SESSION_CLASS_MASK: u32 = (1 << 6) - 1;
 
 /// The class of a transaction type under a session, `None` for a type no
 /// session may ever carry. The types the directive names as never openable
@@ -527,6 +531,8 @@ pub fn session_class(tx_type: &TransactionType) -> Option<SessionClass> {
 }
 
 /// Why a policy check or change was refused.
+///
+/// exposed for: the error of every door of the registry; callers print it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthPolicyError {
     /// The opening keys do not derive the sender address.

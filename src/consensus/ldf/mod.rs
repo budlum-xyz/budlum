@@ -246,7 +246,7 @@ impl PendingSets {
 /// The set commitments of `lane_a`, `committee` and `seats`: the lane A
 /// root, and one root over both lane roots and the seat table.
 #[must_use]
-pub fn set_commitments(
+fn set_commitments(
     lane_a: &LaneSet,
     committee: &LaneSet,
     seats: &[CommitteeSeat],
@@ -924,7 +924,7 @@ impl LdfState {
     /// The sets the last checkpoint of the epoch at `checkpoint` commits:
     /// lane A from `derived_lane_a` and the committee drawn for the next
     /// epoch from the work-lane members that joined before the draw's seed
-    /// could be known ([`WorkLaneState::seatable_set`]). A lane whose new set
+    /// could be known ([`WorkLaneState::seatable_set_at`]). A lane whose new set
     /// would be empty keeps its current set. `None` when both lanes stay
     /// empty.
     #[must_use]

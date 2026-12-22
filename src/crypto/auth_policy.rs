@@ -82,7 +82,7 @@ const RECOVERY_LOCK_TAG: &[u8] = b"BDLM_RECOVERY_LOCK_V1";
 const RECOVERY_COMMIT_TAG: &[u8] = b"BDLM_RECOVERY_COMMIT_V1";
 
 /// The policy version byte the suite names.
-pub const POLICY_VERSION: u8 = 5;
+const POLICY_VERSION: u8 = 5;
 /// The Ed25519 public key length.
 pub const ED25519_PUBLIC_KEY_LEN: usize = 32;
 /// This constant is exposed for the `pq_measure` example, which prints the size table.
@@ -96,12 +96,14 @@ pub const ML_DSA_87_PUBLIC_KEY_LEN: usize = 2592;
 /// The ML-DSA-87 signature length.
 pub const ML_DSA_87_SIGNATURE_LEN: usize = 4627;
 /// The encoded suite length.
-pub const SUITE_LEN: usize = 15;
+const SUITE_LEN: usize = 15;
 /// The most devices one policy lists.
 pub const MAX_DEVICES: usize = 16;
 /// The most sessions one policy keeps open.
 pub const MAX_SESSIONS: usize = 4;
 /// The tag of an account's first device unless the wallet names another.
+///
+/// exposed for: `benches/pq/block_verify_full_session.rs`.
 pub const FIRST_DEVICE_TAG: u32 = 0;
 
 /// The BUDL-2 parameter row of a device key.
@@ -217,7 +219,7 @@ pub struct DeviceKey {
 impl DeviceKey {
     /// The public key bytes: `P ‖ root[..N]`.
     #[must_use]
-    pub fn public_bytes(&self) -> Vec<u8> {
+    fn public_bytes(&self) -> Vec<u8> {
         let n = self.row.n();
         let mut out = Vec::with_capacity(16 + n);
         out.extend_from_slice(&self.param);
@@ -529,6 +531,8 @@ pub fn recovery_commitment(secret: &[u8; 32], new_policy_digest: &[u8; 32]) -> [
 
 /// The suite every leg signs: it binds the scheme of each leg, the first
 /// signing device and the session.
+///
+/// exposed for: the first argument of a policy message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Suite {
     /// The classical leg's scheme.
@@ -660,6 +664,8 @@ pub struct PolicyView {
 }
 
 /// Which legs of a policy are live under a registry.
+///
+/// exposed for: the return type of `PolicyView::live`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LiveLegs {
     /// The classical leg.
@@ -706,6 +712,8 @@ impl PolicyView {
 }
 
 /// One device's signature in a witness.
+///
+/// exposed for: a field of `PolicyWitness`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceSignature {
     /// The device tag.
@@ -731,6 +739,8 @@ pub struct PolicyWitness {
 
 /// Which parts a witness holds: read from the policy and the mode, never
 /// from lengths.
+///
+/// exposed for: how `PolicyWitness` is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WitnessLayout {
     /// A classical signature.
@@ -1526,6 +1536,9 @@ impl PolicySigner {
 
     /// Tell the signer whether the account's policy pinned its lattice key:
     /// a pinned policy takes no key in the witness.
+    ///
+    /// exposed for: the policy tests and `examples/pq_measure.rs`; no account
+    /// pins its lattice key while the reserved row stays closed.
     pub fn set_pinned(&mut self, pinned: bool) {
         self.pinned = pinned;
     }
@@ -1579,7 +1592,7 @@ impl PolicySigner {
     ///
     /// [`PolicyError::LeafOutOfRange`] or the BUDL signing error (a spent
     /// leaf among them).
-    pub fn sign_device(&mut self, leaf: u32, digest: &[u8; 32]) -> Result<Vec<u8>, PolicyError> {
+    fn sign_device(&mut self, leaf: u32, digest: &[u8; 32]) -> Result<Vec<u8>, PolicyError> {
         let key = self.device.key();
         if leaf >= key.row.leaves() {
             return Err(PolicyError::LeafOutOfRange);

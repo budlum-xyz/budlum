@@ -277,8 +277,8 @@ fn budl_wire_size_includes_randomizer_at_l5_and_l3() {
 /// the M1 battery green; an editor who changes it must say why in the commit
 /// message (the test prints the live value, so forgery is visible in CI).
 const EXPECTED_KAT_DIGEST: [u8; 32] = [
-    212, 116, 44, 197, 33, 28, 45, 225, 100, 70, 105, 188, 151, 48, 216, 52, 192, 25, 20, 193, 78,
-    186, 190, 245, 80, 74, 239, 46, 213, 125, 248, 235,
+    234, 14, 221, 152, 107, 12, 97, 113, 212, 53, 194, 160, 216, 17, 27, 212, 183, 86, 123, 225,
+    143, 208, 157, 165, 225, 17, 18, 17, 109, 202, 198, 37,
 ];
 // Re-frozen 2026-09-22 for the bar-1 wire change (randomizer field +
 // MESSAGE_BIND_V1): the migration is justified in the commit message of the
@@ -296,3 +296,10 @@ const EXPECTED_KAT_DIGEST: [u8; 32] = [
 // separation tag, scheme name and test payload now carries that name, so
 // every public root and signature moved; kat/budl-kat-v1.txt and KAT_ROWS
 // were regenerated in the same change.
+// Re-frozen 2026-12-22: every chain step, compressed key, leaf, node and
+// message digest binds the public signer parameter and the absolute position
+// (tags v1, message binding v2), so every public root and signature moved.
+// The digest, the two roots and the two signature digests were computed a
+// second time outside this crate, from the construction's text with a plain
+// SHA3-256 and SHAKE-256, and agree. kat/budl-kat-v1.txt and KAT_ROWS were
+// regenerated in the same change.

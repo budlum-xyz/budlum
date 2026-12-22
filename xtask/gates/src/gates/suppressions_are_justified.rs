@@ -431,8 +431,26 @@ const BUDGETS: &[Budget] = &[
     Budget {
         file: "crates/wallet-core/src/lib.rs",
         lint: "clippy::too_many_arguments",
+        count: 2,
+        reason: "the two WebAssembly exports of the policy wallet, its constructor and a transfer, take their fields as flat arguments because wasm-bindgen cannot take a Rust struct from the page; a struct would need its own JS binding for one call",
+    },
+    Budget {
+        file: "src/account_abstraction/auth_policy.rs",
+        lint: "clippy::too_many_arguments",
         count: 1,
-        reason: "the WebAssembly export for a policy transfer takes the transaction fields as flat arguments because wasm-bindgen cannot take a Rust struct from the page; a struct would need its own JS binding for one call",
+        reason: "the door for a signed statement names every value the signature binds (account, opening, context, chain id, payload, witness); a struct with a default would let a caller leave one out",
+    },
+    Budget {
+        file: "src/crypto/auth_policy.rs",
+        lint: "clippy::too_many_arguments",
+        count: 1,
+        reason: "a full signature takes the four values its message binds, the leaf, whether it opens the account, and the caller's randomness; each is required and none has a safe default",
+    },
+    Budget {
+        file: "src/crypto/key_derivation.rs",
+        lint: "clippy::too_many_arguments",
+        count: 2,
+        reason: "the derivation path of a device key (account, index, device, nonce, row, era, next leaf); leaving one out would derive another key without an error",
     },
     Budget {
         file: "crates/budlum-explorer/src/query.rs",

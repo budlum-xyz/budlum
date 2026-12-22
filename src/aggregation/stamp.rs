@@ -524,7 +524,6 @@ impl AggFrame {
     /// # Errors
     ///
     /// The first check that fails.
-    #[allow(clippy::too_many_arguments)]
     pub fn verify(
         &self,
         chain_id: u64,

@@ -71,6 +71,8 @@ pub fn epoch_secret_chains<H: BudlHash, P: BudlParams>(epoch_seed: &[u8; 32]) ->
 /// be replayed as position `j`; the signer parameter and the seed-chain
 /// position are bound so the value can never be replayed under another key
 /// or another one-time key of the same signer.
+///
+/// exposed for: the known-answer tests in `crates/budl/src/tests.rs`.
 pub fn chain_step<H: BudlHash, P: BudlParams>(
     tweak: &Tweak,
     x: &[u8; 32],
@@ -138,6 +140,8 @@ const fn max_digit<P: BudlParams>() -> u32 {
 /// `w = 256` every byte is one digit. The checksum
 /// `sum(w - 1 - d_i)` is written in `P::LEN2` base-`w` digits, most
 /// significant first.
+///
+/// exposed for: `crates/budl/examples/checksum_domination_exact.rs`.
 pub fn digits_of<P: BudlParams>(msg: &[u8; 32]) -> [u8; 256] {
     let mut digits = [0u8; 256];
     let mut cursor = 0usize;
@@ -168,7 +172,7 @@ pub fn digits_of<P: BudlParams>(msg: &[u8; 32]) -> [u8; 256] {
 
 /// Compress chain heads into the single epoch verification digest (the Merkle
 /// leaf's committed value): `H(WOTS_VK_COMPRESS, P, position, heads)`.
-pub fn vk_compress<H: BudlHash, P: BudlParams>(tweak: &Tweak, heads: &[[u8; 32]; 256]) -> [u8; 32] {
+fn vk_compress<H: BudlHash, P: BudlParams>(tweak: &Tweak, heads: &[[u8; 32]; 256]) -> [u8; 32] {
     let mut concat = Vec::with_capacity(P::LEN * P::N);
     for h in heads.iter().take(P::LEN) {
         concat.extend_from_slice(&h[..P::N]);

@@ -925,6 +925,9 @@ impl Mempool {
     /// a stream of higher bids can delay a transaction, but it cannot keep it
     /// out of every block while the producer follows this order. The rest of
     /// the block stays a fee market.
+    ///
+    /// exposed for: the pool tests; a producer asks for
+    /// [`Self::block_candidates`].
     #[must_use]
     pub fn get_sorted_transactions(&self, limit: usize) -> Vec<Transaction> {
         let now_ms = std::time::SystemTime::now()

@@ -250,7 +250,7 @@ impl AuthorityKeypair {
     ///
     /// [`AuthorityError::BadContext`], [`AuthorityError::BothHalvesDead`],
     /// or an ML-DSA-87 signing failure.
-    pub fn sign_in(
+    fn sign_in(
         &self,
         registry: &SchemeStatusRegistry,
         ctx: &[u8],

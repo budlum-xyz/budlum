@@ -239,6 +239,8 @@ pub enum MainnetKeyRole {
 }
 
 /// Why a scheme is refused for a role on mainnet.
+///
+/// exposed for: the error of the mainnet scheme check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MainnetSchemeViolation {
     /// The 16-leaf test row, or another row no network genesis carries.

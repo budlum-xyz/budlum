@@ -106,7 +106,7 @@ pub const MAX_T_LOG2: usize = 20;
 
 /// Message digits of an `n`-byte digest at Winternitz base `win`.
 #[must_use]
-pub const fn digits_per_message(n: usize, win: u32) -> usize {
+const fn digits_per_message(n: usize, win: u32) -> usize {
     if win == 256 {
         n
     } else {
@@ -117,7 +117,7 @@ pub const fn digits_per_message(n: usize, win: u32) -> usize {
 /// Checksum digits for `len1` message digits at base `win`:
 /// `floor(log_win(len1 * (win - 1))) + 1`.
 #[must_use]
-pub const fn checksum_digits(len1: usize, win: u32) -> usize {
+const fn checksum_digits(len1: usize, win: u32) -> usize {
     let mut value = len1 as u64 * (win as u64 - 1);
     let mut digits = 1usize;
     while value >= win as u64 {
@@ -288,6 +288,8 @@ impl BudlParams for ParamsTestFastW8 {
 
 /// Small-tree 192-bit byte-digit row for the test battery: the
 /// `ParamsL3DeviceW8` shape on a 16-leaf tree.
+///
+/// exposed for: `fuzz/fuzz_targets/fuzz_budl_verify.rs` and the crate's tests.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ParamsTestFastL3W8;

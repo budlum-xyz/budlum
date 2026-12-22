@@ -51,6 +51,8 @@ const FIRST_DRAWN_DEVICE: u32 = 1 << 16;
 
 /// A device the chain lists: the digest of its hash key and the lowest leaf
 /// it may still spend.
+///
+/// exposed for: the argument of the handover check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ListedDevice {
     digest: [u8; 32],

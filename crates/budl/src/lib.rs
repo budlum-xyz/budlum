@@ -114,7 +114,7 @@ pub use shake256::Shake256Hash;
 /// SHAKE-256, a FIPS 202 member whose security rests on the Keccak
 /// permutation alone. No algebraic hash backs a signature or a commitment.
 pub type CanonicalHash = Shake256Hash;
-pub use sign::{keygen_root, verify_at_height, BudlSignature, BudlVerifierLog};
+pub use sign::{keygen_root, verify_at_height, BudlSignature};
 
 #[cfg(test)]
 mod tests;

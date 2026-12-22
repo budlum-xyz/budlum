@@ -52,13 +52,13 @@ fn declared() -> &'static RwLock<BTreeMap<u64, LdfParams>> {
 }
 
 /// The least witnessed leak start a network may run (guardrail 9).
-pub const MIN_LEAK_START_CHECKPOINTS: u64 = 240;
+const MIN_LEAK_START_CHECKPOINTS: u64 = 240;
 /// The least witnessed leak span a network may run (guardrail 9).
-pub const MIN_LEAK_SPAN_CHECKPOINTS: u64 = 240;
+const MIN_LEAK_SPAN_CHECKPOINTS: u64 = 240;
 /// The least return run a network may run (guardrail 9).
-pub const MIN_RETURN_CHECKPOINTS: u64 = 16;
+const MIN_RETURN_CHECKPOINTS: u64 = 16;
 /// The least fallback gap a network may run (guardrail 9).
-pub const MIN_FALLBACK_GAP_SLOTS: u64 = 10;
+const MIN_FALLBACK_GAP_SLOTS: u64 = 10;
 
 const fn default_leak_span() -> u64 {
     LdfParams::testnet().leak_span_checkpoints

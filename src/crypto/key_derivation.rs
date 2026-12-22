@@ -229,12 +229,7 @@ impl RootSecret {
     /// is taken per account from the root, so revealing one account's secret
     /// opens no other account's lock.
     #[must_use]
-    pub fn recovery_secret(
-        &self,
-        account: u32,
-        index: u32,
-        generation: u32,
-    ) -> Zeroizing<[u8; 32]> {
+    fn recovery_secret(&self, account: u32, index: u32, generation: u32) -> Zeroizing<[u8; 32]> {
         let input = shake::<64>(&[
             RECOVERY_TAG,
             self.0.as_slice(),
@@ -245,14 +240,13 @@ impl RootSecret {
         auth_policy::recovery_secret(input.as_slice())
     }
 
-    /// The signer of device `device` of `(account, index)`, resumed at
-    /// `next_leaf`, tagged `device` and opening its own policy: its opening
-    /// names the root key and the generation-0 recovery lock of the account.
+    /// [`Self::policy_device_in_era`] for a device's first tree.
     ///
     /// # Errors
     ///
     /// [`KdfError`] when a component cannot be derived.
-    pub fn policy_device(
+    #[cfg(test)]
+    pub(crate) fn policy_device(
         &self,
         account: u32,
         index: u32,
@@ -264,15 +258,17 @@ impl RootSecret {
         self.policy_device_in_era(account, index, device, device_nonce, row, 0, next_leaf)
     }
 
-    /// As [`Self::policy_device`], for the device tree that starts at
-    /// seed-chain position `era_start`: the tree a device signs with after
-    /// its handovers (`PolicyChange::DeviceHandover`).
+    /// The signer of device `device` of `(account, index)`, resumed at
+    /// `next_leaf`, tagged `device` and opening its own policy: its opening
+    /// names the root key and the generation-0 recovery lock of the account.
+    /// It signs with the device tree that starts at seed-chain position
+    /// `era_start` (0 until its first `PolicyChange::DeviceHandover`).
     ///
     /// # Errors
     ///
     /// [`KdfError`] when a component cannot be derived.
     #[allow(clippy::too_many_arguments)]
-    pub fn policy_device_in_era(
+    fn policy_device_in_era(
         &self,
         account: u32,
         index: u32,

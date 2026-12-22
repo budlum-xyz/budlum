@@ -26,14 +26,16 @@ use serde::{Deserialize, Serialize};
 use crate::core::chain_config::Network;
 
 /// Ethereum mainnet's chain id: the mainnet heir's ledger.
-pub const ETHEREUM_MAINNET_CHAIN_ID: u64 = 1;
+const ETHEREUM_MAINNET_CHAIN_ID: u64 = 1;
 /// Ethereum Sepolia's chain id: the testnet heir's ledger.
+///
+/// exposed for: the ceremony fixtures and `src/tests/heir_succession.rs`.
 pub const ETHEREUM_SEPOLIA_CHAIN_ID: u64 = 11_155_111;
 
 /// 2031-01-01T00:00:00Z: Ed25519 is deprecated no later than this.
-pub const ED25519_DEPRECATED_UNIX_SECS: u64 = 1_924_992_000;
+const ED25519_DEPRECATED_UNIX_SECS: u64 = 1_924_992_000;
 /// 2036-01-01T00:00:00Z: Ed25519 is disabled no later than this.
-pub const ED25519_DISABLED_UNIX_SECS: u64 = 2_082_758_400;
+const ED25519_DISABLED_UNIX_SECS: u64 = 2_082_758_400;
 
 /// The heir a genesis names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -276,7 +278,7 @@ pub fn declare_cutoffs(chain_id: u64, cutoffs: &ProtocolCutoffs) -> Result<(), S
 
 /// The cutoffs the genesis of `chain_id` declared on this node.
 #[must_use]
-pub fn cutoffs_for_chain(chain_id: u64) -> Option<ProtocolCutoffs> {
+fn cutoffs_for_chain(chain_id: u64) -> Option<ProtocolCutoffs> {
     declared()
         .read()
         .unwrap_or_else(PoisonError::into_inner)

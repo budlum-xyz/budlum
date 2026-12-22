@@ -452,7 +452,7 @@ impl GatedAction {
     /// is dead: bridge exits, governance, domain registry changes, lane set
     /// changes by vote and deep locks.
     #[must_use]
-    pub const fn waits_for_return(self) -> bool {
+    const fn waits_for_return(self) -> bool {
         matches!(
             self,
             Self::BridgeRelease { .. }

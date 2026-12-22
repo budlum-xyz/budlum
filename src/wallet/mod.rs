@@ -190,6 +190,8 @@ pub fn entropy_from_mnemonic(mnemonic: &str) -> Result<[u8; 32], WalletError> {
 }
 
 /// The device row a wallet's hash key uses: BUDL-2 L3 with the W8 chains.
+///
+/// exposed for: the faucet tests, which read a witness by its length.
 pub const WALLET_DEVICE_ROW: crate::crypto::auth_policy::DeviceRow =
     crate::crypto::auth_policy::DeviceRow::D3W8;
 
@@ -215,7 +217,7 @@ pub fn policy_account_from_entropy(
 /// # Errors
 ///
 /// [`WalletError::Format`] when a key component cannot be derived.
-pub fn policy_account_in_era(
+fn policy_account_in_era(
     entropy: &[u8; 32],
     device: u32,
     device_nonce: &[u8; 32],
@@ -241,7 +243,7 @@ pub fn policy_account_in_era(
 /// tree of its seed chain: 900 of a 1024-leaf tree, the same share of a
 /// smaller one.
 #[must_use]
-pub const fn handover_from_leaf(row: crate::crypto::auth_policy::DeviceRow) -> u32 {
+const fn handover_from_leaf(row: crate::crypto::auth_policy::DeviceRow) -> u32 {
     // 900 / 1024 = 225 / 256; a tree has at most 2^20 leaves.
     row.leaves() / 256 * 225 + row.leaves() % 256 * 225 / 256
 }
@@ -510,7 +512,7 @@ impl PolicyKey {
     /// The same key with the handover leaf of its tree already spent, as
     /// its key file records.
     #[must_use]
-    pub fn with_handover_signed(self, signed: bool) -> Self {
+    fn with_handover_signed(self, signed: bool) -> Self {
         if let Ok(mut state) = self.state.lock() {
             state.handover_signed = signed;
         }
@@ -940,8 +942,9 @@ pub enum SigningKey {
 impl SigningKey {
     /// The key of `entropy`: device 0 of the policy account `(0, 0)` from its
     /// first leaf with no sign-once store, under the all-zero device nonce
-    /// (a key with no file has nowhere to keep one). This function is exposed
-    /// for the tests in `tests/wallet_sealing_hardening.rs`.
+    /// (a key with no file has nowhere to keep one).
+    ///
+    /// exposed for: the tests in `tests/wallet_sealing_hardening.rs`.
     ///
     /// # Errors
     ///

@@ -442,7 +442,7 @@ fn lms_check(proof: &[u8]) -> bool {
 /// `HALT`. It always fails; a proof that it ran to a zero exit code proves
 /// the proof system unsound.
 #[must_use]
-pub fn zk_canary_program() -> Vec<u64> {
+fn zk_canary_program() -> Vec<u64> {
     use bud_isa::{Instruction, Opcode};
     let op = |opcode| {
         Instruction {

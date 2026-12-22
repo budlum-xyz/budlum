@@ -86,7 +86,7 @@ impl LmotsType {
 
     /// The RFC 8554 type code.
     #[must_use]
-    pub const fn type_code(self) -> u32 {
+    const fn type_code(self) -> u32 {
         match self {
             Self::W4 => 3,
             Self::W8 => 4,
@@ -95,7 +95,7 @@ impl LmotsType {
 
     /// The type a code names.
     #[must_use]
-    pub const fn from_type_code(code: u32) -> Option<Self> {
+    const fn from_type_code(code: u32) -> Option<Self> {
         match code {
             3 => Some(Self::W4),
             4 => Some(Self::W8),
@@ -105,7 +105,7 @@ impl LmotsType {
 
     /// The encoded one-time signature length: `4 + n * (p + 1)`.
     #[must_use]
-    pub const fn ots_len(self) -> usize {
+    const fn ots_len(self) -> usize {
         4 + N * (self.p() + 1)
     }
 }
@@ -390,6 +390,8 @@ impl LmsSigner {
 
     /// Derive the whole tree of one-time type `ots` from `seed` and
     /// `identifier`, starting at leaf 0.
+    ///
+    /// exposed for: `benches/pq/lms_verify.rs`, which measures both types.
     #[must_use]
     pub fn new_with(
         ots: LmotsType,
@@ -554,16 +556,6 @@ impl LmsSigner {
     #[must_use]
     pub const fn next_leaf(&self) -> u32 {
         self.next_leaf
-    }
-
-    /// Continue at `leaf`, for a signer that learns its key signed elsewhere
-    /// up to there. A signer already above `leaf` stays where it is: a spent
-    /// leaf is never opened again.
-    pub fn skip_to(&mut self, leaf: u32) {
-        if leaf > self.next_leaf {
-            self.next_leaf = leaf;
-            self.spent_ahead.retain(|q| *q >= leaf);
-        }
     }
 
     /// Signatures left.
@@ -763,23 +755,6 @@ mod tests {
         let spent = LmsSigner::from_leaf_row(&public, [7; 32], 32, &row).unwrap();
         assert_eq!(spent.remaining(), 0);
         assert!(LmsSigner::from_leaf_row(&public, [7; 32], 4, &row[1..]).is_none());
-    }
-
-    /// A signer goes forward to a leaf and never back, and past its last leaf
-    /// it signs nothing.
-    #[test]
-    fn a_signer_skips_forward_only() {
-        let mut s = signer();
-        s.skip_to(5);
-        assert_eq!(signature_leaf(&s.sign(b"checkpoint").unwrap()), Ok(5));
-        for behind in [0, 5, 6] {
-            s.skip_to(behind);
-            assert_eq!(s.next_leaf(), 6);
-        }
-        assert_eq!(s.remaining(), LmsHeight::H5.leaves() - 6);
-        s.skip_to(u32::MAX);
-        assert_eq!(s.remaining(), 0);
-        assert_eq!(s.sign(b"one more"), Err(LmsError::Exhausted));
     }
 
     #[test]

@@ -134,6 +134,8 @@ impl<P: BudlParams> BudlPublicKey<P> {
 
     /// Split the wire form `P || root` into its parts.
     ///
+    /// exposed for: `fuzz/fuzz_targets/fuzz_budl_verify.rs`.
+    ///
     /// # Errors
     ///
     /// [`BudlError::Malformed`] for a wrong length.
@@ -347,6 +349,10 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
     /// The explicit never-minted declaration for a one-role key: the
     /// harness has read the device log it keeps beside the key and found no
     /// signature for this member under any leaf.
+    ///
+    /// exposed for: the one-role test battery and
+    /// `crates/budl/examples/bench_differential.rs`; a lane signer opens
+    /// through the slot clock instead.
     pub fn fresh_device(root_seed: [u8; 32], window: EpochWindow) -> Result<Self, BudlError> {
         let mut signer = Self::ceremonial_keygen(root_seed, window)?;
         signer.quota_known = true;
@@ -423,7 +429,6 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
     ///
     /// [`BudlError::Malformed`] for a row of the wrong length, a link outside
     /// the era or a link that does not derive the row.
-    #[allow(clippy::too_many_arguments)]
     pub fn resume_from_link(
         param: [u8; 16],
         link: [u8; 32],
@@ -707,6 +712,9 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
     /// Winternitz digest under both keys: signing one message there under
     /// either key spends one one-time key, never two.
     ///
+    /// exposed for: the overlap test below; the node derives an era's signer
+    /// from its seed.
+    ///
     /// # Errors
     ///
     /// The key generation error, and [`BudlError::Malformed`] for an era that
@@ -732,6 +740,9 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
 
     /// The device's place on the seed chain: the position and its link. The
     /// link is secret (see [`SeedChain::link`]).
+    ///
+    /// Convenience: for a device that keeps the link instead of its seed and
+    /// opens again with [`BudlSigner::resume_from_link`].
     #[must_use]
     pub fn link_state(&self) -> (u64, [u8; 32]) {
         (self.chain.position(), self.chain.link())
@@ -1129,13 +1140,15 @@ pub fn verify_in_slot_range<H: BudlHash, P: BudlParams>(
 
 /// Stateful verifier-side ceremony log enforcing one-time leaf consumption
 /// (`Q_MAX = 1`) and refusing non-production parameter rows unless
-/// explicitly constructed for tests.
+/// explicitly constructed for tests. The chain keeps its own leaf record.
+#[cfg(test)]
 #[derive(Clone, Debug, Default)]
-pub struct BudlVerifierLog {
+pub(crate) struct BudlVerifierLog {
     seen_epochs: alloc::collections::BTreeSet<([u8; 16], [u8; 32], &'static str, u64, u32)>,
     allow_test_params: bool,
 }
 
+#[cfg(test)]
 impl BudlVerifierLog {
     /// Create a production verifier log that refuses non-production parameter
     /// rows (`ParamsTestFast`, benchmark rows) and records spent leaves.

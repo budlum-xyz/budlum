@@ -58,19 +58,19 @@ use super::sig::Lane;
 use crate::core::hash::hash_fields_bytes;
 
 /// The first byte of an anchor entry.
-pub const ENTRY_ANCHOR: u8 = 0x01;
+const ENTRY_ANCHOR: u8 = 0x01;
 /// The first byte of an alive mark entry.
-pub const ENTRY_ALIVE: u8 = 0x02;
+const ENTRY_ALIVE: u8 = 0x02;
 /// The first byte of a door entry.
-pub const ENTRY_DOOR: u8 = 0x03;
+const ENTRY_DOOR: u8 = 0x03;
 /// The largest entry the ledger contract writes.
-pub const MAX_ENTRY_BYTES: usize = 120_000;
+const MAX_ENTRY_BYTES: usize = 120_000;
 /// The largest transaction a door entry carries.
-pub const MAX_DOOR_TX_BYTES: usize = 16_384;
+const MAX_DOOR_TX_BYTES: usize = 16_384;
 /// The most entries one [`HeirSync`] replays.
-pub const MAX_SYNC_ENTRIES: usize = 64;
+const MAX_SYNC_ENTRIES: usize = 64;
 /// The most parts one anchor is split into.
-pub const MAX_ANCHOR_PARTS: u16 = 16;
+const MAX_ANCHOR_PARTS: u16 = 16;
 /// The ledger's storage slot of `count` (a `uint64` at slot 0).
 pub const COUNT_SLOT: [u8; 32] = [0; 32];
 /// The ledger's storage slot of `acc` (a `bytes32` at slot 1).
@@ -105,6 +105,9 @@ pub struct HeirCursor {
 }
 
 /// The state of one lane.
+///
+/// exposed for: the lane states of the succession section and its tests in
+/// `src/tests/heir_succession.rs`; `bud_getLaneStatus` prints them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LaneState {
     /// Both lanes sign; finality is ordinary.
@@ -147,7 +150,7 @@ pub struct HalfCertificate {
 impl HalfCertificate {
     /// The certificate with the other lane empty.
     #[must_use]
-    pub fn as_certificate(&self) -> LdfCertificate {
+    fn as_certificate(&self) -> LdfCertificate {
         let (lane_a, lane_b) = match self.lane {
             Lane::A => (self.signatures.clone(), Vec::new()),
             Lane::B => (Vec::new(), self.signatures.clone()),
@@ -202,6 +205,8 @@ impl HalfCertificate {
 }
 
 /// One part of an anchor entry.
+///
+/// exposed for: the parts `HalfCertificate` splits an anchor into.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnchorPart {
     /// The hub chain the anchor is for.
@@ -220,6 +225,9 @@ pub struct AnchorPart {
 
 /// The alive mark of a silent lane: more than a third of its live weight
 /// says it is alive and the anchor `anchor_digest` is not its branch.
+///
+/// exposed for: the entry a silent lane writes, built in
+/// `src/tests/heir_succession.rs`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaneAlive {
     /// The hub chain.
@@ -352,6 +360,8 @@ impl std::fmt::Display for SuccessionError {
 impl std::error::Error for SuccessionError {}
 
 /// What one entry did.
+///
+/// exposed for: what a replay reports for each entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EntryOutcome {
     /// A part of an anchor still waiting for the rest.
@@ -376,6 +386,8 @@ pub enum EntryOutcome {
 }
 
 /// The anchor parts received so far.
+///
+/// exposed for: a field of the open section.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingAnchor {
     /// The lane.
@@ -414,6 +426,8 @@ pub struct Section {
 }
 
 /// A canonical anchor, kept forever with its ledger position.
+///
+/// exposed for: a field of the succession state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CanonicalAnchor {
     /// The checkpoint height.
@@ -429,6 +443,8 @@ pub struct CanonicalAnchor {
 /// Finality while one lane is dead: the surviving lane's half certificate
 /// and the heir's canonical anchor of it (scheme `LDF_SUCCESSION_SEAL`,
 /// grade `succession`).
+///
+/// exposed for: a field of the succession state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SuccessionCertificate {
     /// The half certificate's digest.
@@ -443,6 +459,8 @@ pub struct SuccessionCertificate {
 
 /// The return to two lanes: the joint run and the canonical anchor that
 /// covers its last checkpoint (both lanes and the heir).
+///
+/// exposed for: a field of the succession state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReturnCertificate {
     /// The anchor's digest.
@@ -497,6 +515,8 @@ impl SuccessionState {
 
     /// The checkpoints the latest canonical anchor witnessed since the
     /// section start or the last alive mark.
+    ///
+    /// exposed for: `src/tests/heir_succession.rs`.
     #[must_use]
     pub fn witnessed_missed(&self, params: &LdfParams) -> u64 {
         self.section.as_ref().map_or(0, |s| {
@@ -557,6 +577,9 @@ impl SuccessionState {
 
     /// Open a section at a missed checkpoint, from the last full
     /// certificate; a missed checkpoint also breaks a joint run.
+    ///
+    /// exposed for: `src/tests/heir_succession.rs`; the chain opens a section
+    /// through `LdfState::open_section_if_witnessed`.
     pub fn on_missed(
         &mut self,
         final_height: u64,
@@ -674,12 +697,11 @@ pub fn verify_heir_log(
                 .map_err(|e| SuccessionError::Proof(format!("the acc slot: {e}")))?
                 .unwrap_or([0; 32]);
             // `uint64 count` sits in the low eight bytes of slot 0.
-            let mut count = [0u8; 8];
-            count.copy_from_slice(&count_word[24..]);
-            if count_word[..24] != [0u8; 24]
-                || u64::from_be_bytes(count) != sync.count
-                || acc != sync.acc
-            {
+            let count = count_word
+                .split_last_chunk::<8>()
+                .filter(|(high, _)| high.iter().all(|byte| *byte == 0))
+                .map(|(_, low)| u64::from_be_bytes(*low));
+            if count != Some(sync.count) || acc != sync.acc {
                 return Err(SuccessionError::Proof(
                     "the ledger holds another count or digest".into(),
                 ));
@@ -1107,7 +1129,11 @@ impl super::LdfState {
             }
         }
         let signed = live.weight_of(signers.iter());
-        let total = section.alive_total[usize::from(alive.lane == Lane::B)];
+        let [total_a, total_b] = section.alive_total;
+        let total = match alive.lane {
+            Lane::A => total_a,
+            Lane::B => total_b,
+        };
         if signed.saturating_mul(3) <= total {
             return EntryOutcome::Void("the alive mark carries a third or less");
         }

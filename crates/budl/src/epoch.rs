@@ -104,15 +104,6 @@ impl LeafMap {
         Ok(self.roles)
     }
 
-    /// The leaf that signs role 0 at `height`.
-    ///
-    /// # Errors
-    ///
-    /// As [`LeafMap::leaf_for`].
-    pub fn leaf_at(&self, height: u64) -> Result<u32, BudlError> {
-        self.leaf_for(height, 0)
-    }
-
     /// The leaf that signs `role` at `height`:
     /// `roles * (chain_epoch(height) - era_start) + role`.
     ///
@@ -230,11 +221,11 @@ mod epoch_tests {
     #[test]
     fn the_leaf_map_follows_the_chain_epoch() {
         let map = LeafMap::single(EpochWindow(10), 16, 16);
-        assert!(map.leaf_at(159).is_err(), "before the era");
-        assert_eq!(map.leaf_at(160), Ok(0));
-        assert_eq!(map.leaf_at(175), Ok(1));
-        assert_eq!(map.leaf_at(319), Ok(15));
-        assert!(map.leaf_at(320).is_err(), "the next era's key signs it");
+        assert!(map.leaf_for(159, 0).is_err(), "before the era");
+        assert_eq!(map.leaf_for(160, 0), Ok(0));
+        assert_eq!(map.leaf_for(175, 0), Ok(1));
+        assert_eq!(map.leaf_for(319, 0), Ok(15));
+        assert!(map.leaf_for(320, 0).is_err(), "the next era's key signs it");
         assert_eq!(map.era_end(), 32);
         assert_eq!(map.leaves_left(0), 16);
         assert_eq!(map.leaves_left(20), 12);
@@ -243,7 +234,7 @@ mod epoch_tests {
             window: EpochWindow(0),
             ..map
         };
-        assert_eq!(zero.leaf_at(5), Err(BudlError::BadEpochWindow));
+        assert_eq!(zero.leaf_for(5, 0), Err(BudlError::BadEpochWindow));
     }
 
     #[test]

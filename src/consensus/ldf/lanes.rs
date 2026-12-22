@@ -434,7 +434,7 @@ pub struct WorkMember {
     pub work_credit: u128,
     /// The epoch it joined; 0 for a genesis member. A member that joins by
     /// transaction is recorded from epoch 1 on, so 0 always means the member
-    /// was fixed before any seed existed ([`WorkLaneState::seatable_set`]).
+    /// was fixed before any seed existed ([`WorkLaneState::seatable_set_at`]).
     pub joined_epoch: u64,
     /// Its standby key: a BUDL-2 key the lane signs with once the LMS
     /// scheme is disabled ([`LaneMember::live_key`]).
@@ -926,7 +926,7 @@ impl WorkLaneState {
     /// (`WORK_SEAT_DELAY_EPOCHS`). Genesis members can be drawn from the
     /// start.
     #[must_use]
-    pub fn seatable_set(&self, epoch: u64) -> LaneSet {
+    fn seatable_set(&self, epoch: u64) -> LaneSet {
         let mut set = self.lane_set();
         set.members.retain(|id, _| {
             self.members.get(id).is_some_and(|m| {

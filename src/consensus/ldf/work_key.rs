@@ -220,6 +220,9 @@ impl WorkKeySecret {
 }
 
 /// How many HCLE chains one key file holds, one after another.
+///
+/// exposed for: `bud work refresh-hcle`, which names the number when a key is
+/// on its last chain.
 pub const MAX_HCLE_CHAINS: u32 = 8;
 
 /// The HCLE chains of one work-lane member.
@@ -325,7 +328,7 @@ impl WorkHcleChains {
 /// The highest spent leaf of the tree of the era from `era_start` when every
 /// leaf below `next_leaf` of the lane count is spent; `None` when the tree has
 /// not signed.
-pub(crate) fn spent_in_tree(era_start: u64, next_leaf: u64) -> Option<u32> {
+fn spent_in_tree(era_start: u64, next_leaf: u64) -> Option<u32> {
     let spent = next_leaf
         .checked_sub(era_start.checked_mul(super::sig::LANE_ROLES)?)?
         .checked_sub(1)?;
@@ -391,6 +394,8 @@ fn standby_seed(seed: &[u8; 32]) -> [u8; 32] {
 }
 
 /// The HCLE seed derived from `seed`.
+///
+/// exposed for: the ceremony fixtures in `src/chain/genesis_ceremony.rs`.
 #[must_use]
 pub fn hcle_seed(seed: &[u8; 32]) -> [u8; 32] {
     hash_fields_bytes(&[b"BDLM_WORK_HCLE_SEED_V1", seed])

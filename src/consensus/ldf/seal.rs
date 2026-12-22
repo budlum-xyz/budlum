@@ -20,6 +20,8 @@ use crate::consensus::pos::SlashingEvidence;
 use crate::core::block::{Block, BlockHeader};
 
 /// Why a block's seal was refused.
+///
+/// exposed for: the error of the seal check; the block check prints it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SealError {
     /// The producer holds a sealing key and the block carries no seal.

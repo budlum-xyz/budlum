@@ -77,8 +77,10 @@ impl LaneRole {
 pub const LANE_ROLES: u64 = 2;
 
 /// The slots one production lane era covers: 2^19 (a 2^20-leaf tree, two
-/// leaves a slot).
-pub const LANE_ERA_SLOTS: u64 = 1 << 19;
+/// leaves a slot). The era of a row follows from its tree; tests name the
+/// number.
+#[cfg(test)]
+pub(crate) const LANE_ERA_SLOTS: u64 = 1 << 19;
 
 /// The BUDL parameter row of a lane key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

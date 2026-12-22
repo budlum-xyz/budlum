@@ -333,7 +333,7 @@ impl GenesisWorkMember {
     /// # Errors
     ///
     /// A key that is not hex, does not decode or is not a BUDL-2 key.
-    pub fn decode_standby(&self) -> Result<Option<crate::consensus::ldf::sig::LaneKey>, String> {
+    fn decode_standby(&self) -> Result<Option<crate::consensus::ldf::sig::LaneKey>, String> {
         decode_standby_key(
             self.standby_key.as_deref(),
             crate::consensus::ldf::sig::Lane::A,
@@ -385,7 +385,7 @@ impl GenesisConsensusKeys {
     /// # Errors
     ///
     /// A key that is not hex, does not decode or is not an LMS key.
-    pub fn decode_standby(&self) -> Result<Option<crate::consensus::ldf::sig::LaneKey>, String> {
+    fn decode_standby(&self) -> Result<Option<crate::consensus::ldf::sig::LaneKey>, String> {
         decode_standby_key(
             self.lane_standby_key.as_deref(),
             crate::consensus::ldf::sig::Lane::B,

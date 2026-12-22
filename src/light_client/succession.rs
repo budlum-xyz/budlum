@@ -72,6 +72,8 @@ pub struct SuccessionProof {
 }
 
 /// A succession the client accepted.
+///
+/// exposed for: what the succession check returns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedSuccession {
     /// The checkpoint height.
@@ -180,6 +182,8 @@ pub fn verify_succession(
 }
 
 /// A return the client accepted.
+///
+/// exposed for: what the return check returns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedReturn {
     /// The anchor that closes the run.

@@ -276,13 +276,13 @@ fn to_hex(bytes: &[u8]) -> alloc::string::String {
 const KAT_ROWS: [KatRow; 2] = [
     KatRow {
         backend: "sha3-256",
-        root_hex: "2c3015ec4c18e809b17231a06c5c350c562b9a789625823998f405957e68b87e",
-        sig_digest_hex: "991631ebbdb87e8034605e8074a59a5af287ea3d854428db376e2ea6d1604b8a",
+        root_hex: "7de6897e890ae42b6ed3ca226a6cbcdc8ae8c6be765f117af52862cd569259c7",
+        sig_digest_hex: "8034d1065c92249a1cb8ee2edd801955be7722bc442d0db8263ae98d127bc783",
     },
     KatRow {
         backend: "shake256",
-        root_hex: "20c1b00ac01794453d8005fff912919896ae58a3f5a610b449605a79279aa139",
-        sig_digest_hex: "1c444b66f207fba1f17cee3c61e24c65eb02e114524c32b55e1a2edd186a1445",
+        root_hex: "d02612124ce0f7886dbac99dc1341c9406d1f66e9c88d3df9a4163b64f3255f9",
+        sig_digest_hex: "500ec49ebb611669c467b7c8d6df1d82ae7cb5c07b37effd65418e186eebce00",
     },
 ];
 

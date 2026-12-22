@@ -33,7 +33,7 @@ const TX_V8: &[u8] = b"BDLM/TX/V8";
 /// 0x05): the producer signs a block with Ed25519 and seals it with its lane
 /// A key under [`LDF_SEAL_V2`]. Kept for the frozen table indices;
 /// [`is_registered`] refuses it ([`REMOVED`]).
-pub const BLOCK_V6: &[u8] = b"BDLM/BLOCK/V6";
+const BLOCK_V6: &[u8] = b"BDLM/BLOCK/V6";
 /// Retired with the quorum certificate blob. Kept for the frozen table
 /// indices.
 const QC_V2: &[u8] = b"BDLM/QC/V2";
@@ -71,7 +71,7 @@ const PEER_V1: &[u8] = b"BDLM/PEER/V1";
 /// whose every live leg is gone (`RecoveryCommit`, `RecoveryReveal`). The
 /// frozen table already held this string for the retired composite recovery
 /// key; the slot is reused, so the table indices do not move.
-pub const RECOVERY_V1: &[u8] = b"BDLM/RECOVERY/V1";
+const RECOVERY_V1: &[u8] = b"BDLM/RECOVERY/V1";
 /// HCLE commitment record.
 /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
 pub const HCLE_V1: &[u8] = b"BDLM/HCLE/V1";
@@ -141,16 +141,16 @@ pub const AUTH_POLICY_V2: &[u8] = b"BDLM/AUTH_POLICY/V2";
 /// LDF lane signature, role 0: the A seal and the B lock over a header.
 pub const LDF_SEAL_V2: &[u8] = b"BDLM/LDF/SEAL/V2";
 /// LDF lane signature, role 1: a checkpoint and the deep-lock bridge.
-pub const LDF_ATTEST_V2: &[u8] = b"BDLM/LDF/ATTEST/V2";
+const LDF_ATTEST_V2: &[u8] = b"BDLM/LDF/ATTEST/V2";
 /// LDF lane signature, role 1: the liveness beacon.
-pub const LDF_ALIVE_V1: &[u8] = b"BDLM/LDF/ALIVE/V1";
+const LDF_ALIVE_V1: &[u8] = b"BDLM/LDF/ALIVE/V1";
 /// The stamp statement tag (`Claim::Leg`). A stamp is a statement, not a
 /// signature; the tag is registered so it can never be reused as a context.
-pub const AGG_LEG_V1: &[u8] = b"BDLM/AGG/LEG/V1";
+const AGG_LEG_V1: &[u8] = b"BDLM/AGG/LEG/V1";
 
 /// Contexts removed in the new genesis. Never registered again: a signature
 /// made under one of them does not verify anywhere.
-pub const REMOVED: &[&[u8]] = &[b"BDLM/TX/V9", b"BDLM/AUTH_POLICY/V1", SEAL_V1, BLOCK_V6];
+const REMOVED: &[&[u8]] = &[b"BDLM/TX/V9", b"BDLM/AUTH_POLICY/V1", SEAL_V1, BLOCK_V6];
 
 /// The only contexts ML-DSA-87 signs under. It is never a signature on its
 /// own: it is one part of an AND signature, either of an account policy
