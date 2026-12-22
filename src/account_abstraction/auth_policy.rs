@@ -486,33 +486,33 @@ pub fn session_class(tx_type: &TransactionType) -> Option<SessionClass> {
         | T::RoleBond { .. }
         | T::RoleUnbond { .. }
         | T::RoleWithdraw { .. }
-        | T::AiOperatorBond { .. }
-        | T::AiOperatorUnbond { .. }
-        | T::AiOperatorWithdraw { .. }
+        | T::AiOperatorBond
+        | T::AiOperatorUnbond
+        | T::AiOperatorWithdraw
         | T::Vault(_)
         | T::Bridge(_)
         | T::BridgeBurn { .. }
         | T::Identity(_)
         | T::PoaOnboarding(_)
-        | T::Vote { .. } => None,
+        | T::Vote => None,
         T::Transfer => Some(SessionClass::Transfer),
-        T::ContractCall { .. } => Some(SessionClass::ContractCall),
-        T::BnsCreateOffer { .. }
-        | T::BnsCancelOffer { .. }
-        | T::BnsBuyName { .. }
-        | T::BnsSetAddress { .. }
-        | T::BnsSetPrimary { .. }
-        | T::BnsSetRecords { .. }
-        | T::BnsSetContent { .. }
-        | T::BnsRegisterSubdomain { .. }
-        | T::BnsRemoveSubdomain { .. }
-        | T::BnsSetSubdomainContent { .. }
-        | T::BnsSetStorage { .. }
-        | T::BnsRenew { .. }
-        | T::BnsTransfer { .. } => Some(SessionClass::Bns),
-        T::NftMint { .. }
-        | T::NftTransfer { .. }
-        | T::NftBurn { .. }
+        T::ContractCall => Some(SessionClass::ContractCall),
+        T::BnsCreateOffer
+        | T::BnsCancelOffer
+        | T::BnsBuyName
+        | T::BnsSetAddress
+        | T::BnsSetPrimary
+        | T::BnsSetRecords
+        | T::BnsSetContent
+        | T::BnsRegisterSubdomain
+        | T::BnsRemoveSubdomain
+        | T::BnsSetSubdomainContent
+        | T::BnsSetStorage
+        | T::BnsRenew
+        | T::BnsTransfer => Some(SessionClass::Bns),
+        T::NftMint
+        | T::NftTransfer
+        | T::NftBurn
         | T::NftBoost { .. }
         | T::NftUpdateLight { .. }
         | T::NftTag { .. } => Some(SessionClass::Nft),

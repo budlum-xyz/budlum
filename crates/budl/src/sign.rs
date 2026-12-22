@@ -1138,13 +1138,17 @@ pub fn verify_in_slot_range<H: BudlHash, P: BudlParams>(
     Ok(slot)
 }
 
+/// A consumed leaf: signer parameter, root, row, epoch and leaf.
+#[cfg(test)]
+type SeenLeaf = ([u8; 16], [u8; 32], &'static str, u64, u32);
+
 /// Stateful verifier-side ceremony log enforcing one-time leaf consumption
 /// (`Q_MAX = 1`) and refusing non-production parameter rows unless
 /// explicitly constructed for tests. The chain keeps its own leaf record.
 #[cfg(test)]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct BudlVerifierLog {
-    seen_epochs: alloc::collections::BTreeSet<([u8; 16], [u8; 32], &'static str, u64, u32)>,
+    seen_epochs: alloc::collections::BTreeSet<SeenLeaf>,
     allow_test_params: bool,
 }
 

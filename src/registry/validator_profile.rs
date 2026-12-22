@@ -228,7 +228,7 @@ mod tests {
         let validator = Address::from([0x61; 32]);
         let mut state = AccountState::new();
         state.add_validator(validator, 10_000);
-        let params = state.registry.params().clone();
+        let params = *state.registry.params();
         for epoch in 0..params.liveness_max_missed_epochs {
             state
                 .liveness

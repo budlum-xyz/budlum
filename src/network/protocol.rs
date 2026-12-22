@@ -49,7 +49,8 @@ pub enum NetworkMessage {
         supported_schemes: Vec<String>,
     },
 
-    Block(Block),
+    /// Boxed: a block is far larger than every other message.
+    Block(Box<Block>),
     Transaction(Transaction),
 
     GetHeaders {
@@ -1141,7 +1142,7 @@ mod tests {
     #[test]
     fn a_block_with_a_field_left_off_the_wire_is_refused() {
         use prost::Message;
-        let block = NetworkMessage::Block(Block::new(1, "0".repeat(64), vec![]));
+        let block = NetworkMessage::Block(Box::new(Block::new(1, "0".repeat(64), vec![])));
         let bytes = block.to_bytes();
         assert!(NetworkMessage::from_bytes_validated(&bytes).is_ok());
         let mut proto =

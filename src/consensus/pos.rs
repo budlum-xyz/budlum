@@ -255,6 +255,15 @@ impl<W: PartialEq, T: Send + 'static> OffLoopDerivation<W, T> {
     }
 }
 
+/// The next era's lane A key and, once derived, its standby.
+type LaneAHandover = Arc<
+    std::sync::Mutex<
+        Option<(
+            crate::consensus::ldf::sig::LaneKey,
+            Option<crate::consensus::ldf::sig::LaneKey>,
+        )>,
+    >,
+>;
 type LaneADerivation =
     Arc<std::sync::Mutex<OffLoopDerivation<LaneAWant, crate::consensus::ldf::sig::LaneSigner>>>;
 
@@ -296,14 +305,7 @@ pub struct PoSEngine {
     /// The keys of the era handover this node last computed, kept so the
     /// handover notice does not rebuild a tree on every checkpoint: the next
     /// era's key and, once derived, its standby.
-    lane_a_handover: Arc<
-        std::sync::Mutex<
-            Option<(
-                crate::consensus::ldf::sig::LaneKey,
-                Option<crate::consensus::ldf::sig::LaneKey>,
-            )>,
-        >,
-    >,
+    lane_a_handover: LaneAHandover,
     /// The next-era signer being derived off the event loop for that notice.
     lane_a_handover_deriving: LaneADerivation,
     /// The work-lane seat of a node that is also a work-lane member.

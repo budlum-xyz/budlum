@@ -56,7 +56,7 @@ pub(super) struct DoorSigner {
 
 enum DoorKey {
     /// A validator's or an authority's Ed25519 key.
-    Pair(KeyPair),
+    Pair(Box<KeyPair>),
     Wallet(Box<WalletKey>),
 }
 
@@ -74,9 +74,9 @@ impl DoorSigner {
             check_key_file_mode(path)?;
             let keys = ValidatorKeys::load(path)
                 .map_err(|e| format!("cannot load {}: {e}", path.display()))?;
-            DoorKey::Pair(keys.sig_key.clone())
+            DoorKey::Pair(Box::new(keys.sig_key.clone()))
         } else if let Some(path) = &self.quorum_keys {
-            DoorKey::Pair(authority_key(path, self.authority)?)
+            DoorKey::Pair(Box::new(authority_key(path, self.authority)?))
         } else {
             let path = self
                 .key_file

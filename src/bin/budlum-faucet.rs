@@ -1133,11 +1133,9 @@ async fn serve(
     after_restore: bool,
     listen: &str,
     policy: Policy,
-    trusted_proxies: Vec<IpAddr>,
-    allow_direct: bool,
+    identity: http_support::ClientIdentity,
 ) -> Result<(), String> {
     budlum_core::crypto::tls::install_default_provider();
-    let identity = http_support::ClientIdentity::new(allow_direct, trusted_proxies)?;
     let address = key.address();
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
@@ -1309,6 +1307,7 @@ fn main() -> ExitCode {
             allow_direct,
         } => Policy::from_bud(amount_bud, cooldown_secs, daily_cap_bud).and_then(|policy| {
             let key = open_key(&key_file, password_file.as_deref())?;
+            let identity = http_support::ClientIdentity::new(allow_direct, trusted_proxies)?;
             tokio::runtime::Runtime::new()
                 .map_err(|e| format!("tokio runtime: {e}"))
                 .and_then(|runtime| {
@@ -1319,8 +1318,7 @@ fn main() -> ExitCode {
                         after_restore,
                         &listen,
                         policy,
-                        trusted_proxies,
-                        allow_direct,
+                        identity,
                     ))
                 })
         }),

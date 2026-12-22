@@ -44,36 +44,36 @@ pub enum ConstitutionParameterKey {
     /// 1. No finality or decision quorum is below two thirds.
     QuorumAtLeastTwoThirds,
     /// 2. Finality needs two healthy legs: both lanes; while one lane alone
-    /// is `Dead`, the surviving lane and a canonical anchor of the heir.
+    ///    is `Dead`, the surviving lane and a canonical anchor of the heir.
     FinalityNeedsTwoHealthyLegs,
     /// 3. With deep lock records off, the evidence mode must be `Proven`;
-    /// the two are never off together. In the one-lane mode the canonical
-    /// anchor record stands for the deep lock.
+    ///    the two are never off together. In the one-lane mode the canonical
+    ///    anchor record stands for the deep lock.
     DeepLockOrProvenEvidence,
     /// 4. A proof states only the `ML_DSA_87` leg of an account policy in the
-    /// `AccountPolicyLattice` role: never a lane, hash, Ed25519 or root
-    /// signature.
+    ///    `AccountPolicyLattice` role: never a lane, hash, Ed25519 or root
+    ///    signature.
     OnlyAccountLatticeLegInProofs,
     /// 5. The network's minimum account policy keeps its hash-family key:
-    /// the slot stays, a dead row is skipped and the root registers a device
-    /// on the new row.
+    ///    the slot stays, a dead row is skipped and the root registers a device
+    ///    on the new row.
     PolicyMinimumKeepsHashFamily,
     /// 6. No algebraic hash on a long-lived path (addresses, roots, history).
     NoAlgebraicHashOnLongLivedPaths,
     /// 7. No fixed-key signature outside the two lanes gets finality or
-    /// history authority. The heir is not an authority either: it only
-    /// orders, and no signature of it is taken.
+    ///    history authority. The heir is not an authority either: it only
+    ///    orders, and no signature of it is taken.
     NoOffLaneAuthority,
     /// 8. The finality domains (`LDF_PAIR_SEAL` `0x0601`,
-    /// `LDF_SUCCESSION_SEAL` `0x0602`) are never disabled.
+    ///    `LDF_SUCCESSION_SEAL` `0x0602`) are never disabled.
     FinalityDomainStaysEnabled,
     /// 9. No parameter leaves the bounds written in the code.
     ParametersWithinCodedBounds,
     /// 10. In one slot a lane gives one seal per member, and one lock per
-    /// rank.
+    ///     rank.
     OneSealPerLanePerSlot,
     /// 11. A lane with fewer than eight live members is never counted; only
-    /// the succession form may take a decision without it.
+    ///     the succession form may take a decision without it.
     NoEmptyLaneCounted,
     /// 12. A lane melts only by a witnessed leak, off devnet.
     LeakNeedsWitness,

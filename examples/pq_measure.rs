@@ -30,7 +30,7 @@ fn opt(value: Option<usize>) -> String {
     value.map_or_else(|| "n/a".to_string(), |v| v.to_string())
 }
 
-fn sizes_table(out: &mut String) {
+fn sizes_table(out: &mut String) -> Result<(), String> {
     out.push_str("### Scheme sizes (read from `SCHEMES`)\n\n");
     out.push_str(
         "| Scheme | Id | Family | NIST category | Genesis status | Public key | Signature |\n",
@@ -46,7 +46,7 @@ fn sizes_table(out: &mut String) {
         ("BUDL2_L3_DEVICE_W8", DeviceRow::D3W8),
         ("BUDL2_L5_DEVICE_W8", DeviceRow::D5W8),
     ] {
-        let w = witness_lens(row);
+        let w = witness_lens(row)?;
         let _ = writeln!(
             out,
             "| TxV10 opening, {name} | {} | {} |",
@@ -71,6 +71,7 @@ fn sizes_table(out: &mut String) {
         authority::SIGNATURE_LEN,
     );
     out.push('\n');
+    Ok(())
 }
 
 /// The encoded lengths of the `TxV10` witnesses of a policy whose device is
@@ -83,12 +84,12 @@ struct WitnessLens {
     session: usize,
 }
 
-fn witness_lens(row: DeviceRow) -> WitnessLens {
+fn witness_lens(row: DeviceRow) -> Result<WitnessLens, String> {
     let mut signer = PolicySigner::fresh(&[4u8; 32], &[3u8; 32], [6u8; 32], row, [8u8; 32])
-        .expect("policy signer");
+        .map_err(|e| format!("policy signer: {e}"))?;
     let address = signer.address();
-    let full = |signer: &mut PolicySigner, leaf, opening| {
-        signer
+    let full = |signer: &mut PolicySigner, leaf, opening| -> Result<usize, String> {
+        Ok(signer
             .sign_full(
                 ctx::TX_V10,
                 1,
@@ -98,24 +99,24 @@ fn witness_lens(row: DeviceRow) -> WitnessLens {
                 opening,
                 &[0u8; 32],
             )
-            .expect("full witness")
-            .len()
+            .map_err(|e| format!("full witness: {e}"))?
+            .len())
     };
-    let opening = full(&mut signer, 0, true);
-    let carried = full(&mut signer, 1, false);
+    let opening = full(&mut signer, 0, true)?;
+    let carried = full(&mut signer, 1, false)?;
     signer.set_pinned(true);
-    let pinned = full(&mut signer, 2, false);
+    let pinned = full(&mut signer, 2, false)?;
     let session = signer
         .sign_session(ctx::TX_V10, 1, &address, &[0u8; 32], 3, 1)
-        .expect("session witness")
+        .map_err(|e| format!("session witness: {e}"))?
         .len();
-    WitnessLens {
+    Ok(WitnessLens {
         opening_keys: signer.keys().encode().len(),
         opening,
         pinned,
         carried,
         session,
-    }
+    })
 }
 
 fn write_scheme_row(out: &mut String, s: &SchemeInfo) {
@@ -132,7 +133,7 @@ fn write_scheme_row(out: &mut String, s: &SchemeInfo) {
     );
 }
 
-fn signature_capacity_table(out: &mut String) {
+fn signature_capacity_table(out: &mut String) -> Result<(), String> {
     out.push_str("### Signature material per transaction\n\n");
     let _ = writeln!(
         out,
@@ -141,7 +142,7 @@ fn signature_capacity_table(out: &mut String) {
     out.push_str(
         "| Form | Key + signature bytes | Upper bound of transactions per body |\n|---|---|---|\n",
     );
-    let w = witness_lens(DeviceRow::D3W8);
+    let w = witness_lens(DeviceRow::D3W8)?;
     for (name, total) in [
         ("TxV10 FULL, lattice key pinned (D3W8)", w.pinned),
         ("TxV10 FULL, lattice key carried (D3W8)", w.carried),
@@ -150,6 +151,7 @@ fn signature_capacity_table(out: &mut String) {
         let _ = writeln!(out, "| {name} | {total} | {} |", BODY_BUDGET / total);
     }
     out.push('\n');
+    Ok(())
 }
 
 fn ldf_table(out: &mut String) {
@@ -309,8 +311,11 @@ fn main() {
     let mut out = String::new();
     match mode.as_str() {
         "tables" => {
-            sizes_table(&mut out);
-            signature_capacity_table(&mut out);
+            if let Err(e) = sizes_table(&mut out).and_then(|()| signature_capacity_table(&mut out))
+            {
+                eprintln!("pq_measure: {e}");
+                std::process::exit(1);
+            }
             ldf_table(&mut out);
             daily_table(&mut out);
         }

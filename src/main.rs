@@ -2402,7 +2402,7 @@ async fn async_main() {
                     if let Some(block) = chain_p.produce_block(producer).await {
                         tracing::info!("Produced block #{}", block.index);
                         client_p
-                            .broadcast("blocks".to_string(), NetworkMessage::Block(block))
+                            .broadcast("blocks".to_string(), NetworkMessage::Block(Box::new(block)))
                             .await;
                     }
                 }
