@@ -22,10 +22,11 @@ fn test_domain(id: u32, operator: Address) -> ConsensusDomain {
 fn reclaim_idle(registry: &mut ConsensusDomainRegistry, height: u64) -> Vec<u32> {
     let idle = registry.reclaimable_domains(height, DOMAIN_INACTIVITY_RETIREMENT_BLOCKS);
     for id in &idle {
-        let gone = registry
-            .reclaim_domain(*id)
-            .expect("a domain named as reclaimable is reclaimed");
-        assert_eq!(gone.id, *id);
+        let gone = registry.reclaim_domain(*id).map(|domain| domain.id);
+        assert!(
+            gone.as_ref().is_ok_and(|gone| gone == id),
+            "a domain named as reclaimable is reclaimed: {gone:?}"
+        );
     }
     idle
 }
