@@ -312,7 +312,20 @@ impl Index {
 
     /// Store one finalized block and everything derived from it, then move
     /// the cursor past it.
+    ///
+    /// A block without a transaction list is refused: the node pruned its
+    /// body, and an index that passed over it would answer "no such
+    /// transaction" for good.
     fn add_block(&self, height: u64, block: &serde_json::Value) -> Result<(), String> {
+        let txs = block
+            .get("transactions")
+            .and_then(|t| t.as_array())
+            .ok_or_else(|| {
+                format!(
+                    "the node holds no transactions for block {height}: \
+                     index from a node that did not prune it"
+                )
+            })?;
         let store = |e: sled::Error| format!("index write: {e}");
         let key = height.to_be_bytes();
         if let Some(hash) = block.get("hash").and_then(|h| h.as_str()) {
@@ -320,11 +333,6 @@ impl Index {
                 .insert(normalize(hash).as_bytes(), &key)
                 .map_err(store)?;
         }
-        let empty = Vec::new();
-        let txs = block
-            .get("transactions")
-            .and_then(|t| t.as_array())
-            .unwrap_or(&empty);
         for (index, tx) in txs.iter().enumerate() {
             let Some(hash) = tx.get("hash").and_then(|h| h.as_str()).map(normalize) else {
                 continue;
@@ -367,14 +375,22 @@ impl Index {
                 .get("first")
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(height);
-            let record = serde_json::json!({
-                "blocks": blocks.saturating_add(1),
-                "first": first,
-                "last": height,
-            });
-            self.producers
-                .insert(producer.as_bytes(), record.to_string().as_bytes())
-                .map_err(store)?;
+            // A crash before the cursor moved indexes this block again. Its
+            // producer was counted then.
+            let counted = previous
+                .get("last")
+                .and_then(serde_json::Value::as_u64)
+                .is_some_and(|last| last >= height);
+            if !counted {
+                let record = serde_json::json!({
+                    "blocks": blocks.saturating_add(1),
+                    "first": first,
+                    "last": height,
+                });
+                self.producers
+                    .insert(producer.as_bytes(), record.to_string().as_bytes())
+                    .map_err(store)?;
+            }
         }
         self.blocks
             .insert(key, block.to_string().as_bytes())
@@ -893,6 +909,34 @@ mod tests {
         assert_eq!(producers.len(), 1);
         assert_eq!(producers[0]["blocks"], 2);
         assert_eq!(index.latest_blocks(1)[0]["number"], "0x1");
+    }
+
+    /// The cursor is the last write of a block. A crash before it indexes the
+    /// block a second time, which must change nothing.
+    #[test]
+    fn a_block_indexed_twice_counts_once() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let index = Index::open(dir.path().to_str().expect("utf-8")).expect("opens");
+        for height in [0, 1, 1] {
+            index
+                .add_block(height, &block(height, "p1", serde_json::json!([])))
+                .expect("indexes");
+        }
+        assert_eq!(index.producers()[0]["blocks"], 2);
+    }
+
+    /// A pruned body is not an empty block: indexed as one, its transactions
+    /// would be missing for good.
+    #[test]
+    fn a_block_without_a_transaction_list_is_refused() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let index = Index::open(dir.path().to_str().expect("utf-8")).expect("opens");
+        let refused = index
+            .add_block(0, &block(0, "p1", serde_json::Value::Null))
+            .expect_err("no list");
+        assert!(refused.contains("block 0"), "{refused}");
+        assert_eq!(index.next_height(), 0, "the cursor waits");
+        assert!(index.block(0).is_none());
     }
 
     #[tokio::test]

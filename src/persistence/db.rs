@@ -241,6 +241,10 @@ const BUD_ESI_PREFIX: &[u8; 8] = b"BUD_ESI:";
 const _: () = assert!(BUD_ESI_PREFIX.len() == BUD_SYMBOL_PREFIX.len());
 /// The bridge state as of one height, for the rollback of the next one.
 const BRIDGE_CHECKPOINT_PREFIX: &[u8] = b"BRIDGE_STATE_AT:";
+/// The height through which stored blocks are headers only.
+const BODIES_PRUNED_THROUGH: &[u8] = b"BODIES_PRUNED_THROUGH";
+/// Blocks one atomic step of a body prune rewrites.
+const BODY_PRUNE_STEP: u64 = 128;
 /// Set once the held-symbol index covers every persisted symbol.
 const BUD_ESI_INDEX_MARKER: &[u8] = b"BUD_ESI_INDEX_V1";
 
@@ -941,12 +945,88 @@ impl Storage {
             .is_some())
     }
 
-    /// Deletes the stored block at `height` and its index entry.
+    /// The height through which block bodies were pruned. `0` is none: the
+    /// genesis block is always kept whole.
     ///
     /// # Errors
     ///
-    /// Returns an I/O error if deleting from the database fails.
-    pub fn delete_block(&self, height: u64) -> std::io::Result<()> {
+    /// The row cannot be read, or holds something else than a height.
+    pub fn bodies_pruned_through(&self) -> std::io::Result<u64> {
+        let Some(row) = self.db.get(BODIES_PRUNED_THROUGH)? else {
+            return Ok(0);
+        };
+        let text =
+            from_utf8(&row).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        text.parse().map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("BODIES_PRUNED_THROUGH holds {text:?}, not a height: {e}"),
+            )
+        })
+    }
+
+    /// Drop the bodies of the blocks up to and including `through` and keep
+    /// their headers. Returns how many blocks were reduced now.
+    ///
+    /// The records used to be deleted whole. `load_chain` then found a chain
+    /// that does not begin at genesis, and a node that had pruned once never
+    /// started again. A header keeps its hash and its place, so the chain
+    /// still links back to genesis; what a pruned node gives up is the
+    /// transactions, their index rows and the certificates of those heights.
+    /// The caller decides how far, and only behind a state snapshot a start
+    /// can use.
+    ///
+    /// The work goes in steps, each one atomic with the height it reached: a
+    /// stop in between leaves a shorter pruned range, never half a block.
+    ///
+    /// # Errors
+    ///
+    /// Propagates `std::io::Error` from the read, the encode or the write. A
+    /// height with no stored block is an error, not something to skip.
+    pub fn prune_block_bodies(&self, through: u64) -> std::io::Result<u64> {
+        let first = self.bodies_pruned_through()?;
+        let mut done = first;
+        while done < through {
+            let last = done.saturating_add(BODY_PRUNE_STEP).min(through);
+            let mut batch = sled::Batch::default();
+            for height in done.saturating_add(1)..=last {
+                self.stage_body_removal(&mut batch, height)?;
+            }
+            batch.insert(BODIES_PRUNED_THROUGH, last.to_string().as_bytes());
+            self.db.apply_batch(batch)?;
+            done = last;
+        }
+        if done > first {
+            self.db.flush()?;
+        }
+        Ok(done - first)
+    }
+
+    /// Stage the rewrite of the block at `height` as its header, and the
+    /// removal of the rows that described its body.
+    fn stage_body_removal(&self, batch: &mut sled::Batch, height: u64) -> std::io::Result<()> {
+        let mut block = self.get_block_by_height(height)?.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("no block is stored at height {height}, so its body cannot be pruned"),
+            )
+        })?;
+        for tx in &block.transactions {
+            if self.get_tx_block_height(&tx.hash)? == Some(height) {
+                batch.remove(format!("TX_IDX:{}", tx.hash).as_bytes());
+            }
+        }
+        block.strip_body();
+        batch.insert(block.hash.as_bytes(), encode(&block)?);
+        batch.remove(format!("LDF_CERT:{height}").as_bytes());
+        batch.remove(format!("WITNESS_PRUNED:{height}").as_bytes());
+        Ok(())
+    }
+
+    /// Remove every row the block at `height` owns, which leaves a gap: the
+    /// tests of the damage reports need one.
+    #[cfg(test)]
+    fn delete_block(&self, height: u64) -> std::io::Result<()> {
         let mut batch = sled::Batch::default();
         self.stage_block_removal(&mut batch, height)?;
         self.db.apply_batch(batch)?;
@@ -2409,10 +2489,6 @@ impl BlockchainStorage for Storage {
         Self::load_chain(self)
     }
 
-    fn delete_block(&self, height: u64) -> std::io::Result<()> {
-        Self::delete_block(self, height)
-    }
-
     fn save_ldf_certificate(
         &self,
         height: u64,
@@ -3403,6 +3479,85 @@ mod tests {
         storage.db.insert(b"LAST", wrong.as_bytes()).unwrap();
 
         assert!(storage.load_chain().is_err());
+    }
+
+    /// A pruned store loads as one linked chain from genesis, and gives up
+    /// exactly the rows that described the bodies.
+    #[test]
+    fn a_body_prune_keeps_every_header_and_the_chain_loads() {
+        let dir = tempdir().unwrap();
+        let storage = Storage::new(dir.path().to_str().unwrap()).unwrap();
+        let (blocks, tx_hash) = commit_chain_with_tx(&storage, 5);
+        assert_eq!(storage.bodies_pruned_through().unwrap(), 0);
+
+        assert_eq!(storage.prune_block_bodies(3).unwrap(), 3);
+        assert_eq!(storage.bodies_pruned_through().unwrap(), 3);
+        assert_eq!(storage.get_tx_block_height(&tx_hash).unwrap(), None);
+
+        let loaded = storage.load_chain().unwrap();
+        assert_eq!(loaded.len(), blocks.len());
+        for (held, original) in loaded.iter().zip(&blocks) {
+            assert_eq!(held.hash, original.hash);
+            assert_eq!(held.calculate_hash(), original.hash);
+            assert_eq!(held.tx_root, original.tx_root);
+            if held.index > 3 {
+                assert_eq!(held, original, "a kept block is untouched");
+            } else {
+                assert!(held.transactions.is_empty());
+            }
+        }
+        let carrier = loaded.iter().find(|b| b.index == 1).unwrap();
+        assert!(carrier.body_is_pruned());
+        for height in 0..5 {
+            assert!(storage.get_state_root(height).unwrap().is_some());
+        }
+        assert_eq!(storage.check_integrity().unwrap(), Vec::<String>::new());
+        storage.repair_index().unwrap();
+        assert_eq!(storage.bodies_pruned_through().unwrap(), 3);
+    }
+
+    /// A second prune goes on where the first stopped, and a bound at or below
+    /// the reached height changes nothing.
+    #[test]
+    fn a_body_prune_continues_and_never_goes_back() {
+        let dir = tempdir().unwrap();
+        let storage = Storage::new(dir.path().to_str().unwrap()).unwrap();
+        let _ = commit_chain_with_tx(&storage, 6);
+        assert_eq!(storage.prune_block_bodies(2).unwrap(), 2);
+        assert_eq!(storage.prune_block_bodies(2).unwrap(), 0);
+        assert_eq!(storage.prune_block_bodies(1).unwrap(), 0);
+        assert_eq!(storage.prune_block_bodies(4).unwrap(), 2);
+        assert_eq!(storage.bodies_pruned_through().unwrap(), 4);
+    }
+
+    /// A height with no block is damage. Skipping it would record bodies as
+    /// pruned that were never there.
+    #[test]
+    fn a_body_prune_stops_at_a_missing_block() {
+        let dir = tempdir().unwrap();
+        let storage = Storage::new(dir.path().to_str().unwrap()).unwrap();
+        let _ = commit_chain_with_tx(&storage, 4);
+        assert!(storage.prune_block_bodies(9).is_err());
+        assert_eq!(storage.bodies_pruned_through().unwrap(), 0);
+        assert!(!storage
+            .get_block_by_height(1)
+            .unwrap()
+            .unwrap()
+            .body_is_pruned());
+    }
+
+    /// An unreadable watermark is not "nothing was pruned": a start that
+    /// believed that would replay headers as if they were empty blocks.
+    #[test]
+    fn an_unreadable_prune_height_is_reported() {
+        let dir = tempdir().unwrap();
+        let storage = Storage::new(dir.path().to_str().unwrap()).unwrap();
+        storage
+            .db
+            .insert(BODIES_PRUNED_THROUGH, &b"twelve"[..])
+            .unwrap();
+        assert!(storage.bodies_pruned_through().is_err());
+        assert!(storage.prune_block_bodies(1).is_err());
     }
 
     /// `delete_block` left the `TX_IDX` row pointing at a deleted block.

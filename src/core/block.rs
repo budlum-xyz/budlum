@@ -696,6 +696,46 @@ impl Block {
         block
     }
 
+    /// Reduce the block to its header: the transactions, the claim frame, the
+    /// lock of the parent and the checkpoint certificate go, and with them the
+    /// producer's signature and key. The header names each of them (`tx_root`,
+    /// `frame_hash`, `parent_lock_hash`, `ldf_certificate_digest`,
+    /// `producer`), so the hash is unchanged and the chain stays linked. What
+    /// is left cannot be executed and must not be offered to a peer as a
+    /// block: [`Self::body_is_pruned`] tells it apart.
+    ///
+    /// A block that never had a body loses nothing and stays whole.
+    pub fn strip_body(&mut self) {
+        self.transactions = Vec::new();
+        self.claim_frame = None;
+        self.parent_lock = None;
+        self.ldf_certificate = None;
+        if self.body_is_pruned() {
+            self.signature = None;
+            self.producer_public_key = Vec::new();
+        }
+    }
+
+    /// Whether the body lacks something its header names. That is what
+    /// [`Self::strip_body`] leaves of a block that had a body; a block that
+    /// never had one loses nothing and is not reported.
+    ///
+    /// No committed block looks like this otherwise: the transaction root,
+    /// the frame hash, the lock flag and the certificate digest are all
+    /// checked against the body before a block joins the chain.
+    #[must_use]
+    pub fn body_is_pruned(&self) -> bool {
+        use crate::consensus::ldf::lock::LaneFlags;
+        if self.index == 0 {
+            return false;
+        }
+        let no_transactions = self.transactions.is_empty();
+        (no_transactions && self.tx_root.bytes().any(|digit| digit != b'0'))
+            || (self.claim_frame.is_none() && self.frame_hash.is_some())
+            || (self.parent_lock.is_none() && self.lane_flags.has(LaneFlags::LOCKED))
+            || (self.ldf_certificate.is_none() && self.ldf_certificate_digest.is_some())
+    }
+
     /// Whether the block's witness root is the one its transactions give.
     /// An absent root is admitted off mainnet only (blocks built before
     ///); mainnet requires it.
@@ -1427,6 +1467,51 @@ mod merkle_duplicate_leaf_locks {
             pruned.witness_is_stripped(),
             "the signed transaction lost its witness"
         );
+    }
+
+    /// A block reduced to its header is the same link of the chain and is
+    /// told apart from a block without transactions.
+    #[test]
+    fn a_stripped_block_keeps_its_hash_and_says_so() {
+        let mut block = block_with_signed_transfer(DEFAULT_CHAIN_ID);
+        block.signature = Some(vec![7; 64]);
+        let hash = block.calculate_hash();
+        assert!(!block.body_is_pruned());
+
+        block.strip_body();
+        assert!(block.body_is_pruned());
+        assert!(block.transactions.is_empty() && block.signature.is_none());
+        assert_eq!(block.calculate_hash(), hash);
+        // It says so after a round trip through the store's encoding too.
+        let bytes = bincode::serialize(&block).expect("encodes");
+        let held: Block = bincode::deserialize(&bytes).expect("decodes");
+        assert!(held.body_is_pruned());
+    }
+
+    #[test]
+    fn a_block_that_never_had_a_body_stays_whole() {
+        let key = KeyPair::generate().expect("key");
+        let mut block = Block::new(4, "ab".repeat(32), vec![]);
+        block.sign(&key);
+        let before = block.clone();
+        block.strip_body();
+        assert_eq!(block, before);
+        assert!(!block.body_is_pruned());
+    }
+
+    /// Each part of the body gives its absence away on its own.
+    #[test]
+    fn every_missing_part_of_a_body_is_seen() {
+        let empty = Block::new(4, "ab".repeat(32), vec![]);
+        let mut without_frame = empty.clone();
+        without_frame.frame_hash = Some([1; 32]);
+        let mut without_lock = empty.clone();
+        without_lock.lane_flags.0 |= crate::consensus::ldf::lock::LaneFlags::LOCKED;
+        let mut without_certificate = empty;
+        without_certificate.ldf_certificate_digest = Some([1; 32]);
+        for block in [without_frame, without_lock, without_certificate] {
+            assert!(block.body_is_pruned());
+        }
     }
 
     #[test]

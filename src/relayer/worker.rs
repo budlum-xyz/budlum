@@ -900,6 +900,16 @@ impl RelayerWorker {
                     );
                     break;
                 };
+                // A pruned block lists no transactions. Read as an empty one,
+                // the requests in it were passed over and never relayed.
+                if block.body_is_pruned() {
+                    error!(
+                        height = h,
+                        "Relayer: this node pruned the block before it was relayed; holding the cursor. \
+                         Relay from a node that still holds the block"
+                    );
+                    break;
+                }
                 for tx in block.transactions {
                     if let TransactionType::UniversalRelay(ext_tx) = tx.tx_type {
                         // A request whose result already reached the chain

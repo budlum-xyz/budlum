@@ -7,6 +7,8 @@ pub mod block_door_harness;
 #[cfg(test)]
 pub mod block_reward;
 #[cfg(test)]
+pub mod body_pruning;
+#[cfg(test)]
 pub mod bridge_lifecycle;
 #[cfg(test)]
 pub mod conformance_locks;
