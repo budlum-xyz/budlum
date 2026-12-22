@@ -25,13 +25,20 @@ fn hex_bytes(value: &Value, what: &str) -> Result<Vec<u8>, String> {
     hex::decode(s.trim_start_matches("0x")).map_err(|_| format!("{what} is not hex"))
 }
 
+/// A 32-byte word. `eth_getProof` writes a storage value, and some nodes the
+/// key, as a quantity: without leading zeros, and so with an odd number of
+/// digits half the time.
 fn hex32(value: &Value, what: &str) -> Result<[u8; 32], String> {
-    let raw = hex_bytes(value, what)?;
-    if raw.len() > 32 {
+    let digits = value
+        .as_str()
+        .ok_or_else(|| format!("{what} is not a hex string"))?
+        .trim_start_matches("0x");
+    if digits.len() > 64 {
         return Err(format!("{what} is longer than 32 bytes"));
     }
     let mut out = [0u8; 32];
-    out[32 - raw.len()..].copy_from_slice(&raw);
+    hex::decode_to_slice(format!("{digits:0>64}"), &mut out)
+        .map_err(|_| format!("{what} is not hex"))?;
     Ok(out)
 }
 

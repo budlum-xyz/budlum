@@ -2256,10 +2256,10 @@ mod tests {
         let mut test_keys = genesis;
         let weak = generate_bft(4, chain, BudlRow::TestFast, 0).expect("keys");
         seat_echo_domains(&mut test_keys, weak.record).expect("seats");
-        assert!(test_keys
+        let refusal = test_keys
             .validate_launch_domains(Network::Testnet)
-            .expect_err("a test lane key")
-            .contains("test lane key"));
+            .expect_err("a test lane key");
+        assert!(refusal.contains("the production row"), "{refusal}");
     }
 
     /// A mainnet genesis refuses a zero canary bounty; the bounty it names
@@ -2605,17 +2605,23 @@ mod tests {
     #[test]
     fn mainnet_ceremony_rejects_empty_or_incomplete_validator_keys() {
         let ceremony_addresses = ceremony_tokenomics_addresses();
+        let ledger = |config: &mut GenesisConfig| {
+            let heir = config.heir.as_mut().expect("the template names an heir");
+            heir.ledger_address = crate::chain::genesis_ceremony::fixtures::HEIR_LEDGER.into();
+        };
         let mut empty = mainnet_genesis();
         empty.tokenomics_addresses = Some(ceremony_addresses);
         set_valid_poa_authorities(&mut empty);
-        assert!(empty
+        ledger(&mut empty);
+        let refusal = empty
             .validate_consensus_ceremony(Network::Mainnet)
-            .unwrap_err()
-            .contains("at least four"));
+            .unwrap_err();
+        assert!(refusal.contains("at least four"), "{refusal}");
 
         let mut incomplete = mainnet_genesis();
         incomplete.tokenomics_addresses = Some(ceremony_addresses);
         set_valid_poa_authorities(&mut incomplete);
+        ledger(&mut incomplete);
         incomplete.validators = vec![address(1), address(2), address(3), address(4)];
         assert!(incomplete
             .validate_consensus_ceremony(Network::Mainnet)
@@ -2691,7 +2697,7 @@ mod tests {
     fn devnet_genesis_hash_matches_the_docker_smoke_pin() {
         let block = devnet_genesis().build_genesis_block();
         assert_eq!(
-            block.hash, "cdd5756fa689ebfb38c4e4112d3032e8681cb3133e4af3e7a87385c52655fb86",
+            block.hash, "bd4c891d283fd7a6f608b82ae8531e2c4c941d4fb507c44c009576d28a9d6be8",
             "the pin in xtask/tools/src/docker_smoke.rs must move with devnet_genesis()"
         );
     }

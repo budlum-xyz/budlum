@@ -413,18 +413,34 @@ fn change_class_activates_next_epoch() {
     );
 
     // Opportunistic to Full: the seat fields arrive with the request, the bond
-    // moves into the consensus set at the epoch boundary.
-    let upgrade = tx(
-        f.owner,
-        0,
-        2,
-        DEFAULT_CHAIN_ID,
-        ValidatorTx::ChangeClass {
-            new_class: ValidatorClass::Full,
-            seat: Some(f.seat.clone()),
-        },
+    // moves into the consensus set at the epoch boundary. A devnet test key
+    // signs 16 blocks, and the seat starts in epoch 2, at block 20: a key that
+    // is over by then is refused now, not dropped at the boundary.
+    let upgrade = |seat| {
+        tx(
+            f.owner,
+            0,
+            2,
+            DEFAULT_CHAIN_ID,
+            ValidatorTx::ChangeClass {
+                new_class: ValidatorClass::Full,
+                seat: Some(seat),
+            },
+        )
+    };
+    assert_eq!(state.epoch_index, 1);
+    assert_eq!(
+        apply(&mut state, &upgrade(f.seat.clone())).unwrap_err(),
+        "validator_lane_key_refused"
     );
-    apply(&mut state, &upgrade).unwrap();
+    let mut seat = f.seat.clone();
+    seat.lane_key = ValidatorKeys::generate()
+        .unwrap()
+        .lane_signer_in_era(DEFAULT_CHAIN_ID, 8, None)
+        .unwrap()
+        .key()
+        .to_bytes();
+    apply(&mut state, &upgrade(seat)).unwrap();
     assert!(!state.validators.contains_key(&f.owner));
     state.advance_epoch(2_000, DEFAULT_CHAIN_ID);
     let record = state.validator_directory.get(&f.owner).unwrap();

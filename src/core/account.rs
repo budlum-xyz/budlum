@@ -4086,6 +4086,7 @@ impl AccountState {
                         &registration.bls_pop,
                         seat,
                         tx.chain_id,
+                        self.epoch_index,
                     )?;
                 }
             }
@@ -4110,12 +4111,16 @@ impl AccountState {
                         ));
                     }
                     if let Some(seat) = seat {
+                        // The seat is taken at the next epoch boundary, where
+                        // a key that does not sign there is dropped without a
+                        // word to its owner.
                         self.check_new_seat(
                             &tx.from,
                             &record.bls_key,
                             &record.bls_pop,
                             seat,
                             tx.chain_id,
+                            self.epoch_index.saturating_add(1),
                         )?;
                     }
                 }
@@ -4256,6 +4261,17 @@ impl AccountState {
         chain_id: u64,
         lane_key: &[u8],
     ) -> Result<(), String> {
+        self.check_lane_a_key_in(owner, chain_id, lane_key, self.epoch_index)
+    }
+
+    /// [`Self::check_lane_a_key`] for a key that takes its seat in `epoch`.
+    fn check_lane_a_key_in(
+        &self,
+        owner: &Address,
+        chain_id: u64,
+        lane_key: &[u8],
+        epoch: u64,
+    ) -> Result<(), String> {
         let key = crate::consensus::ldf::sig::LaneKey::from_bytes(lane_key)
             .map_err(|e| format!("lane key does not decode: {e:?}"))?;
         if crate::consensus::ldf::lane_tx::lane_a_key_held_elsewhere(self, owner, &key) {
@@ -4263,17 +4279,19 @@ impl AccountState {
         }
         let epoch_blocks =
             crate::consensus::ldf::params::LdfParams::for_chain(chain_id).epoch_blocks();
-        let first = self.epoch_index.saturating_mul(epoch_blocks);
+        let first = epoch.saturating_mul(epoch_blocks);
         let last = first.saturating_add(epoch_blocks.saturating_sub(1));
         let slots = key.chain_epoch(first).zip(key.chain_epoch(last));
         if slots.is_none_or(|(first, last)| key.era_end() <= first || key.era_start() > last) {
-            return Err("the lane A key's era does not cover the current epoch".into());
+            return Err(format!(
+                "the lane A key's era does not cover epoch {epoch}, the first it would sign in"
+            ));
         }
         Ok(())
     }
 
     /// [`Self::check_seat_keys`] and [`Self::check_lane_a_key`] for the seat a
-    /// validator transaction asks for.
+    /// validator transaction asks for and gets in `epoch`.
     fn check_new_seat(
         &self,
         owner: &Address,
@@ -4281,9 +4299,10 @@ impl AccountState {
         bls_pop: &[u8],
         seat: &crate::validators::SeatFields,
         chain_id: u64,
+        epoch: u64,
     ) -> Result<(), crate::validators::ValidatorError> {
         Self::check_seat_keys(owner, bls_key, bls_pop, seat, chain_id)?;
-        self.check_lane_a_key(owner, chain_id, &seat.lane_key)
+        self.check_lane_a_key_in(owner, chain_id, &seat.lane_key, epoch)
             .map_err(|message| crate::validators::ValidatorError {
                 code: "validator_lane_key_refused",
                 message,
@@ -4310,9 +4329,9 @@ impl AccountState {
         if self.validators.contains_key(&owner) {
             return Err("the owner is already in the consensus set".into());
         }
-        self.check_new_seat(&owner, bls_key, bls_pop, seat, chain_id)
-            .map_err(|e| e.message)?;
         let epoch = self.epoch_index;
+        self.check_new_seat(&owner, bls_key, bls_pop, seat, chain_id, epoch)
+            .map_err(|e| e.message)?;
         if epoch.checked_add(1).is_none()
             || seat.leader_commitment.length == 0
             || seat.leader_commitment.length

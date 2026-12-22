@@ -556,7 +556,7 @@ fn bridge_round(kind: &ConsensusKind, adapter: &str, confirmations: u64) {
     let owner = addr(0x44);
     let recipient = addr(0x45);
     let min_relayer = bc.state.registry.params().min_stake;
-    let seed_total = min_relayer.saturating_mul(2) + 10_000 + 100 + 1_000;
+    let seed_total = min_relayer.saturating_mul(2) + 10_000 + 100 + 1_000 + PROVER_BOND;
     let rich_genesis = *bc
         .state
         .get_all_balances()
@@ -741,15 +741,18 @@ fn install_authority_ceiling(state: &mut AccountState, domain: u32) {
         .expect("a ceiling within the bounds");
 }
 
+/// What [`bond_a_prover`] puts behind a domain.
+const PROVER_BOND: u64 = 10_000;
+
 /// Put a prover's bond behind `domain` and pin the key it answers with, both
 /// through the bridge door.
 fn bond_a_prover(state: &mut AccountState, domain: u32, prover: Address) {
     let key = crate::crypto::primitives::KeyPair::generate().expect("a prover key");
-    state.add_balance(&prover, 10_000);
+    state.add_balance(&prover, PROVER_BOND);
     for write in [
         BridgeTx::PostProverBond {
             domain,
-            bond_atoms: 10_000,
+            bond_atoms: PROVER_BOND,
         },
         BridgeTx::PinProver {
             domain,

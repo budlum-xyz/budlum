@@ -64,7 +64,7 @@ use self::deep_lock::{DeepLock, DeepLockError, PreviousDeepLock};
 use self::echo::EchoAttestation;
 use self::lanes::{CommitteeSeat, LaneError, LaneSet, WorkLaneState};
 use self::lock::BlockLock;
-pub use self::seal::{check_block_seal, seals_prove_double_sign};
+pub use self::seal::{check_block_seal, sealed_by_its_producer, seals_prove_double_sign};
 use self::sig::Lane;
 use crate::consensus::epoch_seed::EpochSeeds;
 use crate::consensus::global_block::{

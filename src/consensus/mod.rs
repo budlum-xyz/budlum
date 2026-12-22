@@ -363,8 +363,9 @@ pub trait ConsensusEngine: Send + Sync {
     /// Look at a block received from the network, before the chain accepts or
     /// rejects it, for proof of producer misbehaviour. It must not change
     /// chain state and must not write checkpoints: the block may never
-    /// commit. The default is a no-op; `PoSEngine` turns a signed rival block
-    /// into double-sign evidence.
+    /// commit. The default is a no-op; `PoSEngine` turns a rival block into
+    /// double-sign evidence. The caller has checked the seal of the block
+    /// against the chain's lane record, which the engine does not hold.
     fn observe_received_block(&self, _block: &Block) -> Result<(), ConsensusError> {
         Ok(())
     }

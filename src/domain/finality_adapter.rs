@@ -5173,7 +5173,7 @@ mod tests {
         let cert = FinalityCert {
             chain_id: crate::core::transaction::DEFAULT_CHAIN_ID,
             epoch: 4,
-            checkpoint_height: 10,
+            checkpoint_height: 6,
             checkpoint_hash: hex::encode([9u8; 32]),
             agg_sig_bls: vec![],
             bitmap: vec![0b011],
@@ -5229,7 +5229,7 @@ mod tests {
         for (validator, key) in validators.iter_mut().zip(&keys) {
             validator.lane_key = key.key().to_bytes();
         }
-        assert_eq!(keys[0].key().chain_epoch(10), keys[0].key().chain_epoch(11));
+        assert_eq!(keys[0].key().chain_epoch(6), keys[0].key().chain_epoch(7));
         let snapshot = ValidatorSetSnapshot::new(4, validators);
         cert.set_hash = snapshot.set_hash.clone();
         let lanes = lanes_signed_by(&cert, &snapshot, &mut keys, &[0, 1]);
@@ -5246,7 +5246,7 @@ mod tests {
         let mut registry = genesis_schemes();
         for to in [SchemeStatus::Deprecated, SchemeStatus::Disabled] {
             registry
-                .transition_scheme(SchemeId::BUDL2_TEST, to, TransitionSource::ProtocolDecision)
+                .transition_scheme(SchemeId::BUDL2_TEST, to, TransitionSource::CanaryAlarm)
                 .expect("one rung forward");
         }
         assert!(verify_lane_quorum(&registry, &cert, &snapshot, &lanes).is_err());

@@ -847,7 +847,7 @@ mod tests {
         let mut source = record(&state);
         source.bridge_enabled = true;
         *state.settlement.domains.get_mut(1).unwrap() = source;
-        let target = domain(4, ConsensusKind::PoA, "poa-authority-quorum");
+        let target = default_domain(4, ConsensusKind::PoA, HUB, "poa-authority-quorum", 1);
         state.settlement.domains.register(target).unwrap();
 
         let lock = CrossDomainMessage::new(CrossDomainMessageParams {

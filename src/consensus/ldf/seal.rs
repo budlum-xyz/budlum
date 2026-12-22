@@ -126,6 +126,15 @@ fn sealed_by(header: &BlockHeader, keys: &[LaneKey]) -> bool {
         })
 }
 
+/// Whether `header` carries a seal of its producer's lane A keys. A block that
+/// does not is no half of a double-sign proof, whoever's name it carries.
+#[must_use]
+pub fn sealed_by_its_producer(header: &BlockHeader, ldf: &LdfState) -> bool {
+    header
+        .producer
+        .is_some_and(|producer| sealed_by(header, &producer_keys(ldf, &producer.0)))
+}
+
 /// Whether both headers of `evidence` carry a seal of the producer's lane A
 /// keys: the only proof of a double sign the chain takes. The structural
 /// rules (one height, one round, one parent, two hashes) are

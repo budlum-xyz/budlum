@@ -649,6 +649,16 @@ impl PolicyKey {
     /// A key file that cannot be written, a spent tree, or a component that
     /// cannot sign.
     pub fn sign(&self, tx: &mut crate::core::transaction::Transaction) -> Result<(), String> {
+        // The account's first transaction opens its policy: only the device
+        // that opened the account can carry the opening.
+        let opening = tx.nonce == 0;
+        if opening && !self.opener {
+            return Err(
+                "this device joined an account that has not sent its first transaction; \
+                 sign it with the device that opened the account"
+                    .into(),
+            );
+        }
         let mut state = self.state()?;
         let handover = self.is_own_handover(tx, &state)?;
         let leaf = if handover {
@@ -666,16 +676,6 @@ impl PolicyKey {
         };
         let rnd = hedge();
         tx.from = self.address;
-        // The account's first transaction opens its policy: only the device
-        // that opened the account can carry the opening.
-        let opening = tx.nonce == 0;
-        if opening && !self.opener {
-            return Err(
-                "this device joined an account that has not sent its first transaction; \
-                 sign it with the device that opened the account"
-                    .into(),
-            );
-        }
         tx.sign_v10(&mut state.signer, leaf, opening, &rnd)
     }
 
