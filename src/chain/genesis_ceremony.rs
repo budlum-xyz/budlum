@@ -408,6 +408,14 @@ mod tests {
             state.get_balance(&destinations().ecosystem),
             ecosystem - 16 * stake - pool
         );
+        // Committed supply counts the work-lane bonds as it counts stake, so
+        // the chain opens at the fixed cap with nothing left to mint. Leaving
+        // the bonds out opened eight stakes of mint headroom at block zero.
+        assert_eq!(
+            state.total_bud_committed(),
+            u128::from(crate::tokenomics::BUD_TOTAL_SUPPLY)
+        );
+        assert_eq!(state.supply_capacity_remaining(), 0);
         for authority in super::fixtures::poa_authorities() {
             assert!(!state.validators.contains_key(&authority));
         }

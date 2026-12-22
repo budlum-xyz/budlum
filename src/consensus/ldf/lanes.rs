@@ -496,6 +496,21 @@ impl WorkLaneState {
         set
     }
 
+    /// All the $BUD the work lane holds: the bonds of its members and of its
+    /// pending exits, and the slashed bonds whose delay has not passed. Every
+    /// unit left a balance when it was bonded, and is in no balance until a
+    /// withdrawal returns it or a matured slash records it as burned.
+    #[must_use]
+    pub fn total_bonded_supply(&self) -> u128 {
+        let members = self.members.values().map(|m| m.bond);
+        let exits = self.exits.values().map(|e| e.bond);
+        let slashes = self.slashes.iter().map(|s| s.amount);
+        members
+            .chain(exits)
+            .chain(slashes)
+            .fold(0u128, u128::saturating_add)
+    }
+
     /// The `work_lane_v1` leaf.
     #[must_use]
     pub fn root(&self) -> [u8; 32] {
