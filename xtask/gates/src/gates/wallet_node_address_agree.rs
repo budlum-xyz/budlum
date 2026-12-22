@@ -290,7 +290,7 @@ pub fn self_test() -> Result<String, String> {
         run(&dir).map_err(|e| format!("canary: a single-source tree was rejected: {e}"))?;
 
         let dir = tmp.join("tag");
-        stage(&dir, &GOOD_NODE.replace("V4", "V5"), &good_mount, None)?;
+        stage(&dir, &GOOD_NODE.replace("V5", "V6"), &good_mount, None)?;
         if run(&dir).is_ok() {
             return Err("canary: a changed address tag passed".into());
         }

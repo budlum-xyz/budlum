@@ -37,6 +37,83 @@ fn split_header(data: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((header, data.get(4 + len..)?))
 }
 
+/// The BUDL-2 lane verifier on untrusted bytes: which small row (the shape of
+/// `BUDL2_L5_W8` or of the D3 device), a public key, the era, the role, the
+/// slot, then a signature. Returns whether the signature was accepted.
+///
+/// Properties: nothing panics, the encoding of a signature is its only one,
+/// and the two verifiers of the slot rule agree.
+///
+/// WIRING: called by `fuzz/fuzz_targets/fuzz_budl_verify.rs` and by
+/// `src/tests/fuzz_entry_seeds.rs`.
+#[must_use]
+pub fn budl_verify(data: &[u8]) -> bool {
+    use budlum_budl::params::{ParamsTestFastL3W8, ParamsTestFastW8};
+    match data.split_first() {
+        Some((row, rest)) if row & 1 == 0 => budl_row_verify::<ParamsTestFastW8>(rest),
+        Some((_, rest)) => budl_row_verify::<ParamsTestFastL3W8>(rest),
+        None => false,
+    }
+}
+
+fn budl_row_verify<P: budlum_budl::BudlParams>(data: &[u8]) -> bool {
+    use budlum_budl::sign::{verify_in_slot_range, verify_role, BudlPublicKey, BudlSignature};
+    use budlum_budl::{EpochWindow, Shake256Hash};
+    let Some((key, rest)) = data.split_at_checked(16 + P::N) else {
+        return false;
+    };
+    let Some(([era, role, slot @ ..], body)) = rest.split_first_chunk::<10>() else {
+        return false;
+    };
+    let Ok((param, root)) = BudlPublicKey::<P>::split_bytes(key) else {
+        return false;
+    };
+    let (era, role) = (u64::from(*era), u64::from(role & 1));
+    let slot = u64::from_le_bytes(*slot) % 4096;
+    let public = BudlPublicKey::<P>::from_parts_in_era(param, root, EpochWindow(1), P::NAME, era)
+        .with_roles(2);
+    let Ok(sig) = BudlSignature::<P>::from_bytes(body) else {
+        return false;
+    };
+    assert_eq!(sig.to_bytes(), body, "a signature reads from two encodings");
+    let message: &[u8] = b"fuzz";
+    let accepted = verify_role::<Shake256Hash, P>(&public, slot, role, message, &sig).is_ok();
+    let in_range =
+        verify_in_slot_range::<Shake256Hash, P>(&public, role, slot, slot, message, &sig).is_ok();
+    assert_eq!(accepted, in_range, "the two slot verifiers disagree");
+    accepted
+}
+
+/// The LMS verifier of lane B on untrusted bytes: an RFC 8554 public key of
+/// either one-time type, a message of 64 bytes (fewer when the input ends
+/// first), then a signature. Returns whether the signature was accepted.
+///
+/// Properties: nothing panics, a key has one encoding, and an accepted
+/// signature names the leaf it was accepted for.
+///
+/// WIRING: called by `fuzz/fuzz_targets/fuzz_lms_verify.rs` and by
+/// `src/tests/fuzz_entry_seeds.rs`.
+#[must_use]
+pub fn lms_verify(data: &[u8]) -> bool {
+    use budlum_budl::lms::{signature_leaf, verify, LmsPublicKey, PUBLIC_KEY_LEN};
+    let Some((key, rest)) = data.split_at_checked(PUBLIC_KEY_LEN) else {
+        return false;
+    };
+    let Ok(public) = LmsPublicKey::from_bytes(key) else {
+        return false;
+    };
+    assert_eq!(public.to_bytes(), *key, "a key reads from two encodings");
+    let (message, signature) = rest.split_at(rest.len().min(64));
+    let leaf = signature_leaf(signature);
+    match verify(&public, message, signature) {
+        Ok(accepted) => {
+            assert_eq!(leaf.ok(), Some(accepted), "accepted for another leaf");
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 /// One external-adapter family, the evidence envelope and the payload,
 /// mutated separately.
 ///

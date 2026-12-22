@@ -426,3 +426,44 @@ fn the_network_codecs_have_seeds_and_accept_only_their_own_encoding() {
     }
     assert!(accepted > 0, "no gossip seed reaches the accepting branch");
 }
+
+/// Both lane verifiers start from signatures they accept.
+#[test]
+fn the_lane_verifiers_have_seeds_they_accept() {
+    use budlum_budl::lms::{LmotsType, LmsHeight, LmsSigner};
+    use budlum_budl::params::{ParamsTestFastL3W8, ParamsTestFastW8};
+    use budlum_budl::sign::BudlSigner;
+    use budlum_budl::{BudlParams, Shake256Hash};
+
+    /// The input of the target for role 1 of slot 5 in the era from slot 3.
+    fn budl_input<P: BudlParams>(row: u8) -> Vec<u8> {
+        let (era, slot, role) = (3u8, 5u64, 1u8);
+        let mut signer =
+            BudlSigner::<P, Shake256Hash>::lane_key([9; 32], u64::from(era), None).unwrap();
+        let signature = signer.sign_role(slot, u64::from(role), b"fuzz").unwrap();
+        let mut input = vec![row];
+        input.extend(signer.public().to_bytes());
+        input.extend([era, role]);
+        input.extend(slot.to_le_bytes());
+        input.extend(signature.to_bytes());
+        input
+    }
+    for (name, input) in [
+        ("lane-w8", budl_input::<ParamsTestFastW8>(0)),
+        ("device-w8", budl_input::<ParamsTestFastL3W8>(1)),
+    ] {
+        let bytes = seed("fuzz_budl_verify", name, &input);
+        assert!(fuzz_entry::budl_verify(&bytes), "{name}");
+        replay(|data| _ = fuzz_entry::budl_verify(data), &bytes, 256);
+    }
+    for (name, ots) in [("lms-w8", LmotsType::W8), ("lms-w4", LmotsType::W4)] {
+        let mut signer = LmsSigner::new_with(ots, LmsHeight::H5, [9; 32], [7; 16]);
+        let message = [0x5a; 64];
+        let mut input = signer.public().to_bytes().to_vec();
+        input.extend(message);
+        input.extend(signer.sign_leaf(11, 2, &message).unwrap());
+        let bytes = seed("fuzz_lms_verify", name, &input);
+        assert!(fuzz_entry::lms_verify(&bytes), "{name}");
+        replay(|data| _ = fuzz_entry::lms_verify(data), &bytes, 256);
+    }
+}

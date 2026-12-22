@@ -1,7 +1,7 @@
 # Files whose serialization failure still turns into fixed bytes, with their
 # site count. Each remaining site hashes a plain derived type whose encoding
 # cannot fail on any input. This list only shrinks.
-src/account_abstraction/auth_policy.rs	3
+src/account_abstraction/auth_policy.rs	2
 src/bud/registry.rs	1
 src/chain/snapshot.rs	5
 src/consensus/ldf/echo.rs	1

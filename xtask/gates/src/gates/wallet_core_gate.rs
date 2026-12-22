@@ -13,7 +13,7 @@ pub(crate) const TESTS: &[&str] = &[
     "binding_uniffi_feature_exports_capabilities",
     "binding_wasm_feature_exports_capabilities",
     "a_policy_transfer_signs_and_verifies_with_the_node_policy_code",
-    "a_signed_policy_transfer_names_the_v4_address_and_version_9",
+    "a_signed_policy_transfer_names_the_v5_address_and_version_10",
     "signing_after_simulation_signs_fresh_state_and_refuses_stale_state",
     "an_agent_spend_over_its_cap_is_not_signed_and_not_counted",
     "a_24_word_wallet_restores_to_the_same_addresses",
