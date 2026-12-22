@@ -32,17 +32,22 @@ impl From<AuthorityError> for AuthoritySignatureError {
     }
 }
 
-/// Signs a `PoA` proposal digest under the `PoA` context.
+/// Signs a `PoA` proposal digest under the `PoA` context, with the halves
+/// whose scheme lives in `registry`: the verifier refuses a signature whose
+/// dead half carries bytes.
 ///
 /// # Errors
 ///
-/// [`AuthorityError`] when a half fails to sign.
+/// [`AuthorityError`] when a half fails to sign or both are dead.
 pub fn sign_poa(
+    registry: &SchemeStatusRegistry,
     keypair: &AuthorityKeypair,
     digest: &[u8; 32],
     rnd: &[u8; 32],
 ) -> Result<Vec<u8>, AuthorityError> {
-    Ok(keypair.sign(ctx::POA_V2, digest, rnd)?.encode())
+    Ok(keypair
+        .sign_in(registry, ctx::POA_V2, digest, rnd)?
+        .encode())
 }
 
 /// Verifies a `PoA` signature against the signer's Ed25519 address.
@@ -82,7 +87,7 @@ mod tests {
         let kp = keypair(1);
         let registry = SchemeStatusRegistry::genesis();
         let digest = [9u8; 32];
-        let signature = sign_poa(&kp, &digest, &[0; 32]).unwrap();
+        let signature = sign_poa(&registry, &kp, &digest, &[0; 32]).unwrap();
         let public = kp.public_key().encode();
         let signer = kp.public_key().ed;
         assert!(verify_poa(&registry, &signer, &public, &digest, &signature).is_ok());
@@ -99,7 +104,7 @@ mod tests {
             Err(AuthoritySignatureError::Malformed(_))
         ));
         let other = keypair(3);
-        let foreign = sign_poa(&other, &digest, &[0; 32]).unwrap();
+        let foreign = sign_poa(&registry, &other, &digest, &[0; 32]).unwrap();
         assert!(verify_poa(&registry, &signer, &public, &digest, &foreign).is_err());
     }
 
@@ -109,7 +114,7 @@ mod tests {
         let kp = keypair(5);
         let mut registry = SchemeStatusRegistry::genesis();
         let digest = [1u8; 32];
-        let signature = sign_poa(&kp, &digest, &[0; 32]).unwrap();
+        let signature = sign_poa(&registry, &kp, &digest, &[0; 32]).unwrap();
         let public = kp.public_key().encode();
         let signer = kp.public_key().ed;
         assert!(verify_poa(&registry, &signer, &public, &digest, &signature).is_ok());

@@ -6274,7 +6274,13 @@ mod tests {
                 .into_iter()
                 .map(|i| PoAAuthoritySignature {
                     authority: auths[i].authority,
-                    signature: sign_poa(&kps[i], digest, &[0x5a; 32]).expect("sign_poa"),
+                    signature: sign_poa(
+                        &SchemeStatusRegistry::genesis(),
+                        &kps[i],
+                        digest,
+                        &[0x5a; 32],
+                    )
+                    .expect("sign_poa"),
                 })
                 .collect::<Vec<_>>()
         };
@@ -6416,7 +6422,13 @@ mod tests {
             winning_bits,
             &pos_com,
         );
-        let prover_signature = sign_poa(&kps[0], &pos_digest, &[0x3c; 32]).expect("prover pq sig");
+        let prover_signature = sign_poa(
+            &SchemeStatusRegistry::genesis(),
+            &kps[0],
+            &pos_digest,
+            &[0x3c; 32],
+        )
+        .expect("prover pq sig");
         let pos_proof = FinalityProof::PospacePq {
             prover,
             plot_id: winning_plot,

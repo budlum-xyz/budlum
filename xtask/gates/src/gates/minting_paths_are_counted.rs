@@ -81,11 +81,11 @@ const DIRECT_BALANCE_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
     (
         "src/chain/genesis.rs",
         4,
-        "three initial genesis allocation credits inside genesis construction, \
-         bounded by the genesis supply invariant before any block executes, \
-         and the canary bounty escrow, carved out of the ecosystem share in \
-         the same allocation (the ecosystem balance is reduced by the escrow \
-         first), so the total is unchanged.",
+        "four credits inside genesis construction, before any block executes: \
+         the plain allocation, the tokenomics distribution, and the validation \
+         reward pool and the canary escrow, which are both taken out of the \
+         ecosystem share first. `validate_total_issuance` checks that share \
+         covers them, so the genesis holds exactly the fixed supply.",
     ),
     (
         "src/core/account.rs",
@@ -131,7 +131,7 @@ const DIRECT_BALANCE_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
     (
         "src/execution/executor.rs",
         16,
-        "sixteen `checked_add` transfer/escrow settlements inside transaction \
+        "sixteen transfer/escrow settlements inside transaction \
          execution: P2P transfer receiver credit (debited from sender), BNS \
          resale seller credit (debited from buyer), NFT boost creator and \
          burn-reserve shares (carved out of booster debit), data marketplace \
@@ -143,10 +143,9 @@ const DIRECT_BALANCE_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
          payouts (the deposit is part of the sender's `final_debit`, each \
          payout is a `checked_sub` from the sale escrow first), and a board \
          grant escrow deposit and release payout (the same shape over the \
-         grant's own escrow account), and the canary bounty payout to the \
-         claimer of a credited canary (taken out of the canary escrow with a \
-         subtraction first, capped at the escrow's balance). None creates new \
-         supply.",
+         grant's own escrow account), and the bounty of a credited canary \
+         claim (the same amount leaves the canary escrow first, at most what \
+         it holds). None creates new supply.",
     ),
     (
         "src/settlement/domains.rs",

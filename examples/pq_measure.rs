@@ -292,14 +292,13 @@ fn timings_table(out: &mut String) -> Result<(), String> {
     });
     let kp = AuthorityKeypair::from_seeds(&[3u8; 32], &[4u8; 32]).map_err(|e| e.to_string())?;
     let auth_sig = kp
-        .sign(ctx::POA_V2, message, &rnd)
+        .sign_in(&genesis, ctx::POA_V2, message, &rnd)
         .map_err(|e| e.to_string())?;
-    let registry = budlum_core::crypto::scheme::SchemeStatusRegistry::genesis();
     timing_row(out, "PoA authority sign", 50, || {
-        let _ = kp.sign(ctx::POA_V2, message, &rnd);
+        let _ = kp.sign_in(&genesis, ctx::POA_V2, message, &rnd);
     });
     timing_row(out, "PoA authority verify", 200, || {
-        let _ = authority::verify_in(&registry, kp.public_key(), ctx::POA_V2, message, &auth_sig);
+        let _ = authority::verify_in(&genesis, kp.public_key(), ctx::POA_V2, message, &auth_sig);
     });
     out.push('\n');
     Ok(())

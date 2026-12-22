@@ -1279,12 +1279,7 @@ pub(crate) fn ensure_classical_bridge_not_stopped(
     let Some(domain) = state.settlement.domains.get(domain_id) else {
         return Ok(());
     };
-    let class = state
-        .settlement
-        .domains
-        .observed(domain_id)
-        .quantum_class()
-        .unwrap_or_else(|| crate::crypto::facts::domain_quantum_class(&domain.kind));
+    let class = state.settlement.domains.quantum_class(domain);
     if class == QuantumClass::Classical
         && classical_intake(state.settlement.quantum.alarm()) == ClassicalIntake::Stopped
     {
@@ -1319,12 +1314,7 @@ fn ensure_domain_class_intake(
             domain.status
         ));
     }
-    let class = state
-        .settlement
-        .domains
-        .observed(domain_id)
-        .quantum_class()
-        .unwrap_or_else(|| crate::crypto::facts::domain_quantum_class(&domain.kind));
+    let class = state.settlement.domains.quantum_class(domain);
     if class != QuantumClass::Classical {
         return Ok(());
     }

@@ -346,6 +346,7 @@ fn pq_signer_classes() -> Result<(), ExitCode> {
     // ML-DSA-87 signs only as one half of an AND signature: the standalone
     // signer is retired and refuses. The PoA authority signer below runs that
     // half on the same seed class, so the lattice signer is measured there.
+    let schemes = budlum_core::crypto::scheme::SchemeStatusRegistry::genesis();
     let signers: Vec<Signer> = vec![
         (
             "PoA authority sign (Ed25519 + ML-DSA-87)",
@@ -353,7 +354,10 @@ fn pq_signer_classes() -> Result<(), ExitCode> {
             Box::new(|seed: &[u8], msg: &[u8]| {
                 let seed: [u8; 32] = seed.try_into().unwrap();
                 let keys = AuthorityKeypair::from_seeds(&seed, &seed).unwrap();
-                black_box(keys.sign(ctx::POA_V2, msg, &[0u8; 32]).unwrap());
+                black_box(
+                    keys.sign_in(&schemes, ctx::POA_V2, msg, &[0u8; 32])
+                        .unwrap(),
+                );
             }),
             32,
         ),

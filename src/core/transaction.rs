@@ -3033,6 +3033,15 @@ fn put_option_address(out: &mut Vec<u8>, value: Option<Address>) {
         None => put_u8(out, 0),
     }
 }
+
+impl TransactionType {
+    /// Whether this is one of the data market's operations on an asset, a
+    /// sale policy or a grant. Their signing tags are 31 to 35 and frozen.
+    #[must_use]
+    pub const fn is_data_asset_operation(&self) -> bool {
+        matches!(transaction_type_tag(self), 31..=35)
+    }
+}
 const fn transaction_type_tag(tx_type: &TransactionType) -> u8 {
     match tx_type {
         TransactionType::Transfer => 0,

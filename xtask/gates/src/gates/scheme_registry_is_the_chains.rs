@@ -53,9 +53,9 @@ const INITIAL_STATE: &[(&str, &str, &str)] = &[
         "the registry-less PoA trait methods score under genesis statuses; the chain's fork choice calls is_better_chain_under with its own registry",
     ),
     (
-        "src/domain/producer.rs",
-        "offline_registry",
-        "a domain signer's own tool checks a payload before it is sent; the settlement door checks it again under the chain's registry",
+        "src/chain/genesis.rs",
+        "validate_launch_lanes",
+        "the launch check reads the genesis file under the statuses the first block starts from",
     ),
     (
         "src/chain/genesis.rs",

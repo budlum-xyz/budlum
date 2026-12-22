@@ -9793,6 +9793,13 @@ impl BudlumApiServer for RpcServer {
                     .cloned()
             })
             .unwrap_or(serde_json::Value::Null);
+        // What a producer signs with: a half whose scheme is disabled must be
+        // zero in every signature the hub takes.
+        let disabled_schemes = self
+            .chain
+            .scheme_registry()
+            .await
+            .map(|registry| registry.disabled());
         match self.chain.get_consensus_domain(domain_id).await {
             Some(crate::chain::chain_actor::DomainView {
                 domain,
@@ -9841,6 +9848,7 @@ impl BudlumApiServer for RpcServer {
                     "record": serde_json::to_string(&domain).ok(),
                     "quantumClass": facts["quantumClass"].clone(),
                     "observedSchemes": facts["observedSchemes"].clone(),
+                    "disabledSchemes": disabled_schemes,
                     "universalFinality": serde_json::to_value(guarantee)
                         .unwrap_or(serde_json::Value::Null),
                     "economicSecurity": serde_json::to_value(economic_security)

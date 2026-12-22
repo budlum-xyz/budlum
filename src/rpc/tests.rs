@@ -799,6 +799,9 @@ mod rpc_tests {
         blockchain
             .register_consensus_domain(domain.clone())
             .expect("registers");
+        let ed25519 = crate::crypto::scheme::SchemeId::ED25519.0;
+        blockchain.state.scheme_registry =
+            crate::crypto::scheme::SchemeStatusRegistry::with_disabled(&[ed25519]).expect("listed");
         let (server, _chain) = setup_with_blockchain(blockchain).await;
 
         let listed = server.get_consensus_domains().await.expect("the list");
@@ -817,6 +820,26 @@ mod rpc_tests {
         let record: crate::domain::ConsensusDomain =
             serde_json::from_str(info["record"].as_str().expect("a record")).expect("reads back");
         assert_eq!(record, domain);
+
+        // The answer is what a producer and the author of a set change read:
+        // with the schemes whose signature half has to stay zero.
+        let read = crate::domain::follow::HubDomain::from_info(&info).expect("reads");
+        assert_eq!((read.record, read.set_changes), (domain, 0));
+        assert!(read.admitted.is_none());
+        assert_eq!(read.schemes.disabled(), [ed25519]);
+        for field in [
+            "record",
+            "disabledSchemes",
+            "admittedAuthorities",
+            "signerSetChanges",
+        ] {
+            let mut partial = info.clone();
+            partial.as_object_mut().expect("an object").remove(field);
+            assert!(
+                crate::domain::follow::HubDomain::from_info(&partial).is_err(),
+                "an answer without {field} is not read as if it had none"
+            );
+        }
     }
 
     #[tokio::test]

@@ -3031,11 +3031,11 @@ impl Blockchain {
             .domains()
             .iter()
             .map(|domain| {
-                let facts = self.state.settlement.domains.observed(domain.id);
+                let registry = &self.state.settlement.domains;
                 serde_json::json!({
                     "domainId": domain.id,
-                    "quantumClass": facts.quantum_class().map(|c| format!("{c:?}")),
-                    "observedSchemes": facts.summary(),
+                    "quantumClass": registry.quantum_class(domain).as_str(),
+                    "observedSchemes": registry.observed(domain.id).summary(),
                     "status": format!("{:?}", domain.status),
                 })
             })

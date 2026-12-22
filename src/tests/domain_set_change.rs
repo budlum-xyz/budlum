@@ -12,7 +12,9 @@ use crate::core::account::AccountState;
 use crate::core::address::Address;
 use crate::core::chain_config::Network;
 use crate::core::transaction::{Transaction, TransactionType};
+use crate::crypto::scheme::{SchemeId, SchemeStatus, SchemeStatusRegistry, TransitionSource};
 use crate::domain::finality_adapter::{domain_checkpoint_lane_message, PoAAuthorityKey};
+use crate::domain::follow::HubDomain;
 use crate::domain::plugin::default_domain;
 use crate::domain::producer::{
     combine_bft_commitment, combine_poa_commitment, sign_bft_share, sign_poa_shares,
@@ -85,6 +87,17 @@ fn block(domain: &ConsensusDomain, hash: u8) -> QuorumBlockSpec {
     }
 }
 
+/// The domain as a signer's machine learns it from the hub.
+fn hub_view(state: &AccountState, id: u32) -> HubDomain {
+    HubDomain {
+        record: domain(state, id),
+        set_changes: state.settlement.domains.signer_set_changes(id),
+        class: crate::crypto::facts::QuantumClass::Classical,
+        admitted: state.poa_admission(id),
+        schemes: state.scheme_registry.clone(),
+    }
+}
+
 /// The machines of a `PoA` set: two authorities on each, with their record.
 struct PoaSet {
     dir: tempfile::TempDir,
@@ -112,6 +125,15 @@ impl PoaSet {
     }
 
     fn build(&self, domain: &ConsensusDomain, hash: u8) -> VerifiedDomainCommitment {
+        self.build_in(&SchemeStatusRegistry::genesis(), domain, hash)
+    }
+
+    fn build_in(
+        &self,
+        schemes: &SchemeStatusRegistry,
+        domain: &ConsensusDomain,
+        hash: u8,
+    ) -> VerifiedDomainCommitment {
         let spec = block(domain, hash);
         let mut signatures = Vec::new();
         for file in &self.files {
@@ -119,9 +141,11 @@ impl PoaSet {
                 .expect("loads")
                 .authority_keypairs()
                 .expect("seeds");
-            signatures.extend(sign_poa_shares(&spec, &self.authorities(), &pairs).expect("signs"));
+            signatures.extend(
+                sign_poa_shares(schemes, &spec, &self.authorities(), &pairs).expect("signs"),
+            );
         }
-        combine_poa_commitment(&spec, &self.authorities(), &signatures).expect("combines")
+        combine_poa_commitment(schemes, &spec, &self.authorities(), &signatures).expect("combines")
     }
 
     fn sign_change(&self, plan: &SetChangePlan) -> Vec<SetApproval> {
@@ -156,14 +180,8 @@ fn admit(state: &mut AccountState, set: &PoaSet) {
 }
 
 fn poa_plan(state: &AccountState, from: &PoaSet, to: &PoaSet) -> SetChangePlan {
-    SetChangePlan::new(
-        testnet(),
-        domain(state, POA),
-        state.settlement.domains.signer_set_changes(POA),
-        &from.record,
-        &to.record,
-    )
-    .expect("a plan the hub takes")
+    SetChangePlan::new(testnet(), hub_view(state, POA), &from.record, &to.record)
+        .expect("a plan the hub takes")
 }
 
 #[test]
@@ -213,6 +231,90 @@ fn a_poa_domain_follows_the_set_its_quorum_named() {
     .expect("the next set finalizes a block");
     assert_eq!(domain(&state, POA).last_committed_height, 1);
     drop((old.dir, new.dir));
+}
+
+/// The day the hub stops verifying Ed25519 stands in the genesis. From then on
+/// it refuses an authority signature that still carries that half, and a
+/// domain whose machines ask the hub before they sign goes on.
+#[test]
+fn a_poa_domain_goes_on_after_ed25519_is_cut_off() {
+    let (old, new) = (PoaSet::new(), PoaSet::new());
+    let mut state = poa_hub(&old);
+    admit(&mut state, &new);
+    let early_plan = poa_plan(&state, &old, &new);
+    for to in [SchemeStatus::Deprecated, SchemeStatus::Disabled] {
+        state
+            .scheme_registry
+            .transition_scheme(SchemeId::ED25519, to, TransitionSource::ProtocolCutoff)
+            .expect("the cutoff");
+    }
+    let mut submit = |built| {
+        send(
+            &mut state,
+            testnet(),
+            SettlementTx::SubmitCommitment(Box::new(built)),
+        )
+    };
+    let record = early_plan.domain.clone();
+    let refused = submit(old.build(&record, 0xA1)).expect_err("both halves signed");
+    assert!(
+        refused.contains("signature verification failed"),
+        "{refused}"
+    );
+    let schemes = SchemeStatusRegistry::with_disabled(&[SchemeId::ED25519.0]).expect("listed");
+    submit(old.build_in(&schemes, &record, 0xA1)).expect("the living half finalizes");
+    assert_eq!(domain(&state, POA).last_committed_height, 1);
+
+    // The set changes too, also under a plan written before the cutoff: the
+    // machine that sends it asks the hub again and learns what is missing.
+    let stale = early_plan
+        .clone()
+        .refreshed(hub_view(&state, POA))
+        .expect("the same change");
+    assert!(stale.complete(old.sign_change(&early_plan)).is_err());
+    let plan = poa_plan(&state, &old, &new);
+    let signed = plan
+        .clone()
+        .complete(old.sign_change(&plan))
+        .expect("a quorum of living halves");
+    change(&mut state, testnet(), signed).expect("the hub takes it");
+    let next = domain(&state, POA);
+    send(
+        &mut state,
+        testnet(),
+        SettlementTx::SubmitCommitment(Box::new(new.build_in(&schemes, &next, 0xA2))),
+    )
+    .expect("the next set finalizes a block");
+}
+
+/// The hub refuses a change that carries the signature of an authority it does
+/// not admit, so the machine that collects the signatures leaves it out.
+#[test]
+fn a_revoked_authority_does_not_spoil_a_set_change() {
+    let (old, new) = (PoaSet::new(), PoaSet::new());
+    let mut state = poa_hub(&old);
+    admit(&mut state, &new);
+    let early = poa_plan(&state, &old, &new);
+    let shares = old.sign_change(&early);
+    let revoked = old.authorities()[0].authority;
+    let admin = Address::from([0xAD; 32]);
+    state
+        .poa_onboarding
+        .revoke(POA, admin, revoked, 1, "left")
+        .expect("revokes");
+    let spoiled = early.clone().complete(shares.clone()).expect("four signed");
+    assert!(change(&mut state, testnet(), spoiled).is_err());
+
+    let plan = early
+        .refreshed(hub_view(&state, POA))
+        .expect("the same change");
+    let again = plan.clone();
+    let signed = plan.complete(shares).expect("three still count");
+    assert_eq!(signed.approval.len(), 3);
+    change(&mut state, testnet(), signed).expect("the hub takes it");
+
+    // A plan is for one change of one domain: the hub counts one more now.
+    assert!(again.refreshed(hub_view(&state, POA)).is_err());
 }
 
 #[test]
@@ -325,7 +427,16 @@ fn commitments_waiting_above_the_tip_leave_with_the_set_that_signed_them() {
 fn a_permissioned_domain_takes_no_authority_nobody_admitted() {
     let (old, new) = (PoaSet::new(), PoaSet::new());
     let mut state = poa_hub(&old);
-    let plan = poa_plan(&state, &old, &new);
+    let make = |state: &AccountState, admitted: bool| {
+        let mut view = hub_view(state, POA);
+        view.admitted = view.admitted.filter(|_| admitted);
+        SetChangePlan::new(testnet(), view, &old.record, &new.record)
+    };
+    // Whoever writes the plan learns it from the hub's answer; the hub refuses
+    // a change all the same.
+    let early = make(&state, true).expect_err("nobody admitted them");
+    assert!(early.contains("is not admitted"), "{early}");
+    let plan = make(&state, false).expect("a plan that never asked");
     let signed = plan
         .clone()
         .complete(old.sign_change(&plan))
@@ -406,8 +517,7 @@ fn a_bft_domain_out_of_one_time_keys_names_its_next_set() {
     let plan_to = |state: &AccountState, next: &BftSet| {
         SetChangePlan::new(
             devnet(),
-            domain(state, BFT),
-            0,
+            hub_view(state, BFT),
             &old.set.record,
             &next.set.record,
         )
@@ -451,8 +561,7 @@ fn a_proposal_nobody_finished_costs_a_signer_one_slot() {
         let next = BftSet::from(4);
         let plan = SetChangePlan::new(
             devnet(),
-            domain(&state, BFT),
-            0,
+            hub_view(&state, BFT),
             &old.set.record,
             &next.set.record,
         )
@@ -485,6 +594,8 @@ fn a_next_bft_set_proves_its_keys_and_never_moves_a_spent_tree() {
             index: 0,
             current: SignerSet::Validators(old.entries()),
             next: SignerSet::Validators(entries),
+            disabled_schemes: Vec::new(),
+            admitted: None,
         }
         .complete(Vec::new())
         .expect_err("nobody signed");
@@ -546,8 +657,7 @@ fn a_domain_without_a_signing_set_has_none_to_change() {
     let next = BftSet::from(0);
     let plan = SetChangePlan::new(
         devnet(),
-        domain(&state, BFT),
-        0,
+        hub_view(&state, BFT),
         &old.set.record,
         &next.set.record,
     )
@@ -571,7 +681,8 @@ fn a_domain_without_a_signing_set_has_none_to_change() {
 fn a_set_change_is_signed_whole_and_crosses_the_wire() {
     use crate::network::proto_conversions::pb;
     let (old, new) = (PoaSet::new(), PoaSet::new());
-    let state = poa_hub(&old);
+    let mut state = poa_hub(&old);
+    admit(&mut state, &new);
     let plan = poa_plan(&state, &old, &new);
     let signed = plan
         .clone()
@@ -631,8 +742,13 @@ fn the_largest_sets_fit_one_transaction() {
     let pair = &keys.authority_keypairs().expect("a pair")[0];
     let signature = PoAAuthoritySignature {
         authority: key.authority,
-        signature: crate::consensus::authority_signature::sign_poa(pair, &[0; 32], &[0; 32])
-            .expect("signs"),
+        signature: crate::consensus::authority_signature::sign_poa(
+            &SchemeStatusRegistry::genesis(),
+            pair,
+            &[0; 32],
+            &[0; 32],
+        )
+        .expect("signs"),
     };
     let most = *AUTHORITY_SET_SIZES.end();
     let poa = DomainSetChange {

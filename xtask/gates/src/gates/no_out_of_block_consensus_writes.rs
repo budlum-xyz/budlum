@@ -220,6 +220,8 @@ const READ_CHAINS: &[&str] = &[
     // Owned certificate derived by the settlement registry's `&self` accessor;
     // no exemption for the same method name on other receivers.
     ".settlement.universal_finality_certificate(",
+    // `&self` over the seated lane sets: whether they share a hash family.
+    ".settlement.ldf.lane_family_shared(",
 ];
 
 /// Calls on `self.state` inside a `Blockchain` method body that write it.
@@ -357,10 +359,7 @@ fn check_actor_state_access(actor: &str) -> Result<(), String> {
         }
         if let Some(method) = method {
             let chain = actor[at..].trim_start();
-            let nested_read = matches!(
-                method.as_str(),
-                "query_json" | "clone" | "universal_finality_certificate"
-            ) && READ_CHAINS.iter().any(|allowed| {
+            let nested_read = READ_CHAINS.iter().any(|allowed| {
                 chain.strip_prefix(allowed).is_some_and(|arguments| {
                     // Walk this call's balanced parentheses. A following
                     // method on its result is outside the read exception.
