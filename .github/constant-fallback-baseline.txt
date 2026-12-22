@@ -8,7 +8,7 @@ src/consensus/ldf/echo.rs	1
 src/core/account.rs	4
 src/core/block.rs	3
 src/core/governance.rs	4
-src/core/transaction.rs	14
+src/core/transaction.rs	7
 src/network/proto_conversions.rs	5
 src/object_layer/rule.rs	1
 src/prover/mod.rs	1

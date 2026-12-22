@@ -7981,6 +7981,11 @@ impl Blockchain {
         }
         self.drop_settled_deep_locks();
         self.drop_spent_nonces();
+        // A block this node made is committed like one it received: the
+        // snapshot that is due is written, and old bodies go behind it. Only
+        // received blocks did this, so a node that made its own blocks wrote
+        // no snapshot, and once pruned it had none to start from.
+        self.snapshot_after_commit();
 
         self.mempool.set_min_fee(self.state.base_fee);
         self.recovery_tracker.observe_block_at_interval(

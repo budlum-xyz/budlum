@@ -395,15 +395,33 @@ impl<'de> MapAccess<'de> for Entries<'_, '_> {
 struct Variant<'p, 'v> {
     pass: &'p mut Pass<'v>,
     index: u32,
+    /// The name `serde` lists at `index`, when it lists one.
+    name: Option<&'static str>,
 }
 
 impl<'de> EnumAccess<'de> for Variant<'_, '_> {
     type Error = Refused;
     type Variant = Self;
 
+    /// The variant by its name, as `serde` lists it, else by its index.
+    ///
+    /// The list holds every alias too: an enum of one variant with one alias
+    /// lists two names, and index 1 is out of range. By name, an alias is
+    /// accepted as the variant it stands for; by index it never was, so the
+    /// enum stayed unfinished and every later value was spent on it.
     fn variant_seed<V: DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, Self), Refused> {
-        let index: de::value::U32Deserializer<Refused> = self.index.into_deserializer();
-        Ok((seed.deserialize(index)?, self))
+        let value = match self.name {
+            Some(name) => {
+                let name: de::value::BorrowedStrDeserializer<'_, Refused> =
+                    de::value::BorrowedStrDeserializer::new(name);
+                seed.deserialize(name)?
+            }
+            None => {
+                let index: de::value::U32Deserializer<Refused> = self.index.into_deserializer();
+                seed.deserialize(index)?
+            }
+        };
+        Ok((value, self))
     }
 }
 
@@ -608,9 +626,13 @@ impl<'de> Deserializer<'de> for &mut Pass<'_> {
         // A tag its type refuses is tried one further: a type may leave a
         // gap in its tags.
         let index = u64::try_from(variant).unwrap() + again;
+        let name = usize::try_from(index)
+            .ok()
+            .and_then(|at| variants.get(at))
+            .copied();
         let index = u32::try_from(index).unwrap();
         self.open.push((shape, variant));
-        let out = self.nested(|pass| visitor.visit_enum(Variant { pass, index }));
+        let out = self.nested(|pass| visitor.visit_enum(Variant { pass, index, name }));
         self.open.pop();
         out
     }

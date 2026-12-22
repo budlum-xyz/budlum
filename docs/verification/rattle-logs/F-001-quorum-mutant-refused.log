@@ -23,7 +23,7 @@ error: `strict_two_thirds_threshold` has goals that its tactic doesn't prove
         if-r-eq2 : { is : ¬ (r.result ≡ 2); }
       }
     goal returns-clause-above, line 18 : ⟦2 * total < 3 * result⟧ where total = args.total, result = (2 * q.result) + 1
-      -- change the statement, or bring in a hypothesis that rules out the values shown — `grind_qf`: the goal does not follow.
+      -- change the statement, or bring in a hypothesis that rules out the values shown: `grind_qf`: the goal does not follow.
       -- The hypotheses hold, and the goal fails, where it asks for `Rattle.quorum.contracts.strict_two_thirds_threshold-ensures-above {𝓁} record {} known.this-call known.args.total (Prim.Native.Nat.◌+◌ (Prim.Native.Nat.◌*◌ 2 known.q.result) 1)`
       -- at `known.args.total` = `2`, `known.q.result` = `0`, `Prim.Native.Nat.◌%◌ known.args.total 3` = `2`, `known.r.result` = `2`, `Prim.Native.Nat.◌/◌ known.args.total 3` = `0`
     if a goal is false, fix the code, its contract or an invariant

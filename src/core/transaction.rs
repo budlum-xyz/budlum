@@ -3530,15 +3530,9 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
             }
             put_bytes(out, &sub.authorization_sig);
             put_fixed(out, &sub.public_digest);
-            match &sub.proof_bundle {
-                Some(bundle) => {
-                    put_u8(out, 1);
-                    let bundle =
-                        bincode::serialize(bundle).unwrap_or_else(|_| TX_SERIALIZE_FAILED.to_vec());
-                    put_bytes(out, &bundle);
-                }
-                None => put_u8(out, 0),
-            }
+            // The bundle's own bytes are signed with the whole payload at the
+            // end of the preimage (`signing_hash`); here only its presence.
+            put_u8(out, u8::from(sub.proof_bundle.is_some()));
         }
         TransactionType::PrivacyNoteInsert(commitment) => put_fixed(out, commitment),
         TransactionType::AiAttachExecutionProof { request_id, proof } => {
@@ -3938,22 +3932,17 @@ fn encode_settlement_tx(tx: &crate::settlement::domains::SettlementTx, out: &mut
             put_u8(out, 9);
             encode_relayer_intent_tx(intent_tx, out);
         }
-        SettlementTx::AppBinding(app_binding_tx) => {
+        SettlementTx::AppBinding(_) => {
             put_u8(out, 6);
-            // AppBinding carries several bounded byte fields and an external proof.
-            // Bincode here is only the canonical signed payload; the door
-            // performs the semantic and size checks before writing state.
-            let bytes = bincode::serialize(app_binding_tx)
-                .unwrap_or_else(|_| b"budlum/app_binding/serialize-failed".to_vec());
-            put_bytes(out, &bytes);
+            // AppBinding carries several bounded byte fields and an external
+            // proof. They are signed with the whole payload at the end of the
+            // preimage (`signing_hash`); the door performs the semantic and
+            // size checks before writing state.
         }
-        SettlementTx::SharedSecurity(shared_tx) => {
+        SettlementTx::SharedSecurity(_) => {
             put_u8(out, 7);
-            // Same convention as AppBinding: the bincode encoding of the whole
-            // variant is the signed payload; the door bounds every field.
-            let bytes = bincode::serialize(shared_tx)
-                .unwrap_or_else(|_| b"budlum/shared_security/serialize-failed".to_vec());
-            put_bytes(out, &bytes);
+            // Same convention as AppBinding: the whole payload signed at the
+            // end of the preimage carries it; the door bounds every field.
         }
         SettlementTx::DeliverMessage(delivery) => {
             put_u8(out, 8);
@@ -3961,12 +3950,9 @@ fn encode_settlement_tx(tx: &crate::settlement::domains::SettlementTx, out: &mut
             put_u64(out, delivery.domain_height);
             put_u64(out, delivery.sequence);
             put_fixed(out, &delivery.block_hash);
-            // The event and its proof are committed whole: the event leaf
-            // binds the message id, and the message body is in the leaf's
-            // preimage through that id.
-            let event = bincode::serialize(&delivery.event)
-                .unwrap_or_else(|_| b"budlum/deliver/serialize-failed".to_vec());
-            put_bytes(out, &event);
+            // The event is committed whole with the payload at the end of
+            // the preimage (`signing_hash`): the event leaf binds the message
+            // id, and the message body is in the leaf's preimage through it.
             put_fixed(out, &delivery.proof.leaf);
             put_u64(out, delivery.proof.index as u64);
             put_u64(out, delivery.proof.siblings.len() as u64);
@@ -3974,13 +3960,12 @@ fn encode_settlement_tx(tx: &crate::settlement::domains::SettlementTx, out: &mut
                 put_fixed(out, sibling);
             }
         }
-        SettlementTx::ObjectLayer(uol_tx) => {
+        SettlementTx::ObjectLayer(_) => {
             // Keep this tag distinct from RelayerIntent (9): a signed
             // settlement preimage must not cross transaction variants.
             put_u8(out, 10);
-            let bytes = postcard::to_allocvec(uol_tx.as_ref())
-                .unwrap_or_else(|_| b"budlum/object-layer/serialize-failed".to_vec());
-            put_bytes(out, &bytes);
+            // The bytes of this variant are signed once, whole, at the end of
+            // the preimage (`signing_hash`); the tag keeps variants apart.
         }
         SettlementTx::NotaryAnchor { root, entry_count } => {
             put_u8(out, 11);
@@ -3998,29 +3983,25 @@ fn encode_settlement_tx(tx: &crate::settlement::domains::SettlementTx, out: &mut
                 put_bytes(out, &a.signature);
             }
         }
-        SettlementTx::Swap(swap_tx) => {
+        SettlementTx::Swap(_) => {
             put_u8(out, 14);
-            let bytes = bincode::serialize(swap_tx.as_ref())
-                .unwrap_or_else(|_| b"budlum/swap/serialize-failed".to_vec());
-            put_bytes(out, &bytes);
+            // The bytes of this variant are signed once, whole, at the end of
+            // the preimage (`signing_hash`); the tag keeps variants apart.
         }
-        SettlementTx::Outbox(outbox_tx) => {
+        SettlementTx::Outbox(_) => {
             put_u8(out, 15);
-            let bytes = bincode::serialize(outbox_tx.as_ref())
-                .unwrap_or_else(|_| b"budlum/outbox/serialize-failed".to_vec());
-            put_bytes(out, &bytes);
+            // The bytes of this variant are signed once, whole, at the end of
+            // the preimage (`signing_hash`); the tag keeps variants apart.
         }
-        SettlementTx::ContentFacts(content_tx) => {
+        SettlementTx::ContentFacts(_) => {
             put_u8(out, 16);
-            let bytes = bincode::serialize(content_tx.as_ref())
-                .unwrap_or_else(|_| b"budlum/content-facts/serialize-failed".to_vec());
-            put_bytes(out, &bytes);
+            // The bytes of this variant are signed once, whole, at the end of
+            // the preimage (`signing_hash`); the tag keeps variants apart.
         }
-        SettlementTx::Bundle(bundle_tx) => {
+        SettlementTx::Bundle(_) => {
             put_u8(out, 17);
-            let bytes = bincode::serialize(bundle_tx.as_ref())
-                .unwrap_or_else(|_| b"budlum/bundle/serialize-failed".to_vec());
-            put_bytes(out, &bytes);
+            // The bytes of this variant are signed once, whole, at the end of
+            // the preimage (`signing_hash`); the tag keeps variants apart.
         }
     }
 }

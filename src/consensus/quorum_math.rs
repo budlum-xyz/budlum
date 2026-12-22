@@ -7,7 +7,7 @@
 //! | Function | Proved property (for every `u128` input) |
 //! |---|---|
 //! | [`strict_two_thirds_threshold`] | `2·total < 3·r` and `3·r ≤ 2·total + 3` (the least such `r`) |
-//! | [`two_thirds_threshold`] | `2·total ≤ 3·r` and `3·r < 2·total + 3` (the least such `r`) |
+//! | `two_thirds_threshold` (private, behind [`reaches_two_thirds`]) | `2·total ≤ 3·r` and `3·r < 2·total + 3` (the least such `r`) |
 //! | [`has_strict_two_thirds`] | `total > 0 ∧ 3·signed > 2·total` |
 //! | [`reaches_two_thirds`] | `total > 0 ∧ 3·weight ≥ 2·total` |
 //! | [`exceeds_one_third`] | `total > 0 ∧ 3·weight > total` |
@@ -34,7 +34,7 @@ pub const fn strict_two_thirds_threshold(total: u128) -> u128 {
 
 /// The least weight `w` with `3·w ≥ 2·total`: at least two thirds.
 #[must_use]
-pub const fn two_thirds_threshold(total: u128) -> u128 {
+const fn two_thirds_threshold(total: u128) -> u128 {
     2 * (total / 3) + total % 3
 }
 

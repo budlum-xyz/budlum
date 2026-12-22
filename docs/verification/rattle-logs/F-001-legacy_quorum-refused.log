@@ -30,7 +30,7 @@ error: `lanes_reaches_two_thirds` has goals that its tactic doesn't prove
         value-is : after-if-total-gt0.value ≡ false
       }
     goal returns, line 12 : ⟦result ≡ (ltb 0 total && leb (2 * total) (3 * weight))⟧ where weight = args.weight, total = args.total, result = after-if-total-gt0.value
-      -- change the statement, or bring in a hypothesis that rules out the values shown — `grind_qf`: the goal does not follow.
+      -- change the statement, or bring in a hypothesis that rules out the values shown: `grind_qf`: the goal does not follow.
       -- The hypotheses hold, and the goal fails, where it asks for `Rattle.legacy_quorum.contracts.lanes_reaches_two_thirds-ensures-as-written {𝓁} record {} known.this-call known.args.weight known.args.total known.after-if-total-gt0.value`
       -- at `std.Bool.◌&&◌ (native.Bool.ltb 0 known.args.total) (native.Bool.leb (Prim.Native.Nat.◌*◌ 2 known.args.total) (Prim.Native.Nat.◌*◌ 3 known.args.weight))` = `std.Bool.false`
       -- `known.after-if-total-gt0.value` = `std.Bool.true`, `known.args.total` = `170141183460469231731687303715884105728`, `native.Bool.ltb 0 known.args.total` = `std.Bool.true`, `known.args.weight` = `113427455640312821154458202477256070485`, `Prim.Native.Nat.compare (Prim.Native.Nat.◌*◌ 2 known.args.total) (Prim.Native.Nat.◌*◌ 3 known.args.weight)`
@@ -73,7 +73,7 @@ error: `has_supermajority` has goals that its tactic doesn't prove
         value-is : after-if-total-gt0.value ≡ false
       }
     goal returns, line 20 : ⟦result ≡ (ltb 0 total && ltb (2 * total) (3 * signed))⟧ where signed = args.signed, total = args.total, result = after-if-total-gt0.value
-      -- change the statement, or bring in a hypothesis that rules out the values shown — `grind_qf`: the goal does not follow.
+      -- change the statement, or bring in a hypothesis that rules out the values shown: `grind_qf`: the goal does not follow.
       -- The hypotheses hold, and the goal fails, where it asks for `Rattle.legacy_quorum.contracts.has_supermajority-ensures-as-written {𝓁} record {} known.this-call known.args.signed known.args.total known.after-if-total-gt0.value`
       -- at `std.Bool.◌&&◌ (native.Bool.ltb 0 known.args.total) (native.Bool.ltb (Prim.Native.Nat.◌*◌ 2 known.args.total) (Prim.Native.Nat.◌*◌ 3 known.args.signed))` = `std.Bool.true`
       -- `known.after-if-total-gt0.value` = `std.Bool.false`, `known.args.total` = `170141183460469231731687303715884105728`, `native.Bool.ltb 0 known.args.total` = `std.Bool.true`, `known.args.signed` = `113427455640312821154458202477256070486`, `native.Bool.ltb (Prim.Native.Nat.◌*◌ 2 known.args.total) (Prim.Native.Nat.◌*◌ 3 known.args.signed)`
@@ -98,7 +98,7 @@ error: `min_supermajority_weight` has goals that its tactic doesn't prove
       saturating_mul : { result : ℕ; ensures : { value : ⟦$at usize_bits λ bits. result ≡ min (self * other) (2 ^ bits - 1)⟧ where self = args.total, other = 2, result = saturating_mul.result; }; range : saturating_mul.result < (2 ^ 128); }
       saturating_add : { result : ℕ; ensures : ⟦value : $at usize_bits λ bits. result ≡ min (self + other) (2 ^ bits - 1); bounds : self ≤ result × other ≤ result × result ≤ self + other⟧ where self = saturating_mul.result / 3, other = 1, result = saturating_add.result; range : saturating_add.result < (2 ^ 128); }
     goal returns-clause-above, line 30 : ⟦2 * total < 3 * result⟧ where total = args.total, result = saturating_add.result
-      -- change the statement, or bring in a hypothesis that rules out the values shown — `grind_qf`: the goal does not follow.
+      -- change the statement, or bring in a hypothesis that rules out the values shown: `grind_qf`: the goal does not follow.
       -- The hypotheses hold, and the goal fails, where it asks for `Rattle.legacy_quorum.contracts.min_supermajority_weight-ensures-above {𝓁} record {} known.this-call known.args.total known.saturating_add.result`
       -- at `known.args.total` = `170141183460469231731687303715884105729`, `known.saturating_add.result` = `113427455640312821154458202477256070486`, `known.saturating_mul.result` = `340282366920938463463374607431768211455`, `Prim.Native.Nat.min (Prim.Native.Nat.◌*◌ known.args.total 2) 340282366920938463463374607431768211455`
       -- = `340282366920938463463374607431768211455`, `Prim.Native.Nat.◌/◌ known.saturating_mul.result 3` = `113427455640312821154458202477256070485`, `Prim.Native.Nat.min (Prim.Native.Nat.◌+◌ (Prim.Native.Nat.◌/◌ known.saturating_mul.result 3) 1) 340282366920938463463374607431768211455`
@@ -120,7 +120,7 @@ error: `tendermint_quorum_threshold` has goals that its tactic doesn't prove
       args : { total : ℕ; }
       ranges : { total : args.total < (2 ^ 128); }
     goal overflow_mul-result, line 39 : (args.total * 2) < (2 ^ 128)
-      -- change the statement, or bring in a hypothesis that rules out the values shown — `grind_qf`: the goal does not follow.
+      -- change the statement, or bring in a hypothesis that rules out the values shown: `grind_qf`: the goal does not follow.
       -- The hypotheses hold, and the goal fails, where it asks for `Prim.Native.Nat.◌<◌ (Prim.Native.Nat.◌*◌ known.args.total 2) (Prim.Native.Nat.◌^◌ 2 128)`, at `known.args.total`
       -- = `170141183460469231731687303715884105728`
     if a goal is false, fix the code, its contract or an invariant

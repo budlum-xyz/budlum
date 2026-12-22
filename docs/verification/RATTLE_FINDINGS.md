@@ -6,12 +6,21 @@ over unbounded naturals, so the Rattle compiler refuses any code whose
 machine arithmetic (saturating, wrapping or panicking on overflow) can make
 it disagree with the property.
 
-Run: `verify/rattle/check.sh /path/to/anthropics/rattle/rattle`.
+Run, with a Rattle checkout whose `./bootstrap.sh` has built
+`rattle/build/rattle`:
+
+```
+ln -sfn /path/to/anthropics/rattle/rattle verify/rattle/.rattle
+cd verify/rattle && bazelisk build //quorum
+```
+
+The build of `//quorum` succeeds only if every contract is proved.
+`//legacy_quorum` is the pre-fix code and must fail.
 
 | Status | Meaning |
 |---|---|
 | **Pending** | The crate is written; the Rattle compiler has not yet checked it. |
-| **Proved** | `check.sh` built the crate with exit 0. |
+| **Proved** | `bazelisk build` built the crate with exit 0. |
 | **Refused** | Rattle left the listed goals open: the code is wrong. |
 
 ## F-001: saturating two-thirds checks change meaning on large totals
@@ -35,18 +44,18 @@ Run: `verify/rattle/check.sh /path/to/anthropics/rattle/rattle`.
 - **Fix:** `src/consensus/quorum_math.rs`, exact and multiplication-free:
   with `total = 3q + r`, the strict threshold is `2q + 1 + [r = 2]` and the
   at-least threshold is `2q + r`. All the call sites above now use it.
-- **Rattle — fix Proved:** `//quorum` builds with exit 0, so every
+- **Rattle, fix Proved:** `//quorum` builds with exit 0, so every
   contract of the five functions holds for every `u128` input
   ([log](rattle-logs/F-001-quorum-proved.log)).
-- **Rattle — old code Refused:** `//legacy_quorum` leaves a false goal in
+- **Rattle, old code Refused:** `//legacy_quorum` leaves a false goal in
   all four functions, each with the values that break it
   ([log](rattle-logs/F-001-legacy_quorum-refused.log)):
 
   | Old function | Rattle's counterexample |
   |---|---|
-  | `LaneSet::reaches_two_thirds` | `total = 2^127`, `weight = (2^128 − 1)/3`: returns `true`, but `3·weight < 2·total` |
-  | `has_supermajority` | `total = 2^127`, `signed = (2^128 − 1)/3 + 1`: returns `false`, but `3·signed > 2·total` |
-  | `min_supermajority_weight` | `total = 2^127 + 1`: returns `(2^128 − 1)/3 + 1`, and `3·result ≤ 2·total` |
+  | `LaneSet::reaches_two_thirds` | `total = 2^127`, `weight = (2^128 - 1)/3`: returns `true`, but `3·weight < 2·total` |
+  | `has_supermajority` | `total = 2^127`, `signed = (2^128 - 1)/3 + 1`: returns `false`, but `3·signed > 2·total` |
+  | `min_supermajority_weight` | `total = 2^127 + 1`: returns `(2^128 - 1)/3 + 1`, and `3·result ≤ 2·total` |
   | `tendermint::quorum_threshold` | `total = 2^127`: `total * 2` overflows (a panic with `overflow-checks = true`) |
 
 - **Contracts are not vacuous:** changing the fix's `2q + 2` to `2q + 1`
@@ -71,8 +80,8 @@ Rattle commit `3237c1496bb7566637d2bacf51c67d8c984d4e56`, bootstrapped in full i
 The session limits a command to 10 minutes, so each step ran in the
 foreground in pieces. The pieces were cut only where the bootstrap's own
 steps already skip finished work: `evaluate` skips an existing output, and
-each per-crate compiler step was marked when it exited 0. `assemble.sh`
-clears its survey on start, so the driver kept that state between pieces
+each per-crate compiler step was marked when it exited 0. Rattle's
+assemble script clears its survey on start, so the driver kept that state between pieces
 and redid the unfinished batches of the last round first. Stages 4 and 5
 being equal is the bootstrap's own acceptance check.
 
@@ -92,7 +101,7 @@ proof results were used.
   supermajority, so a committee with total weight above `u128::MAX / 2`
   can never finalize. This is the same arithmetic as the old
   `has_supermajority`, for which Rattle printed the counterexample
-  `total = 2^127`, `signed = (2^128 − 1)/3 + 1` (F-001's log).
+  `total = 2^127`, `signed = (2^128 - 1)/3 + 1` (F-001's log).
 - **Fix:** each site now calls `quorum_math::has_strict_two_thirds`, which
   `//quorum` proves equal to `total > 0 ∧ 3·signed > 2·total` for every
   input. The results differ only where a product used to saturate.

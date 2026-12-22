@@ -2133,6 +2133,36 @@ impl Node {
 
     /// Queue a validated missing LDF certificate, even when all fetch slots are busy.
     fn request_ldf_certificate(&mut self, peer: PeerId, epoch: u64, height: u64, hash: String) {
+        self.request_ldf_certificate_from(Some(peer), epoch, height, hash);
+    }
+
+    /// A finality certificate this node assembled and could not apply waits
+    /// for the LDF certificate of its checkpoint: the lane B attestations
+    /// reached a peer and not this node. Gossip offers them only while the
+    /// peer's own round is open, and the finality certificate the peer
+    /// gossips back is the one this node holds, so nothing else brings the
+    /// LDF certificate here. It is asked for over `/sync`, as for a
+    /// certificate a peer sent.
+    async fn fetch_ldf_behind_own_certificate(
+        &mut self,
+        preferred: Option<PeerId>,
+        epoch: u64,
+        height: u64,
+        hash: String,
+    ) {
+        if self.chain.get_finalized_height().await >= height {
+            return;
+        }
+        self.request_ldf_certificate_from(preferred, epoch, height, hash);
+    }
+
+    fn request_ldf_certificate_from(
+        &mut self,
+        preferred: Option<PeerId>,
+        epoch: u64,
+        height: u64,
+        hash: String,
+    ) {
         if height == 0
             || hash.len() > 128
             || self
@@ -2148,7 +2178,7 @@ impl Node {
                 epoch,
                 height,
                 checkpoint_hash: hash,
-                preferred: Some(peer),
+                preferred,
                 last_peer: None,
                 ready_at: std::time::Instant::now(),
             },
@@ -4820,6 +4850,11 @@ impl Node {
                                         tracing::debug!("own precommit re-published: {e}");
                                     }
                                     Ok(Some(cert)) => {
+                                        let (epoch, height, hash) = (
+                                            cert.epoch,
+                                            cert.checkpoint_height,
+                                            cert.checkpoint_hash.clone(),
+                                        );
                                         let topic = gossipsub::IdentTopic::new("blocks");
                                         let _ = self.swarm.behaviour_mut().gossipsub.publish(
                                             topic,
@@ -4837,6 +4872,8 @@ impl Node {
                                             }
                                             .to_bytes(),
                                         );
+                                        self.fetch_ldf_behind_own_certificate(None, epoch, height, hash)
+                                            .await;
                                     }
                                     Ok(None) => {}
                                     Err(e) => warn!("Own precommit not admitted: {e}"),
@@ -6623,6 +6660,11 @@ impl Node {
                                                     let mut pm = self.peer_manager_lock();
                                                     pm.report_good_behavior(&peer_id);
                                                 }
+                                                let (epoch, height, hash) = (
+                                                    cert.epoch,
+                                                    cert.checkpoint_height,
+                                                    cert.checkpoint_hash.clone(),
+                                                );
                                                 let topic = gossipsub::IdentTopic::new("blocks");
                                                 let _ = self.swarm.behaviour_mut().gossipsub.publish(
                                                     topic,
@@ -6640,6 +6682,13 @@ impl Node {
                                                     }
                                                     .to_bytes(),
                                                 );
+                                                self.fetch_ldf_behind_own_certificate(
+                                                    Some(peer_id),
+                                                    epoch,
+                                                    height,
+                                                    hash,
+                                                )
+                                                .await;
                                             }
                                             Ok(None) => {
                                                 {
