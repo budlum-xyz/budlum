@@ -85,7 +85,7 @@ RUN PROTOC=/usr/bin/protoc cargo build --release --locked && \
     cp target/release/budlum-indexer /usr/local/bin/budlum-indexer
 
 # ── Stage 2: Runtime ────────────────────────────────────────
-FROM cgr.dev/chainguard/wolfi-base@sha256:cfff18f50a493b2187d38f35387a4ba2c906ecbc9fc80c3434fdb526837ed063
+FROM cgr.dev/chainguard/wolfi-base@sha256:08fde33c72c0d405d41a7176291e445d12572ce9adc8fe494aa0be6e92f826a5
 
 # Runtime stage migrated from debian:bookworm-slim (which carried 305 unfixed
 # Debian no-dsa Trivy OS advisories) to digest-pinned Chainguard Wolfi glibc

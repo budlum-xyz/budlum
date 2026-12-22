@@ -465,7 +465,7 @@ fn decode_restaking_evidence(payload: &[u8]) -> Result<RestakingAvsEvidence, Ada
 }
 
 const fn min_bft_supermajority(total_weight: u128) -> u128 {
-    (total_weight.saturating_mul(2) / 3).saturating_add(1)
+    crate::consensus::quorum_math::strict_two_thirds_threshold(total_weight)
 }
 
 type IndexedQuorum<'a> = BTreeMap<[u8; 32], (u64, &'a [u8])>;

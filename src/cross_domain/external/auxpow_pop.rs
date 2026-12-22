@@ -803,7 +803,7 @@ fn verify_pop_sig(
 }
 
 const fn min_pop_supermajority(total: u128) -> u128 {
-    (total.saturating_mul(2) / 3).saturating_add(1)
+    crate::consensus::quorum_math::strict_two_thirds_threshold(total)
 }
 
 /// Verify a [`PopEquivocationProof`] against a governance-pinned `AuxPoW`/`PoP`

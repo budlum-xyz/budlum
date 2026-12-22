@@ -392,7 +392,7 @@ fn verify_validator_sig_set(
         signed_power = signed_power.saturating_add(u128::from(member.voting_power));
     }
 
-    if signed_power.saturating_mul(3) <= total_power.saturating_mul(2) {
+    if !crate::consensus::quorum_math::has_strict_two_thirds(signed_power, total_power) {
         return Err(AdapterError::ConsensusRule {
             rule: format!(
                 "Jolteon {label} signed power {signed_power}/{total_power} does not exceed 2/3"

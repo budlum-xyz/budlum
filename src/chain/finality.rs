@@ -703,6 +703,12 @@ pub struct AggregatorState {
     pub precommit_quorum_reached: bool,
     pub prevote_count: usize,
     pub precommit_count: usize,
+    /// This node's validator address when the round counts its vote: it sits
+    /// in the set the round was opened with. That set is the epoch's, so a
+    /// validator that just left still owes its vote, and one that just joined
+    /// does not vote yet. The round itself does not know the node: the chain
+    /// fills this in ([`crate::chain::blockchain::Blockchain::get_aggregator_state`]).
+    pub voter: Option<Address>,
 }
 
 impl AggregatorState {
@@ -717,6 +723,7 @@ impl AggregatorState {
             precommit_quorum_reached: false,
             prevote_count: 0,
             precommit_count: 0,
+            voter: None,
         }
     }
 }
@@ -1096,6 +1103,7 @@ impl FinalityAggregator {
             precommit_quorum_reached: self.precommit_quorum_reached,
             prevote_count: self.prevotes.len(),
             precommit_count: self.precommits.len(),
+            voter: None,
         }
     }
 }

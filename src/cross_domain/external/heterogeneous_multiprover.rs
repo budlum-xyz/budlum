@@ -712,7 +712,7 @@ fn verify_committee_leg(
             })?;
     }
 
-    if signed_weight.saturating_mul(3) <= total_weight.saturating_mul(2) {
+    if !crate::consensus::quorum_math::has_strict_two_thirds(signed_weight, total_weight) {
         return Err(AdapterError::ConsensusRule {
             rule: "MultiProver committee signed weight does not exceed strict 2/3".into(),
         });

@@ -144,6 +144,10 @@ fn a_pruned_node_starts_from_its_oldest_spare_snapshot() {
     let _ = grow(&mut chain, &key);
     assert_eq!(chain.prune_old_bodies(None), Ok(PRUNED_THROUGH));
     let expected_root = root(&mut chain);
+    // What the node votes on next to the state: the subjects of the
+    // checkpoints it holds, from the snapshot's own height up.
+    let subjects = chain.ldf_subjects.split_off(&PRUNED_THROUGH);
+    assert!(subjects.contains_key(&PRUNED_THROUGH) && subjects.contains_key(&TIP));
     drop(chain);
 
     for height in (PRUNED_THROUGH + 10..=TIP).step_by(10) {
@@ -158,6 +162,7 @@ fn a_pruned_node_starts_from_its_oldest_spare_snapshot() {
 
     let mut chain = open(dir.path(), owner, Some(snapshots(dir.path())));
     assert_eq!(root(&mut chain), expected_root);
+    assert_eq!(chain.ldf_subjects, subjects);
 }
 
 /// The old rule looked at file names. A snapshot that does not read back

@@ -1,0 +1,4 @@
+.rattle
+bazel-*
+user.bazelrc
+MODULE.bazel.lock

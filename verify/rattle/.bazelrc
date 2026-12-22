@@ -1,0 +1,4 @@
+# As in Rattle's own example of another module (tests/outside).
+build --incompatible_strict_action_env
+build --keep_going
+try-import %workspace%/user.bazelrc

@@ -39,6 +39,9 @@ enum Role {
     Leader,
     /// The validator keys only: it produces, but no lane B member locks.
     ProducerOnly,
+    /// The work-lane member's lane B key only, as a work-lane operator runs
+    /// its node.
+    WorkerOnly,
     /// No key at all.
     Follower,
 }
@@ -58,6 +61,9 @@ fn chain_as(keys: &ValidatorKeys, role: Role) -> (Blockchain, Address) {
             .with_hcle_chain(slot_chain()),
         Role::ProducerOnly => {
             PoSEngine::new(PoSConfig::default(), Some(keys.clone())).with_hcle_chain(slot_chain())
+        }
+        Role::WorkerOnly => {
+            PoSEngine::new(PoSConfig::default(), None).with_lane_b_signer(MEMBER, signer, hcle)
         }
         Role::Follower => PoSEngine::new(PoSConfig::default(), None),
     };
@@ -369,4 +375,322 @@ fn a_conflicting_certificate_becomes_evidence_that_slashes_both_lanes() {
     assert!(!work.members.contains_key(&MEMBER));
     assert_eq!(work.slashes.len(), 1);
     assert_eq!(work.slashes[0].member, MEMBER);
+}
+
+/// The leader at its first checkpoint, before either lane attested it.
+fn leader_at_a_checkpoint() -> (Blockchain, Address, u64) {
+    let keys = ValidatorKeys::generate().unwrap();
+    let (mut leader, producer) = chain(&keys, true);
+    let interval = LdfParams::for_chain(DEV).checkpoint_blocks;
+    for _ in 0..interval {
+        leader.produce_block(producer).unwrap();
+    }
+    (leader, producer, interval)
+}
+
+/// The lane A key signs a checkpoint once. A vote that went out again asked
+/// it a second time, got nothing and left without its lane half: every peer
+/// refused it and held it against the voter.
+#[test]
+fn a_vote_that_goes_out_again_carries_the_same_signatures() {
+    let (mut node, producer, interval) = leader_at_a_checkpoint();
+    let checkpoint = node.chain[usize::try_from(interval).unwrap()].clone();
+    let vote = |node: &mut Blockchain| {
+        node.sign_precommit(checkpoint.epoch, interval, &checkpoint.hash, &producer)
+    };
+    let first = vote(&mut node).unwrap();
+    assert!(!first.lane_sig.is_empty());
+    let again = vote(&mut node).unwrap();
+    assert_eq!(again.lane_sig, first.lane_sig);
+    assert_eq!(again.sig_bls, first.sig_bls);
+    assert_eq!(again.auth_sig, first.auth_sig);
+
+    // The work lane's attestation is one signature too: asked again, the node
+    // gives the same one and spends no further leaf.
+    let attested = node.produce_lane_b_attestation(interval).unwrap();
+    let leaves = node.consensus.lane_b_leaves();
+    let same = node.produce_lane_b_attestation(interval).unwrap();
+    assert_eq!(same, attested);
+    assert_eq!(node.consensus.lane_b_leaves(), leaves);
+
+    // A process that restarted remembers no signature of its own. Both are in
+    // the certificate, and the lane A key must not sign again: a block has
+    // recorded its epoch as spent.
+    node.produce_block(producer).unwrap();
+    assert_eq!(node.state.settlement.ldf.final_height, interval);
+    node.ldf_signed.clear();
+    let leaves = node.consensus.lane_b_leaves();
+    assert_eq!(vote(&mut node).unwrap().lane_sig, first.lane_sig);
+    let same = node.produce_lane_b_attestation(interval).unwrap();
+    assert_eq!(same, attested);
+    assert_eq!(node.consensus.lane_b_leaves(), leaves);
+}
+
+/// Without a signature to attach the vote waits. It used to be cast without
+/// its lane half, which no node takes.
+#[test]
+fn no_vote_is_cast_without_its_lane_half() {
+    let (mut node, producer, interval) = leader_at_a_checkpoint();
+    let checkpoint = node.chain[usize::try_from(interval).unwrap()].clone();
+    let vote = |node: &mut Blockchain| {
+        node.sign_precommit(checkpoint.epoch, interval, &checkpoint.hash, &producer)
+    };
+    // No subject for the checkpoint yet.
+    let subject = node.ldf_subjects.remove(&interval).unwrap();
+    let refused = vote(&mut node).unwrap_err();
+    assert!(refused.contains("the vote waits for it"), "{refused}");
+    // The next try has one.
+    node.ldf_subjects.insert(interval, subject);
+    assert!(!vote(&mut node).unwrap().lane_sig.is_empty());
+    node.produce_lane_b_attestation(interval).unwrap();
+    // A reorg put another block at the height: neither lane signs again.
+    node.verified_ldf_certificates.clear();
+    node.ldf_subjects.get_mut(&interval).unwrap().block_hash = [0xEE; 32];
+    assert!(vote(&mut node).is_err());
+    assert!(node.produce_lane_b_attestation(interval).is_none());
+}
+
+/// A validator votes from the epoch it joined in; its lane A seat comes with
+/// the next rotation. Until then its precommits left without a lane half and
+/// no round counted them.
+#[test]
+fn a_voter_without_a_lane_seat_is_counted() {
+    let (mut node, producer, interval) = leader_at_a_checkpoint();
+    let checkpoint = node.chain[usize::try_from(interval).unwrap()].clone();
+    let (epoch, hash) = (checkpoint.epoch, checkpoint.hash);
+    node.state.settlement.ldf.lane_a.members.clear();
+    node.start_prevote_task(interval, hash.clone());
+    let prevote = node
+        .sign_prevote(epoch, interval, &hash, &producer)
+        .unwrap();
+    node.handle_prevote(prevote).unwrap();
+    let vote = node
+        .sign_precommit(epoch, interval, &hash, &producer)
+        .unwrap();
+    assert!(!vote.lane_sig.is_empty());
+    assert!(
+        node.ldf_rounds.is_empty(),
+        "the signature of a member without a seat counts in no LDF round"
+    );
+    assert!(node.handle_precommit(vote).unwrap().is_some());
+    assert_eq!(node.finalized_height, interval);
+}
+
+/// A node off the committee holds a work-lane key as well. Asking it for an
+/// attestation used to spend a leaf of that key on every beat of the round.
+#[test]
+fn a_member_without_a_seat_spends_no_leaf_on_an_attestation() {
+    let (mut node, _, interval) = leader_at_a_checkpoint();
+    node.state.settlement.ldf.committee.members.clear();
+    let leaves = node.consensus.lane_b_leaves();
+    for _ in 0..40 {
+        assert!(node.produce_lane_b_attestation(interval).is_none());
+    }
+    assert_eq!(node.consensus.lane_b_leaves(), leaves);
+}
+
+/// The leader once the chain carries the certificate of its first
+/// checkpoint, in the state of a deep lock that waits for its bridge. The
+/// real interval between two deep locks is half a day of blocks.
+fn leader_that_owes_a_bridge() -> (Blockchain, u64) {
+    use crate::consensus::ldf::deep_lock::DeepLock;
+    use crate::consensus::ldf::PendingDeepLock;
+    let (mut node, producer, interval) = leader_at_a_checkpoint();
+    let checkpoint = node.chain[usize::try_from(interval).unwrap()].clone();
+    node.sign_precommit(checkpoint.epoch, interval, &checkpoint.hash, &producer)
+        .unwrap();
+    node.produce_lane_b_attestation(interval).unwrap();
+    let certificate = node.get_ldf_certificate(interval).unwrap();
+    node.produce_block(producer).unwrap();
+    let ldf = &mut node.state.settlement.ldf;
+    assert_eq!(ldf.final_height, interval);
+    ldf.deep_lock_committee = Some(ldf.committee.clone());
+    ldf.pending_deep_lock = Some(PendingDeepLock {
+        height: interval,
+        certificate: certificate.digest(),
+        subject: certificate.subject.digest(),
+        lane_a: ldf.lane_a.clone(),
+        committee: ldf.committee.clone(),
+    });
+    ldf.deep_lock = Some(DeepLock {
+        certificate,
+        previous: None,
+        bridge: Vec::new(),
+    });
+    (node, interval)
+}
+
+/// A deep lock checkpoint is final, and its certificate on the chain, before
+/// anybody signs the bridge to it. The network dropped every attestation of
+/// a final checkpoint, the bridge signatures among them: no deep lock after
+/// the first could gather a third of the previous committee over gossip.
+#[test]
+fn a_recorded_checkpoint_takes_a_bridge_and_no_more_attestations() {
+    let (mut node, interval) = leader_that_owes_a_bridge();
+    let bridge = node.produce_deep_lock_bridge().unwrap();
+    // A peer that signed nothing itself hears it from the mesh.
+    node.deep_lock_bridges.clear();
+    node.finalized_height = interval;
+    assert!(node
+        .handle_ldf_attestation(bridge.clone())
+        .unwrap()
+        .is_none());
+    let held: Vec<_> = node.deep_lock_bridges.values().collect();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].get(&MEMBER), Some(&bridge.signature));
+
+    // The checkpoint itself takes nobody in any more, and says so without
+    // blaming the peer that was late.
+    let late = node.produce_lane_b_attestation(interval).unwrap();
+    let refused = node.handle_ldf_attestation(late).unwrap_err();
+    assert!(
+        Blockchain::ldf_refusal_is_a_view_difference(&refused),
+        "{refused}"
+    );
+    // A forged bridge is still judged.
+    let mut forged = bridge;
+    forged.member = [0xEE; 32];
+    let refused = node.handle_ldf_attestation(forged).unwrap_err();
+    assert!(
+        !Blockchain::ldf_refusal_is_a_view_difference(&refused),
+        "{refused}"
+    );
+}
+
+/// Every honest lock of the other side of a fork counted as an invalid
+/// message of the peer that relayed it. A dozen of them within the hour and
+/// gossipsub stops listening to that peer.
+#[test]
+fn a_lock_over_the_sibling_of_the_tip_is_no_fault() {
+    let keys = ValidatorKeys::generate().unwrap();
+    let (mut leader, _) = chain(&keys, true);
+    let (mut follower, _) = chain(&keys, false);
+    let lock = leader.produce_block_lock().unwrap();
+    let mut sibling = lock.clone();
+    sibling.proposal_commit = [0xEE; 32];
+    assert_eq!(follower.handle_block_lock(sibling), Ok(false));
+    assert!(follower.pending_block_locks.is_empty());
+    let mut forged = lock.clone();
+    forged.signature[10] ^= 0xFF;
+    assert!(follower.handle_block_lock(forged).is_err());
+    assert_eq!(follower.handle_block_lock(lock), Ok(true));
+}
+
+/// The open round says who votes in it. A node used to ask the validator set
+/// once, and went on voting after it had left the set.
+#[test]
+fn a_node_votes_in_the_rounds_that_count_it() {
+    let (mut node, producer, interval) = leader_at_a_checkpoint();
+    assert_eq!(node.get_aggregator_state().voter, None, "no round is open");
+    let hash = node.chain[usize::try_from(interval).unwrap()].hash.clone();
+    node.start_prevote_task(interval, hash);
+    assert_eq!(node.get_aggregator_state().voter, Some(producer));
+    // It leaves the set: the round that was opened with it still counts it.
+    node.state.validators.clear();
+    assert_eq!(node.get_aggregator_state().voter, Some(producer));
+    // The next one is opened without it.
+    let round = node.finality_aggregator.as_mut().unwrap();
+    round.validator_snapshot.validators.clear();
+    assert_eq!(node.get_aggregator_state().voter, None);
+}
+
+/// Block production asks for the deep lock bridge first and has nobody to
+/// send it to. The network beat that asked next was told nothing is left to
+/// sign, so the signature of a member that produces blocks never went out.
+#[test]
+fn a_bridge_signed_while_producing_is_still_there_to_publish() {
+    let (mut node, _) = leader_that_owes_a_bridge();
+    let made = node.produce_deep_lock_bridge().unwrap();
+    let leaves = node.consensus.lane_b_leaves();
+    assert_eq!(node.produce_deep_lock_bridge().unwrap(), made);
+    assert_eq!(node.consensus.lane_b_leaves(), leaves);
+    assert_eq!(made.member, MEMBER);
+    // Another message at the same height is another signature: refused.
+    if let Some(pending) = node.state.settlement.ldf.pending_deep_lock.as_mut() {
+        pending.subject = [0xEE; 32];
+    }
+    assert!(node.produce_deep_lock_bridge().is_none());
+    assert_eq!(node.consensus.lane_b_leaves(), leaves);
+}
+
+/// A chain and its network node, running on localhost.
+struct RunningNode {
+    chain: crate::chain::chain_actor::ChainHandle,
+    address: String,
+    tasks: [tokio::task::JoinHandle<()>; 2],
+}
+
+impl RunningNode {
+    async fn start(blockchain: Blockchain, bootstrap: Vec<String>) -> Self {
+        let loopback = std::net::Ipv4Addr::LOCALHOST;
+        let port = std::net::TcpListener::bind((loopback, 0))
+            .and_then(|listener| listener.local_addr())
+            .expect("an ephemeral port")
+            .port();
+        let (actor, chain) = crate::chain::chain_actor::ChainActor::new(blockchain);
+        let actor_task = tokio::spawn(async move {
+            actor.run().await;
+        });
+        let mut node = crate::network::node::Node::new(chain.clone()).expect("node");
+        node.bootstrap_peers = bootstrap;
+        node.listen_on(std::net::IpAddr::V4(loopback), port)
+            .expect("listen on loopback");
+        let client = node.get_client();
+        let address = format!("/ip4/127.0.0.1/tcp/{port}/p2p/{}", node.peer_id);
+        let node_task = tokio::spawn(async move {
+            node.run().await;
+        });
+        client.subscribe("blocks".to_string()).await;
+        Self {
+            chain,
+            address,
+            tasks: [actor_task, node_task],
+        }
+    }
+}
+
+/// The validator guide runs a lane B operator with a work-lane key and no
+/// validator key. The finality beat skipped such a node altogether: it locked
+/// nothing and attested nothing, so a committee of such nodes left the chain
+/// without locks and without finality.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_with_only_a_work_lane_key_locks_and_attests_over_gossip() {
+    use std::time::{Duration, Instant};
+    let keys = ValidatorKeys::generate().unwrap();
+    let (producing, producer) = chain_as(&keys, Role::ProducerOnly);
+    let (working, _) = chain_as(&keys, Role::WorkerOnly);
+    let validator = RunningNode::start(producing, Vec::new()).await;
+    let worker = RunningNode::start(working, vec![validator.address.clone()]).await;
+    // Above the first checkpoint far enough for its round to open.
+    let enough = LdfParams::for_chain(DEV).checkpoint_blocks + 6;
+    let deadline = Instant::now() + Duration::from_secs(150);
+    let mut locks = 0u32;
+    loop {
+        let final_at = [
+            validator.chain.get_finalized_height().await,
+            worker.chain.get_finalized_height().await,
+        ];
+        if final_at.iter().all(|height| *height > 0) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no finality: {final_at:?} with {locks} locks"
+        );
+        if validator.chain.get_height().await < enough {
+            if let Some(block) = validator.chain.produce_block(producer).await {
+                locks += u32::from(block.parent_lock.is_some());
+                // The block goes by hand; the locks and the attestations of
+                // the worker have only the mesh to come back on.
+                let taken = worker.chain.validate_and_add_block(block.clone()).await;
+                let held = worker.chain.get_block(block.index).await;
+                assert_eq!(held.map(|held| held.hash), Some(block.hash), "{taken:?}");
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(locks > 0, "no lock of the worker reached a block");
+    for task in validator.tasks.into_iter().chain(worker.tasks) {
+        task.abort();
+    }
 }

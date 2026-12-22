@@ -383,6 +383,32 @@ const fn same_round_retry(retry_due: bool, published: Option<&PublishedVote>) ->
 /// double sign: same epoch, same height, same hash.
 const FINALITY_VOTE_RETRY: Duration = Duration::from_secs(2);
 
+/// How long a lane B message stands before the node offers it to the mesh
+/// again while its checkpoint or deep lock still waits.
+///
+/// Gossipsub drops the bytes it carried in the last minute as a duplicate, so
+/// a shorter wait would publish nothing.
+const LANE_B_REPUBLISH: Duration = Duration::from_secs(65);
+
+/// A lane B message the mesh took from this node.
+#[derive(Debug, Clone, Copy)]
+struct PublishedDuty {
+    height: u64,
+    at: std::time::Instant,
+}
+
+/// Whether the beat publishes the lane B message of `height`: at once while
+/// the mesh has not taken it, and again every [`LANE_B_REPUBLISH`] after.
+fn duty_publish_is_due(
+    published: Option<&PublishedDuty>,
+    height: u64,
+    now: std::time::Instant,
+) -> bool {
+    published.is_none_or(|sent| {
+        sent.height != height || now.saturating_duration_since(sent.at) >= LANE_B_REPUBLISH
+    })
+}
+
 /// The vote this node last published, so a message lost in the mesh can be
 /// published again instead of being signed a second time.
 #[derive(Debug, Clone)]
@@ -512,6 +538,19 @@ fn refusal_is_round_scope(error: &str) -> bool {
     ]
     .iter()
     .any(|refusal| error.contains(refusal))
+}
+
+/// Whether a precommit was refused only because it came without its lane A
+/// half.
+///
+/// Its two BLS signatures were checked before the refusal, so the voter is
+/// real. The half is missing when the voter cannot attach it: it has not
+/// applied the block that seats it in lane A, or its one-time key gave the
+/// signature to a process that is gone. The vote does not count, and neither
+/// does it say anything against the voter or the peer that relayed it. Ten of
+/// them used to ban an honest validator.
+fn refusal_is_a_missing_lane_half(error: &str) -> bool {
+    error.contains("Missing lane A attestation in precommit")
 }
 
 fn refusal_is_benign_fork_or_lag(error: &str) -> bool {
@@ -1407,9 +1446,10 @@ pub struct Node {
     /// because a vote can never be retransmitted by its author.
     deferred_votes: crate::network::deferred_votes::DeferredVotes,
     pub max_peers: usize,
-    pub validator_address: Option<crate::core::address::Address>,
-    /// The last checkpoint height this node attested on lane B.
-    pub last_lane_b_height: u64,
+    /// The lane B checkpoint attestation the mesh last took from this node.
+    lane_b_published: Option<PublishedDuty>,
+    /// The deep lock bridge signature the mesh last took from this node.
+    bridge_published: Option<PublishedDuty>,
     /// The last block height this node published a lane B lock for.
     pub last_block_lock_height: Option<u64>,
     pub last_precommit_height: u64,
@@ -1430,6 +1470,9 @@ pub struct Node {
     prevote_published: Option<PublishedVote>,
     /// The precommit this node last published, for the same retry.
     precommit_published: Option<PublishedVote>,
+    /// When this node last had a precommit due and could not sign it: it asks
+    /// its keys again on the retry cadence, not on every beat.
+    precommit_failed_at: Option<std::time::Instant>,
     /// Where the vote high-water marks are persisted between runs.
     ///
     /// `None` disables persistence, which is what tests and ephemeral devnet
@@ -2336,6 +2379,87 @@ impl Node {
             .behaviour_mut()
             .gossipsub
             .report_message_validation_result(id, source, verdict);
+    }
+
+    /// The duties of this node's work-lane key, when it holds one: lock the
+    /// tip, attest the open checkpoint and bridge a pending deep lock.
+    ///
+    /// They belong to the lane B member, whose account is never a
+    /// validator's. The finality beat used to reach them only after it had
+    /// found this node in the validator set, so a node that ran a work-lane
+    /// key alone signed nothing: a chain whose committee sits on such nodes
+    /// had no locks and no finality.
+    async fn lane_b_duties(&mut self) {
+        // A ranked lock leader locks the tip once per height; the next
+        // producer carries the lock (T0).
+        if let Some(lock) = self.chain.produce_block_lock().await {
+            if self.last_block_lock_height.is_none_or(|h| lock.height > h) {
+                let height = lock.height;
+                let topic = gossipsub::IdentTopic::new("blocks");
+                match self
+                    .swarm
+                    .behaviour_mut()
+                    .gossipsub
+                    .publish(topic, NetworkMessage::BlockLock(lock).to_bytes())
+                {
+                    Ok(_) => self.last_block_lock_height = Some(height),
+                    Err(e) if publish_reached_the_mesh(&e) => {
+                        self.last_block_lock_height = Some(height);
+                    }
+                    Err(e) => {
+                        tracing::debug!("lane B lock for height {height} not gossiped yet: {e}");
+                    }
+                }
+            }
+        }
+        // The work lane attests the checkpoint subject in a message of its
+        // own, from a node that sits on the work-lane committee. It is signed
+        // once and offered until the mesh takes it, then again for as long as
+        // the round is open: a peer may have missed it.
+        let round = self.chain.get_aggregator_state().await;
+        let height = round.checkpoint_height;
+        let published = self.lane_b_published.as_ref();
+        if round.active && duty_publish_is_due(published, height, std::time::Instant::now()) {
+            if let Some(att) = self.chain.produce_lane_b_attestation(height).await {
+                self.lane_b_published = self.publish_lane_b(att);
+            }
+        }
+        // A member of the previous deep lock's committee signs the hand-over
+        // to the pending deep lock, once. The signature may be older than
+        // this beat: block production makes it too.
+        if let Some(bridge) = self.chain.produce_deep_lock_bridge().await {
+            let published = self.bridge_published.as_ref();
+            let height = bridge.checkpoint_height;
+            if duty_publish_is_due(published, height, std::time::Instant::now()) {
+                self.bridge_published = self.publish_lane_b(bridge);
+            }
+        }
+    }
+
+    /// Offer one of this node's lane B messages to the mesh. The record comes
+    /// back once the mesh took it; `None` leaves the message due, so the next
+    /// beat offers it again.
+    fn publish_lane_b(
+        &mut self,
+        att: crate::consensus::ldf::aggregate::LdfAttestation,
+    ) -> Option<PublishedDuty> {
+        let height = att.checkpoint_height;
+        let topic = gossipsub::IdentTopic::new("blocks");
+        let sent = self
+            .swarm
+            .behaviour_mut()
+            .gossipsub
+            .publish(topic, NetworkMessage::LdfAttestation(att).to_bytes());
+        match sent {
+            Err(e) if !publish_reached_the_mesh(&e) => {
+                tracing::debug!("lane B message for height {height} not gossiped yet: {e}");
+                None
+            }
+            _ => Some(PublishedDuty {
+                height,
+                at: std::time::Instant::now(),
+            }),
+        }
     }
 
     /// Open a sync round: ask one peer for headers over `/sync`.
@@ -3461,8 +3585,8 @@ impl Node {
             // rather than from the boolean; deciding it twice is what let a
             // phone at 5% hold the same ten connections as one on mains.
             max_peers: MAX_PEERS,
-            validator_address: None,
-            last_lane_b_height: 0,
+            lane_b_published: None,
+            bridge_published: None,
             last_block_lock_height: None,
             last_precommit_height: 0,
             last_prevote_height: 0,
@@ -3470,6 +3594,7 @@ impl Node {
             last_precommit_hash: None,
             prevote_published: None,
             precommit_published: None,
+            precommit_failed_at: None,
             vote_history_db: None,
             identity_path: None,
             banned_peer_db: None,
@@ -4438,14 +4563,9 @@ impl Node {
                     self.state_recovery_tick().await;
                 }
                 _ = finality_interval.tick() => {
-                    // Resolve validator address lazily
-                    if self.validator_address.is_none() {
-                        self.validator_address = self.chain.get_validator_address().await;
-                    }
-
-                    let Some(voter_addr) = self.validator_address else {
-                        continue;
-                    };
+                    // Ahead of the votes and apart from them: the member
+                    // behind a work-lane key is no validator.
+                    self.lane_b_duties().await;
 
                     // --- Check aggregator state for auto-precommit ---
                     //
@@ -4581,6 +4701,13 @@ impl Node {
                     // quorum this beat is about to check, so the state is read
                     // again rather than acted on one beat late.
                     let agg_state = self.chain.get_aggregator_state().await;
+                    // Every node counts votes; from here on the beat casts
+                    // them. Asked again for every round: a node that kept the
+                    // answer of its first beat went on voting after it had
+                    // left the set.
+                    let Some(voter_addr) = agg_state.voter else {
+                        continue;
+                    };
                     let precommit_retry = agg_state.active
                         && agg_state.prevote_quorum_reached
                         && !agg_state.precommit_quorum_reached
@@ -4601,6 +4728,9 @@ impl Node {
                             self.last_precommit_hash.as_deref(),
                             same_round_retry(precommit_retry, self.precommit_published.as_ref()),
                         )
+                        && self
+                            .precommit_failed_at
+                            .is_none_or(|at| at.elapsed() >= FINALITY_VOTE_RETRY)
                     {
                         if precommit_retry {
                             info!(
@@ -4663,6 +4793,7 @@ impl Node {
                                         continue;
                                     }
                                 }
+                                self.precommit_failed_at = None;
                                 self.precommit_published = Some(PublishedVote {
                                     epoch: agg_state.epoch,
                                     checkpoint_height: agg_state.checkpoint_height,
@@ -4753,77 +4884,11 @@ impl Node {
                                 }
                             }
                             Err(e) => {
+                                self.precommit_failed_at = Some(std::time::Instant::now());
                                 warn!("Failed to sign precommit: {e}");
                             }
                         }
                     }
-                    // A ranked lock leader locks the tip once per height; the
-                    // next producer carries the lock (T0).
-                    if let Some(lock) = self.chain.produce_block_lock().await {
-                        if self.last_block_lock_height.is_none_or(|h| lock.height > h) {
-                            let height = lock.height;
-                            let topic = gossipsub::IdentTopic::new("blocks");
-                            match self
-                                .swarm
-                                .behaviour_mut()
-                                .gossipsub
-                                .publish(topic, NetworkMessage::BlockLock(lock).to_bytes())
-                            {
-                                Ok(_) => self.last_block_lock_height = Some(height),
-                                Err(e) if publish_reached_the_mesh(&e) => {
-                                    self.last_block_lock_height = Some(height);
-                                }
-                                Err(e) => {
-                                    tracing::debug!(
-                                        "lane B lock for height {height} not gossiped yet: {e}"
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    // The work lane attests the same checkpoint subject in a
-                    // message of its own: once per checkpoint height, from a
-                    // node that sits on the work-lane committee.
-                    if agg_state.active && agg_state.checkpoint_height > self.last_lane_b_height {
-                        if let Some(att) = self
-                            .chain
-                            .produce_lane_b_attestation(agg_state.checkpoint_height)
-                            .await
-                        {
-                            self.last_lane_b_height = agg_state.checkpoint_height;
-                            let topic = gossipsub::IdentTopic::new("blocks");
-                            if let Err(e) = self
-                                .swarm
-                                .behaviour_mut()
-                                .gossipsub
-                                .publish(topic, NetworkMessage::LdfAttestation(att).to_bytes())
-                            {
-                                if !publish_reached_the_mesh(&e) {
-                                    warn!(
-                                        "Failed to gossip the lane B attestation for height {}: {e}",
-                                        agg_state.checkpoint_height
-                                    );
-                                }
-                            }
-                        }
-                    }
-
-                    // A member of the previous deep lock's committee signs
-                    // the hand-over to the pending deep lock, once.
-                    if let Some(bridge) = self.chain.produce_deep_lock_bridge().await {
-                        let topic = gossipsub::IdentTopic::new("blocks");
-                        if let Err(e) = self
-                            .swarm
-                            .behaviour_mut()
-                            .gossipsub
-                            .publish(topic, NetworkMessage::LdfAttestation(bridge).to_bytes())
-                        {
-                            if !publish_reached_the_mesh(&e) {
-                                warn!("Failed to gossip the deep lock bridge signature: {e}");
-                            }
-                        }
-                    }
-
                     // --- Periodic prevote ---
                     //
                     // The round named by the aggregator, not this node's own
@@ -6584,6 +6649,10 @@ impl Node {
                                             }
                                             Err(e) => {
                                                 warn!("Precommit from {peer_id} rejected: {e}");
+                                                if refusal_is_a_missing_lane_half(&e) {
+                                                    self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
+                                                    continue;
+                                                }
                                                 if refusal_is_round_scope(&e) {
                                                     let authentic = self
                                                         .chain
@@ -6918,10 +6987,11 @@ impl Node {
                                             self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
                                             continue;
                                         }
-                                        if att.checkpoint_height <= self.chain.get_finalized_height().await {
-                                            self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
-                                            continue;
-                                        }
+                                        // The chain says which attestations come too
+                                        // late. This node's own finality does not: a
+                                        // deep lock bridge is always over a final
+                                        // checkpoint, and a slower member still joins
+                                        // the certificate until a block carries it.
                                         match self.chain.handle_ldf_attestation(att).await {
                                             Ok(Some(cert)) => {
                                                 info!(height = cert.subject.height, "LDF certificate gathered from gossip");
@@ -6930,8 +7000,9 @@ impl Node {
                                             Ok(None) => {}
                                             Err(e) if crate::chain::blockchain::Blockchain::ldf_refusal_is_a_view_difference(&e) => {
                                                 // This node has not applied the checkpoint
-                                                // yet, or holds another block at it: a view,
-                                                // not misbehaviour.
+                                                // yet, holds another block at it or has its
+                                                // certificate on the chain: a view, not
+                                                // misbehaviour.
                                                 tracing::debug!("LdfAttestation from {peer_id} not taken: {e}");
                                                 self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
                                                 continue;
@@ -10340,6 +10411,39 @@ mod finality_publish_tests {
         assert!(!super::refusal_is_benign_fork_or_lag(
             "Invalid PQ attestation in precommit: forged"
         ));
+    }
+
+    /// Ten precommits without their lane half used to ban the validator that
+    /// sent them. A forged half is another matter.
+    #[test]
+    fn a_missing_lane_half_is_not_held_against_the_voter() {
+        assert!(super::refusal_is_a_missing_lane_half(
+            "Missing lane A attestation in precommit"
+        ));
+        for forged in [
+            "Invalid lane A attestation in precommit: LDF attestation refused: BadSignature",
+            "Invalid precommit signature",
+            "Unauthenticated precommit (vote auth failed)",
+        ] {
+            assert!(!super::refusal_is_a_missing_lane_half(forged), "{forged}");
+        }
+    }
+
+    /// The lane B attestation went out once per height, whether the mesh took
+    /// it or not.
+    #[test]
+    fn a_lane_b_message_is_offered_until_taken_and_then_again() {
+        use super::{duty_publish_is_due, Duration, PublishedDuty, LANE_B_REPUBLISH};
+        let t0 = std::time::Instant::now();
+        assert!(duty_publish_is_due(None, 40, t0), "the mesh took nothing");
+        let taken = PublishedDuty { height: 40, at: t0 };
+        let after = |wait: Duration| duty_publish_is_due(Some(&taken), 40, t0 + wait);
+        assert!(!after(Duration::from_millis(250)));
+        assert!(!after(Duration::from_mins(1)));
+        assert!(after(LANE_B_REPUBLISH));
+        assert!(duty_publish_is_due(Some(&taken), 50, t0), "another height");
+        // Sooner, gossipsub answers the same bytes with `Duplicate`.
+        assert!(LANE_B_REPUBLISH > libp2p::gossipsub::Config::default().duplicate_cache_time());
     }
 
     #[test]

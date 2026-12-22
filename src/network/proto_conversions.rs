@@ -191,8 +191,10 @@ fn decode_tx_payload<T: serde::de::DeserializeOwned>(data: &[u8], what: &str) ->
         .map_err(|e| format!("Invalid {what} payload: {e}"))
 }
 
-/// The only transaction wire version this node encodes and accepts.
-const TX_WIRE_VERSION: u32 = 2;
+/// The only transaction wire version this node encodes and accepts. Version 3
+/// carries whole content ids, the message envelope and the private transfer
+/// bundle, and goes with a signing hash over the whole payload.
+const TX_WIRE_VERSION: u32 = 3;
 
 /// Ceiling for nested JSON blobs on the network wire. The bincode paths use
 /// the shared decoder above, which additionally bounds collection count hints.
@@ -370,7 +372,7 @@ impl From<&Transaction> for pb::ProtoTransaction {
                 pb::ProtoTransactionType::AiOfferData as i32,
                 Some(pb::proto_transaction::TypePayload::AiOfferData(
                     pb::ProtoAiOfferData {
-                        cid: cid.digest.to_vec(),
+                        cid: cid.canonical_bytes().to_vec(),
                         price: *price,
                     },
                 )),
@@ -395,7 +397,9 @@ impl From<&Transaction> for pb::ProtoTransaction {
                         name: name.clone(),
                         category: convert_app_category_to_proto(category) as i32,
                         website_url: website_url.clone(),
-                        manifest_id: manifest_id.map(|m| m.digest.to_vec()).unwrap_or_default(),
+                        manifest_id: manifest_id
+                            .map(|m| m.canonical_bytes().to_vec())
+                            .unwrap_or_default(),
                     },
                 )),
             ),
@@ -628,7 +632,7 @@ impl From<&Transaction> for pb::ProtoTransaction {
                         effort_tenths: u32::from(req.effort.tenths()),
                         perception: req.perception.clone().map(|p| pb::ProtoPerceptionRequest {
                             asset_id: p.asset_id.0.to_vec(),
-                            content_id: p.content_id.digest.to_vec(),
+                            content_id: p.content_id.canonical_bytes().to_vec(),
                             kind_tag: u32::from(p.kind.perception_tag()),
                             declared_units: p.declared_units,
                         }),
@@ -788,6 +792,11 @@ impl From<&Transaction> for pb::ProtoTransaction {
                         authorization_sig: sub.authorization_sig.clone(),
                         public_digest: sub.public_digest.to_vec(),
                         nullifier_proofs: sub.nullifier_proofs.iter().map(|p| p.to_vec()).collect(),
+                        proof_bundle: sub
+                            .proof_bundle
+                            .as_ref()
+                            .map(|bundle| bincode_payload_or_log("private transfer bundle", bundle))
+                            .unwrap_or_default(),
                     },
                 )),
             ),
@@ -880,6 +889,27 @@ impl From<&Transaction> for pb::ProtoTransaction {
                         .collect(),
                 }),
         }
+    }
+}
+
+/// Whether a peer receives `tx` as this node holds it.
+///
+/// The signing hash covers the whole payload, so a value the wire form
+/// normalises (an empty list where the peer reads none) reaches every peer
+/// under a hash that no longer matches. This node would admit the
+/// transaction, put it in a block, and every other node would refuse the
+/// block.
+///
+/// # Errors
+///
+/// A message when no peer can decode the transaction, or decodes another one.
+pub fn check_wire_form(tx: &Transaction) -> Result<(), String> {
+    match Transaction::try_from(pb::ProtoTransaction::from(tx)) {
+        Ok(received) if received == *tx => Ok(()),
+        Ok(_) => {
+            Err("the transaction is not in its wire form: a peer would read another one".into())
+        }
+        Err(e) => Err(format!("no peer can decode the transaction: {e}")),
     }
 }
 
@@ -1058,6 +1088,8 @@ fn cross_domain_message_to_proto(
         source_quantum_class: u32::from(crate::cross_domain::message::quantum_class_code(
             msg.source_quantum_class,
         )),
+        sender_public_key: msg.sender_public_key.clone(),
+        sender_signature: msg.sender_signature.clone(),
     }
 }
 
@@ -1183,8 +1215,8 @@ fn proto_to_cross_domain_message(
             .map_err(|e| format!("Invalid message recipient: {e}"))?,
         payload_hash,
         kind,
-        sender_public_key: Vec::new(),
-        sender_signature: Vec::new(),
+        sender_public_key: p_msg.sender_public_key.clone(),
+        sender_signature: p_msg.sender_signature.clone(),
         expiry_height: p_msg.expiry_height,
         source_quantum_class: u8::try_from(p_msg.source_quantum_class)
             .ok()
@@ -1472,13 +1504,9 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                     Some(pb::proto_transaction::TypePayload::AiOfferData(p)) => p,
                     _ => return Err("Missing or mismatched AiOfferData payload".into()),
                 };
-                let mut cid_bytes = [0u8; 32];
-                if payload.cid.len() != 32 {
-                    return Err("AiOfferData cid must be 32 bytes".into());
-                }
-                cid_bytes.copy_from_slice(&payload.cid);
                 TransactionType::AiOfferData {
-                    cid: crate::bud::ContentId::from_public_digest(cid_bytes, 0),
+                    cid: crate::bud::ContentId::from_canonical_bytes(&payload.cid)
+                        .map_err(|e| format!("AiOfferData cid: {e}"))?,
                     price: payload.price,
                 }
             }
@@ -1499,12 +1527,10 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                 let manifest_id = if payload.manifest_id.is_empty() {
                     None
                 } else {
-                    if payload.manifest_id.len() != 32 {
-                        return Err("BudlumxyzRegisterApp manifest_id must be 32 bytes".into());
-                    }
-                    let mut arr = [0u8; 32];
-                    arr.copy_from_slice(&payload.manifest_id);
-                    Some(crate::bud::ContentId::from_public_digest(arr, 0))
+                    Some(
+                        crate::bud::ContentId::from_canonical_bytes(&payload.manifest_id)
+                            .map_err(|e| format!("BudlumxyzRegisterApp manifest_id: {e}"))?,
+                    )
                 };
                 TransactionType::BudlumxyzRegisterApp {
                     name: payload.name,
@@ -1773,15 +1799,9 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                         }
                         Some(dims)
                     },
-                    // Wire 0 = legacy peer: those models read text, the
-                    // same reading `#[serde(default)]` gives a stored spec.
-                    modalities: if payload.modality_bits == 0 {
-                        crate::ai_inference::perception::ModalitySet::text_only()
-                    } else {
-                        crate::ai_inference::perception::ModalitySet::from_bits(
-                            payload.modality_bits,
-                        )
-                    },
+                    modalities: crate::ai_inference::perception::ModalitySet::from_bits(
+                        payload.modality_bits,
+                    ),
                 })
             }
             pb::ProtoTransactionType::AiInferenceRequest => {
@@ -1835,15 +1855,11 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                     },
                     perception: match payload.perception {
                         Some(p) => {
-                            if p.asset_id.len() != 32 || p.content_id.len() != 32 {
-                                return Err(
-                                    "perception asset_id and content_id must be 32 bytes".into()
-                                );
-                            }
-                            let mut aid = [0u8; 32];
-                            aid.copy_from_slice(&p.asset_id);
-                            let mut cid = [0u8; 32];
-                            cid.copy_from_slice(&p.content_id);
+                            let asset_id = <[u8; 32]>::try_from(p.asset_id.as_slice())
+                                .map_err(|_| "perception asset_id must be 32 bytes".to_string())?;
+                            let content_id =
+                                crate::bud::ContentId::from_canonical_bytes(&p.content_id)
+                                    .map_err(|e| format!("perception content_id: {e}"))?;
                             let kind = crate::ai_inference::perception::PerceptionKind::from_tag(
                                 u8::try_from(p.kind_tag).map_err(|_| {
                                     "perception kind tag does not fit in u8".to_string()
@@ -1853,8 +1869,8 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                                 format!("unknown perception kind tag: {}", p.kind_tag)
                             })?;
                             Some(crate::ai_inference::perception::PerceptionRequest {
-                                asset_id: crate::data_market::AssetId(aid),
-                                content_id: crate::bud::ContentId::from_public_digest(cid, 0),
+                                asset_id: crate::data_market::AssetId(asset_id),
+                                content_id,
                                 kind,
                                 declared_units: p.declared_units,
                             })
@@ -2106,6 +2122,14 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                     .iter()
                     .map(|c| to32(c, "proof"))
                     .collect();
+                let proof_bundle = if payload.proof_bundle.is_empty() {
+                    None
+                } else {
+                    Some(decode_tx_payload(
+                        &payload.proof_bundle,
+                        "private transfer bundle",
+                    )?)
+                };
                 TransactionType::PrivateTransferSubmit(Box::new(
                     crate::privacy::PrivateTransferSubmit {
                         spent_commitments: spent?,
@@ -2114,13 +2138,7 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                         nullifier_proofs: proofs?,
                         authorization_sig: payload.authorization_sig,
                         public_digest: to32(&payload.public_digest, "digest")?,
-                        // The protobuf schema predates the bundle. A transfer
-                        // decoded from the wire therefore carries none, and the
-                        // executor refuses it on a privacy-enabled chain rather
-                        // than settling it unverified. Adding the field to the
-                        // .proto is the next step; refusing is the safe state
-                        // until then.
-                        proof_bundle: None,
+                        proof_bundle,
                     },
                 ))
             }
@@ -3753,7 +3771,7 @@ mod tests {
             chain_id: 45262,
             signature_version: crate::core::transaction::SIGNATURE_VERSION_V5,
             tx_type: pb::ProtoTransactionType::NftBoost as i32,
-            wire_version: 2,
+            wire_version: TX_WIRE_VERSION,
             type_payload: None, // Missing payload for NftBoost!
             signer_public_key: Vec::new(),
             authorization: None,
@@ -3800,7 +3818,7 @@ mod tests {
             chain_id: 45262,
             signature_version: crate::core::transaction::SIGNATURE_VERSION_V5,
             tx_type: pb::ProtoTransactionType::Identity as i32,
-            wire_version: 2,
+            wire_version: TX_WIRE_VERSION,
             type_payload: Some(pb::proto_transaction::TypePayload::Identity(
                 pb::ProtoIdentityTx {
                     data: vec![0u8; MAX_TRANSACTION_TYPE_PAYLOAD_BYTES + 1],
@@ -3845,7 +3863,7 @@ mod tests {
         );
         let mut proto = pb::ProtoTransaction::from(&tx);
         assert!(Transaction::try_from(proto.clone()).is_ok());
-        for version in [0u32, 1, 3] {
+        for version in [0u32, 1, 2, 4] {
             proto.wire_version = version;
             let error = Transaction::try_from(proto.clone()).expect_err("foreign version");
             assert!(error.contains("wire version"));

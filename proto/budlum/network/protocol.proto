@@ -394,6 +394,11 @@ message ProtoCrossDomainMessagePayload {
     uint64 expiry_height = 12;
     // Envelope version 3: 0 no class, 1 classical, 2 lattice, 3 hash.
     uint32 source_quantum_class = 13;
+    // The sender's own envelope. The doors that take a message from its
+    // transaction require both to be empty; they travel so that every node
+    // judges the message its sender signed.
+    bytes sender_public_key = 14;
+    bytes sender_signature = 15;
 }
 
 message ProtoRelayerResult {
@@ -406,6 +411,7 @@ message ProtoRelayerResult {
 }
 
 message ProtoAiOfferData {
+    // B.U.D. content id: kind byte, digest, little-endian length (41 bytes).
     bytes cid = 1;
     uint64 price = 2;
 }
@@ -426,6 +432,7 @@ message ProtoHubRegisterApp {
     }
     AppCategoryProto category = 2;
     string website_url = 3;
+    // B.U.D. content id (41 bytes), empty when the app names no manifest.
     bytes manifest_id = 4;
 }
 
@@ -450,11 +457,8 @@ message ProtoAiModelRegister {
     // against. Optional: an empty value means the model did not register one,
     // which is only allowed when it does not require execution proofs.
     bytes execution_weights_digest = 12;
-    // Modality bits of the registered model (ModalitySet). Zero means the
-    // peer predates this field and the model read text; the Rust side maps
-    // 0 to text_only, the same reading `#[serde(default)]` gives a stored
-    // spec. A model declaring nothing is state-level (`ModalitySet::none`),
-    // not expressible as a raw 0 on the wire.
+    // Modality bits of the registered model (ModalitySet), as signed. Zero
+    // is a model that declares nothing and reads nothing.
     uint32 modality_bits = 14;
     // Layer sizes of the registered guest: input, hidden.., output.
     //
@@ -497,7 +501,7 @@ message ProtoAiInferenceRequest {
 message ProtoPerceptionRequest {
     // Pollen asset the content belongs to (32 bytes).
     bytes asset_id = 1;
-    // B.U.D. content id (32 bytes).
+    // B.U.D. content id (41 bytes).
     bytes content_id = 2;
     // PerceptionKind::perception_tag: 1=text, 2=image, 3=audio, 4=video.
     // Unknown tags are refused, not mapped onto text.
@@ -1027,6 +1031,9 @@ message ProtoPrivateTransferSubmit {
     bytes public_digest = 5;
     // One nullifier derivation proof per input.
     repeated bytes nullifier_proofs = 6;
+    // The zero-knowledge bundle (bincode), empty when the transfer has none.
+    // The executor refuses a transfer without one.
+    bytes proof_bundle = 7;
 }
 
 message ProtoPrivacyNoteInsert {
