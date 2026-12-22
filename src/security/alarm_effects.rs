@@ -187,8 +187,8 @@ pub fn apply_to_state(state: &mut AccountState) -> AlarmEffectReport {
             report.schemes_disabled.push(scheme);
         }
     }
-    // Activations after the drops: the registry opens the SHA-256 device
-    // spare only once a BUDL-2 device row has left Active.
+    // The spare opens behind the break: the registry takes this activation
+    // only once a row it replaces is closed.
     for scheme in opened {
         if state.scheme_registry.scheme_status(scheme) == Some(SchemeStatus::Reserved)
             && state

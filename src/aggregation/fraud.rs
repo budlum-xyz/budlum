@@ -56,7 +56,7 @@ use super::object::derive_claim;
 use crate::core::account::AccountState;
 use crate::core::address::Address;
 use crate::core::chain_config::FIXED_POINT_SCALE;
-use crate::crypto::scheme::{SchemeId, SchemeStatusRegistry};
+use crate::crypto::scheme::SchemeStatusRegistry;
 use crate::domain::types::{DomainId, Hash32};
 
 /// Whistleblower share (in basis points) paid from a slashed aggregator bond.
@@ -322,7 +322,7 @@ fn verify_backing_response_signature(
     response_signature: &[u8],
 ) -> Result<(), String> {
     let refused = || "aggregator fraud: invalid aggregator backing-response signature".to_string();
-    if !registry.scheme_verifies(SchemeId::LMS_SHA256_W8) {
+    if !registry.scheme_verifies(super::agg_key::AGGREGATOR_SCHEME) {
         return Err(refused());
     }
     let msg = backing_response_message(chain_id, domain, segment, backing_envelopes);
@@ -1014,6 +1014,7 @@ impl SegmentChallengeBook {
 mod bounds_tests {
     use super::*;
     use crate::aggregation::envelope::ObjectKind;
+    use crate::crypto::scheme::SchemeId;
 
     fn envelope(bytes: usize) -> Envelope {
         Envelope {

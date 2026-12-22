@@ -148,10 +148,20 @@ mod tests {
         let s = set();
         let present: BTreeSet<[u8; 32]> = [[1u8; 32]].into_iter().collect();
         assert_eq!(apply_leak(&s, &present, p.leak_start_checkpoints, &p), s);
-        let half = apply_leak(&s, &present, p.leak_start_checkpoints + 32, &p);
+        let half = apply_leak(
+            &s,
+            &present,
+            p.leak_start_checkpoints + p.leak_span_checkpoints / 2,
+            &p,
+        );
         assert_eq!(half.get(&[1; 32]).unwrap().weight, 64);
         assert_eq!(half.get(&[2; 32]).unwrap().weight, 32);
-        let gone = apply_leak(&s, &present, p.leak_start_checkpoints + 64, &p);
+        let gone = apply_leak(
+            &s,
+            &present,
+            p.leak_start_checkpoints + p.leak_span_checkpoints,
+            &p,
+        );
         assert_eq!(gone.len(), 1);
     }
 

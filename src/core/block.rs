@@ -1031,12 +1031,13 @@ impl Block {
         if calculated_hash != self.hash {
             return false;
         }
-        // The Ed25519 identity signature is checked while the chain lets
-        // Ed25519 sign. Once it is disabled the field must be empty: the
+        // The Ed25519 identity signature is checked while the chain verifies
+        // Ed25519: a deprecated scheme takes no new key, and a registered one
+        // goes on signing. Once it is disabled the field must be empty: the
         // producer is known by its lane A record and its seal
         // ([`crate::consensus::ldf::check_block_seal`]), never by a signature
         // under a broken scheme.
-        if !registry.scheme_signs(crate::crypto::scheme::SchemeId::ED25519) {
+        if !registry.scheme_verifies(crate::crypto::scheme::SchemeId::ED25519) {
             return self.signature.as_ref().is_none_or(Vec::is_empty);
         }
         let signature = if let Some(s) = &self.signature {

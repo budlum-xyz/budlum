@@ -259,7 +259,7 @@ impl DeepLock {
 mod tests {
     use super::*;
     use crate::consensus::global_block::FINALITY_POLICY_ID as P;
-    use crate::consensus::ldf::certificate::tests::{certify, lanes, subject};
+    use crate::consensus::ldf::certificate::tests::{certify, lanes, lanes_in_era, subject};
 
     /// The slot after `height`, which is no checkpoint of the fixture's chain.
     fn bridge_slot(l: &crate::consensus::ldf::certificate::tests::Lanes, height: u64) -> u64 {
@@ -370,10 +370,10 @@ mod tests {
     /// with the first.
     #[test]
     fn a_bridge_stands_on_a_slot_of_its_own() {
-        let mut l = lanes(1);
-        let member = l.b.members.values().next().unwrap().clone();
-        let chain_id = subject(&l, 10, 1).chain_id;
+        let chain_id = subject(&lanes(1), 10, 1).chain_id;
         let checkpoint = LdfParams::for_chain(chain_id).checkpoint_blocks;
+        let mut l = lanes_in_era(1, 5, checkpoint);
+        let member = l.b.members.values().next().unwrap().clone();
         let signer = &mut l.sb[0].1;
         signer.sign(checkpoint, b"attestation").unwrap();
         assert!(signer.sign(checkpoint, b"bridge").is_err());

@@ -27,7 +27,7 @@ use super::hash::{
 use super::merkle::claims_root;
 use super::params::AggParams;
 use crate::core::address::Address;
-use crate::crypto::scheme::{SchemeId, SchemeStatusRegistry};
+use crate::crypto::scheme::SchemeStatusRegistry;
 use crate::domain::types::{DomainId, Hash32};
 
 /// Shape op: push the public input of the next segment (a tick proof).
@@ -196,7 +196,7 @@ pub fn verify_segment_attestations(
     domain: DomainId,
     segments: &[Segment],
 ) -> Result<(), AggError> {
-    let lms_verifies = registry.scheme_verifies(SchemeId::LMS_SHA256_W8);
+    let lms_verifies = registry.scheme_verifies(agg_key::AGGREGATOR_SCHEME);
     for (at, segment) in segments.iter().enumerate() {
         if !lms_verifies
             || agg_key::aggregator_address(&segment.attestation.public_key)

@@ -423,7 +423,9 @@ mod tests {
             registry.scheme_status(SchemeId::ED25519),
             Some(SchemeStatus::Deprecated)
         );
-        assert!(registry.scheme_signs(SchemeId::ED25519));
+        // No new Ed25519 key, and the registered ones go on signing.
+        assert!(!registry.scheme_signs(SchemeId::ED25519));
+        assert!(registry.scheme_verifies(SchemeId::ED25519));
         cutoffs.apply(&mut registry, 20);
         assert_eq!(
             registry.scheme_status(SchemeId::ED25519),
@@ -438,7 +440,7 @@ mod tests {
         // A chain that starts past both cutoffs takes both steps at once.
         let mut late = SchemeStatusRegistry::genesis();
         cutoffs.apply(&mut late, 25);
-        assert!(!late.scheme_signs(SchemeId::ED25519));
+        assert!(!late.scheme_verifies(SchemeId::ED25519));
     }
 
     #[test]

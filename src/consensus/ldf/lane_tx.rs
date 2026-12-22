@@ -2160,7 +2160,8 @@ mod tests {
         let mut state = AccountState::new();
         let holder = Address([4; 32]);
         register(&mut state, holder, 4);
-        let standby = test_lane_a_key(0x45, 1, 0);
+        // A test key has eight slots; `ctx` stands at slot 10.
+        let standby = test_lane_a_key(0x45, 1, 8);
         apply(
             &mut state,
             &ctx(holder, 0),

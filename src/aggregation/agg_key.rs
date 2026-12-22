@@ -4,9 +4,11 @@
 //! An aggregator signs two things: the ownership attestation of every tick
 //! segment it proves (`segment_auth_message(tick_pi)`) and its answer to a
 //! backing challenge. Both are signed with one LMS key (RFC 8554,
-//! `LMS_SHA256_M32_H20` with `LMOTS_SHA256_N32_W4` on a network, `H5` in
-//! test builds), the key family of the work lane the aggregators belong to.
-//! No aggregator statement is signed with ML-DSA-87.
+//! `LMS_SHA256_M32_H20` with `LMOTS_SHA256_N32_W8` on a network, `H5` in
+//! test builds), the registry row of the work lane the aggregators belong to
+//! ([`AGGREGATOR_SCHEME`]). A key of another one-time type is no aggregator
+//! key: its row is reserved and signs nothing. No aggregator statement is
+//! signed with ML-DSA-87.
 //!
 //! The aggregator's address is the digest of its public key, so a segment
 //! names its aggregator and carries the key that opens the address.
@@ -21,30 +23,23 @@ use budlum_budl::lms::{self, LmotsType, LmsHeight, LmsPublicKey, LmsSigner, PUBL
 use zeroize::Zeroizing;
 
 use super::hash::h;
+use crate::consensus::ldf::leaf_rows::LeafRowCache;
 use crate::core::address::Address;
+use crate::crypto::scheme::SchemeId;
 
 /// Tag of an aggregator address: `H(tag || public_key)`.
 const TAG_AGGREGATOR_ADDRESS: &[u8] = b"BDLM_AGGREGATOR_ADDRESS_V1";
 /// Tag of the LMS key identifier `I` an aggregator seed derives.
 const TAG_AGGREGATOR_LMS_ID: &[u8] = b"BDLM_AGGREGATOR_LMS_ID_V1";
 
+/// The registry row of every aggregator key.
+pub const AGGREGATOR_SCHEME: SchemeId = SchemeId::LMS_SHA256_W8;
+
 /// The encoded length of an aggregator public key.
 pub const AGGREGATOR_PUBLIC_KEY_LEN: usize = PUBLIC_KEY_LEN;
 
-/// The one-time type of an aggregator key: the production LMS row
-/// (`LMS_SHA256_W8`). The W4 row stays reserved, so a W4 key opens no
-/// aggregator.
-pub const AGGREGATOR_OTS: LmotsType = LmotsType::W8;
-
 /// The shortest aggregator signature: the test height.
-pub const MIN_AGGREGATOR_SIGNATURE_LEN: usize = LmsHeight::H5.signature_len_with(AGGREGATOR_OTS);
-
-/// The public key, if `public_key` is an LMS key of the aggregator row.
-fn aggregator_public(public_key: &[u8]) -> Option<LmsPublicKey> {
-    LmsPublicKey::from_bytes(public_key)
-        .ok()
-        .filter(|pk| pk.ots == AGGREGATOR_OTS)
-}
+pub const MIN_AGGREGATOR_SIGNATURE_LEN: usize = LmsHeight::H5.signature_len_with(LmotsType::W8);
 
 /// The height of an aggregator key on a network that is not a test build.
 pub const NETWORK_HEIGHT: LmsHeight = LmsHeight::H20;
@@ -76,32 +71,38 @@ impl std::fmt::Display for AggregatorKeyError {
 
 impl std::error::Error for AggregatorKeyError {}
 
+/// The key of [`AGGREGATOR_SCHEME`] that `public_key` encodes.
+fn parse(public_key: &[u8]) -> Result<LmsPublicKey, lms::LmsError> {
+    let pk = LmsPublicKey::from_bytes(public_key)?;
+    if pk.ots != LmotsType::W8 {
+        return Err(lms::LmsError::BadEncoding);
+    }
+    Ok(pk)
+}
+
 /// The address of the aggregator holding `public_key`, `None` for bytes that
-/// are not an LMS public key of the aggregator row.
+/// are not an aggregator public key.
 #[must_use]
 pub fn aggregator_address(public_key: &[u8]) -> Option<Address> {
-    aggregator_public(public_key)?;
+    parse(public_key).ok()?;
     Some(Address::from(h(&[TAG_AGGREGATOR_ADDRESS, public_key])))
 }
 
 /// The encoded signature length of an aggregator public key, `None` for
-/// bytes that are not an LMS public key of the aggregator row.
+/// bytes that are not an aggregator public key.
 #[must_use]
 pub fn signature_len(public_key: &[u8]) -> Option<usize> {
-    aggregator_public(public_key).map(|pk| pk.signature_len())
+    parse(public_key).ok().map(|pk| pk.signature_len())
 }
 
 /// Verify an aggregator signature over `message`.
 ///
 /// # Errors
 ///
-/// [`lms::LmsError`] for a malformed key or signature, a key outside the
-/// aggregator row, or one that does not verify.
+/// [`lms::LmsError`] for a malformed key or signature, or one that does not
+/// verify.
 pub fn verify(public_key: &[u8], message: &[u8], signature: &[u8]) -> Result<u32, lms::LmsError> {
-    let pk = LmsPublicKey::from_bytes(public_key)?;
-    if pk.ots != AGGREGATOR_OTS {
-        return Err(lms::LmsError::BadEncoding);
-    }
+    let pk = parse(public_key)?;
     lms::verify(&pk, message, signature)
 }
 
@@ -136,7 +137,32 @@ impl AggregatorKey {
     #[must_use]
     pub fn resume(seed: &Zeroizing<[u8; 32]>, height: LmsHeight, next_leaf: u32) -> Self {
         let signer =
-            LmsSigner::resume_with(AGGREGATOR_OTS, height, **seed, identifier(seed), next_leaf);
+            LmsSigner::resume_with(LmotsType::W8, height, **seed, identifier(seed), next_leaf);
+        Self::of(signer, seed)
+    }
+
+    /// The key `seed` derives at `height`, resumed at `next_leaf`, with its
+    /// leaves read from `rows` or derived into them: a network tree has a
+    /// million leaves, and a node that derived it at every start would be
+    /// away for minutes.
+    ///
+    /// # Errors
+    ///
+    /// A derivation that failed, as text.
+    pub fn open(
+        seed: &Zeroizing<[u8; 32]>,
+        height: LmsHeight,
+        next_leaf: u32,
+        rows: &LeafRowCache,
+    ) -> Result<Self, String> {
+        let signer = rows
+            .lms(height, seed, identifier(seed), 0, next_leaf.checked_sub(1))?
+            .into_lms()
+            .ok_or("the leaf row is not an LMS tree")?;
+        Ok(Self::of(signer, seed))
+    }
+
+    fn of(signer: LmsSigner, seed: &Zeroizing<[u8; 32]>) -> Self {
         let address = Address::from(h(&[TAG_AGGREGATOR_ADDRESS, &signer.public().to_bytes()]));
         Self {
             signer,
@@ -243,6 +269,50 @@ mod tests {
         assert_eq!(lms::signature_leaf(&a), Ok(0));
         assert_eq!(lms::signature_leaf(&b), Ok(1));
         assert_eq!(resumed.address(), first.address());
+    }
+
+    /// The registry row the frames check is the one the keys are made on, and it
+    /// signs: a key of the reserved row opened an address, signed segments, and
+    /// every frame with one was refused.
+    #[test]
+    fn an_aggregator_key_is_of_a_row_the_chain_signs_with() {
+        use crate::consensus::ldf::sig::LaneKey;
+        let registry = crate::crypto::scheme::SchemeStatusRegistry::genesis();
+        assert!(registry.scheme_verifies(AGGREGATOR_SCHEME));
+        let seed = Zeroizing::new([8u8; 32]);
+        let mut key = AggregatorKey::new(&seed, LmsHeight::H5);
+        let as_lane_key = LaneKey::Lms {
+            public_key: key.public_key().to_vec(),
+            era_start: 0,
+        };
+        assert_eq!(as_lane_key.scheme_id(), AGGREGATOR_SCHEME);
+        assert_eq!(
+            key.sign(b"m").unwrap().len(),
+            signature_len(&key.public_key()).unwrap()
+        );
+
+        let mut reserved = LmsSigner::new(LmsHeight::H5, [8; 32], [8; 16]);
+        let pk = reserved.public().to_bytes();
+        let signature = reserved.sign(b"m").unwrap();
+        assert!(lms::verify(&reserved.public(), b"m", &signature).is_ok());
+        assert_eq!(aggregator_address(&pk), None);
+        assert!(verify(&pk, b"m", &signature).is_err());
+    }
+
+    /// A key opened through its stored leaf row is the derived one, and goes on
+    /// at the counter.
+    #[test]
+    fn a_key_opened_from_its_leaf_row_is_the_same_key() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let rows = LeafRowCache::beside(&dir.path().join("aggregator.key"));
+        let seed = Zeroizing::new([9u8; 32]);
+        for next_leaf in [0, 3] {
+            let mut opened = AggregatorKey::open(&seed, LmsHeight::H5, next_leaf, &rows).unwrap();
+            let mut derived = AggregatorKey::resume(&seed, LmsHeight::H5, next_leaf);
+            assert_eq!(opened.address(), derived.address());
+            assert_eq!(opened.next_leaf(), next_leaf);
+            assert_eq!(opened.sign(b"m"), derived.sign(b"m"));
+        }
     }
 
     #[test]

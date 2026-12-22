@@ -4771,7 +4771,7 @@ impl Blockchain {
         if !self
             .state
             .scheme_registry
-            .scheme_signs(crate::crypto::scheme::SchemeId::ED25519)
+            .scheme_verifies(crate::crypto::scheme::SchemeId::ED25519)
         {
             block.signature = None;
         }
@@ -6545,50 +6545,19 @@ impl Blockchain {
 
         let (expected_nonce, spendable_balance) = self.projected_sender_state(tx);
         let next = self.state.get_nonce(&tx.from);
-        let opening = self
-            .mempool
-            .sender_transactions(&tx.from)
-            .into_iter()
-            .find(|pending| pending.nonce == next);
-        let projected = self.projected_policies(tx, opening.as_ref());
-        self.state.validate_transaction_with_policies(
+        let first = (tx.nonce > next)
+            .then(|| self.mempool.sender_transaction(&tx.from, next))
+            .flatten();
+        self.state.validate_transaction_with_context(
             tx,
             expected_nonce,
             spendable_balance,
-            crate::core::account::TxAuthority::Inline,
-            projected.as_ref().unwrap_or(&self.state.auth_policies),
+            first.map_or(
+                crate::core::account::TxAuthority::Inline,
+                crate::core::account::TxAuthority::InlineBehind,
+            ),
         )?;
         crate::network::proto_conversions::check_wire_form(tx)
-    }
-
-    /// The account policies `tx` is checked against while the transaction
-    /// that opens its sender's policy still waits: the state's, with
-    /// `opening` (the sender's waiting transaction at the state's nonce)
-    /// applied to a copy. `None` when the sender has a policy, `tx` is
-    /// itself the first, or `opening` opens nothing that verifies; then the
-    /// state's policies stand and a transaction behind no opening is refused.
-    fn projected_policies(
-        &self,
-        tx: &Transaction,
-        opening: Option<&Transaction>,
-    ) -> Option<crate::account_abstraction::auth_policy::AuthPolicyRegistry> {
-        let opening = opening?;
-        if tx.nonce <= opening.nonce
-            || opening.signer_public_key.is_empty()
-            || self.state.auth_policies.policy(&tx.from).is_some()
-        {
-            return None;
-        }
-        let mut policies = self.state.auth_policies.clone();
-        opening
-            .authorize_policy(
-                &mut policies,
-                &self.state.scheme_registry,
-                self.state.current_block_height,
-                self.state.quantum_alarm_restricts(),
-            )
-            .ok()?;
-        Some(policies)
     }
 
     /// Whether the pool would take `tx` and the next block would execute it
@@ -7327,8 +7296,11 @@ impl Blockchain {
             if !tx.verify_in(&self.state.scheme_registry) {
                 return Err(ObjectRefusal::BadWitness);
             }
-            TxAuthority::Inline
+            node.waiting(&tx.from, self.state.get_nonce(&tx.from))
+                .filter(|first| first.nonce < tx.nonce)
+                .map_or(TxAuthority::Inline, TxAuthority::InlineBehind)
         };
+        let claimed = matches!(authority, TxAuthority::ClaimChecked);
         if tx.chain_id != self.chain_id {
             return Err(ObjectRefusal::Transaction(format!(
                 "Invalid Chain ID: expected {}, got {}",
@@ -7345,33 +7317,25 @@ impl Blockchain {
                 None => Err(ObjectRefusal::NoAggregator),
             };
         }
-        let next = self.state.get_nonce(&tx.from);
-        let (expected_nonce, reserved) = node.projected(&tx.from, next);
+        let (expected_nonce, reserved) = node.projected(&tx.from, self.state.get_nonce(&tx.from));
         let spendable = self
             .state
             .spendable_balance(&tx.from)
             .saturating_sub(reserved);
-        let projected = self.projected_policies(&tx, node.pending_tx(&tx.from, next));
         // Read-only, and ahead of the proof it names: the pool verifies the
         // object right below, and nothing is kept unless that passes.
         self.state
-            .validate_transaction_with_policies(
-                &tx,
-                expected_nonce,
-                spendable,
-                authority,
-                projected.as_ref().unwrap_or(&self.state.auth_policies),
-            )
+            .validate_transaction_with_context(&tx, expected_nonce, spendable, authority)
             .map_err(ObjectRefusal::Transaction)?;
         crate::settlement::domains::check_ingest_garden_domain_reservation(&tx)
             .map_err(ObjectRefusal::Transaction)?;
         let registry = &self.state.scheme_registry;
-        match (self.agg_node.as_mut(), authority) {
-            (Some(node), TxAuthority::ClaimChecked) => {
+        match self.agg_node.as_mut() {
+            Some(node) if claimed => {
                 node.admit_with_auth(envelope, tx, auth_program_hash, registry)
             }
-            (Some(node), TxAuthority::Inline) => node.admit_inline(envelope, tx, registry),
-            (None, _) => Err(ObjectRefusal::NoAggregator),
+            Some(node) => node.admit_inline(envelope, tx, registry),
+            None => Err(ObjectRefusal::NoAggregator),
         }
     }
 
