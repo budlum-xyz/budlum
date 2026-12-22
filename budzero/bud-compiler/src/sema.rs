@@ -199,6 +199,16 @@ impl SemanticAnalyzer {
     pub fn analyze(&mut self, contract: &Contract) -> Result<(), CompileError> {
         let mut errors = Vec::new();
 
+        // 0. The built-in `Digest4` that `hash4(...)` returns. A contract
+        // struct of the same name is reported as declared twice below.
+        self.structs.insert(
+            crate::DIGEST4_STRUCT.to_string(),
+            crate::DIGEST4_FIELDS
+                .iter()
+                .map(|f| ((*f).to_string(), Type::U64))
+                .collect(),
+        );
+
         // 1. Register structs. A name declared twice is an error: the last
         // definition used to win silently.
         for s in &contract.structs {
@@ -314,7 +324,10 @@ impl SemanticAnalyzer {
         for f in &contract.functions {
             let mut params = Vec::new();
             let mut seen_params = std::collections::HashSet::new();
-            if matches!(f.name.as_str(), "poseidon" | "verify_merkle_proof") {
+            if matches!(
+                f.name.as_str(),
+                "poseidon" | "verify_merkle_proof" | "hash4"
+            ) {
                 errors.push(CompileError::SemanticError(format!(
                     "function '{}' would be shadowed by the built-in of the same name",
                     f.name
@@ -871,6 +884,26 @@ impl SemanticAnalyzer {
                 let mut arg_types = Vec::new();
                 for arg in args {
                     arg_types.push(self.analyze_expr(arg, env, errors));
+                }
+                if name == "hash4" {
+                    // `hash4(tag, w1, .., wn)`: a tag and up to
+                    // `HASH4_MAX_WORDS` words, each a scalar.
+                    if args.is_empty() || args.len() > crate::HASH4_MAX_WORDS + 1 {
+                        errors.push(CompileError::SemanticError(format!(
+                            "hash4 takes a tag and 0 to {} words, got {} argument(s)",
+                            crate::HASH4_MAX_WORDS,
+                            args.len()
+                        )));
+                    }
+                    for (i, ty) in arg_types.iter().enumerate() {
+                        if !matches!(ty, Type::U64 | Type::Field | Type::Bool | Type::Unknown) {
+                            errors.push(CompileError::SemanticError(format!(
+                                "hash4 argument {i} is a {}, not a scalar",
+                                ty.name()
+                            )));
+                        }
+                    }
+                    return Type::Struct(crate::DIGEST4_STRUCT.to_string());
                 }
                 if let Some((params, ret_ty)) = self.functions.get(name) {
                     if params.len() != args.len() {
