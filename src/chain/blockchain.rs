@@ -1302,7 +1302,7 @@ impl Blockchain {
                     // stayed for good and was tried at every start.
                     let hash = tx.hash.clone();
                     if let Err(e) = mempool.add_transaction(tx) {
-                        tracing::debug!("stored transaction {hash} not restored: {e}");
+                        tracing::debug!("stored transaction {hash} not restored: {e:?}");
                         let _ = store.remove_mempool_tx(&hash);
                         continue;
                     }
@@ -12076,6 +12076,8 @@ impl Clone for Blockchain {
             reorg_anchors: Vec::new(),
             bud_symbols: self.bud_symbols.clone(),
             last_bud_disk_prune_epoch: self.last_bud_disk_prune_epoch,
+            // Both share one store, and neither sees what the other writes.
+            stored_accounts_match: false,
         }
     }
 }
@@ -15146,7 +15148,10 @@ mod bond_and_reorg_tests {
     fn reorg_replay_refuses_to_start_at_the_configured_genesis() {
         let (left, right) = build_divergent_pow_chains();
         let chain_before = left.chain.clone();
-        let error = left.replay_reorg_blocks(&right.chain, 0).unwrap_err();
+        let error = left
+            .replay_reorg_blocks(&right.chain, 0)
+            .map(drop)
+            .unwrap_err();
         assert!(error.contains("configured genesis"), "unexpected: {error}");
         assert_eq!(left.chain, chain_before);
     }
@@ -15243,7 +15248,10 @@ mod bond_and_reorg_tests {
         let last = tampered.len() - 1;
         tampered[last].state_root = "00".repeat(32);
         let chain_before = left.chain.clone();
-        let error = left.replay_reorg_blocks(&tampered, fork_point).unwrap_err();
+        let error = left
+            .replay_reorg_blocks(&tampered, fork_point)
+            .map(drop)
+            .unwrap_err();
         assert!(error.contains("state root mismatch"), "unexpected: {error}");
         assert_eq!(left.chain, chain_before);
     }
