@@ -159,6 +159,83 @@ fn the_honest_checkpoint_still_finalizes_and_the_attacker_cannot_overwrite_it() 
     assert_eq!(s.certificates.get(&10), Some(&honest.digest()));
 }
 
+/// The certificate a block carries is the chain's record of who signed the
+/// checkpoint. A node keeps adding the members that signed after the quorum,
+/// and a peer's bare quorum of the same subject pushes none of them out.
+#[test]
+fn a_held_certificate_gains_late_signers_and_loses_none() {
+    use crate::chain::blockchain::Blockchain;
+    use crate::consensus::global_block::LaneSetRoots;
+    use crate::consensus::ldf::aggregate::LdfAttestation;
+    use crate::consensus::ldf::certificate::tests::lanes_with_window;
+    use crate::core::address::Address;
+    use crate::core::transaction::DEFAULT_CHAIN_ID;
+
+    let interval =
+        crate::core::chain_config::finality_checkpoint_interval_for_chain_id(DEFAULT_CHAIN_ID);
+    let engine = std::sync::Arc::new(crate::consensus::pow::PoWEngine::new(0));
+    let mut chain = Blockchain::new(engine, None, DEFAULT_CHAIN_ID, None);
+    for _ in 0..interval {
+        chain.produce_block(Address::from([1; 32])).unwrap();
+    }
+    let mut l = lanes_with_window(4, interval);
+    chain
+        .state
+        .settlement
+        .ldf
+        .rotate_lanes(l.a.clone(), l.b.clone(), Vec::new());
+    let mut subject = chain.ldf_subjects[&interval].clone();
+    subject.lane_set_roots = LaneSetRoots {
+        lane_a: l.a.root(),
+        lane_b: l.b.root(),
+    };
+    chain.ldf_subjects.insert(interval, subject.clone());
+
+    let everyone = certify(&mut l, subject.clone(), 4, 4);
+    let attest = |lane, index: usize| {
+        let list = match lane {
+            Lane::A => &everyone.lane_a,
+            Lane::B => &everyone.lane_b,
+        };
+        LdfAttestation {
+            lane,
+            checkpoint_height: interval,
+            subject_digest: subject.digest(),
+            member: list[index].member,
+            signature: list[index].signature.clone(),
+        }
+    };
+    let mut gathered = None;
+    for index in 0..3 {
+        for lane in [Lane::A, Lane::B] {
+            let round = chain.handle_ldf_attestation(attest(lane, index)).unwrap();
+            gathered = round.or(gathered);
+        }
+    }
+    let quorum = gathered.expect("three of four in both lanes");
+    assert_eq!((quorum.lane_a.len(), quorum.lane_b.len()), (3, 3));
+
+    // A late signature that does not verify is dropped, a good one is kept.
+    let mut forged = attest(Lane::A, 3);
+    forged.signature[40] ^= 1;
+    chain.handle_ldf_attestation(forged).unwrap();
+    let held = |chain: &Blockchain| chain.get_ldf_certificate(interval).unwrap();
+    assert_eq!(held(&chain).digest(), quorum.digest());
+    for lane in [Lane::A, Lane::B] {
+        chain.handle_ldf_attestation(attest(lane, 3)).unwrap();
+    }
+    assert_eq!(held(&chain).digest(), everyone.digest());
+    assert!(held(&chain).verify(&l.a, &l.b, P).is_ok());
+
+    chain.import_ldf_certificate(quorum.clone()).unwrap();
+    assert_eq!(held(&chain).digest(), everyone.digest());
+
+    // The union stays inside the bound a block may carry.
+    let capped = quorum.merged(&everyone, 7);
+    assert_eq!(capped.lane_a.len() + capped.lane_b.len(), 7);
+    assert!(capped.verify(&l.a, &l.b, P).is_ok());
+}
+
 fn echo(checkpoint: u64, hash: [u8; 32], cert: [u8; 32], domain: u32) -> EchoAttestation {
     EchoAttestation {
         checkpoint,

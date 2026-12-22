@@ -4037,6 +4037,7 @@ impl Blockchain {
             return Ok(None);
         }
         if self.verified_ldf_certificates.contains_key(&height) {
+            self.add_late_attestation(&att);
             return Ok(None);
         }
         let subject = self
@@ -4075,6 +4076,57 @@ impl Blockchain {
         self.ldf_rounds.remove(&height);
         info!(height, "LDF certificate gathered");
         Ok(Some(cert))
+    }
+
+    /// Put an attestation that arrived after the quorum into the certificate
+    /// this node holds, as long as no block has carried that certificate.
+    ///
+    /// The certificate on chain is the record of who signed the checkpoint
+    /// (`apply_epoch_close_liveness` reads it), so it should name everyone who
+    /// did, not the fastest two thirds. An attestation that does not fit is
+    /// dropped without a word: before the quorum it would have been judged,
+    /// after it nobody asked for it.
+    fn add_late_attestation(&mut self, att: &crate::consensus::ldf::aggregate::LdfAttestation) {
+        use crate::consensus::ldf::certificate::LaneAttestation;
+        use crate::consensus::ldf::sig::Lane;
+        let ldf = &self.state.settlement.ldf;
+        if att.checkpoint_height <= ldf.final_height {
+            return;
+        }
+        let Some(cert) = self
+            .verified_ldf_certificates
+            .get_mut(&att.checkpoint_height)
+        else {
+            return;
+        };
+        if cert.lane_a.len() + cert.lane_b.len() >= crate::consensus::MAX_BLOCK_LDF_ATTESTATIONS
+            || att.subject_digest != cert.subject.digest()
+        {
+            return;
+        }
+        let (set, list) = match att.lane {
+            Lane::A => (&ldf.lane_a, &mut cert.lane_a),
+            Lane::B => (&ldf.committee, &mut cert.lane_b),
+        };
+        let Err(slot) = list.binary_search_by(|held| held.member.cmp(&att.member)) else {
+            return;
+        };
+        let message = cert.subject.message(att.lane);
+        let signed = set.get(&att.member).is_some_and(|member| {
+            member
+                .key
+                .verify(att.checkpoint_height, &message, &att.signature)
+                .is_ok()
+        });
+        if signed {
+            list.insert(
+                slot,
+                LaneAttestation {
+                    member: att.member,
+                    signature: att.signature.clone(),
+                },
+            );
+        }
     }
 
     /// Check the lane A half of a precommit and take it into the round.
@@ -4958,12 +5010,21 @@ impl Blockchain {
         let verified = ldf
             .verify_certificate(&cert, policy)
             .map_err(|e| format!("LDF certificate refused: {e:?}"))?;
-        if self
-            .get_ldf_certificate(height)
-            .is_some_and(|existing| existing.digest() == verified.digest)
-        {
-            return Ok(());
-        }
+        // Two certificates of one subject are two views of one signer set.
+        // Keeping the last one to arrive let a peer trim the held one down to
+        // a bare quorum of its choice, and whoever it left out was missing
+        // from the chain's record of the checkpoint.
+        let cert = match self.get_ldf_certificate(height) {
+            Some(held) if held.digest() == verified.digest => return Ok(()),
+            Some(held) if held.subject == cert.subject => {
+                let merged = held.merged(&cert, crate::consensus::MAX_BLOCK_LDF_ATTESTATIONS);
+                if merged.digest() == held.digest() {
+                    return Ok(());
+                }
+                merged
+            }
+            _ => cert,
+        };
         self.verified_ldf_certificates.insert(height, cert.clone());
         self.prune_verified_ldf_certificates();
         if let Some(store) = &self.storage {
@@ -6526,20 +6587,39 @@ impl Blockchain {
         }
         let closed_epoch = (block.index / epoch_length).saturating_sub(1);
 
-        // Single-producer approximation: the closing
-        // Block's producer plus the producers of the closing epoch's blocks
-        // Count as participants, so honest validators that produced regularly
-        // Inside the epoch are not stamped absentee.
+        // Three kinds of work show that a validator was up in the closing
+        // epoch, and each is read from the chain itself: it produced a block,
+        // it led a block lock, or a certificate on chain carries its signature
+        // over a checkpoint of the epoch.
+        //
+        // The producers alone used to count. Leader election is weighted and
+        // an epoch is short (50 blocks on testnet), so in a set of a hundred
+        // most validators produce nothing in a given epoch. Each of them lost
+        // that epoch's reward, and a small one was suspended after twenty such
+        // epochs, with every checkpoint signed.
         let lookback = (epoch_length as usize).saturating_sub(1);
-        let mut participated: std::collections::HashSet<Address> = preceding_chain
-            .iter()
-            .rev()
-            .take(lookback)
-            .filter_map(|b| b.producer)
+        let mut participated: std::collections::HashSet<Address> = std::iter::once(block)
+            .chain(preceding_chain.iter().rev().take(lookback))
+            .flat_map(|b| {
+                let leader = b.parent_lock.as_ref().map(|lock| Address(lock.leader));
+                b.producer.into_iter().chain(leader)
+            })
             .collect();
-        if let Some(producer) = block.producer {
-            participated.insert(producer);
-        }
+        // The leaf map holds, per lane A member, the last checkpoint window an
+        // included certificate has its signature for.
+        let window = crate::consensus::ldf::params::LdfParams::for_chain(block.chain_id)
+            .lane_a_window()
+            .max(1);
+        let first_window = block.index.saturating_sub(epoch_length) / window;
+        participated.extend(
+            state
+                .settlement
+                .ldf
+                .lane_a_leaves
+                .iter()
+                .filter(|(_, signed)| **signed >= first_window)
+                .map(|(member, _)| Address(*member)),
+        );
 
         let params = *state.registry.params();
         let expected: Vec<Address> = state

@@ -159,6 +159,42 @@ fn observe_liveness_epoch_returns_reports_without_slashing() {
     assert!(bc.state.registry.is_active(&absentee, roles::VALIDATOR));
 }
 
+/// A validator whose signature a checkpoint certificate on chain carries was
+/// up, whether or not a slot came to it. Counting producers alone took each
+/// epoch's reward from every validator the election had passed over, and
+/// suspended small ones that had signed every checkpoint.
+#[test]
+fn a_validator_that_signs_checkpoints_is_no_absentee() {
+    let (producer, signer, idle) = (addr(1), addr(2), addr(3));
+    let mut bc = chain_with_validators(producer, signer);
+    bc.state.add_validator(idle, 10_000);
+    bc.state.registry.set_params(RegistryParams {
+        liveness_max_missed_epochs: 2,
+        ..RegistryParams::default()
+    });
+    let window = crate::consensus::ldf::params::LdfParams::for_chain(45262).lane_a_window();
+
+    for epoch in 0..3 {
+        // What `apply_certificate` records for a member that signed the first
+        // checkpoint of the epoch.
+        let signed = epoch * EPOCH_LENGTH / window;
+        bc.state
+            .settlement
+            .ldf
+            .lane_a_leaves
+            .insert(signer.0, signed);
+        produce_n(&mut bc, producer, EPOCH_LENGTH);
+        assert_eq!(bc.state.liveness.missed_count(&signer), 0, "epoch {epoch}");
+    }
+    assert!(bc.state.validators[&signer].active);
+    assert!(!bc.state.validators[&idle].active);
+    assert!(bc.state.liveness.is_suspended(&idle));
+
+    // The signature of an earlier epoch does not carry over.
+    produce_n(&mut bc, producer, EPOCH_LENGTH);
+    assert_eq!(bc.state.liveness.missed_count(&signer), 1);
+}
+
 // --- PoA isolation (critical) ----------------------------------------------
 
 #[test]

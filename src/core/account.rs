@@ -4009,7 +4009,14 @@ impl AccountState {
                         "this validator transaction moves no value",
                     ));
                 }
-                if self.validator_directory.get(&tx.from).is_none() {
+                // A seat is enough. A validator that joined through `Stake`
+                // and `RegisterConsensusKeys`, or from a genesis entry without
+                // a peer key, has no directory record and cannot get one while
+                // it holds the seat (`Register` refuses a seated owner), so
+                // asking for the record made its first suspension final.
+                if self.validator_directory.get(&tx.from).is_none()
+                    && !self.validators.contains_key(&tx.from)
+                {
                     return Err(refuse(
                         "validator_not_registered",
                         "only the owner account of a validator may send this",
