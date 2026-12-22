@@ -25,7 +25,11 @@ poison every later verification.
 The roots of the two lane sets, `LaneSetRoots` (lane A, the stake lane;
 lane B, the work lane committee), are pinned out of band the same way, with
 `LightClient::with_lane_roots`. A client without pinned lane roots verifies
-no checkpoint at all: there is no BLS-only mode.
+no checkpoint at all: there is no BLS-only mode. Once the hub has disabled a
+lane scheme, its id is part of the pinned trust too (`with_disabled_schemes`,
+`budlum-light --disabled-scheme 0x0411`): the members then sign with standby keys
+from the other lane's hash family, and an exporter's word is not enough to
+count those.
 
 Everything else the client receives (headers, certificates, validator set
 snapshots, lane sets) is untrusted input and is checked against the anchor

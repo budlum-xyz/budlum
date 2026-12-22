@@ -173,6 +173,12 @@ struct ExportArgs {
     #[arg(long)]
     lane_b_root: String,
 
+    /// The id of a lane scheme the hub has disabled (`0x0411`), once per
+    /// scheme. A member whose primary key is one of them signs with its
+    /// standby. Pinned like the lane roots: it never comes from the export.
+    #[arg(long, value_parser = parse_scheme_id)]
+    disabled_scheme: Vec<u16>,
+
     /// Bindings every read row must carry, as a comma-separated list drawn from
     /// the row's own vocabulary (`state_root,tx_root,event_root,parent`). A row
     /// that lacks a demanded binding is refused, as `bud finality route` refuses
@@ -621,7 +627,9 @@ fn verify_export(cli: ExportArgs) -> ExitCode {
     // client verifies no checkpoint without them, and the lane sets the
     // export carries count only when they hash to these roots.
     let mut client = match LightClient::for_chain(trusted, chain_id) {
-        Ok(client) => client.with_lane_roots(lane_roots),
+        Ok(client) => client
+            .with_lane_roots(lane_roots)
+            .with_disabled_schemes(cli.disabled_scheme.iter().copied().collect()),
         Err(e) => {
             eprintln!("invalid trust anchor: {e}");
             return ExitCode::FAILURE;
@@ -762,6 +770,7 @@ fn verify_export(cli: ExportArgs) -> ExitCode {
             root: cli.heir_root.as_deref(),
             ledger: &cli.heir_ledger,
             cursor: cli.heir_cursor.as_deref(),
+            dead: client.disabled_schemes(),
         },
         &export,
         client.trusted().height,
@@ -783,6 +792,14 @@ fn verify_export(cli: ExportArgs) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// A scheme id as the registry prints it: `0x` and four hex digits.
+fn parse_scheme_id(text: &str) -> Result<u16, String> {
+    text.strip_prefix("0x")
+        .filter(|digits| digits.len() == 4)
+        .and_then(|digits| u16::from_str_radix(digits, 16).ok())
+        .ok_or_else(|| format!("`{text}` is not a scheme id like 0x0411"))
+}
+
 /// Parse `count:acc_hex`.
 fn parse_heir_cursor(
     text: Option<&str>,
@@ -801,16 +818,18 @@ fn parse_heir_cursor(
     })
 }
 
-/// Verify the export's successions in order, from the last dual checkpoint
-/// the client verified. Each extends the one before it; none rests on
-/// anything the export itself asserts about the heir.
 /// The heir trust the command line names.
 struct HeirTrustArgs<'a> {
     root: Option<&'a str>,
     ledger: &'a str,
     cursor: Option<&'a str>,
+    /// The lane schemes the client trusts to be disabled.
+    dead: &'a std::collections::BTreeSet<u16>,
 }
 
+/// Verify the export's successions in order, from the last dual checkpoint
+/// the client verified. Each extends the one before it; none rests on
+/// anything the export itself asserts about the heir.
 fn verify_successions(
     chain_id: u64,
     args: &HeirTrustArgs<'_>,
@@ -840,7 +859,6 @@ fn verify_successions(
         .iter()
         .find(|c| c.subject.height == tip)
         .ok_or("no verified dual certificate to extend")?;
-    let dead = std::collections::BTreeSet::new();
     let mut cursor = parse_heir_cursor(args.cursor)?;
     let mut prev = last.digest();
     let mut tip_height = tip;
@@ -853,7 +871,7 @@ fn verify_successions(
                 cursor: cursor.clone(),
                 lane_a: &export.lane_a,
                 lane_b: &export.committee,
-                dead_schemes: &dead,
+                dead_schemes: args.dead,
                 prev_certificate: prev,
                 tip_height,
             },
@@ -896,7 +914,7 @@ fn verify_successions(
                 cursor: cursor.clone(),
                 lane_a: &export.lane_a,
                 lane_b: &export.committee,
-                dead_schemes: &dead,
+                dead_schemes: args.dead,
                 prev_certificate: prev,
                 tip_height,
             },
@@ -918,8 +936,19 @@ fn verify_successions(
 #[cfg(test)]
 mod tests {
     use super::{
-        check_interval, decode_hash32, ensure_checkpoints_verified, pinned_lane_roots, read_bounded,
+        check_interval, decode_hash32, ensure_checkpoints_verified, parse_scheme_id,
+        pinned_lane_roots, read_bounded,
     };
+
+    /// A scheme id has one spelling: a number read in another base would name
+    /// a scheme nobody disabled.
+    #[test]
+    fn a_scheme_id_is_read_in_one_form_only() {
+        assert_eq!(parse_scheme_id("0x0411"), Ok(0x0411));
+        for text in ["0411", "411", "0x411", "0x00411", "1041", "0xzzzz", ""] {
+            assert!(parse_scheme_id(text).is_err(), "{text}");
+        }
+    }
 
     #[test]
     fn a_state_root_body_must_be_a_32_byte_digest() {

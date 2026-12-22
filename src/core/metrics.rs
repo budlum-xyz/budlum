@@ -102,6 +102,8 @@ pub struct Metrics {
     /// certificate window: a domain that stops echoing drops out of it once
     /// the window slides past its last echo.
     pub echo_domains_in_window: IntGauge,
+    /// 1 while the validator of this node is suspended for its missed epochs.
+    pub validator_suspended: IntGauge,
     /// LMS leaves this node's lane B key has left; 0 without a lane B key.
     pub lane_b_leaves_left: IntGauge,
     /// LMS leaves of this node's lane B key; 0 without a lane B key.
@@ -538,6 +540,10 @@ impl Metrics {
         let echo_domains_in_window = IntGauge::new(
             "budlum_echo_domains_in_window",
             "Echo domains that attested one of the last eight final checkpoints",
+        )?;
+        let validator_suspended = IntGauge::new(
+            "budlum_validator_suspended",
+            "1 while this node's validator is suspended for its missed epochs",
         )?;
         let lane_b_leaves_left = IntGauge::new(
             "budlum_lane_b_leaves_left",
@@ -1078,6 +1084,7 @@ impl Metrics {
         registry.register(Box::new(provisional_blocks_recent.clone()))?;
         registry.register(Box::new(skipped_leader_rounds_recent.clone()))?;
         registry.register(Box::new(echo_domains_in_window.clone()))?;
+        registry.register(Box::new(validator_suspended.clone()))?;
         registry.register(Box::new(lane_b_leaves_left.clone()))?;
         registry.register(Box::new(lane_b_leaves_total.clone()))?;
         registry.register(Box::new(lane_b_eras_ahead.clone()))?;
@@ -1243,6 +1250,7 @@ impl Metrics {
             provisional_blocks_recent,
             skipped_leader_rounds_recent,
             echo_domains_in_window,
+            validator_suspended,
             lane_b_leaves_left,
             lane_b_leaves_total,
             lane_b_eras_ahead,

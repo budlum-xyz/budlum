@@ -6,7 +6,8 @@
 //! [`RegistryParams::liveness_max_missed_epochs`] the validator is
 //! **suspended**: it takes no new duty and its stake is untouched. Only
 //! proven double-signing and proven bad repair slash.
-//! `ResumeValidator` lifts a suspension one epoch later.
+//! `ValidatorTx::Resume` (`bud validator resume`) lifts a suspension one epoch
+//! later.
 //!
 //! ## Counting semantics (consecutive, not cumulative)
 //! The counter is incremented for every epoch a validator misses and **reset to
@@ -82,8 +83,8 @@ impl LivenessTracker {
             .filter(|epoch| *epoch != u64::MAX)
     }
 
-    /// `ResumeValidator`: lift the suspension one epoch later (section
-    /// 7.8.7). The mobile app sends this by itself.
+    /// `ValidatorTx::Resume`: lift the suspension one epoch later. The mobile
+    /// app sends this by itself.
     ///
     /// Only an already-suspended non-zero validator may schedule a resume.
     /// Repeated calls preserve the earliest scheduled activation epoch, and

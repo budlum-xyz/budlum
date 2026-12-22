@@ -458,11 +458,13 @@ fn ldf_health_gauges_follow_the_chain_and_the_lane_b_key() {
 
     // Domain 8 stops echoing, then domain 7. Their records stay, because no
     // newer echo pushes them out: a domain counts until its last echo is
-    // more than eight checkpoints (80 blocks here) behind finality.
-    bc.state.settlement.ldf.final_height = 85;
+    // more than eight checkpoints behind finality.
+    let params = crate::consensus::ldf::params::LdfParams::for_chain(45262);
+    let stale_after = params.echo_stale_checkpoints * params.checkpoint_blocks;
+    bc.state.settlement.ldf.final_height = 4 + stale_after + 1;
     bc.emit_chain_metrics();
     assert_eq!(metrics.echo_domains_in_window.get(), 0);
-    bc.state.settlement.ldf.final_height = 84;
+    bc.state.settlement.ldf.final_height = 4 + stale_after;
     // The lock catches up and the network recovers: the gauges describe the
     // gap, not a latch.
     bc.state.settlement.ldf.ladder = (5, [9; 32]);

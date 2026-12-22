@@ -87,6 +87,37 @@ The work key file holds the LMS seed sealed, mode 0600; the node reads it
 only from `BUDLUM_WORK_LANE_KEY_FILE`, never from the config or a log.
 The leaves of its tree are kept in `<key file>.*.leaves` like those of the
 lane A key (section 5).
+
+### Keep a lane B seat across key eras
+
+A lane B key signs one era of 524,288 slots, about 18 days on the testnet, and
+never one slot more: a one-time leaf belongs to one height. The member registers the
+keys of its next eras from its wallet, which the node does not hold:
+
+```
+bud --rpc-url http://127.0.0.1:18545 --signing-chain-id 45261 \
+  work handover --key-file ./secrets/wallet.json \
+  --work-key-file ./secrets/work-lane.key --eras 2
+bud --rpc-url http://127.0.0.1:18545 work status --address <wallet address>
+```
+
+- Each era starts where the last registered one ends, and the chain keeps up to
+  eight ahead. The node takes the next key at its first slot, without a restart.
+- An era registers a standby key beside its LMS key (`--no-standby` leaves it
+  out). The lane signs with it should governance disable the LMS scheme.
+  `bud work standby` registers the one of the current era.
+- Deriving the keys of an era takes minutes on every core. On the node's own
+  machine run the command under `nice`.
+- `budlum_lane_b_eras_ahead` and `budlum_lane_b_leaves_left` tell how far the
+  member is covered, and `BudlumLaneBLeavesLow` fires while a tenth of the last
+  registered era is left. A member whose era ended is not live: it neither
+  locks nor attests, and is not slashed. A late handover brings it back.
+- Each lock the member leads opens one link of its HCLE chain, which holds a
+  million. `bud work refresh-hcle` registers the next chain before the last
+  link; `BudlumLaneBHcleLow` warns in time.
+
+### Leave the work lane
+
 `bud work exit` leaves the lane: the member draws no further seat, and it
 keeps the seats it holds until the epoch ends, so keep its node running until
 then. `bud work withdraw` returns the bond after the unbonding delay. The key
@@ -414,9 +445,23 @@ moves them to a wallet.
 | Double signature (two different blocks signed for the same height) | Slashing evidence in a block | Stake slashed by the registry's rate; validator jailed |
 | LDF double sign (two different checkpoints signed at one position, either lane) | Two signatures in a block | The whole bond burned |
 | Lock equivocation (lane B: two locks for one height and round) | Two locks in a block | Half the bond burned |
-| Absence (no block, no block lock and no checkpoint signature on chain in an epoch) | Recorded at the epoch close | No reward for that epoch; suspended after `liveness_max_missed_epochs` such epochs in a row, never slashed. `ResumeValidator` lifts it one epoch later |
+| Absence (no block, no block lock and no checkpoint signature on chain in an epoch) | Recorded at the epoch close | No reward for that epoch; suspended after `liveness_max_missed_epochs` (20) such epochs in a row, never slashed. `bud validator resume` lifts it one epoch later |
 
-A jailed validator is paid nothing from the reward pool while jailed.
+A jailed validator is paid nothing from the reward pool while jailed. A jail
+ends by itself, at the epoch `jailUntilEpoch` names.
+
+A suspension does not end by itself. A suspended validator (away for about 50
+minutes on the testnet) has no duties and earns nothing, and its stake stays
+whole. Bring its node back to the head of the chain, then ask for the seat:
+
+```
+bud --rpc-url http://127.0.0.1:18545 --signing-chain-id 45261 \
+  validator resume --key-file ./secrets/testnet-validator.key
+```
+
+The seat returns at the epoch the command prints. The transaction is paid from
+the validator's own account. The node says in its log that it is suspended, and
+`BudlumValidatorSuspended` fires on it.
 
 ## 10. Rewards
 

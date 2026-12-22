@@ -1,5 +1,5 @@
-//! `bud validator exit`, `resume`, `send` and `status`: what an operator does
-//! with a seat it already holds.
+//! `bud validator exit`, `resume`, `send`, `status` and `heir-sync`: what an
+//! operator does with a seat it already holds.
 //!
 //! A validator's stake and rewards sit in the account of its own key set, not
 //! in a wallet. `bud validator join` put the stake there; without these an
@@ -8,6 +8,7 @@
 
 use std::path::Path;
 
+use budlum_core::consensus::ldf::lane_tx::LaneTx;
 use budlum_core::core::address::Address;
 use budlum_core::core::transaction::TransactionType;
 use budlum_core::crypto::primitives::ValidatorKeys;
@@ -17,7 +18,8 @@ use serde_json::{json, Value};
 
 use super::door_signer::wait_for_receipt;
 use super::{
-    check_key_file_mode, parse_address, print_rpc_read, rpc_call, send_signed, send_signed_with,
+    check_key_file_mode, parse_address, parse_positive_fee, print_rpc_read, rpc_call, send_signed,
+    send_signed_with,
 };
 
 /// The key set at `path`.
@@ -139,6 +141,100 @@ pub(super) fn send(
 pub(super) fn status(rpc_url: &str, address: &str) -> Result<(), String> {
     let address = parse_address(address)?;
     print_rpc_read(rpc_url, "bud_validatorProfile", json!([address.to_hex()]))
+}
+
+/// What `bud validator heir-sync` is told.
+#[derive(clap::Args)]
+pub(super) struct HeirSyncArgs {
+    /// The key set that signs and pays the fee.
+    #[arg(long, required = true)]
+    key_file: std::path::PathBuf,
+    /// The heir's (Ethereum) JSON-RPC endpoint.
+    #[arg(long, required = true)]
+    eth_rpc: String,
+    /// The `BudlumHeirLog` contract address.
+    #[arg(long, required = true)]
+    ledger: String,
+    /// The heir block whose state root the chain anchored.
+    #[arg(long, required = true)]
+    heir_block: u64,
+    /// The heir block to read the ledger's entries from: the one the
+    /// contract was deployed in, or that of the last replayed entry. Public
+    /// endpoints refuse a log query over the whole chain.
+    #[arg(long, default_value_t = 0)]
+    from_block: u64,
+    /// The chain's ledger cursor: entries already replayed.
+    #[arg(long, default_value_t = 0)]
+    from_count: u64,
+    /// The chain's ledger cursor digest (hex; zero at the start).
+    #[arg(long)]
+    from_acc: Option<String>,
+    /// Fee (base units; defaults to the network base fee).
+    #[arg(long, value_parser = parse_positive_fee)]
+    fee: Option<u64>,
+}
+
+/// `bud validator heir-sync`: relay the heir's ledger to the chain.
+pub(super) fn heir_sync(rpc_url: &str, args: &HeirSyncArgs) -> Result<(), String> {
+    use budlum_core::consensus::ldf::succession::{ACC_SLOT, COUNT_SLOT};
+    let keys = load(&args.key_file)?;
+    let (eth_rpc, ledger) = (args.eth_rpc.as_str(), args.ledger.as_str());
+    let cursor_acc: [u8; 32] = match args.from_acc.as_deref() {
+        None => [0; 32],
+        Some(h) => hex::decode(h.trim_start_matches("0x"))
+            .ok()
+            .and_then(|b| b.try_into().ok())
+            .ok_or("--from-acc is not 32 bytes of hex")?,
+    };
+    let block_tag = format!("0x{:x}", args.heir_block);
+    let block = rpc_call(eth_rpc, "eth_getBlockByNumber", json!([block_tag, false]))?;
+    let root_hex = block
+        .get("stateRoot")
+        .and_then(Value::as_str)
+        .ok_or("the heir block carries no stateRoot")?;
+    let root: [u8; 32] = hex::decode(root_hex.trim_start_matches("0x"))
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .ok_or("the heir stateRoot is not 32 bytes")?;
+    let proof = rpc_call(
+        eth_rpc,
+        "eth_getProof",
+        json!([
+            ledger,
+            [
+                format!("0x{}", hex::encode(COUNT_SLOT)),
+                format!("0x{}", hex::encode(ACC_SLOT))
+            ],
+            block_tag
+        ]),
+    )?;
+    let topic = format!(
+        "0x{}",
+        hex::encode(budlum_core::relayer::heir::entry_topic())
+    );
+    let logs = rpc_call(
+        eth_rpc,
+        "eth_getLogs",
+        json!([{
+            "address": ledger,
+            "fromBlock": format!("0x{:x}", args.from_block),
+            "toBlock": block_tag,
+            "topics": [topic],
+        }]),
+    )?;
+    let logs = logs.as_array().cloned().unwrap_or_default();
+    let sync =
+        budlum_core::relayer::heir::assemble(root, &proof, &logs, args.from_count, cursor_acc)?;
+    let (count, entries) = (sync.count, sync.entries.len());
+    let sent = send_signed(
+        rpc_url,
+        &keys,
+        0,
+        args.fee,
+        TransactionType::Lane(LaneTx::HeirSync(Box::new(sync))),
+    )?;
+    println!("heir sync sent: {sent} ({entries} entries, ledger count {count})");
+    Ok(())
 }
 
 #[cfg(test)]

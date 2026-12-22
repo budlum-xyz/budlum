@@ -9,10 +9,10 @@
 //! development chain alone accepts.
 
 use crate::consensus::global_block::LaneSetRoots;
-use crate::consensus::ldf::certificate::tests::{lanes_with_window, Lanes};
+use crate::consensus::ldf::certificate::tests::{lanes_in_era, lanes_with_window, Lanes};
 use crate::consensus::ldf::certificate::{CheckpointSubject, LaneAttestation};
 use crate::consensus::ldf::heir::{declare_heir, HeirConfig};
-use crate::consensus::ldf::lanes::{CommitteeSeat, WorkLaneState};
+use crate::consensus::ldf::lanes::{CommitteeSeat, WorkLaneState, WorkMember};
 use crate::consensus::ldf::params::LdfParams;
 use crate::consensus::ldf::sig::{Lane, LaneSigner};
 use crate::consensus::ldf::succession::{
@@ -58,15 +58,33 @@ struct World {
 }
 
 fn world() -> World {
+    world_in_era(0)
+}
+
+/// A world whose lane B keys sign the heights from `era_start` on: an LMS test
+/// key has 16 slots, far fewer than these scenarios have heights.
+fn world_in_era(era_start: u64) -> World {
     declare_heir(CHAIN, &heir()).expect("the heir declares");
-    let lanes = lanes_with_window(3, WINDOW);
+    let lanes = lanes_in_era(3, WINDOW, era_start);
     let mut ldf = LdfState::default();
     ldf.rotate_lanes(lanes.a.clone(), lanes.b.clone(), Vec::new());
-    World {
-        lanes,
-        ldf,
-        work: WorkLaneState::default(),
+    let mut work = WorkLaneState::default();
+    for seat in lanes.b.members.values() {
+        work.members.insert(
+            seat.id,
+            WorkMember {
+                bond: 10_000,
+                key: seat.key.clone(),
+                hcle_commitment: [0; 32],
+                last_leaf: None,
+                recent_leaves: Vec::new(),
+                work_credit: 0,
+                joined_epoch: 0,
+                standby: None,
+            },
+        );
     }
+    World { lanes, ldf, work }
 }
 
 /// Open the section at the last full certificate (height 0).
@@ -113,12 +131,19 @@ fn half_a(subject: CheckpointSubject, signers: u8) -> HalfCertificate {
     }
 }
 
-/// A lane B half certificate over `subject`.
-fn half_b(subject: CheckpointSubject, signers: u8) -> HalfCertificate {
+/// A lane B half certificate over `subject`, of the lanes of
+/// [`world_in_era`].
+fn half_b(subject: CheckpointSubject, signers: u8, era_start: u64) -> HalfCertificate {
     let message = subject.message(Lane::B);
     let signatures = (1..=signers)
         .map(|i| {
-            let mut s = LaneSigner::lms(budlum_budl::lms::LmsHeight::H5, [0x40 | i; 32], [i; 16]);
+            let mut s = LaneSigner::lms_in_era(
+                budlum_budl::lms::LmsHeight::H5,
+                [0x40 | i; 32],
+                [i; 16],
+                era_start,
+                None,
+            );
             LaneAttestation {
                 member: [0x80 | i; 32],
                 signature: s.sign(subject.height, &message).unwrap(),
@@ -270,7 +295,7 @@ fn partition_a_side_b_side_only_first_anchor_progresses() {
     let mut w = world();
     open(&mut w);
     // Lane B anchors first: it is the section's anchor lane.
-    let b = half_b(subject(&w, cp(), [0; 32]), 3);
+    let b = half_b(subject(&w, cp(), [0; 32]), 3, 0);
     let out = replay(&mut w, anchor_entries(&b)).unwrap();
     assert!(matches!(out[..], [EntryOutcome::Anchor { .. }]));
     let tip = w.ldf.succession.section.as_ref().unwrap().tip_digest;
@@ -284,12 +309,13 @@ fn partition_a_side_b_side_only_first_anchor_progresses() {
 
 #[test]
 fn symmetric_partition_never_finalizes() {
-    let mut w = world();
+    let height = 600 * cp();
+    let mut w = world_in_era(height);
     open(&mut w);
     // Each side holds part of each lane: no half certificate reaches two
     // thirds, nothing anchors, nothing melts and nothing finalizes.
-    let a = half_a(subject(&w, 600 * cp(), [0; 32]), 1);
-    let b = half_b(subject(&w, 600 * cp(), [0; 32]), 1);
+    let a = half_a(subject(&w, height, [0; 32]), 1);
+    let b = half_b(subject(&w, height, [0; 32]), 1, height);
     let mut entries = anchor_entries(&a);
     entries.extend(anchor_entries(&b));
     let out = replay(&mut w, entries).unwrap();
@@ -463,7 +489,7 @@ fn signed_stake(
     let mut tx = Transaction::new_with_chain_id(
         from,
         Address::zero(),
-        0,
+        5,
         1,
         0,
         vec![],
@@ -484,6 +510,9 @@ fn door_entry_executes_when_cursor_passes() {
     let mut state = crate::core::account::AccountState::new();
     state.add_balance(&from, 1_000_000);
     state.settlement.ldf = w.ldf.clone();
+    state
+        .validate_transaction(&tx)
+        .expect("the door transaction is valid");
     let mut expected = state.clone();
     expected.settlement.ldf.succession.door_queue.clear();
     crate::execution::executor::Executor::apply_transaction_checked(&mut expected, &tx)
@@ -531,7 +560,10 @@ fn captured_lane_cannot_skip_door_entry() {
 
 #[test]
 fn return_needs_sixteen_joint_checkpoints_and_anchor() {
-    let mut w = world();
+    // The dead lane has to be live again at the anchor that returns it: past
+    // its death, one succession and the joint run.
+    let returns_at = death_checkpoints() + 1 + params().return_checkpoints + 1;
+    let mut w = world_in_era(returns_at * cp());
     kill_lane_b(&mut w);
     let p = params();
     let start = w.ldf.succession.section.as_ref().unwrap().tip_height;
@@ -675,7 +707,7 @@ fn client_trust<'a>(
     }
 }
 
-/// IP-13: a client that runs no node takes a succession only with its
+/// A client that runs no node takes a succession only with its
 /// canonical proof: the ledger proof, the anchor among the entries, a two
 /// thirds half certificate that extends its tip.
 #[test]
@@ -751,7 +783,7 @@ fn light_client_accepts_succession_only_with_canonical_proof() {
     assert!(err.contains("does not extend"), "{err}");
 }
 
-/// IP-13: an entry the proof leaves out, or carries out of order, is caught
+/// An entry the proof leaves out, or carries out of order, is caught
 /// by the digest chain, whatever the ledger proof says.
 #[test]
 fn light_client_rejects_skipped_heir_entry() {
@@ -804,7 +836,7 @@ fn light_client_rejects_skipped_heir_entry() {
     assert!(err.contains("behind"), "{err}");
 }
 
-/// IP-13: the RPC reads the grade, each lane's state, one-lane mode, the
+/// The RPC reads the grade, each lane's state, one-lane mode, the
 /// shared family flag and the heir cursor out of the state.
 #[test]
 fn rpc_reports_grade_and_lane_state() {
@@ -852,13 +884,14 @@ fn rpc_reports_grade_and_lane_state() {
     }
 }
 
-/// IP-13: a client that runs no node takes the return only over a full run
+/// A client that runs no node takes the return only over a full run
 /// of `return_checkpoints` joint certificates and the anchor on its last.
 #[test]
 fn light_client_verifies_return_over_joint_run() {
     use crate::light_client::succession::{verify_return, SuccessionProof};
-    let w = world();
     let p = params();
+    // The returning lane is live at the anchor above the joint run.
+    let w = world_in_era((p.return_checkpoints + 1) * cp());
     let heir = heir();
     let dead = std::collections::BTreeSet::new();
     let trust = client_trust(&w, &heir, &dead);

@@ -118,6 +118,16 @@ groups:
         annotations:
           summary: "Only {{ $value }} echo domains attest in the window on {{ $labels.node }}"
 
+      - alert: BudlumValidatorSuspended
+        # A suspended validator has no duties and earns nothing, and stays out
+        # until its operator asks for the seat back.
+        expr: budlum_validator_suspended > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The validator on {{ $labels.node }} is suspended"
+
       - alert: BudlumLaneBLeavesLow
         # A lane B key signs one era of slots. Under a tenth of it left and no
         # later era registered, the member goes silent when it ends.
