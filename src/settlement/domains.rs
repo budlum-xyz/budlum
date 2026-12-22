@@ -447,62 +447,56 @@ pub fn check_ingest_garden_domain_reservation(
 /// The Sentry is otherwise filled at block end
 /// (`AccountState::refresh_consensus_sentry`), but a domain registered by a
 /// transaction can reach a value door in that same block, where the circuit
-/// check would read "no record" as clear. The record seeded here carries the
-/// same family and the same conservative posture the block-end pass gives a
-/// domain nothing has been observed for, so that pass finds it and leaves it.
-/// A full Sentry is left to the block-end pass to report: a capacity limit
-/// never turns into a registration failure.
+/// check would read "no record" as clear. The record comes from the same
+/// reading of the domain the block-end pass takes. A full Sentry is left to
+/// that pass to report: a capacity limit never turns into a registration
+/// failure.
 fn seed_sentry_for_registered_domain(state: &mut AccountState, domain: &ConsensusDomain) {
-    use crate::cross_domain::external::sentry::{
-        ConsensusSentry, DomainQuantumPosture, SentryDomainPolicy, DEFAULT_MAX_RESTAKE_SHARE_PPM,
-    };
-    let key = ConsensusSentry::domain_key_for_id(domain.id);
-    if state.bridge_state.consensus_sentry.domain(&key).is_some() {
+    use crate::cross_domain::external::sentry::SentryDomainPolicy;
+    let sample = state.sentry_sample_of_domain(domain);
+    let sentry = &mut state.bridge_state.consensus_sentry;
+    if sentry.domain(&sample.domain_id).is_some() {
         return;
     }
-    let mut posture = match domain.kind {
-        ConsensusKind::PoW | ConsensusKind::Zk => DomainQuantumPosture::PurePostQuantum,
-        _ => DomainQuantumPosture::ClassicalOnly,
+    if let Err(error) = sentry.register_domain(
+        sample.domain_id,
+        SentryDomainPolicy::standard(&sample.consensus_family, sample.quantum_posture),
+    ) {
+        tracing::error!("domain {} is not watched yet: {error:?}", domain.id);
+    }
+}
+
+/// Carry a governance decision about `domain_id` into the Sentry: its watch
+/// starts again from the tip the registry holds after the decision, and a
+/// circuit frozen by a safety fault opens once the cooldown since that fault
+/// has passed.
+///
+/// Without this a decision fixed the registry and not the circuit. A domain
+/// whose tip was reset looked like a deep reorg to the Sentry in the same
+/// block, and no later vote could open it again. The external record behind a
+/// domain bound to one is watched under a key of its own and follows as well.
+fn carry_decision_into_sentry(state: &mut AccountState, domain_id: DomainId) {
+    let Some(domain) = state.settlement.domains.get(domain_id).cloned() else {
+        return;
     };
-    let mut consensus_family = if domain.finality_adapter.is_empty() {
-        "consensus-domain".to_owned()
-    } else {
-        domain.finality_adapter.clone()
-    };
-    // A domain bound to an external intake record reads its posture from the
-    // backing that record carries, as the block-end pass does.
+    let sample = state.sentry_sample_of_domain(&domain);
+    let mut keys = vec![sample.domain_id];
     if domain.finality_adapter == crate::cross_domain::external::EXTERNAL_DOMAIN_FINALITY_ADAPTER {
-        use crate::cross_domain::external::spec::{AssumptionClass, SecurityBacking};
-        if let Some(reg) = state.settlement.external_intake.registry.domain(
-            &crate::cross_domain::external::DomainKey(domain.config_hash),
-        ) {
-            posture = match &reg.record.last_backing {
-                Some(SecurityBacking::Work { .. }) => DomainQuantumPosture::PurePostQuantum,
-                Some(SecurityBacking::Zk { system, .. })
-                    if system.assumption_class() == AssumptionClass::Hash =>
-                {
-                    DomainQuantumPosture::PurePostQuantum
-                }
-                _ => DomainQuantumPosture::ClassicalOnly,
-            };
-            if !reg.record.descriptor.name.is_empty() {
-                consensus_family = reg.record.descriptor.name.clone();
-            }
+        keys.push(format!("ext:{}", hex::encode(domain.config_hash)));
+    }
+    for key in keys {
+        // A domain the Sentry has not seen yet has no history to correct.
+        if state.bridge_state.consensus_sentry.domain(&key).is_none() {
+            continue;
+        }
+        if let Err(error) = state
+            .bridge_state
+            .consensus_sentry
+            .apply_governance_decision(&key, state.current_block_unix_secs, sample.tip)
+        {
+            tracing::error!("the sentry does not follow the decision on {key}: {error:?}");
         }
     }
-    let _ = state.bridge_state.consensus_sentry.register_domain(
-        key,
-        SentryDomainPolicy {
-            consensus_family,
-            quantum_posture: posture,
-            max_finality_stall_secs: 3_600,
-            min_trusting_window_secs: 600,
-            max_reorg_blocks: 6,
-            max_consecutive_proof_failures: 3,
-            max_restake_share_ppm: DEFAULT_MAX_RESTAKE_SHARE_PPM,
-            recovery_cooldown_secs: 3_600,
-        },
-    );
 }
 
 /// Register a consensus domain in the settlement registry.
@@ -2075,7 +2069,19 @@ pub fn check_domain_unfreeze(
         .domains
         .get(domain_id)
         .ok_or_else(|| format!("domain {domain_id} is not registered"))?;
-    if domain.status != DomainStatus::Frozen {
+    // A safety fault the Sentry saw freezes the circuit and leaves the
+    // registry record alone. The vote is the way back for both.
+    let circuit_frozen = domain.status == DomainStatus::Active
+        && state
+            .bridge_state
+            .consensus_sentry
+            .domain(
+                &crate::cross_domain::external::sentry::ConsensusSentry::domain_key_for_id(
+                    domain_id,
+                ),
+            )
+            .is_some_and(|watched| watched.holds.iter().any(|hold| hold.needs_governance()));
+    if domain.status != DomainStatus::Frozen && !circuit_frozen {
         return Err(format!(
             "domain {domain_id} is not frozen (current status {:?})",
             domain.status
@@ -2113,12 +2119,23 @@ pub fn apply_domain_unfreezes(
             tracing::warn!("UnfreezeGovernance: {reason}");
             continue;
         }
-        match state
+        // A record the vote finds `Active` is here for its frozen circuit.
+        let registry_frozen = state
             .settlement
             .domains
-            .transition_status_checked(domain_id, DomainStatus::Active)
-        {
+            .get(domain_id)
+            .is_some_and(|domain| domain.status == DomainStatus::Frozen);
+        let moved = if registry_frozen {
+            state
+                .settlement
+                .domains
+                .transition_status_checked(domain_id, DomainStatus::Active)
+        } else {
+            Ok(())
+        };
+        match moved {
             Ok(()) => {
+                carry_decision_into_sentry(state, domain_id);
                 state
                     .settlement
                     .relayer_policy
@@ -2285,6 +2302,7 @@ pub fn apply_domain_tip_resets(
         } else {
             state.external_roots.remove(&domain_id);
         }
+        carry_decision_into_sentry(state, domain_id);
         tracing::info!(
             "Governance tip reset: domain={} target_height={} pruned_claims={} pruned_commitments={} justification={}",
             domain_id,

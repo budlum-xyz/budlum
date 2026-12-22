@@ -61,6 +61,31 @@ it, and a block whose rows it cannot rebuild is invalid, not queued. A peer
 answer checked only against the requested key would let the answering peer
 fabricate the row, so no retrieval path accepts a row without its proof.
 
+### The sentry circuit
+
+Every door that moves value for a domain asks the consensus sentry
+(`cross_domain::external::sentry`) first and refuses unless the domain's
+circuit is `Open`. The circuit is the strictest level among the holds that
+stand, and each hold goes with its reason:
+
+| Hold | Level | Goes when |
+|---|---|---|
+| `FINALITY_STALL` (an hour without a higher finalized height) | `HALTED` | the finalized height advances |
+| `SHALLOW_REORG` (the height fell back by at most six blocks) | `HALTED` | the new branch passes the old height |
+| `PROOF_FAILURES` | `HALTED` | the finalized height advances |
+| `REGISTRY_FROZEN` | `HALTED` | the registry thaws the domain |
+| `TRUSTING_WINDOW_LOW`, `TRUSTING_WINDOW_EXPIRED` | `THROTTLED`, `HALTED` | the light client is refreshed |
+| `RESTAKE_OVER_CAP` | `THROTTLED` | the restake share falls to the cap |
+| `QUANTUM_EXPOSURE` (classical cryptography under the alarm at Isolate) | `FROZEN` | the alarm is lowered, or the domain has shown a hash-based scheme |
+| `CONFLICTING_FINALITY`, `DEEP_REORG`, `RESTAKE_AT_CEILING` | `FROZEN` | governance has judged the fault, and an hour has passed since it |
+
+`UnfreezeConsensusDomain` is the vote for the last row: it accepts a domain
+whose registry record is frozen or whose circuit a safety fault froze. The
+sentry watches on from the tip the decision leaves, so a tip reset is not read
+as a reorg, and a new fault after the vote voids it. An alert is written once,
+when a hold begins. `bud_getDomainHealth` names the holds of a domain in
+`circuitHolds`.
+
 ### Mandatory inclusion (in-tree domains)
 
 A hub message for a registered domain enters the delivery queue
