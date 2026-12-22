@@ -1,3 +1,4 @@
+mod block_selection;
 pub mod blockchain;
 pub mod chain_actor;
 pub mod client_proofs;

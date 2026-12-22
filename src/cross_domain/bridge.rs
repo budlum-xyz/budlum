@@ -1916,6 +1916,7 @@ pub fn apply_burn_to_state(
     // could start value toward a door the alarm had already shut by picking
     // the other transaction type.
     crate::cross_domain::bridge_tx::ensure_classical_bridge_not_stopped(state, burn.domain)?;
+    crate::cross_domain::bridge_tx::ensure_burn_event(state, burn)?;
     let transfer = state
         .bridge_state
         .get_transfer(&burn.message_id)

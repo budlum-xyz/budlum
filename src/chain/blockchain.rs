@@ -1,3 +1,4 @@
+use crate::chain::block_selection::Selection;
 use crate::chain::finality::{
     FinalityAggregator, FinalityCert, Precommit, Prevote, ValidatorEntry, ValidatorSetSnapshot,
     BLS_VOTE_SIGNATURE_BYTES, MAX_CHECKPOINT_HASH_LEN,
@@ -167,10 +168,39 @@ pub(crate) const fn is_garden_domain_id(id: DomainId) -> bool {
 /// Gathered domain commitments a node holds for its next block at most.
 const MAX_PENDING_CARRIAGE: usize = 64;
 
+/// How many executions may be refused while one block is put together. Each
+/// costs a copy of the state, and the transaction pays nothing for it.
+const MAX_REFUSALS_PER_BLOCK: usize = 256;
+
+/// How many transactions `bud_txPrecheck` executes between two blocks. Each
+/// run copies the state and pays nothing; past the limit the answer says that
+/// nothing was executed.
+const MAX_DRY_RUNS_PER_BLOCK: u32 = 64;
+
+/// What the next block would say to a transaction.
+#[derive(Debug, PartialEq, Eq)]
+enum DryRun {
+    /// Nothing was executed.
+    Skipped,
+    Taken,
+    Refused(String),
+}
+
+/// What a producer took out of the pool for one block.
+struct SelectedTransactions {
+    transactions: Vec<Transaction>,
+    /// Whether the transactions of the block frame are among them.
+    frame_taken: bool,
+    /// The transactions the state refused, by hash, with the reason.
+    refused: BTreeMap<String, String>,
+}
+
 pub struct Blockchain {
     pub chain: Vec<Block>,
     pub consensus: Arc<dyn ConsensusEngine>,
     pub mempool: Mempool,
+    /// The dry runs since the block at this height ([`MAX_DRY_RUNS_PER_BLOCK`]).
+    dry_runs: (usize, u32),
     pub storage: Option<Storage>,
     pub state: AccountState,
     pub chain_id: u64,
@@ -1561,6 +1591,7 @@ impl Blockchain {
             chain: chain_vec,
             consensus,
             mempool,
+            dry_runs: (0, 0),
             storage,
             state,
             chain_id,
@@ -5620,6 +5651,25 @@ impl Blockchain {
         }
     }
 
+    /// Keep the transactions the block at `height` refused out of the next
+    /// blocks this node builds, longer after each refusal, and drop one that
+    /// is refused again and again. A refused transaction pays no fee, so
+    /// trying each of them in every block would let anyone fill the
+    /// producer's time for free, and one that will never execute holds its
+    /// sender's nonce for an hour.
+    fn hold_back_refused(&mut self, refused: &BTreeMap<String, String>, height: u64) {
+        for (hash, reason) in refused {
+            if self.mempool.hold_back(hash, height) {
+                info!("Transaction {hash} dropped, no block takes it: {reason}");
+                if let Some(ref store) = self.storage {
+                    let _ = store.remove_mempool_tx(hash);
+                }
+            } else {
+                tracing::debug!("Transaction {hash} refused at height {height}: {reason}");
+            }
+        }
+    }
+
     /// Take out of the pool every transaction whose nonce its sender's
     /// account has already passed. The executor takes only the account's
     /// next nonce, so such a transaction can never enter a block. Removing a
@@ -6349,7 +6399,10 @@ impl Blockchain {
         crate::network::proto_conversions::check_wire_form(tx)
     }
 
-    pub fn tx_precheck(&self, tx: &Transaction) -> serde_json::Value {
+    /// Whether the pool would take `tx` and the next block would execute it
+    /// (`bud_txPrecheck`). `executed` says whether it was run: only a
+    /// transaction the pool would take is.
+    pub fn tx_precheck(&mut self, tx: &Transaction) -> serde_json::Value {
         let mut reasons = Vec::new();
 
         if let Err(error) =
@@ -7002,8 +7055,19 @@ impl Blockchain {
             }
         }
 
+        // Only what the pool would take is worth a copy of the state.
+        let verdict = if reasons.is_empty() && self.take_dry_run() {
+            self.execution_refusal(tx)
+        } else {
+            DryRun::Skipped
+        };
+        if let DryRun::Refused(reason) = &verdict {
+            reasons.push(format!("refused: {reason}"));
+        }
+
         serde_json::json!({
             "accepted": reasons.is_empty(),
+            "executed": verdict != DryRun::Skipped,
             "reasons": reasons
         })
     }
@@ -7345,19 +7409,14 @@ impl Blockchain {
         previous_hash: &str,
         frame_transactions: &[Transaction],
         frame_bytes: usize,
-    ) -> (Vec<Transaction>, bool) {
+    ) -> SelectedTransactions {
+        let height = self.chain.len() as u64;
         let pending_txs = self
             .mempool
-            .get_sorted_transactions(crate::consensus::MAX_TRANSACTIONS_PER_BLOCK);
+            .block_candidates(crate::consensus::MAX_TRANSACTIONS_PER_BLOCK, height);
         let aggregation = self.aggregation_params();
         let mut valid_txs = Vec::new();
-        let mut temp_state = self.state.clone();
-        let set_block_context = |s: &mut crate::core::account::AccountState| {
-            s.current_block_height = self.chain.len() as u64;
-            s.current_block_unix_secs = Self::block_timestamp_secs(block_timestamp_ms);
-            s.current_block_entropy = Self::block_context_entropy(previous_hash, &[0u8; 32]);
-        };
-        set_block_context(&mut temp_state);
+        let mut temp_state = self.next_block_state(block_timestamp_ms, previous_hash);
         let mut included = std::collections::HashSet::new();
         // The transactions of the block frame go first: the frame is only
         // worth carrying if every one of them is in the block.
@@ -7369,6 +7428,10 @@ impl Blockchain {
             valid_txs = taken;
             block_bytes = bytes;
         }
+        let mut selection = Selection::new(temp_state, valid_txs);
+        // Why each pending transaction was refused, by its latest attempt.
+        let mut refused: BTreeMap<String, String> = BTreeMap::new();
+        let mut refusals: usize = 0;
         let mut progress = true;
         let mut contract_calls: u64 = 0;
         // The count cap above is not the binding limit: `validate_block_size`
@@ -7394,16 +7457,18 @@ impl Blockchain {
             .saturating_sub(BLOCK_HEADER_JSON_ALLOWANCE)
             .saturating_sub(BLOCK_EVIDENCE_JSON_ALLOWANCE);
 
-        while progress && valid_txs.len() < crate::consensus::MAX_TRANSACTIONS_PER_BLOCK {
+        while progress && selection.len() < crate::consensus::MAX_TRANSACTIONS_PER_BLOCK {
             progress = false;
             for tx in &pending_txs {
-                if valid_txs.len() >= crate::consensus::MAX_TRANSACTIONS_PER_BLOCK {
+                if selection.len() >= crate::consensus::MAX_TRANSACTIONS_PER_BLOCK
+                    || refusals >= MAX_REFUSALS_PER_BLOCK
+                {
                     break;
                 }
                 if included.contains(&tx.hash) {
                     continue;
                 }
-                if temp_state.validate_transaction(tx).is_err() {
+                if selection.state().validate_transaction(tx).is_err() {
                     continue;
                 }
                 if crate::settlement::domains::check_ingest_garden_domain_reservation(tx).is_err() {
@@ -7430,21 +7495,22 @@ impl Blockchain {
                 if block_bytes.saturating_add(tx_bytes) > tx_byte_budget {
                     continue;
                 }
-                // Execute against a disposable candidate. Only a
-                // successful transaction publishes its state to the selection
-                // prefix; every error discards ALL partial writes. Replaying a
-                // prefix after an error is not sufficient: replay itself can
-                // fail and contaminate the next accepted transaction.
-                let mut candidate_state = temp_state.clone();
-                if Executor::apply_transaction_checked(&mut candidate_state, tx).is_ok() {
-                    temp_state = candidate_state;
-                    if is_call {
-                        contract_calls += 1;
+                // Only a transaction that executed leaves a trace in the
+                // selection; a refused one is undone whole.
+                match selection.execute(tx) {
+                    Ok(()) => {
+                        if is_call {
+                            contract_calls += 1;
+                        }
+                        block_bytes += tx_bytes;
+                        refused.remove(&tx.hash);
+                        included.insert(tx.hash.clone());
+                        progress = true;
                     }
-                    block_bytes += tx_bytes;
-                    valid_txs.push(tx.clone());
-                    included.insert(tx.hash.clone());
-                    progress = true;
+                    Err(reason) => {
+                        refusals += 1;
+                        refused.insert(tx.hash.clone(), reason);
+                    }
                 }
             }
         }
@@ -7455,7 +7521,56 @@ impl Blockchain {
             }
         }
 
-        (valid_txs, frame_taken)
+        SelectedTransactions {
+            transactions: selection.into_taken(),
+            frame_taken,
+            refused,
+        }
+    }
+
+    /// The tip's state in the context of the block that comes next: the state
+    /// a pending transaction is executed on before any block holds it.
+    fn next_block_state(&self, timestamp_ms: u128, previous_hash: &str) -> AccountState {
+        let mut state = self.state.clone();
+        state.current_block_height = self.chain.len() as u64;
+        state.current_block_unix_secs = Self::block_timestamp_secs(timestamp_ms);
+        state.current_block_entropy = Self::block_context_entropy(previous_hash, &[0u8; 32]);
+        state
+    }
+
+    /// Whether another dry run fits before the next block.
+    fn take_dry_run(&mut self) -> bool {
+        let height = self.chain.len();
+        if self.dry_runs.0 != height {
+            self.dry_runs = (height, 0);
+        }
+        if self.dry_runs.1 >= MAX_DRY_RUNS_PER_BLOCK {
+            return false;
+        }
+        self.dry_runs.1 = self.dry_runs.1.saturating_add(1);
+        true
+    }
+
+    /// What the next block would say to `tx` behind its sender's pending
+    /// transactions. A transaction the pool admits and the executor refuses
+    /// never enters a block and leaves no receipt, so this is where its sender
+    /// learns the reason.
+    fn execution_refusal(&self, tx: &Transaction) -> DryRun {
+        let Some(tip) = self.chain.last() else {
+            return DryRun::Skipped;
+        };
+        let timestamp = self.planned_block_timestamp(self.chain.len() as u64);
+        let mut state = self.next_block_state(timestamp, &tip.hash);
+        for pending in self.mempool.sender_transactions(&tx.from) {
+            if pending.nonce < tx.nonce
+                && Executor::apply_transaction_checked(&mut state, &pending).is_err()
+            {
+                // The one in front of it is stuck; `tx` cannot be judged.
+                return DryRun::Skipped;
+            }
+        }
+        Executor::apply_transaction_checked(&mut state, tx)
+            .map_or_else(|e| DryRun::Refused(e.to_string()), |()| DryRun::Taken)
     }
 
     fn adjust_base_fee(state: &mut AccountState, tx_count: usize, chain_id: u64) {
@@ -8284,12 +8399,17 @@ impl Blockchain {
         let frame_bytes = pending_frame.as_ref().map_or(0, |(frame, _)| {
             crate::aggregation::chain::frame_block_bytes(frame)
         });
-        let (valid_txs, frame_taken) = self.collect_block_transactions(
+        let SelectedTransactions {
+            transactions: valid_txs,
+            frame_taken,
+            refused,
+        } = self.collect_block_transactions(
             block_timestamp,
             &previous_hash,
             frame_txs,
             frame_bytes,
         );
+        self.hold_back_refused(&refused, index);
         let mut block = Block::new_with_chain_id(index, previous_hash, valid_txs, self.chain_id);
         if let (false, Some((frame, _))) = (frame_taken, pending_frame.as_ref()) {
             // The block goes without the frame. As it is, the frame cannot
@@ -13203,6 +13323,7 @@ impl Clone for Blockchain {
             chain: self.chain.clone(),
             consensus: Arc::clone(&self.consensus),
             mempool: self.mempool.clone(),
+            dry_runs: self.dry_runs,
             storage: self.storage.clone(),
             state: self.state.clone(),
             chain_id: self.chain_id,
@@ -14852,7 +14973,9 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_millis();
-        let (collected, _) = bc.collect_block_transactions(now_ms, &previous_hash, &[], 0);
+        let collected = bc
+            .collect_block_transactions(now_ms, &previous_hash, &[], 0)
+            .transactions;
         assert_eq!(
             collected.len(),
             1,

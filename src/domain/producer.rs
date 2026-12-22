@@ -382,6 +382,11 @@ pub struct QuorumBlockSpec {
     /// The hub messages the block takes in; the echo commits their root.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delivered: Vec<crate::cross_domain::message::MessageId>,
+    /// The messages the domain sends in this block, whose root is
+    /// `event_root`: a co-signer signs them only if they are in its own
+    /// outbox.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sent: Vec<crate::cross_domain::event_tree::DomainEvent>,
 }
 
 /// The echo of a quorum block and how the hub opens it: the header must
@@ -994,7 +999,8 @@ pub(crate) fn offline_registry() -> crate::crypto::scheme::SchemeStatusRegistry 
 
 /// `built` once the adapter of its `PoA`, BFT or `PoS` domain finalizes it: a
 /// payload with too few signatures would cost its carrier a fee and finalize
-/// nothing.
+/// nothing. `admitted` names the authorities of a permissioned `PoA` domain
+/// whose signature counts; `None` counts the registered set as a whole.
 ///
 /// # Errors
 ///
@@ -1002,19 +1008,28 @@ pub(crate) fn offline_registry() -> crate::crypto::scheme::SchemeStatusRegistry 
 pub fn finalized(
     domain: &ConsensusDomain,
     built: VerifiedDomainCommitment,
+    admitted: Option<&std::collections::BTreeSet<crate::core::address::Address>>,
 ) -> Result<VerifiedDomainCommitment, String> {
     use crate::domain::finality_adapter::{
         BftFinalityAdapter, DomainFinalityAdapter, FinalityStatus, PoAFinalityAdapter,
         PoSFinalityAdapter,
     };
-    let adapter: &dyn DomainFinalityAdapter = match domain.kind {
-        ConsensusKind::PoA => &PoAFinalityAdapter::default(),
-        ConsensusKind::PoS => &PoSFinalityAdapter,
-        _ => &BftFinalityAdapter::default(),
-    };
-    let status = adapter
-        .verify_finality_in(&offline_registry(), domain, &built.commitment, &built.proof)
-        .map_err(|e| format!("the signatures do not finalize the block: {}", e.0))?;
+    let (registry, commitment, proof) = (&offline_registry(), &built.commitment, &built.proof);
+    let status = match domain.kind {
+        ConsensusKind::PoA => PoAFinalityAdapter::default().verify_finality_admitted_observed_in(
+            registry,
+            domain,
+            commitment,
+            proof,
+            admitted,
+            &mut crate::crypto::facts::NullObserver,
+        ),
+        ConsensusKind::PoS => {
+            PoSFinalityAdapter.verify_finality_in(registry, domain, commitment, proof)
+        }
+        _ => BftFinalityAdapter::default().verify_finality_in(registry, domain, commitment, proof),
+    }
+    .map_err(|e| format!("the signatures do not finalize the block: {}", e.0))?;
     if status == FinalityStatus::Finalized {
         Ok(built)
     } else {
@@ -1445,6 +1460,7 @@ mod tests {
             hub_echo: None,
             echo_header: None,
             delivered: Vec::new(),
+            sent: Vec::new(),
         }
     }
 

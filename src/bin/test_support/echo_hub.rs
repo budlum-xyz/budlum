@@ -18,6 +18,8 @@ use budlum_core::consensus::universal_finality::FinalityGrade;
 use budlum_core::core::account::AccountState;
 use budlum_core::core::transaction::{Transaction, TransactionType};
 use budlum_core::cross_domain::external::IntakeState;
+use budlum_core::cross_domain::hub_events::EventList;
+use budlum_core::crypto::facts::{domain_quantum_class, QuantumClass};
 use budlum_core::domain::{ConsensusDomain, DomainStatus};
 use budlum_core::light_client::ldf_proof::checkpoint_proof;
 use budlum_core::settlement::domains::{execute_settlement_tx, SettlementTxContext};
@@ -136,6 +138,21 @@ impl EchoHub {
         domain.clone()
     }
 
+    fn class(&self, domain: &ConsensusDomain) -> QuantumClass {
+        let hub = self.0.lock().unwrap();
+        hub.state
+            .settlement
+            .domains
+            .observed(domain.id)
+            .quantum_class()
+            .unwrap_or_else(|| domain_quantum_class(&domain.kind))
+    }
+
+    /// Run `write` on the hub's state.
+    pub fn with_state<T>(&self, write: impl FnOnce(&mut AccountState) -> T) -> T {
+        write(&mut self.0.lock().unwrap().state)
+    }
+
     pub fn grade(&self, checkpoint: u64) -> FinalityGrade {
         let hub = self.0.lock().unwrap();
         hub.state
@@ -212,10 +229,38 @@ impl EchoHub {
             })
             .unwrap();
         module
-            .register_method(
-                "bud_getDomainInfo",
-                |_, hub, _| json!({ "record": serde_json::to_string(&hub.domain()).unwrap() }),
-            )
+            .register_method("bud_getDomainInfo", |_, hub, _| {
+                let domain = hub.domain();
+                let admitted = hub.with_state(|state| state.poa_admission(domain.id));
+                json!({
+                    "record": serde_json::to_string(&domain).unwrap(),
+                    "quantumClass": hub.class(&domain).as_str(),
+                    "admittedAuthorities": admitted,
+                })
+            })
+            .unwrap();
+        module
+            .register_method("bud_getDomainEvents", |params, hub, _| {
+                let (domain, height): (u32, u64) = params.parse()?;
+                let hub = hub.0.lock().unwrap();
+                serde_json::to_value(EventList::read(&hub.state, domain, height)).map_err(refuse)
+            })
+            .unwrap();
+        module
+            .register_method("bud_getDomainCommitment", |params, hub, _| {
+                let (domain, height): (u32, u64) = params.parse()?;
+                let hub = hub.0.lock().unwrap();
+                let held = hub
+                    .state
+                    .settlement
+                    .commitments
+                    .get(domain, height, 0)
+                    .ok_or_else(|| refuse("no accepted commitment"))?;
+                Ok::<_, ErrorObjectOwned>(json!({ "commitment": {
+                    "domainBlockHash": hex::encode(held.domain_block_hash),
+                    "sequence": "0x0",
+                }}))
+            })
             .unwrap();
         module
             .register_method("bud_getPendingDeliveries", |params, hub, _| {

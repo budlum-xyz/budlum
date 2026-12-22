@@ -46,6 +46,17 @@ pub type AccountProofReply = (
     u64,
 );
 
+/// A registered domain as `bud_getDomainInfo` answers it.
+#[derive(Debug, Clone)]
+pub struct DomainView {
+    pub domain: crate::domain::ConsensusDomain,
+    /// How often the domain changed its signer set.
+    pub signer_set_changes: u64,
+    /// The authorities whose signature counts; `None` without admission
+    /// control ([`crate::core::account::AccountState::poa_admission`]).
+    pub admitted: Option<std::collections::BTreeSet<crate::core::address::Address>>,
+}
+
 #[derive(Debug)]
 pub enum ChainCommand {
     GetHeight(oneshot::Sender<u64>),
@@ -276,7 +287,8 @@ pub enum ChainCommand {
     GetContentMirrors([u8; 32], oneshot::Sender<serde_json::Value>),
     /// One atomic bundle.
     GetBundle([u8; 32], oneshot::Sender<serde_json::Value>),
-    /// The accounts a hub address answers for: itself and every bound one.
+    /// The accounts a hub address answers for, itself and every bound one,
+    /// and the number its next binding statement carries.
     GetBoundAccounts(
         crate::core::address::Address,
         oneshot::Sender<serde_json::Value>,
@@ -327,6 +339,12 @@ pub enum ChainCommand {
         crate::domain::types::DomainId,
         oneshot::Sender<serde_json::Value>,
     ),
+    /// The bridge events the hub recorded for one block of a domain.
+    GetDomainEvents(
+        crate::domain::types::DomainId,
+        u64,
+        oneshot::Sender<crate::cross_domain::hub_events::EventList>,
+    ),
     GetGlobalHeader(
         u64,
         oneshot::Sender<Option<crate::consensus::global_block::GlobalBlockHeader>>,
@@ -343,10 +361,7 @@ pub enum ChainCommand {
     GetDomainCommitments(oneshot::Sender<Vec<crate::domain::DomainCommitment>>),
     GetConsensusDomains(oneshot::Sender<Vec<crate::domain::ConsensusDomain>>),
     /// One domain's record and how often it changed its signer set.
-    GetConsensusDomain(
-        crate::domain::DomainId,
-        oneshot::Sender<Option<(crate::domain::ConsensusDomain, u64)>>,
-    ),
+    GetConsensusDomain(crate::domain::DomainId, oneshot::Sender<Option<DomainView>>),
     GetAppBindingApplication(
         [u8; 32],
         oneshot::Sender<Option<crate::settlement::app_binding::AppBindingApp>>,
@@ -1726,8 +1741,9 @@ impl ChainHandle {
             .unwrap_or_else(|_| serde_json::json!({ "error": "actor_dropped" }))
     }
 
-    /// The accounts a hub address answers for: itself and every account
-    /// bound to it, in CAIP-10 and ERC-7930 forms.
+    /// The accounts a hub address answers for, itself and every account
+    /// bound to it in CAIP-10 and ERC-7930 forms, and the number its next
+    /// binding statement carries.
     pub async fn bound_accounts(&self, hub: crate::core::address::Address) -> serde_json::Value {
         let (tx, rx) = oneshot::channel();
         let _ = self.tx.send(ChainCommand::GetBoundAccounts(hub, tx)).await;
@@ -1885,6 +1901,21 @@ impl ChainHandle {
             .unwrap_or_else(|_| serde_json::json!({ "error": "actor_dropped" }))
     }
 
+    /// The bridge events the hub recorded for block `height` of `domain`;
+    /// `None` when the actor is gone.
+    pub async fn get_domain_events(
+        &self,
+        domain: crate::domain::types::DomainId,
+        height: u64,
+    ) -> Option<crate::cross_domain::hub_events::EventList> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::GetDomainEvents(domain, height, tx))
+            .await;
+        rx.await.ok()
+    }
+
     pub async fn get_settlement_info(&self) -> serde_json::Value {
         let (tx, rx) = oneshot::channel();
         let _ = self.tx.send(ChainCommand::GetSettlementInfo(tx)).await;
@@ -1999,7 +2030,7 @@ impl ChainHandle {
     pub async fn get_consensus_domain(
         &self,
         domain_id: crate::domain::DomainId,
-    ) -> Option<(crate::domain::ConsensusDomain, u64)> {
+    ) -> Option<DomainView> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
@@ -3772,7 +3803,7 @@ impl ChainActor {
                 ChainCommand::GetBoundAccounts(hub, tx) => {
                     // A shared borrow: the lookup cannot write the registry.
                     let identity = &self.blockchain.state.identity;
-                    let _ = tx.send(crate::registry::account_binding::accounts_json(
+                    let _ = tx.send(crate::registry::account_binding::bindings_json(
                         identity.account_bindings(),
                         self.blockchain.chain_id,
                         &hub,
@@ -3841,6 +3872,13 @@ impl ChainActor {
                         &self.blockchain.state,
                         self.blockchain.chain_id,
                         domain,
+                    ));
+                }
+                ChainCommand::GetDomainEvents(domain, height, tx) => {
+                    let _ = tx.send(crate::cross_domain::hub_events::EventList::read(
+                        &self.blockchain.state,
+                        domain,
+                        height,
                     ));
                 }
                 ChainCommand::GetSettlementInfo(tx) => {
@@ -3935,12 +3973,13 @@ impl ChainActor {
                     let _ = tx.send(self.blockchain.state.settlement.domains.domains());
                 }
                 ChainCommand::GetConsensusDomain(domain_id, tx) => {
-                    let domains = &self.blockchain.state.settlement.domains;
-                    let _ = tx.send(
-                        domains
-                            .get(domain_id)
-                            .map(|domain| (domain.clone(), domains.signer_set_changes(domain_id))),
-                    );
+                    let state = &self.blockchain.state;
+                    let domains = &state.settlement.domains;
+                    let _ = tx.send(domains.get(domain_id).map(|domain| DomainView {
+                        domain: domain.clone(),
+                        signer_set_changes: domains.signer_set_changes(domain_id),
+                        admitted: state.poa_admission(domain_id),
+                    }));
                 }
                 ChainCommand::GetAppBindingPaymentProof(payment_id, tx) => {
                     let _ = tx.send(self.blockchain.app_binding_payment_proof(&payment_id));

@@ -822,9 +822,7 @@ pub fn verify_commitment_finality_observed(
         ConsensusKind::PoA => {
             let adapter = PoAFinalityAdapter::default();
             ensure_adapter_name(domain, adapter.adapter_name())?;
-            let admitted = state
-                .poa_is_permissioned(domain.id)
-                .then(|| state.poa_live_admitted(domain.id));
+            let admitted = state.poa_admission(domain.id);
             adapter.verify_finality_admitted_observed_in(
                 &state.scheme_registry,
                 domain,

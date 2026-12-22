@@ -412,6 +412,25 @@ impl QuorumKeys {
             .collect()
     }
 
+    /// The account of authority `index`: the Ed25519 half of its key, whose
+    /// public half is the address the domain lists for it. An authority
+    /// applies for its own membership with it (`bud domain poa apply`).
+    ///
+    /// # Errors
+    ///
+    /// An authority the file does not hold, or a malformed seed.
+    pub fn authority_account(
+        &self,
+        index: usize,
+    ) -> Result<crate::crypto::primitives::KeyPair, String> {
+        let [_, ed_seed] = self
+            .authorities
+            .get(index)
+            .ok_or_else(|| format!("no authority {index} in this key file"))?;
+        let seed = zeroize::Zeroizing::new(decode_seed::<32>(ed_seed, "an Ed25519 seed")?);
+        crate::crypto::primitives::KeyPair::from_seed(&seed).map_err(|e| e.to_string())
+    }
+
     /// The BLS key pair of member `index`.
     ///
     /// # Errors
@@ -820,18 +839,27 @@ pub fn bft_members(
 
 /// The `PoA` authorities whose keys the file at `key_file` holds, ready to
 /// sign the block of `spec`. The block's height is reserved for it in the
-/// journal first; the caller holds the journal until it has signed.
+/// journal first; the caller holds the journal until it has signed. With
+/// `admitted`, only those authorities sign: the hub refuses a block that
+/// carries the signature of any other.
 ///
 /// # Errors
 ///
-/// A key file that does not load, or an authority that signed another block
-/// at the height or a later one.
+/// A key file that does not load, no admitted authority in it, or an
+/// authority that signed another block at the height or a later one.
 pub fn poa_signers(
     key_file: &Path,
     spec: &crate::domain::producer::QuorumBlockSpec,
+    admitted: Option<&std::collections::BTreeSet<Address>>,
 ) -> Result<(Vec<AuthorityKeypair>, LaneJournal), String> {
     let mut journal = LaneJournal::open(key_file)?;
-    let signers = QuorumKeys::load(key_file)?.authority_keypairs()?;
+    let mut signers = QuorumKeys::load(key_file)?.authority_keypairs()?;
+    if let Some(admitted) = admitted {
+        signers.retain(|signer| admitted.contains(&Address::from(signer.public_key().ed)));
+        if signers.is_empty() {
+            return Err("the domain admits no authority of the key file".into());
+        }
+    }
     let digest = crate::domain::producer::poa_block_digest(spec);
     for signer in &signers {
         let authority = Address::from(signer.public_key().ed);
@@ -1009,8 +1037,15 @@ mod tests {
             certificate_digest: [2; 32],
         };
         let sign = |domain: &crate::domain::types::ConsensusDomain, at: u128| {
-            let block = quorum_block(domain, &checkpoint, &[], at).expect("builds");
-            poa_signers(&file, &block).map(|(signers, _journal)| signers.len())
+            let block = quorum_block(
+                domain,
+                &checkpoint,
+                &[],
+                &crate::domain::outbox::BlockEvents::default(),
+                at,
+            )
+            .expect("builds");
+            poa_signers(&file, &block, None).map(|(signers, _journal)| signers.len())
         };
         domain.last_committed_height = 6;
         assert_eq!(sign(&domain, 1), Ok(3));

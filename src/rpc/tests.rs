@@ -246,6 +246,9 @@ mod rpc_tests {
             "the issued credential must show up in the subject's record"
         );
         assert_eq!(value["guardians"].as_array().map(Vec::len), Some(1));
+        // What a guardian needs to sign an approval the door accepts.
+        assert_eq!(value["recoveryNonce"], 0);
+        assert_eq!(value["epoch"], 0);
 
         // The lowercase-only rule is the registry's and the RPC inherits it:
         // an uppercased DID is refused, never normalized into a second key.
@@ -259,6 +262,29 @@ mod rpc_tests {
         assert_ne!(upper, crate::registry::did_of(&lettered));
         let err = server.identity_resolve(upper).await.unwrap_err();
         assert_eq!(err.code(), -32602);
+    }
+
+    /// The statement a remote key signs is built from this answer alone: the
+    /// hub account in its canonical form and the number that moves on with
+    /// every binding.
+    #[tokio::test]
+    async fn bud_identity_accounts_answers_what_a_binding_signs_and_refuses_a_bad_address() {
+        let (server, _chain) = setup().await;
+        let hub = Address::from([0xC3; 32]);
+        let value = server
+            .identity_accounts(format!("0x{}", hub.to_hex()))
+            .await
+            .expect("an address without bindings answers");
+        assert_eq!(value["nextNonce"], 0);
+        let account = value["hubAccount"].as_str().expect("the hub account");
+        assert_eq!(value["accounts"][0]["caip10"], account);
+        let parsed = crate::unification::interop::AccountId::parse(account).expect("CAIP-10");
+        assert_eq!(parsed.address_bytes().expect("bytes"), hub.as_bytes());
+        let refused = server
+            .identity_accounts("0x12".to_string())
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), -32602);
     }
 
     #[tokio::test]
@@ -787,6 +813,7 @@ mod rpc_tests {
 
         let info = server.get_domain_info(7).await.expect("the domain");
         assert_eq!(info["signerSetChanges"], "0x0");
+        assert!(info["admittedAuthorities"].is_null(), "no admins");
         let record: crate::domain::ConsensusDomain =
             serde_json::from_str(info["record"].as_str().expect("a record")).expect("reads back");
         assert_eq!(record, domain);
@@ -2023,6 +2050,15 @@ mod rpc_tests {
             .poa_onboarding
             .submit_application(4, applicant, [7u8; 32], 0)
             .unwrap();
+        blockchain
+            .register_consensus_domain(crate::domain::plugin::default_domain(
+                4,
+                crate::domain::ConsensusKind::PoA,
+                45262,
+                "poa-authority-quorum",
+                1,
+            ))
+            .unwrap();
         let ids = blockchain
             .state
             .governance
@@ -2060,6 +2096,10 @@ mod rpc_tests {
         assert_eq!(record["members"][0]["status"], "Pending");
         assert_eq!(record["members"][0]["live"], false);
         assert_eq!(record["audit"].as_array().unwrap().len(), 1);
+        // An application admits nobody: the empty list says no signature
+        // counts, where null would say the registered set counts.
+        let info = server.get_domain_info(4).await.unwrap();
+        assert_eq!(info["admittedAuthorities"], serde_json::json!([]));
         let empty = server.get_poa_onboarding(5).await.unwrap();
         assert!(empty["members"].as_array().unwrap().is_empty());
     }
@@ -5476,6 +5516,19 @@ mod rpc_tests {
                 .get_pending_deliveries(0)
                 .await
                 .expect_err("bud_getPendingDeliveries refuses the reserved domain")
+                .code(),
+            -32602
+        );
+        let events = server
+            .get_domain_events(1, 5)
+            .await
+            .expect("bud_getDomainEvents answers for a domain");
+        assert_eq!(events, serde_json::json!([]));
+        assert_eq!(
+            server
+                .get_domain_events(0, 5)
+                .await
+                .expect_err("bud_getDomainEvents refuses the reserved domain")
                 .code(),
             -32602
         );

@@ -291,6 +291,7 @@
       "x-listener": "public"
     },
     {
+      "description": "Whether the pool would take a signed transaction, with every reason it\nwould not. One the pool would take is also executed on a copy of the\nstate (`executed`, for a bounded number between two blocks): a reason\nthat starts with `refused: ` is the executor's, and the only place it\nis told, because no block ever holds such a transaction.",
       "name": "bud_txPrecheck",
       "paramStructure": "by-position",
       "params": [
@@ -307,7 +308,7 @@
         "name": "result",
         "schema": {}
       },
-      "summary": "bud_txPrecheck",
+      "summary": "Whether the pool would take a signed transaction, with every reason it would not.",
       "x-effect": "read",
       "x-listener": "public"
     },
@@ -777,7 +778,7 @@
       "x-listener": "public"
     },
     {
-      "description": "The LDF trust a client starts from: the lane sets of the latest deep\nlock and its digest, or the genesis sets before the first one. A\nclient confirms it out of band before relying on it.",
+      "description": "The LDF trust a client starts from: the lane sets of the latest deep\nlock and its digest, or the genesis sets before the first one. A\nclient confirms it out of band before relying on it. The answer also\ncarries `lane_family_shared`: whether both lanes sign with one hash\nfamily now, as after a scheme alarm moved one lane to its standbys.",
       "name": "bud_getLdfTrust",
       "paramStructure": "by-position",
       "params": [],
@@ -837,6 +838,36 @@
         "schema": {}
       },
       "summary": "The hub messages waiting for an in-tree domain (mandatory inclusion): each id with the hub height it becomes due at, and the list the domain's next block takes in.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
+      "description": "The bridge events (locks and burns) the hub recorded for one block of\na domain, in the order the block's event root commits them, each with\nthe hub height that recorded it. The domain producer puts them into\nthat block; a relayer proves one of them once the block's commitment\nis on the hub.",
+      "name": "bud_getDomainEvents",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "domain_id",
+          "required": true,
+          "schema": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        {
+          "name": "domain_height",
+          "required": true,
+          "schema": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "The bridge events (locks and burns) the hub recorded for one block of a domain, in the order the block's event root commits them, each with the hub height that recorded it.",
       "x-effect": "read",
       "x-listener": "public"
     },
@@ -5554,7 +5585,7 @@
       "x-listener": "public"
     },
     {
-      "description": "The DID document of a `did:bud:<hex>` subject, as the master registry\nholds it: methods with their revocation state AT THIS READ'S EPOCH,\nthe credential root, guardians, and the recovery threshold.\n\nA malformed DID is a refused call, an absent document is `null`: the\ntwo answers must stay tellable apart or a consent screen cannot render\n\"not registered yet\" differently from \"typo\".",
+      "description": "The DID document of a `did:bud:<hex>` subject, as the master registry\nholds it: methods with their revocation state AT THIS READ'S EPOCH,\nthe credential root, guardians, the recovery threshold, and the epoch\nand recovery number a guardian's approval is signed over.\n\nA malformed DID is a refused call, an absent document is `null`: the\ntwo answers must stay tellable apart or a consent screen cannot render\n\"not registered yet\" differently from \"typo\".",
       "name": "bud_identityResolve",
       "paramStructure": "by-position",
       "params": [
@@ -5570,7 +5601,28 @@
         "name": "result",
         "schema": {}
       },
-      "summary": "The DID document of a `did:bud:<hex>` subject, as the master registry holds it: methods with their revocation state AT THIS READ'S EPOCH, the credential root, guardians, and the recovery threshold.",
+      "summary": "The DID document of a `did:bud:<hex>` subject, as the master registry holds it: methods with their revocation state AT THIS READ'S EPOCH, the credential root, guardians, the recovery threshold, and the epoch and recovery number a guardian's approval is signed over.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
+      "description": "The accounts on other chains bound to a hub address, the hub account\nitself in CAIP-10 form, and the one-time number the next binding\nstatement carries: what a remote key signs to bind its account.",
+      "name": "bud_identityAccounts",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "address",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "The accounts on other chains bound to a hub address, the hub account itself in CAIP-10 form, and the one-time number the next binding statement carries: what a remote key signs to bind its account.",
       "x-effect": "read",
       "x-listener": "public"
     },

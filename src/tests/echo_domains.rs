@@ -79,6 +79,7 @@ fn first_block(domain: &ConsensusDomain) -> QuorumBlockSpec {
         hub_echo: Some(echo()),
         echo_header: Some(header),
         delivered: Vec::new(),
+        sent: Vec::new(),
     }
 }
 

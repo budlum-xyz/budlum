@@ -3,6 +3,7 @@ pub mod finality_adapter;
 pub mod finality_proof_model;
 pub mod follow;
 pub mod fork_choice;
+pub mod outbox;
 pub mod plugin;
 pub mod plugin_registry;
 pub mod pq_canonical;

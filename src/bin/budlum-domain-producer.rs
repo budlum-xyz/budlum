@@ -41,6 +41,8 @@ use std::path::PathBuf;
 
 #[path = "support/domain_follow.rs"]
 mod domain_follow;
+#[path = "support/outbox_dir.rs"]
+mod outbox_dir;
 
 #[cfg(test)]
 #[path = "test_support/domain_clients.rs"]
@@ -256,6 +258,10 @@ enum BlockShare {
 struct PoaJob {
     block: budlum_core::domain::producer::QuorumBlockSpec,
     authorities: Vec<budlum_core::domain::finality_adapter::PoAAuthorityKey>,
+    /// A domain with admins: the authorities the hub admits now
+    /// (`admittedAuthorities` of `bud_getDomainInfo`). Only they sign.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    admitted: Option<std::collections::BTreeSet<Address>>,
 }
 
 /// A DAG commitment job: causal round plus the authority set.
@@ -347,8 +353,11 @@ fn sign_poa(
     job: &PoaJob,
 ) -> Result<Vec<budlum_core::domain::finality_adapter::PoAAuthoritySignature>, String> {
     // The journal keeps the key file locked until the block is signed.
-    let (signers, _journal) =
-        budlum_core::domain::quorum_keys::poa_signers(quorum_key_file(cli)?, &job.block)?;
+    let (signers, _journal) = budlum_core::domain::quorum_keys::poa_signers(
+        quorum_key_file(cli)?,
+        &job.block,
+        job.admitted.as_ref(),
+    )?;
     budlum_core::domain::producer::sign_poa_shares(&job.block, &job.authorities, &signers)
 }
 
@@ -377,7 +386,7 @@ fn build_bft(
         &job.members,
         &shares,
     )?;
-    budlum_core::domain::producer::finalized(&job.block.domain, built)
+    budlum_core::domain::producer::finalized(&job.block.domain, built, None)
 }
 
 /// `--write-share`: the signatures of this machine's keys over the job.
@@ -433,7 +442,7 @@ fn build_poa(
         &job.authorities,
         &signatures,
     )?;
-    budlum_core::domain::producer::finalized(&job.block.domain, built)
+    budlum_core::domain::producer::finalized(&job.block.domain, built, job.admitted.as_ref())
 }
 
 fn build_dag(
@@ -1022,6 +1031,7 @@ mod tests {
             hub_echo: None,
             echo_header: None,
             delivered: Vec::new(),
+            sent: Vec::new(),
         };
 
         let (mut poa, mut bft) = (DomainQuorumRecord::default(), DomainQuorumRecord::default());
@@ -1055,6 +1065,7 @@ mod tests {
             serde_json::to_vec(&PoaJob {
                 block: block(poa_domain),
                 authorities,
+                admitted: None,
             })
             .unwrap(),
         )
@@ -1187,6 +1198,7 @@ mod tests {
                 hub_echo: None,
                 echo_header: None,
                 delivered: Vec::new(),
+                sent: Vec::new(),
             }
         };
 
@@ -1547,6 +1559,7 @@ mod tests {
                         certificate_digest: [9; 32],
                     },
                     &[],
+                    &budlum_core::domain::outbox::BlockEvents::default(),
                     1,
                 )
                 .unwrap();
@@ -1580,6 +1593,224 @@ mod tests {
                 assert_eq!(hub.grade(interval()), FinalityGrade::DualFamily);
                 server.stop().unwrap();
             }
+        }
+
+        /// Two operators hold the same outbox and a third one only carries.
+        /// The first block may not send yet, the second one carries a lock
+        /// the hub recorded for it, and the third sends the message, which
+        /// the hub then takes for its target.
+        #[tokio::test]
+        async fn a_poa_domain_carries_a_lock_and_then_sends_its_message() {
+            use budlum_core::core::address::Address;
+            use budlum_core::cross_domain::event_tree::{DomainEvent, DomainEventKind};
+            use budlum_core::cross_domain::hub_events::EventList;
+            use budlum_core::cross_domain::message::{
+                CrossDomainMessage, CrossDomainMessageParams, MessageKind,
+            };
+            use budlum_core::domain::outbox::OutboxMessage;
+            use budlum_core::settlement::domains::{
+                execute_settlement_tx, DeliverMessage, SettlementTx, SettlementTxContext,
+            };
+
+            let set = quorum(ConsensusKind::PoA);
+            let hub = EchoHub::new(set.domain.clone());
+            let lock = CrossDomainMessage::new(CrossDomainMessageParams {
+                source_domain: 4,
+                target_domain: 1,
+                source_height: 2,
+                event_index: 0,
+                nonce: 0,
+                sender: Address::from([3; 32]),
+                recipient: Address::from([4; 32]),
+                payload_hash: [5; 32],
+                kind: MessageKind::BridgeLock,
+                expiry_height: 900,
+            });
+            hub.with_state(|state| {
+                let target =
+                    default_domain(1, ConsensusKind::PoW, CHAIN, POW_HEADER_CHAIN_ADAPTER, 6);
+                state.settlement.domains.register(target).unwrap();
+                let event = DomainEvent {
+                    domain_id: 4,
+                    domain_height: 2,
+                    event_index: 0,
+                    kind: DomainEventKind::BridgeLocked,
+                    emitter: lock.sender,
+                    message: Some(lock.clone()),
+                    payload_hash: lock.payload_hash,
+                };
+                let relayer = &mut state.settlement.relayer;
+                relayer.enqueue_relay(event, &lock, 1).unwrap();
+            });
+            let message = OutboxMessage {
+                target_domain: 1,
+                sender: Address::from([6; 32]),
+                recipient: Address::from([7; 32]),
+                topic: "statement/v1".into(),
+                payload_hash: [8; 32],
+                nonce: 0,
+                expiry_height: 0,
+            };
+            let outboxes = ["one", "two", "carrier"].map(|name| {
+                let dir = set.dir.path().join(name);
+                std::fs::create_dir(&dir).unwrap();
+                let text = serde_json::to_vec(&message).unwrap();
+                std::fs::write(dir.join("statement.json"), text).unwrap();
+                dir
+            });
+
+            let (url, server) = hub.serve().await;
+            let files = Files::new();
+            let (record, work) = (set.record(), set.work_dir());
+            let run = |more: Vec<&str>, outbox: &Path| {
+                let fixed = [
+                    "--follow",
+                    "4",
+                    "--blocks",
+                    "4",
+                    "--quorum-record",
+                    text(&record),
+                    "--work-dir",
+                    text(&work),
+                    "--outbox",
+                    text(outbox),
+                ];
+                let args: Vec<String> = fixed.into_iter().chain(more).map(str::to_owned).collect();
+                let url = url.clone();
+                async move { follow(&url, &args.iter().map(String::as_str).collect::<Vec<_>>()).await }
+            };
+            let carrier = vec![
+                "--key-file",
+                text(&files.key),
+                "--password-file",
+                text(&files.password),
+            ];
+            let (one, two, carried) = while_the_hub_runs(&hub, async {
+                tokio::join!(
+                    run(vec!["--quorum-keys", text(&set.key_files[0])], &outboxes[0]),
+                    run(vec!["--quorum-keys", text(&set.key_files[1])], &outboxes[1]),
+                    run(carrier, &outboxes[2])
+                )
+            })
+            .await;
+            one.unwrap();
+            two.unwrap();
+            carried.unwrap();
+            assert_eq!(hub.refused(), Vec::<String>::new());
+            assert_eq!(hub.domain().last_committed_height, 4);
+
+            hub.with_state(|state| {
+                let root = |height| {
+                    let held = state.settlement.commitments.get(4, height, 0).unwrap();
+                    held.event_root
+                };
+                EventList::read(state, 4, 2)
+                    .prove(&lock.message_id, &root(2))
+                    .expect("block 2 carries the lock");
+            });
+            let written = outboxes[0].join("sent/statement-3-0.deliver.json");
+            let delivery: DeliverMessage =
+                serde_json::from_slice(&std::fs::read(written).unwrap()).unwrap();
+            assert!(!outboxes[0].join("statement.json").exists());
+            let id = delivery.event.message.as_ref().unwrap().message_id;
+            hub.with_state(|state| {
+                let context = SettlementTxContext {
+                    sender: Address::from([9; 32]),
+                    chain_id: CHAIN,
+                    fee: 0,
+                    bls: budlum_core::cross_domain::external::IntakeState::production_bls,
+                };
+                let deliver = SettlementTx::DeliverMessage(Box::new(delivery));
+                execute_settlement_tx(state, &context, &deliver).unwrap();
+                let waiting =
+                    budlum_core::settlement::delivery::pending_deliveries_json(state, CHAIN, 1);
+                assert!(waiting.to_string().contains(&hex::encode(id)), "{waiting}");
+            });
+            server.stop().unwrap();
+        }
+
+        /// A bank revokes one authority. Its signature would make the hub
+        /// refuse the whole block, so it stays out, and the authorities that
+        /// remain finalize the domain's blocks. While the domain admits
+        /// nobody, nobody signs.
+        #[tokio::test]
+        async fn a_revoked_authority_does_not_stop_its_domain() {
+            use budlum_core::core::address::Address;
+            let set = quorum(ConsensusKind::PoA);
+            let record = DomainQuorumRecord::load(&set.record()).unwrap();
+            let authorities: Vec<Address> = poa_authority_keys(&record.poa_authority_keys)
+                .unwrap()
+                .iter()
+                .map(|key| key.authority)
+                .collect();
+            let held = QuorumKeys::load(&set.key_files[0]).unwrap();
+            let revoked = Address::from(held.authority_keypairs().unwrap()[0].public_key().ed);
+            let admin = Address::from([7; 32]);
+            let hub = EchoHub::new(set.domain.clone());
+            hub.with_state(|state| state.poa_onboarding.add_admin(4, admin));
+            let (url, server) = hub.serve().await;
+            let files = Files::new();
+            let (record, work) = (set.record(), set.work_dir());
+            let run = |more: Vec<&str>| {
+                let fixed = [
+                    "--follow",
+                    "4",
+                    "--blocks",
+                    "2",
+                    "--quorum-record",
+                    text(&record),
+                    "--work-dir",
+                    text(&work),
+                ];
+                let args: Vec<String> = fixed.into_iter().chain(more).map(str::to_owned).collect();
+                let url = url.clone();
+                async move { follow(&url, &args.iter().map(String::as_str).collect::<Vec<_>>()).await }
+            };
+            let two = || vec!["--quorum-keys", text(&set.key_files[1])];
+            // One machine signs and carries: the hub counts one of its two
+            // authorities.
+            let one = || {
+                vec![
+                    "--quorum-keys",
+                    text(&set.key_files[0]),
+                    "--key-file",
+                    text(&files.key),
+                    "--password-file",
+                    text(&files.password),
+                ]
+            };
+            let nobody = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+                tokio::join!(run(one()), run(two()))
+            })
+            .await;
+            assert!(nobody.is_err(), "both go on waiting");
+            assert_eq!(hub.domain().last_committed_height, 0);
+            assert!(!std::fs::read_dir(&work).unwrap().any(|entry| entry
+                .unwrap()
+                .file_name()
+                .into_string()
+                .unwrap()
+                .starts_with("share-")));
+
+            hub.with_state(|state| {
+                let onboarding = &mut state.poa_onboarding;
+                for authority in &authorities {
+                    onboarding
+                        .submit_application(4, *authority, [1; 32], 1)
+                        .unwrap();
+                    onboarding.approve(4, admin, *authority, 1, 1_000).unwrap();
+                }
+                onboarding
+                    .revoke(4, admin, revoked, 1, "left the bank")
+                    .unwrap();
+            });
+            let (one, two) =
+                while_the_hub_runs(&hub, async { tokio::join!(run(one()), run(two())) }).await;
+            one.unwrap();
+            two.unwrap();
+            assert_eq!(hub.refused(), Vec::<String>::new());
+            assert_eq!(hub.domain().last_committed_height, 2);
+            server.stop().unwrap();
         }
 
         /// A signer whose co-signers are away spends no key on a block that

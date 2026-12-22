@@ -420,6 +420,29 @@ fn reserve_handover_leaf(path: &std::path::Path, id: &KeyIdentity<'_>) -> Result
     file.write_replacing(path)
 }
 
+/// Hedging randomness for one ML-DSA-87 signature.
+fn hedge() -> [u8; 32] {
+    use rand::Rng;
+    let mut rnd = [0u8; 32];
+    rand::rng().fill_bytes(&mut rnd);
+    rnd
+}
+
+/// This type is exposed for the `bud identity` commands, which put it into
+/// the transaction they build.
+///
+/// A statement an account signed for somebody else's transaction, in the
+/// parts its door checks (`SubjectConsent`, `GuardianApproval`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedStatement {
+    /// The account that speaks.
+    pub account: Address,
+    /// Its opening keys, empty once the chain holds its policy.
+    pub public_key: Vec<u8>,
+    /// Its `FULL` witness.
+    pub signature: Vec<u8>,
+}
+
 /// The refusal of a second handover from one tree.
 const HANDOVER_SPENT: &str = "this device's handover leaf is spent: wait until the chain hands \
      the device over, or list a fresh device with `bud wallet device add`";
@@ -639,32 +662,9 @@ impl PolicyKey {
             state.handover_signed = true;
             state.device.row.handover_leaf()
         } else {
-            // The last leaf is the device handover's: an ordinary
-            // transaction never spends it.
-            let limit = state.device.row.handover_leaf();
-            let leaf = match &self.key_file {
-                Some(path) => reserve_leaf_of(
-                    path,
-                    &self.identity(state.era_start),
-                    state.next_leaf,
-                    limit,
-                )?,
-                None if state.next_leaf < limit => state.next_leaf,
-                None => return Err(
-                    "this device's hash key is spent: add a fresh device with `bud wallet device add`"
-                        .into(),
-                ),
-            };
-            state.next_leaf = leaf
-                .checked_add(1)
-                .ok_or_else(|| String::from("leaf counter overflow"))?;
-            leaf
+            self.spend_leaf(&mut state)?
         };
-        let mut rnd = [0u8; 32];
-        {
-            use rand::Rng;
-            rand::rng().fill_bytes(&mut rnd);
-        }
+        let rnd = hedge();
         tx.from = self.address;
         // The account's first transaction opens its policy: only the device
         // that opened the account can carry the opening.
@@ -702,6 +702,15 @@ impl PolicyKey {
             return Err("this transaction type is never carried by a session".into());
         }
         let mut state = self.state()?;
+        let leaf = self.spend_leaf(&mut state)?;
+        tx.from = self.address;
+        tx.sign_v10_session(&mut state.signer, leaf, session_id)
+    }
+
+    /// Spend the next leaf of the device's tree: the key file records it
+    /// before anything is signed. The tree's last leaf is the device
+    /// handover's and is never handed out here.
+    fn spend_leaf(&self, state: &mut PolicyKeyState) -> Result<u32, String> {
         let limit = state.device.row.handover_leaf();
         let leaf = match &self.key_file {
             Some(path) => reserve_leaf_of(
@@ -711,13 +720,66 @@ impl PolicyKey {
                 limit,
             )?,
             None if state.next_leaf < limit => state.next_leaf,
-            None => return Err("this device's hash key is spent".into()),
+            None => return Err(
+                "this device's hash key is spent: add a fresh device with `bud wallet device add`"
+                    .into(),
+            ),
         };
         state.next_leaf = leaf
             .checked_add(1)
             .ok_or_else(|| String::from("leaf counter overflow"))?;
-        tx.from = self.address;
-        tx.sign_v10_session(&mut state.signer, leaf, session_id)
+        Ok(leaf)
+    }
+
+    /// Sign `payload` under the context `ctx` as a statement of this account
+    /// that somebody else's transaction carries (a consent, a guardian's
+    /// approval): the counterpart of `AuthPolicyRegistry::verify_statement`.
+    /// `opens` says that the account has no policy on the chain yet; the
+    /// statement then carries the opening keys. The leaf is recorded before
+    /// it signs, as in [`Self::sign`].
+    ///
+    /// # Errors
+    ///
+    /// A device that joined an account which is not open yet, a key file that
+    /// cannot be written, a spent tree, or a component that cannot sign.
+    pub fn sign_statement(
+        &self,
+        ctx: &[u8],
+        chain_id: u64,
+        payload: &[u8],
+        opens: bool,
+    ) -> Result<SignedStatement, String> {
+        if opens && !self.opener {
+            return Err(
+                "this device joined an account that has not sent its first transaction; sign \
+                 the statement with the device that opened the account"
+                    .into(),
+            );
+        }
+        let mut state = self.state()?;
+        let leaf = self.spend_leaf(&mut state)?;
+        let public_key = if opens {
+            state.signer.keys().encode()
+        } else {
+            Vec::new()
+        };
+        let signature = state
+            .signer
+            .sign_full(
+                ctx,
+                chain_id,
+                self.address.as_bytes(),
+                payload,
+                leaf,
+                opens,
+                &hedge(),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(SignedStatement {
+            account: self.address,
+            public_key,
+            signature,
+        })
     }
 
     /// Whether `tx` hands this device over. A handover of this device that
@@ -948,6 +1010,27 @@ impl SigningKey {
         }
         match self {
             Self::Policy(key) => key.sign_in_session(tx, session_id),
+        }
+    }
+
+    /// Sign a statement of this account under `ctx`
+    /// ([`PolicyKey::sign_statement`]).
+    ///
+    /// # Errors
+    ///
+    /// A zero chain id or the policy signer's refusal.
+    pub fn sign_statement(
+        &self,
+        ctx: &[u8],
+        chain_id: u64,
+        payload: &[u8],
+        opens: bool,
+    ) -> Result<SignedStatement, String> {
+        if chain_id == 0 {
+            return Err("refusing to sign a statement for chain_id 0".into());
+        }
+        match self {
+            Self::Policy(key) => key.sign_statement(ctx, chain_id, payload, opens),
         }
     }
 
@@ -1526,6 +1609,57 @@ mod tests {
         let message = WalletError::UnknownWord(24).to_string();
         assert!(message.contains("word 24"), "{message}");
         assert!(!message.contains("zzzz"), "{message}");
+    }
+
+    /// A statement verifies against the account's policy before and after its
+    /// first transaction, spends one recorded leaf each time, and speaks for
+    /// no other payload, chain or context.
+    #[test]
+    fn a_signed_statement_verifies_and_spends_its_leaf() {
+        use crate::account_abstraction::auth_policy::AuthPolicyRegistry;
+        const CHAIN: u64 = 45_262;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("wallet.json");
+        let entropy = [0x5Cu8; 32];
+        let file = KeyFile::seal(&entropy, "password1234", 2).expect("seals");
+        file.replace(&path).expect("writes");
+        let key = SigningKey::from_key_file(&file, &entropy, &path).expect("opens");
+        let schemes = crate::crypto::scheme::SchemeStatusRegistry::genesis();
+        let mut policies = AuthPolicyRegistry::default();
+        let ctx = crate::crypto::ctx::IDENTITY_V2;
+        let verify =
+            |policies: &AuthPolicyRegistry, said: &SignedStatement, chain, payload: &[u8]| {
+                policies.verify_statement(
+                    &schemes,
+                    &said.account,
+                    &said.public_key,
+                    ctx,
+                    chain,
+                    payload,
+                    &said.signature,
+                )
+            };
+
+        let first = key
+            .sign_statement(ctx, CHAIN, b"yes", true)
+            .expect("the opener speaks before its first transaction");
+        assert_eq!(first.account, key.address());
+        assert!(!first.public_key.is_empty());
+        let opened = verify(&policies, &first, CHAIN, b"yes").expect("verifies");
+        assert!(verify(&policies, &first, CHAIN, b"no").is_err());
+        assert!(verify(&policies, &first, CHAIN + 1, b"yes").is_err());
+        assert_eq!(KeyFile::read(&path).expect("reads").next_leaf, 1);
+
+        policies
+            .commit_tx(&first.account, &opened)
+            .expect("the policy opens");
+        let second = key
+            .sign_statement(ctx, CHAIN, b"yes", false)
+            .expect("an open account speaks with its witness alone");
+        assert!(second.public_key.is_empty());
+        verify(&policies, &second, CHAIN, b"yes").expect("verifies against the policy in state");
+        assert_eq!(KeyFile::read(&path).expect("reads").next_leaf, 2);
+        assert!(key.sign_statement(ctx, 0, b"yes", false).is_err());
     }
 
     /// Eight threads, each with its own handle on the lock file (as eight

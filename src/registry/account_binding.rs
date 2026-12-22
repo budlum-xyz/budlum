@@ -21,8 +21,10 @@
 //! messages drive it, so the asset never leaves its chain.
 //!
 //! WIRING: `IdentityTx::BindAccount` and `IdentityTx::UnbindAccount` run
-//! through `execute_identity_tx_in`, and `bud_bnsResolveFull` lists a name's
-//! bound accounts through [`accounts_json`].
+//! through `execute_identity_tx_in`, `bud_bnsResolveFull` lists a name's
+//! bound accounts through [`accounts_json`], and `bud_identityAccounts` answers
+//! an address's bindings with the number its next statement carries through
+//! [`bindings_json`].
 
 use std::collections::BTreeMap;
 
@@ -303,6 +305,22 @@ impl AccountBindings {
         }
         acc
     }
+}
+
+/// The bindings of `hub` as a wallet reads them before it binds another
+/// account: the hub account and the number the next statement carries, so the
+/// remote key signs exactly what the door checks ([`binding_statement`]).
+#[must_use]
+pub fn bindings_json(
+    bindings: &AccountBindings,
+    chain_id: u64,
+    hub: &Address,
+) -> serde_json::Value {
+    serde_json::json!({
+        "hubAccount": AccountId::hub(chain_id, hub).to_string(),
+        "nextNonce": bindings.nonce_of(hub),
+        "accounts": accounts_json(bindings, chain_id, hub),
+    })
 }
 
 /// The accounts `hub` answers for: the hub account itself, then each bound

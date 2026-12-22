@@ -80,6 +80,11 @@ pub trait BudlumApi {
     #[method(name = "bud_estimateGas")]
     async fn estimate_gas(&self, tx: Transaction) -> Result<String, ErrorObjectOwned>;
 
+    /// Whether the pool would take a signed transaction, with every reason it
+    /// would not. One the pool would take is also executed on a copy of the
+    /// state (`executed`, for a bounded number between two blocks): a reason
+    /// that starts with `refused: ` is the executor's, and the only place it
+    /// is told, because no block ever holds such a transaction.
     #[method(name = "bud_txPrecheck")]
     async fn tx_precheck(&self, tx: Transaction) -> Result<serde_json::Value, ErrorObjectOwned>;
 
@@ -275,6 +280,18 @@ pub trait BudlumApi {
     async fn get_pending_deliveries(
         &self,
         domain_id: u32,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// The bridge events (locks and burns) the hub recorded for one block of
+    /// a domain, in the order the block's event root commits them, each with
+    /// the hub height that recorded it. The domain producer puts them into
+    /// that block; a relayer proves one of them once the block's commitment
+    /// is on the hub.
+    #[method(name = "bud_getDomainEvents")]
+    async fn get_domain_events(
+        &self,
+        domain_id: u32,
+        domain_height: u64,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
     #[method(name = "bud_getConsensusDomains")]
@@ -1811,13 +1828,23 @@ pub trait BudlumApi {
 
     /// The DID document of a `did:bud:<hex>` subject, as the master registry
     /// holds it: methods with their revocation state AT THIS READ'S EPOCH,
-    /// the credential root, guardians, and the recovery threshold.
+    /// the credential root, guardians, the recovery threshold, and the epoch
+    /// and recovery number a guardian's approval is signed over.
     ///
     /// A malformed DID is a refused call, an absent document is `null`: the
     /// two answers must stay tellable apart or a consent screen cannot render
     /// "not registered yet" differently from "typo".
     #[method(name = "bud_identityResolve")]
     async fn identity_resolve(&self, did: String) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// The accounts on other chains bound to a hub address, the hub account
+    /// itself in CAIP-10 form, and the one-time number the next binding
+    /// statement carries: what a remote key signs to bind its account.
+    #[method(name = "bud_identityAccounts")]
+    async fn identity_accounts(
+        &self,
+        address: String,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
     /// One credential commitment by id, with the registry's own validity
     /// verdict at the current epoch. The commitment is what the chain holds;

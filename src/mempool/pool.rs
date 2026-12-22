@@ -177,7 +177,16 @@ struct PendingTx {
     charged: usize,
     /// The duty batch this entry is, when it is one.
     duty: Option<DutyBatch>,
+    /// How many blocks built here refused to execute it.
+    refusals: u32,
+    /// The first block height it is offered to again after a refusal.
+    offered_from: u64,
 }
+
+/// How often a block built here refuses to execute a transaction before the
+/// pool gives it up. The wait doubles after each refusal, so the last one is
+/// 127 blocks after the first.
+const MAX_REFUSALS: u32 = 8;
 
 /// How long a pending transaction may wait before block selection puts it
 /// ahead of the fee order: four slots.
@@ -758,6 +767,8 @@ impl Mempool {
                 added_at: now_ms,
                 charged: incoming,
                 duty,
+                refusals: 0,
+                offered_from: 0,
             },
         );
 
@@ -919,10 +930,38 @@ impl Mempool {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis());
-        self.sorted_transactions_at(limit, now_ms)
+        self.sorted_transactions_at(limit, now_ms, u64::MAX)
     }
 
-    fn sorted_transactions_at(&self, limit: usize, now_ms: u128) -> Vec<Transaction> {
+    /// As [`Self::get_sorted_transactions`], for the block at `height`: what a
+    /// block built here refused to execute is left out until its wait is over
+    /// ([`Self::hold_back`]), so it takes neither a fee-order place nor the
+    /// overdue reserve from the others.
+    #[must_use]
+    pub fn block_candidates(&self, limit: usize, height: u64) -> Vec<Transaction> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        self.sorted_transactions_at(limit, now_ms, height)
+    }
+
+    /// Note that the block at `height` refused to execute a transaction. It is
+    /// offered again after 1, 2, 4... blocks, and dropped at refusal number
+    /// `MAX_REFUSALS`. Returns whether it was dropped.
+    pub fn hold_back(&mut self, hash: &str, height: u64) -> bool {
+        let Some(pending) = self.transactions.get_mut(hash) else {
+            return false;
+        };
+        let wait = 1u64.checked_shl(pending.refusals).unwrap_or(u64::MAX);
+        pending.refusals = pending.refusals.saturating_add(1);
+        pending.offered_from = height.saturating_add(wait);
+        if pending.refusals < MAX_REFUSALS {
+            return false;
+        }
+        self.remove_transaction(hash).is_some()
+    }
+
+    fn sorted_transactions_at(&self, limit: usize, now_ms: u128, height: u64) -> Vec<Transaction> {
         let mut result = Vec::with_capacity(limit);
         let mut taken = std::collections::HashSet::new();
         let duty_cap = self.config.duty_block_bytes;
@@ -942,7 +981,8 @@ impl Mempool {
             .transactions
             .values()
             .filter(|pending| {
-                now_ms.saturating_sub(pending.added_at) >= u128::from(OVERDUE_INCLUSION_MS)
+                pending.offered_from <= height
+                    && now_ms.saturating_sub(pending.added_at) >= u128::from(OVERDUE_INCLUSION_MS)
             })
             .collect();
         overdue.sort_by(|a, b| {
@@ -974,7 +1014,11 @@ impl Mempool {
                 if taken.contains(hash.as_str()) {
                     continue;
                 }
-                let Some(pending) = self.transactions.get(hash) else {
+                let Some(pending) = self
+                    .transactions
+                    .get(hash)
+                    .filter(|pending| pending.offered_from <= height)
+                else {
                     continue;
                 };
                 if !admit(pending, &mut duty_bytes) {
@@ -1480,11 +1524,11 @@ mod tests {
             }
         }
         // Fresh: the fee order leaves the low bid out of a four-slot block.
-        let fresh = pool.sorted_transactions_at(4, start);
+        let fresh = pool.sorted_transactions_at(4, start, 1);
         assert!(fresh.iter().all(|tx| tx.hash != starved.hash));
         // Overdue: it goes first.
         let late = start + u128::from(OVERDUE_INCLUSION_MS);
-        let overdue = pool.sorted_transactions_at(4, late);
+        let overdue = pool.sorted_transactions_at(4, late, 1);
         assert_eq!(
             overdue.first().map(|tx| tx.hash.as_str()),
             Some(starved.hash.as_str())
@@ -1495,7 +1539,7 @@ mod tests {
         for pending in pool.transactions.values_mut() {
             pending.added_at = start;
         }
-        let all = pool.sorted_transactions_at(8, late);
+        let all = pool.sorted_transactions_at(8, late, 1);
         let unique: std::collections::HashSet<_> = all.iter().map(|tx| &tx.hash).collect();
         assert_eq!(unique.len(), all.len());
         assert_eq!(all.len(), 8);
@@ -1504,6 +1548,39 @@ mod tests {
             all[reserve..].iter().all(|tx| tx.fee == 1_000),
             "past the reserve the block is in fee order"
         );
+    }
+
+    /// A transaction no block can execute waits longer after each refusal,
+    /// gives its place to the others meanwhile, and leaves the pool in the
+    /// end, which frees its sender's nonce.
+    #[test]
+    fn a_refused_transaction_waits_longer_each_time_and_leaves_in_the_end() {
+        let mut pool = Mempool::new(MempoolConfig::default());
+        let refused = create_test_tx_from_seed(1, 0, 90);
+        let other = create_test_tx_from_seed(2, 0, 10);
+        pool.add_transaction(refused.clone()).unwrap();
+        pool.add_transaction(other.clone()).unwrap();
+        let offered = |pool: &Mempool, height| -> Vec<String> {
+            pool.block_candidates(8, height)
+                .into_iter()
+                .map(|tx| tx.hash)
+                .collect()
+        };
+
+        let mut height = 100;
+        for refusal in 1..=MAX_REFUSALS {
+            assert_eq!(offered(&pool, height), [&*refused.hash, &*other.hash]);
+            let dropped = pool.hold_back(&refused.hash, height);
+            assert_eq!(dropped, refusal == MAX_REFUSALS);
+            let wait = 1 << (refusal - 1);
+            assert_eq!(offered(&pool, height + wait - 1), [&*other.hash]);
+            height += wait;
+        }
+        assert_eq!(offered(&pool, height), [&*other.hash]);
+        assert!(pool.get(&refused.hash).is_none());
+        assert!(!pool.hold_back(&refused.hash, height));
+        pool.add_transaction(create_test_tx_from_seed(1, 0, 20))
+            .expect("the sender's nonce is free again");
     }
 
     /// A bundle refused at its last member leaves the pool exactly as it was.
