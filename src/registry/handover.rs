@@ -348,56 +348,6 @@ impl HandoverCoordinator {
             };
         }
     }
-
-    /// True once a full epoch has elapsed inside disaster recovery mode so the
-    /// next epoch's committee can be derived from available-chain presence.
-    /// Convenience: exposed for epoch boundary committee builder.
-    #[must_use]
-    pub const fn can_recompute_recovery_committee(&self, next_epoch: u64) -> bool {
-        match self.recovery_mode {
-            RecoveryMode::Normal => false,
-            RecoveryMode::Recovery {
-                entered_at_epoch, ..
-            } => next_epoch.saturating_sub(entered_at_epoch) >= 1,
-        }
-    }
-
-    /// Derive the recovery committee eligible Full validators from available-chain
-    /// [`PresenceTracker`] records once one full recovery epoch has passed.
-    /// Convenience: exposed for disaster recovery committee election.
-    #[must_use]
-    pub fn compute_recovery_committee(
-        &self,
-        next_epoch: u64,
-        candidates: &[Address],
-        presence: &PresenceTracker,
-        recent_horizon_epochs: u64,
-    ) -> Option<Vec<Address>> {
-        if !self.can_recompute_recovery_committee(next_epoch) {
-            return None;
-        }
-        let mut seen = BTreeSet::new();
-        let eligible: Vec<Address> = candidates
-            .iter()
-            .copied()
-            .filter(|addr| {
-                *addr != Address::zero()
-                    && seen.insert(*addr)
-                    && presence.state_of(addr).is_some_and(|st| {
-                        st.class == PresenceClass::Full
-                            && !st.suspended
-                            && !st.slashed_double_sign
-                            && next_epoch.saturating_sub(st.last_seen_epoch)
-                                <= recent_horizon_epochs
-                    })
-            })
-            .collect();
-        if eligible.is_empty() {
-            None
-        } else {
-            Some(eligible)
-        }
-    }
 }
 
 /// Summary metrics emitted by [`ChurnSimulator::run_blocks`].
@@ -590,18 +540,6 @@ impl ChurnSimulator {
                 RecoveryMode::Recovery { .. }
             ) {
                 entered_recovery_mode = true;
-                let mut pool = self.full_validators.clone();
-                pool.extend(self.standby_full.iter().copied());
-                pool.sort();
-                pool.dedup();
-                if let Some(recovered) = self.coordinator.compute_recovery_committee(
-                    epoch.saturating_add(1),
-                    &pool,
-                    &self.presence,
-                    2,
-                ) {
-                    self.full_validators = recovered;
-                }
             }
 
             let gap = h.saturating_sub(self.coordinator.finalized_height);
@@ -801,15 +739,20 @@ mod tests {
         sim.coordinator.sync_metrics(&metrics);
         assert_eq!(metrics.finality_stalled.get(), 1);
 
-        // Run 25 more blocks (> 1 full recovery epoch): available-chain presence derives
-        // the 5 surviving Full validators as the recovery committee and finality resumes!
+        // No committee is derived from the available chain's presence: the
+        // stall holds until the offline seats return (one-lane mode, not a
+        // presence committee, answers a silent lane).
+        let still = sim.run_blocks(25);
+        assert_eq!(still.checkpoints_finalized, 0);
+        assert_eq!(sim.coordinator.budlum_finality_stalled(), 1);
+        sim.set_online(&offline);
         let recovered = sim.run_blocks(25);
         assert!(recovered.checkpoints_finalized > 0);
         assert_eq!(sim.coordinator.budlum_finality_stalled(), 0);
     }
 
     #[test]
-    fn handover_rejects_slashed_duplicate_and_zero_validators_in_recovery_committee() {
+    fn handover_flags_slashed_validator_shares_for_durability_handover() {
         let mut presence = PresenceTracker::new(3, 10);
         let v1 = Address::from([0x11; 32]);
         let v2 = Address::from([0x22; 32]);
@@ -833,23 +776,6 @@ mod tests {
         let presence: PresenceTracker = serde_json::from_value(raw).unwrap();
         assert!(presence.state_of(&v2).unwrap().slashed_double_sign);
         assert!(!presence.state_of(&v2).unwrap().suspended);
-
-        let mut coord = HandoverCoordinator::new();
-        coord.observe_block_at_interval(40, 0, None, 5);
-        assert!(matches!(coord.recovery_mode, RecoveryMode::Recovery { .. }));
-
-        let poisoned_candidates = [Address::zero(), v1, v1, v1, v2];
-        assert_eq!(
-            coord.compute_recovery_committee(1, &poisoned_candidates, &presence, 2),
-            Some(vec![v1]),
-            "recovery committee must deduplicate and exclude slashed and zero-address candidates"
-        );
-        assert!(
-            coord
-                .compute_recovery_committee(1, &[Address::zero(), v2], &presence, 2)
-                .is_none(),
-            "recovery committee must return None when only slashed or zero candidates exist"
-        );
 
         let shares = [Share {
             validator: [0x22; 32],

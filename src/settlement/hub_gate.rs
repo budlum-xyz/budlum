@@ -37,6 +37,21 @@ pub fn is_final(state: &AccountState, height: u64) -> bool {
 #[must_use]
 pub fn grade_at(state: &AccountState, height: u64) -> FinalityGrade {
     let settlement = &state.settlement;
+    let succession = &settlement.ldf.succession;
+    // A height only a succession certificate made final carries the
+    // succession grade, below dual, until a full certificate covers it.
+    if height
+        > settlement
+            .ldf
+            .checkpoint_hashes
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(0)
+        && succession.successions.iter().any(|s| s.height >= height)
+    {
+        return FinalityGrade::Succession;
+    }
     settlement
         .ldf
         .checkpoint_hashes
@@ -72,6 +87,7 @@ pub fn context(state: &AccountState, recorded_height: u64) -> GateContext {
         dual_lane_vote: false,
         both_lane_attesters: false,
         epochs_since_final: 0,
+        one_lane: state.settlement.ldf.succession.one_lane_mode(),
     }
 }
 

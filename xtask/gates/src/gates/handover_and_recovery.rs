@@ -30,7 +30,6 @@ pub fn run(root: &Path) -> Result<String, String> {
         "pub fn handover_unacked_share",
         "pub fn handover_repair_duty",
         "pub fn flush_pending_presence_aggregates",
-        "pub fn compute_recovery_committee",
         "finality_stalled",
     ] {
         if !handover_prod.contains(token) && !handover_src.contains(token) {
@@ -85,7 +84,6 @@ pub fn record_checkpoint_participation() {}
 pub fn handover_unacked_share() {}
 pub fn handover_repair_duty() {}
 pub fn flush_pending_presence_aggregates() {}
-pub fn compute_recovery_committee() {}
 pub fn sync_finality_stalled() {}
 ";
     let valid_metrics = r#"pub const M: &str = "budlum_finality_stalled";"#;

@@ -278,9 +278,8 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
         roles: u64,
     ) -> Result<Self, BudlError> {
         crate::params::ensure_valid_params::<P>()?;
-        let public =
-            BudlPublicKey::from_parts_in_era(param, [0u8; 32], window, P::NAME, era_start)
-                .with_roles(roles);
+        let public = BudlPublicKey::from_parts_in_era(param, [0u8; 32], window, P::NAME, era_start)
+            .with_roles(roles);
         let map = public.leaf_map();
         let base = map.position_base();
         let era_end = base
@@ -750,11 +749,7 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
             // and their links are gone, so nothing can sign them again.
             self.per_epoch_counts.insert(leaf, P::Q_MAX);
             self.highest_epoch_minted = Some(leaf);
-            let next = self
-                .public
-                .leaf_map()
-                .position_of(leaf)
-                .saturating_add(1);
+            let next = self.public.leaf_map().position_of(leaf).saturating_add(1);
             if next > self.chain.position() {
                 self.chain.advance_to::<H>(next)?;
             }
@@ -968,12 +963,7 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
 pub fn message_digest<H: BudlHash>(tweak: &Tweak, randomizer: &[u8; 16], msg: &[u8]) -> [u8; 32] {
     H::digest32(
         domains::MESSAGE_BIND_V2,
-        &[
-            &tweak.param,
-            &tweak.position.to_le_bytes(),
-            randomizer,
-            msg,
-        ],
+        &[&tweak.param, &tweak.position.to_le_bytes(), randomizer, msg],
     )
 }
 
@@ -1524,9 +1514,7 @@ mod sign_tests {
         let mut bent = row.clone();
         bent[3][0] ^= 1;
         assert!(BudlSigner::<P, H>::from_leaf_row([5u8; 32], &public, bent, None).is_err());
-        assert!(
-            BudlSigner::<P, H>::from_leaf_row([6u8; 32], &public, row.clone(), None).is_err()
-        );
+        assert!(BudlSigner::<P, H>::from_leaf_row([6u8; 32], &public, row.clone(), None).is_err());
         let last = u32::try_from(row.len() - 1).unwrap_or_else(|e| panic!("{e}"));
         assert!(BudlSigner::<P, H>::from_leaf_row([5u8; 32], &public, row, Some(last)).is_err());
     }
@@ -1535,8 +1523,8 @@ mod sign_tests {
     fn a_row_derived_in_parts_is_the_row_of_the_whole_tree() {
         type S = BudlSigner<P, H>;
         let window = EpochWindow(1);
-        let mut whole = S::lane_key_in_window([5u8; 32], window, 3, Some(4))
-            .unwrap_or_else(|e| panic!("{e}"));
+        let mut whole =
+            S::lane_key_in_window([5u8; 32], window, 3, Some(4)).unwrap_or_else(|e| panic!("{e}"));
         let leaves = u32::try_from(whole.leaf_row().len()).unwrap_or_else(|e| panic!("{e}"));
         let mut row = Vec::new();
         for range in [0..1, 1..7, 7..leaves] {
@@ -1728,8 +1716,12 @@ mod sign_tests {
             verify_in_slot_range::<H, P>(&public, 1, 101, 105, b"checkpoint", &attest),
             Ok(103)
         );
-        assert!(verify_in_slot_range::<H, P>(&public, 1, 104, 105, b"checkpoint", &attest).is_err());
-        assert!(verify_in_slot_range::<H, P>(&public, 0, 101, 105, b"checkpoint", &attest).is_err());
+        assert!(
+            verify_in_slot_range::<H, P>(&public, 1, 104, 105, b"checkpoint", &attest).is_err()
+        );
+        assert!(
+            verify_in_slot_range::<H, P>(&public, 0, 101, 105, b"checkpoint", &attest).is_err()
+        );
         // A second message on a spent leaf is refused by the signer.
         assert!(matches!(
             signer.sign_role(103, 0, b"other block"),
@@ -1782,7 +1774,8 @@ mod sign_tests {
         let sig = signer
             .sign_at_height(8, b"w16")
             .unwrap_or_else(|e| panic!("{e}"));
-        verify_at_height::<H, P>(signer.public(), 8, b"w16", &sig).unwrap_or_else(|e| panic!("{e}"));
+        verify_at_height::<H, P>(signer.public(), 8, b"w16", &sig)
+            .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(sig.to_bytes().len(), 4 + 16 + 67 * 32 + 4 * 32);
     }
 
@@ -1791,13 +1784,17 @@ mod sign_tests {
         use crate::params::{ParamsTestFastL3W8, ParamsTestFastW8};
         let mut w8 = BudlSigner::<ParamsTestFastW8, H>::fresh_device([3u8; 32], EpochWindow(1))
             .unwrap_or_else(|e| panic!("{e}"));
-        let sig = w8.sign_at_height(5, b"w8").unwrap_or_else(|e| panic!("{e}"));
+        let sig = w8
+            .sign_at_height(5, b"w8")
+            .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(sig.to_bytes().len(), 4 + 16 + 34 * 32 + 4 * 32);
         verify_at_height::<H, ParamsTestFastW8>(w8.public(), 5, b"w8", &sig)
             .unwrap_or_else(|e| panic!("{e}"));
         let mut l3 = BudlSigner::<ParamsTestFastL3W8, H>::fresh_device([4u8; 32], EpochWindow(1))
             .unwrap_or_else(|e| panic!("{e}"));
-        let sig3 = l3.sign_at_height(2, b"d3").unwrap_or_else(|e| panic!("{e}"));
+        let sig3 = l3
+            .sign_at_height(2, b"d3")
+            .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(sig3.to_bytes().len(), 4 + 16 + 26 * 24 + 4 * 24);
         verify_at_height::<H, ParamsTestFastL3W8>(l3.public(), 2, b"d3", &sig3)
             .unwrap_or_else(|e| panic!("{e}"));
@@ -1891,13 +1888,12 @@ mod tests {
             BudlSigner::<ParamsTestFast, H>::resume([7u8; 32], window, [(2, 1), (2, 0)]),
             Err(BudlError::Malformed(_))
         ));
-        let zero_pk =
-            BudlPublicKey::<ParamsTestFast>::from_parts(
-                [0u8; 16],
-                [0u8; 32],
-                window,
-                ParamsTestFast::NAME,
-            );
+        let zero_pk = BudlPublicKey::<ParamsTestFast>::from_parts(
+            [0u8; 16],
+            [0u8; 32],
+            window,
+            ParamsTestFast::NAME,
+        );
         assert!(matches!(
             verify_at_height::<H, ParamsTestFast>(&zero_pk, 0, b"m", &signed_fast()),
             Err(BudlError::Malformed(_))

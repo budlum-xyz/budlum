@@ -75,8 +75,10 @@ impl FinalityFamily {
     }
 }
 
-/// How many independent confirmations a final checkpoint has.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+/// How many independent confirmations a final checkpoint has. The order is
+/// [`Self::rank`]: `succession` < `dual` < `dual_family` < `triple` <
+/// `triple_family`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum FinalityGrade {
     /// LDF: both local lanes.
     Dual,
@@ -86,9 +88,38 @@ pub enum FinalityGrade {
     Triple,
     /// Three families.
     TripleFamily,
+    /// One-lane mode: the surviving lane's half certificate and the heir's
+    /// canonical anchor of it, while the other lane is dead (scheme
+    /// `LDF_SUCCESSION_SEAL`). Below `dual`. Appended last so the encoding
+    /// of the older grades stays as it was.
+    Succession,
+}
+
+impl PartialOrd for FinalityGrade {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for FinalityGrade {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.rank().cmp(&other.rank())
+    }
 }
 
 impl FinalityGrade {
+    /// The grade's strength: `succession` is the weakest.
+    #[must_use]
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Succession => 0,
+            Self::Dual => 1,
+            Self::DualFamily => 2,
+            Self::Triple => 3,
+            Self::TripleFamily => 4,
+        }
+    }
+
     /// The grade as the RPC reports it: `dual`, `dual_family`, `triple`,
     /// `triple_family`.
     #[must_use]
@@ -98,6 +129,7 @@ impl FinalityGrade {
             Self::DualFamily => "dual_family",
             Self::Triple => "triple",
             Self::TripleFamily => "triple_family",
+            Self::Succession => "succession",
         }
     }
 }
@@ -319,6 +351,8 @@ pub struct GateContext {
     pub both_lane_attesters: bool,
     /// Epochs since finality.
     pub epochs_since_final: u64,
+    /// Whether the chain is in one-lane mode (a lane is dead).
+    pub one_lane: bool,
 }
 
 impl GateContext {
@@ -333,6 +367,7 @@ impl GateContext {
             dual_lane_vote: false,
             both_lane_attesters: false,
             epochs_since_final: 0,
+            one_lane: false,
         }
     }
 }
@@ -358,6 +393,8 @@ pub enum GateRefusal {
         /// Epochs left.
         left: u64,
     },
+    /// The action waits for the return to two lanes.
+    OneLaneMode,
 }
 
 impl std::fmt::Display for GateRefusal {
@@ -370,6 +407,7 @@ impl std::fmt::Display for GateRefusal {
                 write!(f, "finality grade {have:?} is below {need:?}")
             }
             Self::Delayed { left } => write!(f, "{left} more epoch(s) to wait after finality"),
+            Self::OneLaneMode => write!(f, "the action waits for the return to two lanes"),
         }
     }
 }
@@ -410,6 +448,21 @@ impl GatedAction {
         }
     }
 
+    /// Whether the action waits for the return to two lanes while one lane
+    /// is dead: bridge exits, governance, domain registry changes, lane set
+    /// changes by vote and deep locks.
+    #[must_use]
+    pub const fn waits_for_return(self) -> bool {
+        matches!(
+            self,
+            Self::BridgeRelease { .. }
+                | Self::GovernanceParam
+                | Self::GovernanceTakedown
+                | Self::DomainRegistry
+                | Self::DeepLock
+        )
+    }
+
     /// Whether the action may take effect now.
     ///
     /// When no echo domain is live, an action that asks for `DualFamily`
@@ -420,6 +473,11 @@ impl GatedAction {
     /// [`GateRefusal`] naming the first unmet requirement.
     pub const fn admits(self, ctx: &GateContext) -> Result<(), GateRefusal> {
         let req = self.requirement();
+        // In one-lane mode value leaves only after the return, governance
+        // is deferred and no deep lock is taken (directive section 10).
+        if ctx.one_lane && self.waits_for_return() {
+            return Err(GateRefusal::OneLaneMode);
+        }
         if req.ldf && !ctx.ldf_final {
             return Err(GateRefusal::NotFinal);
         }
@@ -430,7 +488,7 @@ impl GatedAction {
             return Err(GateRefusal::NoBothLaneAttesters);
         }
         if let Some(need) = req.min_grade {
-            if ctx.echo_live && (ctx.grade as u8) < (need as u8) {
+            if ctx.echo_live && ctx.grade.rank() < need.rank() {
                 return Err(GateRefusal::GradeTooLow {
                     need,
                     have: ctx.grade,
@@ -582,6 +640,7 @@ mod tests {
             dual_lane_vote: false,
             both_lane_attesters: false,
             epochs_since_final: 0,
+            one_lane: false,
         };
         assert_eq!(
             GatedAction::BridgeMint.admits(&ctx),

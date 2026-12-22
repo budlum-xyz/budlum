@@ -4396,7 +4396,7 @@ impl Blockchain {
             block_hash: decode(&block.hash)?,
             lock_hash: ldf.last_lock_hash(),
             state_root: decode(&block.state_root)?,
-            prev_certificate: ldf.last_certificate,
+            prev_certificate: ldf.chain_prev(),
             lane_set_roots: ldf.lane_set_roots(),
             policy_id: crate::consensus::ldf::params::LdfParams::for_chain(chain_id)
                 .finality_policy_id,
@@ -4540,7 +4540,7 @@ impl Blockchain {
         let Some(cert) = round.certificate_leaked(
             &ldf.lane_a,
             &ldf.committee,
-            ldf.leak_missed(self.chain_id),
+            ldf.leak_view(self.chain_id),
             &params,
         ) else {
             return Ok(None);
@@ -5902,7 +5902,7 @@ impl Blockchain {
         candidates.into_iter().find_map(|cert| {
             let height = cert.subject.height;
             let next_of_the_chain = cert.subject.chain_id == self.chain_id
-                && cert.subject.prev_certificate == ldf.last_certificate
+                && cert.subject.prev_certificate == ldf.chain_prev()
                 && !ldf.certificates.contains_key(&height)
                 && self
                     .chain

@@ -124,7 +124,12 @@ impl LdfRound {
     /// The certificate once both lanes reached two thirds, `None` before.
     #[must_use]
     pub fn certificate(&self, lane_a: &LaneSet, committee: &LaneSet) -> Option<LdfCertificate> {
-        self.certificate_leaked(lane_a, committee, 0, &super::params::LdfParams::testnet())
+        self.certificate_leaked(
+            lane_a,
+            committee,
+            super::leak::LeakView::none(),
+            &super::params::LdfParams::testnet(),
+        )
     }
 
     /// [`Self::certificate`] with the leak in force after `missed`
@@ -135,18 +140,24 @@ impl LdfRound {
         &self,
         lane_a: &LaneSet,
         committee: &LaneSet,
-        missed: u64,
+        leak: super::leak::LeakView,
         params: &super::params::LdfParams,
     ) -> Option<LdfCertificate> {
-        let reached = |set: &LaneSet, signed: &BTreeMap<[u8; 32], Vec<u8>>| {
+        let reached = |set: &LaneSet, signed: &BTreeMap<[u8; 32], Vec<u8>>, missed: u64| {
             let signers: std::collections::BTreeSet<[u8; 32]> = signed.keys().copied().collect();
             let melted = super::leak::apply_leak(set, &signers, missed, params);
             melted.reaches_two_thirds(melted.weight_of(signers.iter()))
         };
         // Finality needs both lanes: a certificate is assembled only when
         // each lane reached its quorum on its own.
-        let lane_a_quorum = !lane_a.is_empty() && reached(lane_a, &self.lane_a);
-        let lane_b_quorum = !committee.is_empty() && reached(committee, &self.lane_b);
+        let lane_a_quorum = !lane_a.is_empty()
+            && reached(lane_a, &self.lane_a, leak.missed_for(super::sig::Lane::A));
+        let lane_b_quorum = !committee.is_empty()
+            && reached(
+                committee,
+                &self.lane_b,
+                leak.missed_for(super::sig::Lane::B),
+            );
         let leg = |quorum: bool| {
             if quorum {
                 crate::core::constitution::guard::Leg::Healthy

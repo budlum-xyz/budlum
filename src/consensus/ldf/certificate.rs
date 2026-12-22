@@ -369,11 +369,11 @@ impl LdfCertificate {
         Ok(())
     }
 
-    /// Verify the certificate with the leak in force. After `missed`
+    /// Verify the certificate with the leak in force. After `leak.missed`
     /// checkpoints without a certificate, beyond the leak start, the weight
-    /// of each lane's live members that did not sign this certificate melts
-    /// ([`super::leak::apply_leak`]) and two thirds is measured against what
-    /// remains of the lane. The subject still names the unmelted sets: the
+    /// of the leaking lane's live members that did not sign this
+    /// certificate melts ([`super::leak::apply_leak`], [`super::leak::LeakView`])
+    /// and two thirds is measured against what remains of the lane. The subject still names the unmelted sets: the
     /// leak lowers the bar, it does not change who the lanes are. At or
     /// below the leak start this is [`Self::verify_live`].
     ///
@@ -385,16 +385,20 @@ impl LdfCertificate {
         lane_a: &LaneSet,
         committee: &LaneSet,
         policy_id: u32,
-        missed: u64,
+        leak: super::leak::LeakView,
         params: &super::params::LdfParams,
         dead: &BTreeSet<u16>,
     ) -> Result<VerifiedCertificate, CertificateError> {
-        if missed <= params.leak_start_checkpoints {
+        if leak.missed <= params.leak_start_checkpoints {
             return self.verify_live(lane_a, committee, policy_id, dead);
         }
         self.check_sets(lane_a, committee, policy_id)?;
-        let leaked = |set: &LaneSet, signers: &BTreeSet<[u8; 32]>| {
-            let melted = super::leak::apply_leak(set, signers, missed, params);
+        let leaked_a = |set: &LaneSet, signers: &BTreeSet<[u8; 32]>| {
+            let melted = super::leak::apply_leak(set, signers, leak.missed_for(Lane::A), params);
+            melted.reaches_two_thirds(melted.weight_of(signers.iter()))
+        };
+        let leaked_b = |set: &LaneSet, signers: &BTreeSet<[u8; 32]>| {
+            let melted = super::leak::apply_leak(set, signers, leak.missed_for(Lane::B), params);
             melted.reaches_two_thirds(melted.weight_of(signers.iter()))
         };
         let h = self.subject.height;
@@ -406,7 +410,7 @@ impl LdfCertificate {
             h,
             &self.subject.message(Lane::A),
             &self.lane_a,
-            &leaked,
+            &leaked_a,
         )?;
         let lms_leaves = verify_lane_with(
             Lane::B,
@@ -414,7 +418,7 @@ impl LdfCertificate {
             h,
             &self.subject.message(Lane::B),
             &self.lane_b,
-            &leaked,
+            &leaked_b,
         )?;
         // The floor counts the melted set: a member melted to zero is not
         // live, so a leak that has run its course leaves a lone signer with
@@ -427,7 +431,7 @@ impl LdfCertificate {
             let present: BTreeSet<[u8; 32]> = attestations.iter().map(|a| a.member).collect();
             check_floor(
                 lane,
-                &super::leak::apply_leak(live, &present, missed, params),
+                &super::leak::apply_leak(live, &present, leak.missed_for(lane), params),
                 floor,
             )?;
         }
@@ -648,21 +652,35 @@ pub(crate) mod tests {
                 &l.a,
                 &l.b,
                 P,
-                p.leak_start_checkpoints,
+                crate::consensus::ldf::leak::LeakView::both(p.leak_start_checkpoints),
                 &p,
                 &BTreeSet::new()
             )
             .is_err());
         let melted = p.leak_start_checkpoints + p.leak_span_checkpoints;
         let v = c
-            .verify_leaked(&l.a, &l.b, P, melted, &p, &BTreeSet::new())
+            .verify_leaked(
+                &l.a,
+                &l.b,
+                P,
+                crate::consensus::ldf::leak::LeakView::both(melted),
+                &p,
+                &BTreeSet::new(),
+            )
             .unwrap();
         assert_eq!(v.digest, c.digest());
         // A forged signature still fails under the leak.
         let mut forged = c.clone();
         forged.lane_b[0].signature[12] ^= 1;
         assert!(forged
-            .verify_leaked(&l.a, &l.b, P, melted, &p, &BTreeSet::new())
+            .verify_leaked(
+                &l.a,
+                &l.b,
+                P,
+                crate::consensus::ldf::leak::LeakView::both(melted),
+                &p,
+                &BTreeSet::new()
+            )
             .is_err());
     }
 
@@ -797,7 +815,14 @@ pub(crate) mod tests {
         let s = testnet_subject(&l, 5);
         let cert = certify(&mut l, s, 1, 1);
         assert_eq!(
-            cert.verify_leaked(&l.a, &l.b, policy, missed, &params, &BTreeSet::new()),
+            cert.verify_leaked(
+                &l.a,
+                &l.b,
+                policy,
+                crate::consensus::ldf::leak::LeakView::both(missed),
+                &params,
+                &BTreeSet::new()
+            ),
             Err(CertificateError::TooFewLive {
                 lane: Lane::A,
                 live: 1,
@@ -809,14 +834,28 @@ pub(crate) mod tests {
         let mut dev = lanes(8);
         let s = subject(&dev, 5, 1);
         assert!(certify(&mut dev, s, 1, 1)
-            .verify_leaked(&dev.a, &dev.b, policy, missed, &params, &BTreeSet::new())
+            .verify_leaked(
+                &dev.a,
+                &dev.b,
+                policy,
+                crate::consensus::ldf::leak::LeakView::both(missed),
+                &params,
+                &BTreeSet::new()
+            )
             .is_ok());
         // Eight signers of a melted lane are counted.
         let mut l = lanes(8);
         let s = testnet_subject(&l, 5);
         let cert = certify(&mut l, s, 8, 8);
         assert!(cert
-            .verify_leaked(&l.a, &l.b, policy, missed, &params, &BTreeSet::new())
+            .verify_leaked(
+                &l.a,
+                &l.b,
+                policy,
+                crate::consensus::ldf::leak::LeakView::both(missed),
+                &params,
+                &BTreeSet::new()
+            )
             .is_ok());
     }
 

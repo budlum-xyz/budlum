@@ -31,6 +31,15 @@ pub enum Lane {
 }
 
 impl Lane {
+    /// The other lane.
+    #[must_use]
+    pub const fn other(self) -> Self {
+        match self {
+            Self::A => Self::B,
+            Self::B => Self::A,
+        }
+    }
+
     /// The byte that separates the lanes in every signed message.
     #[must_use]
     pub const fn tag(self) -> u8 {

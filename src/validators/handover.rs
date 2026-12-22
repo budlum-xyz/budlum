@@ -12,18 +12,18 @@
 //! If finality stays stalled for `FINALITY_STALL_BLOCKS` (8 checkpoint
 //! intervals = 40 blocks on testnet), `RecoveryTracker` marks the node as
 //! stalled and `budlum_finality_stalled` reads 1. That is all recovery mode
-//! does on a running node. No production path derives a recovery committee:
-//! [`RecoveryTracker::derive_recovery_committee`] has no caller outside the
-//! tests, and finality keeps waiting for two thirds of both LDF lanes, however
-//! long the stall lasts.
+//! does on a running node: finality keeps waiting for two thirds of both
+//! LDF lanes.
 //!
-//! The derivation it models, a next-epoch committee drawn from the presence
-//! records of the available chain after `RECOVERY_COMMITTEE_WAIT_EPOCHS` in
-//! recovery, would carry a residual partition risk (`R-03`): a partition longer
-//! than one epoch in which both sides keep producing blocks lets each side
-//! derive its own committee, and conflicting checkpoints could finalize. That
-//! contradicts the rule that only both lanes finalize, so the derivation stays
-//! unwired; wiring it is a protocol decision, not a refactor.
+//! The recovery committee drawn from the presence records of the available
+//! chain is gone (signature directive, section 10): each side of a long
+//! partition could derive its own committee and finalize conflicting
+//! checkpoints (`R-03`). A lane that stays silent is handled by one-lane mode
+//! instead ([`crate::consensus::ldf::succession`]): the heir's canonical
+//! anchors witness the silence, the silent lane melts and dies only over a
+//! witnessed period, and finality continues on the surviving lane and the
+//! heir. Only the first anchor lane of a section progresses, so a partition
+//! never finalizes on both sides.
 //!
 //! WIRING: `Blockchain` owns `RecoveryTracker`, which feeds the stall reading.
 //! The proposers price rounds with `affordable_leader_round` directly;
@@ -82,10 +82,6 @@ pub const FINALITY_STALL_CHECKPOINTS: u64 = 8;
 /// node enters disaster recovery mode (`8 * 5 = 40` blocks).
 pub const FINALITY_STALL_BLOCKS: u64 =
     FINALITY_STALL_CHECKPOINTS * TESTNET_CHECKPOINT_INTERVAL_BLOCKS;
-
-/// Full epochs spent in disaster recovery mode before deriving a recovery
-/// committee from the available chain's presence records.
-pub const RECOVERY_COMMITTEE_WAIT_EPOCHS: u64 = 1;
 
 /// Every protocol duty governed by Instant Duty Handover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -460,10 +456,8 @@ pub const fn is_finality_stalled(head_height: u64, finalized_height: u64) -> boo
 
 /// Node-level disaster recovery tracker.
 ///
-/// Tracks when finality stalls (`lag >= 40` blocks), drives the
-/// `budlum_finality_stalled` Prometheus gauge (`0` or `1`), and enables
-/// available-chain recovery committee derivation after 1 full epoch in recovery
-/// mode (`R-03`).
+/// Tracks when finality stalls (`lag >= 40` blocks) and drives the
+/// `budlum_finality_stalled` Prometheus gauge (`0` or `1`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RecoveryTracker {
     stalled: bool,
@@ -554,52 +548,6 @@ impl RecoveryTracker {
         match (self.entered_height, self.entered_epoch) {
             (Some(h), Some(e)) => Some((h, e)),
             _ => None,
-        }
-    }
-
-    /// Convenience: whether at least [`RECOVERY_COMMITTEE_WAIT_EPOCHS`] (1 epoch)
-    /// has elapsed in recovery mode so the next epoch's committee may be derived
-    /// from available-chain presence records.
-    #[must_use]
-    pub const fn recovery_committee_ready(&self, current_epoch: u64) -> bool {
-        match (self.stalled, self.entered_epoch) {
-            (true, Some(entered)) => {
-                current_epoch.saturating_sub(entered) >= RECOVERY_COMMITTEE_WAIT_EPOCHS
-            }
-            _ => false,
-        }
-    }
-
-    /// Convenience: derive the recovery committee from available-chain presence
-    /// records `(address, class, present_on_available_chain)` once at least 1
-    /// epoch has elapsed in recovery mode.
-    ///
-    /// Preserves the invariant that Mobile and `MobileOpportunistic` validators are
-    /// never admitted to the recovery committee. See module docs for residual
-    /// partition risk `R-03`.
-    #[must_use]
-    pub fn derive_recovery_committee(
-        &self,
-        current_epoch: u64,
-        max_seats: usize,
-        available_presence: &[(Address, ValidatorClass, bool)],
-    ) -> Option<Vec<Address>> {
-        if !self.recovery_committee_ready(current_epoch) || max_seats == 0 {
-            return None;
-        }
-        let mut committee = Vec::new();
-        for (addr, class, present) in available_presence {
-            if *present && *class == ValidatorClass::Full && !committee.contains(addr) {
-                committee.push(*addr);
-                if committee.len() >= max_seats {
-                    break;
-                }
-            }
-        }
-        if committee.is_empty() {
-            None
-        } else {
-            Some(committee)
         }
     }
 

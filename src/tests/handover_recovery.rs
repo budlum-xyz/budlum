@@ -247,18 +247,12 @@ fn finality_stall_enters_recovery_mode() {
     assert_eq!(metrics.finality_stalled.get(), 1);
     assert!(bc.recovery_tracker.entered_at().is_some());
 
-    // Verify 1-epoch wait and Full-only committee derivation in RecoveryTracker.
+    // Recovery mode is a reading: no committee is derived from presence,
+    // however long the stall lasts.
     let mut tracker = RecoveryTracker::new();
     assert!(tracker.observe_block(40, 2, 0));
-    assert!(!tracker.recovery_committee_ready(2));
-    assert!(tracker.recovery_committee_ready(3));
-    let presence = [
-        ([1u8; 32], ValidatorClass::Full, true),
-        ([2u8; 32], ValidatorClass::Mobile, true),
-        ([3u8; 32], ValidatorClass::Full, false),
-    ];
-    let recovered = tracker.derive_recovery_committee(3, 10, &presence).unwrap();
-    assert_eq!(recovered, vec![[1u8; 32]]);
+    assert!(tracker.observe_block(400, 9, 0));
+    assert_eq!(tracker.entered_at(), Some((40, 2)));
 }
 
 #[test]
@@ -281,10 +275,7 @@ fn recovery_threshold_uses_the_running_checkpoint_interval() {
 #[test]
 fn recovery_committee_and_round_helper_have_no_production_caller() {
     use super::wall_clock_locks::{production_sources, without_test_modules};
-    for name in [
-        "derive_recovery_committee(",
-        "proposer_round_for_timestamps(",
-    ] {
+    for name in ["proposer_round_for_timestamps("] {
         let definition = format!("fn {name}");
         let callers: Vec<String> = production_sources()
             .into_iter()
@@ -304,6 +295,7 @@ fn recovery_committee_and_round_helper_have_no_production_caller() {
         );
     }
     let module = include_str!("../validators/handover.rs");
-    assert!(module.contains("No production path derives a recovery committee"));
+    assert!(module.contains("The recovery committee drawn from the presence records"));
+    assert!(!module.contains("fn derive_recovery_committee"));
     assert!(!module.contains("`PoS` calls"));
 }

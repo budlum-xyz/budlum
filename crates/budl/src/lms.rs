@@ -894,10 +894,17 @@ mod tests {
             out
         };
         let top_signer = LmsSigner::new_with(LmotsType::W4, LmsHeight::H10, take32(0), take16(32));
-        assert_eq!(top_signer.public(), &top2, "appendix A key derivation, top level");
-        let mut second =
-            LmsSigner::new_with(LmotsType::W8, LmsHeight::H5, take32(48), take16(80));
-        assert_eq!(second.public(), &pub1, "appendix A key derivation, second level");
+        assert_eq!(
+            top_signer.public(),
+            &top2,
+            "appendix A key derivation, top level"
+        );
+        let mut second = LmsSigner::new_with(LmotsType::W8, LmsHeight::H5, take32(48), take16(80));
+        assert_eq!(
+            second.public(),
+            &pub1,
+            "appendix A key derivation, second level"
+        );
         // Our own W8 signature at the published leaf verifies under the
         // published key.
         let ours = second
@@ -949,9 +956,13 @@ mod tests {
     fn lms_leaf_follows_the_slot_rule() {
         let mut s = LmsSigner::new_with(LmotsType::W8, LmsHeight::H5, [3u8; 32], [4u8; 16]);
         let pk = *s.public();
-        let attest = s.sign_leaf(7, 2, b"checkpoint").unwrap_or_else(|e| panic!("{e:?}"));
+        let attest = s
+            .sign_leaf(7, 2, b"checkpoint")
+            .unwrap_or_else(|e| panic!("{e:?}"));
         assert_eq!(s.next_leaf(), 6, "role 0 of slot 3 is still open");
-        let seal = s.sign_leaf(6, 2, b"block").unwrap_or_else(|e| panic!("{e:?}"));
+        let seal = s
+            .sign_leaf(6, 2, b"block")
+            .unwrap_or_else(|e| panic!("{e:?}"));
         assert_eq!(s.next_leaf(), 8);
         assert_eq!(verify(&pk, b"checkpoint", &attest), Ok(7));
         assert_eq!(verify(&pk, b"block", &seal), Ok(6));

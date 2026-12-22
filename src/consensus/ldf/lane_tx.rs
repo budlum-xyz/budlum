@@ -84,6 +84,10 @@ pub enum LaneTx {
     /// member (lane B). A member registers a new one within the first epoch
     /// after a switch.
     SetStandby { key: LaneKey },
+    /// The next entries of the heir's ledger, proved against the heir's
+    /// anchored state root (directive section 10). Anyone may relay it;
+    /// it pays the ordinary lane fee and carries no amount.
+    HeirSync(Box<super::succession::HeirSync>),
 }
 
 /// A slashable offence of a work-lane member.
@@ -183,6 +187,8 @@ pub enum LaneTxError {
     WorkKey(&'static str),
     /// The standby key was refused.
     Standby(&'static str),
+    /// The heir sync was refused.
+    Heir(super::succession::SuccessionError),
 }
 
 impl std::fmt::Display for LaneTxError {
@@ -544,6 +550,17 @@ pub fn apply(
                     standby: next_standby.clone(),
                 },
             );
+            Ok(())
+        }
+        LaneTx::HeirSync(sync) => {
+            let heir_root = super::heir::heir_for_chain(ctx.chain_id)
+                .and_then(|heir| heir.heir_order.first().copied())
+                .and_then(|domain| state.external_roots.get(&domain).copied());
+            let settlement = &mut state.settlement;
+            settlement
+                .ldf
+                .apply_heir_sync(sync, ctx.chain_id, heir_root, &mut settlement.work_lane)
+                .map_err(LaneTxError::Heir)?;
             Ok(())
         }
         LaneTx::SetStandby { key } => {
