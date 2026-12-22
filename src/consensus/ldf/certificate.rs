@@ -240,6 +240,30 @@ impl LdfCertificate {
         ])
     }
 
+    /// This certificate with the signers of `other` it lacks, both lanes in
+    /// member order, for two verified certificates of one subject. Signers
+    /// are taken while the two lanes together stay within `limit`.
+    #[must_use]
+    pub fn merged(&self, other: &Self, limit: usize) -> Self {
+        let mut room = limit.saturating_sub(self.lane_a.len() + self.lane_b.len());
+        let mut union = |ours: &[LaneAttestation], theirs: &[LaneAttestation]| {
+            let mut all: std::collections::BTreeMap<[u8; 32], LaneAttestation> =
+                ours.iter().map(|a| (a.member, a.clone())).collect();
+            for a in theirs {
+                if room > 0 && !all.contains_key(&a.member) {
+                    all.insert(a.member, a.clone());
+                    room -= 1;
+                }
+            }
+            all.into_values().collect::<Vec<_>>()
+        };
+        Self {
+            subject: self.subject.clone(),
+            lane_a: union(&self.lane_a, &other.lane_a),
+            lane_b: union(&self.lane_b, &other.lane_b),
+        }
+    }
+
     /// Verify the certificate against lane A and the work-lane committee.
     ///
     /// # Errors

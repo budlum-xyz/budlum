@@ -1299,6 +1299,43 @@ fn resume_validator_is_suspension_only_and_activates_one_epoch_later() {
     );
 }
 
+/// `Stake` with `RegisterConsensusKeys`, and a genesis entry without a peer
+/// key, seat a validator that has no directory record. Its suspension used to
+/// be final: `Resume` asked for the record and `Register` refuses a seated
+/// owner.
+#[test]
+fn a_seat_without_a_directory_record_can_resume() {
+    let f = fixture(0x71, DEFAULT_CHAIN_ID);
+    let mut state = funded(&f.owner, 10_000);
+    let register = ValidatorTx::Register(Box::new(registration(&f, ValidatorClass::Full, 0x71)));
+    apply(
+        &mut state,
+        &tx(f.owner, 1_000, 0, DEFAULT_CHAIN_ID, register),
+    )
+    .unwrap();
+    state.validator_directory.remove(&f.owner);
+
+    let mut params = *state.registry.params();
+    params.liveness_max_missed_epochs = 1;
+    state
+        .liveness
+        .record_epoch(1, &[f.owner], |_| false, &params);
+    state.validators.get_mut(&f.owner).unwrap().active = false;
+    state.epoch_index = 1;
+
+    let resume = |who: Address, nonce| tx(who, 0, nonce, DEFAULT_CHAIN_ID, ValidatorTx::Resume);
+    let stranger = Address::from([0x72; 32]);
+    state.add_balance(&stranger, 100);
+    assert_eq!(
+        apply(&mut state, &resume(stranger, 0)).unwrap_err(),
+        "validator_not_registered"
+    );
+    apply(&mut state, &resume(f.owner, 1)).expect("a seated validator asks to resume");
+    state.advance_epoch(2, DEFAULT_CHAIN_ID);
+    assert!(!state.liveness.is_suspended(&f.owner));
+    assert!(state.validators[&f.owner].active);
+}
+
 #[test]
 fn duty_lane_full_never_deletes_another_validators_single_live_batch() {
     let keys: Vec<KeyPair> = (61u8..66u8)

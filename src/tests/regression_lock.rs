@@ -425,11 +425,13 @@ mod relayer_escrow_silent_failure_regression {
             .submit_agent_payment(payment, current_block + 20)
             .unwrap();
 
-        // Payment registry'de var
         assert!(
             registry.get_agent_payment(&[0xFEu8; 32]).is_some(),
             "escrowed payment must exist before release"
         );
+        // The request is finalized, so its fee has been paid out; the payment
+        // is still held, and only the payment counts as escrowed supply.
+        assert_eq!(registry.total_escrowed_supply(), 250);
 
         // Release
         let released_to = registry
@@ -444,6 +446,7 @@ mod relayer_escrow_silent_failure_regression {
              This means release did not remove the payment (silent failure) - \
              the payment stays frozen without the recipient being credited."
         );
+        assert_eq!(registry.total_escrowed_supply(), 0);
     }
 
     /// REGRESSION LOCK: when an escrowed payment expires

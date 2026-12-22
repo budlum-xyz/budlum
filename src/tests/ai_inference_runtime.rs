@@ -916,12 +916,20 @@ fn prune_does_not_refund_cancelled_or_reclaimed_requests() {
         .ai_registry
         .submit_request(request.clone(), 0)
         .expect("request");
+    // While the request is open its escrow counts as committed supply: it
+    // left the requester's balance and is in nobody else's.
+    assert_eq!(
+        state.ai_registry.total_escrowed_supply(),
+        u128::from(request.max_fee)
+    );
+    assert_eq!(state.total_bud_committed(), u128::from(request.max_fee));
 
     let (refunded_to, refunded_fee) = state
         .ai_registry
         .cancel_request(&request.request_id, &requester, 0)
         .expect("requester cancels before finalization");
     assert_eq!((refunded_to, refunded_fee), (requester, request.max_fee));
+    assert_eq!(state.ai_registry.total_escrowed_supply(), 0);
 
     let retention = crate::ai::registry::DISPUTE_WINDOW_BLOCKS;
     let past_retention = request.deadline_block + retention + 1;

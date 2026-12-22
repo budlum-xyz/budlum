@@ -842,6 +842,9 @@ impl Executor {
                 registration
                     .validate(tx.from, tx.chain_id)
                     .map_err(|error| BudlumError::validation("invalid_consensus_keys", error))?;
+                state
+                    .check_lane_a_key_free(&tx.from, &registration.lane_key)
+                    .map_err(|error| BudlumError::validation("lane_key_in_use", error))?;
 
                 let delegated_stake = state.registry.delegated_stake(&tx.from);
                 let min_stake = if delegated_stake > 0 {
@@ -892,6 +895,11 @@ impl Executor {
                     && validator.verify_pop_is_valid(tx.chain_id)
                     && !validator.jailed
                     && !liveness_suspended;
+                crate::consensus::ldf::lane_tx::release_unbonded_lane_a_key(
+                    state,
+                    &tx.from,
+                    &registration.lane_key,
+                );
 
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
@@ -1083,20 +1091,13 @@ impl Executor {
                 // minority could reach the quorum with less stake than the
                 // threshold names.
                 //
-                // Lane B votes too: a work-lane member votes with its bond.
-                // The lanes are disjoint, so an address votes in one lane.
-                let lane_b_bond = state
-                    .settlement
-                    .work_lane
-                    .members
-                    .get(&tx.from.0)
-                    .map_or(0, |m| m.bond);
+                // Lane B votes too: a work-lane member votes with its bond,
+                // and an address that holds both seats casts both weights.
+                let (voter_stake, lane_b_bond) = state.governance_weights_of(&tx.from);
                 if tx.to == Address::zero()
                     && tx.data.len() == 9
+                    && voter_stake == 0
                     && lane_b_bond == 0
-                    && !state
-                        .get_validator(&tx.from)
-                        .is_some_and(|v| v.stake > 0 && v.is_eligible(state.epoch_index))
                 {
                     return Err(BudlumError::validation(
                         "governance_voter_not_validator",
@@ -1121,17 +1122,6 @@ impl Executor {
                         }
                         let proposal_id = u64::from_le_bytes(id_bytes);
 
-                        let voter_stake = state
-                            .get_validator(&tx.from)
-                            .filter(|v| v.is_eligible(state.epoch_index))
-                            .map_or(0, |v| v.stake);
-                        if voter_stake == 0 && lane_b_bond == 0 {
-                            return Err(BudlumError::validation(
-                                "governance_voter_not_validator",
-                                "Only validators and work-lane members can vote in governance",
-                            ));
-                        }
-
                         let epoch = state.epoch_index;
                         let proposal = state
                             .governance
@@ -1142,12 +1132,9 @@ impl Executor {
                                     "Governance proposal does not exist",
                                 )
                             })?;
-                        if voter_stake > 0 {
-                            proposal.add_vote(tx.from, voter_stake, vote_for, epoch)
-                        } else {
-                            proposal.add_lane_b_vote(tx.from, lane_b_bond, vote_for, epoch)
-                        }
-                        .map_err(|e| BudlumError::validation("governance_vote_failed", e))?;
+                        proposal
+                            .cast_vote(tx.from, voter_stake, lane_b_bond, vote_for, epoch)
+                            .map_err(|e| BudlumError::validation("governance_vote_failed", e))?;
                     } else {
                         let mut duration_bytes = [0u8; 8];
                         if let Some(slice) = tx.data.get(0..8) {
@@ -1174,11 +1161,7 @@ impl Executor {
                             })?;
                         }
 
-                        let proposer_stake = state
-                            .get_validator(&tx.from)
-                            .filter(|v| v.is_eligible(state.epoch_index))
-                            .map_or(0, |v| v.stake);
-                        if proposer_stake == 0 {
+                        if voter_stake == 0 {
                             return Err(BudlumError::validation(
                                 "governance_proposer_not_validator",
                                 "Only active validators can create proposals",

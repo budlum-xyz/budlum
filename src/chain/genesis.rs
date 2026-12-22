@@ -899,7 +899,7 @@ impl GenesisConfig {
         let refused = |lane: &str, e: LaneError| -> String {
             match e {
                 LaneError::TestKey(id) => format!(
-                    "{lane} member {} needs a production key at the {network} launch (lane A: BUDL row L5; lane B: LMS height 10 or 15)",
+                    "{lane} member {} needs a production key at the {network} launch (lane A: BUDL row L5; lane B: LMS height 10, 15 or 20)",
                     Address(id)
                 ),
                 LaneError::TooFew { have, need, .. } => format!(
