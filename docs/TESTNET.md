@@ -100,7 +100,9 @@ and the indexer speak plain HTTP on loopback. The explorer API contract is
    ones the genesis seeds (ids 1 to 7, which no block can register); a domain
    registered later may carry an echo in its blocks, but its echo does not
    raise a grade. Value is settled at `final`.
-5. **Add a device.** `bud wallet device add` registers this device's own hash
+5. **Add a device.** A device signs 1,024 transactions; list the next one
+   before that (another funded wallet can do it afterwards,
+   `--carrier-key-file`). `bud wallet device add` registers this device's own hash
    signature key in your account policy. Each device keeps its own counter.
 6. **Store content.** `bud storage put --key-file ./secrets/wallet.json <file>`
    seals it on your machine and stores it.

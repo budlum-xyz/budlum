@@ -560,9 +560,11 @@ fn http_client() -> Result<reqwest::Client, String> {
         .map_err(|e| format!("HTTP client: {e}"))
 }
 
+use budlum_core::wallet::handover::{ListedDevices, ServiceKey};
+
 /// The account that carries domain blocks and pays for them.
 struct Wallet {
-    key: budlum_core::wallet::SigningKey,
+    key: tokio::sync::Mutex<ServiceKey>,
     chain_id: u64,
     fee: u64,
 }
@@ -589,10 +591,26 @@ impl Wallet {
             "--signing-chain-id is required to submit a domain commitment".to_string()
         })?;
         Ok(Some(Self {
-            key: budlum_core::wallet::open_key_file(key_file, cli.password_file.as_deref())?,
+            key: tokio::sync::Mutex::new(ServiceKey::open(key_file, cli.password_file.as_deref())?),
             chain_id,
             fee: cli.fee,
         }))
+    }
+
+    /// The devices the chain lists for `account`.
+    async fn listed(
+        client: &reqwest::Client,
+        url: &str,
+        account: &Address,
+    ) -> Result<ListedDevices, String> {
+        let account = serde_json::json!([format!("0x{}", account.to_hex())]);
+        ListedDevices::from_json(&rpc_call(client, url, "bud_getAuthPolicy", account).await?)
+    }
+
+    /// Bring a restored key file up to the chain before its first signature.
+    async fn catch_up(&self, client: &reqwest::Client, url: &str) -> Result<(), String> {
+        let key = self.key.lock().await;
+        key.catch_up(&Self::listed(client, url, &key.address()).await?)
     }
 
     /// Sign `payload` into a transaction and send it to the node at `url`.
@@ -603,38 +621,87 @@ impl Wallet {
         url: &str,
         payload: budlum_core::domain::VerifiedDomainCommitment,
     ) -> Result<(), String> {
-        let sender = self.key.address();
+        let mut key = self.key.lock().await;
         let nonce = quantity(
             &rpc_call(
                 client,
                 url,
                 "bud_getNonce",
-                serde_json::json!([sender.to_hex()]),
+                serde_json::json!([key.address().to_hex()]),
             )
             .await?,
             "bud_getNonce",
         )?;
+        // A handover step that fails is taken again with the next block.
+        let nonce = match self.hand_over(client, url, &mut key, nonce).await {
+            Ok(nonce) => nonce,
+            Err(why) => {
+                eprintln!("the wallet's device handover waits: {why}");
+                nonce
+            }
+        };
+        let hash = self
+            .send(
+                client,
+                url,
+                &key,
+                nonce,
+                TransactionType::Settlement(SettlementTx::SubmitCommitment(Box::new(payload))),
+            )
+            .await?;
+        println!("submitted domain commitment transaction {hash}");
+        Ok(())
+    }
+
+    /// Send the policy change the device's handover needs next, if any, and
+    /// return the account's next nonce.
+    async fn hand_over(
+        &self,
+        client: &reqwest::Client,
+        url: &str,
+        key: &mut ServiceKey,
+        nonce: u64,
+    ) -> Result<u64, String> {
+        if !key.handover_due()? {
+            return Ok(nonce);
+        }
+        let listed = Self::listed(client, url, &key.address()).await?;
+        let Some(change) = key.handover(&listed, self.chain_id)? else {
+            return Ok(nonce);
+        };
+        let hash = self.send(client, url, key, nonce, change).await?;
+        println!("the wallet's device key is nearly spent; its handover goes on with {hash}");
+        nonce.checked_add(1).ok_or_else(|| "nonce overflow".into())
+    }
+
+    async fn send(
+        &self,
+        client: &reqwest::Client,
+        url: &str,
+        key: &ServiceKey,
+        nonce: u64,
+        tx_type: TransactionType,
+    ) -> Result<String, String> {
         let mut transaction = Transaction::new_with_chain_id(
-            sender,
+            key.address(),
             Address::zero(),
             0,
             self.fee,
             nonce,
             Vec::new(),
             self.chain_id,
-            TransactionType::Settlement(SettlementTx::SubmitCommitment(Box::new(payload))),
+            tx_type,
         );
-        self.key.sign(&mut transaction)?;
+        key.sign(&mut transaction)?;
         let hash = transaction.hash.clone();
-        let result = rpc_call(
+        rpc_call(
             client,
             url,
             "bud_sendRawTransaction",
             serde_json::json!([transaction]),
         )
         .await?;
-        println!("submitted domain commitment transaction {hash}: {result}");
-        Ok(())
+        Ok(hash)
     }
 }
 
@@ -658,6 +725,7 @@ async fn run(cli: Cli) -> Result<(), String> {
         Wallet::open(&cli)?.ok_or_else(|| "--key-file is required to submit".to_string())?;
     let client = http_client()?;
     hub_chain_id(&client, &cli.rpc_url, wallet.chain_id).await?;
+    wallet.catch_up(&client, &cli.rpc_url).await?;
     wallet.submit(&client, &cli.rpc_url, payload).await
 }
 

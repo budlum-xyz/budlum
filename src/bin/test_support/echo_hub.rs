@@ -203,6 +203,9 @@ impl EchoHub {
             .register_method("bud_getNonce", |_, _, _| "0x0")
             .unwrap();
         module
+            .register_method("bud_getAuthPolicy", |_, _, _| Value::Null)
+            .unwrap();
+        module
             .register_method("bud_sendRawTransaction", |params, hub, _| {
                 hub.carry(&params.one::<Transaction>()?)
             })

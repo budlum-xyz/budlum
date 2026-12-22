@@ -75,6 +75,14 @@ install -m 600 <faucet-state-file> <configured-faucet-state-path>
 install -m 600 <relayer-db>/relayer-pending.json <configured-relayer-pending-path>
 ```
 
+A faucet state file older than the chain is refused at start, because it
+forgot grants. `budlum-faucet serve --after-restore` goes on with it: today's
+cap counts as spent and grants start again after 00:00 UTC. A restored wallet
+key file (faucet, domain producer, custody duty) skips the leaves the chain has
+seen by itself. It does not sign when its device was handed over since the
+backup; list a new device then with `bud wallet device add`, carried by another
+funded wallet (`--carrier-key-file`).
+
 The drill drives the same three flags the runbook gives an operator
 (`--backup-now`, `--restore-backup`, `--check-db`), restores into an empty
 temporary directory, and fails on a non-zero exit status rather than on a

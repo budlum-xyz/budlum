@@ -392,7 +392,10 @@ pub mod wasm_bindings {
     impl BrowserWallet {
         /// Open account `account`, index `index` of the wallet the mnemonic
         /// and password restore, as device `device` holds it, its device
-        /// key resumed at `next_leaf` (the counter the page keeps).
+        /// key resumed at `next_leaf`: the larger of the counter the page
+        /// keeps and the device's `next_leaf` in `bud_getAuthPolicy`. A wallet
+        /// restored from its words has no counter of its own, and a leaf
+        /// signs once.
         ///
         /// # Errors
         ///
