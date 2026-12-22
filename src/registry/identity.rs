@@ -2963,7 +2963,14 @@ mod tests {
     fn policy_account(seed: u8) -> crate::crypto::key_derivation::PolicyAccount {
         crate::crypto::key_derivation::RootSecret::derive(&[seed; 32], "")
             .unwrap()
-            .policy_account(0, 0, 0, &[0; 32], crate::crypto::auth_policy::DeviceRow::TestFast, 0)
+            .policy_account(
+                0,
+                0,
+                0,
+                &[0; 32],
+                crate::crypto::auth_policy::DeviceRow::TestFast,
+                0,
+            )
             .unwrap()
     }
 

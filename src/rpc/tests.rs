@@ -3587,7 +3587,14 @@ mod rpc_tests {
         let root =
             crate::crypto::key_derivation::RootSecret::derive(&[0x71; 32], "").expect("root");
         let mut device = root
-            .policy_account(0, 0, 0, &[0; 32], crate::crypto::auth_policy::DeviceRow::TestFast, 0)
+            .policy_account(
+                0,
+                0,
+                0,
+                &[0; 32],
+                crate::crypto::auth_policy::DeviceRow::TestFast,
+                0,
+            )
             .expect("device");
         let account = Address::from(device.address);
         let keys = device.signer.keys().clone();

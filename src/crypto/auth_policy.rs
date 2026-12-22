@@ -1180,8 +1180,7 @@ impl PolicyOpening {
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let device = self.device.to_bytes();
-        let mut out =
-            Vec::with_capacity(32 + ML_DSA_87_PUBLIC_KEY_LEN + 4 + 2 + device.len() + 64);
+        let mut out = Vec::with_capacity(32 + ML_DSA_87_PUBLIC_KEY_LEN + 4 + 2 + device.len() + 64);
         out.extend_from_slice(&self.ed25519);
         out.extend_from_slice(&self.ml_dsa_87);
         out.extend_from_slice(&self.device_tag.to_be_bytes());
@@ -1282,7 +1281,9 @@ pub fn verify_opening_statement(
 ) -> Result<[u8; 32], PolicyError> {
     let opening = PolicyOpening::decode(opening)?;
     if PolicyWitness::mode_of(witness)? != Mode::Full {
-        return Err(PolicyError::ModeNotAllowed("a statement is signed in FULL mode"));
+        return Err(PolicyError::ModeNotAllowed(
+            "a statement is signed in FULL mode",
+        ));
     }
     let address = opening.address();
     let mut req = VerifyRequest::full(ctx, chain_id, &address, payload);
@@ -1328,7 +1329,12 @@ impl DeviceSigner {
 
     fn key(&self) -> DeviceKey {
         let (row, param, root, era_start) = match self {
-            Self::L5(s) => (DeviceRow::L5, s.public().param, s.public().root, s.public().era_start),
+            Self::L5(s) => (
+                DeviceRow::L5,
+                s.public().param,
+                s.public().root,
+                s.public().era_start,
+            ),
             Self::TestFast(s) => (
                 DeviceRow::TestFast,
                 s.public().param,
@@ -1613,7 +1619,9 @@ impl PolicySigner {
         let budl = self.sign_device(leaf, &digest)?;
         let lattice = pq::and_role_ml_dsa_sign(&self.ml_dsa_seed, &digest, ctx, rnd)
             .map_err(PolicyError::MlDsa)?;
-        let classical = SigningKey::from_bytes(&self.ed_seed).sign(&digest).to_bytes();
+        let classical = SigningKey::from_bytes(&self.ed_seed)
+            .sign(&digest)
+            .to_bytes();
         Ok(PolicyWitness {
             mode: Mode::Full,
             classical: Some(classical),
@@ -1644,7 +1652,9 @@ impl PolicySigner {
         check_context(ctx)?;
         let digest = message(ctx, chain_id, address, &self.suite(session_id), payload);
         let budl = self.sign_device(leaf, &digest)?;
-        let classical = SigningKey::from_bytes(&self.ed_seed).sign(&digest).to_bytes();
+        let classical = SigningKey::from_bytes(&self.ed_seed)
+            .sign(&digest)
+            .to_bytes();
         Ok(PolicyWitness {
             mode: Mode::Session,
             classical: Some(classical),
@@ -1877,9 +1887,10 @@ mod tests {
         // The same signature without the dead leg verifies: the digest does
         // not name liveness.
         let lay = layout(&genesis(), &view, Mode::Full, false).unwrap();
-        let decoded =
-            PolicyWitness::decode(&with_dead, &lay, &|_| Some(DeviceRow::TestFast.signature_len()))
-                .unwrap();
+        let decoded = PolicyWitness::decode(&with_dead, &lay, &|_| {
+            Some(DeviceRow::TestFast.signature_len())
+        })
+        .unwrap();
         let mut skipped = decoded.clone();
         skipped.lattice = None;
         skipped.lattice_key = None;
@@ -1887,9 +1898,13 @@ mod tests {
         // A live leg cannot be dropped.
         let mut no_classical = decoded;
         no_classical.classical = None;
-        assert!(
-            verify_v5(&genesis(), &view, &req(&address, b"p"), &no_classical.encode()).is_err()
-        );
+        assert!(verify_v5(
+            &genesis(),
+            &view,
+            &req(&address, b"p"),
+            &no_classical.encode()
+        )
+        .is_err());
     }
 
     #[test]
@@ -1961,14 +1976,8 @@ mod tests {
                 l_scheme: SchemeId::FN_DSA_1024,
                 ..a
             },
-            Suite {
-                device_tag: 1,
-                ..a
-            },
-            Suite {
-                session_id: 1,
-                ..a
-            },
+            Suite { device_tag: 1, ..a },
+            Suite { session_id: 1, ..a },
         ] {
             assert_ne!(
                 message(CTX, CHAIN, &address, &a, b"p"),
@@ -2086,7 +2095,10 @@ mod tests {
     fn encodings_round_trip_and_reject_other_lengths() {
         let s = signer(14);
         let opening = s.keys().clone();
-        assert_eq!(PolicyOpening::decode(&opening.encode()), Ok(opening.clone()));
+        assert_eq!(
+            PolicyOpening::decode(&opening.encode()),
+            Ok(opening.clone())
+        );
         let mut long = opening.encode();
         long.push(0);
         assert!(PolicyOpening::decode(&long).is_err());
@@ -2153,7 +2165,12 @@ mod tests {
             );
         }
         // A signature under one account context is not one under another.
-        let r = VerifyRequest::full(super::super::ctx::IDENTITY_ADDR_LINK_V1, CHAIN, &address, b"p");
+        let r = VerifyRequest::full(
+            super::super::ctx::IDENTITY_ADDR_LINK_V1,
+            CHAIN,
+            &address,
+            b"p",
+        );
         assert!(verify_v5(&genesis(), &view_of(&s), &r, &w).is_err());
     }
 }

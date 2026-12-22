@@ -73,7 +73,8 @@ fn private_transfer_with_policy_authorization_executes() {
         chain_id,
         TransactionType::PrivateTransferSubmit(Box::new(submit)),
     );
-    tx.sign_v10(&mut account.signer, 0, tx.nonce == 0, &[5u8; 32]).unwrap();
+    tx.sign_v10(&mut account.signer, 0, tx.nonce == 0, &[5u8; 32])
+        .unwrap();
 
     assert!(tx.verify_in(&state.scheme_registry));
     // The policy authorization itself is accepted - the executor reaches
@@ -478,7 +479,8 @@ fn private_transfer_admission_and_execution_are_closed_on_public_chains() {
             chain_id,
             TransactionType::PrivateTransferSubmit(Box::new(sub)),
         );
-        tx.sign_v10(&mut account.signer, leaf, tx.nonce == 0, &[5u8; 32]).unwrap();
+        tx.sign_v10(&mut account.signer, leaf, tx.nonce == 0, &[5u8; 32])
+            .unwrap();
         let validation_error = state
             .validate_transaction(&tx)
             .expect_err("the transaction admission gate must refuse this chain id");
@@ -512,7 +514,8 @@ fn note_insert_admission_and_execution_are_closed_on_public_chains() {
             chain_id,
             TransactionType::PrivacyNoteInsert(c),
         );
-        tx.sign_v10(&mut account.signer, leaf, tx.nonce == 0, &[5u8; 32]).unwrap();
+        tx.sign_v10(&mut account.signer, leaf, tx.nonce == 0, &[5u8; 32])
+            .unwrap();
         let validation_error = state
             .validate_transaction(&tx)
             .expect_err("the transaction admission gate must refuse this chain id");

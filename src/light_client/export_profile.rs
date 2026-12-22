@@ -251,6 +251,7 @@ pub(crate) mod tests {
                 weight: 10,
                 key: lane_key,
                 export_key: pk.to_vec(),
+                standby: None,
             })
             .unwrap();
             secrets.push(sk);
@@ -261,6 +262,7 @@ pub(crate) mod tests {
                 weight: 2,
                 key: s.key(),
                 export_key: Vec::new(),
+                standby: None,
             })
             .unwrap();
             sb.push((id, s));

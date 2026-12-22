@@ -86,6 +86,7 @@ mod tests {
                     era_start: 0,
                 },
                 export_key: Vec::new(),
+                standby: None,
             })
             .unwrap();
         }

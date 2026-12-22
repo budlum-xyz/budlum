@@ -60,7 +60,7 @@ fn fixture_for(owner: Address, chain_id: u64) -> Fixture {
         bls_pop: bls.generate_pop(chain_id, &owner),
         seat: SeatFields {
             lane_key: keys
-                .lane_key_bytes(chain_id)
+                .test_lane_key_bytes(chain_id)
                 .expect("the fixture has a lane key"),
             leader_commitment: LeaderCommitment {
                 commitment: [7u8; 32],

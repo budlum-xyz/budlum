@@ -392,7 +392,7 @@ impl ValidatorKeys {
         crate::consensus::ldf::sig::LaneSigner::lane_a(
             LdfParams::lane_a_row(chain_id),
             **seed,
-            LdfParams::for_chain(chain_id).lane_a_window(),
+            LdfParams::lane_a_window(chain_id),
         )
         .map_err(CryptoError::InvalidKey)
     }
@@ -420,7 +420,7 @@ impl ValidatorKeys {
         crate::consensus::ldf::sig::LaneSigner::lane_a_from_chain(
             LdfParams::lane_a_row(chain_id),
             **seed,
-            LdfParams::for_chain(chain_id).lane_a_window(),
+            LdfParams::lane_a_window(chain_id),
             era_start,
             spent_through,
         )
@@ -442,6 +442,22 @@ impl ValidatorKeys {
         spent_through: Option<u32>,
     ) -> Result<crate::consensus::ldf::sig::LaneSigner, CryptoError> {
         use crate::consensus::ldf::sig::{LaneKey, LaneSigner};
+        if let LaneKey::Lms {
+            public_key,
+            era_start,
+        } = key
+        {
+            let height = budlum_budl::lms::LmsPublicKey::from_bytes(public_key)
+                .map_err(|_| CryptoError::InvalidKey("not an LMS public key".into()))?
+                .height;
+            let signer = self.lane_standby_signer_of(height, *era_start, spent_through)?;
+            if signer.key() != *key {
+                return Err(CryptoError::InvalidKey(
+                    "the lane seed does not derive the registered standby key".into(),
+                ));
+            }
+            return Ok(signer);
+        }
         let LaneKey::Budl {
             row,
             window,
@@ -464,6 +480,110 @@ impl ValidatorKeys {
             ));
         }
         Ok(signer)
+    }
+
+    /// The seed of this validator's lane A standby key, derived from the
+    /// lane seed under its own domain tag with SHA-256: the standby is the
+    /// SHA-256 family's tree, apart from the primary's SHAKE-256 one, and
+    /// the key file stays the one secret a validator keeps.
+    fn lane_standby_seed(&self) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
+        use sha2::Digest as _;
+        let seed = self
+            .lane_seed
+            .as_ref()
+            .ok_or_else(|| CryptoError::InvalidKey("the key set holds no lane seed".into()))?;
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(b"BDLM_LANE_STANDBY_SEED_V1");
+        hasher.update(seed.as_slice());
+        Ok(Zeroizing::new(hasher.finalize().into()))
+    }
+
+    fn lane_standby_signer_of(
+        &self,
+        height: budlum_budl::lms::LmsHeight,
+        era_start: u64,
+        spent_through: Option<u32>,
+    ) -> Result<crate::consensus::ldf::sig::LaneSigner, CryptoError> {
+        let seed = self.lane_standby_seed()?;
+        let identifier = crate::consensus::ldf::work_key::lms_identifier(&seed);
+        Ok(crate::consensus::ldf::sig::LaneSigner::lms_in_era(
+            height,
+            *seed,
+            identifier,
+            era_start,
+            spent_through,
+        ))
+    }
+
+    /// The lane A standby signer of this key set on `chain_id` for the era
+    /// starting at slot `era_start`: an LMS W8 key (H20 on a public network,
+    /// the H5 test height elsewhere), the key `LaneTx::SetStandby` registers and the lane
+    /// signs with once BUDL-2 is disabled.
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::InvalidKey`] when the key set holds no lane seed.
+    pub fn lane_standby_signer(
+        &self,
+        chain_id: u64,
+        era_start: u64,
+    ) -> Result<crate::consensus::ldf::sig::LaneSigner, CryptoError> {
+        let public = crate::core::chain_config::Network::from_chain_id(chain_id)
+            .is_some_and(|network| network.is_public_network());
+        let height = if public {
+            budlum_budl::lms::LmsHeight::H20
+        } else {
+            budlum_budl::lms::LmsHeight::H5
+        };
+        self.lane_standby_signer_of(height, era_start, None)
+    }
+
+    /// A lane A key for tests on `chain_id`: on a test chain the canonical
+    /// key; on a public network a well-formed production public key whose
+    /// tree is never derived (a `BUDL2_L5_W8` tree is billions of hashes).
+    /// For tests that only carry a registered key and never sign with it.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn test_lane_key_bytes(&self, chain_id: u64) -> Option<Vec<u8>> {
+        use crate::consensus::ldf::params::LdfParams;
+        use crate::consensus::ldf::sig::LaneKey;
+        let public = crate::core::chain_config::Network::from_chain_id(chain_id)
+            .is_some_and(|network| network.is_public_network());
+        if !public {
+            return self.lane_key_bytes(chain_id);
+        }
+        let seed = self.lane_seed.as_ref()?;
+        let digest =
+            crate::core::hash::hash_fields_bytes(&[b"BDLM_TEST_LANE_KEY", seed.as_slice()]);
+        let mut param = [0u8; 16];
+        param.copy_from_slice(&digest[..16]);
+        Some(
+            LaneKey::Budl {
+                row: LdfParams::lane_a_row(chain_id),
+                param,
+                root: crate::core::hash::hash_fields_bytes(&[b"BDLM_TEST_LANE_ROOT", &digest]),
+                window: LdfParams::lane_a_window(chain_id),
+                era_start: 0,
+            }
+            .to_bytes(),
+        )
+    }
+
+    /// [`Self::consensus_key_registration`] with the lane key of
+    /// [`Self::test_lane_key_bytes`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::consensus_key_registration`].
+    #[cfg(test)]
+    pub(crate) fn test_consensus_key_registration(
+        &self,
+        chain_id: u64,
+    ) -> Result<crate::core::transaction::ConsensusKeyRegistration, CryptoError> {
+        let lane_key = self
+            .test_lane_key_bytes(chain_id)
+            .ok_or_else(|| CryptoError::InvalidKey("the key set holds no lane seed".into()))?;
+        self.registration_with_lane_key(chain_id, lane_key)
     }
 
     /// The canonical lane A key of these keys on `chain_id`, or `None` for
@@ -517,11 +637,25 @@ impl ValidatorKeys {
         &self,
         chain_id: u64,
     ) -> Result<crate::core::transaction::ConsensusKeyRegistration, CryptoError> {
+        // The BLS key is checked before the lane tree, the slow part.
+        if self.bls_key.is_none() {
+            return Err(CryptoError::InvalidKey(
+                "the key set holds no BLS key".into(),
+            ));
+        }
+        let lane_key = self.lane_signer(chain_id)?.key().to_bytes();
+        self.registration_with_lane_key(chain_id, lane_key)
+    }
+
+    fn registration_with_lane_key(
+        &self,
+        chain_id: u64,
+        lane_key: Vec<u8>,
+    ) -> Result<crate::core::transaction::ConsensusKeyRegistration, CryptoError> {
         let bls = self
             .bls_key
             .as_ref()
             .ok_or_else(|| CryptoError::InvalidKey("the key set holds no BLS key".into()))?;
-        let lane_key = self.lane_signer(chain_id)?.key().to_bytes();
         let address = self.address();
         let hcle = self.hcle_chain(chain_id)?;
         Ok(crate::core::transaction::ConsensusKeyRegistration {

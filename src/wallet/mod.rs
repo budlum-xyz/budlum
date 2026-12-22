@@ -580,7 +580,11 @@ impl PolicyKey {
             return Ok(None);
         }
         Ok(Some(
-            state.signer.successor().map_err(|e| e.to_string())?.digest(),
+            state
+                .signer
+                .successor()
+                .map_err(|e| e.to_string())?
+                .digest(),
         ))
     }
 
@@ -700,9 +704,12 @@ impl PolicyKey {
         let mut state = self.state()?;
         let limit = state.device.row.handover_leaf();
         let leaf = match &self.key_file {
-            Some(path) => {
-                reserve_leaf_of(path, &self.identity(state.era_start), state.next_leaf, limit)?
-            }
+            Some(path) => reserve_leaf_of(
+                path,
+                &self.identity(state.era_start),
+                state.next_leaf,
+                limit,
+            )?,
             None if state.next_leaf < limit => state.next_leaf,
             None => return Err("this device's hash key is spent".into()),
         };
@@ -1133,8 +1140,7 @@ impl KeyFile {
             Ok(_) => {
                 let current = Self::read(path)?;
                 if current.address.eq_ignore_ascii_case(&self.address) {
-                    if current.device != self.device || current.device_nonce != self.device_nonce
-                    {
+                    if current.device != self.device || current.device_nonce != self.device_nonce {
                         return Err(format!(
                             "{} signs as device {} of this account, not {}; it is left as it is",
                             path.display(),
@@ -1567,8 +1573,7 @@ mod tests {
                 expected
             );
         }
-        let resealed =
-            KeyFile::seal_with_passkey(&entropy, &[0x09u8; 32], &stale).expect("seals");
+        let resealed = KeyFile::seal_with_passkey(&entropy, &[0x09u8; 32], &stale).expect("seals");
         assert_eq!(resealed.next_leaf, 0);
         resealed.replace(&path).expect("replaces");
         let stored = KeyFile::read(&path).expect("reads");
@@ -1576,7 +1581,10 @@ mod tests {
         assert_eq!(stored.next_leaf, 5, "the five spent leaves stay spent");
 
         // Writing another device over it would forget those five leaves.
-        let opener = stale.policy_account(&entropy, 0).expect("derives").first_device;
+        let opener = stale
+            .policy_account(&entropy, 0)
+            .expect("derives")
+            .first_device;
         let phone =
             KeyFile::seal_device(&entropy, "password1234", 2, 1, Some(opener)).expect("seals");
         assert_eq!(phone.address, stale.address);
@@ -1590,8 +1598,7 @@ mod tests {
     fn a_key_file_naming_another_device_is_refused_before_a_leaf_is_reserved() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("wallet.json");
-        let phone =
-            KeyFile::seal_device(&[0x37u8; 32], "password1234", 2, 1, None).expect("seals");
+        let phone = KeyFile::seal_device(&[0x37u8; 32], "password1234", 2, 1, None).expect("seals");
         phone.replace(&path).expect("writes");
         let address = Address::from_hex(&phone.address).expect("address");
         let nonce = phone.device_nonce.clone();
@@ -1748,7 +1755,10 @@ mod tests {
 
         // Another device of the same account has its own key and counter,
         // and names the same account.
-        let opener = file.policy_account(&entropy, 0).expect("derives").first_device;
+        let opener = file
+            .policy_account(&entropy, 0)
+            .expect("derives")
+            .first_device;
         let second =
             KeyFile::seal_device(&entropy, "password1234", 2, 1, Some(opener)).expect("seals");
         assert_eq!(second.address, file.address);

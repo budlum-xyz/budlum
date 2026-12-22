@@ -992,7 +992,13 @@ mod tests {
             &sig
         ));
         assert_eq!(
-            verify_and_role_in(&SchemeStatusRegistry::genesis(), &pk, MSG, ctx::TX_V10, &sig),
+            verify_and_role_in(
+                &SchemeStatusRegistry::genesis(),
+                &pk,
+                MSG,
+                ctx::TX_V10,
+                &sig
+            ),
             Ok(())
         );
     }

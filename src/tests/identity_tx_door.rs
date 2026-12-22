@@ -260,7 +260,14 @@ fn a_signed_recovery_cannot_bypass_the_domain_gate_through_the_executor() {
     let guardian = |seed: u8| {
         crate::crypto::key_derivation::RootSecret::derive(&[seed; 32], "")
             .unwrap()
-            .policy_account(0, 0, 0, &[0; 32], crate::crypto::auth_policy::DeviceRow::TestFast, 0)
+            .policy_account(
+                0,
+                0,
+                0,
+                &[0; 32],
+                crate::crypto::auth_policy::DeviceRow::TestFast,
+                0,
+            )
             .unwrap()
     };
     let subject = addr(1);

@@ -394,7 +394,7 @@ mod tests {
         OperatorRecord {
             validator: keys.address(),
             registration: keys
-                .consensus_key_registration(TESTNET)
+                .test_consensus_key_registration(TESTNET)
                 .expect("a full key set registers"),
             moniker: String::new(),
             peer_key: None,
@@ -424,7 +424,7 @@ mod tests {
     }
 
     /// Eight operator records of fresh key sets, generated once per test
-    /// process and in parallel: a testnet lane A key is a full BUDL L5 tree,
+    /// process and in parallel: a testnet lane A key is a full BUDL tree,
     /// and every test here draws from the same eight.
     fn eight_records() -> &'static [OperatorRecord] {
         static RECORDS: std::sync::OnceLock<Vec<OperatorRecord>> = std::sync::OnceLock::new();
@@ -597,7 +597,9 @@ mod tests {
         records.push(OperatorRecord {
             validator: keys.address(),
             // The proof of possession is bound to the devnet chain id.
-            registration: keys.consensus_key_registration(45262).expect("registers"),
+            registration: keys
+                .test_consensus_key_registration(45262)
+                .expect("registers"),
             moniker: String::new(),
             peer_key: None,
         });

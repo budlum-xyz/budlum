@@ -488,13 +488,12 @@ fn review_2_foreign_cross_scheme_signature_and_chain_id_confusion() {
         &pq_target,
         BUDLUM_EVM_CHAIN_ID,
     );
-    let (pq_pk, pq_sig) =
-        super::test_policy_statement(
-            &pq_seed,
-            crate::crypto::ctx::ADOPT_FOREIGN_V1,
-            BUDLUM_EVM_CHAIN_ID,
-            &digest,
-        );
+    let (pq_pk, pq_sig) = super::test_policy_statement(
+        &pq_seed,
+        crate::crypto::ctx::ADOPT_FOREIGN_V1,
+        BUDLUM_EVM_CHAIN_ID,
+        &digest,
+    );
 
     let confused_adopt = ForeignTx::Adopt(AdoptForeignAccountTx {
         scheme: ForeignScheme::EthereumSecp256k1,

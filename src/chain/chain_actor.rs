@@ -309,6 +309,8 @@ pub enum ChainCommand {
     },
     /// The LDF trust a client without a node starts from.
     GetLdfTrust(oneshot::Sender<budlum_types::ldf::LdfTrust>),
+    /// Whether both lanes sign with one hash family at the tip.
+    GetLaneFamilyShared(oneshot::Sender<bool>),
     /// The account policy of one address, if it has opened one.
     GetAuthPolicy(
         Address,
@@ -1840,6 +1842,14 @@ impl ChainHandle {
             .await;
         rx.await
             .unwrap_or_else(|_| Err("Actor dropped".to_string()))
+    }
+
+    /// Whether both lanes sign with one hash family at the tip
+    /// ([`crate::consensus::ldf::LdfState::lane_family_shared`]).
+    pub async fn get_lane_family_shared(&self) -> Option<bool> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.tx.send(ChainCommand::GetLaneFamilyShared(tx)).await;
+        rx.await.ok()
     }
 
     /// The LDF trust a client without a node starts from.
@@ -3807,6 +3817,16 @@ impl ChainActor {
                 }
                 ChainCommand::GetLdfTrust(tx) => {
                     let _ = tx.send(self.blockchain.ldf_trust());
+                }
+                ChainCommand::GetLaneFamilyShared(tx) => {
+                    let height = self.blockchain.chain.len() as u64;
+                    let _ = tx.send(
+                        self.blockchain
+                            .state
+                            .settlement
+                            .ldf
+                            .lane_family_shared(height),
+                    );
                 }
                 ChainCommand::GetAuthPolicy(address, tx) => {
                     // A shared borrow: the lookup cannot write the registry.

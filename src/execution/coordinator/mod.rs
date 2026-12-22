@@ -240,8 +240,13 @@ impl UelTx {
     pub fn signed_with_seed(mut self, chain_id: u64, seed: &[u8; 32]) -> Result<Self, String> {
         let leaf = u32::try_from(self.nonce).map_err(|_| String::from("nonce past the device"))?;
         let digest = self.signing_message(chain_id);
-        let (keys, signature) =
-            seed_policy_sign(seed, crate::crypto::ctx::UEL_TX_V1, chain_id, Some(leaf), &digest)?;
+        let (keys, signature) = seed_policy_sign(
+            seed,
+            crate::crypto::ctx::UEL_TX_V1,
+            chain_id,
+            Some(leaf),
+            &digest,
+        )?;
         self.auth = UelTxAuth {
             policy_keys: keys,
             signature,

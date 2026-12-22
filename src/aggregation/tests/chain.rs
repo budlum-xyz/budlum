@@ -91,8 +91,13 @@ impl Wallet {
     pub(super) fn sign(&mut self, tx: &mut Transaction) {
         let mut rnd = [0u8; 32];
         rnd[..4].copy_from_slice(&self.next_leaf.to_be_bytes());
-        tx.sign_v10(&mut self.account.signer, self.next_leaf, tx.nonce == 0, &rnd)
-            .expect("policy signature");
+        tx.sign_v10(
+            &mut self.account.signer,
+            self.next_leaf,
+            tx.nonce == 0,
+            &rnd,
+        )
+        .expect("policy signature");
         self.next_leaf += 1;
     }
 }

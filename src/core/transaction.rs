@@ -1642,8 +1642,7 @@ impl Transaction {
         use crate::crypto::auth_policy::{PolicyOpening, PolicyWitness, VerifyRequest};
         /// The largest witness: a mode byte and an SLH-DSA-SHAKE-256s
         /// signature.
-        const MAX_WITNESS: usize =
-            1 + crate::account_abstraction::auth_policy::ROOT_SIGNATURE_LEN;
+        const MAX_WITNESS: usize = 1 + crate::account_abstraction::auth_policy::ROOT_SIGNATURE_LEN;
         if self.authorization.is_some() {
             debug!("a V10 transaction carries no multisig authorization");
             return false;
@@ -2877,7 +2876,10 @@ fn encode_auth_policy_tx(
         }
     }
     match &policy_tx.change {
-        PolicyChange::AddDevice { tag, device: record } => {
+        PolicyChange::AddDevice {
+            tag,
+            device: record,
+        } => {
             put_u32(&mut body, 0);
             put_u32(&mut body, *tag);
             device(record, &mut body);
@@ -4505,6 +4507,15 @@ fn encode_ldf_certificate(
         }
     }
 }
+fn encode_optional_lane_key(key: Option<&crate::consensus::ldf::sig::LaneKey>, out: &mut Vec<u8>) {
+    match key {
+        None => put_u8(out, 0),
+        Some(key) => {
+            put_u8(out, 1);
+            put_bytes(out, &key.to_bytes());
+        }
+    }
+}
 fn encode_lane_tx(tx: &crate::consensus::ldf::lane_tx::LaneTx, out: &mut Vec<u8>) {
     use crate::consensus::ldf::lane_tx::{LaneEvidence, LaneTx};
     match tx {
@@ -4522,9 +4533,25 @@ fn encode_lane_tx(tx: &crate::consensus::ldf::lane_tx::LaneTx, out: &mut Vec<u8>
         }
         LaneTx::ExitWork => put_u8(out, 2),
         LaneTx::WithdrawWork => put_u8(out, 3),
-        LaneTx::HandoverLaneA { next_key } => {
+        LaneTx::HandoverLaneA {
+            next_key,
+            next_standby,
+        } => {
             put_u8(out, 5);
             put_bytes(out, &next_key.to_bytes());
+            encode_optional_lane_key(next_standby.as_ref(), out);
+        }
+        LaneTx::HandoverLaneB {
+            next_key,
+            next_standby,
+        } => {
+            put_u8(out, 6);
+            put_bytes(out, &next_key.to_bytes());
+            encode_optional_lane_key(next_standby.as_ref(), out);
+        }
+        LaneTx::SetStandby { key } => {
+            put_u8(out, 7);
+            put_bytes(out, &key.to_bytes());
         }
         LaneTx::SubmitEvidence(evidence) => {
             put_u8(out, 4);

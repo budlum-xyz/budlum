@@ -291,8 +291,9 @@ impl LaneKey {
     pub fn leaves(&self) -> u64 {
         match self {
             Self::Budl { row, .. } => row.leaves(),
-            Self::Lms { public_key, .. } => LmsPublicKey::from_bytes(public_key)
-                .map_or(0, |pk| u64::from(pk.height.leaves())),
+            Self::Lms { public_key, .. } => {
+                LmsPublicKey::from_bytes(public_key).map_or(0, |pk| u64::from(pk.height.leaves()))
+            }
         }
     }
 
@@ -322,7 +323,8 @@ impl LaneKey {
     /// The first slot past the key's era: where the next era's key starts.
     #[must_use]
     pub fn era_end(&self) -> u64 {
-        self.leaf_map().map_or(self.era_start(), |map| map.era_end())
+        self.leaf_map()
+            .map_or(self.era_start(), |map| map.era_end())
     }
 
     /// Whether the key may still sign at slot `slot`.
@@ -345,8 +347,9 @@ impl LaneKey {
     pub fn is_production(&self) -> bool {
         match self {
             Self::Budl { row, window, .. } => row.is_production() && *window == 1,
-            Self::Lms { public_key, .. } => LmsPublicKey::from_bytes(public_key)
-                .is_ok_and(|pk| pk.height == LmsHeight::H20),
+            Self::Lms { public_key, .. } => {
+                LmsPublicKey::from_bytes(public_key).is_ok_and(|pk| pk.height == LmsHeight::H20)
+            }
         }
     }
 
@@ -402,7 +405,12 @@ impl LaneKey {
     /// # Errors
     ///
     /// As [`LaneKey::verify_in_slots`].
-    pub fn verify(&self, height: u64, message: &[u8], signature: &[u8]) -> Result<u64, LaneSigError> {
+    pub fn verify(
+        &self,
+        height: u64,
+        message: &[u8],
+        signature: &[u8],
+    ) -> Result<u64, LaneSigError> {
         self.verify_role(LaneRole::Finality, height, message, signature)
     }
 
@@ -479,9 +487,9 @@ impl LaneKey {
                     BudlRow::L5W8 => {
                         budl_verify_range::<ParamsL5W8>(key, role, range, message, signature)
                     }
-                    BudlRow::TestFastW8 => budl_verify_range::<ParamsTestFastW8>(
-                        key, role, range, message, signature,
-                    ),
+                    BudlRow::TestFastW8 => {
+                        budl_verify_range::<ParamsTestFastW8>(key, role, range, message, signature)
+                    }
                 }
             }
             Self::Lms {
@@ -946,14 +954,15 @@ mod tests {
         let mut b = LaneSigner::lms_in_era(LmsHeight::H5, [8; 32], [9; 16], 3, None);
         for signer in [&mut a, &mut b] {
             let key = signer.key();
-            for (slot, role) in [(3u64, LaneRole::Block), (3, LaneRole::Finality), (5, LaneRole::Finality)] {
+            for (slot, role) in [
+                (3u64, LaneRole::Block),
+                (3, LaneRole::Finality),
+                (5, LaneRole::Finality),
+            ] {
                 let sig = signer.sign_role(slot, role, b"m").unwrap();
                 let leaf = key.verify_role(role, slot, b"m", &sig).unwrap();
                 assert_eq!(leaf, 2 * (slot - 3) + role.index(), "{key:?}");
-                assert_eq!(
-                    u64::from(signer.leaf_for(slot, role).unwrap()),
-                    leaf
-                );
+                assert_eq!(u64::from(signer.leaf_for(slot, role).unwrap()), leaf);
             }
         }
     }
@@ -1078,6 +1087,9 @@ mod tests {
         assert_eq!(BudlRow::L5W8.era_slots(), LANE_ERA_SLOTS);
         let mut w8 = LaneSigner::lane_a(BudlRow::TestFastW8, [3; 32], 1).unwrap();
         let sig = w8.sign_role(1, LaneRole::Block, b"seal").unwrap();
-        assert_eq!(w8.key().verify_role(LaneRole::Block, 1, b"seal", &sig), Ok(2));
+        assert_eq!(
+            w8.key().verify_role(LaneRole::Block, 1, b"seal", &sig),
+            Ok(2)
+        );
     }
 }

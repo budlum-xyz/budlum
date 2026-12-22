@@ -213,9 +213,10 @@ fn verify_lane_with(
                 lane,
                 member: a.member,
             })?;
-        // The LMS leaves feed the chain's once-only leaf record; a BUDL
-        // leaf is pinned by its slot and needs none.
-        if matches!(member.key, super::sig::LaneKey::Lms { .. }) {
+        // The LMS leaves of the work lane feed its once-only leaf record; a
+        // BUDL leaf, and a lane A member's LMS standby leaf, is pinned by its
+        // slot and needs none.
+        if lane == Lane::B && matches!(member.key, super::sig::LaneKey::Lms { .. }) {
             let leaf = u32::try_from(leaf).map_err(|_| CertificateError::BadSignature {
                 lane,
                 member: a.member,
@@ -270,31 +271,47 @@ impl LdfCertificate {
         }
     }
 
-    /// Verify the certificate against lane A and the work-lane committee.
+    /// Verify the certificate against lane A and the work-lane committee,
+    /// with no lane scheme disabled ([`Self::verify_live`]).
     ///
     /// # Errors
     ///
-    /// [`CertificateError`] for a subject that names other sets or another
-    /// policy, an unknown or repeated signer, a bad signature, or a lane
-    /// below two thirds.
+    /// As [`Self::verify_live`].
     pub fn verify(
         &self,
         lane_a: &LaneSet,
         committee: &LaneSet,
         policy_id: u32,
     ) -> Result<VerifiedCertificate, CertificateError> {
-        if self.subject.policy_id != policy_id {
-            return Err(CertificateError::PolicyMismatch);
-        }
-        if self.subject.lane_set_roots.lane_a != lane_a.root()
-            || self.subject.lane_set_roots.lane_b != committee.root()
-        {
-            return Err(CertificateError::LaneSetMismatch);
-        }
+        self.verify_live(lane_a, committee, policy_id, &BTreeSet::new())
+    }
+
+    /// Verify the certificate against lane A and the work-lane committee
+    /// when the lane schemes in `dead` are disabled. Each lane is taken as it
+    /// signs at the subject's height ([`LaneSet::live_view`]): a member signs
+    /// with its primary key, or with its standby once the primary's scheme
+    /// is dead, and a member whose keys are dead or whose era is over is not
+    /// live. Two thirds is measured against the live weight.
+    ///
+    /// # Errors
+    ///
+    /// [`CertificateError`] for a subject that names other sets or another
+    /// policy, an unknown, repeated or not live signer, a bad signature, or a
+    /// lane below two thirds.
+    pub fn verify_live(
+        &self,
+        lane_a: &LaneSet,
+        committee: &LaneSet,
+        policy_id: u32,
+        dead: &BTreeSet<u16>,
+    ) -> Result<VerifiedCertificate, CertificateError> {
+        self.check_sets(lane_a, committee, policy_id)?;
         let h = self.subject.height;
+        let live_a = lane_a.live_view(h, dead);
+        let live_b = committee.live_view(h, dead);
         verify_lane(
             Lane::A,
-            lane_a,
+            &live_a,
             h,
             &self.subject.message(Lane::A),
             &self.lane_a,
@@ -302,7 +319,7 @@ impl LdfCertificate {
         )?;
         let lms_leaves = verify_lane(
             Lane::B,
-            committee,
+            &live_b,
             h,
             &self.subject.message(Lane::B),
             &self.lane_b,
@@ -311,21 +328,32 @@ impl LdfCertificate {
         Ok(VerifiedCertificate {
             digest: self.digest(),
             lms_leaves,
-            budl_epochs: lane_a_epochs(lane_a, h, &self.lane_a),
+            budl_epochs: lane_a_epochs(&live_a, h, &self.lane_a),
         })
     }
 
-    /// Verify the certificate with the leak in force. After `missed`
-    /// checkpoints without a certificate, beyond the leak start, the weight
-    /// of each lane's members that did not sign this certificate melts
-    /// ([`super::leak::apply_leak`]) and two thirds is measured against what
-    /// remains of the lane. The subject still names the unmelted sets: the
-    /// leak lowers the bar, it does not change who the lanes are. At or
-    /// below the leak start this is [`Self::verify`].
+    fn check_sets(
+        &self,
+        lane_a: &LaneSet,
+        committee: &LaneSet,
+        policy_id: u32,
+    ) -> Result<(), CertificateError> {
+        if self.subject.policy_id != policy_id {
+            return Err(CertificateError::PolicyMismatch);
+        }
+        if self.subject.lane_set_roots.lane_a != lane_a.root()
+            || self.subject.lane_set_roots.lane_b != committee.root()
+        {
+            return Err(CertificateError::LaneSetMismatch);
+        }
+        Ok(())
+    }
+
+    /// [`Self::verify_leaked_live`] with no lane scheme disabled.
     ///
     /// # Errors
     ///
-    /// As [`Self::verify`].
+    /// As [`Self::verify_live`].
     pub fn verify_leaked(
         &self,
         lane_a: &LaneSet,
@@ -334,25 +362,50 @@ impl LdfCertificate {
         missed: u64,
         params: &super::params::LdfParams,
     ) -> Result<VerifiedCertificate, CertificateError> {
+        self.verify_leaked_live(
+            lane_a,
+            committee,
+            policy_id,
+            missed,
+            params,
+            &BTreeSet::new(),
+        )
+    }
+
+    /// Verify the certificate with the leak in force. After `missed`
+    /// checkpoints without a certificate, beyond the leak start, the weight
+    /// of each lane's live members that did not sign this certificate melts
+    /// ([`super::leak::apply_leak`]) and two thirds is measured against what
+    /// remains of the lane. The subject still names the unmelted sets: the
+    /// leak lowers the bar, it does not change who the lanes are. At or
+    /// below the leak start this is [`Self::verify_live`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::verify_live`].
+    pub fn verify_leaked_live(
+        &self,
+        lane_a: &LaneSet,
+        committee: &LaneSet,
+        policy_id: u32,
+        missed: u64,
+        params: &super::params::LdfParams,
+        dead: &BTreeSet<u16>,
+    ) -> Result<VerifiedCertificate, CertificateError> {
         if missed <= params.leak_start_checkpoints {
-            return self.verify(lane_a, committee, policy_id);
+            return self.verify_live(lane_a, committee, policy_id, dead);
         }
-        if self.subject.policy_id != policy_id {
-            return Err(CertificateError::PolicyMismatch);
-        }
-        if self.subject.lane_set_roots.lane_a != lane_a.root()
-            || self.subject.lane_set_roots.lane_b != committee.root()
-        {
-            return Err(CertificateError::LaneSetMismatch);
-        }
+        self.check_sets(lane_a, committee, policy_id)?;
         let leaked = |set: &LaneSet, signers: &BTreeSet<[u8; 32]>| {
             let melted = super::leak::apply_leak(set, signers, missed, params);
             melted.reaches_two_thirds(melted.weight_of(signers.iter()))
         };
         let h = self.subject.height;
+        let live_a = lane_a.live_view(h, dead);
+        let live_b = committee.live_view(h, dead);
         verify_lane_with(
             Lane::A,
-            lane_a,
+            &live_a,
             h,
             &self.subject.message(Lane::A),
             &self.lane_a,
@@ -360,7 +413,7 @@ impl LdfCertificate {
         )?;
         let lms_leaves = verify_lane_with(
             Lane::B,
-            committee,
+            &live_b,
             h,
             &self.subject.message(Lane::B),
             &self.lane_b,
@@ -369,7 +422,7 @@ impl LdfCertificate {
         Ok(VerifiedCertificate {
             digest: self.digest(),
             lms_leaves,
-            budl_epochs: lane_a_epochs(lane_a, h, &self.lane_a),
+            budl_epochs: lane_a_epochs(&live_a, h, &self.lane_a),
         })
     }
 
@@ -430,6 +483,7 @@ pub(crate) mod tests {
                 weight: 10,
                 key: s.key(),
                 export_key: Vec::new(),
+                standby: None,
             })
             .unwrap();
             sa.push(([i; 32], s));
@@ -440,6 +494,7 @@ pub(crate) mod tests {
                 weight: 2,
                 key: s.key(),
                 export_key: Vec::new(),
+                standby: None,
             })
             .unwrap();
             sb.push((id, s));
@@ -586,6 +641,55 @@ pub(crate) mod tests {
         let mut forged = c.clone();
         forged.lane_b[0].signature[12] ^= 1;
         assert!(forged.verify_leaked(&l.a, &l.b, P, melted, &p).is_err());
+    }
+
+    /// From the checkpoint BUDL-2 is disabled at, lane A signs with its
+    /// members' LMS standby keys, with no transaction in between; the
+    /// primaries' signatures no longer count, and a standby signature does
+    /// not count while the primary lives.
+    #[test]
+    fn standby_takes_over_when_primary_disabled() {
+        use crate::consensus::ldf::sig::BudlRow;
+        let mut l = lanes(3);
+        let mut standbys = Vec::new();
+        for i in 1..=3u8 {
+            let s = LaneSigner::lms(LmsHeight::H5, [0x20 | i; 32], [0x20 | i; 16]);
+            l.a.members.get_mut(&[i; 32]).unwrap().standby = Some(s.key());
+            standbys.push(([i; 32], s));
+        }
+        let s = subject(&l, 10, 1);
+        let alive = BTreeSet::new();
+        let dead: BTreeSet<u16> = [BudlRow::TestFast.scheme_id().0].into();
+
+        let primary = certify(&mut l, s.clone(), 3, 3);
+        assert!(primary.verify_live(&l.a, &l.b, P, &alive).is_ok());
+        assert!(matches!(
+            primary.verify_live(&l.a, &l.b, P, &dead),
+            Err(CertificateError::BadSignature { lane: Lane::A, .. })
+        ));
+
+        let ma = s.message(Lane::A);
+        let mut standby = primary.clone();
+        standby.lane_a = standbys
+            .iter_mut()
+            .map(|(id, signer)| LaneAttestation {
+                member: *id,
+                signature: signer.sign(10, &ma).unwrap(),
+            })
+            .collect();
+        let v = standby.verify_live(&l.a, &l.b, P, &dead).unwrap();
+        assert_eq!(v.digest, standby.digest());
+        // Only the work lane's LMS leaves go to its leaf record.
+        assert!(v.lms_leaves.iter().all(|(member, _)| member[0] & 0x80 != 0));
+        assert!(matches!(
+            standby.verify(&l.a, &l.b, P),
+            Err(CertificateError::BadSignature { lane: Lane::A, .. })
+        ));
+        // With both families dead lane A has no live member and certifies
+        // nothing.
+        let lms = standbys[0].1.key().scheme_id().0;
+        let both: BTreeSet<u16> = [BudlRow::TestFast.scheme_id().0, lms].into();
+        assert!(standby.verify_live(&l.a, &l.b, P, &both).is_err());
     }
 
     #[test]

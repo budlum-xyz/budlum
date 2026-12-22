@@ -4645,8 +4645,19 @@ impl Blockchain {
             return true;
         };
         let ldf = &self.state.settlement.ldf;
-        let Some(key) = ldf.lane_a.get(&member).map(|m| m.key.clone()) else {
+        let Some(registered) = ldf.lane_a.get(&member) else {
             return true;
+        };
+        // The key the lane takes from this member now: its primary, or its
+        // standby once the primary's scheme is disabled. A member with
+        // neither is not live and signs nothing.
+        let Some(key) = registered.live_key(height, &ldf.dead_lane_schemes).cloned() else {
+            warn!(
+                height,
+                "no live lane A key: the primary is disabled or out of its era and there \
+                 is no live standby"
+            );
+            return false;
         };
         let Some(map) = key.leaf_map() else {
             return true;
@@ -5923,6 +5934,85 @@ impl Blockchain {
         );
         self.pending_certificate_conflicts.push(conflict);
         true
+    }
+
+    /// Past nine tenths of its lane A era, send this validator's era
+    /// handover itself: the key of the era that starts where the current one
+    /// ends, derived off the event loop ([`Self::prepare_lane_a`] names it to
+    /// the operator before). Nothing is sent while a handover is registered
+    /// or waits in the pool, or before the next key is derived. Returns
+    /// whether one went in.
+    fn submit_lane_handover(&mut self) -> bool {
+        use crate::consensus::ldf::lane_tx::LaneTx;
+        let (Some(member), Some(sender)) = (
+            self.consensus.lane_a_member(),
+            self.consensus.validator_address(),
+        ) else {
+            return false;
+        };
+        let ldf = &self.state.settlement.ldf;
+        if ldf.lane_a_next.contains_key(&member) {
+            return false;
+        }
+        let Some(key) = ldf.lane_a.get(&member).map(|m| m.key.clone()) else {
+            return false;
+        };
+        let Some(map) = key.leaf_map() else {
+            return false;
+        };
+        let Ok(slot) = map.chain_epoch(self.chain.len() as u64) else {
+            return false;
+        };
+        let era_slots = map.era_end().saturating_sub(map.era_start).max(1);
+        let used = slot.saturating_sub(map.era_start);
+        if u128::from(used) * 10 < u128::from(era_slots) * 9 {
+            return false;
+        }
+        let pending = self.mempool.sender_transactions(&sender);
+        if pending.iter().any(|tx| {
+            matches!(
+                &tx.tx_type,
+                crate::core::transaction::TransactionType::Lane(LaneTx::HandoverLaneA { .. })
+            )
+        }) {
+            return false;
+        }
+        let Some(next_key) = self
+            .consensus
+            .lane_a_handover_key(self.chain_id, map.era_end())
+        else {
+            return false;
+        };
+        let nonce = self
+            .state
+            .get_nonce(&sender)
+            .saturating_add(pending.len() as u64);
+        let mut tx = Transaction::new_lane(
+            sender,
+            LaneTx::HandoverLaneA {
+                next_key,
+                next_standby: None,
+            },
+            0,
+            0,
+            nonce,
+            self.chain_id,
+        );
+        tx.fee = self.state.required_fee(&tx);
+        match self
+            .consensus
+            .sign_transaction(&mut tx)
+            .and_then(|()| self.add_transaction(tx))
+        {
+            Ok(()) => {
+                info!(slot, era_end = map.era_end(), "lane A era handover sent");
+                true
+            }
+            Err(e) => {
+                warn!("lane A era handover not sent: {e}");
+                false
+            }
+        }
     }
 
     /// Turn the lane evidence this node recorded (lock equivocations and
@@ -7433,9 +7523,7 @@ impl Blockchain {
             .collect();
         // The leaf map holds, per lane A member, the last checkpoint window an
         // included certificate has its signature for.
-        let window = crate::consensus::ldf::params::LdfParams::for_chain(block.chain_id)
-            .lane_a_window()
-            .max(1);
+        let window = crate::consensus::ldf::params::LdfParams::lane_a_window(block.chain_id).max(1);
         let first_window = block.index.saturating_sub(epoch_length) / window;
         participated.extend(
             state
@@ -7844,6 +7932,20 @@ impl Blockchain {
                 block.index / epoch_blocks,
             );
             crate::consensus::ldf::lane_tx::promote_lane_handovers(state, block.index);
+            state.settlement.work_lane.promote_handovers(block.index);
+        }
+        // From a checkpoint on, a lane whose key scheme is disabled signs
+        // with its members' standby keys.
+        if block.index > 0
+            && crate::consensus::ldf::params::LdfParams::for_chain(block.chain_id)
+                .is_checkpoint(block.index)
+        {
+            let AccountState {
+                settlement,
+                scheme_registry,
+                ..
+            } = state;
+            settlement.ldf.note_lane_schemes(scheme_registry);
         }
         Ok(())
     }
@@ -8031,6 +8133,7 @@ impl Blockchain {
             self.produce_deep_lock_bridge();
             self.submit_deep_lock();
         }
+        self.submit_lane_handover();
         // Built-in carriage: the domain commitments this node gathered go
         // into its own block.
         if !self.pending_carriage.is_empty() {
@@ -8742,10 +8845,11 @@ impl Blockchain {
         Self::ensure_certificate_matches_checkpoint(ldf, &cert.checkpoint_hash)?;
         let policy =
             crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id).finality_policy_id;
-        ldf.verify(
+        ldf.verify_live(
             &self.state.settlement.ldf.lane_a,
             &self.state.settlement.ldf.committee,
             policy,
+            &self.state.settlement.ldf.dead_lane_schemes,
         )
         .map_err(|e| format!("the segment's LDF certificate is refused: {e:?}"))?;
         let mut parent_hash = self

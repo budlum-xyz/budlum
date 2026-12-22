@@ -221,7 +221,6 @@ pub fn check_mainnet_validator_key_policy(
     Ok(())
 }
 
-
 /// The role a key plays on a mainnet genesis, for [`check_mainnet_scheme`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MainnetKeyRole {
@@ -253,7 +252,9 @@ pub enum MainnetSchemeViolation {
 impl std::fmt::Display for MainnetSchemeViolation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::TestRow(id) => write!(f, "scheme 0x{:04x} is a test row; mainnet refuses it", id.0),
+            Self::TestRow(id) => {
+                write!(f, "scheme 0x{:04x} is a test row; mainnet refuses it", id.0)
+            }
             Self::WrongRole(id, role) => {
                 write!(f, "scheme 0x{:04x} does not fill the {role:?} role", id.0)
             }
@@ -582,10 +583,14 @@ mod tests {
             Err(MainnetSchemeViolation::TestRow(SchemeId::BUDL2_TEST))
         );
         // Lane A never stands on LMS alone, lane B never on BUDL-2 alone.
-        assert!(check_mainnet_scheme(&reg, MainnetKeyRole::LaneAPrimary, SchemeId::LMS_SHA256_W8)
-            .is_err());
-        assert!(check_mainnet_scheme(&reg, MainnetKeyRole::LaneBPrimary, SchemeId::BUDL2_L5_W8)
-            .is_err());
+        assert!(
+            check_mainnet_scheme(&reg, MainnetKeyRole::LaneAPrimary, SchemeId::LMS_SHA256_W8)
+                .is_err()
+        );
+        assert!(
+            check_mainnet_scheme(&reg, MainnetKeyRole::LaneBPrimary, SchemeId::BUDL2_L5_W8)
+                .is_err()
+        );
         // Reserved W16 and W4 rows do not register until a decision opens them.
         assert_eq!(
             check_mainnet_scheme(&reg, MainnetKeyRole::LaneAPrimary, SchemeId::BUDL2_L5),
@@ -593,7 +598,9 @@ mod tests {
         );
         assert_eq!(
             check_mainnet_scheme(&reg, MainnetKeyRole::Device, SchemeId::LMS_SHA256_W8_DEVICE),
-            Err(MainnetSchemeViolation::NotActive(SchemeId::LMS_SHA256_W8_DEVICE))
+            Err(MainnetSchemeViolation::NotActive(
+                SchemeId::LMS_SHA256_W8_DEVICE
+            ))
         );
     }
 }

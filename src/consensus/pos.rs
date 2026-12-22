@@ -2641,14 +2641,14 @@ mod tests {
         use crate::core::chain_config::Network;
         for network in [Network::Testnet, Network::Mainnet] {
             let chain_id = network.chain_id().value();
-            assert_eq!(LaneAWant::Canonical(chain_id).row(), BudlRow::L5);
+            assert_eq!(LaneAWant::Canonical(chain_id).row(), BudlRow::L5W8);
             assert_eq!(
                 LaneAWant::Era {
                     chain_id,
                     era_start: 1 << 16
                 }
                 .row(),
-                BudlRow::L5
+                BudlRow::L5W8
             );
         }
         let devnet = Network::Devnet.chain_id().value();

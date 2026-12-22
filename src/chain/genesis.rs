@@ -1036,6 +1036,7 @@ impl GenesisConfig {
                     weight,
                     key,
                     export_key: Vec::new(),
+                    standby: None,
                 })
                 .map_err(|e| refused("lane A", e))?;
         }
@@ -1063,6 +1064,7 @@ impl GenesisConfig {
                     weight,
                     key,
                     export_key: Vec::new(),
+                    standby: None,
                 })
                 .map_err(|e| refused("lane B", e))?;
         }

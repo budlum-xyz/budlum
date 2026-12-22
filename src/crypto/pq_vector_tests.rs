@@ -504,7 +504,8 @@ fn pq_vectors_bug_wrong_lengths() {
             ));
             for backend in [MlDsaBackend::RustCrypto, MlDsaBackend::Libcrux] {
                 assert!(
-                    verify_ml_dsa_single(backend, scheme, &f.pk, &f.msg, ctx::TX_V10, &sig).is_err()
+                    verify_ml_dsa_single(backend, scheme, &f.pk, &f.msg, ctx::TX_V10, &sig)
+                        .is_err()
                 );
             }
         }

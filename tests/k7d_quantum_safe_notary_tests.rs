@@ -47,6 +47,7 @@ fn lanes(n: u8) -> Lanes {
                 weight: 10,
                 key: s.key(),
                 export_key: Vec::new(),
+                standby: None,
             }),
             "lane A member",
         );
@@ -59,6 +60,7 @@ fn lanes(n: u8) -> Lanes {
                 weight: 2,
                 key: s.key(),
                 export_key: Vec::new(),
+                standby: None,
             }),
             "lane B member",
         );

@@ -74,9 +74,14 @@ impl std::fmt::Display for AuthorityError {
             Self::BadContext => write!(f, "an authority signs under the PoA context only"),
             Self::BadEd25519Key => write!(f, "invalid Ed25519 authority key"),
             Self::BothHalvesDead => {
-                write!(f, "both halves of the authority pair are dead; the domain stops")
+                write!(
+                    f,
+                    "both halves of the authority pair are dead; the domain stops"
+                )
             }
-            Self::DeadHalfNotZero => write!(f, "a dead half of the authority signature is not zero"),
+            Self::DeadHalfNotZero => {
+                write!(f, "a dead half of the authority signature is not zero")
+            }
             Self::Ed25519 => write!(f, "the Ed25519 half of the authority signature failed"),
             Self::MlDsa(e) => write!(f, "the ML-DSA-87 half of the authority signature: {e}"),
         }
@@ -436,7 +441,9 @@ mod tests {
     /// nothing signs or verifies.
     #[test]
     fn authority_pair_skips_dead_half() {
-        use super::super::scheme::{SchemeId, SchemeStatus, SchemeStatusRegistry, TransitionSource};
+        use super::super::scheme::{
+            SchemeId, SchemeStatus, SchemeStatusRegistry, TransitionSource,
+        };
         let kp = keypair(4);
         let ctx = super::super::ctx::POA_V2;
         let dead = |ids: &[SchemeId]| {

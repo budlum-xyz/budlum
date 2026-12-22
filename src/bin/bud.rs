@@ -714,6 +714,21 @@ enum ValidatorAction {
         /// leaf 0 signs.
         #[arg(long, required = true)]
         era_start: u64,
+        /// Register the next era's standby (LMS) key with it as well.
+        #[arg(long)]
+        standby: bool,
+        /// Fee (base units; defaults to the network base fee).
+        #[arg(long, value_parser = parse_positive_fee)]
+        fee: Option<u64>,
+    },
+    /// Register the validator's standby lane key (`SetStandby`): an LMS key,
+    /// derived from the key set's lane seed, that lane A signs with once
+    /// BUDL-2 is disabled. Its era starts at the current slot. A production
+    /// tree (H20) takes a long time to derive.
+    Standby {
+        /// The key set `bud validator init` wrote.
+        #[arg(long, required = true)]
+        key_file: std::path::PathBuf,
         /// Fee (base units; defaults to the network base fee).
         #[arg(long, value_parser = parse_positive_fee)]
         fee: Option<u64>,
@@ -3034,6 +3049,7 @@ fn run_validator_handover(
     rpc_url: &str,
     key_file: &std::path::Path,
     era_start: u64,
+    standby: bool,
     fee: Option<u64>,
 ) -> Result<(), String> {
     use budlum_core::consensus::ldf::lane_tx::LaneTx;
@@ -3045,14 +3061,56 @@ fn run_validator_handover(
         .lane_signer_in_era(chain_id, era_start, None)
         .map_err(|e| format!("cannot derive the next era's lane A key: {e}"))?
         .key();
+    let next_standby = if standby {
+        Some(
+            keys.lane_standby_signer(chain_id, era_start)
+                .map_err(|e| format!("cannot derive the next era's standby key: {e}"))?
+                .key(),
+        )
+    } else {
+        None
+    };
     let sent = send_signed(
         rpc_url,
         &keys,
         0,
         fee,
-        TransactionType::Lane(LaneTx::HandoverLaneA { next_key }),
+        TransactionType::Lane(LaneTx::HandoverLaneA {
+            next_key,
+            next_standby,
+        }),
     )?;
     println!("lane A handover sent: {sent} (next era starts at chain epoch {era_start})");
+    Ok(())
+}
+
+/// `bud validator standby`: register the LMS standby key of the era
+/// starting at the current slot, derived from the key set's lane seed.
+fn run_validator_standby(
+    rpc_url: &str,
+    key_file: &std::path::Path,
+    fee: Option<u64>,
+) -> Result<(), String> {
+    use budlum_core::consensus::ldf::lane_tx::LaneTx;
+    check_key_file_mode(key_file)?;
+    let keys = budlum_core::crypto::primitives::ValidatorKeys::load(key_file)
+        .map_err(|e| format!("cannot load {}: {e}", key_file.display()))?;
+    let chain_id = node_chain_id(rpc_url)?;
+    let latest = rpc_call(rpc_url, "bud_blockNumber", serde_json::json!([]))?;
+    let slot = parse_rpc_u64(&latest, "bud_blockNumber")?;
+    eprintln!("deriving the standby key of the era starting at slot {slot}...");
+    let key = keys
+        .lane_standby_signer(chain_id, slot)
+        .map_err(|e| format!("cannot derive the standby key: {e}"))?
+        .key();
+    let sent = send_signed(
+        rpc_url,
+        &keys,
+        0,
+        fee,
+        TransactionType::Lane(LaneTx::SetStandby { key }),
+    )?;
+    println!("standby key sent: {sent} (era starts at slot {slot})");
     Ok(())
 }
 
@@ -4311,7 +4369,11 @@ fn auth_policy_of(rpc_url: &str, account: &str) -> Result<Option<serde_json::Val
 /// The policy version a root-signed change must name, and whether the node
 /// lists device `tag`. `None` for an account without a policy: its own
 /// policy-signed carrier opens the policy before the change applies.
-fn auth_policy_state(rpc_url: &str, account: &str, tag: u32) -> Result<Option<(u64, bool)>, String> {
+fn auth_policy_state(
+    rpc_url: &str,
+    account: &str,
+    tag: u32,
+) -> Result<Option<(u64, bool)>, String> {
     let Some(policy) = auth_policy_of(rpc_url, account)? else {
         return Ok(None);
     };
@@ -4406,7 +4468,10 @@ fn run_wallet_session(rpc_url: &str, action: &SessionAction) -> Result<(), Strin
             let expires_height = height
                 .checked_add(blocks)
                 .ok_or("the expiry height is out of range")?;
-            println!("Session terms for 0x{} (device {})", file.address, file.device);
+            println!(
+                "Session terms for 0x{} (device {})",
+                file.address, file.device
+            );
             println!(
                 "  budget:  {budget_bud} BUD (value plus fees){}",
                 if budget_bud == DEFAULT_SESSION_BUDGET_BUD {
@@ -4417,9 +4482,7 @@ fn run_wallet_session(rpc_url: &str, action: &SessionAction) -> Result<(), Strin
             );
             println!("  expires: at height {expires_height} ({blocks} blocks from {height})");
             println!("  classes: {}", classes.join(", "));
-            println!(
-                "  a thief of this device's key file could spend up to the budget until then"
-            );
+            println!("  a thief of this device's key file could spend up to the budget until then");
             if !yes {
                 println!("nothing sent: run again with --yes to open the session");
                 return Ok(());
@@ -4501,7 +4564,9 @@ fn run_wallet_device(rpc_url: &str, action: &DeviceAction) -> Result<(), String>
         Some(other) => open_wallet_file(other, carrier.carrier_password_file.as_deref())?,
         None => WalletKey::from_key_file(&file, &entropy, &signer.key_file)?,
     };
-    let own = file.policy_account(&entropy, 0).map_err(|e| e.to_string())?;
+    let own = file
+        .policy_account(&entropy, 0)
+        .map_err(|e| e.to_string())?;
     let state = auth_policy_state(rpc_url, &file.address, device)?;
     let (version, listed) = state.unwrap_or_default();
     // Another account's signature does not open this account's policy: the
@@ -4646,9 +4711,15 @@ fn run_wallet_restore(
             "these words do not hold the account's keys (the address they name differs)".into(),
         );
     }
-    let restored = file.policy_account(&entropy, 0).map_err(|e| e.to_string())?;
+    let restored = file
+        .policy_account(&entropy, 0)
+        .map_err(|e| e.to_string())?;
     let chain_id = node_chain_id(rpc_url)?;
-    let nonce_value = rpc_call(rpc_url, "bud_getNonce", serde_json::json!([account.to_hex()]))?;
+    let nonce_value = rpc_call(
+        rpc_url,
+        "bud_getNonce",
+        serde_json::json!([account.to_hex()]),
+    )?;
     let nonce = parse_rpc_u64(&nonce_value, "bud_getNonce")?;
     let policy_tx = AuthPolicyTx {
         account,
@@ -6398,8 +6469,12 @@ fn main() {
             Some(ValidatorAction::Handover {
                 key_file,
                 era_start,
+                standby,
                 fee,
-            }) => run_validator_handover(&cli.rpc_url, key_file, *era_start, *fee),
+            }) => run_validator_handover(&cli.rpc_url, key_file, *era_start, *standby, *fee),
+            Some(ValidatorAction::Standby { key_file, fee }) => {
+                run_validator_standby(&cli.rpc_url, key_file, *fee)
+            }
         },
         Command::Wallet { action } => match action {
             WalletAction::Create {

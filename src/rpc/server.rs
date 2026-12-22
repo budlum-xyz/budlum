@@ -3643,8 +3643,15 @@ impl BudlumApiServer for RpcServer {
             self.chain.get_ldf_trust().await.ok_or_else(|| {
                 ErrorObjectOwned::owned(-32603, "chain actor dropped", None::<()>)
             })?;
-        serde_json::to_value(trust)
-            .map_err(|e| ErrorObjectOwned::owned(-32603, e.to_string(), None::<()>))
+        let mut value = serde_json::to_value(trust)
+            .map_err(|e| ErrorObjectOwned::owned(-32603, e.to_string(), None::<()>))?;
+        // Both lanes on one hash family (after one family's scheme was
+        // disabled): finality carries on, and a client is told.
+        let shared = self.chain.get_lane_family_shared().await.unwrap_or(false);
+        if let Some(object) = value.as_object_mut() {
+            object.insert("lane_family_shared".into(), serde_json::Value::Bool(shared));
+        }
+        Ok(value)
     }
 
     async fn get_pending_deliveries(

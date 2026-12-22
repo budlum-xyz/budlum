@@ -87,7 +87,8 @@ impl DeviceRecord {
     /// [`AuthPolicyError::UnknownRow`] for a scheme no device row has, and
     /// for a root with bytes set past the row's `N`.
     pub fn key(&self) -> Result<DeviceKey, AuthPolicyError> {
-        let row = DeviceRow::from_scheme(SchemeId(self.scheme)).ok_or(AuthPolicyError::UnknownRow)?;
+        let row =
+            DeviceRow::from_scheme(SchemeId(self.scheme)).ok_or(AuthPolicyError::UnknownRow)?;
         if self.root.iter().skip(row.n()).any(|b| *b != 0) {
             return Err(AuthPolicyError::UnknownRow);
         }
@@ -589,7 +590,11 @@ impl core::fmt::Display for AuthPolicyError {
             Self::LastDevice => write!(f, "the device cannot be removed: the threshold needs it"),
             Self::BadThreshold => write!(f, "the threshold must be between one and the devices"),
             Self::SchemeNotAllowed(id) => {
-                write!(f, "scheme {:#06x} is not an Active scheme of the slot", id.0)
+                write!(
+                    f,
+                    "scheme {:#06x} is not an Active scheme of the slot",
+                    id.0
+                )
             }
             Self::WrongAuthority(why) => write!(f, "wrong authority: {why}"),
             Self::Session(why) => write!(f, "session: {why}"),
@@ -801,7 +806,9 @@ impl AuthPolicyRegistry {
             let policy = self
                 .policies
                 .get(auth.from)
-                .ok_or(AuthPolicyError::Session("an unopened account has no session"))?;
+                .ok_or(AuthPolicyError::Session(
+                    "an unopened account has no session",
+                ))?;
             // SESSION is mode ‖ classical(64) ‖ tag(4) ‖ device signature.
             let tag = auth
                 .witness
@@ -812,10 +819,13 @@ impl AuthPolicyRegistry {
             let session = policy
                 .session_of(tag, auth.height)
                 .ok_or(AuthPolicyError::Session("no open session for the device"))?;
-            let class = session_class(auth.tx_type)
-                .ok_or(AuthPolicyError::Session("a session never carries this type"))?;
+            let class = session_class(auth.tx_type).ok_or(AuthPolicyError::Session(
+                "a session never carries this type",
+            ))?;
             if session.classes & (class as u32) == 0 {
-                return Err(AuthPolicyError::Session("the session does not open this class"));
+                return Err(AuthPolicyError::Session(
+                    "the session does not open this class",
+                ));
             }
             spend = auth
                 .amount
@@ -956,9 +966,14 @@ impl AuthPolicyRegistry {
         else {
             return Ok(());
         };
-        let policy = self.policies.get_mut(from).ok_or(AuthPolicyError::NoPolicy)?;
+        let policy = self
+            .policies
+            .get_mut(from)
+            .ok_or(AuthPolicyError::NoPolicy)?;
         for (tag, leaf) in leaves {
-            let device = policy.device_mut(*tag).ok_or(AuthPolicyError::UnknownDevice)?;
+            let device = policy
+                .device_mut(*tag)
+                .ok_or(AuthPolicyError::UnknownDevice)?;
             device.next_leaf = leaf.checked_add(1).ok_or(AuthPolicyError::Exhausted)?;
         }
         if let Some(id) = session {
@@ -1060,17 +1075,19 @@ impl AuthPolicyRegistry {
                 "recovery is accepted only while the root scheme is Disabled",
             ));
         }
-        let policy = self.policies.get(account).ok_or(AuthPolicyError::NoPolicy)?;
+        let policy = self
+            .policies
+            .get(account)
+            .ok_or(AuthPolicyError::NoPolicy)?;
         if policy.recovery_lock == [0; 32]
             || policy_keys::recovery_lock(secret) != policy.recovery_lock
         {
-            return Err(AuthPolicyError::Recovery("the secret does not open the lock"));
-        }
-        if new_policy.recovery_lock == policy.recovery_lock || new_policy.recovery_lock == [0; 32]
-        {
             return Err(AuthPolicyError::Recovery(
-                "a recovery must set a new lock",
+                "the secret does not open the lock",
             ));
+        }
+        if new_policy.recovery_lock == policy.recovery_lock || new_policy.recovery_lock == [0; 32] {
+            return Err(AuthPolicyError::Recovery("a recovery must set a new lock"));
         }
         let commitment = policy_keys::recovery_commitment(secret, &new_policy.digest());
         let at = self
@@ -1195,11 +1212,9 @@ impl AuthPolicyRegistry {
                 if !registry.scheme_signs(key.row.scheme_id()) {
                     return Err(AuthPolicyError::SchemeNotAllowed(key.row.scheme_id()));
                 }
-                if policy
-                    .devices
-                    .iter()
-                    .any(|d| d.tag == *tag || d.device.key().ok().map(|k| k.digest()) == Some(key.digest()))
-                {
+                if policy.devices.iter().any(|d| {
+                    d.tag == *tag || d.device.key().ok().map(|k| k.digest()) == Some(key.digest())
+                }) {
                     return Err(AuthPolicyError::DuplicateDevice);
                 }
                 if policy.devices.len() >= MAX_DEVICES {
@@ -1224,7 +1239,9 @@ impl AuthPolicyRegistry {
             }
             PolicyChange::ReplaceKeys { classical, lattice } => {
                 if classical.is_none() && lattice.is_none() {
-                    return Err(AuthPolicyError::WrongAuthority("ReplaceKeys replaces nothing"));
+                    return Err(AuthPolicyError::WrongAuthority(
+                        "ReplaceKeys replaces nothing",
+                    ));
                 }
                 if let Some((scheme, key)) = classical {
                     Self::check_scheme(registry, AccountFamily::Classical, *scheme)?;
@@ -1302,7 +1319,9 @@ impl AuthPolicyRegistry {
                 // A session is two live legs: the same rule the SESSION
                 // witness meets.
                 policy_keys::layout(registry, &view, Mode::Session, false)?;
-                let device = view.device(*device_tag).ok_or(AuthPolicyError::UnknownDevice)?;
+                let device = view
+                    .device(*device_tag)
+                    .ok_or(AuthPolicyError::UnknownDevice)?;
                 if !registry.scheme_signs(device.key.row.scheme_id()) {
                     return Err(AuthPolicyError::Session("the device row is not Active"));
                 }
@@ -1319,7 +1338,9 @@ impl AuthPolicyRegistry {
                     .sessions
                     .retain(|s| s.expires_height >= ctx.height && s.device_tag != *device_tag);
                 if policy.sessions.len() >= MAX_SESSIONS {
-                    return Err(AuthPolicyError::Session("the policy holds four open sessions"));
+                    return Err(AuthPolicyError::Session(
+                        "the policy holds four open sessions",
+                    ));
                 }
                 let id = policy.next_session_id.max(1);
                 policy.next_session_id = id.checked_add(1).ok_or(AuthPolicyError::Exhausted)?;
@@ -1367,7 +1388,11 @@ impl AuthPolicyRegistry {
                     .device_mut(*device_tag)
                     .ok_or(AuthPolicyError::UnknownDevice)?;
                 let successor = state.device.key()?.successor(*successor_root);
-                if successor_root.iter().skip(successor.row.n()).any(|b| *b != 0) {
+                if successor_root
+                    .iter()
+                    .skip(successor.row.n())
+                    .any(|b| *b != 0)
+                {
                     return Err(AuthPolicyError::UnknownRow);
                 }
                 state.device = DeviceRecord::of(&successor);
@@ -1583,7 +1608,13 @@ mod tests {
         }
     }
 
-    fn session_tx(s: &mut PolicySigner, session: u32, tx_type: TransactionType, amount: u64, leaf: u32) -> Tx {
+    fn session_tx(
+        s: &mut PolicySigner,
+        session: u32,
+        tx_type: TransactionType,
+        amount: u64,
+        leaf: u32,
+    ) -> Tx {
         let from = Address::from(s.address());
         let payload = [leaf as u8 ^ 0xA5; 32];
         let witness = s
@@ -1608,7 +1639,13 @@ mod tests {
 
     /// Run a transaction the way the executor does: authorize, then apply
     /// the change it carries.
-    fn run(reg: &mut AuthPolicyRegistry, schemes: &SchemeStatusRegistry, tx: &Tx, from: &Address, height: u64) -> Result<(), AuthPolicyError> {
+    fn run(
+        reg: &mut AuthPolicyRegistry,
+        schemes: &SchemeStatusRegistry,
+        tx: &Tx,
+        from: &Address,
+        height: u64,
+    ) -> Result<(), AuthPolicyError> {
         let auth = tx.auth(from, height);
         let authorized = reg.check_tx(schemes, &auth)?;
         let mut next = reg.clone();
@@ -1680,7 +1717,13 @@ mod tests {
                 classes: SessionClass::Transfer as u32,
             },
         );
-        let tx = full_tx(&mut s, false, TransactionType::AuthPolicy(Box::new(open)), 2, 1);
+        let tx = full_tx(
+            &mut s,
+            false,
+            TransactionType::AuthPolicy(Box::new(open)),
+            2,
+            1,
+        );
         run(&mut reg, &genesis(), &tx, &from, 11).unwrap();
         let id = reg.policy(&from).unwrap().sessions[0].id;
         // Within budget and class.
@@ -1694,16 +1737,12 @@ mod tests {
             Err(AuthPolicyError::Session("the session budget is spent"))
         );
         // A class the session did not open.
-        let t = session_tx(
-            &mut s,
-            id,
-            TransactionType::NftBurn,
-            0,
-            4,
-        );
+        let t = session_tx(&mut s, id, TransactionType::NftBurn, 0, 4);
         assert_eq!(
             run(&mut reg, &genesis(), &t, &from, 13),
-            Err(AuthPolicyError::Session("the session does not open this class"))
+            Err(AuthPolicyError::Session(
+                "the session does not open this class"
+            ))
         );
         // Past its height.
         let t = session_tx(&mut s, id, TransactionType::Transfer, 1, 5);
@@ -1723,7 +1762,13 @@ mod tests {
                 },
             );
             let leaf = if classes == 1 { 6 } else { 7 };
-            let tx = full_tx(&mut s, false, TransactionType::AuthPolicy(Box::new(open)), 7, leaf);
+            let tx = full_tx(
+                &mut s,
+                false,
+                TransactionType::AuthPolicy(Box::new(open)),
+                7,
+                leaf,
+            );
             assert!(matches!(
                 run(&mut reg, &genesis(), &tx, &from, 11),
                 Err(AuthPolicyError::Session(_))
@@ -1739,7 +1784,13 @@ mod tests {
                 classes: 1,
             },
         );
-        let t = session_tx(&mut s, id, TransactionType::AuthPolicy(Box::new(open)), 0, 8);
+        let t = session_tx(
+            &mut s,
+            id,
+            TransactionType::AuthPolicy(Box::new(open)),
+            0,
+            8,
+        );
         assert!(run(&mut reg, &genesis(), &t, &from, 12).is_err());
     }
 
@@ -1755,7 +1806,13 @@ mod tests {
                 classes: SESSION_CLASS_MASK,
             },
         );
-        let tx = full_tx(&mut s, false, TransactionType::AuthPolicy(Box::new(open)), 2, 1);
+        let tx = full_tx(
+            &mut s,
+            false,
+            TransactionType::AuthPolicy(Box::new(open)),
+            2,
+            1,
+        );
         run(&mut reg, &genesis(), &tx, &from, 11).unwrap();
         let id = reg.policy(&from).unwrap().sessions[0].id;
         let t = session_tx(&mut s, id, TransactionType::Transfer, 1, 2);
@@ -1775,7 +1832,10 @@ mod tests {
         for denied in [
             T::Stake,
             T::Unstake,
-            T::AuthPolicy(Box::new(own(Address::zero(), PolicyChange::UnpinLatticeKey))),
+            T::AuthPolicy(Box::new(own(
+                Address::zero(),
+                PolicyChange::UnpinLatticeKey,
+            ))),
         ] {
             assert_eq!(session_class(&denied), None, "{denied:?}");
         }
@@ -1790,13 +1850,21 @@ mod tests {
                 classes: SESSION_CLASS_MASK,
             },
         );
-        let tx = full_tx(&mut s, false, TransactionType::AuthPolicy(Box::new(open)), 2, 1);
+        let tx = full_tx(
+            &mut s,
+            false,
+            TransactionType::AuthPolicy(Box::new(open)),
+            2,
+            1,
+        );
         run(&mut reg, &genesis(), &tx, &from, 11).unwrap();
         let id = reg.policy(&from).unwrap().sessions[0].id;
         let t = session_tx(&mut s, id, TransactionType::Stake, 1, 2);
         assert_eq!(
             run(&mut reg, &genesis(), &t, &from, 12),
-            Err(AuthPolicyError::Session("a session never carries this type"))
+            Err(AuthPolicyError::Session(
+                "a session never carries this type"
+            ))
         );
     }
 
@@ -1813,7 +1881,13 @@ mod tests {
             },
         );
         // The handover spends the reserved last leaf; no root key is needed.
-        let tx = full_tx(&mut s, false, TransactionType::AuthPolicy(Box::new(change)), 2, last);
+        let tx = full_tx(
+            &mut s,
+            false,
+            TransactionType::AuthPolicy(Box::new(change)),
+            2,
+            last,
+        );
         run(&mut reg, &genesis(), &tx, &from, 11).unwrap();
         let state = reg.policy(&from).unwrap().devices[0];
         assert_eq!(state.device, DeviceRecord::of(&successor));
@@ -1863,14 +1937,22 @@ mod tests {
             fee: 1,
         };
         reg.apply(&genesis(), &ctx, &add).unwrap();
-        reg.apply(&genesis(), &ctx, &signed(from, PolicyChange::RemoveDevice { tag: 0 }, 1))
-            .unwrap();
+        reg.apply(
+            &genesis(),
+            &ctx,
+            &signed(from, PolicyChange::RemoveDevice { tag: 0 }, 1),
+        )
+        .unwrap();
         let mut restored = restored.with_tag(1).with_first_device(0, first_key);
         let t = full_tx(&mut restored, false, TransactionType::Transfer, 2, 0);
         run(&mut reg, &genesis(), &t, &from, 3).unwrap();
         // The last device stays.
         assert_eq!(
-            reg.apply(&genesis(), &ctx, &signed(from, PolicyChange::RemoveDevice { tag: 1 }, 2)),
+            reg.apply(
+                &genesis(),
+                &ctx,
+                &signed(from, PolicyChange::RemoveDevice { tag: 1 }, 2)
+            ),
             Err(AuthPolicyError::LastDevice)
         );
     }
@@ -1905,7 +1987,11 @@ mod tests {
         assert!(reg.apply(&genesis(), &ctx, &change).is_err());
         // A threshold above the devices is refused.
         assert_eq!(
-            reg.apply(&genesis(), &ctx, &signed(from, PolicyChange::SetThreshold { threshold: 2 }, 1)),
+            reg.apply(
+                &genesis(),
+                &ctx,
+                &signed(from, PolicyChange::SetThreshold { threshold: 2 }, 1)
+            ),
             Err(AuthPolicyError::BadThreshold)
         );
     }
@@ -1913,7 +1999,12 @@ mod tests {
     #[test]
     fn a_root_witness_signs_the_whole_transaction() {
         let (mut reg, _s, from) = opened(25);
-        let change = own(from, PolicyChange::ReplaceRoot { root_digest: [4; 32] });
+        let change = own(
+            from,
+            PolicyChange::ReplaceRoot {
+                root_digest: [4; 32],
+            },
+        );
         let mut change = change;
         change.root_key = root_key();
         let hash = [0x77; 32];
@@ -2008,7 +2099,11 @@ mod tests {
         let mut schemes = genesis();
         for to in [SchemeStatus::Deprecated, SchemeStatus::Disabled] {
             schemes
-                .transition_scheme(SchemeId::SLH_DSA_SHAKE_256S, to, TransitionSource::CanaryAlarm)
+                .transition_scheme(
+                    SchemeId::SLH_DSA_SHAKE_256S,
+                    to,
+                    TransitionSource::CanaryAlarm,
+                )
                 .unwrap();
         }
         schemes
@@ -2085,11 +2180,29 @@ mod tests {
             alarm_restrict: false,
             fee: 1,
         };
-        reg.apply(&schemes, &ctx, &own(from, PolicyChange::RecoveryCommit { commitment }))
-            .unwrap();
+        reg.apply(
+            &schemes,
+            &ctx,
+            &own(from, PolicyChange::RecoveryCommit { commitment }),
+        )
+        .unwrap();
         // Too young, then fine, then expired.
-        assert!(run(&mut reg.clone(), &schemes, &ok, &from, 5_000 + RECOVERY_MIN_AGE - 1).is_err());
-        assert!(run(&mut reg.clone(), &schemes, &ok, &from, 5_000 + RECOVERY_COMMIT_TTL).is_err());
+        assert!(run(
+            &mut reg.clone(),
+            &schemes,
+            &ok,
+            &from,
+            5_000 + RECOVERY_MIN_AGE - 1
+        )
+        .is_err());
+        assert!(run(
+            &mut reg.clone(),
+            &schemes,
+            &ok,
+            &from,
+            5_000 + RECOVERY_COMMIT_TTL
+        )
+        .is_err());
         assert!(run(&mut reg, &schemes, &ok, &from, 5_000 + RECOVERY_MIN_AGE).is_ok());
     }
 
@@ -2162,7 +2275,13 @@ mod tests {
     fn pinning_needs_the_policy_lattice_key() {
         let (mut reg, mut s, from) = opened(32);
         let wrong = own(from, PolicyChange::PinLatticeKey { key: vec![0; 2592] });
-        let tx = full_tx(&mut s, false, TransactionType::AuthPolicy(Box::new(wrong)), 2, 1);
+        let tx = full_tx(
+            &mut s,
+            false,
+            TransactionType::AuthPolicy(Box::new(wrong)),
+            2,
+            1,
+        );
         assert_eq!(
             run(&mut reg, &genesis(), &tx, &from, 11),
             Err(AuthPolicyError::LatticeKeyMismatch)
@@ -2173,7 +2292,13 @@ mod tests {
                 key: s.keys().ml_dsa_87.clone(),
             },
         );
-        let tx = full_tx(&mut s, false, TransactionType::AuthPolicy(Box::new(pin)), 3, 2);
+        let tx = full_tx(
+            &mut s,
+            false,
+            TransactionType::AuthPolicy(Box::new(pin)),
+            3,
+            2,
+        );
         run(&mut reg, &genesis(), &tx, &from, 11).unwrap();
         // A pinned policy takes a witness with no lattice key.
         s.set_pinned(true);

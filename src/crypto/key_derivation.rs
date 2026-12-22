@@ -229,7 +229,12 @@ impl RootSecret {
     /// is taken per account from the root, so revealing one account's secret
     /// opens no other account's lock.
     #[must_use]
-    pub fn recovery_secret(&self, account: u32, index: u32, generation: u32) -> Zeroizing<[u8; 32]> {
+    pub fn recovery_secret(
+        &self,
+        account: u32,
+        index: u32,
+        generation: u32,
+    ) -> Zeroizing<[u8; 32]> {
         let input = shake::<64>(&[
             RECOVERY_TAG,
             self.0.as_slice(),
@@ -508,8 +513,12 @@ mod tests {
     #[test]
     fn the_device_nonce_salts_the_device_key_only() {
         let r = root("");
-        let a = r.policy_device(0, 0, 0, &[1; 32], DeviceRow::TestFast, 0).unwrap();
-        let b = r.policy_device(0, 0, 0, &[2; 32], DeviceRow::TestFast, 0).unwrap();
+        let a = r
+            .policy_device(0, 0, 0, &[1; 32], DeviceRow::TestFast, 0)
+            .unwrap();
+        let b = r
+            .policy_device(0, 0, 0, &[2; 32], DeviceRow::TestFast, 0)
+            .unwrap();
         assert_ne!(a.device(), b.device());
         assert_eq!(a.keys().ed25519, b.keys().ed25519);
         assert_eq!(a.keys().ml_dsa_87, b.keys().ml_dsa_87);

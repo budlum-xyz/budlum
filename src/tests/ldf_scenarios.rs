@@ -97,6 +97,7 @@ fn state_with(l: &Lanes) -> (LdfState, WorkLaneState) {
                 recent_leaves: Vec::new(),
                 work_credit: 0,
                 joined_epoch: 0,
+                standby: None,
             },
         );
     }
@@ -418,6 +419,7 @@ fn golden_lane_b() -> LaneSet {
                 era_start: 0,
             },
             export_key: Vec::new(),
+            standby: None,
         })
         .unwrap();
     }

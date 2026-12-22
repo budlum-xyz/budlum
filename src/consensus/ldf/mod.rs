@@ -50,7 +50,7 @@ pub mod sig;
 pub mod wire;
 pub mod work_key;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -137,6 +137,19 @@ pub struct LdfState {
     #[serde(default)]
     #[serde(with = "crate::core::map_keys")]
     pub lane_a_next: BTreeMap<[u8; 32], sig::LaneKey>,
+    /// The standby key of each lane A member: an LMS key the lane takes
+    /// once BUDL-2 is disabled ([`lanes::LaneMember::live_key`]).
+    #[serde(default)]
+    #[serde(with = "crate::core::map_keys")]
+    pub lane_a_standby: BTreeMap<[u8; 32], sig::LaneKey>,
+    /// The standby keys registered with an era handover, taken with it.
+    #[serde(default)]
+    #[serde(with = "crate::core::map_keys")]
+    pub lane_a_next_standby: BTreeMap<[u8; 32], sig::LaneKey>,
+    /// The lane key schemes disabled as of the last checkpoint: from that
+    /// checkpoint on the lanes sign with their members' standby keys.
+    #[serde(default)]
+    pub dead_lane_schemes: BTreeSet<u16>,
     /// The HCLE reveal digests later epoch seeds read
     /// ([`crate::consensus::epoch_seed`]).
     #[serde(default)]
@@ -260,6 +273,9 @@ impl Default for LdfState {
             pending_deep_lock: None,
             lane_a_leaves: BTreeMap::new(),
             lane_a_next: BTreeMap::new(),
+            lane_a_standby: BTreeMap::new(),
+            lane_a_next_standby: BTreeMap::new(),
+            dead_lane_schemes: BTreeSet::new(),
             reveal_digests: EpochSeeds::default(),
             epoch_seed: [0u8; 32],
         }
@@ -503,6 +519,13 @@ impl LdfState {
         work_lane: &WorkLaneState,
         policy_id: u32,
     ) -> Option<LdfCertificate> {
+        // A signer that is not live at the checkpoint (its key's scheme was
+        // disabled or its era ran out since it signed) is dropped first.
+        let (live_a, live_b) = self.live_sets(cert.subject.height);
+        let mut live = cert.clone();
+        live.lane_a.retain(|att| live_a.get(&att.member).is_some());
+        live.lane_b.retain(|att| live_b.get(&att.member).is_some());
+        let cert = &live;
         let verified = self.verify_certificate(cert, policy_id).ok()?;
         let refused = self.refused_signers(&verified, work_lane);
         if refused.is_empty() {
@@ -533,12 +556,13 @@ impl LdfState {
         cert: &LdfCertificate,
         policy_id: u32,
     ) -> Result<certificate::VerifiedCertificate, CertificateError> {
-        cert.verify_leaked(
+        cert.verify_leaked_live(
             &self.lane_a,
             &self.committee,
             policy_id,
             self.checkpoints_without_quorum,
             &params::LdfParams::for_chain(cert.subject.chain_id),
+            &self.dead_lane_schemes,
         )
     }
 
@@ -655,8 +679,15 @@ impl LdfState {
             (Some(lock), Some(committee)) => Some(PreviousDeepLock { lock, committee }),
             _ => None,
         };
-        lock.verify(interval, &lane_a, &committee, policy_id, previous)
-            .map_err(LdfError::DeepLock)?;
+        lock.verify_live(
+            interval,
+            &lane_a,
+            &committee,
+            policy_id,
+            previous,
+            &self.dead_lane_schemes,
+        )
+        .map_err(LdfError::DeepLock)?;
         let digest = lock.digest();
         self.deep_lock = Some(lock.clone());
         self.deep_lock_committee = Some(committee);
@@ -854,7 +885,7 @@ impl LdfState {
         let params = params::LdfParams::for_chain(chain_id);
         let epoch_blocks = params.epoch_blocks().max(1);
         let next_epoch = checkpoint / epoch_blocks + 1;
-        let lane_b = work_lane.seatable_set(next_epoch);
+        let lane_b = work_lane.seatable_set_at(next_epoch, checkpoint);
         let seats = if lane_b.is_empty() {
             Vec::new()
         } else {
@@ -906,6 +937,59 @@ impl LdfState {
     }
 
     /// The root of the registered era handovers.
+    fn key_map_root(domain: &'static [u8], keys: &BTreeMap<[u8; 32], sig::LaneKey>) -> [u8; 32] {
+        let mut tree = KeyedMerkle::new(domain);
+        for (member, key) in keys {
+            tree.insert(member.to_vec(), key.digest());
+        }
+        tree.root()
+    }
+
+    /// Record which lane key schemes `registry` no longer signs with: the
+    /// schemes of the current and pending lanes' primary and standby keys.
+    /// Runs at each checkpoint inside the block transition, so the lanes
+    /// move to their standby keys from the checkpoint a scheme is disabled
+    /// at.
+    pub fn note_lane_schemes(&mut self, registry: &crate::crypto::scheme::SchemeStatusRegistry) {
+        let mut ids = self.lane_a.scheme_ids();
+        ids.extend(self.committee.scheme_ids());
+        if let Some(pending) = &self.pending_sets {
+            ids.extend(pending.lane_a.scheme_ids());
+            ids.extend(pending.committee.scheme_ids());
+        }
+        self.dead_lane_schemes = ids
+            .into_iter()
+            .filter(|id| !registry.scheme_signs(crate::crypto::scheme::SchemeId(*id)))
+            .collect();
+    }
+
+    /// Whether both lanes sign with one hash family at `height`: a live key
+    /// of each lane is of the same family (BUDL-2 SHAKE-256 or LMS SHA-256),
+    /// as after one family's scheme is disabled and the lanes moved to their
+    /// standbys. Finality carries on; the RPC reports it as
+    /// `lane_family_shared`.
+    #[must_use]
+    pub fn lane_family_shared(&self, height: u64) -> bool {
+        let (a, b) = self.live_sets(height);
+        let families = |set: &LaneSet| {
+            set.members
+                .values()
+                .map(|m| m.key.lane())
+                .collect::<BTreeSet<_>>()
+        };
+        !families(&a).is_disjoint(&families(&b))
+    }
+
+    /// The current lanes as they sign at `height`
+    /// ([`lanes::LaneSet::live_view`]).
+    #[must_use]
+    pub fn live_sets(&self, height: u64) -> (LaneSet, LaneSet) {
+        (
+            self.lane_a.live_view(height, &self.dead_lane_schemes),
+            self.committee.live_view(height, &self.dead_lane_schemes),
+        )
+    }
+
     fn lane_a_handover_root(&self) -> [u8; 32] {
         let mut tree = KeyedMerkle::new(b"BDLM_LANE_A_HANDOVER_V1");
         for (member, key) in &self.lane_a_next {
@@ -1321,6 +1405,25 @@ impl LdfState {
                 &base,
                 &self.lane_a_leaf_map_root(),
                 &self.lane_a_handover_root(),
+            ])
+        };
+        let core = if self.lane_a_standby.is_empty()
+            && self.lane_a_next_standby.is_empty()
+            && self.dead_lane_schemes.is_empty()
+        {
+            core
+        } else {
+            let dead: Vec<u8> = self
+                .dead_lane_schemes
+                .iter()
+                .flat_map(|id| id.to_le_bytes())
+                .collect();
+            hash_fields_bytes(&[
+                b"BDLM_LDF_STANDBY_V1",
+                &core,
+                &Self::key_map_root(b"BDLM_LANE_A_STANDBY_V1", &self.lane_a_standby),
+                &Self::key_map_root(b"BDLM_LANE_A_NEXT_STANDBY_V1", &self.lane_a_next_standby),
+                &dead,
             ])
         };
         if self.epoch_seed == [0u8; 32] && self.reveal_digests.is_empty() {
@@ -1914,6 +2017,7 @@ mod tests {
                     recent_leaves: Vec::new(),
                     work_credit: 0,
                     joined_epoch: 0,
+                    standby: None,
                 },
             );
         }
@@ -2127,6 +2231,7 @@ mod tests {
                 recent_leaves: Vec::new(),
                 work_credit: 0,
                 joined_epoch: 0,
+                standby: None,
             });
         }
         let first = DeepLock {

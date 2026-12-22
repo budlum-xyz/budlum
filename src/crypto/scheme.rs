@@ -839,8 +839,7 @@ fn check_step(
     if id.is_finality_domain() && to == SchemeStatus::Disabled {
         return Err(SchemeError::FinalityDomainStaysEnabled);
     }
-    if id.is_hash_row() && to == SchemeStatus::Disabled && source != TransitionSource::CanaryAlarm
-    {
+    if id.is_hash_row() && to == SchemeStatus::Disabled && source != TransitionSource::CanaryAlarm {
         return Err(SchemeError::HashRowDisabledOnlyByCanary(id));
     }
     let allowed = match source {
@@ -1094,7 +1093,11 @@ mod tests {
         ] {
             assert!(reg.scheme_signs(id), "{id:?} signs from genesis");
         }
-        for id in [SchemeId::BUDL2_L5, SchemeId::BUDL2_L5_DEVICE, SchemeId::BUDL2_L3] {
+        for id in [
+            SchemeId::BUDL2_L5,
+            SchemeId::BUDL2_L5_DEVICE,
+            SchemeId::BUDL2_L3,
+        ] {
             assert_eq!(reg.scheme_status(id), Some(SchemeStatus::Reserved));
         }
     }
@@ -1186,9 +1189,15 @@ mod tests {
         ];
         let reg = SchemeStatusRegistry::genesis();
         for (id, status, pk, sig) in table {
-            let info = SchemeId(*id).info().unwrap_or_else(|| panic!("0x{id:04x} row"));
+            let info = SchemeId(*id)
+                .info()
+                .unwrap_or_else(|| panic!("0x{id:04x} row"));
             assert_eq!(info.genesis_status, *status, "0x{id:04x}");
-            assert_eq!(reg.scheme_status(SchemeId(*id)), Some(*status), "0x{id:04x}");
+            assert_eq!(
+                reg.scheme_status(SchemeId(*id)),
+                Some(*status),
+                "0x{id:04x}"
+            );
             assert_eq!(info.public_key_len, *pk, "0x{id:04x}");
             assert_eq!(info.signature_len, *sig, "0x{id:04x}");
         }
@@ -1198,8 +1207,14 @@ mod tests {
             assert!(!reg.scheme_verifies(SchemeId(id)));
         }
         // Account families: one classical, one lattice, the hash device rows.
-        assert_eq!(SchemeId::ED25519.account_family(), Some(AccountFamily::Classical));
-        assert_eq!(SchemeId::ML_DSA_87.account_family(), Some(AccountFamily::Lattice));
+        assert_eq!(
+            SchemeId::ED25519.account_family(),
+            Some(AccountFamily::Classical)
+        );
+        assert_eq!(
+            SchemeId::ML_DSA_87.account_family(),
+            Some(AccountFamily::Lattice)
+        );
         assert_eq!(
             SchemeId::BUDL2_L3_DEVICE_W8.account_family(),
             Some(AccountFamily::HashDevice)
@@ -1229,7 +1244,11 @@ mod tests {
         // The canary does not open a reserved row other than the device spare,
         // and opens that one only after a BUDL-2 device row was hit.
         assert!(reg
-            .transition_scheme(SchemeId::LMS_SHA256, SchemeStatus::Active, TransitionSource::CanaryAlarm)
+            .transition_scheme(
+                SchemeId::LMS_SHA256,
+                SchemeStatus::Active,
+                TransitionSource::CanaryAlarm
+            )
             .is_err());
         assert!(reg
             .transition_scheme(
@@ -1283,7 +1302,10 @@ mod tests {
             ])
             .is_err());
         assert_eq!(reg, before);
-        assert_eq!(reg.apply_protocol_decision(&[]), Err(SchemeError::MalformedDecision));
+        assert_eq!(
+            reg.apply_protocol_decision(&[]),
+            Err(SchemeError::MalformedDecision)
+        );
         assert_eq!(
             reg.apply_protocol_decision(&[
                 (SchemeId::SLH_DSA_SHAKE_256F, SchemeStatus::Active),
@@ -1335,7 +1357,11 @@ mod tests {
             TransitionSource::ProtocolDecision,
         ] {
             assert_eq!(
-                reg.transition_scheme(SchemeId::LDF_SUCCESSION_SEAL, SchemeStatus::Disabled, source),
+                reg.transition_scheme(
+                    SchemeId::LDF_SUCCESSION_SEAL,
+                    SchemeStatus::Disabled,
+                    source
+                ),
                 Err(SchemeError::FinalityDomainStaysEnabled)
             );
         }

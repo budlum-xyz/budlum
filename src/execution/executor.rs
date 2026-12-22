@@ -6234,6 +6234,7 @@ mod tests {
                 weight: 1,
                 key: signer.key(),
                 export_key: Vec::new(),
+                standby: None,
             })
             .expect("one member");
         state.settlement.ldf.committee = committee;

@@ -219,6 +219,7 @@ mod integration_tests {
                 recent_leaves: Vec::new(),
                 work_credit: 0,
                 joined_epoch: 0,
+                standby: None,
             },
         );
         // The worker pays its vote's fee like any sender.
@@ -558,6 +559,7 @@ mod integration_tests {
                 weight: 1_000,
                 key: lane_key,
                 export_key: Vec::new(),
+                standby: None,
             })
             .unwrap();
         let id = [0xB1; 32];
@@ -568,6 +570,7 @@ mod integration_tests {
                 weight: 1,
                 key: signer.key(),
                 export_key: Vec::new(),
+                standby: None,
             })
             .unwrap();
         vec![(id, signer)]

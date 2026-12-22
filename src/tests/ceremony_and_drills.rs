@@ -23,7 +23,7 @@ fn make_operator_record(index: usize) -> OperatorRecord {
     OperatorRecord {
         validator: keys.address(),
         registration: keys
-            .consensus_key_registration(Network::Testnet.chain_id().value())
+            .test_consensus_key_registration(Network::Testnet.chain_id().value())
             .expect("consensus registration signs"),
         moniker: format!("rehearsal-full-{index:02}"),
         peer_key: None,

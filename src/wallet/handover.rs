@@ -610,7 +610,11 @@ mod tests {
         ));
         let address = key.address();
         let carried = hub.send(&key, drop);
-        assert_eq!(leaf_of(&carried), 0, "the new device starts at its first leaf");
+        assert_eq!(
+            leaf_of(&carried),
+            0,
+            "the new device starts at its first leaf"
+        );
 
         let mut key = open();
         assert_eq!(key.address(), address, "a handover keeps the account");

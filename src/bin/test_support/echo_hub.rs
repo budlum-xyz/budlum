@@ -65,6 +65,7 @@ impl EchoHub {
                         weight: 10,
                         key: signer.key(),
                         export_key: Vec::new(),
+                        standby: None,
                     })
                     .unwrap();
                 signers[lane].push((id, signer));

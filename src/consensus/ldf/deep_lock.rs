@@ -112,13 +112,39 @@ impl DeepLock {
         policy_id: u32,
         previous: Option<PreviousDeepLock<'_>>,
     ) -> Result<super::certificate::VerifiedCertificate, DeepLockError> {
+        self.verify_live(
+            interval,
+            lane_a,
+            committee,
+            policy_id,
+            previous,
+            &std::collections::BTreeSet::new(),
+        )
+    }
+
+    /// [`Self::verify`] with the lane schemes in `dead` disabled: the
+    /// certificate is verified on the live lanes
+    /// ([`super::certificate::LdfCertificate::verify_live`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::verify`].
+    pub fn verify_live(
+        &self,
+        interval: u64,
+        lane_a: &LaneSet,
+        committee: &LaneSet,
+        policy_id: u32,
+        previous: Option<PreviousDeepLock<'_>>,
+        dead: &std::collections::BTreeSet<u16>,
+    ) -> Result<super::certificate::VerifiedCertificate, DeepLockError> {
         let h = self.height();
         if interval == 0 || h == 0 || !h.is_multiple_of(interval) {
             return Err(DeepLockError::NotDeepLockHeight(h));
         }
         let verified = self
             .certificate
-            .verify(lane_a, committee, policy_id)
+            .verify_live(lane_a, committee, policy_id, dead)
             .map_err(DeepLockError::Certificate)?;
         match previous {
             None => {

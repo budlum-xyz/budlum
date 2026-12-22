@@ -100,6 +100,7 @@ fn chain_as(keys: &ValidatorKeys, role: Role) -> (Blockchain, Address) {
             weight: 1000,
             key: keys.lane_signer(DEV).unwrap().key(),
             export_key: Vec::new(),
+            standby: None,
         })
         .unwrap();
     let lane_a = settlement.ldf.lane_a.clone();

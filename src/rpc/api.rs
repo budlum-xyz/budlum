@@ -249,7 +249,9 @@ pub trait BudlumApi {
 
     /// The LDF trust a client starts from: the lane sets of the latest deep
     /// lock and its digest, or the genesis sets before the first one. A
-    /// client confirms it out of band before relying on it.
+    /// client confirms it out of band before relying on it. The answer also
+    /// carries `lane_family_shared`: whether both lanes sign with one hash
+    /// family now, as after a scheme alarm moved one lane to its standbys.
     #[method(name = "bud_getLdfTrust")]
     async fn get_ldf_trust(&self) -> Result<serde_json::Value, ErrorObjectOwned>;
 
