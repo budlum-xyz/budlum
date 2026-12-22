@@ -38,7 +38,7 @@
 use bud_isa::{Instruction, Opcode};
 use bud_proof::hiding::{prove_hiding_salted, verify_with_class, HidingProofPackage, ProofClass};
 use bud_proof::ExecutionPublicInputs;
-use bud_vm::{poseidon4_hash, Vm, GOLDILOCKS_P};
+use bud_vm::{Vm, GOLDILOCKS_P};
 use budlum_note_packing::{CommitmentHash, Digest4, HashTaggedCommitment};
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Keccak256};
@@ -91,7 +91,7 @@ const DOMAIN_NULLIFIER_A: u64 = 0x4244_4C4D_5056_3035;
 const DOMAIN_NULLIFIER_B: u64 = 0x4244_4C4D_5056_3036;
 /// Domain tag for deterministic output `rho` derivation `(nullifiers[0], out_idx)`.
 const DOMAIN_OUTPUT_RHO: u64 = 0x4244_4C4D_5056_3037;
-/// Domain tag for public transcript rolling accumulator.
+/// Domain tag opening the public transcript.
 const DOMAIN_TRANSCRIPT: u64 = 0x4244_4C4D_5056_3038;
 /// Base domain tag for internal Merkle tree nodes (`base + level`, `level in 0..32`).
 const DOMAIN_MERKLE_LEVEL_BASE: u64 = 0x4244_4C4D_5056_3100;
@@ -126,7 +126,6 @@ const R_VAL: u8 = 26;
 const R_POS: u8 = 27;
 const R_POW2: u8 = 28;
 const R_TAG: u8 = 29;
-const R_LOG: u8 = 30;
 const R_SCRATCH: u8 = 31;
 
 /// Errors returned by `private_transfer_v1` construction, proving, verification,
@@ -176,22 +175,19 @@ pub enum PrivateTransferV1Error {
     ProofRejected(String),
 }
 
-/// Wide-pipe 256-bit (four Goldilocks limb) compression built exclusively from
-/// `poseidon4_hash`, matching the in-circuit `Opcode::Poseidon` gadget bit-for-bit
-/// without narrowing the internal state below 256 bits.
+/// 256-bit (four Goldilocks limb) compression of two four-limb values: the
+/// machine's wide hash, [`bud_vm::hash4`], over the eight limbs under `tag`.
+///
+/// Every link of that hash carries four field elements, so a collision here
+/// costs a collision of a 256-bit function. The construction this replaced
+/// chained the 64-bit `Opcode::Poseidon` output and could be collided limb by
+/// limb at the cost of one 64-bit collision.
 #[must_use]
 fn wide_compress4(tag: u64, left: [u64; 4], right: [u64; 4]) -> Digest4 {
     let [l0, l1, l2, l3] = left;
     let [r0, r1, r2, r3] = right;
-    let t0 = poseidon4_hash(poseidon4_hash(l0, r0), tag);
-    let t1 = poseidon4_hash(poseidon4_hash(l1, r1), t0);
-    let t2 = poseidon4_hash(poseidon4_hash(l2, r2), t1);
-    let t3 = poseidon4_hash(poseidon4_hash(l3, r3), t2);
-    let o0 = poseidon4_hash(t0, t3);
-    let o1 = poseidon4_hash(t1, o0);
-    let o2 = poseidon4_hash(t2, o1);
-    let o3 = poseidon4_hash(t3, o2);
-    Digest4::try_new([o0, o1, o2, o3]).unwrap_or_else(left_fallback)
+    let out = bud_vm::hash4(tag, &[l0, l1, l2, l3, r0, r1, r2, r3]);
+    Digest4::try_new(out).unwrap_or_else(left_fallback)
 }
 
 const fn left_fallback() -> Digest4 {
@@ -815,48 +811,69 @@ fn emit_range_check_59(
     Ok(())
 }
 
-/// Emit the exact wide-pipe 4-limb compression `C = wide_compress4(tag, A, B)`.
+/// Emit the 4-limb compression `C = wide_compress4(tag, A, B)`.
 ///
 /// Reads `left` from `R_A0..R_A3` and `right` from `R_B0..R_B3`, writes output
-/// to `R_C0..R_C3` (`R_TAG`, `R_T0..R_T3`, `R_SCRATCH` are clobbered).
+/// to `R_C0..R_C3` (`R_TAG` and `R_SCRATCH` are clobbered). The instruction
+/// sequence is [`bud_vm::hash4`] over eight words.
 fn emit_wide_compress4(prog: &mut Vec<u64>, tag: u64) {
     emit_const_u64(prog, R_TAG, tag);
-    prog.push(enc(Opcode::Poseidon, R_T0, R_A0, R_B0, 0));
-    prog.push(enc(Opcode::Poseidon, R_T0, R_T0, R_TAG, 0));
-
-    prog.push(enc(Opcode::Poseidon, R_T1, R_A1, R_B1, 0));
-    prog.push(enc(Opcode::Poseidon, R_T1, R_T1, R_T0, 0));
-
-    prog.push(enc(Opcode::Poseidon, R_T2, R_A2, R_B2, 0));
-    prog.push(enc(Opcode::Poseidon, R_T2, R_T2, R_T1, 0));
-
-    prog.push(enc(Opcode::Poseidon, R_T3, R_A3, R_B3, 0));
-    prog.push(enc(Opcode::Poseidon, R_T3, R_T3, R_T2, 0));
-
-    prog.push(enc(Opcode::Poseidon, R_C0, R_T0, R_T3, 0));
-    prog.push(enc(Opcode::Poseidon, R_C1, R_T1, R_C0, 0));
-    prog.push(enc(Opcode::Poseidon, R_C2, R_T2, R_C1, 0));
-    prog.push(enc(Opcode::Poseidon, R_C3, R_T3, R_C2, 0));
+    prog.push(enc(Opcode::Load, R_SCRATCH, 0, 0, 8));
+    prog.push(enc(Opcode::HashInit, 0, 0, 0, 0));
+    prog.push(enc(Opcode::HashAbsorb, 0, R_TAG, R_SCRATCH, 0));
+    prog.push(enc(Opcode::HashAbsorb, 0, R_A0, R_A1, 0));
+    prog.push(enc(Opcode::HashAbsorb, 0, R_A2, R_A3, 0));
+    prog.push(enc(Opcode::HashAbsorb, 0, R_B0, R_B1, 0));
+    prog.push(enc(Opcode::HashAbsorb, 0, R_B2, R_B3, 0));
+    prog.push(enc(Opcode::HashSqueeze, R_C0, 0, 0, 0));
+    prog.push(enc(Opcode::HashSqueeze, R_C1, 0, 0, 0));
+    prog.push(enc(Opcode::HashSqueeze, R_C2, 0, 0, 0));
+    prog.push(enc(Opcode::HashSqueeze, R_C3, 0, 0, 0));
 }
 
-/// Assert `R_C0..R_C3` equals a public 4-limb `Digest4` and fold each limb into
-/// the rolling `R_LOG` transcript register.
-fn emit_assert_and_log_digest4(prog: &mut Vec<u64>, expected: &Digest4, rolling_log: &mut u64) {
+/// The public transcript of a transfer: every public word, in order, as one
+/// event each. The proof's `event_digest` is the 256-bit event chain over
+/// them, so the transcript is bound at the width of the chain and not at the
+/// width of one register.
+struct Transcript {
+    acc: [u64; 4],
+}
+
+impl Transcript {
+    const fn new() -> Self {
+        Self { acc: [0; 4] }
+    }
+
+    /// Emit the `Log` of `reg`, which holds `word`, and absorb it on the host.
+    fn log(&mut self, prog: &mut Vec<u64>, reg: u8, word: u64) {
+        prog.push(enc(Opcode::Log, 0, reg, 0, 0));
+        self.acc = bud_vm::event_chain_step(self.acc, word, 0, 1);
+    }
+
+    fn digest(&self) -> [u8; 32] {
+        bud_vm::chain_lanes_to_bytes(self.acc)
+    }
+}
+
+/// Assert `R_C0..R_C3` equals a public 4-limb `Digest4` and log each limb to
+/// the public transcript.
+fn emit_assert_and_log_digest4(
+    prog: &mut Vec<u64>,
+    expected: &Digest4,
+    transcript: &mut Transcript,
+) {
     let regs = [R_C0, R_C1, R_C2, R_C3];
     for (reg, limb) in regs.into_iter().zip(expected.limbs()) {
         emit_const_u64(prog, R_T0, limb);
         emit_assert_eq(prog, reg, R_T0);
-        prog.push(enc(Opcode::Poseidon, R_LOG, R_LOG, reg, 0));
-        *rolling_log = poseidon4_hash(*rolling_log, limb);
+        transcript.log(prog, reg, limb);
     }
 }
 
-/// Absorb a canonical public constant limb into both the guest's `R_LOG` and the
-/// host's `rolling_log`.
-fn emit_absorb_public_word(prog: &mut Vec<u64>, word: u64, rolling_log: &mut u64) {
+/// Log a canonical public constant limb to the public transcript.
+fn emit_absorb_public_word(prog: &mut Vec<u64>, word: u64, transcript: &mut Transcript) {
     emit_const_u64(prog, R_T0, word);
-    prog.push(enc(Opcode::Poseidon, R_LOG, R_LOG, R_T0, 0));
-    *rolling_log = poseidon4_hash(*rolling_log, word);
+    transcript.log(prog, R_T0, word);
 }
 
 /// Build the canonical straight-line `BudZKVM` circuit and expected `event_digest`
@@ -881,8 +898,8 @@ fn build_transfer_v1_circuit(
     prog.push(enc(Opcode::Add, R_POW32, R_POW32, R_POW32, 0));
     prog.push(enc(Opcode::Add, R_SUM_IN, R_ZERO, R_ZERO, 0));
     prog.push(enc(Opcode::Add, R_SUM_OUT, R_ZERO, R_ZERO, 0));
-    emit_const_u64(&mut prog, R_LOG, DOMAIN_TRANSCRIPT);
-    let mut rolling_log = DOMAIN_TRANSCRIPT;
+    let mut rolling_log = Transcript::new();
+    emit_absorb_public_word(&mut prog, DOMAIN_TRANSCRIPT, &mut rolling_log);
 
     // Bind chain_id, input/output counts, and all 256 bits of context_digest.
     emit_absorb_public_word(&mut prog, parsed.chain_id % GOLDILOCKS_P, &mut rolling_log);
@@ -1114,18 +1131,14 @@ fn build_transfer_v1_circuit(
     // Fee range check (0 <= fee < 2^59) + balance conservation sum_in == sum_out + fee.
     emit_const_u64(&mut prog, R_VAL, parsed.fee);
     emit_range_check_59(&mut prog, R_VAL, &mut cursor)?;
-    prog.push(enc(Opcode::Poseidon, R_LOG, R_LOG, R_VAL, 0));
-    rolling_log = poseidon4_hash(rolling_log, parsed.fee);
+    rolling_log.log(&mut prog, R_VAL, parsed.fee);
 
     prog.push(enc(Opcode::Add, R_SUM_OUT, R_SUM_OUT, R_VAL, 0));
     emit_assert_eq(&mut prog, R_SUM_IN, R_SUM_OUT);
 
-    // Emit rolling public transcript commitment and halt cleanly.
-    prog.push(enc(Opcode::Log, 0, R_LOG, 0, 0));
     prog.push(enc(Opcode::Halt, 0, 0, 0, 0));
 
-    let expected_event = bud_proof::event_digest_from_events(&[rolling_log]);
-    Ok((prog, expected_event))
+    Ok((prog, rolling_log.digest()))
 }
 
 fn stark_program_hash(words: &[u64]) -> [u8; 32] {

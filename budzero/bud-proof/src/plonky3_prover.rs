@@ -797,6 +797,7 @@ fn opcode_writes_rd(op: bud_isa::Opcode) -> bool {
             | O::PrivacyCommit
             | O::NullifierCheck
             | O::SumConservation
+            | O::HashSqueeze
     )
 }
 
@@ -1272,6 +1273,7 @@ pub fn trace_matrix_class(
 
     let mut running_gas = 0u64;
     let mut event_acc = [0u64; 4];
+    let mut hash_acc = [0u64; 4];
 
     for (i, step) in trace.iter().enumerate() {
         let row_start = i * TRACE_WIDTH;
@@ -1346,6 +1348,32 @@ pub fn trace_matrix_class(
             values[row_start + COL_EVENT_DIGEST_0 + 2 * k + 1] =
                 Goldilocks::new(event_acc[k] >> 32);
         }
+        // Hash accumulator: the row holds the four lanes entering it.
+        for k in 0..4 {
+            values[row_start + COL_HASH_ACC_BASE + k] = Goldilocks::new(hash_acc[k]);
+        }
+        let hash_lanes: Option<[u64; POSEIDON_WIDTH]> = match op {
+            0x23 => {
+                hash_acc = [0; 4];
+                None
+            }
+            0x24 => {
+                let first = step.src1_val % bud_vm::GOLDILOCKS_P;
+                let second = step.src2_val % bud_vm::GOLDILOCKS_P;
+                let mut lanes = [0u64; POSEIDON_WIDTH];
+                lanes[0] = first;
+                lanes[1] = second;
+                lanes[2..6].copy_from_slice(&hash_acc);
+                lanes[6] = bud_vm::HASH4_CHAIN_TAG;
+                hash_acc = bud_vm::hash4_absorb(hash_acc, first, second);
+                Some(lanes)
+            }
+            0x25 => {
+                hash_acc.rotate_left(1);
+                None
+            }
+            _ => None,
+        };
         let event_lanes: Option<[u64; POSEIDON_WIDTH]> = match (op, step.instruction.imm) {
             (0x1A, _) => Some((step.src1_val, 0, 1)),
             (0x1D, 6) => Some((bud_vm::AI_REQUEST_EVENT_MARKER, step.src1_val, 2)),
@@ -1564,6 +1592,9 @@ pub fn trace_matrix_class(
             0x20 => values[row_start + COL_IS_PRIVACY_COMMIT] = Goldilocks::new(1),
             0x21 => values[row_start + COL_IS_NULLIFIER_CHECK] = Goldilocks::new(1),
             0x22 => values[row_start + COL_IS_SUM_CONSERVATION] = Goldilocks::new(1),
+            0x23 => values[row_start + COL_IS_HASH_INIT] = Goldilocks::new(1),
+            0x24 => values[row_start + COL_IS_HASH_ABSORB] = Goldilocks::new(1),
+            0x25 => values[row_start + COL_IS_HASH_SQUEEZE] = Goldilocks::new(1),
             0x00 => values[row_start + COL_IS_HALT] = Goldilocks::new(1),
             _ => {}
         }
@@ -1700,7 +1731,7 @@ pub fn trace_matrix_class(
             }
             // The last row of a Merkle path group compresses two nodes.
             bud_isa::Opcode::VerifyMerkle if step.merkle_is_expand => merkle_hash_lanes(step),
-            _ => event_lanes,
+            _ => event_lanes.or(hash_lanes),
         };
 
         // Stage 3a: poseidon_out must be visible outside the gadget block:
@@ -1975,6 +2006,9 @@ pub fn trace_matrix_class(
                     values[last_start + COL_FINAL_ROOT_0 + j];
                 values[row_start + COL_STATE_WRITES_0 + j] =
                     values[last_start + COL_STATE_WRITES_0 + j];
+            }
+            for (k, lane) in hash_acc.iter().enumerate() {
+                values[row_start + COL_HASH_ACC_BASE + k] = Goldilocks::new(*lane);
             }
             values[row_start + COL_EXIT_CODE] = values[last_start + COL_EXIT_CODE];
             values[row_start + COL_TRACE_LEN_CTR] = values[last_start + COL_TRACE_LEN_CTR];
@@ -2296,6 +2330,8 @@ fn aux_trace_generator(
             let is_nullifier_check = row[COL_IS_NULLIFIER_CHECK];
             let is_sum_conservation = row[COL_IS_SUM_CONSERVATION];
             let is_verify_inference = row[COL_IS_VERIFY_INFERENCE];
+            let is_hash_op =
+                row[COL_IS_HASH_INIT] + row[COL_IS_HASH_ABSORB] + row[COL_IS_HASH_SQUEEZE];
 
             // Expansion rows keep is_verify_merkle=1 but must not
             // Contribute to the register bus (operands are zeroed synthetics).
@@ -2330,6 +2366,7 @@ fn aux_trace_generator(
                 + is_privacy_commit
                 + is_nullifier_check
                 + is_sum_conservation
+                + is_hash_op
                 + is_verify_merkle * (Goldilocks::ONE - is_expand_aux)
                 + is_verify_inference * (Goldilocks::ONE - row[COL_INFERENCE_IS_EXPAND]);
 
@@ -2399,6 +2436,7 @@ fn aux_trace_generator(
                 + is_privacy_commit
                 + is_nullifier_check
                 + is_sum_conservation
+                + row[COL_IS_HASH_SQUEEZE]
                 + is_verify_inference;
             let c_rd = register_term(
                 alpha,
@@ -11642,6 +11680,108 @@ mod tests {
         assert!(
             matches!(res, Err(VerifyError::InvalidProof)),
             "upper 16 bytes of initial_state_root must be constrained to zero in the AIR, got {res:?}"
+        );
+    }
+
+    fn wide_hash_program() -> Vec<u64> {
+        vec![
+            inst(Opcode::Load, 1, 0, 0, 7),
+            inst(Opcode::Load, 2, 0, 0, 9),
+            inst(Opcode::Load, 3, 0, 0, 5),
+            inst(Opcode::Load, 4, 0, 0, 2),
+            inst(Opcode::HashInit, 0, 0, 0, 0),
+            inst(Opcode::HashAbsorb, 0, 3, 4, 0),
+            inst(Opcode::HashAbsorb, 0, 1, 2, 0),
+            inst(Opcode::HashSqueeze, 10, 0, 0, 0),
+            inst(Opcode::HashSqueeze, 11, 0, 0, 0),
+            inst(Opcode::HashSqueeze, 12, 0, 0, 0),
+            inst(Opcode::HashSqueeze, 13, 0, 0, 0),
+            // a second hash starts from a cleared accumulator
+            inst(Opcode::HashInit, 0, 0, 0, 0),
+            inst(Opcode::HashAbsorb, 0, 1, 1, 0),
+            inst(Opcode::HashSqueeze, 14, 0, 0, 0),
+            inst(Opcode::Halt, 0, 0, 0, 0),
+        ]
+    }
+
+    /// `HashInit`, `HashAbsorb` and `HashSqueeze` compute `bud_vm::hash4` in
+    /// the VM, and the AIR proves the run.
+    #[test]
+    fn proves_the_wide_hash_and_matches_the_native_function() {
+        let program = wide_hash_program();
+        let mut vm = Vm::new(64);
+        let receipt = vm.run_receipt(&program);
+        assert!(receipt.success);
+        let want = bud_vm::hash4(5, &[7, 9]);
+        assert_eq!(vm.registers[10..14], want);
+        assert_eq!(
+            vm.registers[14],
+            bud_vm::hash4_absorb([0; 4], 7, 7)[0],
+            "the second hash does not see the first"
+        );
+        prove_and_verify(program, |_| {});
+    }
+
+    /// The hash accumulator is machine state the prover does not choose: a
+    /// trace that starts it elsewhere, replaces the output of an absorb,
+    /// skips the clear, bends the rotation or writes another lane to `rd`
+    /// does not verify.
+    #[test]
+    fn rejects_a_forged_wide_hash() {
+        let program = wide_hash_program();
+        let mut vm = Vm::new(64);
+        let receipt = vm.run_receipt(&program);
+        assert!(receipt.success);
+        let cell = |row: usize, col: usize| row * TRACE_WIDTH + col;
+        let bump = |at: usize| {
+            move |values: &mut [Goldilocks]| {
+                values[at] += Goldilocks::ONE;
+            }
+        };
+        let forgeries: [(&str, usize); 6] = [
+            (
+                "accumulator of the first row",
+                cell(0, COL_HASH_ACC_BASE + 2),
+            ),
+            ("accumulator carried by a Load", cell(2, COL_HASH_ACC_BASE)),
+            ("output of an absorb", cell(7, COL_HASH_ACC_BASE + 3)),
+            ("rotation of a squeeze", cell(9, COL_HASH_ACC_BASE + 1)),
+            ("cleared accumulator", cell(12, COL_HASH_ACC_BASE)),
+            ("lane a squeeze writes", cell(7, COL_RD_VAL_NEW)),
+        ];
+        for (what, at) in forgeries {
+            let res = verify_forged_matrix(
+                &program,
+                &vm.trace,
+                vm.gas_limit,
+                receipt.gas_used,
+                bump(at),
+            );
+            assert!(res.is_err(), "a forged {what} verified");
+        }
+        // an absorb whose gadget is fed another accumulator
+        let res = verify_forged_matrix(
+            &program,
+            &vm.trace,
+            vm.gas_limit,
+            receipt.gas_used,
+            bump(cell(6, COL_POSEIDON_STATE_BASE + 2)),
+        );
+        assert!(res.is_err(), "a forged absorb input verified");
+        // a selector swap: the squeeze row claims to be an absorb
+        let res = verify_forged_matrix(
+            &program,
+            &vm.trace,
+            vm.gas_limit,
+            receipt.gas_used,
+            move |values: &mut [Goldilocks]| {
+                values[cell(7, COL_IS_HASH_SQUEEZE)] = Goldilocks::ZERO;
+                values[cell(7, COL_IS_HASH_ABSORB)] = Goldilocks::ONE;
+            },
+        );
+        assert!(
+            res.is_err(),
+            "a squeeze row relabelled as an absorb verified"
         );
     }
 

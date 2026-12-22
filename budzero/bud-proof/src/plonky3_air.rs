@@ -1,7 +1,7 @@
 use p3_air::{Air, AirBuilder, BaseAir, ExtensionBuilder, PermutationAirBuilder, WindowAccess};
 use p3_field::PrimeCharacteristicRing;
 
-pub const TRACE_WIDTH: usize = 1227;
+pub const TRACE_WIDTH: usize = 1234;
 
 /// Columns in the preprocessed (program ROM) trace: pc, raw instruction word,
 /// active flag, then the four decoded fields (opcode, rd, rs1, rs2).
@@ -727,6 +727,17 @@ pub const COL_IMG_ACTIVE: usize = 1225;
 /// Kind of the entry: `bud_vm::IMAGE_KIND_MEMORY`, `_REGISTER` or `_SALT`. A
 /// salt is absorbed and sent to no table.
 pub const COL_IMG_KIND: usize = 1226;
+
+/// Selectors of the wide-hash opcodes: `HashInit` (0x23), `HashAbsorb` (0x24)
+/// and `HashSqueeze` (0x25).
+pub const COL_IS_HASH_INIT: usize = 1227;
+pub const COL_IS_HASH_ABSORB: usize = 1228;
+pub const COL_IS_HASH_SQUEEZE: usize = 1229;
+/// The four-lane hash accumulator entering the row. It is machine state like
+/// a register: zero on the first row, cleared by `HashInit`, replaced by the
+/// gadget output on a `HashAbsorb` row, rotated by one lane on a
+/// `HashSqueeze` row and carried by every other row.
+pub const COL_HASH_ACC_BASE: usize = 1230; // 4 columns
 /// Number of auxiliary (LogUp) columns: registers, memory, program, image.
 pub const AUX_WIDTH: usize = 4;
 /// Table id of the image bus inside the shared LogUp term.
@@ -918,6 +929,9 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
         let is_nullifier_check: AB::Expr = cur[COL_IS_NULLIFIER_CHECK].into();
         let is_sum_conservation: AB::Expr = cur[COL_IS_SUM_CONSERVATION].into();
         let is_verify_inference: AB::Expr = cur[COL_IS_VERIFY_INFERENCE].into();
+        let is_hash_init: AB::Expr = cur[COL_IS_HASH_INIT].into();
+        let is_hash_absorb: AB::Expr = cur[COL_IS_HASH_ABSORB].into();
+        let is_hash_squeeze: AB::Expr = cur[COL_IS_HASH_SQUEEZE].into();
         let is_halt: AB::Expr = cur[COL_IS_HALT].into();
         let nxt_is_halt: AB::Expr = nxt[COL_IS_HALT].into();
         let nxt_clk: AB::Expr = nxt[COL_CLK].into();
@@ -958,7 +972,10 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
             + is_verify_inference.clone()
             + is_privacy_commit.clone()
             + is_nullifier_check.clone()
-            + is_sum_conservation.clone();
+            + is_sum_conservation.clone()
+            + is_hash_init.clone()
+            + is_hash_absorb.clone()
+            + is_hash_squeeze.clone();
 
         let is_cpu = is_real_op.clone() + is_halt.clone();
 
@@ -998,6 +1015,9 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
         builder.assert_bool(is_privacy_commit.clone());
         builder.assert_bool(is_nullifier_check.clone());
         builder.assert_bool(is_sum_conservation.clone());
+        builder.assert_bool(is_hash_init.clone());
+        builder.assert_bool(is_hash_absorb.clone());
+        builder.assert_bool(is_hash_squeeze.clone());
         builder.assert_bool(is_halt.clone());
 
         // 2. Selector Exclusivity
@@ -1083,8 +1103,36 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
                 + is_verify_inference.clone() * (opcode_here.clone() - op(0x1F))
                 + is_privacy_commit.clone() * (opcode_here.clone() - op(0x20))
                 + is_nullifier_check.clone() * (opcode_here.clone() - op(0x21))
-                + is_sum_conservation.clone() * (opcode_here.clone() - op(0x22));
+                + is_sum_conservation.clone() * (opcode_here.clone() - op(0x22))
+                + is_hash_init.clone() * (opcode_here.clone() - op(0x23))
+                + is_hash_absorb.clone() * (opcode_here.clone() - op(0x24))
+                + is_hash_squeeze.clone() * (opcode_here.clone() - op(0x25));
         builder.assert_zero(selector_opcode_binding);
+
+        // The hash accumulator. `HashAbsorb` is constrained with the gadget
+        // below; every other row is constrained here.
+        {
+            let acc = |k: usize| -> AB::Expr { cur[COL_HASH_ACC_BASE + k].into() };
+            let nxt_acc = |k: usize| -> AB::Expr { nxt[COL_HASH_ACC_BASE + k].into() };
+            let carries = one.clone()
+                - is_hash_init.clone()
+                - is_hash_absorb.clone()
+                - is_hash_squeeze.clone();
+            for k in 0..4 {
+                builder.when_first_row().assert_zero(acc(k));
+                builder
+                    .when_transition()
+                    .assert_zero(is_hash_init.clone() * nxt_acc(k));
+                builder
+                    .when_transition()
+                    .assert_zero(is_hash_squeeze.clone() * (nxt_acc(k) - acc((k + 1) % 4)));
+                builder
+                    .when_transition()
+                    .assert_zero(carries.clone() * (nxt_acc(k) - acc(k)));
+            }
+            // `HashSqueeze` writes lane 0 to `rd`.
+            builder.assert_zero(is_hash_squeeze.clone() * (rd_val_new.clone() - acc(0)));
+        }
 
         builder
             .when_transition()
@@ -1691,6 +1739,7 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
             + is_privacy_commit.clone() * ten.clone()
             + is_nullifier_check.clone() * ten.clone()
             + is_sum_conservation.clone() * ten.clone()
+            + is_hash_absorb.clone() * ten.clone()
             + is_call.clone() * two.clone()
             + is_ret.clone() * two.clone()
             + is_push.clone() * two.clone()
@@ -1710,6 +1759,7 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
                 - is_privacy_commit.clone()
                 - is_nullifier_check.clone()
                 - is_sum_conservation.clone()
+                - is_hash_absorb.clone()
                 - is_call.clone()
                 - is_ret.clone()
                 - is_push.clone()
@@ -2725,7 +2775,8 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
                 + sel(COL_IS_VERIFY_INFERENCE)
                 + sel(COL_IS_PRIVACY_COMMIT)
                 + sel(COL_IS_NULLIFIER_CHECK)
-                + sel(COL_IS_SUM_CONSERVATION);
+                + sel(COL_IS_SUM_CONSERVATION)
+                + sel(COL_IS_HASH_SQUEEZE);
 
             let c_rd = term(
                 table_reg.clone(),
@@ -3298,6 +3349,8 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
             let p_log: AB::Expr = is_log.clone();
             let p_sc6: AB::Expr = syscall6_flag.clone();
             let p_ev: AB::Expr = p_log.clone() + p_sc6.clone();
+            // Hash accumulator link.
+            let p_hash: AB::Expr = is_hash_absorb.clone();
             // Image chain link, on a row the CPU does not use.
             let p_img: AB::Expr = cur[COL_IMG_ACTIVE].into();
             // Any row that needs the Poseidon gadget.
@@ -3307,7 +3360,8 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
                 + p_null.clone()
                 + p_sw.clone()
                 + p_merkle.clone()
-                + p_ev.clone();
+                + p_ev.clone()
+                + p_hash.clone();
             // An image row uses the gadget alone.
             builder.assert_zero(p_img.clone() * p.clone());
             let p: AB::Expr = p + p_img.clone();
@@ -3396,6 +3450,15 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
             }
             expected[7] = expected[7].clone()
                 + p_ev.clone() * AB::Expr::from(AB::F::from_u64(bud_vm::EVENT_CHAIN_TAG));
+            // Hash link lanes: [rs1, rs2, acc0..3, tag].
+            expected[0] = expected[0].clone() + p_hash.clone() * rs1_val.clone();
+            expected[1] = expected[1].clone() + p_hash.clone() * rs2_val.clone();
+            for k in 0..4 {
+                expected[2 + k] =
+                    expected[2 + k].clone() + p_hash.clone() * cur[COL_HASH_ACC_BASE + k].into();
+            }
+            expected[6] = expected[6].clone()
+                + p_hash.clone() * AB::Expr::from(AB::F::from_u64(bud_vm::HASH4_CHAIN_TAG));
             // Image link lanes: [key, val, kind, acc0..3, tag].
             let img_lane = |k: usize| {
                 cur[COL_INIT_ROOT_0 + 2 * k].into()
@@ -3503,6 +3566,10 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
                             next_ev_lo + next_ev_hi * AB::Expr::from(AB::F::from_u64(1u64 << 32)),
                             out_k.clone(),
                         );
+                        builder
+                            .when_transition()
+                            .when(p_hash.clone())
+                            .assert_eq(nxt[COL_HASH_ACC_BASE + k].into(), out_k.clone());
                         let next_img_lo: AB::Expr = nxt[COL_INIT_ROOT_0 + 2 * k].into();
                         let next_img_hi: AB::Expr = nxt[COL_INIT_ROOT_0 + 2 * k + 1].into();
                         builder.when_transition().when(p_img.clone()).assert_eq(

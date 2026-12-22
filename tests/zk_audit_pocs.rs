@@ -1,5 +1,7 @@
-// ZK audit proofs of concept (2026-12-22), chain side. Each test passes on the
-// audited tree because the weakness is present; the fix directive inverts it.
+// ZK audit proofs of concept (2026-12-22), chain side. Each test was written
+// to pass on the audited tree, where the weakness was present. With the
+// weakness closed the test is inverted: it asserts the refusal and keeps the
+// attack as the thing refused.
 
 use bud_isa::{Instruction, Opcode};
 use bud_proof::ExecutionPublicInputs;
@@ -158,8 +160,9 @@ fn settlement_refuses_a_fault_proof_as_a_state_transition() {
     assert_ne!(d.last_committed_hash, honest_root);
 }
 
-/// The 2->1 structure of `private_transfer_v1::wide_compress4`, with the
-/// compression function as a parameter. Lines map one to one.
+/// The 2->1 structure `private_transfer_v1::wide_compress4` had when it was
+/// audited, with the compression function as a parameter: a chain of 64-bit
+/// compressions. Kept as the control of the inverted test below.
 fn wc4(f: &dyn Fn(u64, u64) -> u64, tag: u64, l: [u64; 4], r: [u64; 4]) -> [u64; 4] {
     let t0 = f(f(l[0], r[0]), tag);
     let t1 = f(f(l[1], r[1]), t0);
@@ -170,6 +173,11 @@ fn wc4(f: &dyn Fn(u64, u64) -> u64, tag: u64, l: [u64; 4], r: [u64; 4]) -> [u64;
     let o2 = f(t2, o1);
     let o3 = f(t3, o2);
     [o0, o1, o2, o3]
+}
+
+/// The structure it has now: the machine's wide hash over the eight limbs.
+fn h4(tag: u64, l: [u64; 4], r: [u64; 4]) -> [u64; 4] {
+    bud_vm::hash4(tag, &[l[0], l[1], l[2], l[3], r[0], r[1], r[2], r[3]])
 }
 
 const DOMAIN_OWNER_PK: u64 = 0x4244_4C4D_5056_3031;
@@ -196,57 +204,67 @@ fn nullifier_with(f: &dyn Fn(u64, u64) -> u64, sk: [u64; 4], rho: [u64; 4], pos:
     wc4(f, DOMAIN_NULLIFIER_B, inner, [pos, 0, 0, 0])
 }
 
-/// POC-9. The "256-bit wide-pipe" shielded note commitment carries 64 bits
-/// per limb pair: one collision of the 64-bit Poseidon compression is a full
-/// collision of the 256-bit commitment.
+/// POC-9, inverted. The shielded note commitment no longer collapses to one
+/// collision of a 64-bit compression.
 ///
-/// Part 1 shows the mirror is the production function (real Poseidon).
-/// Part 2 runs both attacks at a 36-bit output width, where a birthday search
-/// takes about 2^18 evaluations per side. At the real 64-bit width the same
-/// search is about 2^32 per side.
-///   - double spend: one note commitment, two (rho, rcm) openings, two
-///     different nullifiers for the same note;
-///   - inflation: one commitment that opens to a small and to a huge value.
+/// The audited commitment chained the 64-bit `Opcode::Poseidon` output, two
+/// limbs at a time. One collision of that 64-bit function in one limb pair
+/// was a collision of the whole 256-bit commitment: two openings of one note
+/// with two nullifiers (a double spend), or one note that opens to a small
+/// and to a huge value (inflation).
+///
+/// The attack is run as it was, at a 36-bit output width where the birthday
+/// search takes about 2^18 evaluations per side. Against the audited
+/// structure (the control) it produces both collisions. Against the
+/// production functions the same openings give different commitments.
+///
+/// Part 1 pins what the production functions are: `bud_vm::hash4`, whose
+/// every link carries four field elements, so there is no 64-bit waist to
+/// collide.
 #[test]
-fn poc9_note_commitment_collapses_to_one_64_bit_collision() {
+fn note_commitment_does_not_collapse_to_one_64_bit_collision() {
     use budlum_core::privacy::private_transfer_v1::{
         compute_note_commitment, derive_note_nullifier, derive_owner_pk, ShieldedNoteV1,
     };
     use budlum_note_packing::Digest4;
-    let real = |a: u64, b: u64| bud_vm::poseidon4_hash(a, b);
+    let d4 = |limbs: [u64; 4]| Digest4::try_new(limbs).unwrap();
 
-    // ---- part 1: faithfulness ----
-    let sk = Digest4::try_new([11, 22, 33, 44]).unwrap();
+    // ---- part 1: the production functions are the wide hash ----
+    let sk = d4([11, 22, 33, 44]);
     let pk = derive_owner_pk(&sk);
     assert_eq!(
         pk.limbs(),
-        wc4(
-            &real,
-            DOMAIN_OWNER_PK,
-            sk.limbs(),
-            [DOMAIN_OWNER_PK, 1, 2, 3]
-        )
+        h4(DOMAIN_OWNER_PK, sk.limbs(), [DOMAIN_OWNER_PK, 1, 2, 3])
     );
-    let rho = Digest4::try_new([5, 6, 7, 8]).unwrap();
-    let rcm = Digest4::try_new([9, 10, 11, 12]).unwrap();
-    let note = ShieldedNoteV1 {
-        value: 1_000,
-        owner_pk: pk,
-        rho,
-        rcm,
+    let rho = d4([5, 6, 7, 8]);
+    let rcm = d4([9, 10, 11, 12]);
+    let commitment_of = |value: u64, rho: [u64; 4], rcm: [u64; 4]| -> [u64; 4] {
+        let c = compute_note_commitment(&ShieldedNoteV1 {
+            value,
+            owner_pk: pk,
+            rho: d4(rho),
+            rcm: d4(rcm),
+        })
+        .unwrap();
+        Digest4::from_bytes_checked(&c.digest).unwrap().limbs()
     };
-    let c = compute_note_commitment(&note).unwrap();
-    let c_limbs = Digest4::from_bytes_checked(&c.digest).unwrap().limbs();
+    let a = h4(DOMAIN_NOTE_COMMIT_A, [1_000, 0, 0, 0], pk.limbs());
+    let b = h4(DOMAIN_NOTE_COMMIT_B, rho.limbs(), rcm.limbs());
     assert_eq!(
-        c_limbs,
-        commit_with(&real, 1_000, pk.limbs(), rho.limbs(), rcm.limbs())
+        commitment_of(1_000, rho.limbs(), rcm.limbs()),
+        h4(DOMAIN_NOTE_COMMIT_FINAL, a, b)
     );
+    let inner = h4(DOMAIN_NULLIFIER_A, sk.limbs(), rho.limbs());
     assert_eq!(
         derive_note_nullifier(&sk, &rho, 3).unwrap().limbs(),
-        nullifier_with(&real, sk.limbs(), rho.limbs(), 3)
+        h4(DOMAIN_NULLIFIER_B, inner, [3, 0, 0, 0])
     );
+    // one link of the hash moves all four lanes, not one
+    let one = bud_vm::hash4_absorb([0; 4], 1, 2);
+    let other = bud_vm::hash4_absorb([0; 4], 1, 3);
+    assert!((0..4).all(|k| one[k] != other[k]));
 
-    // ---- part 2: the same code at a 36-bit compression output ----
+    // ---- part 2: the audited attack, at a 36-bit compression output ----
     const T: u32 = 36;
     let mask = (1u64 << T) - 1;
     let toy = move |a: u64, b: u64| bud_vm::poseidon4_hash(a, b) & mask;
@@ -272,12 +290,22 @@ fn poc9_note_commitment_collapses_to_one_64_bit_collision() {
     let rcm1 = [9, 10, 11, x];
     let rho2 = [rho1[0], rho1[1], rho1[2], y];
     let rcm2 = [9, 10, 11, 777];
-    let c1 = commit_with(&toy, 1_000, pk.limbs(), rho1, rcm1);
-    let c2 = commit_with(&toy, 1_000, pk.limbs(), rho2, rcm2);
-    assert_eq!(c1, c2, "one commitment, two openings");
-    let n1 = nullifier_with(&toy, sk.limbs(), rho1, 3);
-    let n2 = nullifier_with(&toy, sk.limbs(), rho2, 3);
-    assert_ne!(n1, n2, "two nullifiers for the same note: a double spend");
+    // control: the audited structure collides, with two nullifiers
+    assert_eq!(
+        commit_with(&toy, 1_000, pk.limbs(), rho1, rcm1),
+        commit_with(&toy, 1_000, pk.limbs(), rho2, rcm2),
+        "the control attack works on the audited structure"
+    );
+    assert_ne!(
+        nullifier_with(&toy, sk.limbs(), rho1, 3),
+        nullifier_with(&toy, sk.limbs(), rho2, 3)
+    );
+    // production: the two openings are two different commitments
+    assert_ne!(
+        commitment_of(1_000, rho1, rcm1),
+        commitment_of(1_000, rho2, rcm2),
+        "one commitment opened two ways: a double spend"
+    );
 
     // inflation: small value v and value v' > 2^58 under the same owner key
     let pk0 = pk.limbs()[0];
@@ -298,6 +326,11 @@ fn poc9_note_commitment_collapses_to_one_64_bit_collision() {
     assert_eq!(
         commit_with(&toy, v, pk.limbs(), rho1, rcm1),
         commit_with(&toy, big, pk.limbs(), rho1, rcm1),
+        "the control attack works on the audited structure"
+    );
+    assert_ne!(
+        commitment_of(v, rho1, rcm1),
+        commitment_of(big, rho1, rcm1),
         "a note of {v} opens as a note of {big}"
     );
 }

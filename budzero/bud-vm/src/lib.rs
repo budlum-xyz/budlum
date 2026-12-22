@@ -137,6 +137,9 @@ pub struct Vm {
     /// Running event chain ([`event_chain_step`]); the receipt reports it as
     /// `event_digest`.
     pub event_acc: [u64; 4],
+    /// The hash accumulator `HashInit`, `HashAbsorb` and `HashSqueeze` work
+    /// on ([`hash4_absorb`]).
+    pub hash_acc: [u64; 4],
     pub context: Context,
     pub trace: Vec<Step>,
     pub halted: bool,
@@ -359,6 +362,7 @@ impl Vm {
             storage: std::collections::HashMap::new(),
             events: Vec::new(),
             event_acc: [0; 4],
+            hash_acc: [0; 4],
             context: Context {
                 sender: 0,
                 sender_words: [0u64; 4],
@@ -852,6 +856,23 @@ impl Vm {
                 self.pc += 1;
                 (result, cur_pc + 1)
             }
+            Opcode::HashInit => {
+                self.hash_acc = [0; 4];
+                self.pc += 1;
+                (0, cur_pc + 1)
+            }
+            Opcode::HashAbsorb => {
+                self.hash_acc = hash4_absorb(self.hash_acc, src1_val, src2_val);
+                self.pc += 1;
+                (0, cur_pc + 1)
+            }
+            Opcode::HashSqueeze => {
+                let result = self.hash_acc[0];
+                self.hash_acc.rotate_left(1);
+                self.registers[dst_idx as usize] = result;
+                self.pc += 1;
+                (result, cur_pc + 1)
+            }
             Opcode::Log => {
                 let val = src1_val;
                 self.events.push(val);
@@ -1297,7 +1318,9 @@ impl Vm {
             | Opcode::VerifyInference
             | Opcode::PrivacyCommit
             | Opcode::NullifierCheck
-            | Opcode::SumConservation => 10,
+            | Opcode::SumConservation
+            | Opcode::HashAbsorb => 10,
+            Opcode::HashInit | Opcode::HashSqueeze => 1,
             Opcode::Call | Opcode::Ret | Opcode::Push | Opcode::Pop => 2,
             Opcode::Syscall => 5,
             // `Div` is a binary long division: the AIR expands one row per bit
@@ -1447,6 +1470,40 @@ pub fn event_chain_step(acc: [u64; 4], first: u64, second: u64, count: u64) -> [
     st[7] = EVENT_CHAIN_TAG;
     let out = poseidon_full_state(st);
     [out[0], out[1], out[2], out[3]]
+}
+
+/// Domain tag of a hash accumulator link ("HASH4_CH").
+pub const HASH4_CHAIN_TAG: u64 = 0x4841_5348_345F_4348;
+
+/// One `HashAbsorb`: the accumulator after absorbing two words.
+///
+/// One Poseidon permutation. Lanes: `[first, second, acc0..3, tag]`, the
+/// other five zero; the first four output lanes are the new accumulator. Four
+/// lanes of the state are never set by the caller and four are kept, so the
+/// chain has a 256-bit pipe from end to end.
+pub fn hash4_absorb(acc: [u64; 4], first: u64, second: u64) -> [u64; 4] {
+    let mut st = [0u64; POSEIDON_WIDTH];
+    st[0] = first % GOLDILOCKS_P;
+    st[1] = second % GOLDILOCKS_P;
+    st[2..6].copy_from_slice(&acc);
+    st[6] = HASH4_CHAIN_TAG;
+    let out = poseidon_full_state(st);
+    [out[0], out[1], out[2], out[3]]
+}
+
+/// The 256-bit hash of the machine: what a program computes with `HashInit`,
+/// `HashAbsorb(tag, len)`, one `HashAbsorb` per pair of words and four
+/// `HashSqueeze`.
+///
+/// The length is absorbed with the tag, so two inputs of different lengths
+/// do not share a prefix of the chain. An odd tail is padded with one zero,
+/// which the absorbed length tells apart from a real zero word.
+pub fn hash4(tag: u64, words: &[u64]) -> [u64; 4] {
+    let mut acc = hash4_absorb([0; 4], tag, words.len() as u64);
+    for pair in words.chunks(2) {
+        acc = hash4_absorb(acc, pair[0], pair.get(1).copied().unwrap_or(0));
+    }
+    acc
 }
 
 /// Domain tag of an initial-image chain link ("IMAGE_CH").
@@ -2142,6 +2199,55 @@ mod tests {
             GOLDILOCKS_P - 2,
             "field mul: -1 * 2 == P - 2"
         );
+    }
+
+    /// The wide hash separates what a hash must separate: the tag, the
+    /// length, the order and every word.
+    #[test]
+    fn hash4_separates_tag_length_order_and_words() {
+        let base = hash4(1, &[10, 20, 30, 40]);
+        assert_ne!(base, hash4(2, &[10, 20, 30, 40]), "tag");
+        assert_ne!(base, hash4(1, &[10, 20, 30]), "length");
+        assert_ne!(base, hash4(1, &[10, 20, 30, 40, 0]), "a trailing zero");
+        assert_ne!(base, hash4(1, &[20, 10, 30, 40]), "order inside a pair");
+        assert_ne!(base, hash4(1, &[30, 40, 10, 20]), "order of pairs");
+        assert_ne!(base, hash4(1, &[10, 20, 30, 41]), "one word");
+        // an odd tail is not the same input as the tail padded by hand
+        assert_ne!(hash4(1, &[10, 20, 30]), hash4(1, &[10, 20, 30, 0]));
+        // every output lane is a canonical field element
+        assert!(base.iter().all(|lane| *lane < GOLDILOCKS_P));
+        // one changed word moves all four lanes
+        let other = hash4(1, &[10, 20, 30, 41]);
+        assert!((0..4).all(|k| base[k] != other[k]));
+    }
+
+    /// The three hash opcodes are `hash4` as a program, and a squeeze leaves
+    /// the accumulator where it found it after four reads.
+    #[test]
+    fn hash_opcodes_compute_hash4() {
+        let program = vec![
+            inst(Opcode::Load, 1, 0, 0, 3),
+            inst(Opcode::Load, 2, 0, 0, 4),
+            inst(Opcode::Load, 3, 0, 0, 99),
+            inst(Opcode::Load, 4, 0, 0, 2),
+            inst(Opcode::HashInit, 0, 0, 0, 0),
+            inst(Opcode::HashAbsorb, 0, 3, 4, 0),
+            inst(Opcode::HashAbsorb, 0, 1, 2, 0),
+            inst(Opcode::HashSqueeze, 10, 0, 0, 0),
+            inst(Opcode::HashSqueeze, 11, 0, 0, 0),
+            inst(Opcode::HashSqueeze, 12, 0, 0, 0),
+            inst(Opcode::HashSqueeze, 13, 0, 0, 0),
+            inst(Opcode::Halt, 0, 0, 0, 0),
+        ];
+        let mut vm = Vm::new(64);
+        let receipt = vm.run_receipt(&program);
+        assert!(receipt.success);
+        let want = hash4(99, &[3, 4]);
+        assert_eq!(vm.registers[10..14], want);
+        assert_eq!(vm.hash_acc, want);
+        assert_eq!(Vm::gas_cost(Opcode::HashAbsorb), 10);
+        assert_eq!(Vm::gas_cost(Opcode::HashInit), 1);
+        assert_eq!(Vm::gas_cost(Opcode::HashSqueeze), 1);
     }
 
     /// `VerifyMerkle` pushes the original step and one expansion row per word of
