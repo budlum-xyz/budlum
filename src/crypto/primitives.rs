@@ -460,16 +460,21 @@ impl ValidatorKeys {
             era_start,
         } = key
         {
-            let height = budlum_budl::lms::LmsPublicKey::from_bytes(public_key)
-                .map_err(|_| CryptoError::InvalidKey("not an LMS public key".into()))?
-                .height;
-            let signer = self.lane_standby_signer_of(height, *era_start, spent_through)?;
-            if signer.key() != *key {
-                return Err(CryptoError::InvalidKey(
-                    "the lane seed does not derive the registered standby key".into(),
-                ));
+            let public = budlum_budl::lms::LmsPublicKey::from_bytes(public_key)
+                .map_err(|_| CryptoError::InvalidKey("not an LMS public key".into()))?;
+            // Told by the identifier first: the tree of another seed would
+            // hash for minutes to be refused.
+            let seed = self.lane_standby_seed(*era_start)?;
+            if crate::consensus::ldf::work_key::lms_identifier(&seed) == public.identifier {
+                let signer =
+                    self.lane_standby_signer_of(public.height, *era_start, spent_through)?;
+                if signer.key() == *key {
+                    return Ok(signer);
+                }
             }
-            return Ok(signer);
+            return Err(CryptoError::InvalidKey(
+                "the lane seed does not derive the registered standby key".into(),
+            ));
         }
         let seed = self
             .lane_seed
@@ -480,11 +485,13 @@ impl ValidatorKeys {
             .map_err(CryptoError::InvalidKey)
     }
 
-    /// The seed of this validator's lane A standby key, derived from the
-    /// lane seed under its own domain tag with SHA-256: the standby is the
-    /// SHA-256 family's tree, apart from the primary's SHAKE-256 one, and
-    /// the key file stays the one secret a validator keeps.
-    fn lane_standby_seed(&self) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
+    /// The seed of this validator's lane A standby key for the era from slot
+    /// `era_start`, derived from the lane seed under its own domain tag with
+    /// SHA-256: the standby is the SHA-256 family's tree, apart from the
+    /// primary's SHAKE-256 one, and the key file stays the one secret a
+    /// validator keeps. Each era has a tree of its own
+    /// ([`era_seed`](crate::consensus::ldf::work_key::era_seed)).
+    fn lane_standby_seed(&self, era_start: u64) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
         use sha2::Digest as _;
         let seed = self
             .lane_seed
@@ -493,7 +500,10 @@ impl ValidatorKeys {
         let mut hasher = sha2::Sha256::new();
         hasher.update(b"BDLM_LANE_STANDBY_SEED_V1");
         hasher.update(seed.as_slice());
-        Ok(Zeroizing::new(hasher.finalize().into()))
+        let first = Zeroizing::new(hasher.finalize().into());
+        Ok(Zeroizing::new(crate::consensus::ldf::work_key::era_seed(
+            &first, era_start,
+        )))
     }
 
     fn lane_standby_signer_of(
@@ -502,15 +512,16 @@ impl ValidatorKeys {
         era_start: u64,
         spent_through: Option<u32>,
     ) -> Result<crate::consensus::ldf::sig::LaneSigner, CryptoError> {
-        let seed = self.lane_standby_seed()?;
-        let identifier = crate::consensus::ldf::work_key::lms_identifier(&seed);
-        Ok(crate::consensus::ldf::sig::LaneSigner::lms_in_era(
-            height,
-            *seed,
-            identifier,
-            era_start,
-            spent_through,
-        ))
+        let seed = self.lane_standby_seed(era_start)?;
+        self.lane_rows
+            .lms(
+                height,
+                &seed,
+                crate::consensus::ldf::work_key::lms_identifier(&seed),
+                era_start,
+                spent_through,
+            )
+            .map_err(CryptoError::InvalidKey)
     }
 
     /// The lane A standby signer of this key set on `chain_id` for the era
@@ -623,9 +634,10 @@ impl ValidatorKeys {
 
     /// The public consensus-key registration of these keys on `chain_id`:
     /// the BLS key with its proof of possession bound to the chain and the
-    /// validator's address, the lane A key, and the head of the lane A HCLE
-    /// chain. It is what an operator hands the genesis ceremony and what
-    /// `RegisterConsensusKeys` carries; it holds no secret.
+    /// validator's address, the lane A key of the era from slot `era_start`
+    /// (0 for a genesis), and the head of the lane A HCLE chain. It is what an
+    /// operator hands the genesis ceremony and what `RegisterConsensusKeys`
+    /// carries; it holds no secret.
     ///
     /// # Errors
     ///
@@ -634,6 +646,7 @@ impl ValidatorKeys {
     pub fn consensus_key_registration(
         &self,
         chain_id: u64,
+        era_start: u64,
     ) -> Result<crate::core::transaction::ConsensusKeyRegistration, CryptoError> {
         // The BLS key is checked before the lane tree, the slow part.
         if self.bls_key.is_none() {
@@ -641,7 +654,10 @@ impl ValidatorKeys {
                 "the key set holds no BLS key".into(),
             ));
         }
-        let lane_key = self.lane_signer(chain_id)?.key().to_bytes();
+        let lane_key = self
+            .lane_signer_in_era(chain_id, era_start, None)?
+            .key()
+            .to_bytes();
         self.registration_with_lane_key(chain_id, lane_key)
     }
 

@@ -184,6 +184,7 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     row("bud_registryActiveMembers", Public, Read),
     row("bud_validatorProfile", Public, Read),
     row("bud_validatorList", Public, Read),
+    row("bud_workMemberProfile", Public, Read),
     row("bud_getValidatorDelegations", Public, Read),
     // The RPC marks every report `Unverified`, and unverified reports are
     // refused before any fee is charged.

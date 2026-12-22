@@ -93,9 +93,21 @@ use tracing::{info, warn};
 type SeenBlocks = HashMap<(Address, u64), (BlockHeader, Vec<u8>)>;
 type SignedRounds = HashMap<(u64, u64, u64, u64, String), String>;
 
-/// The lane B signer of a node that is also a work-lane member, with its
-/// member id; `None` on a node outside the work lane.
-type LaneBSeat = Option<([u8; 32], crate::consensus::ldf::sig::LaneSigner)>;
+/// The lane B half of a node that is also a work-lane member.
+struct LaneBSeat {
+    /// The member id: its work-lane account.
+    member: [u8; 32],
+    /// The signer of the key the chain holds for the member now
+    /// ([`PoSEngine::sync_lane_b`]); `None` until it is derived.
+    signer: Option<crate::consensus::ldf::sig::LaneSigner>,
+    /// The signer of the member's next era, ready before its first slot.
+    coming: Option<crate::consensus::ldf::sig::LaneSigner>,
+    /// One above the highest leaf this node signed with, along the lane.
+    next_leaf: u64,
+    /// The first leaf this process may sign with: every leaf below it was
+    /// spent before it started, or may have been.
+    floor: u64,
+}
 
 /// The key file that holds the lane B leaf counter, and the lock on it.
 type LaneBStore = (
@@ -103,8 +115,8 @@ type LaneBStore = (
     Option<crate::consensus::ldf::work_key::SigningLock>,
 );
 
-/// The answer a lane A derivation gives while its thread still runs.
-const LANE_A_STILL_DERIVING: &str = "the lane A signer is still being derived off the event loop";
+/// The answer a derivation gives while its thread still runs.
+const STILL_DERIVING: &str = "the lane signer is still being derived off the event loop";
 
 /// What a lane A signer is derived for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,22 +127,29 @@ enum LaneAWant {
     Registered(crate::consensus::ldf::sig::LaneKey, Option<u32>),
     /// The key of the era starting at a chain epoch, for the handover.
     Era { chain_id: u64, era_start: u64 },
+    /// The standby key that goes with it.
+    EraStandby { chain_id: u64, era_start: u64 },
+}
+
+/// Whether the tree of `key` is one of a public network.
+fn is_heavy(key: &crate::consensus::ldf::sig::LaneKey) -> bool {
+    use crate::consensus::ldf::sig::LaneKey;
+    match key {
+        LaneKey::Budl { row, .. } => row.is_production(),
+        LaneKey::Lms { .. } => key.is_production(),
+    }
 }
 
 impl LaneAWant {
-    /// The BUDL row the derivation builds.
-    fn row(&self) -> crate::consensus::ldf::sig::BudlRow {
+    /// Whether the derivation builds a tree of a public network: minutes of
+    /// hashing, a second when its leaves are stored.
+    fn is_heavy(&self) -> bool {
         use crate::consensus::ldf::params::LdfParams;
         match self {
-            Self::Canonical(chain_id) | Self::Era { chain_id, .. } => {
-                LdfParams::lane_a_row(*chain_id)
-            }
-            Self::Registered(key, _) => match key {
-                crate::consensus::ldf::sig::LaneKey::Budl { row, .. } => *row,
-                crate::consensus::ldf::sig::LaneKey::Lms { .. } => {
-                    crate::consensus::ldf::sig::BudlRow::TestFast
-                }
-            },
+            Self::Canonical(chain_id)
+            | Self::Era { chain_id, .. }
+            | Self::EraStandby { chain_id, .. } => LdfParams::lane_a_row(*chain_id).is_production(),
+            Self::Registered(key, _) => is_heavy(key),
         }
     }
 
@@ -164,6 +183,10 @@ impl LaneAWant {
                 chain_id,
                 era_start,
             } => keys.lane_signer_in_era(*chain_id, *era_start, None),
+            Self::EraStandby {
+                chain_id,
+                era_start,
+            } => keys.lane_standby_signer(*chain_id, *era_start),
         }
         .map_err(|e| e.to_string())
     }
@@ -195,7 +218,7 @@ impl<W: PartialEq, T: Send + 'static> OffLoopDerivation<W, T> {
     }
 
     /// The result for `want` once its thread is done; until then
-    /// [`LANE_A_STILL_DERIVING`], with the thread started on the first
+    /// [`STILL_DERIVING`], with the thread started on the first
     /// call. A failed derivation is reported once and started again on the
     /// next call.
     fn poll_or_start(
@@ -210,30 +233,39 @@ impl<W: PartialEq, T: Send + 'static> OffLoopDerivation<W, T> {
                         self.running = None;
                         result
                     }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => Err(LANE_A_STILL_DERIVING.into()),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => Err(STILL_DERIVING.into()),
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         self.running = None;
-                        Err("the lane A derivation thread stopped without a result".into())
+                        Err("the lane key derivation thread stopped without a result".into())
                     }
                 };
             }
         }
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::Builder::new()
-            .name("lane-a-derive".into())
+            .name("lane-derive".into())
             .spawn(move || {
                 // The receiver is gone when a newer request replaced this
                 // one; the result is then of no use to anyone.
                 let _ = sender.send(build());
             })
-            .map_err(|e| format!("cannot start the lane A derivation thread: {e}"))?;
+            .map_err(|e| format!("cannot start the lane key derivation thread: {e}"))?;
         self.running = Some((want, receiver));
-        Err(LANE_A_STILL_DERIVING.into())
+        Err(STILL_DERIVING.into())
     }
 }
 
 type LaneADerivation =
     Arc<std::sync::Mutex<OffLoopDerivation<LaneAWant, crate::consensus::ldf::sig::LaneSigner>>>;
+
+type LaneBDerivation = Arc<
+    std::sync::Mutex<
+        OffLoopDerivation<
+            crate::consensus::ldf::sig::LaneKey,
+            crate::consensus::ldf::sig::LaneSigner,
+        >,
+    >,
+>;
 
 pub struct PoSEngine {
     pub config: PoSConfig,
@@ -261,31 +293,43 @@ pub struct PoSEngine {
     lane_a: Arc<std::sync::Mutex<Option<crate::consensus::ldf::sig::LaneSigner>>>,
     /// A production-row lane A signer being derived off the event loop.
     lane_a_deriving: LaneADerivation,
-    /// The key of the era handover this node last computed, kept so the
-    /// handover notice does not rebuild a tree on every checkpoint.
-    lane_a_handover: Arc<std::sync::Mutex<Option<crate::consensus::ldf::sig::LaneKey>>>,
+    /// The keys of the era handover this node last computed, kept so the
+    /// handover notice does not rebuild a tree on every checkpoint: the next
+    /// era's key and, once derived, its standby.
+    lane_a_handover: Arc<
+        std::sync::Mutex<
+            Option<(
+                crate::consensus::ldf::sig::LaneKey,
+                Option<crate::consensus::ldf::sig::LaneKey>,
+            )>,
+        >,
+    >,
     /// The next-era signer being derived off the event loop for that notice.
     lane_a_handover_deriving: LaneADerivation,
-    /// The lane B signer (LMS) of a node that is also a work-lane member,
-    /// with its member id.
-    lane_b: Arc<std::sync::Mutex<LaneBSeat>>,
+    /// The work-lane seat of a node that is also a work-lane member.
+    lane_b: Arc<std::sync::Mutex<Option<LaneBSeat>>>,
+    /// The secret its signers of every era come from; `None` for a signer
+    /// given as it is ([`Self::with_lane_b_signer`]).
+    lane_b_secret: Option<crate::consensus::ldf::work_key::WorkKeySecret>,
+    /// A production-height lane B signer being derived off the event loop.
+    lane_b_deriving: LaneBDerivation,
     /// The work-lane HCLE chain of that member: each lock it leads opens one
     /// link.
-    lane_b_hcle: Option<Arc<crate::consensus::ldf::lanes::WorkHcleChain>>,
+    lane_b_hcle: Option<Arc<std::sync::Mutex<crate::consensus::ldf::work_key::WorkHcleChains>>>,
     /// The sign-once store of the lane B leaf counter, written before every
     /// lane B signature, and the lock that keeps a second process from
     /// signing with it for as long as this engine lives.
     lane_b_store: Option<LaneBStore>,
 }
 
-/// How far above the chain's highest leaf a lane B signer resumes when its
-/// own counter is not above it.
+/// How many slots above the chain's highest leaf a lane B signer resumes when
+/// the chain took a leaf it has no record of signing with.
 ///
 /// The chain knows the leaves of the signatures blocks carried. The key can
 /// have spent more on locks and attestations no block took, so the signer
-/// passes over some leaves instead of guessing which ones are free. A small
-/// test key passes over a sixteenth of its leaves, or it would have none left.
-const LANE_B_RESUME_GAP: u32 = 64;
+/// passes over some slots instead of guessing which ones are free. A small
+/// test key passes over a sixteenth of its slots, or it would have none left.
+const LANE_B_RESUME_GAP: u64 = 32;
 
 impl PoSEngine {
     /// `PoSConfig::epoch_length` is a public field and nothing rejects zero
@@ -317,6 +361,8 @@ impl PoSEngine {
             lane_a_handover: Arc::new(std::sync::Mutex::new(None)),
             lane_a_handover_deriving: Arc::new(std::sync::Mutex::new(OffLoopDerivation::new())),
             lane_b: Arc::new(std::sync::Mutex::new(None)),
+            lane_b_secret: None,
+            lane_b_deriving: Arc::new(std::sync::Mutex::new(OffLoopDerivation::new())),
             lane_b_hcle: None,
             lane_b_store: None,
         }
@@ -344,6 +390,8 @@ impl PoSEngine {
             lane_a_handover: Arc::new(std::sync::Mutex::new(None)),
             lane_a_handover_deriving: Arc::new(std::sync::Mutex::new(OffLoopDerivation::new())),
             lane_b: Arc::new(std::sync::Mutex::new(None)),
+            lane_b_secret: None,
+            lane_b_deriving: Arc::new(std::sync::Mutex::new(OffLoopDerivation::new())),
             lane_b_hcle: None,
             lane_b_store: None,
         }
@@ -361,11 +409,51 @@ impl PoSEngine {
         signer: crate::consensus::ldf::sig::LaneSigner,
         hcle: crate::consensus::ldf::lanes::WorkHcleChain,
     ) -> Self {
-        if let Ok(mut slot) = self.lane_b.lock() {
-            *slot = Some((member, signer));
-        }
-        self.lane_b_hcle = Some(Arc::new(hcle));
+        let spent = u64::from(signer.next_leaf().unwrap_or_default());
+        let first = signer
+            .key()
+            .era_start()
+            .saturating_mul(crate::consensus::ldf::sig::LANE_ROLES);
+        let next_leaf = first.saturating_add(spent);
+        self.seat_lane_b(LaneBSeat {
+            member,
+            signer: Some(signer),
+            coming: None,
+            next_leaf,
+            floor: next_leaf,
+        });
+        self.lane_b_hcle = Some(Arc::new(std::sync::Mutex::new(hcle.into())));
         self
+    }
+
+    fn seat_lane_b(&self, seat: LaneBSeat) {
+        if let Ok(mut slot) = self.lane_b.lock() {
+            *slot = Some(seat);
+        }
+    }
+
+    /// The signer of `key`, a key the chain holds for this node's work-lane
+    /// member, above every leaf below `next_leaf`. A tree of a public network
+    /// is derived on its own thread, and the call answers [`STILL_DERIVING`]
+    /// until that is done.
+    fn derive_lane_b(
+        &self,
+        key: &crate::consensus::ldf::sig::LaneKey,
+        next_leaf: u64,
+    ) -> Result<crate::consensus::ldf::sig::LaneSigner, String> {
+        let secret = self
+            .lane_b_secret
+            .as_ref()
+            .ok_or("this node's lane B signer is not the key the chain holds for the member")?;
+        if !is_heavy(key) {
+            return secret.signer_of(key, next_leaf);
+        }
+        let secret = secret.clone().on_one_core();
+        let job = key.clone();
+        self.lane_b_deriving
+            .lock()
+            .map_err(|_| "lane B derivation lock is poisoned")?
+            .poll_or_start(key.clone(), move || secret.signer_of(&job, next_leaf))
     }
 
     /// Sign for lane A with `signer`, derived from these validator keys
@@ -383,8 +471,8 @@ impl PoSEngine {
 
     /// The lane A signer `want` names. The test row is derived in place: it
     /// is sixteen one-time keys. The production row is derived on its own
-    /// thread through `deriving`, and the call answers
-    /// [`LANE_A_STILL_DERIVING`] until the thread is done.
+    /// thread through `deriving`, and the call answers [`STILL_DERIVING`]
+    /// until the thread is done.
     fn derive_lane_a(
         &self,
         deriving: &LaneADerivation,
@@ -394,7 +482,7 @@ impl PoSEngine {
             .validator_keys
             .as_ref()
             .ok_or("no validator keys on this node")?;
-        if !want.row().is_production() {
+        if !want.is_heavy() {
             return want.build(keys);
         }
         let keys = keys.clone().deriving_on_one_core();
@@ -405,14 +493,23 @@ impl PoSEngine {
             .poll_or_start(want, move || job.build(&keys))
     }
 
-    /// Lock and attest for the work lane with a loaded work-lane key; its
+    /// Lock and attest for the work lane with a loaded work-lane key. The
+    /// signer is the one the chain asks for, derived when it first does; the
     /// leaf counter is written to the key's sign-once store before every
     /// signature, and the key file stays locked for this process.
     #[must_use]
-    pub fn with_work_lane_key(self, key: crate::consensus::ldf::work_key::WorkLaneKey) -> Self {
-        let mut engine = self.with_lane_b_signer(key.member, key.signer, key.hcle);
-        engine.lane_b_store = Some((key.counter_path, key.lock));
-        engine
+    pub fn with_work_lane_key(mut self, key: crate::consensus::ldf::work_key::WorkLaneKey) -> Self {
+        self.seat_lane_b(LaneBSeat {
+            member: key.member,
+            signer: None,
+            coming: None,
+            next_leaf: key.next_leaf,
+            floor: key.next_leaf,
+        });
+        self.lane_b_secret = Some(key.secret);
+        self.lane_b_hcle = Some(Arc::new(std::sync::Mutex::new(key.hcle)));
+        self.lane_b_store = Some((key.counter_path, key.lock));
+        self
     }
 
     /// Produce with `chain` once its commitment is registered and active.
@@ -1502,18 +1599,31 @@ impl ConsensusEngine for PoSEngine {
                     .lane_b
                     .lock()
                     .map_err(|_| "lane B signer lock is poisoned")?;
-                let (member, signer) = slot.as_mut().ok_or("no lane B signer on this node")?;
+                let seat = slot.as_mut().ok_or("no lane B key on this node")?;
+                let signer = seat.signer.as_mut().ok_or("no lane B signer yet")?;
+                signer.leaf_for(height, role)?;
+                let leaf = signer
+                    .key()
+                    .lane_leaf(height, role)
+                    .ok_or("the lane B key has no slot")?;
+                if leaf < seat.floor {
+                    return Err(format!(
+                        "lane B leaf {leaf} may have signed before: this node signs from leaf {}",
+                        seat.floor
+                    ));
+                }
                 // Write-ahead: the leaf the slot rule gives is marked spent
                 // on disk before it signs, so a crash between the two loses
                 // a leaf, never reuses one. A restart resumes above it and
                 // so waits for the next slot.
+                let next_leaf = leaf.saturating_add(1).max(seat.next_leaf);
                 if let Some((store, _)) = &self.lane_b_store {
-                    let leaf = signer.leaf_for(height, role)?;
-                    crate::consensus::ldf::work_key::write_next_leaf(store, leaf.saturating_add(1))
+                    crate::consensus::ldf::work_key::write_next_leaf(store, next_leaf)
                         .map_err(|e| format!("cannot record the lane B leaf: {e}"))?;
                 }
+                seat.next_leaf = next_leaf;
                 let signature = signer.sign_role(height, role, msg)?;
-                Ok((*member, signature))
+                Ok((seat.member, signature))
             }
         }
     }
@@ -1521,33 +1631,68 @@ impl ConsensusEngine for PoSEngine {
         self.lane_b
             .lock()
             .ok()
-            .and_then(|slot| slot.as_ref().and_then(|(_, signer)| signer.lms_leaves()))
+            .and_then(|slot| slot.as_ref()?.signer.as_ref()?.lms_leaves())
     }
     fn lane_b_member(&self) -> Option<[u8; 32]> {
         self.lane_b
             .lock()
             .ok()
-            .and_then(|slot| slot.as_ref().map(|(member, _)| *member))
+            .and_then(|slot| slot.as_ref().map(|seat| seat.member))
     }
-    fn resume_lane_b(&self, key: &crate::consensus::ldf::sig::LaneKey, spent_through: u32) {
-        let Ok(mut slot) = self.lane_b.lock() else {
-            return;
-        };
-        let Some((_, signer)) = slot.as_mut() else {
-            return;
-        };
-        let behind = signer.next_leaf().filter(|next| *next <= spent_through);
-        if let Some(next) = behind.filter(|_| signer.key() == *key) {
-            let leaves = signer.lms_leaves().map_or(0, |(_, total)| total);
-            let resume = spent_through
+    fn sync_lane_b(
+        &self,
+        key: &crate::consensus::ldf::sig::LaneKey,
+        spent: Option<u64>,
+    ) -> Result<(), String> {
+        use crate::consensus::ldf::sig::LANE_ROLES;
+        let mut slot = self
+            .lane_b
+            .lock()
+            .map_err(|_| "lane B signer lock is poisoned")?;
+        let seat = slot.as_mut().ok_or("no lane B key on this node")?;
+        // The chain took a leaf this node never signed with, so another copy
+        // of the key did. A signature of its own that a block carried is no
+        // sign of that: the signer once took every one of them for one, and
+        // was silent for the gap after each checkpoint it had attested.
+        if let Some(spent) = spent.filter(|spent| *spent >= seat.next_leaf) {
+            let slots = key.leaves() / LANE_ROLES;
+            let first_free = (spent / LANE_ROLES)
                 .saturating_add(1)
-                .saturating_add(LANE_B_RESUME_GAP.min(leaves / 16));
+                .saturating_add(LANE_B_RESUME_GAP.min(slots / 16))
+                .saturating_mul(LANE_ROLES);
             warn!(
-                "The work-lane key would sign with leaf {next}, but the chain took leaf \
-                 {spent_through} from it: the key file is an old copy. Resuming at leaf {resume}"
+                "The work-lane key stands at leaf {}, but the chain took leaf {spent} from it: \
+                 the key file is an old copy, or another node signs with one. Resuming at leaf \
+                 {first_free}",
+                seat.next_leaf
             );
-            signer.skip_to_leaf(resume);
+            seat.next_leaf = first_free;
+            seat.floor = first_free;
         }
+        if seat.signer.as_ref().is_some_and(|held| held.key() == *key) {
+            return Ok(());
+        }
+        let signer = match seat.coming.take_if(|coming| coming.key() == *key) {
+            Some(signer) => signer,
+            None => self.derive_lane_b(key, seat.next_leaf)?,
+        };
+        seat.signer = Some(signer);
+        Ok(())
+    }
+    fn prepare_lane_b(&self, next: &crate::consensus::ldf::sig::LaneKey) -> Result<(), String> {
+        let mut slot = self
+            .lane_b
+            .lock()
+            .map_err(|_| "lane B signer lock is poisoned")?;
+        let seat = slot.as_mut().ok_or("no lane B key on this node")?;
+        let held = [&seat.signer, &seat.coming]
+            .into_iter()
+            .flatten()
+            .any(|signer| signer.key() == *next);
+        if !held {
+            seat.coming = Some(self.derive_lane_b(next, seat.next_leaf)?);
+        }
+        Ok(())
     }
     fn lane_a_member(&self) -> Option<[u8; 32]> {
         self.validator_keys.as_ref().map(|keys| keys.address().0)
@@ -1571,26 +1716,41 @@ impl ConsensusEngine for PoSEngine {
         *slot = Some(signer);
         Ok(())
     }
-    fn lane_a_handover_key(
+    fn lane_a_handover_keys(
         &self,
         chain_id: u64,
         plan: &crate::consensus::ldf::lane_era::EraPlan,
-    ) -> Option<crate::consensus::ldf::sig::LaneKey> {
+    ) -> Option<(
+        crate::consensus::ldf::sig::LaneKey,
+        Option<crate::consensus::ldf::sig::LaneKey>,
+    )> {
         let mut cached = self.lane_a_handover.lock().ok()?;
-        if let Some(key) = cached
+        if cached
             .as_ref()
-            .filter(|key| plan.usable.contains(&key.era_start()))
+            .is_none_or(|(key, _)| !plan.usable.contains(&key.era_start()))
         {
-            return Some(key.clone());
+            let want = {
+                let deriving = self.lane_a_handover_deriving.lock().ok()?;
+                LaneAWant::era_under(deriving.wanted(), chain_id, plan)
+            };
+            let signer = self
+                .derive_lane_a(&self.lane_a_handover_deriving, want)
+                .ok()?;
+            *cached = Some((signer.key(), None));
         }
-        let want = {
-            let deriving = self.lane_a_handover_deriving.lock().ok()?;
-            LaneAWant::era_under(deriving.wanted(), chain_id, plan)
-        };
-        let signer = self
-            .derive_lane_a(&self.lane_a_handover_deriving, want)
-            .ok()?;
-        *cached = Some(signer.key());
+        let (key, standby) = cached.as_mut()?;
+        if standby.is_none() {
+            let want = LaneAWant::EraStandby {
+                chain_id,
+                era_start: key.era_start(),
+            };
+            match self.derive_lane_a(&self.lane_a_handover_deriving, want) {
+                Ok(signer) => *standby = Some(signer.key()),
+                Err(e) if e == STILL_DERIVING => return None,
+                // An era without a new standby is better than no era.
+                Err(e) => warn!("no standby key for the next lane A era: {e}"),
+            }
+        }
         cached.clone()
     }
     fn sign_transaction(
@@ -1608,11 +1768,15 @@ impl ConsensusEngine for PoSEngine {
         Ok(())
     }
     fn lane_b_hcle_reveal(&self, head: &[u8; 32]) -> Option<[u8; 32]> {
-        let chain = self.lane_b_hcle.as_ref()?;
-        if Some(*chain.member()) != self.lane_b_member() {
+        let mut chains = self.lane_b_hcle.as_ref()?.lock().ok()?;
+        if Some(*chains.member()) != self.lane_b_member() {
             return None;
         }
-        chain.reveal_for(head)
+        chains.reveal_for(head)
+    }
+    fn lane_b_hcle_links(&self, head: &[u8; 32]) -> Option<usize> {
+        let mut chains = self.lane_b_hcle.as_ref()?.lock().ok()?;
+        chains.find(head).map(|(_, left)| left)
     }
     fn info(&self) -> String {
         format!(
@@ -2622,9 +2786,9 @@ mod tests {
             let _ = gate.recv();
             Ok(7)
         });
-        assert_eq!(first, Err(LANE_A_STILL_DERIVING.to_string()));
+        assert_eq!(first, Err(STILL_DERIVING.to_string()));
         let again = deriving.poll_or_start(1, || Err("a second thread for one key".into()));
-        assert_eq!(again, Err(LANE_A_STILL_DERIVING.to_string()));
+        assert_eq!(again, Err(STILL_DERIVING.to_string()));
         assert!(
             asked.elapsed() < std::time::Duration::from_secs(1),
             "the caller waited {:?} on a build it does not run",
@@ -2639,7 +2803,7 @@ mod tests {
                     break;
                 }
                 Err(e) => {
-                    assert_eq!(e, LANE_A_STILL_DERIVING);
+                    assert_eq!(e, STILL_DERIVING);
                     assert!(std::time::Instant::now() < deadline, "no result after 30 s");
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
@@ -2656,7 +2820,7 @@ mod tests {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             loop {
                 match deriving.poll_or_start(want, || Err("restarted".into())) {
-                    Err(e) if e == LANE_A_STILL_DERIVING => {
+                    Err(e) if e == STILL_DERIVING => {
                         assert!(std::time::Instant::now() < deadline, "no result after 30 s");
                         std::thread::sleep(std::time::Duration::from_millis(5));
                     }
@@ -2683,22 +2847,43 @@ mod tests {
     /// derived in place, so a devnet signs at its first checkpoint.
     #[test]
     fn the_production_lane_a_row_is_derived_off_the_event_loop() {
-        use crate::consensus::ldf::sig::BudlRow;
+        use crate::consensus::ldf::sig::LaneKey;
         use crate::core::chain_config::Network;
+        use budlum_budl::lms::{LmotsType, LmsHeight, LmsPublicKey};
+        let lms = |height| LaneKey::Lms {
+            public_key: LmsPublicKey {
+                height,
+                ots: LmotsType::W8,
+                identifier: [1; 16],
+                root: [2; 32],
+            }
+            .to_bytes()
+            .to_vec(),
+            era_start: 0,
+        };
         for network in [Network::Testnet, Network::Mainnet] {
             let chain_id = network.chain_id().value();
-            assert_eq!(LaneAWant::Canonical(chain_id).row(), BudlRow::L5W8);
-            assert_eq!(
+            let era_start = 1 << 16;
+            for want in [
+                LaneAWant::Canonical(chain_id),
                 LaneAWant::Era {
                     chain_id,
-                    era_start: 1 << 16
-                }
-                .row(),
-                BudlRow::L5W8
-            );
+                    era_start,
+                },
+                LaneAWant::EraStandby {
+                    chain_id,
+                    era_start,
+                },
+                // The standby takes over in one block: its tree was once
+                // derived where the chain is held.
+                LaneAWant::Registered(lms(LmsHeight::H20), None),
+            ] {
+                assert!(want.is_heavy(), "{want:?}");
+            }
         }
         let devnet = Network::Devnet.chain_id().value();
-        assert_eq!(LaneAWant::Canonical(devnet).row(), BudlRow::TestFast);
+        assert!(!LaneAWant::Canonical(devnet).is_heavy());
+        assert!(!LaneAWant::Registered(lms(LmsHeight::H5), None).is_heavy());
     }
 
     /// The next era's key is derived once: a running or a finished derivation
@@ -2732,10 +2917,14 @@ mod tests {
             Some(ValidatorKeys::generate().unwrap()),
         );
         let made = |start, usable| {
-            engine
-                .lane_a_handover_key(45_262, &plan(start, usable))
-                .expect("the test row is derived in place")
-                .era_start()
+            let (key, standby) = engine
+                .lane_a_handover_keys(45_262, &plan(start, usable))
+                .expect("the test row is derived in place");
+            // The standby comes for the same era, on a tree of its own.
+            let standby = standby.expect("the standby goes with the key");
+            assert_eq!(standby.era_start(), key.era_start());
+            assert_ne!(standby.lane(), key.lane());
+            key.era_start()
         };
         assert_eq!(made(10, 5..=20), 10);
         assert_eq!(made(11, 6..=20), 10, "the key that is there is used");
@@ -2766,7 +2955,7 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(
                 engine.sync_lane_a(&registered, None),
-                Err(LANE_A_STILL_DERIVING.to_string())
+                Err(STILL_DERIVING.to_string())
             );
         }
         assert!(

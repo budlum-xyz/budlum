@@ -2449,8 +2449,10 @@ impl Node {
             .report_message_validation_result(id, source, verdict);
     }
 
-    /// The duties of this node's work-lane key, when it holds one: lock the
-    /// tip, attest the open checkpoint and bridge a pending deep lock.
+    /// The duties of this node's work-lane key, when it holds one: attest the
+    /// open checkpoint, bridge a pending deep lock and lock the tip. In that
+    /// order: the key signs no earlier slot once it signed a later one, and the
+    /// tip is never before the checkpoint.
     ///
     /// They belong to the lane B member, whose account is never a
     /// validator's. The finality beat used to reach them only after it had
@@ -2458,28 +2460,6 @@ impl Node {
     /// key alone signed nothing: a chain whose committee sits on such nodes
     /// had no locks and no finality.
     async fn lane_b_duties(&mut self) {
-        // A ranked lock leader locks the tip once per height; the next
-        // producer carries the lock (T0).
-        if let Some(lock) = self.chain.produce_block_lock().await {
-            if self.last_block_lock_height.is_none_or(|h| lock.height > h) {
-                let height = lock.height;
-                let topic = gossipsub::IdentTopic::new("blocks");
-                match self
-                    .swarm
-                    .behaviour_mut()
-                    .gossipsub
-                    .publish(topic, NetworkMessage::BlockLock(lock).to_bytes())
-                {
-                    Ok(_) => self.last_block_lock_height = Some(height),
-                    Err(e) if publish_reached_the_mesh(&e) => {
-                        self.last_block_lock_height = Some(height);
-                    }
-                    Err(e) => {
-                        tracing::debug!("lane B lock for height {height} not gossiped yet: {e}");
-                    }
-                }
-            }
-        }
         // The work lane attests the checkpoint subject in a message of its
         // own, from a node that sits on the work-lane committee. It is signed
         // once and offered until the mesh takes it, then again for as long as
@@ -2500,6 +2480,28 @@ impl Node {
             let height = bridge.checkpoint_height;
             if duty_publish_is_due(published, height, std::time::Instant::now()) {
                 self.bridge_published = self.publish_lane_b(bridge);
+            }
+        }
+        // A ranked lock leader locks the tip once per height; the next
+        // producer carries the lock (T0).
+        if let Some(lock) = self.chain.produce_block_lock().await {
+            if self.last_block_lock_height.is_none_or(|h| lock.height > h) {
+                let height = lock.height;
+                let topic = gossipsub::IdentTopic::new("blocks");
+                match self
+                    .swarm
+                    .behaviour_mut()
+                    .gossipsub
+                    .publish(topic, NetworkMessage::BlockLock(lock).to_bytes())
+                {
+                    Ok(_) => self.last_block_lock_height = Some(height),
+                    Err(e) if publish_reached_the_mesh(&e) => {
+                        self.last_block_lock_height = Some(height);
+                    }
+                    Err(e) => {
+                        tracing::debug!("lane B lock for height {height} not gossiped yet: {e}");
+                    }
+                }
             }
         }
     }

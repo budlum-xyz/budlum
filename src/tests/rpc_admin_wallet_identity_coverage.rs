@@ -840,6 +840,17 @@ async fn identity_fault_slashing_and_chain_query_endpoints_refuse_malformed_requ
         .unwrap_err();
     assert!(is_invalid_params(&val_err), "{val_err}");
 
+    let work_err = module
+        .call::<_, Value>("bud_workMemberProfile", ["not-an-address"])
+        .await
+        .unwrap_err();
+    assert!(is_invalid_params(&work_err), "{work_err}");
+    let stranger = module
+        .call::<_, Value>("bud_workMemberProfile", ["11".repeat(32)])
+        .await
+        .unwrap();
+    assert_eq!(stranger["found"], false);
+
     let precheck_err = module
         .call::<_, Value>("bud_txPrecheck", ["not-a-transaction"])
         .await

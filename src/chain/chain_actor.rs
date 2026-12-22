@@ -188,6 +188,11 @@ pub enum ChainCommand {
         Option<crate::core::address::Address>,
         oneshot::Sender<Vec<serde_json::Value>>,
     ),
+    /// One work-lane member's profile.
+    GetWorkMemberProfile(
+        crate::core::address::Address,
+        oneshot::Sender<Option<serde_json::Value>>,
+    ),
     GetSlashingHistory(oneshot::Sender<Vec<crate::registry::permissionless::SlashingRecord>>),
     DrainSlashingEvidence(oneshot::Sender<Vec<crate::consensus::pos::SlashingEvidence>>),
     CleanupMempool(oneshot::Sender<usize>),
@@ -1321,6 +1326,18 @@ impl ChainHandle {
             .send(ChainCommand::GetValidatorProfiles(validator, tx))
             .await;
         rx.await.unwrap_or_default()
+    }
+
+    pub async fn get_work_member_profile(
+        &self,
+        member: crate::core::address::Address,
+    ) -> Option<serde_json::Value> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::GetWorkMemberProfile(member, tx))
+            .await;
+        rx.await.ok().flatten()
     }
 
     pub async fn get_delegation_exits(
@@ -3540,6 +3557,12 @@ impl ChainActor {
                         None => crate::registry::validator_profile::validator_profiles(state),
                     };
                     let _ = res_tx.send(profiles);
+                }
+                ChainCommand::GetWorkMemberProfile(member, res_tx) => {
+                    let _ = res_tx.send(crate::registry::validator_profile::work_member_profile(
+                        &self.blockchain.state,
+                        &member,
+                    ));
                 }
                 ChainCommand::GetDelegationExits(validator, res_tx) => {
                     let _ = res_tx.send(

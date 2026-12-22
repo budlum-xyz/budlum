@@ -3391,7 +3391,7 @@ impl AccountState {
                     return Err("Active validator key rotation is forbidden".into());
                 }
                 registration.validate(tx.from, tx.chain_id)?;
-                self.check_lane_a_key_free(&tx.from, &registration.lane_key)?;
+                self.check_lane_a_key(&tx.from, tx.chain_id, &registration.lane_key)?;
             }
             TransactionType::Redelegate {
                 from_validator,
@@ -4209,24 +4209,40 @@ impl AccountState {
         })
     }
 
-    /// Refuse a lane A key another validator already signs with. Admission,
-    /// the executor and the seat installation all ask this, so a key has one
-    /// owner whichever door it comes through.
+    /// Refuse a lane A key another validator already signs with, or whose era
+    /// does not cover the current epoch. Admission, the executor and the seat
+    /// installation all ask this, so a key has one owner whichever door it
+    /// comes through, and no seat goes to a key that signs nothing: a network
+    /// older than its first era took the first-era key of every newcomer.
     ///
     /// # Errors
     ///
-    /// The key does not decode, or another validator holds it.
-    pub fn check_lane_a_key_free(&self, owner: &Address, lane_key: &[u8]) -> Result<(), String> {
+    /// The key does not decode, another validator holds it, or its era is
+    /// over or still to come.
+    pub fn check_lane_a_key(
+        &self,
+        owner: &Address,
+        chain_id: u64,
+        lane_key: &[u8],
+    ) -> Result<(), String> {
         let key = crate::consensus::ldf::sig::LaneKey::from_bytes(lane_key)
             .map_err(|e| format!("lane key does not decode: {e:?}"))?;
         if crate::consensus::ldf::lane_tx::lane_a_key_held_elsewhere(self, owner, &key) {
             return Err("another validator holds this lane A key".into());
         }
+        let epoch_blocks =
+            crate::consensus::ldf::params::LdfParams::for_chain(chain_id).epoch_blocks();
+        let first = self.epoch_index.saturating_mul(epoch_blocks);
+        let last = first.saturating_add(epoch_blocks.saturating_sub(1));
+        let slots = key.chain_epoch(first).zip(key.chain_epoch(last));
+        if slots.is_none_or(|(first, last)| key.era_end() <= first || key.era_start() > last) {
+            return Err("the lane A key's era does not cover the current epoch".into());
+        }
         Ok(())
     }
 
-    /// [`Self::check_seat_keys`] and [`Self::check_lane_a_key_free`] for the
-    /// seat a validator transaction asks for.
+    /// [`Self::check_seat_keys`] and [`Self::check_lane_a_key`] for the seat a
+    /// validator transaction asks for.
     fn check_new_seat(
         &self,
         owner: &Address,
@@ -4236,9 +4252,9 @@ impl AccountState {
         chain_id: u64,
     ) -> Result<(), crate::validators::ValidatorError> {
         Self::check_seat_keys(owner, bls_key, bls_pop, seat, chain_id)?;
-        self.check_lane_a_key_free(owner, &seat.lane_key)
+        self.check_lane_a_key(owner, chain_id, &seat.lane_key)
             .map_err(|message| crate::validators::ValidatorError {
-                code: "validator_lane_key_in_use",
+                code: "validator_lane_key_refused",
                 message,
             })
     }

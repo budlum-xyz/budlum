@@ -45,8 +45,9 @@ impl FinalCheckpoint {
     /// The checkpoint `proof` certifies on the hub `hub_chain_id`: both lanes'
     /// signatures are checked against the sets the certificate names.
     ///
-    /// That those sets are the hub's is the word of the node that answered,
-    /// so a producer asks the hub node it runs itself.
+    /// That those sets are the hub's, and which lane schemes it disabled, is
+    /// the word of the node that answered, so a producer asks the hub node it
+    /// runs itself.
     ///
     /// # Errors
     ///
@@ -68,6 +69,7 @@ impl FinalCheckpoint {
             &proof.certificate,
             &proof.lane_a_set,
             &proof.lane_b_set,
+            &proof.disabled_schemes,
         )
         .map_err(|e| format!("the certificate at {}: {e:?}", subject.height))?;
         Ok(Self {

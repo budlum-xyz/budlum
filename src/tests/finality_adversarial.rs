@@ -1638,6 +1638,7 @@ impl PqPrecommitHarness {
                     weight: 10_000,
                     key: lane_key,
                     export_key: Vec::new(),
+                    next: None,
                     standby: None,
                 })
                 .map_err(|error| format!("{error:?}"))?;
@@ -1661,6 +1662,7 @@ impl PqPrecommitHarness {
                         weight: 1,
                         key: signer.key(),
                         export_key: Vec::new(),
+                        next: None,
                         standby: None,
                     })
                     .map_err(|error| format!("{error:?}"))?;

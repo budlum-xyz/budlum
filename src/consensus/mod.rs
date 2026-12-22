@@ -470,10 +470,32 @@ pub trait ConsensusEngine: Send + Sync {
     fn lane_b_leaves(&self) -> Option<(u32, u32)> {
         None
     }
-    /// Move this node's lane B signer above leaf `spent_through`, the highest
-    /// leaf the chain took from `key`. A signer of another key, or one
-    /// already above that leaf, is left alone.
-    fn resume_lane_b(&self, _key: &crate::consensus::ldf::sig::LaneKey, _spent_through: u32) {}
+    /// Point this node's lane B signer at `key`, the key its work-lane member
+    /// signs with now: its key of the era, or its standby. `spent` is the
+    /// highest leaf the chain took from the member, along the lane; a node
+    /// that never signed with it holds an old copy of the key file and signs
+    /// only from some slots above it.
+    ///
+    /// # Errors
+    ///
+    /// The reason the node cannot sign for `key`.
+    fn sync_lane_b(
+        &self,
+        _key: &crate::consensus::ldf::sig::LaneKey,
+        _spent: Option<u64>,
+    ) -> Result<(), String> {
+        Err("no lane B key on this node".into())
+    }
+    /// Derive the signer of `next`, the work-lane member's key of the next
+    /// era, before its first slot. It takes the signer's place in
+    /// [`Self::sync_lane_b`].
+    ///
+    /// # Errors
+    ///
+    /// The reason the signer is not ready.
+    fn prepare_lane_b(&self, _next: &crate::consensus::ldf::sig::LaneKey) -> Result<(), String> {
+        Err("no lane B key on this node".into())
+    }
     /// The lane A member id of this node (its validator address), when it
     /// holds validator keys.
     fn lane_a_member(&self) -> Option<[u8; 32]> {
@@ -493,14 +515,18 @@ pub trait ConsensusEngine: Send + Sync {
     ) -> Result<(), String> {
         Ok(())
     }
-    /// The lane A key this node hands over to under `plan`: one it derived,
-    /// or is deriving, for a start the chain still takes, else the key of the
-    /// planned start. `None` while the tree behind it is not ready.
-    fn lane_a_handover_key(
+    /// The lane A key this node hands over to under `plan`, with its standby
+    /// for the same era: the key it derived, or is deriving, for a start the
+    /// chain still takes, else the key of the planned start. `None` while a
+    /// tree behind them is not ready.
+    fn lane_a_handover_keys(
         &self,
         _chain_id: u64,
         _plan: &crate::consensus::ldf::lane_era::EraPlan,
-    ) -> Option<crate::consensus::ldf::sig::LaneKey> {
+    ) -> Option<(
+        crate::consensus::ldf::sig::LaneKey,
+        Option<crate::consensus::ldf::sig::LaneKey>,
+    )> {
         None
     }
     /// Sign `tx` with this node's validator account key. The node signs the
@@ -515,6 +541,11 @@ pub trait ConsensusEngine: Send + Sync {
     /// for a lock it leads. `None` when the node holds no work-lane chain or
     /// `head` is not a link of it.
     fn lane_b_hcle_reveal(&self, _head: &[u8; 32]) -> Option<[u8; 32]> {
+        None
+    }
+    /// How many locks this node's work-lane chain still opens from `head`.
+    /// `None` as in [`Self::lane_b_hcle_reveal`].
+    fn lane_b_hcle_links(&self, _head: &[u8; 32]) -> Option<usize> {
         None
     }
     fn validate_timestamp(

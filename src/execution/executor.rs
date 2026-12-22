@@ -882,8 +882,8 @@ impl Executor {
                     ));
                 }
                 state
-                    .check_lane_a_key_free(&tx.from, &registration.lane_key)
-                    .map_err(|error| BudlumError::validation("lane_key_in_use", error))?;
+                    .check_lane_a_key(&tx.from, tx.chain_id, &registration.lane_key)
+                    .map_err(|error| BudlumError::validation("lane_key_refused", error))?;
 
                 let delegated_stake = state.registry.delegated_stake(&tx.from);
                 // The same floor as the stake door above.
@@ -6283,6 +6283,7 @@ mod tests {
                 weight: 1,
                 key: signer.key(),
                 export_key: Vec::new(),
+                next: None,
                 standby: None,
             })
             .expect("one member");

@@ -152,6 +152,12 @@ pub struct LdfState {
     #[serde(default)]
     #[serde(with = "crate::core::map_keys")]
     pub lane_a_next_standby: BTreeMap<[u8; 32], sig::LaneKey>,
+    /// The keys members of either lane signed with before, or announced and
+    /// replaced, while their signatures can still be slashed
+    /// ([`Self::keep_past_key`]).
+    #[serde(default)]
+    #[serde(with = "crate::core::map_keys")]
+    pub past_keys: BTreeMap<[u8; 32], Vec<lanes::PastKey>>,
     /// The lane key schemes disabled as of the last checkpoint: from that
     /// checkpoint on the lanes sign with their members' standby keys.
     #[serde(default)]
@@ -175,6 +181,10 @@ pub struct LdfState {
     #[serde(default)]
     pub succession: succession::SuccessionState,
 }
+
+/// How many past keys of one member the chain holds for evidence before it
+/// refuses a further change of its keys.
+const MAX_PAST_KEYS: usize = 8;
 
 /// One signer of a counted echo: its member id and the weight it carried.
 type EchoSigner = ([u8; 32], u128);
@@ -285,6 +295,7 @@ impl Default for LdfState {
             lane_a_next: BTreeMap::new(),
             lane_a_standby: BTreeMap::new(),
             lane_a_next_standby: BTreeMap::new(),
+            past_keys: BTreeMap::new(),
             dead_lane_schemes: BTreeSet::new(),
             reveal_digests: EpochSeeds::default(),
             epoch_seed: [0u8; 32],
@@ -743,7 +754,8 @@ impl LdfState {
     }
 
     /// The bridge message of the pending deep lock, and the committee whose
-    /// members sign it (the previous deep lock's). `None` when no deep lock
+    /// members sign it (the previous deep lock's), each at a slot
+    /// [`DeepLock::verify_bridge_signature`] takes. `None` when no deep lock
     /// waits, or when it is the first one (it carries no bridge).
     #[must_use]
     pub fn deep_lock_bridge(&self) -> Option<(u64, Vec<u8>, &LaneSet)> {
@@ -974,6 +986,53 @@ impl LdfState {
         u32::try_from(behind.checked_sub(1)?).ok()
     }
 
+    /// Keep `key`, which `member` signs with no longer, until `until_epoch`:
+    /// evidence under it is taken for as long. A member's next key takes over
+    /// at the end of an era, and what it signed on both sides of a fork before
+    /// that is no smaller an offence after it. Nothing is dropped to make room:
+    /// a door a member opens itself asks [`Self::past_keys_full`] first, and
+    /// the eras that end by themselves are few within one evidence window.
+    pub fn keep_past_key(&mut self, member: [u8; 32], key: sig::LaneKey, until_epoch: u64) {
+        let kept = self.past_keys.entry(member).or_default();
+        if let Some(known) = kept.iter_mut().find(|past| past.key == key) {
+            known.until_epoch = known.until_epoch.max(until_epoch);
+            return;
+        }
+        kept.push(lanes::PastKey { key, until_epoch });
+    }
+
+    /// Whether `member` changed its keys so often that no further one can be
+    /// kept beside the others until their evidence window is over.
+    #[must_use]
+    pub fn past_keys_full(&self, member: &[u8; 32]) -> bool {
+        self.past_keys
+            .get(member)
+            .is_some_and(|kept| kept.len() >= MAX_PAST_KEYS)
+    }
+
+    /// Drop the past keys no evidence needs from `epoch` on.
+    pub fn prune_past_keys(&mut self, epoch: u64) {
+        self.past_keys.retain(|_, kept| {
+            kept.retain(|past| past.until_epoch > epoch);
+            !kept.is_empty()
+        });
+    }
+
+    fn past_keys_root(&self) -> [u8; 32] {
+        let mut tree = KeyedMerkle::new(b"BDLM_LANE_PAST_KEYS_V1");
+        for (member, kept) in &self.past_keys {
+            let rows: Vec<[u8; 32]> = kept
+                .iter()
+                .map(|past| {
+                    hash_fields_bytes(&[&past.key.digest(), &past.until_epoch.to_le_bytes()])
+                })
+                .collect();
+            let fields: Vec<&[u8]> = rows.iter().map(|row| row.as_slice()).collect();
+            tree.insert(member.to_vec(), hash_fields_bytes(&fields));
+        }
+        tree.root()
+    }
+
     /// The root of the lane A leaf map.
     fn lane_a_leaf_map_root(&self) -> [u8; 32] {
         let mut tree = KeyedMerkle::new(b"BDLM_LANE_A_LEAF_MAP_V1");
@@ -1035,6 +1094,17 @@ impl LdfState {
             self.lane_a.live_view(height, &self.dead_lane_schemes),
             self.committee.live_view(height, &self.dead_lane_schemes),
         )
+    }
+
+    /// The leaf of the lane count that `member` of the committee spends on a
+    /// signature of `role` at `height`: the one of the key it signs with
+    /// there. `None` for a non-member and for a member without a live key.
+    #[must_use]
+    pub fn lane_b_leaf(&self, member: &[u8; 32], height: u64, role: sig::LaneRole) -> Option<u64> {
+        self.committee
+            .get(member)?
+            .live_key(height, &self.dead_lane_schemes)?
+            .lane_leaf(height, role)
     }
 
     fn lane_a_handover_root(&self) -> [u8; 32] {
@@ -1231,8 +1301,7 @@ impl LdfState {
         // pruned: the block door refuses one anywhere else. It is checked on
         // every rule but the signature that was pruned.
         let (leaf, lock_hash) = if lock.is_pruned() {
-            let kept = self.check_lock_with(work_lane, lock, lock::verify_pruned_lock)?;
-            (kept.leaf, kept.hash)
+            self.check_lock_with(work_lane, lock, lock::verify_pruned_lock)?
         } else {
             (self.check_lock(work_lane, lock)?, lock.hash())
         };
@@ -1261,9 +1330,10 @@ impl LdfState {
     }
 
     /// Verify `lock` against this state: the lock order of the epoch's
-    /// committee, the latest lock and ladder, the leader's HCLE head, its LMS
-    /// key and its leaf record. Returns the LMS leaf the lock used. The
-    /// caller checks what the lock covers.
+    /// committee, the latest lock and ladder, the leader's HCLE head, the key
+    /// it signs with at the lock's height and its leaf record. Returns the
+    /// leaf the lock used, counted along the lane ([`sig::LaneKey::lane_leaf`]).
+    /// The caller checks what the lock covers.
     ///
     /// A lock that passes is one the next block can carry, so a producer that
     /// takes it from its pool does not build a block the lock rule refuses.
@@ -1279,7 +1349,7 @@ impl LdfState {
         &self,
         work_lane: &WorkLaneState,
         lock: &BlockLock,
-    ) -> Result<u32, lock::BlockLockRuleError> {
+    ) -> Result<u64, lock::BlockLockRuleError> {
         let leaf = self.check_lock_with(work_lane, lock, lock::verify_lock)?;
         work_lane
             .check_leaf(&lock.leader, leaf)
@@ -1305,9 +1375,12 @@ impl LdfState {
             .map(|m| m.hcle_commitment)
             .ok_or(E::UnknownLeader)?;
         let parent_lock_hash = self.last_lock_hash();
+        let signing = self
+            .committee
+            .live_view(lock.height, &self.dead_lane_schemes);
         let ctx = lock::LockContext {
             committee: &self.committee_seats,
-            committee_set: &self.committee,
+            committee_set: &signing,
             randomness: &self.epoch_seed,
             parent_lock_hash: &parent_lock_hash,
             parent_ladder: (self.ladder.0, &self.ladder.1),
@@ -1473,6 +1546,11 @@ impl LdfState {
                 &dead,
             ])
         };
+        let core = if self.past_keys.is_empty() {
+            core
+        } else {
+            hash_fields_bytes(&[b"BDLM_LDF_PAST_KEYS_V1", &core, &self.past_keys_root()])
+        };
         let core = if self.succession == succession::SuccessionState::default() {
             core
         } else {
@@ -1523,7 +1601,9 @@ impl LdfState {
 mod tests {
     use super::*;
     use crate::consensus::global_block::FINALITY_POLICY_ID as P;
-    use crate::consensus::ldf::certificate::tests::{certify, lanes, lanes_with_window, subject};
+    use crate::consensus::ldf::certificate::tests::{
+        certify, lanes, lanes_in_era, lanes_with_window, subject,
+    };
     use crate::consensus::ldf::lanes::WorkMember;
     use crate::consensus::universal_finality::FinalityFamily;
 
@@ -1558,7 +1638,7 @@ mod tests {
         };
         use super::super::*;
         use crate::consensus::ldf::lanes::{committee_set, select_committee, WorkHcleChain};
-        use crate::consensus::ldf::sig::{Lane, LaneSigner};
+        use crate::consensus::ldf::sig::{Lane, LaneRole, LaneSigner};
         use budlum_budl::lms::LmsHeight;
 
         /// Devnet: a checkpoint every 2 blocks, an epoch of 10.
@@ -1610,7 +1690,9 @@ mod tests {
             let (signer, chain) = l.keys.get_mut(&leader).unwrap();
             let reveal = chain.reveal_for(&head).unwrap();
             let mut lock = l.ldf.unsigned_lock(DEV, height, commit, 0, leader, reveal);
-            lock.signature = signer.sign(height, &lock.message()).unwrap();
+            lock.signature = signer
+                .sign_role(height, LaneRole::Block, &lock.message())
+                .unwrap();
             lock
         }
 
@@ -1726,8 +1808,6 @@ mod tests {
             for round in [1, 7, u32::MAX] {
                 let mut other = lock.clone();
                 other.round = round;
-                let (signer, _) = l.keys.get_mut(&lock.leader).unwrap();
-                other.signature = signer.sign(2, &other.message()).unwrap();
                 assert_eq!(
                     l.ldf.check_lock(&l.work, &other),
                     Err(E::Lock(LockError::WrongRound { round }))
@@ -1786,12 +1866,7 @@ mod tests {
             // A kept hash other than the header's is refused.
             let header = view(&l, 3, 0, Some(&pruned));
             let mut forged = pruned.clone();
-            forged.pruned = pruned
-                .pruned
-                .map(|kept| super::super::lock::PrunedSignature {
-                    hash: [9; 32],
-                    ..kept
-                });
+            forged.pruned = Some(super::super::lock::PrunedSignature { hash: [9; 32] });
             let mut v = header;
             v.parent_lock = Some(&forged);
             assert_eq!(
@@ -2186,7 +2261,7 @@ mod tests {
         let mut l = lanes(4);
         let (state, work) = state_with(&l);
         let cert = {
-            let sub = subject(&l, 20, 1);
+            let sub = subject(&l, 10, 1);
             certify(&mut l, sub, 4, 4)
         };
         let ids: Vec<_> = l.b.members.keys().copied().collect();
@@ -2233,29 +2308,29 @@ mod tests {
 
     #[test]
     fn a_certificate_chain_and_a_deep_lock_apply() {
-        let mut l = lanes(3);
+        let mut l = lanes_with_window(3, 1);
         let (mut s, mut w) = state_with(&l);
         let c1 = {
-            let s = subject(&l, 20, 1);
+            let s = subject(&l, 4, 1);
             certify(&mut l, s, 2, 2)
         };
         let d1 = s.apply_certificate(&c1, &mut w, P).unwrap();
-        assert_eq!(s.final_height, 20);
+        assert_eq!(s.final_height, 4);
         assert!(w.members.values().filter(|m| m.last_leaf.is_some()).count() == 2);
         // A certificate that does not chain to the last one is refused.
         let broken = {
-            let s = subject(&l, 25, 2);
+            let s = subject(&l, 5, 2);
             certify(&mut l, s, 2, 2)
         };
         assert_eq!(
             s.apply_certificate(&broken, &mut w, P),
             Err(LdfError::ChainBroken)
         );
-        let mut s2 = subject(&l, 30, 3);
+        let mut s2 = subject(&l, 6, 3);
         s2.prev_certificate = d1;
         let c2 = certify(&mut l, s2, 2, 2);
         s.apply_certificate(&c2, &mut w, P).unwrap();
-        assert_eq!(s.final_height, 30);
+        assert_eq!(s.final_height, 6);
 
         let first = DeepLock {
             certificate: c1.clone(),
@@ -2264,7 +2339,7 @@ mod tests {
         };
         // The deep lock's checkpoint must be one whose certificate the state
         // recorded.
-        assert_eq!(s.apply_deep_lock(&first, 20, P).map(|_| ()), Ok(()));
+        assert_eq!(s.apply_deep_lock(&first, 4, P).map(|_| ()), Ok(()));
         assert_eq!(s.header_view().deep_lock_digest, first.digest());
         let unrecorded = DeepLock {
             certificate: broken,
@@ -2272,17 +2347,32 @@ mod tests {
             bridge: Vec::new(),
         };
         assert!(matches!(
-            s.apply_deep_lock(&unrecorded, 25, P),
-            Err(LdfError::DeepLockNotFinal(25))
+            s.apply_deep_lock(&unrecorded, 5, P),
+            Err(LdfError::DeepLockNotFinal(5))
         ));
     }
 
     #[test]
     fn a_deep_lock_verifies_against_the_sets_that_certified_it_and_bridges_to_the_next() {
+        use crate::consensus::ldf::sig::LaneSigner;
         let interval = params::LdfParams::for_chain(1).deep_lock_interval;
         // Lane A keys must reach height `2 * interval` within their era.
-        let window = interval / 4;
-        let mut l = lanes_with_window(3, window);
+        let window = interval / 3;
+        let mut l = lanes_in_era(3, window, interval - 2);
+        // The committee's era ends between the two deep locks: its members
+        // sign the bridge with the keys of the next one.
+        let mut heirs: Vec<([u8; 32], LaneSigner)> = Vec::new();
+        for (i, member) in (1u8..).zip(l.b.members.values_mut()) {
+            let signer = LaneSigner::lms_in_era(
+                budlum_budl::lms::LmsHeight::H5,
+                [0x60 | i; 32],
+                [0x60 | i; 16],
+                2 * interval - 2,
+                None,
+            );
+            member.next = Some(signer.key());
+            heirs.push((member.id, signer));
+        }
         let (mut s, mut w) = state_with(&l);
         let c1 = {
             let subject = subject(&l, interval, 1);
@@ -2296,7 +2386,7 @@ mod tests {
         assert!(s.deep_lock_bridge().is_none());
 
         // The lanes rotate before the record arrives.
-        let mut next = lanes_with_window(4, window);
+        let mut next = lanes_in_era(4, window, 2 * interval - 2);
         s.rotate_lanes(next.a.clone(), next.b.clone(), Vec::new());
         for m in next.b.members.values() {
             w.members.entry(m.id).or_insert_with(|| WorkMember {
@@ -2319,12 +2409,6 @@ mod tests {
         assert!(s.pending_deep_lock.is_none());
         assert_eq!(s.deep_lock_committee.as_ref(), Some(&l.b));
 
-        // The fixture's new lanes reuse the old members' keys: move their
-        // LMS counters past the leaves the old signers spend here.
-        for (_, signer) in next.sb.iter_mut().take(3) {
-            signer.sign(0, b"spent").unwrap();
-            signer.sign(0, b"spent").unwrap();
-        }
         // The next deep lock checkpoint, certified by the new lanes.
         let mut s2 = subject(&next, interval * 2, 2);
         s2.prev_certificate = d1;
@@ -2339,20 +2423,32 @@ mod tests {
             bridge: Vec::new(),
         };
         assert!(s.apply_deep_lock(&unbridged, interval, P).is_err());
-        // Two of the three old committee members sign the hand-over.
-        let bridge =
-            l.sb.iter_mut()
+        // Two of the three old committee members sign the hand-over, at the
+        // slot after the checkpoint: the checkpoint's own leaf belongs to
+        // the attestation.
+        let mut bridge_at = |slot: u64| {
+            let bridge = heirs
+                .iter_mut()
                 .take(2)
                 .map(|(id, signer)| certificate::LaneAttestation {
                     member: *id,
-                    signature: signer.sign(height, &message).unwrap(),
+                    signature: signer.sign(slot, &message).unwrap(),
                 })
                 .collect();
-        let second = DeepLock {
-            certificate: c2,
-            previous: Some(first.digest()),
-            bridge,
+            DeepLock {
+                certificate: c2.clone(),
+                previous: Some(first.digest()),
+                bridge,
+            }
         };
+        let on_the_checkpoint = bridge_at(height);
+        assert!(matches!(
+            s.apply_deep_lock(&on_the_checkpoint, interval, P),
+            Err(LdfError::DeepLock(deep_lock::DeepLockError::Bridge(
+                CertificateError::BadSignature { .. }
+            )))
+        ));
+        let second = bridge_at(height + 1);
         s.apply_deep_lock(&second, interval, P).unwrap();
         assert_eq!(s.header_view().deep_lock_digest, second.digest());
         assert_eq!(s.deep_lock_committee.as_ref(), Some(&next.b));

@@ -21,7 +21,14 @@
 //! checkpoint block of an epoch: the proof carries that block's hash
 //! preimage and the next sets, the target recomputes the block hash the
 //! certified subject names, reads the root from the lock fields and checks
-//! the next sets against it.
+//! the next sets against it. When that checkpoint missed its certificate, a
+//! later one the same sets certified leads back to the block through the
+//! preimages of the blocks between them.
+//!
+//! A committee member signs with its LMS key, or with its LMS key of the next
+//! era once the slots of the first are over. A chain that disabled the LMS
+//! scheme signs lane B with standby keys no target can check: its verifiers
+//! refuse, and stay closed.
 //!
 //! This module is the one reference verifier. The pairing is the only part
 //! a target supplies ([`BlsBackend`]): the node pairs with the `bls12_381`
@@ -31,8 +38,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::ldf::{
-    dec_u128, hash_fields, hex32, hex_bytes, keyed_root, lane_root, member_leaf, verify_lane,
-    LaneMemberWire, LaneSignature, LdfSubject, LdfVerifyError, Quorum, LANE_B_TAG, LANE_SET_DOMAIN,
+    dec_u128, hash_fields, hex32, hex_bytes, hex_opt32, keyed_root, lane_root, member_leaf,
+    verify_lane, LaneMemberWire, LaneSignature, LdfSubject, LdfVerifyError, Quorum, SignedAt,
+    LANE_B_TAG, LANE_SET_DOMAIN,
 };
 
 /// The domain of the precommit message lane A's BLS quorum signs.
@@ -116,13 +124,26 @@ pub struct ExportLaneAMember {
     /// Its BLS12-381 public key, 96-byte compressed G2 (empty: cannot sign).
     #[serde(with = "hex_bytes")]
     pub export_key: Vec<u8>,
+    /// The digest of its registered next-era key.
+    #[serde(default, with = "hex_opt32", skip_serializing_if = "Option::is_none")]
+    pub next_digest: Option<[u8; 32]>,
+    /// The digest of its standby key.
+    #[serde(default, with = "hex_opt32", skip_serializing_if = "Option::is_none")]
+    pub standby_digest: Option<[u8; 32]>,
 }
 
 impl ExportLaneAMember {
     /// The member's leaf in the lane A set.
     #[must_use]
     pub fn leaf(&self) -> [u8; 32] {
-        member_leaf(&self.id, self.weight, &self.key_digest, &self.export_key)
+        member_leaf(
+            &self.id,
+            self.weight,
+            &self.key_digest,
+            &self.export_key,
+            self.next_digest.as_ref(),
+            self.standby_digest.as_ref(),
+        )
     }
 }
 
@@ -159,7 +180,12 @@ pub struct BlsQuorum {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportRotation {
-    /// The fields the block hash frames.
+    /// The hash preimages of the blocks from the certified one down to the
+    /// one above the block that commits the sets, newest first. Empty when
+    /// the certified block commits them itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<Vec<HexBytes>>,
+    /// The fields the committing block's hash frames.
     pub header_fields: Vec<HexBytes>,
     /// The next lane A set, in id order.
     pub next_lane_a: Vec<ExportLaneAMember>,
@@ -347,14 +373,38 @@ fn block_preimage<'a>(
     Ok(refs)
 }
 
-/// The hash of the block before the one whose hash preimage `fields` is.
-pub(crate) fn previous_block_hash(
+/// The lock bytes of a block hash preimage, long enough to hold the
+/// presence-tagged `next_lane_set_root`.
+fn lock_field<'a>(refs: &[&'a [u8]]) -> Result<&'a [u8], ExportError> {
+    let lock = refs
+        .get(PREIMAGE_LOCK_FIELD)
+        .copied()
+        .ok_or(ExportError::Rotation("no lock fields"))?;
+    if lock.len() < LOCK_NEXT_LANE_SET_ROOT_AT + 33
+        || refs.get(PREIMAGE_LOCK_FIELD - 1).copied() != Some(LOCK_TAG)
+    {
+        return Err(ExportError::Rotation("no lock fields"));
+    }
+    Ok(lock)
+}
+
+/// The hash of the block before the one whose hash preimage `fields` is. A
+/// block that commits next lane sets is refused here: the walk back from a
+/// certified block ends at the newest commitment. One that went on could end
+/// at an older epoch's, and hand a client back to sets that have left, whose
+/// members have nothing at stake any more.
+fn previous_block_hash(
     fields: &[HexBytes],
     block_hash: &[u8; 32],
 ) -> Result<[u8; 32], ExportError> {
+    let refs = block_preimage(fields, block_hash)?;
+    if lock_field(&refs)?[LOCK_NEXT_LANE_SET_ROOT_AT] != 0 {
+        return Err(ExportError::Rotation(
+            "a header above the commitment commits newer lane sets",
+        ));
+    }
     let mut previous = [0u8; 32];
-    block_preimage(fields, block_hash)?
-        .get(PREIMAGE_PREVIOUS_HASH)
+    refs.get(PREIMAGE_PREVIOUS_HASH)
         .and_then(|text| hex::decode_to_slice(text, &mut previous).ok())
         .ok_or(ExportError::Rotation("the preimage names no block before"))?;
     Ok(previous)
@@ -371,19 +421,34 @@ pub(crate) fn previous_block_hash(
 /// lock field is short, or it carries no root.
 pub fn rotation_root(fields: &[HexBytes], block_hash: &[u8; 32]) -> Result<[u8; 32], ExportError> {
     let refs = block_preimage(fields, block_hash)?;
-    let lock = refs
-        .get(PREIMAGE_LOCK_FIELD)
-        .ok_or(ExportError::Rotation("no lock fields"))?;
+    let lock = lock_field(&refs)?;
     let at = LOCK_NEXT_LANE_SET_ROOT_AT;
-    if lock.len() < at + 33 || refs.get(PREIMAGE_LOCK_FIELD - 1).copied() != Some(LOCK_TAG) {
-        return Err(ExportError::Rotation("no lock fields"));
-    }
     if lock[at] != 1 {
         return Err(ExportError::Rotation("the block commits no next lane sets"));
     }
     let mut root = [0u8; 32];
     root.copy_from_slice(&lock[at + 1..at + 33]);
     Ok(root)
+}
+
+/// The `next_lane_set_root` a certified block leads to: `links` are the
+/// preimages from that block down to the one above the block that commits the
+/// root, newest first, and `fields` is the committing block's own.
+///
+/// # Errors
+///
+/// [`ExportError::Rotation`] for a preimage that does not hash to the block it
+/// stands for, a link that commits a root of its own, or a last block that
+/// commits none.
+pub(crate) fn linked_rotation_root(
+    links: &[Vec<HexBytes>],
+    fields: &[HexBytes],
+    certified: &[u8; 32],
+) -> Result<[u8; 32], ExportError> {
+    let committing = links
+        .iter()
+        .try_fold(*certified, |hash, link| previous_block_hash(link, &hash))?;
+    rotation_root(fields, &committing)
 }
 
 /// This function is exposed for the tests in `src/light_client/export_profile.rs`, through its re-export.
@@ -476,10 +541,11 @@ pub fn verify_export_proof(
     verify_lane(
         LANE_B_TAG,
         &proof.lane_b,
-        s.height,
+        SignedAt::Slot(s.height),
         &s.message(LANE_B_TAG),
         &proof.lane_b_signatures,
         Quorum::TwoThirds,
+        &[],
     )
     .map_err(|e| match e {
         LdfVerifyError::NoQuorum => ExportError::NoQuorum("lane B"),
@@ -487,7 +553,7 @@ pub fn verify_export_proof(
     })?;
     let mut next = *trust;
     if let Some(r) = &proof.rotation {
-        let root = rotation_root(&r.header_fields, &s.block_hash)?;
+        let root = linked_rotation_root(&r.links, &r.header_fields, &s.block_hash)?;
         let a = lane_a_root(&r.next_lane_a)?;
         let b = lane_root(&r.next_lane_b).map_err(ExportError::LaneB)?;
         if next_lane_set_root(&a, &b, &r.seats_root) != root {
@@ -529,6 +595,8 @@ mod tests {
             weight,
             key_digest: [id ^ 0x55; 32],
             export_key: vec![id; BLS_PUBLIC_KEY_LEN],
+            next_digest: None,
+            standby_digest: None,
         }
     }
 

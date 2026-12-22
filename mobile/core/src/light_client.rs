@@ -127,6 +127,7 @@ mod tests {
             lane_b_root: [0x33; 32],
             deep_lock: None,
             committee: Vec::new(),
+            disabled_schemes: Vec::new(),
             epoch_blocks: 0,
             verified_height: 0,
             current_sets: None,

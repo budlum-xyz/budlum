@@ -134,6 +134,7 @@ mod tests {
                     era_start: 0,
                 },
                 export_key: Vec::new(),
+                next: None,
                 standby: None,
             })
             .unwrap();

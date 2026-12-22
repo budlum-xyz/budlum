@@ -290,7 +290,9 @@ pub(crate) mod tests {
         assert_eq!(proofs.lane_set(&lanes.b.root()), Some(&lanes.b));
     }
     use crate::chain::blockchain::Blockchain;
-    use crate::consensus::ldf::certificate::tests::{certify, lanes_with_window, subject, Lanes};
+    use crate::consensus::ldf::certificate::tests::{
+        certify, lanes_in_era, lanes_with_window, subject, Lanes,
+    };
     use crate::core::block::Block;
     use budlum_types::ldf::{
         follow_checkpoint, follow_deep_lock, verify_ldf_checkpoint, LdfCheckpointProof,
@@ -299,9 +301,10 @@ pub(crate) mod tests {
 
     const DEV: u64 = 45_262;
 
-    /// A devnet chain of 119 blocks whose block 90, the last checkpoint of
-    /// the first epoch, commits the lane sets of `next`. The checkpoints in
-    /// `old` are certified by `first`, the ones in `new` by `next`.
+    /// A devnet chain of 19 blocks whose block 8, the last checkpoint of the
+    /// first epoch, commits the lane sets of `next`. The checkpoints in `old`
+    /// are certified by `first`, the ones in `new` by `next`. Block 18, the
+    /// last checkpoint of the second epoch, commits the sets of `next` again.
     pub(crate) fn chain_over_an_epoch(
         first: &mut Lanes,
         next: &mut Lanes,
@@ -315,11 +318,11 @@ pub(crate) mod tests {
             lane_b_root: next.b.root(),
             seats_root: [0x5E; 32],
         };
-        for height in 1..120u64 {
+        for height in 1..20u64 {
             let previous = chain.last_block().hash.clone();
             let mut block = Block::new(height, previous, Vec::new());
             block.chain_id = DEV;
-            if height == 90 {
+            if matches!(height, 8 | 18) {
                 block.next_lane_set_root = Some(budlum_types::export::next_lane_set_root(
                     &rotation.lane_a_root,
                     &rotation.lane_b_root,
@@ -329,7 +332,8 @@ pub(crate) mod tests {
             block.hash = block.calculate_hash();
             chain.chain.push(block);
         }
-        chain.client_proofs.record_rotation(90, rotation);
+        chain.client_proofs.record_rotation(8, rotation);
+        chain.client_proofs.record_rotation(18, rotation);
         let mut sign = |lanes: &mut Lanes, heights: &[u64]| {
             for height in heights {
                 chain.client_proofs.record_lane_set(*height, &lanes.a);
@@ -338,7 +342,7 @@ pub(crate) mod tests {
                 let mut signed = subject(lanes, *height, 0);
                 signed.chain_id = DEV;
                 signed.block_hash = hex::decode(&block.hash).unwrap().try_into().unwrap();
-                let certificate = certify(lanes, signed, 2, 2);
+                let certificate = certify(lanes, signed, 3, 3);
                 chain.verified_ldf_certificates.insert(*height, certificate);
             }
         };
@@ -350,8 +354,10 @@ pub(crate) mod tests {
         chain
     }
 
+    /// The lane sets of the first two epochs of [`DEV`]: the keys of the second
+    /// sign the heights 8 to 23.
     pub(crate) fn two_lane_sets() -> (Lanes, Lanes) {
-        (lanes_with_window(3, 20), lanes_with_window(4, 20))
+        (lanes_with_window(3, 2), lanes_in_era(4, 3, 8))
     }
 
     /// The trust a node serves is the genesis sets, not the ones in force,
@@ -360,30 +366,30 @@ pub(crate) mod tests {
     #[test]
     fn a_client_reaches_the_next_epoch_through_the_rotation() {
         let (mut first, mut next) = two_lane_sets();
-        let chain = chain_over_an_epoch(&mut first, &mut next, &[10, 90, 100], &[110]);
+        let chain = chain_over_an_epoch(&mut first, &mut next, &[2, 8, 10], &[12]);
         let trust = chain.ldf_trust();
         assert_eq!(trust.lane_a_root, first.a.root());
-        let newest = chain.ldf_checkpoint_proof(Some(110)).unwrap();
+        let newest = chain.ldf_checkpoint_proof(Some(12)).unwrap();
         assert_eq!(
             verify_ldf_checkpoint(&trust, &newest),
             Err(LdfVerifyError::SetsNotTrusted)
         );
 
         let handover = chain.ldf_rotation_proof(0).unwrap().expect("a rotation");
-        assert_eq!(handover.certificate.subject.height, 90);
+        assert_eq!(handover.certificate.subject.height, 8);
         let (trust, _) = follow_checkpoint(&trust, &handover).unwrap();
-        assert_eq!(trust.verified_height, 90);
-        assert!(chain.ldf_rotation_proof(90).unwrap().is_none());
+        assert_eq!(trust.verified_height, 8);
+        assert!(chain.ldf_rotation_proof(8).unwrap().is_none());
 
         // The old sets certify until the new ones do, and never again.
-        let between = chain.ldf_checkpoint_proof(Some(100)).unwrap();
+        let between = chain.ldf_checkpoint_proof(Some(10)).unwrap();
         assert!(between.rotation.is_some());
         let (waiting, _) = follow_checkpoint(&trust, &between).unwrap();
         let (reached, verified) = follow_checkpoint(&waiting, &newest).unwrap();
-        assert_eq!(verified.height, 110);
+        assert_eq!(verified.height, 12);
         assert_eq!(reached.next_sets, None);
         assert_eq!(reached.current_sets.unwrap().lane_a_root, next.a.root());
-        let mut late = subject(&first, 119, 1);
+        let mut late = subject(&first, 14, 1);
         late.chain_id = DEV;
         let late = certify(&mut first, late, 2, 2);
         let late =
@@ -404,12 +410,12 @@ pub(crate) mod tests {
     #[test]
     fn a_rotation_whose_checkpoint_was_missed_is_reached_through_the_headers() {
         let (mut first, mut next) = two_lane_sets();
-        let chain = chain_over_an_epoch(&mut first, &mut next, &[10, 100], &[110]);
+        let chain = chain_over_an_epoch(&mut first, &mut next, &[2, 10], &[12]);
         let trust = chain.ldf_trust();
-        let handover = chain.ldf_rotation_proof(10).unwrap().expect("a rotation");
-        assert_eq!(handover.certificate.subject.height, 100);
+        let handover = chain.ldf_rotation_proof(2).unwrap().expect("a rotation");
+        assert_eq!(handover.certificate.subject.height, 10);
         let rotation = handover.rotation.clone().unwrap();
-        assert_eq!(rotation.links.len(), 10);
+        assert_eq!(rotation.links.len(), 2);
 
         let bent = |bend: &dyn Fn(&mut budlum_types::ldf::LdfRotationWire)| {
             let mut rotation = rotation.clone();
@@ -421,15 +427,41 @@ pub(crate) mod tests {
             follow_checkpoint(&trust, &proof).map(|(trust, _)| trust.verified_height)
         };
         let refused = Err(LdfVerifyError::BadRotation);
-        assert_eq!(bent(&|_| ()), Ok(100));
+        assert_eq!(bent(&|_| ()), Ok(10));
         assert_eq!(bent(&|r| drop(r.links.pop())), refused);
         assert_eq!(bent(&|r| r.links.clear()), refused);
         assert_eq!(bent(&|r| r.next_lane_a_root[0] ^= 1), refused);
         assert_eq!(bent(&|r| r.seats_root[0] ^= 1), refused);
 
         let (trust, _) = follow_checkpoint(&trust, &handover).unwrap();
-        let newest = chain.ldf_checkpoint_proof(Some(110)).unwrap();
+        let newest = chain.ldf_checkpoint_proof(Some(12)).unwrap();
         assert!(follow_checkpoint(&trust, &newest).is_ok());
+    }
+
+    /// The headers of a chain lead back as far as anyone likes, to the block
+    /// that committed the sets of an epoch long gone too. A proof that walks
+    /// past a newer commitment is refused: its members have left, and could
+    /// certify another chain with nothing to lose.
+    #[test]
+    fn a_rotation_never_leads_past_a_newer_commitment() {
+        let (mut first, mut next) = two_lane_sets();
+        let chain = chain_over_an_epoch(&mut first, &mut next, &[2, 8], &[12, 18]);
+        let handover = chain.ldf_rotation_proof(2).unwrap().expect("a rotation");
+        let (trust, _) = follow_checkpoint(&chain.ldf_trust(), &handover).unwrap();
+        let walk_from = |height: usize| {
+            let old = chain.client_proofs.rotation(8).unwrap();
+            crate::light_client::ldf_proof::rotation_wire(&chain.chain[8..=height], &old)
+        };
+        let proof = |height: u64, rotation| LdfCheckpointProof {
+            rotation,
+            ..chain.ldf_checkpoint_proof(Some(height)).unwrap()
+        };
+        let (at_twelve, _) = follow_checkpoint(&trust, &proof(12, walk_from(12))).unwrap();
+        assert_eq!(at_twelve.next_sets.unwrap().lane_a_root, next.a.root());
+        assert_eq!(
+            follow_checkpoint(&trust, &proof(18, walk_from(18))).map(|_| ()),
+            Err(LdfVerifyError::BadRotation)
+        );
     }
 
     /// A client whose anchor is a deep lock learns the sets the chain had
@@ -437,17 +469,17 @@ pub(crate) mod tests {
     #[test]
     fn a_deep_lock_ahead_of_the_client_brings_the_rotation_with_it() {
         let (mut first, mut next) = two_lane_sets();
-        let chain = chain_over_an_epoch(&mut first, &mut next, &[10, 100], &[110]);
+        let chain = chain_over_an_epoch(&mut first, &mut next, &[2, 10], &[12]);
         let mut trust = chain.ldf_trust();
-        trust.deep_lock_interval = 100;
-        let mut proof = chain.ldf_checkpoint_proof(Some(100)).unwrap();
+        trust.deep_lock_interval = 10;
+        let mut proof = chain.ldf_checkpoint_proof(Some(10)).unwrap();
         proof.deep_lock = Some(budlum_types::ldf::DeepLockWire {
             previous: None,
             bridge: Vec::new(),
         });
         let anchored = follow_deep_lock(&trust, &proof).unwrap();
-        assert_eq!((anchored.height, anchored.verified_height), (100, 100));
-        let newest = chain.ldf_checkpoint_proof(Some(110)).unwrap();
+        assert_eq!((anchored.height, anchored.verified_height), (10, 10));
+        let newest = chain.ldf_checkpoint_proof(Some(12)).unwrap();
         assert!(follow_checkpoint(&anchored, &newest).is_ok());
 
         proof.rotation = None;
@@ -477,12 +509,12 @@ pub(crate) mod tests {
     fn a_follower_walks_to_the_checkpoint_and_is_up_to_date_after_it() {
         use budlum_types::follow::LdfFollower;
         let (mut first, mut next) = two_lane_sets();
-        let chain = chain_over_an_epoch(&mut first, &mut next, &[10, 100], &[110]);
-        let mut follower = LdfFollower::new(chain.ldf_trust(), 110);
-        assert_eq!(walk(&chain, &mut follower), vec![110, 0]);
-        assert_eq!(follower.verified().unwrap().height, 110);
-        let mut again = LdfFollower::new(follower.trust().clone(), 110);
-        assert_eq!(walk(&chain, &mut again), vec![110]);
+        let chain = chain_over_an_epoch(&mut first, &mut next, &[2, 10], &[12]);
+        let mut follower = LdfFollower::new(chain.ldf_trust(), 12);
+        assert_eq!(walk(&chain, &mut follower), vec![12, 0]);
+        assert_eq!(follower.verified().unwrap().height, 12);
+        let mut again = LdfFollower::new(follower.trust().clone(), 12);
+        assert_eq!(walk(&chain, &mut again), vec![12]);
         assert_eq!(again.trust(), follower.trust());
     }
 
@@ -492,17 +524,17 @@ pub(crate) mod tests {
     fn a_follower_stops_where_a_node_serves_nothing_that_leads_on() {
         use budlum_types::follow::LdfFollower;
         let (mut first, mut next) = two_lane_sets();
-        let chain = chain_over_an_epoch(&mut first, &mut next, &[10, 100], &[110]);
+        let chain = chain_over_an_epoch(&mut first, &mut next, &[2, 10], &[12]);
         let trust = chain.ldf_trust();
-        let mut follower = LdfFollower::new(trust.clone(), 110);
-        let newest = chain.ldf_checkpoint_proof(Some(110)).unwrap();
+        let mut follower = LdfFollower::new(trust.clone(), 12);
+        let newest = chain.ldf_checkpoint_proof(Some(12)).unwrap();
         follower.answer(Some(&newest)).unwrap();
         assert_eq!(follower.answer(None), Err(LdfVerifyError::Unreachable));
         assert_eq!(follower.request(), None);
         assert!(follower.verified().is_none());
         assert_eq!(*follower.trust(), trust);
         // Another checkpoint than the one asked for is no answer.
-        let mut other = LdfFollower::new(trust, 100);
+        let mut other = LdfFollower::new(trust, 10);
         assert_eq!(
             other.answer(Some(&newest)),
             Err(LdfVerifyError::Unreachable)
@@ -516,14 +548,20 @@ pub(crate) mod tests {
         use crate::consensus::ldf::certificate::LaneAttestation;
         use crate::consensus::ldf::deep_lock::DeepLock;
         use budlum_types::follow::LdfFollower;
-        let mut lanes = lanes_with_window(3, 20);
+        let mut lanes = lanes_with_window(3, 2);
         let params = crate::consensus::ldf::params::LdfParams {
-            deep_lock_interval: 20,
+            deep_lock_interval: 4,
             ..crate::consensus::ldf::params::LdfParams::for_chain(1)
         };
-        let trust =
-            crate::light_client::ldf_proof::trust_at(1, &params, 0, &lanes.a, &lanes.b, None);
-        let signed = subject(&lanes, 20, 1);
+        let trust = crate::light_client::ldf_proof::trust_at(
+            1,
+            &params,
+            0,
+            (&lanes.a, &lanes.b),
+            None,
+            &std::collections::BTreeSet::new(),
+        );
+        let signed = subject(&lanes, 4, 1);
         let first = DeepLock {
             certificate: certify(&mut lanes, signed, 2, 2),
             previous: Some([0xAB; 32]),
@@ -535,18 +573,18 @@ pub(crate) mod tests {
             &lanes.b,
             Some(&first),
         );
-        let mut follower = LdfFollower::new(trust, 20);
+        let mut follower = LdfFollower::new(trust, 4);
         follower.answer(Some(&first_proof)).unwrap();
-        assert_eq!(follower.request().unwrap().height, 20);
+        assert_eq!(follower.request().unwrap().height, 4);
         follower.answer(Some(&first_proof)).unwrap();
         assert_eq!(follower.request(), None);
         let anchored = follower.trust().clone();
-        assert_eq!(anchored.height, 20);
+        assert_eq!(anchored.height, 4);
         assert_eq!(anchored.deep_lock, Some(first.digest()));
 
         // The lanes changed since: only the bridge leads on.
-        let mut later = lanes_with_window(4, 20);
-        let signed = subject(&later, 40, 2);
+        let mut later = lanes_with_window(4, 2);
+        let signed = subject(&later, 8, 2);
         let message = DeepLock::bridge_message(&first.digest(), &signed.digest());
         let bridge = lanes
             .sb
@@ -554,7 +592,7 @@ pub(crate) mod tests {
             .take(2)
             .map(|(member, signer)| LaneAttestation {
                 member: *member,
-                signature: signer.sign(40, &message).unwrap(),
+                signature: signer.sign(9, &message).unwrap(),
             })
             .collect();
         let second = DeepLock {
@@ -568,11 +606,11 @@ pub(crate) mod tests {
             &later.b,
             Some(&second),
         );
-        let mut follower = LdfFollower::new(anchored, 40);
+        let mut follower = LdfFollower::new(anchored, 8);
         follower.answer(Some(&second_proof)).unwrap();
-        assert_eq!(follower.request().unwrap().height, 40);
+        assert_eq!(follower.request().unwrap().height, 8);
         follower.answer(Some(&second_proof)).unwrap();
-        assert_eq!(follower.verified().unwrap().height, 40);
+        assert_eq!(follower.verified().unwrap().height, 8);
         assert_eq!(follower.trust().deep_lock, Some(second.digest()));
     }
 }

@@ -101,7 +101,7 @@ checkpoint that commits the certificate and checks what that commitment says.
 
 The BLS half costs tens of bytes per checkpoint: one 48-byte G1 point and a
 seat bitmap. The LDF half carries one BUDL L5 signature per lane A signer and <!-- claim:L-FINALITY-01 -->
-one LMS H10 signature per committee seat; `docs/pq/MEASUREMENTS.md` prints
+one LMS signature (`W8`, height 20) per committee member that signed; `docs/pq/MEASUREMENTS.md` prints
 the exact signature sizes, the certificate bound for 50 to 1000 lane A
 signers and the daily traffic, read from the node library. A phone verifies
 both halves at every checkpoint it verifies. A phone that only needs a
@@ -133,7 +133,9 @@ the deep lock and epoch lengths, the anchor (its height, its two lane set
 roots, the digest of the deep lock it is and the work-lane committee whose
 bridge the next deep lock needs) and what it learned since: the newest
 checkpoint it verified, the lane set roots in force there and the ones that
-follow. `bud_getLdfTrust` returns the trust at the latest deep lock, or the
+follow. It also names the lane signature schemes the chain had disabled when
+the trust was taken (`disabledSchemes`, absent while there is none).
+`bud_getLdfTrust` returns the trust at the latest deep lock, or the
 genesis sets before the first one. The first trust must not come from the node
 the client then asks: `budlum-light trust --genesis <file>` prints it from the
 published genesis file.
@@ -175,15 +177,30 @@ from the export, and refuses a file that differs in any byte from what
   anchor's, the ones in force, or the ones that wait), each lane holds two
   thirds (BUDL over SHAKE-256 for lane A, LMS over SHA-256 for lane B), and
   the height is at or above the anchor.
+- A member may hold three keys, all of them in its leaf: the key it signs
+  with, the one of its next era and a standby from the other hash family. The
+  client takes a signature only under the first of them whose era holds the
+  checkpoint's slot and whose scheme the trust does not list as disabled, and
+  only on the finality leaf of that slot.
+- A signature by a standby key of a scheme the trust still counts on is
+  refused with `SchemeDisabled`. No proof can tell a client that a scheme was
+  disabled: a client that believed one would accept the standby of lane B,
+  which is from lane A's family, and one broken hash family would forge both
+  lanes. After a chain disabled a lane scheme, its clients need a new trust,
+  confirmed out of band.
 - `follow_checkpoint(trust, proof)` verifies the checkpoint and moves the
   trust with it: the sets that certified it are in force, and the hand-over it
   carries becomes the sets that wait. The hand-over counts only when the
   header chain hashes from the certified block hash to the block that commits
-  it.
+  it, and no header on the way commits sets of its own: a chain that went on
+  past the newest commitment would hand the client back to the sets of an
+  earlier epoch, whose members have left and have nothing at stake.
 - `follow_deep_lock(trust, proof)` moves the anchor to the next deep lock. It
   must sit at a multiple of the interval above the anchor and name the trusted
   deep lock. Its bridge needs more than a third of the trusted committee over
-  `BDLM_DEEP_LOCK_BRIDGE_V1 || previous || subject digest`. The first deep
+  `BDLM_DEEP_LOCK_BRIDGE_V1 || previous || subject digest`, signed at a slot
+  after the deep lock's own, whose leaf each member spent on its attestation.
+  The first deep
   lock after genesis carries no bridge and must be certified by the genesis
   sets.
 - `adopt_deep_lock(trust, proof)` takes a deep lock the client reached through

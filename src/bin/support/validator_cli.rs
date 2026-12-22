@@ -1,10 +1,10 @@
-//! `bud validator exit`, `send` and `status`: what an operator does with a
-//! seat it already holds.
+//! `bud validator exit`, `resume`, `send` and `status`: what an operator does
+//! with a seat it already holds.
 //!
 //! A validator's stake and rewards sit in the account of its own key set, not
-//! in a wallet. `bud validator join` put the stake there; without these three
-//! an operator had no command that took it out again, moved a reward, or read
-//! whether the seat is jailed.
+//! in a wallet. `bud validator join` put the stake there; without these an
+//! operator had no command that took it out again, moved a reward, read
+//! whether the seat is jailed, or brought a suspended one back.
 
 use std::path::Path;
 
@@ -12,6 +12,7 @@ use budlum_core::core::address::Address;
 use budlum_core::core::transaction::TransactionType;
 use budlum_core::crypto::primitives::ValidatorKeys;
 use budlum_core::tokenomics::BUD_UNIT;
+use budlum_core::validators::ValidatorTx;
 use serde_json::{json, Value};
 
 use super::door_signer::wait_for_receipt;
@@ -72,6 +73,42 @@ pub(super) fn exit(
     Ok(())
 }
 
+/// Whether the validator in `profile` may ask for its seat back. A jail ends
+/// by itself, and an exit is no suspension.
+fn check_resumable(profile: &Value) -> Result<(), String> {
+    match profile.get("suspended").and_then(Value::as_bool) {
+        None => Err("the chain knows no validator with this key set".into()),
+        Some(false) => Err(format!(
+            "the validator is not suspended (active: {}, jailed until epoch {}): nothing to resume",
+            profile.get("active").unwrap_or(&Value::Null),
+            profile.get("jailUntilEpoch").unwrap_or(&Value::Null)
+        )),
+        Some(true) => match profile.get("resumeEpoch").and_then(Value::as_u64) {
+            Some(epoch) => Err(format!("the validator returns at epoch {epoch} already")),
+            None => Ok(()),
+        },
+    }
+}
+
+/// `bud validator resume`: `ValidatorTx::Resume` from the validator's own
+/// account.
+pub(super) fn resume(rpc_url: &str, key_file: &Path, fee: Option<u64>) -> Result<(), String> {
+    let keys = load(key_file)?;
+    let address = keys.address().to_hex();
+    let profile = rpc_call(rpc_url, "bud_validatorProfile", json!([address]))?;
+    check_resumable(&profile)?;
+    let resume = TransactionType::Validator(ValidatorTx::Resume);
+    let hash = send_signed(rpc_url, &keys, 0, fee, resume)?;
+    println!("sent: {hash}");
+    wait_for_receipt(rpc_url, &hash)?;
+    let after = rpc_call(rpc_url, "bud_validatorProfile", json!([address]))?;
+    println!(
+        "the validator returns at epoch {}: its node has to run by then",
+        after.get("resumeEpoch").unwrap_or(&Value::Null)
+    );
+    Ok(())
+}
+
 /// `bud validator send`: a transfer out of the validator's own account.
 pub(super) fn send(
     rpc_url: &str,
@@ -119,5 +156,23 @@ mod tests {
         assert!(exit_amount(&profile, Some(u64::MAX)).is_err());
         assert!(exit_amount(&json!({ "selfStake": 0 }), None).is_err());
         assert!(exit_amount(&json!({ "found": false }), None).is_err());
+    }
+
+    /// Only a suspended validator that has not asked yet sends a resume; every
+    /// other one is told why, instead of paying for a refused transaction.
+    #[test]
+    fn only_a_suspended_validator_asks_for_its_seat() {
+        assert!(check_resumable(&json!({ "suspended": true, "resumeEpoch": null })).is_ok());
+        for (profile, reason) in [
+            (json!({ "suspended": true, "resumeEpoch": 9 }), "epoch 9"),
+            (
+                json!({ "suspended": false, "active": true, "jailUntilEpoch": 0 }),
+                "not suspended",
+            ),
+            (json!({ "found": false }), "no validator"),
+        ] {
+            let refused = check_resumable(&profile).unwrap_err();
+            assert!(refused.contains(reason), "{refused}");
+        }
     }
 }

@@ -153,8 +153,9 @@ fn check_floor(lane: Lane, counted: &LaneSet, need: usize) -> Result<(), Certifi
 pub struct VerifiedCertificate {
     /// The certificate digest ([`LdfCertificate::digest`]).
     pub digest: [u8; 32],
-    /// `(member, leaf)` for every lane B signer.
-    pub lms_leaves: Vec<([u8; 32], u32)>,
+    /// `(member, leaf)` for every lane B signer that signed with LMS, the leaf
+    /// counted along the lane ([`super::sig::LaneKey::lane_leaf`]).
+    pub lms_leaves: Vec<([u8; 32], u64)>,
     /// `(member, chain epoch)` for every lane A signer: the leaf map entry
     /// its BUDL-2 signature spends.
     pub budl_epochs: Vec<([u8; 32], u64)>,
@@ -194,7 +195,7 @@ pub(crate) fn verify_lane(
     message: &[u8],
     attestations: &[LaneAttestation],
     quorum: fn(&LaneSet, u128) -> bool,
-) -> Result<Vec<([u8; 32], u32)>, CertificateError> {
+) -> Result<Vec<([u8; 32], u64)>, CertificateError> {
     verify_lane_with(lane, set, height, message, attestations, &|set, signers| {
         quorum(set, set.weight_of(signers.iter()))
     })
@@ -209,7 +210,7 @@ fn verify_lane_with(
     message: &[u8],
     attestations: &[LaneAttestation],
     quorum: &dyn Fn(&LaneSet, &BTreeSet<[u8; 32]>) -> bool,
-) -> Result<Vec<([u8; 32], u32)>, CertificateError> {
+) -> Result<Vec<([u8; 32], u64)>, CertificateError> {
     let mut seen = BTreeSet::new();
     let mut leaves = Vec::new();
     for a in attestations {
@@ -223,7 +224,7 @@ fn verify_lane_with(
             lane,
             member: a.member,
         })?;
-        let leaf = member
+        member
             .key
             .verify(height, message, &a.signature)
             .map_err(|_| CertificateError::BadSignature {
@@ -234,11 +235,12 @@ fn verify_lane_with(
         // BUDL leaf, and a lane A member's LMS standby leaf, is pinned by its
         // slot and needs none.
         if lane == Lane::B && matches!(member.key, super::sig::LaneKey::Lms { .. }) {
-            let leaf = u32::try_from(leaf).map_err(|_| CertificateError::BadSignature {
-                lane,
-                member: a.member,
-            })?;
-            leaves.push((a.member, leaf));
+            leaves.extend(
+                member
+                    .key
+                    .lane_leaf(height, super::sig::LaneRole::Finality)
+                    .map(|leaf| (a.member, leaf)),
+            );
         }
     }
     let signed = set.weight_of(seen.iter());
@@ -306,9 +308,9 @@ impl LdfCertificate {
     /// Verify the certificate against lane A and the work-lane committee
     /// when the lane schemes in `dead` are disabled. Each lane is taken as it
     /// signs at the subject's height ([`LaneSet::live_view`]): a member signs
-    /// with its primary key, or with its standby once the primary's scheme
-    /// is dead, and a member whose keys are dead or whose era is over is not
-    /// live. Two thirds is measured against the live weight.
+    /// with its primary key, with its next-era key once the primary's era is
+    /// over, or with its standby once the primary's scheme is dead, and a
+    /// member left without any of them is not live. Two thirds is measured against the live weight.
     ///
     /// # Errors
     ///
@@ -484,10 +486,16 @@ pub(crate) mod tests {
         lanes_with_window(n, 5)
     }
 
-    /// Lanes whose lane A keys advance one leaf every `window` blocks. A test
-    /// key has 16 leaves, so a test that signs past height `16 * window`
+    /// Lanes whose lane A keys sign one slot every `window` blocks. A test
+    /// key has 8 slots, so a test that signs at height `8 * window` or later
     /// needs a wider window.
     pub(crate) fn lanes_with_window(n: u8, window: u64) -> Lanes {
+        lanes_in_era(n, window, 0)
+    }
+
+    /// [`lanes_with_window`] with lane B keys of the era that starts at height
+    /// `era_start`. A test key has 16 slots.
+    pub(crate) fn lanes_in_era(n: u8, window: u64, era_start: u64) -> Lanes {
         let mut a = LaneSet::new(Lane::A);
         let mut b = LaneSet::new(Lane::B);
         let mut sa = Vec::new();
@@ -499,17 +507,19 @@ pub(crate) mod tests {
                 weight: 10,
                 key: s.key(),
                 export_key: Vec::new(),
+                next: None,
                 standby: None,
             })
             .unwrap();
             sa.push(([i; 32], s));
             let id = [0x80 | i; 32];
-            let s = LaneSigner::lms(LmsHeight::H5, [0x40 | i; 32], [i; 16]);
+            let s = LaneSigner::lms_in_era(LmsHeight::H5, [0x40 | i; 32], [i; 16], era_start, None);
             b.insert(LaneMember {
                 id,
                 weight: 2,
                 key: s.key(),
                 export_key: Vec::new(),
+                next: None,
                 standby: None,
             })
             .unwrap();

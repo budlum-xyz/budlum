@@ -5111,6 +5111,22 @@ impl BudlumApiServer for RpcServer {
             }))
     }
 
+    async fn work_member_profile(
+        &self,
+        member: Address,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        Ok(self
+            .chain
+            .get_work_member_profile(member)
+            .await
+            .unwrap_or_else(|| {
+                serde_json::json!({
+                    "address": Self::to_0x_hash(member.to_hex()),
+                    "found": false,
+                })
+            }))
+    }
+
     async fn validator_list(&self) -> Result<serde_json::Value, ErrorObjectOwned> {
         let profiles = self.chain.get_validator_profiles(None).await;
         let total = profiles.len();

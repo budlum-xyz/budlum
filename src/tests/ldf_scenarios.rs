@@ -420,6 +420,7 @@ fn golden_lane_b() -> LaneSet {
                 era_start: 0,
             },
             export_key: Vec::new(),
+            next: None,
             standby: None,
         })
         .unwrap();

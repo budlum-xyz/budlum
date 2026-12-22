@@ -95,17 +95,19 @@ pub fn check_block_seal(
     }
 }
 
-/// Every lane A key `producer` signs or signed with: its key in the lane set
-/// and its standby, and its registered next-era key and standby.
+/// Every lane A key `producer` signs or signed with: its keys in the lane set,
+/// its registered standby, next-era key and standby, and the keys it replaced
+/// within the evidence window.
 fn producer_keys(ldf: &LdfState, producer: &[u8; 32]) -> Vec<LaneKey> {
     let mut keys = Vec::new();
     if let Some(member) = ldf.lane_a.get(producer) {
-        keys.push(member.key.clone());
-        keys.extend(member.standby.clone());
+        keys.extend(member.keys().cloned());
     }
     keys.extend(ldf.lane_a_standby.get(producer).cloned());
     keys.extend(ldf.lane_a_next.get(producer).cloned());
     keys.extend(ldf.lane_a_next_standby.get(producer).cloned());
+    let past = ldf.past_keys.get(producer).into_iter().flatten();
+    keys.extend(past.map(|past| past.key.clone()));
     keys
 }
 
@@ -166,6 +168,7 @@ mod tests {
             weight: 1,
             key: signer.key(),
             export_key: Vec::new(),
+            next: None,
             standby: None,
         })
         .unwrap();

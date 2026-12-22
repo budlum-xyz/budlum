@@ -5310,27 +5310,27 @@ mod rpc_tests {
     async fn rotation_module_and_name_doors_answer_at_a_checkpoint_and_refuse() {
         use crate::chain::client_proofs::tests::{chain_over_an_epoch, two_lane_sets};
         let (mut first, mut next) = two_lane_sets();
-        let mut blockchain = chain_over_an_epoch(&mut first, &mut next, &[10, 90], &[110]);
+        let mut blockchain = chain_over_an_epoch(&mut first, &mut next, &[2, 8], &[12]);
         blockchain
             .client_proofs
-            .record_view(110, &mut blockchain.state);
+            .record_view(12, &mut blockchain.state);
         let mut forgetful = blockchain.clone();
         forgetful.client_proofs = crate::chain::client_proofs::ClientProofs::default();
 
         let (server, _chain) = setup_with_blockchain(blockchain).await;
-        let rotation = server.get_ldf_rotation_proof(10).await.unwrap();
-        assert_eq!(rotation["certificate"]["subject"]["height"], 90);
+        let rotation = server.get_ldf_rotation_proof(2).await.unwrap();
+        assert_eq!(rotation["certificate"]["subject"]["height"], 8);
         assert!(rotation["rotation"]["headerFields"].is_array());
         let module = server
             .get_module_proof("bns_v1".to_string(), None)
             .await
             .unwrap();
-        assert_eq!(module["height"], 110);
+        assert_eq!(module["height"], 12);
         let named = server
-            .bns_get_proof("bids.bud".to_string(), Some(110))
+            .bns_get_proof("bids.bud".to_string(), Some(12))
             .await
             .unwrap();
-        assert_eq!(named["height"], 110);
+        assert_eq!(named["height"], 12);
         assert_eq!(
             named["bns_root"]
                 .as_str()
@@ -5338,13 +5338,13 @@ mod rpc_tests {
             module["moduleRoot"].as_str()
         );
         let refused = server
-            .get_module_proof("no_such_module".to_string(), Some(110))
+            .get_module_proof("no_such_module".to_string(), Some(12))
             .await
             .unwrap_err();
         assert_eq!(refused.code(), -32004);
 
         let (server, _chain) = setup_with_blockchain(forgetful).await;
-        let refused = server.get_ldf_rotation_proof(10).await.unwrap_err();
+        let refused = server.get_ldf_rotation_proof(2).await.unwrap_err();
         assert_eq!(refused.code(), -32004);
     }
 
