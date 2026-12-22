@@ -36,9 +36,12 @@ contract BudlumHeirLogTest is Harness {
     }
 
     function test_write_rejects_oversize() public {
+        // `burn` and `MAX_ENTRY_BYTES` are calls of their own: they are made
+        // before the expectation, which holds for the next call only.
+        uint256 needed = burn();
         bytes memory big = new bytes(log.MAX_ENTRY_BYTES() + 1);
         vm.expectPartialRevert(BudlumHeirLog.Oversize.selector);
-        log.write{value: burn()}(big);
+        log.write{value: needed}(big);
         bytes memory edge = new bytes(log.MAX_ENTRY_BYTES());
         log.write{value: burn()}(edge);
         assertEq(log.count(), 1, "the largest entry fits");

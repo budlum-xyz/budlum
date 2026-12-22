@@ -35,7 +35,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::export::{next_lane_set_root, previous_block_hash, rotation_root, HexBytes};
+use crate::export::{linked_rotation_root, next_lane_set_root, HexBytes};
 
 /// The keyed tree domain of a lane set root.
 pub const LANE_SET_DOMAIN: &[u8] = b"BDLM_LANE_SET_V1";
@@ -169,7 +169,7 @@ impl LdfSubject {
     #[must_use]
     pub fn digest(&self) -> [u8; 32] {
         hash_fields(&[
-            b"BDLM_LDF_SUBJECT_V1",
+            b"BDLM_LDF_SUBJECT_V2",
             &self.chain_id.to_le_bytes(),
             &self.height.to_le_bytes(),
             &self.block_hash,
@@ -209,6 +209,21 @@ pub struct LaneMemberWire {
     /// commits it only when present.
     #[serde(default, with = "hex_bytes", skip_serializing_if = "Vec::is_empty")]
     pub export_key: Vec<u8>,
+    /// The member's key of the next era, once it registered one: it signs
+    /// from the slot the era of `key` ends at. The leaf commits it when
+    /// present.
+    #[serde(default, with = "hex_bytes", skip_serializing_if = "Vec::is_empty")]
+    pub next: Vec<u8>,
+    /// The member's standby key, from the other hash family: it signs once
+    /// the chain disabled the scheme of `key`. The leaf commits it when
+    /// present.
+    #[serde(default, with = "hex_bytes", skip_serializing_if = "Vec::is_empty")]
+    pub standby: Vec<u8>,
+}
+
+/// Decode a lane key.
+fn decode_key(bytes: &[u8]) -> Result<LaneKeyWire, LdfVerifyError> {
+    LaneKeyWire::decode(bytes).ok_or(LdfVerifyError::BadKey)
 }
 
 impl LaneMemberWire {
@@ -216,33 +231,84 @@ impl LaneMemberWire {
     ///
     /// # Errors
     ///
-    /// [`LdfVerifyError::BadKey`] when the lane key does not decode.
+    /// [`LdfVerifyError::BadKey`] when a key does not decode.
     pub fn leaf(&self) -> Result<[u8; 32], LdfVerifyError> {
-        let key = LaneKeyWire::decode(&self.key).ok_or(LdfVerifyError::BadKey)?;
+        let optional = |bytes: &[u8]| {
+            (!bytes.is_empty())
+                .then(|| decode_key(bytes).map(|key| key.digest()))
+                .transpose()
+        };
         Ok(member_leaf(
             &self.id,
             self.weight,
-            &key.digest(),
+            &decode_key(&self.key)?.digest(),
             &self.export_key,
+            optional(&self.next)?.as_ref(),
+            optional(&self.standby)?.as_ref(),
         ))
+    }
+
+    /// The member's keys, in the order it signs with them.
+    fn keys(&self) -> Result<Vec<LaneKeyWire>, LdfVerifyError> {
+        std::iter::once(&self.key)
+            .chain(
+                [&self.next, &self.standby]
+                    .into_iter()
+                    .filter(|k| !k.is_empty()),
+            )
+            .map(|bytes| decode_key(bytes))
+            .collect()
     }
 }
 
+/// The identifier of a lane key's scheme in the chain's scheme table; `None`
+/// for bytes that are no lane key.
+///
+/// exposed for: the test in `src/light_client/ldf_proof.rs` that holds it
+/// against the node's table.
+#[must_use]
+pub fn lane_key_scheme(key: &[u8]) -> Option<u16> {
+    LaneKeyWire::decode(key).map(|key| key.scheme_id())
+}
+
+/// The key a member with `keys` signs with at `height`, as the node picks it
+/// (`LaneMember::live_key`): the first whose scheme signs and whose era holds
+/// the slot of `height`.
+fn live_key<'a>(
+    keys: &'a [LaneKeyWire],
+    height: u64,
+    disabled_schemes: &[u16],
+) -> Option<&'a LaneKeyWire> {
+    keys.iter()
+        .find(|key| !disabled_schemes.contains(&key.scheme_id()) && key.covers(height))
+}
+
 /// A lane member's leaf: `H("BDLM_LANE_MEMBER_V1", id, weight, key digest
-/// [, export key])`, the export key only when present.
+/// [, export key] [, "next", next key digest] [, "standby", standby digest])`,
+/// each optional part only when present.
 #[must_use]
 pub fn member_leaf(
     id: &[u8; 32],
     weight: u128,
     key_digest: &[u8; 32],
     export_key: &[u8],
+    next: Option<&[u8; 32]>,
+    standby: Option<&[u8; 32]>,
 ) -> [u8; 32] {
     let weight = weight.to_le_bytes();
-    if export_key.is_empty() {
-        hash_fields(&[b"BDLM_LANE_MEMBER_V1", id, &weight, key_digest])
-    } else {
-        hash_fields(&[b"BDLM_LANE_MEMBER_V1", id, &weight, key_digest, export_key])
+    let mut fields: Vec<&[u8]> = vec![b"BDLM_LANE_MEMBER_V1", id, &weight, key_digest];
+    if !export_key.is_empty() {
+        fields.push(export_key);
     }
+    if let Some(next) = next {
+        fields.push(b"next");
+        fields.push(next);
+    }
+    if let Some(standby) = standby {
+        fields.push(b"standby");
+        fields.push(standby);
+    }
+    hash_fields(&fields)
 }
 
 /// One member's signature.
@@ -296,6 +362,12 @@ pub struct LdfCheckpointProof {
     /// checkpoint that the checkpoint was not yet certified by.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotation: Option<LdfRotationWire>,
+    /// The lane schemes the answering node holds disabled. No lane signs this:
+    /// it serves the reader that takes the lane sets on that node's word too,
+    /// as a domain producer does. A client goes by its trust
+    /// ([`LdfTrust::disabled_schemes`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_schemes: Vec<u16>,
 }
 
 /// The lane sets the last checkpoint block of an epoch commits, opened from
@@ -369,6 +441,14 @@ pub struct LdfTrust {
     pub deep_lock: Option<[u8; 32]>,
     /// The committee whose bridge the next deep lock needs.
     pub committee: Vec<LaneMemberWire>,
+    /// The lane key schemes the chain had disabled when the trust was taken,
+    /// by scheme id: their holders sign with their standby keys. No proof
+    /// moves this list. The standby of one lane is from the hash family of the
+    /// other, so a client that took either key would fall with one family
+    /// alone; a chain that disables a scheme asks its clients for a new trust,
+    /// confirmed out of band ([`LdfVerifyError::SchemeDisabled`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_schemes: Vec<u16>,
     /// Blocks per epoch (zero when the trust does not say).
     #[serde(default)]
     pub epoch_blocks: u64,
@@ -444,8 +524,11 @@ pub enum LdfVerifyError {
     UnknownSigner,
     /// A signer appears twice.
     DuplicateSigner,
-    /// A signature did not verify.
+    /// A signature did not verify under the key the signer signs with there.
     BadSignature,
+    /// A member signed with its standby key: the chain disabled a lane scheme
+    /// the trust still counts on. The client needs a new trust.
+    SchemeDisabled,
     /// A lane holds less than its quorum.
     NoQuorum,
     /// The height does not move the trust forward.
@@ -474,6 +557,10 @@ impl core::fmt::Display for LdfVerifyError {
             Self::UnknownSigner => "a signer is not a member of its lane",
             Self::DuplicateSigner => "a signer appears twice",
             Self::BadSignature => "a lane signature does not verify",
+            Self::SchemeDisabled => {
+                "the lanes sign with their standby keys: the chain disabled a lane scheme, \
+                 confirm a new trust"
+            }
             Self::NoQuorum => "a lane holds less than its quorum",
             Self::NotForward => "the height does not move the trust forward",
             Self::NotDeepLock => "the proof is not a deep lock at a deep lock height",
@@ -530,6 +617,8 @@ enum LaneKeyWire {
 
 /// The leaves a slot spends: one block message, one finality message.
 const LANE_ROLES: u64 = 2;
+/// The role of a finality message among a slot's leaves.
+const FINALITY_ROLE: u64 = 1;
 
 fn read_u32(bytes: &[u8], at: &mut usize) -> Option<u32> {
     let slice = bytes.get(*at..*at + 4)?;
@@ -596,6 +685,93 @@ impl LaneKeyWire {
         }
     }
 
+    /// The key's identifier in the chain's scheme table (the node's
+    /// `LaneKey::scheme_id`).
+    fn scheme_id(&self) -> u16 {
+        use budlum_budl::lms::{LmotsType, LmsHeight, LmsPublicKey};
+        match self {
+            Self::Budl { row, .. } => match row {
+                BudlRowWire::L5 => 0x0411,
+                BudlRowWire::L5W8 => 0x0415,
+                BudlRowWire::TestFast | BudlRowWire::TestFastW8 => 0x0414,
+            },
+            Self::Lms { public_key, .. } => match LmsPublicKey::from_bytes(public_key) {
+                Ok(pk) if pk.ots == LmotsType::W8 && pk.height == LmsHeight::H10 => 0x0212,
+                Ok(pk) if pk.ots == LmotsType::W8 => 0x0211,
+                _ => 0x0210,
+            },
+        }
+    }
+
+    /// The leaves of the key's tree and the slot each one signs.
+    fn leaf_map(&self) -> budlum_budl::LeafMap {
+        use budlum_budl::lms::LmsPublicKey;
+        use budlum_budl::params::ParamsTestFast;
+        use budlum_budl::{BudlParams, EpochWindow, ParamsL5, ParamsL5W8, ParamsTestFastW8};
+        let (window, era_start, leaves) = match self {
+            Self::Budl {
+                row,
+                window,
+                era_start,
+                ..
+            } => {
+                let log2 = match row {
+                    BudlRowWire::L5 => ParamsL5::T_LOG2,
+                    BudlRowWire::TestFast => ParamsTestFast::T_LOG2,
+                    BudlRowWire::L5W8 => ParamsL5W8::T_LOG2,
+                    BudlRowWire::TestFastW8 => ParamsTestFastW8::T_LOG2,
+                };
+                (*window, *era_start, 1u64 << log2)
+            }
+            Self::Lms {
+                public_key,
+                era_start,
+            } => {
+                let leaves = LmsPublicKey::from_bytes(public_key)
+                    .map_or(0, |pk| u64::from(pk.height.leaves()));
+                (1, *era_start, leaves)
+            }
+        };
+        budlum_budl::LeafMap {
+            window: EpochWindow(window),
+            era_start,
+            leaves,
+            roles: LANE_ROLES,
+        }
+    }
+
+    /// Whether the era of the key holds the slot of `height`.
+    fn covers(&self, height: u64) -> bool {
+        let map = self.leaf_map();
+        map.chain_epoch(height)
+            .is_ok_and(|slot| (map.era_start..map.era_end()).contains(&slot))
+    }
+
+    /// The height of the slot whose finality leaf `signature` carries, when it
+    /// is a signature of the key's family.
+    fn finality_height(&self, signature: &[u8]) -> Option<u64> {
+        use budlum_budl::params::ParamsTestFast;
+        use budlum_budl::sign::BudlSignature;
+        use budlum_budl::{ParamsL5, ParamsL5W8, ParamsTestFastW8};
+        macro_rules! leaf {
+            ($params:ty) => {
+                BudlSignature::<$params>::from_bytes(signature).ok()?.epoch
+            };
+        }
+        let leaf = match self {
+            Self::Budl { row, .. } => match row {
+                BudlRowWire::L5 => leaf!(ParamsL5),
+                BudlRowWire::TestFast => leaf!(ParamsTestFast),
+                BudlRowWire::L5W8 => leaf!(ParamsL5W8),
+                BudlRowWire::TestFastW8 => leaf!(ParamsTestFastW8),
+            },
+            Self::Lms { .. } => budlum_budl::lms::signature_leaf(signature).ok()?,
+        };
+        let map = self.leaf_map();
+        let (slot, role) = map.epoch_and_role_of(leaf).ok()?;
+        (role == FINALITY_ROLE).then(|| slot.saturating_mul(map.window.0))
+    }
+
     fn digest(&self) -> [u8; 32] {
         match self {
             Self::Budl {
@@ -624,14 +800,13 @@ impl LaneKeyWire {
         }
     }
 
-    /// Verify a finality-role (role 1) signature made at the slot of
+    /// Verify a finality-role signature made at the slot of
     /// `height`: the leaf the signature carries must be
     /// `2 * (slot - era_start) + 1`.
     fn verify(&self, height: u64, message: &[u8], signature: &[u8]) -> bool {
         use budlum_budl::lms::{self, LmsPublicKey};
         use budlum_budl::params::ParamsTestFast;
         use budlum_budl::{ParamsL5, ParamsL5W8, ParamsTestFastW8};
-        const ROLE: u64 = 1;
         match self {
             Self::Budl {
                 row,
@@ -662,7 +837,7 @@ impl LaneKeyWire {
                 let expected = height
                     .checked_sub(*era_start)
                     .and_then(|offset| offset.checked_mul(LANE_ROLES))
-                    .and_then(|leaf| leaf.checked_add(ROLE));
+                    .and_then(|leaf| leaf.checked_add(FINALITY_ROLE));
                 expected == Some(u64::from(q))
                     && LmsPublicKey::from_bytes(public_key)
                         .is_ok_and(|pk| lms::verify(&pk, message, signature).is_ok())
@@ -683,8 +858,9 @@ fn budl_verify<P: budlum_budl::BudlParams>(
     let pk =
         BudlPublicKey::<P>::from_parts_in_era(param, root, EpochWindow(window), P::NAME, era_start)
             .with_roles(LANE_ROLES);
-    BudlSignature::<P>::from_bytes(signature)
-        .is_ok_and(|sig| verify_role::<CanonicalHash, P>(&pk, height, 1, message, &sig).is_ok())
+    BudlSignature::<P>::from_bytes(signature).is_ok_and(|sig| {
+        verify_role::<CanonicalHash, P>(&pk, height, FINALITY_ROLE, message, &sig).is_ok()
+    })
 }
 
 /// A keyed Merkle root (the node's `KeyedMerkle`): leaves in key order,
@@ -776,8 +952,32 @@ pub enum Quorum {
     OverOneThird,
 }
 
+/// The slot whose finality leaf a lane signature spends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignedAt {
+    /// The slot of this height: a checkpoint's attestation.
+    Slot(u64),
+    /// Any later slot than the one of this height: a deep lock's bridge. The
+    /// member spent the leaf of the deep lock's own slot on its attestation.
+    After(u64),
+}
+
+impl SignedAt {
+    /// The height of the slot `signature` of a member with `keys` belongs to.
+    fn height(self, keys: &[LaneKeyWire], signature: &[u8]) -> Option<u64> {
+        match self {
+            Self::Slot(height) => Some(height),
+            Self::After(height) => keys
+                .iter()
+                .find_map(|key| key.finality_height(signature).filter(|at| *at > height)),
+        }
+    }
+}
+
 /// Verify one lane's signatures over `message` against its member list and
-/// count them toward `quorum`.
+/// count them toward `quorum`, which is measured against the weight of the
+/// whole list. `disabled_schemes` are the lane schemes the chain disabled
+/// ([`LdfTrust::disabled_schemes`]).
 ///
 /// # Errors
 ///
@@ -786,10 +986,11 @@ pub enum Quorum {
 pub fn verify_lane(
     lane_tag: u8,
     set: &[LaneMemberWire],
-    height: u64,
+    signed_at: SignedAt,
     message: &[u8],
     signatures: &[LaneSignature],
     quorum: Quorum,
+    disabled_schemes: &[u16],
 ) -> Result<(), LdfVerifyError> {
     let total = set
         .iter()
@@ -805,12 +1006,25 @@ pub fn verify_lane(
             .iter()
             .find(|m| m.id == s.member)
             .ok_or(LdfVerifyError::UnknownSigner)?;
-        let key = LaneKeyWire::decode(&member.key).ok_or(LdfVerifyError::BadKey)?;
-        if key.lane_tag() != lane_tag {
+        let keys = member.keys()?;
+        if keys.first().map(LaneKeyWire::lane_tag) != Some(lane_tag) {
             return Err(LdfVerifyError::BadKey);
         }
-        if !key.verify(height, message, &s.signature) {
-            return Err(LdfVerifyError::BadSignature);
+        let at = signed_at
+            .height(&keys, &s.signature)
+            .ok_or(LdfVerifyError::BadSignature)?;
+        let by = |key: &LaneKeyWire| key.verify(at, message, &s.signature);
+        if !live_key(&keys, at, disabled_schemes).is_some_and(by) {
+            // The other family signs only for a chain that disabled this
+            // lane's: say so instead of calling the signature bad.
+            let standby = keys
+                .iter()
+                .any(|key| key.lane_tag() != lane_tag && key.covers(at) && by(key));
+            return Err(if standby {
+                LdfVerifyError::SchemeDisabled
+            } else {
+                LdfVerifyError::BadSignature
+            });
         }
         signed = signed.saturating_add(member.weight);
     }
@@ -827,7 +1041,8 @@ pub fn verify_lane(
 
 /// Verify a certificate against the member lists the proof carries: both
 /// lists must hash to the roots the subject names, and both lanes must reach
-/// two thirds. Returns the certificate digest.
+/// two thirds. `disabled_schemes` as in [`verify_lane`]. Returns the
+/// certificate digest.
 ///
 /// # Errors
 ///
@@ -836,6 +1051,7 @@ pub fn verify_certificate(
     certificate: &LdfCertificateWire,
     lane_a_set: &[LaneMemberWire],
     lane_b_set: &[LaneMemberWire],
+    disabled_schemes: &[u16],
 ) -> Result<[u8; 32], LdfVerifyError> {
     let subject = &certificate.subject;
     if lane_root(lane_a_set)? != subject.lane_a_root
@@ -846,18 +1062,20 @@ pub fn verify_certificate(
     verify_lane(
         LANE_A_TAG,
         lane_a_set,
-        subject.height,
+        SignedAt::Slot(subject.height),
         &subject.message(LANE_A_TAG),
         &certificate.lane_a,
         Quorum::TwoThirds,
+        disabled_schemes,
     )?;
     verify_lane(
         LANE_B_TAG,
         lane_b_set,
-        subject.height,
+        SignedAt::Slot(subject.height),
         &subject.message(LANE_B_TAG),
         &certificate.lane_b,
         Quorum::TwoThirds,
+        disabled_schemes,
     )?;
     Ok(certificate.digest())
 }
@@ -882,8 +1100,12 @@ pub fn verify_ldf_checkpoint(
     if subject.height < trust.height {
         return Err(LdfVerifyError::NotForward);
     }
-    let certificate_digest =
-        verify_certificate(&proof.certificate, &proof.lane_a_set, &proof.lane_b_set)?;
+    let certificate_digest = verify_certificate(
+        &proof.certificate,
+        &proof.lane_a_set,
+        &proof.lane_b_set,
+        &trust.disabled_schemes,
+    )?;
     Ok(VerifiedLdfCheckpoint {
         height: subject.height,
         block_hash: subject.block_hash,
@@ -937,13 +1159,12 @@ fn committed_sets(
     subject: &LdfSubject,
     rotation: &LdfRotationWire,
 ) -> Result<EpochSets, LdfVerifyError> {
-    let mut block_hash = subject.block_hash;
-    for link in &rotation.links {
-        block_hash =
-            previous_block_hash(link, &block_hash).map_err(|_| LdfVerifyError::BadRotation)?;
-    }
-    let root = rotation_root(&rotation.header_fields, &block_hash)
-        .map_err(|_| LdfVerifyError::BadRotation)?;
+    let root = linked_rotation_root(
+        &rotation.links,
+        &rotation.header_fields,
+        &subject.block_hash,
+    )
+    .map_err(|_| LdfVerifyError::BadRotation)?;
     let (lane_a_root, lane_b_root) = (rotation.next_lane_a_root, rotation.next_lane_b_root);
     if next_lane_set_root(&lane_a_root, &lane_b_root, &rotation.seats_root) != root {
         return Err(LdfVerifyError::BadRotation);
@@ -986,8 +1207,12 @@ pub fn follow_deep_lock(
     if h <= trust.height {
         return Err(LdfVerifyError::NotForward);
     }
-    let certificate_digest =
-        verify_certificate(&proof.certificate, &proof.lane_a_set, &proof.lane_b_set)?;
+    let certificate_digest = verify_certificate(
+        &proof.certificate,
+        &proof.lane_a_set,
+        &proof.lane_b_set,
+        &trust.disabled_schemes,
+    )?;
     match trust.deep_lock {
         None => {
             if deep.previous.is_some() || !deep.bridge.is_empty() {
@@ -1007,10 +1232,11 @@ pub fn follow_deep_lock(
             verify_lane(
                 LANE_B_TAG,
                 &trust.committee,
-                h,
+                SignedAt::After(h),
                 &bridge_message(&previous, &subject.digest()),
                 &deep.bridge,
                 Quorum::OverOneThird,
+                &trust.disabled_schemes,
             )?;
         }
     }
@@ -1187,6 +1413,7 @@ mod tests {
             lane_b_set: Vec::new(),
             deep_lock: None,
             rotation: None,
+            disabled_schemes: Vec::new(),
         };
         let mut trust = LdfTrust {
             chain_id: 2,
@@ -1197,6 +1424,7 @@ mod tests {
             lane_b_root: [5; 32],
             deep_lock: None,
             committee: Vec::new(),
+            disabled_schemes: Vec::new(),
             epoch_blocks: 0,
             verified_height: 0,
             current_sets: None,

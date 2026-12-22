@@ -28,20 +28,31 @@ import {BudlumHash} from "../lib/BudlumHash.sol";
 import {BudlumLaneSet} from "../lib/BudlumLaneSet.sol";
 import {BudlumLms} from "../lib/BudlumLms.sol";
 
-/// @notice A lane A member as the target reads it: the BUDL lane key enters by
-///         its digest, the BLS12-381 key (96-byte compressed G2) in full.
+/// @notice A lane A member as the target reads it: the BUDL lane keys enter by
+///         their digests, the BLS12-381 key (96-byte compressed G2) in full. A
+///         zero `nextDigest` or `standbyDigest`: the member registered none.
 struct LaneAMember {
     bytes32 id;
     uint128 weight;
     bytes32 keyDigest;
     bytes exportKey;
+    bytes32 nextDigest;
+    bytes32 standbyDigest;
 }
 
-/// @notice A work-lane committee member: its 56-byte RFC 8554 LMS public key.
+/// @notice A work-lane committee member: its 56-byte RFC 8554 LMS public key
+///         and the first slot that key signs. `nextPublicKey` is its registered
+///         key of the next era, empty when there is none: the member signs with
+///         it from `nextEraStart` on. `standbyDigest` is the digest of its key
+///         of the other hash family, zero when there is none.
 struct LaneBMember {
     bytes32 id;
     uint128 weight;
     bytes publicKey;
+    uint64 eraStart;
+    bytes nextPublicKey;
+    uint64 nextEraStart;
+    bytes32 standbyDigest;
 }
 
 /// @notice Lane A's BLS quorum: one bit per lane A member in id order (low bit
@@ -70,10 +81,14 @@ struct LdfProof {
     LaneBSignature[] laneBSignatures;
 }
 
-/// @notice A committee rotation: the hash preimage of the certified block (the
-///         last checkpoint of an epoch) and the next sets its
-///         `next_lane_set_root` commits.
+/// @notice A committee rotation: the hash preimage of the block that commits the
+///         next sets in its `next_lane_set_root` (the last checkpoint of an
+///         epoch), and those sets. `links` are the preimages of the blocks from
+///         the certified one down to the one above that block, newest first:
+///         empty when the certified block commits the sets itself, and the way
+///         back to it when its own checkpoint missed its certificate.
 struct Rotation {
+    bytes[][] links;
     bytes[] headerFields;
     LaneAMember[] nextLaneA;
     LaneBMember[] nextLaneB;
@@ -92,6 +107,11 @@ struct Rotation {
 ///         There is no BLS-only mode, no optimistic window, no fixed attesting
 ///         key, no ML-DSA and no Ed25519 path, and no admin key, upgrade path
 ///         or pause switch: once deployed, only proofs move it.
+///
+///         One LMS verification costs about a million gas, so a large committee
+///         does not fit one transaction: `attestLaneB` records verified
+///         committee signatures ahead of the `submit` or `rotate` that counts
+///         them.
 contract BudlumFinalityVerifier is IBudlumFinality {
     address internal constant PRECOMPILE_BLS_G2ADD = address(0x0d);
     /// The BLS12-381 G2 generator in the EIP-2537 encoding.
@@ -103,6 +123,7 @@ contract BudlumFinalityVerifier is IBudlumFinality {
     bytes internal constant LOCK_TAG = "BDLM_BLOCK_LOCK_FIELDS_V1";
     bytes internal constant HEX_DIGITS = "0123456789abcdef";
 
+    uint256 internal constant PREIMAGE_PREVIOUS_HASH = 3;
     uint256 internal constant PREIMAGE_LOCK_FIELD = 17;
     uint256 internal constant LOCK_NEXT_LANE_SET_ROOT_AT = 171;
     uint256 internal constant PRESENT_ROOT_LEN = 33;
@@ -110,6 +131,12 @@ contract BudlumFinalityVerifier is IBudlumFinality {
     uint256 internal constant G2_COMPRESSED_LEN = 96;
     uint256 internal constant HEADER_OPENING_FIELDS = 3;
     uint256 internal constant BITS = 8;
+    /// The leaves a slot spends, and the one of a finality message among them.
+    uint256 internal constant LANE_ROLES = 2;
+    uint256 internal constant FINALITY_ROLE = 1;
+    /// The committee members one attestation bitmap holds. A committee has at
+    /// most 32 seats.
+    uint256 internal constant MAX_COMMITTEE = 256;
 
     uint64 public immutable budlumChainId;
     uint32 public immutable policyId;
@@ -121,6 +148,11 @@ contract BudlumFinalityVerifier is IBudlumFinality {
     /// The checkpoint whose block committed the trusted sets (0: genesis).
     uint64 public setsCommittedAt;
 
+    /// The committee members whose signature over a subject `attestLaneB`
+    /// verified, by the subject digest: bit `i` is the member at index `i` of
+    /// the committee in id order.
+    mapping(bytes32 => uint256) public laneBAttested;
+
     mapping(uint64 => bytes32) public override rootAtHeight;
     mapping(uint64 => bool) public override heightFinal;
     mapping(uint64 => FinalityMode) public override finalityModeAtHeight;
@@ -128,6 +160,7 @@ contract BudlumFinalityVerifier is IBudlumFinality {
 
     event CheckpointVerified(uint64 indexed height, bytes32 blockHash, bytes32 stateRoot);
     event LaneSetsRotated(uint64 indexed height, bytes32 laneARoot, bytes32 laneBRoot);
+    event LaneBAttested(uint64 indexed height, bytes32 indexed subjectDigest, uint256 members);
 
     error ZeroRoot();
     error WrongChain(uint64 chainId, uint32 policyId);
@@ -139,6 +172,7 @@ contract BudlumFinalityVerifier is IBudlumFinality {
     error BadBlsSignature();
     error NoQuorum(uint8 lane);
     error BadLaneBSignature(uint256 member);
+    error CommitteeTooLarge(uint256 members);
     error NotARotation(string why);
     error StaleRotation(uint64 committedAt, uint64 got);
     error ConflictingRoot(uint64 height, bytes32 held, bytes32 got);
@@ -170,16 +204,36 @@ contract BudlumFinalityVerifier is IBudlumFinality {
         _record(p.subject);
     }
 
-    /// @notice Verify the last checkpoint of an epoch, record it, and move the
-    ///         trusted sets to the ones its block's `next_lane_set_root`
-    ///         commits.
+    /// @notice Verify committee signatures over a checkpoint the trusted sets
+    ///         sign and keep them for the `submit` or `rotate` of that
+    ///         checkpoint. Nothing is final by it.
+    function attestLaneB(
+        BudlumLaneSet.Subject calldata s,
+        LaneBMember[] calldata laneB,
+        LaneBSignature[] calldata signatures
+    ) external {
+        _checkSubject(s);
+        if (_laneBRoot(laneB) != s.laneBRoot) revert SetRootMismatch(1);
+        bytes32 digest = BudlumLaneSet.subjectDigest(s);
+        uint256 members = laneBAttested[digest] | _verifiedLaneB(s.height, digest, laneB, signatures);
+        laneBAttested[digest] = members;
+        emit LaneBAttested(s.height, digest, members);
+    }
+
+    /// @notice Verify a checkpoint, record it, and move the trusted sets to the
+    ///         ones an epoch's last checkpoint block committed: that block is the
+    ///         certified one, or one `r.links` lead back to.
     function rotate(LdfProof calldata p, Rotation calldata r) external {
         _verify(p);
         uint64 h = p.subject.height;
         if (h <= setsCommittedAt) {
             revert StaleRotation(setsCommittedAt, h);
         }
-        bytes32 committed = _committedRoot(r.headerFields, p.subject.blockHash);
+        bytes32 at = p.subject.blockHash;
+        for (uint256 i = 0; i < r.links.length; i++) {
+            at = _previousHash(r.links[i], at);
+        }
+        bytes32 committed = _committedRoot(r.headerFields, at);
         bytes32 a = _laneARoot(r.nextLaneA);
         bytes32 b = _laneBRoot(r.nextLaneB);
         if (BudlumLaneSet.nextLaneSetRoot(a, b, r.seatsRoot) != committed) {
@@ -239,14 +293,18 @@ contract BudlumFinalityVerifier is IBudlumFinality {
     // Verification
     // ---------------------------------------------------------------------
 
-    function _verify(LdfProof calldata p) internal view {
-        BudlumLaneSet.Subject calldata s = p.subject;
+    function _checkSubject(BudlumLaneSet.Subject calldata s) internal view {
         if (s.chainId != budlumChainId || s.policyId != policyId) {
             revert WrongChain(s.chainId, s.policyId);
         }
         if (s.laneARoot != laneARoot || s.laneBRoot != laneBRoot) {
             revert SetsNotTrusted();
         }
+    }
+
+    function _verify(LdfProof calldata p) internal view {
+        BudlumLaneSet.Subject calldata s = p.subject;
+        _checkSubject(s);
         if (_laneARoot(p.laneA) != s.laneARoot) revert SetRootMismatch(0);
         if (_laneBRoot(p.laneB) != s.laneBRoot) revert SetRootMismatch(1);
         _verifyBls(s, p.laneA, p.bls);
@@ -261,7 +319,9 @@ contract BudlumFinalityVerifier is IBudlumFinality {
             uint256 len = m[i].exportKey.length;
             if (len != 0 && len != G2_COMPRESSED_LEN) revert BadBlsKey(i);
             keys[i] = m[i].id;
-            leaves[i] = BudlumLaneSet.memberLeaf(m[i].id, m[i].weight, m[i].keyDigest, m[i].exportKey);
+            leaves[i] = BudlumLaneSet.memberLeaf(
+                m[i].id, m[i].weight, m[i].keyDigest, m[i].exportKey, m[i].nextDigest, m[i].standbyDigest
+            );
         }
         return BudlumLaneSet.keyedRoot(BudlumLaneSet.LANE_SET_DOMAIN, keys, leaves);
     }
@@ -272,8 +332,16 @@ contract BudlumFinalityVerifier is IBudlumFinality {
         for (uint256 i = 0; i < m.length; i++) {
             if (i > 0 && m[i].id <= m[i - 1].id) revert NotInIdOrder(1);
             keys[i] = m[i].id;
-            leaves[i] =
-                BudlumLaneSet.memberLeaf(m[i].id, m[i].weight, BudlumLaneSet.lmsKeyDigest(m[i].publicKey), "");
+            leaves[i] = BudlumLaneSet.memberLeaf(
+                m[i].id,
+                m[i].weight,
+                BudlumLaneSet.lmsKeyDigest(m[i].publicKey, m[i].eraStart),
+                "",
+                m[i].nextPublicKey.length == 0
+                    ? bytes32(0)
+                    : BudlumLaneSet.lmsKeyDigest(m[i].nextPublicKey, m[i].nextEraStart),
+                m[i].standbyDigest
+            );
         }
         return BudlumLaneSet.keyedRoot(BudlumLaneSet.LANE_SET_DOMAIN, keys, leaves);
     }
@@ -316,40 +384,93 @@ contract BudlumFinalityVerifier is IBudlumFinality {
         LaneBMember[] calldata laneB,
         LaneBSignature[] calldata sigs
     ) internal view {
-        bytes memory message = BudlumLaneSet.laneBMessage(BudlumLaneSet.subjectDigest(s));
+        bytes32 digest = BudlumLaneSet.subjectDigest(s);
+        uint256 members = laneBAttested[digest] | _verifiedLaneB(s.height, digest, laneB, sigs);
         uint256 total = 0;
+        uint256 signed = 0;
         for (uint256 i = 0; i < laneB.length; i++) {
             total += laneB[i].weight;
+            if (members & (uint256(1) << i) != 0) signed += laneB[i].weight;
         }
-        uint256 signed = 0;
+        if (total == 0 || signed * 3 < total * 2) revert NoQuorum(1);
+    }
+
+    /// The members of `laneB` whose signature over the subject `digest` at
+    /// `height` is among `sigs`, one bit each. Every signature must verify.
+    function _verifiedLaneB(
+        uint64 height,
+        bytes32 digest,
+        LaneBMember[] calldata laneB,
+        LaneBSignature[] calldata sigs
+    ) internal view returns (uint256 members) {
+        if (laneB.length > MAX_COMMITTEE) revert CommitteeTooLarge(laneB.length);
+        bytes memory message = BudlumLaneSet.laneBMessage(digest);
         uint256 next = 0;
         // aderyn-fp-next-line(require-revert-in-loop)
         for (uint256 i = 0; i < sigs.length; i++) {
             uint256 m = sigs[i].member;
             if (m < next || m >= laneB.length) revert BadLaneBSignature(m);
-            if (!BudlumLms.verify(laneB[m].publicKey, message, sigs[i].signature)) {
-                revert BadLaneBSignature(m);
-            }
-            signed += laneB[m].weight;
+            if (!_signedBy(laneB[m], height, message, sigs[i].signature)) revert BadLaneBSignature(m);
+            members |= uint256(1) << m;
             next = m + 1;
         }
-        if (total == 0 || signed * 3 < total * 2) revert NoQuorum(1);
+    }
+
+    /// Whether `m` signed `message` at `height` with the key of the era the
+    /// height is in. The leaf follows from the slot: a signature on any other
+    /// leaf is not the member's attestation of this checkpoint.
+    function _signedBy(LaneBMember calldata m, uint64 height, bytes memory message, bytes calldata signature)
+        internal
+        view
+        returns (bool)
+    {
+        bool later = m.nextPublicKey.length != 0 && height >= m.nextEraStart;
+        uint64 start = later ? m.nextEraStart : m.eraStart;
+        if (height < start) return false;
+        uint256 leaf = uint256(height - start) * LANE_ROLES + FINALITY_ROLE;
+        return BudlumLms.verify(later ? m.nextPublicKey : m.publicKey, leaf, message, signature);
+    }
+
+    /// Require that `fields` is the hash preimage of the block `blockHash`.
+    function _checkPreimage(bytes[] calldata fields, bytes32 blockHash) internal pure {
+        if (fields.length <= PREIMAGE_LOCK_FIELD) revert NotARotation("no lock fields");
+        if (keccak256(fields[0]) != keccak256(BLOCK_TAG)) revert NotARotation("not a block hash preimage");
+        bytes[] memory copy = fields;
+        if (BudlumHash.hashFields(copy) != blockHash) {
+            revert NotARotation("the preimage does not hash to the block");
+        }
+    }
+
+    /// The lock bytes of a checked preimage, long enough to hold the
+    /// presence-tagged `next_lane_set_root`.
+    function _lockField(bytes[] calldata fields) internal pure returns (bytes calldata lock) {
+        lock = fields[PREIMAGE_LOCK_FIELD];
+        if (
+            keccak256(fields[PREIMAGE_LOCK_FIELD - 1]) != keccak256(LOCK_TAG)
+                || lock.length < LOCK_NEXT_LANE_SET_ROOT_AT + PRESENT_ROOT_LEN
+        ) {
+            revert NotARotation("no lock fields");
+        }
+    }
+
+    /// The hash of the block before the one whose hash preimage is `fields`. A
+    /// block that commits next lane sets is refused here: the walk back from a
+    /// certified block ends at the newest commitment. One that went on could
+    /// end at an older epoch's, and move the verifier back to sets that have
+    /// left, whose members have nothing at stake any more.
+    function _previousHash(bytes[] calldata fields, bytes32 blockHash) internal pure returns (bytes32) {
+        _checkPreimage(fields, blockHash);
+        if (_lockField(fields)[LOCK_NEXT_LANE_SET_ROOT_AT] != 0x00) {
+            revert NotARotation("a header above the commitment commits newer lane sets");
+        }
+        return _fromHex(fields[PREIMAGE_PREVIOUS_HASH]);
     }
 
     /// The `next_lane_set_root` of the block whose hash preimage is `fields`,
     /// which must hash to `blockHash`.
     function _committedRoot(bytes[] calldata fields, bytes32 blockHash) internal pure returns (bytes32) {
-        if (fields.length <= PREIMAGE_LOCK_FIELD) revert NotARotation("no lock fields");
-        if (keccak256(fields[0]) != keccak256(BLOCK_TAG)) revert NotARotation("not a block hash preimage");
-        if (keccak256(fields[PREIMAGE_LOCK_FIELD - 1]) != keccak256(LOCK_TAG)) {
-            revert NotARotation("no lock fields");
-        }
-        bytes[] memory copy = fields;
-        if (BudlumHash.hashFields(copy) != blockHash) {
-            revert NotARotation("the preimage does not hash to the block");
-        }
-        bytes calldata lock = fields[PREIMAGE_LOCK_FIELD];
-        if (lock.length < LOCK_NEXT_LANE_SET_ROOT_AT + PRESENT_ROOT_LEN) revert NotARotation("no lock fields");
+        _checkPreimage(fields, blockHash);
+        bytes calldata lock = _lockField(fields);
         if (lock[LOCK_NEXT_LANE_SET_ROOT_AT] != 0x01) {
             revert NotARotation("the block commits no next lane sets");
         }
@@ -376,6 +497,22 @@ contract BudlumFinalityVerifier is IBudlumFinality {
         (bool ok, bytes memory sum) = PRECOMPILE_BLS_G2ADD.staticcall(bytes.concat(a, b));
         if (!ok || sum.length != G2_UNCOMPRESSED_LEN) revert PrecompileRefused();
         return sum;
+    }
+
+    /// The 32 bytes a block names its parent by: 64 lowercase hex digits.
+    function _fromHex(bytes calldata text) internal pure returns (bytes32) {
+        if (text.length != 64) revert NotARotation("the preimage names no block before");
+        uint256 value = 0;
+        // aderyn-fp-next-line(require-revert-in-loop)
+        for (uint256 i = 0; i < 64; i++) {
+            uint8 c = uint8(text[i]);
+            uint8 digit;
+            if (c >= 0x30 && c <= 0x39) digit = c - 0x30;
+            else if (c >= 0x61 && c <= 0x66) digit = c - 0x61 + 10;
+            else revert NotARotation("the preimage names no block before");
+            value = (value << 4) | digit;
+        }
+        return bytes32(value);
     }
 
     function _hexLower(bytes32 value) internal pure returns (bytes memory out) {

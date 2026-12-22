@@ -9,6 +9,7 @@
 //! fail when a committed file differs from what the node produces, so the
 //! target verifiers and the node cannot drift apart silently.
 
+use crate::consensus::ldf::sig::LaneKey;
 use crate::light_client::export_profile::tests::{signed, signed_for};
 use crate::light_client::export_profile::{
     g1_neg_eip2537, g2_eip2537, lms_public_key, next_lane_set_root, verify_export_proof,
@@ -28,6 +29,11 @@ fn hb(v: &[u8]) -> String {
     format!("hex\"{}\"", hex::encode(v))
 }
 
+/// A digest that may be absent: zero stands for none.
+fn optional(digest: Option<[u8; 32]>) -> String {
+    b32(&digest.unwrap_or_default())
+}
+
 fn lane_a_code(out: &mut String, target: &str, members: &[ExportLaneAMember]) {
     let _ = writeln!(
         out,
@@ -37,11 +43,13 @@ fn lane_a_code(out: &mut String, target: &str, members: &[ExportLaneAMember]) {
     for (i, m) in members.iter().enumerate() {
         let _ = writeln!(
             out,
-            "        {target}[{i}] = LaneAMember({}, {}, {}, {});",
+            "        {target}[{i}] = LaneAMember({}, {}, {}, {}, {}, {});",
             b32(&m.id),
             m.weight,
             b32(&m.key_digest),
-            hb(&m.export_key)
+            hb(&m.export_key),
+            optional(m.next_digest),
+            optional(m.standby_digest)
         );
     }
 }
@@ -53,13 +61,17 @@ fn lane_b_code(out: &mut String, target: &str, members: &[LaneMemberWire]) {
         members.len()
     );
     for (i, m) in members.iter().enumerate() {
-        let pk = lms_public_key(m).expect("a lane B member holds an LMS key");
+        let (pk, start) = lms_public_key(&m.key).expect("a lane B member holds an LMS key");
+        let (next, next_start) = lms_public_key(&m.next).unwrap_or_default();
+        let standby = LaneKey::from_bytes(&m.standby).map(|key| key.digest()).ok();
         let _ = writeln!(
             out,
-            "        {target}[{i}] = LaneBMember({}, {}, {});",
+            "        {target}[{i}] = LaneBMember({}, {}, {}, {start}, {}, {next_start}, {});",
             b32(&m.id),
             m.weight,
-            hb(&pk)
+            hb(&pk),
+            hb(&next),
+            optional(standby)
         );
     }
 }
@@ -136,11 +148,18 @@ fn proof_fn(out: &mut String, name: &str, p: &LdfExportProof) {
     let _ = writeln!(out, "    }}\n");
 }
 
-fn rotation_fn(out: &mut String, r: &ExportRotation) {
+fn rotation_fn(out: &mut String, name: &str, r: &ExportRotation) {
     let _ = writeln!(
         out,
-        "    function rotation() internal pure returns (Rotation memory r) {{"
+        "    function {name}() internal pure returns (Rotation memory r) {{"
     );
+    let _ = writeln!(out, "        r.links = new bytes[][]({});", r.links.len());
+    for (i, link) in r.links.iter().enumerate() {
+        let _ = writeln!(out, "        r.links[{i}] = new bytes[]({});", link.len());
+        for (j, f) in link.iter().enumerate() {
+            let _ = writeln!(out, "        r.links[{i}][{j}] = {};", hb(&f.0));
+        }
+    }
     let _ = writeln!(
         out,
         "        r.headerFields = new bytes[]({});",
@@ -164,44 +183,71 @@ struct Proofs {
     weak_b: LdfExportProof,
     rotation_checkpoint: LdfExportProof,
     rotation: ExportRotation,
+    /// The rotation again, reached from a later checkpoint because the one of
+    /// the committing block missed its certificate.
+    late_checkpoint: LdfExportProof,
+    late_rotation: ExportRotation,
     after_rotation: LdfExportProof,
 }
 
+/// A block of the fixture. `Block::new` stamps the wall clock; the fixture pins
+/// the time so the header it commits is the same on every run.
+fn block_at(height: u64, previous: String) -> crate::core::block::Block {
+    let mut block = crate::core::block::Block::new(height, previous, Vec::new());
+    block.timestamp = 1_700_000_000_000 + u128::from(height);
+    block
+}
+
+fn preimage(block: &crate::core::block::Block) -> Vec<HexBytes> {
+    block
+        .hash_preimage_fields()
+        .into_iter()
+        .map(HexBytes)
+        .collect()
+}
+
 fn proofs() -> Proofs {
-    let checkpoint = signed(4, 25, 3, 3);
-    let weak_a = signed(4, 30, 2, 4);
-    let weak_b = signed(4, 35, 4, 2);
-    let next = signed(5, 75, 4, 4);
+    // One set signs the heights of one era of the test keys (16 to 31).
+    let checkpoint = signed(4, 18, 3, 3);
+    let weak_a = signed(4, 20, 2, 4);
+    let weak_b = signed(4, 22, 4, 2);
+    let next = signed(5, 40, 4, 4);
     let seats_root = [0x33; 32];
     let committed = next_lane_set_root(
         &next.trust.lane_a_root,
         &next.trust.lane_b_root,
         &seats_root,
     );
-    let mut block = crate::core::block::Block::new(50, String::new(), Vec::new());
-    // `Block::new` stamps the wall clock; the fixture pins the time so the
-    // header it commits is the same on every run.
-    block.timestamp = 1_700_000_000_000;
+    let mut block = block_at(24, String::new());
     block.next_lane_set_root = Some(committed);
-    let rotation_checkpoint = signed_for(4, 50, 3, 3, block.calculate_hash_bytes());
+    let rotation_checkpoint = signed_for(4, 24, 3, 3, block.calculate_hash_bytes());
     let rotation = ExportRotation {
-        header_fields: block
-            .hash_preimage_fields()
-            .into_iter()
-            .map(HexBytes)
-            .collect(),
+        links: Vec::new(),
+        header_fields: preimage(&block),
         next_lane_a: next.proof.lane_a.clone(),
         next_lane_b: next.proof.lane_b.clone(),
         seats_root,
     };
+    let above = block_at(25, hex::encode(block.calculate_hash_bytes()));
+    let certified = block_at(26, hex::encode(above.calculate_hash_bytes()));
+    let late_checkpoint = signed_for(4, 26, 3, 3, certified.calculate_hash_bytes());
+    let late_rotation = ExportRotation {
+        links: vec![preimage(&certified), preimage(&above)],
+        ..rotation.clone()
+    };
     verify_export_proof(&checkpoint.trust, &checkpoint.proof).expect("checkpoint verifies");
     assert!(verify_export_proof(&weak_a.trust, &weak_a.proof).is_err());
     assert!(verify_export_proof(&weak_b.trust, &weak_b.proof).is_err());
-    let mut with_rotation = rotation_checkpoint.proof.clone();
-    with_rotation.rotation = Some(rotation.clone());
-    let moved =
-        verify_export_proof(&rotation_checkpoint.trust, &with_rotation).expect("rotation verifies");
-    assert_eq!(moved.trust, next.trust);
+    for (signed, rotation) in [
+        (&rotation_checkpoint, &rotation),
+        (&late_checkpoint, &late_rotation),
+    ] {
+        assert_eq!(signed.trust, checkpoint.trust);
+        let mut with_rotation = signed.proof.clone();
+        with_rotation.rotation = Some(rotation.clone());
+        let moved = verify_export_proof(&signed.trust, &with_rotation).expect("rotation verifies");
+        assert_eq!(moved.trust, next.trust);
+    }
     verify_export_proof(&next.trust, &next.proof).expect("the next sets verify");
     Proofs {
         trust: checkpoint.trust,
@@ -211,6 +257,8 @@ fn proofs() -> Proofs {
         weak_b: weak_b.proof,
         rotation_checkpoint: rotation_checkpoint.proof,
         rotation,
+        late_checkpoint: late_checkpoint.proof,
+        late_rotation,
         after_rotation: next.proof,
     }
 }
@@ -227,6 +275,8 @@ fn wasm_fixture() -> String {
     };
     let mut rotation_checkpoint = wasm(&p.rotation_checkpoint);
     rotation_checkpoint.rotation = Some(p.rotation.clone());
+    let mut late_rotation_checkpoint = wasm(&p.late_checkpoint);
+    late_rotation_checkpoint.rotation = Some(p.late_rotation.clone());
     let value = serde_json::json!({
         "trust": p.trust,
         "nextTrust": p.next_trust,
@@ -235,6 +285,7 @@ fn wasm_fixture() -> String {
         "weakLaneA": wasm(&p.weak_a),
         "weakLaneB": wasm(&p.weak_b),
         "rotationCheckpoint": rotation_checkpoint,
+        "lateRotationCheckpoint": late_rotation_checkpoint,
         "afterRotation": wasm(&p.after_rotation),
     });
     let mut out = serde_json::to_string_pretty(&value).expect("the fixture serializes");
@@ -300,16 +351,20 @@ fn fixture() -> String {
     proof_fn(&mut out, "weakLaneA", &p.weak_a);
     proof_fn(&mut out, "weakLaneB", &p.weak_b);
     proof_fn(&mut out, "rotationCheckpoint", &p.rotation_checkpoint);
-    rotation_fn(&mut out, &p.rotation);
+    rotation_fn(&mut out, "rotation", &p.rotation);
+    proof_fn(&mut out, "lateRotationCheckpoint", &p.late_checkpoint);
+    rotation_fn(&mut out, "lateRotation", &p.late_rotation);
     proof_fn(&mut out, "afterRotation", &p.after_rotation);
     let _ = writeln!(
         out,
-        "    function lmsVector() internal pure returns (bytes memory pk, bytes memory message, bytes memory sig) {{"
+        "    function lmsVector()\n        internal\n        pure\n        returns (bytes memory pk, uint256 leaf, bytes memory message, bytes memory sig)\n    {{"
     );
+    let (pk, start) = lms_public_key(&lms_member.key).expect("an LMS key");
+    let _ = writeln!(out, "        pk = {};", hb(&pk));
     let _ = writeln!(
         out,
-        "        pk = {};",
-        hb(&lms_public_key(lms_member).expect("an LMS key"))
+        "        leaf = {};",
+        2 * (p.checkpoint.subject.height - start) + 1
     );
     let _ = writeln!(out, "        message = {};", hb(&lms_message));
     let _ = writeln!(out, "        sig = {};", hb(&lms_sig.signature));

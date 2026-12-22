@@ -5376,6 +5376,7 @@ impl Blockchain {
             deep_lock.as_ref(),
         );
         proof.rotation = self.pending_rotation(&certificate.subject).unwrap_or(None);
+        proof.disabled_schemes = ldf.dead_lane_schemes.iter().copied().collect();
         Ok(proof)
     }
 
@@ -5494,8 +5495,12 @@ impl Blockchain {
     /// The export proof of the LDF checkpoint at `height` for `profile`
     /// (`bud_getLdfExportProof`): the certified subject, both lane sets as
     /// the target reads them, lane A's BLS quorum from the checkpoint's BLS
-    /// finality certificate, the committee's LMS signatures and, when the
-    /// checkpoint's block commits the next lane sets, the rotation.
+    /// finality certificate, the committee's LMS signatures and, while the
+    /// checkpoint is certified by other sets than the last ones the chain
+    /// committed, the rotation to those. That is the last checkpoint of an
+    /// epoch, or a later one when it missed its certificate: a target that
+    /// could rotate on the first alone was stuck for good after one missed
+    /// certificate.
     ///
     /// # Errors
     ///
@@ -5507,7 +5512,7 @@ impl Blockchain {
         profile: crate::light_client::export_profile::ExportProfile,
     ) -> Result<crate::light_client::export_profile::LdfExportProof, String> {
         use crate::light_client::export_profile::{
-            bls_quorum_from, export_lane_a, export_proof, ExportRotation, HexBytes,
+            bls_quorum_from, export_lane_a, export_proof, ExportRotation,
         };
         let certificate = self
             .get_ldf_certificate(height)
@@ -5522,20 +5527,19 @@ impl Blockchain {
             .validator_snapshot_for_epoch(bls_cert.epoch)
             .ok_or_else(|| format!("no validator snapshot for epoch {}", bls_cert.epoch))?;
         let bls = bls_quorum_from(&bls_cert, &snapshot, &lane_a)?;
-        let rotation = self.lane_rotation_at(height).and_then(|(block, next)| {
-            Some(ExportRotation {
-                header_fields: block
-                    .hash_preimage_fields()
-                    .into_iter()
-                    .map(HexBytes)
-                    .collect(),
-                next_lane_a: export_lane_a(&self.lane_set_by_root(&next.lane_a_root)?),
-                next_lane_b: crate::light_client::ldf_proof::lane_set_wire(
-                    &self.lane_set_by_root(&next.lane_b_root)?,
-                ),
-                seats_root: next.seats_root,
-            })
-        });
+        let rotation = self
+            .pending_rotation(&certificate.subject)?
+            .and_then(|next| {
+                Some(ExportRotation {
+                    next_lane_a: export_lane_a(&self.lane_set_by_root(&next.next_lane_a_root)?),
+                    next_lane_b: crate::light_client::ldf_proof::lane_set_wire(
+                        &self.lane_set_by_root(&next.next_lane_b_root)?,
+                    ),
+                    links: next.links,
+                    header_fields: next.header_fields,
+                    seats_root: next.seats_root,
+                })
+            });
         Ok(export_proof(
             profile,
             &certificate,
@@ -5560,9 +5564,9 @@ impl Blockchain {
                     self.chain_id,
                     &params,
                     lock.height(),
-                    &ldf.lane_a,
-                    committee,
+                    (&ldf.lane_a, committee),
                     Some(lock.digest()),
+                    &ldf.dead_lane_schemes,
                 );
                 let subject = &lock.certificate.subject;
                 trust.lane_a_root = subject.lane_set_roots.lane_a;
@@ -5597,7 +5601,14 @@ impl Blockchain {
         let (lane_a, committee) = genesis
             .as_ref()
             .map_or((&ldf.lane_a, &ldf.committee), |(a, b)| (a, b));
-        crate::light_client::ldf_proof::trust_at(self.chain_id, &params, 0, lane_a, committee, None)
+        crate::light_client::ldf_proof::trust_at(
+            self.chain_id,
+            &params,
+            0,
+            (lane_a, committee),
+            None,
+            &ldf.dead_lane_schemes,
+        )
     }
 
     /// The deep lock record of the pending deep lock checkpoint, once this

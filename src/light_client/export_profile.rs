@@ -35,10 +35,10 @@ pub use budlum_types::export::{
     BlsQuorum, ExportError, ExportLaneAMember, ExportProfile, ExportRotation, ExportTrust,
     HexBytes, LdfExportProof, VerifiedExport, BLS_PUBLIC_KEY_LEN,
 };
-use budlum_types::ldf::LaneMemberWire;
 
 use crate::consensus::ldf::certificate::LdfCertificate;
 use crate::consensus::ldf::lanes::LaneSet;
+use crate::consensus::ldf::sig::LaneKey;
 
 /// The node's pairing: the `bls12_381` crate, through the same
 /// `verify_bls_sig` the node checks precommits with.
@@ -91,6 +91,8 @@ pub fn export_lane_a(set: &LaneSet) -> Vec<ExportLaneAMember> {
             weight: m.weight,
             key_digest: m.key.digest(),
             export_key: m.export_key.clone(),
+            next_digest: m.next.as_ref().map(LaneKey::digest),
+            standby_digest: m.standby.as_ref().map(LaneKey::digest),
         })
         .collect()
 }
@@ -194,12 +196,16 @@ pub fn g1_neg_eip2537(compressed: &[u8]) -> Option<Vec<u8>> {
 
 /// This function is exposed for the tests in `src/tests/evm_ldf_fixture.rs`.
 ///
-/// The LMS public key inside a lane B member's canonical key bytes.
+/// The LMS public key and the first slot of the era in the canonical bytes of
+/// a lane B key.
 #[must_use]
-pub fn lms_public_key(member: &LaneMemberWire) -> Option<Vec<u8>> {
-    match crate::consensus::ldf::sig::LaneKey::from_bytes(&member.key).ok()? {
-        crate::consensus::ldf::sig::LaneKey::Lms { public_key, .. } => Some(public_key),
-        crate::consensus::ldf::sig::LaneKey::Budl { .. } => None,
+pub fn lms_public_key(key: &[u8]) -> Option<(Vec<u8>, u64)> {
+    match LaneKey::from_bytes(key).ok()? {
+        LaneKey::Lms {
+            public_key,
+            era_start,
+        } => Some((public_key, era_start)),
+        LaneKey::Budl { .. } => None,
     }
 }
 
@@ -230,7 +236,21 @@ pub(crate) mod tests {
         signed_for(n, height, a_sign, b_sign, [0x5A; 32])
     }
 
-    /// [`signed`] for a checkpoint block with hash `block_hash`.
+    /// The slots an H5 test key signs.
+    const ERA: u64 = 16;
+
+    /// The LMS signer of committee member `i` for the era from `start` on.
+    fn committee_signer(i: u8, start: u64) -> LaneSigner {
+        let era = u8::try_from(start / ERA).unwrap();
+        let seed = [0x40 | i, era].repeat(16).try_into().unwrap();
+        LaneSigner::lms_in_era(LmsHeight::H5, seed, [i; 16], start, None)
+    }
+
+    /// [`signed`] for a checkpoint block with hash `block_hash`. The sets
+    /// depend on `n` and on the era of `height` alone. The even members of the
+    /// committee are past the era of their primary key and sign with the next
+    /// one; the odd ones hold the key of the coming era and a standby. Lane A's
+    /// first member holds both too.
     pub(crate) fn signed_for(
         n: u8,
         height: u64,
@@ -242,6 +262,8 @@ pub(crate) mod tests {
         let mut b = LaneSet::new(Lane::B);
         let mut sb = Vec::new();
         let mut secrets = Vec::new();
+        let era = height - height % ERA;
+        let spare = |i: u8| LaneSigner::budl_test([0xC0 | i; 32], 5).unwrap().key();
         for i in 1..=n {
             let sk = bls_secret(i);
             let pk = G2Affine::from(G2Affine::generator() * sk).to_compressed();
@@ -251,23 +273,29 @@ pub(crate) mod tests {
                 weight: 10,
                 key: lane_key,
                 export_key: pk.to_vec(),
-                next: None,
-                standby: None,
+                next: (i == 1).then(|| spare(0x21)),
+                standby: (i == 1).then(|| committee_signer(0x31, 0).key()),
             })
             .unwrap();
             secrets.push(sk);
             let id = [0x80 | i; 32];
-            let s = LaneSigner::lms(LmsHeight::H5, [0x40 | i; 32], [i; 16]);
+            let signer = committee_signer(i, era);
+            let late = i % 2 == 0;
+            let (key, next) = if late {
+                (committee_signer(i, era - ERA).key(), signer.key())
+            } else {
+                (signer.key(), committee_signer(i, era + ERA).key())
+            };
             b.insert(LaneMember {
                 id,
                 weight: 2,
-                key: s.key(),
+                key,
                 export_key: Vec::new(),
-                next: None,
-                standby: None,
+                next: Some(next),
+                standby: (!late).then(|| spare(i)),
             })
             .unwrap();
-            sb.push((id, s));
+            sb.push((id, signer));
         }
         let subject = CheckpointSubject {
             chain_id: 45_262,
@@ -388,7 +416,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_rotation_follows_the_next_lane_set_root_of_the_certified_block() {
-        let next = signed(5, 30, 4, 4);
+        let next = signed(5, 40, 4, 4);
         let seats_root = [0x33; 32];
         let committed = next_lane_set_root(
             &next.trust.lane_a_root,
@@ -413,6 +441,7 @@ pub(crate) mod tests {
             Ok(committed)
         );
         let rotation = ExportRotation {
+            links: Vec::new(),
             header_fields: fields,
             next_lane_a: next.proof.lane_a.clone(),
             next_lane_b: next.proof.lane_b.clone(),
@@ -431,6 +460,38 @@ pub(crate) mod tests {
         s.proof.rotation = Some(rotation.clone());
         let v = verify_export_proof(&s.trust, &s.proof).unwrap();
         assert_eq!(v.trust, next.trust);
+        // That checkpoint missed its certificate: the next one leads back to
+        // the block through the headers between them, and only through all of
+        // them.
+        let mut links = Vec::new();
+        let mut above = block.clone();
+        for height in 26..=28 {
+            let previous = hex::encode(above.calculate_hash_bytes());
+            above = crate::core::block::Block::new(height, previous, Vec::new());
+            links.insert(
+                0,
+                above
+                    .hash_preimage_fields()
+                    .into_iter()
+                    .map(HexBytes)
+                    .collect::<Vec<_>>(),
+            );
+        }
+        let mut late = signed_for(4, 28, 3, 3, above.calculate_hash_bytes());
+        late.proof.rotation = Some(ExportRotation {
+            links,
+            ..rotation.clone()
+        });
+        let v = verify_export_proof(&late.trust, &late.proof).unwrap();
+        assert_eq!((v.height, v.trust), (28, next.trust));
+        for gap in 0..3 {
+            let mut late = late.proof.clone();
+            late.rotation.as_mut().unwrap().links.remove(gap);
+            assert!(matches!(
+                verify_export_proof(&s.trust, &late),
+                Err(ExportError::Rotation(_))
+            ));
+        }
         // Sets other than the committed ones are refused.
         let mut s = signed_for(4, 25, 3, 3, block.calculate_hash_bytes());
         let mut wrong = rotation;

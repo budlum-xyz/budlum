@@ -519,6 +519,7 @@ impl From<LdfVerifyError> for MobileError {
             LdfVerifyError::UnknownSigner => "mobile_ldf_unknown_signer",
             LdfVerifyError::DuplicateSigner => "mobile_ldf_duplicate_signer",
             LdfVerifyError::BadSignature => "mobile_ldf_bad_signature",
+            LdfVerifyError::SchemeDisabled => "mobile_ldf_scheme_disabled",
             LdfVerifyError::NoQuorum => "mobile_ldf_no_quorum",
             LdfVerifyError::NotForward => "mobile_ldf_not_forward",
             LdfVerifyError::NotDeepLock => "mobile_ldf_not_deep_lock",

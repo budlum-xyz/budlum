@@ -32,7 +32,7 @@ use serde_json::Value;
 
 const CERT_VECTORS: &str = include_str!("../docs/standards/vectors/finality-certificate-v1.json");
 const BUNDLE_VECTORS: &str = include_str!("../docs/standards/vectors/assurance-bundle-v1.json");
-const DUAL_SEAL_VECTORS: &str = include_str!("../docs/standards/vectors/dual-seal-v1.json");
+const DUAL_SEAL_VECTORS: &str = include_str!("../docs/standards/vectors/dual-seal-v2.json");
 
 fn load(raw: &str) -> Result<Value, String> {
     serde_json::from_str(raw).map_err(|e| format!("vector file is not valid JSON: {e}"))
@@ -463,63 +463,78 @@ fn hex_str(v: &Value, field: &str) -> Result<String, String> {
     Ok(text(v, field)?.to_owned())
 }
 
-fn lane_a_member(v: &Value) -> Result<LaneMember, String> {
-    let key = want(v, "key")?;
+/// A lane key of either family: a standby key is of the other lane's.
+fn lane_key(key: &Value) -> Result<LaneKey, String> {
+    let era_start = num(key, "era_start")?;
+    if key.get("public_key").is_some() {
+        return Ok(LaneKey::Lms {
+            public_key: hex_bytes(key, "public_key")?,
+            era_start,
+        });
+    }
     let row = match num(key, "row")? {
         0 => BudlRow::L5,
-        1 => BudlRow::TestFast,
+        2 => BudlRow::L5W8,
         other => return Err(format!("unknown lane A row {other}")),
     };
-    Ok(LaneMember {
-        id: hex32(v, "id")?,
-        weight: u128::from(num(v, "weight")?),
-        key: LaneKey::Budl {
-            row,
-            param: key
-                .get("param")
-                .and_then(Value::as_str)
-                .map(|p| {
-                    hex::decode(p)
-                        .ok()
-                        .and_then(|b| <[u8; 16]>::try_from(b.as_slice()).ok())
-                        .ok_or_else(|| "param is not 16 hex bytes".to_string())
-                })
-                .transpose()?
-                .unwrap_or([0; 16]),
-            root: hex32(key, "root")?,
-            window: num(key, "window")?,
-            era_start: num(key, "era_start")?,
-        },
-        export_key: hex_bytes(v, "export_key")?,
-        next: None,
-        standby: None,
+    Ok(LaneKey::Budl {
+        row,
+        param: hex_bytes(key, "param")?
+            .try_into()
+            .map_err(|_| "param is not 16 bytes".to_owned())?,
+        root: hex32(key, "root")?,
+        window: num(key, "window")?,
+        era_start,
     })
 }
 
-fn lane_b_member(v: &Value) -> Result<LaneMember, String> {
+fn lane_member(v: &Value) -> Result<LaneMember, String> {
     Ok(LaneMember {
         id: hex32(v, "id")?,
         weight: u128::from(num(v, "weight")?),
-        key: LaneKey::Lms {
-            public_key: hex_bytes(v, "public_key")?,
-            era_start: v.get("era_start").and_then(Value::as_u64).unwrap_or(0),
+        key: lane_key(want(v, "key")?)?,
+        export_key: match v.get("export_key") {
+            Some(_) => hex_bytes(v, "export_key")?,
+            None => Vec::new(),
         },
-        export_key: Vec::new(),
-        next: None,
-        standby: None,
+        next: v.get("next").map(lane_key).transpose()?,
+        standby: v.get("standby").map(lane_key).transpose()?,
     })
 }
 
 fn lane_set(members: &[Value], lane: Lane) -> Result<LaneSet, String> {
     let mut set = LaneSet::new(lane);
     for m in members {
-        let member = match lane {
-            Lane::A => lane_a_member(m)?,
-            Lane::B => lane_b_member(m)?,
-        };
-        set.insert(member).map_err(|e| format!("{e:?}"))?;
+        set.insert(lane_member(m)?).map_err(|e| format!("{e:?}"))?;
     }
     Ok(set)
+}
+
+/// The clients carry their own copy of these encodings (`budlum-types`): over the
+/// published sets and subject it reads what the node reads.
+fn client_agrees(
+    lane_a: &LaneSet,
+    lane_b: &LaneSet,
+    subject: &CheckpointSubject,
+) -> Result<(), String> {
+    use budlum_core::light_client::ldf_proof::{lane_set_wire, subject_wire};
+    for set in [lane_a, lane_b] {
+        let root = budlum_types::ldf::lane_root(&lane_set_wire(set))
+            .map_err(|e| format!("the client refuses a published lane set: {e}"))?;
+        if root != set.root() {
+            return Err("a client reads another lane root than the node".to_owned());
+        }
+    }
+    let wire = subject_wire(subject);
+    if wire.digest() != subject.digest() {
+        return Err("a client reads another subject digest than the node".to_owned());
+    }
+    for lane in [Lane::A, Lane::B] {
+        if wire.message(lane.tag()) != subject.message(lane) {
+            return Err("a client reads another signed message than the node".to_owned());
+        }
+    }
+    Ok(())
 }
 
 /// Standard 4: the dual seal. Every published digest and both signed messages are what
@@ -603,6 +618,27 @@ fn production_reproduces_the_published_dual_seal_vectors() -> Result<(), String>
     if next != hex32(expected, "next_lane_set_root")? {
         return Err("the next lane set root differs from production".to_owned());
     }
+
+    // The leaf of a member's signature is the node's own leaf map over the key
+    // it signs with at that slot.
+    let committee = array(input, "lane_b")?;
+    for case in array(&doc, "lane_b_leaves")? {
+        let name = text(case, "name")?;
+        let member = usize::try_from(num(case, "member")?)
+            .ok()
+            .and_then(|i| committee.get(i))
+            .ok_or_else(|| format!("{name}: no such member"))?;
+        let height = num(case, "height")?;
+        let leaf = lane_member(member)?
+            .live_key(height, &std::collections::BTreeSet::new())
+            .filter(|key| key.lane() == Lane::B)
+            .and_then(|key| key.leaf_map()?.leaf_for(height, 1).ok());
+        if leaf.map(u64::from) != want(case, "leaf")?.as_u64() {
+            return Err(format!("{name}: production signs with leaf {leaf:?}"));
+        }
+    }
+
+    client_agrees(&lane_a, &lane_b, &subject)?;
 
     for case in array(&doc, "quorum")? {
         let name = text(case, "name")?;

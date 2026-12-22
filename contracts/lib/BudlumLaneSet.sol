@@ -9,17 +9,17 @@ import {BudlumHash} from "./BudlumHash.sol";
 /// @notice The Budlum lane set root and the LDF subject digest, as the node
 ///         computes them (`LaneSet::root`, `CheckpointSubject::digest`): a
 ///         keyed tree over member leaves in id order, each leaf
-///         `H("BDLM_LANE_MEMBER_V1", id, weight, key digest [, export key])`.
+///         `H("BDLM_LANE_MEMBER_V1", id, weight, key digest [, export key]
+///         [, "next", next key digest] [, "standby", standby key digest])`.
 library BudlumLaneSet {
     bytes internal constant LANE_SET_DOMAIN = "BDLM_LANE_SET_V1";
     bytes1 internal constant LANE_B_TAG = 0xB0;
 
     uint256 private constant LEAF_FIELDS = 4;
-    uint256 private constant LEAF_FIELDS_WITH_EXPORT = 5;
     uint256 private constant KEYED_LEAF_FIELDS = 4;
     uint256 private constant KEYED_NODE_FIELDS = 4;
     uint256 private constant KEYED_EMPTY_FIELDS = 2;
-    uint256 private constant KEY_DIGEST_FIELDS = 3;
+    uint256 private constant KEY_DIGEST_FIELDS = 4;
     uint256 private constant SUBJECT_FIELDS = 10;
     uint256 private constant NEXT_SET_FIELDS = 4;
 
@@ -36,29 +36,48 @@ library BudlumLaneSet {
         uint32 policyId;
     }
 
-    /// A member's leaf.
-    function memberLeaf(bytes32 id, uint128 weight, bytes32 keyDigest, bytes memory exportKey)
-        internal
-        pure
-        returns (bytes32)
-    {
-        bytes[] memory fields = new bytes[](exportKey.length == 0 ? LEAF_FIELDS : LEAF_FIELDS_WITH_EXPORT);
+    /// A member's leaf. An empty `exportKey` and a zero digest stand for a part
+    /// the member does not have, which the leaf leaves out.
+    function memberLeaf(
+        bytes32 id,
+        uint128 weight,
+        bytes32 keyDigest,
+        bytes memory exportKey,
+        bytes32 nextDigest,
+        bytes32 standbyDigest
+    ) internal pure returns (bytes32) {
+        uint256 n = LEAF_FIELDS;
+        if (exportKey.length != 0) n += 1;
+        if (nextDigest != bytes32(0)) n += 2;
+        if (standbyDigest != bytes32(0)) n += 2;
+        bytes[] memory fields = new bytes[](n);
         fields[0] = "BDLM_LANE_MEMBER_V1";
         fields[1] = bytes.concat(id);
         fields[2] = BudlumHash.le128(weight);
         fields[3] = bytes.concat(keyDigest);
+        uint256 at = LEAF_FIELDS;
         if (exportKey.length != 0) {
-            fields[4] = exportKey;
+            fields[at++] = exportKey;
+        }
+        if (nextDigest != bytes32(0)) {
+            fields[at++] = "next";
+            fields[at++] = bytes.concat(nextDigest);
+        }
+        if (standbyDigest != bytes32(0)) {
+            fields[at++] = "standby";
+            fields[at++] = bytes.concat(standbyDigest);
         }
         return BudlumHash.hashFields(fields);
     }
 
-    /// The digest of a lane B (LMS) key: `H("BDLM_LANE_KEY_V1", [0xB0], pk)`.
-    function lmsKeyDigest(bytes memory publicKey) internal pure returns (bytes32) {
+    /// The digest of a lane B (LMS) key whose leaf 0 signs slot `eraStart`:
+    /// `H("BDLM_LANE_KEY_V2", [0xB0], pk, le64(era start))`.
+    function lmsKeyDigest(bytes memory publicKey, uint64 eraStart) internal pure returns (bytes32) {
         bytes[] memory fields = new bytes[](KEY_DIGEST_FIELDS);
-        fields[0] = "BDLM_LANE_KEY_V1";
+        fields[0] = "BDLM_LANE_KEY_V2";
         fields[1] = bytes.concat(LANE_B_TAG);
         fields[2] = publicKey;
+        fields[3] = BudlumHash.le64(eraStart);
         return BudlumHash.hashFields(fields);
     }
 
@@ -105,7 +124,7 @@ library BudlumLaneSet {
     /// The subject digest.
     function subjectDigest(Subject calldata s) internal pure returns (bytes32) {
         bytes[] memory fields = new bytes[](SUBJECT_FIELDS);
-        fields[0] = "BDLM_LDF_SUBJECT_V1";
+        fields[0] = "BDLM_LDF_SUBJECT_V2";
         fields[1] = BudlumHash.le64(s.chainId);
         fields[2] = BudlumHash.le64(s.height);
         fields[3] = bytes.concat(s.blockHash);
