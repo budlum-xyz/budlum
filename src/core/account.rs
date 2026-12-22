@@ -2126,9 +2126,15 @@ impl AccountState {
 
     /// Minimum RoleId(8) bond for a chain. Known networks use the same floor
     /// As validator onboarding; a higher governance registry floor still wins.
-    /// Custom chains fall back to the registry floor.
+    /// Custom chains fall back to the registry floor. No floor is below the
+    /// stake the inference registry authorizes an operator at, or a bond
+    /// would be taken for a role it does not open.
     pub fn required_ai_bond(&self, chain_id: u64) -> u64 {
-        let registry_floor = self.registry.params().min_stake;
+        let registry_floor = self
+            .registry
+            .params()
+            .min_stake
+            .max(crate::ai::registry::MIN_VERIFIER_STAKE);
         crate::core::chain_config::Network::from_chain_id(chain_id)
             .map_or(registry_floor, |network| {
                 network.min_stake().max(registry_floor)
@@ -2156,6 +2162,12 @@ impl AccountState {
         }
         self.registry
             .register_ai_operator(*address, amount, self.epoch_index)?;
+        // The inference registry reads an operator's authority from its own
+        // ledger. It holds this bond and nothing an earlier one left.
+        self.ai_registry.unseat_operator(address);
+        if let Err(error) = self.ai_registry.lock_verifier_stake(address, amount) {
+            tracing::error!(%address, %error, "a bond above the floor was refused as stake");
+        }
         let account = self.get_or_create(address);
         account.balance -= amount;
         self.dirty_accounts.insert(*address);
@@ -2229,9 +2241,57 @@ impl AccountState {
             );
         }
         // One unbonding window for every role: the registry parameter.
-        self.registry
+        let release_epoch = self
+            .registry
             .begin_unbonding(*address, roles::AI_OPERATOR, self.epoch_index)
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        // The authority ends with the duty. A row left behind answered for
+        // the deepest tier the layer can serve long after the bond was paid
+        // out, and a second bond was counted on top of it.
+        self.ai_registry.unseat_operator(address);
+        Ok(release_epoch)
+    }
+
+    /// Burns the whole RoleId(8) bond of an operator that signed two answers
+    /// to one request, and with it the authority and every open answer the
+    /// bond stood behind. Returns the penalty.
+    ///
+    /// The fault is application evidence, so an independent validator stake
+    /// of the same address is not touched.
+    ///
+    /// # Errors
+    ///
+    /// No recorded conflict inside its window, or no bond left to burn. A
+    /// refusal changes nothing.
+    pub(crate) fn slash_ai_equivocator(
+        &mut self,
+        request_id: &crate::ai::types::AiRequestId,
+        operator: &Address,
+        at_block: u64,
+    ) -> Result<u64, String> {
+        if !self
+            .registry
+            .get(operator, roles::AI_OPERATOR)
+            .is_some_and(|registration| {
+                registration.is_slashable()
+                    && !matches!(
+                        registration.status,
+                        crate::registry::MemberStatus::SlashedUnbonding { .. }
+                    )
+            })
+        {
+            return Err("the operator has no bond left to burn".to_string());
+        }
+        self.ai_registry
+            .slash_equivocator(request_id, operator, at_block)?;
+        self.slash_role_destroying(
+            *operator,
+            roles::AI_OPERATOR,
+            crate::registry::permissionless::SlashingCondition::MaliciousBehaviour,
+            crate::core::chain_config::FIXED_POINT_SCALE,
+        )
+        .map(|outcome| outcome.penalty)
+        .map_err(|error| error.to_string())
     }
 
     /// Withdraw the complete matured RoleId(8) bond and charge the transaction
@@ -3376,12 +3436,10 @@ impl AccountState {
                         tx.amount, required
                     ));
                 }
-                if tx.to != Address::zero() || !tx.data.is_empty() {
-                    return Err(
-                        "AI inference layer operator bond requires zero recipient and empty data"
-                            .into(),
-                    );
+                if tx.to != Address::zero() {
+                    return Err("AI inference layer operator bond requires a zero recipient".into());
                 }
+                crate::ai_inference::effort::EffortTier::from_bond_data(&tx.data)?;
                 if self.registry.get(&tx.from, roles::AI_OPERATOR).is_some() {
                     return Err("AI inference layer operator is already registered".into());
                 }

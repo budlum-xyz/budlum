@@ -32,17 +32,20 @@
 //!    answer.
 //!
 //!    The declaration lives in `AiRegistry::verifier_effort_ceilings`
-//!    (`declare_effort_ceiling`), and an operator that never declares defaults
-//!    to `DEFAULT_OPERATOR_CEILING` - baseline `1.0x` - so a machine that has
-//!    said nothing is never treated as eligible for a deeper request.
+//!    (`declare_effort_ceiling`). An operator makes it with its bond: the data
+//!    of `AiOperatorBond` is empty or holds the ceiling as two little-endian
+//!    bytes of tenths ([`EffortTier::from_bond_data`]). An operator that never
+//!    declares defaults to `DEFAULT_OPERATOR_CEILING` - baseline `1.0x` - so a
+//!    machine that has said nothing is never treated as eligible for a deeper
+//!    request.
 //!    `AiRegistry::submit_request` calls `unservable_reason(request.effort)`,
 //!    which applies [`tier_is_servable`] over the *authorized* operators'
 //!    ceilings and refuses a request above every one of them.
 //!
 //!    Two bounds keep the gate sound rather than decorative. Only an operator
-//!    that is authorized (staked past the threshold, and whitelisted when
-//!    whitelist mode is on) may declare, so a zero-stake address cannot pollute
-//!    the ceiling set. And when there is no authorized operator at all the
+//!    staked past the threshold may declare, and only authorized operators are
+//!    counted, so a zero-stake address cannot pollute the ceiling set; the
+//!    ceiling leaves with the bond. And when there is no authorized operator at all the
 //!    request is *not* refused: operators may join after a request arrives, so
 //!    that case is a liveness problem, not an admission one, and what rule 2
 //!    guards is only the case where operators exist and none of them can reach
@@ -124,6 +127,26 @@ impl EffortTier {
             ));
         }
         Ok(Self(tenths))
+    }
+
+    /// The ceiling an operator declares in the data of its bond: `None` for
+    /// empty data, which leaves the operator at the baseline, or two
+    /// little-endian bytes of tenths.
+    ///
+    /// # Errors
+    ///
+    /// Data of any other length, or a value outside the tier ladder.
+    pub fn from_bond_data(data: &[u8]) -> Result<Option<Self>, String> {
+        if data.is_empty() {
+            return Ok(None);
+        }
+        let bytes: [u8; 2] = data.try_into().map_err(|_| {
+            format!(
+                "an operator bond carries no data or a two-byte effort ceiling, got {} bytes",
+                data.len()
+            )
+        })?;
+        Self::from_tenths(u16::from_le_bytes(bytes)).map(Some)
     }
 
     /// The raw tenths value, for hashing and storage.

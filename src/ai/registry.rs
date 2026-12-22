@@ -17,9 +17,12 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Dispute window in blocks.
-/// Equivocation events older than this cannot be slashed.
-/// Prevents stale disputes and provides finality to verifiers.
-/// Default: 10080 blocks ≈ 7 days at 1 block/minute.
+/// How long an operator stays answerable for a result, in blocks: about 17
+/// hours at six-second slots.
+///
+/// Anybody may bring a recorded conflict forward with `AiDisputeSlash` until
+/// the window closes. What nobody brought forward by then is settled against
+/// the bond by the block that closes it (`closing_equivocations`).
 pub const DISPUTE_WINDOW_BLOCKS: u64 = 10_080;
 
 /// Furthest ahead a request deadline or a payment expiry may sit, in blocks
@@ -1052,14 +1055,14 @@ impl AiRegistry {
     }
 
     /// Cancel a pending inference request.
-    /// Only the original requester can cancel, at any point before the
-    /// request is finalised. A cancelled request cannot receive further
-    /// results and its `max_fee` is refunded exactly once, here; `reclaim_fee`
-    /// refuses a cancelled request afterwards. Cancellation is irreversible.
+    /// Only the original requester can cancel, and only while no operator has
+    /// answered. A cancelled request cannot receive results and its `max_fee`
+    /// is refunded exactly once, here; `reclaim_fee` refuses a cancelled
+    /// request afterwards. Cancellation is irreversible.
     ///
     /// Returns `(requester, max_fee)` on success for the executor to process refund.
     /// Errors if: request not found, not the requester, already finalized,
-    /// already reclaimed, or already cancelled.
+    /// already reclaimed, already cancelled, or already answered.
     ///
     /// # Errors
     ///
@@ -1104,10 +1107,26 @@ impl AiRegistry {
             return Err(format!("Request {} already cancelled", request_id.to_hex()));
         }
 
+        // An answer is public the moment it is on chain: `output_ref` travels
+        // in the result itself. A requester that could still cancel would
+        // read the first answer, take the whole fee back and leave the
+        // operator that did the work with nothing. From the first answer on,
+        // the request ends in agreement or at its deadline, and the deadline
+        // returns the fee.
+        if self
+            .results
+            .get(request_id)
+            .is_some_and(|entries| !entries.is_empty())
+        {
+            return Err(format!(
+                "Request {} already has an answer - it ends in agreement or at its deadline",
+                request_id.to_hex()
+            ));
+        }
+
         // No deadline check: cancellation is for a requester who no longer
-        // wants to wait while verifiers may still be working, so it is allowed
-        // at any point before finalisation. Results submitted after this point
-        // are rejected by `submit_result`.
+        // wants to wait, so it is allowed for as long as nobody has answered.
+        // Results submitted after this point are rejected by `submit_result`.
         let requester = request.requester;
         let max_fee = request.max_fee;
 
@@ -1245,17 +1264,69 @@ impl AiRegistry {
                 ));
             }
         }
+        // The bond that stood behind every answer of this operator is gone,
+        // so none of them may count toward an agreement that is still open.
+        // The event alone kept its answer to this request out of the quorum;
+        // removing the event without the answer let the slashed operator vote
+        // again and share the fee.
+        let answered: Vec<AiRequestId> = self
+            .results
+            .iter()
+            .filter(|(_, entries)| entries.iter().any(|entry| entry.verifier == *verifier))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &answered {
+            self.discard_open_answer(id, verifier);
+        }
         self.equivocation_events.remove(&key);
 
         // Slash verifier stake if present.
         // Return the staked amount that was seized.
-        let seized_stake = self.verifier_stakes.remove(verifier).unwrap_or(0);
-        // The ceiling and any explicit whitelist seat are revoked alongside the
-        // slashed stake so an equivocating verifier loses privileged status.
-        self.verifier_effort_ceilings.remove(verifier);
+        let seized_stake = self.verifier_stakes.get(verifier).copied().unwrap_or(0);
+        self.unseat_operator(verifier);
+        // An explicit whitelist seat is revoked alongside the slashed stake,
+        // so an equivocating verifier loses privileged status.
         self.verifier_whitelist.remove(verifier);
 
         Ok((*verifier, seized_stake))
+    }
+
+    /// Drops what `verifier` answered on `request_id`, with the proof beside
+    /// it, unless an outcome already stands on the request.
+    fn discard_open_answer(&mut self, request_id: &AiRequestId, verifier: &Address) {
+        if self.outcomes.contains_key(request_id) {
+            return;
+        }
+        if let Some(entries) = self.results.get_mut(request_id) {
+            entries.retain(|entry| entry.verifier != *verifier);
+            if entries.is_empty() {
+                self.results.remove(request_id);
+            }
+        }
+        let key = (*request_id, verifier.0);
+        self.execution_proofs.remove(&key);
+        self.fully_verified_proofs.remove(&key);
+    }
+
+    /// The operator's authority in this layer ends: its stake and the ceiling
+    /// it declared with it. Called when the bond starts to leave and when it
+    /// is slashed, so no row outlives the bond it speaks for. A row that did
+    /// kept answering for the deepest tier the layer can serve.
+    pub(crate) fn unseat_operator(&mut self, operator: &Address) {
+        self.verifier_stakes.remove(operator);
+        self.verifier_effort_ceilings.remove(operator);
+    }
+
+    /// Recorded conflicts whose window closes at `current_block`: the last
+    /// block at which they can still be settled against the bond.
+    pub(crate) fn closing_equivocations(&self, current_block: u64) -> Vec<(AiRequestId, Address)> {
+        self.equivocation_events
+            .iter()
+            .filter(|(_, detected_block)| {
+                current_block == detected_block.saturating_add(DISPUTE_WINDOW_BLOCKS)
+            })
+            .map(|((request_id, verifier), _)| (*request_id, Address(*verifier)))
+            .collect()
     }
 
     // ===================== Verifier Stake =====================
@@ -1282,11 +1353,14 @@ impl AiRegistry {
     /// Declares an operator's effort ceiling.
     ///
     /// The ceiling is the deepest tier the operator's machine can actually
-    /// serve. This is the declaration point rule 2 in `effort.rs` needs.
+    /// serve. This is the declaration point rule 2 in `effort.rs` needs, and
+    /// `AiOperatorBond` carries the declaration.
     ///
-    /// Only an authorized operator, one that meets the stake threshold, may
-    /// declare: otherwise an address with no stake could write a ceiling and
-    /// pollute what `unservable_reason` reports.
+    /// Only an operator that meets the stake threshold may declare: otherwise
+    /// an address with no stake could write a ceiling. The whitelist is not
+    /// asked here, because `authorized_ceilings` counts only operators that
+    /// are authorized when it is read, and an operator may be listed after it
+    /// bonded.
     ///
     /// # Errors
     ///
@@ -1296,7 +1370,7 @@ impl AiRegistry {
         verifier: &Address,
         ceiling: EffortTier,
     ) -> Result<(), String> {
-        if !self.is_verifier_authorized(verifier) {
+        if self.verifier_stake(verifier) < MIN_VERIFIER_STAKE {
             return Err(format!(
                 "Verifier {} is not authorized to declare an effort ceiling",
                 verifier.to_hex()
@@ -1428,6 +1502,9 @@ impl AiRegistry {
 
     /// Expire old equivocation events past dispute window.
     /// Called during pruning to clean up stale events.
+    ///
+    /// The answer goes with the event: the event is what keeps it out of the
+    /// quorum, and a request may stay open longer than the window.
     pub fn expire_dispute_window(&mut self, current_block: u64) -> usize {
         let expired: Vec<_> = self
             .equivocation_events
@@ -1438,8 +1515,9 @@ impl AiRegistry {
             .map(|(k, _)| *k)
             .collect();
         let count = expired.len();
-        for key in expired {
-            self.equivocation_events.remove(&key);
+        for (request_id, verifier) in expired {
+            self.discard_open_answer(&request_id, &Address(verifier));
+            self.equivocation_events.remove(&(request_id, verifier));
         }
         count
     }

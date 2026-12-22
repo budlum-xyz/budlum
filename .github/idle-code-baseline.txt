@@ -225,7 +225,6 @@ src/ai/registry.rs	const	EQUIVOCATION_ERROR_PREFIX
 src/ai/registry.rs	const	MAX_CALLBACK_EVENTS_PER_ADDRESS
 src/ai/registry.rs	fn	clear_whitelist
 src/ai/registry.rs	fn	consume_callback_events
-src/ai/registry.rs	fn	declare_effort_ceiling
 src/ai/registry.rs	fn	effort_ceiling
 src/ai/registry.rs	fn	equivocation_count_for_verifier
 src/ai/registry.rs	fn	get_or_create_reputation

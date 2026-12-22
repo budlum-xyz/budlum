@@ -6148,7 +6148,9 @@ impl Blockchain {
                 if tx.amount < self.state.required_ai_bond(tx.chain_id) {
                     reasons.push("ai_operator_bond_below_network_floor".to_string());
                 }
-                if tx.to != Address::zero() || !tx.data.is_empty() {
+                if tx.to != Address::zero()
+                    || crate::ai_inference::effort::EffortTier::from_bond_data(&tx.data).is_err()
+                {
                     reasons.push("invalid_ai_operator_bond_shape".to_string());
                 }
                 if self
@@ -7135,6 +7137,20 @@ impl Blockchain {
                     max_fee,
                     "AI prune refund would overflow the balance; fee left uncredited"
                 );
+            }
+        }
+        // Evidence nobody brought forward. The conflict is two statements the
+        // operator signed, both already on chain, so the end of the window
+        // settles it against the bond. Dropping it there let an operator
+        // contradict itself for free whenever no third party paid to say so.
+        for (request_id, operator) in state.ai_registry.closing_equivocations(block_height) {
+            match state.slash_ai_equivocator(&request_id, &operator, block_height) {
+                Ok(penalty) => tracing::warn!(
+                    %operator,
+                    penalty,
+                    "an unreported AI equivocation burned its bond as the dispute window closed"
+                ),
+                Err(reason) => tracing::debug!(%operator, reason, "closing AI equivocation left"),
             }
         }
         let expired = state.ai_registry.expire_dispute_window(block_height);
