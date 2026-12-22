@@ -31,7 +31,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use bud_vm::{poseidon4_hash, Vm};
+use bud_vm::Vm;
 use serde::{Deserialize, Serialize};
 
 use super::backend::{AggBackend, AggError};
@@ -67,19 +67,16 @@ const MAX_VERIFIED_PROG_DIGESTS: usize = 16_384;
 /// Bitmask asserting canonical 32-bit unsigned limbs inside `BudVM`.
 const U32_MASK: u64 = 0xFFFF_FFFF;
 
-/// Derives three domain-separated Goldilocks constants `(seed_a, seed_b, squeeze_tag)`
-/// from a canonical `BDLM_*` byte tag.
+/// Derives the domain-separating Goldilocks constant of a canonical `BDLM_*`
+/// byte tag.
 #[must_use]
-fn tag_seeds(tag: &[u8]) -> (u64, u64, u64) {
+fn tag_seed(tag: &[u8]) -> u64 {
     let digest = h(&[tag]);
-    let word = |start: usize| -> u64 {
-        let mut bytes = [0u8; 8];
-        if let Some(slice) = digest.get(start..start + 8) {
-            bytes.copy_from_slice(slice);
-        }
-        u64::from_le_bytes(bytes) % GOLDILOCKS_MODULUS
-    };
-    (word(0), word(8), word(16))
+    let mut bytes = [0u8; 8];
+    if let Some(slice) = digest.get(0..8) {
+        bytes.copy_from_slice(slice);
+    }
+    u64::from_le_bytes(bytes) % GOLDILOCKS_MODULUS
 }
 
 #[must_use]
@@ -107,29 +104,15 @@ fn digest_limbs(digest: &Hash32) -> [u64; DIGEST_LIMBS] {
     out
 }
 
-/// Evaluates the dual-lane (128-bit capacity) Poseidon sponge over canonical
-/// 32-bit limbs and squeezes an 8-limb (256-bit) digest, matching the exact
-/// instruction sequence emitted inside [`compile_domain_transition`].
+/// The 256-bit digest of `limbs` under `tag`: the machine's wide hash
+/// ([`bud_vm::hash4`]), its four lanes written as little-endian bytes. It is
+/// what the guest computes with [`Asm::hash_begin`], one absorb per pair of
+/// limbs and [`Asm::hash_squeeze_limbs`], so every link of it carries four
+/// field elements. The construction this replaced ran two independent 64-bit
+/// chains.
 #[must_use]
 fn poseidon_sponge_256(tag: &[u8], limbs: &[u64]) -> Hash32 {
-    let (seed_a, seed_b, squeeze_base) = tag_seeds(tag);
-    let mut acc_a = seed_a;
-    for &limb in limbs {
-        acc_a = poseidon4_hash(acc_a, limb);
-    }
-    let mut acc_b = seed_b;
-    for &limb in limbs.iter().rev() {
-        acc_b = poseidon4_hash(acc_b, limb);
-    }
-    let mut out = [0u8; 32];
-    for (idx, chunk) in (0u64..).zip(out.as_chunks_mut::<4>().0) {
-        let domain_idx = squeeze_base.wrapping_add(idx) % GOLDILOCKS_MODULUS;
-        let inner = poseidon4_hash(acc_a, domain_idx);
-        let word = poseidon4_hash(inner, acc_b);
-        let limb = (word & U32_MASK) as u32;
-        chunk.copy_from_slice(&limb.to_le_bytes());
-    }
-    out
+    bud_vm::chain_lanes_to_bytes(bud_vm::hash4(tag_seed(tag), limbs))
 }
 
 /// Derives the deterministic post-state root enforced inside the reference
@@ -230,22 +213,21 @@ fn emit_load_source(a: &mut Asm, dst: super::programs::asm::Reg, src: LimbSource
     }
 }
 
-/// Emits the dual-lane Poseidon sponge over `sources`, placing `(acc_a, acc_b)`
-/// in `(R[10], R[11])` and initializing `R[12] = U32_MASK`.
-fn emit_dual_poseidon(a: &mut Asm, tag: &[u8], sources: &[LimbSource]) -> u64 {
-    let (seed_a, seed_b, squeeze_base) = tag_seeds(tag);
-    a.li(R[10], seed_a);
-    for &src in sources {
-        emit_load_source(a, R[1], src);
-        a.poseidon(R[10], R[10], R[1]);
+/// Emits the absorb phase of the wide hash over `sources` under `tag`. The
+/// digest is then read with [`Asm::hash_squeeze_limbs`]. `R[1]` and `R[2]`
+/// are clobbered.
+fn emit_wide_hash(a: &mut Asm, tag: &[u8], sources: &[LimbSource]) {
+    a.hash_begin(tag_seed(tag), sources.len() as u64, R[1], R[2]);
+    for pair in sources.chunks(2) {
+        if let Some(first) = pair.first() {
+            emit_load_source(a, R[1], *first);
+        }
+        match pair.get(1) {
+            Some(second) => emit_load_source(a, R[2], *second),
+            None => a.li(R[2], 0),
+        }
+        a.hash_absorb(R[1], R[2]);
     }
-    a.li(R[11], seed_b);
-    for &src in sources.iter().rev() {
-        emit_load_source(a, R[1], src);
-        a.poseidon(R[11], R[11], R[1]);
-    }
-    a.li(R[12], U32_MASK);
-    squeeze_base
 }
 
 fn push_cell_range(out: &mut Vec<LimbSource>, first: u64, count: usize) {
@@ -371,32 +353,22 @@ pub fn compile_domain_transition(
     push_cell_range(&mut step_sources, cells.new_height, 2);
     push_cell_range(&mut step_sources, cells.prev_root, DIGEST_LIMBS);
     push_cell_range(&mut step_sources, cells.batch_digest, DIGEST_LIMBS);
-    let step_squeeze = emit_dual_poseidon(&mut a, TAG_DOMAIN_TRANSITION_STEP, &step_sources);
-    for idx in 0..DIGEST_LIMBS as u64 {
-        let domain_idx = step_squeeze.wrapping_add(idx) % GOLDILOCKS_MODULUS;
-        a.li(R[1], domain_idx);
-        a.poseidon(R[2], R[10], R[1]);
-        a.poseidon(R[2], R[2], R[11]);
-        a.and(R[2], R[2], R[12]);
-        a.load_abs(R[3], cells.state_root + idx);
-        a.eq(R[4], R[2], R[3]);
+    emit_wide_hash(&mut a, TAG_DOMAIN_TRANSITION_STEP, &step_sources);
+    a.hash_squeeze_limbs(R[10], R[2], R[12], R[11], |a, idx, limb| {
+        a.load_abs(R[3], cells.state_root + u64::from(idx));
+        a.eq(R[4], limb, R[3]);
         a.assert(R[4]);
-    }
+    });
 
     // 4. Recompute `input_hash` in-circuit and publish directly to SWrite[0..8].
     a.region("publish_input_hash");
     let mut in_sources = Vec::from(header_consts);
     push_cell_range(&mut in_sources, cells.prev_height, 2);
     push_cell_range(&mut in_sources, cells.prev_root, DIGEST_LIMBS);
-    let in_squeeze = emit_dual_poseidon(&mut a, TAG_DOMAIN_TRANSITION_IN, &in_sources);
-    for slot in 0..DIGEST_LIMBS_U32 {
-        let domain_idx = in_squeeze.wrapping_add(u64::from(slot)) % GOLDILOCKS_MODULUS;
-        a.li(R[1], domain_idx);
-        a.poseidon(R[2], R[10], R[1]);
-        a.poseidon(R[2], R[2], R[11]);
-        a.and(R[2], R[2], R[12]);
-        a.swrite(slot, R[2]);
-    }
+    emit_wide_hash(&mut a, TAG_DOMAIN_TRANSITION_IN, &in_sources);
+    a.hash_squeeze_limbs(R[10], R[2], R[12], R[11], |a, slot, limb| {
+        a.swrite(slot, limb);
+    });
 
     // 5. Recompute `output_hash` over every commitment header field in-circuit
     //    and publish directly to SWrite[8..16].
@@ -409,15 +381,10 @@ pub fn compile_domain_transition(
     push_cell_range(&mut out_sources, cells.tx_root, DIGEST_LIMBS);
     push_cell_range(&mut out_sources, cells.event_root, DIGEST_LIMBS);
     push_cell_range(&mut out_sources, cells.timestamp_ms, TIMESTAMP_LIMBS);
-    let out_squeeze = emit_dual_poseidon(&mut a, TAG_DOMAIN_TRANSITION_OUT, &out_sources);
-    for offset in 0..DIGEST_LIMBS_U32 {
-        let domain_idx = out_squeeze.wrapping_add(u64::from(offset)) % GOLDILOCKS_MODULUS;
-        a.li(R[1], domain_idx);
-        a.poseidon(R[2], R[10], R[1]);
-        a.poseidon(R[2], R[2], R[11]);
-        a.and(R[2], R[2], R[12]);
-        a.swrite(DIGEST_LIMBS_U32 + offset, R[2]);
-    }
+    emit_wide_hash(&mut a, TAG_DOMAIN_TRANSITION_OUT, &out_sources);
+    a.hash_squeeze_limbs(R[10], R[2], R[12], R[11], |a, offset, limb| {
+        a.swrite(DIGEST_LIMBS_U32 + offset, limb);
+    });
     a.halt();
 
     let program = a.finish()?;
