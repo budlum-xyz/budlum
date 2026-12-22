@@ -168,5 +168,6 @@
       "pending_secs": 86400
     },
     "epoch_secs": 600
-  }
+  },
+  "canary_bounty_atoms": 1000000000
 }

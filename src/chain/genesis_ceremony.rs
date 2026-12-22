@@ -163,9 +163,16 @@ pub fn supply_audit(genesis: &GenesisConfig) -> Result<SupplyAudit, String> {
     let total = match params {
         Some(p) => {
             let ecosystem = u128::from(p.ecosystem);
-            if validator_stake.saturating_add(validation_pool) > ecosystem {
+            // The canary escrow is drawn from the same category.
+            let canary_escrow = u128::from(genesis.canary_bounty_atoms)
+                .saturating_mul(crate::security::quantum_canary::CanaryId::ALL.len() as u128);
+            if validator_stake
+                .saturating_add(validation_pool)
+                .saturating_add(canary_escrow)
+                > ecosystem
+            {
                 return Err(format!(
-                    "genesis stakes {validator_stake} and pool {validation_pool} exceed the ecosystem category {ecosystem}"
+                    "genesis stakes {validator_stake}, pool {validation_pool} and canary escrow {canary_escrow} exceed the ecosystem category {ecosystem}"
                 ));
             }
             categories.saturating_add(extra_allocations)

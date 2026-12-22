@@ -576,6 +576,16 @@ pub fn check_block_with_backend_and_airs<B: AggBackend>(
             }
         }
     }
+    // The quantum alarm closes the stamp: a broken proof system or lattice
+    // leg, or the alarm at Restrict, counts the layer as off from the block
+    // after the alarm (signature directive, sections 9 and 14).
+    if effective_params.mode == AggMode::On
+        && accounts.is_some_and(|state| {
+            crate::security::alarm_effects::stamp_closed(state.settlement.quantum.alarm())
+        })
+    {
+        effective_params.mode = AggMode::Off;
+    }
     if effective_params.mode == AggMode::On && backend.requires_bonded_aggregators() {
         if let Some(frame) = block.claim_frame.as_ref() {
             let state = accounts.ok_or_else(|| {

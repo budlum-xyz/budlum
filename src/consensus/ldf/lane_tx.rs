@@ -553,9 +553,7 @@ pub fn apply(
             Ok(())
         }
         LaneTx::HeirSync(sync) => {
-            let heir_root = super::heir::heir_for_chain(ctx.chain_id)
-                .and_then(|heir| heir.heir_order.first().copied())
-                .and_then(|domain| state.external_roots.get(&domain).copied());
+            let heir_root = eligible_heir_root(state, ctx.chain_id);
             let settlement = &mut state.settlement;
             settlement
                 .ldf
@@ -1135,6 +1133,18 @@ pub fn execute_matured_slashes(state: &mut AccountState, epoch: u64) {
     if destroyed > 0 {
         state.record_destroyed(destroyed);
     }
+}
+
+/// The anchored root of the chain's first heir, when the heir is eligible.
+/// An heir whose domain the quantum alarm froze (a classical finality the
+/// curve canaries broke, frozen at Isolate) is no longer eligible: its root
+/// proves nothing, and no succession reads it.
+#[must_use]
+pub fn eligible_heir_root(state: &AccountState, chain_id: u64) -> Option<[u8; 32]> {
+    super::heir::heir_for_chain(chain_id)
+        .and_then(|heir| heir.heir_order.first().copied())
+        .filter(|domain| !state.settlement.domain_frozen(*domain))
+        .and_then(|domain| state.external_roots.get(&domain).copied())
 }
 
 #[cfg(test)]

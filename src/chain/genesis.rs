@@ -557,7 +557,19 @@ pub struct GenesisConfig {
     /// testnet and mainnet, no later than 2031-01-01 and 2036-01-01.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol_cutoffs: Option<crate::consensus::ldf::heir::ProtocolCutoffs>,
+
+    /// The bounty of the first credited claim on each quantum canary, in
+    /// atoms. The genesis moves `bounty × canaries` out of the ecosystem
+    /// share into the keyless canary escrow; a claim is paid from there and
+    /// nothing is minted. A mainnet genesis refuses zero (signature
+    /// directive, section 14): a break nobody is paid to reveal is a break
+    /// that is sold instead.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub canary_bounty_atoms: u64,
 }
+
+/// The mainnet bounty of one quantum canary: 1,000 BUD.
+pub const MAINNET_CANARY_BOUNTY_ATOMS: u64 = 1_000 * crate::tokenomics::BUD_UNIT;
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
 const fn is_zero_u64(value: &u64) -> bool {
@@ -600,6 +612,7 @@ impl Default for GenesisConfig {
             heir: None,
             protocol_cutoffs: None,
             work_lane: Vec::new(),
+            canary_bounty_atoms: 0,
         }
     }
 }
@@ -752,7 +765,8 @@ impl GenesisConfig {
         let stake = u128::from(self.genesis_stake_total());
         let total = match &self.bud_tokenomics {
             Some(params) => {
-                let pool = u128::from(self.genesis_reward_pool());
+                let pool = u128::from(self.genesis_reward_pool())
+                    + u128::from(self.genesis_canary_escrow());
                 if stake + pool > u128::from(params.ecosystem) {
                     return Err(format!(
                         "Genesis validator stake {stake} and reward pool {pool} exceed the ecosystem share {} they are drawn from",
@@ -928,6 +942,16 @@ impl GenesisConfig {
     ///
     /// Returns an error if the operation fails.
     pub fn validate_consensus_ceremony(&self, network: Network) -> Result<(), String> {
+        if network == Network::Mainnet && self.canary_bounty_atoms == 0 {
+            return Err(
+                "mainnet genesis sets no quantum canary bounty; a zero bounty is refused".into(),
+            );
+        }
+        if self.canary_bounty_atoms > 0 && self.bud_tokenomics.is_none() {
+            return Err(
+                "a canary bounty is drawn from the ecosystem share; this genesis has none".into(),
+            );
+        }
         self.validate_aggregation()?;
         self.bud_params()
             .validate()
@@ -1700,6 +1724,22 @@ impl GenesisConfig {
                             pool,
                         );
                     }
+                    // The canary escrow also comes out of the ecosystem
+                    // share; a credited claim is paid from it.
+                    let escrow = self.genesis_canary_escrow();
+                    if escrow > 0 {
+                        let ecosystem = state.get_or_create(&addrs.ecosystem);
+                        ecosystem.balance = ecosystem.balance.saturating_sub(escrow);
+                        state.mark_dirty(&addrs.ecosystem);
+                        state.add_balance(
+                            &crate::security::quantum_canary::canary_escrow_address(),
+                            escrow,
+                        );
+                        state
+                            .settlement
+                            .quantum
+                            .set_bounty_atoms(self.canary_bounty_atoms);
+                    }
                     state.burn_reserve_address = Some(addrs.burn_reserve);
                     state.team_vesting = Some((addrs.team, params.team_vesting(0)));
                 }
@@ -1775,6 +1815,13 @@ impl GenesisConfig {
 
     /// The validation reward pool the profile funds at genesis; 0 without one
     /// or with an invalid schedule.
+    /// The balance the genesis moves into the canary escrow: one bounty per
+    /// canary of the set.
+    fn genesis_canary_escrow(&self) -> u64 {
+        let canaries = crate::security::quantum_canary::CanaryId::ALL.len() as u64;
+        self.canary_bounty_atoms.saturating_mul(canaries)
+    }
+
     fn genesis_reward_pool(&self) -> u64 {
         if !self.reward_pool_enabled() {
             return 0;
@@ -1971,6 +2018,7 @@ fn mainnet_genesis_with(tokenomics: crate::tokenomics::TokenomicsParams) -> Gene
             0,
             crate::consensus::ldf::params::LdfParams::mainnet().slot_secs,
         )),
+        canary_bounty_atoms: MAINNET_CANARY_BOUNTY_ATOMS,
     }
 }
 
@@ -2014,6 +2062,7 @@ pub fn testnet_genesis() -> GenesisConfig {
             1_735_689_600_000,
             crate::consensus::ldf::params::LdfParams::testnet().slot_secs,
         )),
+        canary_bounty_atoms: 0,
     }
 }
 
@@ -2063,6 +2112,7 @@ pub fn devnet_genesis() -> GenesisConfig {
         uel_storage_deposit_attos_per_byte: 0,
         heir: None,
         protocol_cutoffs: None,
+        canary_bounty_atoms: 0,
         work_lane: Vec::new(),
     }
 }
@@ -2208,6 +2258,43 @@ mod tests {
             .validate_launch_domains(Network::Testnet)
             .expect_err("a test lane key")
             .contains("test lane key"));
+    }
+
+    /// A mainnet genesis refuses a zero canary bounty; the bounty it names
+    /// moves out of the ecosystem share into the canary escrow, so the
+    /// genesis still holds exactly the fixed supply.
+    #[test]
+    fn mainnet_genesis_rejects_zero_bounty() {
+        let mut zero = mainnet_genesis();
+        zero.canary_bounty_atoms = 0;
+        let error = zero
+            .validate_consensus_ceremony(Network::Mainnet)
+            .expect_err("a zero bounty is refused on mainnet");
+        assert!(error.contains("zero bounty"), "{error}");
+
+        let mut funded = mainnet_genesis();
+        assert_eq!(funded.canary_bounty_atoms, MAINNET_CANARY_BOUNTY_ATOMS);
+        if let Err(error) = funded.validate_consensus_ceremony(Network::Mainnet) {
+            assert!(!error.contains("bounty"), "{error}");
+        }
+        funded.tokenomics_addresses = Some(ceremony_tokenomics_addresses());
+        assert!(funded.validate_total_issuance().is_ok());
+        let state = funded.build_state();
+        let escrow = crate::security::quantum_canary::canary_escrow_address();
+        let canaries = crate::security::quantum_canary::CanaryId::ALL.len() as u64;
+        assert_eq!(
+            state.get_balance(&escrow),
+            MAINNET_CANARY_BOUNTY_ATOMS * canaries
+        );
+        assert_eq!(
+            state.settlement.quantum.bounty_atoms(),
+            MAINNET_CANARY_BOUNTY_ATOMS
+        );
+
+        // A devnet genesis keeps no bounty and no escrow.
+        let devnet = devnet_genesis();
+        assert_eq!(devnet.canary_bounty_atoms, 0);
+        assert_eq!(devnet.build_state().get_balance(&escrow), 0);
     }
 
     #[test]

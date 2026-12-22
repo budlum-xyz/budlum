@@ -555,6 +555,7 @@ async fn async_main() {
             work_lane: network_defaults.work_lane,
             heir: network_defaults.heir,
             protocol_cutoffs: network_defaults.protocol_cutoffs,
+            canary_bounty_atoms: network_defaults.canary_bounty_atoms,
         };
 
         let data = match serde_json::to_string_pretty(&genesis_config) {

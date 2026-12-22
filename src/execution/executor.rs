@@ -872,6 +872,15 @@ impl Executor {
                 registration
                     .validate(tx.from, tx.chain_id)
                     .map_err(|error| BudlumError::validation("invalid_consensus_keys", error))?;
+                if !crate::security::alarm_effects::registration_open(
+                    state.settlement.quantum.alarm(),
+                    crate::crypto::scheme::SchemeId::BLS12381_MINSIG,
+                ) {
+                    return Err(BudlumError::validation(
+                        "consensus_key_registration_alarm",
+                        "the quantum alarm takes no new classical consensus key",
+                    ));
+                }
                 state
                     .check_lane_a_key_free(&tx.from, &registration.lane_key)
                     .map_err(|error| BudlumError::validation("lane_key_in_use", error))?;
@@ -5421,8 +5430,9 @@ impl Executor {
             }
             TransactionType::CanaryReveal { canary, proof } => {
                 // /: step two. A valid proof applies the alarm
-                // effect to the book in this block. The bounty is
-                // zero (`QUANTUM_CANARY_BOUNTY_ATOMS`); nothing is minted.
+                // effect to the book in this block. A credited claim is
+                // paid the genesis bounty from the canary escrow, never
+                // more than the escrow holds; nothing is minted.
                 if tx.amount != 0 || tx.to != Address::zero() || !tx.data.is_empty() {
                     return Err(BudlumError::validation(
                         "canary_reveal_shape",
@@ -5453,6 +5463,18 @@ impl Executor {
                         height,
                         "QUANTUM CANARY SOLVED: a cryptographic assumption is broken, alarm raised"
                     );
+                    let escrow = crate::security::quantum_canary::canary_escrow_address();
+                    let paid = state
+                        .settlement
+                        .quantum
+                        .bounty_atoms()
+                        .min(state.get_balance(&escrow));
+                    if paid > 0 {
+                        let holder = state.get_or_create(&escrow);
+                        holder.balance -= paid;
+                        state.mark_dirty(&escrow);
+                        state.add_balance(&claim.claimer, paid);
+                    }
                 }
                 // A proof without a credited claim still raises an alarm. Its
                 // consensus effects must land in this block as well.

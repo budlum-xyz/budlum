@@ -8,18 +8,27 @@
 //! `AccountState::register_relayed_cross_domain_message` reads
 //! [`classical_intake`]. Rules are pinned by this file's tests.
 //!
-//! The levels, from the alarm of `quantum_canary`:
+//! The levels, from the alarm of `quantum_canary` (signature directive,
+//! section 14):
 //!
 //! | Level | Effect |
 //! |---|---|
-//! | Watch | a classical-class message waits seven days |
-//! | Restrict | a classical-class message is no longer taken at all |
-//! | Isolate | classical native domains freeze, classical external domains isolate, the BLS half leaves finality |
+//! | Watch | a classical-class message waits seven days; the RPC warns |
+//! | Restrict | a classical-class message is no longer taken; account sessions are suspended; the stamp (aggregation) is off; no new classical key registers |
+//! | Isolate | `ED25519` and `BLS12381_MINSIG` go `Disabled` (the classical leg is a dead leg); classical native domains freeze, classical external domains isolate (an heir resting on BLS loses its eligibility); the BLS half leaves finality |
 //!
-//! A broken signature family is separate from the level: a lattice or hash
-//! signature break takes the scheme family along the status ladder to
-//! `Disabled` in the same block, which is also what opens the recovery
-//! path of.
+//! A broken signature family is separate from the level: its canary takes
+//! the family's rows along the status ladder to `Disabled` in the same
+//! block. The dead-leg rule then skips that leg of every account policy,
+//! and the lanes move to their standby keys at the next checkpoint:
+//!
+//! | Canary | Closes | Effect |
+//! |---|---|---|
+//! | `C-LAT-87` | `ML_DSA_87` | the lattice leg dies; the stamp turns off |
+//! | `C-SLH-256S` | `SLH_DSA_SHAKE_256S` | the root dies; the recovery lock becomes usable |
+//! | `C-BUDL2` | every BUDL-2 row | lane A moves to its LMS standby; the device leg dies and `LMS_SHA256_W8_DEVICE` opens |
+//! | `C-LMS-SHA256` | `LMS_SHA256_W8`, `LMS_SHA256` | lane B moves to its BUDL-2 standby |
+//! | `C-ZK` | aggregation | the stamp turns off; the scheme registry does not change |
 
 use super::quantum_canary::{AlarmKind, AlarmLevel, QuantumAlarmState};
 use crate::core::account::AccountState;
@@ -58,7 +67,26 @@ pub fn bls_required_for_finality(alarm: &QuantumAlarmState) -> bool {
     alarm.level() < AlarmLevel::Isolate
 }
 
-/// The signature schemes a broken family takes with it.
+/// Every BUDL-2 row: what the BUDL-2 canary closes.
+pub const BUDL2_ROWS: [SchemeId; 7] = [
+    SchemeId::BUDL2_L5_W8,
+    SchemeId::BUDL2_L5_DEVICE_W8,
+    SchemeId::BUDL2_L3_DEVICE_W8,
+    SchemeId::BUDL2_L5,
+    SchemeId::BUDL2_L5_DEVICE,
+    SchemeId::BUDL2_L3,
+    SchemeId::BUDL2_TEST,
+];
+
+/// The LMS rows: what the LMS canary closes.
+pub const LMS_ROWS: [SchemeId; 3] = [
+    SchemeId::LMS_SHA256_W8,
+    SchemeId::LMS_SHA256,
+    SchemeId::LMS_SHA256_W8_DEVICE,
+];
+
+/// The signature schemes the alarm takes with it: a broken family's rows,
+/// and at Isolate the classical curves.
 #[must_use]
 pub fn dropped_schemes(alarm: &QuantumAlarmState) -> Vec<SchemeId> {
     let mut schemes = Vec::new();
@@ -68,7 +96,49 @@ pub fn dropped_schemes(alarm: &QuantumAlarmState) -> Vec<SchemeId> {
     if alarm.has(AlarmKind::HashSigBreak) {
         schemes.push(SchemeId::SLH_DSA_SHAKE_256S);
     }
+    if alarm.has(AlarmKind::Budl2Break) {
+        schemes.extend(BUDL2_ROWS);
+    }
+    if alarm.has(AlarmKind::LmsBreak) {
+        schemes.extend(LMS_ROWS);
+    }
+    if alarm.level() >= AlarmLevel::Isolate {
+        schemes.push(SchemeId::ED25519);
+        schemes.push(SchemeId::BLS12381_MINSIG);
+    }
     schemes
+}
+
+/// The one activation a canary takes: a BUDL-2 break opens the LMS device
+/// row, so devices can register a SHA-256 key, unless LMS is broken too.
+#[must_use]
+pub fn activated_schemes(alarm: &QuantumAlarmState) -> Vec<SchemeId> {
+    if alarm.has(AlarmKind::Budl2Break) && !alarm.has(AlarmKind::LmsBreak) {
+        vec![SchemeId::LMS_SHA256_W8_DEVICE]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Whether the stamp (the aggregation layer) is closed: the proof system or
+/// the lattice leg it proves is broken, or the alarm stands at Restrict or
+/// above. While closed, `AggMode` counts as `Off`.
+#[must_use]
+pub fn stamp_closed(alarm: &QuantumAlarmState) -> bool {
+    alarm.has(AlarmKind::ProofSoundness)
+        || alarm.has(AlarmKind::LatticeBreak)
+        || alarm.level() >= AlarmLevel::Restrict
+}
+
+/// Whether a new key of `scheme` may register: not for a classical curve at
+/// Restrict or above, and not for a scheme the alarm drops.
+#[must_use]
+pub fn registration_open(alarm: &QuantumAlarmState, scheme: SchemeId) -> bool {
+    let classical = scheme == SchemeId::ED25519 || scheme == SchemeId::BLS12381_MINSIG;
+    if classical && alarm.level() >= AlarmLevel::Restrict {
+        return false;
+    }
+    !dropped_schemes(alarm).contains(&scheme)
 }
 
 /// What [`apply_to_state`] changed.
@@ -76,6 +146,8 @@ pub fn dropped_schemes(alarm: &QuantumAlarmState) -> Vec<SchemeId> {
 pub struct AlarmEffectReport {
     /// Schemes moved to `Disabled`.
     pub schemes_disabled: Vec<SchemeId>,
+    /// Schemes the alarm opened.
+    pub schemes_activated: Vec<SchemeId>,
     /// Native domains frozen.
     pub domains_frozen: Vec<u32>,
     /// External domains isolated.
@@ -89,10 +161,23 @@ pub struct AlarmEffectReport {
 /// and the classical external domains isolate.
 pub fn apply_to_state(state: &mut AccountState) -> AlarmEffectReport {
     let mut report = AlarmEffectReport::default();
-    let (schemes, isolate) = {
+    let (schemes, opened, isolate) = {
         let alarm = state.settlement.quantum.alarm();
-        (dropped_schemes(alarm), alarm.level() >= AlarmLevel::Isolate)
+        (
+            dropped_schemes(alarm),
+            activated_schemes(alarm),
+            alarm.level() >= AlarmLevel::Isolate,
+        )
     };
+    for scheme in opened {
+        if state.scheme_registry.scheme_status(scheme) == Some(SchemeStatus::Reserved)
+            && state
+                .scheme_transition_from_alarm(scheme, SchemeStatus::Active)
+                .is_ok()
+        {
+            report.schemes_activated.push(scheme);
+        }
+    }
     for scheme in schemes {
         let mut moved = false;
         while let Some(status) = state.scheme_registry.scheme_status(scheme) {
@@ -189,7 +274,13 @@ mod tests {
 
     #[test]
     fn a_broken_family_drops_its_schemes_and_a_curve_does_not() {
-        assert!(dropped_schemes(&alarm_with(&[CanaryId::EccK1])).is_empty());
+        // A curve below Isolate drops nothing; at Isolate it drops the
+        // classical curves themselves.
+        assert!(dropped_schemes(&alarm_with(&[CanaryId::Ecc224])).is_empty());
+        assert_eq!(
+            dropped_schemes(&alarm_with(&[CanaryId::EccK1])),
+            vec![SchemeId::ED25519, SchemeId::BLS12381_MINSIG]
+        );
         assert_eq!(
             dropped_schemes(&alarm_with(&[CanaryId::Lat87])),
             vec![SchemeId::ML_DSA_87]
@@ -344,5 +435,131 @@ mod tests {
         assert!(state
             .scheme_registry
             .scheme_verifies(SchemeId::SLH_DSA_SHAKE_256S));
+    }
+
+    fn status(state: &AccountState, id: SchemeId) -> Option<SchemeStatus> {
+        state.scheme_registry.scheme_status(id)
+    }
+
+    /// `C-BUDL2` closes every BUDL-2 row, opens the LMS device row, leaves
+    /// the LMS rows alone and refuses a new BUDL-2 key.
+    #[test]
+    fn budl2_canary_disables_budl2_rows() {
+        let mut state = state_with_alarm(&[CanaryId::Budl2]);
+        assert_eq!(
+            status(&state, SchemeId::LMS_SHA256_W8_DEVICE),
+            Some(SchemeStatus::Reserved)
+        );
+        let report = apply_to_state(&mut state);
+        for row in BUDL2_ROWS {
+            assert!(
+                !state.scheme_registry.scheme_signs(row),
+                "{row:?} still signs"
+            );
+            assert!(!registration_open(state.settlement.quantum.alarm(), row));
+        }
+        assert!(report.schemes_disabled.contains(&SchemeId::BUDL2_L5_W8));
+        assert_eq!(
+            report.schemes_activated,
+            vec![SchemeId::LMS_SHA256_W8_DEVICE]
+        );
+        assert_eq!(
+            status(&state, SchemeId::LMS_SHA256_W8_DEVICE),
+            Some(SchemeStatus::Active)
+        );
+        assert!(state.scheme_registry.scheme_signs(SchemeId::LMS_SHA256_W8));
+        assert!(state.scheme_registry.scheme_signs(SchemeId::ML_DSA_87));
+        // The lanes read the registry at the next checkpoint: lane A's
+        // primary row is dead, so its members sign with their LMS standby.
+        assert!(!state.scheme_registry.scheme_signs(SchemeId::BUDL2_L5_W8));
+        // Idempotent.
+        assert_eq!(apply_to_state(&mut state), AlarmEffectReport::default());
+    }
+
+    /// `C-LMS-SHA256` closes the LMS rows and keeps the device row shut,
+    /// even when BUDL-2 is broken too.
+    #[test]
+    fn lms_canary_disables_lms_rows() {
+        let mut state = state_with_alarm(&[CanaryId::LmsSha256]);
+        let report = apply_to_state(&mut state);
+        assert!(!state.scheme_registry.scheme_signs(SchemeId::LMS_SHA256_W8));
+        assert!(!state.scheme_registry.scheme_signs(SchemeId::LMS_SHA256));
+        assert!(report.schemes_disabled.contains(&SchemeId::LMS_SHA256_W8));
+        assert!(report.schemes_activated.is_empty());
+        assert!(state.scheme_registry.scheme_signs(SchemeId::BUDL2_L5_W8));
+
+        let mut both = state_with_alarm(&[CanaryId::LmsSha256, CanaryId::Budl2]);
+        let report = apply_to_state(&mut both);
+        assert!(report.schemes_activated.is_empty());
+        assert!(!both
+            .scheme_registry
+            .scheme_signs(SchemeId::LMS_SHA256_W8_DEVICE));
+    }
+
+    /// `C-ZK` turns the stamp off and changes no scheme.
+    #[test]
+    fn zk_canary_turns_agg_off() {
+        assert!(!stamp_closed(&alarm_with(&[])));
+        assert!(!stamp_closed(&alarm_with(&[CanaryId::Ecc192])));
+        assert!(stamp_closed(&alarm_with(&[CanaryId::Zk])));
+        assert!(stamp_closed(&alarm_with(&[CanaryId::Lat87])));
+        let mut state = state_with_alarm(&[CanaryId::Zk]);
+        let before = state.scheme_registry.clone();
+        assert_eq!(apply_to_state(&mut state), AlarmEffectReport::default());
+        assert_eq!(state.scheme_registry, before);
+    }
+
+    /// Restrict: account sessions are suspended, the stamp is off and no new
+    /// classical key registers; schemes stay where they are.
+    #[test]
+    fn restrict_suspends_sessions_and_stamps() {
+        let state = state_with_alarm(&[CanaryId::Ecc224]);
+        let alarm = state.settlement.quantum.alarm();
+        assert_eq!(alarm.level(), AlarmLevel::Restrict);
+        assert!(state.quantum_alarm_restricts());
+        assert!(stamp_closed(alarm));
+        assert!(!registration_open(alarm, SchemeId::BLS12381_MINSIG));
+        assert!(!registration_open(alarm, SchemeId::ED25519));
+        assert!(registration_open(alarm, SchemeId::ML_DSA_87));
+        let watch = state_with_alarm(&[CanaryId::Ecc192]);
+        assert!(!watch.quantum_alarm_restricts());
+        assert!(registration_open(
+            watch.settlement.quantum.alarm(),
+            SchemeId::BLS12381_MINSIG
+        ));
+    }
+
+    /// Isolate: the classical curves go `Disabled` (the dead-leg rule skips
+    /// them), the classical native domain freezes and an heir resting on it
+    /// loses its eligibility.
+    #[test]
+    fn isolate_applies_dead_leg_and_standby() {
+        let mut state = state_with_alarm(&[CanaryId::EccK1]);
+        register_domain(&mut state, 1, true);
+        state.external_roots.insert(1, [7; 32]);
+        let chain_id = 0x00B0_A1A1;
+        let heir = crate::consensus::ldf::heir::HeirConfig {
+            heir_order: vec![1],
+            ledger_address: "0x".to_string() + &"11".repeat(20),
+            heir_chain_id: 11_155_111,
+        };
+        crate::consensus::ldf::heir::declare_heir(chain_id, &heir).expect("heir declares");
+        assert_eq!(
+            crate::consensus::ldf::lane_tx::eligible_heir_root(&state, chain_id),
+            Some([7; 32])
+        );
+
+        let report = apply_to_state(&mut state);
+        assert!(report.schemes_disabled.contains(&SchemeId::ED25519));
+        assert!(!state.scheme_registry.scheme_signs(SchemeId::ED25519));
+        assert_eq!(report.domains_frozen, vec![1]);
+        assert_eq!(
+            crate::consensus::ldf::lane_tx::eligible_heir_root(&state, chain_id),
+            None,
+            "a frozen heir domain is no longer eligible"
+        );
+        // The hash rows and the lanes they carry stay live.
+        assert!(state.scheme_registry.scheme_signs(SchemeId::BUDL2_L5_W8));
+        assert!(state.scheme_registry.scheme_signs(SchemeId::LMS_SHA256_W8));
     }
 }
