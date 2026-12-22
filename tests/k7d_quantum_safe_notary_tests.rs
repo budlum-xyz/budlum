@@ -54,7 +54,8 @@ fn lanes(n: u8) -> Lanes {
         );
         sa.push(([i; 32], s));
         let id = [0x80 | i; 32];
-        let s = LaneSigner::lms(LmsHeight::H5, [0x40 | i; 32], [i; 16]);
+        // The sixteen slots of the test key hold the deep lock's height.
+        let s = LaneSigner::lms_in_era(LmsHeight::H5, [0x40 | i; 32], [i; 16], INTERVAL * 2, None);
         must(
             b.insert(LaneMember {
                 id,

@@ -7930,7 +7930,7 @@ mod rpc_auth_tests {
         too_short.poa_authority_keys.truncate(2);
         assert!(poa_domain(4242, 4242, operator, &too_short)
             .unwrap_err()
-            .contains("at least three"));
+            .contains("3 to 16 PoA authorities, not 2"));
         let mut duplicate = record;
         duplicate.poa_authority_keys[2] = duplicate.poa_authority_keys[1].clone();
         assert!(poa_domain(4242, 4242, operator, &duplicate)
@@ -7962,7 +7962,7 @@ mod rpc_auth_tests {
         short.bft_validators.truncate(3);
         assert!(bft_domain(4243, 4243, operator, &short)
             .unwrap_err()
-            .contains("at least four"));
+            .contains("4 to 48 BFT validators, not 3"));
     }
 
     #[test]

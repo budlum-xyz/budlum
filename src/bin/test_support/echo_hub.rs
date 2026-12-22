@@ -13,7 +13,7 @@ use budlum_core::consensus::ldf::certificate::{
 };
 use budlum_core::consensus::ldf::lanes::{LaneMember, LaneSet};
 use budlum_core::consensus::ldf::params::LdfParams;
-use budlum_core::consensus::ldf::sig::{Lane, LaneSigner};
+use budlum_core::consensus::ldf::sig::{BudlRow, Lane, LaneSigner};
 use budlum_core::consensus::universal_finality::FinalityGrade;
 use budlum_core::core::account::AccountState;
 use budlum_core::core::transaction::{Transaction, TransactionType};
@@ -30,12 +30,19 @@ use serde_json::{json, Value};
 
 pub const CHAIN: u64 = 45_262;
 
+/// The slots one lane A test key signs, and half the slots of a lane B one:
+/// a checkpoint of [`CHAIN`] is two blocks.
+const KEY_CHECKPOINTS: u64 = 8;
+
+type Lanes = [LaneSet; 2];
+
 struct Inner {
     domain: u32,
     state: AccountState,
-    lanes: [LaneSet; 2],
+    lanes: Lanes,
     signers: [Vec<([u8; 32], LaneSigner)>; 2],
-    certificates: Vec<LdfCertificate>,
+    /// Every certificate with the lane sets that signed it.
+    certificates: Vec<(LdfCertificate, Lanes)>,
     /// Refusals of the settlement door.
     refused: Vec<String>,
 }
@@ -52,14 +59,36 @@ impl EchoHub {
     /// certified.
     pub fn new(domain: ConsensusDomain) -> Self {
         let id = domain.id;
-        let interval = LdfParams::for_chain(CHAIN).checkpoint_blocks;
         let mut state = AccountState::new();
         state.settlement.domains.register(domain).unwrap();
+        let hub = Self(Arc::new(Mutex::new(Inner {
+            domain: id,
+            state,
+            lanes: [LaneSet::new(Lane::A), LaneSet::new(Lane::B)],
+            signers: [Vec::new(), Vec::new()],
+            certificates: Vec::new(),
+            refused: Vec::new(),
+        })));
+        hub.finalize_checkpoint();
+        hub
+    }
+
+    /// The lanes whose keys sign from checkpoint number `first` on.
+    fn seat(first: u64) -> (Lanes, [Vec<([u8; 32], LaneSigner)>; 2]) {
+        let interval = LdfParams::for_chain(CHAIN).checkpoint_blocks;
         let mut lanes = [LaneSet::new(Lane::A), LaneSet::new(Lane::B)];
         let mut signers = [Vec::new(), Vec::new()];
         for i in 1..=3u8 {
-            let budl = LaneSigner::budl_test([i; 32], interval).unwrap();
-            let lms = LaneSigner::lms(budlum_budl::lms::LmsHeight::H5, [0x40 | i; 32], [i; 16]);
+            let budl =
+                LaneSigner::lane_a_from_chain(BudlRow::TestFast, [i; 32], interval, first, None)
+                    .unwrap();
+            let lms = LaneSigner::lms_in_era(
+                budlum_budl::lms::LmsHeight::H5,
+                [0x40 | i; 32],
+                [i; 16],
+                first * interval,
+                None,
+            );
             for (lane, signer, id) in [(0, budl, [i; 32]), (1, lms, [0x80 | i; 32])] {
                 lanes[lane]
                     .insert(LaneMember {
@@ -74,25 +103,18 @@ impl EchoHub {
                 signers[lane].push((id, signer));
             }
         }
-        let hub = Self(Arc::new(Mutex::new(Inner {
-            domain: id,
-            state,
-            lanes,
-            signers,
-            certificates: Vec::new(),
-            refused: Vec::new(),
-        })));
-        hub.finalize_checkpoint();
-        hub
+        (lanes, signers)
     }
 
-    /// Move the hub to its next checkpoint and certify it. The lane A test
-    /// keys sign 16 of them.
+    /// Move the hub to its next checkpoint and certify it.
     pub fn finalize_checkpoint(&self) {
         let hub = &mut *self.0.lock().unwrap();
         let interval = LdfParams::for_chain(CHAIN).checkpoint_blocks;
         let index = u8::try_from(hub.certificates.len() + 1).unwrap();
         let height = u64::from(index) * interval;
+        if (u64::from(index) - 1).is_multiple_of(KEY_CHECKPOINTS) {
+            (hub.lanes, hub.signers) = Self::seat(u64::from(index));
+        }
         let subject = CheckpointSubject {
             chain_id: CHAIN,
             height,
@@ -102,7 +124,7 @@ impl EchoHub {
             prev_certificate: hub
                 .certificates
                 .last()
-                .map_or([0; 32], LdfCertificate::digest),
+                .map_or([0; 32], |(last, _)| last.digest()),
             lane_set_roots: LaneSetRoots {
                 lane_a: hub.lanes[0].root(),
                 lane_b: hub.lanes[1].root(),
@@ -130,7 +152,7 @@ impl EchoHub {
         ldf.checkpoint_hashes
             .insert(height, certificate.subject.block_hash);
         hub.state.current_block_height = height + 1;
-        hub.certificates.push(certificate);
+        hub.certificates.push((certificate, hub.lanes.clone()));
     }
 
     pub fn domain(&self) -> ConsensusDomain {
@@ -164,6 +186,13 @@ impl EchoHub {
             .grade
     }
 
+    /// The echo domains recorded for `checkpoint`.
+    pub fn echoed_by(&self, checkpoint: u64) -> Vec<u32> {
+        let hub = self.0.lock().unwrap();
+        let counted = hub.state.settlement.ldf.counted_echo_domains(checkpoint);
+        counted.iter().map(|domain| domain.domain_id).collect()
+    }
+
     pub fn refused(&self) -> Vec<String> {
         self.0.lock().unwrap().refused.clone()
     }
@@ -192,19 +221,14 @@ impl EchoHub {
 
     fn proof(&self, height: Option<u64>) -> Result<Value, ErrorObjectOwned> {
         let hub = self.0.lock().unwrap();
-        let certificate = hub
+        let (certificate, lanes) = hub
             .certificates
             .iter()
             .rev()
-            .find(|c| height.is_none_or(|height| c.subject.height == height))
+            .find(|(c, _)| height.is_none_or(|height| c.subject.height == height))
             .ok_or_else(|| refuse("no LDF certificate at this height"))?;
-        serde_json::to_value(checkpoint_proof(
-            certificate,
-            &hub.lanes[0],
-            &hub.lanes[1],
-            None,
-        ))
-        .map_err(refuse)
+        serde_json::to_value(checkpoint_proof(certificate, &lanes[0], &lanes[1], None))
+            .map_err(refuse)
     }
 
     /// Serve the hub over HTTP.

@@ -1590,7 +1590,14 @@ mod tests {
                 assert_eq!(hub.domain().last_committed_height, 2, "{kind:?}");
                 assert!(hub.is_active());
                 assert_eq!(hub.refused(), Vec::<String>::new());
-                assert_eq!(hub.grade(interval()), FinalityGrade::DualFamily);
+                assert_eq!(hub.echoed_by(interval()), [set.domain.id]);
+                // A BFT set is a stake quorum like the hub's own lanes: its
+                // echo alone adds no family.
+                let grade = match kind {
+                    ConsensusKind::PoA => FinalityGrade::DualFamily,
+                    _ => FinalityGrade::Dual,
+                };
+                assert_eq!(hub.grade(interval()), grade);
                 server.stop().unwrap();
             }
         }
@@ -1836,15 +1843,32 @@ mod tests {
                 "--password-file",
                 text(&files.password),
             ];
-            let alone =
-                tokio::time::timeout(std::time::Duration::from_secs(4), follow(&url, &args)).await;
-            assert!(alone.is_err(), "it goes on waiting");
+            let names = || -> Vec<String> {
+                std::fs::read_dir(&work)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                    .collect()
+            };
+            let ready = || names().iter().any(|name| name.starts_with("ready-1-"));
+            // It says that it is ready, and three seconds later it still waits.
+            let waits_on = async {
+                while !ready() {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            };
+            let alone = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                tokio::select! {
+                    ended = follow(&url, &args) => Some(ended),
+                    () = waits_on => None,
+                }
+            })
+            .await
+            .expect("it says that it is ready");
+            assert!(alone.is_none(), "it goes on waiting: {alone:?}");
             assert_eq!(hub.domain().last_committed_height, 0);
-            let names: Vec<String> = std::fs::read_dir(&work)
-                .unwrap()
-                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-                .collect();
-            assert!(names.iter().any(|name| name.starts_with("ready-1-")));
+            let names = names();
+            assert!(ready());
             assert!(!names.iter().any(|name| name.starts_with("share-")));
             assert!(
                 !set.key_files[0].with_extension("keys.spent").exists(),
