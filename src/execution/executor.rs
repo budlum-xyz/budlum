@@ -919,12 +919,14 @@ impl Executor {
                         ),
                     ));
                 }
-                if tx.to != Address::zero() || !tx.data.is_empty() {
+                if tx.to != Address::zero() {
                     return Err(BudlumError::validation(
                         "ai_operator_bond_shape",
-                        "AI inference layer operator bond requires zero recipient and empty data",
+                        "AI inference layer operator bond requires a zero recipient",
                     ));
                 }
+                let ceiling = crate::ai_inference::effort::EffortTier::from_bond_data(&tx.data)
+                    .map_err(|e| BudlumError::validation("ai_operator_bond_shape", e))?;
                 if state.spendable_balance(&tx.from) < total_cost {
                     return Err(BudlumError::validation(
                         "ai_operator_bond_vesting_locked",
@@ -936,15 +938,15 @@ impl Executor {
                     .map_err(|e| {
                         BudlumError::validation("ai_operator_bond_failed", e.to_string())
                     })?;
-                // Security audit: AI inference layer operators may submit AI inference results
-                // (RoleId=8, verified below); the AI verifier
-                // stake is established together with the bond, so the verifier
-                // authority check in the registry layer does not refuse these
-                // operators. The bond amount is above MIN_VERIFIER_STAKE
-                // (the network floor), so the lock succeeds.
-                let _ = state
-                    .ai_registry
-                    .lock_verifier_stake(&tx.from, crate::ai::registry::MIN_VERIFIER_STAKE);
+                // The bond carries the deepest tier the machine can serve.
+                // Without a declaration the operator serves the baseline, and
+                // a request above every declared ceiling is refused.
+                if let Some(ceiling) = ceiling {
+                    state
+                        .ai_registry
+                        .declare_effort_ceiling(&tx.from, ceiling)
+                        .map_err(|e| BudlumError::validation("ai_operator_bond_failed", e))?;
+                }
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
                     BudlumError::validation(
@@ -3210,22 +3212,12 @@ impl Executor {
                         "Equivocation target is not an active bonded AI_OPERATOR",
                     ));
                 }
-                let current_block = state.current_block_height;
-                let (_slashed_operator, _legacy_unbacked_stake) = state
-                    .ai_registry
-                    .slash_equivocator(request_id, verifier, current_block)
+                let penalty = state
+                    .slash_ai_equivocator(request_id, verifier, state.current_block_height)
                     .map_err(|e| BudlumError::validation("ai_dispute_slash_failed", e))?;
-                let slash = state
-                    .slash_role_destroying(
-                        *verifier,
-                        crate::registry::role::roles::AI_OPERATOR,
-                        crate::registry::permissionless::SlashingCondition::MaliciousBehaviour,
-                        crate::core::chain_config::FIXED_POINT_SCALE,
-                    )
-                    .map_err(|e| BudlumError::validation("ai_role_slash_failed", e.to_string()))?;
                 tracing::warn!(
                     operator = %verifier,
-                    penalty = slash.penalty,
+                    penalty,
                     "Burned full AI inference layer RoleId(8) bond for proven equivocation"
                 );
                 let sender = state.get_or_create(&tx.from);

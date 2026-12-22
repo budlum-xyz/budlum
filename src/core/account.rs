@@ -2126,9 +2126,15 @@ impl AccountState {
 
     /// Minimum RoleId(8) bond for a chain. Known networks use the same floor
     /// As validator onboarding; a higher governance registry floor still wins.
-    /// Custom chains fall back to the registry floor.
+    /// Custom chains fall back to the registry floor. No floor is below the
+    /// stake the inference registry authorizes an operator at, or a bond
+    /// would be taken for a role it does not open.
     pub fn required_ai_bond(&self, chain_id: u64) -> u64 {
-        let registry_floor = self.registry.params().min_stake;
+        let registry_floor = self
+            .registry
+            .params()
+            .min_stake
+            .max(crate::ai::registry::MIN_VERIFIER_STAKE);
         crate::core::chain_config::Network::from_chain_id(chain_id)
             .map_or(registry_floor, |network| {
                 network.min_stake().max(registry_floor)
@@ -2156,6 +2162,12 @@ impl AccountState {
         }
         self.registry
             .register_ai_operator(*address, amount, self.epoch_index)?;
+        // The inference registry reads an operator's authority from its own
+        // ledger. It holds this bond and nothing an earlier one left.
+        self.ai_registry.unseat_operator(address);
+        if let Err(error) = self.ai_registry.lock_verifier_stake(address, amount) {
+            tracing::error!(%address, %error, "a bond above the floor was refused as stake");
+        }
         let account = self.get_or_create(address);
         account.balance -= amount;
         self.dirty_accounts.insert(*address);
@@ -2229,9 +2241,57 @@ impl AccountState {
             );
         }
         // One unbonding window for every role: the registry parameter.
-        self.registry
+        let release_epoch = self
+            .registry
             .begin_unbonding(*address, roles::AI_OPERATOR, self.epoch_index)
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        // The authority ends with the duty. A row left behind answered for
+        // the deepest tier the layer can serve long after the bond was paid
+        // out, and a second bond was counted on top of it.
+        self.ai_registry.unseat_operator(address);
+        Ok(release_epoch)
+    }
+
+    /// Burns the whole RoleId(8) bond of an operator that signed two answers
+    /// to one request, and with it the authority and every open answer the
+    /// bond stood behind. Returns the penalty.
+    ///
+    /// The fault is application evidence, so an independent validator stake
+    /// of the same address is not touched.
+    ///
+    /// # Errors
+    ///
+    /// No recorded conflict inside its window, or no bond left to burn. A
+    /// refusal changes nothing.
+    pub(crate) fn slash_ai_equivocator(
+        &mut self,
+        request_id: &crate::ai::types::AiRequestId,
+        operator: &Address,
+        at_block: u64,
+    ) -> Result<u64, String> {
+        if !self
+            .registry
+            .get(operator, roles::AI_OPERATOR)
+            .is_some_and(|registration| {
+                registration.is_slashable()
+                    && !matches!(
+                        registration.status,
+                        crate::registry::MemberStatus::SlashedUnbonding { .. }
+                    )
+            })
+        {
+            return Err("the operator has no bond left to burn".to_string());
+        }
+        self.ai_registry
+            .slash_equivocator(request_id, operator, at_block)?;
+        self.slash_role_destroying(
+            *operator,
+            roles::AI_OPERATOR,
+            crate::registry::permissionless::SlashingCondition::MaliciousBehaviour,
+            crate::core::chain_config::FIXED_POINT_SCALE,
+        )
+        .map(|outcome| outcome.penalty)
+        .map_err(|error| error.to_string())
     }
 
     /// Withdraw the complete matured RoleId(8) bond and charge the transaction
@@ -3376,12 +3436,10 @@ impl AccountState {
                         tx.amount, required
                     ));
                 }
-                if tx.to != Address::zero() || !tx.data.is_empty() {
-                    return Err(
-                        "AI inference layer operator bond requires zero recipient and empty data"
-                            .into(),
-                    );
+                if tx.to != Address::zero() {
+                    return Err("AI inference layer operator bond requires a zero recipient".into());
                 }
+                crate::ai_inference::effort::EffortTier::from_bond_data(&tx.data)?;
                 if self.registry.get(&tx.from, roles::AI_OPERATOR).is_some() {
                     return Err("AI inference layer operator is already registered".into());
                 }
@@ -7010,214 +7068,137 @@ impl AccountState {
         self.dirty_accounts.clear();
     }
 
-    /// Deterministically refresh the embedded [`crate::cross_domain::external::sentry::ConsensusSentry`]
-    /// at block end from external-domain intake records and any already-watched
-    /// domains, returning the number of new Sentry alerts emitted in this block.
-    pub fn refresh_consensus_sentry(&mut self, block_unix_secs: u64) -> usize {
+    /// What the settlement state says about a registered consensus domain, in
+    /// the form the Sentry reads. The registration door seeds a new domain
+    /// with it and the block-end pass refreshes every domain from it, so the
+    /// two can never describe one domain differently.
+    #[must_use]
+    pub(crate) fn sentry_sample_of_domain(
+        &self,
+        domain: &crate::domain::ConsensusDomain,
+    ) -> crate::cross_domain::external::sentry::SentrySample {
         use crate::cross_domain::external::sentry::{
-            DomainQuantumPosture, SentryDomainPolicy, SentryObservation,
-            DEFAULT_MAX_RESTAKE_SHARE_PPM,
+            ConsensusSentry, DomainQuantumPosture, SentrySample,
         };
-        use crate::cross_domain::external::spec::{AssumptionClass, SecurityBacking};
+        use crate::cross_domain::external::{DomainKey, EXTERNAL_DOMAIN_FINALITY_ADAPTER};
+        use crate::crypto::facts::QuantumClass;
+        use crate::domain::types::{ConsensusKind, DomainStatus};
 
-        let mut emitted = 0usize;
-        type ExternalSentrySample = (
-            String,
-            String,
-            DomainQuantumPosture,
-            Option<(u64, [u8; 32])>,
-        );
-        let external_samples: Vec<ExternalSentrySample> = self
-            .settlement
-            .external_intake
-            .registry
-            .domains()
-            .map(|reg| {
-                let key = format!("ext:{}", hex::encode(reg.domain().0));
-                let family = reg.record.descriptor.name.clone();
-                let posture = match &reg.record.last_backing {
-                    Some(SecurityBacking::Work { .. }) => DomainQuantumPosture::PurePostQuantum,
-                    Some(SecurityBacking::Zk { system, .. })
-                        if system.assumption_class() == AssumptionClass::Hash =>
-                    {
-                        DomainQuantumPosture::PurePostQuantum
-                    }
-                    _ => DomainQuantumPosture::ClassicalOnly,
+        let domain_id = ConsensusSentry::domain_key_for_id(domain.id);
+        let registry_frozen = domain.status == DomainStatus::Frozen;
+        // A domain bound to an external intake record reads its tip and its
+        // posture from that record.
+        if domain.finality_adapter == EXTERNAL_DOMAIN_FINALITY_ADAPTER
+            && domain.config_hash != [0u8; 32]
+        {
+            if let Some(external) = self
+                .settlement
+                .external_intake
+                .registry
+                .domain(&DomainKey(domain.config_hash))
+            {
+                return SentrySample {
+                    domain_id,
+                    registry_frozen,
+                    ..Self::sentry_sample_of_external(external)
                 };
-                let tip = reg
-                    .latest_attestation()
-                    .map(|att| (att.height, att.state_root));
-                (key, family, posture, tip)
-            })
-            .collect();
-
-        for (key, family, posture, tip) in external_samples {
-            if self.bridge_state.consensus_sentry.domain(&key).is_none() {
-                let _ = self.bridge_state.consensus_sentry.register_domain(
-                    key.clone(),
-                    SentryDomainPolicy {
-                        consensus_family: if family.is_empty() {
-                            "external-domain".into()
-                        } else {
-                            family
-                        },
-                        quantum_posture: posture,
-                        max_finality_stall_secs: 3_600,
-                        min_trusting_window_secs: 600,
-                        max_reorg_blocks: 6,
-                        max_consecutive_proof_failures: 3,
-                        max_restake_share_ppm: DEFAULT_MAX_RESTAKE_SHARE_PPM,
-                        recovery_cooldown_secs: 3_600,
-                    },
-                );
-            }
-            if let Some((height, state_root)) = tip {
-                if let Ok(alerts) = self
-                    .bridge_state
-                    .consensus_sentry
-                    .observe(&SentryObservation {
-                        domain_id: key,
-                        height,
-                        state_root,
-                        observed_at_secs: block_unix_secs,
-                        remaining_trust_window_secs: None,
-                        restake_share_ppm: 0,
-                    })
-                {
-                    emitted = emitted.saturating_add(alerts.len());
-                }
             }
         }
-
-        // Also synchronize every registered consensus domain under its
-        // canonical `domain:<u32>` key so `finality_gate::enforce_sentry_circuit_clear`
-        // and `bud_getDomainHealth` read the exact same live Sentry state.
-        type DomainSentrySample = (
-            String,
-            String,
-            DomainQuantumPosture,
-            Option<(u64, [u8; 32])>,
-            bool,
+        let shown_hash_based = matches!(
+            self.settlement.domains.observed(domain.id).quantum_class(),
+            Some(QuantumClass::Hash)
         );
-        let domain_samples: Vec<DomainSentrySample> = self
+        let quantum_posture = match domain.kind {
+            ConsensusKind::PoW | ConsensusKind::Zk => DomainQuantumPosture::PurePostQuantum,
+            _ if shown_hash_based => DomainQuantumPosture::HybridPostQuantum,
+            _ => DomainQuantumPosture::ClassicalOnly,
+        };
+        let tip = (domain.last_committed_height > 0 && domain.last_committed_hash != [0u8; 32])
+            .then_some((domain.last_committed_height, domain.last_committed_hash));
+        SentrySample {
+            domain_id,
+            consensus_family: domain.finality_adapter.clone(),
+            quantum_posture,
+            tip,
+            registry_frozen,
+        }
+    }
+
+    /// What the external intake says about one of its domains.
+    fn sentry_sample_of_external(
+        external: &crate::cross_domain::external::registry::DomainRegistration,
+    ) -> crate::cross_domain::external::sentry::SentrySample {
+        use crate::cross_domain::external::sentry::{DomainQuantumPosture, SentrySample};
+        use crate::cross_domain::external::spec::{AssumptionClass, SecurityBacking};
+
+        let quantum_posture = match &external.record.last_backing {
+            Some(SecurityBacking::Work { .. }) => DomainQuantumPosture::PurePostQuantum,
+            Some(SecurityBacking::Zk { system, .. })
+                if system.assumption_class() == AssumptionClass::Hash =>
+            {
+                DomainQuantumPosture::PurePostQuantum
+            }
+            _ => DomainQuantumPosture::ClassicalOnly,
+        };
+        SentrySample {
+            domain_id: format!("ext:{}", hex::encode(external.domain().0)),
+            consensus_family: external.record.descriptor.name.clone(),
+            quantum_posture,
+            tip: external
+                .latest_attestation()
+                .map(|attestation| (attestation.height, attestation.state_root)),
+            registry_frozen: false,
+        }
+    }
+
+    /// Deterministically refresh the embedded [`crate::cross_domain::external::sentry::ConsensusSentry`]
+    /// at block end, returning the number of new Sentry alerts emitted in this block.
+    ///
+    /// The Sentry follows the chain in both directions here: the quantum alarm
+    /// the canary book holds, the domains the registries hold, the finality
+    /// those domains show, and the recoveries governance approved.
+    pub fn refresh_consensus_sentry(&mut self, block_unix_secs: u64) -> usize {
+        // Consensus domains come first: the value gates read their records.
+        let mut samples: Vec<_> = self
             .settlement
             .domains
             .domains()
-            .into_iter()
-            .map(|domain| {
-                use crate::cross_domain::external::sentry::ConsensusSentry;
-                use crate::cross_domain::external::{DomainKey, EXTERNAL_DOMAIN_FINALITY_ADAPTER};
-                use crate::crypto::facts::QuantumClass;
-                use crate::domain::types::{ConsensusKind, DomainStatus};
-
-                let key = ConsensusSentry::domain_key_for_id(domain.id);
-                let frozen = domain.status == DomainStatus::Frozen;
-                if domain.finality_adapter == EXTERNAL_DOMAIN_FINALITY_ADAPTER
-                    && domain.config_hash != [0u8; 32]
-                {
-                    if let Some(reg) = self
-                        .settlement
-                        .external_intake
-                        .registry
-                        .domain(&DomainKey(domain.config_hash))
-                    {
-                        let family = reg.record.descriptor.name.clone();
-                        let posture = match &reg.record.last_backing {
-                            Some(SecurityBacking::Work { .. }) => {
-                                DomainQuantumPosture::PurePostQuantum
-                            }
-                            Some(SecurityBacking::Zk { system, .. })
-                                if system.assumption_class() == AssumptionClass::Hash =>
-                            {
-                                DomainQuantumPosture::PurePostQuantum
-                            }
-                            _ => DomainQuantumPosture::ClassicalOnly,
-                        };
-                        let tip = reg
-                            .latest_attestation()
-                            .map(|att| (att.height, att.state_root));
-                        return (key, family, posture, tip, frozen);
-                    }
-                }
-                let family = domain.finality_adapter.clone();
-                let observed_pq = matches!(
-                    self.settlement.domains.observed(domain.id).quantum_class(),
-                    Some(QuantumClass::Hash)
-                );
-                let posture = match domain.kind {
-                    ConsensusKind::PoW | ConsensusKind::Zk => DomainQuantumPosture::PurePostQuantum,
-                    _ if observed_pq => DomainQuantumPosture::HybridPostQuantum,
-                    _ => DomainQuantumPosture::ClassicalOnly,
-                };
-                let tip = if domain.last_committed_height > 0
-                    && domain.last_committed_hash != [0u8; 32]
-                {
-                    Some((domain.last_committed_height, domain.last_committed_hash))
-                } else {
-                    None
-                };
-                (key, family, posture, tip, frozen)
-            })
+            .iter()
+            .map(|domain| self.sentry_sample_of_domain(domain))
             .collect();
+        samples.extend(
+            self.settlement
+                .external_intake
+                .registry
+                .domains()
+                .map(Self::sentry_sample_of_external),
+        );
+        let quantum_alarm = self.settlement.quantum.alarm().level()
+            >= crate::security::quantum_canary::AlarmLevel::Isolate;
 
-        for (key, family, posture, tip, frozen) in domain_samples {
-            if self.bridge_state.consensus_sentry.domain(&key).is_none() {
-                let _ = self.bridge_state.consensus_sentry.register_domain(
-                    key.clone(),
-                    SentryDomainPolicy {
-                        consensus_family: if family.is_empty() {
-                            "consensus-domain".into()
-                        } else {
-                            family
-                        },
-                        quantum_posture: posture,
-                        max_finality_stall_secs: 3_600,
-                        min_trusting_window_secs: 600,
-                        max_reorg_blocks: 6,
-                        max_consecutive_proof_failures: 3,
-                        max_restake_share_ppm: DEFAULT_MAX_RESTAKE_SHARE_PPM,
-                        recovery_cooldown_secs: 3_600,
-                    },
-                );
-            }
-            if let Some((height, state_root)) = tip {
-                if let Ok(alerts) = self
-                    .bridge_state
-                    .consensus_sentry
-                    .observe(&SentryObservation {
-                        domain_id: key.clone(),
-                        height,
-                        state_root,
-                        observed_at_secs: block_unix_secs,
-                        remaining_trust_window_secs: None,
-                        restake_share_ppm: 0,
-                    })
-                {
-                    emitted = emitted.saturating_add(alerts.len());
-                }
-            }
-            if frozen {
-                for _ in 0..3 {
-                    if let Ok(Some(_)) = self
-                        .bridge_state
-                        .consensus_sentry
-                        .record_proof_failure(&key, block_unix_secs)
-                    {
-                        emitted = emitted.saturating_add(1);
-                    }
-                }
-            }
+        let sentry = &mut self.bridge_state.consensus_sentry;
+        sentry.retain_domains(
+            &samples
+                .iter()
+                .map(|sample| sample.domain_id.clone())
+                .collect(),
+        );
+        if !quantum_alarm && sentry.crqc_alarm_active() {
+            sentry.lift_crqc_alarm();
         }
-
-        if !self.bridge_state.consensus_sentry.is_empty() {
-            emitted = emitted.saturating_add(
-                self.bridge_state
-                    .consensus_sentry
-                    .check_liveness(block_unix_secs)
-                    .len(),
-            );
+        let mut emitted = 0usize;
+        for sample in &samples {
+            emitted = emitted.saturating_add(sentry.watch(sample, block_unix_secs));
         }
-        emitted
+        // After the samples: they carry the posture each domain shows today,
+        // and the alarm isolates by it.
+        if quantum_alarm {
+            emitted = emitted.saturating_add(sentry.activate_crqc_alarm(block_unix_secs).len());
+        }
+        for domain_id in sentry.complete_approved_recoveries(block_unix_secs) {
+            tracing::info!("the sentry opens {domain_id} after its governance recovery");
+        }
+        emitted.saturating_add(sentry.check_liveness(block_unix_secs).len())
     }
 }
 impl Default for AccountState {

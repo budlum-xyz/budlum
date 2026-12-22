@@ -17,6 +17,7 @@ use crate::execution::executor::Executor;
 use crate::settlement::domains::{
     accept_verified_commitment, apply_domain_tip_resets, apply_domain_unfreezes,
 };
+use crate::settlement::finality_gate::{enforce_sentry_circuit_clear, ValueGate};
 
 const SET_HASH: Hash32 = [0x11; 32];
 const REASON: Hash32 = [0x22; 32];
@@ -273,6 +274,94 @@ fn a_tip_reset_names_the_block_the_domain_committed() {
         state.settlement.domains.get(60).unwrap().status,
         DomainStatus::Active
     );
+}
+
+fn mint_door(state: &AccountState, domain_id: u32) -> bool {
+    enforce_sentry_circuit_clear(
+        &state.bridge_state.consensus_sentry,
+        ValueGate::BridgeMint,
+        domain_id,
+    )
+    .is_ok()
+}
+
+/// A tip reset is a decision about the past, not a reorg. The sentry read the
+/// lower tip as one in the same block and closed the domain to value, and no
+/// later vote could open it again.
+#[test]
+fn a_tip_reset_does_not_look_like_a_reorg_to_the_sentry() {
+    let mut state = committed_domain();
+    state.refresh_consensus_sentry(1_000);
+    assert!(mint_door(&state, 60));
+    let mut state = due(state, vec![tip_reset(60, 1, [0x71; 32])]);
+    apply_due(&mut state);
+    let pending = std::mem::take(&mut state.pending_domain_tip_resets);
+    state.current_block_unix_secs = 1_003;
+    assert_eq!(apply_domain_tip_resets(&mut state, &pending), vec![60]);
+    assert_eq!(state.refresh_consensus_sentry(1_003), 0, "no alert");
+    assert!(mint_door(&state, 60));
+    // The replacement block at the next height is progress, not a conflict
+    // with the one the vote gave up.
+    accept_verified_commitment(&mut state, poa_commitment(2, 0x71, 0x82))
+        .expect("the domain goes on from the restored tip");
+    assert_eq!(state.refresh_consensus_sentry(1_006), 0, "no alert");
+    assert!(mint_door(&state, 60));
+}
+
+/// A safety fault the sentry saw freezes the circuit and leaves the registry
+/// record active. The unfreeze vote refused such a domain as "not frozen", so
+/// nothing could open it.
+#[test]
+fn an_unfreeze_vote_opens_a_circuit_the_sentry_froze() {
+    let mut state = committed_domain();
+    state.refresh_consensus_sentry(1_000);
+    // The tip falls back behind the sentry's six block allowance.
+    let domain = state.settlement.domains.get_mut(60).unwrap();
+    domain.last_committed_height = 30;
+    domain.last_committed_hash = [0x30; 32];
+    state.refresh_consensus_sentry(1_003);
+    let domain = state.settlement.domains.get_mut(60).unwrap();
+    domain.last_committed_height = 3;
+    domain.last_committed_hash = [0x73; 32];
+    let set_hash = domain.validator_set_hash;
+    state.refresh_consensus_sentry(1_006);
+    assert!(!mint_door(&state, 60));
+    assert_eq!(
+        state.settlement.domains.get(60).unwrap().status,
+        DomainStatus::Active
+    );
+
+    let mut state = due(state, vec![unfreeze(60, set_hash)]);
+    apply_due(&mut state);
+    assert_eq!(status(&state, 1), ProposalStatus::Executed);
+    let pending = std::mem::take(&mut state.pending_domain_unfreezes);
+    state.current_block_unix_secs = 2_000;
+    assert_eq!(apply_domain_unfreezes(&mut state, &pending), vec![60]);
+    // The cooldown runs from the fault, and the vote cannot shorten it.
+    state.refresh_consensus_sentry(1_006 + 3_599);
+    assert!(!mint_door(&state, 60));
+    state.refresh_consensus_sentry(1_006 + 3_600);
+    assert!(mint_door(&state, 60));
+
+    // A domain with nothing frozen is still refused.
+    state.governance.proposals.clear();
+    let mut state = due(state, vec![unfreeze(60, set_hash)]);
+    apply_due(&mut state);
+    assert_eq!(status(&state, 1), ProposalStatus::Refused);
+}
+
+/// A thaw reaches the circuit in the block that applies it.
+#[test]
+fn an_unfrozen_domain_is_open_to_value_again() {
+    let mut state = with_domain(40, DomainStatus::Frozen);
+    state.refresh_consensus_sentry(1_000);
+    assert!(!mint_door(&state, 40));
+    let mut state = due(state, vec![unfreeze(40, SET_HASH)]);
+    apply_due(&mut state);
+    let pending = std::mem::take(&mut state.pending_domain_unfreezes);
+    assert_eq!(apply_domain_unfreezes(&mut state, &pending), vec![40]);
+    state.refresh_consensus_sentry(1_003);
+    assert!(mint_door(&state, 40));
 }
 
 /// Two resets of one domain in one block: the second is measured against the

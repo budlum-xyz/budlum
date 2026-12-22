@@ -3541,9 +3541,20 @@ mod tests {
         let v2 =
             Address::from_hex("0000000000000000000000000000000000000000000000000000000000000022")
                 .unwrap();
-        // One agreeing result: below the threshold, so nothing finalizes.
-        submit_ai_result(&mut registry, req_id, v1, b"response", 1, 15).unwrap();
         registry.cancel_request(&req_id, &owner, 20).unwrap();
+        // A cancelled request holds no answer: the door refuses one after the
+        // cancellation, and refuses the cancellation after one. The rows are
+        // written here directly, to show that neither path below relies on it.
+        let first = AiInferenceResult {
+            request_id: req_id,
+            verifier: v1,
+            output_commitment: crate::ai::types::canonical_output_commitment(b"response"),
+            output_ref: BoundedBytes::try_new(b"response".to_vec()).unwrap(),
+            result_nonce: 1,
+            signature: vec![1],
+            submitted_at_block: 15,
+        };
+        registry.results.entry(req_id).or_default().push(first);
 
         let proof = AiExecutionProof {
             model_id,

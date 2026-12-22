@@ -225,7 +225,6 @@ src/ai/registry.rs	const	EQUIVOCATION_ERROR_PREFIX
 src/ai/registry.rs	const	MAX_CALLBACK_EVENTS_PER_ADDRESS
 src/ai/registry.rs	fn	clear_whitelist
 src/ai/registry.rs	fn	consume_callback_events
-src/ai/registry.rs	fn	declare_effort_ceiling
 src/ai/registry.rs	fn	effort_ceiling
 src/ai/registry.rs	fn	equivocation_count_for_verifier
 src/ai/registry.rs	fn	get_or_create_reputation
@@ -407,7 +406,6 @@ src/core/governance.rs	const	GOVERNANCE_PARAMETER_WHITELIST
 src/core/governance.rs	const	GOVERNANCE_POLICY_ACTIVATION_DELAY_EPOCHS
 src/core/governance.rs	const	GOVERNANCE_TARGETED_ACTION_DELAY_EPOCHS
 src/core/governance.rs	fn	activation_delay_epochs
-src/core/governance.rs	fn	active_proposals
 src/core/governance.rs	fn	cancel_proposal
 src/core/governance.rs	fn	is_governance_parameter_whitelisted
 src/core/governance.rs	fn	validate_governance_parameter_update

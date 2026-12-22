@@ -970,6 +970,114 @@ mod tests {
         ));
     }
 
+    fn mint_door(
+        state: &crate::core::account::AccountState,
+        domain_id: u32,
+    ) -> Result<(), ValueGateRefusal> {
+        enforce_sentry_circuit_clear(
+            &state.bridge_state.consensus_sentry,
+            ValueGate::BridgeMint,
+            domain_id,
+        )
+    }
+
+    fn domain_at(id: u32, height: u64) -> crate::domain::ConsensusDomain {
+        let mut domain = crate::domain::plugin::default_domain(
+            id,
+            crate::domain::types::ConsensusKind::PoS,
+            u64::from(id),
+            "pos",
+            0,
+        );
+        domain.last_committed_height = height;
+        domain.last_committed_hash = [u8::try_from(height).expect("small"); 32];
+        domain
+    }
+
+    /// An outage closes the value doors of a domain and its next finalized
+    /// block opens them. They used to stay closed for the life of the chain.
+    #[test]
+    fn the_doors_of_a_domain_open_again_after_an_outage() {
+        let mut state = crate::core::account::AccountState::new();
+        state
+            .settlement
+            .domains
+            .register(domain_at(42, 5))
+            .expect("register");
+        state.refresh_consensus_sentry(1_000);
+        state.refresh_consensus_sentry(10_000);
+        assert!(mint_door(&state, 42).is_err());
+        let domain = state.settlement.domains.get_mut(42).expect("domain 42");
+        domain.last_committed_height = 6;
+        domain.last_committed_hash = [6; 32];
+        state.refresh_consensus_sentry(10_003);
+        assert_eq!(mint_door(&state, 42), Ok(()));
+    }
+
+    /// The canary book holds the quantum alarm. It never reached the Sentry:
+    /// the posture question was asked of a flag nothing set, and the health
+    /// surface answered "no alarm" under one.
+    #[test]
+    fn the_canary_alarm_reaches_the_sentry_and_leaves_it() {
+        use crate::security::quantum_canary::{AlarmLevel, CanaryClaim, CanaryId};
+        let mut state = crate::core::account::AccountState::new();
+        state
+            .settlement
+            .domains
+            .register(domain_at(42, 5))
+            .expect("register");
+        state.refresh_consensus_sentry(1_000);
+        assert_eq!(
+            enforce_quantum_posture(&state.bridge_state.consensus_sentry, 42),
+            Ok(())
+        );
+        state.settlement.quantum.force_solved(
+            CanaryId::EccK1,
+            CanaryClaim {
+                commit_height: 1,
+                claimer: crate::core::address::Address::from([1; 32]),
+                accepted_height: 2,
+            },
+        );
+        state.refresh_consensus_sentry(1_003);
+        assert!(state.bridge_state.consensus_sentry.crqc_alarm_active());
+        assert!(matches!(
+            enforce_quantum_posture(&state.bridge_state.consensus_sentry, 42),
+            Err(ValueGateRefusal::QuantumPostureUnfit { domain_id: 42, .. })
+        ));
+        assert!(mint_door(&state, 42).is_err());
+
+        state
+            .settlement
+            .quantum
+            .lift(AlarmLevel::Clear, 3)
+            .expect("the alarm is lowered");
+        state.refresh_consensus_sentry(1_006);
+        assert!(!state.bridge_state.consensus_sentry.crqc_alarm_active());
+        assert_eq!(mint_door(&state, 42), Ok(()));
+    }
+
+    /// The Sentry watches the domains the registries hold, and no others.
+    #[test]
+    fn the_sentry_forgets_a_domain_that_left_the_registry() {
+        let mut state = crate::core::account::AccountState::new();
+        state
+            .settlement
+            .domains
+            .register(domain_at(42, 0))
+            .expect("register");
+        state.settlement.domains.open_lease(42, 0);
+        state.refresh_consensus_sentry(1_000);
+        assert_eq!(state.bridge_state.consensus_sentry.domain_count(), 1);
+        state
+            .settlement
+            .domains
+            .reclaim_domain(42)
+            .expect("reclaim");
+        state.refresh_consensus_sentry(1_003);
+        assert_eq!(state.bridge_state.consensus_sentry.domain_count(), 0);
+    }
+
     #[test]
     fn enforce_domain_not_refuted_rejects_pending_retired_and_unbound_domains() {
         use crate::domain::plugin::default_domain;

@@ -93,9 +93,6 @@ impl AssetId {
     /// Domain encoded by a namespaced id. Legacy ids are still readable in
     /// existing state; this accessor does not claim they were registered by
     /// the public door.
-    ///
-    /// Convenience: public bridge asset namespace accessor for operators and
-    /// callers inspecting domain-namespaced asset ids.
     #[must_use]
     pub fn namespace_domain(&self) -> DomainId {
         let mut bytes = [0u8; 4];
@@ -444,6 +441,31 @@ impl BridgeState {
         self.asset_locations
             .keys()
             .any(|asset| asset.is_namespaced_for(domain_id))
+    }
+
+    /// Every domain an asset or a transfer of this bridge names: the namespace
+    /// of an asset, the domain an asset stands in, and both ends of a
+    /// transfer.
+    ///
+    /// One pass over both tables, so a caller that asks about many domains
+    /// pays for the tables once.
+    #[must_use]
+    pub(crate) fn named_domains(&self) -> std::collections::BTreeSet<DomainId> {
+        let mut named = std::collections::BTreeSet::new();
+        for (asset, status) in &self.asset_locations {
+            let (BridgeStatus::Active { domain }
+            | BridgeStatus::Locked { domain }
+            | BridgeStatus::Minted { domain }
+            | BridgeStatus::Burned { domain }
+            | BridgeStatus::Unlocked { domain }) = status;
+            named.insert(asset.namespace_domain());
+            named.insert(*domain);
+        }
+        for transfer in self.transfers.values() {
+            named.insert(transfer.source_domain);
+            named.insert(transfer.target_domain);
+        }
+        named
     }
 
     /// Record that `message_id` reached a terminal status at `height`, so
