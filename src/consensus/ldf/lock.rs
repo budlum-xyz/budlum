@@ -277,13 +277,15 @@ pub enum LockError {
 /// The length of [`BlockLock::message`]: a tag, the lane byte and fixed-width
 /// fields only.
 #[cfg(test)]
-const LOCK_MESSAGE_LEN: usize = 18 + 1 + 8 + 8 + 4 + 32 + 32 + 8 + 32 + 1 + 32 + 32;
+const LOCK_MESSAGE_LEN: usize = 16 + 18 + 1 + 8 + 8 + 4 + 32 + 32 + 8 + 32 + 1 + 32 + 32;
 
 impl BlockLock {
-    /// The bytes the leader signs.
+    /// The bytes the leader signs: under `BDLM/LDF/SEAL/V2`, the context of
+    /// the producer's seal, as both T0 signatures are.
     #[must_use]
     pub fn message(&self) -> Vec<u8> {
-        let mut m = b"BDLM_BLOCK_LOCK_V1".to_vec();
+        let mut m = crate::crypto::ctx::LDF_SEAL_V2.to_vec();
+        m.extend_from_slice(b"BDLM_BLOCK_LOCK_V1");
         m.push(Lane::B.tag());
         m.extend_from_slice(&self.chain_id.to_le_bytes());
         m.extend_from_slice(&self.height.to_le_bytes());

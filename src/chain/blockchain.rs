@@ -2212,7 +2212,12 @@ impl Blockchain {
         {
             return Ok(false);
         }
-        if !Self::verify_slashing_evidence(&evidence) {
+        if !Self::verify_slashing_evidence(&evidence)
+            || !crate::consensus::ldf::seals_prove_double_sign(
+                &evidence,
+                &self.state.settlement.ldf,
+            )
+        {
             return Err("Invalid slashing evidence".into());
         }
         // A peer can pad a header far beyond what a block can carry, and the
@@ -2285,6 +2290,20 @@ impl Blockchain {
 
     fn verify_slashing_evidence(evidence: &SlashingEvidence) -> bool {
         crate::consensus::pos::slashing_evidence_is_valid(evidence)
+    }
+
+    /// The double-sign evidence of `block` proven by seals of the producer's
+    /// lane A keys in `state`: two Ed25519 signatures alone never slash.
+    fn check_block_evidence_seals(block: &Block, state: &AccountState) -> Result<(), String> {
+        if let Some(evidences) = &block.slashing_evidence {
+            for (i, evidence) in evidences.iter().enumerate() {
+                if !crate::consensus::ldf::seals_prove_double_sign(evidence, &state.settlement.ldf)
+                {
+                    return Err(format!("Slashing evidence #{i} is not proven by two seals"));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Evidence a block carries is applied by every engine, so every engine
@@ -4680,6 +4699,72 @@ impl Blockchain {
         }
         self.warn_of_a_late_handover(height);
         true
+    }
+
+    /// Seal the block this node made with its live lane A key when that key
+    /// moves one slot per block ([`crate::consensus::ldf::seal::sealing_key`]),
+    /// and leave the identity signature empty once Ed25519 is disabled.
+    /// `false` when the block needs a seal this node cannot give: such a
+    /// block is refused everywhere, so it is not made.
+    fn seal_produced_block(&mut self, block: &mut Block) -> bool {
+        use crate::consensus::ldf::sig::{Lane, LaneRole};
+        if !self
+            .state
+            .scheme_registry
+            .scheme_signs(crate::crypto::scheme::SchemeId::ED25519)
+        {
+            block.signature = None;
+        }
+        let Some(producer) = block.producer else {
+            return true;
+        };
+        if crate::consensus::ldf::seal::sealing_key(
+            &self.state.settlement.ldf,
+            &producer.0,
+            block.index,
+        )
+        .is_none()
+        {
+            return true;
+        }
+        // A lane A key never signs a slot below one it signed. The finality
+        // leaf of the last checkpoint is spent first, or sealing this block
+        // would leave that checkpoint without this member's signature.
+        if let Some(owed) = self
+            .ldf_subjects
+            .range(..block.index)
+            .next_back()
+            .map(|(height, _)| *height)
+            .filter(|height| !self.ldf_signed.contains_key(&(*height, Lane::A)))
+        {
+            let _ = self.sign_lane_attestation(Lane::A, owed);
+        }
+        if !self.prepare_lane_a(block.index) {
+            return false;
+        }
+        match self.consensus.lane_sign(
+            Lane::A,
+            LaneRole::Block,
+            self.chain_id,
+            block.index,
+            &block.seal_message(),
+        ) {
+            Ok((signer, seal)) if signer == producer.0 => {
+                block.seal = seal;
+                true
+            }
+            Ok(_) => {
+                warn!(
+                    height = block.index,
+                    "the lane A key of this node is not the producer's: not sealing"
+                );
+                false
+            }
+            Err(e) => {
+                warn!(height = block.index, "the block cannot be sealed: {e}");
+                false
+            }
+        }
     }
 
     /// The handover plan of this node's lane A key and the plan's epoch
@@ -8499,6 +8584,9 @@ impl Blockchain {
             tracing::warn!("Local block preparation failed: {error}");
             return None;
         }
+        if !self.seal_produced_block(&mut block) {
+            return None;
+        }
         if let Err(error) = self
             .consensus
             .full_validate(&block, &self.chain, &self.state)
@@ -9072,6 +9160,7 @@ impl Blockchain {
             return Err(format!("Consensus validation failed: {e}"));
         }
         Self::check_block_slashing_evidence(&block)?;
+        Self::check_block_evidence_seals(&block, &self.state)?;
 
         // Validate transactions against current state before applying
         let mut temp_state = self.state.clone();
@@ -9542,6 +9631,7 @@ impl Blockchain {
                     )
                 })?;
             Self::check_block_slashing_evidence(block)
+                .and_then(|()| Self::check_block_evidence_seals(block, &state))
                 .map_err(|e| format!("Candidate block {} refused: {e}", block.index))?;
             // The claims of the candidate block, exactly as on the tip path.
             crate::aggregation::chain::check_block_with_accounts(

@@ -426,7 +426,7 @@ mod tests {
         assert!(verify_in(
             &registry,
             kp.public_key(),
-            super::super::ctx::BLOCK_V6,
+            super::super::ctx::EVIDENCE_V2,
             b"digest",
             &sig
         )

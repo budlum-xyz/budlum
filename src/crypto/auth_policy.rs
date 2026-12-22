@@ -2153,7 +2153,7 @@ mod tests {
         let mut s = signer(16);
         let address = s.address();
         let w = full(&mut s, &address, b"p", 0);
-        for outside in [super::super::ctx::POA_V2, super::super::ctx::BLOCK_V6] {
+        for outside in [super::super::ctx::POA_V2, super::super::ctx::EVIDENCE_V2] {
             assert_eq!(
                 s.sign_full(outside, CHAIN, &address, b"p", 1, false, &[0; 32]),
                 Err(PolicyError::RoleNotPermitted)

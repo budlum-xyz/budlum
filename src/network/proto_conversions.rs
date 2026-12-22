@@ -2331,13 +2331,14 @@ impl From<&BlockHeader> for pb::ProtoBlockHeader {
                 next_lane_set_root: &header.next_lane_set_root,
             }),
             witness_root: header.witness_root.map(Vec::from).unwrap_or_default(),
+            annex_root: header.annex_root.map(Vec::from).unwrap_or_default(),
             seat_participation: encode_seat_participation(&header.seat_participation),
             frame_hash: header.frame_hash.map(Vec::from).unwrap_or_default(),
             ldf_certificate_digest: header
                 .ldf_certificate_digest
                 .map(Vec::from)
                 .unwrap_or_default(),
-            producer_public_key: header.producer_public_key.clone(),
+            seal: header.seal.clone(),
             slashing_reports: header
                 .slashing_reports
                 .as_ref()
@@ -2402,7 +2403,7 @@ impl TryFrom<pb::ProtoBlockHeader> for BlockHeader {
             previous_hash: proto.previous_hash,
             hash: proto.hash,
             producer,
-            producer_public_key: proto.producer_public_key,
+            seal: proto.seal,
             chain_id: proto.chain_id,
             state_root: proto.state_root,
             tx_root: proto.tx_root,
@@ -2425,6 +2426,7 @@ impl TryFrom<pb::ProtoBlockHeader> for BlockHeader {
             next_validator_set_hash: lock.next_validator_set_hash,
             next_lane_set_root: lock.next_lane_set_root,
             witness_root: decode_optional_hash32(proto.witness_root, "block header witness_root")?,
+            annex_root: decode_optional_hash32(proto.annex_root, "block header annex_root")?,
             seat_participation: decode_seat_participation(
                 proto.seat_participation,
                 "block header seat_participation",
@@ -2486,6 +2488,7 @@ impl From<&Block> for pb::ProtoBlock {
                 .and_then(|l| bincode::serialize(l).ok())
                 .unwrap_or_default(),
             witness_root: block.witness_root.map(Vec::from).unwrap_or_default(),
+            annex_root: block.annex_root.map(Vec::from).unwrap_or_default(),
             seat_participation: encode_seat_participation(&block.seat_participation),
             frame_hash: block.frame_hash.map(Vec::from).unwrap_or_default(),
             ldf_certificate_digest: block
@@ -2502,7 +2505,7 @@ impl From<&Block> for pb::ProtoBlock {
                 .as_ref()
                 .map(crate::aggregation::frame::ClaimFrame::encode)
                 .unwrap_or_default(),
-            producer_public_key: block.producer_public_key.clone(),
+            seal: block.seal.clone(),
             slashing_reports: block
                 .slashing_reports
                 .as_ref()
@@ -2607,7 +2610,7 @@ impl TryFrom<pb::ProtoBlock> for Block {
             nonce: proto.nonce,
             producer,
             signature,
-            producer_public_key: proto.producer_public_key,
+            seal: proto.seal,
             chain_id: proto.chain_id,
             slashing_evidence,
             slashing_reports,
@@ -2630,6 +2633,7 @@ impl TryFrom<pb::ProtoBlock> for Block {
             next_lane_set_root: lock.next_lane_set_root,
             parent_lock,
             witness_root: decode_optional_hash32(proto.witness_root, "block witness_root")?,
+            annex_root: decode_optional_hash32(proto.annex_root, "block annex_root")?,
             seat_participation: decode_seat_participation(
                 proto.seat_participation,
                 "block seat_participation",
@@ -3902,11 +3906,12 @@ mod tests {
         block.next_lane_set_root = Some([0x66; 32]);
         block.shards_root = Some([0x22; 32]);
         block.witness_root = Some([0x33; 32]);
+        block.annex_root = Some([0x34; 32]);
         block.domain_digest = vec![0x44; 32];
         block.domain_witness = vec![0x55; 96];
         block.validator_set_hash = "abc123".to_string();
         block.producer = Some(from);
-        block.producer_public_key = keypair.public_key_bytes().to_vec();
+        block.seal = vec![0x5e; 1_748];
         block.epoch = 7;
         block.slot = 21;
         block.nonce = 4_242;

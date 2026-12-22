@@ -1042,6 +1042,10 @@ impl PoSEngine {
                                         <= crate::consensus::MAX_SLASHING_EVIDENCE_BYTES
                                     && encoded <= remaining
                                     && self.verify_evidence(evidence)
+                                    && crate::consensus::ldf::seals_prove_double_sign(
+                                        evidence,
+                                        &state.settlement.ldf,
+                                    )
                                 {
                                     used = used.saturating_add(encoded);
                                     remaining = remaining.saturating_sub(encoded);
@@ -1094,8 +1098,12 @@ pub fn slashing_evidence_is_valid(evidence: &SlashingEvidence) -> bool {
     {
         return false;
     }
-    evidence.header1.verify_signature(&evidence.signature1)
-        && evidence.header2.verify_signature(&evidence.signature2)
+    // The proof is two seals of the producer's lane A key
+    // ([`crate::consensus::ldf::seals_prove_double_sign`], which needs the
+    // chain's lane record): an Ed25519 signature alone proves nothing, so a
+    // broken classical key cannot burn a bond. The identity signatures the
+    // evidence carries are not checked.
+    !evidence.header1.seal.is_empty() && !evidence.header2.seal.is_empty()
 }
 
 impl ConsensusEngine for PoSEngine {
@@ -1252,6 +1260,16 @@ impl ConsensusEngine for PoSEngine {
             if !block.verify_signature_in(&state.scheme_registry) {
                 return Err(ConsensusError("Invalid block signature".into()));
             }
+            // The post-quantum producer signature: a producer whose lane A
+            // key moves one slot per block seals every block it makes.
+            crate::consensus::ldf::check_block_seal(
+                block,
+                &state.settlement.ldf,
+                state
+                    .scheme_registry
+                    .scheme_signs(crate::crypto::scheme::SchemeId::ED25519),
+            )
+            .map_err(|e| ConsensusError(format!("Invalid block seal: {e}")))?;
             let expected_set_hash = state
                 .consensus_validator_set_hash(block.chain_id)
                 .map_err(ConsensusError)?;
@@ -1378,7 +1396,12 @@ impl ConsensusEngine for PoSEngine {
 
             if let Some(evidences) = &block.slashing_evidence {
                 for (i, evidence) in evidences.iter().enumerate() {
-                    if !self.verify_evidence(evidence) {
+                    if !self.verify_evidence(evidence)
+                        || !crate::consensus::ldf::seals_prove_double_sign(
+                            evidence,
+                            &state.settlement.ldf,
+                        )
+                    {
                         return Err(ConsensusError(format!("Invalid slashing evidence #{i}")));
                     }
 

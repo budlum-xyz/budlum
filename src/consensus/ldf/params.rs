@@ -250,6 +250,19 @@ impl LdfParams {
         }
     }
 
+    /// The live members a lane must count in every certificate on the network
+    /// with `chain_id` (INV-K2): [`MIN_LANE_VALIDATORS`] on testnet and
+    /// mainnet, where a lane of fewer members is never counted, and one on a
+    /// development or test chain, whose sets are small by design.
+    #[must_use]
+    pub fn min_live_lane_members(chain_id: u64) -> usize {
+        if Self::lane_a_row(chain_id).is_production() {
+            MIN_LANE_VALIDATORS
+        } else {
+            1
+        }
+    }
+
     /// The BUDL row lane A keys use on the network with `chain_id`: the
     /// hardened W=256 production row `BUDL2_L5_W8` (2^20 leaves, 2^19 slots
     /// an era) on testnet and mainnet, the test row on every other (devnet

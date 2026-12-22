@@ -67,7 +67,7 @@ impl CheckpointSubject {
     #[must_use]
     pub fn digest(&self) -> [u8; 32] {
         hash_fields_bytes(&[
-            b"BDLM_LDF_SUBJECT_V1",
+            b"BDLM_LDF_SUBJECT_V2",
             &self.chain_id.to_le_bytes(),
             &self.height.to_le_bytes(),
             &self.block_hash,
@@ -129,6 +129,25 @@ pub enum CertificateError {
     },
     /// The subject's policy is not the verifier's.
     PolicyMismatch,
+    /// The lane counts fewer live members (registered, with a live key and
+    /// unmelted weight above zero) than the network's floor
+    /// ([`super::params::LdfParams::min_live_lane_members`]). Such a lane is
+    /// never counted (INV-K2).
+    TooFewLive {
+        lane: Lane,
+        live: usize,
+        need: usize,
+    },
+}
+
+/// Refuse a lane whose counted set holds fewer than `need` members of
+/// weight above zero.
+fn check_floor(lane: Lane, counted: &LaneSet, need: usize) -> Result<(), CertificateError> {
+    let live = counted.members.values().filter(|m| m.weight > 0).count();
+    if live < need {
+        return Err(CertificateError::TooFewLive { lane, live, need });
+    }
+    Ok(())
 }
 
 /// A certificate that verified, with the LMS leaves its lane B signers used.
@@ -309,6 +328,9 @@ impl LdfCertificate {
         let h = self.subject.height;
         let live_a = lane_a.live_view(h, dead);
         let live_b = committee.live_view(h, dead);
+        let floor = super::params::LdfParams::min_live_lane_members(self.subject.chain_id);
+        check_floor(Lane::A, &live_a, floor)?;
+        check_floor(Lane::B, &live_b, floor)?;
         verify_lane(
             Lane::A,
             &live_a,
@@ -419,6 +441,21 @@ impl LdfCertificate {
             &self.lane_b,
             &leaked,
         )?;
+        // The floor counts the melted set: a member melted to zero is not
+        // live, so a leak that has run its course leaves a lone signer with
+        // a lane of one, which is never counted.
+        let floor = super::params::LdfParams::min_live_lane_members(self.subject.chain_id);
+        for (lane, live, attestations) in [
+            (Lane::A, &live_a, &self.lane_a),
+            (Lane::B, &live_b, &self.lane_b),
+        ] {
+            let present: BTreeSet<[u8; 32]> = attestations.iter().map(|a| a.member).collect();
+            check_floor(
+                lane,
+                &super::leak::apply_leak(live, &present, missed, params),
+                floor,
+            )?;
+        }
         Ok(VerifiedCertificate {
             digest: self.digest(),
             lms_leaves,
@@ -705,5 +742,128 @@ pub(crate) mod tests {
         };
         assert_eq!(c1.double_signers(&c2).len(), 4);
         assert!(c1.double_signers(&c1).is_empty());
+    }
+
+    fn testnet_subject(l: &Lanes, height: u64) -> CheckpointSubject {
+        CheckpointSubject {
+            chain_id: crate::core::chain_config::Network::Testnet
+                .chain_id()
+                .value(),
+            ..subject(l, height, 1)
+        }
+    }
+
+    #[test]
+    fn certificate_needs_eight_live_members_per_lane() {
+        let policy = crate::consensus::global_block::FINALITY_POLICY_ID;
+        // Seven members per lane, every one of them signing: the lanes are
+        // never counted on a public network.
+        let mut seven = lanes(7);
+        let s = testnet_subject(&seven, 5);
+        let cert = certify(&mut seven, s, 7, 7);
+        assert_eq!(
+            cert.verify(&seven.a, &seven.b, policy),
+            Err(CertificateError::TooFewLive {
+                lane: Lane::A,
+                live: 7,
+                need: 8
+            })
+        );
+        // The same certificate on a development chain, whose floor is one.
+        let mut dev = lanes(7);
+        let s = subject(&dev, 5, 1);
+        assert!(certify(&mut dev, s, 7, 7)
+            .verify(&dev.a, &dev.b, policy)
+            .is_ok());
+        // Eight members per lane with two thirds signed are counted.
+        let mut eight = lanes(8);
+        let s = testnet_subject(&eight, 5);
+        let cert = certify(&mut eight, s, 6, 6);
+        assert!(cert.verify(&eight.a, &eight.b, policy).is_ok());
+        // A member whose era is over is not live: past the sixteen leaves of
+        // the test keys every member drops out and the lane falls below the
+        // floor before any signature is read.
+        let late = certify(&mut lanes(8), testnet_subject(&eight, 5), 0, 0);
+        let late = LdfCertificate {
+            subject: CheckpointSubject {
+                height: 8 * 5 + 5,
+                ..late.subject
+            },
+            ..late
+        };
+        assert!(matches!(
+            late.verify(&eight.a, &eight.b, policy),
+            Err(CertificateError::TooFewLive {
+                lane: Lane::A,
+                live: 0,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn leaked_certificate_with_single_signer_is_rejected() {
+        let policy = crate::consensus::global_block::FINALITY_POLICY_ID;
+        let params = super::super::params::LdfParams::testnet();
+        // Long past the melt: every member that did not sign weighs nothing.
+        let missed = params.leak_start_checkpoints + 2 * super::super::leak::LEAK_SPAN_CHECKPOINTS;
+        let mut l = lanes(8);
+        let s = testnet_subject(&l, 5);
+        let cert = certify(&mut l, s, 1, 1);
+        assert_eq!(
+            cert.verify_leaked(&l.a, &l.b, policy, missed, &params),
+            Err(CertificateError::TooFewLive {
+                lane: Lane::A,
+                live: 1,
+                need: 8
+            })
+        );
+        // The lone signer does reach two thirds of the melted lane: the
+        // floor is what refuses it.
+        let mut dev = lanes(8);
+        let s = subject(&dev, 5, 1);
+        assert!(certify(&mut dev, s, 1, 1)
+            .verify_leaked(&dev.a, &dev.b, policy, missed, &params)
+            .is_ok());
+        // Eight signers of a melted lane are counted.
+        let mut l = lanes(8);
+        let s = testnet_subject(&l, 5);
+        let cert = certify(&mut l, s, 8, 8);
+        assert!(cert
+            .verify_leaked(&l.a, &l.b, policy, missed, &params)
+            .is_ok());
+    }
+
+    /// The T1 sizes of the directive's table: two thirds of lane A signing
+    /// with `BUDL2_L5_W8` and 22 of the 32 committee seats with
+    /// `LMS_SHA256_W8`; the certificate's signature bytes. And the T0 row:
+    /// the identity signature, the seal and the lock.
+    #[test]
+    fn t1_size_matches_budget_table() {
+        use crate::crypto::scheme::SchemeId;
+        let len = |id: SchemeId| {
+            id.info()
+                .and_then(|info| info.signature_len)
+                .expect("a signature length")
+        };
+        let (budl, lms) = (len(SchemeId::BUDL2_L5_W8), len(SchemeId::LMS_SHA256_W8));
+        assert_eq!((budl, lms), (1_748, 1_772));
+        assert_eq!(len(SchemeId::ED25519) + budl + lms, 3_584);
+        // The fewest equal-weight signers that reach two thirds of `n`.
+        let quorum = |n: u128| {
+            (1..=n)
+                .find(|k| crate::consensus::quorum_math::reaches_two_thirds(*k, n))
+                .expect("a quorum")
+        };
+        let lane_b = quorum(32);
+        assert_eq!(lane_b, 22);
+        for (members, bytes) in [(8u128, 49_472usize), (50, 98_416), (100, 156_100)] {
+            let signers = usize::try_from(quorum(members)).unwrap();
+            assert_eq!(
+                signers * budl + usize::try_from(lane_b).unwrap() * lms,
+                bytes,
+                "{members} lane A members"
+            );
+        }
     }
 }
