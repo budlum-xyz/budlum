@@ -27,7 +27,9 @@ use flate2::Compression;
 use serde::{Deserialize, Serialize};
 
 use super::agg_merge::{program_hash_of, published_writes_digest_many};
-use super::asm::{Asm, AsmError, R};
+use super::asm::AsmError;
+#[cfg(test)]
+use super::asm::{Asm, R};
 use crate::aggregation::claim::Claim;
 use crate::aggregation::envelope::{Envelope, ObjectKind};
 use crate::aggregation::object::{inflate_exact, ObjectError};
@@ -231,6 +233,10 @@ pub(crate) fn write_cell(vm: &mut Vm, cell: u64, value: u64) {
 
 /// Emits 8 `SWrite` instructions publishing the 8 limbs at `base_cell` into
 /// consecutive storage slots starting at `start_slot`.
+///
+/// Test support only: a program that publishes digests it merely read from
+/// memory proves nothing about them, so no production guest may use this.
+#[cfg(test)]
 pub(crate) fn emit_swrite_digest_cells(a: &mut Asm, base_cell: u64, start_slot: u32) {
     for i in 0..DIGEST_LIMBS_U32 {
         a.load_abs(R[1], base_cell + u64::from(i));
