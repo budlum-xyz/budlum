@@ -3305,6 +3305,7 @@ impl AccountState {
                     return Err("Active validator key rotation is forbidden".into());
                 }
                 registration.validate(tx.from, tx.chain_id)?;
+                self.check_lane_a_key_free(&tx.from, &registration.lane_key)?;
             }
             TransactionType::Redelegate {
                 from_validator,
@@ -3461,9 +3462,7 @@ impl AccountState {
                 }
             }
             TransactionType::Vote => {
-                if !self.validators.contains_key(&tx.from) {
-                    return Err("Only validators can vote".into());
-                }
+                self.check_vote_sender(tx)?;
                 if tx.data.len() > 9 {
                     let required_fee = self.required_governance_proposal_fee(&tx.from);
                     if tx.fee < required_fee {
@@ -3967,7 +3966,7 @@ impl AccountState {
                     ));
                 }
                 if let Some(seat) = &registration.seat {
-                    Self::check_seat_keys(
+                    self.check_new_seat(
                         &registration.owner,
                         &registration.bls_key,
                         &registration.bls_pop,
@@ -3997,7 +3996,7 @@ impl AccountState {
                         ));
                     }
                     if let Some(seat) = seat {
-                        Self::check_seat_keys(
+                        self.check_new_seat(
                             &tx.from,
                             &record.bls_key,
                             &record.bls_pop,
@@ -4037,7 +4036,14 @@ impl AccountState {
                         "this validator transaction moves no value",
                     ));
                 }
-                if self.validator_directory.get(&tx.from).is_none() {
+                // A seat is enough. A validator that joined through `Stake`
+                // and `RegisterConsensusKeys`, or from a genesis entry without
+                // a peer key, has no directory record and cannot get one while
+                // it holds the seat (`Register` refuses a seated owner), so
+                // asking for the record made its first suspension final.
+                if self.validator_directory.get(&tx.from).is_none()
+                    && !self.validators.contains_key(&tx.from)
+                {
                     return Err(refuse(
                         "validator_not_registered",
                         "only the owner account of a validator may send this",
@@ -4120,6 +4126,40 @@ impl AccountState {
         })
     }
 
+    /// Refuse a lane A key another validator already signs with. Admission,
+    /// the executor and the seat installation all ask this, so a key has one
+    /// owner whichever door it comes through.
+    ///
+    /// # Errors
+    ///
+    /// The key does not decode, or another validator holds it.
+    pub fn check_lane_a_key_free(&self, owner: &Address, lane_key: &[u8]) -> Result<(), String> {
+        let key = crate::consensus::ldf::sig::LaneKey::from_bytes(lane_key)
+            .map_err(|e| format!("lane key does not decode: {e:?}"))?;
+        if crate::consensus::ldf::lane_tx::lane_a_key_held_elsewhere(self, owner, &key) {
+            return Err("another validator holds this lane A key".into());
+        }
+        Ok(())
+    }
+
+    /// [`Self::check_seat_keys`] and [`Self::check_lane_a_key_free`] for the
+    /// seat a validator transaction asks for.
+    fn check_new_seat(
+        &self,
+        owner: &Address,
+        bls_key: &[u8],
+        bls_pop: &[u8],
+        seat: &crate::validators::SeatFields,
+        chain_id: u64,
+    ) -> Result<(), crate::validators::ValidatorError> {
+        Self::check_seat_keys(owner, bls_key, bls_pop, seat, chain_id)?;
+        self.check_lane_a_key_free(owner, &seat.lane_key)
+            .map_err(|message| crate::validators::ValidatorError {
+                code: "validator_lane_key_in_use",
+                message,
+            })
+    }
+
     /// Put a Full validator into the consensus set: keys, stake, readiness and
     /// the leader commitment. The caller has already moved `stake` out of the
     /// balance (registration) or out of the directory record (class change).
@@ -4140,7 +4180,8 @@ impl AccountState {
         if self.validators.contains_key(&owner) {
             return Err("the owner is already in the consensus set".into());
         }
-        Self::check_seat_keys(&owner, bls_key, bls_pop, seat, chain_id).map_err(|e| e.message)?;
+        self.check_new_seat(&owner, bls_key, bls_pop, seat, chain_id)
+            .map_err(|e| e.message)?;
         let epoch = self.epoch_index;
         if epoch.checked_add(1).is_none()
             || seat.leader_commitment.length == 0
@@ -4173,6 +4214,7 @@ impl AccountState {
             && validator.verify_pop_is_valid(chain_id)
             && !validator.jailed;
         validator.hcle = Some(leader_reg);
+        crate::consensus::ldf::lane_tx::release_unbonded_lane_a_key(self, &owner, &seat.lane_key);
         self.sync_validator_registration_with_floor(&owner, floor);
         self.keys_dirty = true;
         Ok(())
@@ -4324,6 +4366,60 @@ impl AccountState {
                     tracing::warn!(owner = %owner, %error, "class change to Full dropped");
                 }
             }
+        }
+    }
+
+    /// The weight `voter` casts in each governance lane: its stake as an
+    /// eligible validator (lane A) and its bond as a work-lane member (lane
+    /// B); zero where it holds no seat. Admission and the executor both ask
+    /// this, and [`Self::governance_lane_totals`] counts the same seats, so
+    /// every weight in a total has a voter who can cast it.
+    #[must_use]
+    pub fn governance_weights_of(&self, voter: &Address) -> (u64, u128) {
+        let stake = self
+            .get_validator(voter)
+            .filter(|v| v.is_eligible(self.epoch_index))
+            .map_or(0, |v| v.stake);
+        let bond = self
+            .settlement
+            .work_lane
+            .members
+            .get(&voter.0)
+            .map_or(0, |m| m.bond);
+        (stake, bond)
+    }
+
+    /// Whether the sender may send this form of a `Vote` transaction.
+    ///
+    /// A ballot (nine data bytes, no recipient) is open to both lanes. It was
+    /// once open to validators alone while a decision needed two thirds of
+    /// the work lane as well, so no proposal could pass on a live chain: the
+    /// executor counted lane B ballots that no block could carry. A proposal
+    /// needs an eligible validator, and so does a vote on a validator.
+    ///
+    /// # Errors
+    ///
+    /// The sender holds no seat the form needs.
+    pub fn check_vote_sender(&self, tx: &Transaction) -> Result<(), String> {
+        if tx.to != Address::zero() {
+            return if self.validators.contains_key(&tx.from) {
+                Ok(())
+            } else {
+                Err("Only validators can vote on a validator".into())
+            };
+        }
+        let (stake, bond) = self.governance_weights_of(&tx.from);
+        if tx.data.len() > 9 {
+            return if stake > 0 {
+                Ok(())
+            } else {
+                Err("Only eligible validators can create proposals".into())
+            };
+        }
+        if stake > 0 || bond > 0 {
+            Ok(())
+        } else {
+            Err("Only eligible validators and work-lane members can vote in governance".into())
         }
     }
 
@@ -5694,7 +5790,12 @@ impl AccountState {
     /// into the directory record and nowhere else. The delegator rewards the
     /// epoch close moved out of the reward pool and no claim has paid yet are
     /// counted too: until `ClaimRewards` they sit in the registry's claimable
-    /// table and in no balance.
+    /// table and in no balance. The work lane's bonds are the same: a member's
+    /// bond, a leaving member's bond and a slashed bond still inside its delay
+    /// are held by the lane alone, and a chain that left them out started with
+    /// mint headroom the size of its genesis work bonds. An open inference
+    /// request's fee and an unreleased agent payment are held by the AI
+    /// registry the same way.
     fn non_liquid_committed_atoms(&self) -> u128 {
         let total = self
             .total_staked_supply()
@@ -5709,7 +5810,9 @@ impl AccountState {
             .and_then(|v| v.checked_add(self.settlement.swaps.total_escrowed_supply()))
             .and_then(|v| v.checked_add(self.settlement.outbox.total_escrowed_supply()))
             .and_then(|v| v.checked_add(self.validator_directory.total_bonded_stake()))
-            .and_then(|v| v.checked_add(self.registry.total_claimable_rewards()));
+            .and_then(|v| v.checked_add(self.registry.total_claimable_rewards()))
+            .and_then(|v| v.checked_add(self.settlement.work_lane.total_bonded_supply()))
+            .and_then(|v| v.checked_add(self.ai_registry.total_escrowed_supply()));
         // The cap bounds every term far below `u128::MAX`; a sum past it
         // means corrupt state. Reading it as the largest figure leaves no
         // issuance headroom, which halts minting instead of every node.
@@ -7576,7 +7679,7 @@ mod tests {
         assert_eq!(state.get_total_stake(), 4_000);
 
         let mut proposal = Proposal::new(1, honest, ProposalType::ChangeBaseFee(2), 0, 10);
-        proposal.add_vote(offender, 1_000, true, 0).unwrap();
+        proposal.cast_vote(offender, 1_000, 0, true, 0).unwrap();
         state.governance.proposals.push(proposal);
 
         // A quarter of the eligible stake, below two thirds of lane A.
@@ -9946,7 +10049,7 @@ mod supply_and_governance_tests {
         assert_eq!(state.get_validator(&validator).unwrap().stake, 4_000);
 
         let mut proposal = Proposal::new(1, validator, ProposalType::ChangeBaseFee(20), 0, 10);
-        proposal.add_vote(validator, 4_000, true, 0).unwrap();
+        proposal.cast_vote(validator, 4_000, 0, true, 0).unwrap();
         state.governance.proposals.push(proposal);
 
         state
@@ -9971,7 +10074,7 @@ mod supply_and_governance_tests {
         state.add_balance(&late_delegator, 5_000);
 
         let mut proposal = Proposal::new(2, validator, ProposalType::ChangeBaseFee(25), 0, 10);
-        proposal.add_vote(validator, 1_000, true, 0).unwrap();
+        proposal.cast_vote(validator, 1_000, 0, true, 0).unwrap();
         state.governance.proposals.push(proposal);
 
         // Delegation arrives after the vote snapshot and immediately unbonds.
@@ -10012,7 +10115,7 @@ mod supply_and_governance_tests {
         assert_eq!(state.get_validator(&src).unwrap().stake, 3_000);
 
         let mut proposal = Proposal::new(3, src, ProposalType::ChangeBaseFee(30), 0, 10);
-        proposal.add_vote(src, 3_000, true, 0).unwrap();
+        proposal.cast_vote(src, 3_000, 0, true, 0).unwrap();
         state.governance.proposals.push(proposal);
 
         // Post-vote delegation redelegating out leaves the 3_000 snapshot intact.

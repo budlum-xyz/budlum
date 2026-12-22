@@ -293,6 +293,9 @@ pub struct Blockchain {
     /// Epoch index at which persisted `sled` `BUD_SYM:` keys were last swept
     /// for expired unconfirmed objects lacking tombstones.
     last_bud_disk_prune_epoch: u64,
+    /// The height through which the blocks of `chain` are headers only, in
+    /// memory and in the store. `0` on a node that never pruned.
+    bodies_pruned_through: u64,
     /// Whether the account rows in the store are the ones of `state`. False
     /// until the first durable commit of this process, which writes them all.
     stored_accounts_match: bool,
@@ -825,6 +828,147 @@ impl Blockchain {
             .map_err(|error| format!("mainnet startup snapshot auth failed: {error}"))
     }
 
+    /// The height the store was pruned through. A height that cannot be read
+    /// stops the start: taken for "nothing was pruned", it would let headers
+    /// be replayed as if they were empty blocks.
+    fn stored_prune_height(storage: Option<&Storage>) -> u64 {
+        match storage.map(Storage::bodies_pruned_through).transpose() {
+            Ok(height) => height.unwrap_or(0),
+            Err(e) => {
+                error!("CRITICAL ERROR: the pruned height of the store cannot be read: {e}");
+                #[cfg(not(test))]
+                std::process::exit(1);
+                #[cfg(test)]
+                panic!("The pruned height of the store cannot be read: {e}");
+            }
+        }
+    }
+
+    /// The state a start resumes from: the newest stored snapshot that the
+    /// stored chain backs, with the state it restores to. `None` when there is
+    /// none, and the caller replays from genesis.
+    ///
+    /// Snapshots at least [`MAX_REORG_DEPTH`] below the tip come first. A
+    /// reorg needs the state before its fork point, and where the bodies below
+    /// the snapshot are gone no replay can rebuild an older one.
+    ///
+    /// # Errors
+    ///
+    /// Mainnet only: the snapshot is not signed as mainnet requires.
+    fn startup_snapshot(
+        pm: &PruningManager,
+        chain_id: u64,
+        chain: &[Block],
+        pruned_through: u64,
+        genesis_config: &GenesisConfig,
+        domain: &crate::domain::ConsensusKind,
+        trusted_signers: &[[u8; 32]],
+    ) -> Result<Option<(crate::chain::snapshot::StateSnapshotV2, AccountState)>, String> {
+        let tip = chain.len().saturating_sub(1) as u64;
+        let deep = tip.saturating_sub(MAX_REORG_DEPTH as u64);
+        let oldest = pruned_through.max(1);
+        for range in [oldest..=deep, oldest.max(deep.saturating_add(1))..=tip] {
+            let found = Self::backed_snapshot(
+                pm,
+                chain_id,
+                chain,
+                &range,
+                genesis_config,
+                domain,
+                trusted_signers,
+            )?;
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        Ok(None)
+    }
+
+    /// The newest snapshot with a height in `range` that reads back from disk,
+    /// restores, and gives the state root its block committed.
+    ///
+    /// # Errors
+    ///
+    /// Mainnet only: the snapshot is not signed as mainnet requires.
+    fn backed_snapshot(
+        pm: &PruningManager,
+        chain_id: u64,
+        chain: &[Block],
+        range: &std::ops::RangeInclusive<u64>,
+        genesis_config: &GenesisConfig,
+        domain: &crate::domain::ConsensusKind,
+        trusted_signers: &[[u8; 32]],
+    ) -> Result<Option<(crate::chain::snapshot::StateSnapshotV2, AccountState)>, String> {
+        let mut at_most = *range.end();
+        while range.contains(&at_most) {
+            let snapshot = match pm.load_latest_snapshot_v2(at_most) {
+                Ok(Some(snapshot)) if range.contains(&snapshot.height) => snapshot,
+                Ok(_) => return Ok(None),
+                Err(e) => {
+                    error!("No V2 snapshot at or below height {at_most} can be read: {e}");
+                    return Ok(None);
+                }
+            };
+            let restored = if snapshot.chain_id == chain_id {
+                Self::require_signed_startup_snapshot(chain_id, &snapshot, trusted_signers)?;
+                Self::validate_startup_v2_snapshot(
+                    chain_id,
+                    &snapshot,
+                    chain,
+                    genesis_config,
+                    domain.clone(),
+                )
+            } else {
+                Err(format!("it is of chain {}", snapshot.chain_id))
+            };
+            match restored {
+                Ok(state) => return Ok(Some((snapshot, state))),
+                Err(reason) => error!(
+                    "Refusing the V2 snapshot at height {}: {reason}. Trying an older one.",
+                    snapshot.height
+                ),
+            }
+            at_most = snapshot.height.saturating_sub(1);
+        }
+        Ok(None)
+    }
+
+    /// Stop a start that finds only a V1 snapshot of this chain.
+    ///
+    /// A V1 file holds balances and nonces: validators, registry, epoch and
+    /// roots stayed at genesis when it was applied, and the node then logged
+    /// "Restored state". A half-restored state is worse than none, because the
+    /// chain looks healthy on the wrong validator set.
+    fn refuse_v1_snapshot(pm: &PruningManager, chain_id: u64) {
+        let snapshot = match pm.load_latest_snapshot() {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => return,
+            Err(e) => {
+                error!(
+                    "V1 snapshot load failed (FAIL-LOUD): {e}. Continuing with genesis/DB state!"
+                );
+                return;
+            }
+        };
+        if snapshot.chain_id != chain_id {
+            warn!(
+                "V1 snapshot chain_id mismatch (expected {}, got {}). Ignoring.",
+                chain_id, snapshot.chain_id
+            );
+            return;
+        }
+        error!(
+            "CRITICAL ERROR: V1 snapshot at height {} carries only balances and nonces; \
+             validators, registry, epoch and roots cannot be restored from it. Refusing the \
+             half-restore - use a V2 snapshot or resync.",
+            snapshot.height
+        );
+        #[cfg(not(test))]
+        std::process::exit(1);
+        #[cfg(test)]
+        panic!("V1 snapshot half-restore refused");
+    }
+
     pub fn new(
         consensus: Arc<dyn ConsensusEngine>,
         storage: Option<Storage>,
@@ -959,6 +1103,20 @@ impl Blockchain {
             let db_genesis = &chain_vec[0];
             let expected_genesis = resolved_genesis_config.build_genesis_block();
 
+            // 0. The chain has to begin at its beginning
+            if db_genesis.index != 0 {
+                error!(
+                    "CRITICAL ERROR: the stored chain begins at block {}. A build before the \
+                     header-only prune deleted the blocks below it, and no start can rebuild \
+                     them. Restore a backup or resync.",
+                    db_genesis.index
+                );
+                #[cfg(not(test))]
+                std::process::exit(1);
+                #[cfg(test)]
+                panic!("The stored chain begins at block {}", db_genesis.index);
+            }
+
             // 1. Chain ID check
             if db_genesis.chain_id != chain_id {
                 error!(
@@ -1026,142 +1184,61 @@ impl Blockchain {
         }
 
         let mut snapshot_height = 0;
+        let mut start_index = 1_usize;
         let mut restored_finalized_height = 0;
         let mut restored_finalized_hash = chain_vec[0].hash.clone();
 
-        if let Some(ref pm) = pruning_manager {
-            // Repair (2026-07-19): a load error is no longer swallowed - it is a
-            // fail-loud error! log (with quarantine detail). The loader falls back
-            // to older candidates internally; an Err arrives only if ALL candidates are broken.
-            let v2_load = pm.load_latest_snapshot_v2();
-            if let Err(ref e) = v2_load {
-                error!(
-                    "V2 snapshot load failed (FAIL-LOUD): {e}. Continuing with genesis/DB state - operator intervention advised!"
-                );
-            }
-            // Try V2 snapshot first, fall back to V1
-            let v2_loaded = if let Ok(Some(v2_snapshot)) = v2_load {
-                if v2_snapshot.chain_id == chain_id {
-                    let snapshot_trust_list = Self::snapshot_trusted_signers_from_state(&state);
-                    if let Err(error) = Self::require_signed_startup_snapshot(
-                        chain_id,
-                        &v2_snapshot,
-                        &snapshot_trust_list,
-                    ) {
-                        error!(
-                            "CRITICAL ERROR: invalid startup V2 snapshot authentication: {error}"
-                        );
-                        #[cfg(not(test))]
-                        std::process::exit(1);
-                        #[cfg(test)]
-                        panic!("Invalid startup V2 snapshot authentication: {error}");
-                    }
-                    match Self::validate_startup_v2_snapshot(
-                        chain_id,
-                        &v2_snapshot,
-                        &chain_vec,
-                        &resolved_genesis_config,
-                        consensus.domain_kind(),
-                    ) {
-                        Ok(restored_state) => {
-                            state = restored_state;
-                            snapshot_height = v2_snapshot.height;
-                            restored_finalized_height = v2_snapshot.finalized_height;
-                            restored_finalized_hash = v2_snapshot.finalized_hash.clone();
-                            info!(
-                                "Restored state from V2 snapshot at height {} (finalized={}, epoch={}, base_fee={})",
-                                snapshot_height, restored_finalized_height, v2_snapshot.epoch_index, v2_snapshot.base_fee
-                            );
-                            true
-                        }
-                        Err(reason) => {
-                            error!(
-                                "Refusing unbacked startup V2 snapshot at height {}: {reason}. Falling back to local chain replay.",
-                                v2_snapshot.height
-                            );
-                            false
-                        }
-                    }
-                } else {
-                    warn!(
-                        "V2 snapshot chain_id mismatch (expected {}, got {}). Trying V1 fallback.",
-                        chain_id, v2_snapshot.chain_id
-                    );
-                    false
-                }
-            } else {
-                false
-            };
+        let bodies_pruned_through = Self::stored_prune_height(storage.as_ref());
+        let mut init_reorg_anchors: Vec<(usize, String, AccountState)> = Vec::new();
 
-            if !v2_loaded {
-                let v1_load = pm.load_latest_snapshot();
-                if let Err(ref e) = v1_load {
-                    error!(
-                        "V1 snapshot load failed (FAIL-LOUD): {e}. Continuing with genesis/DB state!"
+        if let Some(ref pm) = pruning_manager {
+            match Self::startup_snapshot(
+                pm,
+                chain_id,
+                &chain_vec,
+                bodies_pruned_through,
+                &resolved_genesis_config,
+                &consensus.domain_kind(),
+                &Self::snapshot_trusted_signers_from_state(&state),
+            ) {
+                Ok(Some((snapshot, restored))) => {
+                    state = restored;
+                    snapshot_height = snapshot.height;
+                    restored_finalized_height = snapshot.finalized_height;
+                    restored_finalized_hash = snapshot.finalized_hash;
+                    info!(
+                        "Restored state from V2 snapshot at height {} (finalized={}, epoch={}, base_fee={})",
+                        snapshot_height, restored_finalized_height, snapshot.epoch_index, snapshot.base_fee
                     );
+                    // The state no replay can rebuild once the bodies below it
+                    // are pruned: a reorg right above it starts from here.
+                    let held_at = usize::try_from(snapshot_height).unwrap_or(usize::MAX);
+                    start_index = held_at.saturating_add(1);
+                    init_reorg_anchors.push((held_at, snapshot.block_hash, state.clone()));
                 }
-                if let Ok(Some(snapshot)) = v1_load {
-                    if snapshot.chain_id == chain_id {
-                        if chain_id
-                            == crate::core::chain_config::Network::Mainnet
-                                .chain_id()
-                                .value()
-                        {
-                            error!(
-                                "CRITICAL ERROR: mainnet startup refuses unsigned V1 snapshot fallback"
-                            );
-                            #[cfg(not(test))]
-                            std::process::exit(1);
-                            #[cfg(test)]
-                            panic!("Mainnet startup refuses unsigned V1 snapshot fallback");
-                        }
-                        // The V1 fallback restored only
-                        // balances and nonces - validators, registry, epoch
-                        // and roots stayed at genesis - and then logged
-                        // "Restored state", which is a half-truth at best.
-                        // A half-restored state is worse than none: the
-                        // chain looks healthy on the wrong validator set.
-                        // The fallback refuses; testnet and devnet resync
-                        // from the V2 path or the chain itself.
-                        error!(
-                            "CRITICAL ERROR: V1 snapshot at height {} carries only balances \
-                             and nonces; validators, registry, epoch and roots cannot be \
-                             restored from it. Refusing the half-restore - use a V2 snapshot \
-                             or resync.",
-                            snapshot.height
-                        );
-                        #[cfg(not(test))]
-                        std::process::exit(1);
-                        #[cfg(test)]
-                        panic!("V1 snapshot half-restore refused");
-                    } else {
-                        warn!(
-                            "V1 snapshot chain_id mismatch (expected {}, got {}). Ignoring.",
-                            chain_id, snapshot.chain_id
-                        );
-                    }
+                Ok(None) => Self::refuse_v1_snapshot(pm, chain_id),
+                Err(error) => {
+                    error!("CRITICAL ERROR: invalid startup V2 snapshot authentication: {error}");
+                    #[cfg(not(test))]
+                    std::process::exit(1);
+                    #[cfg(test)]
+                    panic!("Invalid startup V2 snapshot authentication: {error}");
                 }
             }
         }
+        if bodies_pruned_through > snapshot_height {
+            error!(
+                "CRITICAL ERROR: this store holds only headers up to height {bodies_pruned_through}, \
+                 and no state snapshot at or above that height can be used. Start with pruning on \
+                 and the snapshot directory the store was pruned with, restore a backup, or resync."
+            );
+            #[cfg(not(test))]
+            std::process::exit(1);
+            #[cfg(test)]
+            panic!("No usable snapshot at or above the pruned height {bodies_pruned_through}");
+        }
 
         let chain_len = chain_vec.len();
-        let start_index = if snapshot_height > 0 && snapshot_height < chain_len as u64 {
-            (snapshot_height + 1) as usize
-        } else {
-            if snapshot_height >= chain_len as u64 {
-                warn!("Chain shorter than snapshot height, replaying from genesis");
-                // The snapshot is ahead of the stored chain, so it cannot be
-                // trusted for this chain. Drop it and start from the genesis
-                // state, or every block would be applied on top of a state
-                // that already holds its effects.
-                state = resolved_genesis_config.build_state();
-                state.execution_domain = consensus.domain_kind();
-                restored_finalized_height = 0;
-                restored_finalized_hash = chain_vec[0].hash.clone();
-            }
-            1
-        };
-
         info!(
             "Replaying blocks from index {} to {}...",
             start_index,
@@ -1222,7 +1299,6 @@ impl Blockchain {
             }
         }
 
-        let mut init_reorg_anchors: Vec<(usize, String, AccountState)> = Vec::new();
         let aggregation = resolved_genesis_config.aggregation_or_default();
         for (position, block) in chain_vec.iter().enumerate().skip(start_index) {
             let preceding = match Self::checked_replay_prefix(&chain_vec, position) {
@@ -1467,6 +1543,7 @@ impl Blockchain {
             reorg_anchors: init_reorg_anchors,
             bud_symbols: crate::bud::symbol_protocol::BudSymbolStore::default(),
             last_bud_disk_prune_epoch: 0,
+            bodies_pruned_through,
             stored_accounts_match: false,
         };
 
@@ -4075,6 +4152,7 @@ impl Blockchain {
             return Ok(None);
         }
         if self.verified_ldf_certificates.contains_key(&height) {
+            self.add_late_attestation(&att);
             return Ok(None);
         }
         let subject = self
@@ -4113,6 +4191,57 @@ impl Blockchain {
         self.ldf_rounds.remove(&height);
         info!(height, "LDF certificate gathered");
         Ok(Some(cert))
+    }
+
+    /// Put an attestation that arrived after the quorum into the certificate
+    /// this node holds, as long as no block has carried that certificate.
+    ///
+    /// The certificate on chain is the record of who signed the checkpoint
+    /// (`apply_epoch_close_liveness` reads it), so it should name everyone who
+    /// did, not the fastest two thirds. An attestation that does not fit is
+    /// dropped without a word: before the quorum it would have been judged,
+    /// after it nobody asked for it.
+    fn add_late_attestation(&mut self, att: &crate::consensus::ldf::aggregate::LdfAttestation) {
+        use crate::consensus::ldf::certificate::LaneAttestation;
+        use crate::consensus::ldf::sig::Lane;
+        let ldf = &self.state.settlement.ldf;
+        if att.checkpoint_height <= ldf.final_height {
+            return;
+        }
+        let Some(cert) = self
+            .verified_ldf_certificates
+            .get_mut(&att.checkpoint_height)
+        else {
+            return;
+        };
+        if cert.lane_a.len() + cert.lane_b.len() >= crate::consensus::MAX_BLOCK_LDF_ATTESTATIONS
+            || att.subject_digest != cert.subject.digest()
+        {
+            return;
+        }
+        let (set, list) = match att.lane {
+            Lane::A => (&ldf.lane_a, &mut cert.lane_a),
+            Lane::B => (&ldf.committee, &mut cert.lane_b),
+        };
+        let Err(slot) = list.binary_search_by(|held| held.member.cmp(&att.member)) else {
+            return;
+        };
+        let message = cert.subject.message(att.lane);
+        let signed = set.get(&att.member).is_some_and(|member| {
+            member
+                .key
+                .verify(att.checkpoint_height, &message, &att.signature)
+                .is_ok()
+        });
+        if signed {
+            list.insert(
+                slot,
+                LaneAttestation {
+                    member: att.member,
+                    signature: att.signature.clone(),
+                },
+            );
+        }
     }
 
     /// Check the lane A half of a precommit and take it into the round.
@@ -4996,12 +5125,21 @@ impl Blockchain {
         let verified = ldf
             .verify_certificate(&cert, policy)
             .map_err(|e| format!("LDF certificate refused: {e:?}"))?;
-        if self
-            .get_ldf_certificate(height)
-            .is_some_and(|existing| existing.digest() == verified.digest)
-        {
-            return Ok(());
-        }
+        // Two certificates of one subject are two views of one signer set.
+        // Keeping the last one to arrive let a peer trim the held one down to
+        // a bare quorum of its choice, and whoever it left out was missing
+        // from the chain's record of the checkpoint.
+        let cert = match self.get_ldf_certificate(height) {
+            Some(held) if held.digest() == verified.digest => return Ok(()),
+            Some(held) if held.subject == cert.subject => {
+                let merged = held.merged(&cert, crate::consensus::MAX_BLOCK_LDF_ATTESTATIONS);
+                if merged.digest() == held.digest() {
+                    return Ok(());
+                }
+                merged
+            }
+            _ => cert,
+        };
         self.verified_ldf_certificates.insert(height, cert.clone());
         self.prune_verified_ldf_certificates();
         if let Some(store) = &self.storage {
@@ -5808,6 +5946,12 @@ impl Blockchain {
                 }
                 if registration.validate(tx.from, tx.chain_id).is_err() {
                     reasons.push("invalid_consensus_keys".to_string());
+                } else if self
+                    .state
+                    .check_lane_a_key_free(&tx.from, &registration.lane_key)
+                    .is_err()
+                {
+                    reasons.push("lane_key_in_use".to_string());
                 }
             }
             crate::core::transaction::TransactionType::AiOperatorBond => {
@@ -5879,8 +6023,8 @@ impl Blockchain {
                 }
             }
             crate::core::transaction::TransactionType::Vote => {
-                if self.state.get_validator(&tx.from).is_none() {
-                    reasons.push("not_a_validator".to_string());
+                if self.state.check_vote_sender(tx).is_err() {
+                    reasons.push("vote_sender_holds_no_seat".to_string());
                 }
                 if tx.data.len() > 9
                     && tx.fee < self.state.required_governance_proposal_fee(&tx.from)
@@ -6558,20 +6702,39 @@ impl Blockchain {
         }
         let closed_epoch = (block.index / epoch_length).saturating_sub(1);
 
-        // Single-producer approximation: the closing
-        // Block's producer plus the producers of the closing epoch's blocks
-        // Count as participants, so honest validators that produced regularly
-        // Inside the epoch are not stamped absentee.
+        // Three kinds of work show that a validator was up in the closing
+        // epoch, and each is read from the chain itself: it produced a block,
+        // it led a block lock, or a certificate on chain carries its signature
+        // over a checkpoint of the epoch.
+        //
+        // The producers alone used to count. Leader election is weighted and
+        // an epoch is short (50 blocks on testnet), so in a set of a hundred
+        // most validators produce nothing in a given epoch. Each of them lost
+        // that epoch's reward, and a small one was suspended after twenty such
+        // epochs, with every checkpoint signed.
         let lookback = (epoch_length as usize).saturating_sub(1);
-        let mut participated: std::collections::HashSet<Address> = preceding_chain
-            .iter()
-            .rev()
-            .take(lookback)
-            .filter_map(|b| b.producer)
+        let mut participated: std::collections::HashSet<Address> = std::iter::once(block)
+            .chain(preceding_chain.iter().rev().take(lookback))
+            .flat_map(|b| {
+                let leader = b.parent_lock.as_ref().map(|lock| Address(lock.leader));
+                b.producer.into_iter().chain(leader)
+            })
             .collect();
-        if let Some(producer) = block.producer {
-            participated.insert(producer);
-        }
+        // The leaf map holds, per lane A member, the last checkpoint window an
+        // included certificate has its signature for.
+        let window = crate::consensus::ldf::params::LdfParams::for_chain(block.chain_id)
+            .lane_a_window()
+            .max(1);
+        let first_window = block.index.saturating_sub(epoch_length) / window;
+        participated.extend(
+            state
+                .settlement
+                .ldf
+                .lane_a_leaves
+                .iter()
+                .filter(|(_, signed)| **signed >= first_window)
+                .map(|(member, _)| Address(*member)),
+        );
 
         let params = *state.registry.params();
         let expected: Vec<Address> = state
@@ -8264,56 +8427,7 @@ impl Blockchain {
         self.drop_settled_deep_locks();
         self.drop_spent_nonces();
 
-        if let (Some(pruning_manager), Some(last_block)) =
-            (self.pruning_manager.as_ref(), self.chain.last())
-        {
-            let height = last_block.index;
-            if pruning_manager.should_create_snapshot(height) {
-                let genesis_hash = self
-                    .chain
-                    .first()
-                    .map(|b| b.hash.clone())
-                    .unwrap_or_default();
-                let certs: Vec<FinalityCert> = self
-                    .pending_finality_certs
-                    .values()
-                    .flat_map(|v| v.iter().cloned())
-                    .collect();
-                let params = crate::chain::snapshot::StateSnapshotV2Params {
-                    height,
-                    block_hash: last_block.hash.clone(),
-                    genesis_hash,
-                    chain_id: self.chain_id,
-                    finalized_height: self.finalized_height,
-                    finalized_hash: self.finalized_hash.clone(),
-                    finality_certificates: certs,
-                };
-                let v2_snapshot =
-                    crate::chain::snapshot::StateSnapshotV2::from_state(&self.state, params);
-                if let Err(e) = pruning_manager.save_snapshot_v2(&v2_snapshot) {
-                    warn!("Failed to save V2 snapshot at height {height}: {e}");
-                } else {
-                    info!(
-                        "Saved V2 state snapshot at height {} (epoch={}, base_fee={})",
-                        height, self.state.epoch_index, self.state.base_fee
-                    );
-
-                    let prunable = pruning_manager.get_prunable_blocks(
-                        self.chain.len() as u64,
-                        height,
-                        self.finalized_height,
-                    );
-                    if !prunable.is_empty() {
-                        if let Some(ref store) = self.storage {
-                            for block_index in &prunable {
-                                let _ = store.delete_block(*block_index);
-                            }
-                            info!("Pruned {} old blocks from disk", prunable.len());
-                        }
-                    }
-                }
-            }
-        }
+        self.snapshot_after_commit();
 
         if let Some(tip) = self.chain.last() {
             self.recovery_tracker.observe_block_at_interval(
@@ -8326,6 +8440,161 @@ impl Blockchain {
         self.emit_chain_metrics();
         self.emit_tx_processed(applied_tx_count);
         Ok(())
+    }
+
+    /// Save the state snapshot of the new tip when one is due, and let go of
+    /// the old bodies it makes unneeded.
+    fn snapshot_after_commit(&mut self) {
+        let Some(pm) = self.pruning_manager.clone() else {
+            return;
+        };
+        let (Some(genesis), Some(last_block)) = (self.chain.first(), self.chain.last()) else {
+            return;
+        };
+        let height = last_block.index;
+        if !pm.should_create_snapshot(height) {
+            return;
+        }
+        let params = crate::chain::snapshot::StateSnapshotV2Params {
+            height,
+            block_hash: last_block.hash.clone(),
+            genesis_hash: genesis.hash.clone(),
+            chain_id: self.chain_id,
+            finalized_height: self.finalized_height,
+            finalized_hash: self.finalized_hash.clone(),
+            finality_certificates: self
+                .pending_finality_certs
+                .values()
+                .flat_map(|v| v.iter().cloned())
+                .collect(),
+        };
+        let snapshot = crate::chain::snapshot::StateSnapshotV2::from_state(&self.state, params);
+        if let Err(e) = pm.save_snapshot_v2(&snapshot) {
+            warn!("Failed to save V2 snapshot at height {height}: {e}");
+            return;
+        }
+        info!(
+            "Saved V2 state snapshot at height {} (epoch={}, base_fee={})",
+            height, self.state.epoch_index, self.state.base_fee
+        );
+        if !pm.prune_is_due() {
+            return;
+        }
+        match self.prune_old_bodies(None) {
+            Ok(0) => {}
+            Ok(pruned) => info!("Pruned the bodies of {pruned} old blocks"),
+            Err(e) => warn!("Old block bodies were not pruned: {e}"),
+        }
+    }
+
+    /// Let go of what no start and no reorg of this node needs any more: the
+    /// bodies of old blocks, in the store and in memory, and the snapshot
+    /// files behind the one a start would use. Returns how many bodies went.
+    /// `keep` asks for more retention than the node is configured for.
+    ///
+    /// Nothing goes before a snapshot below every reorg this node accepts was
+    /// read back from disk, restored and matched against its block. The old
+    /// rule counted file names: a snapshot that did not restore released the
+    /// blocks all the same, and the next start had neither.
+    ///
+    /// The bodies that stay also cover the epoch finality works in: the seat
+    /// table of its checkpoints is read from them, and a node without it could
+    /// verify no further certificate.
+    ///
+    /// # Errors
+    ///
+    /// The store refused the write.
+    pub fn prune_old_bodies(&mut self, keep: Option<u64>) -> Result<u64, String> {
+        let (Some(pm), Some(store)) = (self.pruning_manager.clone(), self.storage.clone()) else {
+            return Ok(0);
+        };
+        let tip = self.chain.len().saturating_sub(1) as u64;
+        let deep = tip.saturating_sub(MAX_REORG_DEPTH as u64);
+        // Only the newest few are tried: a node whose snapshots do not restore
+        // must not read every one of them back at every commit.
+        let Some(oldest_tried) = pm.oldest_kept_snapshot(deep) else {
+            return Ok(0);
+        };
+        let usable = Self::backed_snapshot(
+            &pm,
+            self.chain_id,
+            &self.chain,
+            &(oldest_tried.max(self.bodies_pruned_through).max(1)..=deep),
+            &self.genesis_config,
+            &self.consensus.domain_kind(),
+            &Self::snapshot_trusted_signers_from_state(&self.state),
+        )?;
+        let Some((usable, _)) = usable else {
+            return Ok(0);
+        };
+        // The bodies above the oldest spare stay with it: a start that falls
+        // back to it replays them.
+        let oldest_kept = pm
+            .oldest_kept_snapshot(usable.height)
+            .unwrap_or(usable.height);
+        pm.remove_snapshots_below(oldest_kept);
+        let through = oldest_kept.min(self.released_bodies_through(&pm, keep));
+        if through <= self.bodies_pruned_through {
+            return Ok(0);
+        }
+        let pruned = store
+            .prune_block_bodies(through)
+            .map_err(|e| format!("cannot prune block bodies through height {through}: {e}"))?;
+        for block in &mut self.chain {
+            if block.index > through {
+                break;
+            }
+            if block.index > self.bodies_pruned_through {
+                block.strip_body();
+            }
+        }
+        self.bodies_pruned_through = through;
+        // The record a deep lock proof opens is a transaction of a later
+        // block. A certificate kept past it would be served without its proof.
+        self.verified_ldf_certificates = self
+            .verified_ldf_certificates
+            .split_off(&through.saturating_add(1));
+        Ok(pruned)
+    }
+
+    /// The height through which bodies may go by age: past the retention, and
+    /// below the epoch of the next checkpoint finality can reach.
+    fn released_bodies_through(&self, pm: &PruningManager, keep: Option<u64>) -> u64 {
+        let tip = self.chain.len().saturating_sub(1) as u64;
+        let epoch_len = crate::core::chain_config::epoch_len_for_chain_id(self.chain_id).max(1);
+        let floor = epoch_len
+            .saturating_mul(2)
+            .saturating_add(MAX_REORG_DEPTH as u64);
+        let final_epoch_start = self
+            .finalized_height
+            .saturating_sub(self.finalized_height % epoch_len);
+        pm.released_through(tip, keep.unwrap_or(0).max(floor))
+            .min(final_epoch_start)
+    }
+
+    /// The height through which this node holds only headers. `0` when it
+    /// holds every body.
+    #[must_use]
+    pub const fn bodies_pruned_through(&self) -> u64 {
+        self.bodies_pruned_through
+    }
+
+    /// The run of blocks from height `from` on that a peer may be served: at
+    /// most `count`, and none past the first one held as a header only. The
+    /// peer could neither execute nor verify such a block, and would count it
+    /// against this node.
+    #[must_use]
+    pub fn servable_blocks(&self, from: u64, count: usize) -> &[Block] {
+        let held = usize::try_from(from)
+            .ok()
+            .and_then(|start| self.chain.get(start..))
+            .unwrap_or(&[]);
+        let run = held.get(..count).unwrap_or(held);
+        let whole = run
+            .iter()
+            .position(Block::body_is_pruned)
+            .unwrap_or(run.len());
+        run.get(..whole).unwrap_or(run)
     }
 
     /// Validate the chain this node holds.
@@ -8431,6 +8700,7 @@ impl Blockchain {
                     block.index, block.chain_id, self.chain_id
                 ));
             }
+            Self::require_body(block)?;
             // A block this node pruned itself still carries the witness root
             // it was built with, but no longer carries the witnesses that root
             // commits to, so it cannot reproduce it here. Only the local store
@@ -9103,6 +9373,18 @@ impl Blockchain {
         ))
     }
 
+    /// Refuse a block of which only the header is here. Executed as if it had
+    /// no transactions, it ends in a state root nobody committed.
+    fn require_body(block: &Block) -> Result<(), String> {
+        if block.body_is_pruned() {
+            return Err(format!(
+                "only the header of block {} is here: the state after it cannot be computed",
+                block.index
+            ));
+        }
+        Ok(())
+    }
+
     /// The committed state after `chain[fork_point - 1]`, and the height of
     /// the block the replay that produced it started after (`0` is genesis).
     ///
@@ -9139,6 +9421,7 @@ impl Blockchain {
             let block = chain
                 .get(index)
                 .ok_or_else(|| format!("reorg replay prefix ends before height {index}"))?;
+            Self::require_body(block)?;
             let preceding = Self::checked_replay_prefix(chain, index)?;
             let mut next_state = Self::apply_block_effects(&state, block, preceding, &aggregation)
                 .map_err(|e| format!("Failed to rebuild state at block {}: {}", block.index, e))?;
@@ -9176,6 +9459,7 @@ impl Blockchain {
         state.execution_domain = domain;
 
         for (index, block) in chain.iter().enumerate().skip(1) {
+            Self::require_body(block)?;
             let mut next_state = Self::apply_block_effects(
                 &state,
                 block,
@@ -9224,11 +9508,7 @@ impl Blockchain {
             return Ok(None);
         }
         let block = &self.chain[height as usize];
-        let mut state = Self::rebuild_state(
-            &self.chain[..=height as usize],
-            &self.genesis_config,
-            self.consensus.domain_kind(),
-        )?;
+        let (_, mut state) = self.replay_base(&self.chain, height as usize + 1)?;
         // Same rule as the reorg path: a rebuild must replay identity writes
         // under the same gate the chain applied them under, or the served
         // snapshot disagrees with the canonical state root at that height.
@@ -11026,6 +11306,14 @@ impl Blockchain {
         }
         let epoch_len = crate::core::chain_config::epoch_len_for_chain_id(self.chain_id);
         let epoch_start = epoch.saturating_mul(epoch_len);
+        // The table is read from the bodies of the epoch. Headers would give
+        // another table than the one every node with the bodies derives.
+        if epoch_start < self.bodies_pruned_through {
+            return Err(format!(
+                "Seat table of epoch {epoch} needs block bodies this node pruned through height {}",
+                self.bodies_pruned_through
+            ));
+        }
         // Version zero is the epoch's base table. Only an actual handover may
         // advance the version; otherwise a legacy/base certificate could be
         // reinterpreted under a later set of seat owners.
@@ -11939,9 +12227,6 @@ impl crate::bud::view::NetworkSymbolSource for BlockchainSymbolSource<'_> {
 impl Clone for Blockchain {
     fn clone(&self) -> Self {
         Self {
-            // A clone may diverge from the stored table before its first
-            // write, so it proves the match again instead of inheriting it.
-            stored_accounts_match: false,
             chain: self.chain.clone(),
             consensus: Arc::clone(&self.consensus),
             mempool: self.mempool.clone(),
@@ -11991,8 +12276,11 @@ impl Clone for Blockchain {
             scheme_registry: self.scheme_registry.clone(),
             recovery_tracker: self.recovery_tracker.clone(),
             reorg_anchors: Vec::new(),
+            bodies_pruned_through: self.bodies_pruned_through,
             bud_symbols: self.bud_symbols.clone(),
             last_bud_disk_prune_epoch: self.last_bud_disk_prune_epoch,
+            // Both share one store, and neither sees what the other writes.
+            stored_accounts_match: false,
         }
     }
 }
@@ -15063,9 +15351,10 @@ mod bond_and_reorg_tests {
     fn reorg_replay_refuses_to_start_at_the_configured_genesis() {
         let (left, right) = build_divergent_pow_chains();
         let chain_before = left.chain.clone();
-        let Err(error) = left.replay_reorg_blocks(&right.chain, 0) else {
-            panic!("a replay from the configured genesis must be refused");
-        };
+        let error = left
+            .replay_reorg_blocks(&right.chain, 0)
+            .map(drop)
+            .unwrap_err();
         assert!(error.contains("configured genesis"), "unexpected: {error}");
         assert_eq!(left.chain, chain_before);
     }
@@ -15162,9 +15451,10 @@ mod bond_and_reorg_tests {
         let last = tampered.len() - 1;
         tampered[last].state_root = "00".repeat(32);
         let chain_before = left.chain.clone();
-        let Err(error) = left.replay_reorg_blocks(&tampered, fork_point) else {
-            panic!("a tampered state root must be refused");
-        };
+        let error = left
+            .replay_reorg_blocks(&tampered, fork_point)
+            .map(drop)
+            .unwrap_err();
         assert!(error.contains("state root mismatch"), "unexpected: {error}");
         assert_eq!(left.chain, chain_before);
     }

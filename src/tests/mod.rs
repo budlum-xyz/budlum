@@ -7,6 +7,8 @@ pub mod block_door_harness;
 #[cfg(test)]
 pub mod block_reward;
 #[cfg(test)]
+pub mod body_pruning;
+#[cfg(test)]
 pub mod bridge_lifecycle;
 #[cfg(test)]
 pub mod conformance_locks;
@@ -89,6 +91,8 @@ pub mod fork_choice_locks;
 pub mod fuzz_entry_seeds;
 #[cfg(test)]
 pub mod genesis_repro;
+#[cfg(test)]
+pub mod governance_door;
 #[cfg(test)]
 pub mod hardening;
 #[cfg(test)]

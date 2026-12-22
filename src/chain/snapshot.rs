@@ -150,6 +150,11 @@ impl StateSnapshot {
     // as a public name is an unowned attack surface (the chunking a snapshot
     // actually ships is the wire protocol's, not this method's).
 }
+/// Snapshots kept behind the newest usable one.
+const SPARE_SNAPSHOTS: usize = 2;
+/// Snapshot files that may pile up before a commit looks for what can go.
+const PRUNE_AT_SNAPSHOTS: usize = 8;
+
 #[derive(Clone)]
 pub struct PruningManager {
     pub min_blocks_to_keep: u64,
@@ -172,8 +177,8 @@ impl PruningManager {
     }
 
     /// Sets archive mode at construction time: with `enabled` the node keeps
-    /// full block history and every pruning query returns an empty list
-    /// (guarded at the parametrized core, not only in a convenience wrapper).
+    /// every block body, and [`Self::released_through`] releases none whatever
+    /// a caller asks for.
     #[must_use]
     pub fn with_archive_mode(mut self, enabled: bool) -> Self {
         self.archive_mode = enabled;
@@ -183,69 +188,79 @@ impl PruningManager {
     pub fn should_create_snapshot(&self, height: u64) -> bool {
         height > 0 && height.is_multiple_of(self.snapshot_interval)
     }
+    /// The height through which block bodies are past the retention of this
+    /// node, for a chain whose newest block is `tip`. `0` is none.
+    ///
+    /// A caller may ask to `keep` more than the configured retention, never
+    /// less: an operator request must not weaken the policy the node was
+    /// started with. An archive node keeps everything, whatever is asked.
+    ///
+    /// This is one bound of several. The others (finality, the snapshot a
+    /// start resumes from) belong to the chain, which knows them.
     #[must_use]
-    pub fn get_prunable_blocks(
-        &self,
-        chain_length: u64,
-        latest_snapshot_height: u64,
-        finalized_height: u64,
-    ) -> Vec<u64> {
-        self.get_prunable_blocks_with_retention(
-            chain_length,
-            latest_snapshot_height,
-            finalized_height,
-            self.min_blocks_to_keep,
-        )
-    }
-
-    #[must_use]
-    pub fn get_prunable_blocks_with_retention(
-        &self,
-        chain_length: u64,
-        latest_snapshot_height: u64,
-        finalized_height: u64,
-        min_blocks_to_keep: u64,
-    ) -> Vec<u64> {
-        // Archive nodes keep full block history: guarding here (rather than
-        // only in the convenience wrapper) means no caller, RPC or internal,
-        // can bypass the retention guarantee by reaching for the parametrized
-        // entry point.
+    pub fn released_through(&self, tip: u64, keep: u64) -> u64 {
         if self.archive_mode {
-            return vec![];
-        }
-        // A caller may request *more* retention than the configured floor, but
-        // Never less. This keeps an operator/RPC request from weakening the
-        // Node's startup-validated pruning policy.
-        let effective_retention = min_blocks_to_keep.max(self.min_blocks_to_keep);
-        if chain_length <= effective_retention {
-            return vec![];
-        }
-        let prune_up_to = chain_length.saturating_sub(effective_retention);
-
-        let safe_prune_up_to = prune_up_to
-            .min(latest_snapshot_height)
-            .min(finalized_height);
-        if safe_prune_up_to == 0 {
-            return vec![];
-        }
-        (1..safe_prune_up_to).collect()
-    }
-    /// The height of the newest snapshot file in the snapshot directory, or
-    /// 0 when there is none. Pruning must never delete blocks above this
-    /// height: a restart without them resumes from a snapshot it cannot
-    /// reach, because `load_chain` stops at the first deleted parent and the
-    /// node exits without genesis.
-    pub fn latest_snapshot_height(&self) -> u64 {
-        let dir = std::path::Path::new(&self.snapshot_dir);
-        let Ok(entries) = std::fs::read_dir(dir) else {
             return 0;
+        }
+        tip.saturating_sub(self.min_blocks_to_keep.max(keep))
+    }
+
+    /// The heights the snapshot directory holds a file for, newest first.
+    fn snapshot_heights(&self) -> Vec<u64> {
+        let Ok(entries) = std::fs::read_dir(&self.snapshot_dir) else {
+            return Vec::new();
         };
-        entries
+        let mut heights: Vec<u64> = entries
             .filter_map(std::result::Result::ok)
-            .filter(|entry| entry.path().extension().is_some_and(|e| e == "json"))
-            .filter_map(|entry| get_snapshot_height(&entry.path()))
-            .max()
-            .unwrap_or(0)
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|e| e == "json"))
+            .filter_map(|path| get_snapshot_height(&path))
+            .collect();
+        heights.sort_unstable_by_key(|height| std::cmp::Reverse(*height));
+        heights.dedup();
+        heights
+    }
+
+    fn snapshot_path(&self, height: u64) -> std::path::PathBuf {
+        std::path::Path::new(&self.snapshot_dir).join(format!("snapshot_{height}.json"))
+    }
+
+    /// Whether enough snapshot files piled up for a commit to look for what can
+    /// go. Looking reads a whole snapshot back, too much for every new one.
+    #[must_use]
+    pub fn prune_is_due(&self) -> bool {
+        self.snapshot_heights().len() > PRUNE_AT_SNAPSHOTS
+    }
+
+    /// The oldest snapshot worth its disk when `newest` bounds the ones a
+    /// start would use: that one, or the last of the [`SPARE_SNAPSHOTS`] behind
+    /// it, which are kept in case a newer file is damaged later.
+    #[must_use]
+    pub fn oldest_kept_snapshot(&self, newest: u64) -> Option<u64> {
+        self.snapshot_heights()
+            .into_iter()
+            .filter(|height| *height <= newest)
+            .take(SPARE_SNAPSHOTS.saturating_add(1))
+            .last()
+    }
+
+    /// Delete the snapshot files below `oldest`.
+    ///
+    /// Every snapshot used to stay on disk for good, and each one is the whole
+    /// state, written every `snapshot_interval` blocks. The files a reorg set
+    /// aside go with them; a damaged one stays for the operator to look at.
+    pub fn remove_snapshots_below(&self, oldest: u64) {
+        let Ok(entries) = std::fs::read_dir(&self.snapshot_dir) else {
+            return;
+        };
+        for path in entries.flatten().map(|entry| entry.path()) {
+            if removable_snapshot_height(&path).is_none_or(|height| height >= oldest) {
+                continue;
+            }
+            if let Err(e) = std::fs::remove_file(&path) {
+                tracing::warn!("Old snapshot {} was not removed: {e}", path.display());
+            }
+        }
     }
 
     /// Performs the requested operation.
@@ -421,22 +436,36 @@ impl PruningManager {
         if !dir.exists() {
             fs::create_dir_all(dir).map_err(|e| format!("Failed to create snapshot dir: {e}"))?;
         }
-        let filename = format!("snapshot_{}.json", snapshot.height);
         let tmp_filename = format!(".snapshot_{}.json.tmp", snapshot.height);
-        let path = dir.join(filename);
+        let path = self.snapshot_path(snapshot.height);
         let tmp_path = dir.join(tmp_filename);
-        let data = serde_json::to_string_pretty(snapshot)
+        // Compact: the indented form was several times the size of the state
+        // it held, and the reader has a size ceiling.
+        let data = serde_json::to_vec(snapshot)
             .map_err(|e| format!("Failed to serialize snapshot v2: {e}"))?;
-        let mut tmp_file =
-            File::create(&tmp_path).map_err(|e| format!("Failed to create snapshot tmp: {e}"))?;
-        tmp_file
-            .write_all(data.as_bytes())
-            .map_err(|e| format!("Failed to write snapshot v2: {e}"))?;
-        tmp_file
-            .sync_all()
-            .map_err(|e| format!("Failed to sync snapshot v2: {e}"))?;
-        drop(tmp_file);
-        fs::rename(&tmp_path, &path).map_err(|e| format!("Failed to commit snapshot v2: {e}"))?;
+        // A file this node refuses to read back is not a snapshot. Written
+        // anyway, it looked like one to everything that only counts files.
+        if data.len() as u64 > crate::core::bounded_read::MAX_SNAPSHOT_BYTES {
+            return Err(format!(
+                "Snapshot v2 at height {} is {} bytes, over the {} bytes a start reads",
+                snapshot.height,
+                data.len(),
+                crate::core::bounded_read::MAX_SNAPSHOT_BYTES
+            ));
+        }
+        let written = File::create(&tmp_path)
+            .and_then(|mut file| {
+                file.write_all(&data)?;
+                file.sync_all()
+            })
+            .and_then(|()| fs::rename(&tmp_path, &path));
+        if let Err(e) = written {
+            // Nothing reads a partial file again, and on a full disk it is
+            // part of the problem.
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Failed to write snapshot v2: {e}"));
+        }
+        sync_directory(dir)?;
         println!(
             "Snapshot V2 saved: {} ({} accounts)",
             path.display(),
@@ -445,86 +474,91 @@ impl PruningManager {
         Ok(())
     }
 
-    /// Performs the requested operation.
+    /// The newest readable V2 snapshot at or below `at_most`.
+    ///
+    /// A damaged file is renamed and the next older one is tried. A V1 file, a
+    /// file of another release and one over the size ceiling are left alone.
     ///
     /// # Errors
     ///
-    /// Returns an error if the operation fails.
-    pub fn load_latest_snapshot_v2(&self) -> Result<Option<StateSnapshotV2>, String> {
-        use std::fs;
-        use std::path::Path;
-        let dir = Path::new(&self.snapshot_dir);
-        if !dir.exists() {
-            return Ok(None);
-        }
-        let mut snapshots: Vec<_> = fs::read_dir(dir)
-            .map_err(|e| format!("Failed to read snapshot dir: {e}"))?
-            .filter_map(std::result::Result::ok)
-            .filter(|entry| entry.path().extension().is_some_and(|e| e == "json"))
-            .collect();
-        if snapshots.is_empty() {
-            return Ok(None);
-        }
-        // Numerical sort by height
-        snapshots.sort_by_key(|entry| {
-            std::cmp::Reverse(get_snapshot_height(&entry.path()).unwrap_or(0))
-        });
-        // Repair (2026-07-19): single-shot loading removed -
-        // a corrupt candidate goes to quarantine and the next older candidate is tried.
-        let mut quarantined_any = false;
-        for entry in &snapshots {
-            let path = entry.path();
-            // Bounded, for the same reason as the V1 probe above.
-            let data = match crate::core::bounded_read::read_to_string_bounded(
-                &path,
-                crate::core::bounded_read::MAX_SNAPSHOT_BYTES,
-            ) {
-                Ok(d) => d,
-                Err(e) => {
-                    tracing::warn!("V2 snapshot candidate skipped: {e}");
-                    continue;
-                }
-            };
-            // A V1 file or a file from a newer release is not corrupt. Skip it
-            // without quarantine so the V1 fallback and a newer binary can
-            // still read it.
-            if let Some(reason) = v2_loader_skip_reason(&data) {
-                tracing::warn!("V2 loader skips {} ({reason})", path.display());
+    /// Every candidate was damaged.
+    pub fn load_latest_snapshot_v2(&self, at_most: u64) -> Result<Option<StateSnapshotV2>, String> {
+        let mut damaged = false;
+        for height in self.snapshot_heights() {
+            if height > at_most {
                 continue;
             }
-            let snapshot: StateSnapshotV2 = match serde_json::from_str(&data) {
-                Ok(s) => s,
-                Err(e) => {
+            match self.read_snapshot_v2(height) {
+                Ok(Some(snapshot)) => {
+                    println!("Loaded snapshot V2 at height {}", snapshot.height);
+                    return Ok(Some(snapshot));
+                }
+                Ok(None) => {}
+                Err(reason) => {
+                    let path = self.snapshot_path(height);
                     let mut quarantine_path = path.clone();
                     quarantine_path.set_extension("json.corrupted");
-                    let _ = fs::rename(&path, &quarantine_path);
-                    quarantined_any = true;
+                    let _ = std::fs::rename(&path, &quarantine_path);
+                    damaged = true;
                     tracing::error!(
-                        "Corrupt V2 snapshot quarantined, trying the older candidate: {} ({e})",
+                        "V2 snapshot quarantined, trying the older candidate: {} ({reason})",
                         path.display()
                     );
-                    continue;
                 }
-            };
-            if !snapshot.verify() {
-                let mut quarantine_path = path.clone();
-                quarantine_path.set_extension("json.corrupted");
-                let _ = fs::rename(&path, &quarantine_path);
-                quarantined_any = true;
-                tracing::error!(
-                    "Integrity-broken V2 snapshot quarantined, trying the older candidate: {}",
-                    path.display()
-                );
-                continue;
             }
-            println!("Loaded snapshot V2 at height {}", snapshot.height);
-            return Ok(Some(snapshot));
         }
-        if quarantined_any {
+        if damaged {
             return Err("All V2 snapshot candidates are corrupt (quarantined)".to_string());
         }
         Ok(None)
     }
+
+    /// The V2 snapshot file of `height`: `None` when the file is not this
+    /// loader's to judge, an error when it is damaged.
+    fn read_snapshot_v2(&self, height: u64) -> Result<Option<StateSnapshotV2>, String> {
+        let path = self.snapshot_path(height);
+        // Bounded, for the same reason as the V1 probe above.
+        let data = match crate::core::bounded_read::read_to_string_bounded(
+            &path,
+            crate::core::bounded_read::MAX_SNAPSHOT_BYTES,
+        ) {
+            Ok(data) => data,
+            Err(e) => {
+                tracing::warn!("V2 snapshot candidate skipped: {e}");
+                return Ok(None);
+            }
+        };
+        // A V1 file or a file from a newer release is not corrupt. Skip it
+        // without quarantine so the V1 fallback and a newer binary can
+        // still read it.
+        if let Some(reason) = v2_loader_skip_reason(&data) {
+            tracing::warn!("V2 loader skips {} ({reason})", path.display());
+            return Ok(None);
+        }
+        let snapshot: StateSnapshotV2 =
+            serde_json::from_str(&data).map_err(|e| format!("it does not parse: {e}"))?;
+        if !snapshot.verify() {
+            return Err("it does not match its own digest".into());
+        }
+        // The callers walk down by height. A file that says another one than
+        // its name would make them ask for the same file again.
+        if snapshot.height != height {
+            return Err(format!("it is a snapshot of height {}", snapshot.height));
+        }
+        Ok(Some(snapshot))
+    }
+}
+
+/// Make a rename in `dir` durable. The file's own sync does not cover the
+/// directory entry that names it.
+fn sync_directory(dir: &std::path::Path) -> Result<(), String> {
+    #[cfg(unix)]
+    std::fs::File::open(dir)
+        .and_then(|handle| handle.sync_all())
+        .map_err(|e| format!("Failed to sync the snapshot directory: {e}"))?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
 }
 
 /// Why the V2 startup loader must leave a candidate file alone, if it must.
@@ -534,9 +568,14 @@ impl PruningManager {
 /// corrupt. A file that does not parse, or whose version is not a number, is
 /// not skipped here: the caller quarantines it.
 fn v2_loader_skip_reason(data: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(data).ok()?;
-    let object = value.as_object()?;
-    let Some(raw) = object.get("schema_version") else {
+    /// The one field read here. A generic JSON value of the whole file held
+    /// the state a second time, at several times its size.
+    #[derive(Deserialize)]
+    struct Probe {
+        schema_version: Option<serde_json::Value>,
+    }
+    let probe: Probe = serde_json::from_str(data).ok()?;
+    let Some(raw) = probe.schema_version else {
         return Some("no schema_version, V1 file".to_string());
     };
     let version = raw.as_u64()?;
@@ -548,6 +587,17 @@ fn v2_loader_skip_reason(data: &str) -> Option<String> {
         ));
     }
     None
+}
+
+/// The height of `snapshot_<height>.json` and of the names
+/// `quarantine_snapshots_above_height` gives it (`.json.reorg`, `.json.reorg.2`).
+fn removable_snapshot_height(path: &std::path::Path) -> Option<u64> {
+    let name = path.file_name()?.to_str()?;
+    let (height, rest) = name.strip_prefix("snapshot_")?.split_once(".json")?;
+    if !rest.is_empty() && !rest.starts_with(".reorg") {
+        return None;
+    }
+    height.parse().ok()
 }
 
 fn get_snapshot_height(path: &std::path::Path) -> Option<u64> {
@@ -1734,24 +1784,19 @@ mod tests {
         assert!(legacy.verify());
     }
     #[test]
-    fn test_pruning_manager() {
+    fn the_retention_is_kept_and_the_rest_is_released() {
         let manager = PruningManager::new(100, 1000, "./snapshots".to_string());
-
-        let prunable = manager.get_prunable_blocks(50, 0, 0);
-        assert!(prunable.is_empty());
-
-        let prunable = manager.get_prunable_blocks(200, 50, 50);
-        assert_eq!(prunable.len(), 49);
+        assert_eq!(manager.released_through(50, 0), 0);
+        assert_eq!(manager.released_through(100, 0), 0);
+        assert_eq!(manager.released_through(200, 0), 100);
     }
     #[test]
     fn caller_can_only_increase_pruning_retention() {
         let manager = PruningManager::new(100, 1000, "./snapshots".to_string());
-        let configured = manager.get_prunable_blocks(1_000, 999, 999);
-        let weaker_request = manager.get_prunable_blocks_with_retention(1_000, 999, 999, 1);
-        let stronger_request = manager.get_prunable_blocks_with_retention(1_000, 999, 999, 500);
-
-        assert_eq!(weaker_request, configured);
-        assert!(stronger_request.len() < configured.len());
+        let configured = manager.released_through(1_000, 0);
+        assert_eq!(manager.released_through(1_000, 1), configured);
+        assert_eq!(manager.released_through(1_000, 500), 500);
+        assert_eq!(manager.released_through(1_000, u64::MAX), 0);
     }
 
     #[test]
@@ -1759,12 +1804,9 @@ mod tests {
         let manager =
             PruningManager::new(100, 1000, "./snapshots".to_string()).with_archive_mode(true);
 
-        // Same call shape pruning code paths make in production: nothing may
-        // ever come back for an archive node, whatever the heights look like.
-        let prunable = manager.get_prunable_blocks_with_retention(200, 50, 50, 100);
-        assert!(prunable.is_empty());
-        let prunable = manager.get_prunable_blocks_with_retention(1_000_000, 999_999, 999_999, 100);
-        assert!(prunable.is_empty());
+        // Whatever the heights look like, an archive node releases nothing.
+        assert_eq!(manager.released_through(200, 0), 0);
+        assert_eq!(manager.released_through(1_000_000, 100), 0);
     }
 
     #[test]
@@ -1816,7 +1858,7 @@ mod tests {
         fs::write(&future, future_blob).unwrap();
         let manager = PruningManager::new(100, 1000, dir.path().to_string_lossy().to_string());
 
-        assert!(manager.load_latest_snapshot_v2().unwrap().is_none());
+        assert!(manager.load_latest_snapshot_v2(u64::MAX).unwrap().is_none());
         assert!(v1.exists(), "a V1 file must not be renamed");
         assert!(future.exists(), "a newer-release file must not be renamed");
     }
@@ -1832,7 +1874,7 @@ mod tests {
         fs::write(&bad, "not json").unwrap();
         let manager = PruningManager::new(100, 1000, dir.path().to_string_lossy().to_string());
 
-        assert!(manager.load_latest_snapshot_v2().is_err());
+        assert!(manager.load_latest_snapshot_v2(u64::MAX).is_err());
         assert!(dir.path().join("snapshot_5.json.corrupted").exists());
     }
 
@@ -2061,39 +2103,130 @@ mod tests {
         assert!(!path.exists());
     }
 
+    /// Numerical order, not lexicographic, and only live snapshot files.
     #[test]
-    fn latest_snapshot_height_bounds_rpc_pruning() {
+    fn snapshot_heights_lists_live_files_newest_first() {
         use std::fs;
-        use tempfile::tempdir;
-        // The RPC-driven prune passed the tip height as the "latest
-        // snapshot", so the snapshot bound never applied and bud_requestPrune
-        // deleted blocks (with their finality certs) that the next restart
-        // needs: load_chain stops at the first deleted parent and the node
-        // cannot boot. Quarantined files (.json.corrupted) must not count.
-        let dir = tempdir().unwrap();
-        let mut pm = PruningManager::new(10, 100, dir.path().to_string_lossy().to_string());
-        pm.archive_mode = false;
+        let dir = tempfile::tempdir().unwrap();
+        let pm = PruningManager::new(10, 100, dir.path().to_string_lossy().to_string());
+        assert!(pm.snapshot_heights().is_empty());
+        for name in [
+            "snapshot_9.json",
+            "snapshot_100.json",
+            "snapshot_500.json.corrupted",
+            "snapshot_600.json.reorg",
+            "notes.json",
+        ] {
+            fs::write(dir.path().join(name), "{}").unwrap();
+        }
+        assert_eq!(pm.snapshot_heights(), vec![100, 9]);
+    }
 
-        // No snapshot on disk: nothing may be pruned, whatever the tip and
-        // finality heights say.
-        assert_eq!(pm.latest_snapshot_height(), 0);
-        assert!(pm
-            .get_prunable_blocks_with_retention(1000, pm.latest_snapshot_height(), 900, 10)
-            .is_empty());
+    #[test]
+    fn old_snapshots_leave_and_the_spare_ones_stay() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let pm = PruningManager::new(10, 100, dir.path().to_string_lossy().to_string());
+        for height in [100, 200, 300, 400, 500, 600] {
+            fs::write(dir.path().join(format!("snapshot_{height}.json")), "{}").unwrap();
+        }
+        let aside = |name: &str| dir.path().join(name);
+        for name in [
+            "snapshot_150.json.reorg",
+            "snapshot_150.json.reorg.2",
+            "snapshot_350.json.reorg",
+            "snapshot_100.json.corrupted",
+        ] {
+            fs::write(aside(name), "{}").unwrap();
+        }
+        // The one at 500 restores: it and two older ones stay, and so does
+        // everything newer.
+        assert_eq!(pm.oldest_kept_snapshot(500), Some(300));
+        pm.remove_snapshots_below(300);
+        assert_eq!(pm.snapshot_heights(), vec![600, 500, 400, 300]);
+        assert!(!aside("snapshot_150.json.reorg").exists());
+        assert!(!aside("snapshot_150.json.reorg.2").exists());
+        assert!(aside("snapshot_350.json.reorg").exists());
+        assert!(aside("snapshot_100.json.corrupted").exists());
+        // Nothing more to remove, and nothing is.
+        assert_eq!(pm.oldest_kept_snapshot(500), Some(300));
+        assert_eq!(pm.oldest_kept_snapshot(299), None);
+    }
 
-        // Snapshots at height 9 and 100: numerical order, not lexicographic.
+    /// A commit looks for old snapshots only once some piled up, and not again
+    /// right after they went.
+    #[test]
+    fn pruning_is_due_when_snapshots_piled_up() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let pm = PruningManager::new(10, 100, dir.path().to_string_lossy().to_string());
+        for height in 1..=8 {
+            fs::write(dir.path().join(format!("snapshot_{height}.json")), "{}").unwrap();
+        }
+        assert!(!pm.prune_is_due());
         fs::write(dir.path().join("snapshot_9.json"), "{}").unwrap();
-        fs::write(dir.path().join("snapshot_100.json"), "{}").unwrap();
-        fs::write(dir.path().join("snapshot_500.json.corrupted"), "{}").unwrap();
-        assert_eq!(pm.latest_snapshot_height(), 100);
+        assert!(pm.prune_is_due());
+        pm.remove_snapshots_below(5);
+        assert!(!pm.prune_is_due());
+    }
 
-        // keep=10 at tip=1000 would prune up to 990, but the snapshot bound
-        // caps it below the newest snapshot.
-        let prunable =
-            pm.get_prunable_blocks_with_retention(1000, pm.latest_snapshot_height(), 900, 10);
-        assert_eq!(prunable.first().copied(), Some(1));
-        assert_eq!(prunable.last().copied(), Some(99));
-        assert!(!prunable.contains(&100));
+    /// A file that carries another height than its name is damaged. The
+    /// callers ask for the next older height after a refusal, so a height above
+    /// the name sent them back to the same file for good.
+    #[test]
+    fn a_snapshot_under_another_height_is_quarantined() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let pm = PruningManager::new(10, 100, dir.path().to_string_lossy().to_string());
+        let snapshot = StateSnapshotV2::from_state(
+            &AccountState::new(),
+            StateSnapshotV2Params {
+                height: 700,
+                block_hash: "h".into(),
+                genesis_hash: "g".into(),
+                chain_id: 1,
+                finalized_height: 0,
+                finalized_hash: String::new(),
+                finality_certificates: vec![],
+            },
+        );
+        pm.save_snapshot_v2(&snapshot).unwrap();
+        fs::rename(
+            dir.path().join("snapshot_700.json"),
+            dir.path().join("snapshot_50.json"),
+        )
+        .unwrap();
+        assert!(pm.load_latest_snapshot_v2(600).is_err());
+        assert!(dir.path().join("snapshot_50.json.corrupted").exists());
+    }
+
+    #[test]
+    fn the_v2_loader_respects_the_height_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let pm = PruningManager::new(10, 100, dir.path().to_string_lossy().to_string());
+        for height in [100, 200] {
+            let snapshot = StateSnapshotV2::from_state(
+                &AccountState::new(),
+                StateSnapshotV2Params {
+                    height,
+                    block_hash: "h".into(),
+                    genesis_hash: "g".into(),
+                    chain_id: 1,
+                    finalized_height: 0,
+                    finalized_hash: String::new(),
+                    finality_certificates: vec![],
+                },
+            );
+            pm.save_snapshot_v2(&snapshot).unwrap();
+        }
+        let height_at = |bound| {
+            pm.load_latest_snapshot_v2(bound)
+                .unwrap()
+                .map(|snapshot| snapshot.height)
+        };
+        assert_eq!(height_at(u64::MAX), Some(200));
+        assert_eq!(height_at(199), Some(100));
+        assert_eq!(height_at(99), None);
     }
 
     #[test]

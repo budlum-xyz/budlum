@@ -59,6 +59,9 @@ const CALLS: &[(&str, Class)] = &[
     // through `produce_block` and the block rules.
     ("aggregation_tick", NodeLocal),
     ("apply_state_snapshot", Sync),
+    // How far this node reduced old blocks to headers: `&self`, a getter the
+    // status answer reports.
+    ("bodies_pruned_through", Read),
     ("bridge_guard_view", Read),
     // The custody duty worker's plan for this node: `&self`. Its duty
     // transactions reach the state only inside a block, as any transaction.
@@ -120,8 +123,15 @@ const CALLS: &[(&str, Class)] = &[
     ("last_block", Read),
     ("produce_block", BlockPath),
     ("produce_lane_b_attestation", NodeLocal),
+    // Reduces blocks past the retention to their headers in this node's
+    // store and chain copy, after a snapshot below them restored. Reads
+    // `self.state`, never writes it; every node reaches the same state.
+    ("prune_old_bodies", NodeLocal),
     ("receive_frame", NodeLocal),
     ("receive_object", NodeLocal),
+    // The run of held blocks a peer may be served: `&self`, a slice of the
+    // chain copy.
+    ("servable_blocks", Read),
     ("sign_precommit", NodeLocal),
     ("sign_prevote", NodeLocal),
     ("start_pending_finality_round", NodeLocal),

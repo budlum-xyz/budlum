@@ -145,6 +145,8 @@ pub enum LaneTxError {
     NotMember,
     /// No exit, or the exit has not matured.
     ExitNotMatured,
+    /// The member's balance cannot take the returned bond.
+    BalanceOverflow,
     /// A lane write was refused.
     Lane(LaneError),
     /// The evidence did not verify.
@@ -153,6 +155,8 @@ pub enum LaneTxError {
     EvidenceReplay,
     /// The era handover was refused.
     Handover(&'static str),
+    /// The work-lane key was refused.
+    WorkKey(&'static str),
 }
 
 impl std::fmt::Display for LaneTxError {
@@ -393,6 +397,7 @@ pub fn apply(
             if state.get_balance(&ctx.sender) < ctx.amount {
                 return Err(LaneTxError::BondTooLow);
             }
+            check_work_key(state, ctx, key)?;
             let lane_a = state.settlement.ldf.lane_a.clone();
             state
                 .settlement
@@ -440,15 +445,20 @@ pub fn apply(
             Ok(())
         }
         LaneTx::WithdrawWork => {
-            let work = &mut state.settlement.work_lane;
+            let work = &state.settlement.work_lane;
             let exit = work.exits.get(&member).ok_or(LaneTxError::ExitNotMatured)?;
             if ctx.epoch < exit.release_epoch {
                 return Err(LaneTxError::ExitNotMatured);
             }
             let bond = u64::try_from(exit.bond).map_err(|_| LaneTxError::ExitNotMatured)?;
-            work.exits.remove(&member);
-            let account = state.get_or_create(&ctx.sender);
-            account.balance = account.balance.saturating_add(bond);
+            // The credit is computed before the exit row goes: a balance that
+            // cannot take the bond keeps the exit instead of losing it.
+            let credited = state
+                .get_balance(&ctx.sender)
+                .checked_add(bond)
+                .ok_or(LaneTxError::BalanceOverflow)?;
+            state.settlement.work_lane.exits.remove(&member);
+            state.get_or_create(&ctx.sender).balance = credited;
             Ok(())
         }
         LaneTx::HandoverLaneA { next_key } => {
@@ -538,6 +548,104 @@ fn drop_lane_b_votes(state: &mut AccountState, member: &Address) {
     }
 }
 
+/// Refuse a work-lane key that cannot sign, that the network does not take,
+/// or that another member holds.
+///
+/// The genesis ceremony always held its work members to these rules; the
+/// transaction door checked the lane alone. An attestation names its member
+/// beside the signature, not inside the signed message, so a member that
+/// registered somebody else's public key was counted, with its own bond, by
+/// every signature the real holder made: committee weight nobody behind it
+/// could answer for. An exiting member's key counts as held too, because its
+/// bond still answers for what that key signs.
+fn check_work_key(
+    state: &AccountState,
+    ctx: &LaneTxContext,
+    key: &LaneKey,
+) -> Result<(), LaneTxError> {
+    use LaneTxError::WorkKey as K;
+    let LaneKey::Lms { public_key } = key else {
+        return Err(LaneTxError::Lane(LaneError::WrongLane));
+    };
+    if budlum_budl::lms::LmsPublicKey::from_bytes(public_key).is_err() {
+        return Err(K("the key is not an LMS public key"));
+    }
+    if crate::core::chain_config::Network::from_chain_id(ctx.chain_id)
+        .is_some_and(|network| network.is_public_network())
+        && !key.is_production()
+    {
+        return Err(K("a public network does not take a test-height key"));
+    }
+    if !state.scheme_registry.scheme_signs(key.scheme_id()) {
+        return Err(K("the key's scheme does not sign"));
+    }
+    let work = &state.settlement.work_lane;
+    let mut held = work
+        .members
+        .values()
+        .map(|m| &m.key)
+        .chain(work.exits.values().map(|e| &e.key));
+    if held.any(|k| k.same_signer(key)) {
+        return Err(K("another member holds the key"));
+    }
+    Ok(())
+}
+
+/// Whether a validator other than `owner` already signs with the lane A
+/// `key`: it is that validator's current key, or its registered next-era key.
+///
+/// The lane A half of [`check_work_key`]. A lane A key carries no proof of
+/// possession, so a second seat on a public key would be paid and counted for
+/// signatures its owner never made. A row that never reached the validator
+/// floor does not hold a key against anybody: otherwise a bond of one unit,
+/// sent ahead of every registration it sees, would keep newcomers out.
+/// [`release_unbonded_lane_a_key`] takes the key away from such a row.
+#[must_use]
+pub(crate) fn lane_a_key_held_elsewhere(
+    state: &AccountState,
+    owner: &Address,
+    key: &LaneKey,
+) -> bool {
+    state.validators.iter().any(|(address, v)| {
+        address != owner
+            && state
+                .registry
+                .get(address, crate::registry::role::roles::VALIDATOR)
+                .is_some()
+            && LaneKey::from_bytes(&v.lane_key).is_ok_and(|k| k.same_signer(key))
+    }) || state
+        .settlement
+        .ldf
+        .lane_a_next
+        .iter()
+        .any(|(member, k)| *member != owner.0 && k.same_signer(key))
+}
+
+/// Clear the lane A `key`, now registered by `owner`, from every validator
+/// row that never reached the validator floor. Such a row has to register a
+/// key of its own before it can be activated.
+pub(crate) fn release_unbonded_lane_a_key(state: &mut AccountState, owner: &Address, key: &[u8]) {
+    let Ok(key) = LaneKey::from_bytes(key) else {
+        return;
+    };
+    let AccountState {
+        validators,
+        registry,
+        ..
+    } = state;
+    for (address, v) in validators.iter_mut() {
+        if address != owner
+            && registry
+                .get(address, crate::registry::role::roles::VALIDATOR)
+                .is_none()
+            && LaneKey::from_bytes(&v.lane_key).is_ok_and(|k| k.same_signer(&key))
+        {
+            v.lane_key = Vec::new();
+            v.active = false;
+        }
+    }
+}
+
 /// Refuse an era handover that would leave the sender without a key, on a
 /// key the network does not take, or on a key another member holds.
 fn check_handover(
@@ -593,23 +701,7 @@ fn check_handover(
     if *next_start > map.era_end() {
         return Err(H("the next era must start before the current one ends"));
     }
-    let digest = next.digest();
-    let held_elsewhere = state.validators.iter().any(|(address, v)| {
-        *address != ctx.sender
-            && LaneKey::from_bytes(&v.lane_key).is_ok_and(|k| k.digest() == digest)
-    }) || state
-        .settlement
-        .ldf
-        .lane_a_next
-        .iter()
-        .any(|(member, k)| *member != ctx.sender.0 && k.digest() == digest)
-        || state
-            .settlement
-            .work_lane
-            .members
-            .values()
-            .any(|m| m.key.digest() == digest);
-    if held_elsewhere {
+    if lane_a_key_held_elsewhere(state, &ctx.sender, next) {
         return Err(H("another member holds the next key"));
     }
     Ok(())
@@ -857,8 +949,8 @@ mod tests {
         register(&mut state, stayer, 4);
         let mut proposal =
             Proposal::new(0, Address([9; 32]), ProposalType::ChangeBaseFee(100), 0, 10);
-        proposal.add_lane_b_vote(leaver, 20_000, true, 0).unwrap();
-        proposal.add_lane_b_vote(stayer, 20_000, false, 0).unwrap();
+        proposal.cast_vote(leaver, 0, 20_000, true, 0).unwrap();
+        proposal.cast_vote(stayer, 0, 20_000, false, 0).unwrap();
         state.governance.proposals.push(proposal);
 
         apply(&mut state, &ctx(leaver, 1), &LaneTx::ExitWork).unwrap();
@@ -869,7 +961,7 @@ mod tests {
         assert_eq!(proposal.lane_b_against, 20_000, "the stayer's vote stands");
         let mut proposal = proposal.clone();
         assert!(
-            proposal.add_lane_b_vote(leaver, 20_000, true, 1).is_err(),
+            proposal.cast_vote(leaver, 0, 20_000, true, 1).is_err(),
             "the leaver cannot vote again"
         );
     }
@@ -896,6 +988,102 @@ mod tests {
         );
         assert!(!state.settlement.work_lane.members.contains_key(&who.0));
         assert_eq!(state.get_balance(&who), 19_999);
+    }
+
+    /// The transaction door holds a work-lane key to the genesis rules. A
+    /// member seated on another member's public key would be counted, with its
+    /// own bond, by every signature the real holder makes.
+    #[test]
+    fn a_work_key_must_sign_fit_the_network_and_belong_to_one_member() {
+        use crate::core::chain_config::Network;
+
+        let mut state = AccountState::new();
+        let holder = Address([3; 32]);
+        register(&mut state, holder, 3);
+        let taken = state.settlement.work_lane.members[&holder.0].key.clone();
+        let newcomer = Address([4; 32]);
+        funded(&mut state, newcomer, u64::MAX / 2);
+        let join = |state: &mut AccountState, chain_id: u64, key: LaneKey| {
+            let bond = super::super::lanes::work_bond_floor(chain_id).max(20_000);
+            apply(
+                state,
+                &LaneTxContext {
+                    amount: u64::try_from(bond).unwrap(),
+                    chain_id,
+                    ..ctx(newcomer, 0)
+                },
+                &LaneTx::RegisterWork {
+                    key,
+                    hcle_commitment: [4; 32],
+                },
+            )
+        };
+        let untouched = state.settlement.work_lane.root();
+
+        // A held key is refused while its holder is seated and while the
+        // holder's exit is still slashable.
+        let held = Err(LaneTxError::WorkKey("another member holds the key"));
+        assert_eq!(join(&mut state, CHAIN, taken.clone()), held);
+        let mut leaving = state.clone();
+        apply(&mut leaving, &ctx(holder, 1), &LaneTx::ExitWork).unwrap();
+        assert_eq!(join(&mut leaving, CHAIN, taken), held);
+
+        // Bytes that are no LMS key can never sign.
+        for public_key in [Vec::new(), vec![0; 56], vec![7; 4_096]] {
+            assert_eq!(
+                join(&mut state, CHAIN, LaneKey::Lms { public_key }),
+                Err(LaneTxError::WorkKey("the key is not an LMS public key"))
+            );
+        }
+
+        // Test-height keys stay on development chains.
+        let short = LaneSigner::lms(LmsHeight::H5, [4; 32], [4; 16]).key();
+        for network in [Network::Mainnet, Network::Testnet] {
+            assert_eq!(
+                join(&mut state, network.chain_id().value(), short.clone()),
+                Err(LaneTxError::WorkKey(
+                    "a public network does not take a test-height key"
+                ))
+            );
+        }
+        assert_eq!(state.settlement.work_lane.root(), untouched);
+        assert_eq!(join(&mut state, CHAIN, short), Ok(()));
+    }
+
+    /// The lane holds a bond from its registration until a withdrawal returns
+    /// it. Every step moves the same units between places the supply count
+    /// covers. The lane's own holdings were once in none of them: each bond
+    /// read as supply that had left the chain, and opened as much mint
+    /// headroom under the fixed cap.
+    #[test]
+    fn a_bond_the_lane_holds_stays_in_committed_supply() {
+        let mut state = AccountState::new();
+        let who = Address([3; 32]);
+        register(&mut state, who, 3);
+        let headroom = crate::tokenomics::BUD_TOTAL_SUPPLY - 50_000;
+        let held = |state: &AccountState| {
+            (
+                state.settlement.work_lane.total_bonded_supply(),
+                state.total_bud_committed(),
+                state.supply_capacity_remaining(),
+            )
+        };
+        assert_eq!(held(&state), (20_000, 50_000, headroom));
+        apply(&mut state, &ctx(who, 1), &LaneTx::ExitWork).unwrap();
+        assert_eq!(held(&state), (20_000, 50_000, headroom));
+        let release = 1 + state.registry.params().unbonding_epochs;
+
+        // A balance that cannot take the bond back keeps the exit row.
+        let mut full = state.clone();
+        full.get_or_create(&who).balance = u64::MAX;
+        assert_eq!(
+            apply(&mut full, &ctx(who, release), &LaneTx::WithdrawWork),
+            Err(LaneTxError::BalanceOverflow)
+        );
+        assert!(full.settlement.work_lane.exits.contains_key(&who.0));
+
+        apply(&mut state, &ctx(who, release), &LaneTx::WithdrawWork).unwrap();
+        assert_eq!(held(&state), (0, 50_000, headroom));
     }
 
     #[test]
@@ -952,9 +1140,15 @@ mod tests {
             })));
         let reporter = Address([9; 32]);
         let burned_before = state.burned_total;
+        // The slashed bond is the lane's until it burns, so what was issued
+        // stays the same at every step and no step opens mint headroom.
+        let issued =
+            |state: &AccountState| state.total_bud_committed() + u128::from(state.burned_total);
+        let issued_before = issued(&state);
         apply(&mut state, &ctx(reporter, 3), &evidence).unwrap();
         assert!(!state.settlement.work_lane.members.contains_key(&who.0));
         assert_eq!(state.settlement.work_lane.slashes.len(), 1);
+        assert_eq!(issued(&state), issued_before);
         // The same offence, halves swapped, is a replay.
         let swapped =
             LaneTx::SubmitEvidence(Box::new(LaneEvidence::LockEquivocation(LockEquivocation {
@@ -972,6 +1166,7 @@ mod tests {
         execute_matured_slashes(&mut state, 3 + SLASH_EXECUTION_DELAY_EPOCHS);
         assert!(state.settlement.work_lane.slashes.is_empty());
         assert_eq!(state.burned_total, burned_before + 20_000);
+        assert_eq!(issued(&state), issued_before);
     }
 
     #[test]

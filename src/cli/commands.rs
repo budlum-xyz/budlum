@@ -427,9 +427,9 @@ pub struct NodeConfig {
     #[arg(long)]
     pub features_verify_merkle: bool,
 
-    /// Archive node: snapshots still run, but the pruning manager never
-    /// deletes block history (only meaningful together with the pruning
-    /// feature; without it there is nothing to suppress).
+    /// Archive node: snapshots still run, but every block keeps its body
+    /// (only meaningful together with the pruning feature; without it there
+    /// is nothing to suppress).
     #[arg(long)]
     pub features_archive_mode: bool,
     // --- Outbound bridge (relayer) ---
@@ -1345,13 +1345,22 @@ impl NodeConfig {
             pruning_enabled: self.features_pruning,
             finalized_snapshot_retention: self.snapshot_dir.is_some(),
             retention_blocks: if self.features_pruning {
-                100_000
+                crate::persistence::pruning::PRUNED_NODE_RETENTION_BLOCKS
             } else {
                 u64::MAX
             },
             backups_enabled: self.backups_enabled == Some(true),
             backup_dir_configured: self.backup_dir.is_some(),
         })
+    }
+
+    /// Whether this node gives up old block bodies: the policy's own fail
+    /// closed answer, so an archive role, or a policy `validate` refuses,
+    /// never prunes whatever the feature flag says.
+    #[must_use]
+    pub fn prunes_history(&self) -> bool {
+        self.pruning_policy()
+            .is_ok_and(|policy| policy.should_prune_historical_state())
     }
 
     /// Builds and validates the active [`crate::network::sentry::SentryPolicy`]

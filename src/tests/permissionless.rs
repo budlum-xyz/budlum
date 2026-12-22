@@ -947,6 +947,86 @@ fn malformed_consensus_key_registration_is_atomic() {
     assert_eq!(state.get_nonce(&validator), 0);
 }
 
+/// A lane A key carries no proof of possession, so the doors keep it with one
+/// validator: a second seat on a public key would be paid for signatures its
+/// owner never made.
+#[test]
+fn a_lane_key_seats_one_validator_and_a_dust_bond_cannot_squat_it() {
+    use crate::consensus::ldf::sig::LaneKey;
+
+    let chain_id = Network::Devnet.chain_id().value();
+    let floor = Network::Devnet.min_stake();
+    let mut state = AccountState::new();
+    let fee = state.base_fee.max(1);
+
+    // Three bonded validators without keys: two at the floor, one that put up
+    // a single unit through the `Stake` door.
+    let honest = ValidatorKeys::generate().expect("validator keys");
+    let copycat = ValidatorKeys::generate().expect("validator keys");
+    let squatter = ValidatorKeys::generate().expect("validator keys");
+    let id = |keys: &ValidatorKeys| Address::from(keys.sig_key.public_key_bytes());
+    for (keys, stake) in [(&honest, floor), (&copycat, floor), (&squatter, 1)] {
+        state.add_balance(&id(keys), fee * 10);
+        state.add_validator_with_floor(id(keys), stake, floor);
+        state.get_validator_mut(&id(keys)).unwrap().active = false;
+    }
+
+    let register = |state: &mut AccountState, keys: &ValidatorKeys, lane_key: &[u8]| {
+        let sender = id(keys);
+        let mut registration = consensus_key_registration(keys, chain_id, &sender);
+        registration.lane_key = lane_key.to_vec();
+        let nonce = state.get_nonce(&sender);
+        let mut tx =
+            Transaction::new_consensus_key_registration(sender, fee, nonce, chain_id, registration);
+        tx.sign(&keys.sig_key);
+        let admitted = state.validate_transaction_with_context(
+            &tx,
+            0,
+            state.get_balance(&sender),
+            crate::core::account::TxAuthority::Inline,
+        );
+        let applied = Executor::apply_transaction(state, &tx);
+        assert_eq!(
+            admitted.is_ok(),
+            applied.is_ok(),
+            "the two doors agree: {admitted:?} / {applied:?}"
+        );
+        applied.is_ok()
+    };
+    let lane = |keys: &ValidatorKeys| keys.lane_key_bytes(chain_id).expect("a lane key");
+
+    // The squatter sees the honest key first. It never reached the floor, so
+    // it cannot hold the key against the validator that did.
+    assert!(register(&mut state, &squatter, &lane(&honest)));
+    assert!(register(&mut state, &honest, &lane(&honest)));
+    assert!(state.get_validator(&id(&honest)).unwrap().active);
+    let squatted = state.get_validator(&id(&squatter)).unwrap();
+    assert!(squatted.lane_key.is_empty() && !squatted.active);
+    assert!(!register(&mut state, &squatter, &lane(&honest)));
+
+    // A validator with a full bond cannot take the key either, not even under
+    // another era of the same tree, and its own key seats it.
+    assert!(!register(&mut state, &copycat, &lane(&honest)));
+    let shifted = match LaneKey::from_bytes(&lane(&honest)).unwrap() {
+        LaneKey::Budl {
+            row,
+            root,
+            window,
+            era_start,
+        } => LaneKey::Budl {
+            row,
+            root,
+            window,
+            era_start: era_start + 1,
+        },
+        LaneKey::Lms { .. } => unreachable!("a validator key is a lane A key"),
+    };
+    assert!(!register(&mut state, &copycat, &shifted.to_bytes()));
+    assert!(!state.get_validator(&id(&copycat)).unwrap().active);
+    assert!(register(&mut state, &copycat, &lane(&copycat)));
+    assert!(state.get_validator(&id(&copycat)).unwrap().active);
+}
+
 /// Acceptance: empty-ish chain → fund → stake tx → registry Active
 /// → `produce_block` as that validator succeeds.
 #[test]

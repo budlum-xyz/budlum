@@ -1357,9 +1357,9 @@ async fn async_main() {
         None
     };
 
-    let pruning_manager = config.features_pruning.then(|| {
+    let pruning_manager = config.prunes_history().then(|| {
         PruningManager::new(
-            1000,
+            budlum_core::persistence::pruning::PRUNED_NODE_RETENTION_BLOCKS,
             100,
             config
                 .snapshot_dir

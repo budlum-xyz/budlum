@@ -264,7 +264,7 @@ fault proven during unbonding cuts the queue entry by the same ratio.
 | Double signature (two different blocks signed for the same height) | Slashing evidence in a block | Stake slashed by the registry's rate; validator jailed |
 | LDF double sign (two different checkpoints signed at one position, either lane) | Two signatures in a block | The whole bond burned |
 | Lock equivocation (lane B: two locks for one height and round) | Two locks in a block | Half the bond burned |
-| Liveness (missed participation over an epoch) | Recorded at the epoch close | Jailed; slashed only where the registry parameters enable it |
+| Absence (no block, no block lock and no checkpoint signature on chain in an epoch) | Recorded at the epoch close | No reward for that epoch; suspended after `liveness_max_missed_epochs` such epochs in a row, never slashed. `ResumeValidator` lifts it one epoch later |
 
 A jailed validator is paid nothing from the reward pool while jailed.
 

@@ -73,11 +73,6 @@ pub trait BlockchainStorage: Send + Sync {
     ///
     /// Propagates `std::io::Error` from the step that failed; its variants name the refused
     /// conditions.
-    fn delete_block(&self, height: u64) -> std::io::Result<()>;
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
     fn save_ldf_certificate(&self, height: u64, cert: &LdfCertificate) -> std::io::Result<()>;
     /// # Errors
     ///

@@ -27,18 +27,18 @@ fn proposal_refuses_zero_stake_pre_start_votes_and_zero_quorum_finalization() {
         20,
     );
     assert!(
-        prop.add_vote(Address::from([0x22; 32]), 1_000, true, 9)
+        prop.cast_vote(Address::from([0x22; 32]), 1_000, 0, true, 9)
             .is_err(),
         "vote cast before start_epoch must be refused"
     );
     assert!(
-        prop.add_vote(Address::from([0x22; 32]), 0, true, 10)
+        prop.cast_vote(Address::from([0x22; 32]), 0, 0, true, 10)
             .is_err(),
         "zero-stake vote must be refused to prevent map-bloat and slot-locking"
     );
 
     // 3. Finalizing against empty decision lanes must fail closed, never pass.
-    prop.add_vote(Address::from([0x33; 32]), 100, true, 12)
+    prop.cast_vote(Address::from([0x33; 32]), 100, 0, true, 12)
         .expect("valid stake vote in active window");
     let mut empty_lanes = prop;
     empty_lanes.finalize(

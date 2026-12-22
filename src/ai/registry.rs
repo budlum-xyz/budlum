@@ -1853,11 +1853,7 @@ impl AiRegistry {
                 ));
             }
         }
-        if self.agent_payments.contains_key(&payment.payment_id)
-            || self
-                .settled_agent_payments
-                .contains_key(&payment.payment_id)
-        {
+        if self.is_payment_id_consumed(&payment.payment_id) {
             return Err(String::from(
                 "Agent payment: payment_id already exists or was previously settled",
             ));
@@ -2050,6 +2046,25 @@ impl AiRegistry {
         self.settled_agent_payments
             .get(payment_id)
             .map(AiAgentPaymentSettlement::accountability_receipt)
+    }
+
+    /// The $BUD the layer holds in escrow: the `max_fee` of every request
+    /// that has neither paid its verifiers nor been refunded, and every
+    /// agent payment not yet released or reclaimed. Each was debited from a
+    /// balance when it was submitted and is in no balance until it settles.
+    #[must_use]
+    pub fn total_escrowed_supply(&self) -> u128 {
+        let requests = self
+            .requests
+            .iter()
+            .filter(|(id, _)| {
+                !self.outcomes.contains_key(*id)
+                    && !self.cancelled_requests.contains(*id)
+                    && !self.reclaimed_fees.contains(*id)
+            })
+            .map(|(_, request)| u128::from(request.max_fee));
+        let payments = self.agent_payments.values().map(|p| u128::from(p.amount));
+        requests.chain(payments).fold(0u128, u128::saturating_add)
     }
 
     #[must_use]

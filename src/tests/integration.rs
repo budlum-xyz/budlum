@@ -184,14 +184,24 @@ mod integration_tests {
         let mut prop_tx = Transaction::new_proposal(val_addr, p_type, 10, 0);
         prop_tx.sign(&val_kp);
 
-        Executor::apply_transaction(&mut state, &prop_tx).unwrap();
+        // Every transaction of this lifecycle passes admission first, as it
+        // must to enter a block. The lane B vote once passed here and nowhere
+        // else: this test called the executor alone, and admission refused
+        // every voter that was not a validator, so no block could carry it.
+        let admit_and_apply = |state: &mut AccountState, tx: &Transaction| {
+            state
+                .validate_transaction(tx)
+                .expect("a block can carry the transaction");
+            Executor::apply_transaction(state, tx).unwrap();
+        };
+        admit_and_apply(&mut state, &prop_tx);
         assert_eq!(state.governance.proposals.len(), 1);
         let prop_id = state.governance.proposals[0].id;
 
         let mut vote_tx = Transaction::new_vote(val_addr, prop_id, true, 1);
         vote_tx.sign(&val_kp);
 
-        Executor::apply_transaction(&mut state, &vote_tx).unwrap();
+        admit_and_apply(&mut state, &vote_tx);
 
         // A decision needs both lanes: the work lane votes with its bond.
         let worker_kp = KeyPair::generate().unwrap();
@@ -214,7 +224,27 @@ mod integration_tests {
         state.add_balance(&worker, 1_000);
         let mut lane_b_vote = Transaction::new_vote(worker, prop_id, true, 0);
         lane_b_vote.sign(&worker_kp);
-        Executor::apply_transaction(&mut state, &lane_b_vote).unwrap();
+        admit_and_apply(&mut state, &lane_b_vote);
+        // An account with no seat in either lane is refused at both doors.
+        let stranger_kp = KeyPair::generate().unwrap();
+        let stranger = Address::from(stranger_kp.public_key_bytes());
+        state.add_balance(&stranger, 1_000);
+        let mut stranger_vote = Transaction::new_vote(stranger, prop_id, true, 0);
+        stranger_vote.sign(&stranger_kp);
+        assert!(state
+            .validate_transaction(&stranger_vote)
+            .unwrap_err()
+            .contains("work-lane members can vote"));
+        assert!(Executor::apply_transaction(&mut state.clone(), &stranger_vote).is_err());
+        // A work-lane member votes; it does not propose.
+        let mut worker_proposal =
+            Transaction::new_proposal(worker, ProposalType::ChangeBaseFee(11), 10, 1);
+        worker_proposal.sign(&worker_kp);
+        assert!(state
+            .validate_transaction(&worker_proposal)
+            .unwrap_err()
+            .contains("create proposals"));
+        assert!(Executor::apply_transaction(&mut state.clone(), &worker_proposal).is_err());
 
         // MIN_PROPOSAL_DURATION=10 → end_epoch=10. advance_epoch does its
         // check before incrementing, so 11 calls reach the close of voting
@@ -1710,7 +1740,7 @@ mod integration_tests {
         let v2 = StateSnapshotV2::from_state(&state, params);
         pm.save_snapshot_v2(&v2).unwrap();
 
-        let loaded = pm.load_latest_snapshot_v2().unwrap().unwrap();
+        let loaded = pm.load_latest_snapshot_v2(u64::MAX).unwrap().unwrap();
         assert_eq!(loaded.height, 100);
         assert_eq!(loaded.chain_id, 45262);
         assert!(loaded.verify());

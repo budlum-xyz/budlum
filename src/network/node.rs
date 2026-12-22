@@ -1307,11 +1307,15 @@ fn plan_sync_headers(
         let final_to = headers_end
             .min(our_height.saturating_add(1).saturating_add(max_batch))
             .min(from.saturating_add(max_depth));
+        // Every accepted answer holds at least one block of a range no longer
+        // than the reorg depth. A count that assumes full answers ended the
+        // round early when a peer sent shorter ones, with a suffix that could
+        // not win.
         SyncHeaderPlan::Fetch {
             from,
             final_to,
             fork_recovery: true,
-            max_chunks: 12,
+            max_chunks: u32::try_from(max_depth).unwrap_or(1),
         }
     } else {
         let max_chunks = 4u32;
@@ -7170,20 +7174,11 @@ impl Node {
                                                             continue;
                                                         }
                                                         let start_idx_opt = self.chain.find_common_height(locator).await;
-                                                        let start_idx = start_idx_opt.map_or(0, |i| i + 1) as usize;
-                                                        let height = self.chain.get_height().await + 1;
-                                                        let end_idx = start_idx
-                                                            .saturating_add(limit as usize)
-                                                            .min(height as usize);
-
-                                                        let mut headers = Vec::new();
-                                                        for h in start_idx..end_idx {
-                                                            if let Some(block) = self.chain.get_block(h as u64).await {
-                                                                headers.push(crate::core::block::BlockHeader::from_block(&block));
-                                                            }
-                                                        }
+                                                        let start_idx = start_idx_opt.map_or(0, |i| i + 1);
+                                                        let headers =
+                                                            self.chain.get_headers_range(start_idx, limit as usize).await;
                                                         let response = NetworkMessage::Headers(headers);
-                                                        let _ = self.swarm.behaviour_mut().sync.send_response(channel, response.to_bytes());
+                                                        let _ = self.swarm.behaviour_mut().sync.send_response(channel, response.to_batch_bytes());
                                                     }
                                                     NetworkMessage::GetBlocksRange { from, to } => {
                                                         if from > to {
@@ -7194,24 +7189,12 @@ impl Node {
                                                             let _ = self.swarm.behaviour_mut().sync.send_response(channel, Vec::new());
                                                             continue;
                                                         }
-                                                        let our_height = self.chain.get_height().await + 1;
-                                                        let from_idx = usize::try_from(from).unwrap_or(usize::MAX);
-                                                        let to_idx = usize::try_from(to)
+                                                        let count = usize::try_from(to - from)
                                                             .unwrap_or(usize::MAX)
-                                                            .min(our_height as usize);
-                                                        let max_blocks = crate::network::protocol::MAX_CHAIN_SYNC_BLOCKS;
-                                                        let to_idx = to_idx.min(from_idx.saturating_add(max_blocks));
-
-                                                        let mut blocks = Vec::new();
-                                                        if (from_idx as u64) < our_height {
-                                                            for h in from_idx..to_idx {
-                                                                if let Some(block) = self.chain.get_block(h as u64).await {
-                                                                    blocks.push(block);
-                                                                }
-                                                            }
-                                                        }
+                                                            .min(crate::network::protocol::MAX_CHAIN_SYNC_BLOCKS);
+                                                        let blocks = self.chain.get_blocks_range(from, count).await;
                                                         let response = NetworkMessage::Blocks(blocks);
-                                                        let _ = self.swarm.behaviour_mut().sync.send_response(channel, response.to_bytes());
+                                                        let _ = self.swarm.behaviour_mut().sync.send_response(channel, response.to_batch_bytes());
                                                     }
                                                     NetworkMessage::GetFinalityCert {
                                                         checkpoint_height,
@@ -9865,7 +9848,7 @@ mod finality_publish_tests {
                 from: 8,
                 final_to: 28,
                 fork_recovery: true,
-                max_chunks: 12,
+                max_chunks: 100,
             }
         );
         assert_eq!(

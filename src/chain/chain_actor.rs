@@ -50,14 +50,17 @@ pub enum ChainCommand {
     GetHeight(oneshot::Sender<u64>),
     GetFinalizedHeight(oneshot::Sender<u64>),
     GetBlock(u64, oneshot::Sender<Option<Block>>),
-    /// A contiguous run of local blocks, `[from, from + count)`.
-    ///
-    /// The peer-driven reorg path needs the whole shared prefix in one step.
-    /// Asking for it one height at a time cost one round trip per block, which
-    /// is why a per-batch cap was placed on the fork height in the first
-    /// place; with a single read the only real bounds are the suffix length
-    /// and the fork depth, both already checked by the caller.
+    /// The blocks a peer may be served from a height on, at most this many
+    /// (`Blockchain::servable_blocks`).
     GetBlocksRange(u64, usize, oneshot::Sender<Vec<Block>>),
+    /// The headers of the same run. One header request names up to 2000
+    /// heights. It used to clone as many whole blocks, one actor round trip
+    /// each, while the network task did nothing else.
+    GetHeadersRange(
+        u64,
+        usize,
+        oneshot::Sender<Vec<crate::core::block::BlockHeader>>,
+    ),
     GetBlockByHash(String, oneshot::Sender<Option<Block>>),
     GetBalance(Address, oneshot::Sender<u64>),
     GetNonce(Address, oneshot::Sender<u64>),
@@ -719,6 +722,31 @@ impl ChainHandle {
         let (tx, rx) = oneshot::channel();
         let _ = self.tx.send(ChainCommand::GetBlock(height, tx)).await;
         rx.await.unwrap_or(None)
+    }
+
+    /// The blocks a peer may be served from height `from` on, at most `count`.
+    pub async fn get_blocks_range(&self, from: u64, count: usize) -> Vec<Block> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::GetBlocksRange(from, count, tx))
+            .await;
+        rx.await.unwrap_or_default()
+    }
+
+    /// The headers a peer may be served from height `from` on, at most
+    /// `count`.
+    pub async fn get_headers_range(
+        &self,
+        from: u64,
+        count: usize,
+    ) -> Vec<crate::core::block::BlockHeader> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::GetHeadersRange(from, count, tx))
+            .await;
+        rx.await.unwrap_or_default()
     }
 
     pub async fn get_block_by_hash(&self, hash: String) -> Option<Block> {
@@ -3128,16 +3156,16 @@ impl ChainActor {
                     let _ = tx.send(block);
                 }
                 ChainCommand::GetBlocksRange(from, count, tx) => {
-                    let start = usize::try_from(from).unwrap_or(usize::MAX);
-                    let blocks = self
+                    let _ = tx.send(self.blockchain.servable_blocks(from, count).to_vec());
+                }
+                ChainCommand::GetHeadersRange(from, count, tx) => {
+                    let headers = self
                         .blockchain
-                        .chain
+                        .servable_blocks(from, count)
                         .iter()
-                        .skip(start)
-                        .take(count)
-                        .cloned()
+                        .map(crate::core::block::BlockHeader::from_block)
                         .collect();
-                    let _ = tx.send(blocks);
+                    let _ = tx.send(headers);
                 }
                 ChainCommand::GetBlockByHash(hash, tx) => {
                     let block = self
@@ -4104,37 +4132,13 @@ impl ChainActor {
                         "current_height": height,
                         "finalized_height": finalized,
                         "mobile_mode": mobile_mode,
+                        "bodies_pruned_through": self.blockchain.bodies_pruned_through(),
                         "snapshot_dir": self.blockchain.pruning_manager.as_ref().map(|pm| pm.snapshot_dir.clone()),
                     });
                     let _ = res_tx.send(res);
                 }
                 ChainCommand::RequestPrune(min_blocks, res_tx) => {
-                    let height = self.blockchain.chain.len() as u64;
-                    let finalized = self.blockchain.finalized_height;
-                    let mut pruned_count = 0;
-                    if let Some(ref pm) = self.blockchain.pruning_manager {
-                        let keep = min_blocks.unwrap_or(pm.min_blocks_to_keep);
-                        // The snapshot bound has to be the newest snapshot
-                        // that actually exists. Passing the tip height here
-                        // (the old code) made the bound a no-op, so an
-                        // operator prune deleted blocks the next restart
-                        // needed to reach its snapshot: lasting data loss,
-                        // node unable to boot.
-                        let prunable = pm.get_prunable_blocks_with_retention(
-                            height,
-                            pm.latest_snapshot_height(),
-                            finalized,
-                            keep,
-                        );
-                        if let Some(ref store) = self.blockchain.storage {
-                            for h in &prunable {
-                                if store.delete_block(*h).is_ok() {
-                                    pruned_count += 1;
-                                }
-                            }
-                        }
-                    }
-                    let _ = res_tx.send(Ok(pruned_count));
+                    let _ = res_tx.send(self.blockchain.prune_old_bodies(min_blocks));
                 }
                 ChainCommand::BuildGlobalHeader(res_tx) => {
                     let header = self.blockchain.build_global_header(None);
