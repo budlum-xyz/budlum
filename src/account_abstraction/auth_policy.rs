@@ -743,12 +743,6 @@ impl AuthPolicyRegistry {
         self.policies.get(account)
     }
 
-    /// The recovery commitment `commitment` and its height.
-    #[must_use]
-    pub fn recovery_commit(&self, commitment: &[u8; 32]) -> Option<u64> {
-        self.recovery_commits.get(commitment).copied()
-    }
-
     /// The view of `account`'s policy, or of the policy `opening` creates
     /// when the account has none.
     ///

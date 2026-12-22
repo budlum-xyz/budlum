@@ -800,6 +800,43 @@ impl SchemeStatusRegistry {
         &mut self,
         steps: &[(SchemeId, SchemeStatus)],
     ) -> Result<(), SchemeError> {
+        self.apply_governed_steps(steps, TransitionSource::ProtocolDecision)
+    }
+
+    /// The account families none of whose schemes verifies any more.
+    #[must_use]
+    pub fn account_families_down(&self) -> std::collections::BTreeSet<AccountFamily> {
+        [
+            AccountFamily::Classical,
+            AccountFamily::Lattice,
+            AccountFamily::HashDevice,
+        ]
+        .into_iter()
+        .filter(|family| {
+            !SCHEMES
+                .iter()
+                .any(|row| row.id.account_family() == Some(*family) && self.scheme_verifies(row.id))
+        })
+        .collect()
+    }
+
+    /// Apply the steps of a governed decision (an immediate protocol decision
+    /// or a forward-dated cutoff) as a unit. Besides the per-step rules
+    /// ([`check_step`]), a decision may disable a leg of at most one account
+    /// family, and may never be the one that brings a second family down:
+    /// two votes in a row, or two proposals in one block, cannot spend the
+    /// guarantee a single vote cannot. Only the canaries take a second
+    /// family down.
+    ///
+    /// # Errors
+    ///
+    /// [`SchemeError`] for the first refused step, or for the decision as a
+    /// whole; the registry is unchanged then.
+    pub fn apply_governed_steps(
+        &mut self,
+        steps: &[(SchemeId, SchemeStatus)],
+        source: TransitionSource,
+    ) -> Result<(), SchemeError> {
         if steps.is_empty() {
             return Err(SchemeError::MalformedDecision);
         }
@@ -820,7 +857,12 @@ impl SchemeStatusRegistry {
         }
         let mut next = self.clone();
         for (id, to) in steps {
-            next.transition_scheme(*id, *to, TransitionSource::ProtocolDecision)?;
+            next.transition_scheme(*id, *to, source)?;
+        }
+        let before = self.account_families_down().len();
+        let after = next.account_families_down().len();
+        if after > before && after >= 2 {
+            return Err(SchemeError::DecisionDisablesTwoAccountFamilies);
         }
         *self = next;
         Ok(())
@@ -1270,6 +1312,41 @@ mod tests {
         )
         .unwrap();
         assert!(reg.scheme_signs(SchemeId::LMS_SHA256_W8_DEVICE));
+    }
+
+    /// INV-S1 across decisions: two votes in a row cannot take two account
+    /// families down, where one vote cannot; a canary still can.
+    #[test]
+    fn sequential_decisions_cannot_take_two_account_families_down() {
+        let mut reg = SchemeStatusRegistry::genesis();
+        for id in [SchemeId::ED25519, SchemeId::ML_DSA_87] {
+            reg.apply_protocol_decision(&[(id, SchemeStatus::Deprecated)])
+                .unwrap();
+        }
+        reg.apply_protocol_decision(&[(SchemeId::ED25519, SchemeStatus::Disabled)])
+            .unwrap();
+        assert_eq!(reg.account_families_down().len(), 1);
+        let before = reg.clone();
+        assert_eq!(
+            reg.apply_protocol_decision(&[(SchemeId::ML_DSA_87, SchemeStatus::Disabled)]),
+            Err(SchemeError::DecisionDisablesTwoAccountFamilies)
+        );
+        assert_eq!(
+            reg.apply_governed_steps(
+                &[(SchemeId::ML_DSA_87, SchemeStatus::Disabled)],
+                TransitionSource::ProtocolCutoff
+            ),
+            Err(SchemeError::DecisionDisablesTwoAccountFamilies)
+        );
+        assert_eq!(reg, before, "a refused decision changes nothing");
+        // The canary is not a vote.
+        reg.transition_scheme(
+            SchemeId::ML_DSA_87,
+            SchemeStatus::Disabled,
+            TransitionSource::CanaryAlarm,
+        )
+        .unwrap();
+        assert_eq!(reg.account_families_down().len(), 2);
     }
 
     #[test]
