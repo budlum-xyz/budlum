@@ -377,6 +377,49 @@ fn a_conflicting_certificate_becomes_evidence_that_slashes_both_lanes() {
     assert_eq!(work.slashes[0].member, MEMBER);
 }
 
+/// The keys of a genesis all start at slot 0, so their eras end together. No
+/// validator handed its key over by itself: the operator had to run a command
+/// in the last minutes of the era, and a set that did not lost its finality.
+#[test]
+fn a_validator_hands_its_lane_a_key_over_before_the_era_ends() {
+    use crate::consensus::ldf::sig::LaneKey;
+    let keys = ValidatorKeys::generate().unwrap();
+    let (mut leader, producer) = chain(&keys, true);
+    let (mut follower, _) = chain(&keys, false);
+    let key_of = |chain: &Blockchain| {
+        LaneKey::from_bytes(&chain.state.validators[&producer].lane_key).expect("a lane key")
+    };
+    let first = key_of(&leader);
+    let window = LdfParams::lane_a_window(DEV);
+    let last = first.era_end() * window;
+    let mut sent = 0;
+    for height in 1..last {
+        let block = leader
+            .produce_block(producer)
+            .unwrap_or_else(|| panic!("no block at height {height}"));
+        sent += block
+            .transactions
+            .iter()
+            .filter(|tx| {
+                matches!(
+                    tx.tx_type,
+                    crate::core::transaction::TransactionType::Lane(
+                        crate::consensus::ldf::lane_tx::LaneTx::HandoverLaneA { .. }
+                    )
+                )
+            })
+            .count();
+        follower
+            .validate_and_add_block(block)
+            .unwrap_or_else(|e| panic!("follower refused block {height}: {e}"));
+    }
+    assert_eq!(sent, 1, "one handover, not one for every block");
+    let next = follower.state.settlement.ldf.lane_a_next[&producer.0].clone();
+    assert_eq!(next.era_start(), first.era_end());
+    assert!(next.same_signer(&first), "the same lane seed and parameter");
+    assert_eq!(key_of(&follower), first);
+}
+
 /// The leader at its first checkpoint, before either lane attested it.
 fn leader_at_a_checkpoint() -> (Blockchain, Address, u64) {
     let keys = ValidatorKeys::generate().unwrap();

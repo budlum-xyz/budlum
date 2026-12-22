@@ -345,38 +345,45 @@ deleted.
 
 ## 7. Hand the lane A key over to its next era
 
-The lane A key signs one finality checkpoint per leaf of its BUDL tree. The
-testnet row has 65,536 leaves, so one era covers 65,536 checkpoints (327,680
-blocks, about 11 days at 3 s). Every era's tree is derived from the same root
-seed through a forward-secure seed chain: once a checkpoint is signed, the
-running signer overwrites the chain link that produced it and every link
-below, so its memory holds no seed of an earlier position. The key file keeps
-the root seed, from which every era derives: guard it like the stake itself.
+The lane A key has two leaves of its BUDL tree for every block height: one for
+a block message and one for the finality message of a checkpoint. The testnet
+row has 2^20 leaves, so one era covers 524,288 heights, about 18 days at 3 s.
+The keys of a genesis all start at height 0, so their eras end together. Every
+era's tree is derived from the same root seed through a forward-secure seed
+chain: once a height is signed, the running signer overwrites the chain link
+that produced it and every link below, so its memory holds no seed of an
+earlier position. The key file keeps the root seed, from which every era
+derives: guard it like the stake itself.
 
-Before the era ends, register the next era's key:
+A running validator hands over by itself. In the last sixteenth of the era
+(about 27 hours on testnet) the node derives the next era's tree on one core
+beside its duties, stores the leaves next to the key file, and sends the
+handover from the validator's own account with one of its next blocks. The
+account needs the fee. The log says `lane A handover submitted`. A node that
+finds no next-era key on the chain when little time is left logs the command
+to run by hand:
 
 ```
 bud --rpc-url http://127.0.0.1:18545 --signing-chain-id 45261 \
   validator handover --key-file ./secrets/testnet-validator.key \
-  --era-start <chain epoch>
+  --era-start <height>
 ```
 
-A chain epoch here is `height / checkpoint interval`: the index of the
-checkpoint a leaf signs.
-
-- The next era may start at any chain epoch after the current one and no
-  later than the end of the current era. The node prints the exact command,
-  with the right `--era-start`, four consensus epochs before the era runs
-  out.
+- The node plans the next era to start 64 epochs before the current one ends,
+  at an epoch boundary: the lane set changes only once the checkpoint that
+  commits it is final, and the old key signs until then.
+- The next era may start at any height after the current one and no later than
+  the end of the current era. A validator that was away past that end may name
+  a start up to 4,096 heights ahead, so its seat comes back.
 - The chain checks that the new key is on the same row and window, was not
   registered by anyone else, and that its scheme is active. It takes over at
   the first epoch boundary at or after its start.
 - Eras may overlap: one position signs one message with one digest under
   either key, because the randomizer is keyed by the absolute position. No
   one-time key is used twice.
-- The chain records, per validator, the last checkpoint it accepted from the
-  lane A key. A restarted node resumes above it and never signs a checkpoint
-  the chain already holds.
+- The chain records, per validator, the last height it accepted a finality
+  signature of the lane A key for. A restarted node resumes above it and never
+  signs a checkpoint the chain already holds.
 
 ## 8. Leave
 

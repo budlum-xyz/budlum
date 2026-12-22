@@ -172,7 +172,7 @@ fn a_validator_that_signs_checkpoints_is_no_absentee() {
         liveness_max_missed_epochs: 2,
         ..RegistryParams::default()
     });
-    let window = crate::consensus::ldf::params::LdfParams::for_chain(45262).lane_a_window();
+    let window = crate::consensus::ldf::params::LdfParams::lane_a_window(45262);
 
     for epoch in 0..3 {
         // What `apply_certificate` records for a member that signed the first

@@ -260,17 +260,26 @@ impl LdfParams {
         if chain_id == Network::Mainnet.chain_id().value()
             || chain_id == Network::Testnet.chain_id().value()
         {
-            crate::consensus::ldf::sig::BudlRow::L5
+            crate::consensus::ldf::sig::BudlRow::L5W8
         } else {
             crate::consensus::ldf::sig::BudlRow::TestFast
         }
     }
 
-    /// Blocks per lane A BUDL epoch: one checkpoint, so each checkpoint
-    /// height has its own one-time key.
+    /// Blocks per lane A BUDL epoch on the network with `chain_id`. One on
+    /// testnet and mainnet: every block height is a slot with its own pair of
+    /// leaves, one for the block and one for finality
+    /// ([`LaneKey::is_production`]). One checkpoint on every other chain,
+    /// whose test row holds sixteen leaves.
+    ///
+    /// [`LaneKey::is_production`]: crate::consensus::ldf::sig::LaneKey::is_production
     #[must_use]
-    pub const fn lane_a_window(&self) -> u64 {
-        self.checkpoint_blocks
+    pub fn lane_a_window(chain_id: u64) -> u64 {
+        if Self::lane_a_row(chain_id).is_production() {
+            1
+        } else {
+            Self::for_chain(chain_id).checkpoint_blocks
+        }
     }
 
     /// Committee seats for a work lane of `members` members:

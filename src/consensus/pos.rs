@@ -134,6 +134,25 @@ impl LaneAWant {
         }
     }
 
+    /// The next era to derive under `plan`: the one already `running` while
+    /// the chain still takes its start, so that a derivation is never thrown
+    /// away for a start that is no better.
+    fn era_under(
+        running: Option<&Self>,
+        chain_id: u64,
+        plan: &crate::consensus::ldf::lane_era::EraPlan,
+    ) -> Self {
+        match running {
+            Some(want @ Self::Era { era_start, .. }) if plan.usable.contains(era_start) => {
+                want.clone()
+            }
+            _ => Self::Era {
+                chain_id,
+                era_start: plan.start,
+            },
+        }
+    }
+
     fn build(
         &self,
         keys: &ValidatorKeys,
@@ -168,6 +187,11 @@ struct OffLoopDerivation<W, T> {
 impl<W: PartialEq, T: Send + 'static> OffLoopDerivation<W, T> {
     const fn new() -> Self {
         Self { running: None }
+    }
+
+    /// What the derivation in flight is for.
+    fn wanted(&self) -> Option<&W> {
+        self.running.as_ref().map(|(want, _)| want)
     }
 
     /// The result for `want` once its thread is done; until then
@@ -370,7 +394,7 @@ impl PoSEngine {
             .validator_keys
             .as_ref()
             .ok_or("no validator keys on this node")?;
-        if want.row() == crate::consensus::ldf::sig::BudlRow::TestFast {
+        if !want.row().is_production() {
             return want.build(keys);
         }
         let keys = keys.clone().deriving_on_one_core();
@@ -1527,25 +1551,23 @@ impl ConsensusEngine for PoSEngine {
     fn lane_a_handover_key(
         &self,
         chain_id: u64,
-        era_start: u64,
+        plan: &crate::consensus::ldf::lane_era::EraPlan,
     ) -> Option<crate::consensus::ldf::sig::LaneKey> {
         let mut cached = self.lane_a_handover.lock().ok()?;
-        let fresh = cached
+        if let Some(key) = cached
             .as_ref()
-            .and_then(crate::consensus::ldf::sig::LaneKey::leaf_map)
-            .is_some_and(|map| map.era_start == era_start);
-        if !fresh {
-            let signer = self
-                .derive_lane_a(
-                    &self.lane_a_handover_deriving,
-                    LaneAWant::Era {
-                        chain_id,
-                        era_start,
-                    },
-                )
-                .ok()?;
-            *cached = Some(signer.key());
+            .filter(|key| plan.usable.contains(&key.era_start()))
+        {
+            return Some(key.clone());
         }
+        let want = {
+            let deriving = self.lane_a_handover_deriving.lock().ok()?;
+            LaneAWant::era_under(deriving.wanted(), chain_id, plan)
+        };
+        let signer = self
+            .derive_lane_a(&self.lane_a_handover_deriving, want)
+            .ok()?;
+        *cached = Some(signer.key());
         cached.clone()
     }
     fn sign_transaction(
@@ -2642,18 +2664,59 @@ mod tests {
         use crate::core::chain_config::Network;
         for network in [Network::Testnet, Network::Mainnet] {
             let chain_id = network.chain_id().value();
-            assert_eq!(LaneAWant::Canonical(chain_id).row(), BudlRow::L5);
+            assert_eq!(LaneAWant::Canonical(chain_id).row(), BudlRow::L5W8);
             assert_eq!(
                 LaneAWant::Era {
                     chain_id,
                     era_start: 1 << 16
                 }
                 .row(),
-                BudlRow::L5
+                BudlRow::L5W8
             );
         }
         let devnet = Network::Devnet.chain_id().value();
         assert_eq!(LaneAWant::Canonical(devnet).row(), BudlRow::TestFast);
+    }
+
+    /// The next era's key is derived once: a running or a finished derivation
+    /// serves every later plan that still takes its start.
+    #[test]
+    fn a_next_era_in_the_making_outlives_a_plan_that_moves() {
+        use crate::consensus::ldf::lane_era::EraPlan;
+        let plan = |start, usable| EraPlan { start, usable };
+        let testnet = 45_261;
+        let first = LaneAWant::era_under(None, testnet, &plan(100, 41..=180));
+        assert_eq!(
+            first,
+            LaneAWant::Era {
+                chain_id: testnet,
+                era_start: 100
+            }
+        );
+        let kept = LaneAWant::era_under(Some(&first), testnet, &plan(150, 91..=230));
+        assert_eq!(kept, first);
+        let next = LaneAWant::era_under(Some(&first), testnet, &plan(200, 101..=280));
+        assert_eq!(
+            next,
+            LaneAWant::Era {
+                chain_id: testnet,
+                era_start: 200
+            }
+        );
+
+        let engine = PoSEngine::new(
+            PoSConfig::default(),
+            Some(ValidatorKeys::generate().unwrap()),
+        );
+        let made = |start, usable| {
+            engine
+                .lane_a_handover_key(45_262, &plan(start, usable))
+                .expect("the test row is derived in place")
+                .era_start()
+        };
+        assert_eq!(made(10, 5..=20), 10);
+        assert_eq!(made(11, 6..=20), 10, "the key that is there is used");
+        assert_eq!(made(15, 11..=30), 15, "its start has passed");
     }
 
     /// A testnet validator pointing its signer at the key the chain holds
@@ -2673,7 +2736,7 @@ mod tests {
             row: BudlRow::L5W8,
             param: [3; 16],
             root: [3; 32],
-            window: 5,
+            window: 1,
             era_start: 0,
         };
         let asked = std::time::Instant::now();

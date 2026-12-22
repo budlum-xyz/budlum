@@ -889,6 +889,9 @@ impl LaneSigner {
     /// `spent_through` is the highest leaf the crash-safe record holds: the
     /// signer refuses it and every leaf below it. There is no counter: the
     /// leaf of each signature follows from its slot and role.
+    ///
+    /// exposed for: the lane key test battery and [`Self::lms`]; a node opens
+    /// its lane B key through the stored leaf row (`LeafRowCache::lms`).
     #[must_use]
     pub fn lms_in_era(
         height: LmsHeight,

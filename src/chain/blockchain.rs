@@ -332,11 +332,6 @@ pub struct Blockchain {
 /// advances by one checkpoint interval at a time, which this covers.
 const WITNESS_PRUNE_WINDOW: u64 = 1024;
 
-/// How many epochs before its lane A era ends a validator is told to hand
-/// over to the next era's key. The handover takes effect at an epoch boundary
-/// once that boundary is LDF-final, so the notice leaves room for both.
-const LANE_A_HANDOVER_NOTICE_EPOCHS: u64 = 4;
-
 impl Blockchain {
     pub fn with_metrics(mut self, metrics: Arc<crate::core::metrics::Metrics>) -> Self {
         self.metrics = Some(metrics);
@@ -4672,27 +4667,107 @@ impl Blockchain {
             warn!(height, "no lane A signer for the registered key: {e}");
             return false;
         }
-        let params = crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id);
-        let epoch_checkpoints = (params.epoch_blocks() / map.window.0.max(1)).max(1);
-        let notice = epoch_checkpoints.saturating_mul(LANE_A_HANDOVER_NOTICE_EPOCHS);
-        if map.leaves_left(epoch) <= notice && !ldf.lane_a_next.contains_key(&member) {
-            let era_start = epoch.saturating_add(1);
-            if let Some(next) = self.consensus.lane_a_handover_key(self.chain_id, era_start) {
-                warn!(
-                    height,
-                    era_end = map.era_end(),
-                    next_key = %hex::encode(next.to_bytes()),
-                    "the lane A era ends soon: run `bud validator handover --era-start {era_start}`"
-                );
-            } else {
-                warn!(
-                    height,
-                    era_end = map.era_end(),
-                    "the lane A era ends soon and no next-era key is registered"
-                );
+        self.warn_of_a_late_handover(height);
+        true
+    }
+
+    /// The handover plan of this node's lane A key and the plan's epoch
+    /// length in slots, when one is due and no next-era key is registered.
+    fn lane_a_era_plan(
+        &self,
+        height: u64,
+    ) -> Option<(crate::consensus::ldf::lane_era::EraPlan, u64, u64)> {
+        let member = self.consensus.lane_a_member()?;
+        let ldf = &self.state.settlement.ldf;
+        if ldf.lane_a_next.contains_key(&member) {
+            return None;
+        }
+        // The validator's own row: the lane set may still name the key of the
+        // era before.
+        let row = self.state.validators.get(&Address(member))?;
+        let map = crate::consensus::ldf::sig::LaneKey::from_bytes(&row.lane_key)
+            .ok()?
+            .leaf_map()?;
+        let now = map.chain_epoch(height).ok()?;
+        let epoch_blocks =
+            crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id).epoch_blocks();
+        let epoch_slots = (epoch_blocks / map.window.0.max(1)).max(1);
+        crate::consensus::ldf::lane_era::plan(&map, epoch_slots, now)
+            .map(|plan| (plan, epoch_slots, now))
+    }
+
+    /// Tell the operator that the lane A era is about to end with no next-era
+    /// key on the chain. The node registers one by itself in time
+    /// ([`Self::submit_lane_a_handover`]); the notice is for the node that
+    /// could not.
+    fn warn_of_a_late_handover(&self, height: u64) {
+        let Some((plan, epoch_slots, now)) = self.lane_a_era_plan(height) else {
+            return;
+        };
+        let production =
+            crate::consensus::ldf::params::LdfParams::lane_a_row(self.chain_id).is_production();
+        if production && crate::consensus::ldf::lane_era::is_urgent(&plan, epoch_slots, now) {
+            warn!(
+                height,
+                "the lane A era ends soon and no next-era key is registered: run `bud validator handover --era-start {}`",
+                plan.start
+            );
+        }
+    }
+
+    /// Register this validator's next lane A key once its era is about to
+    /// end: derive the key off this thread, and send the handover from the
+    /// validator account when it is ready. Returns whether one went into the
+    /// pool.
+    fn submit_lane_a_handover(&mut self) -> bool {
+        use crate::consensus::ldf::lane_tx::LaneTx;
+        let height = self.chain.len() as u64;
+        let Some((plan, ..)) = self.lane_a_era_plan(height) else {
+            return false;
+        };
+        let Some(sender) = self.consensus.validator_address() else {
+            return false;
+        };
+        let waiting = self.mempool.sender_transactions(&sender);
+        if waiting.iter().any(|tx| {
+            matches!(
+                tx.tx_type,
+                crate::core::transaction::TransactionType::Lane(LaneTx::HandoverLaneA { .. })
+            )
+        }) {
+            return false;
+        }
+        let Some(next_key) = self.consensus.lane_a_handover_key(self.chain_id, &plan) else {
+            return false;
+        };
+        let era_start = next_key.era_start();
+        let nonce = self
+            .state
+            .get_nonce(&sender)
+            .saturating_add(waiting.len() as u64);
+        let mut tx = Transaction::new_lane(
+            sender,
+            LaneTx::HandoverLaneA { next_key },
+            0,
+            0,
+            nonce,
+            self.chain_id,
+        );
+        tx.fee = self.state.required_fee(&tx);
+        match self
+            .consensus
+            .sign_transaction(&mut tx)
+            .and_then(|()| self.add_transaction(tx))
+        {
+            Ok(()) => {
+                info!(height, era_start, "lane A handover submitted");
+                true
+            }
+            Err(e) => {
+                warn!(height, era_start, "lane A handover not submitted: {e}");
+                false
             }
         }
-        true
     }
 
     /// This node's lane B signature over `message` at `height`, with a leaf
@@ -7433,9 +7508,7 @@ impl Blockchain {
             .collect();
         // The leaf map holds, per lane A member, the last checkpoint window an
         // included certificate has its signature for.
-        let window = crate::consensus::ldf::params::LdfParams::for_chain(block.chain_id)
-            .lane_a_window()
-            .max(1);
+        let window = crate::consensus::ldf::params::LdfParams::lane_a_window(block.chain_id).max(1);
         let first_window = block.index.saturating_sub(epoch_length) / window;
         participated.extend(
             state
@@ -8031,6 +8104,7 @@ impl Blockchain {
             self.produce_deep_lock_bridge();
             self.submit_deep_lock();
         }
+        self.submit_lane_a_handover();
         // Built-in carriage: the domain commitments this node gathered go
         // into its own block.
         if !self.pending_carriage.is_empty() {

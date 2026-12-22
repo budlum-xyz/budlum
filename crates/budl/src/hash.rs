@@ -24,7 +24,7 @@
 //! ```
 //!
 //! so distinct input shapes can never collide into one preimage. Both
-//! backends digest this one frame, built once by [`frame_bytes`]; there is a
+//! backends digest this one frame, written by [`write_frame`]; there is a
 //! single source for the framing contract and the battery asserts the
 //! property matrix per backend.
 
@@ -38,26 +38,91 @@ use sha3::{Digest, Sha3_256};
 pub trait BudlHash {
     /// Compute a 32-byte digest over `parts` bound to `domain`.
     fn digest32(domain: &[u8], parts: &[&[u8]]) -> [u8; 32];
+
+    /// Walk four hash chains side by side from `values`: exactly what
+    /// [`FourChains::walk_alone`] gives. A backend that runs four
+    /// permutations at once overrides it; a leaf row is nothing but such
+    /// walks, and most of the time to make a lane key goes into them.
+    fn walk_four(chains: &FourChains<'_>, values: &[[u8; 32]; 4]) -> [[u8; 32]; 4] {
+        chains.walk_alone::<Self>(values)
+    }
 }
 
-/// Build the canonical framing bytes every backend digests. Single source of
-/// the packaging contract; backends differ only in what they do to these
-/// bytes afterwards.
-pub(crate) fn frame_bytes(domain: &[u8], parts: &[&[u8]]) -> Vec<u8> {
+/// Four hash chains that differ in their number and their value. One step of
+/// a chain replaces its value `v` by the first `width` bytes of
+/// `digest32(domain, [param, position, v[..width], number, step])`, the rest
+/// zero; steps count from 0.
+pub struct FourChains<'a> {
+    /// The domain tag of a step.
+    pub domain: &'a [u8],
+    /// The public signer parameter.
+    pub param: [u8; 16],
+    /// The seed-chain position, as the step binds it.
+    pub position: [u8; 8],
+    /// The numbers of the four chains, as the step binds them.
+    pub numbers: [[u8; 4]; 4],
+    /// Meaningful bytes of a value, at most 32.
+    pub width: usize,
+    /// Steps to walk.
+    pub steps: u32,
+}
+
+impl FourChains<'_> {
+    /// Hand the parts of step `step` of chain `chain` on `value` to `read`.
+    pub(crate) fn step_parts<T>(
+        &self,
+        chain: usize,
+        value: &[u8; 32],
+        step: u32,
+        read: impl FnOnce(&[&[u8]]) -> T,
+    ) -> T {
+        read(&[
+            &self.param,
+            &self.position,
+            &value[..self.width],
+            &self.numbers[chain],
+            &step.to_le_bytes(),
+        ])
+    }
+
+    /// The walk one digest at a time.
+    pub(crate) fn walk_alone<H: BudlHash + ?Sized>(&self, values: &[[u8; 32]; 4]) -> [[u8; 32]; 4] {
+        let mut ends = *values;
+        for (chain, value) in ends.iter_mut().enumerate() {
+            for step in 0..self.steps {
+                let wide =
+                    self.step_parts(chain, value, step, |parts| H::digest32(self.domain, parts));
+                *value = [0u8; 32];
+                value[..self.width].copy_from_slice(&wide[..self.width]);
+            }
+        }
+        ends
+    }
+}
+
+/// Hand the canonical framing of `parts` under `domain` to `put`, piece by
+/// piece. Single source of the packaging contract; backends differ only in
+/// what they do to these bytes afterwards.
+pub(crate) fn write_frame(domain: &[u8], parts: &[&[u8]], mut put: impl FnMut(&[u8])) {
     let Ok(dom_len) = u16::try_from(domain.len()) else {
         panic!("BUDL domain tag exceeds u16::MAX");
     };
-    let mut frame =
-        Vec::with_capacity(2 + domain.len() + parts.iter().map(|p| 4 + p.len()).sum::<usize>());
-    frame.extend_from_slice(&dom_len.to_le_bytes());
-    frame.extend_from_slice(domain);
+    put(&dom_len.to_le_bytes());
+    put(domain);
     for part in parts {
         let Ok(part_len) = u32::try_from(part.len()) else {
             panic!("BUDL hash part exceeds u32::MAX");
         };
-        frame.extend_from_slice(&part_len.to_le_bytes());
-        frame.extend_from_slice(part);
+        put(&part_len.to_le_bytes());
+        put(part);
     }
+}
+
+/// The canonical framing of `parts` under `domain` in one buffer.
+pub(crate) fn frame_bytes(domain: &[u8], parts: &[&[u8]]) -> Vec<u8> {
+    let mut frame =
+        Vec::with_capacity(2 + domain.len() + parts.iter().map(|p| 4 + p.len()).sum::<usize>());
+    write_frame(domain, parts, |piece| frame.extend_from_slice(piece));
     frame
 }
 

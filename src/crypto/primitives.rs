@@ -433,7 +433,7 @@ impl ValidatorKeys {
             .lane_a(
                 LdfParams::lane_a_row(chain_id),
                 seed,
-                LdfParams::for_chain(chain_id).lane_a_window(),
+                LdfParams::lane_a_window(chain_id),
                 era_start,
                 spent_through,
             )
