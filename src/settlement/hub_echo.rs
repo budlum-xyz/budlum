@@ -12,7 +12,7 @@
 //! checkpoint the hub recorded is a contradiction: the domain is frozen and
 //! all its echoes leave the window. A work domain that carries no value has no
 //! signer who answers for what a block says, so there the contradicting echo
-//! only does not count ([`crate::settlement::domains::rival_freezes`]).
+//! only does not count (`crate::settlement::domains::rival_freezes`).
 //!
 //! An external chain may echo too, on request: whoever wants the echo pays
 //! the chain's fee to write it, into an EVM echo contract, a Bitcoin

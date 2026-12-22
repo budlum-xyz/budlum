@@ -45,7 +45,7 @@ const ANCHOR_V2: &[u8] = b"BDLM/ANCHOR/V2";
 /// This constant is exposed for the `pq_measure` example, which prints the size table.
 ///
 /// Retired with the Root Seal and removed in the new genesis
-/// ([`REMOVED`]). Kept for the frozen table indices; [`is_registered`]
+/// (`REMOVED`). Kept for the frozen table indices; [`is_registered`]
 /// refuses it.
 pub const SEAL_V1: &[u8] = b"BDLM/SEAL/V1";
 /// Retired with the cold committee. Kept for the frozen table indices.

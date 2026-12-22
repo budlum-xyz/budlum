@@ -1276,7 +1276,7 @@ impl BridgeState {
     /// row and its sweep entry. The replay nonce is left
     /// advanced on purpose - a skipped nonce is harmless, an un-consumed one
     /// would allow an id collision; a caller that undoes the lock in the same
-    /// step takes the nonce back itself ([`ReplayNonceStore::take_back`]).
+    /// step takes the nonce back itself (`ReplayNonceStore::take_back`).
     /// Replaces "clone the whole `BridgeState`
     /// and restore it" as the rollback of a refused registration.
     pub fn unwind_lock(&mut self, message_id: &MessageId) {

@@ -822,7 +822,7 @@ impl SchemeStatusRegistry {
     /// A decision may disable a leg of at most one account family, so the
     /// guarantee "an account stops only when two families fall" is never
     /// spent by a single vote. Hash rows and finality domains it may not
-    /// disable at all ([`check_step`]).
+    /// disable at all (`check_step`).
     ///
     /// # Errors
     ///
@@ -854,7 +854,7 @@ impl SchemeStatusRegistry {
 
     /// Apply the steps of a governed decision (an immediate protocol decision
     /// or a forward-dated cutoff) as a unit. Besides the per-step rules
-    /// ([`check_step`]), a decision may disable a leg of at most one account
+    /// (`check_step`), a decision may disable a leg of at most one account
     /// family, and may never be the one that brings a second family down:
     /// two votes in a row, or two proposals in one block, cannot spend the
     /// guarantee a single vote cannot. Only the canaries take a second

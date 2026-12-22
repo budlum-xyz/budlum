@@ -98,19 +98,19 @@ pub struct LdfParams {
     /// provisional.
     pub provisional_min_round: u32,
     /// Witnessed checkpoints without a quorum before the absent weight
-    /// starts to leak (at least [`MIN_LEAK_START_CHECKPOINTS`]).
+    /// starts to leak (at least `MIN_LEAK_START_CHECKPOINTS`).
     pub leak_start_checkpoints: u64,
     /// Witnessed checkpoints over which an absent member's weight melts to
-    /// zero (at least [`MIN_LEAK_SPAN_CHECKPOINTS`]). A lane still silent at
+    /// zero (at least `MIN_LEAK_SPAN_CHECKPOINTS`). A lane still silent at
     /// `leak_start + leak_span` is `Dead`.
     #[serde(default = "default_leak_span")]
     pub leak_span_checkpoints: u64,
     /// Consecutive healthy checkpoints a returning lane shows before the
-    /// chain leaves one-lane mode (at least [`MIN_RETURN_CHECKPOINTS`]).
+    /// chain leaves one-lane mode (at least `MIN_RETURN_CHECKPOINTS`).
     #[serde(default = "default_return")]
     pub return_checkpoints: u64,
     /// Slots without a canonical anchor after which a one-lane checkpoint
-    /// falls back to waiting (at least [`MIN_FALLBACK_GAP_SLOTS`]).
+    /// falls back to waiting (at least `MIN_FALLBACK_GAP_SLOTS`).
     #[serde(default = "default_fallback_gap")]
     pub fallback_gap_slots: u64,
     /// Whether the leak counts only checkpoints an anchor of the heir

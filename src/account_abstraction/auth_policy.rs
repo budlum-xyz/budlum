@@ -361,7 +361,7 @@ pub enum PolicyChange {
         /// `recovery_commitment(x, new_policy.digest())`.
         commitment: [u8; 32],
     },
-    /// Reveal a recovery committed at least [`RECOVERY_MIN_AGE`] blocks
+    /// Reveal a recovery committed at least `RECOVERY_MIN_AGE` blocks
     /// before (only while the root scheme is `Disabled`).
     RecoveryReveal {
         /// The recovery secret `x`.

@@ -299,7 +299,7 @@ impl RootSecret {
     /// index)` as device `device` holds them, its signer resumed at
     /// `next_leaf`. The account is the one this device opens; a device that
     /// joins an account another device opened names it with
-    /// [`PolicyAccount::join`].
+    /// `PolicyAccount::join`.
     ///
     /// # Errors
     ///

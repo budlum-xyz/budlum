@@ -188,7 +188,7 @@ fn proof_from_get_proof(answer: &Value) -> Result<(HeirProof, u64, [u8; 32]), St
 ///
 /// # Errors
 ///
-/// As [`proof_from_get_proof`] and [`entries_between`]; and a ledger that
+/// As `proof_from_get_proof` and `entries_between`; and a ledger that
 /// has no new entry.
 pub fn assemble(
     root_ref: [u8; 32],

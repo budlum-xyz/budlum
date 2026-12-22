@@ -182,7 +182,7 @@ impl HalfCertificate {
     /// # Errors
     ///
     /// The certificate does not encode, or needs more than
-    /// [`MAX_ANCHOR_PARTS`] parts.
+    /// `MAX_ANCHOR_PARTS` parts.
     pub fn entries(&self, hub_chain_id: u64, part_bytes: usize) -> Result<Vec<Vec<u8>>, String> {
         let bytes = bincode::serialize(self).map_err(|e| e.to_string())?;
         let chunks: Vec<&[u8]> = bytes.chunks(part_bytes.max(1)).collect();
@@ -340,7 +340,7 @@ pub enum SuccessionError {
         /// Entries the sync carried.
         got: usize,
     },
-    /// The sync carries more than [`MAX_SYNC_ENTRIES`] entries.
+    /// The sync carries more than `MAX_SYNC_ENTRIES` entries.
     TooMany,
     /// An entry is larger than the ledger writes.
     Oversize,

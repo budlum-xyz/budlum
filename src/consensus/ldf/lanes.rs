@@ -887,7 +887,7 @@ impl WorkLaneState {
         replaced
     }
 
-    /// [`Self::seatable_set`] for the committee whose first checkpoint is
+    /// `Self::seatable_set` for the committee whose first checkpoint is
     /// at height `first_signed`: a member's keys of the coming eras replace
     /// its current ones once their era covers that checkpoint, as lane A's do,
     /// and the era after them is the member's next.
