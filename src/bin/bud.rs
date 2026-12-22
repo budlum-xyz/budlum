@@ -36,7 +36,11 @@ mod settlement_cli;
 mod storage_cli;
 #[path = "support/validator_cli.rs"]
 mod validator_cli;
+#[path = "support/work_cli.rs"]
+mod work_cli;
 
+use budlum_core::consensus::ldf::lane_tx::LaneTx;
+use budlum_core::consensus::ldf::params::LdfParams;
 use budlum_core::core::address::Address;
 use budlum_core::core::transaction::{Transaction, TransactionType};
 use budlum_core::crypto::primitives::KeyPair;
@@ -623,6 +627,18 @@ enum ValidatorAction {
         #[arg(long, value_parser = parse_positive_fee)]
         fee: Option<u64>,
     },
+    /// Return from a liveness suspension (`Resume`). A validator that missed
+    /// 20 epochs in a row, about 50 minutes on the testnet, is taken out of
+    /// the set without a slash and stays out until it asks: this puts it back
+    /// one epoch later. Start its node first.
+    Resume {
+        /// The key set `bud validator init` wrote.
+        #[arg(long, required = true)]
+        key_file: std::path::PathBuf,
+        /// Fee (base units; defaults to the network base fee).
+        #[arg(long, value_parser = parse_positive_fee)]
+        fee: Option<u64>,
+    },
     /// Send base units from the validator's own account, where its rewards
     /// and a released stake arrive, to a wallet.
     Send {
@@ -796,6 +812,50 @@ enum WorkAction {
         /// stake (1,000 BUD on testnet).
         #[arg(long, required = true)]
         bond_bud: u64,
+    },
+    /// Register the keys of the member's next eras (`HandoverLaneB`). A lane
+    /// key signs one era of slots, about 18 days on the testnet; each new era
+    /// starts where the last registered one ends, and the node takes its key
+    /// there without a restart. The keys of an era take minutes to derive with
+    /// every core: on the node's own machine run this under `nice`.
+    Handover {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// The key file `bud work init` wrote.
+        #[arg(long, required = true)]
+        work_key_file: std::path::PathBuf,
+        /// How many eras to register; the chain keeps eight ahead.
+        #[arg(long, default_value_t = 1)]
+        eras: usize,
+        /// Leave the standby keys of the eras out.
+        #[arg(long)]
+        no_standby: bool,
+    },
+    /// Register the member's standby key (`SetStandby`): the BUDL-2 key the
+    /// lane signs with once LMS is disabled, for the era of the current key.
+    Standby {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// The key file `bud work init` wrote.
+        #[arg(long, required = true)]
+        work_key_file: std::path::PathBuf,
+    },
+    /// Register the key file's next HCLE chain (`RefreshWorkHcle`). Each lock
+    /// the member leads opens one link of the chain; it holds a million. The
+    /// new chain counts from the next epoch on.
+    RefreshHcle {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// The key file `bud work init` wrote.
+        #[arg(long, required = true)]
+        work_key_file: std::path::PathBuf,
+    },
+    /// What the chain holds about a member (`bud_workMemberProfile`): bond,
+    /// eras, committee seat, HCLE head, or its pending exit.
+    Status {
+        /// The member's account address (hex).
+        #[arg(long, required = true)]
+        address: String,
     },
     /// Leave the work lane (`ExitWork`): the member draws no further seat and
     /// the bond returns after the unbonding delay. Keep its node running until
@@ -2551,8 +2611,7 @@ fn run_query_balance(rpc_url: &str, address: &str) -> Result<(), String> {
 
 fn run_query_block(rpc_url: &str, number: &str) -> Result<(), String> {
     let block_number = if number.eq_ignore_ascii_case("latest") {
-        let latest = rpc_call(rpc_url, "bud_blockNumber", serde_json::json!([]))?;
-        parse_rpc_u64(&latest, "bud_blockNumber")?
+        tip_height(rpc_url)?
     } else {
         if let Some(hex) = number.strip_prefix("0x") {
             u64::from_str_radix(hex, 16).map_err(|e| format!("invalid block number: {e}"))?
@@ -2748,7 +2807,7 @@ fn run_validator_init(
     let record = budlum_core::chain::genesis_ceremony::OperatorRecord {
         validator: keys.address(),
         registration: keys
-            .consensus_key_registration(chain_id)
+            .consensus_key_registration(chain_id, 0)
             .map_err(|e| format!("consensus keys: {e}"))?,
         moniker: moniker.to_string(),
         peer_key,
@@ -2779,6 +2838,12 @@ fn run_validator_init(
     println!("ceremony record (public): {}", record_out.display());
     println!("An Ethereum validator key is never reused here: these are new, Budlum-only keys.");
     Ok(())
+}
+
+/// The height of the node's tip.
+fn tip_height(rpc_url: &str) -> Result<u64, String> {
+    let latest = rpc_call(rpc_url, "bud_blockNumber", serde_json::json!([]))?;
+    parse_rpc_u64(&latest, "bud_blockNumber")
 }
 
 /// Sign `tx_type` from `keys` against the node at `rpc_url` and send it.
@@ -2938,8 +3003,16 @@ fn run_validator_join(
         .checked_mul(budlum_core::tokenomics::BUD_UNIT)
         .ok_or("stake overflows the base unit")?;
     let chain_id = node_chain_id(rpc_url)?;
+    // A network older than half an era gives a newcomer a key of its own era:
+    // the first-era key of its file is over or about to be.
+    let row = LdfParams::lane_a_row(chain_id);
+    let slot = tip_height(rpc_url)? / LdfParams::lane_a_window(chain_id).max(1);
+    let era_start = budlum_core::consensus::ldf::lane_era::joining_era(row.era_slots(), slot);
+    if era_start > 0 {
+        eprintln!("deriving the lane A key of the era from slot {era_start}...");
+    }
     let registration = keys
-        .consensus_key_registration(chain_id)
+        .consensus_key_registration(chain_id, era_start)
         .map_err(|e| format!("consensus keys: {e}"))?;
     let from = keys.address().to_hex();
     // The nonce the stake will take. Read before it is sent, so the wait below
@@ -3056,7 +3129,6 @@ fn run_validator_handover(
     standby: bool,
     fee: Option<u64>,
 ) -> Result<(), String> {
-    use budlum_core::consensus::ldf::lane_tx::LaneTx;
     check_key_file_mode(key_file)?;
     let keys = budlum_core::crypto::primitives::ValidatorKeys::load(key_file)
         .map_err(|e| format!("cannot load {}: {e}", key_file.display()))?;
@@ -3095,13 +3167,11 @@ fn run_validator_standby(
     key_file: &std::path::Path,
     fee: Option<u64>,
 ) -> Result<(), String> {
-    use budlum_core::consensus::ldf::lane_tx::LaneTx;
     check_key_file_mode(key_file)?;
     let keys = budlum_core::crypto::primitives::ValidatorKeys::load(key_file)
         .map_err(|e| format!("cannot load {}: {e}", key_file.display()))?;
     let chain_id = node_chain_id(rpc_url)?;
-    let latest = rpc_call(rpc_url, "bud_blockNumber", serde_json::json!([]))?;
-    let slot = parse_rpc_u64(&latest, "bud_blockNumber")?;
+    let slot = tip_height(rpc_url)?;
     eprintln!("deriving the standby key of the era starting at slot {slot}...");
     let key = keys
         .lane_standby_signer(chain_id, slot)
@@ -3130,7 +3200,6 @@ fn run_heir_sync(
     from_acc: Option<&str>,
     fee: Option<u64>,
 ) -> Result<(), String> {
-    use budlum_core::consensus::ldf::lane_tx::LaneTx;
     use budlum_core::consensus::ldf::succession::{ACC_SLOT, COUNT_SLOT};
     check_key_file_mode(key_file)?;
     let keys = budlum_core::crypto::primitives::ValidatorKeys::load(key_file)
@@ -3301,8 +3370,7 @@ fn run_ai_answer(
     output_commitment: &str,
 ) -> Result<(), String> {
     let key = open_wallet(signer)?;
-    let latest = rpc_call(rpc_url, "bud_blockNumber", serde_json::json!([]))?;
-    let height = parse_rpc_u64(&latest, "bud_blockNumber")?;
+    let height = tip_height(rpc_url)?;
     let result = budlum_core::ai::types::AiInferenceResult {
         request_id: budlum_core::ai::types::AiRequestId(hex32(request_id, "request id")?),
         verifier: key.address(),
@@ -4217,99 +4285,6 @@ fn key_password(plaintext: bool) -> Result<Option<zeroize::Zeroizing<String>>, S
         .map_err(|e| format!("{e}; or pass --plaintext for a devnet key file"))
 }
 
-/// `bud work init`: a fresh LMS seed, the key file and the public record.
-fn run_work_init(
-    member: &str,
-    key_file: &std::path::Path,
-    record_out: &std::path::Path,
-    height: u8,
-    moniker: &str,
-    plaintext: bool,
-) -> Result<(), String> {
-    use budlum_core::consensus::ldf::lanes::WorkHcleChain;
-    use budlum_core::consensus::ldf::leaf_rows::LeafRowCache;
-    use budlum_core::consensus::ldf::work_key::{
-        hcle_chain_length, hcle_seed, lms_identifier, standby_signer,
-    };
-    use rand::Rng;
-    let lms_height = match height {
-        20 => budlum_budl::lms::LmsHeight::H20,
-        5 => budlum_budl::lms::LmsHeight::H5,
-        other => {
-            return Err(format!(
-                "LMS height {other} is neither the network height 20 nor the test height 5"
-            ))
-        }
-    };
-    let address = parse_address(member.strip_prefix("0x").unwrap_or(member))?;
-    let mut seed = [0u8; 32];
-    rand::rng().fill_bytes(&mut seed);
-    // The node and `bud work join` read the leaves this stores beside the key
-    // file instead of deriving the tree again.
-    let key = LeafRowCache::beside(key_file)
-        .lms(lms_height, &seed, lms_identifier(&seed), 0, None)?
-        .key();
-    let head =
-        WorkHcleChain::new(address.0, hcle_seed(&seed), hcle_chain_length(lms_height)).commitment();
-    let password = key_password(plaintext)?;
-    let body = zeroize::Zeroizing::new(format!(
-        "member={}\nseed={}\nheight={height}\n",
-        hex::encode(address.0),
-        hex::encode(seed)
-    ));
-    budlum_core::consensus::ldf::work_key::write_new(
-        key_file,
-        &body,
-        password.as_ref().map(|p| p.as_str()),
-    )?;
-    let record = budlum_core::chain::genesis_ceremony::WorkMemberRecord {
-        address,
-        lane_key: hex::encode(key.to_bytes()),
-        hcle_commitment: hex::encode(head),
-        moniker: moniker.to_string(),
-        // The BUDL-2 standby of the SHAKE-256 family, from the same seed.
-        standby_key: Some(hex::encode(
-            standby_signer(&seed, lms_height)?.key().to_bytes(),
-        )),
-    };
-    let json = serde_json::to_string_pretty(&record).map_err(|e| e.to_string())?;
-    std::fs::write(record_out, json + "\n")
-        .map_err(|e| format!("cannot write {}: {e}", record_out.display()))?;
-    println!("work member: {}", address.to_hex());
-    println!("key file (secret, mode 0600): {}", key_file.display());
-    println!("ceremony record (public): {}", record_out.display());
-    Ok(())
-}
-
-/// `bud work join`: `RegisterWork` from the member's wallet, bonding
-/// `bond_bud` whole BUD.
-fn run_work_join(
-    rpc_url: &str,
-    signer: &V5Signer,
-    work_key_file: &std::path::Path,
-    bond_bud: u64,
-) -> Result<(), String> {
-    use budlum_core::consensus::ldf::lane_tx::LaneTx;
-    check_key_file_mode(work_key_file)?;
-    let work = budlum_core::consensus::ldf::work_key::load(work_key_file)?;
-    let key = open_wallet(signer)?;
-    if key.address().0 != work.member {
-        return Err(format!(
-            "the work key file names member {} but the wallet is {}",
-            hex::encode(work.member),
-            key.address().to_hex()
-        ));
-    }
-    let bond = bond_bud
-        .checked_mul(budlum_core::tokenomics::BUD_UNIT)
-        .ok_or("the bond overflows the base unit")?;
-    let tx_type = TransactionType::Lane(LaneTx::RegisterWork {
-        key: work.signer.key(),
-        hcle_commitment: work.hcle.commitment(),
-    });
-    send_v5(rpc_url, &key, v5_template(tx_type, bond, signer.fee), None)
-}
-
 /// The wallet password: the first line of `--password-file`, else the
 /// `BUD_WALLET_PASSWORD` environment variable. Never an argument.
 fn wallet_password(file: Option<&std::path::Path>) -> Result<String, String> {
@@ -4551,8 +4526,7 @@ fn run_wallet_session(rpc_url: &str, action: &SessionAction) -> Result<(), Strin
                     "a session lasts from 1 to {longest} blocks on this network"
                 ));
             }
-            let latest = rpc_call(rpc_url, "bud_blockNumber", serde_json::json!([]))?;
-            let height = parse_rpc_u64(&latest, "bud_blockNumber")?;
+            let height = tip_height(rpc_url)?;
             let budget_bud = budget_bud.unwrap_or(DEFAULT_SESSION_BUDGET_BUD);
             let budget = budget_bud
                 .checked_mul(10u64.pow(budlum_core::tokenomics::BUD_DECIMALS))
@@ -6512,7 +6486,7 @@ fn main() {
                     String::from("lane B names its member: pass --member <wallet address>")
                 })
                 .and_then(|member| {
-                    run_work_init(
+                    work_cli::init(
                         member,
                         key_file,
                         record_out,
@@ -6548,7 +6522,7 @@ fn main() {
                         password_file: password_file.clone(),
                         fee: *fee,
                     };
-                    run_work_join(&cli.rpc_url, &signer, key_file, *stake_bud)
+                    work_cli::join(&cli.rpc_url, &signer, key_file, *stake_bud)
                 }),
             Some(ValidatorAction::Commission {
                 key_file,
@@ -6574,6 +6548,9 @@ fn main() {
                 amount_bud,
                 fee,
             }) => validator_cli::exit(&cli.rpc_url, key_file, *amount_bud, *fee),
+            Some(ValidatorAction::Resume { key_file, fee }) => {
+                validator_cli::resume(&cli.rpc_url, key_file, *fee)
+            }
             Some(ValidatorAction::Send {
                 key_file,
                 to,
@@ -7022,40 +6999,31 @@ fn main() {
                 height,
                 moniker,
                 plaintext,
-            } => run_work_init(member, key_file, record_out, *height, moniker, *plaintext),
+            } => work_cli::init(member, key_file, record_out, *height, moniker, *plaintext),
             WorkAction::Join {
                 signer,
                 work_key_file,
                 bond_bud,
-            } => run_work_join(&cli.rpc_url, signer, work_key_file, *bond_bud),
-            WorkAction::Exit { signer } => open_wallet(signer).and_then(|key| {
-                send_v5(
-                    &cli.rpc_url,
-                    &key,
-                    v5_template(
-                        TransactionType::Lane(
-                            budlum_core::consensus::ldf::lane_tx::LaneTx::ExitWork,
-                        ),
-                        0,
-                        signer.fee,
-                    ),
-                    None,
-                )
-            }),
-            WorkAction::Withdraw { signer } => open_wallet(signer).and_then(|key| {
-                send_v5(
-                    &cli.rpc_url,
-                    &key,
-                    v5_template(
-                        TransactionType::Lane(
-                            budlum_core::consensus::ldf::lane_tx::LaneTx::WithdrawWork,
-                        ),
-                        0,
-                        signer.fee,
-                    ),
-                    None,
-                )
-            }),
+            } => work_cli::join(&cli.rpc_url, signer, work_key_file, *bond_bud),
+            WorkAction::Handover {
+                signer,
+                work_key_file,
+                eras,
+                no_standby,
+            } => work_cli::handover(&cli.rpc_url, signer, work_key_file, *eras, *no_standby),
+            WorkAction::Standby {
+                signer,
+                work_key_file,
+            } => work_cli::standby(&cli.rpc_url, signer, work_key_file),
+            WorkAction::RefreshHcle {
+                signer,
+                work_key_file,
+            } => work_cli::refresh_hcle(&cli.rpc_url, signer, work_key_file),
+            WorkAction::Status { address } => work_cli::status(&cli.rpc_url, address),
+            WorkAction::Exit { signer } => work_cli::leave(&cli.rpc_url, signer, LaneTx::ExitWork),
+            WorkAction::Withdraw { signer } => {
+                work_cli::leave(&cli.rpc_url, signer, LaneTx::WithdrawWork)
+            }
         },
         Command::Project { action } => match action {
             ProjectAction::Id { name, source_hash } => run_project_id(name, source_hash),

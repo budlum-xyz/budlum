@@ -491,6 +491,7 @@ fn lane_a_member(v: &Value) -> Result<LaneMember, String> {
             era_start: num(key, "era_start")?,
         },
         export_key: hex_bytes(v, "export_key")?,
+        next: None,
         standby: None,
     })
 }
@@ -504,6 +505,7 @@ fn lane_b_member(v: &Value) -> Result<LaneMember, String> {
             era_start: v.get("era_start").and_then(Value::as_u64).unwrap_or(0),
         },
         export_key: Vec::new(),
+        next: None,
         standby: None,
     })
 }
@@ -616,6 +618,7 @@ fn production_reproduces_the_published_dual_seal_vectors() -> Result<(), String>
                     era_start: 0,
                 },
                 export_key: Vec::new(),
+                next: None,
                 standby: None,
             })
             .map_err(|e| format!("{e:?}"))?;

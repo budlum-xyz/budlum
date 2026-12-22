@@ -73,6 +73,15 @@ impl LivenessTracker {
         self.reported.contains_key(validator)
     }
 
+    /// The epoch a suspended validator returns at, once it asked for that.
+    #[must_use]
+    pub fn resume_epoch(&self, validator: &Address) -> Option<u64> {
+        self.reported
+            .get(validator)
+            .copied()
+            .filter(|epoch| *epoch != u64::MAX)
+    }
+
     /// `ResumeValidator`: lift the suspension one epoch later (section
     /// 7.8.7). The mobile app sends this by itself.
     ///

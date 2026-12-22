@@ -737,7 +737,8 @@ pub trait BudlumApi {
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
     /// The facts the chain holds about one validator: bond, delegation,
-    /// commission, jail and slash record, missed checkpoints. No score.
+    /// commission, jail and slash record, missed epochs and suspension, lane
+    /// keys. No score.
     #[method(name = "bud_validatorProfile")]
     async fn validator_profile(
         &self,
@@ -747,6 +748,14 @@ pub trait BudlumApi {
     /// Every validator's profile, in address order (bounded list).
     #[method(name = "bud_validatorList")]
     async fn validator_list(&self) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// The facts the chain holds about one work-lane member: bond, the eras of
+    /// its lane keys, its committee seat and HCLE head, or its pending exit.
+    #[method(name = "bud_workMemberProfile")]
+    async fn work_member_profile(
+        &self,
+        member: crate::core::address::Address,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
     /// List active delegation positions for a validator. Delegation state is
     /// rooted and read-only; exits remain visible through their signed

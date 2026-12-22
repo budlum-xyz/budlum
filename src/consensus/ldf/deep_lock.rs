@@ -15,7 +15,9 @@
 //! seats. A long-range attacker who later obtains old keys cannot write an
 //! alternative hour of history: the bridge ties each hour's committee to the
 //! one before it, and the old members' LMS leaves are spent and their
-//! secrets erased.
+//! secrets erased. A member signs the bridge at a slot after the checkpoint,
+//! with the key it holds by then: its leaf at the checkpoint's slot went to the
+//! attestation ([`DeepLock::verify_bridge_signature`]).
 //!
 //! There is no fixed-key anchor, seal or cold committee: no key outside the
 //! two lanes is given finality or history authority.
@@ -25,11 +27,14 @@
 //! A deep lock is taken only on a checkpoint whose LDF certificate verified
 //! ([`DeepLock::verify`] verifies it again).
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
-use super::certificate::{verify_lane, CertificateError, LaneAttestation, LdfCertificate};
-use super::lanes::LaneSet;
-use super::sig::Lane;
+use super::certificate::{CertificateError, LaneAttestation, LdfCertificate};
+use super::lanes::{LaneMember, LaneSet};
+use super::params::LdfParams;
+use super::sig::{Lane, LaneSigError};
 use crate::core::hash::hash_fields_bytes;
 
 /// A deep lock record.
@@ -118,7 +123,7 @@ impl DeepLock {
             committee,
             policy_id,
             previous,
-            &std::collections::BTreeSet::new(),
+            &BTreeSet::new(),
         )
     }
 
@@ -136,7 +141,7 @@ impl DeepLock {
         committee: &LaneSet,
         policy_id: u32,
         previous: Option<PreviousDeepLock<'_>>,
-        dead: &std::collections::BTreeSet<u16>,
+        dead: &BTreeSet<u16>,
     ) -> Result<super::certificate::VerifiedCertificate, DeepLockError> {
         let h = self.height();
         if interval == 0 || h == 0 || !h.is_multiple_of(interval) {
@@ -168,18 +173,85 @@ impl DeepLock {
                 }
                 let message =
                     Self::bridge_message(&prev_digest, &self.certificate.subject.digest());
-                verify_lane(
-                    Lane::B,
-                    prev.committee,
-                    h,
-                    &message,
-                    &self.bridge,
-                    LaneSet::exceeds_one_third,
-                )
-                .map_err(DeepLockError::Bridge)?;
+                self.verify_bridge(prev.committee, &message, dead)
+                    .map_err(DeepLockError::Bridge)?;
             }
         }
         Ok(verified)
+    }
+
+    /// Verify one bridge signature of `member` for the deep lock at `height`.
+    ///
+    /// A slot has one finality leaf, and the member spent the one of `height`
+    /// on its attestation of that checkpoint. So it signs the bridge at a later
+    /// slot that is no checkpoint's: a second message on the checkpoint's leaf
+    /// would give the one-time key away and cost the member its bond, and no
+    /// honest signer makes it.
+    ///
+    /// # Errors
+    ///
+    /// [`LaneSigError`] for a signature that does not verify under the key the
+    /// member signs with at its slot, or whose slot is not after `height` or
+    /// belongs to a checkpoint.
+    pub fn verify_bridge_signature(
+        chain_id: u64,
+        height: u64,
+        member: &LaneMember,
+        message: &[u8],
+        signature: &[u8],
+        dead: &BTreeSet<u16>,
+    ) -> Result<(), LaneSigError> {
+        let signed_at = member.verify_from(height.saturating_add(1), message, signature, dead)?;
+        if Self::is_bridge_slot(chain_id, height, signed_at) {
+            Ok(())
+        } else {
+            Err(LaneSigError::WrongLeaf)
+        }
+    }
+
+    /// Whether a member may sign the bridge of the deep lock at `height` with
+    /// the finality leaf of `slot_height`.
+    #[must_use]
+    pub fn is_bridge_slot(chain_id: u64, height: u64, slot_height: u64) -> bool {
+        slot_height > height && !LdfParams::for_chain(chain_id).is_checkpoint(slot_height)
+    }
+
+    /// Require bridge signatures of more than one third of `committee`.
+    fn verify_bridge(
+        &self,
+        committee: &LaneSet,
+        message: &[u8],
+        dead: &BTreeSet<u16>,
+    ) -> Result<(), CertificateError> {
+        let lane = Lane::B;
+        let mut signers = BTreeSet::new();
+        for att in &self.bridge {
+            let member = att.member;
+            if !signers.insert(member) {
+                return Err(CertificateError::DuplicateSigner { lane, member });
+            }
+            let signer = committee
+                .get(&member)
+                .ok_or(CertificateError::UnknownSigner { lane, member })?;
+            Self::verify_bridge_signature(
+                self.certificate.subject.chain_id,
+                self.height(),
+                signer,
+                message,
+                &att.signature,
+                dead,
+            )
+            .map_err(|_| CertificateError::BadSignature { lane, member })?;
+        }
+        let signed = committee.weight_of(signers.iter());
+        if !committee.exceeds_one_third(signed) {
+            return Err(CertificateError::NoQuorum {
+                lane,
+                signed,
+                total: committee.total_weight(),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -189,34 +261,44 @@ mod tests {
     use crate::consensus::global_block::FINALITY_POLICY_ID as P;
     use crate::consensus::ldf::certificate::tests::{certify, lanes, subject};
 
+    /// The slot after `height`, which is no checkpoint of the fixture's chain.
+    fn bridge_slot(l: &crate::consensus::ldf::certificate::tests::Lanes, height: u64) -> u64 {
+        let chain_id = subject(l, height, 1).chain_id;
+        assert!(DeepLock::is_bridge_slot(chain_id, height, height + 1));
+        height + 1
+    }
+
     #[test]
     fn the_first_deep_lock_and_a_bridged_second_one_verify() {
         let mut l = lanes(3);
         let first = DeepLock {
             certificate: {
-                let s = subject(&l, 20, 1);
+                let s = subject(&l, 5, 1);
                 certify(&mut l, s, 2, 2)
             },
             previous: None,
             bridge: Vec::new(),
         };
-        first.verify(20, &l.a, &l.b, P, None).unwrap();
+        first.verify(5, &l.a, &l.b, P, None).unwrap();
 
-        let s2 = subject(&l, 40, 2);
+        let s2 = subject(&l, 10, 2);
         let prev_digest = first.digest();
         let msg = DeepLock::bridge_message(&prev_digest, &s2.digest());
+        // Members attest the checkpoint first and sign the bridge after it.
+        let certificate = certify(&mut l, s2, 2, 2);
+        let slot = bridge_slot(&l, 10);
         let bridge = vec![
             LaneAttestation {
                 member: l.sb[2].0,
-                signature: l.sb[2].1.sign(40, &msg).unwrap(),
+                signature: l.sb[2].1.sign(slot, &msg).unwrap(),
             },
             LaneAttestation {
                 member: l.sb[1].0,
-                signature: l.sb[1].1.sign(40, &msg).unwrap(),
+                signature: l.sb[1].1.sign(slot, &msg).unwrap(),
             },
         ];
         let second = DeepLock {
-            certificate: certify(&mut l, s2, 2, 2),
+            certificate,
             previous: Some(prev_digest),
             bridge,
         };
@@ -224,7 +306,7 @@ mod tests {
             lock: &first,
             committee: &l.b,
         };
-        second.verify(20, &l.a, &l.b, P, Some(prev)).unwrap();
+        second.verify(5, &l.a, &l.b, P, Some(prev)).unwrap();
         assert_ne!(first.digest(), second.digest());
     }
 
@@ -233,20 +315,22 @@ mod tests {
         let mut l = lanes(3);
         let first = DeepLock {
             certificate: {
-                let s = subject(&l, 20, 1);
+                let s = subject(&l, 5, 1);
                 certify(&mut l, s, 2, 2)
             },
             previous: None,
             bridge: Vec::new(),
         };
-        let s2 = subject(&l, 40, 2);
+        let s2 = subject(&l, 10, 2);
         let msg = DeepLock::bridge_message(&first.digest(), &s2.digest());
+        let certificate = certify(&mut l, s2, 2, 2);
+        let slot = bridge_slot(&l, 10);
         let bridge = vec![LaneAttestation {
             member: l.sb[2].0,
-            signature: l.sb[2].1.sign(40, &msg).unwrap(),
+            signature: l.sb[2].1.sign(slot, &msg).unwrap(),
         }];
         let second = DeepLock {
-            certificate: certify(&mut l, s2, 2, 2),
+            certificate,
             previous: Some(first.digest()),
             bridge,
         };
@@ -255,21 +339,62 @@ mod tests {
             committee: &l.b,
         };
         assert!(matches!(
-            second.verify(20, &l.a, &l.b, P, Some(prev)),
+            second.verify(5, &l.a, &l.b, P, Some(prev)),
             Err(DeepLockError::Bridge(CertificateError::NoQuorum { .. }))
+        ));
+        let mut twice = second.clone();
+        twice.bridge.push(twice.bridge[0].clone());
+        assert!(matches!(
+            twice.verify(5, &l.a, &l.b, P, Some(prev)),
+            Err(DeepLockError::Bridge(
+                CertificateError::DuplicateSigner { .. }
+            ))
         ));
         let mut unbridged = second.clone();
         unbridged.bridge.clear();
         assert_eq!(
-            unbridged.verify(20, &l.a, &l.b, P, Some(prev)),
+            unbridged.verify(5, &l.a, &l.b, P, Some(prev)),
             Err(DeepLockError::BridgeShape)
         );
         let mut wrong_prev = second;
         wrong_prev.previous = Some([0; 32]);
         assert_eq!(
-            wrong_prev.verify(20, &l.a, &l.b, P, Some(prev)),
+            wrong_prev.verify(5, &l.a, &l.b, P, Some(prev)),
             Err(DeepLockError::PreviousMismatch)
         );
+    }
+
+    /// The bridge once had to stand on the finality leaf of the deep lock's own
+    /// height, the leaf the member's attestation of that checkpoint had
+    /// spent: no member could sign one, and the chain of deep locks ended
+    /// with the first.
+    #[test]
+    fn a_bridge_stands_on_a_slot_of_its_own() {
+        let mut l = lanes(1);
+        let member = l.b.members.values().next().unwrap().clone();
+        let chain_id = subject(&l, 10, 1).chain_id;
+        let checkpoint = LdfParams::for_chain(chain_id).checkpoint_blocks;
+        let signer = &mut l.sb[0].1;
+        signer.sign(checkpoint, b"attestation").unwrap();
+        assert!(signer.sign(checkpoint, b"bridge").is_err());
+        let after = signer.sign(checkpoint + 1, b"bridge").unwrap();
+        let late = signer.sign(2 * checkpoint, b"bridge").unwrap();
+        let verify = |height: u64, signature: &[u8], dead: &BTreeSet<u16>| {
+            DeepLock::verify_bridge_signature(chain_id, height, &member, b"bridge", signature, dead)
+        };
+        let alive = BTreeSet::new();
+        assert_eq!(verify(checkpoint, &after, &alive), Ok(()));
+        assert_eq!(
+            verify(checkpoint + 1, &after, &alive),
+            Err(LaneSigError::WrongLeaf)
+        );
+        assert_eq!(
+            verify(checkpoint, &late, &alive),
+            Err(LaneSigError::WrongLeaf),
+            "the leaf of the next checkpoint"
+        );
+        let dead = [member.key.scheme_id().0].into();
+        assert!(verify(checkpoint, &after, &dead).is_err());
     }
 
     #[test]
@@ -277,15 +402,15 @@ mod tests {
         let mut l = lanes(3);
         let d = DeepLock {
             certificate: {
-                let s = subject(&l, 25, 1);
+                let s = subject(&l, 6, 1);
                 certify(&mut l, s, 2, 2)
             },
             previous: None,
             bridge: Vec::new(),
         };
         assert_eq!(
-            d.verify(20, &l.a, &l.b, P, None),
-            Err(DeepLockError::NotDeepLockHeight(25))
+            d.verify(5, &l.a, &l.b, P, None),
+            Err(DeepLockError::NotDeepLockHeight(6))
         );
     }
 }

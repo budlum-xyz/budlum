@@ -106,6 +106,12 @@ pub struct Metrics {
     pub lane_b_leaves_left: IntGauge,
     /// LMS leaves of this node's lane B key; 0 without a lane B key.
     pub lane_b_leaves_total: IntGauge,
+    /// Eras of lane B keys this node's work-lane member has registered beyond
+    /// the current one; 0 without a lane B key.
+    pub lane_b_eras_ahead: IntGauge,
+    /// Locks this node's work-lane HCLE chain still opens; 0 without a lane B
+    /// key.
+    pub lane_b_hcle_links_left: IntGauge,
     pub storage_db_size_bytes: IntGauge,
     pub storage_write_seconds: Histogram,
     pub storage_read_seconds: Histogram,
@@ -540,6 +546,14 @@ impl Metrics {
         let lane_b_leaves_total = IntGauge::new(
             "budlum_lane_b_leaves_total",
             "LMS leaves of this node's lane B key (0 without a lane B key)",
+        )?;
+        let lane_b_eras_ahead = IntGauge::new(
+            "budlum_lane_b_eras_ahead",
+            "Lane B key eras this node's member has registered beyond the current one",
+        )?;
+        let lane_b_hcle_links_left = IntGauge::new(
+            "budlum_lane_b_hcle_links_left",
+            "Locks this node's work-lane HCLE chain still opens (0 without a lane B key)",
         )?;
         let storage_db_size_bytes = IntGauge::new(
             "budlum_storage_db_size_bytes",
@@ -1066,6 +1080,8 @@ impl Metrics {
         registry.register(Box::new(echo_domains_in_window.clone()))?;
         registry.register(Box::new(lane_b_leaves_left.clone()))?;
         registry.register(Box::new(lane_b_leaves_total.clone()))?;
+        registry.register(Box::new(lane_b_eras_ahead.clone()))?;
+        registry.register(Box::new(lane_b_hcle_links_left.clone()))?;
         registry.register(Box::new(storage_db_size_bytes.clone()))?;
         registry.register(Box::new(storage_write_seconds.clone()))?;
         registry.register(Box::new(storage_read_seconds.clone()))?;
@@ -1229,6 +1245,8 @@ impl Metrics {
             echo_domains_in_window,
             lane_b_leaves_left,
             lane_b_leaves_total,
+            lane_b_eras_ahead,
+            lane_b_hcle_links_left,
             storage_db_size_bytes,
             storage_write_seconds,
             storage_read_seconds,

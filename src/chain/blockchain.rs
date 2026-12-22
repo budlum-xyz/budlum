@@ -478,6 +478,19 @@ impl Blockchain {
         let (left, total) = self.consensus.lane_b_leaves().unwrap_or((0, 0));
         m.lane_b_leaves_left.set(i64::from(left));
         m.lane_b_leaves_total.set(i64::from(total));
+        let lane = &self.state.settlement.work_lane;
+        let member = self.consensus.lane_b_member();
+        let ahead = member
+            .and_then(|member| lane.next_keys.get(&member))
+            .map_or(0, Vec::len);
+        m.lane_b_eras_ahead
+            .set(i64::try_from(ahead).unwrap_or(i64::MAX));
+        let links = member
+            .and_then(|member| lane.members.get(&member))
+            .and_then(|seat| self.consensus.lane_b_hcle_links(&seat.hcle_commitment))
+            .unwrap_or(0);
+        m.lane_b_hcle_links_left
+            .set(i64::try_from(links).unwrap_or(i64::MAX));
     }
 
     /// Export the finalized checkpoint: its height and the leading 52 bits
@@ -4503,8 +4516,8 @@ impl Blockchain {
 
     /// Why no certificate on this chain can carry the lane B attestation
     /// `att`: its signer sits on the committee, but its membership ended or
-    /// it signed with a leaf the chain has taken already. `None` for every
-    /// other attestation, one that names no leaf included.
+    /// the chain has taken the leaf of that checkpoint, or one too far above
+    /// it, already. `None` for every other attestation.
     ///
     /// A certificate that counted such a signature would reach its quorum here
     /// and be refused in every block.
@@ -4512,12 +4525,15 @@ impl Blockchain {
         &self,
         att: &crate::consensus::ldf::aggregate::LdfAttestation,
     ) -> Option<crate::consensus::ldf::lanes::LaneError> {
-        let settlement = &self.state.settlement;
-        if att.lane != crate::consensus::ldf::sig::Lane::B {
+        use crate::consensus::ldf::sig::{Lane, LaneRole};
+        if att.lane != Lane::B {
             return None;
         }
-        settlement.ldf.committee.get(&att.member)?;
-        let leaf = budlum_budl::lms::signature_leaf(&att.signature).ok()?;
+        let settlement = &self.state.settlement;
+        let leaf =
+            settlement
+                .ldf
+                .lane_b_leaf(&att.member, att.checkpoint_height, LaneRole::Finality)?;
         settlement.work_lane.check_leaf(&att.member, leaf).err()
     }
 
@@ -4568,21 +4584,22 @@ impl Blockchain {
         {
             self.ldf_rounds.remove(&height);
         }
+        // The lanes as they sign at the checkpoint, the rule the certificate
+        // is judged by. With the primary keys alone nobody could attest past
+        // the end of its era or with its standby.
         let ldf = &self.state.settlement.ldf;
+        let (lane_a, committee) = ldf.live_sets(height);
         let round = self
             .ldf_rounds
             .entry(height)
             .or_insert_with(|| crate::consensus::ldf::aggregate::LdfRound::new(subject));
         round
-            .add(&att, &ldf.lane_a, &ldf.committee)
+            .add(&att, &lane_a, &committee)
             .map_err(|e| format!("LDF attestation refused: {e:?}"))?;
         let params = crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id);
-        let Some(cert) = round.certificate_leaked(
-            &ldf.lane_a,
-            &ldf.committee,
-            ldf.leak_view(self.chain_id),
-            &params,
-        ) else {
+        let Some(cert) =
+            round.certificate_leaked(&lane_a, &committee, ldf.leak_view(self.chain_id), &params)
+        else {
             return Ok(None);
         };
         self.import_ldf_certificate(cert.clone())?;
@@ -4627,12 +4644,13 @@ impl Blockchain {
         }
         let slot = list.partition_point(|held| held.member < att.member);
         let message = cert.subject.message(att.lane);
-        let signed = set.get(&att.member).is_some_and(|member| {
-            member
-                .key
-                .verify(att.checkpoint_height, &message, &att.signature)
-                .is_ok()
-        });
+        let signed = set
+            .get(&att.member)
+            .and_then(|member| member.live_key(att.checkpoint_height, &ldf.dead_lane_schemes))
+            .is_some_and(|key| {
+                key.verify(att.checkpoint_height, &message, &att.signature)
+                    .is_ok()
+            });
         if signed {
             list.insert(
                 slot,
@@ -4808,22 +4826,26 @@ impl Blockchain {
     }
 
     /// The handover plan of this node's lane A key and the plan's epoch
-    /// length in slots, when one is due and no next-era key is registered.
+    /// length in slots, when one is due and no later era is registered.
     fn lane_a_era_plan(
         &self,
         height: u64,
     ) -> Option<(crate::consensus::ldf::lane_era::EraPlan, u64, u64)> {
         let member = self.consensus.lane_a_member()?;
-        let ldf = &self.state.settlement.ldf;
-        if ldf.lane_a_next.contains_key(&member) {
-            return None;
-        }
         // The validator's own row: the lane set may still name the key of the
-        // era before.
-        let row = self.state.validators.get(&Address(member))?;
-        let map = crate::consensus::ldf::sig::LaneKey::from_bytes(&row.lane_key)
-            .ok()?
-            .leaf_map()?;
+        // era before. A registered next key that has begun is the current one;
+        // the next handover puts it there.
+        let key = match self.state.settlement.ldf.lane_a_next.get(&member) {
+            Some(next) => next
+                .chain_epoch(height)
+                .is_some_and(|slot| slot >= next.era_start())
+                .then(|| next.clone())?,
+            None => {
+                let row = self.state.validators.get(&Address(member))?;
+                crate::consensus::ldf::sig::LaneKey::from_bytes(&row.lane_key).ok()?
+            }
+        };
+        let map = key.leaf_map()?;
         let now = map.chain_epoch(height).ok()?;
         let epoch_blocks =
             crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id).epoch_blocks();
@@ -4873,7 +4895,9 @@ impl Blockchain {
         }) {
             return false;
         }
-        let Some(next_key) = self.consensus.lane_a_handover_key(self.chain_id, &plan) else {
+        let Some((next_key, next_standby)) =
+            self.consensus.lane_a_handover_keys(self.chain_id, &plan)
+        else {
             return false;
         };
         let era_start = next_key.era_start();
@@ -4885,7 +4909,7 @@ impl Blockchain {
             sender,
             LaneTx::HandoverLaneA {
                 next_key,
-                next_standby: None,
+                next_standby,
             },
             0,
             0,
@@ -4909,28 +4933,85 @@ impl Blockchain {
         }
     }
 
-    /// This node's lane B signature over `message` at `height`, with a leaf
-    /// above every one the chain has taken from its key.
+    /// This node's lane B signature over `message` at `height`, under the key
+    /// that signs for `seat` there: the one of the era, or the standby once
+    /// the primary's scheme is disabled.
     ///
     /// The leaf counter lives in the key file. A file restored from a backup
-    /// starts behind the chain: each of its signatures opened a leaf a second
-    /// time, and no block took any of them.
+    /// starts behind the chain, and the signer passes over the leaves another
+    /// copy of the key may have spent.
     fn lane_b_sign(
         &self,
+        seat: &crate::consensus::ldf::lanes::LaneMember,
         role: crate::consensus::ldf::sig::LaneRole,
         height: u64,
         message: &[u8],
-    ) -> Result<([u8; 32], Vec<u8>), String> {
-        let spent = self
-            .consensus
-            .lane_b_member()
-            .and_then(|member| self.state.settlement.work_lane.spent_leaf(&member));
-        if let Some((key, leaf)) = spent {
-            self.consensus.resume_lane_b(key, leaf);
-        }
-        let lane = crate::consensus::ldf::sig::Lane::B;
+    ) -> Result<Vec<u8>, String> {
+        let settlement = &self.state.settlement;
+        let key = seat
+            .live_key(height, &settlement.ldf.dead_lane_schemes)
+            .ok_or("the member has no live lane B key: its era ended, or its scheme is disabled")?;
         self.consensus
-            .lane_sign(lane, role, self.chain_id, height, message)
+            .sync_lane_b(key, settlement.work_lane.spent_leaf(&seat.id))?;
+        let lane = crate::consensus::ldf::sig::Lane::B;
+        let (_, signature) =
+            self.consensus
+                .lane_sign(lane, role, self.chain_id, height, message)?;
+        self.prepare_lane_b_era(seat, height);
+        Ok(signature)
+    }
+
+    /// Have the signer of this member's next era ready before its first slot,
+    /// and tell the operator when no next era is registered. The handover is
+    /// signed by the member's account wallet, which this node does not hold.
+    fn prepare_lane_b_era(&self, seat: &crate::consensus::ldf::lanes::LaneMember, height: u64) {
+        use crate::consensus::ldf::lane_era::{LATE_ROOM_SLOTS, NOTICE_DIVISOR};
+        let eras = &self.state.settlement.work_lane.next_keys;
+        let Some(next) = eras.get(&seat.id).and_then(|eras| eras.first()) else {
+            let key = seat.next.as_ref().unwrap_or(&seat.key);
+            let left = key.era_end().saturating_sub(height);
+            let span = key.era_end().saturating_sub(key.era_start());
+            let epoch_blocks = crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id)
+                .epoch_blocks()
+                .max(1);
+            if left <= span / NOTICE_DIVISOR && height.is_multiple_of(epoch_blocks) {
+                warn!(
+                    height,
+                    "the work-lane key signs for {left} more slots and no next era is registered: \
+                     run `bud work handover` with the member's wallet"
+                );
+            }
+            return;
+        };
+        if next.key.era_start() > height.saturating_add(LATE_ROOM_SLOTS) {
+            return;
+        }
+        if let Err(e) = self.consensus.prepare_lane_b(&next.key) {
+            tracing::debug!(height, "the next work-lane era is not ready: {e}");
+        }
+    }
+
+    /// Attest every open checkpoint this node has not attested yet, before it
+    /// signs for a later slot. The signer never goes back to an earlier slot,
+    /// so a lock over the block after a checkpoint would cost the member its
+    /// attestation of it.
+    fn attest_open_checkpoints(&mut self) {
+        use crate::consensus::ldf::sig::Lane;
+        let tip = self.chain.last().map_or(0, |block| block.index);
+        let open = self.state.settlement.ldf.final_height.saturating_add(1)..=tip;
+        if open.is_empty() {
+            return;
+        }
+        let owed: Vec<u64> = self
+            .ldf_subjects
+            .range(open)
+            .map(|(height, _)| *height)
+            .filter(|height| !self.ldf_signed.contains_key(&(*height, Lane::B)))
+            .collect();
+        for height in owed {
+            // It stays in `ldf_signed` for the beat that publishes it.
+            let _ = self.produce_lane_b_attestation(height);
+        }
     }
 
     /// This node's lane attestation of the subject of `height` in `lane`:
@@ -4972,11 +5053,13 @@ impl Blockchain {
                 height,
                 &message,
             ),
-            crate::consensus::ldf::sig::Lane::B => self.lane_b_sign(
-                crate::consensus::ldf::sig::LaneRole::Finality,
-                height,
-                &message,
-            ),
+            crate::consensus::ldf::sig::Lane::B => {
+                let member = self.consensus.lane_b_member()?;
+                let seat = self.state.settlement.ldf.committee.get(&member)?;
+                let role = crate::consensus::ldf::sig::LaneRole::Finality;
+                self.lane_b_sign(seat, role, height, &message)
+                    .map(|signature| (member, signature))
+            }
         };
         let (member, signature) = match signed {
             Ok(signed) => signed,
@@ -5126,9 +5209,10 @@ impl Blockchain {
         &mut self,
         att: &crate::consensus::ldf::aggregate::LdfAttestation,
     ) -> Result<bool, String> {
+        use crate::consensus::ldf::deep_lock::DeepLock;
         use crate::consensus::ldf::sig::Lane;
-        let Some((height, message, committee)) = self.state.settlement.ldf.deep_lock_bridge()
-        else {
+        let ldf = &self.state.settlement.ldf;
+        let Some((height, message, committee)) = ldf.deep_lock_bridge() else {
             return Ok(false);
         };
         let digest = crate::core::hash::hash_fields_bytes(&[&message]);
@@ -5145,10 +5229,15 @@ impl Blockchain {
         {
             return Ok(true);
         }
-        member
-            .key
-            .verify(height, &message, &att.signature)
-            .map_err(|_| "deep lock bridge signature does not verify".to_string())?;
+        DeepLock::verify_bridge_signature(
+            self.chain_id,
+            height,
+            member,
+            &message,
+            &att.signature,
+            &ldf.dead_lane_schemes,
+        )
+        .map_err(|_| "deep lock bridge signature does not verify".to_string())?;
         // One deep lock waits at a time: a node that submits none itself has
         // no other place to let go of the earlier ones.
         self.deep_lock_bridges
@@ -5161,8 +5250,10 @@ impl Blockchain {
     }
 
     /// This node's bridge signature for the pending deep lock, when its work
-    /// lane key sat on the previous deep lock's committee. The signature is
-    /// taken into this node's own bridge set as well.
+    /// lane key sat on the previous deep lock's committee. It is made at the
+    /// slot of the tip, once that is no checkpoint
+    /// ([`DeepLock::is_bridge_slot`](crate::consensus::ldf::deep_lock::DeepLock::is_bridge_slot)),
+    /// and taken into this node's own bridge set as well.
     ///
     /// Asked again, it gives the same signature: block production asks first
     /// and has nobody to send it to, and the mesh can lose it. A second
@@ -5170,10 +5261,11 @@ impl Blockchain {
     pub fn produce_deep_lock_bridge(
         &mut self,
     ) -> Option<crate::consensus::ldf::aggregate::LdfAttestation> {
-        use crate::consensus::ldf::sig::Lane;
+        use crate::consensus::ldf::deep_lock::DeepLock;
+        use crate::consensus::ldf::sig::{Lane, LaneRole};
         let member = self.consensus.lane_b_member()?;
         let (height, message, committee) = self.state.settlement.ldf.deep_lock_bridge()?;
-        committee.get(&member)?;
+        let seat = committee.get(&member)?.clone();
         let digest = crate::core::hash::hash_fields_bytes(&[&message]);
         let own = self
             .deep_lock_bridges
@@ -5188,12 +5280,14 @@ impl Blockchain {
                 signature: signature.clone(),
             });
         }
-        let (member, signature) = self
-            .lane_b_sign(
-                crate::consensus::ldf::sig::LaneRole::Finality,
-                height,
-                &message,
-            )
+        let slot = self.chain.last()?.index;
+        if !DeepLock::is_bridge_slot(self.chain_id, height, slot) {
+            return None;
+        }
+        self.attest_open_checkpoints();
+        let signature = self
+            .lane_b_sign(&seat, LaneRole::Finality, slot, &message)
+            .inspect_err(|e| tracing::debug!(height, "no deep lock bridge from this node: {e}"))
             .ok()?;
         let att = crate::consensus::ldf::aggregate::LdfAttestation {
             lane: Lane::B,
@@ -5790,10 +5884,16 @@ impl Blockchain {
             || held
                 .iter()
                 .any(|known| known.first.leader == evidence.first.leader)
-            || evidence
-                .verify(&self.state.settlement.ldf.committee)
-                .is_err()
         {
+            return;
+        }
+        let evidence = crate::consensus::ldf::lane_tx::LaneEvidence::LockEquivocation(evidence);
+        let proven = evidence.verify(&self.state).is_ok();
+        let crate::consensus::ldf::lane_tx::LaneEvidence::LockEquivocation(evidence) = evidence
+        else {
+            return;
+        };
+        if !proven {
             return;
         }
         warn!(
@@ -5847,7 +5947,9 @@ impl Blockchain {
                 return None;
             }
         }
+        self.attest_open_checkpoints();
         let ldf = &self.state.settlement.ldf;
+        let seat = ldf.committee.get(&member)?;
         let head = self
             .state
             .settlement
@@ -5859,27 +5961,20 @@ impl Blockchain {
             warn!(
                 height,
                 "work-lane HCLE chain cannot open its head, so this member leads no lock: \
-                 exit and join again with a new key file"
+                 run `bud work refresh-hcle` with the member's wallet and this node's key file"
             );
             return None;
         };
         let mut lock =
             ldf.unsigned_lock(self.chain_id, height, proposal_commit, rank, member, reveal);
-        let (signer, signature) = match self.lane_b_sign(
-            crate::consensus::ldf::sig::LaneRole::Block,
-            height,
-            &lock.message(),
-        ) {
-            Ok(signed) => signed,
+        let role = crate::consensus::ldf::sig::LaneRole::Block;
+        lock.signature = match self.lane_b_sign(seat, role, height, &lock.message()) {
+            Ok(signature) => signature,
             Err(e) => {
                 tracing::debug!(height, "no block lock from this node: {e}");
                 return None;
             }
         };
-        if signer != member {
-            return None;
-        }
-        lock.signature = signature;
         self.block_locks_signed.insert(height, proposal_commit);
         let floor = height.saturating_sub(Self::LOCK_POOL_WINDOW);
         self.block_locks_signed = self.block_locks_signed.split_off(&floor);
@@ -5954,7 +6049,8 @@ impl Blockchain {
         // certificate, so the certificate is cut to what that leaves open.
         let mut work_lane = self.state.settlement.work_lane.clone();
         if let Some(lock) = parent_lock {
-            if let Ok(leaf) = budlum_budl::lms::signature_leaf(&lock.signature) {
+            let role = crate::consensus::ldf::sig::LaneRole::Block;
+            if let Some(leaf) = ldf.lane_b_leaf(&lock.leader, lock.height, role) {
                 let _ = work_lane.accept_leaf(&lock.leader, leaf);
             }
         }
@@ -6900,10 +6996,10 @@ impl Blockchain {
                     reasons.push("invalid_consensus_keys".to_string());
                 } else if self
                     .state
-                    .check_lane_a_key_free(&tx.from, &registration.lane_key)
+                    .check_lane_a_key(&tx.from, tx.chain_id, &registration.lane_key)
                     .is_err()
                 {
-                    reasons.push("lane_key_in_use".to_string());
+                    reasons.push("lane_key_refused".to_string());
                 }
             }
             crate::core::transaction::TransactionType::AiOperatorBond => {
@@ -8146,8 +8242,11 @@ impl Blockchain {
                 state,
                 block.index / epoch_blocks,
             );
-            crate::consensus::ldf::lane_tx::promote_lane_handovers(state, block.index);
-            state.settlement.work_lane.promote_handovers(block.index);
+            crate::consensus::ldf::lane_tx::promote_lane_handovers(
+                state,
+                block.index,
+                block.index / epoch_blocks,
+            );
         }
         // From a checkpoint on, a lane whose key scheme is disabled signs
         // with its members' standby keys.
@@ -13545,7 +13644,7 @@ mod tests {
         let pruned = block.without_witnesses();
         assert!(pruned.carries_pruned_lock() && pruned.witness_is_stripped());
         let kept = pruned.parent_lock.as_ref().and_then(|l| l.pruned).unwrap();
-        assert_eq!((kept.leaf, kept.hash), (5, lock.hash()));
+        assert_eq!(kept.hash, lock.hash());
         assert!(Blockchain::check_block_witness_section(&pruned, false).is_err());
         assert!(Blockchain::check_block_witness_section(&pruned, true).is_ok());
 

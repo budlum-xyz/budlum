@@ -336,6 +336,38 @@ impl LaneKey {
             .map_or(self.era_start(), |map| map.era_end())
     }
 
+    /// The leaf that signs `role` at the slot of `height`, counted along the
+    /// whole lane and not inside the key's tree: a slot has one leaf per
+    /// role. The eras of one LMS signer do not overlap, so the count rises
+    /// across its trees as it does inside one. `None` for a zero window.
+    #[must_use]
+    pub fn lane_leaf(&self, height: u64, role: LaneRole) -> Option<u64> {
+        let slot = self.chain_epoch(height)?;
+        Some(slot.saturating_mul(LANE_ROLES).saturating_add(role.index()))
+    }
+
+    /// The leaf of the key's own tree that stands for `lane_leaf` of the lane
+    /// count ([`Self::lane_leaf`]); `None` for a leaf before the key's era.
+    #[must_use]
+    pub fn tree_leaf(&self, lane_leaf: u64) -> Option<u64> {
+        lane_leaf.checked_sub(self.era_start().checked_mul(LANE_ROLES)?)
+    }
+
+    /// The digest of the key's tree, whatever era the key is registered for.
+    /// An LMS tree is the same tree under any era start; a BUDL tree is derived
+    /// for its era, so there the digest is the key's own.
+    #[must_use]
+    pub fn tree_digest(&self) -> [u8; 32] {
+        match self {
+            Self::Budl { .. } => self.digest(),
+            Self::Lms { public_key, .. } => Self::Lms {
+                public_key: public_key.clone(),
+                era_start: 0,
+            }
+            .digest(),
+        }
+    }
+
     /// Whether the key may still sign at slot `slot`.
     #[must_use]
     pub fn covers_slot(&self, slot: u64) -> bool {

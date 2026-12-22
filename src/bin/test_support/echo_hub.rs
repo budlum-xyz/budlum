@@ -67,6 +67,7 @@ impl EchoHub {
                         weight: 10,
                         key: signer.key(),
                         export_key: Vec::new(),
+                        next: None,
                         standby: None,
                     })
                     .unwrap();

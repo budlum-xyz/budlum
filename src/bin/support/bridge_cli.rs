@@ -19,8 +19,8 @@ use serde_json::{json, Value};
 
 use super::door_signer::{DoorSigner, OpenDoor};
 use super::{
-    fetch_domain, hex32, hex_bytes, local_asset_bytes, node_chain_id, parse_address, parse_rpc_u64,
-    print_rpc_read, rpc_call,
+    fetch_domain, hex32, hex_bytes, local_asset_bytes, node_chain_id, parse_address,
+    print_rpc_read, rpc_call, tip_height,
 };
 
 /// How many blocks of a quorum domain a transfer's event is placed ahead of
@@ -389,8 +389,7 @@ fn u32_field(value: &Value, field: &str) -> Result<u32, String> {
 
 /// The hub height `blocks` from now.
 fn expiry(rpc_url: &str, blocks: u64) -> Result<u64, String> {
-    let latest = rpc_call(rpc_url, "bud_blockNumber", json!([]))?;
-    parse_rpc_u64(&latest, "bud_blockNumber")?
+    tip_height(rpc_url)?
         .checked_add(blocks)
         .ok_or_else(|| "the expiry is out of range".into())
 }

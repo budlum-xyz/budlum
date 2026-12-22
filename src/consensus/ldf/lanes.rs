@@ -41,6 +41,13 @@ pub struct LaneMember {
     /// without one; the leaf commits it only when present.
     #[serde(default)]
     pub export_key: Vec<u8>,
+    /// The member's key of the next era, once it registered one, of the same
+    /// lane as `key`. An LMS era never overlaps the one before it and ends in
+    /// the middle of an epoch, and a set holds its seats at least to the end
+    /// of the epoch: from the slot `key`'s era ends at, the member signs with
+    /// this one ([`Self::live_key`]). The leaf commits it when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<LaneKey>,
     /// The member's standby key, from the other hash family than `key`
     /// (LMS behind a lane A BUDL-2 key, BUDL-2 behind a lane B LMS key). The
     /// lane signs with it from the checkpoint the primary's scheme is
@@ -53,10 +60,15 @@ impl LaneMember {
     fn leaf(&self) -> [u8; 32] {
         let weight = self.weight.to_le_bytes();
         let key = self.key.digest();
+        let next = self.next.as_ref().map(LaneKey::digest);
         let standby = self.standby.as_ref().map(LaneKey::digest);
         let mut fields: Vec<&[u8]> = vec![b"BDLM_LANE_MEMBER_V1", &self.id, &weight, &key];
         if !self.export_key.is_empty() {
             fields.push(&self.export_key);
+        }
+        if let Some(next) = &next {
+            fields.push(b"next");
+            fields.push(next);
         }
         if let Some(standby) = &standby {
             fields.push(b"standby");
@@ -67,9 +79,9 @@ impl LaneMember {
 
     /// The key the member signs with at chain height `height` when the
     /// schemes in `dead` are disabled: its primary if that scheme signs and
-    /// its era covers the slot of `height`, else its standby on the same
-    /// terms, else none. A member with no live key is not live: it carries
-    /// no weight and no signature of it counts.
+    /// its era covers the slot of `height`, else its next-era key and then
+    /// its standby on the same terms, else none. A member with no live key is
+    /// not live: it carries no weight and no signature of it counts.
     #[must_use]
     pub fn live_key(&self, height: u64, dead: &BTreeSet<u16>) -> Option<&LaneKey> {
         let live = |key: &LaneKey| {
@@ -78,10 +90,49 @@ impl LaneMember {
                     .chain_epoch(height)
                     .is_some_and(|slot| key.covers_slot(slot))
         };
-        if live(&self.key) {
-            return Some(&self.key);
+        self.keys().find(|key| live(key))
+    }
+
+    /// Every key of the member, in the order it signs with them: the
+    /// primary, the next era's and the standby.
+    pub fn keys(&self) -> impl Iterator<Item = &LaneKey> {
+        std::iter::once(&self.key)
+            .chain(self.next.as_ref())
+            .chain(self.standby.as_ref())
+    }
+
+    /// Verify a finality-role signature the member made over `message` at a
+    /// slot of `from_height` or later, under the key it signs with at that
+    /// slot, and return the height of the slot.
+    ///
+    /// # Errors
+    ///
+    /// [`super::sig::LaneSigError`] when no live key of the member gives such
+    /// a signature.
+    pub fn verify_from(
+        &self,
+        from_height: u64,
+        message: &[u8],
+        signature: &[u8],
+        dead: &BTreeSet<u16>,
+    ) -> Result<u64, super::sig::LaneSigError> {
+        use super::sig::{LaneRole, LaneSigError};
+        let mut refused = LaneSigError::WrongLeaf;
+        for key in self.keys() {
+            let Some(first) = key.chain_epoch(from_height) else {
+                continue;
+            };
+            match key.verify_in_slots(LaneRole::Finality, first, u64::MAX, message, signature) {
+                Ok((_, slot)) => {
+                    let height = slot.saturating_mul(key.window());
+                    if self.live_key(height, dead) == Some(key) {
+                        return Ok(height);
+                    }
+                }
+                Err(e) => refused = e,
+            }
         }
-        self.standby.as_ref().filter(|key| live(key))
+        Err(refused)
     }
 }
 
@@ -101,11 +152,13 @@ pub enum LaneError {
     /// A standby key of the member's own family: it would fall with the
     /// primary.
     StandbyFamily,
-    /// An LMS leaf that is not above the last accepted one.
+    /// A next-era key of the other lane.
+    NextFamily,
+    /// A lane B leaf that is not above the last accepted one.
     LeafReused {
         member: [u8; 32],
-        last: u32,
-        got: u32,
+        last: u64,
+        got: u64,
     },
     /// A lane A signature at a chain epoch the leaf map already holds for
     /// the member: a BUDL-2 leaf is spent once.
@@ -148,14 +201,23 @@ impl LaneSet {
     ///
     /// # Errors
     ///
-    /// [`LaneError::WrongLane`] for a key of the other lane and
-    /// [`LaneError::ZeroWeight`] for a member without weight.
+    /// [`LaneError::WrongLane`] for a key of the other lane,
+    /// [`LaneError::ZeroWeight`] for a member without weight,
+    /// [`LaneError::NextFamily`] for a next-era key of the other lane and
+    /// [`LaneError::StandbyFamily`] for a standby of the lane's own family.
     pub fn insert(&mut self, member: LaneMember) -> Result<(), LaneError> {
         if member.key.lane() != self.lane {
             return Err(LaneError::WrongLane);
         }
         if member.weight == 0 {
             return Err(LaneError::ZeroWeight);
+        }
+        if member
+            .next
+            .as_ref()
+            .is_some_and(|next| next.lane() != self.lane)
+        {
+            return Err(LaneError::NextFamily);
         }
         if member
             .standby
@@ -183,6 +245,7 @@ impl LaneSet {
                     *id,
                     LaneMember {
                         key,
+                        next: None,
                         standby: None,
                         ..member.clone()
                     },
@@ -195,12 +258,12 @@ impl LaneSet {
         }
     }
 
-    /// The scheme ids of every primary and standby key of the set.
+    /// The scheme ids of every key of the set.
     #[must_use]
     pub fn scheme_ids(&self) -> BTreeSet<u16> {
         self.members
             .values()
-            .flat_map(|m| std::iter::once(&m.key).chain(m.standby.as_ref()))
+            .flat_map(LaneMember::keys)
             .map(|key| key.scheme_id().0)
             .collect()
     }
@@ -295,22 +358,20 @@ impl LaneSet {
 ///
 /// [`LaneError::NotDisjoint`] with the shared account id.
 pub fn check_disjoint(a: &LaneSet, b: &LaneSet) -> Result<(), LaneError> {
-    let keys = |m: &LaneMember| {
-        std::iter::once(m.key.clone())
-            .chain(m.standby.clone())
-            .collect::<Vec<_>>()
-    };
-    let keys_a: Vec<LaneKey> = a.members.values().flat_map(keys).collect();
+    let keys_a: Vec<&LaneKey> = a.members.values().flat_map(LaneMember::keys).collect();
     for member in b.members.values() {
-        if a.members.contains_key(&member.id)
-            || keys(member)
-                .iter()
-                .any(|k| keys_a.iter().any(|held| held.same_signer(k)))
-        {
+        if a.members.contains_key(&member.id) || holds_a_signer_of(member, &keys_a) {
             return Err(LaneError::NotDisjoint(member.id));
         }
     }
     Ok(())
+}
+
+/// Whether one of `member`'s keys names a signer among `held`.
+fn holds_a_signer_of(member: &LaneMember, held: &[&LaneKey]) -> bool {
+    member
+        .keys()
+        .any(|key| held.iter().any(|other| other.same_signer(key)))
 }
 
 /// `lane_a` without any member the committee also seats, by account or by
@@ -318,16 +379,14 @@ pub fn check_disjoint(a: &LaneSet, b: &LaneSet) -> Result<(), LaneError> {
 /// in both would be counted by each.
 #[must_use]
 pub fn without_shared_members(mut lane_a: LaneSet, committee: &LaneSet) -> LaneSet {
-    while let Err(LaneError::NotDisjoint(id)) = check_disjoint(&lane_a, committee) {
-        let digest = committee.get(&id).map(|m| m.key.digest());
-        let before = lane_a.members.len();
-        lane_a
-            .members
-            .retain(|account, m| *account != id && Some(m.key.digest()) != digest);
-        if lane_a.members.len() == before {
-            break;
-        }
-    }
+    let seated: Vec<&LaneKey> = committee
+        .members
+        .values()
+        .flat_map(LaneMember::keys)
+        .collect();
+    lane_a.members.retain(|account, member| {
+        !committee.members.contains_key(account) && !holds_a_signer_of(member, &seated)
+    });
     lane_a
 }
 
@@ -360,15 +419,17 @@ pub struct WorkMember {
     pub key: LaneKey,
     /// The head of its SHA-256 HCLE chain; each lock it leads opens one link.
     pub hcle_commitment: [u8; 32],
-    /// The highest LMS leaf the chain accepted from it.
-    pub last_leaf: Option<u32>,
+    /// The highest leaf the chain accepted from it, counted along the whole
+    /// lane ([`LaneKey::lane_leaf`]): the count goes on when the key of one
+    /// era hands over to the next.
+    pub last_leaf: Option<u64>,
     /// The other leaves accepted within `LEAF_REORDER_WINDOW` below
     /// `last_leaf`, ascending. A lock and a checkpoint attestation of one
     /// member are signed at about the same time but land in blocks in
     /// either order, so a leaf a little below the highest is still taken
     /// once.
     #[serde(default)]
-    pub recent_leaves: Vec<u32>,
+    pub recent_leaves: Vec<u64>,
     /// Work credit earned by locks and attestations.
     pub work_credit: u128,
     /// The epoch it joined; 0 for a genesis member. A member that joins by
@@ -381,20 +442,38 @@ pub struct WorkMember {
     pub standby: Option<LaneKey>,
 }
 
-/// The next era of a work-lane member's keys (`LaneTx::HandoverLaneB`),
+/// One coming era of a work-lane member's keys (`LaneTx::HandoverLaneB`),
 /// waiting for its era to begin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkHandover {
-    /// The next LMS key; its era starts where the current one ends.
+    /// The LMS key; its era starts where the one before it ends.
     pub key: LaneKey,
-    /// The next standby key, if the handover names one; else the current
-    /// standby stays.
+    /// The standby key that comes with it, if the handover names one; else
+    /// the standby before it stays.
     pub standby: Option<LaneKey>,
 }
 
-/// How far below a member's highest accepted LMS leaf another leaf of it
+/// How many eras ahead a work-lane member can register its keys. A handover
+/// is signed by the member's account wallet, which its node does not hold, so
+/// a member registers a stretch of eras at once.
+pub const MAX_WORK_ERAS_AHEAD: usize = 8;
+
+/// A lane key a member signed with before, or announced and replaced. Its
+/// signatures stay slashable for as long as the bond behind them can be
+/// taken, so the chain keeps the key for that long.
+///
+/// exposed for: the finality state's `past_keys`, which snapshots carry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PastKey {
+    /// The key.
+    pub key: LaneKey,
+    /// The epoch from which no evidence under it is taken any more.
+    pub until_epoch: u64,
+}
+
+/// How far below a member's highest accepted lane B leaf another leaf of it
 /// is still taken (once).
-const LEAF_REORDER_WINDOW: u32 = 64;
+const LEAF_REORDER_WINDOW: u64 = 64;
 
 /// How many epochs after it joined a member can first be drawn into the
 /// committee.
@@ -407,9 +486,9 @@ const LEAF_REORDER_WINDOW: u32 = 64;
 const WORK_SEAT_DELAY_EPOCHS: u64 = crate::consensus::epoch_seed::SEED_LOOKBACK_EPOCHS + 2;
 
 /// Whether `leaf` may still be taken from a member whose highest accepted
-/// LMS leaf is `last` and whose other leaves of the reorder window are
+/// lane B leaf is `last` and whose other leaves of the reorder window are
 /// `recent`: once only, above the highest or a little below it.
-fn leaf_is_open(last: u32, recent: &[u32], leaf: u32) -> bool {
+fn leaf_is_open(last: u64, recent: &[u64], leaf: u64) -> bool {
     leaf > last
         || (leaf != last
             && last - leaf < LEAF_REORDER_WINDOW
@@ -417,7 +496,7 @@ fn leaf_is_open(last: u32, recent: &[u32], leaf: u32) -> bool {
 }
 
 /// Record an open `leaf` as spent.
-fn spend_leaf(last: &mut Option<u32>, recent: &mut Vec<u32>, leaf: u32) {
+fn spend_leaf(last: &mut Option<u64>, recent: &mut Vec<u64>, leaf: u64) {
     let highest = match *last {
         None => leaf,
         Some(highest) if leaf > highest => {
@@ -449,12 +528,13 @@ pub struct WorkExit {
     pub key: LaneKey,
     /// The epoch from which the bond can be withdrawn.
     pub release_epoch: u64,
-    /// The highest LMS leaf the chain accepted from it.
+    /// The highest leaf the chain accepted from it, as [`WorkMember`] counts
+    /// them.
     #[serde(default)]
-    pub last_leaf: Option<u32>,
+    pub last_leaf: Option<u64>,
     /// The other leaves of the reorder window, as [`WorkMember`] keeps them.
     #[serde(default)]
-    pub recent_leaves: Vec<u32>,
+    pub recent_leaves: Vec<u64>,
 }
 
 /// This type is exposed for readers of the `next_hcle` field(s) that carry it.
@@ -504,17 +584,18 @@ pub struct WorkLaneState {
     #[serde(default)]
     #[serde(with = "crate::core::map_keys")]
     pub next_hcle: BTreeMap<[u8; 32], PendingWorkHcle>,
-    /// Digests of the lane keys whose membership ended, by withdrawal or by
-    /// slashing. The leaf record went with the membership, so such a key
-    /// never signs for another one: its spent leaves would be open again.
+    /// Digests of the trees ([`LaneKey::tree_digest`]) of the lane keys whose
+    /// era or membership ended, by handover, withdrawal or slashing. Such a
+    /// tree never signs again, for this member or another one: its spent
+    /// leaves would be open again.
     #[serde(default)]
     pub retired_keys: BTreeSet<[u8; 32]>,
-    /// The next-era keys by member ([`WorkHandover`]); a member takes them
-    /// at the first epoch boundary at or past their era start
-    /// ([`Self::promote_handovers`]).
+    /// The keys of the coming eras by member ([`WorkHandover`]), in era order,
+    /// at most [`MAX_WORK_ERAS_AHEAD`]; a member takes them at the first epoch
+    /// boundary at or past their era start ([`Self::promote_handovers`]).
     #[serde(default)]
     #[serde(with = "crate::core::map_keys")]
-    pub next_keys: BTreeMap<[u8; 32], WorkHandover>,
+    pub next_keys: BTreeMap<[u8; 32], Vec<WorkHandover>>,
 }
 
 /// This constant is exposed for the tests in `src/consensus/ldf/lane_tx.rs`, `src/consensus/ldf/mod.rs` and 1 more.
@@ -580,15 +661,16 @@ impl WorkLaneState {
         Ok(())
     }
 
-    /// Whether the chain would take LMS leaf `leaf` from `member`, a member
-    /// or one on its way out: once only, and either above the highest leaf
-    /// taken so far or within `LEAF_REORDER_WINDOW` below it.
+    /// Whether the chain would take the lane B leaf `leaf`
+    /// ([`LaneKey::lane_leaf`]) from `member`, a member or one on its way out:
+    /// once only, and either above the highest leaf taken so far or within
+    /// `LEAF_REORDER_WINDOW` below it.
     ///
     /// # Errors
     ///
     /// [`LaneError::Unknown`] or [`LaneError::LeafReused`] for a leaf taken
     /// before or too far below the highest.
-    pub fn check_leaf(&self, member: &[u8; 32], leaf: u32) -> Result<(), LaneError> {
+    pub fn check_leaf(&self, member: &[u8; 32], leaf: u64) -> Result<(), LaneError> {
         let (last, recent) = match (self.members.get(member), self.exits.get(member)) {
             (Some(m), _) => (m.last_leaf, &m.recent_leaves),
             (None, Some(e)) => (e.last_leaf, &e.recent_leaves),
@@ -604,13 +686,13 @@ impl WorkLaneState {
         }
     }
 
-    /// Accept LMS leaf `leaf` from `member` ([`Self::check_leaf`]) and record
-    /// it as spent.
+    /// Accept the lane B leaf `leaf` from `member` ([`Self::check_leaf`]) and
+    /// record it as spent.
     ///
     /// # Errors
     ///
     /// The errors of [`Self::check_leaf`].
-    pub fn accept_leaf(&mut self, member: &[u8; 32], leaf: u32) -> Result<(), LaneError> {
+    pub fn accept_leaf(&mut self, member: &[u8; 32], leaf: u64) -> Result<(), LaneError> {
         self.check_leaf(member, leaf)?;
         if let Some(m) = self.members.get_mut(member) {
             spend_leaf(&mut m.last_leaf, &mut m.recent_leaves, leaf);
@@ -620,14 +702,14 @@ impl WorkLaneState {
         Ok(())
     }
 
-    /// The key of `member`, a member or one on its way out, and the highest
-    /// LMS leaf the chain took from it: what a restored signer of that key
-    /// resumes above. `None` before its first leaf.
+    /// The highest lane B leaf the chain took from `member`, a member or one
+    /// on its way out: what a restored signer of any of its keys resumes
+    /// above. `None` before its first leaf.
     #[must_use]
-    pub fn spent_leaf(&self, member: &[u8; 32]) -> Option<(&LaneKey, u32)> {
+    pub fn spent_leaf(&self, member: &[u8; 32]) -> Option<u64> {
         match (self.members.get(member), self.exits.get(member)) {
-            (Some(m), _) => m.last_leaf.map(|leaf| (&m.key, leaf)),
-            (None, Some(e)) => e.last_leaf.map(|leaf| (&e.key, leaf)),
+            (Some(m), _) => m.last_leaf,
+            (None, Some(e)) => e.last_leaf,
             (None, None) => None,
         }
     }
@@ -683,9 +765,7 @@ impl WorkLaneState {
             return false;
         };
         self.next_hcle.remove(member);
-        if let Some(next) = self.next_keys.remove(member) {
-            self.retired_keys.insert(next.key.digest());
-        }
+        self.retire_coming_eras(member);
         self.exits.insert(
             *member,
             WorkExit {
@@ -699,18 +779,23 @@ impl WorkLaneState {
         true
     }
 
+    /// Drop the keys of `member`'s coming eras and retire their trees.
+    fn retire_coming_eras(&mut self, member: &[u8; 32]) {
+        for era in self.next_keys.remove(member).unwrap_or_default() {
+            self.retired_keys.insert(era.key.tree_digest());
+        }
+    }
+
     /// End the membership of `member`, seated or on its way out, and retire
     /// its key. Returns the bond it held.
     pub fn end_membership(&mut self, member: &[u8; 32]) -> Option<u128> {
         self.next_hcle.remove(member);
-        if let Some(next) = self.next_keys.remove(member) {
-            self.retired_keys.insert(next.key.digest());
-        }
+        self.retire_coming_eras(member);
         let (bond, key) = match self.members.remove(member) {
             Some(m) => (m.bond, m.key),
             None => self.exits.remove(member).map(|e| (e.bond, e.key))?,
         };
-        self.retired_keys.insert(key.digest());
+        self.retired_keys.insert(key.tree_digest());
         Some(bond)
     }
 
@@ -722,60 +807,62 @@ impl WorkLaneState {
         })
     }
 
-    /// Install every next-era key whose era has begun at `height` as its
-    /// member's key (and its standby, when the handover names one). The
-    /// member's leaf record starts over with the new tree, and the old key
-    /// is retired: it never signs for the lane again. Runs at each epoch
-    /// boundary inside the block transition.
-    pub fn promote_handovers(&mut self, height: u64) {
-        let due: Vec<[u8; 32]> = self
-            .next_keys
-            .iter()
-            .filter(|(_, next)| Self::handover_due(next, height))
-            .map(|(id, _)| *id)
-            .collect();
-        for id in due {
-            let Some(next) = self.next_keys.remove(&id) else {
-                continue;
-            };
-            let Some(m) = self.members.get_mut(&id) else {
-                continue;
-            };
-            self.retired_keys.insert(m.key.digest());
-            m.key = next.key;
-            if let Some(standby) = next.standby {
-                m.standby = Some(standby);
+    /// Install every coming era that has begun at `height` as its member's
+    /// key (and its standby, when the handover names one), and retire the
+    /// tree before it: it never signs for the lane again. The leaf record
+    /// goes on, because it counts leaves along the lane and not inside a
+    /// tree. Returns the replaced keys, whose signatures stay slashable. Runs
+    /// at each epoch boundary inside the block transition.
+    pub fn promote_handovers(&mut self, height: u64) -> Vec<([u8; 32], LaneKey)> {
+        let mut replaced = Vec::new();
+        let members = &mut self.members;
+        let retired = &mut self.retired_keys;
+        self.next_keys.retain(|id, eras| {
+            let due = eras
+                .iter()
+                .take_while(|era| Self::handover_due(era, height))
+                .count();
+            for era in eras.drain(..due) {
+                let Some(m) = members.get_mut(id) else {
+                    continue;
+                };
+                let old = std::mem::replace(&mut m.key, era.key);
+                retired.insert(old.tree_digest());
+                replaced.push((*id, old));
+                if let Some(standby) = era.standby {
+                    replaced.extend(m.standby.replace(standby).map(|old| (*id, old)));
+                }
             }
-            m.last_leaf = None;
-            m.recent_leaves.clear();
-        }
+            !eras.is_empty()
+        });
+        replaced
     }
 
     /// [`Self::seatable_set`] for the committee whose first checkpoint is
-    /// at height `first_signed`: a member's next-era keys replace its current
-    /// ones once their era covers that checkpoint, as lane A's do.
+    /// at height `first_signed`: a member's keys of the coming eras replace
+    /// its current ones once their era covers that checkpoint, as lane A's do,
+    /// and the era after them is the member's next.
     #[must_use]
     pub fn seatable_set_at(&self, epoch: u64, first_signed: u64) -> LaneSet {
         let mut set = self.seatable_set(epoch);
         for (id, member) in &mut set.members {
-            if let Some(next) = self
-                .next_keys
-                .get(id)
-                .filter(|next| Self::handover_due(next, first_signed))
-            {
-                member.key = next.key.clone();
-                if let Some(standby) = &next.standby {
+            let mut eras = self.next_keys.get(id).into_iter().flatten().peekable();
+            while let Some(era) = eras.next_if(|era| Self::handover_due(era, first_signed)) {
+                member.key = era.key.clone();
+                if let Some(standby) = &era.standby {
                     member.standby = Some(standby.clone());
                 }
             }
+            member.next = eras.next().map(|era| era.key.clone());
         }
         set
     }
 
-    /// Whether `key` signed for a membership that has ended.
+    /// Whether the tree of `key` signed for an era or a membership that has
+    /// ended.
     #[must_use]
     pub fn key_is_retired(&self, key: &LaneKey) -> bool {
-        self.retired_keys.contains(&key.digest())
+        self.retired_keys.contains(&key.tree_digest())
     }
 
     /// Advance `member`'s HCLE commitment to `reveal` after a lock it led.
@@ -821,6 +908,11 @@ impl WorkLaneState {
                         weight: m.bond,
                         key: m.key.clone(),
                         export_key: Vec::new(),
+                        next: self
+                            .next_keys
+                            .get(id)
+                            .and_then(|eras| eras.first())
+                            .map(|era| era.key.clone()),
                         standby: m.standby.clone(),
                     },
                 );
@@ -863,16 +955,16 @@ impl WorkLaneState {
     /// The `work_lane_v1` leaf.
     #[must_use]
     pub fn root(&self) -> [u8; 32] {
-        let highest = |last: Option<u32>| {
-            last.map_or([0xFF; 5], |l| {
-                let mut b = [0u8; 5];
+        let highest = |last: Option<u64>| {
+            last.map_or([0xFF; 9], |l| {
+                let mut b = [0u8; 9];
                 for (slot, byte) in b.iter_mut().skip(1).zip(l.to_le_bytes()) {
                     *slot = byte;
                 }
                 b
             })
         };
-        let recent = |leaves: &[u32]| {
+        let recent = |leaves: &[u64]| {
             leaves
                 .iter()
                 .flat_map(|l| l.to_le_bytes())
@@ -902,11 +994,18 @@ impl WorkLaneState {
             }
             tree.insert(id.to_vec(), hash_fields_bytes(&fields));
         }
-        for (id, next) in &self.next_keys {
+        for (id, eras) in &self.next_keys {
             let mut key = b"next/".to_vec();
             key.extend_from_slice(id);
-            let standby = next.standby.as_ref().map_or([0u8; 32], LaneKey::digest);
-            tree.insert(key, hash_fields_bytes(&[&next.key.digest(), &standby]));
+            let digests: Vec<[u8; 32]> = eras
+                .iter()
+                .flat_map(|era| {
+                    let standby = era.standby.as_ref().map_or([0u8; 32], LaneKey::digest);
+                    [era.key.digest(), standby]
+                })
+                .collect();
+            let fields: Vec<&[u8]> = digests.iter().map(|d| d.as_slice()).collect();
+            tree.insert(key, hash_fields_bytes(&fields));
         }
         for (id, e) in &self.exits {
             let mut key = b"exit/".to_vec();
@@ -1028,6 +1127,7 @@ pub fn committee_set(lane_b: &LaneSet, seats: &[CommitteeSeat]) -> LaneSet {
                     weight: count,
                     key: m.key.clone(),
                     export_key: Vec::new(),
+                    next: m.next.clone(),
                     standby: m.standby.clone(),
                 },
             );
@@ -1171,6 +1271,21 @@ impl WorkHcleChain {
     /// this chain and not its seed.
     #[must_use]
     pub fn reveal_for(&self, head: &[u8; 32]) -> Option<[u8; 32]> {
+        self.locate(head)?.1
+    }
+
+    /// How many locks this chain still opens from `head`: 0 when `head` is
+    /// its seed, `None` when `head` is no link of it.
+    #[must_use]
+    pub fn links_left(&self, head: &[u8; 32]) -> Option<usize> {
+        Some(self.locate(head)?.0)
+    }
+
+    /// The links below `head`, and the first of them.
+    fn locate(&self, head: &[u8; 32]) -> Option<(usize, Option<[u8; 32]>)> {
+        if self.kept.first() == Some(head) {
+            return Some((0, None));
+        }
         let mut cursor = self.cursor.lock().ok()?;
         if cursor.absent == Some(*head) {
             return None;
@@ -1190,7 +1305,11 @@ impl WorkHcleChain {
                 cursor.stretch = stretch;
             }
             if let Some(below) = cursor.links.iter().skip(1).position(|x| x == head) {
-                return cursor.links.get(below).copied();
+                let left = stretch
+                    .saturating_mul(WORK_HCLE_STRIDE)
+                    .saturating_add(below)
+                    .saturating_add(1);
+                return Some((left, cursor.links.get(below).copied()));
             }
         }
         cursor.absent = Some(*head);
@@ -1210,6 +1329,7 @@ mod tests {
                 .unwrap()
                 .key(),
             export_key: Vec::new(),
+            next: None,
             standby: None,
         }
     }
@@ -1474,6 +1594,7 @@ mod tests {
                 weight: 10,
                 key: budl_key(i),
                 export_key: Vec::new(),
+                next: None,
                 standby: None,
             })
             .unwrap();
@@ -1485,6 +1606,7 @@ mod tests {
                 weight: 10,
                 key: lms_key(i),
                 export_key: Vec::new(),
+                next: None,
                 standby: None,
             })
             .unwrap();
@@ -1507,6 +1629,7 @@ mod tests {
                 weight: 10,
                 key: budl_key(i),
                 export_key: Vec::new(),
+                next: None,
                 standby: None,
             })
             .unwrap();
@@ -1521,6 +1644,7 @@ mod tests {
                 weight: 1,
                 key: lms_key(9),
                 export_key: Vec::new(),
+                next: None,
                 standby: None,
             }),
             Err(LaneError::WrongLane)
@@ -1535,6 +1659,7 @@ mod tests {
             weight: 10,
             key: budl_key(1),
             export_key: Vec::new(),
+            next: None,
             standby: None,
         })
         .unwrap();
@@ -1590,6 +1715,149 @@ mod tests {
 
     /// The V2 state snapshot is JSON, and JSON keys must be strings: a
     /// byte-keyed map with one entry failed the whole snapshot write.
+    /// An H5 test key of the era from slot `era_start`: sixteen slots.
+    fn lms_era_key(i: u8, era_start: u64) -> LaneKey {
+        use budlum_budl::lms::LmsHeight;
+        let era = u8::try_from(era_start / 16).unwrap();
+        crate::consensus::ldf::sig::LaneSigner::lms_in_era(
+            LmsHeight::H5,
+            [i.wrapping_mul(16).wrapping_add(era); 32],
+            [i.wrapping_mul(16).wrapping_add(era); 16],
+            era_start,
+            None,
+        )
+        .key()
+    }
+
+    /// The set of an epoch holds until the next one takes over, and an LMS
+    /// era ends inside it: the member signs with its next key from there on.
+    #[test]
+    fn a_member_signs_with_its_next_key_once_its_era_is_over() {
+        let none = BTreeSet::new();
+        let (first, second) = (lms_era_key(1, 0), lms_era_key(1, 16));
+        let mut member = LaneMember {
+            id: [1; 32],
+            weight: 10,
+            key: first.clone(),
+            export_key: Vec::new(),
+            next: None,
+            standby: None,
+        };
+        let mut set = LaneSet::new(Lane::B);
+        set.insert(member.clone()).unwrap();
+        let alone = set.root();
+        assert_eq!(member.live_key(15, &none), Some(&first));
+        assert_eq!(member.live_key(16, &none), None);
+
+        member.next = Some(second.clone());
+        set.insert(member.clone()).unwrap();
+        // The committed root names the key: a client that reads the set knows
+        // who signs after the era.
+        assert_ne!(set.root(), alone);
+        assert_eq!(member.live_key(15, &none), Some(&first));
+        assert_eq!(member.live_key(16, &none), Some(&second));
+        assert_eq!(set.live_view(16, &none).total_weight(), 10);
+        assert_eq!(member.live_key(32, &none), None);
+
+        // A next key of the other lane is no key of this one.
+        member.next = Some(budl_key(3));
+        assert_eq!(set.insert(member), Err(LaneError::NextFamily));
+    }
+
+    /// Two members of two lanes with one standby are one signer in both.
+    #[test]
+    fn a_shared_standby_or_next_key_seats_a_member_once() {
+        let committee_member = |next: Option<LaneKey>, standby: Option<LaneKey>| {
+            let mut set = LaneSet::new(Lane::B);
+            set.insert(LaneMember {
+                id: [9; 32],
+                weight: 1,
+                key: lms_era_key(9, 0),
+                export_key: Vec::new(),
+                next,
+                standby,
+            })
+            .unwrap();
+            set
+        };
+        let mut lane_a = LaneSet::new(Lane::A);
+        lane_a
+            .insert(LaneMember {
+                standby: Some(lms_era_key(2, 16)),
+                ..budl_member(1, 10)
+            })
+            .unwrap();
+        let apart = committee_member(None, None);
+        assert_eq!(without_shared_members(lane_a.clone(), &apart), lane_a);
+        for shared in [
+            committee_member(Some(lms_era_key(2, 16)), None),
+            committee_member(None, Some(budl_member(1, 10).key)),
+        ] {
+            assert!(check_disjoint(&lane_a, &shared).is_err());
+            assert!(without_shared_members(lane_a.clone(), &shared).is_empty());
+        }
+    }
+
+    /// The member's keys move along its registered eras at the epoch
+    /// boundaries. The leaf record goes on: it counts along the lane, so a
+    /// block that arrives late cannot bring a spent leaf of the old tree in.
+    #[test]
+    fn a_member_moves_along_its_registered_eras() {
+        let lane_a = LaneSet::new(Lane::A);
+        let id = [1; 32];
+        let keys: Vec<LaneKey> = [0, 16, 32].map(|start| lms_era_key(1, start)).into();
+        let standby = budl_key(7);
+        let mut work = WorkLaneState::default();
+        work.register(id, MIN_WORK_BOND, keys[0].clone(), [7; 32], 0, &lane_a)
+            .unwrap();
+        work.next_keys.insert(
+            id,
+            vec![
+                WorkHandover {
+                    key: keys[1].clone(),
+                    standby: Some(standby.clone()),
+                },
+                WorkHandover {
+                    key: keys[2].clone(),
+                    standby: None,
+                },
+            ],
+        );
+        work.accept_leaf(&id, 31).unwrap();
+
+        // The committee whose first checkpoint is still in the first era
+        // knows the key after it, one in the second era the third key.
+        let seat =
+            |work: &WorkLaneState, height| work.seatable_set_at(9, height).members[&id].clone();
+        let early = seat(&work, 10);
+        assert_eq!(
+            (&early.key, early.next.as_ref()),
+            (&keys[0], Some(&keys[1]))
+        );
+        assert!(early.standby.is_none());
+        let later = seat(&work, 20);
+        assert_eq!(
+            (&later.key, later.next.as_ref()),
+            (&keys[1], Some(&keys[2]))
+        );
+        assert_eq!(later.standby.as_ref(), Some(&standby));
+
+        assert!(work.promote_handovers(10).is_empty());
+        assert_eq!(work.promote_handovers(20), vec![(id, keys[0].clone())]);
+        let member = &work.members[&id];
+        assert_eq!((&member.key, member.last_leaf), (&keys[1], Some(31)));
+        assert_eq!(member.standby.as_ref(), Some(&standby));
+        assert_eq!(work.next_keys[&id].len(), 1);
+        assert!(work.key_is_retired(&keys[0]) && !work.key_is_retired(&keys[1]));
+        assert!(work.accept_leaf(&id, 31).is_err(), "taken in the first era");
+        assert!(work.accept_leaf(&id, 32).is_ok());
+
+        // A member that was away for two eras takes the last one that began.
+        assert_eq!(work.promote_handovers(40), vec![(id, keys[1].clone())]);
+        assert_eq!(work.members[&id].key, keys[2]);
+        assert!(!work.next_keys.contains_key(&id));
+    }
+
     #[test]
     fn work_lane_state_with_members_round_trips_through_json() {
         let a = LaneSet::new(Lane::A);

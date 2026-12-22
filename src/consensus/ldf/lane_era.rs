@@ -18,13 +18,15 @@ use budlum_budl::LeafMap;
 const OVERLAP_EPOCHS: u64 = 64;
 
 /// The part of an era, counted from its end, in which the next key is made
-/// and registered: one sixteenth, about 27 hours on testnet.
-const NOTICE_DIVISOR: u64 = 16;
+/// and registered: one sixteenth, about 27 hours on testnet. A work-lane
+/// member without a registered next era is told from there on.
+pub const NOTICE_DIVISOR: u64 = 16;
 
-/// Slots a validator that comes late gives itself to derive the next tree and
-/// send the handover. A production tree on one core without wide vectors
-/// takes about 45 minutes.
-const LATE_ROOM_SLOTS: u64 = 1_200;
+/// Slots a node gives itself to derive the next tree: a validator that comes
+/// late and still has to send the handover, and a work-lane node before the
+/// era of a registered key begins. The two trees of an era take about half an
+/// hour on one core with AVX2.
+pub const LATE_ROOM_SLOTS: u64 = 1_200;
 
 /// How far ahead the next era of a key may start when that is past the end of
 /// the current one. A validator whose era ended while it was away names the
@@ -47,6 +49,20 @@ pub fn usable_starts(map: &LeafMap, now: u64) -> RangeInclusive<u64> {
     now.saturating_add(1)..=map.era_end().max(now.saturating_add(LATE_HANDOVER_SLOTS))
 }
 
+/// The first slot of the era a signer registers when it joins at slot `now`.
+///
+/// Its key file comes with the tree of the chain's first era, `era_slots`
+/// long. That one is taken while half of it is left; a key of an era that is
+/// over signs nothing, and one that is nearly over hands over at once.
+#[must_use]
+pub const fn joining_era(era_slots: u64, now: u64) -> u64 {
+    if now < era_slots / 2 {
+        0
+    } else {
+        now
+    }
+}
+
 /// The handover plan of the key behind `map` at slot `now`, on a chain with
 /// `epoch_slots` slots an epoch, or `None` while it is too early.
 #[must_use]
@@ -59,11 +75,13 @@ pub fn plan(map: &LeafMap, epoch_slots: u64, now: u64) -> Option<EraPlan> {
         / epoch
         * epoch;
     if planned <= map.era_start {
-        // The era of a test row is shorter than the overlap. Its tree is
-        // derived in no time, so the handover belongs to the last quarter of
-        // the era and the next one starts where this one ends.
+        // The era of a test row is shorter than the overlap: the next one
+        // starts where this one ends, inside an epoch. The set of that epoch
+        // is committed one slot before the epoch begins and has to name the
+        // next key, so the handover goes out a quarter of an era before that.
         let start = map.era_end().max(now.saturating_add(1));
-        let opens = map.era_end().saturating_sub(map.era_epochs() / 4);
+        let epoch_of_end = map.era_end() / epoch * epoch;
+        let opens = epoch_of_end.saturating_sub(map.era_epochs() / 4 + 1);
         return (now >= opens).then_some(EraPlan { start, usable });
     }
     let opens = map
@@ -145,8 +163,10 @@ mod tests {
             leaves: 16,
             roles: 2,
         };
-        assert_eq!(plan(&map, 10, 13), None);
-        assert_eq!(plan(&map, 10, 14).expect("due").start, 16);
+        // The set of the epoch from slot 10 on is committed at slot 9; two
+        // slots before that the key of the era from slot 16 on is due.
+        assert_eq!(plan(&map, 10, 6), None);
+        assert_eq!(plan(&map, 10, 7).expect("due").start, 16);
         assert_eq!(plan(&map, 10, 15).expect("due").start, 16);
         assert_eq!(plan(&map, 10, 20).expect("due").start, 21);
     }

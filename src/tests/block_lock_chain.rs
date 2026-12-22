@@ -18,7 +18,8 @@ use crate::consensus::ldf::lanes::{
 };
 use crate::consensus::ldf::lock::LaneFlags;
 use crate::consensus::ldf::params::LdfParams;
-use crate::consensus::ldf::sig::{Lane, LaneSigner};
+use crate::consensus::ldf::sig::{Lane, LaneKey, LaneRole, LaneSigner};
+use crate::consensus::ldf::work_key::{self, WorkKeySecret};
 use crate::consensus::pos::{PoSConfig, PoSEngine};
 use crate::core::account::Validator;
 use crate::core::address::Address;
@@ -43,16 +44,30 @@ enum Role {
     /// The work-lane member's lane B key only, as a work-lane operator runs
     /// its node.
     WorkerOnly,
+    /// The validator keys and the work-lane member's key file, as a node
+    /// loads it ([`work_key_file`]).
+    KeyFile(work_key::WorkLaneKey),
     /// No key at all.
     Follower,
 }
 
 fn chain_as(keys: &ValidatorKeys, role: Role) -> (Blockchain, Address) {
+    let signer = LaneSigner::lms(LmsHeight::H5, [0x51; 32], [1; 16]);
+    let hcle = WorkHcleChain::new(MEMBER, [0x52; 32], 16);
+    chain_with(keys, role, signer.key(), hcle.commitment())
+}
+
+/// [`chain_as`] with the work-lane member registered under `lane_key` and
+/// the HCLE head `commitment`.
+fn chain_with(
+    keys: &ValidatorKeys,
+    role: Role,
+    lane_key: LaneKey,
+    commitment: [u8; 32],
+) -> (Blockchain, Address) {
     let pubkey = Address::from(keys.sig_key.public_key_bytes());
     let signer = LaneSigner::lms(LmsHeight::H5, [0x51; 32], [1; 16]);
-    let lane_key = signer.key();
     let hcle = WorkHcleChain::new(MEMBER, [0x52; 32], 16);
-    let commitment = hcle.commitment();
     // The validator leads its lane A slots with the HCLE chain of its keys,
     // registered at genesis so that it is active from the first block.
     let slot_chain = || keys.hcle_chain(DEV).expect("the validator's HCLE chain");
@@ -63,6 +78,9 @@ fn chain_as(keys: &ValidatorKeys, role: Role) -> (Blockchain, Address) {
         Role::ProducerOnly => {
             PoSEngine::new(PoSConfig::default(), Some(keys.clone())).with_hcle_chain(slot_chain())
         }
+        Role::KeyFile(key) => PoSEngine::new(PoSConfig::default(), Some(keys.clone()))
+            .with_work_lane_key(key)
+            .with_hcle_chain(slot_chain()),
         Role::WorkerOnly => {
             PoSEngine::new(PoSConfig::default(), None).with_lane_b_signer(MEMBER, signer, hcle)
         }
@@ -100,6 +118,7 @@ fn chain_as(keys: &ValidatorKeys, role: Role) -> (Blockchain, Address) {
             weight: 1000,
             key: keys.lane_signer(DEV).unwrap().key(),
             export_key: Vec::new(),
+            next: None,
             standby: None,
         })
         .unwrap();
@@ -383,7 +402,6 @@ fn a_conflicting_certificate_becomes_evidence_that_slashes_both_lanes() {
 /// in the last minutes of the era, and a set that did not lost its finality.
 #[test]
 fn a_validator_hands_its_lane_a_key_over_before_the_era_ends() {
-    use crate::consensus::ldf::sig::LaneKey;
     let keys = ValidatorKeys::generate().unwrap();
     let (mut leader, producer) = chain(&keys, true);
     let (mut follower, _) = chain(&keys, false);
@@ -639,7 +657,7 @@ fn a_lock_over_the_tip_replaces_one_over_the_block_a_reorg_dropped() {
     let mut dropped = lock.clone();
     dropped.proposal_commit = [0xEE; 32];
     dropped.signature = first_copy_of_the_key()
-        .sign(lock.height, &dropped.message())
+        .sign_role(lock.height, LaneRole::Block, &dropped.message())
         .unwrap();
     for _ in 0..2 {
         follower
@@ -655,9 +673,9 @@ fn a_lock_over_the_tip_replaces_one_over_the_block_a_reorg_dropped() {
     assert_eq!(follower.pending_lock_equivocations.len(), 1);
 }
 
-/// A key file restored from a backup starts behind the chain. Each signature
-/// it made opened a leaf a second time: no block took any of them, and two
-/// messages under one leaf give the key away.
+/// A key file restored from a backup starts behind the chain, and the chain
+/// knows only the leaves blocks carried: the old copy may have signed more.
+/// The restored signer passes over some slots and then goes on.
 #[test]
 fn a_restored_work_key_signs_above_the_leaves_the_chain_took() {
     let keys = ValidatorKeys::generate().unwrap();
@@ -672,18 +690,145 @@ fn a_restored_work_key_signs_above_the_leaves_the_chain_took() {
             .last_leaf
             .expect("every block carried a lock")
     };
-    let taken = spent(&restored);
+    // The chain took the lock over block 2. The slot after it and one more, a
+    // sixteenth of the key's sixteen slots, stay free.
+    assert_eq!(spent(&restored), 4);
+    assert!(restored.produce_block_lock().is_none());
+    let block = leader.produce_block(producer).unwrap();
+    restored.validate_and_add_block(block).unwrap();
     let lock = restored.produce_block_lock().expect("it leads the tip");
-    let leaf = budlum_budl::lms::signature_leaf(&lock.signature).unwrap();
-    assert!(leaf > taken, "leaf {leaf} with {taken} spent");
+    assert_eq!(lock.height, 4);
+    assert_eq!(budlum_budl::lms::signature_leaf(&lock.signature), Ok(8));
     assert_eq!(leader.handle_block_lock(lock.clone()), Ok(true));
-    let block = leader.produce_block(producer).unwrap();
-    assert_eq!(block.parent_lock.as_ref(), Some(&lock));
-    assert_eq!(spent(&leader), leaf);
-    // Now the first machine is the one behind.
-    let block = leader.produce_block(producer).unwrap();
-    assert!(block.parent_lock.is_some());
-    assert!(spent(&leader) > leaf);
+}
+
+/// A member's own signature in a block is no other copy of its key. The
+/// signer stood at the first leaf of the slot it had signed the checkpoint
+/// of, the chain took the second one, and the member was silent for 32 slots
+/// after each checkpoint it had attested.
+#[test]
+fn a_member_signs_on_after_the_chain_took_its_attestation() {
+    let (mut node, producer, interval) = leader_at_a_checkpoint();
+    let mut checkpoint = interval;
+    for _ in 0..3 {
+        let block = node.chain[usize::try_from(checkpoint).unwrap()].clone();
+        node.sign_precommit(block.epoch, checkpoint, &block.hash, &producer)
+            .unwrap();
+        node.produce_lane_b_attestation(checkpoint).unwrap();
+        for _ in 0..interval {
+            let block = node.produce_block(producer).expect("a block");
+            assert!(block.parent_lock.is_some(), "no lock over {}", block.index);
+        }
+        assert_eq!(node.state.settlement.ldf.final_height, checkpoint);
+        checkpoint += interval;
+    }
+}
+
+/// A member that locks the block after a checkpoint has attested the
+/// checkpoint first: its key signs no earlier slot afterwards. The round of a
+/// checkpoint opens four blocks above it, when each member that had led a
+/// lock in between had lost its attestation.
+#[test]
+fn a_lock_does_not_cost_its_leader_the_attestation() {
+    let (mut node, _, interval) = leader_at_a_checkpoint();
+    assert!(node.ldf_signed.is_empty());
+    let lock = node.produce_block_lock().expect("it leads the tip");
+    assert_eq!(lock.height, interval);
+    let attested = node.ldf_signed[&(interval, Lane::B)].clone();
+    let leaves = node.consensus.lane_b_leaves();
+    // The round that opens later gets that signature.
+    assert_eq!(node.produce_lane_b_attestation(interval), Some(attested));
+    assert_eq!(node.consensus.lane_b_leaves(), leaves);
+}
+
+/// The key file of the work-lane member `MEMBER` with the seed `[0x51; 32]`,
+/// loaded from `dir` as a node loads it.
+fn work_key_file(dir: &std::path::Path) -> work_key::WorkLaneKey {
+    let path = dir.join("work.key");
+    let body = format!(
+        "member={}\nseed={}\nheight=5\n",
+        hex::encode(MEMBER),
+        "51".repeat(32)
+    );
+    work_key::write_new(&path, &body, None).expect("writes");
+    work_key::load_for_signing(&path).expect("loads")
+}
+
+/// The lane keys of a genesis all end at one slot, in the middle of an epoch.
+/// The set of that epoch named the ended keys only, so no checkpoint after
+/// that slot got a certificate, the next set never took over, and finality
+/// was gone for good, with every member's next key registered in time.
+#[test]
+fn finality_goes_on_across_the_end_of_an_era() {
+    use crate::consensus::ldf::lanes::WorkHandover;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut key = work_key_file(dir.path());
+    let secret: WorkKeySecret = key.secret.clone();
+    let first = secret.signer(0, 0).unwrap().key();
+    let head = key.hcle.commitment(0).unwrap();
+    let keys = ValidatorKeys::generate().unwrap();
+    let (mut leader, producer) = chain_with(&keys, Role::KeyFile(key), first.clone(), head);
+    let (mut follower, _) = chain_with(&keys, Role::Follower, first.clone(), head);
+    // What `bud work handover --eras 2` registers from the member's wallet.
+    let mut eras = Vec::new();
+    let mut start = first.era_end();
+    for _ in 0..2 {
+        let key = secret.signer(start, 0).unwrap().key();
+        start = key.era_end();
+        eras.push(WorkHandover { key, standby: None });
+    }
+    for node in [&mut leader, &mut follower] {
+        let work = &mut node.state.settlement.work_lane;
+        work.next_keys.insert(MEMBER, eras.clone());
+    }
+
+    let params = LdfParams::for_chain(DEV);
+    let interval = params.checkpoint_blocks;
+    assert_ne!(
+        first.era_end() % params.epoch_blocks(),
+        0,
+        "inside an epoch"
+    );
+    let last = first.era_end() * 2 + 6;
+    for height in 1..=last {
+        let block = leader
+            .produce_block(producer)
+            .unwrap_or_else(|| panic!("no block at height {height}"));
+        assert!(block.parent_lock.is_some(), "no lock over {}", height - 1);
+        follower
+            .validate_and_add_block(block.clone())
+            .unwrap_or_else(|e| panic!("follower refused block {height}: {e}"));
+        if height % interval == 0 {
+            leader
+                .sign_precommit(block.epoch, height, &block.hash, &producer)
+                .unwrap_or_else(|e| panic!("no vote at {height}: {e}"));
+            assert!(
+                leader.produce_lane_b_attestation(height).is_some(),
+                "no lane B attestation at {height}"
+            );
+        }
+    }
+    for node in [&leader, &follower] {
+        let settlement = &node.state.settlement;
+        assert_eq!(
+            settlement.ldf.final_height,
+            last / interval * interval - interval
+        );
+        let member = &settlement.work_lane.members[&MEMBER];
+        assert_eq!(member.key, eras[0].key, "the second era runs");
+        assert_eq!(settlement.work_lane.next_keys[&MEMBER], eras[1..]);
+        assert!(settlement.work_lane.key_is_retired(&first));
+        assert!(settlement.ldf.past_keys[&MEMBER]
+            .iter()
+            .any(|past| past.key == first));
+    }
+    // The counter on disk went on along the lane.
+    let stored = work_key::load(&dir.path().join("work.key")).unwrap();
+    assert!(
+        stored.next_leaf > 2 * first.era_end(),
+        "{}",
+        stored.next_leaf
+    );
 }
 
 /// The signature verifies and its leaf was taken long ago. The round counted
@@ -695,6 +840,18 @@ fn an_attestation_with_a_spent_leaf_enters_no_round() {
     let subject = node.ldf_subjects[&interval].clone();
     let signature = first_copy_of_the_key()
         .sign(interval, &subject.message(Lane::B))
+        .unwrap();
+    let before = node.state.settlement.work_lane.clone();
+    let taken = node
+        .state
+        .settlement
+        .ldf
+        .lane_b_leaf(&MEMBER, interval, LaneRole::Finality)
+        .unwrap();
+    node.state
+        .settlement
+        .work_lane
+        .accept_leaf(&MEMBER, taken)
         .unwrap();
     let refused = node
         .handle_ldf_attestation(LdfAttestation {
@@ -710,8 +867,35 @@ fn an_attestation_with_a_spent_leaf_enters_no_round() {
         "{refused}"
     );
     assert!(node.ldf_rounds.is_empty());
+    node.state.settlement.work_lane = before;
     assert!(node.produce_lane_b_attestation(interval).is_some());
     assert_eq!(node.ldf_rounds.len(), 1);
+}
+
+/// A leader that signs two locks at one height loses its bond. The evidence
+/// was checked as a finality signature, which a lock is not, so none ever
+/// stood and nobody was slashed.
+#[test]
+fn a_leader_that_locked_two_blocks_at_one_height_is_slashed() {
+    use crate::core::transaction::TransactionType;
+    let keys = ValidatorKeys::generate().unwrap();
+    let (mut leader, producer) = chain(&keys, true);
+    let lock = leader.produce_block_lock().unwrap();
+    let mut second = lock.clone();
+    second.proposal_commit = [0xEE; 32];
+    second.signature = first_copy_of_the_key()
+        .sign_role(lock.height, LaneRole::Block, &second.message())
+        .unwrap();
+    let _ = leader.handle_block_lock(second);
+    assert_eq!(leader.pending_lock_equivocations.len(), 1);
+    let block = leader.produce_block(producer).unwrap();
+    assert!(block
+        .transactions
+        .iter()
+        .any(|tx| matches!(tx.tx_type, TransactionType::Lane(_))));
+    let work = &leader.state.settlement.work_lane;
+    assert!(!work.members.contains_key(&MEMBER));
+    assert_eq!(work.slashes.len(), 1);
 }
 
 /// The deep lock record and a client's proof are made from the certificate a

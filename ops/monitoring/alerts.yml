@@ -119,14 +119,24 @@ groups:
           summary: "Only {{ $value }} echo domains attest in the window on {{ $labels.node }}"
 
       - alert: BudlumLaneBLeavesLow
-        # A lane B LMS leaf signs once. Under a tenth of the key left, the
-        # member must register a new key before the old one runs out.
-        expr: budlum_lane_b_leaves_total > 0 and budlum_lane_b_leaves_left < 0.1 * budlum_lane_b_leaves_total
+        # A lane B key signs one era of slots. Under a tenth of it left and no
+        # later era registered, the member goes silent when it ends.
+        expr: budlum_lane_b_leaves_total > 0 and budlum_lane_b_eras_ahead == 0 and budlum_lane_b_leaves_left < 0.1 * budlum_lane_b_leaves_total
         for: 10m
         labels:
           severity: warning
         annotations:
           summary: "{{ $value }} lane B leaves left on {{ $labels.node }}"
+
+      - alert: BudlumLaneBHcleLow
+        # A lock its member leads opens one link of the member's HCLE chain.
+        # A member without a link leads no lock.
+        expr: budlum_lane_b_leaves_total > 0 and budlum_lane_b_hcle_links_left < 50000
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} work-lane HCLE links left on {{ $labels.node }}"
 
   - name: budlum-network
     rules:

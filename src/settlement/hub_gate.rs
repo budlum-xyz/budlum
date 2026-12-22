@@ -162,6 +162,7 @@ mod tests {
                 weight: 1,
                 key: signer.key(),
                 export_key: Vec::new(),
+                next: None,
                 standby: None,
             })
             .unwrap();
