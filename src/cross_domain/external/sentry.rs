@@ -581,6 +581,13 @@ impl ConsensusSentry {
         Ok(())
     }
 
+    /// Drop the record of a domain that left the registry. Its alerts stay:
+    /// they are the history of what happened, not a claim about a domain that
+    /// still exists.
+    pub fn forget_domain(&mut self, domain_id: &str) {
+        self.domains.remove(domain_id);
+    }
+
     /// Activate the global CRQC quantum threat posture: immediately isolates every
     /// `ClassicalOnly` domain into `Frozen` while leaving `HybridPostQuantum` and
     /// `PurePostQuantum` domains untouched.

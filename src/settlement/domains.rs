@@ -69,6 +69,7 @@ use crate::settlement::proof_market::{
     ProofMarketTx, ProofTaskKind, ProofTaskStatus, MAX_PROOF_MARKET_PENDING_RECEIPTS,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 /// One domain settlement write. The actor of every variant is `tx.from`,
 /// already signed; a payload that names an account (the operator, the
@@ -558,17 +559,80 @@ pub fn register_domain(state: &mut AccountState, domain: ConsensusDomain) -> Res
             && crate::domain::registry::MAX_ACTIVE_DOMAINS_PER_OPERATOR
                 < crate::domain::registry::MAX_REGISTERED_DOMAINS
     );
-    state.settlement.domains.reclaim_inactive_domains(
+    state.settlement.domains.register(domain)
+}
+
+/// Of `idle` domains, the ones something on this chain still waits for,
+/// although the domain never advanced: a commitment staged ahead of its tip, a
+/// bridge asset or transfer that names it, an application somebody relies on
+/// (`AppBindingRegistry::pinned_domains`), or a charter of the object layer.
+///
+/// An application nobody claimed does not count. Anybody may write such a row
+/// for anybody's domain, and it must not hold an operator's bond hostage.
+///
+/// The tables are read once for the whole set. A registration carries this
+/// work, so its cost must not grow with the number of idle domains.
+fn awaited_domains(state: &AccountState, idle: &[DomainId]) -> BTreeSet<DomainId> {
+    let mut awaited = state.bridge_state.named_domains();
+    awaited.extend(state.settlement.app_binding.pinned_domains());
+    awaited.extend(state.settlement.object_layer.charters.keys().copied());
+    awaited.extend(
+        idle.iter()
+            .copied()
+            .filter(|id| state.settlement.commitments.pending_count_above(*id, 0) > 0),
+    );
+    awaited
+}
+
+/// Return the registry slots of idle domains to the pool, each with the bond
+/// its operator escrowed at registration.
+///
+/// Runs in front of a permissionless registration, the one event that needs a
+/// free slot. Only a domain nobody ever used goes
+/// ([`crate::domain::ConsensusDomainRegistry::reclaimable_domains`]); one that
+/// something still waits for (`awaited_domains`) keeps its record. The bond
+/// moves first: when the refund is refused the record stays, so the escrow
+/// never holds a bond no domain answers for.
+fn reclaim_idle_domains(state: &mut AccountState) {
+    let idle = state.settlement.domains.reclaimable_domains(
         state.current_block_height,
         crate::domain::registry::DOMAIN_INACTIVITY_RETIREMENT_BLOCKS,
     );
-    let id = domain.id;
-    state.settlement.domains.register(domain)?;
-    state
-        .settlement
-        .domains
-        .note_activity(id, state.current_block_height);
-    Ok(())
+    if idle.is_empty() {
+        return;
+    }
+    let awaited = awaited_domains(state, &idle);
+    for domain_id in idle {
+        if awaited.contains(&domain_id) {
+            continue;
+        }
+        let Some((operator, bond)) = state
+            .settlement
+            .domains
+            .get(domain_id)
+            .and_then(|domain| Some((domain.operator?, domain.operator_bond)))
+        else {
+            continue;
+        };
+        if let Err(error) = state.release_external_bond(&operator, bond) {
+            tracing::warn!("idle domain {domain_id} keeps its slot, its bond cannot move: {error}");
+            continue;
+        }
+        match state.settlement.domains.reclaim_domain(domain_id) {
+            Ok(_) => {
+                state.bridge_state.consensus_sentry.forget_domain(
+                    &crate::cross_domain::external::sentry::ConsensusSentry::domain_key_for_id(
+                        domain_id,
+                    ),
+                );
+                tracing::info!(
+                    "idle domain {domain_id} reclaimed, bond of {bond} back to {operator}"
+                );
+            }
+            // `reclaimable_domains` names only domains this call accepts.
+            Err(error) => tracing::error!("idle domain {domain_id} was not reclaimed: {error}"),
+        }
+    }
 }
 
 fn validate_commitment_metadata<'a>(
@@ -2284,12 +2348,19 @@ pub fn execute_settlement_tx(
                     "a new domain registers with no committed history".into(),
                 ));
             }
+            reclaim_idle_domains(state);
             register_domain(state, (**domain).clone()).map_err(SettlementTxError::Refused)?;
             // The operator bond is real money now: escrowed from the operator
             // beside the other settlement bonds.
             state
                 .lock_external_bond(&ctx.sender, domain.operator_bond)
                 .map_err(SettlementTxError::Refused)?;
+            // Only a domain that came through this door can lose its slot by
+            // staying idle: the bootstrap domains of the genesis hold no lease.
+            state
+                .settlement
+                .domains
+                .open_lease(domain.id, state.current_block_height);
             seed_sentry_for_registered_domain(state, domain);
             Ok(())
         }
@@ -4350,6 +4421,179 @@ mod tests {
             funded.external_bond_escrow.get(&op).copied(),
             Some(MIN_DOMAIN_OPERATOR_BOND)
         );
+    }
+
+    /// Register `domain` through the permissionless door, funded for exactly
+    /// its bond and fee.
+    fn register_funded(state: &mut AccountState, domain: &ConsensusDomain) {
+        let op = operator(domain);
+        state.add_balance(&op, MIN_DOMAIN_OPERATOR_BOND + FEE);
+        execute_settlement_tx(
+            state,
+            &ctx(op),
+            &SettlementTx::RegisterDomain(Box::new(domain.clone())),
+        )
+        .expect("a funded registration is accepted");
+    }
+
+    /// Reclaiming an idle slot used to delete the record and drop the list of
+    /// what it deleted: the operator's bond stayed in the escrow for good, the
+    /// sentry kept watching a domain that was gone, and the next registrant
+    /// could take the id with everything keyed by it.
+    #[test]
+    fn an_idle_unused_domain_gives_back_its_slot_and_its_bond() {
+        use crate::cross_domain::external::sentry::ConsensusSentry;
+        let mut state = AccountState::new();
+        let idle = pow(301);
+        let idle_operator = operator(&idle);
+        register_funded(&mut state, &idle);
+        let committed = state.total_bud_committed();
+        let left = state.get_balance(&idle_operator);
+
+        // One block short of the window nothing moves.
+        state.current_block_height =
+            crate::domain::registry::DOMAIN_INACTIVITY_RETIREMENT_BLOCKS - 1;
+        register_funded(&mut state, &pow(302));
+        assert!(state.settlement.domains.get(301).is_some());
+
+        state.current_block_height += 1;
+        register_funded(&mut state, &pow(303));
+        assert!(state.settlement.domains.get(301).is_none());
+        assert_eq!(
+            state.get_balance(&idle_operator),
+            left + MIN_DOMAIN_OPERATOR_BOND,
+            "the bond goes back to the operator"
+        );
+        assert!(!state.external_bond_escrow.contains_key(&idle_operator));
+        assert!(state
+            .bridge_state
+            .consensus_sentry
+            .domain(&ConsensusSentry::domain_key_for_id(301))
+            .is_none());
+        // Two more funded registrations are the only new money.
+        assert_eq!(
+            state.total_bud_committed(),
+            committed + 2 * u128::from(MIN_DOMAIN_OPERATOR_BOND + FEE)
+        );
+
+        // The id is spent: nobody inherits what was keyed by it.
+        let squatter = Address::from([0x5A; 32]);
+        let mut second = pow(301);
+        second.operator = Some(squatter);
+        state.add_balance(&squatter, MIN_DOMAIN_OPERATOR_BOND + FEE);
+        let err = execute_settlement_tx(
+            &mut state,
+            &ctx(squatter),
+            &SettlementTx::RegisterDomain(Box::new(second)),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, SettlementTxError::Refused(why) if why.contains("never given out again")),
+            "{err:?}"
+        );
+        assert_eq!(state.get_balance(&squatter), MIN_DOMAIN_OPERATOR_BOND + FEE);
+    }
+
+    /// Every domain the shipped networks bootstrap survives any silence. One
+    /// registration a hundred thousand blocks after genesis used to delete all
+    /// of them: their ids are reserved, so no transaction could bring them
+    /// back, and a node restarted after that found them missing from its
+    /// replayed state and refused to start.
+    #[test]
+    fn a_registration_never_deletes_a_bootstrap_domain() {
+        for genesis in [
+            crate::chain::genesis::mainnet_genesis(),
+            crate::chain::genesis::testnet_genesis(),
+            crate::chain::genesis::devnet_genesis(),
+        ] {
+            let bootstrap: Vec<DomainId> = genesis
+                .bootstrap_consensus_domains()
+                .expect("a shipped genesis bootstraps its domains")
+                .iter()
+                .map(|domain| domain.id)
+                .collect();
+            let mut state = genesis.build_state();
+            state.current_block_height =
+                10 * crate::domain::registry::DOMAIN_INACTIVITY_RETIREMENT_BLOCKS;
+            // Progress refreshes a lease; it must not hand one out either.
+            for id in &bootstrap {
+                state.settlement.domains.note_activity(*id, 1);
+            }
+            register_funded(&mut state, &pow(9_001));
+            for id in &bootstrap {
+                assert!(
+                    state.settlement.domains.get(*id).is_some(),
+                    "bootstrap domain {id} of chain {} is gone",
+                    genesis.chain_id
+                );
+            }
+        }
+    }
+
+    /// A silent domain keeps its record while anything on the chain waits for
+    /// it. An application row nobody claimed is not such a thing: anybody can
+    /// write one for anybody's domain, and it must not hold the bond.
+    #[test]
+    fn a_silent_domain_something_waits_for_keeps_its_record() {
+        use crate::cross_domain::bridge::AssetId;
+        let mut state = AccountState::new();
+        for id in [311, 312, 313, 314] {
+            register_funded(&mut state, &pow(id));
+        }
+        let asset = AssetId::for_domain(311, b"asset");
+        state
+            .bridge_state
+            .register_asset(asset, 311)
+            .expect("register the asset");
+        for (domain_key, claimed) in [(312u32, true), (313, false)] {
+            let app = b"origin-app".to_vec();
+            state
+                .settlement
+                .app_binding
+                .register(domain_key, app.clone(), [7; 32], 1)
+                .expect("write the application row");
+            if claimed {
+                let id = crate::settlement::app_binding::app_binding_id(domain_key, &app);
+                state
+                    .settlement
+                    .app_binding
+                    .apps
+                    .get_mut(&id)
+                    .expect("the row stands")
+                    .owner = Address::from([0x77; 32]);
+            }
+        }
+        state.current_block_height = crate::domain::registry::DOMAIN_INACTIVITY_RETIREMENT_BLOCKS;
+        register_funded(&mut state, &pow(315));
+        let kept: Vec<DomainId> = [311, 312, 313, 314, 315]
+            .into_iter()
+            .filter(|id| state.settlement.domains.get(*id).is_some())
+            .collect();
+        assert_eq!(kept, vec![311, 312, 315]);
+    }
+
+    /// A bond that cannot move keeps the record, so the escrow never holds a
+    /// bond no domain answers for.
+    #[test]
+    fn a_slot_is_kept_while_its_bond_cannot_be_refunded() {
+        let mut state = AccountState::new();
+        let idle = pow(321);
+        let idle_operator = operator(&idle);
+        register_funded(&mut state, &idle);
+        state.get_or_create(&idle_operator).balance = u64::MAX;
+        state.current_block_height = crate::domain::registry::DOMAIN_INACTIVITY_RETIREMENT_BLOCKS;
+        reclaim_idle_domains(&mut state);
+        assert!(state.settlement.domains.get(321).is_some());
+        assert_eq!(
+            state.external_bond_escrow.get(&idle_operator).copied(),
+            Some(MIN_DOMAIN_OPERATOR_BOND)
+        );
+
+        state.get_or_create(&idle_operator).balance = 0;
+        reclaim_idle_domains(&mut state);
+        assert!(state.settlement.domains.get(321).is_none());
+        assert_eq!(state.get_balance(&idle_operator), MIN_DOMAIN_OPERATOR_BOND);
+        assert!(!state.external_bond_escrow.contains_key(&idle_operator));
     }
 
     #[test]

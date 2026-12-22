@@ -667,6 +667,42 @@ impl AppBindingRegistry {
         })
     }
 
+    /// The rows somebody relies on: claimed, retired, carrying a claim-replay
+    /// cursor, or named by an open intent. Anybody may write an unclaimed row
+    /// for anybody's domain, so a row outside this set is nobody's claim.
+    ///
+    /// The open intents are read once for the whole table, not once per row:
+    /// both tables hold up to ten thousand rows, and a permissionless
+    /// registration pays for this walk.
+    fn pinned_apps(&self) -> BTreeSet<[u8; 32]> {
+        let mut pinned: BTreeSet<[u8; 32]> = self
+            .intents
+            .values()
+            .map(|intent| intent.app_binding_id)
+            .collect();
+        pinned.extend(
+            self.apps
+                .iter()
+                .filter(|(_, app)| {
+                    app.owner != Address::zero()
+                        || app.claim_expiry != 0
+                        || app.anchored_claim_cursor.is_some()
+                        || app.status != AppBindingStatus::Active
+                })
+                .map(|(id, _)| *id),
+        );
+        pinned
+    }
+
+    /// The domains whose applications somebody relies on.
+    pub(crate) fn pinned_domains(&self) -> BTreeSet<u32> {
+        self.pinned_apps()
+            .iter()
+            .filter_map(|id| self.apps.get(id))
+            .map(|app| app.domain_key)
+            .collect()
+    }
+
     /// Register an application. `Ok(true)` when a row was written,
     /// `Ok(false)` when the identical application was already registered.
     ///
@@ -730,23 +766,14 @@ impl AppBindingRegistry {
         if self.apps.len() >= MAX_APP_BINDING_APPS {
             // Reclaim the oldest unclaimed, intent-free row so permissionless
             // unverified registrations cannot permanently saturate the global
-            // registry. Claimed rows, rows carrying claim-replay cursors, and
-            // rows referenced by open intents are never evicted; an evicted
-            // unclaimed row can always be re-registered deterministically with
-            // the same `app_binding_id` and `mirror_account`.
+            // registry. A pinned row is never evicted; an evicted unclaimed
+            // row can always be re-registered deterministically with the same
+            // `app_binding_id` and `mirror_account`.
+            let pinned = self.pinned_apps();
             let victim_id = self
                 .apps
                 .iter()
-                .filter(|(existing_id, app)| {
-                    app.owner == Address::zero()
-                        && app.claim_expiry == 0
-                        && app.anchored_claim_cursor.is_none()
-                        && app.status == AppBindingStatus::Active
-                        && !self
-                            .intents
-                            .values()
-                            .any(|intent| intent.app_binding_id == **existing_id)
-                })
+                .filter(|(existing_id, _)| !pinned.contains(*existing_id))
                 .min_by_key(|(existing_id, app)| (app.registered_at_block, **existing_id))
                 .map(|(existing_id, _)| *existing_id);
             let Some(victim_id) = victim_id else {
