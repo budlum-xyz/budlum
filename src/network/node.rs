@@ -1133,6 +1133,9 @@ fn handshake_requires_rfc9380_bls_scheme() {
 
 pub const MAX_PEERS: usize = 50;
 pub const DHT_BOOTSTRAP_INTERVAL: Duration = Duration::from_mins(5);
+/// Reconcile beats (four seconds each) in a row without a new block or
+/// without finality after which the lost bootstrap peers are dialled again.
+const LOST_PEER_REDIAL_TICKS: u8 = 8;
 
 /// Writes the identity key file. On unix the file is created with mode 0600,
 /// so it is never readable by other users, not even briefly, and the write is
@@ -1398,6 +1401,9 @@ pub struct Node {
     sync_poll_cursor: usize,
     last_observed_tip: u64,
     stale_tip_ticks: u8,
+    /// Reconcile beats in a row on which the chain did not move or did not
+    /// finalize, up to [`LOST_PEER_REDIAL_TICKS`].
+    stalled_ticks: u8,
     pub bootstrap_peers: Vec<String>,
     pub dns_seeds: Vec<String>,
     pub dns_seed_port: u16,
@@ -2105,6 +2111,17 @@ impl Node {
                 return;
             }
         }
+        let finality_lagging =
+            interval > 0 && tip >= finalized.saturating_add(interval.saturating_mul(2));
+        if self.stale_tip_ticks > 0 || finality_lagging {
+            self.stalled_ticks = self.stalled_ticks.saturating_add(1);
+        } else {
+            self.stalled_ticks = 0;
+        }
+        if self.stalled_ticks >= LOST_PEER_REDIAL_TICKS {
+            self.stalled_ticks = 0;
+            self.redial_lost_bootstrap_peers();
+        }
         if !all_peers.is_empty() {
             let peer = all_peers[self.sync_poll_cursor % all_peers.len()];
             self.sync_poll_cursor = self.sync_poll_cursor.wrapping_add(1);
@@ -2114,8 +2131,6 @@ impl Node {
         }
         if !sync_peers.is_empty() {
             let peer = sync_peers[self.sync_poll_cursor % sync_peers.len()];
-            let finality_lagging =
-                interval > 0 && tip >= finalized.saturating_add(interval.saturating_mul(2));
             if self.sync_state.load(Ordering::SeqCst) == 0
                 && (self.stale_tip_ticks >= 2 || finality_lagging)
             {
@@ -2127,6 +2142,29 @@ impl Node {
                     .saturating_add(1)
                     .saturating_mul(interval);
                 self.request_finality_cert(peer, next_cp);
+            }
+        }
+    }
+
+    /// Dial the bootstrap peers this node has lost.
+    ///
+    /// When a network splits, each side keeps the peers on its own side, so
+    /// no node runs out of peers and the retry for an empty peer table never
+    /// starts. Neither side holds a quorum, and the discovery beat that would
+    /// reach across again is minutes apart. A chain that stands still asks
+    /// sooner.
+    fn redial_lost_bootstrap_peers(&mut self) {
+        for addr in self.bootstrap_peers.clone() {
+            let connected = addr
+                .parse::<Multiaddr>()
+                .ok()
+                .and_then(|parsed| crate::network::sentry::peer_id_from_multiaddr(&parsed))
+                .is_some_and(|peer| self.swarm.is_connected(&peer));
+            if connected {
+                continue;
+            }
+            if let Err(e) = self.bootstrap(&addr) {
+                tracing::debug!("Redial of lost peer {addr} failed: {e}");
             }
         }
     }
@@ -3593,6 +3631,7 @@ impl Node {
             sync_poll_cursor: 0,
             last_observed_tip: 0,
             stale_tip_ticks: 0,
+            stalled_ticks: 0,
             bootstrap_peers: Vec::new(),
             dns_seeds: Vec::new(),
             dns_seed_port: 0,
@@ -10691,6 +10730,40 @@ mod identity_file_tests {
             .expect("the file left behind is owner-only");
         let next = load_or_generate_identity_key(Some(path.to_str().expect("utf8")));
         assert_eq!(next.public().to_peer_id(), replaced.public().to_peer_id());
+    }
+
+    #[tokio::test]
+    async fn a_split_node_with_peers_left_dials_the_ones_it_lost_while_the_chain_stands() {
+        use crate::chain::blockchain::Blockchain;
+        use crate::chain::chain_actor::ChainActor;
+        use crate::consensus::pow::PoWEngine;
+
+        let blockchain = Blockchain::new(std::sync::Arc::new(PoWEngine::new(1)), None, 45262, None);
+        let (actor, handle) = ChainActor::new(blockchain);
+        tokio::spawn(async move {
+            actor.run().await;
+        });
+        let lost = PeerId::random();
+        let mut node = Node::new(handle)
+            .expect("node")
+            .with_bootstrap_peers(vec![format!("/ip4/127.0.0.1/tcp/1/p2p/{lost}")]);
+        // A peer on this side of the split is still there, so the retry for
+        // a node without any peer does not apply.
+        let near = PeerId::random();
+        node.peer_manager_lock()
+            .note_connected(near, None::<[u8; 3]>);
+        let dials = |node: &Node| {
+            node.swarm
+                .network_info()
+                .connection_counters()
+                .num_pending_outgoing()
+        };
+        for _ in 1..LOST_PEER_REDIAL_TICKS {
+            node.handle_sync_reconcile_tick().await;
+        }
+        assert_eq!(dials(&node), 0, "a short pause dials nobody");
+        node.handle_sync_reconcile_tick().await;
+        assert_eq!(dials(&node), 1, "a chain that stands dials the lost peer");
     }
 
     #[tokio::test]

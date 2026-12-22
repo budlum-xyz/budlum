@@ -17,17 +17,26 @@
 //! `AppBinding`, domain, delegation, BNS, faucet, and finality scenarios plus
 //! public/operator RPC split and multi-VM/storage checks.
 //!
+//! `--local --network` runs the chain steps up to the faucet and then the
+//! network steps of `testnet_rehearsal_network.rs`: echo domains with their
+//! own producers, a lane below its quorum, crashes, a restored database, a
+//! split network and load on the public listener.
+//!
 //! Each scenario's verdict and measurements go to the report file (default
 //! `target/testnet-rehearsal.md`). The first failure stops the run; the
 //! report still records what passed before it.
 
 use crate::{checked_repo_root, has_program, rpc, run_checked};
 
+#[path = "testnet_rehearsal_links.rs"]
+mod links;
 #[path = "testnet_rehearsal_machine.rs"]
 mod machine;
+#[path = "testnet_rehearsal_network.rs"]
+mod network;
 #[path = "testnet_rehearsal_storage.rs"]
 mod storage;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -80,6 +89,9 @@ struct Options {
     keep_running: bool,
     /// Add the large round trips after the storage steps (`--large`).
     large: bool,
+    /// Run the network steps instead of the module and storage steps
+    /// (`--network`).
+    network: bool,
     bin_dir: Option<PathBuf>,
     report: Option<PathBuf>,
 }
@@ -90,6 +102,7 @@ impl Options {
             mode: Mode::Preflight,
             keep_running: false,
             large: false,
+            network: false,
             bin_dir: None,
             report: None,
         };
@@ -110,6 +123,7 @@ impl Options {
                 }
                 "--keep" => options.keep_running = true,
                 "--large" => options.large = true,
+                "--network" => options.network = true,
                 "--bin-dir" => {
                     index += 1;
                     let path = args.get(index).ok_or("--bin-dir needs a path")?;
@@ -122,7 +136,7 @@ impl Options {
                 }
                 "--help" | "-h" => {
                     return Err(
-                        "usage: testnet-rehearsal [--compose | --local [--bin-dir <dir>] [--large]] [--keep] [--report <path>]"
+                        "usage: testnet-rehearsal [--compose | --local [--bin-dir <dir>] [--large | --network]] [--keep] [--report <path>]"
                             .into(),
                     )
                 }
@@ -138,8 +152,11 @@ impl Options {
         if options.bin_dir.is_some() && options.mode != Mode::Local {
             return Err("--bin-dir is only valid with --local".into());
         }
-        if options.large && options.mode != Mode::Local {
-            return Err("--large is only valid with --local".into());
+        if (options.large || options.network) && options.mode != Mode::Local {
+            return Err("--large and --network are only valid with --local".into());
+        }
+        if options.large && options.network {
+            return Err("--large and --network are two runs".into());
         }
         Ok(options)
     }
@@ -351,6 +368,9 @@ impl Verdict {
 
 /// How many scenarios a full rehearsal runs.
 const SCENARIOS: usize = 11;
+/// The first of them, which every run needs: the chain, its finality and two
+/// funded wallets.
+const CHAIN_STEPS: usize = 5;
 
 /// The chain the rehearsal runs against, and the replay domain every `bud`
 /// invocation must name: the testnet profile pins `chain_id = 45261` and
@@ -439,6 +459,16 @@ struct LocalStack {
     storage_door: String,
     validators: Vec<Option<Child>>,
     services: Vec<Child>,
+    /// The `bud genesis assemble` call that made the genesis, without its
+    /// output file.
+    genesis_args: Vec<String>,
+    /// The producers of the echo domains, by domain id (`--network`).
+    producers: BTreeMap<u32, Child>,
+    /// The second full node (`--network`): it starts from an empty database
+    /// while the chain runs.
+    follower: Option<Child>,
+    /// The links between the nodes, when the run cuts them (`--network`).
+    links: Option<links::Links>,
     /// Writes `machine.log` beside the node logs while the stack runs, so a
     /// kept log set says whether the machine itself ran short.
     _machine: Box<machine::MachineWatch>,
@@ -449,7 +479,12 @@ impl Drop for LocalStack {
         if self.keep_running {
             return;
         }
-        for child in &mut self.services {
+        for child in self
+            .producers
+            .values_mut()
+            .chain(self.follower.as_mut())
+            .chain(self.services.iter_mut())
+        {
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -551,16 +586,64 @@ fn chordal_bootnodes(seat_zero_idx: usize, all_bootnodes: &[String]) -> Vec<Stri
     out
 }
 
+/// The programs a `--local` run starts.
+const BINARIES: [&str; 6] = [
+    "budlum-core",
+    "bud",
+    "budlum-faucet",
+    "budlum-indexer",
+    "budlum-gateway",
+    "budlum-light",
+];
+
+/// The lanes a seat's process signs for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lanes {
+    Both,
+    /// Lane A alone: the process holds no work-lane key.
+    Stake,
+    /// Lane B alone: the process holds no validator key.
+    Work,
+}
+
+/// A node with a public RPC listener.
+struct FullNode {
+    name: &'static str,
+    /// Its place after the seats: P2P port and link table row.
+    index: u16,
+    public: u16,
+    operator: u16,
+    metrics: u16,
+    /// Requests per minute and client its public listener serves.
+    budget: u64,
+}
+
+/// The node every client of the rehearsal talks to, and the storage door.
+const RPC_NODE: FullNode = FullNode {
+    name: "rpc",
+    index: 9,
+    public: RPC_PORT,
+    operator: RPC_OPERATOR_PORT,
+    metrics: 29090,
+    // Native CLI, faucet and indexer all use loopback, so they share one
+    // per-IP budget. Use the actual testnet profile's 600/minute, not the
+    // server's fallback 120; retain a bounded limiter.
+    budget: TESTNET_RPC_RATE_LIMIT_PER_MINUTE,
+};
+
 impl LocalStack {
-    fn start(root: &Path, bin_dir: PathBuf, keep_running: bool) -> Result<Self, String> {
-        for bin in [
-            "budlum-core",
-            "bud",
-            "budlum-faucet",
-            "budlum-indexer",
-            "budlum-gateway",
-            "budlum-light",
-        ] {
+    fn start(
+        root: &Path,
+        bin_dir: PathBuf,
+        keep_running: bool,
+        network: bool,
+    ) -> Result<Self, String> {
+        let more: &[&str] = if network {
+            &["budlum-domain-producer"]
+        } else {
+            &[]
+        };
+        for bin in BINARIES.iter().chain(more) {
             let path = bin_dir.join(bin);
             if !path.is_file() {
                 return Err(format!(
@@ -608,9 +691,19 @@ impl LocalStack {
             storage_door: String::new(),
             validators: (0..seats).map(|_| None).collect(),
             services: Vec::new(),
+            genesis_args: Vec::new(),
+            producers: BTreeMap::new(),
+            follower: None,
+            links: None,
             _machine: watch,
         };
         stack.assemble_ceremony(root)?;
+        if network {
+            stack.links = Some(links::Links::open(
+                usize::from(network::FOLLOWER.index),
+                seats,
+            )?);
+        }
         stack.storage_door = stack.storage_door_identity(root)?;
         for seat in 1..=seats {
             stack.spawn_validator(root, seat)?;
@@ -620,7 +713,8 @@ impl LocalStack {
         // liveness clock starts once every seat serves its metrics.
         let all: Vec<usize> = (1..=seats).collect();
         stack.wait_until_ready(&all)?;
-        stack.spawn_rpc_node(root)?;
+        let rpc_node = stack.spawn_full_node(root, &RPC_NODE)?;
+        stack.services.push(rpc_node);
         stack.spawn_faucet_and_indexer(root)?;
         stack.spawn_light_client(root)?;
         stack.spawn_gateway(root)?;
@@ -890,58 +984,71 @@ impl LocalStack {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis());
-        let genesis_out = self.ceremony_dir.join("genesis.json");
-        self.run_bin(
-            root,
-            "bud",
-            &[
-                "genesis",
-                "assemble",
-                "--network",
-                "testnet",
-                "--operators",
-                &operators_dir.to_string_lossy(),
-                "--timestamp-ms",
-                &now_ms.to_string(),
-                "--community",
-                &faucet_addr,
-                "--liquidity",
-                "5151515151515151515151515151515151515151515151515151515151515151",
-                "--ecosystem",
-                "5252525252525252525252525252525252525252525252525252525252525252",
-                "--team",
-                "5353535353535353535353535353535353535353535353535353535353535353",
-                "--burn-reserve",
-                "5454545454545454545454545454545454545454545454545454545454545454",
-                "--bns-primary-seller",
-                &alice_addr,
-                "--work-members",
-                &self.ceremony_dir.join("work").to_string_lossy(),
-                "--echo-domain-record",
-                &echo_poa,
-                "--echo-domain-record",
-                &echo_bft,
-                "--bud-param",
-                storage::GENESIS_BUD_PARAMS[0],
-                "--bud-param",
-                storage::GENESIS_BUD_PARAMS[1],
-                "--bud-param",
-                storage::GENESIS_BUD_PARAMS[2],
-                "--bud-param",
-                storage::GENESIS_BUD_PARAMS[3],
-                "--out",
-                &genesis_out.to_string_lossy(),
-            ],
-        )?;
+        let genesis_out = self.ceremony_dir.join("genesis.json").display().to_string();
+        let mut args: Vec<String> = [
+            "genesis",
+            "assemble",
+            "--network",
+            "testnet",
+            "--operators",
+            &operators_dir.to_string_lossy(),
+            "--timestamp-ms",
+            &now_ms.to_string(),
+            "--community",
+            &faucet_addr,
+            "--liquidity",
+            "5151515151515151515151515151515151515151515151515151515151515151",
+            "--ecosystem",
+            "5252525252525252525252525252525252525252525252525252525252525252",
+            "--team",
+            "5353535353535353535353535353535353535353535353535353535353535353",
+            "--burn-reserve",
+            "5454545454545454545454545454545454545454545454545454545454545454",
+            "--bns-primary-seller",
+            &alice_addr,
+            "--work-members",
+            &self.ceremony_dir.join("work").to_string_lossy(),
+            "--echo-domain-record",
+            &echo_poa,
+            "--echo-domain-record",
+            &echo_bft,
+            "--bud-param",
+            storage::GENESIS_BUD_PARAMS[0],
+            "--bud-param",
+            storage::GENESIS_BUD_PARAMS[1],
+            "--bud-param",
+            storage::GENESIS_BUD_PARAMS[2],
+            "--bud-param",
+            storage::GENESIS_BUD_PARAMS[3],
+        ]
+        .map(str::to_string)
+        .to_vec();
+        self.genesis_args.clone_from(&args);
+        args.extend(["--out".to_string(), genesis_out]);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.run_bin(root, "bud", &args)?;
         Ok(())
     }
 
+    /// Every seat's bootnode as the node at place `dialer` reaches it.
+    fn seats_seen_by(&self, dialer: usize) -> Vec<String> {
+        self.links.as_ref().map_or_else(
+            || self.bootnodes.clone(),
+            |links| links.bootnodes(dialer, &self.bootnodes),
+        )
+    }
+
     fn spawn_validator(&mut self, root: &Path, seat: usize) -> Result<(), String> {
+        self.spawn_seat(root, seat, Lanes::Both)
+    }
+
+    /// Start the process of `seat` with the keys of `lanes`.
+    fn spawn_seat(&mut self, root: &Path, seat: usize, lanes: Lanes) -> Result<(), String> {
         let seat_u16 = u16::try_from(seat).map_err(|_| "seat overflow")?;
         let seat_dir = self.work_dir.join(format!("validator{seat}"));
         fs::create_dir_all(&seat_dir)
             .map_err(|e| format!("cannot create {}: {e}", seat_dir.display()))?;
-        let peers = seat_bootnodes(seat - 1, &self.bootnodes);
+        let peers = seat_bootnodes(seat - 1, &self.seats_seen_by(seat));
         let first_boot = peers
             .first()
             .cloned()
@@ -972,7 +1079,22 @@ impl LocalStack {
             .try_clone()
             .map_err(|e| format!("cannot clone log fd: {e}"))?;
 
-        let child = Command::new(self.bin_dir.join("budlum-core"))
+        let mut command = Command::new(self.bin_dir.join("budlum-core"));
+        if lanes != Lanes::Work {
+            command.arg(format!(
+                "--validator-key-file={}",
+                self.ceremony_dir
+                    .join(format!("validator{seat}.key"))
+                    .display()
+            ));
+        }
+        if lanes != Lanes::Stake {
+            command.env(
+                "BUDLUM_WORK_LANE_KEY_FILE",
+                self.ceremony_dir.join(format!("work{seat}.key")),
+            );
+        }
+        let child = command
             .arg(format!("--config={}", toml_path.display()))
             .arg("--network=testnet")
             .arg(format!(
@@ -981,12 +1103,6 @@ impl LocalStack {
             ))
             .arg("--consensus=pos")
             .arg("--role=validator")
-            .arg(format!(
-                "--validator-key-file={}",
-                self.ceremony_dir
-                    .join(format!("validator{seat}.key"))
-                    .display()
-            ))
             .arg(format!(
                 "--p2p-identity-file={}",
                 self.ceremony_dir
@@ -1010,11 +1126,6 @@ impl LocalStack {
             .arg(format!("--bootstrap={first_boot}"))
             .env("RUST_LOG", "info")
             .env("BUDLUM_KEY_PASSWORD", WALLET_PASSWORD)
-            // The seat also runs its lane B member.
-            .env(
-                "BUDLUM_WORK_LANE_KEY_FILE",
-                self.ceremony_dir.join(format!("work{seat}.key")),
-            )
             .current_dir(root)
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(err_file))
@@ -1110,8 +1221,9 @@ impl LocalStack {
             .ok_or_else(|| "node identity printed no peer id for the RPC node".into())
     }
 
-    fn spawn_rpc_node(&mut self, root: &Path) -> Result<(), String> {
-        let rpc_dir = self.work_dir.join("rpc");
+    /// Start `node` and wait until it answers.
+    fn spawn_full_node(&self, root: &Path, node: &FullNode) -> Result<Child, String> {
+        let rpc_dir = self.work_dir.join(node.name);
         fs::create_dir_all(&rpc_dir)
             .map_err(|e| format!("cannot create {}: {e}", rpc_dir.display()))?;
         let rpc_toml = rpc_dir.join("node.toml");
@@ -1120,29 +1232,32 @@ impl LocalStack {
         } else {
             ""
         };
+        let seats = self.seats_seen_by(usize::from(node.index));
         fs::write(
             &rpc_toml,
             format!(
                 "{}{rpc_section}",
                 storage_door_p2p(
-                    &self.bootnodes,
+                    &seats,
                     &rpc_dir.join("vote-history.json").display().to_string(),
                     &rpc_dir.join("banned-peers.json").display().to_string(),
                 )
             ),
         )
         .map_err(|e| format!("cannot write {}: {e}", rpc_toml.display()))?;
-        let boot0 = self
-            .bootnodes
+        let boot0 = seats
             .first()
             .cloned()
             .ok_or("missing validator1 bootnode")?;
 
-        let rpc_log = fs::File::create(self.work_dir.join("logs/rpc.log"))
-            .map_err(|e| format!("cannot create rpc.log: {e}"))?;
+        let rpc_log = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.work_dir.join(format!("logs/{}.log", node.name)))
+            .map_err(|e| format!("cannot open {}.log: {e}", node.name))?;
         let rpc_err = rpc_log
             .try_clone()
-            .map_err(|e| format!("cannot clone rpc.log: {e}"))?;
+            .map_err(|e| format!("cannot clone {}.log: {e}", node.name))?;
         let rpc_child = Command::new(self.bin_dir.join("budlum-core"))
             .arg(format!("--config={}", rpc_toml.display()))
             .arg("--network=testnet")
@@ -1152,28 +1267,23 @@ impl LocalStack {
             ))
             .arg("--consensus=pos")
             .arg("--role=rpc")
-            .arg(format!("--port={}", LOCAL_P2P_BASE + 9))
+            .arg(format!("--port={}", LOCAL_P2P_BASE + node.index))
             .arg(format!("--db-path={}", rpc_dir.join("db").display()))
             .arg(format!(
                 "--p2p-identity-file={}",
                 rpc_dir.join("node-id.key").display()
             ))
-            .arg(format!("--rpc-public-listener=127.0.0.1:{RPC_PORT}"))
+            .arg(format!("--rpc-public-listener=127.0.0.1:{}", node.public))
             .arg(format!(
-                "--rpc-operator-listener=127.0.0.1:{RPC_OPERATOR_PORT}"
+                "--rpc-operator-listener=127.0.0.1:{}",
+                node.operator
             ))
-            .arg("--metrics-listener=127.0.0.1:29090")
+            .arg(format!("--metrics-listener=127.0.0.1:{}", node.metrics))
             .arg(format!("--bootstrap={boot0}"))
             .env("RUST_LOG", "info")
             .env("BUDLUM_RPC_AUTH_REQUIRED", "0")
             .env("BUDLUM_RPC_ALLOWED_IPS", "")
-            // Native CLI, faucet and indexer all use loopback, so they share
-            // one per-IP budget. Use the actual testnet profile's 600/minute,
-            // not the server's fallback 120; retain a bounded limiter.
-            .env(
-                "BUDLUM_RPC_RATE_LIMIT_PER_MINUTE",
-                TESTNET_RPC_RATE_LIMIT_PER_MINUTE.to_string(),
-            )
+            .env("BUDLUM_RPC_RATE_LIMIT_PER_MINUTE", node.budget.to_string())
             .env(
                 "BUDLUM_RPC_API_KEY",
                 "rehearsal-operator-key-0123456789abcdef",
@@ -1182,12 +1292,15 @@ impl LocalStack {
             .stdout(Stdio::from(rpc_log))
             .stderr(Stdio::from(rpc_err))
             .spawn()
-            .map_err(|e| format!("cannot spawn rpc node: {e}"))?;
-        self.services.push(rpc_child);
-
-        wait_for(30, || call("bud_chainId", "[]"))
-            .ok_or("local RPC node did not answer bud_chainId within 60 s")?;
-        Ok(())
+            .map_err(|e| format!("cannot spawn the {} node: {e}", node.name))?;
+        wait_for(30, || call_at(node.public, "bud_chainId", "[]")).ok_or_else(|| {
+            format!(
+                "the {} node did not answer bud_chainId within 60 s; its log ends:\n{}",
+                node.name,
+                log_tail(&self.work_dir.join(format!("logs/{}.log", node.name)), 20)
+            )
+        })?;
+        Ok(rpc_child)
     }
 
     fn spawn_faucet_and_indexer(&mut self, root: &Path) -> Result<(), String> {
@@ -1530,7 +1643,12 @@ impl Backend<'_> {
 }
 
 fn call(method: &str, params: &str) -> Option<crate::json::Value> {
-    let body = rpc::call(RPC_PORT, method, params, Duration::from_secs(5)).ok()?;
+    call_at(RPC_PORT, method, params)
+}
+
+/// The result of one JSON-RPC call to the node on `port`.
+fn call_at(port: u16, method: &str, params: &str) -> Option<crate::json::Value> {
+    let body = rpc::call(port, method, params, Duration::from_secs(5)).ok()?;
     let value = crate::json::parse(&body).ok()?;
     value.get("result").cloned()
 }
@@ -2272,7 +2390,7 @@ fn local_metrics_snapshot(stack: &mut LocalStack) -> String {
             Duration::from_secs(2),
         ))
     };
-    let mut parts = vec![format!("rpc({})", probe(29090))];
+    let mut parts = vec![format!("rpc({})", probe(RPC_NODE.metrics))];
     for seat in 1..=stack.seats {
         let Some(Some(child)) = stack.validators.get_mut(seat - 1) else {
             parts.push(format!("v{seat}(stopped)"));
@@ -2388,7 +2506,7 @@ fn scenario_chaos(backend: &mut Backend<'_>) -> Result<String, String> {
     }
 }
 
-fn run_scenarios(backend: &mut Backend<'_>, large: bool) -> Vec<Verdict> {
+fn run_scenarios(backend: &mut Backend<'_>, large: bool, network: bool) -> Vec<Verdict> {
     let mut verdicts = Vec::new();
     let mut push = |name: &'static str, result: Result<String, String>| -> bool {
         let ok = result.is_ok();
@@ -2412,6 +2530,10 @@ fn run_scenarios(backend: &mut Backend<'_>, large: bool) -> Vec<Verdict> {
             return verdicts;
         }
     };
+    if network {
+        network::run(backend, &wallets, &mut verdicts);
+        return verdicts;
+    }
     let _ = push(
         "6. transfer and explorer",
         scenario_transfer(backend, &wallets),
@@ -2569,7 +2691,7 @@ fn run_compose(root: &Path, options: &Options) -> Result<Vec<Verdict>, String> {
         root,
         eight_seat: is_eight_seat_repo(root),
     };
-    let out = run_scenarios(&mut backend, false);
+    let out = run_scenarios(&mut backend, false, false);
     if !options.keep_running {
         let _ = run_checked(
             "docker",
@@ -2598,6 +2720,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<String, String> {
     }
 
     let expected = match options.mode {
+        Mode::Local if options.network => CHAIN_STEPS + network::STEPS.len(),
         Mode::Local if options.large => {
             SCENARIOS + storage::STORAGE_SCENARIOS + storage::LARGE_STEPS.len()
         }
@@ -2612,9 +2735,9 @@ pub fn run(root: &Path, args: &[&str]) -> Result<String, String> {
                 .bin_dir
                 .clone()
                 .unwrap_or_else(|| root.join("target/release"));
-            let stack = LocalStack::start(root, bin_dir, options.keep_running)?;
+            let stack = LocalStack::start(root, bin_dir, options.keep_running, options.network)?;
             let mut backend = Backend::Local { root, stack };
-            let verdicts = run_scenarios(&mut backend, options.large);
+            let verdicts = run_scenarios(&mut backend, options.large, options.network);
             if verdicts.iter().any(|verdict| verdict.result.is_err()) {
                 if let Backend::Local { stack, .. } = &backend {
                     let dest = root.join(KEPT_LOGS_DIR);

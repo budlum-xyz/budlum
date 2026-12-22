@@ -235,13 +235,21 @@ together with the funding key, following
 this file to clear a cooldown or daily cap. Verify the node's chain ID and
 funding balance before exposing the service.
 
-Two local rehearsals use the same image:
+Local rehearsals:
 
 - `ops/testnet-local.yml`: the testnet profile end to end on one machine,
   for rehearsal only: ceremony, validators, an RPC node (`127.0.0.1:28545`),
   the faucet (`127.0.0.1:28600`), the explorer API (`127.0.0.1:28700`),
   Prometheus and Grafana (`127.0.0.1:23000`).
   `docker compose -f ops/testnet-local.yml up -d --build`
+- `budlum-tools testnet-rehearsal --local`: the same profile as native
+  processes, driven through the chain, module and storage steps and written
+  up as a report. With `--network` it drives the network steps instead: a
+  node that syncs from nothing, three echo domains with their producers, one
+  of them stopped, crashes and a restored backup, two seats cut off, an even
+  split, each lane below its quorum, and load on the public listener. After
+  each step every node has to hold one finalized history. `churn-nightly.yml`
+  runs it.
 - `ops/docker-compose.yml`: the devnet the CI smoke drives
   (`cargo run --manifest-path xtask/tools/Cargo.toml -- devnet-multinode-smoke`).
 

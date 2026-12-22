@@ -99,9 +99,11 @@ substring in the output. It refuses a backup older than the run, so a stale
  itself. `verify_snapshot` runs on the file the node just wrote, which is the
  case that has to hold every hour.
 * **The node comes back up.** The drill checks the restored database, not a
- restarted node's view of the chain. `docker compose -f ops/testnet-local.yml
- up` and `bud_getStatus` are the check for that, and section 3 of
- `docs/OPERATIONS.md` is the procedure.
+ restarted node's view of the chain. Step 9 of the network rehearsal
+ (`budlum-tools testnet-rehearsal --local --network`) starts a node on a
+ restored backup and compares its blocks, state root and global header with
+ a node that was never stopped; section 3 of `docs/OPERATIONS.md` is the
+ procedure.
 * **Timing.** No number in this document is a measurement of how long a restore
  takes.
 

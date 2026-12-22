@@ -15,6 +15,11 @@ name: Churn Nightly
 # Nothing ran either before. `ci.yml` runs `cargo test --lib` and the binaries, and an
 # integration target under `tests/` is not reached by either, so those invariants
 # were never checked by CI.
+#
+# The `network` job holds the same invariants on real processes: eight validators
+# with their own keys, three echo domains with their own producers, and the network
+# steps of the native rehearsal (`budlum-tools testnet-rehearsal --local --network`):
+# a lane below its quorum, crashes, a restored backup, a split network and load.
 
 on:
   schedule:
@@ -72,3 +77,50 @@ jobs:
           set -euo pipefail
           cargo test --locked --test rehearsal 2>&1 | tee /tmp/rehearsal-fixtures.log
           grep -Eq '^test result: ok\. [1-9][0-9]* passed' /tmp/rehearsal-fixtures.log
+
+  network:
+    name: Network under loss (native rehearsal, chain 45261)
+    runs-on: ubuntu-24.04
+    # Three seats derive their keys again twice, and the alert conditions of a
+    # drill have to clear (up to 100 blocks) before the next one starts.
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install protoc
+        run: python3 .github/scripts/install_protoc.py
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-09-12
+        with:
+          toolchain: "1.97.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: network-rehearsal
+      - name: Build release binaries and tools
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --bin budlum-core --bin bud --bin budlum-faucet --bin budlum-indexer --bin budlum-gateway --bin budlum-light --bin budlum-domain-producer
+          cargo build --release --locked --manifest-path xtask/tools/Cargo.toml
+      - name: Network steps on the running chain
+        timeout-minutes: 200
+        run: |
+          set -euo pipefail
+          ./xtask/tools/target/release/budlum-tools testnet-rehearsal \
+            --local --network --bin-dir target/release --report target/testnet-network-rehearsal.md
+      - name: Keep the report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: testnet-network-rehearsal-report
+          path: target/testnet-network-rehearsal.md
+          if-no-files-found: warn
+      - name: Keep the node logs of a failed or stopped run
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: testnet-network-rehearsal-logs
+          path: |
+            target/testnet-rehearsal-logs/
+            /tmp/budlum-rehearsal-*/logs/*.log
+          if-no-files-found: warn
