@@ -4146,9 +4146,11 @@ impl Blockchain {
             Lane::A => (&ldf.lane_a, &mut cert.lane_a),
             Lane::B => (&ldf.committee, &mut cert.lane_b),
         };
-        let Err(slot) = list.binary_search_by(|held| held.member.cmp(&att.member)) else {
+        // A peer's certificate lists its signers in whatever order it likes.
+        if list.iter().any(|held| held.member == att.member) {
             return;
-        };
+        }
+        let slot = list.partition_point(|held| held.member < att.member);
         let message = cert.subject.message(att.lane);
         let signed = set.get(&att.member).is_some_and(|member| {
             member

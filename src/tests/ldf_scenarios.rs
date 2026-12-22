@@ -230,6 +230,21 @@ fn a_held_certificate_gains_late_signers_and_loses_none() {
     chain.import_ldf_certificate(quorum.clone()).unwrap();
     assert_eq!(held(&chain).digest(), everyone.digest());
 
+    // A peer may list the signers in any order. Hearing each of them again
+    // adds nobody twice: a repeated signer would make the certificate invalid.
+    let mut shuffled = everyone.clone();
+    shuffled.lane_a.reverse();
+    shuffled.lane_b.rotate_left(1);
+    chain.verified_ldf_certificates.clear();
+    chain.import_ldf_certificate(shuffled).unwrap();
+    for lane in [Lane::A, Lane::B] {
+        for index in 0..4 {
+            chain.handle_ldf_attestation(attest(lane, index)).unwrap();
+        }
+    }
+    assert_eq!(held(&chain).digest(), everyone.digest());
+    assert!(held(&chain).verify(&l.a, &l.b, P).is_ok());
+
     // The union stays inside the bound a block may carry.
     let capped = quorum.merged(&everyone, 7);
     assert_eq!(capped.lane_a.len() + capped.lane_b.len(), 7);
