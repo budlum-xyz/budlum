@@ -113,17 +113,48 @@ bud domain quorum-init --kind bft --count 4 --chain-id 45261 \
 The record holds public keys only. The hub checks every block of the domain
 against these keys, so a genesis (`--echo-domain-record`) and a registration
 (`bud domain register-poa --record`, `register-bft --record`) take the record,
-never a list of addresses. The producer signs with the key file:
+never a list of addresses. A PoA set has 3 to 16 authorities, a BFT set 4 to
+48 validators: the proof of a larger set does not fit a transaction.
+
+The producer signs with the key file:
 `budlum-domain-producer --bft-spec <job> --quorum-keys ./secrets/echo-bft.keys`
-(`--poa-spec` for a PoA domain). One producer holds the keys of every signer
-it signs for; there is no way yet to combine the signatures of two producers.
+(`--poa-spec` for a PoA domain). `bud domain record --id <id> --out <file>`
+writes the `domain` field of the job. The signers do not have to share a
+machine: each one checks the job, signs it with its own key file and
+`--write-share <file>`, and any one of them builds the payload with one
+`--share <file>` per signer. A share holds signatures only.
 
 A BFT signer's hash-signature key signs one block per leaf. The producer
 writes each leaf it spends to `<key file>.spent` before it signs and refuses a
 second block at a height. Keep that file with the key file, never restore an
 older copy of it, and never run two copies of the keys. The
-`<key file>.*.leaves` files hold public leaf rows that save deriving a tree of 65,536 keys for each
-block; the producer rebuilds a missing one. A key serves 65,536 domain blocks.
+`<key file>.*.leaves` files hold public leaf rows that save deriving a tree of
+65,536 keys for each block; the producer rebuilds a missing one. A key signs
+65,520 domain blocks. Its last 16 leaves sign changes of the signer set.
+
+### Changing the signer set
+
+A quorum domain replaces its signers with a change that more than two thirds
+of the current set signed: a key was lost, a member leaves, or the BFT keys
+near their last block. The new members make their keys first. BFT keys start
+at the height they take over from (`quorum-init --from-height`).
+
+```
+bud --signing-chain-id 45261 domain set-change-plan --id 3 \
+  --current ./echo-bft.json --next ./echo-bft-next.json --out plan.json
+bud --signing-chain-id 45261 domain set-change-sign --plan plan.json \
+  --quorum-keys ./secrets/echo-bft.keys --out share-1.json
+bud --signing-chain-id 45261 domain set-change-submit --plan plan.json \
+  --share share-1.json --share share-2.json --key-file <wallet>
+```
+
+The signing step prints who stays, who leaves and who joins; read it before
+the share leaves the machine. The change counts from the block that carries
+it: the old set finalizes nothing afterwards, and its blocks that wait above
+the domain's tip are dropped. A frozen domain may change its set, and stays
+frozen until governance opens it. A plan is good for one change; after another
+change of the same domain, make a new plan. Each plan a BFT signer signs costs
+it one of its 16 change leaves.
 
 ## 1. What a lane A validator does
 

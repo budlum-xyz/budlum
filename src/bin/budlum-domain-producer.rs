@@ -16,6 +16,12 @@
 //! sealed or plain. A lane A key signs one block per leaf, so the tool keeps
 //! the spent leaves in `<keys>.spent` and refuses to sign a second block at a
 //! height; the file must move with the keys.
+//!
+//! The signers of a BFT or `PoA` domain need not share a machine. Each one runs
+//! the tool over the same job with its own key file and `--write-share`; the
+//! shares are public, and whoever collects them builds the payload with
+//! `--share`, with or without keys of its own.
+//!
 //! `--write-payload` stores the result without submitting it. The signer is a V5 wallet key
 //! file sealed with a password (`bud wallet create`); neither the key nor the
 //! password is ever taken on the command line.
@@ -77,17 +83,19 @@ struct Cli {
         conflicts_with_all = ["bft_spec", "poa_spec", "dag_spec", "poh_spec", "pospace_spec"]
     )]
     bitcoin_spec: Option<PathBuf>,
-    /// JSON `BftJob`: sign the checkpoint with the BFT validators' keys.
+    /// JSON `BftJob`: sign the checkpoint with the BFT validators' keys, or
+    /// combine their shares.
     #[arg(
         long,
-        requires = "quorum_keys",
+        requires = "signatures",
         conflicts_with_all = ["poa_spec", "dag_spec", "poh_spec", "pospace_spec"]
     )]
     bft_spec: Option<PathBuf>,
-    /// JSON `PoaJob`: sign the block with the `PoA` authorities' keys.
+    /// JSON `PoaJob`: sign the block with the `PoA` authorities' keys, or
+    /// combine their shares.
     #[arg(
         long,
-        requires = "quorum_keys",
+        requires = "signatures",
         conflicts_with_all = ["dag_spec", "poh_spec", "pospace_spec"]
     )]
     poa_spec: Option<PathBuf>,
@@ -106,13 +114,28 @@ struct Cli {
     pospace_spec: Option<PathBuf>,
     /// A mode-0600 JSON file with the signing seeds (`bud domain
     /// quorum-init`); a sealed one opens with the node key password.
-    #[arg(long)]
+    #[arg(long, group = "signatures")]
     quorum_keys: Option<PathBuf>,
+    /// A share another signer wrote with `--write-share` for the same job;
+    /// repeatable.
+    #[arg(long = "share", group = "signatures")]
+    shares: Vec<PathBuf>,
+    /// Sign the job with the keys of `--quorum-keys`, write the signatures to
+    /// this file and exit. `--bft-spec` and `--poa-spec` only.
+    #[arg(
+        long,
+        requires = "quorum_keys",
+        conflicts_with_all = [
+            "shares", "write_payload", "payload", "pow_spec", "bitcoin_spec", "dag_spec",
+            "poh_spec", "pospace_spec"
+        ]
+    )]
+    write_share: Option<PathBuf>,
     /// Write the payload to this file and exit without submitting it.
     #[arg(long)]
     write_payload: Option<PathBuf>,
     /// The V5 wallet key file (`bud wallet create`), sealed with a password.
-    #[arg(long, required_unless_present = "write_payload")]
+    #[arg(long, required_unless_present_any = ["write_payload", "write_share"])]
     key_file: Option<PathBuf>,
     /// A mode-0600 file holding the wallet password; else
     /// `BUD_WALLET_PASSWORD`.
@@ -123,7 +146,7 @@ struct Cli {
     ///
     /// Required for submission and never defaulted. The RPC node's answer is
     /// checked against this operator-named replay domain before signing.
-    #[arg(long, required_unless_present = "write_payload")]
+    #[arg(long, required_unless_present_any = ["write_payload", "write_share"])]
     signing_chain_id: Option<u64>,
     /// Transaction fee in atoms.
     #[arg(long, default_value_t = 1_000)]
@@ -195,19 +218,28 @@ async fn rpc_call(
         .ok_or_else(|| format!("{method}: response has no result"))
 }
 
-/// A BFT checkpoint to sign.
-#[derive(Debug, serde::Deserialize)]
+/// A BFT checkpoint to sign. `signers` are the positions in `members` that
+/// sign it; left out, every member whose keys a signing machine holds signs.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct BftJob {
     block: budlum_core::domain::producer::QuorumBlockSpec,
     chain_id: u64,
     epoch: u64,
     round: u64,
     members: Vec<budlum_core::chain::finality::ValidatorEntry>,
+    #[serde(default)]
     signers: Vec<usize>,
 }
 
+/// The signatures one machine made for a job (`--write-share`).
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+enum BlockShare {
+    Bft(Vec<budlum_core::domain::producer::BftShare>),
+    Poa(Vec<budlum_core::domain::finality_adapter::PoAAuthoritySignature>),
+}
+
 /// A `PoA` block to sign.
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct PoaJob {
     block: budlum_core::domain::producer::QuorumBlockSpec,
     authorities: Vec<budlum_core::domain::finality_adapter::PoAAuthorityKey>,
@@ -258,33 +290,107 @@ fn quorum_key_file(cli: &Cli) -> Result<&std::path::Path, String> {
         .ok_or_else(|| "--quorum-keys is required".to_string())
 }
 
-fn build_bft(
-    cli: &Cli,
-    path: &PathBuf,
-) -> Result<budlum_core::domain::VerifiedDomainCommitment, String> {
-    let job: BftJob = read_json(path, "BftJob")?;
+/// The shares of the validators whose keys `key_file` holds.
+fn sign_bft(
+    key_file: &std::path::Path,
+    job: &BftJob,
+) -> Result<Vec<budlum_core::domain::producer::BftShare>, String> {
     let lane_message = budlum_core::domain::finality_adapter::domain_checkpoint_lane_message(
         job.chain_id,
         job.epoch,
         job.block.height,
         &hex::encode(job.block.block_hash),
     );
+    let all: Vec<usize>;
+    let signers = if job.signers.is_empty() {
+        all = (0..job.members.len()).collect();
+        &all
+    } else {
+        &job.signers
+    };
     // The journal keeps the key file locked until the block is signed.
     let (mut members, _journal) = budlum_core::domain::quorum_keys::bft_members(
-        quorum_key_file(cli)?,
-        job.members,
-        &job.signers,
+        key_file,
+        &job.members,
+        signers,
         job.block.height,
         &lane_message,
     )?;
-    budlum_core::domain::producer::build_bft_commitment(
+    members
+        .iter_mut()
+        .map(|member| {
+            budlum_core::domain::producer::sign_bft_share(
+                &job.block,
+                job.chain_id,
+                job.epoch,
+                member,
+            )
+        })
+        .collect()
+}
+
+fn sign_poa(
+    cli: &Cli,
+    job: &PoaJob,
+) -> Result<Vec<budlum_core::domain::finality_adapter::PoAAuthoritySignature>, String> {
+    budlum_core::domain::producer::sign_poa_shares(
+        &job.block,
+        &job.authorities,
+        &load_authority_signers(cli)?,
+    )
+}
+
+fn build_bft(
+    cli: &Cli,
+    path: &PathBuf,
+) -> Result<budlum_core::domain::VerifiedDomainCommitment, String> {
+    let job: BftJob = read_json(path, "BftJob")?;
+    let mut shares = Vec::new();
+    for path in &cli.shares {
+        match read_json(path, "BlockShare")? {
+            BlockShare::Bft(more) => shares.extend(more),
+            BlockShare::Poa(_) => {
+                return Err(format!("{} holds PoA signatures", path.display()));
+            }
+        }
+    }
+    if let Some(key_file) = &cli.quorum_keys {
+        shares.extend(sign_bft(key_file, &job)?);
+    }
+    let built = budlum_core::domain::producer::combine_bft_commitment(
         &job.block,
         job.chain_id,
         job.epoch,
         job.round,
-        &mut members,
-        &job.signers,
-    )
+        &job.members,
+        &shares,
+    )?;
+    budlum_core::domain::producer::finalized(&job.block.domain, built)
+}
+
+/// `--write-share`: the signatures of this machine's keys over the job.
+fn write_share(cli: &Cli, out: &std::path::Path) -> Result<(), String> {
+    let (block, share) = if let Some(path) = &cli.bft_spec {
+        let job: BftJob = read_json(path, "BftJob")?;
+        let share = BlockShare::Bft(sign_bft(quorum_key_file(cli)?, &job)?);
+        (job.block, share)
+    } else if let Some(path) = &cli.poa_spec {
+        let job: PoaJob = read_json(path, "PoaJob")?;
+        let share = BlockShare::Poa(sign_poa(cli, &job)?);
+        (job.block, share)
+    } else {
+        return Err("--write-share signs a --bft-spec or a --poa-spec".into());
+    };
+    let text = serde_json::to_string_pretty(&share).map_err(|e| format!("share: {e}"))?;
+    std::fs::write(out, text).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+    println!(
+        "signed block {} of domain {} (hash {}): {}",
+        block.height,
+        block.domain.id,
+        hex::encode(block.block_hash),
+        out.display()
+    );
+    Ok(())
 }
 
 fn load_authority_signers(
@@ -298,8 +404,24 @@ fn build_poa(
     path: &PathBuf,
 ) -> Result<budlum_core::domain::VerifiedDomainCommitment, String> {
     let job: PoaJob = read_json(path, "PoaJob")?;
-    let signers = load_authority_signers(cli)?;
-    budlum_core::domain::producer::build_poa_commitment(&job.block, &job.authorities, &signers)
+    let mut signatures = Vec::new();
+    for path in &cli.shares {
+        match read_json(path, "BlockShare")? {
+            BlockShare::Poa(more) => signatures.extend(more),
+            BlockShare::Bft(_) => {
+                return Err(format!("{} holds BFT signatures", path.display()));
+            }
+        }
+    }
+    if cli.quorum_keys.is_some() {
+        signatures.extend(sign_poa(cli, &job)?);
+    }
+    let built = budlum_core::domain::producer::combine_poa_commitment(
+        &job.block,
+        &job.authorities,
+        &signatures,
+    )?;
+    budlum_core::domain::producer::finalized(&job.block.domain, built)
 }
 
 fn build_dag(
@@ -427,6 +549,9 @@ fn http_client() -> Result<reqwest::Client, String> {
 }
 
 async fn run(cli: Cli) -> Result<(), String> {
+    if let Some(path) = &cli.write_share {
+        return write_share(&cli, path);
+    }
     let payload = load_payload(&cli)?;
     if let Some(path) = &cli.write_payload {
         let text = serde_json::to_string_pretty(&payload)
@@ -531,6 +656,8 @@ mod tests {
             poh_spec: None,
             pospace_spec: None,
             quorum_keys: Some(path.clone()),
+            shares: Vec::new(),
+            write_share: None,
             write_payload: Some(path.clone()),
             key_file: None,
             password_file: None,
@@ -571,6 +698,8 @@ mod tests {
             poh_spec: None,
             pospace_spec: None,
             quorum_keys: None,
+            shares: Vec::new(),
+            write_share: None,
             write_payload: None,
             key_file: Some(files.key.clone()),
             password_file: Some(files.password.clone()),
@@ -652,6 +781,8 @@ mod tests {
             poh_spec: None,
             pospace_spec: None,
             quorum_keys: None,
+            shares: Vec::new(),
+            write_share: None,
             write_payload: None,
             key_file: None,
             password_file: None,
@@ -701,6 +832,183 @@ mod tests {
             conflicting.is_err(),
             "two spec flags in one invocation must fail closed rather than silently dropping one"
         );
+    }
+
+    #[test]
+    fn a_share_needs_keys_and_a_job_needs_keys_or_shares() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(
+                std::iter::once("budlum-domain-producer").chain(args.iter().copied()),
+            )
+        };
+        let out = ["--write-payload", "out.json"];
+        for flag in ["--bft-spec", "--poa-spec"] {
+            assert!(
+                parse(&[flag, "job.json", "--share", "a", "--share", "b", out[0], out[1]]).is_ok()
+            );
+            assert!(parse(&[flag, "job.json", "--quorum-keys", "k", out[0], out[1]]).is_ok());
+            assert!(parse(&[flag, "job.json", out[0], out[1]]).is_err());
+            assert!(parse(&[flag, "job.json", "--quorum-keys", "k", "--write-share", "s"]).is_ok());
+            assert!(parse(&[flag, "job.json", "--share", "a", "--write-share", "s"]).is_err());
+        }
+        // A share of any other job would be written over the wrong bytes.
+        assert!(parse(&[
+            "--dag-spec",
+            "job.json",
+            "--quorum-keys",
+            "k",
+            "--write-share",
+            "s"
+        ])
+        .is_err());
+    }
+
+    /// Four signers on four machines: each signs the job with its own key
+    /// file, and a fifth machine without a key builds the payload.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn signers_on_their_own_machines_make_one_payload() {
+        use budlum_core::consensus::ldf::sig::BudlRow;
+        use budlum_core::domain::producer::QuorumBlockSpec;
+        use budlum_core::domain::quorum_keys::{
+            bft_validator_set_hash, generate_bft, generate_poa, poa_authority_keys,
+            DomainQuorumRecord,
+        };
+        use budlum_core::domain::{default_domain, ConsensusKind, VerifiedDomainCommitment};
+
+        const CHAIN: u64 = 45_262;
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: String| dir.path().join(name).to_str().unwrap().to_owned();
+        let run = |args: Vec<String>| {
+            super::run(
+                Cli::try_parse_from(
+                    std::iter::once("budlum-domain-producer".to_owned()).chain(args),
+                )
+                .unwrap(),
+            )
+        };
+        let block = |domain: budlum_core::domain::ConsensusDomain| QuorumBlockSpec {
+            domain,
+            parent_hash: [0; 32],
+            block_hash: [0x22; 32],
+            height: 1,
+            sequence: 1,
+            timestamp_ms: 1_700_000_000_000,
+            producer: None,
+            state_root: [0x33; 32],
+            tx_root: [0x44; 32],
+            event_root: [0x55; 32],
+            hub_echo: None,
+            echo_header: None,
+            delivered: Vec::new(),
+        };
+
+        let (mut poa, mut bft) = (DomainQuorumRecord::default(), DomainQuorumRecord::default());
+        for machine in 0..4 {
+            let (keys, record) = generate_poa(1, CHAIN).unwrap();
+            keys.write_new(at(format!("poa{machine}.keys")).as_ref(), None)
+                .unwrap();
+            poa.merge(record).unwrap();
+            let set = generate_bft(1, CHAIN, BudlRow::TestFast, 0).unwrap();
+            set.keys
+                .write_new(at(format!("bft{machine}.keys")).as_ref(), None)
+                .unwrap();
+            bft.merge(set.record).unwrap();
+        }
+        let authorities = poa_authority_keys(&poa.poa_authority_keys).unwrap();
+        let members: Vec<_> = bft
+            .bft_validators
+            .iter()
+            .map(|record| record.entry().unwrap())
+            .collect();
+        let mut poa_domain =
+            default_domain(7, ConsensusKind::PoA, CHAIN, "poa-authority-quorum", 1);
+        poa_domain.validator_set_hash =
+            budlum_core::domain::finality_adapter::poa_pq_authority_set_hash(
+                &poa_domain,
+                &authorities,
+            )
+            .unwrap();
+        std::fs::write(
+            at("poa.job".into()),
+            serde_json::to_vec(&PoaJob {
+                block: block(poa_domain),
+                authorities,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        // The same signers finalize a BFT domain and a PoS domain.
+        for (kind, adapter) in [
+            (ConsensusKind::Bft, "bft-quorum-commit"),
+            (ConsensusKind::PoS, "pos-qc-finality"),
+        ] {
+            let mut domain = default_domain(8, kind.clone(), CHAIN, adapter, 1);
+            domain.validator_set_hash = bft_validator_set_hash(&members).unwrap();
+            std::fs::write(
+                at(format!("{kind:?}.job")),
+                serde_json::to_vec(&BftJob {
+                    block: block(domain),
+                    chain_id: CHAIN,
+                    epoch: 0,
+                    round: 0,
+                    members: members.clone(),
+                    signers: Vec::new(),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        }
+
+        for (flag, job, keys) in [
+            ("--poa-spec", "poa.job", "poa"),
+            ("--bft-spec", "Bft.job", "bft"),
+            ("--bft-spec", "PoS.job", "bft"),
+        ] {
+            let share = |machine: usize| at(format!("{job}.share{machine}"));
+            for machine in 0..3 {
+                run(vec![
+                    flag.into(),
+                    at(job.into()),
+                    "--quorum-keys".into(),
+                    at(format!("{keys}{machine}.keys")),
+                    "--write-share".into(),
+                    share(machine),
+                ])
+                .await
+                .unwrap();
+            }
+            let combine = |machines: usize| {
+                let mut args = vec![flag.to_owned(), at(job.into())];
+                for machine in 0..machines {
+                    args.extend(["--share".to_owned(), share(machine)]);
+                }
+                args.extend(["--write-payload".to_owned(), at(format!("{job}.payload"))]);
+                run(args)
+            };
+            let short = combine(2).await.expect_err("two of four are no quorum");
+            assert!(!std::path::Path::new(&at(format!("{job}.payload"))).exists());
+            assert!(!short.is_empty());
+            combine(3).await.unwrap();
+            let written: VerifiedDomainCommitment =
+                serde_json::from_slice(&std::fs::read(at(format!("{job}.payload"))).unwrap())
+                    .unwrap();
+            assert_eq!(written.commitment.domain_height, 1);
+        }
+
+        // Shares of the other kind of set do not count.
+        let mixed = run(vec![
+            "--poa-spec".into(),
+            at("poa.job".into()),
+            "--share".into(),
+            at("Bft.job.share0".into()),
+            "--write-payload".into(),
+            at("mixed.payload".into()),
+        ])
+        .await
+        .expect_err("BFT signatures over a PoA job");
+        assert!(mixed.contains("holds BFT signatures"), "{mixed}");
     }
 
     #[cfg(unix)]

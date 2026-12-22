@@ -1130,6 +1130,13 @@ impl GenesisConfig {
                 bft.id
             ));
         }
+        let most = *crate::domain::quorum_keys::VALIDATOR_SET_SIZES.end();
+        if bft_count > most {
+            return Err(format!(
+                "{network} BFT domain {} names {bft_count} validators; a proof of more than {most} does not fit a transaction",
+                bft.id
+            ));
+        }
         if bft.bft_validator_keys.len() != bft_count {
             return Err(format!(
                 "{network} BFT domain {} names {bft_count} validators and {} key records; every validator needs one",
@@ -1156,6 +1163,13 @@ impl GenesisConfig {
         if poa_count < MIN_DOMAIN_SET {
             return Err(format!(
                 "{network} PoA domain {} names {poa_count} authorities; it needs at least {MIN_DOMAIN_SET}",
+                poa.id
+            ));
+        }
+        let most = *crate::domain::quorum_keys::AUTHORITY_SET_SIZES.end();
+        if poa_count > most {
+            return Err(format!(
+                "{network} PoA domain {} names {poa_count} authorities; a proof of more than {most} does not fit a transaction",
                 poa.id
             ));
         }
@@ -1957,6 +1971,25 @@ mod tests {
             assert!(refusal.contains("needs one"), "{kind}: {refusal}");
         }
 
+        // A set whose proof is larger than a transaction finalizes nothing.
+        for (kind, members) in [("poa", 17u8), ("bft", 49)] {
+            let mut crowded = genesis.clone();
+            for domain in &mut crowded.bootstrap_domains {
+                let set: Vec<String> = (1..=members)
+                    .map(|b| Address::from([b; 32]).to_hex())
+                    .collect();
+                match (kind, domain.kind.as_str()) {
+                    ("poa", "poa") => domain.poa_authorities = set,
+                    ("bft", "bft") => domain.bft_validators = set,
+                    _ => {}
+                }
+            }
+            let refusal = crowded
+                .validate_launch_domains(Network::Testnet)
+                .expect_err("the set is too large");
+            assert!(refusal.contains("does not fit"), "{kind}: {refusal}");
+        }
+
         // A key record of somebody the address list does not name.
         let mut foreign = genesis.clone();
         for domain in &mut foreign.bootstrap_domains {
@@ -1980,7 +2013,7 @@ mod tests {
             .expect_err("a proof of possession for another chain")
             .contains("proof of possession"));
         let mut test_keys = genesis;
-        let weak = generate_bft(4, chain, BudlRow::TestFast).expect("keys");
+        let weak = generate_bft(4, chain, BudlRow::TestFast, 0).expect("keys");
         seat_echo_domains(&mut test_keys, weak.record).expect("seats");
         assert!(test_keys
             .validate_launch_domains(Network::Testnet)

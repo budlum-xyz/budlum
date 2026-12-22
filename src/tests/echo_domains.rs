@@ -12,8 +12,8 @@ use crate::core::block::{Block, BlockHeader};
 use crate::core::chain_config::Network;
 use crate::domain::finality_adapter::domain_checkpoint_lane_message;
 use crate::domain::producer::{
-    build_bft_commitment, build_poa_commitment, build_pow_commitment, PowBlockContent,
-    PowChainSpec, QuorumBlockSpec,
+    build_pow_commitment, combine_bft_commitment, combine_poa_commitment, sign_bft_share,
+    sign_poa_shares, PowBlockContent, PowChainSpec, QuorumBlockSpec,
 };
 use crate::domain::quorum_keys::{
     bft_members, generate_bft, generate_poa, poa_authority_keys, DomainQuorumRecord, LeafRowCache,
@@ -115,8 +115,9 @@ fn a_genesis_seeded_poa_domain_finalizes_a_block_and_its_echo_raises_the_grade()
     let domain = seeded(&state, POA);
     let authorities = poa_authority_keys(&record.poa_authority_keys).expect("keys");
     let signers = keys.authority_keypairs().expect("seeds");
-    let built =
-        build_poa_commitment(&first_block(&domain), &authorities, &signers[..3]).expect("builds");
+    let block = first_block(&domain);
+    let signatures = sign_poa_shares(&block, &authorities, &signers[..3]).expect("signs");
+    let built = combine_poa_commitment(&block, &authorities, &signatures).expect("builds");
     assert_eq!(grade(&state), FinalityGrade::Dual);
     submit(&mut state, built).expect("the hub finalizes the block");
     assert_eq!(seeded(&state, POA).last_committed_height, 1);
@@ -125,7 +126,7 @@ fn a_genesis_seeded_poa_domain_finalizes_a_block_and_its_echo_raises_the_grade()
 
 #[test]
 fn a_genesis_seeded_bft_domain_finalizes_a_block_signed_from_its_key_file() {
-    let set = generate_bft(4, chain(), BudlRow::TestFast).expect("keys");
+    let set = generate_bft(4, chain(), BudlRow::TestFast, 0).expect("keys");
     let mut genesis = testnet_genesis();
     seat_echo_domains(&mut genesis, set.record.clone()).expect("seats");
     let mut state = hub(&genesis);
@@ -168,14 +169,13 @@ fn a_genesis_seeded_bft_domain_finalizes_a_block_signed_from_its_key_file() {
             block.height,
             &hex::encode(block.block_hash),
         );
-        let (mut members, _journal) = bft_members(
-            &file,
-            in_file_order.clone(),
-            &signers,
-            block.height,
-            &message,
-        )?;
-        build_bft_commitment(block, chain(), 0, 0, &mut members, &signers)
+        let (mut members, _journal) =
+            bft_members(&file, &in_file_order, &signers, block.height, &message)?;
+        let shares = members
+            .iter_mut()
+            .map(|member| sign_bft_share(block, chain(), 0, member))
+            .collect::<Result<Vec<_>, _>>()?;
+        combine_bft_commitment(block, chain(), 0, 0, &in_file_order, &shares)
     };
     let block = first_block(&domain);
     let built = sign(&block).expect("signs");

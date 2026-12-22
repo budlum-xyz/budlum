@@ -18,7 +18,9 @@ use std::path::Path;
 const CALL: &str = "SchemeStatusRegistry::genesis(";
 
 /// `(file, function)`: the constructors of initial state. Each builds the
-/// registry the chain then owns and governs; none verifies a signature.
+/// registry the chain then owns and governs; none verifies a signature. The
+/// last entry serves tools that run without a node, and the chain repeats
+/// their checks under its own registry.
 const INITIAL_STATE: &[(&str, &str, &str)] = &[
     (
         "src/core/account.rs",
@@ -49,6 +51,11 @@ const INITIAL_STATE: &[(&str, &str, &str)] = &[
         "src/consensus/poa.rs",
         "standalone_registry",
         "the registry-less PoA trait methods score under genesis statuses; the chain's fork choice calls is_better_chain_under with its own registry",
+    ),
+    (
+        "src/domain/producer.rs",
+        "offline_registry",
+        "a domain signer's own tool checks a payload before it is sent; the settlement door checks it again under the chain's registry",
     ),
 ];
 

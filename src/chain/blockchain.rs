@@ -9692,6 +9692,8 @@ impl Blockchain {
     /// again, on the chain a reorg left. One that is still good goes on
     /// waiting. All of them used to be thrown away here, and a checkpoint both
     /// chains share waited until a peer sent its certificate once more.
+    ///
+    /// exposed for: the reorg test in `tests::finality_adversarial`.
     pub(crate) fn retry_pending_finality_certs(&mut self) {
         for cert in std::mem::take(&mut self.pending_finality_certs)
             .into_values()

@@ -75,7 +75,7 @@ pub const DOMAIN_INACTIVITY_RETIREMENT_BLOCKS: u64 = 100_000;
 /// full tables of operator bonds, each held for a whole inactivity window. At
 /// the bound nothing more is reclaimed, and a full table is a governance
 /// decision again, as it is for [`MAX_REGISTERED_DOMAINS`].
-pub const MAX_RECLAIMED_DOMAIN_IDS: usize = 16 * MAX_REGISTERED_DOMAINS;
+const MAX_RECLAIMED_DOMAIN_IDS: usize = 16 * MAX_REGISTERED_DOMAINS;
 
 // Cross-layer domain capacity invariants: every downstream catalog, sentry,
 // finality certificate, and light-proof bundle ceiling derives from or stays
@@ -111,6 +111,12 @@ pub struct ConsensusDomainRegistry {
     /// it. The bootstrap domains of a genesis hold no lease.
     #[serde(default)]
     last_activity_block: BTreeMap<DomainId, u64>,
+    /// How often each domain changed its signer set; no row for a domain that
+    /// never did. The next change names this count, so a change signed for an
+    /// earlier turn of the same set is not a change again. Committed by
+    /// [`Self::progress_root`].
+    #[serde(default)]
+    signer_set_changes: BTreeMap<DomainId, u64>,
     /// Ids of reclaimed domains. An id names one domain for the life of the
     /// chain: bridge rows, app bindings, event proofs and replay nonces are
     /// keyed by it, so a second registrant under the same id would inherit
@@ -159,6 +165,7 @@ impl ConsensusDomainRegistry {
             observed: BTreeMap::new(),
             caip2_by_domain: BTreeMap::new(),
             last_activity_block: BTreeMap::new(),
+            signer_set_changes: BTreeMap::new(),
             reclaimed_ids: BTreeSet::new(),
         }
     }
@@ -339,14 +346,43 @@ impl ConsensusDomainRegistry {
         self.observed.remove(&id);
         self.last_activity_block.remove(&id);
         self.caip2_by_domain.remove(&id);
+        self.signer_set_changes.remove(&id);
         self.reclaimed_ids.insert(id);
         Ok(domain)
     }
 
     /// Whether `id` named a domain that was reclaimed.
-    #[must_use]
-    pub fn is_reclaimed(&self, id: DomainId) -> bool {
+    fn is_reclaimed(&self, id: DomainId) -> bool {
         self.reclaimed_ids.contains(&id)
+    }
+
+    /// How often the domain `id` changed its signer set.
+    #[must_use]
+    pub fn signer_set_changes(&self, id: DomainId) -> u64 {
+        self.signer_set_changes.get(&id).copied().unwrap_or(0)
+    }
+
+    /// Makes `next` the set hash the blocks of `id` are checked against,
+    /// counts the change and returns the height of the domain's tip. The
+    /// caller verified the change
+    /// (`settlement::set_rotation::execute_set_change`).
+    ///
+    /// # Errors
+    ///
+    /// An unknown domain, or a spent counter. Nothing changes then.
+    pub fn change_signer_set(&mut self, id: DomainId, next: Hash32) -> Result<u64, String> {
+        let changes = self
+            .signer_set_changes(id)
+            .checked_add(1)
+            .ok_or_else(|| format!("domain {id} counts no further set change"))?;
+        let domain = self
+            .domains
+            .get_mut(&id)
+            .ok_or_else(|| format!("Unknown domain {id}"))?;
+        domain.validator_set_hash = next;
+        let tip = domain.last_committed_height;
+        self.signer_set_changes.insert(id, changes);
+        Ok(tip)
     }
 
     /// Adds what an adapter checked for a commitment of `id`.
@@ -769,6 +805,15 @@ impl ConsensusDomainRegistry {
                         Err(_) => hash_fields_bytes(&[b"BDLM_DOMAIN_FACTS_UNENCODABLE_V1", &base]),
                     },
                     _ => base,
+                };
+                // The count decides which set change comes next.
+                let leaf = match self.signer_set_changes.get(&domain.id) {
+                    Some(changes) => hash_fields_bytes(&[
+                        b"BDLM_DOMAIN_SET_CHANGES_LEAF_V1",
+                        &leaf,
+                        &changes.to_le_bytes(),
+                    ]),
+                    None => leaf,
                 };
                 // The lease decides when the record leaves the registry. A
                 // node restored with another lease would agree today and

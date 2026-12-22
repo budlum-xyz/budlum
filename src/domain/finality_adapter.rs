@@ -585,7 +585,10 @@ pub fn domain_checkpoint_lane_message(
 /// A lane key signs once per leaf and a domain commits every height, so a key
 /// whose epoch window covers more than one block is refused: its member would
 /// sign several blocks with one one-time key, and two such signatures let
-/// anybody sign a third. The key's scheme must still verify on this chain.
+/// anybody sign a third. The last leaves of a key sign no block: they are kept
+/// for the change of the domain's set
+/// ([`crate::domain::quorum_keys::signs_block_at`]). The key's scheme must
+/// still verify on this chain.
 ///
 /// # Errors
 ///
@@ -631,13 +634,19 @@ fn verify_lane_quorum(
                 entry.address
             ));
         }
-        if key
+        let Some(map) = key
             .leaf_map()
-            .is_none_or(|map| map.window.0 != crate::domain::quorum_keys::DOMAIN_LANE_WINDOW)
-        {
+            .filter(|map| map.window.0 == crate::domain::quorum_keys::DOMAIN_LANE_WINDOW)
+        else {
             return Err(format!(
                 "signer {} registers no lane A key that signs one domain block per leaf",
                 entry.address
+            ));
+        };
+        if !crate::domain::quorum_keys::signs_block_at(&map, cert.checkpoint_height) {
+            return Err(format!(
+                "signer {} has no block leaf for height {}: the domain needs a new set",
+                entry.address, cert.checkpoint_height
             ));
         }
         key.verify(cert.checkpoint_height, &message, signature)
@@ -1438,62 +1447,70 @@ impl PoAFinalityAdapter {
                 domain.id
             )));
         }
-        let active_denominator = if let Some(admitted_set) = admitted {
-            let count = keys
-                .keys()
-                .filter(|authority| admitted_set.contains(authority))
-                .count();
-            if count == 0 {
-                return Ok(FinalityStatus::Rejected(format!(
-                    "PoA domain {} has no admitted authorities in the registered authority set",
-                    domain.id
-                )));
-            }
-            count
-        } else {
-            keys.len()
-        };
         let digest = poa_commit_digest(domain.domain_chain_id, domain.id, commitment);
+        Ok(
+            match self.count_authorities(registry, domain.id, &keys, admitted, &digest, signatures)
+            {
+                Err(refusal) => FinalityStatus::Rejected(refusal),
+                Ok((signed, required)) if signed >= required => FinalityStatus::Finalized,
+                Ok((signed, required)) => FinalityStatus::Pending {
+                    required_depth: required as u64,
+                    observed_depth: signed as u64,
+                },
+            },
+        )
+    }
+
+    /// How many authorities of `keys` signed `digest`, and how many the quorum
+    /// takes. With `admitted`, only admitted authorities count on either side.
+    /// The one count behind a `PoA` block and a change of the domain's set.
+    ///
+    /// # Errors
+    ///
+    /// The refusal of the first signature that is not admitted, not from the
+    /// set, or does not verify.
+    pub(crate) fn count_authorities(
+        &self,
+        registry: &crate::crypto::scheme::SchemeStatusRegistry,
+        domain_id: DomainId,
+        keys: &std::collections::BTreeMap<crate::core::address::Address, &[u8]>,
+        admitted: Option<&std::collections::BTreeSet<crate::core::address::Address>>,
+        digest: &Hash32,
+        signatures: &[PoAAuthoritySignature],
+    ) -> Result<(usize, usize), String> {
+        let active = admitted.map_or(keys.len(), |admitted_set| {
+            keys.keys()
+                .filter(|authority| admitted_set.contains(authority))
+                .count()
+        });
+        if active == 0 {
+            return Err(format!(
+                "PoA domain {domain_id} has no admitted authorities in the registered authority set"
+            ));
+        }
         let mut valid_signers = std::collections::BTreeSet::new();
         for sig in signatures {
-            if let Some(admitted_set) = admitted {
-                if !admitted_set.contains(&sig.authority) {
-                    return Ok(FinalityStatus::Rejected(format!(
-                        "PoA domain {} commitment authority {} is not admitted: \
-                         the admission gate revoked it or its KYC horizon elapsed",
-                        domain.id, sig.authority
-                    )));
-                }
+            if admitted.is_some_and(|admitted_set| !admitted_set.contains(&sig.authority)) {
+                return Err(format!(
+                    "PoA domain {domain_id} commitment authority {} is not admitted: \
+                     the admission gate revoked it or its KYC horizon elapsed",
+                    sig.authority
+                ));
             }
             let Some(public_key) = keys.get(&sig.authority) else {
-                return Ok(FinalityStatus::Rejected(
-                    "PoA signature from a non-authority".into(),
-                ));
+                return Err("PoA signature from a non-authority".into());
             };
-            if crate::consensus::authority_signature::verify_poa(
+            crate::consensus::authority_signature::verify_poa(
                 registry,
                 sig.authority.as_bytes(),
                 public_key,
-                &digest,
+                digest,
                 &sig.signature,
             )
-            .is_err()
-            {
-                return Ok(FinalityStatus::Rejected(
-                    "PoA authority signature verification failed".into(),
-                ));
-            }
+            .map_err(|_| "PoA authority signature verification failed".to_string())?;
             valid_signers.insert(sig.authority);
         }
-        let required = self.required_signatures(active_denominator);
-        if valid_signers.len() >= required {
-            Ok(FinalityStatus::Finalized)
-        } else {
-            Ok(FinalityStatus::Pending {
-                required_depth: required as u64,
-                observed_depth: valid_signers.len() as u64,
-            })
-        }
+        Ok((valid_signers.len(), self.required_signatures(active)))
     }
 
     /// Verify a `PoA` commitment against an optional live `poa_onboarding`
@@ -5144,7 +5161,7 @@ mod tests {
         let cert = FinalityCert {
             chain_id: crate::core::transaction::DEFAULT_CHAIN_ID,
             epoch: 4,
-            checkpoint_height: 12,
+            checkpoint_height: 10,
             checkpoint_hash: hex::encode([9u8; 32]),
             agg_sig_bls: vec![],
             bitmap: vec![0b011],
@@ -5200,7 +5217,7 @@ mod tests {
         for (validator, key) in validators.iter_mut().zip(&keys) {
             validator.lane_key = key.key().to_bytes();
         }
-        assert_eq!(keys[0].key().chain_epoch(12), keys[0].key().chain_epoch(13));
+        assert_eq!(keys[0].key().chain_epoch(10), keys[0].key().chain_epoch(11));
         let snapshot = ValidatorSetSnapshot::new(4, validators);
         cert.set_hash = snapshot.set_hash.clone();
         let lanes = lanes_signed_by(&cert, &snapshot, &mut keys, &[0, 1]);

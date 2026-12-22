@@ -11,6 +11,7 @@ RPC methods expose reads and point writers at `bud_sendRawTransaction`.
 | Variant | Writes |
 |---|---|
 | `RegisterDomain`, `SubmitCommitment`, `RegisterSovereignTemplate`, `SetZkProgram`, `SubmitZkProof` | consensus domains, their commitments and anchors |
+| `ChangeSignerSet` | the next signer set of a quorum domain |
 | `ProofMarket` | proof-market escrow, tasks, receipts, payments and refunds |
 | `RelayerIntent` | outbound relayer intents, solver bids, settlement and expiry |
 | `AppBinding` | AppBinding applications, payments, ownership claims and solver intents |
@@ -21,6 +22,31 @@ live task to the same signed sender. Retired task IDs are retained only through
 the epoch in which they were used: every admitted ID commits to the chain's
 current `created_epoch`, so an older ID cannot be re-derived after the boundary
 and lifetime market use cannot fill a permanent global denylist.
+
+## Changing a domain's signers
+
+A PoA, BFT, PoS, DAG, PoH or PoSpace domain registers the hash of its signer
+set. `ChangeSignerSet` carries the current set, the next set and the
+signatures of the current one over both. The door takes it when:
+
+- the domain is known, not retired, and its registered hash is the hash of the
+  carried current set;
+- the change names the number of changes the domain had before, so a signed
+  change applies once and never again after the set comes back;
+- more than two thirds of the current set signed: composite authority keys for
+  a PoA set (admitted ones, if the domain is permissioned), stake over the
+  BUDL hash-signature keys for a validator set;
+- the next set passes the rules of a new domain: size, stake, BLS proof of
+  possession, production key row on a public network, no key twice, and a leaf
+  left for the domain's next block. A hash-signature tree that stays in the
+  set stays with its member and in the same form.
+
+A hash-signature key keeps its last 16 leaves for these signatures and signs
+no block with them, so a set whose block leaves are spent can still name the
+next one. The change takes effect in its block. Commitments that wait above
+the domain's tip are dropped with the set that signed them, and a set that
+left can neither finalize nor freeze the domain. A frozen domain may change
+its set; the change does not open it.
 
 ## Carriage without relayers
 

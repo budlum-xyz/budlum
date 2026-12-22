@@ -356,3 +356,7 @@ pub mod ldf_scenarios;
 // The launch echo domains: genesis set, producer, settlement door, grade.
 #[cfg(test)]
 pub mod echo_domains;
+
+// A quorum domain hands over to its next signer set.
+#[cfg(test)]
+pub mod domain_set_change;

@@ -1786,7 +1786,14 @@ impl RpcServer {
             "validatorSetHash": Self::bytes32_to_0x(d.validator_set_hash),
             "finalityAdapter": d.finality_adapter,
             "minConfirmations": Self::to_hex(d.min_confirmations),
-            "powParameters": d.pow_parameters,
+            // The work floor is any 128-bit number the registrant chose, and
+            // `json!` panics on one that does not fit 64 bits.
+            "powParameters": d.pow_parameters.map(|floor| serde_json::json!({
+                "min_difficulty_bits": floor.min_difficulty_bits,
+                "max_difficulty_bits": floor.max_difficulty_bits,
+                "min_cumulative_work": format!("0x{:x}", floor.min_cumulative_work),
+                "max_headers": floor.max_headers,
+            })),
             "bridgeEnabled": d.bridge_enabled,
             "blockHashScheme": format!("{:?}", d.block_hash_scheme),
             "stateRootScheme": format!("{:?}", d.state_root_scheme),
@@ -9663,14 +9670,8 @@ impl BudlumApiServer for RpcServer {
                     .cloned()
             })
             .unwrap_or(serde_json::Value::Null);
-        let domain = self
-            .chain
-            .get_consensus_domains()
-            .await
-            .into_iter()
-            .find(|domain| domain.id == domain_id);
-        match domain {
-            Some(domain) => {
+        match self.chain.get_consensus_domain(domain_id).await {
+            Some((domain, signer_set_changes)) => {
                 let hub = crate::consensus::universal_finality::FinalityGuarantee::settlement_hub();
                 let guarantee =
                     crate::consensus::universal_finality::FinalityGuarantee::for_domain(&domain);
@@ -9698,6 +9699,11 @@ impl BudlumApiServer for RpcServer {
                     "lastCommittedHeight": Self::to_hex(domain.last_committed_height),
                     "lastCommittedHash": Self::bytes32_to_0x(domain.last_committed_hash),
                     "validatorSetHash": Self::bytes32_to_0x(domain.validator_set_hash),
+                    "signerSetChanges": Self::to_hex(signer_set_changes),
+                    // The record as JSON text, as a producer's job and a set
+                    // change plan carry it (`bud domain record`): a 128-bit
+                    // work floor has no JSON value form.
+                    "record": serde_json::to_string(&domain).ok(),
                     "quantumClass": facts["quantumClass"].clone(),
                     "observedSchemes": facts["observedSchemes"].clone(),
                     "universalFinality": serde_json::to_value(guarantee)

@@ -1,0 +1,656 @@
+//! A quorum domain changes its signer set end to end: the current set signs
+//! on its own machines, the settlement door takes the change, and from then
+//! on only the next set finalizes the domain's blocks.
+
+use std::path::PathBuf;
+
+use crate::chain::finality::ValidatorEntry;
+use crate::chain::genesis::testnet_genesis;
+use crate::chain::genesis_ceremony::fixtures::seat_echo_domains;
+use crate::consensus::ldf::sig::{BudlRow, LaneKey};
+use crate::core::account::AccountState;
+use crate::core::address::Address;
+use crate::core::chain_config::Network;
+use crate::core::transaction::{Transaction, TransactionType};
+use crate::domain::finality_adapter::{domain_checkpoint_lane_message, PoAAuthorityKey};
+use crate::domain::plugin::default_domain;
+use crate::domain::producer::{
+    combine_bft_commitment, combine_poa_commitment, sign_bft_share, sign_poa_shares,
+    QuorumBlockSpec,
+};
+use crate::domain::quorum_keys::{
+    bft_members, bft_validator_set_hash, generate_bft, generate_poa, poa_authority_keys,
+    DomainQuorumRecord, GeneratedBftSet, QuorumKeys,
+};
+use crate::domain::types::{ConsensusDomain, ConsensusKind, DomainStatus};
+use crate::domain::VerifiedDomainCommitment;
+use crate::settlement::domains::{
+    execute_settlement_tx, register_domain, SettlementTx, SettlementTxContext,
+};
+use crate::settlement::set_rotation::{DomainSetChange, SetApproval, SetChangePlan, SignerSet};
+
+const POA: u32 = 4;
+const BFT: u32 = 40;
+
+fn testnet() -> u64 {
+    Network::Testnet.chain_id().value()
+}
+
+fn devnet() -> u64 {
+    Network::Devnet.chain_id().value()
+}
+
+fn send(state: &mut AccountState, chain_id: u64, tx: SettlementTx) -> Result<(), String> {
+    execute_settlement_tx(
+        state,
+        &SettlementTxContext {
+            sender: Address::from([0xCA; 32]),
+            chain_id,
+            fee: 0,
+            bls: crate::cross_domain::external::intake::IntakeState::production_bls,
+        },
+        &tx,
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn change(state: &mut AccountState, chain_id: u64, change: DomainSetChange) -> Result<(), String> {
+    send(
+        state,
+        chain_id,
+        SettlementTx::ChangeSignerSet(Box::new(change)),
+    )
+}
+
+fn domain(state: &AccountState, id: u32) -> ConsensusDomain {
+    state.settlement.domains.get(id).cloned().expect("a domain")
+}
+
+fn block(domain: &ConsensusDomain, hash: u8) -> QuorumBlockSpec {
+    QuorumBlockSpec {
+        domain: domain.clone(),
+        height: domain.last_committed_height + 1,
+        block_hash: [hash; 32],
+        parent_hash: domain.last_committed_hash,
+        state_root: [3; 32],
+        tx_root: [4; 32],
+        event_root: [5; 32],
+        timestamp_ms: 1_800_000_000_000,
+        sequence: domain.last_committed_height + 1,
+        producer: None,
+        hub_echo: None,
+        echo_header: None,
+        delivered: Vec::new(),
+    }
+}
+
+/// The machines of a `PoA` set: two authorities on each, with their record.
+struct PoaSet {
+    dir: tempfile::TempDir,
+    files: Vec<PathBuf>,
+    record: DomainQuorumRecord,
+}
+
+impl PoaSet {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut record = DomainQuorumRecord::default();
+        let mut files = Vec::new();
+        for machine in 0..2 {
+            let (keys, part) = generate_poa(2, testnet()).expect("keys");
+            let file = dir.path().join(format!("{machine}.json"));
+            keys.write_new(&file, None).expect("writes");
+            files.push(file);
+            record.merge(part).expect("one chain");
+        }
+        Self { dir, files, record }
+    }
+
+    fn authorities(&self) -> Vec<PoAAuthorityKey> {
+        poa_authority_keys(&self.record.poa_authority_keys).expect("keys")
+    }
+
+    fn build(&self, domain: &ConsensusDomain, hash: u8) -> VerifiedDomainCommitment {
+        let spec = block(domain, hash);
+        let mut signatures = Vec::new();
+        for file in &self.files {
+            let pairs = QuorumKeys::load(file)
+                .expect("loads")
+                .authority_keypairs()
+                .expect("seeds");
+            signatures.extend(sign_poa_shares(&spec, &self.authorities(), &pairs).expect("signs"));
+        }
+        combine_poa_commitment(&spec, &self.authorities(), &signatures).expect("combines")
+    }
+
+    fn sign_change(&self, plan: &SetChangePlan) -> Vec<SetApproval> {
+        self.files
+            .iter()
+            .map(|file| plan.sign(file).expect("signs"))
+            .collect()
+    }
+}
+
+fn poa_hub(set: &PoaSet) -> AccountState {
+    let mut genesis = testnet_genesis();
+    seat_echo_domains(&mut genesis, set.record.clone()).expect("seats");
+    genesis.build_state()
+}
+
+fn poa_plan(state: &AccountState, from: &PoaSet, to: &PoaSet) -> SetChangePlan {
+    SetChangePlan::new(
+        testnet(),
+        domain(state, POA),
+        state.settlement.domains.signer_set_changes(POA),
+        &from.record,
+        &to.record,
+    )
+    .expect("a plan the hub takes")
+}
+
+#[test]
+fn a_poa_domain_follows_the_set_its_quorum_named() {
+    let (old, new) = (PoaSet::new(), PoaSet::new());
+    let mut state = poa_hub(&old);
+    let before = domain(&state, POA);
+    let roots = |state: &AccountState| {
+        (
+            state.settlement.domains.root(),
+            state.settlement.domains.progress_root(),
+        )
+    };
+    let first_roots = roots(&state);
+
+    let plan = poa_plan(&state, &old, &new);
+    let shares = old.sign_change(&plan);
+    // Two of four authorities are no quorum, and the machine that collects
+    // the shares learns it before it pays a fee.
+    let half = plan
+        .clone()
+        .complete(shares[..1].to_vec())
+        .expect_err("half of the set");
+    assert!(half.contains("it takes 3"), "{half}");
+    let signed = plan.clone().complete(shares.clone()).expect("a quorum");
+    change(&mut state, testnet(), signed.clone()).expect("the hub takes it");
+    let after = domain(&state, POA);
+    assert_ne!(after.validator_set_hash, before.validator_set_hash);
+    assert_eq!(state.settlement.domains.signer_set_changes(POA), 1);
+    assert_ne!(roots(&state).0, first_roots.0);
+    assert_ne!(roots(&state).1, first_roots.1);
+
+    // The set that left finalizes nothing, the next one does.
+    let refused = send(
+        &mut state,
+        testnet(),
+        SettlementTx::SubmitCommitment(Box::new(old.build(&before, 0xA1))),
+    );
+    assert!(refused.is_err(), "the old set still signs");
+    let built = new.build(&after, 0xA2);
+    send(
+        &mut state,
+        testnet(),
+        SettlementTx::SubmitCommitment(Box::new(built)),
+    )
+    .expect("the next set finalizes a block");
+    assert_eq!(domain(&state, POA).last_committed_height, 1);
+    drop((old.dir, new.dir));
+}
+
+#[test]
+fn a_set_change_is_no_change_a_second_time() {
+    let (a, b) = (PoaSet::new(), PoaSet::new());
+    let mut state = poa_hub(&a);
+    let plan = poa_plan(&state, &a, &b);
+    let there = plan.clone().complete(a.sign_change(&plan)).expect("signed");
+    change(&mut state, testnet(), there.clone()).expect("a to b");
+    let plan = poa_plan(&state, &b, &a);
+    let back = plan.clone().complete(b.sign_change(&plan)).expect("signed");
+    change(&mut state, testnet(), back).expect("b to a");
+
+    // The set is `a` again, as it was when `a` signed for `b`.
+    let replayed = change(&mut state, testnet(), there.clone()).expect_err("replayed");
+    assert!(
+        replayed.contains("changed its set 2 times"),
+        "unexpected: {replayed}"
+    );
+    let mut renumbered = there;
+    renumbered.index = 2;
+    let forged = change(&mut state, testnet(), renumbered).expect_err("renumbered");
+    assert!(forged.contains("signature"), "unexpected: {forged}");
+    assert_eq!(state.settlement.domains.signer_set_changes(POA), 2);
+}
+
+#[test]
+fn a_change_signed_for_one_hub_or_domain_is_none_for_another() {
+    let (old, new) = (PoaSet::new(), PoaSet::new());
+    let mut state = poa_hub(&old);
+    let plan = poa_plan(&state, &old, &new);
+    let signed = plan
+        .clone()
+        .complete(old.sign_change(&plan))
+        .expect("signed");
+    let before = bincode::serialize(&state.settlement.domains).expect("encodes");
+    assert!(change(&mut state, devnet(), signed.clone()).is_err());
+
+    // A set nobody registered, a next set nobody signed, a retired domain.
+    let mut stranger = signed.clone();
+    stranger.current = stranger.next.clone();
+    assert!(change(&mut state, testnet(), stranger)
+        .expect_err("a foreign set")
+        .contains("not the one domain"));
+    let mut swapped = signed.clone();
+    swapped.next = SignerSet::Authorities(PoaSet::new().authorities());
+    assert!(change(&mut state, testnet(), swapped)
+        .expect_err("another next set")
+        .contains("signature"));
+    let mut unknown = signed.clone();
+    unknown.domain_id = 4_000;
+    assert!(change(&mut state, testnet(), unknown)
+        .expect_err("an unknown domain")
+        .contains("Unknown domain"));
+    assert_eq!(
+        bincode::serialize(&state.settlement.domains).expect("encodes"),
+        before,
+        "a refused change writes nothing"
+    );
+
+    // A frozen domain may replace a stolen key before the vote opens it.
+    let frozen = |state: &mut AccountState, status| {
+        state
+            .settlement
+            .domains
+            .get_mut(POA)
+            .expect("a domain")
+            .status = status;
+    };
+    frozen(&mut state, DomainStatus::Retired);
+    assert!(change(&mut state, testnet(), signed.clone()).is_err());
+    frozen(&mut state, DomainStatus::Frozen);
+    change(&mut state, testnet(), signed).expect("a frozen domain changes its set");
+    assert_eq!(domain(&state, POA).status, DomainStatus::Frozen);
+}
+
+#[test]
+fn commitments_waiting_above_the_tip_leave_with_the_set_that_signed_them() {
+    let (old, new) = (PoaSet::new(), PoaSet::new());
+    let mut state = poa_hub(&old);
+    // A block two heights above the tip waits for its parent.
+    let mut early = domain(&state, POA);
+    early.last_committed_height = 1;
+    early.last_committed_hash = [0xB1; 32];
+    let built = old.build(&early, 0xB2);
+    send(
+        &mut state,
+        testnet(),
+        SettlementTx::SubmitCommitment(Box::new(built)),
+    )
+    .expect("stored");
+    assert_eq!(
+        state.settlement.commitments.pending_count_above(POA, 0),
+        1,
+        "the block waits"
+    );
+    let plan = poa_plan(&state, &old, &new);
+    let signed = plan
+        .clone()
+        .complete(old.sign_change(&plan))
+        .expect("signed");
+    change(&mut state, testnet(), signed).expect("the hub takes it");
+    assert_eq!(state.settlement.commitments.pending_count_above(POA, 0), 0);
+}
+
+#[test]
+fn a_permissioned_domain_takes_no_authority_nobody_admitted() {
+    let (old, new) = (PoaSet::new(), PoaSet::new());
+    let mut state = poa_hub(&old);
+    let admin = Address::from([0xAD; 32]);
+    state.poa_onboarding.add_admin(POA, admin);
+    let admit = |state: &mut AccountState, set: &PoaSet| {
+        for key in set.authorities() {
+            state
+                .poa_onboarding
+                .submit_application(POA, key.authority, [1; 32], 0)
+                .expect("applies");
+            state
+                .poa_onboarding
+                .approve(POA, admin, key.authority, 0, 1_000)
+                .expect("admits");
+        }
+    };
+    admit(&mut state, &old);
+    let plan = poa_plan(&state, &old, &new);
+    let signed = plan
+        .clone()
+        .complete(old.sign_change(&plan))
+        .expect("signed");
+    let refusal = change(&mut state, testnet(), signed.clone()).expect_err("nobody admitted them");
+    assert!(refusal.contains("is not admitted"), "{refusal}");
+    admit(&mut state, &new);
+    change(&mut state, testnet(), signed).expect("every member is admitted");
+}
+
+/// A BFT set on test keys with its key file. The devnet takes them.
+struct BftSet {
+    dir: tempfile::TempDir,
+    file: PathBuf,
+    set: GeneratedBftSet,
+}
+
+impl BftSet {
+    fn from(height: u64) -> Self {
+        let set = generate_bft(4, devnet(), BudlRow::TestFast, height).expect("keys");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("bft.json");
+        set.keys.write_new(&file, None).expect("writes");
+        Self { dir, file, set }
+    }
+
+    fn entries(&self) -> Vec<ValidatorEntry> {
+        self.set
+            .record
+            .bft_validators
+            .iter()
+            .map(|record| record.entry().expect("hex"))
+            .collect()
+    }
+
+    fn build(&self, domain: &ConsensusDomain) -> Result<VerifiedDomainCommitment, String> {
+        let spec = block(domain, 0xC0);
+        let message =
+            domain_checkpoint_lane_message(devnet(), 0, spec.height, &hex::encode(spec.block_hash));
+        let (mut members, _journal) = bft_members(
+            &self.file,
+            &self.entries(),
+            &[0, 1, 2],
+            spec.height,
+            &message,
+        )?;
+        let shares = members
+            .iter_mut()
+            .map(|member| sign_bft_share(&spec, devnet(), 0, member))
+            .collect::<Result<Vec<_>, _>>()?;
+        combine_bft_commitment(&spec, devnet(), 0, 0, &self.entries(), &shares)
+    }
+}
+
+/// A hub with a BFT domain of `set` whose tip is at `tip`.
+fn bft_hub(set: &BftSet, tip: u64) -> AccountState {
+    let mut state = AccountState::new();
+    let mut row = default_domain(BFT, ConsensusKind::Bft, devnet(), "bft-quorum-commit", 1);
+    row.validator_set_hash = bft_validator_set_hash(&set.entries()).expect("a set");
+    register_domain(&mut state, row).expect("registers");
+    let row = state.settlement.domains.get_mut(BFT).expect("a domain");
+    row.last_committed_height = tip;
+    row.last_committed_hash = if tip == 0 { [0; 32] } else { [0xBF; 32] };
+    state
+}
+
+#[test]
+fn a_bft_domain_out_of_one_time_keys_names_its_next_set() {
+    // A test key has sixteen leaves: twelve sign the blocks 0 to 11, the last
+    // four are kept for set changes.
+    let old = BftSet::from(0);
+    let mut state = bft_hub(&old, 11);
+    let refusal = old
+        .build(&domain(&state, BFT))
+        .expect_err("block 12 has no leaf");
+    assert!(refusal.contains("the domain needs new keys"), "{refusal}");
+
+    let plan_to = |state: &AccountState, next: &BftSet| {
+        SetChangePlan::new(
+            devnet(),
+            domain(state, BFT),
+            0,
+            &old.set.record,
+            &next.set.record,
+        )
+    };
+    // Keys that start at block 0 would be spent already.
+    let stale = BftSet::from(0);
+    assert!(plan_to(&state, &stale)
+        .expect_err("spent on arrival")
+        .contains("has no leaf for block 12"));
+
+    let next = BftSet::from(12);
+    let plan = plan_to(&state, &next).expect("a plan the hub takes");
+    let share = plan.sign(&old.file).expect("the kept leaves sign");
+    // Signing the same plan again repeats the signatures, slot for slot.
+    assert_eq!(plan.sign(&old.file).expect("signs again"), share);
+    let signed = plan.complete(vec![share]).expect("a quorum");
+    change(&mut state, devnet(), signed).expect("the hub takes it");
+    let built = next.build(&domain(&state, BFT)).expect("signs block 12");
+    send(
+        &mut state,
+        devnet(),
+        SettlementTx::SubmitCommitment(Box::new(built)),
+    )
+    .expect("the domain goes on");
+    assert_eq!(domain(&state, BFT).last_committed_height, 12);
+    drop((old.dir, next.dir, stale.dir));
+}
+
+#[test]
+fn a_proposal_nobody_finished_costs_a_signer_one_slot() {
+    let old = BftSet::from(0);
+    let state = bft_hub(&old, 3);
+    let slots = |share: SetApproval| match share {
+        SetApproval::Validators(signatures) => {
+            signatures.iter().map(|s| s.slot).collect::<Vec<_>>()
+        }
+        SetApproval::Authorities(_) => Vec::new(),
+    };
+    // Four kept leaves, four proposals; the fifth finds none.
+    for expected in 0..5u32 {
+        let next = BftSet::from(4);
+        let plan = SetChangePlan::new(
+            devnet(),
+            domain(&state, BFT),
+            0,
+            &old.set.record,
+            &next.set.record,
+        )
+        .expect("a plan");
+        let signed = plan.sign(&old.file);
+        if expected < 4 {
+            assert_eq!(slots(signed.expect("a free leaf")), vec![expected; 4]);
+        } else {
+            assert!(signed.expect_err("none left").contains("reserved leaves"));
+        }
+    }
+    // Blocks below them are still signed.
+    assert!(old.build(&domain(&state, BFT)).is_ok());
+}
+
+#[test]
+fn a_next_bft_set_proves_its_keys_and_never_moves_a_spent_tree() {
+    let old = BftSet::from(0);
+    let state = bft_hub(&old, 3);
+    let row = domain(&state, BFT);
+    let fresh = BftSet::from(4).entries();
+    // A plan without signatures fails on its missing quorum once its next set
+    // passes every rule.
+    let check = |entries: Vec<ValidatorEntry>, production: bool| {
+        let refusal = SetChangePlan {
+            hub_chain_id: if production { testnet() } else { devnet() },
+            domain: row.clone(),
+            index: 0,
+            current: SignerSet::Validators(old.entries()),
+            next: SignerSet::Validators(entries),
+        }
+        .complete(Vec::new())
+        .expect_err("nobody signed");
+        if refusal.contains("signed the change") {
+            Ok(())
+        } else {
+            Err(refusal)
+        }
+    };
+    check(fresh.clone(), false).expect("fresh keys");
+    // Three members stay with the keys they have.
+    let mut mixed = old.entries();
+    mixed[3] = fresh[3].clone();
+    check(mixed.clone(), false).expect("one member replaced");
+
+    let refused = |entries, production, why: &str| {
+        let refusal = check(entries, production).expect_err(why);
+        assert!(refusal.contains(why), "expected '{why}', got '{refusal}'");
+    };
+    refused(fresh.clone(), true, "production row");
+    refused(fresh[..3].to_vec(), false, "names 3 validators");
+    let mut idle = fresh.clone();
+    idle[0].stake = 0;
+    refused(idle, false, "has no stake");
+    let mut unproven = fresh.clone();
+    unproven[0].pop_signature = fresh[1].pop_signature.clone();
+    refused(unproven, false, "proof of possession");
+    let mut shared = fresh.clone();
+    shared[0].lane_key = fresh[1].lane_key.clone();
+    refused(shared, false, "appears twice");
+    // The tree of a member that stays, claimed for another era: its leaves
+    // would sign new blocks with keys that signed old ones.
+    let LaneKey::Budl {
+        row: params,
+        root,
+        window,
+        era_start,
+    } = LaneKey::from_bytes(&mixed[0].lane_key).expect("a lane key")
+    else {
+        panic!("a lane A key");
+    };
+    mixed[0].lane_key = LaneKey::Budl {
+        row: params,
+        root,
+        window,
+        era_start: era_start + 3,
+    }
+    .to_bytes();
+    refused(mixed, false, "in another form");
+    refused(Vec::new(), false, "names 0 validators");
+}
+
+#[test]
+fn a_domain_without_a_signing_set_has_none_to_change() {
+    let old = BftSet::from(0);
+    let mut state = bft_hub(&old, 0);
+    let next = BftSet::from(0);
+    let plan = SetChangePlan::new(
+        devnet(),
+        domain(&state, BFT),
+        0,
+        &old.set.record,
+        &next.set.record,
+    )
+    .expect("a plan");
+    let share = plan.sign(&old.file).expect("signs");
+    let signed = plan.complete(vec![share]).expect("a quorum");
+    let row = state.settlement.domains.get_mut(BFT).expect("a domain");
+    let kind = std::mem::replace(&mut row.kind, ConsensusKind::PoW);
+    assert!(change(&mut state, devnet(), signed.clone())
+        .expect_err("work has no signers")
+        .contains("does not finalize under"));
+    let row = state.settlement.domains.get_mut(BFT).expect("a domain");
+    row.kind = kind;
+    row.validator_set_hash = [0; 32];
+    assert!(change(&mut state, devnet(), signed)
+        .expect_err("no registered set")
+        .contains("registered no signer set"));
+}
+
+#[test]
+fn a_set_change_is_signed_whole_and_crosses_the_wire() {
+    use crate::network::proto_conversions::pb;
+    let (old, new) = (PoaSet::new(), PoaSet::new());
+    let state = poa_hub(&old);
+    let plan = poa_plan(&state, &old, &new);
+    let signed = plan
+        .clone()
+        .complete(old.sign_change(&plan))
+        .expect("signed");
+    let tx = |change: DomainSetChange| {
+        Transaction::new_with_chain_id(
+            Address::from([1; 32]),
+            Address::zero(),
+            0,
+            1_000,
+            0,
+            Vec::new(),
+            testnet(),
+            TransactionType::Settlement(SettlementTx::ChangeSignerSet(Box::new(change))),
+        )
+    };
+    let whole = tx(signed.clone());
+    // Whatever a relaying node rewrites, the carrier's signature falls.
+    let rewrites: [fn(&mut DomainSetChange); 5] = [
+        |c| c.domain_id += 1,
+        |c| c.index += 1,
+        |c| std::mem::swap(&mut c.current, &mut c.next),
+        |c| c.next = c.current.clone(),
+        |c| {
+            if let SetApproval::Authorities(signatures) = &mut c.approval {
+                signatures[0].signature[0] ^= 1;
+            }
+        },
+    ];
+    for rewrite in rewrites {
+        let mut other = signed.clone();
+        rewrite(&mut other);
+        assert_ne!(whole.signing_hash(), tx(other).signing_hash());
+    }
+    let wire = pb::ProtoTransaction::from(&whole);
+    let size = prost::Message::encoded_len(&wire);
+    assert!(
+        size <= crate::consensus::budget::MAX_TX_BYTES,
+        "{size} bytes do not fit a transaction"
+    );
+    let read = Transaction::try_from(wire).expect("decodes");
+    assert_eq!(read.signing_hash(), whole.signing_hash());
+}
+
+/// The largest sets the door takes fit one transaction with a full approval,
+/// so a domain that could be registered can always change its set.
+#[test]
+fn the_largest_sets_fit_one_transaction() {
+    use crate::domain::finality_adapter::PoAAuthoritySignature;
+    use crate::domain::quorum_keys::{AUTHORITY_SET_SIZES, VALIDATOR_SET_SIZES};
+    use crate::settlement::set_rotation::SetChangeSignature;
+    let budget = crate::consensus::budget::MAX_TX_BYTES as u64;
+    let (keys, record) = generate_poa(1, testnet()).expect("keys");
+    let key = poa_authority_keys(&record.poa_authority_keys).expect("a key")[0].clone();
+    let pair = &keys.authority_keypairs().expect("a pair")[0];
+    let signature = PoAAuthoritySignature {
+        authority: key.authority,
+        signature: crate::consensus::authority_signature::sign_poa(pair, &[0; 32], &[0; 32])
+            .expect("signs"),
+    };
+    let most = *AUTHORITY_SET_SIZES.end();
+    let poa = DomainSetChange {
+        domain_id: POA,
+        index: 0,
+        current: SignerSet::Authorities(vec![key.clone(); most]),
+        next: SignerSet::Authorities(vec![key; most]),
+        approval: SetApproval::Authorities(vec![signature; most]),
+    };
+    let size = bincode::serialized_size(&poa).expect("sizes");
+    assert!(size < budget, "{most} authorities take {size} bytes");
+
+    let entry = BftSet::from(0).entries()[0].clone();
+    let most = *VALIDATOR_SET_SIZES.end();
+    let bft = DomainSetChange {
+        domain_id: BFT,
+        index: 0,
+        current: SignerSet::Validators(vec![entry.clone(); most]),
+        next: SignerSet::Validators(vec![entry; most]),
+        approval: SetApproval::Validators(vec![
+            SetChangeSignature {
+                member: Address::zero(),
+                slot: 0,
+                // A production signature: 16 path nodes and 67 chains of 32
+                // bytes, with its epoch.
+                signature: vec![0; 2_700],
+            };
+            most
+        ]),
+    };
+    let size = bincode::serialized_size(&bft).expect("sizes");
+    assert!(size < budget, "{most} validators take {size} bytes");
+}

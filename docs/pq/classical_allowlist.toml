@@ -42,7 +42,7 @@ category = "a"
 
 [[entry]]
 path = "src/domain/quorum_keys.rs"
-function = "poa_authority_keys"
+function = "check_authority_key"
 pq_companion = "ML-DSA-87 half of the same authority key; the check refuses a weak Ed25519 half before the set is registered, and a proof needs both"
 category = "a"
 

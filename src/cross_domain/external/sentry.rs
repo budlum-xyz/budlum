@@ -1559,9 +1559,9 @@ fn bounded_family(family: &str) -> String {
     while !family.is_char_boundary(end) {
         end -= 1;
     }
-    match &family[..end] {
-        "" => "consensus-domain".to_string(),
-        cut => cut.to_string(),
+    match family.get(..end) {
+        None | Some("") => "consensus-domain".to_string(),
+        Some(cut) => cut.to_string(),
     }
 }
 

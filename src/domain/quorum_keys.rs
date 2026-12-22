@@ -35,6 +35,51 @@ use crate::domain::types::Hash32;
 /// several blocks with one one-time leaf.
 pub const DOMAIN_LANE_WINDOW: u64 = 1;
 
+/// The fewest and the most authorities a set names. Every `PoA` commitment
+/// carries each authority's key and two thirds of the signatures, and a set
+/// change carries both sets; a larger set does not fit one transaction
+/// (`consensus::budget::MAX_TX_BYTES`), so its domain could not commit or
+/// could never change its set.
+pub const AUTHORITY_SET_SIZES: std::ops::RangeInclusive<usize> = 3..=16;
+
+/// The fewest and the most validators a BFT set names: `3f + 1` for one
+/// fault, and what a set change fits into one transaction.
+pub const VALIDATOR_SET_SIZES: std::ops::RangeInclusive<usize> = 4..=48;
+
+/// The leaves of a domain lane key that sign no block. They sign changes of
+/// the domain's set ([`crate::settlement::set_rotation`]), so a domain whose
+/// keys have no block leaf left can still name its next set. A signer that
+/// signed a proposal nobody finished has the other ones left.
+#[must_use]
+const fn rotation_leaves(leaves: u64) -> u64 {
+    if leaves / 4 < 16 {
+        leaves / 4
+    } else {
+        16
+    }
+}
+
+/// Whether the lane A key behind `map` may sign the domain block at `height`:
+/// the height has a leaf of its own, and it is not one of the last ones, which
+/// sign set changes.
+#[must_use]
+pub fn signs_block_at(map: &budlum_budl::LeafMap, height: u64) -> bool {
+    map.window.0 == DOMAIN_LANE_WINDOW
+        && map
+            .leaf_at(height)
+            .is_ok_and(|leaf| u64::from(leaf) < map.leaves - rotation_leaves(map.leaves))
+}
+
+/// The domain height whose leaf signs a set change in `slot`: slot 0 is the
+/// last leaf of the key. `None` for a slot the key does not reserve.
+#[must_use]
+pub fn rotation_height(map: &budlum_budl::LeafMap, slot: u32) -> Option<u64> {
+    let slot = u64::from(slot);
+    (map.window.0 == DOMAIN_LANE_WINDOW && slot < rotation_leaves(map.leaves))
+        .then(|| map.era_end().checked_sub(1 + slot))
+        .flatten()
+}
+
 /// The largest key file or record file this module reads.
 const MAX_KEYS_BYTES: u64 = 1_048_576;
 
@@ -96,34 +141,48 @@ impl DomainValidatorRecord {
         production: bool,
     ) -> Result<ValidatorEntry, String> {
         let entry = self.entry()?;
-        if !crate::chain::finality::verify_pop(&entry, chain_id) {
-            return Err(format!(
-                "BFT validator {}: the BLS key or its proof of possession is not valid for chain {chain_id}",
-                self.address
-            ));
-        }
-        let key = LaneKey::from_bytes(&entry.lane_key)
-            .map_err(|_| format!("BFT validator {} names no lane key", self.address))?;
-        let LaneKey::Budl { row, window, .. } = &key else {
-            return Err(format!(
-                "BFT validator {} names a lane B key; a domain signs with lane A keys",
-                self.address
-            ));
-        };
-        if *window != DOMAIN_LANE_WINDOW {
-            return Err(format!(
-                "BFT validator {} names a lane key with an epoch window of {window} blocks; a domain signs every block, so the window is {DOMAIN_LANE_WINDOW}",
-                self.address
-            ));
-        }
-        if production && *row != BudlRow::L5 {
-            return Err(format!(
-                "BFT validator {} names a test lane key; this network takes the production row",
-                self.address
-            ));
-        }
+        check_validator_entry(&entry, chain_id, production)?;
         Ok(entry)
     }
+}
+
+/// The checks a validator's keys pass before a set names them for the domain
+/// with `chain_id`: the BLS key carries its proof of possession and the lane
+/// key is a lane A key that signs one block per leaf. With `production` the
+/// lane key must be on the production row.
+///
+/// # Errors
+///
+/// The first check the entry fails.
+pub fn check_validator_entry(
+    entry: &ValidatorEntry,
+    chain_id: u64,
+    production: bool,
+) -> Result<LaneKey, String> {
+    let address = entry.address;
+    if !crate::chain::finality::verify_pop(entry, chain_id) {
+        return Err(format!(
+            "BFT validator {address}: the BLS key or its proof of possession is not valid for chain {chain_id}"
+        ));
+    }
+    let key = LaneKey::from_bytes(&entry.lane_key)
+        .map_err(|_| format!("BFT validator {address} names no lane key"))?;
+    let LaneKey::Budl { row, window, .. } = &key else {
+        return Err(format!(
+            "BFT validator {address} names a lane B key; a domain signs with lane A keys"
+        ));
+    };
+    if *window != DOMAIN_LANE_WINDOW {
+        return Err(format!(
+            "BFT validator {address} names a lane key with an epoch window of {window} blocks; a domain signs every block, so the window is {DOMAIN_LANE_WINDOW}"
+        ));
+    }
+    if production && *row != BudlRow::L5 {
+        return Err(format!(
+            "BFT validator {address} names a test lane key; this network takes the production row"
+        ));
+    }
+    Ok(key)
 }
 
 /// The set hash a BFT domain registers: the snapshot hash of `entries`, which
@@ -143,6 +202,25 @@ pub fn bft_validator_set_hash(entries: &[ValidatorEntry]) -> Result<Hash32, Stri
         .ok_or_else(|| "the validator set hash is not 32 bytes".to_string())
 }
 
+/// The address of the authority whose encoded key is `bytes`: the Ed25519
+/// half of the key.
+///
+/// # Errors
+///
+/// Bytes that are not one authority key, or a weak Ed25519 half: a weak key
+/// signs for everybody.
+pub fn check_authority_key(bytes: &[u8]) -> Result<Address, String> {
+    let public = AuthorityPublicKey::decode(bytes)
+        .map_err(|e| format!("a PoA authority key does not decode: {e}"))?;
+    let authority = Address::from(public.ed);
+    if ed25519_dalek::VerifyingKey::from_bytes(&public.ed).map_or(true, |key| key.is_weak()) {
+        return Err(format!(
+            "PoA authority {authority} names an invalid or weak Ed25519 key"
+        ));
+    }
+    Ok(authority)
+}
+
 /// The authority keys of a `PoA` domain from their public records (hex of
 /// [`AuthorityPublicKey::encode`]). An authority's address is the Ed25519
 /// half of its key.
@@ -155,15 +233,7 @@ pub fn poa_authority_keys(records: &[String]) -> Result<Vec<PoAAuthorityKey>, St
     let mut keys = BTreeMap::new();
     for record in records {
         let bytes = decode_hex(record, "a PoA authority key")?;
-        let public = AuthorityPublicKey::decode(&bytes)
-            .map_err(|e| format!("a PoA authority key does not decode: {e}"))?;
-        let authority = Address::from(public.ed);
-        // A weak Ed25519 key signs for everybody.
-        if ed25519_dalek::VerifyingKey::from_bytes(&public.ed).map_or(true, |key| key.is_weak()) {
-            return Err(format!(
-                "PoA authority {authority} names an invalid or weak Ed25519 key"
-            ));
-        }
+        let authority = check_authority_key(&bytes)?;
         if keys.insert(authority, bytes).is_some() {
             return Err(format!("PoA authority {authority} appears twice"));
         }
@@ -405,7 +475,9 @@ pub struct GeneratedBftSet {
 }
 
 /// Fresh keys and the public record of `count` validators of a BFT domain
-/// with `chain_id`, on lane A row `row`.
+/// with `chain_id`, on lane A row `row`. The lane keys sign from domain block
+/// `from_height` on: 0 for a new domain, a later height for the next set of
+/// a running one.
 ///
 /// Deriving one production lane key takes about a minute of one core; the
 /// keys are derived in parallel.
@@ -413,7 +485,12 @@ pub struct GeneratedBftSet {
 /// # Errors
 ///
 /// A key generation failure.
-pub fn generate_bft(count: usize, chain_id: u64, row: BudlRow) -> Result<GeneratedBftSet, String> {
+pub fn generate_bft(
+    count: usize,
+    chain_id: u64,
+    row: BudlRow,
+    from_height: u64,
+) -> Result<GeneratedBftSet, String> {
     let mut keys = QuorumKeys::default();
     for _ in 0..count {
         keys.bls_seeds.push(random_hex::<64>());
@@ -427,7 +504,7 @@ pub fn generate_bft(count: usize, chain_id: u64, row: BudlRow) -> Result<Generat
                     let seed = seeds
                         .lane_seed(index)?
                         .ok_or_else(|| format!("no lane seed for member {index}"))?;
-                    LaneSigner::lane_a(row, *seed, DOMAIN_LANE_WINDOW)
+                    LaneSigner::lane_a_from_chain(row, *seed, DOMAIN_LANE_WINDOW, from_height, None)
                 })
             })
             .collect();
@@ -522,24 +599,26 @@ impl LaneJournal {
     ///
     /// # Errors
     ///
-    /// The height has no leaf, the leaf is below the last one spent, it
-    /// signed another message, or the journal cannot be written.
+    /// The height has no leaf for a block, the leaf is below the last one
+    /// spent, it signed another message, or the journal cannot be written.
     pub fn reserve(
         &mut self,
         key: &LaneKey,
         height: u64,
         message: &[u8],
     ) -> Result<Option<u32>, String> {
-        let leaf = key
-            .leaf_map()
-            .ok_or("not a lane A key")?
+        let map = key.leaf_map().ok_or("not a lane A key")?;
+        let leaf = map
             .leaf_at(height)
             .map_err(|e| format!("lane key at height {height}: {e:?}"))?;
-        let name = hex::encode(key.digest());
-        let digest = hex::encode(crate::core::hash::hash_fields_bytes(&[
-            b"BDLM_LANE_JOURNAL_V1",
-            message,
-        ]));
+        if !signs_block_at(&map, height) {
+            return Err(format!(
+                "lane key at height {height}: leaf {leaf} is kept for a change of the domain's set; \
+                 the domain needs new keys"
+            ));
+        }
+        let name = tree_name(key)?;
+        let digest = journal_digest(message);
         match self.spent.get(&name) {
             Some(last) if last.leaf > leaf => {
                 return Err(format!(
@@ -553,21 +632,63 @@ impl LaneJournal {
                 ));
             }
             Some(last) if last.leaf == leaf => {}
-            _ => {
-                self.spent.insert(
-                    name,
-                    SpentLeaf {
-                        leaf,
-                        message: digest,
-                    },
-                );
-                let bytes = serde_json::to_vec_pretty(&self.spent).map_err(|e| e.to_string())?;
-                crate::crypto::key_file::write_atomic_owner_only(&self.path, &bytes)
-                    .map_err(|e| format!("cannot write {}: {e}", self.path.display()))?;
-            }
+            _ => self.record(name, leaf, digest)?,
         }
         Ok(leaf.checked_sub(1))
     }
+
+    /// Reserve one of the [`rotation_leaves`] of `key` for `message`, a change
+    /// of the domain's set, and return its slot. The same change gets the
+    /// slot it had before.
+    ///
+    /// # Errors
+    ///
+    /// Every slot signed another change, or the journal cannot be written.
+    fn reserve_rotation(&mut self, key: &LaneKey, message: &[u8]) -> Result<u32, String> {
+        let map = key.leaf_map().ok_or("not a lane A key")?;
+        let tree = tree_name(key)?;
+        let digest = journal_digest(message);
+        for slot in 0..u32::try_from(rotation_leaves(map.leaves)).unwrap_or(0) {
+            let name = format!("{tree}/set-change/{slot}");
+            match self.spent.get(&name) {
+                Some(last) if last.message == digest => return Ok(slot),
+                Some(_) => {}
+                None => {
+                    let leaf = rotation_height(&map, slot)
+                        .and_then(|height| map.leaf_at(height).ok())
+                        .ok_or("the lane key has no leaf for a set change")?;
+                    self.record(name, leaf, digest)?;
+                    return Ok(slot);
+                }
+            }
+        }
+        Err(format!(
+            "lane key {tree} signed a change in every one of its reserved leaves"
+        ))
+    }
+
+    fn record(&mut self, name: String, leaf: u32, message: String) -> Result<(), String> {
+        self.spent.insert(name, SpentLeaf { leaf, message });
+        let bytes = serde_json::to_vec_pretty(&self.spent).map_err(|e| e.to_string())?;
+        crate::crypto::key_file::write_atomic_owner_only(&self.path, &bytes)
+            .map_err(|e| format!("cannot write {}: {e}", self.path.display()))
+    }
+}
+
+/// What the journal calls a lane key: its tree. Another window or era claimed
+/// for the same tree spends the same one-time leaves.
+fn tree_name(key: &LaneKey) -> Result<String, String> {
+    match key {
+        LaneKey::Budl { root, .. } => Ok(hex::encode(root)),
+        LaneKey::Lms { .. } => Err("not a lane A key".into()),
+    }
+}
+
+fn journal_digest(message: &[u8]) -> String {
+    hex::encode(crate::core::hash::hash_fields_bytes(&[
+        b"BDLM_LANE_JOURNAL_V1",
+        message,
+    ]))
 }
 
 /// The leaf rows of a key file's lane keys, each in `<file>.<key>.leaves`:
@@ -653,44 +774,55 @@ impl LeafRowCache {
     }
 }
 
-/// The members of a BFT set, ready to sign the checkpoint at domain height
-/// `height`, from the key file at `key_file`: seed `i` belongs to entry `i`.
-/// Only the members in `signers` get a lane signer, and each one's leaf is
-/// reserved for `lane_message` in the journal before the signer exists. The
-/// caller holds the journal, and so the lock on the file, until it has
-/// signed.
+/// The position in `entries` of every validator whose BLS key `keys` holds,
+/// with that key and the index of its seeds.
+fn held_members(
+    keys: &QuorumKeys,
+    entries: &[ValidatorEntry],
+) -> Result<Vec<(usize, usize, BlsKeypair)>, String> {
+    let mut held = Vec::new();
+    for seed in 0..keys.bls_seeds.len() {
+        let bls = keys.bls_keypair(seed)?;
+        if let Some(index) = entries
+            .iter()
+            .position(|entry| entry.bls_public_key == bls.public_key)
+        {
+            held.push((index, seed, bls));
+        }
+    }
+    if held.is_empty() {
+        return Err("the key file holds no key of this validator set".into());
+    }
+    Ok(held)
+}
+
+/// The members of a BFT set whose keys the file at `key_file` holds, ready to
+/// sign the checkpoint at domain height `height`. A file may hold one
+/// member's keys or several; a member outside `signers` is left out. The leaf
+/// of each lane key is reserved for `lane_message` in the journal before its
+/// signer exists. The caller holds the journal, and so the lock on the file,
+/// until it has signed.
 ///
 /// # Errors
 ///
-/// A key file that does not load, a seed that does not derive its member's
-/// key, or a leaf that is spent.
+/// A key file that does not load or holds no key of a named signer, a seed
+/// that does not derive its member's lane key, or a leaf that is spent.
 pub fn bft_members(
     key_file: &Path,
-    entries: Vec<ValidatorEntry>,
+    entries: &[ValidatorEntry],
     signers: &[usize],
     height: u64,
     lane_message: &[u8],
 ) -> Result<(Vec<BftMember>, LaneJournal), String> {
     let mut journal = LaneJournal::open(key_file)?;
     let keys = QuorumKeys::load(key_file)?;
-    if keys.bls_seeds.len() != entries.len() {
-        return Err("one BLS seed per member is required".into());
-    }
     let rows = LeafRowCache::beside(key_file);
-    let mut members = Vec::with_capacity(entries.len());
-    for (index, entry) in entries.into_iter().enumerate() {
-        let bls = keys.bls_keypair(index)?;
-        if bls.public_key != entry.bls_public_key {
-            return Err(format!(
-                "BLS seed {index} does not derive the member's BLS key"
-            ));
-        }
-        let seed = if signers.contains(&index) {
-            keys.lane_seed(index)?
-        } else {
-            None
+    let mut members = Vec::new();
+    for (index, seed, bls) in held_members(&keys, entries)? {
+        let Some(entry) = entries.get(index).filter(|_| signers.contains(&index)) else {
+            continue;
         };
-        let lane = match seed {
+        let lane = match keys.lane_seed(seed)? {
             None => None,
             Some(seed) => {
                 let key = LaneKey::from_bytes(&entry.lane_key)
@@ -702,9 +834,61 @@ pub fn bft_members(
                 )
             }
         };
-        members.push(BftMember { entry, bls, lane });
+        members.push(BftMember {
+            entry: entry.clone(),
+            bls,
+            lane,
+        });
+    }
+    if members.is_empty() {
+        return Err("the key file holds the keys of no signer the job names".into());
     }
     Ok((members, journal))
+}
+
+/// The signature of every validator of `entries` whose keys the file at
+/// `key_file` holds, over `message`: a change of the domain's set
+/// ([`crate::settlement::set_rotation::lane_message`]). Each one spends a
+/// leaf no block uses.
+///
+/// # Errors
+///
+/// A key file that does not load or holds no key of the set, a member without
+/// a lane key, or a key whose reserved leaves are spent.
+pub fn sign_set_change(
+    key_file: &Path,
+    entries: &[ValidatorEntry],
+    message: &[u8],
+) -> Result<Vec<crate::settlement::set_rotation::SetChangeSignature>, String> {
+    let mut journal = LaneJournal::open(key_file)?;
+    let keys = QuorumKeys::load(key_file)?;
+    let rows = LeafRowCache::beside(key_file);
+    let mut signatures = Vec::new();
+    for (index, seed, _) in held_members(&keys, entries)? {
+        let entry = entries.get(index).ok_or("a member index is out of range")?;
+        let seed = keys
+            .lane_seed(seed)?
+            .ok_or_else(|| format!("validator {} has no lane key seed", entry.address))?;
+        let key = LaneKey::from_bytes(&entry.lane_key)
+            .map_err(|e| format!("validator {} lane key: {e:?}", entry.address))?;
+        let slot = journal.reserve_rotation(&key, message)?;
+        let map = key.leaf_map().ok_or("not a lane A key")?;
+        let height = rotation_height(&map, slot).ok_or("the slot has no leaf")?;
+        let spent = map
+            .leaf_at(height)
+            .map_err(|e| format!("lane key at height {height}: {e:?}"))?
+            .checked_sub(1);
+        let signature = rows
+            .signer(&key, &seed, spent)
+            .and_then(|mut signer| signer.sign(height, message))
+            .map_err(|e| format!("validator {}: {e}", entry.address))?;
+        signatures.push(crate::settlement::set_rotation::SetChangeSignature {
+            member: entry.address,
+            slot,
+            signature,
+        });
+    }
+    Ok(signatures)
 }
 
 fn sibling(path: &Path, suffix: &str) -> PathBuf {
@@ -721,7 +905,7 @@ mod tests {
 
     #[test]
     fn a_generated_bft_record_proves_itself_for_its_own_chain_only() {
-        let set = generate_bft(4, CHAIN, BudlRow::TestFast).expect("generates");
+        let set = generate_bft(4, CHAIN, BudlRow::TestFast, 0).expect("generates");
         assert_eq!(set.record.bft_validators.len(), 4);
         for record in &set.record.bft_validators {
             record.verified_entry(CHAIN, false).expect("verifies");

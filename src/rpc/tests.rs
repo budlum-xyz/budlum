@@ -751,6 +751,47 @@ mod rpc_tests {
         assert_eq!(precheck3["accepted"], true);
     }
 
+    /// Any account registers a PoW domain with a work floor of its choice, up
+    /// to 128 bits. A floor above 64 bits made `json!` panic, and with it
+    /// every read of the domain list.
+    #[tokio::test]
+    async fn a_work_floor_wider_than_a_json_number_reads_back() {
+        let mut domain = crate::domain::plugin::default_domain(
+            7,
+            crate::domain::ConsensusKind::PoW,
+            45262,
+            "pow-header-chain-v1",
+            1,
+        );
+        let floor = 6u128 << 64;
+        domain
+            .pow_parameters
+            .as_mut()
+            .expect("a work domain")
+            .min_cumulative_work = floor;
+        let mut blockchain = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
+        blockchain
+            .register_consensus_domain(domain.clone())
+            .expect("registers");
+        let (server, _chain) = setup_with_blockchain(blockchain).await;
+
+        let listed = server.get_consensus_domains().await.expect("the list");
+        let row = listed
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["domainId"] == 7))
+            .expect("domain 7");
+        assert_eq!(
+            row["powParameters"]["min_cumulative_work"],
+            format!("0x{floor:x}")
+        );
+
+        let info = server.get_domain_info(7).await.expect("the domain");
+        assert_eq!(info["signerSetChanges"], "0x0");
+        let record: crate::domain::ConsensusDomain =
+            serde_json::from_str(info["record"].as_str().expect("a record")).expect("reads back");
+        assert_eq!(record, domain);
+    }
+
     #[tokio::test]
     async fn test_rpc_settlement_methods() {
         let domain = crate::domain::plugin::default_domain(

@@ -144,6 +144,11 @@ Equivocation or a parent mismatch freezes the domain in the block; a
 governance unfreeze is applied in a later block. Custom plugin domains that
 cannot be verified in a block are refused.
 
+The registered set hash names the signers of a quorum domain. The set changes
+only through `SettlementTx::ChangeSignerSet`: a quorum of the current set signs
+the next one, under the same rule that finalizes the domain's blocks
+(`docs/SETTLEMENT.md`, "Changing a domain's signers").
+
 ## 5. What each adapter actually checks
 
 This table is the contract `CommitmentAttestation::for_domain` encodes; the

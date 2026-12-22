@@ -150,7 +150,7 @@ impl ValidatorSetSnapshot {
     /// `u64` clamped the product to `u64::MAX` and the division then handed
     /// back a third of the range, a threshold a minority could pass.
     #[must_use]
-    fn quorum_stake(&self) -> u128 {
+    pub(crate) fn quorum_stake(&self) -> u128 {
         (self.stake_sum() * u128::from(FINALITY_QUORUM_NUMERATOR))
             / u128::from(FINALITY_QUORUM_DENOMINATOR)
             + 1

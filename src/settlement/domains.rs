@@ -136,6 +136,9 @@ pub enum SettlementTx {
     ContentFacts(Box<crate::settlement::content_facts::ContentFactTx>),
     /// Open, prepare or decide an atomic bundle across domains.
     Bundle(Box<crate::settlement::bundle::BundleTx>),
+    /// Hand a quorum domain over to its next signer set. Any account may
+    /// carry it: more than two thirds of the current set signed the change.
+    ChangeSignerSet(Box<crate::settlement::set_rotation::DomainSetChange>),
 }
 
 /// Equality by wire encoding: the payloads carry proof types that define no
@@ -2543,6 +2546,9 @@ pub fn execute_settlement_tx(
         }
         SettlementTx::Bundle(bundle_tx) => {
             crate::settlement::bundle::execute_bundle_tx(state, ctx, bundle_tx)
+        }
+        SettlementTx::ChangeSignerSet(change) => {
+            crate::settlement::set_rotation::execute_set_change(state, ctx, change)
         }
     }
 }

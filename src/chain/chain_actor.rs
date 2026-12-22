@@ -328,6 +328,11 @@ pub enum ChainCommand {
     GetUniversalDomains(oneshot::Sender<crate::unification::UniversalDomainCatalog>),
     GetDomainCommitments(oneshot::Sender<Vec<crate::domain::DomainCommitment>>),
     GetConsensusDomains(oneshot::Sender<Vec<crate::domain::ConsensusDomain>>),
+    /// One domain's record and how often it changed its signer set.
+    GetConsensusDomain(
+        crate::domain::DomainId,
+        oneshot::Sender<Option<(crate::domain::ConsensusDomain, u64)>>,
+    ),
     GetAppBindingApplication(
         [u8; 32],
         oneshot::Sender<Option<crate::settlement::app_binding::AppBindingApp>>,
@@ -1923,6 +1928,18 @@ impl ChainHandle {
     pub async fn get_consensus_domains(&self) -> Vec<crate::domain::ConsensusDomain> {
         let (tx, rx) = oneshot::channel();
         let _ = self.tx.send(ChainCommand::GetConsensusDomains(tx)).await;
+        rx.await.unwrap_or_default()
+    }
+
+    pub async fn get_consensus_domain(
+        &self,
+        domain_id: crate::domain::DomainId,
+    ) -> Option<(crate::domain::ConsensusDomain, u64)> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::GetConsensusDomain(domain_id, tx))
+            .await;
         rx.await.unwrap_or_default()
     }
 
@@ -3819,6 +3836,14 @@ impl ChainActor {
                     // Public RPC (`bud_getConsensusDomains`) reads canonical
                     // in-block domains only.
                     let _ = tx.send(self.blockchain.state.settlement.domains.domains());
+                }
+                ChainCommand::GetConsensusDomain(domain_id, tx) => {
+                    let domains = &self.blockchain.state.settlement.domains;
+                    let _ = tx.send(
+                        domains
+                            .get(domain_id)
+                            .map(|domain| (domain.clone(), domains.signer_set_changes(domain_id))),
+                    );
                 }
                 ChainCommand::GetAppBindingPaymentProof(payment_id, tx) => {
                     let _ = tx.send(self.blockchain.app_binding_payment_proof(&payment_id));

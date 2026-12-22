@@ -338,6 +338,8 @@ fn spend_leaf(last: &mut Option<u32>, recent: &mut Vec<u32>, leaf: u32) {
 /// It keeps its seat until the lanes hand over, and what it attests until
 /// then still counts: its bond answers for it. So the chain goes on keeping
 /// its leaf record.
+///
+/// exposed for: the lane state's `exits`, which snapshots carry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkExit {
     /// The bond, still slashable.

@@ -986,6 +986,10 @@ enum DomainAction {
         /// The echo domains of a genesis take the hub's chain id.
         #[arg(long, required = true)]
         chain_id: u64,
+        /// The domain height a BFT validator's keys sign from: 0 for a new
+        /// domain, the next height for a set that takes over a running one.
+        #[arg(long, default_value_t = 0)]
+        from_height: u64,
         /// Where to write the secret key file (created mode 0600, never
         /// overwritten).
         #[arg(long, required = true)]
@@ -996,6 +1000,58 @@ enum DomainAction {
         /// Write the key file unsealed (devnet only).
         #[arg(long)]
         plaintext: bool,
+    },
+    /// Write a domain's record as the hub holds it: the `domain` field of a
+    /// producer's job (`budlum-domain-producer --bft-spec`, `--poa-spec`).
+    Record {
+        /// The domain id.
+        #[arg(long, required = true)]
+        id: u32,
+        /// Where to write the record.
+        #[arg(long, required = true)]
+        out: std::path::PathBuf,
+    },
+    /// Propose the next signer set of a PoA or BFT domain. The plan is public:
+    /// every current signer checks and signs it with `set-change-sign`.
+    SetChangePlan {
+        /// The domain id.
+        #[arg(long, required = true)]
+        id: u32,
+        /// A public record of the current signers; repeatable.
+        #[arg(long = "current", required = true)]
+        current: Vec<std::path::PathBuf>,
+        /// A public record of the next signers, those who stay included;
+        /// repeatable.
+        #[arg(long = "next", required = true)]
+        next: Vec<std::path::PathBuf>,
+        /// Where to write the plan.
+        #[arg(long, required = true)]
+        out: std::path::PathBuf,
+    },
+    /// Sign a set change with the current signers' keys in a key file, on the
+    /// machine that holds it.
+    SetChangeSign {
+        /// The plan (`set-change-plan`).
+        #[arg(long, required = true)]
+        plan: std::path::PathBuf,
+        /// The key file (`quorum-init --keys-out`).
+        #[arg(long, required = true)]
+        quorum_keys: std::path::PathBuf,
+        /// Where to write the signatures.
+        #[arg(long, required = true)]
+        out: std::path::PathBuf,
+    },
+    /// Send a set change that more than two thirds of the current set signed.
+    /// Any account may send it.
+    SetChangeSubmit {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// The plan (`set-change-plan`).
+        #[arg(long, required = true)]
+        plan: std::path::PathBuf,
+        /// The signatures of `set-change-sign`; repeatable.
+        #[arg(long = "share", required = true)]
+        shares: Vec<std::path::PathBuf>,
     },
     /// Register a proof-of-authority domain with the authority keys of
     /// `--record`: at least three distinct authorities, any order.
@@ -2114,6 +2170,16 @@ fn set_signing_chain_id(value: Option<u64>) {
     }
 }
 
+/// The chain `--signing-chain-id` names.
+fn requested_chain_id() -> Result<u64, String> {
+    SIGNING_CHAIN_ID.get().copied().ok_or_else(|| {
+        "--signing-chain-id <id> is required to sign (45260 mainnet, 45261 testnet, \
+         45262 devnet): the node's answer is untrusted input, and a signature carrying a \
+         chain id the node chose is a signature for the node's network, not yours"
+            .to_string()
+    })
+}
+
 /// The node's `bud_chainId`, taken only if it is the chain `--signing-chain-id`
 /// names.
 ///
@@ -2121,14 +2187,7 @@ fn set_signing_chain_id(value: Option<u64>) {
 /// bare `bud_chainId` call, so no command can quietly sign for whatever network
 /// it happens to be talking to.
 fn node_chain_id(rpc_url: &str) -> Result<u64, String> {
-    let Some(requested) = SIGNING_CHAIN_ID.get().copied() else {
-        return Err(
-            "--signing-chain-id <id> is required to sign (45260 mainnet, 45261 testnet, \
-             45262 devnet): the node's answer is untrusted input, and a signature carrying a \
-             chain id the node chose is a signature for the node's network, not yours"
-                .to_string(),
-        );
-    };
+    let requested = requested_chain_id()?;
     let value = rpc_call(rpc_url, "bud_chainId", serde_json::json!([]))?;
     let node = parse_rpc_u64(&value, "bud_chainId")?;
     chain_id_binding(node, requested)
@@ -3141,9 +3200,15 @@ fn poa_domain(
     operator: Address,
     record: &budlum_core::domain::quorum_keys::DomainQuorumRecord,
 ) -> Result<budlum_core::domain::ConsensusDomain, String> {
+    use budlum_core::domain::quorum_keys::AUTHORITY_SET_SIZES;
     let keys = budlum_core::domain::quorum_keys::poa_authority_keys(&record.poa_authority_keys)?;
-    if keys.len() < 3 {
-        return Err("register-poa needs the keys of at least three PoA authorities".into());
+    if !AUTHORITY_SET_SIZES.contains(&keys.len()) {
+        return Err(format!(
+            "register-poa takes the keys of {} to {} PoA authorities, not {}: a larger set does not fit a transaction",
+            AUTHORITY_SET_SIZES.start(),
+            AUTHORITY_SET_SIZES.end(),
+            keys.len()
+        ));
     }
     let mut domain = budlum_core::domain::plugin::default_domain(
         id,
@@ -3167,8 +3232,14 @@ fn bft_domain(
     operator: Address,
     record: &budlum_core::domain::quorum_keys::DomainQuorumRecord,
 ) -> Result<budlum_core::domain::ConsensusDomain, String> {
-    if record.bft_validators.len() < 4 {
-        return Err("register-bft needs the keys of at least four BFT validators".into());
+    use budlum_core::domain::quorum_keys::VALIDATOR_SET_SIZES;
+    if !VALIDATOR_SET_SIZES.contains(&record.bft_validators.len()) {
+        return Err(format!(
+            "register-bft takes the keys of {} to {} BFT validators, not {}: a larger set does not fit a transaction",
+            VALIDATOR_SET_SIZES.start(),
+            VALIDATOR_SET_SIZES.end(),
+            record.bft_validators.len()
+        ));
     }
     let entries = record
         .bft_validators
@@ -3226,14 +3297,26 @@ fn run_domain_quorum_init(
     kind: &str,
     count: usize,
     chain_id: u64,
+    from_height: u64,
     keys_out: &std::path::Path,
     record_out: &std::path::Path,
     plaintext: bool,
 ) -> Result<(), String> {
-    use budlum_core::domain::quorum_keys::{generate_bft, generate_poa, LeafRowCache};
-    const MAX_MEMBERS: usize = 64;
-    if count == 0 || count > MAX_MEMBERS {
-        return Err(format!("--count takes 1 to {MAX_MEMBERS} members"));
+    use budlum_core::domain::quorum_keys::{
+        generate_bft, generate_poa, LeafRowCache, AUTHORITY_SET_SIZES, VALIDATOR_SET_SIZES,
+    };
+    let most = match kind {
+        "poa" => *AUTHORITY_SET_SIZES.end(),
+        "bft" => *VALIDATOR_SET_SIZES.end(),
+        other => return Err(format!("unknown kind '{other}' (poa or bft)")),
+    };
+    if count == 0 || count > most {
+        return Err(format!(
+            "--count takes 1 to {most} members of a {kind} domain"
+        ));
+    }
+    if kind == "poa" && from_height != 0 {
+        return Err("--from-height is for bft keys; an authority key signs at any height".into());
     }
     let password = key_password(plaintext)?;
     if keys_out.exists() {
@@ -3243,32 +3326,27 @@ fn run_domain_quorum_init(
         ));
     }
     let seal = password.as_ref().map(|p| p.as_str());
-    let record = match kind {
-        "poa" => {
-            let (keys, record) = generate_poa(count, chain_id)?;
-            keys.write_new(keys_out, seal)?;
-            record
+    let record = if kind == "poa" {
+        let (keys, record) = generate_poa(count, chain_id)?;
+        keys.write_new(keys_out, seal)?;
+        record
+    } else {
+        let set = generate_bft(
+            count,
+            chain_id,
+            budlum_core::consensus::ldf::sig::BudlRow::L5,
+            from_height,
+        )?;
+        set.keys.write_new(keys_out, seal)?;
+        // The producer signs from these rows instead of deriving a tree of
+        // 65,536 keys for every block.
+        let rows = LeafRowCache::beside(keys_out);
+        for signer in &set.signers {
+            rows.store(signer)?;
         }
-        "bft" => {
-            let set = generate_bft(
-                count,
-                chain_id,
-                budlum_core::consensus::ldf::sig::BudlRow::L5,
-            )?;
-            set.keys.write_new(keys_out, seal)?;
-            // The producer signs from these rows instead of deriving a tree
-            // of 65,536 keys for every block.
-            let rows = LeafRowCache::beside(keys_out);
-            for signer in &set.signers {
-                rows.store(signer)?;
-            }
-            set.record
-        }
-        other => return Err(format!("unknown kind '{other}' (poa or bft)")),
+        set.record
     };
-    let json = serde_json::to_string_pretty(&record).map_err(|e| e.to_string())?;
-    std::fs::write(record_out, json + "\n")
-        .map_err(|e| format!("cannot write {}: {e}", record_out.display()))?;
+    write_public_json(record_out, &record)?;
     println!(
         "key file (secret, mode 0600, {}): {}",
         if password.is_some() {
@@ -3281,6 +3359,132 @@ fn run_domain_quorum_init(
     println!("public record: {}", record_out.display());
     println!("members: {count}");
     Ok(())
+}
+
+fn write_public_json<T: serde::Serialize>(path: &std::path::Path, value: &T) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
+    std::fs::write(path, json + "\n").map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+fn read_public_json<T: serde::de::DeserializeOwned>(
+    path: &std::path::Path,
+    what: &str,
+) -> Result<T, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    serde_json::from_str(&text).map_err(|e| format!("{} is not {what}: {e}", path.display()))
+}
+
+/// The record of domain `id` on the node's chain and how often the domain
+/// changed its signer set.
+fn fetch_domain(
+    rpc_url: &str,
+    id: u32,
+) -> Result<(budlum_core::domain::ConsensusDomain, u64), String> {
+    let info = rpc_call(rpc_url, "bud_getDomainInfo", serde_json::json!([id]))?;
+    let record = info
+        .get("record")
+        .and_then(|record| record.as_str())
+        .ok_or_else(|| format!("domain {id} is not registered"))?;
+    let domain: budlum_core::domain::ConsensusDomain = serde_json::from_str(record)
+        .map_err(|e| format!("the node's record of domain {id}: {e}"))?;
+    if domain.id != id {
+        return Err(format!("the node answered with domain {}", domain.id));
+    }
+    let changes = info
+        .get("signerSetChanges")
+        .and_then(|count| count.as_str())
+        .and_then(|count| u64::from_str_radix(count.trim_start_matches("0x"), 16).ok())
+        .ok_or("the node does not say how often the domain changed its set")?;
+    Ok((domain, changes))
+}
+
+/// `bud domain record`.
+fn run_domain_record(rpc_url: &str, id: u32, out: &std::path::Path) -> Result<(), String> {
+    let (domain, _) = fetch_domain(rpc_url, id)?;
+    write_public_json(out, &domain)?;
+    println!("record of domain {id}: {}", out.display());
+    Ok(())
+}
+
+/// `bud domain set-change-plan`.
+fn run_set_change_plan(
+    rpc_url: &str,
+    id: u32,
+    current: &[std::path::PathBuf],
+    next: &[std::path::PathBuf],
+    out: &std::path::Path,
+) -> Result<(), String> {
+    let hub_chain_id = node_chain_id(rpc_url)?;
+    let (domain, index) = fetch_domain(rpc_url, id)?;
+    let plan = budlum_core::settlement::set_rotation::SetChangePlan::new(
+        hub_chain_id,
+        domain,
+        index,
+        &read_quorum_records(current)?,
+        &read_quorum_records(next)?,
+    )?;
+    write_public_json(out, &plan)?;
+    print_set_change(&plan);
+    println!("plan: {}", out.display());
+    Ok(())
+}
+
+/// What a signer has to agree with before it signs.
+fn print_set_change(plan: &budlum_core::settlement::set_rotation::SetChangePlan) {
+    println!(
+        "domain {} on chain {}, set change {}",
+        plan.domain.id, plan.hub_chain_id, plan.index
+    );
+    let (current, next) = (plan.current.members(), plan.next.members());
+    for member in &current {
+        let state = if next.contains(member) {
+            "stays"
+        } else {
+            "leaves"
+        };
+        println!("  {state} {member}");
+    }
+    for member in next.iter().filter(|member| !current.contains(member)) {
+        println!("  joins {member}");
+    }
+}
+
+/// `bud domain set-change-sign`.
+fn run_set_change_sign(
+    plan: &std::path::Path,
+    quorum_keys: &std::path::Path,
+    out: &std::path::Path,
+) -> Result<(), String> {
+    let plan: budlum_core::settlement::set_rotation::SetChangePlan =
+        read_public_json(plan, "a set change plan")?;
+    chain_id_binding(plan.hub_chain_id, requested_chain_id()?)?;
+    print_set_change(&plan);
+    let share = plan.sign(quorum_keys)?;
+    write_public_json(out, &share)?;
+    println!("{} signatures: {}", share.len(), out.display());
+    Ok(())
+}
+
+/// `bud domain set-change-submit`.
+fn run_set_change_submit(
+    rpc_url: &str,
+    signer: &V5Signer,
+    plan: &std::path::Path,
+    shares: &[std::path::PathBuf],
+) -> Result<(), String> {
+    let plan: budlum_core::settlement::set_rotation::SetChangePlan =
+        read_public_json(plan, "a set change plan")?;
+    let shares = shares
+        .iter()
+        .map(|path| read_public_json(path, "a set change share"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let change = plan.complete(shares)?;
+    let key = open_wallet(signer)?;
+    let tx_type = TransactionType::Settlement(
+        budlum_core::settlement::domains::SettlementTx::ChangeSignerSet(Box::new(change)),
+    );
+    send_v5(rpc_url, &key, v5_template(tx_type, 0, signer.fee), None)
 }
 
 /// `bud domain selftest`: the admission harness
@@ -5870,10 +6074,36 @@ fn main() {
                 kind,
                 count,
                 chain_id,
+                from_height,
                 keys_out,
                 record_out,
                 plaintext,
-            } => run_domain_quorum_init(kind, *count, *chain_id, keys_out, record_out, *plaintext),
+            } => run_domain_quorum_init(
+                kind,
+                *count,
+                *chain_id,
+                *from_height,
+                keys_out,
+                record_out,
+                *plaintext,
+            ),
+            DomainAction::Record { id, out } => run_domain_record(&cli.rpc_url, *id, out),
+            DomainAction::SetChangePlan {
+                id,
+                current,
+                next,
+                out,
+            } => run_set_change_plan(&cli.rpc_url, *id, current, next, out),
+            DomainAction::SetChangeSign {
+                plan,
+                quorum_keys,
+                out,
+            } => run_set_change_sign(plan, quorum_keys, out),
+            DomainAction::SetChangeSubmit {
+                signer,
+                plan,
+                shares,
+            } => run_set_change_submit(&cli.rpc_url, signer, plan, shares),
             DomainAction::RegisterPoa {
                 signer,
                 id,
@@ -7221,7 +7451,7 @@ mod rpc_auth_tests {
         use budlum_core::consensus::ldf::sig::BudlRow;
         use budlum_core::domain::quorum_keys::{bft_validator_set_hash, generate_bft};
         let operator = Address::from([0x42; 32]);
-        let record = generate_bft(4, 4243, BudlRow::TestFast)
+        let record = generate_bft(4, 4243, BudlRow::TestFast, 0)
             .expect("keys")
             .record;
         let domain = bft_domain(4243, 4243, operator, &record).expect("valid BFT domain");

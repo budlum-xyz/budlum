@@ -2197,6 +2197,22 @@ impl Transaction {
             TransactionType::Settlement(
                 crate::settlement::domains::SettlementTx::SubmitCommitment(_),
             ) => schedule.contract_call_gas * 2 + schedule.gas_per_signature,
+            // One signature check per approval and at most three per member of
+            // the next set (its proof of possession is a pairing).
+            TransactionType::Settlement(
+                crate::settlement::domains::SettlementTx::ChangeSignerSet(change),
+            ) => {
+                let checks = change
+                    .next
+                    .len()
+                    .saturating_mul(3)
+                    .saturating_add(change.approval.len());
+                (schedule.contract_call_gas * 2).saturating_add(
+                    schedule
+                        .gas_per_signature
+                        .saturating_mul(u64::try_from(checks).unwrap_or(u64::MAX)),
+                )
+            }
             TransactionType::Settlement(crate::settlement::domains::SettlementTx::ProofMarket(
                 market,
             )) => match market.as_ref() {
@@ -4000,6 +4016,16 @@ fn encode_settlement_tx(tx: &crate::settlement::domains::SettlementTx, out: &mut
         }
         SettlementTx::Bundle(_) => {
             put_u8(out, 17);
+            // The bytes of this variant are signed once, whole, at the end of
+            // the preimage (`signing_hash`); the tag keeps variants apart.
+        }
+        SettlementTx::ChangeSignerSet(change) => {
+            put_u8(out, 18);
+            put_u64(out, change.domain_id.into());
+            put_u64(out, change.index);
+            put_u64(out, change.current.len() as u64);
+            put_u64(out, change.next.len() as u64);
+            put_u64(out, change.approval.len() as u64);
             // The bytes of this variant are signed once, whole, at the end of
             // the preimage (`signing_hash`); the tag keeps variants apart.
         }

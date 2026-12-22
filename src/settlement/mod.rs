@@ -13,6 +13,7 @@ pub mod outbox;
 pub mod proof_market;
 pub mod proof_verifier;
 pub mod registries;
+pub mod set_rotation;
 pub mod shared_security;
 pub mod swap;
 
