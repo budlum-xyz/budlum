@@ -161,7 +161,7 @@ impl BudEnvUnit {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Account {
     pub public_key: Address,
     pub balance: u64,

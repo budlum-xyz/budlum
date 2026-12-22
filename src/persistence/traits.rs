@@ -251,11 +251,6 @@ pub trait BlockchainStorage: Send + Sync {
     ///
     /// Propagates `std::io::Error` from the step that failed; its variants name the refused
     /// conditions.
-    fn delete_tx_index(&self, tx_hash: &str) -> std::io::Result<()>;
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
     fn save_account(&self, pubkey: &Address, account: &Account) -> std::io::Result<()>;
     /// # Errors
     ///
@@ -316,5 +311,9 @@ pub struct DurableCommitBatch {
     pub finality_cert: Option<FinalityCert>,
     pub global_headers: Vec<GlobalBlockHeader>,
     pub bridge_state: Option<BridgeState>,
+    /// The account rows to write: the ones the block changed, or all of them
+    /// when what the store holds is not known to be the parent state.
     pub accounts: Vec<(Address, Account)>,
+    /// The accounts the parent state had and this one does not.
+    pub removed_accounts: Vec<Address>,
 }

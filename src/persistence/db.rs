@@ -239,6 +239,8 @@ const BUD_SYMBOL_KEY_LEN: usize = BUD_SYMBOL_OBJECT_END + 32 + 8 + 4;
 /// disk each slot. The index answers from rows that carry no symbol bytes.
 const BUD_ESI_PREFIX: &[u8; 8] = b"BUD_ESI:";
 const _: () = assert!(BUD_ESI_PREFIX.len() == BUD_SYMBOL_PREFIX.len());
+/// The bridge state as of one height, for the rollback of the next one.
+const BRIDGE_CHECKPOINT_PREFIX: &[u8] = b"BRIDGE_STATE_AT:";
 /// Set once the held-symbol index covers every persisted symbol.
 const BUD_ESI_INDEX_MARKER: &[u8] = b"BUD_ESI_INDEX_V1";
 
@@ -252,8 +254,40 @@ impl Storage {
         let storage = Self { db };
         storage.apply_migrations()?;
         storage.recover_interrupted_commit()?;
+        storage.drop_unreachable_bridge_checkpoints()?;
         storage.backfill_bud_esi_index()?;
         Ok(storage)
+    }
+
+    /// Drop the bridge checkpoints no rollback can reach.
+    ///
+    /// A rollback restores the state of the height below the interrupted one,
+    /// so the tip and its parent are the only two it can ask for. Each commit
+    /// used to add one more full copy of the bridge state and nothing removed
+    /// the older ones.
+    fn drop_unreachable_bridge_checkpoints(&self) -> std::io::Result<()> {
+        let tip = match self.get_last_hash()? {
+            Some(hash) => self.get_block(&hash)?,
+            None => None,
+        };
+        // Without a tip there is nothing to measure the rows against.
+        let Some(tip) = tip else {
+            return Ok(());
+        };
+        let reachable = tip.index.saturating_sub(1)..=tip.index;
+        let mut batch = sled::Batch::default();
+        for key in self.db.scan_prefix(BRIDGE_CHECKPOINT_PREFIX).keys() {
+            let key = key?;
+            let height = key
+                .strip_prefix(BRIDGE_CHECKPOINT_PREFIX)
+                .and_then(|digits| from_utf8(digits).ok())
+                .and_then(|digits| digits.parse::<u64>().ok());
+            if height.is_some_and(|height| !reachable.contains(&height)) {
+                batch.remove(key);
+            }
+        }
+        self.db.apply_batch(batch)?;
+        Ok(())
     }
 
     /// Approximate on-disk size of the sled database, for the
@@ -689,45 +723,88 @@ impl Storage {
         }
 
         let mut b = sled::Batch::default();
+        self.stage_commit(&mut b, batch)?;
+        // The marker goes in the same batch that makes the height complete.
+        b.remove(b"IN_PROGRESS_HEIGHT");
 
-        // 1. Block
-        let block_bytes = encode(&batch.block)?;
-        b.insert(batch.block.hash.as_bytes(), block_bytes.as_slice());
+        // Apply batch atomically and flush
+        self.db.apply_batch(b)?;
+        self.db.flush()?;
 
-        // 2. Height mapping
-        let height_key = format!("HEIGHT:{}", batch.block.index);
-        b.insert(height_key.as_bytes(), batch.block.hash.as_bytes());
+        Ok(())
+    }
 
-        // 3. LAST tip hash
+    /// Replace the end of the stored chain in one atomic write.
+    ///
+    /// `orphaned` are the blocks that leave, `adopted` the ones that take
+    /// their place below the new tip, and `tip` is the commit of the new tip.
+    ///
+    /// The rows used to be deleted block by block, each with its own flush,
+    /// before the new ones were written. A stop in between left `LAST` naming
+    /// a deleted block, and the next start found no chain and began a new one.
+    ///
+    /// # Errors
+    ///
+    /// Propagates `std::io::Error` from the step that failed. The stored
+    /// chain is then the one it was before the call.
+    pub fn commit_reorg(
+        &self,
+        orphaned: &[Block],
+        adopted: &[Block],
+        tip: &DurableCommitBatch,
+    ) -> std::io::Result<()> {
+        let mut batch = sled::Batch::default();
+        for block in orphaned {
+            self.stage_block_removal(&mut batch, block.index)?;
+            batch.remove(format!("BRIDGE_STATE_AT:{}", block.index).as_bytes());
+        }
+        // The removals come first: a row both forks own is written again.
+        for block in adopted {
+            Self::stage_block(&mut batch, block, &block.state_root)?;
+        }
+        self.stage_commit(&mut batch, tip)?;
+        self.db.apply_batch(batch)?;
+        self.db.flush()?;
+        Ok(())
+    }
+
+    /// Stage the rows a block owns: its record, its height index, its state
+    /// root and its transaction index.
+    fn stage_block(b: &mut sled::Batch, block: &Block, state_root: &str) -> std::io::Result<()> {
+        b.insert(block.hash.as_bytes(), encode(block)?);
+        let height = block.index.to_string();
+        b.insert(format!("HEIGHT:{height}").as_bytes(), block.hash.as_bytes());
+        b.insert(
+            format!("STATE_ROOT:{height}").as_bytes(),
+            state_root.as_bytes(),
+        );
+        for tx in &block.transactions {
+            b.insert(format!("TX_IDX:{}", tx.hash).as_bytes(), height.as_bytes());
+        }
+        Ok(())
+    }
+
+    /// Stage every row a commit writes: the block, the tip markers, the
+    /// certificate, the checkpoint headers, the bridge state and the accounts.
+    fn stage_commit(&self, b: &mut sled::Batch, batch: &DurableCommitBatch) -> std::io::Result<()> {
+        // 1. Block, height mapping, state root and transaction indexes
+        Self::stage_block(b, &batch.block, &batch.state_root)?;
+
+        // 2. The tip and its height
         b.insert(b"LAST", batch.block.hash.as_bytes());
-
-        // 4. State root
-        let state_key = format!("STATE_ROOT:{}", batch.block.index);
-        b.insert(state_key.as_bytes(), batch.state_root.as_bytes());
-
-        // 5. Canonical height
         b.insert(
             b"CANONICAL_HEIGHT",
             batch.block.index.to_string().as_bytes(),
         );
 
-        // 6. Transaction indexes
-        for tx in &batch.block.transactions {
-            let tx_idx_key = format!("TX_IDX:{}", tx.hash);
-            b.insert(
-                tx_idx_key.as_bytes(),
-                batch.block.index.to_string().as_bytes(),
-            );
-        }
-
-        // 7. Finality Certificate
+        // 3. Finality Certificate
         if let Some(ref cert) = batch.finality_cert {
             let cert_key = format!("FINALITY_CERT:{}", batch.block.index);
             let cert_val = encode(cert)?;
             b.insert(cert_key.as_bytes(), cert_val.as_slice());
         }
 
-        // 8. Global headers
+        // 4. Global headers
         for header in &batch.global_headers {
             let key = format!("GLOBAL_HEADER:{}", header.global_height);
             let hash_key = format!("GLOBAL_HEADER_HASH:{}", header.calculate_hash());
@@ -743,12 +820,13 @@ impl Storage {
             );
         }
 
-        // 9. Bridge state. Every durable height gets a snapshot: a commit
+        // 5. Bridge state. Every durable height gets a snapshot: a commit
         // that carries no new bridge state carries the live one forward, so
         // that a rollback from the next height finds the state that was valid
         // here. Without it, an interrupted commit at H+1 read the missing
         // `BRIDGE_STATE_AT:H` as "no bridge state" and deleted the live
-        // `BRIDGE_STATE` that a commit at H had never touched.
+        // `BRIDGE_STATE` that a commit at H had never touched. The snapshot
+        // two heights down is out of reach of any rollback and leaves.
         let at = format!("BRIDGE_STATE_AT:{}", batch.block.index);
         if let Some(ref bridge_state) = batch.bridge_state {
             let val = encode(bridge_state)?;
@@ -757,20 +835,19 @@ impl Storage {
         } else if let Some(live) = self.db.get(b"BRIDGE_STATE")? {
             b.insert(at.as_bytes(), live);
         }
+        if let Some(unreachable) = batch.block.index.checked_sub(2) {
+            b.remove(format!("BRIDGE_STATE_AT:{unreachable}").as_bytes());
+        }
 
-        // 10. Accounts
+        // 6. Accounts: the rows this block changed, and the ones it removed.
         for (pubkey, account) in &batch.accounts {
             let key = format!("ACCT:{pubkey}");
             let val = encode(account)?;
             b.insert(key.as_bytes(), val.as_slice());
         }
-
-        // 11. Remove IN_PROGRESS_HEIGHT marker
-        b.remove(b"IN_PROGRESS_HEIGHT");
-
-        // Apply batch atomically and flush
-        self.db.apply_batch(b)?;
-        self.db.flush()?;
+        for pubkey in &batch.removed_accounts {
+            b.remove(format!("ACCT:{pubkey}").as_bytes());
+        }
 
         Ok(())
     }
@@ -870,30 +947,36 @@ impl Storage {
     ///
     /// Returns an I/O error if deleting from the database fails.
     pub fn delete_block(&self, height: u64) -> std::io::Result<()> {
+        let mut batch = sled::Batch::default();
+        self.stage_block_removal(&mut batch, height)?;
+        self.db.apply_batch(batch)?;
+        self.db.flush()?;
+        Ok(())
+    }
+
+    /// Stage the removal of every row the block at `height` owns.
+    fn stage_block_removal(&self, batch: &mut sled::Batch, height: u64) -> std::io::Result<()> {
         let key = format!("HEIGHT:{height}");
-        if let Some(hash_val) = self.db.get(key.as_bytes())? {
-            let mut batch = sled::Batch::default();
-            // The index rows of this block go with it. A row that already
-            // points at another height was rewritten by a later block and
-            // stays.
-            let hash = from_utf8(&hash_val)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            if let Some(block) = self.get_block(hash)? {
-                for tx in &block.transactions {
-                    if self.get_tx_block_height(&tx.hash)? == Some(height) {
-                        batch.remove(format!("TX_IDX:{}", tx.hash).as_bytes());
-                    }
+        let Some(hash_val) = self.db.get(key.as_bytes())? else {
+            return Ok(());
+        };
+        // The index rows of this block go with it. A row that already points
+        // at another height was rewritten by a later block and stays.
+        let hash = from_utf8(&hash_val)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        if let Some(block) = self.get_block(hash)? {
+            for tx in &block.transactions {
+                if self.get_tx_block_height(&tx.hash)? == Some(height) {
+                    batch.remove(format!("TX_IDX:{}", tx.hash).as_bytes());
                 }
             }
-            batch.remove(&hash_val);
-            batch.remove(key.as_bytes());
-            batch.remove(format!("STATE_ROOT:{height}").as_bytes());
-            batch.remove(format!("FINALITY_CERT:{height}").as_bytes());
-            batch.remove(format!("LDF_CERT:{height}").as_bytes());
-            batch.remove(format!("WITNESS_PRUNED:{height}").as_bytes());
-            self.db.apply_batch(batch)?;
-            self.db.flush()?;
         }
+        batch.remove(&hash_val);
+        batch.remove(key.as_bytes());
+        batch.remove(format!("STATE_ROOT:{height}").as_bytes());
+        batch.remove(format!("FINALITY_CERT:{height}").as_bytes());
+        batch.remove(format!("LDF_CERT:{height}").as_bytes());
+        batch.remove(format!("WITNESS_PRUNED:{height}").as_bytes());
         Ok(())
     }
     /// Persist a verified LDF certificate under its checkpoint height.
@@ -1563,7 +1646,17 @@ impl Storage {
     /// conditions.
     pub fn load_chain(&self) -> std::io::Result<Vec<Block>> {
         let mut chain: Vec<Block> = Vec::new();
-        if let Some(mut current_hash) = self.get_last_hash()? {
+        let last_hash = self.get_last_hash()?;
+        // A store that recorded a height and names no tip is damaged, not new.
+        // Read as an empty chain, it made the caller write a new genesis over
+        // the blocks it still holds.
+        if last_hash.is_none() && self.db.get(b"CANONICAL_HEIGHT")?.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the store has a canonical height but names no tip block",
+            ));
+        }
+        if let Some(mut current_hash) = last_hash {
             // A read error is not the end of the chain. `while let Ok(Some)`
             // ended the walk on `Err` the same way as on `Ok(None)`, so one
             // unreadable record brought the node up on a silently short chain.
@@ -1574,6 +1667,15 @@ impl Storage {
                     break;
                 }
                 current_hash = block.previous_hash;
+            }
+            // The first record the walk asks for is the tip's own. Without it
+            // the store holds a chain nobody can read, which is not the same
+            // as holding none.
+            if chain.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("the tip block {current_hash} is named but its record is missing"),
+                ));
             }
             // The walk ends at a missing parent. On a pruned node the heights
             // below the oldest kept block are gone too, so that is the end of
@@ -1631,15 +1733,6 @@ impl Storage {
         } else {
             Ok(None)
         }
-    }
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn delete_tx_index(&self, tx_hash: &str) -> std::io::Result<()> {
-        let key = format!("TX_IDX:{tx_hash}");
-        self.db.remove(key.as_bytes())?;
-        Ok(())
     }
     /// # Errors
     ///
@@ -1863,7 +1956,29 @@ impl Storage {
     /// Propagates `String` from the step that failed; its variants name the refused conditions.
     pub fn check_integrity(&self) -> Result<Vec<String>, String> {
         let mut errors = Vec::new();
-        let height = self.get_canonical_height().map_err(|e| e.to_string())?;
+        // The audit reads up to the higher of the tip and the canonical
+        // height. The canonical height alone is not enough: an older build
+        // also wrote the finalized height there, and a repair left it at 0,
+        // so the audit passed without reading a single block above it.
+        let mut height = self.get_canonical_height().map_err(|e| e.to_string())?;
+        if let Some(last_hash) = self.get_last_hash().map_err(|e| e.to_string())? {
+            match self.get_block(&last_hash) {
+                Ok(Some(tip)) => {
+                    height = height.max(tip.index);
+                    if !matches!(
+                        self.get_block_by_height(tip.index),
+                        Ok(Some(indexed)) if indexed.hash == last_hash
+                    ) {
+                        errors.push(format!(
+                            "Tip {last_hash}: height {} does not lead back to it",
+                            tip.index
+                        ));
+                    }
+                }
+                Ok(None) => errors.push(format!("Tip {last_hash}: record is missing")),
+                Err(e) => errors.push(format!("Tip {last_hash}: read error: {e}")),
+            }
+        }
 
         info!("Starting integrity audit up to height {height}");
 
@@ -1915,6 +2030,11 @@ impl Storage {
     /// # Errors
     ///
     /// Propagates `String` from the step that failed; its variants name the refused conditions.
+    ///
+    /// The rows are written in one batch after the whole walk succeeded, so a
+    /// chain with a gap leaves the indexes as they were. The canonical height
+    /// is the tip's: it used to be set to 0 when the walk reached genesis,
+    /// after which `--check-db` audited one block and reported success.
     pub fn repair_index(&self) -> Result<(), String> {
         tracing::info!("Starting database index repair...");
         let last_hash = match self.get_last_hash() {
@@ -1922,6 +2042,7 @@ impl Storage {
             _ => return Err("Cannot repair: No tip found in DB".into()),
         };
 
+        let mut rows = sled::Batch::default();
         let mut current_hash = last_hash;
         let mut count = 0;
         let mut child_index: Option<u64> = None;
@@ -1932,34 +2053,20 @@ impl Storage {
                 .ok_or_else(|| format!("Cannot repair: block {current_hash} is missing"))?;
             Self::check_walk_step(&current_hash, &block, child_index)
                 .map_err(|e| format!("Cannot repair: {e}"))?;
-            child_index = Some(block.index);
-            let height_key = format!("HEIGHT:{}", block.index);
-            self.db
-                .insert(height_key.as_bytes(), block.hash.as_bytes())
-                .map_err(|e| e.to_string())?;
-
-            let state_key = format!("STATE_ROOT:{}", block.index);
-            self.db
-                .insert(state_key.as_bytes(), block.state_root.as_bytes())
-                .map_err(|e| e.to_string())?;
-
-            for tx in &block.transactions {
-                let tx_idx_key = format!("TX_IDX:{}", tx.hash);
-                self.db
-                    .insert(tx_idx_key.as_bytes(), block.index.to_string().as_bytes())
+            if child_index.is_none() {
+                rows.insert(b"CANONICAL_HEIGHT", block.index.to_string().as_bytes());
+                self.stage_rows_above_tip_removal(&mut rows, block.index)
                     .map_err(|e| e.to_string())?;
             }
-
-            if block.index == 0 {
-                self.db
-                    .insert(b"CANONICAL_HEIGHT", b"0")
-                    .map_err(|e| e.to_string())?;
-            } else {
-                let current_canonical = self.get_canonical_height().unwrap_or(0);
-                if block.index > current_canonical {
-                    self.save_canonical_height(block.index)
-                        .map_err(|e| e.to_string())?;
-                }
+            child_index = Some(block.index);
+            let height = block.index.to_string();
+            rows.insert(format!("HEIGHT:{height}").as_bytes(), block.hash.as_bytes());
+            rows.insert(
+                format!("STATE_ROOT:{height}").as_bytes(),
+                block.state_root.as_bytes(),
+            );
+            for tx in &block.transactions {
+                rows.insert(format!("TX_IDX:{}", tx.hash).as_bytes(), height.as_bytes());
             }
 
             count += 1;
@@ -1968,7 +2075,34 @@ impl Storage {
             }
             current_hash = block.previous_hash;
         }
+        self.db.apply_batch(rows).map_err(|e| e.to_string())?;
+        // The caller may leave through `std::process::exit`, which runs no
+        // destructor: without this flush the repair could stay in memory.
+        self.db.flush().map_err(|e| e.to_string())?;
         tracing::info!("Repair complete. Re-indexed {count} blocks");
+        Ok(())
+    }
+
+    /// Stage the removal of height rows above the tip. Such a row names a
+    /// block of a fork this store left, and a lookup by height would answer
+    /// with it.
+    fn stage_rows_above_tip_removal(
+        &self,
+        rows: &mut sled::Batch,
+        tip_index: u64,
+    ) -> std::io::Result<()> {
+        for prefix in [&b"HEIGHT:"[..], &b"STATE_ROOT:"[..]] {
+            for key in self.db.scan_prefix(prefix).keys() {
+                let key = key?;
+                let height = key
+                    .strip_prefix(prefix)
+                    .and_then(|digits| from_utf8(digits).ok())
+                    .and_then(|digits| digits.parse::<u64>().ok());
+                if height.is_some_and(|height| height > tip_index) {
+                    rows.remove(key);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2455,10 +2589,6 @@ impl BlockchainStorage for Storage {
         Self::get_tx_block_height(self, tx_hash)
     }
 
-    fn delete_tx_index(&self, tx_hash: &str) -> std::io::Result<()> {
-        Self::delete_tx_index(self, tx_hash)
-    }
-
     fn save_account(&self, pubkey: &Address, account: &Account) -> std::io::Result<()> {
         Self::save_account(self, pubkey, account)
     }
@@ -2726,6 +2856,7 @@ mod tests {
             global_headers: vec![],
             bridge_state: None,
             accounts: vec![(addr, account)],
+            removed_accounts: vec![],
         };
 
         // 3. Commit it!
@@ -2874,6 +3005,7 @@ mod tests {
                 global_headers: vec![],
                 bridge_state: Some(bridge),
                 accounts: vec![],
+                removed_accounts: vec![],
             })
             .unwrap();
 
@@ -2887,6 +3019,7 @@ mod tests {
                 global_headers: vec![],
                 bridge_state: None,
                 accounts: vec![],
+                removed_accounts: vec![],
             })
             .unwrap();
         assert!(
@@ -3230,6 +3363,7 @@ mod tests {
             global_headers: vec![],
             bridge_state: None,
             accounts: vec![],
+            removed_accounts: vec![],
         };
         storage.commit_durable_batch(&batch).unwrap();
         assert!(!storage.needs_progress_marker(1).unwrap());
@@ -3345,6 +3479,228 @@ mod tests {
             None,
             "the orphaned row is really gone, not just filtered on read"
         );
+    }
+
+    /// A tip whose record is gone is damage. Read as an empty chain it made
+    /// the node start over from a new genesis on top of the stored blocks.
+    #[test]
+    fn load_chain_refuses_a_tip_without_a_record() {
+        let dir = tempdir().unwrap();
+        let storage = Storage::new(dir.path().to_str().unwrap()).unwrap();
+        assert!(storage.load_chain().unwrap().is_empty(), "a new store");
+        let blocks = commit_chain(&storage, 3);
+        storage.db.remove(blocks[2].hash.as_bytes()).unwrap();
+
+        let error = storage.load_chain().unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains(&blocks[2].hash), "{error}");
+        assert!(!storage.check_integrity().unwrap().is_empty());
+    }
+
+    /// A store that recorded blocks and names no tip is not a new store.
+    #[test]
+    fn load_chain_refuses_a_store_that_names_no_tip() {
+        let dir = tempdir().unwrap();
+        let storage = Storage::new(dir.path().to_str().unwrap()).unwrap();
+        commit_chain(&storage, 3);
+        storage.db.remove(b"LAST").unwrap();
+        assert!(storage.load_chain().is_err());
+    }
+
+    /// The batch a commit of `block` on an unchanged state writes.
+    fn plain_batch(block: &Block, bridge: &BridgeState) -> DurableCommitBatch {
+        DurableCommitBatch {
+            block: block.clone(),
+            state_root: "root".to_string(),
+            finality_cert: None,
+            global_headers: vec![],
+            bridge_state: Some(bridge.clone()),
+            accounts: vec![],
+            removed_accounts: vec![],
+        }
+    }
+
+    /// A child of `parent` told apart from its siblings by `nonce`.
+    fn child_of(parent: &Block, nonce: u64, txs: Vec<Transaction>) -> Block {
+        let mut block = Block::new(parent.index + 1, parent.hash.clone(), txs);
+        block.nonce = nonce;
+        block.hash = block.calculate_hash();
+        block
+    }
+
+    /// One write takes the orphaned blocks out with every row they own and
+    /// puts the new ones in, down to the transaction index and the accounts.
+    #[test]
+    fn commit_reorg_replaces_the_suffix_and_every_row_it_owns() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let storage = Storage::new(path).unwrap();
+        let bridge = BridgeState::new();
+        let from = Address::from([1u8; 32]);
+        let to = Address::from([2u8; 32]);
+        let gone = Transaction::new(from, to, 5, vec![]);
+        let moved = Transaction::new(from, to, 6, vec![]);
+
+        let genesis = Block::genesis();
+        let shared = child_of(&genesis, 0, vec![]);
+        let old_a = child_of(&shared, 1, vec![gone.clone(), moved.clone()]);
+        let old_b = child_of(&old_a, 1, vec![]);
+        let old_c = child_of(&old_b, 1, vec![]);
+        for block in [&genesis, &shared, &old_a, &old_b, &old_c] {
+            storage
+                .commit_durable_batch(&plain_batch(block, &bridge))
+                .unwrap();
+        }
+        let left = Account::with_balance(from, 9);
+        storage.save_account(&from, &left).unwrap();
+
+        // The new fork is one block shorter and carries `moved` one higher.
+        let new_a = child_of(&shared, 2, vec![]);
+        let new_b = child_of(&new_a, 2, vec![moved.clone()]);
+        let mut tip = plain_batch(&new_b, &bridge);
+        tip.accounts = vec![(to, Account::with_balance(to, 4))];
+        tip.removed_accounts = vec![from];
+        storage
+            .commit_reorg(
+                &[old_a.clone(), old_b.clone(), old_c.clone()],
+                std::slice::from_ref(&new_a),
+                &tip,
+            )
+            .unwrap();
+        drop(storage);
+
+        let storage = Storage::new(path).unwrap();
+        let hashes: Vec<String> = storage
+            .load_chain()
+            .unwrap()
+            .into_iter()
+            .map(|block| block.hash)
+            .collect();
+        assert_eq!(
+            hashes,
+            [&genesis, &shared, &new_a, &new_b].map(|block| block.hash.clone())
+        );
+        assert!(storage.check_integrity().unwrap().is_empty());
+        assert_eq!(storage.get_canonical_height().unwrap(), 3);
+        for block in [&old_a, &old_b, &old_c] {
+            assert!(storage.get_block(&block.hash).unwrap().is_none());
+        }
+        for row in ["HEIGHT:4", "STATE_ROOT:4", "BRIDGE_STATE_AT:4"] {
+            assert!(storage.db.get(row).unwrap().is_none(), "{row} stayed");
+        }
+        assert_eq!(storage.get_tx_block_height(&gone.hash).unwrap(), None);
+        assert_eq!(storage.get_tx_block_height(&moved.hash).unwrap(), Some(3));
+        let rows = storage.load_all_accounts().unwrap();
+        assert_eq!(rows.keys().collect::<Vec<_>>(), vec![&to]);
+        assert!(storage.db.get(b"BRIDGE_STATE_AT:3").unwrap().is_some());
+    }
+
+    /// Heights that still have a bridge checkpoint, in order.
+    fn bridge_checkpoints(storage: &Storage) -> Vec<u64> {
+        let mut heights: Vec<u64> = storage
+            .db
+            .scan_prefix(super::BRIDGE_CHECKPOINT_PREFIX)
+            .keys()
+            .map(|key| {
+                let key = key.unwrap();
+                let digits = key.strip_prefix(super::BRIDGE_CHECKPOINT_PREFIX).unwrap();
+                from_utf8(digits).unwrap().parse().unwrap()
+            })
+            .collect();
+        heights.sort_unstable();
+        heights
+    }
+
+    /// The store keeps the two bridge checkpoints a rollback can ask for. It
+    /// used to keep a full copy of the bridge state for every block.
+    #[test]
+    fn bridge_checkpoints_do_not_grow_with_the_chain() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let storage = Storage::new(path).unwrap();
+        let bridge = BridgeState::new();
+        let mut parent = Block::genesis();
+        for _ in 0..12 {
+            storage
+                .commit_durable_batch(&plain_batch(&parent, &bridge))
+                .unwrap();
+            assert!(bridge_checkpoints(&storage).len() <= 2);
+            parent = child_of(&parent, 0, vec![]);
+        }
+        assert_eq!(bridge_checkpoints(&storage), vec![10, 11]);
+
+        // A store written by an older build is cleaned when it is opened, and
+        // a checkpoint of a fork above the tip goes too.
+        for height in [3u64, 7, 40] {
+            let row = format!("BRIDGE_STATE_AT:{height}");
+            storage.db.insert(row.as_bytes(), b"old").unwrap();
+        }
+        storage.db.flush().unwrap();
+        drop(storage);
+        let storage = Storage::new(path).unwrap();
+        assert_eq!(bridge_checkpoints(&storage), vec![10, 11]);
+
+        // The one that is left is the one a rollback restores.
+        storage.db.insert(b"IN_PROGRESS_HEIGHT", b"12").unwrap();
+        storage.db.flush().unwrap();
+        drop(storage);
+        let storage = Storage::new(path).unwrap();
+        let restored = storage.load_bridge_state().unwrap().expect("kept");
+        assert_eq!(restored.root(), bridge.root());
+    }
+
+    /// The audit after a repair reads the whole chain again. The repair left
+    /// the canonical height at 0 and the audit then passed on one block.
+    #[test]
+    fn a_repair_leaves_the_canonical_height_at_the_tip() {
+        let dir = tempdir().unwrap();
+        let storage = Storage::new(dir.path().to_str().unwrap()).unwrap();
+        let blocks = commit_chain(&storage, 6);
+        storage.db.remove(b"HEIGHT:3").unwrap();
+        // Rows of a fork this store left.
+        for row in ["HEIGHT:6", "HEIGHT:7", "STATE_ROOT:7"] {
+            storage.db.insert(row, b"stale").unwrap();
+        }
+
+        storage.repair_index().unwrap();
+        assert_eq!(storage.get_canonical_height().unwrap(), 5);
+        assert_eq!(
+            storage.get_block_by_height(3).unwrap().unwrap().hash,
+            blocks[3].hash
+        );
+        for row in ["HEIGHT:6", "HEIGHT:7", "STATE_ROOT:7"] {
+            assert!(storage.db.get(row).unwrap().is_none(), "{row} stayed");
+        }
+        assert!(storage.check_integrity().unwrap().is_empty());
+    }
+
+    /// A repair that meets a gap changes nothing.
+    #[test]
+    fn a_repair_that_fails_changes_no_row() {
+        let dir = tempdir().unwrap();
+        let storage = Storage::new(dir.path().to_str().unwrap()).unwrap();
+        let blocks = commit_chain(&storage, 5);
+        storage.db.remove(b"HEIGHT:3").unwrap();
+        storage.db.remove(blocks[1].hash.as_bytes()).unwrap();
+        let before: Vec<_> = storage.db.iter().map(Result::unwrap).collect();
+
+        assert!(storage.repair_index().is_err());
+        let after: Vec<_> = storage.db.iter().map(Result::unwrap).collect();
+        assert_eq!(before, after);
+    }
+
+    /// Damage above the canonical height is reported. Finality used to write
+    /// its own height there, so the blocks above it were never read.
+    #[test]
+    fn check_integrity_reads_up_to_the_tip() {
+        let dir = tempdir().unwrap();
+        let storage = Storage::new(dir.path().to_str().unwrap()).unwrap();
+        let blocks = commit_chain(&storage, 6);
+        storage.db.insert(b"CANONICAL_HEIGHT", b"2").unwrap();
+        assert!(storage.check_integrity().unwrap().is_empty());
+
+        storage.db.remove(blocks[4].hash.as_bytes()).unwrap();
+        assert!(!storage.check_integrity().unwrap().is_empty());
     }
 
     /// A pruned prefix is not reported as damage by the audit.

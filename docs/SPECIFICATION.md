@@ -146,7 +146,8 @@ Both consensus backends are injected into `PoSEngine` and `PoAEngine` via `with_
 Budlum uses a trait-based storage abstraction (`BlockchainStorage`) currently implemented via `sled`.
 
 - **Prefixes**:
-  - `ACCT:<addr>`: Account data.
+  - `ACCT:<addr>`: Account data. A commit writes the rows its block changed.
+  - `BRIDGE_STATE_AT:<height>`: Bridge state of the tip and of its parent, for the rollback of an interrupted commit.
   - `BLOCK:<hash>`: Full block data.
   - `DOMAIN:<id>`: Domain configuration and state.
   - `DOMAIN_COMMITMENT:<id>:<height>:<seq>`: Archived commitments.
