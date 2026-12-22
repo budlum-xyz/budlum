@@ -1302,7 +1302,7 @@ impl Blockchain {
                     // stayed for good and was tried at every start.
                     let hash = tx.hash.clone();
                     if let Err(e) = mempool.add_transaction(tx) {
-                        tracing::debug!("stored transaction {hash} not restored: {e}");
+                        tracing::debug!("stored transaction {hash} not restored: {e:?}");
                         let _ = store.remove_mempool_tx(&hash);
                         continue;
                     }
@@ -11939,6 +11939,9 @@ impl crate::bud::view::NetworkSymbolSource for BlockchainSymbolSource<'_> {
 impl Clone for Blockchain {
     fn clone(&self) -> Self {
         Self {
+            // A clone may diverge from the stored table before its first
+            // write, so it proves the match again instead of inheriting it.
+            stored_accounts_match: false,
             chain: self.chain.clone(),
             consensus: Arc::clone(&self.consensus),
             mempool: self.mempool.clone(),
@@ -15060,7 +15063,9 @@ mod bond_and_reorg_tests {
     fn reorg_replay_refuses_to_start_at_the_configured_genesis() {
         let (left, right) = build_divergent_pow_chains();
         let chain_before = left.chain.clone();
-        let error = left.replay_reorg_blocks(&right.chain, 0).unwrap_err();
+        let Err(error) = left.replay_reorg_blocks(&right.chain, 0) else {
+            panic!("a replay from the configured genesis must be refused");
+        };
         assert!(error.contains("configured genesis"), "unexpected: {error}");
         assert_eq!(left.chain, chain_before);
     }
@@ -15157,7 +15162,9 @@ mod bond_and_reorg_tests {
         let last = tampered.len() - 1;
         tampered[last].state_root = "00".repeat(32);
         let chain_before = left.chain.clone();
-        let error = left.replay_reorg_blocks(&tampered, fork_point).unwrap_err();
+        let Err(error) = left.replay_reorg_blocks(&tampered, fork_point) else {
+            panic!("a tampered state root must be refused");
+        };
         assert!(error.contains("state root mismatch"), "unexpected: {error}");
         assert_eq!(left.chain, chain_before);
     }
@@ -15279,7 +15286,6 @@ mod bond_and_reorg_tests {
     /// The store names a tip whose record is gone. Starting over would write a
     /// new genesis on top of the blocks that are left.
     #[test]
-    #[should_panic(expected = "The stored chain cannot be read")]
     fn a_start_refuses_a_store_that_lost_its_tip_record() {
         use crate::consensus::PoWEngine;
         use std::sync::Arc;
@@ -15295,7 +15301,21 @@ mod bond_and_reorg_tests {
         drop(left);
 
         let store = Storage::new(path).unwrap();
-        let _ = Blockchain::new(Arc::new(PoWEngine::new(0)), Some(store), 45262, None);
+        let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Blockchain::new(Arc::new(PoWEngine::new(0)), Some(store), 45262, None)
+        }));
+        let Err(refusal) = started else {
+            panic!("a store that lost its tip record must not start");
+        };
+        let message = refusal
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| refusal.downcast_ref::<&str>().map(|s| (*s).to_string()))
+            .unwrap_or_default();
+        assert!(
+            message.contains("The stored chain cannot be read"),
+            "unexpected refusal: {message}"
+        );
     }
 
     /// The state a replay ends in has to be the one the tip committed.
