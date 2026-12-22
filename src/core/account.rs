@@ -1310,10 +1310,40 @@ impl AccountState {
             acc.nonce = *snapshot.nonces.get(addr).unwrap_or(&0);
             accounts.insert(*addr, acc);
         }
+        // The rest of the account leaf. A row for an address the balance map
+        // does not hold creates the account, so a doctored snapshot fails the
+        // state root check instead of having the row dropped quietly.
+        for (addr, attos) in snapshot.account_frac_attos.iter().flatten() {
+            accounts
+                .entry(*addr)
+                .or_insert_with(|| Account::new(*addr))
+                .frac_attos = *attos;
+        }
+        for (addr, program) in snapshot.account_auth_programs.iter().flatten() {
+            accounts
+                .entry(*addr)
+                .or_insert_with(|| Account::new(*addr))
+                .auth_program_hash = Some(*program);
+        }
         let mut validators = BTreeMap::new();
         for (addr, v) in &snapshot.validators {
             validators.insert(*addr, v.clone());
         }
+        // Derived from the admission records at the height of the snapshot,
+        // with the rule the block close uses. Left empty until the next block
+        // close, a restored node had an admission gate and nobody admitted:
+        // `PoAEngine` refused the producer of the very block that would have
+        // filled the set, and the node stopped there. Storing the set instead
+        // would let a doctored snapshot ship one its records do not support.
+        let poa_onboarding = snapshot.poa_onboarding.clone().unwrap_or_default();
+        let poa_admitted: BTreeMap<_, _> = poa_onboarding
+            .domains_with_records()
+            .into_iter()
+            .map(|domain| {
+                let admitted = poa_onboarding.live_admitted_members(domain, snapshot.height);
+                (domain, admitted)
+            })
+            .collect();
         // Restore previously-unpersisted state. The tokenomics burn block
         // (timed_burn + burn_reserve_address + team_vesting) is restored
         // ATOMICALLY from a single struct so the burn counter can never be
@@ -1364,11 +1394,8 @@ impl AccountState {
             ai_registry: snapshot.ai_registry.clone().unwrap_or_default(),
             note_registry: snapshot.note_registry.clone().unwrap_or_default(),
             bridge_state,
-            poa_onboarding: snapshot.poa_onboarding.clone().unwrap_or_default(),
-            // Derived, not restored: recomputed from the records above at the
-            // next block close. Restoring it would let a doctored snapshot
-            // ship an admitted set its own records do not support.
-            poa_admitted: BTreeMap::new(),
+            poa_onboarding,
+            poa_admitted,
             message_registry,
             team_vesting,
             // A snapshot taken before the flag existed means what that chain
@@ -1449,7 +1476,7 @@ impl AccountState {
             poa_compliance: snapshot.poa_compliance.clone().unwrap_or_default(),
             validator_directory: snapshot.validator_directory.clone().unwrap_or_default(),
             bud: snapshot.bud.clone().unwrap_or_default(),
-            execution_state: crate::execution::coordinator::state::ExecutionState::new(),
+            execution_state: snapshot.execution_state.clone().unwrap_or_default(),
             burned_total: snapshot.burned_total,
             pending_poa_freezes: Vec::new(),
             pending_poa_unfreezes: Vec::new(),
@@ -9918,6 +9945,94 @@ mod supply_and_governance_tests {
             restored.calculate_state_root(),
             original.calculate_state_root()
         );
+    }
+
+    /// A new field of the state reaches a snapshot only when somebody writes
+    /// it there, and `execution_state` went without for as long as it was
+    /// under the state root. This pattern has no `..`, so a new field stops
+    /// the build here, where the choice has to be made: carry it in
+    /// `StateSnapshotV2` under a schema bump, derive it on restore, or list it
+    /// as context that never outlives a block.
+    #[test]
+    fn every_state_field_has_a_snapshot_decision() {
+        let AccountState {
+            // Carried by the snapshot.
+            accounts: _,
+            validators: _,
+            tokenomics: _,
+            timed_burn: _,
+            burned_total: _,
+            bns_registry: _,
+            nft_registry: _,
+            identity: _,
+            vault: _,
+            quantum_accounts: _,
+            scheme_registry: _,
+            marketplace: _,
+            budlumxyz: _,
+            ai_registry: _,
+            note_registry: _,
+            bridge_state: _,
+            poa_onboarding: _,
+            message_registry: _,
+            external_roots: _,
+            external_bond_escrow: _,
+            pool_deposit_escrow: _,
+            pool_deposit_rows: _,
+            auth_policies: _,
+            settlement: _,
+            burn_reserve_address: _,
+            team_vesting: _,
+            reward_pool_enabled: _,
+            unbonding_queue: _,
+            epoch_index: _,
+            last_epoch_time: _,
+            current_block_height: _,
+            governance: _,
+            base_fee: _,
+            settlement_root: _,
+            global_header_summary: _,
+            registry: _,
+            liveness: _,
+            invalid_votes: _,
+            poa_compliance: _,
+            validator_directory: _,
+            bud: _,
+            execution_state: _,
+            proof_market: _,
+            // Derived on restore from what the snapshot carries.
+            poa_admitted: _,
+            bridge_root: _,
+            message_root: _,
+            // Set by whoever installs the restored state.
+            execution_domain: _,
+            storage: _,
+            dirty_accounts: _,
+            keys_dirty: _,
+            cached_leaves: _,
+            cached_keys: _,
+            cached_tree: _,
+            // Block context: written before every block that reads it.
+            current_block_unix_secs: _,
+            current_block_entropy: _,
+            current_block_lock_leader: _,
+            useful_carriage: _,
+            carriage_credits: _,
+            tx_facts: _,
+            fee_distributions: _,
+            // Queues a block fills and empties before its state root is taken,
+            // so a snapshot of a committed state finds them empty.
+            pending_bridge_burns,
+            pending_domain_unfreezes,
+            pending_domain_tip_resets,
+            pending_poa_freezes,
+            pending_poa_unfreezes,
+        } = AccountState::new();
+        assert!(pending_bridge_burns.is_empty());
+        assert!(pending_domain_unfreezes.is_empty());
+        assert!(pending_domain_tip_resets.is_empty());
+        assert!(pending_poa_freezes.is_empty());
+        assert!(pending_poa_unfreezes.is_empty());
     }
 
     #[test]
