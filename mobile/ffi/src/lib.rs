@@ -122,9 +122,10 @@ fn owner_proof_message(challenge: &[u8; 32]) -> [u8; 32] {
 /// Verify that the account policy behind `owner` signed the host's challenge.
 ///
 /// The wallet signs the owner-proof message under its account policy in the
-/// key-binding context (`BDLM/KEY_BINDING/V1`): Ed25519, ML-DSA-87 and a
-/// device hash key, all three. `policy_keys` are the policy's encoded public
-/// keys; they must open `owner` (Address V4). The host must choose a fresh
+/// key-binding context (`BDLM/KEY_BINDING/V1`), a `FULL` witness: Ed25519,
+/// ML-DSA-87 and a device hash key, all three, bound to the testnet chain id
+/// and to `owner`. `policy_keys` are the policy's encoded opening keys; they
+/// must open `owner` (Address V5). The host must choose a fresh
 /// unpredictable 32-byte challenge; this function cannot establish freshness
 /// by itself. It is a key check, NOT evidence of a confirmed registration,
 /// finality, or an authorized duty transport. It never enables
@@ -150,7 +151,7 @@ pub fn verify_owner_wallet_proof(
             "the owner address is zero",
         ));
     }
-    let keys = auth_policy::PolicyKeys::decode(&policy_keys).map_err(|_| {
+    let opening = auth_policy::PolicyOpening::decode(&policy_keys).map_err(|_| {
         MobileError::refused("mobile_owner_policy_keys", "the policy keys do not decode")
     })?;
     let challenge: [u8; 32] = challenge
@@ -162,27 +163,37 @@ pub fn verify_owner_wallet_proof(
             "the challenge is zero",
         ));
     }
-    let signature = auth_policy::PolicySignature::decode(&signature).map_err(|_| {
-        MobileError::refused(
+    if auth_policy::PolicyWitness::mode_of(&signature).is_err() {
+        return Err(MobileError::refused(
             "mobile_owner_signature",
             "the policy signature does not decode",
-        )
-    })?;
-    if keys.opening_address() != owner {
+        ));
+    }
+    if opening.address() != owner {
         return Ok(false);
     }
     // The phone checks the owner proof before it holds any chain state, so it
-    // verifies under the genesis scheme statuses: a scheme the chain disabled
-    // later would still verify here. The check binds the phone to its owner
-    // locally; it admits nothing on chain.
-    Ok(auth_policy::verify_in(
+    // verifies under the genesis scheme statuses against the policy the
+    // opening creates: a scheme the chain disabled later would still verify
+    // here. The check binds the phone to its owner locally; it admits
+    // nothing on chain.
+    match auth_policy::verify_opening_statement(
         &SchemeStatusRegistry::genesis(),
-        &keys,
+        &policy_keys,
         ctx::KEY_BINDING_V1,
+        TESTNET_CHAIN_ID,
         &owner_proof_message(&challenge),
         &signature,
-    )
-    .is_ok())
+    ) {
+        Ok(_) => Ok(true),
+        // A witness that is not the opening's layout does not decode: that
+        // is a malformed input, not a mismatched proof.
+        Err(auth_policy::PolicyError::Malformed(_)) => Err(MobileError::refused(
+            "mobile_owner_signature",
+            "the policy signature does not decode",
+        )),
+        Err(_) => Ok(false),
+    }
 }
 
 // Compile-time contract for the generated UniFFI owner-proof entry point.
@@ -1040,14 +1051,22 @@ mod tests {
         )
         .expect("signer");
         let keys = signer.keys().clone();
-        let owner = keys.opening_address().to_vec();
+        let address = signer.address();
+        let owner = address.to_vec();
         let encoded_keys = keys.encode();
         let challenge = [9u8; 32];
         let message = owner_proof_message(&challenge);
         let signature = signer
-            .sign(ctx::KEY_BINDING_V1, &message, 0, &[0u8; 32])
-            .expect("sign")
-            .encode();
+            .sign_full(
+                ctx::KEY_BINDING_V1,
+                TESTNET_CHAIN_ID,
+                &address,
+                &message,
+                0,
+                true,
+                &[0u8; 32],
+            )
+            .expect("sign");
         assert!(verify_owner_wallet_proof(
             owner.clone(),
             encoded_keys.clone(),
@@ -1074,9 +1093,16 @@ mod tests {
         )
         .expect("address mismatch"));
         let transaction_signature = signer
-            .sign(ctx::TX_V10, &message, 1, &[0u8; 32])
-            .expect("sign in transaction context")
-            .encode();
+            .sign_full(
+                ctx::TX_V10,
+                TESTNET_CHAIN_ID,
+                &address,
+                &message,
+                1,
+                true,
+                &[0u8; 32],
+            )
+            .expect("sign in transaction context");
         assert!(!verify_owner_wallet_proof(
             owner.clone(),
             encoded_keys.clone(),

@@ -30,7 +30,7 @@ fn policy_account(
 ) -> crate::crypto::key_derivation::PolicyAccount {
     crate::crypto::key_derivation::RootSecret::derive(&[7u8; 32], "")
         .unwrap()
-        .policy_account(0, 0, 0, row, 0)
+        .policy_account(0, 0, 0, &[0; 32], row, 0)
         .unwrap()
 }
 
@@ -73,7 +73,7 @@ fn private_transfer_with_policy_authorization_executes() {
         chain_id,
         TransactionType::PrivateTransferSubmit(Box::new(submit)),
     );
-    tx.sign_v9(&mut account.signer, 0, &[5u8; 32]).unwrap();
+    tx.sign_v10(&mut account.signer, 0, tx.nonce == 0, &[5u8; 32]).unwrap();
 
     assert!(tx.verify_in(&state.scheme_registry));
     // The policy authorization itself is accepted - the executor reaches
@@ -445,7 +445,7 @@ fn signed_tx(kp: &KeyPair, chain_id: u64, tx_type: TransactionType) -> Transacti
 #[test]
 fn private_transfer_admission_and_execution_are_closed_on_public_chains() {
     use crate::core::chain_config::Network;
-    let mut account = policy_account(crate::crypto::auth_policy::DeviceRow::L5);
+    let mut account = policy_account(crate::crypto::auth_policy::DeviceRow::D3W8);
     let from = Address::from(account.address);
     for (leaf, chain_id) in [(0u32, Network::Mainnet.chain_id().value()), (1, 999_999)] {
         let mut state = funded_state(from, 1_000_000);
@@ -478,7 +478,7 @@ fn private_transfer_admission_and_execution_are_closed_on_public_chains() {
             chain_id,
             TransactionType::PrivateTransferSubmit(Box::new(sub)),
         );
-        tx.sign_v9(&mut account.signer, leaf, &[5u8; 32]).unwrap();
+        tx.sign_v10(&mut account.signer, leaf, tx.nonce == 0, &[5u8; 32]).unwrap();
         let validation_error = state
             .validate_transaction(&tx)
             .expect_err("the transaction admission gate must refuse this chain id");
@@ -497,7 +497,7 @@ fn private_transfer_admission_and_execution_are_closed_on_public_chains() {
 #[test]
 fn note_insert_admission_and_execution_are_closed_on_public_chains() {
     use crate::core::chain_config::Network;
-    let mut account = policy_account(crate::crypto::auth_policy::DeviceRow::L5);
+    let mut account = policy_account(crate::crypto::auth_policy::DeviceRow::D3W8);
     let from = Address::from(account.address);
     for (leaf, chain_id) in [(0u32, Network::Mainnet.chain_id().value()), (1, 999_999)] {
         let mut state = funded_state(from, 1_000_000);
@@ -512,7 +512,7 @@ fn note_insert_admission_and_execution_are_closed_on_public_chains() {
             chain_id,
             TransactionType::PrivacyNoteInsert(c),
         );
-        tx.sign_v9(&mut account.signer, leaf, &[5u8; 32]).unwrap();
+        tx.sign_v10(&mut account.signer, leaf, tx.nonce == 0, &[5u8; 32]).unwrap();
         let validation_error = state
             .validate_transaction(&tx)
             .expect_err("the transaction admission gate must refuse this chain id");

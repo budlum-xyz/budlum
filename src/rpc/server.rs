@@ -2905,21 +2905,43 @@ impl BudlumApiServer for RpcServer {
         let devices: Vec<serde_json::Value> = policy
             .devices
             .iter()
-            .map(|(digest, state)| {
+            .map(|state| {
+                let key = state.device.key().ok();
                 serde_json::json!({
-                    "digest": hex::encode(digest),
-                    "row": state.device.row,
-                    "root": hex::encode(state.device.root),
+                    "tag": state.tag,
+                    "digest": key.map(|k| hex::encode(k.digest())),
+                    "scheme": state.device.scheme,
+                    "era_start": state.device.era_start,
                     "next_leaf": state.next_leaf,
+                })
+            })
+            .collect();
+        let sessions: Vec<serde_json::Value> = policy
+            .sessions
+            .iter()
+            .map(|s| {
+                serde_json::json!({
+                    "id": s.id,
+                    "device_tag": s.device_tag,
+                    "expires_height": s.expires_height,
+                    "budget": s.budget,
+                    "classes": s.classes,
                 })
             })
             .collect();
         Ok(serde_json::json!({
             "version": policy.version,
-            "ed25519": hex::encode(policy.ed25519),
-            "ml_dsa_87_digest": hex::encode(policy.ml_dsa_87_digest),
+            "classical": hex::encode(policy.classical),
+            "c_scheme": policy.c_scheme,
+            "lattice_digest": hex::encode(policy.lattice_digest),
+            "l_scheme": policy.l_scheme,
+            "lattice_pinned": policy.lattice_pinned.is_some(),
             "root_digest": hex::encode(policy.root_digest),
+            "recovery_lock": hex::encode(policy.recovery_lock),
+            "threshold": policy.threshold,
+            "opening_device": hex::encode(policy.opening_device),
             "devices": devices,
+            "sessions": sessions,
         }))
     }
 

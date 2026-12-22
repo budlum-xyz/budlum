@@ -132,10 +132,11 @@ pub struct AdoptForeignAccountTx {
     pub scheme: ForeignScheme,
     pub local_id: Vec<u8>,
     pub native_pq_target: Address,
-    /// Encoded [`crate::crypto::auth_policy::PolicyKeys`] of a device of
-    /// the target account's policy.
+    /// The target account's encoded
+    /// [`crate::crypto::auth_policy::PolicyOpening`] while it has no policy
+    /// (or to carry its lattice key); empty otherwise.
     pub policy_keys: Vec<u8>,
-    /// Encoded [`crate::crypto::auth_policy::PolicySignature`] over
+    /// The target account's `FULL` policy witness over
     /// [`adopt_signing_digest`] under `BDLM/ADOPT_FOREIGN/V1`.
     pub policy_signature: Vec<u8>,
     pub classical_proof: ClassicalAdoptProof,
@@ -1027,30 +1028,24 @@ impl ForeignLaneState {
             )));
         }
 
-        let keys = crate::crypto::auth_policy::PolicyKeys::decode(&adopt.policy_keys)
-            .map_err(|e| ForeignAdmissionError::InvalidAdoptProof(e.to_string()))?;
-        let signature =
-            crate::crypto::auth_policy::PolicySignature::decode(&adopt.policy_signature)
-                .map_err(|e| ForeignAdmissionError::InvalidAdoptProof(e.to_string()))?;
-        account_state
-            .auth_policies
-            .check_keys(&adopt.native_pq_target, &keys, adopt.chain_id)
-            .map_err(|e| ForeignAdmissionError::InvalidAdoptProof(e.to_string()))?;
-
         let digest = adopt_signing_digest(
             adopt.scheme,
             &adopt.local_id,
             &adopt.native_pq_target,
             adopt.chain_id,
         );
-        crate::crypto::auth_policy::verify_in(
-            &account_state.scheme_registry,
-            &keys,
-            crate::crypto::ctx::ADOPT_FOREIGN_V1,
-            &digest,
-            &signature,
-        )
-        .map_err(|e| ForeignAdmissionError::InvalidAdoptProof(e.to_string()))?;
+        account_state
+            .auth_policies
+            .verify_statement(
+                &account_state.scheme_registry,
+                &adopt.native_pq_target,
+                &adopt.policy_keys,
+                crate::crypto::ctx::ADOPT_FOREIGN_V1,
+                adopt.chain_id,
+                &digest,
+                &adopt.policy_signature,
+            )
+            .map_err(|e| ForeignAdmissionError::InvalidAdoptProof(e.to_string()))?;
 
         verify_classical_adopt_proof(
             adopt.scheme,

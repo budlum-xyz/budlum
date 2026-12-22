@@ -812,11 +812,12 @@ fn offline_voucher_signature_profile_is_refused_outside_account_policy() {
 
     let payer = RootSecret::derive(&[0x31; 32], "")
         .expect("root")
-        .policy_account(0, 0, 0, DeviceRow::TestFast, 0)
+        .policy_account(0, 0, 0, &[0; 32], DeviceRow::TestFast, 0)
         .expect("policy account");
     let mut payer_signer = payer.signer;
     let mut account = PreauthorizedSpendAccount {
         account_id: [0xaa; 32],
+        chain_id: crate::core::transaction::DEFAULT_CHAIN_ID,
         payer_policy_keys: payer_signer.keys().encode(),
         asset_id: [0xbb; 32],
         spend_cap_atoms: 1_000,
@@ -833,10 +834,18 @@ fn offline_voucher_signature_profile_is_refused_outside_account_policy() {
         signature: Vec::new(),
     };
     let digest = voucher.signing_payload();
-    let policy_signature = payer_signer
-        .sign(crate::crypto::ctx::TX_V10, &digest, 0, &[0x55; 32])
+    let address = payer.address;
+    voucher.signature = payer_signer
+        .sign_full(
+            crate::crypto::ctx::TX_V10,
+            account.chain_id,
+            &address,
+            &digest,
+            0,
+            true,
+            &[0x55; 32],
+        )
         .expect("a normal account-policy transaction signature is allowed");
-    voucher.signature = policy_signature.encode();
 
     // A valid account-policy signature cannot be replayed as an offline-voucher
     // signature under a different application role/context.
@@ -873,11 +882,12 @@ fn an_honest_voucher_settles_offline_and_an_expired_or_zero_identity_one_is_refu
     let registry = crate::crypto::scheme::SchemeStatusRegistry::genesis();
     let payer = RootSecret::derive(&[0x32; 32], "")
         .expect("root")
-        .policy_account(0, 0, 0, DeviceRow::TestFast, 0)
+        .policy_account(0, 0, 0, &[0; 32], DeviceRow::TestFast, 0)
         .expect("policy account");
     let mut payer_signer = payer.signer;
     let account = PreauthorizedSpendAccount {
         account_id: [0xaa; 32],
+        chain_id: crate::core::transaction::DEFAULT_CHAIN_ID,
         payer_policy_keys: payer_signer.keys().encode(),
         asset_id: [0xbb; 32],
         spend_cap_atoms: 1_000,
@@ -885,12 +895,21 @@ fn an_honest_voucher_settles_offline_and_an_expired_or_zero_identity_one_is_refu
         valid_until_unix_secs: 2_000,
         used_nonces: BTreeSet::new(),
     };
+    let address = payer.address;
+    let chain_id = account.chain_id;
     let mut sign = |mut voucher: SignedOfflineVoucher, leaf: u32| {
         let digest = voucher.signing_payload();
         voucher.signature = payer_signer
-            .sign(OFFLINE_VOUCHER_CTX, &digest, leaf, &[0x56; 32])
-            .expect("the offline voucher context is registered")
-            .encode();
+            .sign_full(
+                OFFLINE_VOUCHER_CTX,
+                chain_id,
+                &address,
+                &digest,
+                leaf,
+                true,
+                &[0x56; 32],
+            )
+            .expect("the offline voucher context is registered");
         voucher
     };
     let honest = sign(
@@ -907,6 +926,12 @@ fn an_honest_voucher_settles_offline_and_an_expired_or_zero_identity_one_is_refu
 
     // The control: the same voucher verifies inside its window.
     assert_eq!(honest.verify_offline(&account, &registry, 1_500), Ok(()));
+    // The signature is bound to the escrow's chain.
+    let mut other_chain = account.clone();
+    other_chain.chain_id += 1;
+    assert!(honest
+        .verify_offline(&other_chain, &registry, 1_500)
+        .is_err());
 
     // Past the voucher's own deadline, and past the account's.
     assert!(matches!(
@@ -1357,7 +1382,7 @@ fn identity_profile_linked_account_requires_ownership_signature_or_external_doma
 
     let mut owner = RootSecret::derive(&[0x61; 32], "")
         .expect("root")
-        .policy_account(0, 0, 0, DeviceRow::TestFast, 0)
+        .policy_account(0, 0, 0, &[0; 32], DeviceRow::TestFast, 0)
         .expect("policy account");
     let keys = owner.signer.keys().encode();
     let owned_addr = Address::from(owner.address);
@@ -1381,15 +1406,26 @@ fn identity_profile_linked_account_requires_ownership_signature_or_external_doma
     // An account-policy transaction signature cannot authorize an identity
     // link under a different ML-DSA-87 application role.
     let digest = claim.binding_digest();
+    let chain_id = crate::core::transaction::DEFAULT_CHAIN_ID;
+    let address = owner.address;
     let sig = owner
         .signer
-        .sign(crate::crypto::ctx::TX_V10, &digest, 0, &[0x88; 32])
+        .sign_full(
+            crate::crypto::ctx::TX_V10,
+            chain_id,
+            &address,
+            &digest,
+            0,
+            true,
+            &[0x88; 32],
+        )
         .expect("normal account-policy signing is allowed");
     let refused_card = evaluate_linked_account_evidence(
         &claim,
         &AccountOwnershipProof::BudlumPolicySignature {
+            chain_id,
             policy_keys: keys.clone(),
-            signature: sig.encode(),
+            signature: sig,
         },
         &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
     );
@@ -1398,15 +1434,44 @@ fn identity_profile_linked_account_requires_ownership_signature_or_external_doma
         .validate()
         .expect("refused card remains unverified");
 
+    // The owner's witness under the identity-link context is Verified, on
+    // its own chain only.
+    let link = owner
+        .signer
+        .sign_full(
+            crate::wallet::identity_profile::IDENTITY_ADDR_LINK_CTX,
+            chain_id,
+            &address,
+            &digest,
+            1,
+            true,
+            &[0x89; 32],
+        )
+        .expect("the identity-link context signs");
+    let proof = |chain_id| AccountOwnershipProof::BudlumPolicySignature {
+        chain_id,
+        policy_keys: keys.clone(),
+        signature: link.clone(),
+    };
+    let owned_card = evaluate_linked_account_evidence(
+        &claim,
+        &proof(chain_id),
+        &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
+    );
+    assert_eq!(owned_card.status, EvidenceStatus::Verified);
+    let other_chain_card = evaluate_linked_account_evidence(
+        &claim,
+        &proof(chain_id + 1),
+        &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
+    );
+    assert_eq!(other_chain_card.status, EvidenceStatus::Unverified);
+
     // Wrong subject_name invalidates the ownership proof fail-closed.
     let mut stolen_claim = claim.clone();
     stolen_claim.subject_name = String::from("mallory.bud");
     let rejected_card = evaluate_linked_account_evidence(
         &stolen_claim,
-        &AccountOwnershipProof::BudlumPolicySignature {
-            policy_keys: keys,
-            signature: sig.encode(),
-        },
+        &proof(chain_id),
         &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
     );
     assert_eq!(rejected_card.status, EvidenceStatus::Unverified);

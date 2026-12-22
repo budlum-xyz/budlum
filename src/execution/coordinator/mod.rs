@@ -73,15 +73,17 @@ pub enum UelAction {
     Call { target: Vec<u8>, input: Vec<u8> },
 }
 
-/// The sender's account-policy authentication of a [`UelTx`]: one signature
-/// in each of the Ed25519, ML-DSA-87 and device hash domains, all required.
+/// The sender's account-policy authentication of a [`UelTx`]: a `FULL`
+/// policy witness, every live leg of the sender's policy.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UelTxAuth {
-    /// Encoded [`crate::crypto::auth_policy::PolicyKeys`] of the signing
-    /// device; they open or belong to the policy of `UelTx::sender`.
+    /// The sender's encoded [`crate::crypto::auth_policy::PolicyOpening`]:
+    /// it opens the policy of an account that has none, and otherwise only
+    /// carries the lattice key the policy names. Empty when the account is
+    /// open and the witness carries the lattice key itself.
     pub policy_keys: Vec<u8>,
-    /// Encoded [`crate::crypto::auth_policy::PolicySignature`] over
-    /// [`UelTx::signing_message`] under `BDLM/UEL_TX/V1`.
+    /// The `FULL` witness over [`UelTx::signing_message`] under
+    /// `BDLM/UEL_TX/V1`.
     pub signature: Vec<u8>,
 }
 
@@ -239,7 +241,7 @@ impl UelTx {
         let leaf = u32::try_from(self.nonce).map_err(|_| String::from("nonce past the device"))?;
         let digest = self.signing_message(chain_id);
         let (keys, signature) =
-            seed_policy_sign(seed, crate::crypto::ctx::UEL_TX_V1, Some(leaf), &digest)?;
+            seed_policy_sign(seed, crate::crypto::ctx::UEL_TX_V1, chain_id, Some(leaf), &digest)?;
         self.auth = UelTxAuth {
             policy_keys: keys,
             signature,
@@ -247,72 +249,62 @@ impl UelTx {
         Ok(self)
     }
 
-    /// The policy keys and the device leaf of this envelope, `None` for a
-    /// malformed witness.
-    #[must_use]
-    pub fn policy_witness(&self) -> Option<(crate::crypto::auth_policy::PolicyKeys, u32)> {
-        use crate::crypto::auth_policy::{PolicyKeys, PolicySignature};
-        let keys = PolicyKeys::decode(&self.auth.policy_keys).ok()?;
-        let signature = PolicySignature::decode(&self.auth.signature).ok()?;
-        Some((keys, signature.leaf))
-    }
-
-    /// Verify that `self.auth` is a policy signature of `self.sender` over
-    /// every transaction field plus `chain_id`, whose leaf the account has
-    /// not spent. Nothing is spent here; [`Self::spend_sender_leaf`] does it.
+    /// Verify that `self.auth` is a policy witness of `self.sender` over
+    /// every transaction field plus `chain_id`, against the sender's policy
+    /// in `policies`, whose leaves the account has not spent. Nothing is
+    /// spent here; [`Self::spend_sender_leaf`] does it.
     ///
     /// # Errors
     ///
     /// Returns a deterministic rejection reason when authentication is
     /// missing, belongs to another account, reuses a spent leaf, or fails
-    /// verification in any domain.
+    /// verification in any live leg.
     pub fn verify_sender_auth(
         &self,
         registry: &crate::crypto::scheme::SchemeStatusRegistry,
         policies: &crate::account_abstraction::auth_policy::AuthPolicyRegistry,
         chain_id: u64,
-    ) -> Result<(), String> {
-        use crate::crypto::auth_policy::{verify_in, PolicyKeys, PolicySignature};
-        if self.auth.policy_keys.is_empty() || self.auth.signature.is_empty() {
+    ) -> Result<crate::account_abstraction::auth_policy::Authorized, String> {
+        if self.auth.signature.is_empty() {
             return Err(String::from("UEL transaction missing sender signature"));
         }
-        let keys = PolicyKeys::decode(&self.auth.policy_keys)
-            .map_err(|e| format!("invalid UEL sender policy keys: {e}"))?;
-        let signature = PolicySignature::decode(&self.auth.signature)
-            .map_err(|e| format!("invalid UEL sender signature: {e}"))?;
         policies
-            .check(&self.sender, &keys, signature.leaf, chain_id)
-            .map_err(|e| format!("UEL sender policy refused: {e}"))?;
-        verify_in(
-            registry,
-            &keys,
-            crate::crypto::ctx::UEL_TX_V1,
-            &self.signing_message(chain_id),
-            &signature,
-        )
-        .map_err(|e| format!("invalid UEL sender signature: {e}"))
+            .verify_statement(
+                registry,
+                &self.sender,
+                &self.auth.policy_keys,
+                crate::crypto::ctx::UEL_TX_V1,
+                chain_id,
+                &self.signing_message(chain_id),
+                &self.auth.signature,
+            )
+            .map_err(|e| format!("UEL sender policy refused: {e}"))
     }
 
-    /// Spend the device leaf of a verified envelope: the policy opens on the
-    /// account's first signature and the device counter moves past the leaf.
+    /// Verify the envelope and spend its device leaves: the policy opens on
+    /// the account's first signature and each signing device moves past its
+    /// leaf.
     ///
     /// # Errors
     ///
-    /// Returns a deterministic rejection reason for a malformed witness or a
-    /// leaf the account already spent.
+    /// As [`Self::verify_sender_auth`], or a counter at its end.
     pub fn spend_sender_leaf(
         &self,
+        registry: &crate::crypto::scheme::SchemeStatusRegistry,
         policies: &mut crate::account_abstraction::auth_policy::AuthPolicyRegistry,
         chain_id: u64,
     ) -> Result<(), String> {
-        let (keys, leaf) = self
-            .policy_witness()
-            .ok_or_else(|| String::from("UEL transaction missing sender signature"))?;
+        let authorized = self.verify_sender_auth(registry, policies, chain_id)?;
         policies
-            .authorize(&self.sender, &keys, leaf, chain_id)
+            .commit_tx(&self.sender, &authorized)
             .map_err(|e| format!("UEL sender policy refused: {e}"))
     }
 }
+
+/// The device nonce of a seed-held signer. A seed signer is the device: it
+/// has nowhere else to keep a nonce, so its device key is a function of the
+/// seed alone (a wallet with a device of its own keeps a random nonce).
+const SEED_DEVICE_NONCE: [u8; 32] = [0; 32];
 
 /// Device 0 of account 0, index 0 of the root secret `seed` derives, resumed
 /// at `next_leaf`.
@@ -326,7 +318,8 @@ fn seed_policy_account(
                 0,
                 0,
                 0,
-                crate::crypto::auth_policy::DeviceRow::L5,
+                &SEED_DEVICE_NONCE,
+                crate::crypto::auth_policy::DeviceRow::D3W8,
                 next_leaf,
             )
         })
@@ -334,21 +327,25 @@ fn seed_policy_account(
 }
 
 /// Sign `digest` under `ctx` with leaf `leaf` of the account `seed` opens,
-/// returning the encoded keys and signature.
+/// returning the encoded opening keys and the `FULL` witness. The opening
+/// rides along on every statement: it opens the account on its first one and
+/// carries the lattice key afterwards.
 #[cfg(not(test))]
 fn seed_policy_sign(
     seed: &[u8; 32],
     ctx: &[u8],
+    chain_id: u64,
     leaf: Option<u32>,
     digest: &[u8; 32],
 ) -> Result<(Vec<u8>, Vec<u8>), String> {
     let leaf = leaf.unwrap_or(0);
     let mut account = seed_policy_account(seed, leaf)?;
-    let signature = account
+    let address = account.address;
+    let witness = account
         .signer
-        .sign(ctx, digest, leaf, &[0u8; 32])
+        .sign_full(ctx, chain_id, &address, digest, leaf, true, &[0u8; 32])
         .map_err(|e| format!("policy signing failed: {e}"))?;
-    Ok((account.signer.keys().encode(), signature.encode()))
+    Ok((account.signer.keys().encode(), witness))
 }
 
 /// The test build keeps one signer per seed: deriving a production device
@@ -359,6 +356,7 @@ fn seed_policy_sign(
 fn seed_policy_sign(
     seed: &[u8; 32],
     ctx: &[u8],
+    chain_id: u64,
     leaf: Option<u32>,
     digest: &[u8; 32],
 ) -> Result<(Vec<u8>, Vec<u8>), String> {
@@ -378,25 +376,27 @@ fn seed_policy_sign(
         let (next, account) = signers
             .get_mut(seed)
             .ok_or_else(|| String::from("UEL test signer missing"))?;
-        let signature = account
+        let address = account.address;
+        let witness = account
             .signer
-            .sign(ctx, digest, leaf, &[0u8; 32])
+            .sign_full(ctx, chain_id, &address, digest, leaf, true, &[0u8; 32])
             .map_err(|e| format!("policy signing failed: {e}"))?;
         *next = leaf.saturating_add(1);
-        Ok((account.signer.keys().encode(), signature.encode()))
+        Ok((account.signer.keys().encode(), witness))
     })
 }
 
 /// A test account's policy statement: `digest` signed under `ctx` with the
-/// next unspent leaf of the account `seed` opens. Returns the encoded keys
-/// and signature.
+/// next unspent leaf of the account `seed` opens, bound to `chain_id`.
+/// Returns the encoded opening keys and the witness.
 #[cfg(test)]
 pub(crate) fn test_policy_statement(
     seed: &[u8; 32],
     ctx: &[u8],
+    chain_id: u64,
     digest: &[u8; 32],
 ) -> (Vec<u8>, Vec<u8>) {
-    seed_policy_sign(seed, ctx, None, digest).expect("test policy statement")
+    seed_policy_sign(seed, ctx, chain_id, None, digest).expect("test policy statement")
 }
 
 #[cfg(test)]
@@ -1068,9 +1068,8 @@ impl ExecutionCoordinator {
         let mut receipts = Vec::with_capacity(txs.len());
 
         for tx in txs {
-            tx.verify_sender_auth(&state.scheme_registry, &state.auth_policies, ctx.chain_id)
-                .map_err(AttemptError::Deterministic)?;
-            tx.spend_sender_leaf(&mut state.auth_policies, ctx.chain_id)
+            let schemes = state.scheme_registry.clone();
+            tx.spend_sender_leaf(&schemes, &mut state.auth_policies, ctx.chain_id)
                 .map_err(AttemptError::Deterministic)?;
             if tx.gas_limit_bgu == 0 {
                 return Err(AttemptError::Deterministic(String::from(

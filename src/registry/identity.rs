@@ -137,7 +137,7 @@ fn hex_val(c: u8) -> Option<u8> {
 /// that accepts "some key" is a registry that accepts nothing verifiable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MethodKind {
-    /// An account (its Address V4 is the key handle) that speaks with its
+    /// An account (its Address V5 is the key handle) that speaks with its
     /// account-policy signature, checked against the account state's policy
     /// at the doors that consume signatures.
     #[serde(alias = "MlDsa87")]
@@ -1235,8 +1235,8 @@ pub enum IdentityTx {
 }
 
 /// One guardian's word on a recovery, as bytes at the door: the guardian's
-/// account, the policy keys its signature reveals (`PolicyKeys::encode`) and
-/// its account-policy signature (`PolicySignature::encode`) over
+/// account, its opening keys while it has no policy (`PolicyOpening::encode`,
+/// empty once it has one) and its `FULL` policy witness over
 /// [`recovery_digest`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuardianApproval {
@@ -1268,10 +1268,10 @@ pub struct StatementCheck<'a> {
 }
 
 impl StatementCheck<'_> {
-    /// Check that `account` said `digest`: `keys` are keys of the account's
-    /// policy (the keys that open it, for an account that has not signed
-    /// yet) and `signature` is its policy signature under the identity
-    /// context.
+    /// Check that `account` said `digest`: `signature` is a `FULL` witness
+    /// of the account's policy in state under the identity context; `keys`
+    /// is the account's opening while it has no policy (or carries the
+    /// lattice key), and empty otherwise.
     fn verify(
         &self,
         account: &Address,
@@ -1280,21 +1280,18 @@ impl StatementCheck<'_> {
         digest: &[u8],
         chain_id: u64,
     ) -> Result<(), String> {
-        use crate::crypto::auth_policy::{PolicyKeys, PolicySignature};
-        let keys = PolicyKeys::decode(keys).map_err(|e| format!("keys: {e}"))?;
         self.policies
-            .check_keys(account, &keys, chain_id)
-            .map_err(|e| format!("keys: {e}"))?;
-        let signature =
-            PolicySignature::decode(signature).map_err(|e| format!("signature: {e}"))?;
-        crate::crypto::auth_policy::verify_in(
-            self.schemes,
-            &keys,
-            crate::crypto::ctx::IDENTITY_V2,
-            digest,
-            &signature,
-        )
-        .map_err(|e| format!("signature: {e}"))
+            .verify_statement(
+                self.schemes,
+                account,
+                keys,
+                crate::crypto::ctx::IDENTITY_V2,
+                chain_id,
+                digest,
+                signature,
+            )
+            .map(|_| ())
+            .map_err(|e| format!("signature: {e}"))
     }
 }
 
@@ -2966,22 +2963,32 @@ mod tests {
     fn policy_account(seed: u8) -> crate::crypto::key_derivation::PolicyAccount {
         crate::crypto::key_derivation::RootSecret::derive(&[seed; 32], "")
             .unwrap()
-            .policy_account(0, 0, 0, crate::crypto::auth_policy::DeviceRow::TestFast, 0)
+            .policy_account(0, 0, 0, &[0; 32], crate::crypto::auth_policy::DeviceRow::TestFast, 0)
             .unwrap()
     }
 
-    /// `account`'s policy keys and its policy signature over `digest` under
-    /// the identity context, spending `leaf`.
+    /// `account`'s opening keys and its `FULL` policy witness over `digest`
+    /// under the identity context on the test chain (chain id 1), spending
+    /// `leaf`.
     fn policy_says(
         account: &mut crate::crypto::key_derivation::PolicyAccount,
         digest: &[u8],
         leaf: u32,
     ) -> (Vec<u8>, Vec<u8>) {
-        let signature = account
+        let address = account.address;
+        let witness = account
             .signer
-            .sign(crate::crypto::ctx::IDENTITY_V2, digest, leaf, &[0u8; 32])
+            .sign_full(
+                crate::crypto::ctx::IDENTITY_V2,
+                1,
+                &address,
+                digest,
+                leaf,
+                true,
+                &[0u8; 32],
+            )
             .unwrap();
-        (account.signer.keys().encode(), signature.encode())
+        (account.signer.keys().encode(), witness)
     }
 
     fn approval(

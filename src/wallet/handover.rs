@@ -8,7 +8,8 @@
 //! A [`ServiceKey`] hands over by itself. While it still has
 //! [`HANDOVER_LEAVES`] leaves it
 //!
-//! 1. draws the number of its next device and writes it into the key file,
+//! 1. draws the number of its next device and a fresh device nonce and
+//!    writes both into the key file,
 //! 2. has the account's root key list that device,
 //! 3. moves the key file to it once the chain lists it, and
 //! 4. has the root key drop the old device.
@@ -17,15 +18,18 @@
 //! that stopped in between goes on with the step it was at. The caller sends
 //! the policy changes like any other transaction of the account.
 //!
-//! The device number is drawn at random from numbers no person types: one that
-//! another key file of the account has used would spend that device's leaves a
-//! second time.
+//! The device number is drawn at random from numbers no person types, and the
+//! new device's hash key is salted with a nonce made here: no other key file
+//! of the account can hold the same key and spend its leaves a second time.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use super::{open_key_file_with_entropy, policy_account_from_entropy, KeyFile, SigningKey};
+use super::{
+    generate_device_nonce, open_key_file_with_entropy, policy_account_from_entropy, KeyFile,
+    SigningKey,
+};
 use crate::account_abstraction::auth_policy::{
     AccountPolicy, AuthPolicyTx, DeviceRecord, PolicyChange,
 };
@@ -45,12 +49,20 @@ const UNSEEN_LEAVES: u32 = 32;
 /// The lowest device number a handover draws.
 const FIRST_DRAWN_DEVICE: u32 = 1 << 16;
 
-/// The devices the chain lists for an account, each with the lowest leaf it
-/// may still spend, and the version of the policy.
+/// A device the chain lists: the digest of its hash key and the lowest leaf
+/// it may still spend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListedDevice {
+    digest: [u8; 32],
+    next_leaf: u32,
+}
+
+/// The devices the chain lists for an account by tag, and the version of the
+/// policy.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ListedDevices {
     version: u64,
-    next_leaf: BTreeMap<[u8; 32], u32>,
+    devices: BTreeMap<u32, ListedDevice>,
 }
 
 impl ListedDevices {
@@ -60,10 +72,18 @@ impl ListedDevices {
     pub fn of(policy: Option<&AccountPolicy>) -> Self {
         policy.map_or_else(Self::default, |policy| Self {
             version: policy.version,
-            next_leaf: policy
+            devices: policy
                 .devices
                 .iter()
-                .map(|(digest, state)| (*digest, state.next_leaf))
+                .map(|state| {
+                    (
+                        state.tag,
+                        ListedDevice {
+                            digest: state.device.key().map_or([0; 32], |key| key.digest()),
+                            next_leaf: state.next_leaf,
+                        },
+                    )
+                })
                 .collect(),
         })
     }
@@ -83,7 +103,7 @@ impl ListedDevices {
                 .and_then(serde_json::Value::as_u64)
                 .ok_or_else(|| format!("the account policy has no {field}"))
         };
-        let mut next_leaf = BTreeMap::new();
+        let mut devices = BTreeMap::new();
         for entry in answer
             .get("devices")
             .and_then(serde_json::Value::as_array)
@@ -95,13 +115,15 @@ impl ListedDevices {
                 .and_then(|text| hex::decode(text).ok())
                 .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
                 .ok_or("the account policy names a device without a digest")?;
-            let leaf = u32::try_from(number(entry, "next_leaf")?)
+            let tag = u32::try_from(number(entry, "tag")?)
+                .map_err(|_| "a device's tag is out of range")?;
+            let next_leaf = u32::try_from(number(entry, "next_leaf")?)
                 .map_err(|_| "a device's leaf counter is out of range")?;
-            next_leaf.insert(digest, leaf);
+            devices.insert(tag, ListedDevice { digest, next_leaf });
         }
         Ok(Self {
             version: number(answer, "version")?,
-            next_leaf,
+            devices,
         })
     }
 }
@@ -120,15 +142,26 @@ impl SigningKey {
     pub fn catch_up(&self, listed: &ListedDevices) -> Result<(), String> {
         let Self::Policy(key) = self;
         // Without a policy the account never sent a transaction.
-        if listed.next_leaf.is_empty() {
+        if listed.devices.is_empty() {
             return Ok(());
         }
-        let Some(&seen) = listed.next_leaf.get(&key.device.digest()) else {
-            return Err(format!(
-                "the chain does not list device {} of this account: the key file is an old copy, \
-                 or the device was dropped. List a device with `bud wallet device add`",
-                key.device_index
-            ));
+        let seen = match listed.devices.get(&key.device_index) {
+            Some(listed) if listed.digest == key.device.digest() => listed.next_leaf,
+            Some(_) => {
+                return Err(format!(
+                    "the chain lists device {} of this account with another hash key: the key \
+                     file is not that device's (a restore makes a new device). List this one \
+                     under a free number with `bud wallet device add`",
+                    key.device_index
+                ))
+            }
+            None => {
+                return Err(format!(
+                    "the chain does not list device {} of this account: the key file is an old \
+                     copy, or the device was dropped. List a device with `bud wallet device add`",
+                    key.device_index
+                ))
+            }
         };
         let mut state = key
             .state
@@ -159,7 +192,7 @@ pub struct ServiceKey {
     asked: Option<Instant>,
     /// The hash key of the device the handover waits for: deriving one takes
     /// about a second.
-    other: Option<(u32, DeviceKey)>,
+    other: Option<(u32, [u8; 32], DeviceKey)>,
 }
 
 impl ServiceKey {
@@ -230,10 +263,11 @@ impl ServiceKey {
         ))
     }
 
-    /// The signatures the current device has left.
+    /// The signatures the current device has left. The last leaf belongs to
+    /// the device handover and signs no ordinary transaction.
     fn signatures_left(&self) -> Result<u32, String> {
         let spent = self.file()?.next_leaf;
-        Ok(self.device().1.row.leaves().saturating_sub(spent))
+        Ok(self.device().1.row.handover_leaf().saturating_sub(spent))
     }
 
     /// Whether [`ServiceKey::handover`] has something to do. Reads the key
@@ -270,19 +304,34 @@ impl ServiceKey {
         {
             use rand::RngExt as _;
             let drawn = rand::rng().random_range(FIRST_DRAWN_DEVICE..=u32::MAX);
-            file = self.write(|file| file.successor = Some(drawn))?;
+            let nonce = hex::encode(generate_device_nonce());
+            file = self.write(|file| {
+                file.successor = Some(drawn);
+                file.successor_nonce = Some(nonce);
+            })?;
         }
         if let Some(successor) = file.successor {
-            let next = self.derive(successor)?;
-            match listed.next_leaf.get(&next.digest()) {
+            let nonce = successor_nonce(&file)?;
+            let next = self.derive(successor, &nonce)?;
+            match listed.devices.get(&successor) {
                 None => {
                     return self.change(
-                        PolicyChange::AddDevice(DeviceRecord::of(&next)),
+                        PolicyChange::AddDevice {
+                            tag: successor,
+                            device: DeviceRecord::of(&next),
+                        },
                         listed.version,
                         chain_id,
                     )
                 }
-                Some(0) => file = self.move_to(successor)?,
+                Some(device) if device.digest != next.digest() => {
+                    return Err(format!(
+                        "the chain lists device {successor} with another hash key; {} is left \
+                         as it is. List a fresh device with `bud wallet device add`",
+                        self.path.display()
+                    ))
+                }
+                Some(ListedDevice { next_leaf: 0, .. }) => file = self.move_to(successor, nonce)?,
                 Some(_) => {
                     return Err(format!(
                         "the chain has seen signatures of device {successor}, which {} has not \
@@ -294,9 +343,12 @@ impl ServiceKey {
             }
         }
         if let Some(predecessor) = file.predecessor {
-            let digest = self.derive(predecessor)?.digest();
-            if listed.next_leaf.contains_key(&digest) {
-                return self.change(PolicyChange::RemoveDevice(digest), listed.version, chain_id);
+            if listed.devices.contains_key(&predecessor) {
+                return self.change(
+                    PolicyChange::RemoveDevice { tag: predecessor },
+                    listed.version,
+                    chain_id,
+                );
             }
             self.write(|file| file.predecessor = None)?;
             self.other = None;
@@ -305,17 +357,17 @@ impl ServiceKey {
         Ok(None)
     }
 
-    /// The hash key of device `number`.
-    fn derive(&mut self, number: u32) -> Result<DeviceKey, String> {
-        if let Some((known, key)) = self.other {
-            if known == number {
+    /// The hash key of device `number` under device nonce `nonce`.
+    fn derive(&mut self, number: u32, nonce: &[u8; 32]) -> Result<DeviceKey, String> {
+        if let Some((known, known_nonce, key)) = self.other {
+            if known == number && known_nonce == *nonce {
                 return Ok(key);
             }
         }
-        let account =
-            policy_account_from_entropy(&self.entropy, number, 0).map_err(|e| e.to_string())?;
-        let key = account.signer.keys().device;
-        self.other = Some((number, key));
+        let account = policy_account_from_entropy(&self.entropy, number, nonce, 0)
+            .map_err(|e| e.to_string())?;
+        let key = account.signer.device();
+        self.other = Some((number, *nonce, key));
         Ok(key)
     }
 
@@ -332,7 +384,9 @@ impl ServiceKey {
         {
             return Ok(None);
         }
-        let account = policy_account_from_entropy(&self.entropy, self.device().0, 0)
+        let account = self
+            .file()?
+            .policy_account(&self.entropy, 0)
             .map_err(|e| e.to_string())?;
         let mut tx = AuthPolicyTx {
             account: self.address(),
@@ -359,13 +413,23 @@ impl ServiceKey {
         Ok(file)
     }
 
-    /// Sign as device `successor` from its first leaf on.
-    fn move_to(&mut self, successor: u32) -> Result<KeyFile, String> {
+    /// Sign as device `successor` (salted with `nonce`) from its first leaf
+    /// on. The file then names the account through the device that opened
+    /// it.
+    fn move_to(&mut self, successor: u32, nonce: [u8; 32]) -> Result<KeyFile, String> {
         let old = self.device().0;
+        let opening = self
+            .file()?
+            .policy_account(&self.entropy, 0)
+            .map_err(|e| e.to_string())?
+            .first_device;
         let file = self.write(|file| {
             file.device = successor;
+            file.device_nonce = hex::encode(nonce);
+            file.opening_device = Some(hex::encode(opening));
             file.next_leaf = 0;
             file.successor = None;
+            file.successor_nonce = None;
             file.predecessor = Some(old);
         })?;
         self.key = SigningKey::from_key_file(&file, &self.entropy, &self.path)?;
@@ -374,28 +438,72 @@ impl ServiceKey {
     }
 }
 
+/// The device nonce a key file noted for its successor.
+fn successor_nonce(file: &KeyFile) -> Result<[u8; 32], String> {
+    file.successor_nonce
+        .as_deref()
+        .and_then(|text| hex::decode(text).ok())
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        .ok_or_else(|| String::from("the key file names a successor without its device nonce"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::account_abstraction::auth_policy::AuthPolicyRegistry;
+    use crate::account_abstraction::auth_policy::{AuthPolicyRegistry, ChangeContext};
     use crate::crypto::scheme::SchemeStatusRegistry;
 
     const CHAIN: u64 = 45_261;
 
-    struct Hub(AuthPolicyRegistry);
+    /// The policy state of a chain, and the account's next nonce.
+    struct Hub(AuthPolicyRegistry, u64);
 
     impl Hub {
+        fn new() -> Self {
+            Self(AuthPolicyRegistry::default(), 0)
+        }
+
+        /// A transaction of the account, signed with the next nonce.
+        fn signed(&mut self, key: &ServiceKey, tx_type: TransactionType) -> Transaction {
+            let mut tx = Transaction::new_with_chain_id(
+                key.address(),
+                Address::zero(),
+                0,
+                1,
+                self.1,
+                Vec::new(),
+                CHAIN,
+                tx_type,
+            );
+            key.sign(&mut tx).expect("signs");
+            tx
+        }
+
         /// Admit `tx` as a block does: the signature opens the policy and
         /// spends its leaf, then a policy change applies.
         fn carry(&mut self, tx: &Transaction) {
             let registry = SchemeStatusRegistry::genesis();
-            let (witness, leaf) = tx.policy_witness().expect("a policy signature");
-            self.0
-                .authorize(&tx.from, &witness, leaf, CHAIN)
+            let authorized = tx
+                .authorize_policy(&mut self.0, &registry, 1, false)
                 .expect("authorized");
             if let TransactionType::AuthPolicy(change) = &tx.tx_type {
-                self.0.apply(&registry, CHAIN, change).expect("applies");
+                let ctx = ChangeContext {
+                    chain_id: CHAIN,
+                    from: &tx.from,
+                    authority: &authorized.authority,
+                    height: 1,
+                    alarm_restrict: false,
+                    fee: tx.fee,
+                };
+                self.0.apply(&registry, &ctx, change).expect("applies");
             }
+            self.1 += 1;
+        }
+
+        fn send(&mut self, key: &ServiceKey, tx_type: TransactionType) -> Transaction {
+            let tx = self.signed(key, tx_type);
+            self.carry(&tx);
+            tx
         }
 
         fn listed(&self, account: &Address) -> ListedDevices {
@@ -403,19 +511,12 @@ mod tests {
         }
     }
 
-    fn signed(key: &ServiceKey, tx_type: TransactionType) -> Transaction {
-        let mut tx = Transaction::new_with_chain_id(
-            key.address(),
-            Address::zero(),
-            0,
-            1,
-            0,
-            Vec::new(),
-            CHAIN,
-            tx_type,
-        );
-        key.sign(&mut tx).expect("signs");
-        tx
+    /// The leaf a policy signature spends: the BUDL signature ends the
+    /// witness and names its leaf first, little endian.
+    fn leaf_of(tx: &Transaction) -> u32 {
+        let witness = tx.signature.as_deref().expect("signed");
+        let budl = &witness[witness.len() - super::super::WALLET_DEVICE_ROW.signature_len()..];
+        u32::from_le_bytes(budl[..4].try_into().expect("four bytes"))
     }
 
     fn key_file(dir: &Path, next_leaf: u32) -> (PathBuf, PathBuf) {
@@ -433,35 +534,36 @@ mod tests {
     #[test]
     fn a_service_signs_on_after_its_device_is_spent() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let (path, password) = key_file(dir.path(), 1024 - HANDOVER_LEAVES - 1);
+        let last = super::super::WALLET_DEVICE_ROW.handover_leaf();
+        let (path, password) = key_file(dir.path(), last - HANDOVER_LEAVES - 1);
         let open = || ServiceKey::open(&path, Some(&password)).expect("opens");
-        let mut hub = Hub(AuthPolicyRegistry::default());
+        let mut hub = Hub::new();
 
         let mut key = open();
         assert_eq!(key.signatures_left(), Ok(HANDOVER_LEAVES + 1));
         assert_eq!(key.handover_due(), Ok(false));
-        hub.carry(&signed(&key, TransactionType::Transfer));
+        hub.send(&key, TransactionType::Transfer);
         assert_eq!(key.handover_due(), Ok(true));
 
         let listed = hub.listed(&key.address());
         let add = key.handover(&listed, CHAIN).expect("steps").expect("sends");
         assert!(matches!(
             &add,
-            TransactionType::AuthPolicy(tx) if matches!(tx.change, PolicyChange::AddDevice(_))
+            TransactionType::AuthPolicy(tx) if matches!(tx.change, PolicyChange::AddDevice { .. })
         ));
         assert!(
             key.handover(&listed, CHAIN).expect("steps").is_none(),
             "one change at a time"
         );
         // Until it lands the old device signs on.
-        hub.carry(&signed(&key, TransactionType::Transfer));
+        hub.send(&key, TransactionType::Transfer);
 
-        // The number of the next device survives a restart: the change that
-        // was sent and the one made again list the same device.
+        // The next device survives a restart: the change that was sent and
+        // the one made again list the same device.
         let mut key = open();
         let again = key.handover(&listed, CHAIN).expect("steps").expect("sends");
         assert_eq!(add, again);
-        hub.carry(&signed(&key, again));
+        hub.send(&key, again);
 
         let mut key = open();
         let old = key.device();
@@ -469,67 +571,94 @@ mod tests {
             .handover(&hub.listed(&key.address()), CHAIN)
             .expect("steps")
             .expect("sends");
-        assert_ne!(key.device(), old);
+        assert_ne!(key.device().0, old.0);
         assert!(key.device().0 >= FIRST_DRAWN_DEVICE);
         assert!(matches!(
             &drop,
             TransactionType::AuthPolicy(tx)
-                if tx.change == PolicyChange::RemoveDevice(old.1.digest())
+                if tx.change == PolicyChange::RemoveDevice { tag: old.0 }
         ));
-        hub.carry(&signed(&key, drop));
+        let address = key.address();
+        let carried = hub.send(&key, drop);
+        assert_eq!(leaf_of(&carried), 0, "the new device starts at its first leaf");
 
         let mut key = open();
-        assert_ne!(key.device(), old, "the key file moved with it");
+        assert_eq!(key.address(), address, "a handover keeps the account");
+        assert_ne!(key.device().0, old.0, "the key file moved with it");
         assert_eq!(
             key.handover_due(),
             Ok(true),
             "the old device is still noted"
         );
         let listed = hub.listed(&key.address());
-        assert_eq!(listed.next_leaf.len(), 1);
+        assert_eq!(listed.devices.len(), 1);
         assert_eq!(key.handover(&listed, CHAIN), Ok(None));
         assert_eq!(key.handover_due(), Ok(false));
-        assert_eq!(key.signatures_left(), Ok(1023));
-        hub.carry(&signed(&key, TransactionType::Transfer));
+        assert_eq!(key.signatures_left(), Ok(last - 1));
+        hub.send(&key, TransactionType::Transfer);
     }
 
-    /// The 24 words bring back the keys, not the leaves they spent.
+    /// A backup of the key file brings back the keys, not the leaves spent
+    /// since it was made.
     #[test]
-    fn a_wallet_restored_from_its_words_signs_above_the_spent_leaves() {
+    fn a_wallet_restored_from_a_backup_signs_above_the_spent_leaves() {
         let dir = tempfile::tempdir().expect("temp dir");
         let (path, password) = key_file(dir.path(), 0);
-        let mut hub = Hub(AuthPolicyRegistry::default());
+        let backup = dir.path().join("backup.key");
+        std::fs::copy(&path, &backup).expect("copies");
+        let mut hub = Hub::new();
         let key = ServiceKey::open(&path, Some(&password)).expect("opens");
         key.catch_up(&hub.listed(&key.address()))
             .expect("a new account");
         for _ in 0..3 {
-            hub.carry(&signed(&key, TransactionType::Transfer));
+            hub.send(&key, TransactionType::Transfer);
         }
         let listed = hub.listed(&key.address());
 
-        let restored = tempfile::tempdir().expect("temp dir");
-        let (path, password) = key_file(restored.path(), 0);
-        let key = ServiceKey::open(&path, Some(&password)).expect("opens");
+        let key = ServiceKey::open(&backup, Some(&password)).expect("opens");
         key.catch_up(&listed).expect("catches up");
-        let tx = signed(&key, TransactionType::Transfer);
+        let tx = hub.signed(&key, TransactionType::Transfer);
         assert_eq!(
-            tx.policy_witness().expect("signed").1,
+            leaf_of(&tx),
             3 + UNSEEN_LEAVES,
             "above everything the chain or another copy may have used"
         );
         hub.carry(&tx);
         // Being level or ahead moves nothing.
         key.catch_up(&hub.listed(&key.address())).expect("level");
-        assert_eq!(key.signatures_left(), Ok(1024 - 3 - UNSEEN_LEAVES - 1));
+        let last = super::super::WALLET_DEVICE_ROW.handover_leaf();
+        assert_eq!(key.signatures_left(), Ok(last - 3 - UNSEEN_LEAVES - 1));
 
         let dropped = ListedDevices {
             version: 2,
-            next_leaf: BTreeMap::from([([9; 32], 0)]),
+            devices: BTreeMap::from([(
+                9,
+                ListedDevice {
+                    digest: [9; 32],
+                    next_leaf: 0,
+                },
+            )]),
         };
         assert!(key
             .catch_up(&dropped)
             .expect_err("refused")
             .contains("does not list device 0"));
+        // The 24 words alone make a new device (a fresh nonce): its key is
+        // not the one the chain lists under the same number.
+        let other = ListedDevices {
+            version: 2,
+            devices: BTreeMap::from([(
+                0,
+                ListedDevice {
+                    digest: [9; 32],
+                    next_leaf: 4,
+                },
+            )]),
+        };
+        assert!(key
+            .catch_up(&other)
+            .expect_err("refused")
+            .contains("another hash key"));
     }
 
     /// A restored backup must not start the next device at leaf 0 again.
@@ -541,14 +670,19 @@ mod tests {
         key.handover(&ListedDevices::default(), CHAIN)
             .expect("steps")
             .expect("sends");
-        let successor = KeyFile::read(&path)
-            .expect("reads")
-            .successor
-            .expect("is noted");
-        let digest = key.derive(successor).expect("derives").digest();
+        let file = KeyFile::read(&path).expect("reads");
+        let successor = file.successor.expect("is noted");
+        let nonce = successor_nonce(&file).expect("is noted");
+        let digest = key.derive(successor, &nonce).expect("derives").digest();
         let listed = ListedDevices {
             version: 1,
-            next_leaf: BTreeMap::from([(digest, 3)]),
+            devices: BTreeMap::from([(
+                successor,
+                ListedDevice {
+                    digest,
+                    next_leaf: 3,
+                },
+            )]),
         };
         let error = key.handover(&listed, CHAIN).expect_err("refused");
         assert!(error.contains("old copy"), "{error}");
@@ -558,13 +692,19 @@ mod tests {
     fn the_policy_a_node_answers_reads_back() {
         let answer = serde_json::json!({
             "version": 4,
-            "devices": [{ "digest": "ab".repeat(32), "row": 1, "root": "00", "next_leaf": 9 }],
+            "devices": [{ "tag": 7, "digest": "ab".repeat(32), "scheme": 1, "next_leaf": 9 }],
         });
         assert_eq!(
             ListedDevices::from_json(&answer),
             Ok(ListedDevices {
                 version: 4,
-                next_leaf: BTreeMap::from([([0xab; 32], 9)]),
+                devices: BTreeMap::from([(
+                    7,
+                    ListedDevice {
+                        digest: [0xab; 32],
+                        next_leaf: 9,
+                    },
+                )]),
             })
         );
         assert_eq!(
@@ -574,7 +714,8 @@ mod tests {
         for broken in [
             serde_json::json!({ "version": 1 }),
             serde_json::json!({ "devices": [] }),
-            serde_json::json!({ "version": 1, "devices": [{ "digest": "ab", "next_leaf": 1 }] }),
+            serde_json::json!({ "version": 1, "devices": [{ "digest": "ab", "tag": 1, "next_leaf": 1 }] }),
+            serde_json::json!({ "version": 1, "devices": [{ "digest": "ab".repeat(32), "next_leaf": 1 }] }),
         ] {
             assert!(ListedDevices::from_json(&broken).is_err(), "{broken}");
         }

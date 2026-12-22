@@ -122,10 +122,11 @@ pub struct PurchaseAuthorization {
     pub content_id: ContentId,
     pub price_atoms: u64,
     pub buyer: Address,
-    /// Encoded [`crate::crypto::auth_policy::PolicyKeys`] of a device of the
-    /// buyer's policy.
+    /// The buyer's encoded [`crate::crypto::auth_policy::PolicyOpening`]
+    /// while the buyer's account has no policy yet; empty once it has one
+    /// (the keys are read from state).
     pub buyer_policy_keys: Vec<u8>,
-    /// Encoded [`crate::crypto::auth_policy::PolicySignature`] over
+    /// The buyer's `FULL` policy witness over
     /// [`PurchaseAuthorization::signing_digest`] under
     /// `BDLM/DATA_PURCHASE/V1`.
     pub buyer_signature: Vec<u8>,
@@ -159,29 +160,25 @@ impl PurchaseAuthorization {
         accounts: &AccountState,
         expected_chain_id: u64,
     ) -> Result<(), DataMarketError> {
-        use crate::crypto::auth_policy::{verify_in, PolicyKeys, PolicySignature};
         if self.chain_id != expected_chain_id {
             return Err(DataMarketError::ChainIdMismatch {
                 signed: self.chain_id,
                 expected: expected_chain_id,
             });
         }
-        let keys = PolicyKeys::decode(&self.buyer_policy_keys)
-            .map_err(|_| DataMarketError::InvalidBuyerSignature)?;
-        let signature = PolicySignature::decode(&self.buyer_signature)
-            .map_err(|_| DataMarketError::InvalidBuyerSignature)?;
         accounts
             .auth_policies
-            .check_keys(&self.buyer, &keys, expected_chain_id)
-            .map_err(|_| DataMarketError::InvalidBuyerSignature)?;
-        verify_in(
-            &accounts.scheme_registry,
-            &keys,
-            DATA_PURCHASE_V1,
-            &self.signing_digest(),
-            &signature,
-        )
-        .map_err(|_| DataMarketError::InvalidBuyerSignature)
+            .verify_statement(
+                &accounts.scheme_registry,
+                &self.buyer,
+                &self.buyer_policy_keys,
+                DATA_PURCHASE_V1,
+                expected_chain_id,
+                &self.signing_digest(),
+                &self.buyer_signature,
+            )
+            .map(|_| ())
+            .map_err(|_| DataMarketError::InvalidBuyerSignature)
     }
 }
 
@@ -533,6 +530,7 @@ mod tests {
             crate::execution::coordinator::test_policy_statement(
                 &buyer_pq_seed,
                 DATA_PURCHASE_V1,
+                auth.chain_id,
                 &auth.signing_digest(),
             );
 
@@ -578,6 +576,7 @@ mod tests {
             crate::execution::coordinator::test_policy_statement(
                 &buyer_pq_seed,
                 DATA_PURCHASE_V1,
+                forged.chain_id,
                 &forged.signing_digest(),
             );
         let before_accounts = accounts.calculate_state_root();
@@ -690,6 +689,7 @@ mod tests {
             crate::execution::coordinator::test_policy_statement(
                 &buyer2_seed,
                 DATA_PURCHASE_V1,
+                auth2.chain_id,
                 &auth2.signing_digest(),
             );
         let lock2 = [0x69u8; 32];

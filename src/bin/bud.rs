@@ -886,12 +886,34 @@ enum WalletAction {
         #[arg(long)]
         password_file: Option<std::path::PathBuf>,
     },
-    /// Import a 24-word mnemonic read from standard input (never from argv).
+    /// Import a 24-word mnemonic read from standard input (never from argv)
+    /// as a new account: this device opens it. To get back into an account
+    /// that already exists, use `bud wallet restore`.
     Import {
         #[arg(long, required = true)]
         key_file: std::path::PathBuf,
         #[arg(long)]
         password_file: Option<std::path::PathBuf>,
+    },
+    /// Restore an existing account from its 24 words (read from standard
+    /// input). The words never rebuild a device key: this seals a new
+    /// device with a fresh nonce and lists it with a root-signed change the
+    /// root key carries alone. Drop the lost device afterwards with
+    /// `bud wallet device remove`.
+    Restore {
+        #[arg(long, required = true)]
+        key_file: std::path::PathBuf,
+        #[arg(long)]
+        password_file: Option<std::path::PathBuf>,
+        /// The account to restore (its Address V5).
+        #[arg(long, required = true)]
+        address: String,
+        /// The device number to list for this device; it must be free.
+        #[arg(long, required = true)]
+        device: u32,
+        /// Fee (base units; defaults to the network base fee).
+        #[arg(long, value_parser = parse_positive_fee)]
+        fee: Option<u64>,
     },
     /// Print the address a key file holds (no password needed).
     Address {
@@ -4152,9 +4174,7 @@ fn run_wallet_passkey(
     let password = zeroize::Zeroizing::new(wallet_password(password_file)?);
     let entropy = zeroize::Zeroizing::new(file.open(&password).map_err(|e| e.to_string())?);
     let prf = zeroize::Zeroizing::new(budlum_core::wallet::read_passkey_prf(prf_file)?);
-    let mut sealed =
-        KeyFile::seal_with_passkey(&entropy, &prf, file.device).map_err(|e| e.to_string())?;
-    sealed.next_leaf = file.next_leaf;
+    let sealed = KeyFile::seal_with_passkey(&entropy, &prf, &file).map_err(|e| e.to_string())?;
     // The PRF output may be needed again if the replace fails midway; the
     // replace is crash-safe, so the file is either the old or the new one.
     // `replace` takes the sign-once lock and keeps the larger counter: a
@@ -4221,34 +4241,36 @@ fn run_wallet_import(
 
 use budlum_core::wallet::SigningKey as WalletKey;
 
-/// The policy version a root-signed change must name, and whether the node
-/// lists `device` already. `None` for an account without a policy: its own
-/// policy-signed carrier opens the policy before the change applies.
-fn auth_policy_state(
-    rpc_url: &str,
-    account: &str,
-    device: &budlum_core::crypto::auth_policy::DeviceKey,
-) -> Result<Option<(u64, bool)>, String> {
+/// The account policy the node holds for `account`, `None` before the
+/// account's first transaction.
+fn auth_policy_of(rpc_url: &str, account: &str) -> Result<Option<serde_json::Value>, String> {
+    let account = account.strip_prefix("0x").unwrap_or(account);
     let policy = rpc_call(
         rpc_url,
         "bud_getAuthPolicy",
         serde_json::json!([format!("0x{account}")]),
     )?;
-    if policy.is_null() {
+    Ok((!policy.is_null()).then_some(policy))
+}
+
+/// The policy version a root-signed change must name, and whether the node
+/// lists device `tag`. `None` for an account without a policy: its own
+/// policy-signed carrier opens the policy before the change applies.
+fn auth_policy_state(rpc_url: &str, account: &str, tag: u32) -> Result<Option<(u64, bool)>, String> {
+    let Some(policy) = auth_policy_of(rpc_url, account)? else {
         return Ok(None);
-    }
+    };
     let version = policy
         .get("version")
         .and_then(serde_json::Value::as_u64)
         .ok_or("bud_getAuthPolicy returned no version")?;
-    let digest = hex::encode(device.digest());
     let listed = policy
         .get("devices")
         .and_then(serde_json::Value::as_array)
         .is_some_and(|devices| {
             devices
                 .iter()
-                .any(|d| d.get("digest").and_then(serde_json::Value::as_str) == Some(&digest))
+                .any(|d| d.get("tag").and_then(serde_json::Value::as_u64) == Some(u64::from(tag)))
         });
     Ok(Some((version, listed)))
 }
@@ -4257,8 +4279,8 @@ fn run_wallet_device(rpc_url: &str, action: &DeviceAction) -> Result<(), String>
     use budlum_core::account_abstraction::auth_policy::{
         AuthPolicyTx, DeviceRecord, PolicyChange, PolicyOpening,
     };
-    use budlum_core::crypto::auth_policy::{key_digest, sign_root};
-    use budlum_core::wallet::{policy_account_from_entropy, KeyFile, DEFAULT_KDF_ITERATIONS};
+    use budlum_core::crypto::auth_policy::sign_root;
+    use budlum_core::wallet::{KeyFile, DEFAULT_KDF_ITERATIONS};
     let (signer, carrier, device) = match action {
         DeviceAction::Show { key_file } => {
             let file = read_key_file(key_file)?;
@@ -4303,26 +4325,37 @@ fn run_wallet_device(rpc_url: &str, action: &DeviceAction) -> Result<(), String>
         Some(other) => open_wallet_file(other, carrier.carrier_password_file.as_deref())?,
         None => WalletKey::from_key_file(&file, &entropy, &signer.key_file)?,
     };
-    let own = policy_account_from_entropy(&entropy, file.device, 0).map_err(|e| e.to_string())?;
-    let target = policy_account_from_entropy(&entropy, device, 0).map_err(|e| e.to_string())?;
-    let target_key = target.signer.keys().device;
-    let state = auth_policy_state(rpc_url, &file.address, &target_key)?;
+    let own = file.policy_account(&entropy, 0).map_err(|e| e.to_string())?;
+    let state = auth_policy_state(rpc_url, &file.address, device)?;
     let (version, listed) = state.unwrap_or_default();
-    // Another account's signature does not open this account's policy.
-    let opening = (state.is_none() && key.address() != account).then(|| {
-        let keys = own.signer.keys();
-        PolicyOpening {
-            ed25519: keys.ed25519,
-            ml_dsa_87_digest: key_digest(&keys.ml_dsa_87),
-            first_device: DeviceRecord::of(&own.first_device),
+    // Another account's signature does not open this account's policy: the
+    // change carries the opening, which only the device that opened the
+    // account holds.
+    let opening = if state.is_none() && key.address() != account {
+        if !own.is_opener() {
+            return Err(
+                "the account has no policy yet and this key file did not open it: carry the \
+                 change with the key file of the device that opened the account"
+                    .into(),
+            );
         }
-    });
+        let keys = own.signer.keys();
+        Some(PolicyOpening {
+            ed25519: keys.ed25519,
+            ml_dsa_87_digest: keys.ml_dsa_87_digest(),
+            device_tag: keys.device_tag,
+            first_device: DeviceRecord::of(&keys.device),
+            recovery_lock: keys.recovery_lock,
+        })
+    } else {
+        None
+    };
     let change = match action {
         DeviceAction::Add { out, .. } => {
             if listed {
                 return Err(format!("device {device} is listed already"));
             }
-            if out.exists() {
+            let target = if out.exists() {
                 let existing = read_key_file(out)?;
                 if existing.address != file.address || existing.device != device {
                     return Err(format!(
@@ -4330,20 +4363,37 @@ fn run_wallet_device(rpc_url: &str, action: &DeviceAction) -> Result<(), String>
                         out.display()
                     ));
                 }
+                existing
             } else {
-                let sealed =
-                    KeyFile::seal_device(&entropy, &password, DEFAULT_KDF_ITERATIONS, device)
-                        .map_err(|e| e.to_string())?;
+                // The new device joins the account this one names: its own
+                // nonce, the opening device of the account.
+                let sealed = KeyFile::seal_device(
+                    &entropy,
+                    &password,
+                    DEFAULT_KDF_ITERATIONS,
+                    device,
+                    Some(own.first_device),
+                )
+                .map_err(|e| e.to_string())?;
                 write_new_key_file(out, &sealed)?;
                 println!("device {device} key file: {}", out.display());
+                sealed
+            };
+            let target_key = target
+                .policy_account(&entropy, 0)
+                .map_err(|e| e.to_string())?
+                .signer
+                .device();
+            PolicyChange::AddDevice {
+                tag: device,
+                device: DeviceRecord::of(&target_key),
             }
-            PolicyChange::AddDevice(DeviceRecord::of(&target_key))
         }
         DeviceAction::Remove { .. } => {
             if !listed {
                 return Err(format!("device {device} is not listed"));
             }
-            PolicyChange::RemoveDevice(target_key.digest())
+            PolicyChange::RemoveDevice { tag: device }
         }
         DeviceAction::Show { .. } => return Ok(()),
     };
@@ -4366,6 +4416,98 @@ fn run_wallet_device(rpc_url: &str, action: &DeviceAction) -> Result<(), String>
         signer.fee,
     );
     send_v5(rpc_url, &key, tx, None)
+}
+
+/// `bud wallet restore`: a new device for an existing account, listed by a
+/// `ROOT` transaction the account's root key signs alone.
+fn run_wallet_restore(
+    rpc_url: &str,
+    key_file: &std::path::Path,
+    password_file: Option<&std::path::Path>,
+    address: &str,
+    device: u32,
+    fee: Option<u64>,
+) -> Result<(), String> {
+    use budlum_core::account_abstraction::auth_policy::{AuthPolicyTx, DeviceRecord, PolicyChange};
+    use budlum_core::wallet::{entropy_from_mnemonic, KeyFile, DEFAULT_KDF_ITERATIONS};
+    use std::io::BufRead as _;
+    let account = Address::from_hex(address.strip_prefix("0x").unwrap_or(address))
+        .map_err(|e| format!("--address: {e}"))?;
+    let policy = auth_policy_of(rpc_url, &account.to_hex())?.ok_or(
+        "the account has no policy yet: nothing to restore (import the words as a new account)",
+    )?;
+    let opening_device = policy
+        .get("opening_device")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|text| hex::decode(text).ok())
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        .ok_or("bud_getAuthPolicy returned no opening device")?;
+    let (_, listed) = auth_policy_state(rpc_url, &account.to_hex(), device)?.unwrap_or_default();
+    if listed {
+        return Err(format!(
+            "device {device} is listed already; pick a free device number"
+        ));
+    }
+    let password = zeroize::Zeroizing::new(wallet_password(password_file)?);
+    eprintln!("Type the 24 words on one line and press enter:");
+    let mut line = zeroize::Zeroizing::new(String::new());
+    std::io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map_err(|e| format!("cannot read the mnemonic: {e}"))?;
+    let entropy =
+        zeroize::Zeroizing::new(entropy_from_mnemonic(line.trim()).map_err(|e| e.to_string())?);
+    let file = KeyFile::seal_device(
+        &entropy,
+        &password,
+        DEFAULT_KDF_ITERATIONS,
+        device,
+        Some(opening_device),
+    )
+    .map_err(|e| e.to_string())?;
+    if Address::from_hex(&file.address).ok() != Some(account) {
+        return Err(
+            "these words do not hold the account's keys (the address they name differs)".into(),
+        );
+    }
+    let restored = file.policy_account(&entropy, 0).map_err(|e| e.to_string())?;
+    let chain_id = node_chain_id(rpc_url)?;
+    let nonce_value = rpc_call(rpc_url, "bud_getNonce", serde_json::json!([account.to_hex()]))?;
+    let nonce = parse_rpc_u64(&nonce_value, "bud_getNonce")?;
+    let policy_tx = AuthPolicyTx {
+        account,
+        opening: None,
+        change: PolicyChange::AddDevice {
+            tag: device,
+            device: DeviceRecord::of(&restored.signer.device()),
+        },
+        root_key: restored.root_public_key.clone(),
+        root_signature: Vec::new(),
+    };
+    let mut tx = Transaction::new_with_chain_id(
+        account,
+        Address::zero(),
+        0,
+        fee.unwrap_or(0),
+        nonce,
+        Vec::new(),
+        chain_id,
+        TransactionType::AuthPolicy(Box::new(policy_tx)),
+    );
+    let resolved_fee = resolve_network_fee(rpc_url, fee, Some(&tx))?;
+    tx.fee = resolved_fee;
+    tx.max_fee = resolved_fee;
+    tx.sign_v10_root(restored.root_seed.as_slice())?;
+    write_new_key_file(key_file, &file)?;
+    println!("address: 0x{}", file.address);
+    println!("device {device} key file: {}", key_file.display());
+    let r = rpc_call(rpc_url, "bud_sendRawTransaction", serde_json::json!([tx]))?;
+    match r.as_str() {
+        Some(returned) => println!("device listed by the root key \u{2713} - tx hash: {returned}"),
+        None => println!("device listed by the root key \u{2713} - node response: {r}"),
+    }
+    println!("drop the lost device with `bud wallet device remove`");
+    Ok(())
 }
 
 /// Open a wallet: its keys.
@@ -6040,6 +6182,20 @@ fn main() {
                 key_file,
                 password_file,
             } => run_wallet_import(key_file, password_file.as_deref()),
+            WalletAction::Restore {
+                key_file,
+                password_file,
+                address,
+                device,
+                fee,
+            } => run_wallet_restore(
+                &cli.rpc_url,
+                key_file,
+                password_file.as_deref(),
+                address,
+                *device,
+                *fee,
+            ),
             WalletAction::Address { key_file } => read_key_file(key_file).map(|file| {
                 println!("0x{}", file.address);
             }),

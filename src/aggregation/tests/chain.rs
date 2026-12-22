@@ -91,7 +91,7 @@ impl Wallet {
     pub(super) fn sign(&mut self, tx: &mut Transaction) {
         let mut rnd = [0u8; 32];
         rnd[..4].copy_from_slice(&self.next_leaf.to_be_bytes());
-        tx.sign_v9(&mut self.account.signer, self.next_leaf, &rnd)
+        tx.sign_v10(&mut self.account.signer, self.next_leaf, tx.nonce == 0, &rnd)
             .expect("policy signature");
         self.next_leaf += 1;
     }
@@ -102,7 +102,7 @@ impl Wallet {
 pub(super) fn wallet(seed: u8) -> Wallet {
     let account = RootSecret::derive(&[seed; 32], "")
         .expect("root")
-        .policy_account(0, 0, 0, DeviceRow::TestFast, 0)
+        .policy_account(0, 0, 0, &[0; 32], DeviceRow::TestFast, 0)
         .expect("policy account");
     Wallet {
         account,
@@ -254,11 +254,11 @@ fn claim_references_are_inside_the_signing_hash() {
     use crate::crypto::key_derivation::RootSecret;
     let mut account = RootSecret::derive(&[7u8; 32], "")
         .expect("root")
-        .policy_account(0, 0, 0, DeviceRow::TestFast, 0)
+        .policy_account(0, 0, 0, &[0; 32], DeviceRow::TestFast, 0)
         .expect("policy account");
     let mut plain = transfer(Address::from(account.address), 0, FEE);
     plain
-        .sign_v9(&mut account.signer, 0, &[1; 32])
+        .sign_v10(&mut account.signer, 0, true, &[1; 32])
         .expect("policy signature");
     let registry = SchemeStatusRegistry::genesis();
     assert!(plain.verify_in(&registry));
@@ -285,7 +285,7 @@ fn claim_references_are_inside_the_signing_hash() {
     with_refs.hash = with_refs.calculate_hash();
     assert!(!with_refs.verify_in(&registry));
     with_refs
-        .sign_v9(&mut account.signer, 1, &[2; 32])
+        .sign_v10(&mut account.signer, 1, true, &[2; 32])
         .expect("policy signature");
     assert!(with_refs.verify_in(&registry));
 }

@@ -891,10 +891,11 @@ pub enum AccountOwnershipProof {
     /// Unproven text record (e.g., raw `addr.eth` / `addr.sol` record without
     /// cryptographic ownership proof). Always evaluates to `Unverified`.
     UnprovenTextRecord,
-    /// An account policy signature by the keys that open the Budlum address
-    /// (`PolicyKeys::opening_address() == linked_address_bytes`): Ed25519,
-    /// ML-DSA-87 and the opening device's hash key, all required.
+    /// A `FULL` account policy witness by the policy that opens the Budlum
+    /// address (`PolicyOpening::address() == linked_address_bytes`), bound to
+    /// `chain_id`: every leg the policy names, all required.
     BudlumPolicySignature {
+        chain_id: u64,
         policy_keys: Vec<u8>,
         signature: Vec<u8>,
     },
@@ -956,8 +957,8 @@ pub fn build_external_attestation_proof(
 /// - Invalid `subject_name`, `account_label`, or empty `linked_address_bytes` -> `Unverified`.
 /// - [`AccountOwnershipProof::UnprovenTextRecord`] -> ALWAYS `Unverified`.
 /// - [`AccountOwnershipProof::BudlumPolicySignature`] -> `Verified` only when
-///   `linked_address_bytes` equals the Address V4 the policy keys open AND
-///   `auth_policy::verify` succeeds over `claim.binding_digest()`.
+///   `linked_address_bytes` equals the Address V5 the opening derives AND
+///   the `FULL` witness verifies over `claim.binding_digest()`.
 /// - [`AccountOwnershipProof::ExternalDomainAttestation`] -> `Verified` only when
 ///   `domain_id == claim.target_domain`, `finalized_state_root` and
 ///   `attestation_digest` are non-zero, and the Merkle inclusion proof verifies.
@@ -997,6 +998,7 @@ pub fn evaluate_linked_account_evidence(
             ),
         },
         AccountOwnershipProof::BudlumPolicySignature {
+            chain_id,
             policy_keys,
             signature,
         } => {
@@ -1007,22 +1009,21 @@ pub fn evaluate_linked_account_evidence(
                 root: None,
                 warning: Some(warning.into()),
             };
-            let Ok(keys) = crate::crypto::auth_policy::PolicyKeys::decode(policy_keys) else {
+            let Ok(opening) = crate::crypto::auth_policy::PolicyOpening::decode(policy_keys)
+            else {
                 return refuse("Malformed policy keys");
             };
-            if claim.linked_address_bytes.as_slice() != keys.opening_address().as_slice() {
+            if claim.linked_address_bytes.as_slice() != opening.address().as_slice() {
                 return refuse("Policy keys do not open the claimed linked address");
             }
-            let Ok(sig) = crate::crypto::auth_policy::PolicySignature::decode(signature) else {
-                return refuse("Malformed policy signature");
-            };
             let digest = claim.binding_digest();
-            if crate::crypto::auth_policy::verify_in(
+            if crate::crypto::auth_policy::verify_opening_statement(
                 registry,
-                &keys,
+                policy_keys,
                 IDENTITY_ADDR_LINK_CTX,
+                *chain_id,
                 &digest,
-                &sig,
+                signature,
             )
             .is_err()
             {
