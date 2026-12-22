@@ -774,6 +774,9 @@ pub(super) async fn run(cli: &Cli, id: u32) -> Result<(), String> {
     let client = http_client()?;
     let wallet = Wallet::open(cli)?;
     let chain_id = super::hub_chain_id(&client, &cli.rpc_url, requested).await?;
+    if let Some(wallet) = &wallet {
+        wallet.catch_up(&client, &cli.rpc_url).await?;
+    }
     let params = budlum_core::consensus::ldf::params::LdfParams::for_chain(chain_id);
     let interval = params.checkpoint_blocks.max(1);
     let mut hub = Hub {

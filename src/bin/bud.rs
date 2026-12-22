@@ -866,6 +866,17 @@ struct V5Signer {
     fee: Option<u64>,
 }
 
+/// Another wallet that sends and pays for a change of this account.
+#[derive(clap::Args, Clone, Debug)]
+struct Carrier {
+    /// The key file of another wallet that carries and pays for the change.
+    #[arg(long)]
+    carrier_key_file: Option<std::path::PathBuf>,
+    /// A file holding that wallet's password; else `BUD_WALLET_PASSWORD`.
+    #[arg(long, requires = "carrier_key_file")]
+    carrier_password_file: Option<std::path::PathBuf>,
+}
+
 #[derive(Subcommand)]
 enum WalletAction {
     /// Create a wallet: print its 24 words once and seal it in a key file.
@@ -913,10 +924,14 @@ enum WalletAction {
 enum DeviceAction {
     /// List another device of the account and seal its key file. The root
     /// key signs the change and the wallet's own device carries it; the new
-    /// device spends its own leaves from leaf 0.
+    /// device spends its own leaves from leaf 0. A device signs 1024
+    /// transactions: list the next one before that. Any other funded wallet
+    /// can carry the change for an account whose devices are spent or lost.
     Add {
         #[command(flatten)]
         signer: V5Signer,
+        #[command(flatten)]
+        carrier: Carrier,
         /// The device number to list (each number is its own hash key).
         #[arg(long, required = true)]
         device: u32,
@@ -930,6 +945,8 @@ enum DeviceAction {
     Remove {
         #[command(flatten)]
         signer: V5Signer,
+        #[command(flatten)]
+        carrier: Carrier,
         /// The device number to drop.
         #[arg(long, required = true)]
         device: u32,
@@ -4205,20 +4222,20 @@ fn run_wallet_import(
 use budlum_core::wallet::SigningKey as WalletKey;
 
 /// The policy version a root-signed change must name, and whether the node
-/// lists `device` already. An account without a policy is at version 0: its
-/// own policy-signed carrier opens the policy before the change applies.
+/// lists `device` already. `None` for an account without a policy: its own
+/// policy-signed carrier opens the policy before the change applies.
 fn auth_policy_state(
     rpc_url: &str,
     account: &str,
     device: &budlum_core::crypto::auth_policy::DeviceKey,
-) -> Result<(u64, bool), String> {
+) -> Result<Option<(u64, bool)>, String> {
     let policy = rpc_call(
         rpc_url,
         "bud_getAuthPolicy",
         serde_json::json!([format!("0x{account}")]),
     )?;
     if policy.is_null() {
-        return Ok((0, false));
+        return Ok(None);
     }
     let version = policy
         .get("version")
@@ -4233,14 +4250,16 @@ fn auth_policy_state(
                 .iter()
                 .any(|d| d.get("digest").and_then(serde_json::Value::as_str) == Some(&digest))
         });
-    Ok((version, listed))
+    Ok(Some((version, listed)))
 }
 
 fn run_wallet_device(rpc_url: &str, action: &DeviceAction) -> Result<(), String> {
-    use budlum_core::account_abstraction::auth_policy::{AuthPolicyTx, DeviceRecord, PolicyChange};
-    use budlum_core::crypto::auth_policy::sign_root;
+    use budlum_core::account_abstraction::auth_policy::{
+        AuthPolicyTx, DeviceRecord, PolicyChange, PolicyOpening,
+    };
+    use budlum_core::crypto::auth_policy::{key_digest, sign_root};
     use budlum_core::wallet::{policy_account_from_entropy, KeyFile, DEFAULT_KDF_ITERATIONS};
-    let (signer, device) = match action {
+    let (signer, carrier, device) = match action {
         DeviceAction::Show { key_file } => {
             let file = read_key_file(key_file)?;
             let policy = rpc_call(
@@ -4254,26 +4273,50 @@ fn run_wallet_device(rpc_url: &str, action: &DeviceAction) -> Result<(), String>
             );
             return Ok(());
         }
-        DeviceAction::Add { signer, device, .. } | DeviceAction::Remove { signer, device } => {
-            (signer, *device)
+        DeviceAction::Add {
+            signer,
+            carrier,
+            device,
+            ..
         }
+        | DeviceAction::Remove {
+            signer,
+            carrier,
+            device,
+        } => (signer, carrier, *device),
     };
     let password = zeroize::Zeroizing::new(wallet_password(signer.password_file.as_deref())?);
     let file = read_key_file(&signer.key_file)?;
     if file.is_legacy() {
         return Err("a legacy V5 key file has no account policy".into());
     }
-    if file.device == device {
+    if file.device == device && carrier.carrier_key_file.is_none() {
         return Err(format!(
             "device {device} is the device this key file signs as; carry the change with another"
         ));
     }
     let entropy = zeroize::Zeroizing::new(file.open(&password).map_err(|e| e.to_string())?);
-    let key = WalletKey::from_key_file(&file, &entropy, &signer.key_file)?;
+    let account =
+        Address::from_hex(&file.address).map_err(|e| format!("the key file's address: {e}"))?;
+    // Opened before anything is written, so a wrong password costs nothing.
+    let key = match &carrier.carrier_key_file {
+        Some(other) => open_wallet_file(other, carrier.carrier_password_file.as_deref())?,
+        None => WalletKey::from_key_file(&file, &entropy, &signer.key_file)?,
+    };
     let own = policy_account_from_entropy(&entropy, file.device, 0).map_err(|e| e.to_string())?;
     let target = policy_account_from_entropy(&entropy, device, 0).map_err(|e| e.to_string())?;
     let target_key = target.signer.keys().device;
-    let (version, listed) = auth_policy_state(rpc_url, &file.address, &target_key)?;
+    let state = auth_policy_state(rpc_url, &file.address, &target_key)?;
+    let (version, listed) = state.unwrap_or_default();
+    // Another account's signature does not open this account's policy.
+    let opening = (state.is_none() && key.address() != account).then(|| {
+        let keys = own.signer.keys();
+        PolicyOpening {
+            ed25519: keys.ed25519,
+            ml_dsa_87_digest: key_digest(&keys.ml_dsa_87),
+            first_device: DeviceRecord::of(&own.first_device),
+        }
+    });
     let change = match action {
         DeviceAction::Add { out, .. } => {
             if listed {
@@ -4306,8 +4349,8 @@ fn run_wallet_device(rpc_url: &str, action: &DeviceAction) -> Result<(), String>
     };
     let chain_id = node_chain_id(rpc_url)?;
     let mut policy_tx = AuthPolicyTx {
-        account: key.address(),
-        opening: None,
+        account,
+        opening,
         change,
         root_key: own.root_public_key.clone(),
         root_signature: Vec::new(),
@@ -4388,6 +4431,15 @@ fn send_v5_hash(
         tx.fee = resolved_fee;
         tx.max_fee = resolved_fee;
     }
+    // A wallet restored from its 24 words counts its leaves from zero.
+    let policy = rpc_call(
+        rpc_url,
+        "bud_getAuthPolicy",
+        serde_json::json!([format!("0x{}", from.to_hex())]),
+    )?;
+    key.catch_up(&budlum_core::wallet::handover::ListedDevices::from_json(
+        &policy,
+    )?)?;
     key.sign(&mut tx)?;
     println!(
         "tx hash (signed, version {}): {}",

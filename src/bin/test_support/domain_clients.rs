@@ -97,6 +97,9 @@ pub async fn rpc(chain_id: u64) -> (String, Arc<Calls>, ServerHandle) {
         })
         .unwrap();
     module
+        .register_method("bud_getAuthPolicy", |_, _, _| serde_json::Value::Null)
+        .unwrap();
+    module
         .register_method("bud_sendRawTransaction", |params, state, _| {
             state.methods.lock().unwrap().push("bud_sendRawTransaction");
             let tx: Transaction = params.one().unwrap();

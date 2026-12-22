@@ -133,6 +133,11 @@ reads the hub through `--rpc-url`; that has to be a hub node you run yourself,
 because the producer checks the certificate's signatures but takes the lane
 sets from the node. `--witness-rpc <url>` names further nodes that have to give
 the same certificate before it is echoed. The wallet pays one fee per block.
+A wallet device signs 1,024 transactions; before that is spent the producer
+lists the account's next device on the chain and moves the key file to it. The
+faucet and the custody worker of a node with `[custody] duty_key_file` do the
+same. Keep the 24 words of such a wallet as its backup: an older copy of the
+key file would sign with leaves that are spent.
 
 - The PoW producer (domain 1) mines three blocks per checkpoint
   (`--work-blocks`). A block goes to the hub when enough of the domain's next
