@@ -509,6 +509,8 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
             security_weight: pow_registered.operator_bond,
             pq_attested: false,
             outflow_bps: 0,
+            verification_mode:
+                budlum_core::aggregation::universal_light_proof::UlpVerificationMode::HubVerified,
         },
         UlpDomainSnapshot {
             domain_id: 102,
@@ -522,6 +524,8 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
             security_weight: bft_registered.operator_bond,
             pq_attested: false,
             outflow_bps: 0,
+            verification_mode:
+                budlum_core::aggregation::universal_light_proof::UlpVerificationMode::HubVerified,
         },
         UlpDomainSnapshot {
             domain_id: 103,
@@ -535,6 +539,8 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
             security_weight: dag_registered.operator_bond,
             pq_attested: false,
             outflow_bps: 0,
+            verification_mode:
+                budlum_core::aggregation::universal_light_proof::UlpVerificationMode::HubVerified,
         },
         UlpDomainSnapshot {
             domain_id: 104,
@@ -548,6 +554,8 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
             security_weight: poh_registered.operator_bond,
             pq_attested: false,
             outflow_bps: 0,
+            verification_mode:
+                budlum_core::aggregation::universal_light_proof::UlpVerificationMode::HubVerified,
         },
         UlpDomainSnapshot {
             domain_id: 105,
@@ -561,6 +569,8 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
             security_weight: pospace_registered.operator_bond,
             pq_attested: false,
             outflow_bps: 0,
+            verification_mode:
+                budlum_core::aggregation::universal_light_proof::UlpVerificationMode::HubVerified,
         },
     ];
 

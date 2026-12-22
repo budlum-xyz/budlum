@@ -706,6 +706,8 @@ impl SettlementRegistries {
                 security_weight,
                 pq_attested,
                 outflow_bps: 0,
+                verification_mode:
+                    crate::aggregation::universal_light_proof::UlpVerificationMode::HubVerified,
             };
             if snapshot.validate().is_ok() {
                 snapshots.push(snapshot);
@@ -1250,6 +1252,8 @@ mod tests {
             security_weight: dom.operator_bond,
             pq_attested: true,
             outflow_bps: 0,
+            verification_mode:
+                crate::aggregation::universal_light_proof::UlpVerificationMode::HubVerified,
         }]);
         assert_eq!(registries.ulp_domains_root(), Some(expected));
 

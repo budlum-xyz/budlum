@@ -106,6 +106,32 @@ pub enum UlpDomainKind {
     ZkValidityRollup = 14,
 }
 
+/// How a domain's finality reached the hub, as a light client must read it.
+///
+/// `ULP-1` checks the range and the arithmetic of every snapshot field and
+/// hashes it; it does not verify any family's consensus. A snapshot is
+/// therefore as good as the hub's own verification of that domain, and says
+/// so. `ZkVerified` is reserved for a family whose finality check is a
+/// registered circuit inside the proof (directive T11); no family has one,
+/// and [`UlpDomainSnapshot::validate`] and the circuit refuse it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum UlpVerificationMode {
+    /// The hub verified the domain's finality natively; the proof carries the
+    /// result, not a proof of it.
+    #[default]
+    HubVerified = 1,
+    /// The domain's finality is proven inside the universal proof.
+    ZkVerified = 2,
+}
+
+impl UlpVerificationMode {
+    /// Canonical code absorbed into the leaf digest.
+    #[must_use]
+    pub const fn code(self) -> u64 {
+        self as u64
+    }
+}
+
 impl UlpDomainKind {
     /// Exhaustive table of every registered `ULP-1` consensus family (13 active codes; 13 is unassigned).
     ///
@@ -209,6 +235,9 @@ pub struct UlpDomainSnapshot {
     pub pq_attested: bool,
     /// Rolling window outflow utilization in basis points (`0..=2_500`).
     pub outflow_bps: u16,
+    /// Whether the proof verifies this domain's finality or carries the
+    /// hub's verification of it.
+    pub verification_mode: UlpVerificationMode,
 }
 
 impl UlpDomainSnapshot {
@@ -217,7 +246,7 @@ impl UlpDomainSnapshot {
     /// for limb inside [`compile_ulp_program`].
     #[must_use]
     pub fn leaf_hash(&self) -> Hash32 {
-        let mut limbs = Vec::with_capacity(12 + 3 * DIGEST_LIMBS);
+        let mut limbs = Vec::with_capacity(13 + 3 * DIGEST_LIMBS);
         limbs.push(u64::from(self.domain_id));
         limbs.push(u64::from(self.kind.code()));
         limbs.extend_from_slice(&split_u64_limbs(self.external_chain_id));
@@ -226,6 +255,7 @@ impl UlpDomainSnapshot {
         limbs.extend_from_slice(&split_u64_limbs(self.security_weight));
         limbs.push(u64::from(self.outflow_bps));
         limbs.push(u64::from(self.pq_attested));
+        limbs.push(self.verification_mode.code());
         limbs.extend_from_slice(&digest_limbs(&self.state_root));
         limbs.extend_from_slice(&digest_limbs(&self.event_root));
         limbs.extend_from_slice(&digest_limbs(&self.anchor_hash));
@@ -241,6 +271,12 @@ impl UlpDomainSnapshot {
     pub fn validate(&self) -> Result<(), UlpError> {
         if self.domain_id == 0 {
             return Err(UlpError::InvalidDomain("domain_id cannot be zero"));
+        }
+        if self.verification_mode != UlpVerificationMode::HubVerified {
+            return Err(UlpError::InvalidDomain(
+                "no consensus family has a registered in-circuit finality circuit; \
+                 every domain is HubVerified",
+            ));
         }
         if self.finalized_height <= self.prev_height {
             return Err(UlpError::InvalidDomain(
@@ -655,6 +691,7 @@ struct DomainCells {
     security_weight: u64,
     outflow_bps: u64,
     pq_flag: u64,
+    verification_mode: u64,
     state_root: u64,
     event_root: u64,
     anchor_hash: u64,
@@ -707,7 +744,7 @@ pub fn compile_ulp_program(
         .map_err(|_| UlpError::InvalidDomainSet("domain_count overflow"))?;
     let [_, r1, r2, r3, r4, r5, r6, r7, r8, r9, _, _, r12, r13, r14, r15, r16, _, _, _, r20, r21, r22, r23, ..] =
         R;
-    let domain_leaf_cells = 12u64 + 3 * (DIGEST_LIMBS as u64);
+    let domain_leaf_cells = 13u64 + 3 * (DIGEST_LIMBS as u64);
 
     let mut a = Asm::new();
     let nonzero_sub = a.label();
@@ -731,6 +768,7 @@ pub fn compile_ulp_program(
             security_weight: a.alloc(2),
             outflow_bps: a.alloc(1),
             pq_flag: a.alloc(1),
+            verification_mode: a.alloc(1),
             state_root: a.alloc(DIGEST_LIMBS as u64),
             event_root: a.alloc(DIGEST_LIMBS as u64),
             anchor_hash: a.alloc(DIGEST_LIMBS as u64),
@@ -849,6 +887,12 @@ pub fn compile_ulp_program(
         a.lt(r5, r1, r2);
         a.assert(r5);
         a.and(r8, r8, r1);
+
+        // The proof verifies no family's consensus: every domain is HubVerified.
+        a.load_abs(r1, dc.verification_mode);
+        a.li(r2, UlpVerificationMode::HubVerified.code());
+        a.eq(r5, r1, r2);
+        a.assert(r5);
     }
 
     // Bind aggregate all_pq_flag, exact max_outflow_bps, and exact total_security_weight.
@@ -1192,6 +1236,7 @@ pub fn prove_universal_light_proof(
         write_u64_cells(&mut vm, dc.security_weight, snap.security_weight);
         write_cell(&mut vm, dc.outflow_bps, u64::from(snap.outflow_bps));
         write_cell(&mut vm, dc.pq_flag, u64::from(snap.pq_attested));
+        write_cell(&mut vm, dc.verification_mode, snap.verification_mode.code());
         write_digest_cells(&mut vm, dc.state_root, &snap.state_root);
         write_digest_cells(&mut vm, dc.event_root, &snap.event_root);
         write_digest_cells(&mut vm, dc.anchor_hash, &snap.anchor_hash);
@@ -1656,6 +1701,42 @@ pub fn open_universal_light_proof(
 mod modern_domain_kind_tests {
     use super::*;
 
+    fn hub_snapshot() -> UlpDomainSnapshot {
+        UlpDomainSnapshot {
+            domain_id: 9,
+            external_chain_id: 900,
+            kind: UlpDomainKind::TendermintBft,
+            prev_height: 10,
+            finalized_height: 11,
+            state_root: [0x31; 32],
+            event_root: [0x32; 32],
+            anchor_hash: [0x33; 32],
+            security_weight: 5,
+            pq_attested: false,
+            outflow_bps: 100,
+            verification_mode: UlpVerificationMode::HubVerified,
+        }
+    }
+
+    /// Directive T11: the snapshot says how the domain's finality reached the
+    /// hub, the leaf digest commits to it, and a snapshot that claims a proven
+    /// finality check is refused while no family has one.
+    #[test]
+    fn verification_mode_is_committed_and_zk_verified_is_refused() {
+        let hub = hub_snapshot();
+        assert!(hub.validate().is_ok());
+        let zk = UlpDomainSnapshot {
+            verification_mode: UlpVerificationMode::ZkVerified,
+            ..hub.clone()
+        };
+        assert!(zk.validate().is_err());
+        assert_ne!(hub.leaf_hash(), zk.leaf_hash());
+        assert_eq!(
+            UlpVerificationMode::default(),
+            UlpVerificationMode::HubVerified
+        );
+    }
+
     #[test]
     fn ulp_expected_settlement_epoch_matches_consensus_derivation() {
         // Devnet (45262) epoch length is 10: checkpoint height 25 -> epoch 2.
@@ -1701,6 +1782,7 @@ mod modern_domain_kind_tests {
                     security_weight: weight,
                     pq_attested: true,
                     outflow_bps: 400,
+                    verification_mode: UlpVerificationMode::HubVerified,
                 }
             })
             .collect();
@@ -1813,6 +1895,7 @@ mod modern_domain_kind_tests {
                     security_weight: weight,
                     pq_attested: true,
                     outflow_bps: 400 + u16::try_from(i * 50).expect("fits u16"),
+                    verification_mode: UlpVerificationMode::HubVerified,
                 }
             })
             .collect();
@@ -1968,6 +2051,7 @@ mod modern_domain_kind_tests {
             security_weight: 1_000,
             pq_attested: true,
             outflow_bps: 500,
+            verification_mode: UlpVerificationMode::HubVerified,
         };
         let single_root = ulp_domains_root(std::slice::from_ref(&single));
         let make_vm = || {
@@ -1987,6 +2071,11 @@ mod modern_domain_kind_tests {
             write_u64_cells(&mut vm, dc.security_weight, single.security_weight);
             write_cell(&mut vm, dc.outflow_bps, u64::from(single.outflow_bps));
             write_cell(&mut vm, dc.pq_flag, u64::from(single.pq_attested));
+            write_cell(
+                &mut vm,
+                dc.verification_mode,
+                single.verification_mode.code(),
+            );
             write_digest_cells(&mut vm, dc.state_root, &single.state_root);
             write_digest_cells(&mut vm, dc.event_root, &single.event_root);
             write_digest_cells(&mut vm, dc.anchor_hash, &single.anchor_hash);
@@ -2135,6 +2224,7 @@ mod input_hash_binding_tests {
                     security_weight: weight,
                     pq_attested: true,
                     outflow_bps: 400,
+                    verification_mode: UlpVerificationMode::HubVerified,
                 }
             })
             .collect();

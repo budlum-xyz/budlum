@@ -7,8 +7,14 @@
 //! outside the fold AIR until recursive leaf verification lands. To eliminate
 //! both unbonded claim forgery AND griefing slashes against honest aggregators:
 //!
-//! 1. `Mainnet` and `Testnet` reject `AggMode::On` unconditionally in both
-//!    `validate_params` and `check_block_with_backend_and_airs`.
+//! 1. `Mainnet` rejects `AggMode::On` unconditionally in both
+//!    `validate_params` and `check_block_with_backend_and_airs`. `Testnet`
+//!    rejects it until the Rung-4 conditions are pinned (a positive
+//!    `activation_height` and `require_proven_ticks`), and treats it as `Off`
+//!    below the activation height. Leaf validity is not proven by the fold:
+//!    until in-circuit leaf verification exists (recursion, directive T9 and
+//!    T10), a leaf's validity rests on the bonded aggregator's attestation and
+//!    the challenge and slashing rules below, not on the proof.
 //! 2. Every segment verified by an attestation-backed backend (`StarkBackend`)
 //!    must be signed by an active, unslashed, unjailed validator holding at
 //!    least its class bond floor (`verify_bonded_segment_aggregators`).
