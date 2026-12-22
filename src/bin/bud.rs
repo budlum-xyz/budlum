@@ -794,6 +794,10 @@ enum GenesisAction {
         /// and four BFT validators.
         #[arg(long)]
         echo_domain_record: Vec<std::path::PathBuf>,
+        /// The address of the anchor log contract on the heir's ledger
+        /// (20 bytes, hex). A testnet or mainnet genesis needs one.
+        #[arg(long)]
+        heir_ledger: Option<String>,
         /// A B.U.D. parameter of the chain, `<governance key>=<value>`
         /// (for example `bud.audit.full_ppm=1000000`); repeatable, applied
         /// in order over the network's set and checked as governance checks
@@ -2736,6 +2740,12 @@ fn run_validator_init(
     let keys = budlum_core::crypto::primitives::ValidatorKeys::generate()
         .map_err(|e| format!("key generation: {e}"))?
         .with_lane_rows_beside(key_file);
+    // The standby (an LMS key of the SHA-256 family) is derived from the
+    // same lane seed; a testnet or mainnet genesis seats none without it.
+    let standby = keys
+        .lane_standby_signer(chain_id, 0)
+        .map_err(|e| format!("standby key: {e}"))?
+        .key();
     let record = budlum_core::chain::genesis_ceremony::OperatorRecord {
         validator: keys.address(),
         registration: keys
@@ -2743,6 +2753,7 @@ fn run_validator_init(
             .map_err(|e| format!("consensus keys: {e}"))?,
         moniker: moniker.to_string(),
         peer_key,
+        lane_standby_key: Some(hex::encode(standby.to_bytes())),
     };
     match &password {
         Some(password) => keys.save_sealed(
@@ -4043,6 +4054,7 @@ fn run_genesis_assemble(
             .collect::<Result<_, _>>()?,
         work_members,
         echo_domains: read_quorum_records(lanes.echo_domain_records)?,
+        heir_ledger_address: lanes.heir_ledger.map(str::to_string),
     };
     let mut genesis = assemble(network, inputs)?;
     if !grants.bud_params.is_empty() {
@@ -4089,6 +4101,7 @@ struct GenesisGrantInputs<'a> {
 struct GenesisLaneInputs<'a> {
     work_members: Option<&'a std::path::Path>,
     echo_domain_records: &'a [std::path::PathBuf],
+    heir_ledger: Option<&'a str>,
 }
 
 /// The members of every domain quorum record in `paths`, as one record.
@@ -4148,7 +4161,9 @@ fn run_work_init(
 ) -> Result<(), String> {
     use budlum_core::consensus::ldf::lanes::WorkHcleChain;
     use budlum_core::consensus::ldf::leaf_rows::LeafRowCache;
-    use budlum_core::consensus::ldf::work_key::{hcle_chain_length, hcle_seed, lms_identifier};
+    use budlum_core::consensus::ldf::work_key::{
+        hcle_chain_length, hcle_seed, lms_identifier, standby_signer,
+    };
     use rand::Rng;
     let lms_height = match height {
         20 => budlum_budl::lms::LmsHeight::H20,
@@ -4185,6 +4200,10 @@ fn run_work_init(
         lane_key: hex::encode(key.to_bytes()),
         hcle_commitment: hex::encode(head),
         moniker: moniker.to_string(),
+        // The BUDL-2 standby of the SHAKE-256 family, from the same seed.
+        standby_key: Some(hex::encode(
+            standby_signer(&seed, lms_height)?.key().to_bytes(),
+        )),
     };
     let json = serde_json::to_string_pretty(&record).map_err(|e| e.to_string())?;
     std::fs::write(record_out, json + "\n")
@@ -6868,6 +6887,7 @@ fn main() {
                 bns_primary_seller,
                 work_members,
                 echo_domain_record,
+                heir_ledger,
                 bud_param,
                 out,
             } => run_genesis_assemble(
@@ -6883,6 +6903,7 @@ fn main() {
                 &GenesisLaneInputs {
                     work_members: work_members.as_deref(),
                     echo_domain_records: echo_domain_record,
+                    heir_ledger: heir_ledger.as_deref(),
                 },
                 out,
             ),

@@ -653,7 +653,7 @@ pub(crate) mod tests {
                 &BTreeSet::new()
             )
             .is_err());
-        let melted = p.leak_start_checkpoints + crate::consensus::ldf::leak::LEAK_SPAN_CHECKPOINTS;
+        let melted = p.leak_start_checkpoints + p.leak_span_checkpoints;
         let v = c
             .verify_leaked(&l.a, &l.b, P, melted, &p, &BTreeSet::new())
             .unwrap();
@@ -792,7 +792,7 @@ pub(crate) mod tests {
         let policy = crate::consensus::global_block::FINALITY_POLICY_ID;
         let params = super::super::params::LdfParams::testnet();
         // Long past the melt: every member that did not sign weighs nothing.
-        let missed = params.leak_start_checkpoints + 2 * super::super::leak::LEAK_SPAN_CHECKPOINTS;
+        let missed = params.leak_start_checkpoints + 2 * params.leak_span_checkpoints;
         let mut l = lanes(8);
         let s = testnet_subject(&l, 5);
         let cert = certify(&mut l, s, 1, 1);

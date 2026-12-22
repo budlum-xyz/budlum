@@ -399,7 +399,7 @@ impl std::fmt::Display for GuardrailViolation {
 
 impl std::error::Error for GuardrailViolation {}
 
-/// The checks behind the eleven finality guardrails. Each path a guardrail
+/// The checks behind the fifteen finality guardrails. Each path a guardrail
 /// protects calls its check; a check never repairs its input, it refuses.
 pub mod guard {
     use super::{ConstitutionParameterKey as Key, GuardrailViolation};

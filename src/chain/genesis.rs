@@ -284,6 +284,10 @@ pub struct GenesisWorkMember {
     pub lane_key: String,
     /// The head of the member's HCLE chain, hex (32 bytes).
     pub hcle_commitment: String,
+    /// The member's standby key, hex: a BUDL-2 key of the other hash family
+    /// that takes over if LMS falls. Required on testnet and mainnet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standby_key: Option<String>,
 }
 
 impl GenesisWorkMember {
@@ -323,6 +327,41 @@ impl GenesisWorkMember {
         })?;
         Ok((key, head))
     }
+
+    /// The decoded standby key, if the member names one.
+    ///
+    /// # Errors
+    ///
+    /// A key that is not hex, does not decode or is not a BUDL-2 key.
+    pub fn decode_standby(&self) -> Result<Option<crate::consensus::ldf::sig::LaneKey>, String> {
+        decode_standby_key(
+            self.standby_key.as_deref(),
+            crate::consensus::ldf::sig::Lane::A,
+            &format!("work member {}", self.address),
+        )
+    }
+}
+
+/// Decode a standby key: hex of a lane key of `lane`, the other hash family
+/// of the member's own lane.
+fn decode_standby_key(
+    hex_key: Option<&str>,
+    lane: crate::consensus::ldf::sig::Lane,
+    who: &str,
+) -> Result<Option<crate::consensus::ldf::sig::LaneKey>, String> {
+    let Some(hex_key) = hex_key else {
+        return Ok(None);
+    };
+    let raw = hex::decode(hex_key.trim().trim_start_matches("0x"))
+        .map_err(|_| format!("the standby key of {who} is not hex"))?;
+    let key = crate::consensus::ldf::sig::LaneKey::from_bytes(&raw)
+        .map_err(|e| format!("the standby key of {who} does not decode: {e:?}"))?;
+    if key.lane() != lane {
+        return Err(format!(
+            "the standby key of {who} is of its own hash family; a standby is of the other"
+        ));
+    }
+    Ok(Some(key))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -333,6 +372,26 @@ pub struct GenesisConsensusKeys {
     /// record genesis seats for it carries this key as its peer id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_key: Option<[u8; 32]>,
+    /// The validator's lane A standby key, hex: an LMS key of the other
+    /// hash family that takes over if BUDL-2 falls. Required on testnet and
+    /// mainnet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane_standby_key: Option<String>,
+}
+
+impl GenesisConsensusKeys {
+    /// The decoded lane A standby key, if the validator names one.
+    ///
+    /// # Errors
+    ///
+    /// A key that is not hex, does not decode or is not an LMS key.
+    pub fn decode_standby(&self) -> Result<Option<crate::consensus::ldf::sig::LaneKey>, String> {
+        decode_standby_key(
+            self.lane_standby_key.as_deref(),
+            crate::consensus::ldf::sig::Lane::B,
+            &format!("validator {}", self.validator),
+        )
+    }
 }
 
 /// The validation reward pool as a genesis parameter, written
@@ -487,6 +546,17 @@ pub struct GenesisConfig {
     /// unpriced and the execution root unchanged.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub uel_storage_deposit_attos_per_byte: u64,
+
+    /// The heir: the external ledger whose anchors witness a silent lane
+    /// and order one-lane checkpoints. Required on testnet and mainnet;
+    /// `None` on a development chain, whose leak runs unwitnessed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heir: Option<crate::consensus::ldf::heir::HeirConfig>,
+
+    /// The heights at which Ed25519 is deprecated and disabled. Required on
+    /// testnet and mainnet, no later than 2031-01-01 and 2036-01-01.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_cutoffs: Option<crate::consensus::ldf::heir::ProtocolCutoffs>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -527,6 +597,8 @@ impl Default for GenesisConfig {
             bns_primary_sellers: default_bns_primary_sellers(),
             bns_reserved_labels: default_bns_reserved_labels(),
             uel_storage_deposit_attos_per_byte: 0,
+            heir: None,
+            protocol_cutoffs: None,
             work_lane: Vec::new(),
         }
     }
@@ -959,6 +1031,7 @@ impl GenesisConfig {
         }
         // The testnet is the mainnet rehearsal: the same validator ceremony.
         if matches!(network, Network::Mainnet | Network::Testnet) {
+            self.validate_heir_and_cutoffs(network)?;
             if self.bud.is_none() {
                 return Err(format!(
                     "{network} genesis names no `bud` storage set; a public network reads every \
@@ -1034,6 +1107,17 @@ impl GenesisConfig {
             }
             check_scheme(MainnetKeyRole::LaneAPrimary, &key)
                 .map_err(|v| format!("validator {} lane A key: {v}", keys.validator))?;
+            let standby = keys.decode_standby()?.ok_or_else(|| {
+                format!(
+                    "validator {} names no lane A standby key; the {network} launch needs one",
+                    keys.validator
+                )
+            })?;
+            check_scheme(MainnetKeyRole::LaneASpare, &standby)
+                .map_err(|v| format!("validator {} standby key: {v}", keys.validator))?;
+            if !standby.is_production() {
+                return Err(refused("lane A", LaneError::TestKey(keys.validator.0)));
+            }
             if !lane_a_keys.insert(key.digest()) {
                 return Err(format!(
                     "validator {} or its lane A key appears twice",
@@ -1046,7 +1130,7 @@ impl GenesisConfig {
                     weight,
                     key,
                     export_key: Vec::new(),
-                    standby: None,
+                    standby: Some(standby),
                 })
                 .map_err(|e| refused("lane A", e))?;
         }
@@ -1061,6 +1145,17 @@ impl GenesisConfig {
             let (key, _) = member.decode()?;
             check_scheme(MainnetKeyRole::LaneBPrimary, &key)
                 .map_err(|v| format!("work member {} lane B key: {v}", member.address))?;
+            let standby = member.decode_standby()?.ok_or_else(|| {
+                format!(
+                    "work member {} names no standby key; the {network} launch needs one",
+                    member.address
+                )
+            })?;
+            check_scheme(MainnetKeyRole::LaneBSpare, &standby)
+                .map_err(|v| format!("work member {} standby key: {v}", member.address))?;
+            if !standby.is_production() {
+                return Err(refused("lane B", LaneError::TestKey(member.address.0)));
+            }
             if validators.contains(&member.address) {
                 return Err(refused("lane B", LaneError::NotDisjoint(member.address.0)));
             }
@@ -1076,7 +1171,7 @@ impl GenesisConfig {
                     weight,
                     key,
                     export_key: Vec::new(),
-                    standby: None,
+                    standby: Some(standby),
                 })
                 .map_err(|e| refused("lane B", e))?;
         }
@@ -1092,6 +1187,28 @@ impl GenesisConfig {
             ));
         }
         Ok(())
+    }
+
+    /// The heir and the Ed25519 cutoffs a public network must name.
+    fn validate_heir_and_cutoffs(&self, network: Network) -> Result<(), String> {
+        let heir = self.heir.as_ref().ok_or_else(|| {
+            format!("{network} genesis names no heir; a lane melts only by a witnessed leak")
+        })?;
+        heir.validate(network)
+            .map_err(|e| format!("{network} genesis heir: {e}"))?;
+        for &domain in &heir.heir_order {
+            if !self.bootstrap_domains.iter().any(|d| d.id == domain) {
+                return Err(format!(
+                    "{network} genesis heir domain {domain} is not seeded by the genesis"
+                ));
+            }
+        }
+        let cutoffs = self
+            .protocol_cutoffs
+            .ok_or_else(|| format!("{network} genesis names no Ed25519 cutoff heights"))?;
+        cutoffs
+            .validate(self.timestamp, self.ldf_params().slot_secs)
+            .map_err(|e| format!("{network} genesis cutoffs: {e}"))
     }
 
     /// The launch echo domains: a `PoW` domain, a BFT domain with at least
@@ -1352,6 +1469,19 @@ impl GenesisConfig {
                 tracing::warn!("genesis LDF parameters not declared: {e}");
             }
         }
+        // The heir and the cutoffs: refused by `validate_consensus_ceremony`
+        // when they cannot stand; declared here so every path that applies a
+        // block of this chain reads them.
+        if let Some(heir) = &self.heir {
+            if let Err(e) = crate::consensus::ldf::heir::declare_heir(self.chain_id, heir) {
+                tracing::warn!("genesis heir not declared: {e}");
+            }
+        }
+        if let Some(cutoffs) = &self.protocol_cutoffs {
+            if let Err(e) = crate::consensus::ldf::heir::declare_cutoffs(self.chain_id, cutoffs) {
+                tracing::warn!("genesis protocol cutoffs not declared: {e}");
+            }
+        }
         state.base_fee = self.base_fee;
         // `block_reward` now lives under `state.tokenomics` (tokenomics
         // Refactor). The top-level `state.block_reward` field was removed.
@@ -1413,6 +1543,26 @@ impl GenesisConfig {
                         }
                     }
                 }
+            }
+        }
+
+        // The lane A standby keys of the keyed validators (an LMS key each,
+        // the other hash family of lane A).
+        for keys in &self.validator_consensus_keys {
+            if !self.validators.contains(&keys.validator)
+                || keys
+                    .registration
+                    .validate(keys.validator, self.chain_id)
+                    .is_err()
+            {
+                continue;
+            }
+            if let Ok(Some(standby)) = keys.decode_standby() {
+                state
+                    .settlement
+                    .ldf
+                    .lane_a_standby
+                    .insert(keys.validator.0, standby);
             }
         }
 
@@ -1481,7 +1631,7 @@ impl GenesisConfig {
                 // disjointness, is refused by `validate_consensus_ceremony`;
                 // an unchecked configuration simply leaves it out.
                 if let Ok((key, head)) = member.decode() {
-                    let _ = state.settlement.work_lane.register(
+                    let seated = state.settlement.work_lane.register(
                         member.address.0,
                         bond,
                         key,
@@ -1489,6 +1639,16 @@ impl GenesisConfig {
                         0,
                         &lane_a,
                     );
+                    if let (Ok(_), Ok(Some(standby))) = (seated, member.decode_standby()) {
+                        if let Some(m) = state
+                            .settlement
+                            .work_lane
+                            .members
+                            .get_mut(&member.address.0)
+                        {
+                            m.standby = Some(standby);
+                        }
+                    }
                 }
             }
             let params = crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id);
@@ -1804,6 +1964,13 @@ fn mainnet_genesis_with(tokenomics: crate::tokenomics::TokenomicsParams) -> Gene
         bns_reserved_labels: default_bns_reserved_labels(),
         uel_storage_deposit_attos_per_byte: 0,
         work_lane: Vec::new(),
+        // The ceremony writes the anchor log's address and recomputes the
+        // cutoffs from the launch timestamp.
+        heir: crate::consensus::ldf::heir::HeirConfig::template(Network::Mainnet),
+        protocol_cutoffs: Some(crate::consensus::ldf::heir::ProtocolCutoffs::latest(
+            0,
+            crate::consensus::ldf::params::LdfParams::mainnet().slot_secs,
+        )),
     }
 }
 
@@ -1842,6 +2009,11 @@ pub fn testnet_genesis() -> GenesisConfig {
         bns_reserved_labels: default_bns_reserved_labels(),
         uel_storage_deposit_attos_per_byte: 0,
         work_lane: Vec::new(),
+        heir: crate::consensus::ldf::heir::HeirConfig::template(Network::Testnet),
+        protocol_cutoffs: Some(crate::consensus::ldf::heir::ProtocolCutoffs::latest(
+            1_735_689_600_000,
+            crate::consensus::ldf::params::LdfParams::testnet().slot_secs,
+        )),
     }
 }
 
@@ -1889,6 +2061,8 @@ pub fn devnet_genesis() -> GenesisConfig {
         bns_primary_sellers: default_bns_primary_sellers(),
         bns_reserved_labels: default_bns_reserved_labels(),
         uel_storage_deposit_attos_per_byte: 0,
+        heir: None,
+        protocol_cutoffs: None,
         work_lane: Vec::new(),
     }
 }

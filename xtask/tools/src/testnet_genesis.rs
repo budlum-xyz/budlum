@@ -12,6 +12,7 @@
 //!     --team <addr> --burn-reserve <addr> \
 //!     --work-members <dir of work-member records> \
 //!     --echo-domain-record <PoA record> --echo-domain-record <BFT record> \
+//!     --heir-ledger <the heir's anchor log address on Sepolia> \
 //!     --out config/testnet-genesis.json
 //! ```
 //!
@@ -32,12 +33,14 @@ fn check_args(args: &[&str]) -> Result<(), String> {
     if !args.contains(&"--operators")
         || !args.contains(&"--work-members")
         || !args.contains(&"--echo-domain-record")
+        || !args.contains(&"--heir-ledger")
         || !args.contains(&"--out")
     {
         return Err(
             "usage: testnet-genesis --operators <dir> --work-members <dir> --community <faucet> \
              --liquidity <addr> --ecosystem <addr> --team <addr> --burn-reserve <addr> \
-             --echo-domain-record <PoA record> --echo-domain-record <BFT record> --out <file>"
+             --echo-domain-record <PoA record> --echo-domain-record <BFT record> \
+             --heir-ledger <anchor log address> --out <file>"
                 .into(),
         );
     }
@@ -107,6 +110,20 @@ pub fn self_test() -> Result<String, String> {
     if check_args(&["--operators", "d", "--work-members", "w", "--out", "f"]).is_ok() {
         return Err("a list without --echo-domain-record passed".into());
     }
+    if check_args(&[
+        "--operators",
+        "d",
+        "--work-members",
+        "w",
+        "--echo-domain-record",
+        "e",
+        "--out",
+        "f",
+    ])
+    .is_ok()
+    {
+        return Err("a list without --heir-ledger passed".into());
+    }
     check_args(&[
         "--operators",
         "d",
@@ -114,6 +131,8 @@ pub fn self_test() -> Result<String, String> {
         "w",
         "--echo-domain-record",
         "e",
+        "--heir-ledger",
+        "h",
         "--out",
         "f",
     ])?;

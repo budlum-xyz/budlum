@@ -8074,6 +8074,14 @@ impl Blockchain {
         next_state.current_block_unix_secs = Self::block_timestamp_secs(block.timestamp);
         next_state.current_block_entropy =
             Self::block_context_entropy(&block.previous_hash, &block.hcle_reveal);
+        // Ed25519 steps down at the genesis cutoff heights, before the
+        // block's transactions run: the first transaction of the cutoff
+        // block already reads the new status.
+        crate::consensus::ldf::heir::apply_protocol_cutoffs(
+            &mut next_state,
+            block.chain_id,
+            block.index,
+        );
         // The lock rule reads the parent's post-state, the state the lock
         // leader signed against, so it runs before the block's transactions.
         Self::apply_block_lock(&mut next_state, block, preceding_chain)?;

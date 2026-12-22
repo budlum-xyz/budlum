@@ -41,6 +41,7 @@ pub mod aggregate;
 pub mod certificate;
 pub mod deep_lock;
 pub mod echo;
+pub mod heir;
 pub mod lane_era;
 pub mod lane_tx;
 pub mod lanes;
@@ -571,14 +572,18 @@ impl LdfState {
     }
 
     /// The missed checkpoints the leak may count on `chain_id`: the plain
-    /// count on a development chain, none on testnet and mainnet, where a
-    /// lane melts only by a witnessed leak (guardrail 12, INV-K3) and the
-    /// count comes from the heir's anchors.
+    /// count where the chain runs an unwitnessed leak (a development chain
+    /// alone may), none otherwise: a lane melts only by a witnessed leak
+    /// (guardrail 12, INV-K3), whose count comes from the heir's anchors.
     #[must_use]
     pub fn leak_missed(&self, chain_id: u64) -> u64 {
-        let devnet = !crate::core::chain_config::Network::from_chain_id(chain_id)
-            .is_some_and(|network| network.is_public_network());
-        if crate::core::constitution::guard::check_leak_witnessed(devnet, false).is_ok() {
+        let params = params::LdfParams::for_chain(chain_id);
+        if crate::core::constitution::guard::check_leak_witnessed(
+            params::is_dev_chain(chain_id),
+            !params.leak_requires_witness,
+        )
+        .is_ok()
+        {
             self.checkpoints_without_quorum
         } else {
             0

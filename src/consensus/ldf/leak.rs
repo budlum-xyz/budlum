@@ -5,7 +5,7 @@
 //! After [`super::params::LdfParams::leak_start_checkpoints`] checkpoints
 //! without a certificate, the weight of the members that did not take part
 //! starts to melt: it falls linearly over the next
-//! [`LEAK_SPAN_CHECKPOINTS`] checkpoints to zero. Once the members that are
+//! [`super::params::LdfParams::leak_span_checkpoints`] checkpoints to zero. Once the members that are
 //! present hold two thirds of what remains, a certificate forms again and a
 //! catch-up lock closes the provisional run. The same leak applies to lane A
 //! and to lane B. There is no recovery lane.
@@ -14,11 +14,6 @@ use std::collections::BTreeSet;
 
 use super::lanes::LaneSet;
 use super::params::LdfParams;
-
-/// This constant is exposed for the tests in `src/consensus/ldf/certificate.rs`, `src/tests/ldf_scenarios.rs`.
-///
-/// Checkpoints over which an absent member's weight melts to zero.
-pub const LEAK_SPAN_CHECKPOINTS: u64 = 64;
 
 /// The lane `set` after `missed` checkpoints without a certificate, with the
 /// weight of every member not in `present` melted. A member that melts to
@@ -34,13 +29,13 @@ pub fn apply_leak(
     if over == 0 {
         return set.clone();
     }
-    let melted = over.min(LEAK_SPAN_CHECKPOINTS);
+    let span = params.leak_span_checkpoints.max(1);
+    let melted = over.min(span);
     let mut out = LaneSet::new(set.lane);
     for (id, member) in &set.members {
         let mut m = member.clone();
         if !present.contains(id) {
-            let cut =
-                m.weight.saturating_mul(u128::from(melted)) / u128::from(LEAK_SPAN_CHECKPOINTS);
+            let cut = m.weight.saturating_mul(u128::from(melted)) / u128::from(span);
             m.weight = m.weight.saturating_sub(cut);
         }
         if m.weight > 0 {
@@ -59,7 +54,7 @@ pub(crate) fn quorum_returns_at(
     present: &BTreeSet<[u8; 32]>,
     params: &LdfParams,
 ) -> Option<u64> {
-    let last = params.leak_start_checkpoints + LEAK_SPAN_CHECKPOINTS;
+    let last = params.leak_start_checkpoints + params.leak_span_checkpoints;
     (0..=last).find(|missed| {
         let leaked = apply_leak(set, present, *missed, params);
         leaked.reaches_two_thirds(leaked.weight_of(present.iter()))

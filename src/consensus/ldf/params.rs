@@ -37,10 +37,43 @@ pub const MIN_LANE_VALIDATORS: usize = 8;
 /// checkpoint counts as missed.
 pub const CERTIFICATE_WINDOW_CHECKPOINTS: u64 = 2;
 
+/// Whether `chain_id` names a development chain: any chain but testnet and
+/// mainnet. The leak may run unwitnessed there and nowhere else.
+#[must_use]
+pub fn is_dev_chain(chain_id: u64) -> bool {
+    !crate::core::chain_config::Network::from_chain_id(chain_id)
+        .is_some_and(|network| network.is_public_network())
+}
+
 /// The sets the genesis of each chain declared on this node.
 fn declared() -> &'static RwLock<BTreeMap<u64, LdfParams>> {
     static DECLARED: OnceLock<RwLock<BTreeMap<u64, LdfParams>>> = OnceLock::new();
     DECLARED.get_or_init(|| RwLock::new(BTreeMap::new()))
+}
+
+/// The least witnessed leak start a network may run (guardrail 9).
+pub const MIN_LEAK_START_CHECKPOINTS: u64 = 240;
+/// The least witnessed leak span a network may run (guardrail 9).
+pub const MIN_LEAK_SPAN_CHECKPOINTS: u64 = 240;
+/// The least return run a network may run (guardrail 9).
+pub const MIN_RETURN_CHECKPOINTS: u64 = 16;
+/// The least fallback gap a network may run (guardrail 9).
+pub const MIN_FALLBACK_GAP_SLOTS: u64 = 10;
+
+const fn default_leak_span() -> u64 {
+    LdfParams::testnet().leak_span_checkpoints
+}
+
+const fn default_return() -> u64 {
+    LdfParams::testnet().return_checkpoints
+}
+
+const fn default_fallback_gap() -> u64 {
+    LdfParams::testnet().fallback_gap_slots
+}
+
+const fn default_leak_requires_witness() -> bool {
+    true
 }
 
 /// The LDF parameters of one network.
@@ -64,8 +97,27 @@ pub struct LdfParams {
     /// The round from which a block without a lock is accepted as
     /// provisional.
     pub provisional_min_round: u32,
-    /// Checkpoints without a quorum before the absent weight starts to leak.
+    /// Witnessed checkpoints without a quorum before the absent weight
+    /// starts to leak (at least [`MIN_LEAK_START_CHECKPOINTS`]).
     pub leak_start_checkpoints: u64,
+    /// Witnessed checkpoints over which an absent member's weight melts to
+    /// zero (at least [`MIN_LEAK_SPAN_CHECKPOINTS`]). A lane still silent at
+    /// `leak_start + leak_span` is `Dead`.
+    #[serde(default = "default_leak_span")]
+    pub leak_span_checkpoints: u64,
+    /// Consecutive healthy checkpoints a returning lane shows before the
+    /// chain leaves one-lane mode (at least [`MIN_RETURN_CHECKPOINTS`]).
+    #[serde(default = "default_return")]
+    pub return_checkpoints: u64,
+    /// Slots without a canonical anchor after which a one-lane checkpoint
+    /// falls back to waiting (at least [`MIN_FALLBACK_GAP_SLOTS`]).
+    #[serde(default = "default_fallback_gap")]
+    pub fallback_gap_slots: u64,
+    /// Whether the leak counts only checkpoints an anchor of the heir
+    /// witnessed. `false` is accepted on a development chain alone
+    /// (guardrail 12, INV-K3).
+    #[serde(default = "default_leak_requires_witness")]
+    pub leak_requires_witness: bool,
     /// Blocks between deep locks (`3,600 s / slot`).
     pub deep_lock_interval: u64,
     /// The work lane's share of transaction fees, in basis points.
@@ -96,7 +148,11 @@ impl LdfParams {
             max_lock_ranks: 3,
             lock_rank_timeout_ms: 1_000,
             provisional_min_round: 2,
-            leak_start_checkpoints: 64,
+            leak_start_checkpoints: 240,
+            leak_span_checkpoints: 240,
+            return_checkpoints: 16,
+            fallback_gap_slots: 20,
+            leak_requires_witness: true,
             deep_lock_interval: DEEP_LOCK_INTERVAL_SECS / 3,
             work_fee_share_bps: 2_500,
             work_share_of_consensus_bps: 2_500,
@@ -116,6 +172,8 @@ impl LdfParams {
             checkpoint_blocks: 10,
             deep_lock_interval: DEEP_LOCK_INTERVAL_SECS / 6,
             overlap_cap_bps: 1_000,
+            leak_start_checkpoints: 720,
+            leak_span_checkpoints: 720,
             ..Self::testnet()
         }
     }
@@ -215,9 +273,39 @@ impl LdfParams {
             crate::core::constitution::guard::check_bounds(name, u64::from(bps), 0, 10_000)
                 .map_err(|violation| violation.to_string())?;
         }
-        if self.echo_stale_checkpoints == 0 || self.leak_start_checkpoints == 0 {
-            return Err("the stale and leak bounds are positive".into());
+        if self.echo_stale_checkpoints == 0 {
+            return Err("the stale bound is positive".into());
         }
+        for (name, value, least) in [
+            (
+                "leak_start_checkpoints",
+                self.leak_start_checkpoints,
+                MIN_LEAK_START_CHECKPOINTS,
+            ),
+            (
+                "leak_span_checkpoints",
+                self.leak_span_checkpoints,
+                MIN_LEAK_SPAN_CHECKPOINTS,
+            ),
+            (
+                "return_checkpoints",
+                self.return_checkpoints,
+                MIN_RETURN_CHECKPOINTS,
+            ),
+            (
+                "fallback_gap_slots",
+                self.fallback_gap_slots,
+                MIN_FALLBACK_GAP_SLOTS,
+            ),
+        ] {
+            crate::core::constitution::guard::check_bounds(name, value, least, u64::MAX)
+                .map_err(|violation| violation.to_string())?;
+        }
+        crate::core::constitution::guard::check_leak_witnessed(
+            is_dev_chain(chain_id),
+            self.leak_requires_witness,
+        )
+        .map_err(|violation| violation.to_string())?;
         if self.finality_policy_id != profile.finality_policy_id {
             return Err("the finality policy id is the one the headers carry".into());
         }
@@ -246,6 +334,7 @@ impl LdfParams {
             checkpoint_blocks: crate::core::chain_config::finality_checkpoint_interval_for_chain_id(
                 chain_id,
             ),
+            leak_requires_witness: !is_dev_chain(chain_id),
             ..base
         }
     }
@@ -457,6 +546,92 @@ mod tests {
             assert!(LdfParams::declare(chain, set).is_err());
         }
         assert_eq!(LdfParams::for_chain(chain), profile);
+    }
+
+    #[test]
+    fn params_within_coded_bounds() {
+        use crate::core::chain_config::Network;
+        for network in [Network::Mainnet, Network::Testnet, Network::Devnet] {
+            let chain = network.chain_id().value();
+            let profile = LdfParams::profile(chain);
+            assert_eq!(profile.validate(chain), Ok(()), "{network}");
+            assert!(profile.leak_start_checkpoints >= MIN_LEAK_START_CHECKPOINTS);
+            assert!(profile.leak_span_checkpoints >= MIN_LEAK_SPAN_CHECKPOINTS);
+            assert!(profile.return_checkpoints >= MIN_RETURN_CHECKPOINTS);
+            assert!(profile.fallback_gap_slots >= MIN_FALLBACK_GAP_SLOTS);
+        }
+        // The directive's table: testnet 240/240/16/20, mainnet 720/720/16/20.
+        let testnet = LdfParams::profile(Network::Testnet.chain_id().value());
+        let mainnet = LdfParams::profile(Network::Mainnet.chain_id().value());
+        assert_eq!(
+            (
+                testnet.leak_start_checkpoints,
+                testnet.leak_span_checkpoints,
+                testnet.return_checkpoints,
+                testnet.fallback_gap_slots
+            ),
+            (240, 240, 16, 20)
+        );
+        assert_eq!(
+            (
+                mainnet.leak_start_checkpoints,
+                mainnet.leak_span_checkpoints,
+                mainnet.return_checkpoints,
+                mainnet.fallback_gap_slots
+            ),
+            (720, 720, 16, 20)
+        );
+        // One below each bound is refused, on every chain.
+        let chain = 7_770_003;
+        let profile = LdfParams::profile(chain);
+        for set in [
+            LdfParams {
+                leak_start_checkpoints: MIN_LEAK_START_CHECKPOINTS - 1,
+                ..profile
+            },
+            LdfParams {
+                leak_span_checkpoints: MIN_LEAK_SPAN_CHECKPOINTS - 1,
+                ..profile
+            },
+            LdfParams {
+                return_checkpoints: MIN_RETURN_CHECKPOINTS - 1,
+                ..profile
+            },
+            LdfParams {
+                fallback_gap_slots: MIN_FALLBACK_GAP_SLOTS - 1,
+                ..profile
+            },
+        ] {
+            assert!(set.validate(chain).is_err(), "{set:?}");
+            assert!(LdfParams::declare(chain, set).is_err());
+        }
+    }
+
+    #[test]
+    fn unwitnessed_leak_only_on_devnet() {
+        use crate::core::chain_config::Network;
+        for network in [Network::Mainnet, Network::Testnet] {
+            let chain = network.chain_id().value();
+            let profile = LdfParams::profile(chain);
+            assert!(profile.leak_requires_witness, "{network}");
+            let unwitnessed = LdfParams {
+                leak_requires_witness: false,
+                ..profile
+            };
+            let refusal = unwitnessed.validate(chain).unwrap_err();
+            assert!(refusal.contains("LeakNeedsWitness"), "{refusal}");
+        }
+        let devnet = Network::Devnet.chain_id().value();
+        let profile = LdfParams::profile(devnet);
+        assert!(!profile.leak_requires_witness);
+        assert_eq!(profile.validate(devnet), Ok(()));
+        // A genesis file written before the field existed reads `true`.
+        let mut json = serde_json::to_value(LdfParams::testnet()).unwrap();
+        json.as_object_mut()
+            .unwrap()
+            .remove("leak_requires_witness");
+        let read: LdfParams = serde_json::from_value(json).unwrap();
+        assert!(read.leak_requires_witness);
     }
 
     #[test]
