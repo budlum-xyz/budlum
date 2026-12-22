@@ -44,10 +44,13 @@ Words that are never used: "unbreakable", "quantum-proof", "100% quantum safe", 
 
 | Layer | Primitive | Assumption family | Floor |
 |---|---|---|---|
-| User signature | Account policy: Ed25519, ML-DSA-87 and a device BUDL key (SHAKE-256), all three; SLH-DSA-SHAKE-256s root key for policy changes | a classical group, module lattices and a hash family; hash-based for the root | Category 5 |
+| User signature | Account policy V5: Ed25519, ML-DSA-87 and a device BUDL-2 key (SHAKE-256, W=256 rows D3 and D5), every live leg required; a session signs with Ed25519 and the device key only, under a budget, an expiry and allowed classes; SLH-DSA-SHAKE-256s root key for policy changes | a classical group, module lattices and a hash family; hash-based for the root | Category 5 (sessions: the device row's category) |
 | Validator signature | Lane A BUDL (SHAKE-256) and BLS12-381 finality peer; Ed25519 block identity | hash family; classical pairing for the peer only | Category 5 |
 | `PoA` authority signature | Ed25519 and ML-DSA-87, both required | a classical group and module lattices | Category 5 |
-| LDF finality | BUDL L5 (SHAKE-256) lane A, LMS (SHA-256) lane B, both lanes at two thirds | two independent hash families, no lattice | Category 5 |
+| LDF finality | Lane A `BUDL2_L5_W8` (SHAKE-256) with an LMS standby key, lane B `LMS_SHA256_W8` (SHA-256) with a BUDL-2 standby key, both lanes at two thirds and at least eight live members each; a disabled family moves its lane to the standby keys | two independent hash families, no lattice | Category 5 |
+| One-lane mode | The surviving lane's two-thirds half certificate, anchored in the heir's ledger (an ownerless, non-upgradeable contract on the heir chain); the heir orders, it never signs | the surviving lane's hash family and the heir chain's ordering | the surviving lane's floor; bridge exits and governance wait for the return |
+| Stamp | A STARK proof of the ML-DSA-87 legs of a block only; lane, device, Ed25519 and root signatures never enter a proof; `AggMode` opens off and stays off without a recorded activation gate | hash assumption, no pairing | at least 128 bit provable |
+| Canaries | A BUDL-2 key, an LMS key and an always-failing BudISA program published in genesis, with a bounty; a valid break disables the rows it covers | none: they detect a broken assumption | n/a |
 | Transport | TLS 1.3 with X25519MLKEM768 | module lattices and a classical group | Category 3 hybrid |
 | Data sharing | HPKE, KEM 0x647a, HKDF-SHA256, ChaCha20-Poly1305 | module lattices and a classical group; symmetric 256 bit | Category 3 hybrid |
 | Hashes | SHA-256, SHA3-256, Keccak-256 outside the VM | hash assumption | 256 bit output |

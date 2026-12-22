@@ -333,6 +333,31 @@ name = "agg_phase5_pcs"
 path = "benches/agg_phase5_pcs.rs"
 harness = false
 
+# Signature and finality directive measurements (section 13): one lane B
+# signature and a lane B half, lane key generation per tree, the signature
+# check of a block full of session witnesses, and the trace of one lattice
+# leg. Plain `main`s; their numbers belong to the host that ran them and are
+# written to `docs/pq/MEASUREMENTS.md` with the host's name.
+[[bench]]
+name = "lms_verify"
+path = "benches/pq/lms_verify.rs"
+harness = false
+
+[[bench]]
+name = "lane_keygen"
+path = "benches/pq/lane_keygen.rs"
+harness = false
+
+[[bench]]
+name = "block_verify_full_session"
+path = "benches/pq/block_verify_full_session.rs"
+harness = false
+
+[[bench]]
+name = "mldsa_leg_trace"
+path = "benches/pq/mldsa_leg_trace.rs"
+harness = false
+
 # Domain throughput/latency benchmarks (criterion.rs)
 [[bench]]
 name = "domain_throughput"
