@@ -16,6 +16,13 @@ pub enum VmError {
     InvalidOpcode(String),
     InvalidPc,
     InvalidMemoryAccess,
+    /// A memory word access whose address is not a multiple of eight.
+    ///
+    /// The memory argument of the AIR treats every address as an independent
+    /// cell. Overlapping words would let the VM and the proof disagree about
+    /// what a load returns, so the VM refuses any access that is not word
+    /// aligned and the AIR forces the low three address bits to zero.
+    MisalignedAccess,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -571,6 +578,10 @@ impl Vm {
                     } else {
                         inst.imm as u64
                     }
+                } else if Self::is_misaligned(src1_val, inst.imm) {
+                    self.halted = true;
+                    self.error = Some(VmError::MisalignedAccess);
+                    return Err(VmError::MisalignedAccess);
                 } else if let Some(addr) =
                     Self::memory_word_addr(src1_val, inst.imm, self.memory.len())
                 {
@@ -605,6 +616,11 @@ impl Vm {
                 (result, cur_pc + 1)
             }
             Opcode::Store => {
+                if Self::is_misaligned(src1_val, inst.imm) {
+                    self.halted = true;
+                    self.error = Some(VmError::MisalignedAccess);
+                    return Err(VmError::MisalignedAccess);
+                }
                 if let Some(addr) = Self::memory_word_addr(src1_val, inst.imm, self.memory.len()) {
                     let bytes = src2_val.to_le_bytes();
                     self.memory[addr..addr + 8].copy_from_slice(&bytes);
@@ -800,6 +816,11 @@ impl Vm {
                 // and every word of it is read by its own expansion row, which is
                 // what binds them to the memory argument. `rd` receives 1 when
                 // the walk from the leaf ends at the root.
+                if inst.imm & 7 != 0 {
+                    self.halted = true;
+                    self.error = Some(VmError::MisalignedAccess);
+                    return Err(VmError::MisalignedAccess);
+                }
                 let path_addr = inst.imm as usize;
                 // `checked_add`: `inst.imm` is program supplied, and an address
                 // within the window length of `usize::MAX` must be refused, not
@@ -1114,6 +1135,15 @@ impl Vm {
             trace_len: self.trace.len() as u64,
             state_writes_digest,
         }
+    }
+
+    /// True when `base + imm` is not a multiple of eight.
+    ///
+    /// Checked before the bounds, so an unaligned address is always reported
+    /// as [`VmError::MisalignedAccess`] whether or not it also falls outside
+    /// memory.
+    fn is_misaligned(base: u64, imm: i32) -> bool {
+        (i128::from(base) + i128::from(imm)) & 7 != 0
     }
 
     fn memory_word_addr(base: u64, imm: i32, memory_len: usize) -> Option<usize> {

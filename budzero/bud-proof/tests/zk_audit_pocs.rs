@@ -16,7 +16,7 @@ use bud_proof::plonky3_prover::{
 };
 use bud_proof::DefaultAdapter as Prover;
 use bud_vm::Vm;
-use p3_field::{Field, PrimeCharacteristicRing, PrimeField64, TwoAdicField};
+use p3_field::{Field, PrimeCharacteristicRing, TwoAdicField};
 use p3_goldilocks::Goldilocks;
 use p3_matrix::Matrix;
 use tiny_keccak::{Hasher, Keccak};
@@ -266,13 +266,14 @@ fn poc4_event_digest_is_not_a_commitment() {
     Prover::verify(&Prover::prove(&vmb.trace, &pib, &pb).unwrap(), &pib, &pb).unwrap();
 }
 
-/// POC-5. `trace_len` is a public input the AIR never counts.
+/// POC-5, inverted. `trace_len` is counted by the AIR.
 ///
-/// `COL_TRACE_LEN_CTR` is compared with the public value on the Halt row and is
-/// otherwise unconstrained, so a proof verifies for a step count that is not
-/// the real one (any value with the same padded height).
+/// `COL_TRACE_LEN_CTR` starts at one and grows by the next row's activity
+/// flag, so the Halt-row equality compares the public value with the real
+/// number of active rows. A five-step run claimed as three steps is refused,
+/// with the forged counter cell written exactly as the original attack did.
 #[test]
-fn poc5_trace_len_public_input_is_not_counted() {
+fn trace_len_public_input_is_counted() {
     let program = vec![
         inst(Opcode::Load, 1, 0, 0, 5),
         inst(Opcode::Load, 2, 0, 0, 6),
@@ -280,9 +281,13 @@ fn poc5_trace_len_public_input_is_not_counted() {
         inst(Opcode::Add, 4, 3, 3, 0),
         inst(Opcode::Halt, 0, 0, 0, 0),
     ];
-    let (vm, mut pi) = run_seeded(&program, &[]);
-    assert_eq!(pi.trace_len, 5);
+    let (vm, honest_pi) = run_seeded(&program, &[]);
+    assert_eq!(honest_pi.trace_len, 5);
+    let honest = Prover::prove(&vm.trace, &honest_pi, &program).expect("honest prove");
+    Prover::verify(&honest, &honest_pi, &program).expect("the honest count verifies");
+
     // claim 3 steps: 3*3+1 = 10 -> 16 rows, the same height as 5 steps (16 rows)
+    let mut pi = honest_pi.clone();
     pi.trace_len = 3;
     let (mut matrix, _) = trace_matrix(&vm.trace, &program, &pi).expect("matrix");
     let width = matrix.width();
@@ -294,12 +299,15 @@ fn poc5_trace_len_public_input_is_not_counted() {
                 Goldilocks::from_u64(3);
         }
     }
-    let envelope =
-        bud_proof::plonky3_prover::prove_matrix_envelope(matrix, 5, &pi, &program).expect("prove");
-    // The verifier derives the AIR size from the claimed trace_len (3); the
-    // proof was made for 5 real steps.
-    Prover::verify(&envelope, &pi, &program).expect("a 5-step run verifies as a 3-step run");
-    let _ = Goldilocks::ORDER_U64;
+    let verdict = bud_proof::plonky3_prover::prove_matrix_envelope(matrix, 5, &pi, &program)
+        .map_err(|e| format!("{e:?}"))
+        .and_then(|envelope| {
+            Prover::verify(&envelope, &pi, &program).map_err(|e| format!("{e:?}"))
+        });
+    assert!(
+        verdict.is_err(),
+        "a 5-step run must not verify as a 3-step run"
+    );
 }
 
 fn writes_digest(writes: &[(u64, u64)]) -> [u8; 32] {
@@ -389,69 +397,67 @@ fn poc6_forged_failure_with_partial_writes_and_free_gas() {
         .expect("a run that never fails verifies as a fault with chosen gas");
 }
 
-/// POC-7. Memory is byte-addressed with 8-byte words and no alignment rule, but
-/// the memory argument treats every byte address as an independent cell. The
-/// VM and the AIR then disagree about what a load returns, and the AIR accepts
-/// the execution the VM did not perform.
+/// POC-7, inverted. The VM and the AIR agree on memory: both are word aligned.
+///
+/// The VM refuses a store that is not a multiple of eight, and the AIR forces
+/// the low three address bits of every memory row to zero. The forged trace
+/// below is the execution the old AIR accepted (an unaligned store next to a
+/// load of the neighbouring word that returns zero); it no longer verifies.
 #[test]
-fn poc7_unaligned_store_vm_and_air_disagree() {
-    // r1 = 2049 ; r2 = 0xAB ; mem[2049..2057] = r2 ; r3 = 2048 ; r4 = mem[2048] ; S[0] = r4 ; halt
-    let program = vec![
-        inst(Opcode::Load, 1, 0, 0, 2049),
-        inst(Opcode::Load, 2, 0, 0, 0xAB),
-        inst(Opcode::Store, 0, 1, 2, 0),
-        inst(Opcode::Load, 3, 0, 0, 2048),
-        inst(Opcode::Load, 4, 3, 0, 0),
-        inst(Opcode::SWrite, 0, 4, 0, 0),
-        inst(Opcode::Halt, 0, 0, 0, 0),
-    ];
+fn air_refuses_a_load_the_vm_did_not_perform() {
+    // r1 = addr ; r2 = 0xAB ; mem[addr] = r2 ; r3 = 2048 ; r4 = mem[2048] ; S[0] = r4 ; halt
+    let program_at = |addr: i32| {
+        vec![
+            inst(Opcode::Load, 1, 0, 0, addr),
+            inst(Opcode::Load, 2, 0, 0, 0xAB),
+            inst(Opcode::Store, 0, 1, 2, 0),
+            inst(Opcode::Load, 3, 0, 0, 2048),
+            inst(Opcode::Load, 4, 3, 0, 0),
+            inst(Opcode::SWrite, 0, 4, 0, 0),
+            inst(Opcode::Halt, 0, 0, 0, 0),
+        ]
+    };
+
+    // the VM refuses the unaligned store
+    let unaligned = program_at(2049);
     let mut vm = Vm::new(8192);
-    let r = vm.run_receipt(&program);
-    assert!(r.success);
-    let vm_loaded = vm.registers[4];
-    assert_eq!(vm_loaded, 0xAB << 8, "the VM reads the overlapping bytes");
+    let r = vm.run_receipt(&unaligned);
+    assert!(!r.success);
+    assert_eq!(r.error, Some(bud_vm::VmError::MisalignedAccess));
 
-    // honest proving of the VM's own execution does not verify
-    let (_, pi_vm) = {
-        let mut v = Vm::new(8192);
-        let rr = v.run_receipt(&program);
-        let pi = ExecutionPublicInputs {
-            chain_id: 45261,
-            program_hash: program_hash(&program),
-            initial_state_root: [0u8; 32],
-            final_state_root: rr.state_writes_digest,
-            sender: 0,
-            nonce: 0,
-            block_height: 0,
-            gas_limit: v.gas_limit,
-            gas_used: rr.gas_used,
-            exit_code: 0,
-            trace_len: rr.trace_len,
-            event_digest: [0u8; 32],
-            state_writes_digest: rr.state_writes_digest,
-        };
-        (v, pi)
-    };
-    let honest = Prover::prove(&vm.trace, &pi_vm, &program)
-        .ok()
-        .map(|e| Prover::verify(&e, &pi_vm, &program).is_ok());
-    assert_ne!(honest, Some(true), "the VM's own execution is not provable");
+    // the aligned twin runs and proves
+    let aligned = program_at(2056);
+    let (vm_ok, pi_ok) = run_seeded(&aligned, &[]);
+    assert_eq!(vm_ok.registers[4], 0, "mem[2048] was never written");
+    let honest = Prover::prove(&vm_ok.trace, &pi_ok, &aligned).expect("honest prove");
+    Prover::verify(&honest, &pi_ok, &aligned).expect("the aligned run verifies");
 
-    // the per-cell model: mem[2048] was never written, so the load returns 0
-    let mut trace = vm.trace.clone();
-    trace[4].dst_val = 0;
-    trace[4].memory_val = Some(0);
-    for s in trace.iter_mut().skip(4) {
-        s.registers[4] = 0;
+    // forge the per-cell execution of the unaligned program from the aligned trace
+    let mut trace = vm_ok.trace.clone();
+    trace[0].instruction.imm = 2049;
+    trace[0].dst_val = 2049;
+    trace[2].src1_val = 2049;
+    trace[2].memory_addr = Some(2049);
+    for s in trace.iter_mut() {
+        if s.registers[1] == 2056 {
+            s.registers[1] = 2049;
+        }
     }
-    trace[5].src1_val = 0;
-    let d = writes_digest(&[(0, 0)]);
     let pi = ExecutionPublicInputs {
-        final_state_root: d,
-        state_writes_digest: d,
-        ..pi_vm.clone()
+        program_hash: program_hash(&unaligned),
+        ..pi_ok.clone()
     };
-    let env = Prover::prove(&trace, &pi, &program).expect("prove");
-    Prover::verify(&env, &pi, &program).expect("the AIR proves a load the VM never performed");
-    assert_ne!(pi.state_writes_digest, pi_vm.state_writes_digest);
+    let verdict = trace_matrix(&trace, &unaligned, &pi)
+        .map_err(|e| format!("{e:?}"))
+        .and_then(|(matrix, trace_len)| {
+            bud_proof::plonky3_prover::prove_matrix_envelope(matrix, trace_len, &pi, &unaligned)
+                .map_err(|e| format!("{e:?}"))
+        })
+        .and_then(|envelope| {
+            Prover::verify(&envelope, &pi, &unaligned).map_err(|e| format!("{e:?}"))
+        });
+    assert!(
+        verdict.is_err(),
+        "the AIR must refuse a memory row between two words"
+    );
 }

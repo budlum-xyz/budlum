@@ -1845,6 +1845,20 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
                 .when(is_halt.clone())
                 .when(cpu_active.clone())
                 .assert_zero(cur[COL_TRACE_LEN_CTR].into() - expected_trace_len);
+
+            // The counter is a real count of active rows: one on the first
+            // row, and it grows by exactly the next row's activity flag. Without
+            // this the Halt-row equality above compared the public value with
+            // a free witness cell, and `trace_len` was whatever the prover
+            // wrote there.
+            builder
+                .when_first_row()
+                .assert_one(cur[COL_TRACE_LEN_CTR].into());
+            builder.when_transition().assert_zero(
+                nxt[COL_TRACE_LEN_CTR].into()
+                    - cur[COL_TRACE_LEN_CTR].into()
+                    - nxt_cpu_active.clone(),
+            );
         }
 
         // (security audit) event_digest,
@@ -2375,6 +2389,22 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
         );
         builder
             .assert_zero((m_tid.clone() - AB::Expr::from(AB::F::from_u64(3))) * m_addr_hi.clone());
+        // Word alignment. Table 1 is byte-addressed memory holding 8-byte
+        // words, and the argument below treats every address as its own cell.
+        // The VM refuses any access that is not a multiple of eight
+        // (`VmError::MisalignedAccess`), so the cells never overlap; here the
+        // low three address bits of every table 1 row are forced to zero, which
+        // refuses a trace that reads or writes between two words. Tables 2
+        // (stack) and 3 (storage) are indexed by slot, not by byte.
+        for i in 0..3 {
+            let bit: AB::Expr = cur[COL_MEM_ADDR_BITS_BASE + i].into();
+            builder.assert_zero(
+                m_active.clone()
+                    * (m_tid.clone() - AB::Expr::from(AB::F::from_u64(2)))
+                    * (m_tid.clone() - AB::Expr::from(AB::F::from_u64(3)))
+                    * bit,
+            );
+        }
         {
             let hi_gap = AB::Expr::from(AB::F::from_u64(0xFFFF_FFFF)) - m_addr_hi.clone();
             let hi_inv: AB::Expr = cur[COL_MEM_HI_MAX_INV].into();
