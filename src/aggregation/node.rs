@@ -218,6 +218,15 @@ impl AggNode {
         self.transactions.contains_key(tx_hash)
     }
 
+    /// The transaction of `sender` with nonce `nonce` that waits here.
+    #[must_use]
+    pub fn pending_tx(&self, sender: &Address, nonce: u64) -> Option<&Transaction> {
+        self.by_sender
+            .get(sender)?
+            .get(&nonce)
+            .and_then(|hash| self.transactions.get(hash))
+    }
+
     /// What the pending transactions of `sender` add to its account, seen
     /// from the nonce `next` of the state: the nonce after the unbroken run
     /// of pending transactions that starts there, and what that run spends.

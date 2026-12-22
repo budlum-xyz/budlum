@@ -6544,13 +6544,51 @@ impl Blockchain {
         }
 
         let (expected_nonce, spendable_balance) = self.projected_sender_state(tx);
-        self.state.validate_transaction_with_context(
+        let next = self.state.get_nonce(&tx.from);
+        let opening = self
+            .mempool
+            .sender_transactions(&tx.from)
+            .into_iter()
+            .find(|pending| pending.nonce == next);
+        let projected = self.projected_policies(tx, opening.as_ref());
+        self.state.validate_transaction_with_policies(
             tx,
             expected_nonce,
             spendable_balance,
             crate::core::account::TxAuthority::Inline,
+            projected.as_ref().unwrap_or(&self.state.auth_policies),
         )?;
         crate::network::proto_conversions::check_wire_form(tx)
+    }
+
+    /// The account policies `tx` is checked against while the transaction
+    /// that opens its sender's policy still waits: the state's, with
+    /// `opening` (the sender's waiting transaction at the state's nonce)
+    /// applied to a copy. `None` when the sender has a policy, `tx` is
+    /// itself the first, or `opening` opens nothing that verifies; then the
+    /// state's policies stand and a transaction behind no opening is refused.
+    fn projected_policies(
+        &self,
+        tx: &Transaction,
+        opening: Option<&Transaction>,
+    ) -> Option<crate::account_abstraction::auth_policy::AuthPolicyRegistry> {
+        let opening = opening?;
+        if tx.nonce <= opening.nonce
+            || opening.signer_public_key.is_empty()
+            || self.state.auth_policies.policy(&tx.from).is_some()
+        {
+            return None;
+        }
+        let mut policies = self.state.auth_policies.clone();
+        opening
+            .authorize_policy(
+                &mut policies,
+                &self.state.scheme_registry,
+                self.state.current_block_height,
+                self.state.quantum_alarm_restricts(),
+            )
+            .ok()?;
+        Some(policies)
     }
 
     /// Whether the pool would take `tx` and the next block would execute it
@@ -7307,15 +7345,23 @@ impl Blockchain {
                 None => Err(ObjectRefusal::NoAggregator),
             };
         }
-        let (expected_nonce, reserved) = node.projected(&tx.from, self.state.get_nonce(&tx.from));
+        let next = self.state.get_nonce(&tx.from);
+        let (expected_nonce, reserved) = node.projected(&tx.from, next);
         let spendable = self
             .state
             .spendable_balance(&tx.from)
             .saturating_sub(reserved);
+        let projected = self.projected_policies(&tx, node.pending_tx(&tx.from, next));
         // Read-only, and ahead of the proof it names: the pool verifies the
         // object right below, and nothing is kept unless that passes.
         self.state
-            .validate_transaction_with_context(&tx, expected_nonce, spendable, authority)
+            .validate_transaction_with_policies(
+                &tx,
+                expected_nonce,
+                spendable,
+                authority,
+                projected.as_ref().unwrap_or(&self.state.auth_policies),
+            )
             .map_err(ObjectRefusal::Transaction)?;
         crate::settlement::domains::check_ingest_garden_domain_reservation(&tx)
             .map_err(ObjectRefusal::Transaction)?;

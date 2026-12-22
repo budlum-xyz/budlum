@@ -196,7 +196,7 @@ pub fn verify_segment_attestations(
     domain: DomainId,
     segments: &[Segment],
 ) -> Result<(), AggError> {
-    let lms_verifies = registry.scheme_verifies(SchemeId::LMS_SHA256);
+    let lms_verifies = registry.scheme_verifies(SchemeId::LMS_SHA256_W8);
     for (at, segment) in segments.iter().enumerate() {
         if !lms_verifies
             || agg_key::aggregator_address(&segment.attestation.public_key)

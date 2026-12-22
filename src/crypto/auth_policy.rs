@@ -592,31 +592,27 @@ pub fn message(
 
 /// A signing mode of `TxV10`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
 pub enum Mode {
     /// Every live leg.
-    Full,
+    Full = 1,
     /// Ed25519 and one device, under an open session.
-    Session,
+    Session = 2,
     /// A full signature whose lattice leg a block's stamp proves.
-    Stamped,
+    Stamped = 3,
     /// The root key signs the whole transaction (a root change of the
     /// sender's own policy). The policy door checks it.
-    Root,
+    Root = 4,
     /// The recovery secret opens the lock. The policy door checks it.
-    Recovery,
+    Recovery = 5,
 }
 
 impl Mode {
     /// The wire byte.
     #[must_use]
     pub const fn byte(self) -> u8 {
-        match self {
-            Self::Full => 1,
-            Self::Session => 2,
-            Self::Stamped => 3,
-            Self::Root => 4,
-            Self::Recovery => 5,
-        }
+        // The discriminant is the wire byte.
+        self as u8
     }
 
     /// The mode of a wire byte.
@@ -1776,6 +1772,28 @@ mod tests {
     fn full(s: &mut PolicySigner, address: &[u8; 32], payload: &[u8], leaf: u32) -> Vec<u8> {
         s.sign_full(CTX, CHAIN, address, payload, leaf, false, &[0; 32])
             .unwrap()
+    }
+
+    /// The mode bytes are the wire format: a cast and `byte` agree, and
+    /// every byte reads back as its mode. A ROOT witness once went out as
+    /// byte 3 (STAMPED) because the enum was cast before it had explicit
+    /// discriminants.
+    #[test]
+    fn mode_bytes_are_frozen() {
+        let modes = [
+            (Mode::Full, 1),
+            (Mode::Session, 2),
+            (Mode::Stamped, 3),
+            (Mode::Root, 4),
+            (Mode::Recovery, 5),
+        ];
+        for (mode, byte) in modes {
+            assert_eq!(mode.byte(), byte);
+            assert_eq!(mode as u8, byte);
+            assert_eq!(Mode::from_byte(byte), Some(mode));
+        }
+        assert_eq!(Mode::from_byte(0), None);
+        assert_eq!(Mode::from_byte(6), None);
     }
 
     #[test]

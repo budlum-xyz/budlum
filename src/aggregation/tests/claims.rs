@@ -201,7 +201,8 @@ fn a_truncated_or_unknown_claim_is_refused() {
         }
     }
     assert_eq!(Claim::decode(&[0x00; 100]), Err(ClaimError::UnknownKind(0)));
-    assert_eq!(Claim::decode(&[0x04; 100]), Err(ClaimError::UnknownKind(4)));
+    // Kind 4 is the lattice leg claim; the first unassigned kind is 5.
+    assert_eq!(Claim::decode(&[0x05; 100]), Err(ClaimError::UnknownKind(5)));
 }
 
 #[test]

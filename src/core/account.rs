@@ -2748,6 +2748,32 @@ impl AccountState {
         spendable_balance: u64,
         authority: TxAuthority,
     ) -> Result<(), String> {
+        self.validate_transaction_with_policies(
+            tx,
+            expected_nonce,
+            spendable_balance,
+            authority,
+            &self.auth_policies,
+        )
+    }
+
+    /// [`Self::validate_transaction_with_context`] with the account
+    /// policies a pool projects: the state's, with the opening of the
+    /// sender's first transaction applied while that transaction waits. A
+    /// new account queues its second transaction behind the one that opens
+    /// its policy, as any sender queues behind its lower nonces.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::validate_transaction_with_context`].
+    pub fn validate_transaction_with_policies(
+        &self,
+        tx: &Transaction,
+        expected_nonce: u64,
+        spendable_balance: u64,
+        authority: TxAuthority,
+        policies: &crate::account_abstraction::auth_policy::AuthPolicyRegistry,
+    ) -> Result<(), String> {
         if tx.from == Address::zero() {
             if tx.verify_in(&self.scheme_registry) {
                 return Ok(());
@@ -2846,7 +2872,7 @@ impl AccountState {
                 // in state: every live leg, the device leaves, the session.
                 if tx.signature_version == crate::core::transaction::SIGNATURE_VERSION_V10 {
                     tx.check_policy(
-                        &self.auth_policies,
+                        policies,
                         &self.scheme_registry,
                         self.current_block_height,
                         self.quantum_alarm_restricts(),

@@ -364,3 +364,46 @@ fn a_restored_wallet_lists_a_new_device_with_the_root_key_alone() {
         .contains("not listed"));
     admit_and_apply(&mut state, &transfer(&mut restored, to, 3, 1, false)).unwrap();
 }
+
+/// A new account queues its second transaction behind the one that opens
+/// its policy: the pool checks it against the policy that opening makes. A
+/// transaction with no opening ahead of it is still refused, and both run
+/// in one block.
+#[test]
+fn a_new_account_queues_behind_its_opening_in_the_pool() {
+    use crate::chain::blockchain::Blockchain;
+    use crate::consensus::pow::PoWEngine;
+    use std::sync::Arc;
+
+    let root = RootSecret::derive(&[0x5C; 32], "").expect("root");
+    let mut account = device(&root, 0);
+    let from = Address::from(account.address);
+    let mut chain = Blockchain::new(Arc::new(PoWEngine::new(1)), None, DEFAULT_CHAIN_ID, None);
+    chain
+        .fund_development_account(&from)
+        .expect("devnet faucet");
+    let to = Address::from([0x77; 32]);
+
+    let first = transfer(&mut account, to, 0, 0, true);
+    let second = transfer(&mut account, to, 1, 1, false);
+    // Nothing waits ahead of it yet: the second transaction alone is refused.
+    assert!(chain.add_transaction(second.clone()).is_err());
+
+    chain
+        .add_transaction(first)
+        .expect("the opening enters the pool");
+    chain
+        .add_transaction(second)
+        .expect("the second waits behind the opening");
+    // A forged follower is still checked against the opened policy.
+    let mut forged = transfer(&mut account, to, 2, 2, false);
+    forged.amount += 1;
+    assert!(chain.add_transaction(forged).is_err());
+
+    let block = chain
+        .produce_block(Address::from([0x09; 32]))
+        .expect("block");
+    assert_eq!(block.transactions.len(), 2);
+    assert_eq!(chain.state.get_nonce(&from), 2);
+    assert!(chain.state.auth_policies.policy(&from).is_some());
+}

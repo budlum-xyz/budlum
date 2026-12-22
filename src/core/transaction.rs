@@ -1528,7 +1528,7 @@ impl Transaction {
         let signature =
             crate::crypto::auth_policy::sign_root(root_seed, &digest).map_err(|e| e.to_string())?;
         let mut witness = Vec::with_capacity(1 + signature.len());
-        witness.push(crate::crypto::auth_policy::Mode::Root as u8);
+        witness.push(crate::crypto::auth_policy::Mode::Root.byte());
         witness.extend_from_slice(&signature);
         self.signature = Some(witness);
         self.hash = self.calculate_hash();

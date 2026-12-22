@@ -1811,10 +1811,12 @@ mod tests {
         // re-derived when the XOF started absorbing that length: without it
         // `label` and the bytes after it were not injective, and two puzzle
         // families could be made to share a key.
-        // Re-derived again when the code-6 puzzle was retired from the set.
+        // Re-derived again when the code-6 puzzle was retired from the set,
+        // and when the BUDL-2, LMS and proof canaries (codes 12 to 14)
+        // joined it.
         assert_eq!(
             hex::encode(genesis_digest()),
-            "ab1f35ddb1d414c3fd70be1e5c45b3340ccd1d15c9c8070bdee064ca3a8c1a73"
+            "895a637d4c08819d2116d12c2684cc39fe200e72847931a63002f33ab1395337"
         );
     }
 }

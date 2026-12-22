@@ -322,7 +322,7 @@ fn verify_backing_response_signature(
     response_signature: &[u8],
 ) -> Result<(), String> {
     let refused = || "aggregator fraud: invalid aggregator backing-response signature".to_string();
-    if !registry.scheme_verifies(SchemeId::LMS_SHA256) {
+    if !registry.scheme_verifies(SchemeId::LMS_SHA256_W8) {
         return Err(refused());
     }
     let msg = backing_response_message(chain_id, domain, segment, backing_envelopes);

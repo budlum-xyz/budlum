@@ -1908,6 +1908,24 @@ mod tests {
         assert_eq!(first.keys().ml_dsa_87, restored.keys().ml_dsa_87);
         // The restored device joins through the root and the lost one leaves.
         let first_key = first.device();
+        // Policy changes are signed by the account's own root: the one the
+        // mnemonic derives, not the module's fixed test root.
+        let root_seed = root.seed_slh_dsa_256s(0, 0);
+        let root_public =
+            crate::crypto::pq::slh_dsa_public_key(SchemeId::SLH_DSA_SHAKE_256S, &root_seed[..])
+                .unwrap();
+        let signed = |account: Address, change: PolicyChange, version: u64| {
+            let mut tx = AuthPolicyTx {
+                account,
+                opening: None,
+                change,
+                root_key: root_public.clone(),
+                root_signature: Vec::new(),
+            };
+            tx.root_signature =
+                policy_keys::sign_root(&root_seed[..], &tx.change_digest(DEVNET, version)).unwrap();
+            tx
+        };
         let mut reg = AuthPolicyRegistry::default();
         let mut opener = first;
         let from = Address::from(opener.address());

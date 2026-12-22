@@ -17,7 +17,7 @@
 //! counter stops the signature. A node keeps the counter on disk and resumes
 //! the key from it, so a restart never signs a leaf twice.
 
-use budlum_budl::lms::{self, LmsHeight, LmsPublicKey, LmsSigner, PUBLIC_KEY_LEN};
+use budlum_budl::lms::{self, LmotsType, LmsHeight, LmsPublicKey, LmsSigner, PUBLIC_KEY_LEN};
 use zeroize::Zeroizing;
 
 use super::hash::h;
@@ -31,8 +31,20 @@ const TAG_AGGREGATOR_LMS_ID: &[u8] = b"BDLM_AGGREGATOR_LMS_ID_V1";
 /// The encoded length of an aggregator public key.
 pub const AGGREGATOR_PUBLIC_KEY_LEN: usize = PUBLIC_KEY_LEN;
 
+/// The one-time type of an aggregator key: the production LMS row
+/// (`LMS_SHA256_W8`). The W4 row stays reserved, so a W4 key opens no
+/// aggregator.
+pub const AGGREGATOR_OTS: LmotsType = LmotsType::W8;
+
 /// The shortest aggregator signature: the test height.
-pub const MIN_AGGREGATOR_SIGNATURE_LEN: usize = LmsHeight::H5.signature_len();
+pub const MIN_AGGREGATOR_SIGNATURE_LEN: usize = LmsHeight::H5.signature_len_with(AGGREGATOR_OTS);
+
+/// The public key, if `public_key` is an LMS key of the aggregator row.
+fn aggregator_public(public_key: &[u8]) -> Option<LmsPublicKey> {
+    LmsPublicKey::from_bytes(public_key)
+        .ok()
+        .filter(|pk| pk.ots == AGGREGATOR_OTS)
+}
 
 /// The height of an aggregator key on a network that is not a test build.
 pub const NETWORK_HEIGHT: LmsHeight = LmsHeight::H20;
@@ -65,30 +77,31 @@ impl std::fmt::Display for AggregatorKeyError {
 impl std::error::Error for AggregatorKeyError {}
 
 /// The address of the aggregator holding `public_key`, `None` for bytes that
-/// are not an LMS public key.
+/// are not an LMS public key of the aggregator row.
 #[must_use]
 pub fn aggregator_address(public_key: &[u8]) -> Option<Address> {
-    LmsPublicKey::from_bytes(public_key).ok()?;
+    aggregator_public(public_key)?;
     Some(Address::from(h(&[TAG_AGGREGATOR_ADDRESS, public_key])))
 }
 
 /// The encoded signature length of an aggregator public key, `None` for
-/// bytes that are not an LMS public key.
+/// bytes that are not an LMS public key of the aggregator row.
 #[must_use]
 pub fn signature_len(public_key: &[u8]) -> Option<usize> {
-    LmsPublicKey::from_bytes(public_key)
-        .ok()
-        .map(|pk| pk.height.signature_len())
+    aggregator_public(public_key).map(|pk| pk.signature_len())
 }
 
 /// Verify an aggregator signature over `message`.
 ///
 /// # Errors
 ///
-/// [`lms::LmsError`] for a malformed key or signature, or one that does not
-/// verify.
+/// [`lms::LmsError`] for a malformed key or signature, a key outside the
+/// aggregator row, or one that does not verify.
 pub fn verify(public_key: &[u8], message: &[u8], signature: &[u8]) -> Result<u32, lms::LmsError> {
     let pk = LmsPublicKey::from_bytes(public_key)?;
+    if pk.ots != AGGREGATOR_OTS {
+        return Err(lms::LmsError::BadEncoding);
+    }
     lms::verify(&pk, message, signature)
 }
 
@@ -122,7 +135,8 @@ impl AggregatorKey {
     /// The key `seed` derives at `height`, resumed at `next_leaf`.
     #[must_use]
     pub fn resume(seed: &Zeroizing<[u8; 32]>, height: LmsHeight, next_leaf: u32) -> Self {
-        let signer = LmsSigner::resume(height, **seed, identifier(seed), next_leaf);
+        let signer =
+            LmsSigner::resume_with(AGGREGATOR_OTS, height, **seed, identifier(seed), next_leaf);
         let address = Address::from(h(&[TAG_AGGREGATOR_ADDRESS, &signer.public().to_bytes()]));
         Self {
             signer,
