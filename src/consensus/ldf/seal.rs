@@ -133,6 +133,18 @@ pub fn seals_prove_double_sign(evidence: &SlashingEvidence, ldf: &LdfState) -> b
     let Some(producer) = evidence.header1.producer else {
         return false;
     };
+    // Guardrail 10: one seal per member and slot. Two sealed hashes at one
+    // height break it; the same hash twice is not evidence.
+    let messages = if evidence.header1.hash == evidence.header2.hash {
+        1
+    } else {
+        2
+    };
+    if evidence.header1.index != evidence.header2.index
+        || crate::core::constitution::guard::check_one_seal_per_lane_per_slot(messages).is_ok()
+    {
+        return false;
+    }
     let keys = producer_keys(ldf, &producer.0);
     !keys.is_empty() && sealed_by(&evidence.header1, &keys) && sealed_by(&evidence.header2, &keys)
 }

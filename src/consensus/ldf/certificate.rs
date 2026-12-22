@@ -144,10 +144,8 @@ pub enum CertificateError {
 /// weight above zero.
 fn check_floor(lane: Lane, counted: &LaneSet, need: usize) -> Result<(), CertificateError> {
     let live = counted.members.values().filter(|m| m.weight > 0).count();
-    if live < need {
-        return Err(CertificateError::TooFewLive { lane, live, need });
-    }
-    Ok(())
+    crate::core::constitution::guard::check_lane_counted(live, need)
+        .map_err(|_| CertificateError::TooFewLive { lane, live, need })
 }
 
 /// A certificate that verified, with the LMS leaves its lane B signers used.
@@ -371,29 +369,6 @@ impl LdfCertificate {
         Ok(())
     }
 
-    /// [`Self::verify_leaked_live`] with no lane scheme disabled.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::verify_live`].
-    pub fn verify_leaked(
-        &self,
-        lane_a: &LaneSet,
-        committee: &LaneSet,
-        policy_id: u32,
-        missed: u64,
-        params: &super::params::LdfParams,
-    ) -> Result<VerifiedCertificate, CertificateError> {
-        self.verify_leaked_live(
-            lane_a,
-            committee,
-            policy_id,
-            missed,
-            params,
-            &BTreeSet::new(),
-        )
-    }
-
     /// Verify the certificate with the leak in force. After `missed`
     /// checkpoints without a certificate, beyond the leak start, the weight
     /// of each lane's live members that did not sign this certificate melts
@@ -405,7 +380,7 @@ impl LdfCertificate {
     /// # Errors
     ///
     /// As [`Self::verify_live`].
-    pub fn verify_leaked_live(
+    pub fn verify_leaked(
         &self,
         lane_a: &LaneSet,
         committee: &LaneSet,
@@ -669,15 +644,26 @@ pub(crate) mod tests {
             Err(CertificateError::NoQuorum { .. })
         ));
         assert!(c
-            .verify_leaked(&l.a, &l.b, P, p.leak_start_checkpoints, &p)
+            .verify_leaked(
+                &l.a,
+                &l.b,
+                P,
+                p.leak_start_checkpoints,
+                &p,
+                &BTreeSet::new()
+            )
             .is_err());
         let melted = p.leak_start_checkpoints + crate::consensus::ldf::leak::LEAK_SPAN_CHECKPOINTS;
-        let v = c.verify_leaked(&l.a, &l.b, P, melted, &p).unwrap();
+        let v = c
+            .verify_leaked(&l.a, &l.b, P, melted, &p, &BTreeSet::new())
+            .unwrap();
         assert_eq!(v.digest, c.digest());
         // A forged signature still fails under the leak.
         let mut forged = c.clone();
         forged.lane_b[0].signature[12] ^= 1;
-        assert!(forged.verify_leaked(&l.a, &l.b, P, melted, &p).is_err());
+        assert!(forged
+            .verify_leaked(&l.a, &l.b, P, melted, &p, &BTreeSet::new())
+            .is_err());
     }
 
     /// From the checkpoint BUDL-2 is disabled at, lane A signs with its
@@ -811,7 +797,7 @@ pub(crate) mod tests {
         let s = testnet_subject(&l, 5);
         let cert = certify(&mut l, s, 1, 1);
         assert_eq!(
-            cert.verify_leaked(&l.a, &l.b, policy, missed, &params),
+            cert.verify_leaked(&l.a, &l.b, policy, missed, &params, &BTreeSet::new()),
             Err(CertificateError::TooFewLive {
                 lane: Lane::A,
                 live: 1,
@@ -823,14 +809,14 @@ pub(crate) mod tests {
         let mut dev = lanes(8);
         let s = subject(&dev, 5, 1);
         assert!(certify(&mut dev, s, 1, 1)
-            .verify_leaked(&dev.a, &dev.b, policy, missed, &params)
+            .verify_leaked(&dev.a, &dev.b, policy, missed, &params, &BTreeSet::new())
             .is_ok());
         // Eight signers of a melted lane are counted.
         let mut l = lanes(8);
         let s = testnet_subject(&l, 5);
         let cert = certify(&mut l, s, 8, 8);
         assert!(cert
-            .verify_leaked(&l.a, &l.b, policy, missed, &params)
+            .verify_leaked(&l.a, &l.b, policy, missed, &params, &BTreeSet::new())
             .is_ok());
     }
 

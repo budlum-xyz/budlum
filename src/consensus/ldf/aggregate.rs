@@ -147,8 +147,19 @@ impl LdfRound {
         // each lane reached its quorum on its own.
         let lane_a_quorum = !lane_a.is_empty() && reached(lane_a, &self.lane_a);
         let lane_b_quorum = !committee.is_empty() && reached(committee, &self.lane_b);
-        if crate::core::constitution::guard::check_finality_lanes(lane_a_quorum, lane_b_quorum)
-            .is_err()
+        let leg = |quorum: bool| {
+            if quorum {
+                crate::core::constitution::guard::Leg::Healthy
+            } else {
+                crate::core::constitution::guard::Leg::Silent
+            }
+        };
+        if crate::core::constitution::guard::check_two_healthy_legs(
+            leg(lane_a_quorum),
+            leg(lane_b_quorum),
+            false,
+        )
+        .is_err()
         {
             return None;
         }

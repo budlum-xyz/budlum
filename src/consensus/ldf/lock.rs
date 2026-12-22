@@ -600,8 +600,17 @@ impl LockEquivocation {
             || a.height != b.height
             || a.round != b.round
             || a.chain_id != b.chain_id
-            || a.proposal_commit == b.proposal_commit
         {
+            return Err(LockError::WrongLeader);
+        }
+        // Guardrail 10: one lock per rank and height. Two commitments break
+        // it; one is not evidence.
+        let messages = if a.proposal_commit == b.proposal_commit {
+            1
+        } else {
+            2
+        };
+        if crate::core::constitution::guard::check_one_seal_per_lane_per_slot(messages).is_ok() {
             return Err(LockError::WrongLeader);
         }
         let key = &committee_set

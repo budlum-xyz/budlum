@@ -999,7 +999,7 @@ impl GenesisConfig {
         let refused = |lane: &str, e: LaneError| -> String {
             match e {
                 LaneError::TestKey(id) => format!(
-                    "{lane} member {} needs a production key at the {network} launch (lane A: BUDL row L5; lane B: LMS height 10, 15 or 20)",
+                    "{lane} member {} needs a production key at the {network} launch (lane A: BUDL row L5 W8; lane B: LMS W8 height 20)",
                     Address(id)
                 ),
                 LaneError::TooFew { have, need, .. } => format!(
@@ -1011,6 +1011,14 @@ impl GenesisConfig {
                 ),
                 other => format!("{lane} member refused: {other:?}"),
             }
+        };
+        // A public network seats only the rows its role takes: BUDL-2 L5 W8
+        // on lane A, LMS W8 on lane B, never a test row or one the registry
+        // keeps reserved.
+        use crate::crypto::mainnet_policy::{check_mainnet_scheme, MainnetKeyRole};
+        let registry = crate::crypto::scheme::SchemeStatusRegistry::genesis();
+        let check_scheme = |role: MainnetKeyRole, key: &LaneKey| {
+            check_mainnet_scheme(&registry, role, key.scheme_id())
         };
         let mut lane_a = LaneSet::new(Lane::A);
         let mut lane_a_keys = std::collections::BTreeSet::new();
@@ -1024,6 +1032,8 @@ impl GenesisConfig {
                     keys.validator
                 ));
             }
+            check_scheme(MainnetKeyRole::LaneAPrimary, &key)
+                .map_err(|v| format!("validator {} lane A key: {v}", keys.validator))?;
             if !lane_a_keys.insert(key.digest()) {
                 return Err(format!(
                     "validator {} or its lane A key appears twice",
@@ -1049,6 +1059,8 @@ impl GenesisConfig {
         let mut lane_b_keys = std::collections::BTreeSet::new();
         for member in &self.work_lane {
             let (key, _) = member.decode()?;
+            check_scheme(MainnetKeyRole::LaneBPrimary, &key)
+                .map_err(|v| format!("work member {} lane B key: {v}", member.address))?;
             if validators.contains(&member.address) {
                 return Err(refused("lane B", LaneError::NotDisjoint(member.address.0)));
             }

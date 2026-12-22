@@ -4540,7 +4540,7 @@ impl Blockchain {
         let Some(cert) = round.certificate_leaked(
             &ldf.lane_a,
             &ldf.committee,
-            ldf.checkpoints_without_quorum,
+            ldf.leak_missed(self.chain_id),
             &params,
         ) else {
             return Ok(None);
@@ -5679,9 +5679,16 @@ impl Blockchain {
             if *existing == lock {
                 return Ok(false);
             }
+            // Guardrail 10: one lock per rank and height.
+            let messages = if existing.proposal_commit == lock.proposal_commit {
+                1
+            } else {
+                2
+            };
             if existing.leader == lock.leader
                 && existing.round == lock.round
-                && existing.proposal_commit != lock.proposal_commit
+                && crate::core::constitution::guard::check_one_seal_per_lane_per_slot(messages)
+                    .is_err()
             {
                 let evidence = LockEquivocation {
                     first: existing.clone(),

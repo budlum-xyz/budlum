@@ -1028,6 +1028,20 @@ pub fn verify_v5(
     let layout = layout(registry, view, mode, req.opening_lattice.is_some())?;
     let sig_len = |tag: u32| view.device(tag).map(|d| d.key.row.signature_len());
     let decoded = PolicyWitness::decode(witness, &layout, &sig_len)?;
+    // Guardrail 14 (`guard::check_dead_leg` in the node's constitution;
+    // this file is also built into the wallet core, which has none): the
+    // layout leaves a dead leg no room, so it is neither required nor
+    // present. Checked again on what was decoded.
+    let live = view.live(registry);
+    for (alive, has_bytes) in [
+        (live.classical, decoded.classical.is_some()),
+        (live.lattice, decoded.lattice.is_some()),
+        (live.hash, !decoded.devices.is_empty()),
+    ] {
+        if !alive && has_bytes {
+            return Err(PolicyError::Malformed("a dead leg carries bytes"));
+        }
+    }
     let session_id = match (mode, req.session) {
         (Mode::Session, Some((id, tag))) => {
             if decoded.devices.first().map(|d| d.tag) != Some(tag) {

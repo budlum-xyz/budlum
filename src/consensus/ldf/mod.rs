@@ -560,14 +560,29 @@ impl LdfState {
         cert: &LdfCertificate,
         policy_id: u32,
     ) -> Result<certificate::VerifiedCertificate, CertificateError> {
-        cert.verify_leaked_live(
+        cert.verify_leaked(
             &self.lane_a,
             &self.committee,
             policy_id,
-            self.checkpoints_without_quorum,
+            self.leak_missed(cert.subject.chain_id),
             &params::LdfParams::for_chain(cert.subject.chain_id),
             &self.dead_lane_schemes,
         )
+    }
+
+    /// The missed checkpoints the leak may count on `chain_id`: the plain
+    /// count on a development chain, none on testnet and mainnet, where a
+    /// lane melts only by a witnessed leak (guardrail 12, INV-K3) and the
+    /// count comes from the heir's anchors.
+    #[must_use]
+    pub fn leak_missed(&self, chain_id: u64) -> u64 {
+        let devnet = !crate::core::chain_config::Network::from_chain_id(chain_id)
+            .is_some_and(|network| network.is_public_network());
+        if crate::core::constitution::guard::check_leak_witnessed(devnet, false).is_ok() {
+            self.checkpoints_without_quorum
+        } else {
+            0
+        }
     }
 
     /// This function is exposed for the tests in `src/tests/ldf_scenarios.rs`.
