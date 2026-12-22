@@ -144,6 +144,71 @@ mod integration_tests {
         assert_eq!(at_floor["accepted"], true, "{at_floor}");
     }
 
+    /// The precheck names the executor's own refusal: the pool takes a burn
+    /// of a transfer that does not exist, and no block ever would. A node
+    /// executes only so many between two blocks, and then says it did not.
+    #[test]
+    fn precheck_names_what_execution_refuses_and_runs_a_bounded_number() {
+        use crate::core::transaction::TransactionType;
+        use crate::cross_domain::bridge_tx::{BridgeTx, BurnRequest};
+        let mut chain = Blockchain::new(Arc::new(PoWEngine::new(0)), None, DEFAULT_CHAIN_ID, None);
+        let key = KeyPair::generate().unwrap();
+        let sender = Address::from(key.public_key_bytes());
+        chain.state.add_balance(&sender, 10_000_000);
+        let signed = |tx_type: TransactionType| {
+            let mut tx = Transaction::new_with_chain_id(
+                sender,
+                Address::zero(),
+                0,
+                1_000,
+                0,
+                vec![],
+                DEFAULT_CHAIN_ID,
+                tx_type,
+            );
+            tx.sign(&key);
+            tx
+        };
+        let burn = signed(TransactionType::Bridge(BridgeTx::BurnWithEvent(
+            BurnRequest {
+                message_id: [7; 32],
+                domain: 4,
+                domain_height: 9,
+                event_index: 0,
+                expiry_height: 100,
+                recipient_eth: [1; 20],
+            },
+        )));
+        let balance = chain.state.get_balance(&sender);
+        let refused = chain.tx_precheck(&burn);
+        assert_eq!(refused["accepted"], false, "{refused}");
+        assert_eq!(refused["executed"], true, "{refused}");
+        assert!(
+            refused["reasons"][0]
+                .as_str()
+                .unwrap()
+                .starts_with("refused: "),
+            "{refused}"
+        );
+        assert_eq!(
+            chain.state.get_balance(&sender),
+            balance,
+            "nothing is written"
+        );
+
+        for _ in 0..200 {
+            chain.tx_precheck(&burn);
+        }
+        let late = chain.tx_precheck(&burn);
+        assert_eq!(late["executed"], false, "{late}");
+        assert_eq!(
+            late["accepted"], true,
+            "the pool alone would take it: {late}"
+        );
+        chain.produce_block(Address::zero()).unwrap();
+        assert_eq!(chain.tx_precheck(&burn)["executed"], true);
+    }
+
     #[test]
     fn governance_proposal_fee_escalates_without_hidden_second_debit() {
         let mut state = AccountState::new();
