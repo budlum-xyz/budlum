@@ -27,6 +27,9 @@ fn make_operator_record(index: usize) -> OperatorRecord {
             .expect("consensus registration signs"),
         moniker: format!("rehearsal-full-{index:02}"),
         peer_key: None,
+        lane_standby_key: Some(crate::chain::genesis_ceremony::fixtures::lms_stand_in_for(
+            &keys.address().0,
+        )),
     }
 }
 
@@ -58,6 +61,7 @@ fn rehearsal_ceremony_assembles_eight_full_validators_deterministically() {
             echo_domains: crate::chain::genesis_ceremony::fixtures::echo_domains(
                 Network::Testnet.chain_id().value(),
             ),
+            heir_ledger_address: Some(crate::chain::genesis_ceremony::fixtures::HEIR_LEDGER.into()),
         },
     )
     .expect("8-validator rehearsal ceremony must assemble");
@@ -74,6 +78,7 @@ fn rehearsal_ceremony_assembles_eight_full_validators_deterministically() {
             echo_domains: crate::chain::genesis_ceremony::fixtures::echo_domains(
                 Network::Testnet.chain_id().value(),
             ),
+            heir_ledger_address: Some(crate::chain::genesis_ceremony::fixtures::HEIR_LEDGER.into()),
         },
     )
     .expect("reversed operator order must assemble identically");
@@ -97,6 +102,7 @@ fn rehearsal_ceremony_assembles_eight_full_validators_deterministically() {
             echo_domains: crate::chain::genesis_ceremony::fixtures::echo_domains(
                 Network::Testnet.chain_id().value(),
             ),
+            heir_ledger_address: Some(crate::chain::genesis_ceremony::fixtures::HEIR_LEDGER.into()),
         },
     )
     .is_err());
@@ -133,6 +139,7 @@ fn a_client_reads_from_the_genesis_file_the_trust_its_nodes_serve() {
             bns_primary_sellers: Vec::new(),
             work_members: crate::chain::genesis_ceremony::fixtures::work_members(),
             echo_domains: crate::chain::genesis_ceremony::fixtures::echo_domains(chain_id),
+            heir_ledger_address: Some(crate::chain::genesis_ceremony::fixtures::HEIR_LEDGER.into()),
         },
     )
     .expect("a testnet ceremony assembles");

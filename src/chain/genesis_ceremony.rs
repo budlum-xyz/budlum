@@ -40,6 +40,9 @@ pub struct OperatorRecord {
     /// repairs can reach the node that holds its shares.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_key: Option<[u8; 32]>,
+    /// The validator's LMS lane A standby key, hex.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane_standby_key: Option<String>,
 }
 
 /// One work-lane member's public contribution to the ceremony.
@@ -51,6 +54,9 @@ pub struct WorkMemberRecord {
     pub lane_key: String,
     /// The head of the member's HCLE chain, hex.
     pub hcle_commitment: String,
+    /// The member's BUDL-2 standby key, hex.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standby_key: Option<String>,
     /// A display name. Not part of the genesis.
     #[serde(default)]
     pub moniker: String,
@@ -64,6 +70,7 @@ impl WorkMemberRecord {
             address: self.address,
             lane_key: self.lane_key.clone(),
             hcle_commitment: self.hcle_commitment.clone(),
+            standby_key: self.standby_key.clone(),
         }
     }
 }
@@ -94,6 +101,10 @@ pub struct CeremonyInputs {
     /// The authorities of the `PoA` echo domain and the validators of the
     /// BFT echo domain, with their public keys.
     pub echo_domains: DomainQuorumRecord,
+    /// The address of the heir's anchor log contract, hex (20 bytes). A
+    /// testnet or mainnet genesis needs one; the template names the heir's
+    /// domain order and ledger chain.
+    pub heir_ledger_address: Option<String>,
 }
 
 /// A published testnet/mainnet ceremony needs eight full validators.
@@ -217,6 +228,7 @@ pub fn assemble(network: Network, inputs: CeremonyInputs) -> Result<GenesisConfi
             validator: record.validator,
             registration: record.registration,
             peer_key: record.peer_key,
+            lane_standby_key: record.lane_standby_key,
         })
         .collect();
     genesis.tokenomics_addresses = Some(inputs.tokenomics_addresses);
@@ -226,6 +238,17 @@ pub fn assemble(network: Network, inputs: CeremonyInputs) -> Result<GenesisConfi
     }
     if let Some(timestamp) = inputs.timestamp_ms {
         genesis.timestamp = timestamp;
+    }
+    // The Ed25519 cutoffs fall on the directive's dates counted from this
+    // chain's own start.
+    if genesis.protocol_cutoffs.is_some() {
+        genesis.protocol_cutoffs = Some(crate::consensus::ldf::heir::ProtocolCutoffs::latest(
+            genesis.timestamp,
+            genesis.ldf_params().slot_secs,
+        ));
+    }
+    if let (Some(heir), Some(address)) = (genesis.heir.as_mut(), inputs.heir_ledger_address) {
+        heir.ledger_address = address;
     }
     let mut work = inputs.work_members;
     work.sort_by_key(|record| record.address);
@@ -294,12 +317,73 @@ pub mod fixtures {
     use super::WorkMemberRecord;
     use crate::core::address::Address;
 
-    /// The eight work members every test ceremony seats (H10 keys: the
-    /// smallest a network genesis takes).
+    /// The heir's anchor log every test ceremony names.
+    pub const HEIR_LEDGER: &str = "0x00000000000000000000000000000000000b0d1e";
+
+    /// A production-shaped LMS W8 H20 key (lane B's row, lane A's standby)
+    /// whose root is a stand-in: nothing in a ceremony signs with it.
+    #[must_use]
+    pub fn lms_stand_in(seed: u8) -> String {
+        use budlum_budl::lms::{LmotsType, LmsHeight, LmsPublicKey};
+        hex::encode(
+            crate::consensus::ldf::sig::LaneKey::Lms {
+                public_key: LmsPublicKey {
+                    height: LmsHeight::H20,
+                    ots: LmotsType::W8,
+                    identifier: [seed; 16],
+                    root: [seed; 32],
+                }
+                .to_bytes()
+                .to_vec(),
+                era_start: 0,
+            }
+            .to_bytes(),
+        )
+    }
+
+    /// [`lms_stand_in`] bound to an account: a validator's lane A standby.
+    #[must_use]
+    pub fn lms_stand_in_for(account: &[u8; 32]) -> String {
+        use budlum_budl::lms::{LmotsType, LmsHeight, LmsPublicKey};
+        let mut identifier = [0u8; 16];
+        identifier.copy_from_slice(&account[..16]);
+        hex::encode(
+            crate::consensus::ldf::sig::LaneKey::Lms {
+                public_key: LmsPublicKey {
+                    height: LmsHeight::H20,
+                    ots: LmotsType::W8,
+                    identifier,
+                    root: *account,
+                }
+                .to_bytes()
+                .to_vec(),
+                era_start: 0,
+            }
+            .to_bytes(),
+        )
+    }
+
+    /// A production-shaped BUDL-2 L5 W8 key (lane A's row, lane B's
+    /// standby) whose root is a stand-in.
+    #[must_use]
+    pub fn budl_stand_in(seed: u8) -> String {
+        hex::encode(
+            crate::consensus::ldf::sig::LaneKey::Budl {
+                row: crate::consensus::ldf::sig::BudlRow::L5W8,
+                param: [seed; 16],
+                root: [seed; 32],
+                window: 1,
+                era_start: 0,
+            }
+            .to_bytes(),
+        )
+    }
+
+    /// The eight work members every test ceremony seats: production-shaped
+    /// LMS keys with BUDL-2 standbys (stand-ins, nothing here signs).
     pub fn work_members() -> Vec<WorkMemberRecord> {
         use crate::consensus::ldf::lanes::WorkHcleChain;
-        use crate::consensus::ldf::sig::LaneSigner;
-        use crate::consensus::ldf::work_key::{hcle_seed, lms_identifier};
+        use crate::consensus::ldf::work_key::hcle_seed;
         static MEMBERS: std::sync::OnceLock<Vec<WorkMemberRecord>> = std::sync::OnceLock::new();
         MEMBERS
             .get_or_init(|| {
@@ -307,16 +391,11 @@ pub mod fixtures {
                     .map(|i| {
                         let seed = [0xC0 + i; 32];
                         let address = Address::from([0xE0 + i; 32]);
-                        let key = LaneSigner::lms(
-                            budlum_budl::lms::LmsHeight::H10,
-                            seed,
-                            lms_identifier(&seed),
-                        )
-                        .key();
                         let head = WorkHcleChain::new(address.0, hcle_seed(&seed), 4).commitment();
                         WorkMemberRecord {
                             address,
-                            lane_key: hex::encode(key.to_bytes()),
+                            lane_key: lms_stand_in(0xC0 + i),
+                            standby_key: Some(budl_stand_in(0xD0 + i)),
                             hcle_commitment: hex::encode(head),
                             moniker: String::new(),
                         }
@@ -398,6 +477,7 @@ mod tests {
                 .expect("a full key set registers"),
             moniker: String::new(),
             peer_key: None,
+            lane_standby_key: Some(fixtures::lms_stand_in_for(&keys.address().0)),
         }
     }
 
@@ -420,6 +500,7 @@ mod tests {
             bns_primary_sellers: Vec::new(),
             work_members: fixtures::work_members(),
             echo_domains: fixtures::echo_domains(TESTNET),
+            heir_ledger_address: Some(fixtures::HEIR_LEDGER.into()),
         }
     }
 
@@ -583,6 +664,129 @@ mod tests {
     }
 
     #[test]
+    fn genesis_requires_heir_on_non_dev_networks() {
+        let genesis = assemble(Network::Testnet, inputs(operators(8))).expect("assembles");
+        let heir = genesis
+            .heir
+            .clone()
+            .expect("the testnet genesis names its heir");
+        assert_eq!(heir.heir_order, vec![1]);
+        assert_eq!(
+            heir.heir_chain_id,
+            crate::consensus::ldf::heir::ETHEREUM_SEPOLIA_CHAIN_ID
+        );
+        let cutoffs = genesis.protocol_cutoffs.expect("and its Ed25519 cutoffs");
+        assert_eq!(
+            cutoffs,
+            crate::consensus::ldf::heir::ProtocolCutoffs::latest(genesis.timestamp, 3)
+        );
+
+        // No heir, no ledger address, a domain the genesis does not seed, a
+        // missing cutoff: each is refused.
+        let mut no_heir = genesis.clone();
+        no_heir.heir = None;
+        let refusal = no_heir
+            .validate_consensus_ceremony(Network::Testnet)
+            .unwrap_err();
+        assert!(refusal.contains("names no heir"), "{refusal}");
+        let mut no_ledger = inputs(operators(8));
+        no_ledger.heir_ledger_address = None;
+        let refusal = assemble(Network::Testnet, no_ledger).unwrap_err();
+        assert!(refusal.contains("heir"), "{refusal}");
+        let mut unseeded = genesis.clone();
+        unseeded.bootstrap_domains.retain(|d| d.id != 1);
+        assert!(unseeded
+            .validate_consensus_ceremony(Network::Testnet)
+            .is_err());
+        let mut no_cutoffs = genesis.clone();
+        no_cutoffs.protocol_cutoffs = None;
+        let refusal = no_cutoffs
+            .validate_consensus_ceremony(Network::Testnet)
+            .unwrap_err();
+        assert!(refusal.contains("cutoff"), "{refusal}");
+        let mut late = genesis.clone();
+        late.protocol_cutoffs = Some(crate::consensus::ldf::heir::ProtocolCutoffs {
+            ed25519_deprecated_height: cutoffs.ed25519_deprecated_height + 1,
+            ..cutoffs
+        });
+        assert!(late.validate_consensus_ceremony(Network::Testnet).is_err());
+
+        // A development chain names none and runs its leak unwitnessed.
+        let devnet = crate::chain::genesis::devnet_genesis();
+        assert!(devnet.heir.is_none() && devnet.protocol_cutoffs.is_none());
+        assert!(
+            !crate::consensus::ldf::params::LdfParams::profile(devnet.chain_id)
+                .leak_requires_witness
+        );
+    }
+
+    #[test]
+    fn genesis_requires_standby_keys() {
+        let genesis = assemble(Network::Testnet, inputs(operators(8))).expect("assembles");
+        // Genesis seats every standby: lane A's in the LDF state, lane B's
+        // on the work members.
+        let state = genesis.build_state();
+        assert_eq!(state.settlement.ldf.lane_a_standby.len(), 8);
+        assert!(state
+            .settlement
+            .work_lane
+            .members
+            .values()
+            .all(|m| m.standby.is_some()));
+        assert!(state
+            .settlement
+            .ldf
+            .lane_a
+            .members
+            .values()
+            .all(|m| m.standby.is_some()));
+
+        let mut validator_without = genesis.clone();
+        validator_without.validator_consensus_keys[0].lane_standby_key = None;
+        let refusal = validator_without
+            .validate_consensus_ceremony(Network::Testnet)
+            .unwrap_err();
+        assert!(refusal.contains("standby"), "{refusal}");
+
+        let mut member_without = genesis.clone();
+        member_without.work_lane[0].standby_key = None;
+        let refusal = member_without
+            .validate_consensus_ceremony(Network::Testnet)
+            .unwrap_err();
+        assert!(refusal.contains("standby"), "{refusal}");
+
+        // A standby of the lane's own family is no standby.
+        let mut same_family = genesis.clone();
+        same_family.validator_consensus_keys[0].lane_standby_key =
+            Some(fixtures::budl_stand_in(0x99));
+        assert!(same_family
+            .validate_consensus_ceremony(Network::Testnet)
+            .is_err());
+        // A test-height standby is refused at the launch.
+        let mut test_height = genesis.clone();
+        test_height.work_lane[0].standby_key = Some(hex::encode(
+            crate::consensus::ldf::sig::LaneKey::Budl {
+                row: crate::consensus::ldf::sig::BudlRow::TestFast,
+                param: [0x98; 16],
+                root: [0x98; 32],
+                window: 1,
+                era_start: 0,
+            }
+            .to_bytes(),
+        ));
+        assert!(test_height
+            .validate_consensus_ceremony(Network::Testnet)
+            .is_err());
+        // A standby that is another member's key breaks the disjointness.
+        let mut shared = genesis.clone();
+        shared.validator_consensus_keys[0].lane_standby_key =
+            Some(shared.work_lane[0].lane_key.clone());
+        assert!(shared
+            .validate_consensus_ceremony(Network::Testnet)
+            .is_err());
+    }
+
+    #[test]
     fn the_published_network_ceremony_floor_is_eight() {
         let err = assemble(Network::Testnet, inputs(operators(7))).unwrap_err();
         assert!(err.contains("at least eight"), "{err}");
@@ -602,6 +806,7 @@ mod tests {
                 .expect("registers"),
             moniker: String::new(),
             peer_key: None,
+            lane_standby_key: Some(fixtures::lms_stand_in_for(&keys.address().0)),
         });
         assert!(assemble(Network::Testnet, inputs(records)).is_err());
     }

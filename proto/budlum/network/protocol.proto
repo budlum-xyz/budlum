@@ -551,9 +551,10 @@ message ProtoBlockHeader {
     repeated bytes slashing_reports = 18;
     // Witness root. Empty when the block carries none.
     bytes witness_root = 19;
-    // Producer key of an ML-DSA-87 (0x05) block signature; empty for
-    // Ed25519.
-    bytes producer_public_key = 20;
+    // The producer's seal: its lane A role 0 signature over the block hash
+    // under BDLM/LDF/SEAL/V2. Empty when the producer has no sealing key.
+    // The field once carried the removed ML-DSA-87 producer key.
+    bytes seal = 20;
     // Seat participation record. Absent on a block
     // that is not a checkpoint.
     ProtoSeatParticipation seat_participation = 21;
@@ -568,6 +569,8 @@ message ProtoBlockHeader {
     // The producer's next HCLE link: 32 bytes on a hub block, empty on a
     // domain block.
     bytes hcle_reveal = 25;
+    // Root of the block's annex. Empty when the block carries none.
+    bytes annex_root = 26;
 }
 
 // The block lock fields of a header: lane A's proposal commitment, the
@@ -614,9 +617,10 @@ message ProtoBlock {
     string validator_set_hash = 18;
     // Field 19 carried the removed storage-tree root.
     reserved 19;
-    // Producer key of an ML-DSA-87 (0x05) block signature; empty for
-    // Ed25519.
-    bytes producer_public_key = 20;
+    // The producer's seal: its lane A role 0 signature over the block hash
+    // under BDLM/LDF/SEAL/V2. Empty when the producer has no sealing key.
+    // The field once carried the removed ML-DSA-87 producer key.
+    bytes seal = 20;
     // Shards commitment (state-machine sharding, Whitepaper v1.3). Empty
     // when sharding is not active for the block.
     bytes shards_root = 21;
@@ -646,6 +650,8 @@ message ProtoBlock {
     // The producer's next HCLE link: 32 bytes on a hub block, empty on a
     // domain block.
     bytes hcle_reveal = 31;
+    // Root of the block's annex. Empty when the block carries none.
+    bytes annex_root = 32;
 }
 
 

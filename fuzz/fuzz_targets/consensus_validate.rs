@@ -68,7 +68,7 @@ fuzz_target!(|data: &[u8]| {
     // second flag byte for the optional ones.
     let lock_flag = data.get(602).copied().unwrap_or_default();
     let optional = |bit: u8, offset: usize| (lock_flag & bit == bit).then(|| take_32(data, offset));
-    let producer_public_key = if flag & 32 == 32 {
+    let seal = if flag & 32 == 32 {
         data.get(603..).unwrap_or_default().to_vec()
     } else {
         Vec::new()
@@ -102,8 +102,9 @@ fuzz_target!(|data: &[u8]| {
         slashing_evidence: None,
         slashing_reports: None,
         shards_root,
-        producer_public_key,
+        seal,
         witness_root,
+        annex_root: optional(16, 337),
         seat_participation: None,
         frame_hash: None,
     };
@@ -157,7 +158,8 @@ fuzz_target!(|data: &[u8]| {
     block.ldf_certificate_digest = header.ldf_certificate_digest;
     block.shards_root = header.shards_root;
     block.witness_root = header.witness_root;
-    block.producer_public_key = header.producer_public_key.clone();
+    block.annex_root = header.annex_root;
+    block.seal = header.seal.clone();
     block.tx_root = block.calculate_tx_root();
 
     block.hash = header.hash.clone();

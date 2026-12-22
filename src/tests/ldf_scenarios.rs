@@ -27,7 +27,6 @@ use crate::consensus::ldf::echo::{
 use crate::consensus::ldf::lanes::{
     intersection_bps, select_committee, LaneMember, LaneSet, WorkLaneState, WorkMember,
 };
-use crate::consensus::ldf::leak::LEAK_SPAN_CHECKPOINTS;
 use crate::consensus::ldf::lock::lock_order;
 use crate::consensus::ldf::params::LdfParams;
 use crate::consensus::ldf::sig::{Lane, LaneKey};
@@ -356,7 +355,7 @@ fn lane_b_loses_its_quorum_then_the_leak_brings_finality_back() {
     assert!(s.apply_certificate(&short, &mut w, P).is_err());
 
     // Once the absent weight has melted, the members that stayed certify.
-    for _ in 0..LEAK_SPAN_CHECKPOINTS {
+    for _ in 0..params.leak_span_checkpoints {
         s.note_missed_checkpoint();
     }
     s.apply_certificate(&short, &mut w, P).unwrap();
@@ -368,7 +367,9 @@ fn lane_b_loses_its_quorum_then_the_leak_brings_finality_back() {
 fn the_leak_never_lets_a_forged_signature_through() {
     let mut l = lanes(3);
     let (mut s, mut w) = state_with(&l);
-    for _ in 0..(LdfParams::for_chain(1).leak_start_checkpoints + LEAK_SPAN_CHECKPOINTS) {
+    for _ in 0..(LdfParams::for_chain(1).leak_start_checkpoints
+        + LdfParams::for_chain(1).leak_span_checkpoints)
+    {
         s.note_missed_checkpoint();
     }
     let mut forged = cert(&mut l, 10, 1, 1, 1);

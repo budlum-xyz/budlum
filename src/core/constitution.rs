@@ -5,12 +5,19 @@
 //! hard rules such as AI default-deny, no decrypt override, permissionless core
 //! operation, or `PoA` island isolation.
 //!
-//! Eleven further hard rules protect the two-lane finality design. They are
+//! Fifteen further hard rules protect the two-lane finality design. They are
 //! listed in [`FINALITY_GUARDRAILS`] and enforced by the functions of
 //! [`guard`], which the paths they protect call. No decision changes them;
 //! only a client release does.
 //!
-//! WIRING: library - check_quorum, check_signers_per_lane, check_proof_statement_scheme, check_policy_minimum, check_long_lived_hash, check_finality_authority: the rules stand ready for paths the tree does not have yet. The coded quorums are const-asserted with `quorum_holds`, and no quorum is read from configuration; no consensus object carries per-lane signers, no proof states a signature, no network minimum policy, no algebraic long-lived hash and no fixed-key finality claim exists. The path that introduces one calls its check.
+//! Wired: rule 2 (`aggregate`), 4 (`aggregation::object::derive_claim`), 8
+//! and 9 (`governance`, `ldf::params`), 10 (`ldf::lock`, `ldf::seal` and the
+//! chain's lock pool), 11 (`ldf::certificate` and `governance`)
+//! and 12 (`ldf::LdfState::leak_missed`). Rule 14 is restated in
+//! `crypto::auth_policy::verify_v5`, which the wallet core builds without
+//! this module.
+//!
+//! WIRING: library - check_quorum, check_policy_minimum, check_long_lived_hash, check_finality_authority, check_stamped_block, check_dead_leg, check_lane_removal: the rules stand ready for paths the tree does not have yet. The coded quorums are const-asserted with `quorum_holds`, and no quorum is read from configuration; no network minimum policy, no algebraic long-lived hash, no fixed-key or heir finality claim, no stamped block and no lane removal exists. The path that introduces one calls its check.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -34,52 +41,72 @@ pub enum ConstitutionParameterKey {
     MaxEmergencyHaltEpochs,
     /// Minimum voting duration for future constitution amendments.
     MinConstitutionProposalEpochs,
-    /// No finality or decision quorum is below two thirds.
+    /// 1. No finality or decision quorum is below two thirds.
     QuorumAtLeastTwoThirds,
-    /// Finality needs both lanes; a single lane never finalizes.
-    FinalityNeedsBothLanes,
-    /// With deep lock records off, the evidence mode must be `Proven`; the
-    /// two are never off together.
+    /// 2. Finality needs two healthy legs: both lanes; while one lane alone
+    /// is `Dead`, the surviving lane and a canonical anchor of the heir.
+    FinalityNeedsTwoHealthyLegs,
+    /// 3. With deep lock records off, the evidence mode must be `Proven`;
+    /// the two are never off together. In the one-lane mode the canonical
+    /// anchor record stands for the deep lock.
     DeepLockOrProvenEvidence,
-    /// Lane B signatures (and LMS, ML-DSA and BLS signatures) are never
-    /// statements inside a proof.
-    NoLaneSignatureInProofs,
-    /// The network's minimum account policy keeps its hash-family key.
+    /// 4. A proof states only the `ML_DSA_87` leg of an account policy in the
+    /// `AccountPolicyLattice` role: never a lane, hash, Ed25519 or root
+    /// signature.
+    OnlyAccountLatticeLegInProofs,
+    /// 5. The network's minimum account policy keeps its hash-family key:
+    /// the slot stays, a dead row is skipped and the root registers a device
+    /// on the new row.
     PolicyMinimumKeepsHashFamily,
-    /// No algebraic hash on a long-lived path (addresses, roots, history).
+    /// 6. No algebraic hash on a long-lived path (addresses, roots, history).
     NoAlgebraicHashOnLongLivedPaths,
-    /// No fixed-key signature outside the two lanes gets finality or
-    /// history authority.
+    /// 7. No fixed-key signature outside the two lanes gets finality or
+    /// history authority. The heir is not an authority either: it only
+    /// orders, and no signature of it is taken.
     NoOffLaneAuthority,
-    /// The finality domain (`0x0601`) is never disabled.
+    /// 8. The finality domains (`LDF_PAIR_SEAL` `0x0601`,
+    /// `LDF_SUCCESSION_SEAL` `0x0602`) are never disabled.
     FinalityDomainStaysEnabled,
-    /// No parameter leaves the bounds written in the code.
+    /// 9. No parameter leaves the bounds written in the code.
     ParametersWithinCodedBounds,
-    /// A consensus signature object carries one signer per lane: no
-    /// committee certificate, aggregator role or multi-signer lock.
-    OneSignerPerLane,
-    /// No decision passes while either lane is empty.
-    NoDecisionWithEmptyLane,
+    /// 10. In one slot a lane gives one seal per member, and one lock per
+    /// rank.
+    OneSealPerLanePerSlot,
+    /// 11. A lane with fewer than eight live members is never counted; only
+    /// the succession form may take a decision without it.
+    NoEmptyLaneCounted,
+    /// 12. A lane melts only by a witnessed leak, off devnet.
+    LeakNeedsWitness,
+    /// 13. A stamped block is invalid without its native lane B lock.
+    StampedBlockNeedsNativeLock,
+    /// 14. A dead leg is never required and its bytes are never accepted.
+    DeadLegNeverRequiredNeverAccepted,
+    /// 15. A living lane is never removed.
+    LivingLaneCannotBeRemoved,
 }
 
 /// The hard rules of the two-lane finality design, in order.
-pub const FINALITY_GUARDRAILS: [ConstitutionParameterKey; 11] = [
+pub const FINALITY_GUARDRAILS: [ConstitutionParameterKey; 15] = [
     ConstitutionParameterKey::QuorumAtLeastTwoThirds,
-    ConstitutionParameterKey::FinalityNeedsBothLanes,
+    ConstitutionParameterKey::FinalityNeedsTwoHealthyLegs,
     ConstitutionParameterKey::DeepLockOrProvenEvidence,
-    ConstitutionParameterKey::NoLaneSignatureInProofs,
+    ConstitutionParameterKey::OnlyAccountLatticeLegInProofs,
     ConstitutionParameterKey::PolicyMinimumKeepsHashFamily,
     ConstitutionParameterKey::NoAlgebraicHashOnLongLivedPaths,
     ConstitutionParameterKey::NoOffLaneAuthority,
     ConstitutionParameterKey::FinalityDomainStaysEnabled,
     ConstitutionParameterKey::ParametersWithinCodedBounds,
-    ConstitutionParameterKey::OneSignerPerLane,
-    ConstitutionParameterKey::NoDecisionWithEmptyLane,
+    ConstitutionParameterKey::OneSealPerLanePerSlot,
+    ConstitutionParameterKey::NoEmptyLaneCounted,
+    ConstitutionParameterKey::LeakNeedsWitness,
+    ConstitutionParameterKey::StampedBlockNeedsNativeLock,
+    ConstitutionParameterKey::DeadLegNeverRequiredNeverAccepted,
+    ConstitutionParameterKey::LivingLaneCannotBeRemoved,
 ];
 
-/// Every hard guardrail: the six sovereignty rules, then the eleven
+/// Every hard guardrail: the six sovereignty rules, then the fifteen
 /// finality rules.
-pub const HARD_GUARDRAILS: [ConstitutionParameterKey; 17] = [
+pub const HARD_GUARDRAILS: [ConstitutionParameterKey; 21] = [
     ConstitutionParameterKey::AiReadRequiresPollenGrant,
     ConstitutionParameterKey::NoGovernanceReadOverride,
     ConstitutionParameterKey::PermissionlessCoreNoAdminWhitelist,
@@ -87,16 +114,20 @@ pub const HARD_GUARDRAILS: [ConstitutionParameterKey; 17] = [
     ConstitutionParameterKey::NoPrivateKeyCustody,
     ConstitutionParameterKey::EvidenceApisNoPlaintext,
     ConstitutionParameterKey::QuorumAtLeastTwoThirds,
-    ConstitutionParameterKey::FinalityNeedsBothLanes,
+    ConstitutionParameterKey::FinalityNeedsTwoHealthyLegs,
     ConstitutionParameterKey::DeepLockOrProvenEvidence,
-    ConstitutionParameterKey::NoLaneSignatureInProofs,
+    ConstitutionParameterKey::OnlyAccountLatticeLegInProofs,
     ConstitutionParameterKey::PolicyMinimumKeepsHashFamily,
     ConstitutionParameterKey::NoAlgebraicHashOnLongLivedPaths,
     ConstitutionParameterKey::NoOffLaneAuthority,
     ConstitutionParameterKey::FinalityDomainStaysEnabled,
     ConstitutionParameterKey::ParametersWithinCodedBounds,
-    ConstitutionParameterKey::OneSignerPerLane,
-    ConstitutionParameterKey::NoDecisionWithEmptyLane,
+    ConstitutionParameterKey::OneSealPerLanePerSlot,
+    ConstitutionParameterKey::NoEmptyLaneCounted,
+    ConstitutionParameterKey::LeakNeedsWitness,
+    ConstitutionParameterKey::StampedBlockNeedsNativeLock,
+    ConstitutionParameterKey::DeadLegNeverRequiredNeverAccepted,
+    ConstitutionParameterKey::LivingLaneCannotBeRemoved,
 ];
 
 impl ConstitutionParameterKey {
@@ -119,16 +150,20 @@ impl ConstitutionParameterKey {
             Self::MaxEmergencyHaltEpochs => 7,
             Self::MinConstitutionProposalEpochs => 8,
             Self::QuorumAtLeastTwoThirds => 9,
-            Self::FinalityNeedsBothLanes => 10,
+            Self::FinalityNeedsTwoHealthyLegs => 10,
             Self::DeepLockOrProvenEvidence => 11,
-            Self::NoLaneSignatureInProofs => 12,
+            Self::OnlyAccountLatticeLegInProofs => 12,
             Self::PolicyMinimumKeepsHashFamily => 13,
             Self::NoAlgebraicHashOnLongLivedPaths => 14,
             Self::NoOffLaneAuthority => 15,
             Self::FinalityDomainStaysEnabled => 16,
             Self::ParametersWithinCodedBounds => 17,
-            Self::OneSignerPerLane => 18,
-            Self::NoDecisionWithEmptyLane => 19,
+            Self::OneSealPerLanePerSlot => 18,
+            Self::NoEmptyLaneCounted => 19,
+            Self::LeakNeedsWitness => 20,
+            Self::StampedBlockNeedsNativeLock => 21,
+            Self::DeadLegNeverRequiredNeverAccepted => 22,
+            Self::LivingLaneCannotBeRemoved => 23,
         }
     }
 }
@@ -364,7 +399,7 @@ impl std::fmt::Display for GuardrailViolation {
 
 impl std::error::Error for GuardrailViolation {}
 
-/// The checks behind the eleven finality guardrails. Each path a guardrail
+/// The checks behind the fifteen finality guardrails. Each path a guardrail
 /// protects calls its check; a check never repairs its input, it refuses.
 pub mod guard {
     use super::{ConstitutionParameterKey as Key, GuardrailViolation};
@@ -403,21 +438,41 @@ pub mod guard {
         )
     }
 
-    /// Rule 2: a block is final only when both lanes reached their quorum.
+    /// The state of one finality leg at a checkpoint.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Leg {
+        /// The lane reached two thirds of its live weight with at least eight
+        /// live members.
+        Healthy,
+        /// The lane is silent or below its floor, and not dead.
+        Silent,
+        /// The lane is recorded `Dead` after the full witnessed period.
+        Dead,
+    }
+
+    /// Rule 2: a checkpoint is final on two healthy legs: both lanes, or,
+    /// while exactly one lane is `Dead`, the surviving lane with a canonical
+    /// anchor of the heir. One leg never finalizes.
     ///
     /// # Errors
     ///
-    /// Either lane is missing.
-    pub fn check_finality_lanes(
-        lane_a_quorum: bool,
-        lane_b_quorum: bool,
+    /// Fewer than two healthy legs.
+    pub fn check_two_healthy_legs(
+        lane_a: Leg,
+        lane_b: Leg,
+        canonical_anchor: bool,
     ) -> Result<(), GuardrailViolation> {
-        if lane_a_quorum && lane_b_quorum {
+        let holds = match (lane_a, lane_b) {
+            (Leg::Healthy, Leg::Healthy) => true,
+            (Leg::Healthy, Leg::Dead) | (Leg::Dead, Leg::Healthy) => canonical_anchor,
+            _ => false,
+        };
+        if holds {
             return Ok(());
         }
         refuse(
-            Key::FinalityNeedsBothLanes,
-            format!("lane A quorum {lane_a_quorum}, lane B quorum {lane_b_quorum}"),
+            Key::FinalityNeedsTwoHealthyLegs,
+            format!("lane A {lane_a:?}, lane B {lane_b:?}, canonical anchor {canonical_anchor}"),
         )
     }
 
@@ -450,23 +505,41 @@ pub mod guard {
         )
     }
 
-    /// Rule 4: lane B signatures, and LMS, ML-DSA and BLS signatures, are
-    /// never statements inside a proof.
+    /// The role a signature plays where it was made.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum SignatureRole {
+        /// The lattice leg of an account policy.
+        AccountPolicyLattice,
+        /// A lane signature: a seal, a lock or an attestation.
+        Lane,
+        /// A device's hash signature.
+        Device,
+        /// The classical leg of an account policy.
+        Classical,
+        /// An account root or recovery signature.
+        Root,
+    }
+
+    /// Rule 4: a proof states only the `ML_DSA_87` leg of an account policy:
+    /// never a lane, hash, Ed25519 or root signature, which every node checks
+    /// openly.
     ///
     /// # Errors
     ///
-    /// The scheme is one of those, or the table does not list it.
-    pub fn check_proof_statement_scheme(scheme: SchemeId) -> Result<(), GuardrailViolation> {
-        let family = scheme.info().map(|info| info.family);
-        let refused = scheme == SchemeId::LMS_SHA256
-            || scheme == SchemeId::BLS12381_MINSIG
-            || matches!(family, Some(SchemeFamily::Lattice) | None);
-        if !refused {
+    /// Any other scheme or role.
+    pub fn check_proof_statement(
+        scheme: SchemeId,
+        role: SignatureRole,
+    ) -> Result<(), GuardrailViolation> {
+        if scheme == SchemeId::ML_DSA_87 && role == SignatureRole::AccountPolicyLattice {
             return Ok(());
         }
         refuse(
-            Key::NoLaneSignatureInProofs,
-            format!("scheme 0x{:04x} cannot be proven inside a proof", scheme.0),
+            Key::OnlyAccountLatticeLegInProofs,
+            format!(
+                "scheme 0x{:04x} in the {role:?} role cannot be stated in a proof",
+                scheme.0
+            ),
         )
     }
 
@@ -523,14 +596,17 @@ pub mod guard {
         /// A key fixed outside the two lanes (an operator, a ceremony, an
         /// authority set of another domain).
         FixedKey,
+        /// The heir: it orders the anchors of a silent lane and is never an
+        /// authority; no signature of it is taken.
+        Heir,
     }
 
     /// Rule 7: no fixed-key signature outside the two lanes gets finality or
-    /// history authority.
+    /// history authority, and the heir only orders.
     ///
     /// # Errors
     ///
-    /// The authority is a fixed key.
+    /// The authority is a fixed key or the heir.
     pub fn check_finality_authority(
         claim: &str,
         authority: Authority,
@@ -544,18 +620,19 @@ pub mod guard {
         )
     }
 
-    /// Rule 8: the finality domain is never disabled.
+    /// Rule 8: the finality domains are never disabled.
     ///
     /// # Errors
     ///
-    /// The step would disable the finality domain.
+    /// The step would disable `LDF_PAIR_SEAL` or `LDF_SUCCESSION_SEAL`.
     pub fn check_scheme_step(scheme: SchemeId, to: SchemeStatus) -> Result<(), GuardrailViolation> {
-        if scheme != SchemeId::LDF_PAIR_SEAL || to != SchemeStatus::Disabled {
+        let finality = scheme == SchemeId::LDF_PAIR_SEAL || scheme == SchemeId::LDF_SUCCESSION_SEAL;
+        if !finality || to != SchemeStatus::Disabled {
             return Ok(());
         }
         refuse(
             Key::FinalityDomainStaysEnabled,
-            "the finality domain 0x0601 cannot be disabled".into(),
+            format!("the finality domain 0x{:04x} cannot be disabled", scheme.0),
         )
     }
 
@@ -598,23 +675,42 @@ pub mod guard {
         }
     }
 
-    /// Rule 10: a consensus signature object carries exactly one signer per
-    /// lane.
+    /// Rule 10: in one slot a lane signer gives one seal, and a lock rank one
+    /// lock. `messages` counts the distinct messages one key signed for one
+    /// `(slot, role)` or one rank signed for one height: a second one is the
+    /// double sign the seal and lock evidence proves.
     ///
     /// # Errors
     ///
-    /// Either lane has no signer or more than one.
-    pub fn check_signers_per_lane(lane_a: usize, lane_b: usize) -> Result<(), GuardrailViolation> {
-        if lane_a == 1 && lane_b == 1 {
+    /// More than one message.
+    pub fn check_one_seal_per_lane_per_slot(messages: usize) -> Result<(), GuardrailViolation> {
+        if messages <= 1 {
             return Ok(());
         }
         refuse(
-            Key::OneSignerPerLane,
-            format!("{lane_a} lane A signers and {lane_b} lane B signers"),
+            Key::OneSealPerLanePerSlot,
+            format!("{messages} messages under one seal or lock slot"),
         )
     }
 
-    /// Rule 11: no decision passes while either lane is empty.
+    /// Rule 11: a lane with fewer live members than `floor` (eight on a
+    /// public network) is never counted in a certificate.
+    ///
+    /// # Errors
+    ///
+    /// Fewer live members than the floor.
+    pub fn check_lane_counted(live: usize, floor: usize) -> Result<(), GuardrailViolation> {
+        if live >= floor {
+            return Ok(());
+        }
+        refuse(
+            Key::NoEmptyLaneCounted,
+            format!("{live} live members, the floor is {floor}"),
+        )
+    }
+
+    /// Rule 11 for decisions: no decision passes while either lane is empty;
+    /// only the succession form decides without a lane.
     ///
     /// # Errors
     ///
@@ -627,8 +723,75 @@ pub mod guard {
             return Ok(());
         }
         refuse(
-            Key::NoDecisionWithEmptyLane,
+            Key::NoEmptyLaneCounted,
             format!("lane A weight {lane_a_total}, lane B weight {lane_b_total}"),
+        )
+    }
+
+    /// Rule 12: a lane melts only by a witnessed leak (an anchor of the heir
+    /// counts the missed checkpoints), except on devnet.
+    ///
+    /// # Errors
+    ///
+    /// An unwitnessed leak off devnet.
+    pub fn check_leak_witnessed(devnet: bool, witnessed: bool) -> Result<(), GuardrailViolation> {
+        if devnet || witnessed {
+            return Ok(());
+        }
+        refuse(
+            Key::LeakNeedsWitness,
+            "an unwitnessed leak outside devnet".into(),
+        )
+    }
+
+    /// Rule 13: a block that carries a stamped transaction is invalid without
+    /// its native lane B lock.
+    ///
+    /// # Errors
+    ///
+    /// A stamped block without the lock.
+    pub fn check_stamped_block(stamped: bool, lane_b_lock: bool) -> Result<(), GuardrailViolation> {
+        if !stamped || lane_b_lock {
+            return Ok(());
+        }
+        refuse(
+            Key::StampedBlockNeedsNativeLock,
+            "a stamped block without its lane B lock".into(),
+        )
+    }
+
+    /// Rule 14: a dead leg is never required and its bytes are never
+    /// accepted.
+    ///
+    /// # Errors
+    ///
+    /// A dead leg that is required or carries bytes.
+    pub fn check_dead_leg(
+        live: bool,
+        required: bool,
+        has_bytes: bool,
+    ) -> Result<(), GuardrailViolation> {
+        if live || (!required && !has_bytes) {
+            return Ok(());
+        }
+        refuse(
+            Key::DeadLegNeverRequiredNeverAccepted,
+            format!("a dead leg (required {required}, carries bytes {has_bytes})"),
+        )
+    }
+
+    /// Rule 15: only a lane recorded `Dead` may be removed.
+    ///
+    /// # Errors
+    ///
+    /// The lane is healthy or silent.
+    pub fn check_lane_removal(lane: Leg) -> Result<(), GuardrailViolation> {
+        if lane == Leg::Dead {
+            return Ok(());
+        }
+        refuse(
+            Key::LivingLaneCannotBeRemoved,
+            format!("the lane is {lane:?}"),
         )
     }
 }
@@ -748,7 +911,7 @@ mod tests {
     }
 
     #[test]
-    fn the_eleven_finality_guardrails_are_hard_and_present() {
+    fn the_fifteen_finality_guardrails_are_hard_and_present() {
         let registry = ConstitutionRegistry::new();
         for key in FINALITY_GUARDRAILS {
             assert!(key.is_hard_guardrail(), "{key:?}");
@@ -775,11 +938,11 @@ mod tests {
         let mut registry = ConstitutionRegistry::new();
         registry
             .parameters
-            .remove(&ConstitutionParameterKey::NoDecisionWithEmptyLane);
+            .remove(&ConstitutionParameterKey::LivingLaneCannotBeRemoved);
         assert!(registry
             .assert_hard_guardrails()
             .unwrap_err()
-            .contains("NoDecisionWithEmptyLane"));
+            .contains("LivingLaneCannotBeRemoved"));
     }
 
     #[test]
@@ -808,12 +971,29 @@ mod tests {
     }
 
     #[test]
-    fn guardrail_two_refuses_single_lane_finality() {
-        assert!(guard::check_finality_lanes(true, true).is_ok());
-        for (a, b) in [(true, false), (false, true), (false, false)] {
+    fn guard_two_healthy_legs_passes() {
+        use guard::Leg::{Dead, Healthy};
+        assert!(guard::check_two_healthy_legs(Healthy, Healthy, false).is_ok());
+        // One lane dead: the survivor and a canonical anchor are two legs.
+        assert!(guard::check_two_healthy_legs(Healthy, Dead, true).is_ok());
+        assert!(guard::check_two_healthy_legs(Dead, Healthy, true).is_ok());
+    }
+
+    #[test]
+    fn guard_two_healthy_legs_rejects() {
+        use guard::Leg::{Dead, Healthy, Silent};
+        for (a, b, anchor) in [
+            (Healthy, Silent, true),
+            (Silent, Healthy, true),
+            (Healthy, Dead, false),
+            (Dead, Dead, true),
+            (Silent, Silent, true),
+        ] {
             assert_eq!(
-                guard::check_finality_lanes(a, b).unwrap_err().guardrail,
-                ConstitutionParameterKey::FinalityNeedsBothLanes
+                guard::check_two_healthy_legs(a, b, anchor)
+                    .unwrap_err()
+                    .guardrail,
+                ConstitutionParameterKey::FinalityNeedsTwoHealthyLegs
             );
         }
     }
@@ -833,22 +1013,36 @@ mod tests {
     }
 
     #[test]
-    fn guardrail_four_keeps_lane_and_lattice_signatures_out_of_proofs() {
+    fn guard_only_lattice_leg_in_proofs_passes() {
         use crate::crypto::scheme::SchemeId;
-        for refused in [
-            SchemeId::LMS_SHA256,
-            SchemeId::BLS12381_MINSIG,
+        assert!(guard::check_proof_statement(
             SchemeId::ML_DSA_87,
-            SchemeId(0x7777),
+            guard::SignatureRole::AccountPolicyLattice
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn guard_only_lattice_leg_in_proofs_rejects() {
+        use crate::crypto::scheme::SchemeId;
+        use guard::SignatureRole::{AccountPolicyLattice, Classical, Device, Lane, Root};
+        for (scheme, role) in [
+            (SchemeId::BUDL2_L5_W8, Lane),
+            (SchemeId::LMS_SHA256_W8, Lane),
+            (SchemeId::BUDL2_L5_W8, Device),
+            (SchemeId::ED25519, Classical),
+            (SchemeId::SLH_DSA_SHAKE_256S, Root),
+            (SchemeId::ML_DSA_87, Root),
+            (SchemeId::SLH_DSA_SHAKE_256S, AccountPolicyLattice),
+            (SchemeId(0x7777), AccountPolicyLattice),
         ] {
             assert_eq!(
-                guard::check_proof_statement_scheme(refused)
+                guard::check_proof_statement(scheme, role)
                     .unwrap_err()
                     .guardrail,
-                ConstitutionParameterKey::NoLaneSignatureInProofs
+                ConstitutionParameterKey::OnlyAccountLatticeLegInProofs
             );
         }
-        assert!(guard::check_proof_statement_scheme(SchemeId::SLH_DSA_SHAKE_256S).is_ok());
     }
 
     #[test]
@@ -880,14 +1074,20 @@ mod tests {
     }
 
     #[test]
-    fn guardrail_seven_gives_no_fixed_key_finality_authority() {
+    fn guard_heir_is_not_authority_passes() {
         assert!(guard::check_finality_authority("checkpoint", guard::Authority::Lanes).is_ok());
-        assert_eq!(
-            guard::check_finality_authority("checkpoint", guard::Authority::FixedKey)
-                .unwrap_err()
-                .guardrail,
-            ConstitutionParameterKey::NoOffLaneAuthority
-        );
+    }
+
+    #[test]
+    fn guard_heir_is_not_authority_rejects() {
+        for authority in [guard::Authority::FixedKey, guard::Authority::Heir] {
+            assert_eq!(
+                guard::check_finality_authority("checkpoint", authority)
+                    .unwrap_err()
+                    .guardrail,
+                ConstitutionParameterKey::NoOffLaneAuthority
+            );
+        }
     }
 
     #[test]
@@ -895,6 +1095,12 @@ mod tests {
         use crate::crypto::scheme::{SchemeId, SchemeStatus};
         assert_eq!(
             guard::check_scheme_step(SchemeId::LDF_PAIR_SEAL, SchemeStatus::Disabled)
+                .unwrap_err()
+                .guardrail,
+            ConstitutionParameterKey::FinalityDomainStaysEnabled
+        );
+        assert_eq!(
+            guard::check_scheme_step(SchemeId::LDF_SUCCESSION_SEAL, SchemeStatus::Disabled)
                 .unwrap_err()
                 .guardrail,
             ConstitutionParameterKey::FinalityDomainStaysEnabled
@@ -929,23 +1135,42 @@ mod tests {
     }
 
     #[test]
-    fn guardrail_ten_allows_one_signer_per_lane_only() {
-        assert!(guard::check_signers_per_lane(1, 1).is_ok());
-        for (a, b) in [(0, 1), (1, 0), (2, 1), (1, 2), (32, 32)] {
+    fn guard_one_seal_per_lane_per_slot_passes() {
+        assert!(guard::check_one_seal_per_lane_per_slot(0).is_ok());
+        assert!(guard::check_one_seal_per_lane_per_slot(1).is_ok());
+    }
+
+    #[test]
+    fn guard_one_seal_per_lane_per_slot_rejects() {
+        for messages in [2, 3, usize::MAX] {
             assert_eq!(
-                guard::check_signers_per_lane(a, b).unwrap_err().guardrail,
-                ConstitutionParameterKey::OneSignerPerLane
+                guard::check_one_seal_per_lane_per_slot(messages)
+                    .unwrap_err()
+                    .guardrail,
+                ConstitutionParameterKey::OneSealPerLanePerSlot
             );
         }
     }
 
     #[test]
-    fn guardrail_eleven_passes_no_decision_with_an_empty_lane() {
+    fn guard_no_empty_lane_counted_passes() {
+        assert!(guard::check_lane_counted(8, 8).is_ok());
+        assert!(guard::check_lane_counted(100, 8).is_ok());
         assert!(guard::check_decision_lanes(1, 1).is_ok());
+    }
+
+    #[test]
+    fn guard_no_empty_lane_counted_rejects() {
+        for live in [0, 1, 7] {
+            assert_eq!(
+                guard::check_lane_counted(live, 8).unwrap_err().guardrail,
+                ConstitutionParameterKey::NoEmptyLaneCounted
+            );
+        }
         for (a, b) in [(0, 1), (1, 0), (0, 0)] {
             assert_eq!(
                 guard::check_decision_lanes(a, b).unwrap_err().guardrail,
-                ConstitutionParameterKey::NoDecisionWithEmptyLane
+                ConstitutionParameterKey::NoEmptyLaneCounted
             );
         }
         let totals = crate::core::governance::LaneTotals {
@@ -953,5 +1178,72 @@ mod tests {
             lane_b: 0,
         };
         assert!(!totals.passes(900, 0));
+    }
+
+    #[test]
+    fn guard_leak_needs_witness_passes() {
+        assert!(guard::check_leak_witnessed(false, true).is_ok());
+        assert!(guard::check_leak_witnessed(true, false).is_ok());
+    }
+
+    #[test]
+    fn guard_leak_needs_witness_rejects() {
+        assert_eq!(
+            guard::check_leak_witnessed(false, false)
+                .unwrap_err()
+                .guardrail,
+            ConstitutionParameterKey::LeakNeedsWitness
+        );
+    }
+
+    #[test]
+    fn guard_stamped_block_needs_native_lock_passes() {
+        assert!(guard::check_stamped_block(true, true).is_ok());
+        assert!(guard::check_stamped_block(false, false).is_ok());
+    }
+
+    #[test]
+    fn guard_stamped_block_needs_native_lock_rejects() {
+        assert_eq!(
+            guard::check_stamped_block(true, false)
+                .unwrap_err()
+                .guardrail,
+            ConstitutionParameterKey::StampedBlockNeedsNativeLock
+        );
+    }
+
+    #[test]
+    fn guard_dead_leg_passes() {
+        // A live leg is checked by its own scheme; a dead one that is
+        // skipped and empty passes.
+        assert!(guard::check_dead_leg(true, true, true).is_ok());
+        assert!(guard::check_dead_leg(false, false, false).is_ok());
+    }
+
+    #[test]
+    fn guard_dead_leg_rejects() {
+        for (required, bytes) in [(true, false), (false, true), (true, true)] {
+            assert_eq!(
+                guard::check_dead_leg(false, required, bytes)
+                    .unwrap_err()
+                    .guardrail,
+                ConstitutionParameterKey::DeadLegNeverRequiredNeverAccepted
+            );
+        }
+    }
+
+    #[test]
+    fn guard_living_lane_cannot_be_removed_passes() {
+        assert!(guard::check_lane_removal(guard::Leg::Dead).is_ok());
+    }
+
+    #[test]
+    fn guard_living_lane_cannot_be_removed_rejects() {
+        for lane in [guard::Leg::Healthy, guard::Leg::Silent] {
+            assert_eq!(
+                guard::check_lane_removal(lane).unwrap_err().guardrail,
+                ConstitutionParameterKey::LivingLaneCannotBeRemoved
+            );
+        }
     }
 }

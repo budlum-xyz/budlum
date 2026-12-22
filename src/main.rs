@@ -553,6 +553,8 @@ async fn async_main() {
             bns_reserved_labels: network_defaults.bns_reserved_labels,
             uel_storage_deposit_attos_per_byte: network_defaults.uel_storage_deposit_attos_per_byte,
             work_lane: network_defaults.work_lane,
+            heir: network_defaults.heir,
+            protocol_cutoffs: network_defaults.protocol_cutoffs,
         };
 
         let data = match serde_json::to_string_pretty(&genesis_config) {

@@ -865,7 +865,7 @@ mod tests {
         let other = and_role_ml_dsa_public_key(&seed(2)).unwrap();
         let sig = and_role_ml_dsa_sign(&seed(1), MSG, ctx::TX_V10, &[0u8; 32]).unwrap();
         assert_eq!(
-            verify_and_role_in(&registry, &pk, MSG, ctx::BLOCK_V6, &sig),
+            verify_and_role_in(&registry, &pk, MSG, ctx::EVIDENCE_V2, &sig),
             Err(PqError::RoleNotPermitted(SchemeId::ML_DSA_87))
         );
         assert_eq!(

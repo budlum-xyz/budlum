@@ -41,6 +41,7 @@ pub mod aggregate;
 pub mod certificate;
 pub mod deep_lock;
 pub mod echo;
+pub mod heir;
 pub mod lane_era;
 pub mod lane_tx;
 pub mod lanes;
@@ -48,6 +49,7 @@ pub mod leaf_rows;
 pub mod leak;
 pub mod lock;
 pub mod params;
+pub mod seal;
 pub mod sig;
 pub mod wire;
 pub mod work_key;
@@ -61,6 +63,7 @@ use self::deep_lock::{DeepLock, DeepLockError, PreviousDeepLock};
 use self::echo::EchoAttestation;
 use self::lanes::{CommitteeSeat, LaneError, LaneSet, WorkLaneState};
 use self::lock::BlockLock;
+pub use self::seal::{check_block_seal, seals_prove_double_sign};
 use self::sig::Lane;
 use crate::consensus::epoch_seed::EpochSeeds;
 use crate::consensus::global_block::{
@@ -558,14 +561,33 @@ impl LdfState {
         cert: &LdfCertificate,
         policy_id: u32,
     ) -> Result<certificate::VerifiedCertificate, CertificateError> {
-        cert.verify_leaked_live(
+        cert.verify_leaked(
             &self.lane_a,
             &self.committee,
             policy_id,
-            self.checkpoints_without_quorum,
+            self.leak_missed(cert.subject.chain_id),
             &params::LdfParams::for_chain(cert.subject.chain_id),
             &self.dead_lane_schemes,
         )
+    }
+
+    /// The missed checkpoints the leak may count on `chain_id`: the plain
+    /// count where the chain runs an unwitnessed leak (a development chain
+    /// alone may), none otherwise: a lane melts only by a witnessed leak
+    /// (guardrail 12, INV-K3), whose count comes from the heir's anchors.
+    #[must_use]
+    pub fn leak_missed(&self, chain_id: u64) -> u64 {
+        let params = params::LdfParams::for_chain(chain_id);
+        if crate::core::constitution::guard::check_leak_witnessed(
+            params::is_dev_chain(chain_id),
+            !params.leak_requires_witness,
+        )
+        .is_ok()
+        {
+            self.checkpoints_without_quorum
+        } else {
+            0
+        }
     }
 
     /// This function is exposed for the tests in `src/tests/ldf_scenarios.rs`.

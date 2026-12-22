@@ -29,7 +29,10 @@ pub const TX_V7: &[u8] = b"BDLM/TX/V7";
 /// Retired with the composite multisig transaction. Kept for the frozen table
 /// indices.
 const TX_V8: &[u8] = b"BDLM/TX/V8";
-/// Block.
+/// Retired with the ML-DSA-87 block producer signature (block version
+/// 0x05): the producer signs a block with Ed25519 and seals it with its lane
+/// A key under [`LDF_SEAL_V2`]. Kept for the frozen table indices;
+/// [`is_registered`] refuses it ([`REMOVED`]).
 pub const BLOCK_V6: &[u8] = b"BDLM/BLOCK/V6";
 /// Retired with the quorum certificate blob. Kept for the frozen table
 /// indices.
@@ -147,7 +150,7 @@ pub const AGG_LEG_V1: &[u8] = b"BDLM/AGG/LEG/V1";
 
 /// Contexts removed in the new genesis. Never registered again: a signature
 /// made under one of them does not verify anywhere.
-pub const REMOVED: &[&[u8]] = &[b"BDLM/TX/V9", b"BDLM/AUTH_POLICY/V1", SEAL_V1];
+pub const REMOVED: &[&[u8]] = &[b"BDLM/TX/V9", b"BDLM/AUTH_POLICY/V1", SEAL_V1, BLOCK_V6];
 
 /// The only contexts ML-DSA-87 signs under. It is never a signature on its
 /// own: it is one part of an AND signature, either of an account policy
@@ -295,6 +298,7 @@ mod tests {
         assert!(!is_registered(b"BDLM/TX/V9"));
         assert!(!is_registered(b"BDLM/AUTH_POLICY/V1"));
         assert!(!is_registered(SEAL_V1));
+        assert!(!is_registered(BLOCK_V6));
     }
 
     #[test]

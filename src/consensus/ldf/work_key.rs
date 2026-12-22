@@ -122,6 +122,32 @@ pub fn lms_identifier(seed: &[u8; 32]) -> [u8; 16] {
     id
 }
 
+/// The seed of the member's standby key: a BUDL-2 tree, the SHAKE-256
+/// family apart from the primary's SHA-256 LMS tree, derived from the one
+/// seed the key file keeps.
+#[must_use]
+pub fn standby_seed(seed: &[u8; 32]) -> [u8; 32] {
+    hash_fields_bytes(&[b"BDLM_WORK_STANDBY_SEED_V1", seed])
+}
+
+/// The member's standby signer: `BUDL2_L5_W8` at one slot per block where
+/// the primary is the network height (H20), the test row elsewhere.
+///
+/// # Errors
+///
+/// The BUDL key generation error, as text.
+pub fn standby_signer(
+    seed: &[u8; 32],
+    height: budlum_budl::lms::LmsHeight,
+) -> Result<super::sig::LaneSigner, String> {
+    let row = if height == budlum_budl::lms::LmsHeight::H20 {
+        super::sig::BudlRow::L5W8
+    } else {
+        super::sig::BudlRow::TestFast
+    };
+    super::sig::LaneSigner::lane_a(row, standby_seed(seed), 1)
+}
+
 /// The HCLE seed derived from `seed`.
 #[must_use]
 pub fn hcle_seed(seed: &[u8; 32]) -> [u8; 32] {
