@@ -193,6 +193,13 @@ pub enum NetworkMessage {
 pub const TOPIC_AGG_OBJECT: &str = "agg/object";
 /// Topic of the claim frames the aggregators publish.
 pub const TOPIC_AGG_FRAME: &str = "agg/frame";
+/// Topic of the raw stamp annexes (signature directive, section 8): the
+/// ML-DSA-87 signatures a stamped block keeps out of its lean form. Lane B
+/// members and witness nodes take it; the lean block travels on `blocks`.
+/// WIRING: no node subscribes while the stamp is closed (`AggMode` off on
+/// every network, `aggregation::stamp`); a node that syncs an annex inside
+/// the retention window fetches it over `/budlum/witness/1.0.0`.
+pub const TOPIC_STAMP_ANNEX: &str = "stamp/annex";
 /// Most bytes of the envelope in an `agg/object` message: the header and
 /// the largest payload the wire decodes.
 pub const MAX_AGG_OBJECT_BYTES: usize = 64 + crate::aggregation::chain::WIRE_OBJECT_BYTES;

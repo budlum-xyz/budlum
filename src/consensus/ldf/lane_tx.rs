@@ -33,7 +33,7 @@ use crate::core::address::Address;
 use crate::core::hash::hash_fields_bytes;
 
 /// Epochs a slashed work bond waits before it is destroyed.
-const SLASH_EXECUTION_DELAY_EPOCHS: u64 =
+pub(crate) const SLASH_EXECUTION_DELAY_EPOCHS: u64 =
     crate::consensus::universal_finality::SLASH_EXECUTION_DELAY_EPOCHS;
 
 /// A lane transaction. The sender is the member: its account address bytes

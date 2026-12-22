@@ -796,6 +796,9 @@ pub struct QuantumAlarmState {
     /// `(level, height)` of every protocol decision that lowered the curve
     /// level, in the order they were adopted.
     lifts: Vec<(AlarmLevel, u64)>,
+    /// Heights of every accepted stamp `ProofFault`: each raises
+    /// `ProofSoundness` as a solved `C-ZK` would.
+    proof_faults: Vec<u64>,
 }
 
 impl QuantumAlarmState {
@@ -891,6 +894,13 @@ impl CanaryBook {
     /// Set the bounty the genesis names.
     pub fn set_bounty_atoms(&mut self, atoms: u64) {
         self.bounty_atoms = atoms;
+    }
+
+    /// An accepted stamp `ProofFault` at `height`: the proof system is
+    /// unsound, so `ProofSoundness` stands and the stamp closes.
+    pub fn record_proof_fault(&mut self, height: u64) {
+        self.alarm.proof_faults.push(height);
+        self.alarm.kinds.insert(AlarmKind::ProofSoundness);
     }
 
     /// Commits pending now.
@@ -1133,6 +1143,7 @@ impl CanaryBook {
         self.pending.is_empty()
             && self.alarm.solved.is_empty()
             && self.alarm.lifts.is_empty()
+            && self.alarm.proof_faults.is_empty()
             && self.bounty_atoms == 0
     }
 
@@ -1141,17 +1152,31 @@ impl CanaryBook {
     /// so they are not hashed twice.
     #[must_use]
     pub fn state_root(&self) -> [u8; 32] {
-        let root = self.book_root();
-        // A book with a bounty commits it; a book without one keeps the
-        // digest it always had.
-        if self.bounty_atoms == 0 {
-            return root;
+        let mut root = self.book_root();
+        // A book with a bounty or a proof fault commits it; a book without
+        // either keeps the digest it always had.
+        if self.bounty_atoms != 0 {
+            root = hash_fields_bytes(&[
+                b"BDLM_CANARY_BOUNTY_V1",
+                &root,
+                &self.bounty_atoms.to_le_bytes(),
+            ]);
         }
-        hash_fields_bytes(&[
-            b"BDLM_CANARY_BOUNTY_V1",
-            &root,
-            &self.bounty_atoms.to_le_bytes(),
-        ])
+        if !self.alarm.proof_faults.is_empty() {
+            let faults: Vec<u8> = self
+                .alarm
+                .proof_faults
+                .iter()
+                .flat_map(|h| h.to_le_bytes())
+                .collect();
+            root = hash_fields_bytes(&[
+                b"BDLM_CANARY_PROOF_FAULTS_V1",
+                &root,
+                &(self.alarm.proof_faults.len() as u64).to_le_bytes(),
+                &faults,
+            ]);
+        }
+        root
     }
 
     fn book_root(&self) -> [u8; 32] {
@@ -1211,6 +1236,9 @@ struct CanaryBookWire {
     /// The bounty of a credited claim.
     #[serde(default)]
     bounty_atoms: u64,
+    /// Heights of the accepted stamp proof faults.
+    #[serde(default)]
+    proof_faults: Vec<u64>,
 }
 
 impl Serialize for CanaryBook {
@@ -1241,6 +1269,7 @@ impl Serialize for CanaryBook {
                 .map(|(level, height)| (level.code(), *height))
                 .collect(),
             bounty_atoms: self.bounty_atoms,
+            proof_faults: self.alarm.proof_faults.clone(),
         }
         .serialize(serializer)
     }
@@ -1256,6 +1285,14 @@ impl<'de> Deserialize<'de> for CanaryBook {
         }
         let mut book = Self::new();
         book.bounty_atoms = wire.bounty_atoms;
+        if wire.proof_faults.len() > MAX_PENDING_COMMITS {
+            return Err(serde::de::Error::custom(
+                "canary book over its proof fault bound",
+            ));
+        }
+        for height in wire.proof_faults {
+            book.record_proof_fault(height);
+        }
         for (claimer, commitment, height) in wire.pending {
             book.pending.insert((claimer, commitment), height);
         }

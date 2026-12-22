@@ -8155,13 +8155,21 @@ impl Blockchain {
         preceding_chain: &[Block],
     ) -> Result<(), String> {
         use crate::consensus::ldf::lock::{BlockLockView, ParentView};
-        let parent = preceding_chain
+        let parent_block = preceding_chain
             .last()
-            .filter(|p| p.index.saturating_add(1) == block.index && p.hash == block.previous_hash)
-            .map(|p| ParentView {
-                height: p.index,
-                proposal_commit: p.proposal_commit,
-            });
+            .filter(|p| p.index.saturating_add(1) == block.index && p.hash == block.previous_hash);
+        // P3: the child of a stamped block carries the lane B lock over it.
+        if let Some(p) = parent_block {
+            crate::aggregation::stamp::check_stamped_parent_lock(
+                p.annex_root.is_some(),
+                block.parent_lock.is_some(),
+            )
+            .map_err(|e| format!("stamp: {e}"))?;
+        }
+        let parent = parent_block.map(|p| ParentView {
+            height: p.index,
+            proposal_commit: p.proposal_commit,
+        });
         let view = BlockLockView {
             chain_id: block.chain_id,
             height: block.index,

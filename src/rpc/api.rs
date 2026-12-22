@@ -260,6 +260,13 @@ pub trait BudlumApi {
     #[method(name = "bud_getLdfTrust")]
     async fn get_ldf_trust(&self) -> Result<serde_json::Value, ErrorObjectOwned>;
 
+    /// The lane status (signature directive, section 10): the grade of the
+    /// newest final height (`succession` below `dual`), each lane's state
+    /// (`healthy`, `silent`, `leaking`, `dead`, `returning`), one-lane mode,
+    /// `lane_family_shared` and the heir ledger position replayed.
+    #[method(name = "bud_getLaneStatus")]
+    async fn get_lane_status(&self) -> Result<serde_json::Value, ErrorObjectOwned>;
+
     /// The export proof of the LDF checkpoint at `height` for a target chain
     /// (`profile`: `evm-ldf` or `wasm-ldf`): the certified subject, lane A
     /// with its BLS keys, lane A's BLS quorum, the committee with its LMS

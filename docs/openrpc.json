@@ -791,6 +791,19 @@
       "x-listener": "public"
     },
     {
+      "description": "The lane status (signature directive, section 10): the grade of the\nnewest final height (`succession` below `dual`), each lane's state\n(`healthy`, `silent`, `leaking`, `dead`, `returning`), one-lane mode,\n`lane_family_shared` and the heir ledger position replayed.",
+      "name": "bud_getLaneStatus",
+      "paramStructure": "by-position",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "The lane status (signature directive, section 10): the grade of the newest final height (`succession` below `dual`), each lane's state (`healthy`, `silent`, `leaking`, `dead`, `returning`), one-lane mode, `lane_family_shared` and the heir ledger position replayed.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
       "description": "The export proof of the LDF checkpoint at `height` for a target chain\n(`profile`: `evm-ldf` or `wasm-ldf`): the certified subject, lane A\nwith its BLS keys, lane A's BLS quorum, the committee with its LMS\nsignatures and, at the last checkpoint of an epoch, the rotation the\nblock's `next_lane_set_root` commits. There is no BLS-only profile.",
       "name": "bud_getLdfExportProof",
       "paramStructure": "by-position",

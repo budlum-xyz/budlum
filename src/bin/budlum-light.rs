@@ -179,6 +179,22 @@ struct ExportArgs {
     /// it. Empty demands nothing beyond the row being `Established`.
     #[arg(long, default_value = "")]
     require_binds: String,
+
+    /// A finalized state root of the heir chain, hex, from the client's own
+    /// light client of that chain. A succession in the export is accepted
+    /// only with a ledger proof against it (the fake proof only on devnet).
+    #[arg(long)]
+    heir_root: Option<String>,
+
+    /// The heir ledger contract address, hex (20 bytes), as the hub's
+    /// genesis names it.
+    #[arg(long, default_value = "")]
+    heir_ledger: String,
+
+    /// The heir ledger position the client has replayed: `count:acc_hex`.
+    /// Defaults to the empty ledger, so the export carries every entry.
+    #[arg(long)]
+    heir_cursor: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -195,6 +211,25 @@ struct ChainExport {
     global_headers: Vec<GlobalHeaderOpening>,
     #[serde(default)]
     finality_reads: Vec<FinalityRead>,
+    /// One-lane checkpoints after the last dual checkpoint, in order: each
+    /// a half certificate with the heir ledger proof that anchors it.
+    #[serde(default)]
+    successions: Vec<budlum_core::light_client::succession::SuccessionProof>,
+    /// Returns to two lanes: each the heights of its joint run (dual
+    /// checkpoints this export carries and the client verifies) and the
+    /// surviving lane's anchor on the last of them. An export carries either
+    /// the successions after its last dual checkpoint or a return whose
+    /// joint run is among its dual checkpoints; a client that crossed both
+    /// reads them from two exports, in order.
+    #[serde(default)]
+    returns: Vec<ReturnExport>,
+}
+
+/// One return to two lanes as a node exports it.
+#[derive(Debug, serde::Deserialize)]
+struct ReturnExport {
+    joint_heights: Vec<u64>,
+    anchor: budlum_core::light_client::succession::SuccessionProof,
 }
 
 /// One Universal Finality Certificate and the domain rows read out of it.
@@ -721,6 +756,21 @@ fn verify_export(cli: ExportArgs) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    if let Err(e) = verify_successions(
+        cli.network.chain_id(),
+        &HeirTrustArgs {
+            root: cli.heir_root.as_deref(),
+            ledger: &cli.heir_ledger,
+            cursor: cli.heir_cursor.as_deref(),
+        },
+        &export,
+        client.trusted().height,
+        &verified_heights,
+    ) {
+        eprintln!("succession rejected: {e}");
+        return ExitCode::FAILURE;
+    }
+
     let trusted = client.trusted();
     println!(
         "LIGHT CLIENT TRUSTED height={} hash={} set={}",
@@ -731,6 +781,138 @@ fn verify_export(cli: ExportArgs) -> ExitCode {
         println!("FINALITY CERTIFICATE HEAD 0x{}", hex::encode(digest));
     }
     ExitCode::SUCCESS
+}
+
+/// Parse `count:acc_hex`.
+fn parse_heir_cursor(
+    text: Option<&str>,
+) -> Result<budlum_core::consensus::ldf::succession::HeirCursor, String> {
+    let Some(text) = text else {
+        return Ok(budlum_core::consensus::ldf::succession::HeirCursor::default());
+    };
+    let (count, acc) = text
+        .split_once(':')
+        .ok_or("--heir-cursor is count:acc_hex")?;
+    Ok(budlum_core::consensus::ldf::succession::HeirCursor {
+        count: count
+            .parse()
+            .map_err(|e| format!("--heir-cursor count: {e}"))?,
+        acc: decode_hash32(acc)?,
+    })
+}
+
+/// Verify the export's successions in order, from the last dual checkpoint
+/// the client verified. Each extends the one before it; none rests on
+/// anything the export itself asserts about the heir.
+/// The heir trust the command line names.
+struct HeirTrustArgs<'a> {
+    root: Option<&'a str>,
+    ledger: &'a str,
+    cursor: Option<&'a str>,
+}
+
+fn verify_successions(
+    chain_id: u64,
+    args: &HeirTrustArgs<'_>,
+    export: &ChainExport,
+    tip: u64,
+    verified: &std::collections::BTreeSet<u64>,
+) -> Result<(), String> {
+    use budlum_core::light_client::succession::{
+        verify_return, verify_succession, SuccessionTrust,
+    };
+    if export.successions.is_empty() && export.returns.is_empty() {
+        return Ok(());
+    }
+    let network = budlum_core::core::chain_config::Network::from_chain_id(chain_id)
+        .ok_or("unknown network")?;
+    let mut heir = budlum_core::consensus::ldf::heir::HeirConfig::template(network).unwrap_or(
+        budlum_core::consensus::ldf::heir::HeirConfig {
+            heir_order: vec![1],
+            ledger_address: String::new(),
+            heir_chain_id: 0,
+        },
+    );
+    args.ledger.clone_into(&mut heir.ledger_address);
+    let heir_root = args.root.map(decode_hash32).transpose()?;
+    let last = export
+        .ldf_certificates
+        .iter()
+        .find(|c| c.subject.height == tip)
+        .ok_or("no verified dual certificate to extend")?;
+    let dead = std::collections::BTreeSet::new();
+    let mut cursor = parse_heir_cursor(args.cursor)?;
+    let mut prev = last.digest();
+    let mut tip_height = tip;
+    for proof in &export.successions {
+        let verified = verify_succession(
+            &SuccessionTrust {
+                chain_id,
+                heir: &heir,
+                heir_root,
+                cursor: cursor.clone(),
+                lane_a: &export.lane_a,
+                lane_b: &export.committee,
+                dead_schemes: &dead,
+                prev_certificate: prev,
+                tip_height,
+            },
+            proof,
+        )?;
+        println!(
+            "SUCCESSION VERIFIED height={} grade={} lane={:?} sequence={} digest=0x{}",
+            verified.height,
+            verified.grade.label(),
+            verified.lane,
+            verified.sequence,
+            hex::encode(verified.digest)
+        );
+        cursor = verified.cursor;
+        prev = verified.digest;
+        tip_height = verified.height;
+    }
+    for ret in &export.returns {
+        // The joint run rests on dual checkpoints this run verified, never
+        // on digests the export asserts.
+        let mut joint = Vec::with_capacity(ret.joint_heights.len());
+        for height in &ret.joint_heights {
+            if !verified.contains(height) {
+                return Err(format!(
+                    "the joint run names height {height}, which this run did not verify"
+                ));
+            }
+            let cert = export
+                .ldf_certificates
+                .iter()
+                .find(|c| c.subject.height == *height)
+                .ok_or_else(|| format!("no LDF certificate at joint height {height}"))?;
+            joint.push((*height, cert.digest()));
+        }
+        let verified_return = verify_return(
+            &SuccessionTrust {
+                chain_id,
+                heir: &heir,
+                heir_root,
+                cursor: cursor.clone(),
+                lane_a: &export.lane_a,
+                lane_b: &export.committee,
+                dead_schemes: &dead,
+                prev_certificate: prev,
+                tip_height,
+            },
+            &joint,
+            &ret.anchor,
+        )?;
+        println!(
+            "RETURN VERIFIED joint={}..{} anchor_height={} sequence={}",
+            verified_return.from,
+            verified_return.to,
+            verified_return.anchor.height,
+            verified_return.anchor.sequence
+        );
+        cursor = verified_return.anchor.cursor;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -328,6 +328,8 @@ pub enum ChainCommand {
     GetLdfTrust(oneshot::Sender<budlum_types::ldf::LdfTrust>),
     /// Whether both lanes sign with one hash family at the tip.
     GetLaneFamilyShared(oneshot::Sender<bool>),
+    /// The lane status: grade, lane states, one-lane mode, heir cursor.
+    GetLaneStatus(oneshot::Sender<crate::settlement::hub_gate::LaneStatusView>),
     /// The account policy of one address, if it has opened one.
     GetAuthPolicy(
         Address,
@@ -1882,6 +1884,13 @@ impl ChainHandle {
     pub async fn get_lane_family_shared(&self) -> Option<bool> {
         let (tx, rx) = oneshot::channel();
         let _ = self.tx.send(ChainCommand::GetLaneFamilyShared(tx)).await;
+        rx.await.ok()
+    }
+
+    /// The lane status: grade, lane states, one-lane mode, heir cursor.
+    pub async fn get_lane_status(&self) -> Option<crate::settlement::hub_gate::LaneStatusView> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.tx.send(ChainCommand::GetLaneStatus(tx)).await;
         rx.await.ok()
     }
 
@@ -3871,6 +3880,14 @@ impl ChainActor {
                 }
                 ChainCommand::GetLdfTrust(tx) => {
                     let _ = tx.send(self.blockchain.ldf_trust());
+                }
+                ChainCommand::GetLaneStatus(tx) => {
+                    let height = self.blockchain.chain.len() as u64;
+                    let _ = tx.send(crate::settlement::hub_gate::lane_status(
+                        &self.blockchain.state,
+                        self.blockchain.chain_id,
+                        height,
+                    ));
                 }
                 ChainCommand::GetLaneFamilyShared(tx) => {
                     let height = self.blockchain.chain.len() as u64;

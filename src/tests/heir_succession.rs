@@ -655,3 +655,239 @@ fn bridge_exits_wait_for_return() {
     state.settlement.ldf = w.ldf;
     assert!(crate::settlement::hub_gate::context(&state, 0).one_lane);
 }
+
+/// What a client that runs no node holds at the section start of `w`.
+fn client_trust<'a>(
+    w: &'a World,
+    heir: &'a HeirConfig,
+    dead: &'a std::collections::BTreeSet<u16>,
+) -> crate::light_client::succession::SuccessionTrust<'a> {
+    crate::light_client::succession::SuccessionTrust {
+        chain_id: CHAIN,
+        heir,
+        heir_root: None,
+        cursor: w.ldf.succession.cursor.clone(),
+        lane_a: &w.lanes.a,
+        lane_b: &w.lanes.b,
+        dead_schemes: dead,
+        prev_certificate: w.ldf.last_certificate,
+        tip_height: w.ldf.final_height,
+    }
+}
+
+/// IP-13: a client that runs no node takes a succession only with its
+/// canonical proof: the ledger proof, the anchor among the entries, a two
+/// thirds half certificate that extends its tip.
+#[test]
+fn light_client_accepts_succession_only_with_canonical_proof() {
+    use crate::light_client::succession::{verify_succession, SuccessionProof};
+    let mut w = world();
+    open(&mut w);
+    let heir = heir();
+    let dead = std::collections::BTreeSet::new();
+    let trust = client_trust(&w, &heir, &dead);
+    let half = half_a(subject(&w, cp(), w.ldf.last_certificate), 3);
+    let entries = anchor_entries(&half);
+    let proof = SuccessionProof {
+        half: half.clone(),
+        part_bytes: u32::MAX,
+        sync: sync_of(&w.ldf, entries.clone()),
+    };
+    let verified = verify_succession(&trust, &proof).expect("the canonical proof is taken");
+    assert_eq!(verified.grade, FinalityGrade::Succession);
+    assert_eq!(verified.height, cp());
+    assert_eq!(verified.lane, Lane::A);
+    assert_eq!(verified.digest, half.digest());
+    assert_eq!(verified.sequence, entries.len() as u64);
+    assert_eq!(verified.cursor.count, proof.sync.count);
+
+    // The same signatures without the anchor in the ledger: no succession.
+    let unanchored = SuccessionProof {
+        sync: sync_of(&w.ldf, vec![vec![0xF0, 1]]),
+        ..proof.clone()
+    };
+    let err = verify_succession(&trust, &unanchored).expect_err("no anchor, no succession");
+    assert!(err.contains("not anchored"), "{err}");
+
+    // The fake ledger proof outside a development chain.
+    let testnet = crate::core::chain_config::Network::Testnet
+        .chain_id()
+        .value();
+    let public = crate::light_client::succession::SuccessionTrust {
+        chain_id: testnet,
+        ..trust.clone()
+    };
+    let err = verify_succession(&public, &proof).expect_err("the fake proof is dev only");
+    assert!(err.contains("heir ledger proof"), "{err}");
+
+    // A real proof form against no trusted heir root.
+    let mut evm = proof.clone();
+    evm.sync.proof = HeirProof::Evm {
+        account_proof: Vec::new(),
+        count_proof: Vec::new(),
+        acc_proof: Vec::new(),
+    };
+    let err = verify_succession(&trust, &evm).expect_err("no trusted heir root");
+    assert!(err.contains("heir ledger proof"), "{err}");
+
+    // Below two thirds.
+    let thin = half_a(subject(&w, cp(), w.ldf.last_certificate), 1);
+    let thin_proof = SuccessionProof {
+        sync: sync_of(&w.ldf, anchor_entries(&thin)),
+        half: thin,
+        part_bytes: u32::MAX,
+    };
+    let err = verify_succession(&trust, &thin_proof).expect_err("one signer of three");
+    assert!(err.contains("half certificate"), "{err}");
+
+    // A half certificate that does not extend the client's tip.
+    let stray = half_a(subject(&w, cp(), [0xEE; 32]), 3);
+    let stray_proof = SuccessionProof {
+        sync: sync_of(&w.ldf, anchor_entries(&stray)),
+        half: stray,
+        part_bytes: u32::MAX,
+    };
+    let err = verify_succession(&trust, &stray_proof).expect_err("another parent");
+    assert!(err.contains("does not extend"), "{err}");
+}
+
+/// IP-13: an entry the proof leaves out, or carries out of order, is caught
+/// by the digest chain, whatever the ledger proof says.
+#[test]
+fn light_client_rejects_skipped_heir_entry() {
+    use crate::light_client::succession::{verify_succession, SuccessionProof};
+    let mut w = world();
+    open(&mut w);
+    let heir = heir();
+    let dead = std::collections::BTreeSet::new();
+    let trust = client_trust(&w, &heir, &dead);
+    let half = half_a(subject(&w, cp(), w.ldf.last_certificate), 3);
+    let mut entries = vec![vec![0xF0, 1], vec![0xF0, 2]];
+    entries.extend(anchor_entries(&half));
+    let full = SuccessionProof {
+        half,
+        part_bytes: u32::MAX,
+        sync: sync_of(&w.ldf, entries),
+    };
+    assert!(verify_succession(&trust, &full).is_ok());
+    assert_eq!(
+        verify_succession(&trust, &full).unwrap().sequence,
+        full.sync.count
+    );
+
+    // One entry left out: the count no longer matches the entries.
+    let mut skipped = full.clone();
+    skipped.sync.entries.remove(0);
+    let err = verify_succession(&trust, &skipped).expect_err("a skipped entry");
+    assert!(err.contains("skipped"), "{err}");
+
+    // The count adjusted to the shorter list: the digest chain breaks.
+    skipped.sync.count -= 1;
+    let err = verify_succession(&trust, &skipped).expect_err("a skipped entry");
+    assert!(err.contains("do not replay"), "{err}");
+
+    // Two entries swapped.
+    let mut swapped = full.clone();
+    swapped.sync.entries.swap(0, 1);
+    let err = verify_succession(&trust, &swapped).expect_err("reordered entries");
+    assert!(err.contains("do not replay"), "{err}");
+
+    // A client further along than the proof.
+    let ahead = crate::light_client::succession::SuccessionTrust {
+        cursor: crate::consensus::ldf::succession::HeirCursor {
+            count: full.sync.count + 1,
+            acc: [0; 32],
+        },
+        ..trust.clone()
+    };
+    let err = verify_succession(&ahead, &full).expect_err("behind the cursor");
+    assert!(err.contains("behind"), "{err}");
+}
+
+/// IP-13: the RPC reads the grade, each lane's state, one-lane mode, the
+/// shared family flag and the heir cursor out of the state.
+#[test]
+fn rpc_reports_grade_and_lane_state() {
+    use crate::settlement::hub_gate::lane_status;
+    let mut w = world();
+    let mut state = crate::core::account::AccountState::new();
+    state.settlement.ldf = w.ldf.clone();
+    let healthy = lane_status(&state, CHAIN, 1);
+    assert_eq!((healthy.lane_a, healthy.lane_b), ("healthy", "healthy"));
+    assert!(!healthy.one_lane_mode);
+    assert_eq!(healthy.grade, "dual");
+    assert!(!healthy.lane_family_shared);
+    assert_eq!(healthy.heir_cursor_count, 0);
+
+    kill_lane_b(&mut w);
+    let tip = w.ldf.succession.section.as_ref().unwrap();
+    let (height, prev) = (tip.tip_height + cp(), tip.tip_digest);
+    let good = half_a(subject(&w, height, prev), 3);
+    replay(&mut w, anchor_entries(&good)).unwrap();
+    state.settlement.ldf = w.ldf.clone();
+    let one_lane = lane_status(&state, CHAIN, height);
+    assert_eq!(one_lane.lane_a, "healthy");
+    assert_eq!(one_lane.lane_b, "dead");
+    assert!(one_lane.one_lane_mode);
+    assert_eq!(one_lane.final_height, height);
+    assert_eq!(one_lane.grade, FinalityGrade::Succession.label());
+    assert_eq!(one_lane.successions, 1);
+    assert_eq!(one_lane.heir_cursor_count, w.ldf.succession.cursor.count);
+    assert_eq!(
+        one_lane.heir_cursor_acc,
+        hex::encode(w.ldf.succession.cursor.acc)
+    );
+    let json = serde_json::to_value(&one_lane).unwrap();
+    for field in [
+        "grade",
+        "lane_a",
+        "lane_b",
+        "one_lane_mode",
+        "lane_family_shared",
+        "heir_cursor_count",
+        "policy_format",
+        "sessions_allowed",
+    ] {
+        assert!(json.get(field).is_some(), "the RPC answer names {field}");
+    }
+}
+
+/// IP-13: a client that runs no node takes the return only over a full run
+/// of `return_checkpoints` joint certificates and the anchor on its last.
+#[test]
+fn light_client_verifies_return_over_joint_run() {
+    use crate::light_client::succession::{verify_return, SuccessionProof};
+    let w = world();
+    let p = params();
+    let heir = heir();
+    let dead = std::collections::BTreeSet::new();
+    let trust = client_trust(&w, &heir, &dead);
+    let joint: Vec<(u64, [u8; 32])> = (1..=p.return_checkpoints)
+        .map(|k| (k * cp(), [k as u8; 32]))
+        .collect();
+    let last = *joint.last().unwrap();
+    let half = half_a(subject(&w, last.0 + cp(), last.1), 3);
+    let proof = SuccessionProof {
+        sync: sync_of(&w.ldf, anchor_entries(&half)),
+        half,
+        part_bytes: u32::MAX,
+    };
+    let ret = verify_return(&trust, &joint, &proof).expect("the return");
+    assert_eq!((ret.from, ret.to), (cp(), last.0));
+    assert_eq!(ret.anchor.grade, FinalityGrade::Dual);
+
+    // One joint certificate short.
+    let err = verify_return(&trust, &joint[1..], &proof).expect_err("a short run");
+    assert!(err.contains("needs"), "{err}");
+    // A gap in the run.
+    let mut gapped = joint.clone();
+    gapped.remove(3);
+    gapped.push((last.0 + 2 * cp(), [0x77; 32]));
+    let err = verify_return(&trust, &gapped, &proof).expect_err("a gap");
+    assert!(err.contains("skips"), "{err}");
+    // An anchor that is not on the last joint certificate.
+    let mut other = joint.clone();
+    other.last_mut().unwrap().1 = [0x99; 32];
+    let err = verify_return(&trust, &other, &proof).expect_err("another parent");
+    assert!(err.contains("does not extend"), "{err}");
+}
