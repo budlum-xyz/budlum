@@ -266,7 +266,14 @@ impl ZkVmExecutor {
         let program = decode_program(bytecode)?;
         let mut vm = Vm::with_mainnet_mode(CONTRACT_VM_MEMORY_BYTES, gas_limit, mainnet)
             .with_step_limit(bud_vm::MAX_CONTRACT_TRACE_STEPS);
-        vm.context.sender = ctx.sender;
+        // The full 32-byte caller, so `Syscall` 10 to 13 return its four
+        // words. Setting only `sender` left them returning the first eight
+        // bytes and three zeros in mainnet mode.
+        if ctx.sender_words == [0u64; 4] {
+            vm.context.sender = ctx.sender;
+        } else {
+            vm.context.set_sender_words(ctx.sender_words);
+        }
         vm.context.nonce = ctx.nonce;
         vm.context.block_height = ctx.block_height;
 
@@ -457,7 +464,14 @@ fn prove_bytecode_inner_with_memory(
     };
     let mut vm = Vm::with_mainnet_mode(CONTRACT_VM_MEMORY_BYTES, gas_limit, mainnet)
         .with_step_limit(max_steps);
-    vm.context.sender = ctx.sender;
+    // The full 32-byte caller, so `Syscall` 10 to 13 return its four
+    // words. Setting only `sender` left them returning the first eight
+    // bytes and three zeros in mainnet mode.
+    if ctx.sender_words == [0u64; 4] {
+        vm.context.sender = ctx.sender;
+    } else {
+        vm.context.set_sender_words(ctx.sender_words);
+    }
     vm.context.nonce = ctx.nonce;
     vm.context.block_height = ctx.block_height;
     if let Some(setup) = setup {
@@ -545,6 +559,7 @@ fn build_public_inputs_for_chain(
         sender: vm.context.sender,
         nonce: vm.context.nonce,
         block_height: vm.context.block_height,
+        sender_words: vm.syscall_sender_words(),
         memory_words: vm.memory_words(),
         gas_limit: vm.gas_limit,
         gas_used: receipt.gas_used,

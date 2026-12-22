@@ -65,6 +65,7 @@ fn run_seeded(program: &[u64], seeds: &[(usize, u64)]) -> (Vm, ExecutionPublicIn
         sender: 0,
         nonce: 0,
         block_height: 0,
+        sender_words: vm.syscall_sender_words(),
         memory_words: vm.memory_words(),
         gas_limit: vm.gas_limit,
         gas_used: receipt.gas_used,
@@ -498,6 +499,7 @@ fn inputs_of(
         sender: 0,
         nonce: 0,
         block_height: 0,
+        sender_words: vm.syscall_sender_words(),
         memory_words: vm.memory_words(),
         gas_limit: vm.gas_limit,
         gas_used: receipt.gas_used,
@@ -600,6 +602,7 @@ fn fault_halt_requires_a_real_fault() {
                     sender: 0,
                     nonce: 0,
                     block_height: 0,
+                    sender_words: vm.syscall_sender_words(),
                     memory_words: vm.memory_words(),
                     gas_limit: vm.gas_limit,
                     gas_used: claimed_gas,
@@ -740,6 +743,7 @@ fn memory_bound_is_part_of_the_statement() {
     Prover::verify(&honest, &pi, &program).expect("verify");
 
     let small = ExecutionPublicInputs {
+        sender_words: [0; 4],
         memory_words: 512,
         ..pi.clone()
     };

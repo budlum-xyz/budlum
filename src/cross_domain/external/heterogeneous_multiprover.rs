@@ -1166,6 +1166,7 @@ mod tests {
             sender: vm.context.sender,
             nonce: vm.context.nonce,
             block_height: BATCH_INDEX,
+            sender_words: vm.syscall_sender_words(),
             memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,

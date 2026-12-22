@@ -1,7 +1,7 @@
 use p3_air::{Air, AirBuilder, BaseAir, ExtensionBuilder, PermutationAirBuilder, WindowAccess};
 use p3_field::PrimeCharacteristicRing;
 
-pub const TRACE_WIDTH: usize = 1234;
+pub const TRACE_WIDTH: usize = 1242;
 
 /// Columns in the preprocessed (program ROM) trace: pc, raw instruction word,
 /// active flag, then the four decoded fields (opcode, rd, rs1, rs2).
@@ -704,8 +704,23 @@ pub const SYSCALL_NUMBERS: [u64; 4] = [1, 2, 3, 6];
 
 /// Index of the first public value of `memory_words` (two 32-bit limbs).
 pub const PV_MEMORY_WORDS: usize = 56;
+/// Index of the first public value of `sender_words`: four words, two 32-bit
+/// limbs each, the values `Syscall` 10 to 13 return.
+pub const PV_SENDER_WORDS: usize = 58;
 /// Number of public values of the AIR.
-pub const NUM_PUBLIC_VALUES: usize = 58;
+pub const NUM_PUBLIC_VALUES: usize = 66;
+
+/// Flags of the four caller-word syscalls, `imm = 10 + k` for column `k`.
+///
+/// The 32-byte sender used to be refused by BudAir: the statement carried
+/// only the first eight bytes of the address, so a program that told callers
+/// apart by their full address could not be proven, and one that used
+/// `Syscall` 1 told them apart by 64 bits. Each caller word is now a public
+/// input and a `Syscall 10 + k` row is constrained to return it, pinned in both
+/// directions like [`COL_SYSCALL_IS_1`].
+pub const COL_SYSCALL_IS_SENDER_WORD_BASE: usize = 1234;
+/// Inverse witnesses of `imm - (10 + k)` for the caller-word flags.
+pub const COL_SYSCALL_SENDER_INV_BASE: usize = 1238;
 
 /// An image row: one link of the initial-image chain.
 ///
@@ -892,6 +907,15 @@ pub const PUBLIC_INPUT_BINDINGS: &[PublicInputRow] = &[
         anchor: "public_inputs[PV_MEMORY_WORDS].into()",
         note: "every memory address is range checked below it",
     },
+    PublicInputRow {
+        name: "sender_words",
+        first: 58,
+        len: 8,
+        binding: PublicInputBinding::TranscriptOnly,
+        anchor: "",
+        note: "a Syscall 10 + k row is constrained to return word k, so the 32-byte \
+               sender is proven for a program that reads it and for no other",
+    },
 ];
 
 // The table covers every public value once, in order.
@@ -1013,17 +1037,6 @@ impl<F: p3_field::Field> BaseAir<F> for BudAir {
             let decoded = in_program
                 .then(|| bud_isa::Instruction::decode_any(inst).ok())
                 .flatten();
-            // Extended 256-bit caller-word syscalls (10..=13) are only valid in
-            // native UEL execution; ExecutionPublicInputs commits only the 64-bit
-            // `sender`, so BudAir must reject any program containing Syscall
-            // 10..=13 fail-closed rather than folding them into `unknown_syscall`.
-            if matches!(
-                decoded,
-                Some(d) if d.opcode == bud_isa::Opcode::Syscall
-                    && bud_isa::is_sender_word_syscall(d.imm)
-            ) {
-                return None;
-            }
             let imm = decoded.map(|d| d.imm).unwrap_or(0);
             let imm_field = match u64::try_from(imm) {
                 Ok(non_neg) => F::from_u64(non_neg),
@@ -2392,6 +2405,32 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
                 .assert_zero(flag.clone());
         }
 
+        // The caller-word syscalls, `Syscall 10 + k` returns sender word `k`
+        // (`public_inputs[PV_SENDER_WORDS + 2k ..]`), pinned the same way.
+        let mut sender_word_flags: AB::Expr = AB::Expr::ZERO;
+        for k in 0..4 {
+            let flag: AB::Expr = cur[COL_SYSCALL_IS_SENDER_WORD_BASE + k].into();
+            let inv: AB::Expr = cur[COL_SYSCALL_SENDER_INV_BASE + k].into();
+            let number = bud_isa::SYSCALL_SENDER_WORD_FIRST as u64 + k as u64;
+            let d = imm.clone() - AB::Expr::from(AB::F::from_u64(number));
+            builder
+                .when(is_syscall.clone())
+                .assert_zero(flag.clone() - one.clone() + d.clone() * inv);
+            builder
+                .when(is_syscall.clone())
+                .assert_zero(flag.clone() * d);
+            builder
+                .when(one.clone() - is_syscall.clone())
+                .assert_zero(flag.clone());
+            let expected_word = public_inputs[PV_SENDER_WORDS + 2 * k].into()
+                + public_inputs[PV_SENDER_WORDS + 2 * k + 1].into()
+                    * AB::Expr::from(AB::F::from_u64(1 << 32));
+            builder
+                .when(is_syscall.clone())
+                .assert_zero(flag.clone() * (rd_val_new.clone() - expected_word));
+            sender_word_flags += flag;
+        }
+
         let is_sc1 = syscall_flags[0].0.clone();
         let is_sc2 = syscall_flags[1].0.clone();
         let is_sc3 = syscall_flags[2].0.clone();
@@ -2414,7 +2453,8 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
         let known_syscall = syscall_flags[0].0.clone()
             + syscall_flags[1].0.clone()
             + syscall_flags[2].0.clone()
-            + syscall6_flag.clone();
+            + syscall6_flag.clone()
+            + sender_word_flags;
         builder
             .when(is_syscall.clone())
             .assert_zero((one.clone() - known_syscall) * rd_val_new.clone());
@@ -4018,7 +4058,7 @@ mod base_air_boundary_tests {
     }
 
     #[test]
-    fn the_air_refuses_exactly_the_shared_sender_word_range() {
+    fn the_air_builds_a_program_table_for_every_syscall_number() {
         let program_with = |imm: i32| {
             vec![
                 Instruction {
@@ -4032,6 +4072,7 @@ mod base_air_boundary_tests {
                 Opcode::Halt as u64,
             ]
         };
+        // The caller-word syscalls 10 to 13 are proven, not refused.
         for imm in [9, 10, 11, 12, 13, 14] {
             let air = BudAir {
                 hiding: false,
@@ -4040,11 +4081,7 @@ mod base_air_boundary_tests {
             };
             let trace: Option<p3_matrix::dense::RowMajorMatrix<Goldilocks>> =
                 air.preprocessed_trace();
-            assert_eq!(
-                trace.is_none(),
-                bud_isa::is_sender_word_syscall(imm),
-                "imm {imm}"
-            );
+            assert!(trace.is_some(), "imm {imm}");
         }
     }
 
@@ -4198,6 +4235,7 @@ mod base_air_boundary_tests {
             sender: vm.context.sender,
             nonce: vm.context.nonce,
             block_height: vm.context.block_height,
+            sender_words: vm.syscall_sender_words(),
             memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: receipt.gas_used,

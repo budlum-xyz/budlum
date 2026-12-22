@@ -1328,6 +1328,7 @@ pub fn prove_private_transfer_v1(
         sender: 0,
         nonce: 0,
         block_height: 0,
+        sender_words: vm.syscall_sender_words(),
         memory_words: vm.memory_words(),
         gas_limit: vm.gas_limit,
         gas_used: receipt.gas_used,

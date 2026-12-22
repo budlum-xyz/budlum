@@ -787,6 +787,7 @@ impl AiExecutionPublicInputs {
             sender: self.sender,
             nonce: self.nonce,
             block_height: self.block_height,
+            sender_words: [0; 4],
             memory_words: self.memory_words,
             gas_limit: self.gas_limit,
             gas_used: self.gas_used,

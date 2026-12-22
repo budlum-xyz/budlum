@@ -142,6 +142,7 @@ mod gates {
     pub mod native_security_review;
     pub mod network_hardening_gate;
     pub mod nightly_workflows_are_required;
+    pub mod no_64_bit_binding;
     pub mod no_conflict_markers;
     pub mod no_constant_fallback;
     pub mod no_constant_security_verdicts;
@@ -255,6 +256,14 @@ struct Gate {
 }
 
 const GATES: &[Gate] = &[
+    Gate {
+        name: "no-64-bit-binding",
+        replaces: None,
+        run: gates::no_64_bit_binding::run,
+        run_log: None,
+        run_args: None,
+        self_test: gates::no_64_bit_binding::self_test,
+    },
     Gate {
         name: "public-inputs-are-bound",
         replaces: None,

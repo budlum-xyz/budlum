@@ -197,6 +197,20 @@ impl Context {
             self.sender_words
         }
     }
+
+    /// The caller words as field elements: what `Syscall` 10 to 13 return
+    /// and what a proof's `sender_words` must state. A word at or above the
+    /// modulus is reduced, as every register value is.
+    #[must_use]
+    pub const fn canonical_sender_words(&self) -> [u64; 4] {
+        let w = self.effective_sender_words();
+        [
+            w[0] % GOLDILOCKS_P,
+            w[1] % GOLDILOCKS_P,
+            w[2] % GOLDILOCKS_P,
+            w[3] % GOLDILOCKS_P,
+        ]
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -897,7 +911,7 @@ impl Vm {
                     bud_isa::SYSCALL_SENDER_WORD_FIRST..=bud_isa::SYSCALL_SENDER_WORD_LAST
                         if self.mainnet_mode || self.context.sender_words != [0u64; 4] =>
                     {
-                        let words = self.context.effective_sender_words();
+                        let words = self.syscall_sender_words();
                         let idx = (inst.imm - bud_isa::SYSCALL_SENDER_WORD_FIRST) as usize;
                         words.get(idx).copied().unwrap_or(0)
                     }
@@ -1267,6 +1281,18 @@ impl Vm {
     /// input of a proof of this VM's execution.
     pub fn memory_words(&self) -> u64 {
         (self.memory.len() / 8) as u64
+    }
+
+    /// What `Syscall` 10 to 13 return, word `k` for `imm = 10 + k`: the
+    /// `sender_words` public input of a proof of this VM's execution. Zero
+    /// when the caller words are not set outside mainnet mode, as the
+    /// syscalls then return zero.
+    pub fn syscall_sender_words(&self) -> [u64; 4] {
+        if self.mainnet_mode || self.context.sender_words != [0u64; 4] {
+            self.context.canonical_sender_words()
+        } else {
+            [0; 4]
+        }
     }
 
     /// Classify the error a step returned as the proof sees it.

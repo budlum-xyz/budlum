@@ -82,6 +82,11 @@ pub struct ExecutionPublicInputs {
     /// same bound. A consumer pins this to the memory size its programs run
     /// with; a prover that picks a larger memory proves a different machine.
     pub memory_words: u64,
+    /// The 32-byte sender as four field elements: what `Syscall` 10 to 13
+    /// return (`Vm::syscall_sender_words`), bound by the AIR at
+    /// `public_inputs[58..66]`. A program that reads them is proven against
+    /// these words; one that does not proves nothing about them.
+    pub sender_words: [u64; 4],
 }
 
 /// The event digest of a receipt's event list: a four-lane Poseidon chain
@@ -444,6 +449,7 @@ mod envelope_bounds_tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: [0; 4],
             memory_words: 1 << 29,
             gas_limit: 1_000_000,
             gas_used: 0,
@@ -471,6 +477,7 @@ mod envelope_bounds_tests {
             sender: 42,
             nonce: 1,
             block_height: 100,
+            sender_words: [0; 4],
             memory_words: 1 << 29,
             gas_limit: 1_000_000,
             gas_used: 10,

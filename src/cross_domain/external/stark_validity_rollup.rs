@@ -33,7 +33,7 @@
 //!    pre_state_root, post_state_root, state_diff_root, l1_da_blob_commitment,
 //!    da_blob_count, prev_forced_queue_head, next_forced_queue_head,
 //!    withdrawal_root, batch_block_hash)` and enforces constant-time equality
-//!    with `inputs.sender` while requiring `inputs.final_state_root ==
+//!    of all 256 bits with `inputs.sender_words` while requiring `inputs.final_state_root ==
 //!    inputs.state_writes_digest == post_state_root` (in-circuit Poseidon
 //!    storage-write chain) before verifying the transparent Goldilocks FRI
 //!    STARK proof against the pinned program hash.
@@ -279,22 +279,28 @@ pub fn compute_forced_queue_head(prev_head: &Hash32, entries: &[ForcedInclusionE
 /// Goldilocks prime field modulus `2^64 - 2^32 + 1` used by Plonky3 `BudAir`.
 const GOLDILOCKS_MODULUS: u64 = 0xFFFF_FFFF_0000_0001;
 
-/// Projects a 32-byte [`compute_batch_da_binding`] digest onto two canonical
-/// Goldilocks field elements bound into `(ExecutionPublicInputs::sender,
-/// ExecutionPublicInputs::nonce)` and witnessable inside the STARK trace.
+/// Spreads a 32-byte [`compute_batch_da_binding`] digest over the four
+/// caller words of the statement (`ExecutionPublicInputs::sender_words`),
+/// eight little-endian bytes per word, each reduced into the Goldilocks field
+/// as the VM's `Syscall` 10 to 13 return it.
+///
+/// The binding used to be projected onto the `(sender, nonce)` pair, two
+/// field elements, so it kept about 128 of its 256 bits and a second batch
+/// with the same projection cost about 2^64 work. A word changes only when its
+/// eight bytes change or move by exactly the modulus, so this keeps the full
+/// digest up to a 2^-32 chance per word that a second byte string reduces to
+/// it, which a SHA-256 preimage search would have to hit.
 ///
 /// Convenience: exposed for rollup batch provers constructing public inputs.
 #[must_use]
-pub fn batch_binding_context_words(binding: &Hash32) -> (u64, u64) {
-    let mut lo = [0u8; 16];
-    let mut hi = [0u8; 16];
-    if let Some((first, second)) = binding.split_at_checked(16) {
-        lo.copy_from_slice(first);
-        hi.copy_from_slice(second);
+pub fn batch_binding_sender_words(binding: &Hash32) -> [u64; 4] {
+    let mut words = [0u64; 4];
+    for (word, chunk) in words.iter_mut().zip(binding.chunks_exact(8)) {
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(chunk);
+        *word = u64::from_le_bytes(bytes) % GOLDILOCKS_MODULUS;
     }
-    let w0 = u64::try_from(u128::from_le_bytes(lo) % u128::from(GOLDILOCKS_MODULUS)).unwrap_or(0);
-    let w1 = u64::try_from(u128::from_le_bytes(hi) % u128::from(GOLDILOCKS_MODULUS)).unwrap_or(0);
-    (w0, w1)
+    words
 }
 
 /// Computes the canonical `BDLM_STARK_ROLLUP_BATCH_V1` commitment over batch
@@ -551,22 +557,14 @@ fn verify_rollup_batch(
     }
 
     // Bind the full 256-bit batch + DA + forced-queue commitment into the
-    // canonical Goldilocks `(sender, nonce)` STARK public-input slots.
+    // four caller words of the STARK statement.
     let expected_binding = compute_batch_da_binding(hdr);
-    let (expected_sender, expected_nonce) = batch_binding_context_words(&expected_binding);
-    let sender_ok = bool::from(
-        ev.inputs
-            .sender
-            .to_le_bytes()
-            .ct_eq(&expected_sender.to_le_bytes()),
-    );
-    let nonce_ok = bool::from(
-        ev.inputs
-            .nonce
-            .to_le_bytes()
-            .ct_eq(&expected_nonce.to_le_bytes()),
-    );
-    if !sender_ok || !nonce_ok {
+    let expected_words = batch_binding_sender_words(&expected_binding);
+    let mut words_ok = subtle::Choice::from(1u8);
+    for (got, want) in ev.inputs.sender_words.iter().zip(expected_words.iter()) {
+        words_ok &= got.to_le_bytes().ct_eq(&want.to_le_bytes());
+    }
+    if !bool::from(words_ok) {
         return Err(AdapterError::ConsensusRule {
             rule:
                 "StarkRollup STARK public-input commitment does not bind batch DA and forced queue"
@@ -973,14 +971,13 @@ mod tests {
             batch_block_hash: [0xB7; 32],
         };
         let batch_binding = compute_batch_da_binding(&header);
-        let (sender_word, nonce_word) = batch_binding_context_words(&batch_binding);
+        let binding_words = batch_binding_sender_words(&batch_binding);
 
-        // Execute with `(sender, nonce) = batch_binding_context_words` so the
-        // AIR trace witnesses the exact batch DA + forced-inclusion commitment.
+        // Execute with the caller words set to the batch binding so the
+        // statement carries the exact batch DA + forced-inclusion commitment.
         let mut vm = bud_vm::Vm::new(4096);
         vm.registers[4] = PARENT_SEED_WORD;
-        vm.context.sender = sender_word;
-        vm.context.nonce = nonce_word;
+        vm.context.set_sender_words(binding_words);
         vm.context.block_height = batch_number;
         let receipt = vm.run_receipt(&program);
         assert!(receipt.success);
@@ -990,9 +987,10 @@ mod tests {
             program_hash,
             initial_state_root: pre_root,
             final_state_root: post_root,
-            sender: sender_word,
-            nonce: nonce_word,
+            sender: vm.context.sender,
+            nonce: 0,
             block_height: batch_number,
+            sender_words: vm.syscall_sender_words(),
             memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
