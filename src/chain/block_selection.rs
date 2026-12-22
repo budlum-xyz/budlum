@@ -127,7 +127,11 @@ mod tests {
             // Runs of refusals and long runs of acceptance.
             let nonce = if nonce < 200 { nonce * 2 } else { nonce };
             let taken = selection.execute_with(&tx(nonce), half_writer);
-            assert_eq!(taken.is_ok(), nonce % 2 == 0);
+            if nonce % 2 == 1 {
+                assert!(taken.is_err(), "nonce {nonce} is refused");
+            } else {
+                assert!(taken.is_ok(), "nonce {nonce} is taken");
+            }
             accepted += u64::from(taken.is_ok());
             for side in [1, 2] {
                 let balance = selection.state().get_balance(&Address::from([side; 32]));

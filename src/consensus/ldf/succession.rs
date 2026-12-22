@@ -268,6 +268,10 @@ impl LaneAlive {
 
 /// The door entry carrying `tx`.
 ///
+/// WIRING: the relayer that posts a refused transaction to the heir's
+/// ledger builds its entry with this; the chain side replays such entries
+/// through `HeirSync`. No CLI posts door entries yet (PR #270 lists it).
+///
 /// # Errors
 ///
 /// The transaction does not encode.
@@ -503,8 +507,94 @@ impl SuccessionState {
     /// The digest the LDF state root folds in.
     #[must_use]
     pub fn digest(&self) -> [u8; 32] {
-        let encoded = bincode::serialize(self).unwrap_or_default();
-        hash_fields_bytes(&[b"BDLM_HEIR_SUCCESSION_STATE_V1", &encoded])
+        hash_fields_bytes(&[b"BDLM_HEIR_SUCCESSION_STATE_V1", &self.encode()])
+    }
+
+    /// The state's bytes, written field by field so the encoding cannot
+    /// fail. They are the bytes bincode's default (fixed-width little-endian
+    /// integers, `u64` lengths, a `u8` option tag, a `u32` variant index)
+    /// gives, so the digest is the one every node computed before; the test
+    /// `succession_encoding_is_bincode` holds the two together.
+    fn encode(&self) -> Vec<u8> {
+        fn lane(out: &mut Vec<u8>, lane: Lane) {
+            let index: u32 = match lane {
+                Lane::A => 0,
+                Lane::B => 1,
+            };
+            out.extend_from_slice(&index.to_le_bytes());
+        }
+        fn opt_lane(out: &mut Vec<u8>, l: Option<Lane>) {
+            match l {
+                None => out.push(0),
+                Some(l) => {
+                    out.push(1);
+                    lane(out, l);
+                }
+            }
+        }
+        fn bytes(out: &mut Vec<u8>, b: &[u8]) {
+            out.extend_from_slice(&(b.len() as u64).to_le_bytes());
+            out.extend_from_slice(b);
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(&self.cursor.count.to_le_bytes());
+        out.extend_from_slice(&self.cursor.acc);
+        match &self.section {
+            None => out.push(0),
+            Some(section) => {
+                out.push(1);
+                out.extend_from_slice(&section.start_height.to_le_bytes());
+                out.extend_from_slice(&section.start_digest);
+                opt_lane(&mut out, section.anchor_lane);
+                out.extend_from_slice(&section.tip_height.to_le_bytes());
+                out.extend_from_slice(&section.tip_digest);
+                out.extend_from_slice(&section.witness_base.to_le_bytes());
+                for total in section.alive_total {
+                    out.extend_from_slice(&total.to_le_bytes());
+                }
+                match &section.pending {
+                    None => out.push(0),
+                    Some(pending) => {
+                        out.push(1);
+                        lane(&mut out, pending.lane);
+                        out.extend_from_slice(&pending.subject_digest);
+                        out.extend_from_slice(&pending.total.to_le_bytes());
+                        bytes(&mut out, &pending.bytes);
+                        out.extend_from_slice(&pending.next.to_le_bytes());
+                    }
+                }
+            }
+        }
+        opt_lane(&mut out, self.dead);
+        for n in [self.joint, self.joint_first, self.joint_last] {
+            out.extend_from_slice(&n.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.anchors.len() as u64).to_le_bytes());
+        for anchor in &self.anchors {
+            out.extend_from_slice(&anchor.height.to_le_bytes());
+            out.extend_from_slice(&anchor.digest);
+            lane(&mut out, anchor.lane);
+            out.extend_from_slice(&anchor.sequence.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.successions.len() as u64).to_le_bytes());
+        for cert in &self.successions {
+            out.extend_from_slice(&cert.half);
+            out.extend_from_slice(&cert.height.to_le_bytes());
+            out.extend_from_slice(&cert.heir.to_le_bytes());
+            out.extend_from_slice(&cert.sequence.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.returns.len() as u64).to_le_bytes());
+        for ret in &self.returns {
+            out.extend_from_slice(&ret.anchor);
+            out.extend_from_slice(&ret.from.to_le_bytes());
+            out.extend_from_slice(&ret.to.to_le_bytes());
+            out.extend_from_slice(&ret.sequence.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.door_queue.len() as u64).to_le_bytes());
+        for entry in &self.door_queue {
+            bytes(&mut out, entry);
+        }
+        out
     }
 
     /// Whether a lane is dead: the chain is in one-lane mode.
@@ -627,6 +717,12 @@ impl SuccessionState {
 /// `block_ms` as its own may be proposed by the lane B fallback proposer:
 /// once lane A is dead, always; while it is only silent, after
 /// `fallback_gap_slots` empty slots.
+///
+/// WIRING: block production does not call the fallback proposer yet; a
+/// node with lane A silent waits. The rule, its gap and the fork choice
+/// (`lane_a_block_wins`) are fixed here and tested in
+/// `src/tests/heir_succession.rs` so the producer change is a call, not a
+/// new rule (PR #270 lists it).
 #[must_use]
 pub fn fallback_allowed(
     parent_ms: u128,
@@ -645,6 +741,9 @@ pub fn fallback_allowed(
 
 /// Fork choice between a lane A block and a fallback block on the same
 /// parent: the lane A block wins at the same or an earlier slot.
+///
+/// WIRING: called by fork choice once the fallback proposer produces blocks
+/// (see `fallback_allowed`).
 #[must_use]
 pub const fn lane_a_block_wins(lane_a_slot: u64, fallback_slot: u64) -> bool {
     lane_a_slot <= fallback_slot
@@ -748,6 +847,9 @@ impl super::LdfState {
     /// when lane A is silent and the block at `block_ms` comes at least
     /// `fallback_gap_slots` slots after its parent at `parent_ms`, or lane A
     /// is dead. `None` otherwise: the block belongs to lane A.
+    ///
+    /// WIRING: the producer's call once the fallback is wired (see
+    /// `fallback_allowed`).
     #[must_use]
     pub fn fallback_proposer(
         &self,
@@ -1141,5 +1243,69 @@ impl super::LdfState {
             section.witness_base = section.tip_height;
         }
         EntryOutcome::Alive
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The hand-written encoding is bincode's, byte for byte: the digest
+    /// did not move when the fallible encoder left.
+    #[test]
+    fn succession_encoding_is_bincode() {
+        let full = SuccessionState {
+            cursor: HeirCursor {
+                count: 7,
+                acc: [0x11; 32],
+            },
+            section: Some(Section {
+                start_height: 100,
+                start_digest: [0x22; 32],
+                anchor_lane: Some(Lane::B),
+                tip_height: 140,
+                tip_digest: [0x33; 32],
+                witness_base: 3,
+                alive_total: [u128::MAX - 1, 5],
+                pending: Some(PendingAnchor {
+                    lane: Lane::A,
+                    subject_digest: [0x44; 32],
+                    total: 3,
+                    bytes: vec![1, 2, 3],
+                    next: 1,
+                }),
+            }),
+            dead: Some(Lane::B),
+            joint: 2,
+            joint_first: 150,
+            joint_last: 160,
+            anchors: vec![CanonicalAnchor {
+                height: 120,
+                digest: [0x55; 32],
+                lane: Lane::A,
+                sequence: 9,
+            }],
+            successions: vec![SuccessionCertificate {
+                half: [0x66; 32],
+                height: 130,
+                heir: 4,
+                sequence: 10,
+            }],
+            returns: vec![ReturnCertificate {
+                anchor: [0x77; 32],
+                from: 10,
+                to: 20,
+                sequence: 11,
+            }],
+            door_queue: vec![vec![0xAB; 5], Vec::new()],
+        };
+        let mut no_pending = full.clone();
+        if let Some(section) = no_pending.section.as_mut() {
+            section.anchor_lane = None;
+            section.pending = None;
+        }
+        for state in [SuccessionState::default(), full, no_pending] {
+            assert_eq!(state.encode(), bincode::serialize(&state).unwrap());
+        }
     }
 }

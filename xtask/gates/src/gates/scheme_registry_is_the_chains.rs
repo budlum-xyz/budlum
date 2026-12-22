@@ -57,6 +57,16 @@ const INITIAL_STATE: &[(&str, &str, &str)] = &[
         "offline_registry",
         "a domain signer's own tool checks a payload before it is sent; the settlement door checks it again under the chain's registry",
     ),
+    (
+        "src/chain/genesis.rs",
+        "validate_launch_lanes",
+        "a launch genesis is checked before any block exists, so the statuses are the genesis ones; it verifies no signature",
+    ),
+    (
+        "src/crypto/authority.rs",
+        "sign",
+        "a signer with no chain at hand (a ceremony or a domain tool) signs both halves; it verifies nothing, and the chain verifies under its own registry",
+    ),
 ];
 
 /// Directories that are never production source.

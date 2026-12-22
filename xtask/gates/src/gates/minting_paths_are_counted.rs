@@ -80,9 +80,12 @@ const DIRECT_BALANCE_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/chain/genesis.rs",
-        3,
+        4,
         "three initial genesis allocation credits inside genesis construction, \
-         bounded by the genesis supply invariant before any block executes.",
+         bounded by the genesis supply invariant before any block executes, \
+         and the canary bounty escrow, carved out of the ecosystem share in \
+         the same allocation (the ecosystem balance is reduced by the escrow \
+         first), so the total is unchanged.",
     ),
     (
         "src/core/account.rs",
@@ -127,8 +130,8 @@ const DIRECT_BALANCE_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/execution/executor.rs",
-        15,
-        "fifteen `checked_add` transfer/escrow settlements inside transaction \
+        16,
+        "sixteen `checked_add` transfer/escrow settlements inside transaction \
          execution: P2P transfer receiver credit (debited from sender), BNS \
          resale seller credit (debited from buyer), NFT boost creator and \
          burn-reserve shares (carved out of booster debit), data marketplace \
@@ -140,7 +143,10 @@ const DIRECT_BALANCE_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
          payouts (the deposit is part of the sender's `final_debit`, each \
          payout is a `checked_sub` from the sale escrow first), and a board \
          grant escrow deposit and release payout (the same shape over the \
-         grant's own escrow account). None creates new supply.",
+         grant's own escrow account), and the canary bounty payout to the \
+         claimer of a credited canary (taken out of the canary escrow with a \
+         subtraction first, capped at the escrow's balance). None creates new \
+         supply.",
     ),
     (
         "src/settlement/domains.rs",

@@ -28,7 +28,6 @@ budzero/bud-state/src/lib.rs	fn	get_empty_hash
 budzero/bud-state/src/lib.rs	fn	hash_account
 budzero/bud-state/src/lib.rs	fn	verify_account_proof
 budzero/bud-state/src/note.rs	fn	from_field_elements
-budzero/bud-state/src/note.rs	fn	spend
 budzero/bud-state/src/note.rs	struct	NoteRegistry
 budzero/bud-vm/src/lib.rs	const	POSEIDON_ALPHA
 budzero/bud-vm/src/lib.rs	const	POSEIDON_ROUNDS_IN_USE
@@ -441,7 +440,6 @@ src/cross_domain/evm/verify.rs	struct	SyncAttestation
 src/cross_domain/message.rs	fn	calculate_message_id
 src/cross_domain/nonce.rs	fn	processed_count
 src/cross_domain/relayer.rs	fn	expired_relays
-src/cross_domain/relayer.rs	fn	is_relayed
 src/cross_domain/relayer.rs	struct	RelayLedger
 src/cross_domain/relayer.rs	struct	RelayRecord
 src/crypto/domain_tags.rs	const	BUDLUM_PREFIXED_DOMAIN_TAGS
@@ -486,13 +484,10 @@ src/domain/plugin_registry.rs	struct	PluginReplacement
 src/domain/registry.rs	fn	domain_leaf_hash
 src/domain/sovereign.rs	const	MAX_AUDIT_EXPORT_SPAN_BLOCKS
 src/domain/sovereign.rs	const	MAX_SOVEREIGN_DOMAIN_TEMPLATES
-src/domain/sovereign.rs	enum	DomainLifecycleState
 src/domain/sovereign.rs	fn	can_transition_to
 src/domain/sovereign.rs	fn	register_template
 src/domain/sovereign.rs	fn	transition_lifecycle
 src/domain/sovereign.rs	fn	transition_to
-src/domain/sovereign.rs	fn	validate_against_template
-src/domain/sovereign.rs	struct	ComplianceEvidence
 src/domain/types.rs	fn	is_ai
 src/execution/executor.rs	fn	apply_block
 src/execution/proof_verifier.rs	const	GAS_PER_DEGREE_BIT
@@ -702,7 +697,6 @@ src/persistence/db.rs	fn	put_content
 src/persistence/db.rs	fn	recover_interrupted_commit
 src/persistence/pruning.rs	fn	archive_node_default
 src/persistence/pruning.rs	fn	full_node_default
-src/tokenomics/mod.rs	const	BUD_DECIMALS
 src/tokenomics/mod.rs	enum	Allocation
 src/tokenomics/mod.rs	fn	address_of
 src/tokenomics/mod.rs	fn	amount_of

@@ -2693,7 +2693,7 @@ mod tests {
         // P5 -T1(e): The commitment is the consensus signal AND it names the
         // bytes it is over. Agreement used to be collected on the commitment
         // alone, so a verifier could sign the honest commitment and hand over
-        // different content - the outcome, the output NFT and the Pollen
+        // different content - the outcome, the output NFT and the data market
         // `DataAsset` are all built from `output_ref`. The registry now binds
         // the two, so claiming an agreed commitment over other bytes is
         // refused before it can be counted (CWE-345).

@@ -1505,9 +1505,21 @@ impl AuthPolicyRegistry {
     pub fn root(&self) -> [u8; 32] {
         let policies = bincode::serialize(&self.policies)
             .unwrap_or_else(|_| b"budlum/serialize-failed/policies".to_vec());
-        let commits = bincode::serialize(&self.recovery_commits)
-            .unwrap_or_else(|_| b"budlum/serialize-failed/commits".to_vec());
+        let commits = self.commits_bytes();
         hash_fields_bytes(&[ROOT_TAG, &policies, &commits])
+    }
+
+    /// The recovery commitments as bincode writes them (a `u64` count, then
+    /// each commitment and its height), written by hand so the encoding
+    /// cannot fail; `commits_bytes_are_bincode` holds the two together.
+    fn commits_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + self.recovery_commits.len() * 40);
+        out.extend_from_slice(&(self.recovery_commits.len() as u64).to_le_bytes());
+        for (commitment, height) in &self.recovery_commits {
+            out.extend_from_slice(commitment);
+            out.extend_from_slice(&height.to_le_bytes());
+        }
+        out
     }
 }
 
@@ -1703,6 +1715,21 @@ mod tests {
         let tx = full_tx(&mut s, true, TransactionType::Transfer, 1, 0);
         run(&mut reg, &genesis(), &tx, &from, 10).unwrap();
         (reg, s, from)
+    }
+
+    #[test]
+    fn commits_bytes_are_bincode() {
+        let mut reg = AuthPolicyRegistry::default();
+        assert_eq!(
+            reg.commits_bytes(),
+            bincode::serialize(&reg.recovery_commits).unwrap()
+        );
+        reg.recovery_commits.insert([0x0A; 32], 7);
+        reg.recovery_commits.insert([0x01; 32], u64::MAX);
+        assert_eq!(
+            reg.commits_bytes(),
+            bincode::serialize(&reg.recovery_commits).unwrap()
+        );
     }
 
     #[test]

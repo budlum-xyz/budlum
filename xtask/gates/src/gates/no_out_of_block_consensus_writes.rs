@@ -203,6 +203,9 @@ const READ_NAMES: &[&str] = &[
     "prove_name",
     "list_names_by_owner",
     "list_subdomains",
+    // `LdfState::lane_family_shared` takes `&self`: whether the live lane
+    // sets share a signature family at a height, for `bud_getLdfTrust`.
+    "lane_family_shared",
 ];
 
 /// Read-only queries reached through an explicit sub-registry. The method

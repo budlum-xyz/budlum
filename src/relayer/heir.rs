@@ -189,7 +189,7 @@ fn proof_from_get_proof(answer: &Value) -> Result<(HeirProof, u64, [u8; 32]), St
 /// # Errors
 ///
 /// As [`proof_from_get_proof`] and [`entries_between`]; and a ledger that
-/// holds nothing new.
+/// has no new entry.
 pub fn assemble(
     root_ref: [u8; 32],
     get_proof: &Value,
@@ -199,7 +199,7 @@ pub fn assemble(
 ) -> Result<HeirSync, String> {
     let (proof, count, acc) = proof_from_get_proof(get_proof)?;
     if count <= cursor_count {
-        return Err("the ledger holds nothing past the cursor".into());
+        return Err("the ledger has no entry past the cursor".into());
     }
     let entries = entries_between(logs, cursor_count, cursor_acc, count)?;
     if entries.iter().fold(cursor_acc, |a, e| heir_acc(&a, e)) != acc {

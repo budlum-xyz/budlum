@@ -118,5 +118,5 @@ identity proof in the tree.
 Threat: a classical-only key exchange, a downgrade, a recipient confusion in
 HPKE, a gossip author signature treated as consensus input.
 
-Evidence: negotiated group tests, HPKE KAT and round-trip tests, the Pollen
+Evidence: negotiated group tests, HPKE KAT and round-trip tests, the data market
 policy rejection test, the gossip author test.

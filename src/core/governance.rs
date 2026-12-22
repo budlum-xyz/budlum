@@ -255,7 +255,7 @@ pub enum ProposalType {
     DewhitelistVerifier {
         address: Address,
     },
-    /// DAO-managed encryption parameters for Pollen/B.U.D.
+    /// DAO-managed encryption parameters for the data market and B.U.D.
     /// This is parameter-only governance: no decrypt/key/read override exists.
     SetEncryptionPolicy(crate::data_market::EncryptionPolicy),
     /// Constitution Engine parameter update. Hard guardrails are

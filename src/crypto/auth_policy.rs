@@ -2082,6 +2082,64 @@ mod tests {
         assert!(verify_v5(&genesis(), &view, &r, &w).is_ok());
     }
 
+    /// The root signs a policy change under its own context only: the
+    /// signature verifies over that digest, not over another one, and a
+    /// signature by the same key under another context is refused.
+    #[test]
+    fn the_root_signs_policy_changes_only_under_its_context() {
+        let seed = [0x6E; 96];
+        let root_key = pq::slh_dsa_public_key(SchemeId::SLH_DSA_SHAKE_256S, &seed).unwrap();
+        let digest = [0x42; 32];
+        let sig = sign_root(&seed, &digest).unwrap();
+        assert!(verify_root_in(&genesis(), &root_key, &digest, &sig).is_ok());
+        assert!(verify_root_in(&genesis(), &root_key, &[0x43; 32], &sig).is_err());
+        let other = pq::slh_dsa_sign(
+            SchemeId::SLH_DSA_SHAKE_256S,
+            &seed,
+            &digest,
+            super::super::ctx::TX_V10,
+            None,
+        )
+        .unwrap();
+        assert!(verify_root_in(&genesis(), &root_key, &digest, &other).is_err());
+        // A withdrawn root scheme verifies nothing.
+        let mut reg = genesis();
+        kill(&mut reg, SchemeId::SLH_DSA_SHAKE_256S);
+        assert!(verify_root_in(&reg, &root_key, &digest, &sig).is_err());
+    }
+
+    /// Another device of the account holds the same policy keys (classical,
+    /// lattice, root, recovery lock) and a device key of its own; each
+    /// device's signature verifies under the policy that lists both.
+    #[test]
+    fn another_device_signs_for_the_same_policy_keys() {
+        let mut first = signer(21);
+        let (a, b) = (first.keys().clone(), signer(22).keys().clone());
+        assert_eq!(a.ed25519, b.ed25519);
+        assert_eq!(a.ml_dsa_87, b.ml_dsa_87);
+        assert_eq!(a.root_digest, b.root_digest);
+        assert_eq!(a.recovery_lock, b.recovery_lock);
+        assert_ne!(a.device, b.device);
+        let address = first.address();
+        let tag = 1;
+        let mut second = signer(22).with_tag(tag).with_first_device(0, a.device);
+        assert_eq!(second.address(), address);
+        let mut view = view_of(&first);
+        view.devices.push(DeviceView {
+            tag,
+            key: b.device,
+            next_leaf: 0,
+        });
+        let w1 = full(&mut first, &address, b"p", 0);
+        let w2 = full(&mut second, &address, b"p", 0);
+        assert!(verify_v5(&genesis(), &view, &req(&address, b"p"), &w1).is_ok());
+        assert!(verify_v5(&genesis(), &view, &req(&address, b"p"), &w2).is_ok());
+        // A third device the policy does not list is refused.
+        let mut stranger = signer(23).with_tag(2).with_first_device(0, a.device);
+        let w3 = full(&mut stranger, &address, b"p", 0);
+        assert!(verify_v5(&genesis(), &view, &req(&address, b"p"), &w3).is_err());
+    }
+
     #[test]
     fn device_successor_keeps_the_signer_parameter() {
         let mut s = signer(11);
