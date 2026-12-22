@@ -1028,7 +1028,14 @@ mod tests {
             certificate_digest: [2; 32],
         };
         let sign = |domain: &crate::domain::types::ConsensusDomain, at: u128| {
-            let block = quorum_block(domain, &checkpoint, &[], at).expect("builds");
+            let block = quorum_block(
+                domain,
+                &checkpoint,
+                &[],
+                &crate::domain::outbox::BlockEvents::default(),
+                at,
+            )
+            .expect("builds");
             poa_signers(&file, &block).map(|(signers, _journal)| signers.len())
         };
         domain.last_committed_height = 6;

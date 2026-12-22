@@ -2,11 +2,13 @@
 //!
 //! An echo domain has to write a block for every checkpoint the hub
 //! finalizes, for as long as the hub runs. The blocks here are the ones of a
-//! domain that runs nothing else: they carry the echo and take in the hub
-//! messages that wait for the domain. Everything in such a block follows from
-//! the domain's record on the hub, the checkpoint and the message list, so a
-//! co-signer rebuilds the block it is asked to sign instead of trusting it
-//! ([`check_quorum_block`]).
+//! domain that runs nothing else: they carry the echo, take in the hub
+//! messages that wait for the domain, and commit the bridge events the hub
+//! recorded for them or the messages the domain sends
+//! ([`crate::domain::outbox`]). Everything in such a block follows from the
+//! domain's record on the hub, the checkpoint, the two lists and the
+//! operators' outbox, so a co-signer rebuilds the block it is asked to sign
+//! instead of trusting it ([`check_quorum_block`]).
 //!
 //! A work domain keeps a header chain of its own ([`WorkChain`]): the
 //! confirmations of a block are the domain's next blocks, and a block goes to
@@ -18,8 +20,11 @@ use std::collections::{BTreeSet, VecDeque};
 
 use crate::consensus::ldf::params::LdfParams;
 use crate::core::block::{Block, BlockHeader};
+use crate::cross_domain::hub_events::EventList;
 use crate::cross_domain::message::MessageId;
-use crate::domain::finality_adapter::{empty_event_root, PoWHeader};
+use crate::crypto::facts::QuantumClass;
+use crate::domain::finality_adapter::PoWHeader;
+use crate::domain::outbox::{BlockEvents, OutboxMessage, Source};
 use crate::domain::producer::{mine_pow_header, work_commitment, QuorumBlockSpec};
 use crate::domain::types::{
     ConsensusDomain, ConsensusKind, Hash32, HubEcho, VerifiedDomainCommitment,
@@ -199,7 +204,8 @@ fn empty_tx_root(block: &Block) -> Result<Hash32, String> {
 }
 
 /// The block after the committed tip of the `PoA` or BFT domain `domain`,
-/// with the echo of `checkpoint` and the messages `delivered`.
+/// with the echo of `checkpoint`, the messages `delivered` it takes in and
+/// its `events`.
 ///
 /// # Errors
 ///
@@ -208,6 +214,7 @@ pub fn quorum_block(
     domain: &ConsensusDomain,
     checkpoint: &FinalCheckpoint,
     delivered: &[MessageId],
+    events: &BlockEvents,
     timestamp_ms: u128,
 ) -> Result<QuorumBlockSpec, String> {
     if !matches!(domain.kind, ConsensusKind::PoA | ConsensusKind::Bft) {
@@ -244,14 +251,28 @@ pub fn quorum_block(
         parent_hash: parent,
         state_root,
         tx_root,
-        event_root: empty_event_root(),
+        event_root: events.root(),
         timestamp_ms,
         sequence: 0,
         producer: None,
         hub_echo: Some(echo),
         echo_header: Some(header),
         delivered: delivered.to_vec(),
+        sent: events.sent().to_vec(),
     })
+}
+
+/// What a co-signer reads by itself to judge a proposed block.
+#[derive(Debug, Clone, Copy)]
+pub struct SignerView<'a> {
+    /// The hub messages that wait for the domain.
+    pub waiting: &'a WaitingMessages,
+    /// The bridge events the hub recorded for the block.
+    pub recorded: &'a EventList,
+    /// The messages the signer's operator wants the domain to send.
+    pub outbox: &'a [OutboxMessage],
+    /// The quantum class the hub derives for the domain.
+    pub class: QuantumClass,
 }
 
 /// How far a proposed block's time may run ahead of the signer's clock. A
@@ -265,13 +286,13 @@ const MAX_CLOCK_LEAD_MS: u128 = 10 * 60 * 1_000;
 ///
 /// # Errors
 ///
-/// What differs, a time far ahead of `now_ms`, or a message list the hub
-/// refuses.
+/// What differs, a time far ahead of `now_ms`, a message list the hub
+/// refuses, or a message that is not in the signer's outbox.
 pub fn check_quorum_block(
     proposed: &QuorumBlockSpec,
     domain: &ConsensusDomain,
     checkpoint: &FinalCheckpoint,
-    waiting: &WaitingMessages,
+    view: &SignerView<'_>,
     now_ms: u128,
 ) -> Result<(), String> {
     if proposed.height != domain.last_committed_height.saturating_add(1)
@@ -285,11 +306,26 @@ pub fn check_quorum_block(
     if proposed.timestamp_ms > now_ms.saturating_add(MAX_CLOCK_LEAD_MS) {
         return Err("the block's time is more than ten minutes ahead of this clock".into());
     }
-    waiting.check(&proposed.delivered)?;
+    view.waiting.check(&proposed.delivered)?;
+    let events = BlockEvents::check(
+        view.recorded,
+        checkpoint.height,
+        &proposed.sent,
+        view.outbox,
+        Source {
+            domain: domain.id,
+            class: view.class,
+        },
+        proposed.height,
+    )?;
+    if proposed.event_root != events.root() {
+        return Err("the block's event root is not the one of the events it has to carry".into());
+    }
     let mut expected = quorum_block(
         domain,
         checkpoint,
         &proposed.delivered,
+        &events,
         proposed.timestamp_ms,
     )?;
     // The signature binds the domain through its id, chain and set. The rest
@@ -301,9 +337,7 @@ pub fn check_quorum_block(
         || proposed.domain.validator_set_hash != domain.validator_set_hash
         || proposed.domain.kind != domain.kind
     {
-        return Err(
-            "the block is not the one the hub's checkpoint and message list give".to_string(),
-        );
+        return Err("the block is not the one the hub's checkpoint and lists give".to_string());
     }
     Ok(())
 }
@@ -417,8 +451,18 @@ impl WorkChain {
             .collect()
     }
 
-    /// Mine the next block. A block takes in messages only with an echo,
-    /// whose digest commits their list.
+    /// The height [`Self::mine`] gives the next block.
+    #[must_use]
+    pub fn next_height(&self) -> u64 {
+        self.blocks
+            .back()
+            .map_or(self.domain.last_committed_height, |last| last.header.height)
+            .saturating_add(1)
+    }
+
+    /// Mine the next block with the event root `event_root` and return its
+    /// hash. A block takes in messages only with an echo, whose digest commits
+    /// their list.
     ///
     /// # Errors
     ///
@@ -427,8 +471,9 @@ impl WorkChain {
         &mut self,
         checkpoint: Option<&FinalCheckpoint>,
         delivered: Vec<MessageId>,
+        event_root: Hash32,
         now_ms: u128,
-    ) -> Result<(), String> {
+    ) -> Result<Hash32, String> {
         if checkpoint.is_none() && !delivered.is_empty() {
             return Err("a block that takes in hub messages must carry a hub echo".into());
         }
@@ -457,7 +502,7 @@ impl WorkChain {
                 parent_hash: parent,
                 state_root: echo_state_root(self.domain.id, height, &parent, hub_echo.as_ref()),
                 tx_root: empty_tx_root(&empty)?,
-                event_root: empty_event_root(),
+                event_root,
                 timestamp_ms: now_ms.max(not_before),
                 nonce: 0,
                 difficulty_bits: self.difficulty_bits,
@@ -470,7 +515,7 @@ impl WorkChain {
             hub_echo,
             delivered,
         });
-        Ok(())
+        Ok(hash)
     }
 
     /// The hub messages of the block that goes to the hub next, or `None`
@@ -523,11 +568,19 @@ mod tests {
     use super::*;
     use crate::consensus::universal_finality::FinalityGrade;
     use crate::core::account::AccountState;
+    use crate::core::address::Address;
+    use crate::cross_domain::event_tree::{DomainEvent, DomainEventKind};
+    use crate::cross_domain::message::{CrossDomainMessage, CrossDomainMessageParams, MessageKind};
+    use crate::domain::finality_adapter::empty_event_root;
     use crate::domain::plugin::default_domain;
     use crate::domain::types::PoWDomainParameters;
     use crate::settlement::domains::{execute_settlement_tx, SettlementTx, SettlementTxContext};
 
     const HUB: u64 = 45_261;
+
+    fn no_events() -> BlockEvents {
+        BlockEvents::default()
+    }
 
     fn checkpoint(height: u64) -> FinalCheckpoint {
         FinalCheckpoint {
@@ -611,11 +664,16 @@ mod tests {
                 .mine(
                     Some(&checkpoint(height)),
                     Vec::new(),
+                    empty_event_root(),
                     1_000 + u128::from(height),
                 )
                 .unwrap();
-            chain.mine(None, Vec::new(), 1_000).unwrap();
-            chain.mine(None, Vec::new(), 1_000).unwrap();
+            chain
+                .mine(None, Vec::new(), empty_event_root(), 1_000)
+                .unwrap();
+            chain
+                .mine(None, Vec::new(), empty_event_root(), 1_000)
+                .unwrap();
             if round < 2 {
                 assert!(
                     chain.next_commitment(&waiting(&state)).unwrap().is_none(),
@@ -644,9 +702,13 @@ mod tests {
         let mut ours = WorkChain::at(record(&state), HUB).unwrap();
         let mut theirs = ours.clone();
         for (chain, now) in [(&mut ours, 1_000), (&mut theirs, 2_000)] {
-            chain.mine(Some(&checkpoint(5)), Vec::new(), now).unwrap();
+            chain
+                .mine(Some(&checkpoint(5)), Vec::new(), empty_event_root(), now)
+                .unwrap();
             for _ in 0..6 {
-                chain.mine(None, Vec::new(), now).unwrap();
+                chain
+                    .mine(None, Vec::new(), empty_event_root(), now)
+                    .unwrap();
             }
         }
         let first = theirs.next_commitment(&waiting(&state)).unwrap().unwrap();
@@ -656,9 +718,11 @@ mod tests {
         assert!(submit(&mut state, 6, late).is_err());
         assert!(record(&state).is_active());
         assert_eq!(ours.follow(record(&state)), 7);
-        ours.mine(Some(&checkpoint(10)), Vec::new(), 3_000).unwrap();
+        ours.mine(Some(&checkpoint(10)), Vec::new(), empty_event_root(), 3_000)
+            .unwrap();
         for _ in 0..6 {
-            ours.mine(None, Vec::new(), 3_000).unwrap();
+            ours.mine(None, Vec::new(), empty_event_root(), 3_000)
+                .unwrap();
         }
         let next = ours.next_commitment(&waiting(&state)).unwrap().unwrap();
         submit(&mut state, 11, next).unwrap();
@@ -675,19 +739,22 @@ mod tests {
         let mut chain = WorkChain::at(record(&state), HUB).unwrap();
         let mut away = chain.clone();
         for _ in 0..6 {
-            away.mine(None, Vec::new(), 1).unwrap();
+            away.mine(None, Vec::new(), empty_event_root(), 1).unwrap();
         }
         assert!(
-            away.mine(None, vec![[5; 32]], 1).is_err(),
+            away.mine(None, vec![[5; 32]], empty_event_root(), 1)
+                .is_err(),
             "no echo commits the list"
         );
         state.current_block_height = 6;
         let list = waiting(&state).next(&chain.named());
         assert_eq!(list, vec![[5; 32]]);
-        chain.mine(Some(&checkpoint(5)), list, 1).unwrap();
+        chain
+            .mine(Some(&checkpoint(5)), list, empty_event_root(), 1)
+            .unwrap();
         assert!(waiting(&state).next(&chain.named()).is_empty());
         for _ in 0..6 {
-            chain.mine(None, Vec::new(), 1).unwrap();
+            chain.mine(None, Vec::new(), empty_event_root(), 1).unwrap();
         }
 
         // Queued at 1, due at 41: the block that leaves it out is refused two
@@ -710,9 +777,15 @@ mod tests {
         let poa = domain(4, ConsensusKind::PoA, "poa-authority-quorum");
         let list = WaitingMessages(vec![([1; 32], true), ([2; 32], false)]);
         let now = 1_800_000_000_000;
-        let good = quorum_block(&poa, &checkpoint(10), &[[1; 32]], now).unwrap();
+        let good = quorum_block(&poa, &checkpoint(10), &[[1; 32]], &no_events(), now).unwrap();
         let check = |block: &QuorumBlockSpec| {
-            check_quorum_block(block, &poa, &checkpoint(10), &list, now + 5_000)
+            let view = SignerView {
+                waiting: &list,
+                recorded: &EventList::default(),
+                outbox: &[],
+                class: QuantumClass::Classical,
+            };
+            check_quorum_block(block, &poa, &checkpoint(10), &view, now + 5_000)
         };
         check(&good).unwrap();
         // A co-signer whose hub record moved in a field the block does not
@@ -721,7 +794,8 @@ mod tests {
         moved.domain.operator_bond += 1;
         check(&moved).unwrap();
 
-        let refused: [(&str, fn(&mut QuorumBlockSpec)); 7] = [
+        let refused: [(&str, fn(&mut QuorumBlockSpec)); 8] = [
+            ("events", |b| b.event_root = [1; 32]),
             ("height", |b| b.height += 1),
             ("parent", |b| b.parent_hash = [1; 32]),
             ("hash", |b| b.block_hash = [1; 32]),
@@ -736,18 +810,140 @@ mod tests {
             assert!(check(&bad).is_err(), "{what}");
         }
         // Another checkpoint, a due message left out, one that does not wait.
-        let other = quorum_block(&poa, &checkpoint(15), &[[1; 32]], now).unwrap();
+        let other = quorum_block(&poa, &checkpoint(15), &[[1; 32]], &no_events(), now).unwrap();
         assert!(check(&other).is_err());
-        let short = quorum_block(&poa, &checkpoint(10), &[], now).unwrap();
+        let short = quorum_block(&poa, &checkpoint(10), &[], &no_events(), now).unwrap();
         assert!(check(&short).unwrap_err().contains("due"));
-        let extra = quorum_block(&poa, &checkpoint(10), &[[1; 32], [3; 32]], now).unwrap();
+        let extra = quorum_block(
+            &poa,
+            &checkpoint(10),
+            &[[1; 32], [3; 32]],
+            &no_events(),
+            now,
+        )
+        .unwrap();
         assert!(check(&extra).unwrap_err().contains("does not wait"));
         assert!(quorum_block(
             &domain(1, ConsensusKind::PoW, POW_HEADER_CHAIN_ADAPTER),
             &checkpoint(10),
             &[],
+            &no_events(),
             now
         )
         .is_err());
+    }
+
+    /// A lock the hub recorded for a block is proven against that block, and a
+    /// block without one sends the domain's own messages, which the hub then
+    /// hands to their target.
+    #[test]
+    fn a_domains_block_carries_the_hubs_events_or_its_own_messages() {
+        use crate::cross_domain::hub_events::prove_event;
+        use crate::settlement::domains::DeliverMessage;
+
+        let mut state = hub();
+        let mut source = record(&state);
+        source.bridge_enabled = true;
+        *state.settlement.domains.get_mut(1).unwrap() = source;
+        let target = domain(4, ConsensusKind::PoA, "poa-authority-quorum");
+        state.settlement.domains.register(target).unwrap();
+
+        let lock = CrossDomainMessage::new(CrossDomainMessageParams {
+            source_domain: 1,
+            target_domain: 4,
+            source_height: 1,
+            event_index: 0,
+            nonce: 0,
+            sender: Address::from([3; 32]),
+            recipient: Address::from([4; 32]),
+            payload_hash: [5; 32],
+            kind: MessageKind::BridgeLock,
+            expiry_height: 900,
+        });
+        let event = DomainEvent {
+            domain_id: 1,
+            domain_height: 1,
+            event_index: 0,
+            kind: DomainEventKind::BridgeLocked,
+            emitter: lock.sender,
+            message: Some(lock.clone()),
+            payload_hash: lock.payload_hash,
+        };
+        let relayer = &mut state.settlement.relayer;
+        relayer.enqueue_relay(event, &lock, 4).unwrap();
+        let own = OutboxMessage {
+            target_domain: 4,
+            sender: Address::from([6; 32]),
+            recipient: Address::from([7; 32]),
+            topic: "statement/v1".into(),
+            payload_hash: [8; 32],
+            nonce: 0,
+            expiry_height: 0,
+        };
+        let class = crate::crypto::facts::domain_quantum_class(&ConsensusKind::PoW);
+        let source = Source { domain: 1, class };
+
+        let mut chain = WorkChain::at(record(&state), HUB).unwrap();
+        let mut sent = Vec::new();
+        for height in 1..=2 {
+            let events = BlockEvents::new(
+                &EventList::read(&state, 1, height),
+                5,
+                crate::domain::outbox::send(std::slice::from_ref(&own), source, height),
+            );
+            assert_eq!(chain.next_height(), height);
+            let hash = chain.mine(None, Vec::new(), events.root(), 1).unwrap();
+            if height == 2 {
+                sent = events.sent().to_vec();
+                assert_eq!(sent.len(), 1, "no bridge event waits for block 2");
+            } else {
+                assert!(events.sent().is_empty(), "block 1 carries the lock alone");
+            }
+            assert_ne!(hash, [0; 32]);
+        }
+        for _ in 0..6 {
+            chain.mine(None, Vec::new(), empty_event_root(), 1).unwrap();
+        }
+        let mut roots = Vec::new();
+        while let Some(built) = chain.next_commitment(&waiting(&state)).unwrap() {
+            roots.push((
+                built.commitment.event_root,
+                built.commitment.domain_block_hash,
+            ));
+            submit(&mut state, 11, built).unwrap();
+            chain.follow(record(&state));
+        }
+        let (event, proof) = EventList::read(&state, 1, 1)
+            .prove(&lock.message_id, &roots[0].0)
+            .unwrap();
+        assert_eq!(event.message, Some(lock));
+        assert!(proof.verify(roots[0].0));
+
+        let delivery = DeliverMessage {
+            domain_id: 1,
+            domain_height: 2,
+            sequence: 0,
+            block_hash: roots[1].1,
+            proof: prove_event(&sent, 0).unwrap(),
+            event: sent.remove(0),
+        };
+        let id = delivery.event.message.as_ref().unwrap().message_id;
+        execute_settlement_tx(
+            &mut state,
+            &SettlementTxContext {
+                sender: Address::from([9; 32]),
+                chain_id: HUB,
+                fee: 0,
+                bls: crate::cross_domain::external::intake::IntakeState::production_bls,
+            },
+            &SettlementTx::DeliverMessage(Box::new(delivery)),
+        )
+        .unwrap();
+        let queued = WaitingMessages::from_json(
+            &crate::settlement::delivery::pending_deliveries_json(&state, HUB, 4),
+            HUB,
+        )
+        .unwrap();
+        assert_eq!(queued.next(&BTreeSet::new()), vec![id]);
     }
 }

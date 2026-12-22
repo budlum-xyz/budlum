@@ -152,7 +152,7 @@ impl EventList {
             let Some(at) = events.iter().position(|event| place(event).1 == *message) else {
                 break;
             };
-            if let (Some(proof), Some(event)) = (tree_of(&events).proof(at), events.get(at)) {
+            if let (Some(proof), Some(event)) = (prove_event(&events, at), events.get(at)) {
                 return Ok((event.clone(), proof));
             }
         }
@@ -170,6 +170,12 @@ fn tree_of(events: &[DomainEvent]) -> DomainEventTree {
         tree.push(event.clone());
     }
     tree
+}
+
+/// The proof of event `at` in a block that carries `events`.
+#[must_use]
+pub fn prove_event(events: &[DomainEvent], at: usize) -> Option<MerkleProof> {
+    tree_of(events).proof(at)
 }
 
 /// The event root of a block that carries `events`.

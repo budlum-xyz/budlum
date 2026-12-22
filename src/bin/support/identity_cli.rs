@@ -7,6 +7,8 @@
 //! A DID is written and read on the chain it lives on, a chain with `PoA`
 //! consensus: the hub refuses `register`, `issue`, `revoke` and `recover`.
 //! Account bindings are the hub's own and work there.
+//!
+//! WIRING: the argument types are fields of the commands `bud.rs` parses.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

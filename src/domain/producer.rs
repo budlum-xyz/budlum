@@ -382,6 +382,11 @@ pub struct QuorumBlockSpec {
     /// The hub messages the block takes in; the echo commits their root.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delivered: Vec<crate::cross_domain::message::MessageId>,
+    /// The messages the domain sends in this block, whose root is
+    /// `event_root`: a co-signer signs them only if they are in its own
+    /// outbox.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sent: Vec<crate::cross_domain::event_tree::DomainEvent>,
 }
 
 /// The echo of a quorum block and how the hub opens it: the header must
@@ -1445,6 +1450,7 @@ mod tests {
             hub_echo: None,
             echo_header: None,
             delivered: Vec::new(),
+            sent: Vec::new(),
         }
     }
 

@@ -3,6 +3,8 @@
 //! A candidate applies for itself, an admin of the domain decides. The first
 //! admin comes from governance (`PoaAddAdmin`). The chain holds commitments
 //! only: a dossier never leaves the people who checked it.
+//!
+//! WIRING: the argument types are fields of the commands `bud.rs` parses.
 
 use budlum_core::core::address::Address;
 use budlum_core::core::transaction::TransactionType;

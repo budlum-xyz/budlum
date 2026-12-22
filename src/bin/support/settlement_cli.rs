@@ -1,5 +1,7 @@
 //! `bud domain template`, `zk-program`, `zk-proof` and `deliver`: the
 //! settlement writes of a domain beyond its registration and its blocks.
+//!
+//! WIRING: the argument types are fields of the commands `bud.rs` parses.
 
 use std::path::PathBuf;
 

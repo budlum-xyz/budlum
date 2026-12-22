@@ -4,6 +4,8 @@
 //! adapter specs come from JSON files in the form the chain stores them; the
 //! account they name as poster, submitter or challenger is always the one that
 //! signs, whatever the file says.
+//!
+//! WIRING: the argument types are fields of the commands `bud.rs` parses.
 
 use std::path::{Path, PathBuf};
 

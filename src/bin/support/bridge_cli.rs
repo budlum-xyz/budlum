@@ -4,6 +4,8 @@
 //! their event. The domain's producer puts the event into that block; after
 //! the hub took the block, `mint`, `unlock` and `relay` prove the event from
 //! the hub's own answers, so all three take a message id and nothing else.
+//!
+//! WIRING: the argument types are fields of the commands `bud.rs` parses.
 
 use budlum_core::consensus::ldf::params::LdfParams;
 use budlum_core::core::address::Address;

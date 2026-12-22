@@ -81,6 +81,7 @@ fn block(domain: &ConsensusDomain, hash: u8) -> QuorumBlockSpec {
         hub_echo: None,
         echo_header: None,
         delivered: Vec::new(),
+        sent: Vec::new(),
     }
 }
 

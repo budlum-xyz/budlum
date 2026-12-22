@@ -207,6 +207,7 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
             hub_echo: None,
             echo_header: None,
             delivered: Vec::new(),
+            sent: Vec::new(),
         },
         bft_chain_id,
         1,
@@ -241,6 +242,7 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
             hub_echo: None,
             echo_header: None,
             delivered: Vec::new(),
+            sent: Vec::new(),
         },
         7,
         &comp_authorities,
@@ -270,6 +272,7 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
             hub_echo: None,
             echo_header: None,
             delivered: Vec::new(),
+            sent: Vec::new(),
         },
         [0x50; 32],
         16,
@@ -300,6 +303,7 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
         hub_echo: None,
         echo_header: None,
         delivered: Vec::new(),
+        sent: Vec::new(),
     };
     mine_pospace_block_hash(&mut pospace_spec, &comp_authorities[0].authority).unwrap();
     let pospace_built =
