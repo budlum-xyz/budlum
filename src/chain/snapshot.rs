@@ -625,7 +625,19 @@ pub const MIN_SUPPORTED_STATE_SNAPSHOT_SCHEMA_VERSION: u32 = 2;
 /// dropped a registered account would compute a different root, which is why
 /// the field enters the digest under the `>= 16` gate rather than being left
 /// for serde defaults to silently restore as empty.
-pub const CURRENT_STATE_SNAPSHOT_SCHEMA_VERSION: u32 = 18;
+///
+/// Schema 19 carries and digests what the state root folds and the snapshot
+/// left out: the Universal Execution Layer state (contract code and storage,
+/// aliases, assets, the UEL base fee, the foreign lane), the sub-atom balance
+/// of every account and the authorization program of every program account.
+/// A restore dropped all three, so on a chain that had used any of them, or
+/// whose genesis sets a storage deposit rate, the restored root never matched
+/// the block: start-up and state sync refused every snapshot the node had
+/// written, after pruning had deleted the blocks it was meant to replace. The
+/// same version digests every field of every validator; the older digest left
+/// out the vote counters, the restaked weight, the HCLE registration and the
+/// roles. At 18 and below none of this can affect the digest.
+pub const CURRENT_STATE_SNAPSHOT_SCHEMA_VERSION: u32 = 19;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateSnapshotV2MigrationReport {
@@ -826,6 +838,23 @@ pub struct StateSnapshotV2 {
     /// so a pre-18 pinned digest stays byte-exact.
     #[serde(default)]
     pub auth_policies: Option<crate::account_abstraction::auth_policy::AuthPolicyRegistry>,
+    /// The Universal Execution Layer state (schema-19 bump): every contract
+    /// namespace, the deploy freezes, the UEL base fee, the foreign lane, the
+    /// staged migrations and the storage deposit rate. `#[serde(default)]` so
+    /// older snapshots load; the field enters the digest under the `>= 19`
+    /// gate, so a pre-19 pinned digest stays byte-exact.
+    #[serde(default)]
+    pub execution_state: Option<crate::execution::coordinator::state::ExecutionState>,
+    /// The sub-atom balance of every account that has one (schema-19 group,
+    /// same gate). Part of the account leaf, so a restore without it computes
+    /// another accounts root.
+    #[serde(default)]
+    pub account_frac_attos: Option<BTreeMap<Address, u64>>,
+    /// The authorization program of every program account (schema-19 group,
+    /// same gate). A restore that dropped it would hand the account back to
+    /// whoever holds a key for its address.
+    #[serde(default)]
+    pub account_auth_programs: Option<BTreeMap<Address, [u8; 32]>>,
 
     // --- C4 (P2): manifest signature (schema-4 wire). ---
     // RFC_GAP1 section 7: Ed25519 single signature + trust list + AllowUnsigned transition.
@@ -1044,6 +1073,24 @@ impl StateSnapshotV2 {
             pool_deposit_escrow: Some(account_state.pool_deposit_escrow.clone()),
             pool_deposit_rows: Some(account_state.pool_deposit_rows.clone()),
             auth_policies: Some(account_state.auth_policies.clone()),
+            execution_state: Some(account_state.execution_state.clone()),
+            account_frac_attos: Some(
+                account_state
+                    .accounts
+                    .iter()
+                    .filter(|(_, account)| account.frac_attos != 0)
+                    .map(|(address, account)| (*address, account.frac_attos))
+                    .collect(),
+            ),
+            account_auth_programs: Some(
+                account_state
+                    .accounts
+                    .iter()
+                    .filter_map(|(address, account)| {
+                        account.auth_program_hash.map(|program| (*address, program))
+                    })
+                    .collect(),
+            ),
             // `Registry`, `liveness`, and `invalid_votes` are no longer
             // Fields on `AccountState` (ghost-hunted). The struct fields were
             // Already removed above; the live state is recovered by routing
@@ -1266,6 +1313,22 @@ impl StateSnapshotV2 {
         if self.schema_version >= 18 {
             hash_opt_serializable(&mut hasher, &self.auth_policies);
         }
+        // --- The execution layer, the sub-atom balances and the program
+        //     accounts (schema-19 bump), gated the same way. ---
+        if self.schema_version >= 19 {
+            hash_opt_serializable(&mut hasher, &self.execution_state);
+            hash_opt_serializable(&mut hasher, &self.account_frac_attos);
+            hash_opt_serializable(&mut hasher, &self.account_auth_programs);
+            // Every field of every validator, counted. The validator loop
+            // above names its fields one by one and stopped naming them when
+            // `last_proposed_block`, the vote counters, `restaked_weight`,
+            // `hcle` and `roles` were added, so a peer could edit those
+            // without breaking the digest. Hashing the derived encoding
+            // covers whatever field comes next as well.
+            let validators: BTreeMap<&Address, &crate::core::account::Validator> =
+                self.validators.iter().collect();
+            hash_serializable(&mut hasher, &validators);
+        }
         // --- The PoA admission + compliance pair (schema-7 bump, /.
         // Same gate logic as identity and vault: at 6 and
         //     below these fields cannot affect the digest, at 7 and above a
@@ -1347,7 +1410,36 @@ impl StateSnapshotV2 {
     /// version whose readers are allowed to ignore them. Older rows
     /// legitimately restore zero/`None`; any written watermark requires the
     /// schema-15 gate that makes older binaries skip the snapshot.
+    ///
+    /// The schema-19 group works both ways: an older version may not carry
+    /// it, because nothing in its digest binds it, and schema 19 may not omit
+    /// it, because an omitted contract state would restore as an empty one.
     fn fields_match_schema(&self) -> bool {
+        if self.schema_version >= 19 {
+            if self.execution_state.is_none()
+                || self.account_frac_attos.is_none()
+                || self.account_auth_programs.is_none()
+            {
+                return false;
+            }
+        } else {
+            // Compare the whole value, not `is_empty`: that is an operational
+            // predicate and calls an empty bucket empty.
+            let unbound_execution = self.execution_state.as_ref().is_some_and(|state| {
+                *state != crate::execution::coordinator::state::ExecutionState::default()
+            });
+            let unbound_accounts = self
+                .account_frac_attos
+                .as_ref()
+                .is_some_and(|rows| !rows.is_empty())
+                || self
+                    .account_auth_programs
+                    .as_ref()
+                    .is_some_and(|rows| !rows.is_empty());
+            if unbound_execution || unbound_accounts {
+                return false;
+            }
+        }
         if self.schema_version < 15 {
             let carries_app_binding_watermark =
                 self.settlement.as_ref().is_some_and(|settlement| {
@@ -1542,6 +1634,19 @@ impl StateSnapshotV2 {
             // above refuses nonempty copies; only a provably empty historical
             // registry may be materialized into the required schema-14 field.
             snapshot.bud.get_or_insert_with(Default::default);
+            // The same rule for the schema-19 group: `verify()` refused any
+            // older snapshot that carried it, so what is materialized here is
+            // the empty value. Whether that is the truth of the chain is for
+            // the state root check of the restore path to say.
+            snapshot
+                .execution_state
+                .get_or_insert_with(Default::default);
+            snapshot
+                .account_frac_attos
+                .get_or_insert_with(Default::default);
+            snapshot
+                .account_auth_programs
+                .get_or_insert_with(Default::default);
             snapshot.schema_version = CURRENT_STATE_SNAPSHOT_SCHEMA_VERSION;
             snapshot.snapshot_hash = snapshot.calculate_hash();
         }
@@ -2905,6 +3010,13 @@ mod tests {
     const SCHEMA17_KEYS: &[&str] = &["pool_deposit_escrow", "pool_deposit_rows"];
     /// Account policies: the schema-18 change.
     const SCHEMA18_KEYS: &[&str] = &["auth_policies"];
+    /// The execution layer and the rest of the account leaf: the schema-19
+    /// change.
+    const SCHEMA19_KEYS: &[&str] = &[
+        "execution_state",
+        "account_frac_attos",
+        "account_auth_programs",
+    ];
 
     /// Fields rooted in schema-2: known to the old release too, and not a single byte
     /// the fields it must not lose. `snapshot_hash` is deliberately outside:
@@ -3073,6 +3185,11 @@ mod tests {
             "pool_deposit_rows",
             // account policies (schema-18 bump: default-filled AND digested)
             "auth_policies",
+            // the execution layer and the rest of the account leaf (schema-19
+            // bump: default-filled AND digested)
+            "execution_state",
+            "account_frac_attos",
+            "account_auth_programs",
             // identity registry (schema-5 bump: default-filled AND digested)
             "identity",
             // vault folder registry (schema-6 bump: same discipline)
@@ -3120,6 +3237,7 @@ mod tests {
                 SCHEMA16_KEYS,
                 SCHEMA17_KEYS,
                 SCHEMA18_KEYS,
+                SCHEMA19_KEYS,
             ]
             .concat(),
             2,
@@ -3142,6 +3260,7 @@ mod tests {
             SCHEMA16_KEYS,
             SCHEMA17_KEYS,
             SCHEMA18_KEYS,
+            SCHEMA19_KEYS,
         ]
         .concat()
         {
@@ -3261,6 +3380,7 @@ mod tests {
                 SCHEMA16_KEYS,
                 SCHEMA17_KEYS,
                 SCHEMA18_KEYS,
+                SCHEMA19_KEYS,
             ]
             .concat(),
             3,
@@ -3281,6 +3401,7 @@ mod tests {
             SCHEMA16_KEYS,
             SCHEMA17_KEYS,
             SCHEMA18_KEYS,
+            SCHEMA19_KEYS,
         ]
         .concat()
         {
@@ -3376,6 +3497,7 @@ mod tests {
                 SCHEMA16_KEYS,
                 SCHEMA17_KEYS,
                 SCHEMA18_KEYS,
+                SCHEMA19_KEYS,
             ]
             .concat(),
             4,
@@ -3395,6 +3517,7 @@ mod tests {
             SCHEMA16_KEYS,
             SCHEMA17_KEYS,
             SCHEMA18_KEYS,
+            SCHEMA19_KEYS,
         ]
         .concat()
         {
@@ -3525,6 +3648,305 @@ mod tests {
             s16_b.calculate_digest(),
             "pre-schema-17 snapshots must ignore pool_deposit_escrow so stored digests remain valid"
         );
+    }
+
+    /// A populated state whose stored roots are the roots of its registries,
+    /// so a restore of its snapshot can reach the same state root.
+    fn restorable_state() -> AccountState {
+        let member = Address::from([1; 32]);
+        let mut state = AccountState::new();
+        state.add_balance(&member, 500);
+        state.add_balance(&Address::from([2; 32]), 300);
+        state.get_or_create(&member).nonce = 7;
+        state
+            .validators
+            .insert(member, crate::core::account::Validator::new(member, 1_000));
+        state
+            .unbonding_queue
+            .push(crate::core::account::UnbondingEntry {
+                address: Address::from([2; 32]),
+                amount: 9,
+                release_epoch: 11,
+            });
+        state.epoch_index = 3;
+        state.last_epoch_time = 99;
+        state.base_fee = 10;
+        state.bridge_root = state.bridge_state.root();
+        state.message_root = state.message_registry.root();
+        state
+    }
+
+    /// A state that uses everything the schema-19 group carries: contract
+    /// namespaces, a deploy freeze, a moved UEL base fee, a storage deposit
+    /// rate, an alias, sub-atom balances and a program account that holds no
+    /// balance at all.
+    fn state_with_execution_layer() -> AccountState {
+        use crate::execution::coordinator::state::{NS_EVM_ACCOUNT, NS_EVM_CODE, NS_EVM_STORAGE};
+        let holder = Address::from([0x31; 32]);
+        let dust_only = Address::from([0x32; 32]);
+        let program_account = Address::from([0x33; 32]);
+        let mut state = restorable_state();
+        state.add_balance(&holder, 9_000);
+        state.get_or_create(&holder).frac_attos = 999_999_999_999;
+        state.get_or_create(&dust_only).frac_attos = 1;
+        state.get_or_create(&program_account).auth_program_hash = Some([0x44; 32]);
+        let rows: [(&str, Vec<u8>, Vec<u8>); 3] = [
+            (NS_EVM_ACCOUNT, vec![0x51; 20], vec![1, 2, 3]),
+            (NS_EVM_CODE, vec![0x52; 32], vec![0x60, 0x00, 0xFE]),
+            (NS_EVM_STORAGE, vec![0x53; 52], vec![0; 32]),
+        ];
+        for (namespace, key, value) in rows {
+            state
+                .execution_state
+                .write(namespace, &key, Some(value.as_slice()))
+                .expect("a canonical namespace accepts the write");
+        }
+        state
+            .execution_state
+            .ensure_alias_registered(&holder, budlum_uel_abi::EeId::EVM)
+            .expect("the first alias of an address is free");
+        state
+            .execution_state
+            .set_deploy_enabled(budlum_uel_abi::EeId::SVM, false);
+        state.execution_state.base_fee_per_bgu_attos = 77;
+        state.execution_state.set_storage_deposit_rate(3);
+        state
+    }
+
+    /// The bug: `from_snapshot_v2` restored an empty execution state, zero
+    /// sub-atom balances and no authorization program, all three of which are
+    /// under the state root. The restore path compares roots, so every
+    /// snapshot of a chain that had used any of them was refused, after the
+    /// pruning that relied on it had deleted the blocks.
+    ///
+    /// The snapshot goes through its wire form, because a field that survives
+    /// in memory and not in JSON would pass a shorter test.
+    #[test]
+    fn a_restored_state_keeps_the_execution_layer_and_the_state_root() {
+        let mut original = state_with_execution_layer();
+        let want = original.calculate_state_root();
+        let snapshot = StateSnapshotV2::from_state(&original, legacy_params(42));
+        assert!(snapshot.verify());
+
+        let bytes = snapshot.try_to_bytes().expect("encode");
+        let decoded = StateSnapshotV2::from_bytes(&bytes).expect("decode");
+        let mut restored = AccountState::from_snapshot_v2(&decoded);
+
+        assert_eq!(restored.execution_state, original.execution_state);
+        assert_eq!(
+            serde_json::to_value(&restored.accounts).expect("accounts encode"),
+            serde_json::to_value(&original.accounts).expect("accounts encode"),
+            "an account changed across the snapshot"
+        );
+        assert_eq!(restored.calculate_state_root(), want);
+    }
+
+    /// Each part of the group on its own moves the root: none of the three may
+    /// be dropped with the other two still covering for it.
+    #[test]
+    fn every_part_of_the_schema19_group_is_needed_for_the_state_root() {
+        let mut original = state_with_execution_layer();
+        let want = original.calculate_state_root();
+        let snapshot = StateSnapshotV2::from_state(&original, legacy_params(42));
+
+        let mut without_execution = snapshot.clone();
+        without_execution.execution_state =
+            Some(crate::execution::coordinator::state::ExecutionState::default());
+        let mut without_frac = snapshot.clone();
+        without_frac.account_frac_attos = Some(BTreeMap::new());
+        let mut without_programs = snapshot;
+        without_programs.account_auth_programs = Some(BTreeMap::new());
+        for (name, cut) in [
+            ("execution_state", without_execution),
+            ("account_frac_attos", without_frac),
+            ("account_auth_programs", without_programs),
+        ] {
+            let mut restored = AccountState::from_snapshot_v2(&cut);
+            assert_ne!(
+                restored.calculate_state_root(),
+                want,
+                "dropping {name} did not move the state root"
+            );
+        }
+    }
+
+    /// A row for an address the balance map does not hold must reach the
+    /// restored state, so the root check of the caller sees it.
+    #[test]
+    fn a_row_for_an_unknown_account_is_not_dropped_quietly() {
+        let mut original = AccountState::new();
+        original.add_balance(&Address::from([1; 32]), 5);
+        let want = original.calculate_state_root();
+        let mut snapshot = StateSnapshotV2::from_state(&original, legacy_params(1));
+        let stranger = Address::from([0x99; 32]);
+        snapshot
+            .account_auth_programs
+            .as_mut()
+            .expect("schema 19 carries the map")
+            .insert(stranger, [7; 32]);
+        let mut restored = AccountState::from_snapshot_v2(&snapshot);
+        assert_eq!(
+            restored
+                .accounts
+                .get(&stranger)
+                .and_then(|account| account.auth_program_hash),
+            Some([7; 32])
+        );
+        assert_ne!(restored.calculate_state_root(), want);
+    }
+
+    #[test]
+    fn schema19_digest_binds_the_execution_layer() {
+        type Tamper = (&'static str, fn(&mut StateSnapshotV2));
+        let tampers: [Tamper; 4] = [
+            ("execution_state.base_fee_per_bgu_attos", |s| {
+                let state = s.execution_state.as_mut().expect("carried");
+                state.base_fee_per_bgu_attos += 1;
+            }),
+            ("execution_state.namespaces", |s| {
+                let state = s.execution_state.as_mut().expect("carried");
+                state.namespaces.clear();
+            }),
+            ("account_frac_attos", |s| {
+                let rows = s.account_frac_attos.as_mut().expect("carried");
+                rows.insert(Address::from([0x32; 32]), 2);
+            }),
+            ("account_auth_programs", |s| {
+                let rows = s.account_auth_programs.as_mut().expect("carried");
+                rows.clear();
+            }),
+        ];
+        let snapshot =
+            StateSnapshotV2::from_state(&state_with_execution_layer(), legacy_params(42));
+        assert!(snapshot.verify());
+        for (name, tamper) in tampers {
+            let mut forged = snapshot.clone();
+            tamper(&mut forged);
+            assert!(!forged.verify(), "the digest does not bind {name}");
+        }
+    }
+
+    /// The validator loop of the older digest names its fields one by one and
+    /// was not extended when these five arrived.
+    #[test]
+    fn schema19_digest_binds_every_validator_field() {
+        type Tamper = (&'static str, fn(&mut crate::core::account::Validator));
+        let tampers: [Tamper; 5] = [
+            ("last_proposed_block", |v| v.last_proposed_block = Some(9)),
+            ("votes_for", |v| v.votes_for += 1),
+            ("votes_against", |v| v.votes_against += 1),
+            ("restaked_weight", |v| v.restaked_weight += 1),
+            ("roles", |v| v.roles.clear()),
+        ];
+        let member = Address::from([1; 32]);
+        let snapshot = StateSnapshotV2::from_state(&restorable_state(), legacy_params(42));
+        assert!(snapshot.verify());
+        for (name, tamper) in tampers {
+            let mut forged = snapshot.clone();
+            tamper(forged.validators.get_mut(&member).expect("seated"));
+            assert!(!forged.verify(), "the digest does not bind {name}");
+        }
+    }
+
+    #[test]
+    fn schema19_gates_the_execution_layer_digest_without_breaking_legacy_snapshots() {
+        let empty = StateSnapshotV2::from_state(&AccountState::new(), legacy_params(1));
+        let mut populated = empty.clone();
+        populated
+            .account_frac_attos
+            .as_mut()
+            .expect("carried")
+            .insert(Address::from([5; 32]), 3);
+        populated
+            .execution_state
+            .as_mut()
+            .expect("carried")
+            .base_fee_per_bgu_attos = 5;
+        assert!(!populated.verify(), "schema 19 digests its own fields");
+
+        let mut legacy_empty = empty;
+        legacy_empty.schema_version = 18;
+        let mut legacy_populated = populated;
+        legacy_populated.schema_version = 18;
+        assert_eq!(
+            legacy_empty.calculate_digest(),
+            legacy_populated.calculate_digest(),
+            "an 18 digest stored on disk must stay valid"
+        );
+
+        // The digest of an older version does not see the fields, so carrying
+        // them is refused outright, even with a digest recomputed for them.
+        legacy_empty.reseal_after_manual_edit();
+        assert!(legacy_empty.verify());
+        legacy_populated.reseal_after_manual_edit();
+        assert!(
+            !legacy_populated.verify(),
+            "contract state nothing binds was accepted under schema 18"
+        );
+    }
+
+    /// Schema 19 without the group is not an old snapshot, it is a cut one.
+    #[test]
+    fn schema19_refuses_a_snapshot_that_omits_the_group() {
+        let snapshot =
+            StateSnapshotV2::from_state(&state_with_execution_layer(), legacy_params(42));
+        for key in SCHEMA19_KEYS {
+            let blob = as_legacy_blob(&snapshot, &[*key], CURRENT_STATE_SNAPSHOT_SCHEMA_VERSION);
+            assert!(
+                StateSnapshotV2::from_bytes(&blob).is_err(),
+                "a snapshot without {key} was accepted"
+            );
+        }
+    }
+
+    /// A schema-18 file of a chain that never used the group migrates to an
+    /// empty one and restores the state root it was written with.
+    #[test]
+    fn a_schema18_blob_without_execution_state_still_restores_its_root() {
+        let mut original = restorable_state();
+        let want = original.calculate_state_root();
+        let snapshot = StateSnapshotV2::from_state(&original, legacy_params(42));
+        let blob = as_legacy_blob(&snapshot, SCHEMA19_KEYS, 18);
+        let restored = StateSnapshotV2::from_bytes(&blob).expect("migrates");
+        assert_eq!(
+            restored.schema_version,
+            CURRENT_STATE_SNAPSHOT_SCHEMA_VERSION
+        );
+        assert!(restored.verify());
+        let mut state = AccountState::from_snapshot_v2(&restored);
+        assert_eq!(state.calculate_state_root(), want);
+    }
+
+    /// `poa_admitted` is derived and was left empty by a restore, so the
+    /// consensus filter of a permissioned chain admitted nobody and refused
+    /// the block that would have filled the set.
+    #[test]
+    fn a_restored_permissioned_domain_keeps_its_live_admissions() {
+        let admin = Address::from([0xAD; 32]);
+        let live = Address::from([0xA1; 32]);
+        let lapsed = Address::from([0xA2; 32]);
+        let mut original = AccountState::new();
+        original.poa_onboarding.add_admin(0, admin);
+        for (member, horizon) in [(live, 1_000), (lapsed, 10)] {
+            original
+                .poa_onboarding
+                .submit_application(0, member, [0x01; 32], 0)
+                .expect("an application");
+            original
+                .poa_onboarding
+                .approve(0, admin, member, 0, horizon)
+                .expect("an approval");
+        }
+        original.refresh_poa_admissions(50);
+        assert_eq!(
+            original.poa_admitted_addresses(0),
+            std::collections::BTreeSet::from([live])
+        );
+
+        let snapshot = StateSnapshotV2::from_state(&original, legacy_params(50));
+        let restored = AccountState::from_snapshot_v2(&snapshot);
+        assert!(restored.poa_is_permissioned(0));
+        assert_eq!(restored.poa_admitted, original.poa_admitted);
     }
 
     #[test]
