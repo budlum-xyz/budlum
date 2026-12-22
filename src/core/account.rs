@@ -6623,9 +6623,8 @@ impl AccountState {
                 epoch,
             });
         }
-        self.scheme_registry.transition_scheme(
-            id,
-            to,
+        self.scheme_registry.apply_governed_steps(
+            &[(id, to)],
             crate::crypto::scheme::TransitionSource::ProtocolCutoff,
         )
     }
@@ -6641,11 +6640,7 @@ impl AccountState {
         id: crate::crypto::scheme::SchemeId,
         to: crate::crypto::scheme::SchemeStatus,
     ) -> Result<(), crate::crypto::scheme::SchemeError> {
-        self.scheme_registry.transition_scheme(
-            id,
-            to,
-            crate::crypto::scheme::TransitionSource::ProtocolDecision,
-        )
+        self.scheme_registry.apply_protocol_decision(&[(id, to)])
     }
 
     fn hash_account_leaf(pubkey: &Address, account: &Account) -> [u8; 32] {

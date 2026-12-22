@@ -1518,9 +1518,11 @@ impl PolicySigner {
 
     /// The same signer with the opening's first device replaced: a later
     /// device of an account signs under its own key and tag but names the
-    /// address the first device opened.
+    /// address the first device opened. Production signers take the address
+    /// as an argument (`PolicyAccount::joined`); this is the tests' shortcut.
+    #[cfg(test)]
     #[must_use]
-    pub fn with_first_device(mut self, tag: u32, device: DeviceKey) -> Self {
+    pub(crate) fn with_first_device(mut self, tag: u32, device: DeviceKey) -> Self {
         self.opening.device_tag = tag;
         self.opening.device = device;
         self

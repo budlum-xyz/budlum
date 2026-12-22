@@ -346,13 +346,6 @@ impl LaneKey {
         Some(slot.saturating_mul(LANE_ROLES).saturating_add(role.index()))
     }
 
-    /// The leaf of the key's own tree that stands for `lane_leaf` of the lane
-    /// count ([`Self::lane_leaf`]); `None` for a leaf before the key's era.
-    #[must_use]
-    pub fn tree_leaf(&self, lane_leaf: u64) -> Option<u64> {
-        lane_leaf.checked_sub(self.era_start().checked_mul(LANE_ROLES)?)
-    }
-
     /// The digest of the key's tree, whatever era the key is registered for.
     /// An LMS tree is the same tree under any era start; a BUDL tree is derived
     /// for its era, so there the digest is the key's own.
@@ -979,14 +972,6 @@ impl LaneSigner {
         match &self.inner {
             LaneSignerInner::Lms { signer, .. } => Some(signer.next_leaf()),
             LaneSignerInner::Budl(_) => None,
-        }
-    }
-
-    /// Raise an LMS signer's floor to `leaf`, unless it is above it
-    /// already. A BUDL signer is left alone: its seed chain moves itself.
-    pub fn skip_to_leaf(&mut self, leaf: u32) {
-        if let LaneSignerInner::Lms { signer, .. } = &mut self.inner {
-            signer.skip_to(leaf);
         }
     }
 
