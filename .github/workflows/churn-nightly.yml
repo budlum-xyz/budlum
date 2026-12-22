@@ -81,9 +81,10 @@ jobs:
   network:
     name: Network under loss (native rehearsal, chain 45261)
     runs-on: ubuntu-24.04
-    # Three seats derive their keys again twice, and the alert conditions of a
-    # drill have to clear (up to 100 blocks) before the next one starts.
-    timeout-minutes: 240
+    # The alert conditions of a drill have to clear (up to 100 blocks) before
+    # the next one starts. A run without cached ceremony keys makes them first
+    # (over an hour).
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -102,12 +103,31 @@ jobs:
           set -euo pipefail
           cargo build --release --locked --bin budlum-core --bin bud --bin budlum-faucet --bin budlum-indexer --bin budlum-gateway --bin budlum-light --bin budlum-domain-producer
           cargo build --release --locked --manifest-path xtask/tools/Cargo.toml
+      - name: Prepared ceremony keys
+        id: keys
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/budlum-ceremony-keys
+          key: ceremony-keys-${{ hashFiles('crates/budl/src/**', 'src/consensus/ldf/params.rs', 'src/consensus/ldf/sig.rs', 'src/consensus/ldf/leaf_rows.rs', 'src/consensus/ldf/work_key.rs', 'src/crypto/key_file.rs', 'src/crypto/primitives.rs', 'src/chain/genesis_ceremony.rs', 'src/domain/quorum_keys.rs', 'xtask/tools/src/testnet_rehearsal_keys.rs') }}
+      - name: Make the ceremony keys that are missing
+        run: |
+          set -euo pipefail
+          ./xtask/tools/target/release/budlum-tools testnet-rehearsal \
+            --prepare /tmp/budlum-ceremony-keys --bin-dir target/release
+      # Saved before the scenarios: a red scenario must not cost the next run
+      # the keys.
+      - name: Keep the ceremony keys for the next run
+        if: steps.keys.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/budlum-ceremony-keys
+          key: ${{ steps.keys.outputs.cache-primary-key }}
       - name: Network steps on the running chain
         timeout-minutes: 200
         run: |
           set -euo pipefail
           ./xtask/tools/target/release/budlum-tools testnet-rehearsal \
-            --local --network --bin-dir target/release --report target/testnet-network-rehearsal.md
+            --local --network --bin-dir target/release --ceremony /tmp/budlum-ceremony-keys --report target/testnet-network-rehearsal.md
       - name: Keep the report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

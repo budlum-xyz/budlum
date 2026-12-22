@@ -61,6 +61,8 @@ def seat_work_key(seat: str) -> Path | None:
     The node writes the sign-once leaf counter beside the key file before
     every LMS signature, so the key has to live on the seat's own volume.
     The copy is made once: a restart keeps the counter it already advanced.
+    The leaf rows beside the key come along, or the seat would hash its whole
+    LMS tree again. They go first: the key marks a finished copy.
     """
     source = CEREMONY_DIR / f"work{seat}.key"
     if not source.exists():
@@ -68,8 +70,12 @@ def seat_work_key(seat: str) -> Path | None:
     target = DATA_DIR / f"validator{seat}/work.key"
     target.parent.mkdir(parents=True, exist_ok=True)
     if not target.exists():
-        shutil.copyfile(source, target)
-        target.chmod(0o600)
+        for rows in sorted(CEREMONY_DIR.glob(f"{source.name}.*.leaves")):
+            shutil.copyfile(rows, target.parent / rows.name.replace(source.name, target.name, 1))
+        copy = target.with_name("work.key.copy")
+        shutil.copyfile(source, copy)
+        copy.chmod(0o600)
+        copy.replace(target)
     return target
 
 

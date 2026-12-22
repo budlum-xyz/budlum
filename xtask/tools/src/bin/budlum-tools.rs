@@ -26,7 +26,7 @@
 //! | `fsf-project-fit [--write] [--check] [--self-test]` | `tools/fsf_project_fit.py` |
 //! | `stark-soundness [--write] [--check] [--search] [--self-test]` | |
 //! | `pq-measure [--write] [--check] [--timings] [--self-test]` | |
-//! | `testnet-rehearsal [--compose \| --local [--large \| --network]]` | local testnet preflight or run |
+//! | `testnet-rehearsal [--prepare D \| --compose \| --local [--large \| --network]]` | local testnet preflight or run |
 //! | `propagation-sim [--write] [--check]` | |
 //! | `ai-test-verifier --port P --key-file K` | |
 //! | `resource-sample --pid P --data-dir D [--seconds N]` | |

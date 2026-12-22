@@ -22,12 +22,18 @@
 //! own producers, a lane below its quorum, crashes, a restored database, a
 //! split network and load on the public listener.
 //!
+//! `--prepare <dir>` makes the keys of a ceremony, which takes an hour or two
+//! of a four-core machine, and `--local --ceremony <dir>` starts from a copy
+//! of them (`testnet_rehearsal_keys.rs`).
+//!
 //! Each scenario's verdict and measurements go to the report file (default
 //! `target/testnet-rehearsal.md`). The first failure stops the run; the
 //! report still records what passed before it.
 
 use crate::{checked_repo_root, has_program, rpc, run_checked};
 
+#[path = "testnet_rehearsal_keys.rs"]
+mod keys;
 #[path = "testnet_rehearsal_links.rs"]
 mod links;
 #[path = "testnet_rehearsal_machine.rs"]
@@ -69,18 +75,18 @@ const BANK_RECORD: &str = "bank-poa";
 /// A throwaway password for the rehearsal's throwaway wallets.
 const WALLET_PASSWORD: &str = "rehearsal-only-password";
 const PAUSE: Duration = Duration::from_secs(2);
-/// Rounds of [`PAUSE`] a native validator has to derive its keys and open
-/// its metrics listener. A debug build spends about 64 s on the lane A
-/// tree and 116 s on the LMS H20 tree of the work lane, on one core each;
-/// eight seats side by side on a four-core runner took about 7.5 minutes.
-/// The budget is twice that.
-const VALIDATOR_READY_TRIES: u32 = 450;
+/// Rounds of [`PAUSE`] a validator has to open its database and its metrics
+/// listener. It signs from the leaf rows beside its key files; one that hashes
+/// its trees again takes longer than this, which is a finding.
+const VALIDATOR_READY_TRIES: u32 = 150;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Preflight,
     Compose,
     Local,
+    /// Make the keys of a ceremony and run nothing.
+    Prepare,
 }
 
 #[derive(Debug, Clone)]
@@ -93,6 +99,9 @@ struct Options {
     /// (`--network`).
     network: bool,
     bin_dir: Option<PathBuf>,
+    /// The prepared keys to make (`--prepare`) or to start from
+    /// (`--ceremony`).
+    keys: Option<PathBuf>,
     report: Option<PathBuf>,
 }
 
@@ -104,22 +113,31 @@ impl Options {
             large: false,
             network: false,
             bin_dir: None,
+            keys: None,
             report: None,
         };
         let mut index = 0;
         while let Some(arg) = args.get(index) {
             match *arg {
-                "--compose" => {
-                    if options.mode == Mode::Local {
-                        return Err("--compose and --local are mutually exclusive".into());
+                "--compose" | "--local" | "--prepare" => {
+                    if options.mode != Mode::Preflight {
+                        return Err("--compose, --local and --prepare are mutually exclusive".into());
                     }
-                    options.mode = Mode::Compose;
+                    options.mode = match *arg {
+                        "--compose" => Mode::Compose,
+                        "--local" => Mode::Local,
+                        _ => {
+                            index += 1;
+                            let path = args.get(index).ok_or("--prepare needs a path")?;
+                            options.keys = Some(PathBuf::from(path));
+                            Mode::Prepare
+                        }
+                    };
                 }
-                "--local" => {
-                    if options.mode == Mode::Compose {
-                        return Err("--compose and --local are mutually exclusive".into());
-                    }
-                    options.mode = Mode::Local;
+                "--ceremony" => {
+                    index += 1;
+                    let path = args.get(index).ok_or("--ceremony needs a path")?;
+                    options.keys = Some(PathBuf::from(path));
                 }
                 "--keep" => options.keep_running = true,
                 "--large" => options.large = true,
@@ -136,7 +154,7 @@ impl Options {
                 }
                 "--help" | "-h" => {
                     return Err(
-                        "usage: testnet-rehearsal [--compose | --local [--bin-dir <dir>] [--large | --network]] [--keep] [--report <path>]"
+                        "usage: testnet-rehearsal [--prepare <dir> [--bin-dir <dir>] | --compose | --local [--bin-dir <dir>] [--ceremony <dir>] [--large | --network]] [--keep] [--report <path>]"
                             .into(),
                     )
                 }
@@ -144,13 +162,16 @@ impl Options {
             }
             index += 1;
         }
-        if options.report.is_some() && options.mode == Mode::Preflight {
-            return Err(
-                "--report needs --compose or --local: the preflight runs no scenario".into(),
-            );
+        let live = matches!(options.mode, Mode::Compose | Mode::Local);
+        if options.report.is_some() && !live {
+            return Err("--report needs --compose or --local: nothing else runs a scenario".into());
         }
-        if options.bin_dir.is_some() && options.mode != Mode::Local {
-            return Err("--bin-dir is only valid with --local".into());
+        let native = matches!(options.mode, Mode::Prepare | Mode::Local);
+        if options.bin_dir.is_some() && !native {
+            return Err("--bin-dir is only valid with --local and --prepare".into());
+        }
+        if options.keys.is_some() && !native {
+            return Err("--ceremony is only valid with --local".into());
         }
         if (options.large || options.network) && options.mode != Mode::Local {
             return Err("--large and --network are only valid with --local".into());
@@ -449,6 +470,8 @@ fn keep_logs(logs: &Path, dest: &Path) -> Result<usize, String> {
 struct LocalStack {
     work_dir: PathBuf,
     ceremony_dir: PathBuf,
+    /// Ceremony keys made beforehand (`--ceremony`).
+    prepared: Option<PathBuf>,
     bin_dir: PathBuf,
     seats: usize,
     eight_seat: bool,
@@ -631,10 +654,36 @@ const RPC_NODE: FullNode = FullNode {
     budget: TESTNET_RPC_RATE_LIMIT_PER_MINUTE,
 };
 
+/// Run the program `bin` of `bin_dir` to its end and return what it printed.
+fn run_bin(bin_dir: &Path, root: &Path, bin: &str, args: &[&str]) -> Result<String, String> {
+    let exe = bin_dir.join(bin);
+    let out = Command::new(&exe)
+        .args(args)
+        .env("BUD_WALLET_PASSWORD", WALLET_PASSWORD)
+        // The validator and work-lane key files are sealed with the node
+        // key password; the testnet node refuses an unsealed one.
+        .env("BUDLUM_KEY_PASSWORD", WALLET_PASSWORD)
+        .current_dir(root)
+        .output()
+        .map_err(|e| format!("cannot run {}: {e}", exe.display()))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    if out.status.success() {
+        Ok(stdout)
+    } else {
+        Err(format!(
+            "`{bin} {}` failed: {}{}",
+            args.join(" "),
+            stdout,
+            String::from_utf8_lossy(&out.stderr)
+        ))
+    }
+}
+
 impl LocalStack {
     fn start(
         root: &Path,
         bin_dir: PathBuf,
+        prepared: Option<PathBuf>,
         keep_running: bool,
         network: bool,
     ) -> Result<Self, String> {
@@ -683,6 +732,7 @@ impl LocalStack {
         let mut stack = Self {
             work_dir,
             ceremony_dir,
+            prepared,
             bin_dir,
             seats,
             eight_seat,
@@ -708,9 +758,8 @@ impl LocalStack {
         for seat in 1..=seats {
             stack.spawn_validator(root, seat)?;
         }
-        // A validator derives its lane A and work-lane trees before it
-        // starts; the chain cannot be live before the seats are, so the
-        // liveness clock starts once every seat serves its metrics.
+        // The chain cannot be live before its seats are, so the liveness
+        // clock starts once every seat serves its metrics.
         let all: Vec<usize> = (1..=seats).collect();
         stack.wait_until_ready(&all)?;
         let rpc_node = stack.spawn_full_node(root, &RPC_NODE)?;
@@ -722,27 +771,7 @@ impl LocalStack {
     }
 
     fn run_bin(&self, root: &Path, bin: &str, args: &[&str]) -> Result<String, String> {
-        let exe = self.bin_dir.join(bin);
-        let out = Command::new(&exe)
-            .args(args)
-            .env("BUD_WALLET_PASSWORD", WALLET_PASSWORD)
-            // The validator and work-lane key files are sealed with the node
-            // key password; the testnet node refuses an unsealed one.
-            .env("BUDLUM_KEY_PASSWORD", WALLET_PASSWORD)
-            .current_dir(root)
-            .output()
-            .map_err(|e| format!("cannot run {}: {e}", exe.display()))?;
-        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-        if out.status.success() {
-            Ok(stdout)
-        } else {
-            Err(format!(
-                "`{bin} {}` failed: {}{}",
-                args.join(" "),
-                stdout,
-                String::from_utf8_lossy(&out.stderr)
-            ))
-        }
+        run_bin(&self.bin_dir, root, bin, args)
     }
 
     /// [`Self::run_bin`], reading the process's resident high-water mark
@@ -793,38 +822,9 @@ impl LocalStack {
         }
     }
 
-    /// One seat's ceremony output: its validator key and record, its p2p
-    /// identity and its work-lane member. Returns the seat's bootnode.
-    fn init_validator_seat(
-        &self,
-        root: &Path,
-        operators_dir: &Path,
-        seat: usize,
-    ) -> Result<String, String> {
-        let key_file = self.ceremony_dir.join(format!("validator{seat}.key"));
-        let rec_file = operators_dir.join(format!("validator{seat}.json"));
-        let moniker = format!("validator{seat}");
-        // The record names the seat's node identity, so genesis seats the
-        // validator where custody deliveries and repairs reach its node.
+    /// The address other nodes dial `seat` at.
+    fn seat_bootnode(&self, root: &Path, seat: usize) -> Result<String, String> {
         let id_file = self.ceremony_dir.join(format!("validator{seat}.p2p"));
-        self.run_bin(
-            root,
-            "bud",
-            &[
-                "validator",
-                "init",
-                "--chain-id",
-                "45261",
-                "--moniker",
-                &moniker,
-                "--key-file",
-                &key_file.to_string_lossy(),
-                "--record-out",
-                &rec_file.to_string_lossy(),
-                "--identity-file",
-                &id_file.to_string_lossy(),
-            ],
-        )?;
         let port = LOCAL_P2P_BASE
             .checked_add(u16::try_from(seat).map_err(|_| "seat index overflow")?)
             .ok_or("port overflow")?;
@@ -842,48 +842,9 @@ impl LocalStack {
                 &port.to_string(),
             ],
         )?;
-        let boot = line_value(&id_out, "bootnode (config [p2p] bootnodes): ")
+        line_value(&id_out, "bootnode (config [p2p] bootnodes): ")
             .map(|raw| raw.trim_matches('"').to_string())
-            .ok_or_else(|| format!("node identity printed no bootnode for validator{seat}"))?;
-        self.init_work_member(root, seat)?;
-        Ok(boot)
-    }
-
-    /// The seat's work-lane member (lane B): a wallet for the member account
-    /// and the LMS key the seat locks and attests with, recorded for the
-    /// ceremony.
-    fn init_work_member(&self, root: &Path, seat: usize) -> Result<(), String> {
-        let work_dir = self.ceremony_dir.join("work");
-        fs::create_dir_all(&work_dir)
-            .map_err(|e| format!("cannot create {}: {e}", work_dir.display()))?;
-        let wallet = self.ceremony_dir.join(format!("work{seat}.wallet"));
-        let wallet_out = self.run_bin(
-            root,
-            "bud",
-            &["wallet", "create", "--key-file", &wallet.to_string_lossy()],
-        )?;
-        let member = line_value(&wallet_out, "address: 0x")
-            .ok_or_else(|| format!("bud wallet create printed no address for work{seat}"))?;
-        let key_file = self.ceremony_dir.join(format!("work{seat}.key"));
-        let record = work_dir.join(format!("work{seat}.json"));
-        let moniker = format!("work{seat}");
-        self.run_bin(
-            root,
-            "bud",
-            &[
-                "work",
-                "init",
-                "--member",
-                &member,
-                "--moniker",
-                &moniker,
-                "--key-file",
-                &key_file.to_string_lossy(),
-                "--record-out",
-                &record.to_string_lossy(),
-            ],
-        )?;
-        Ok(())
+            .ok_or_else(|| format!("node identity printed no bootnode for validator{seat}"))
     }
 
     /// Create the ceremony wallet `<name>.key` and return its address.
@@ -898,71 +859,41 @@ impl LocalStack {
             .ok_or_else(|| format!("bud wallet create printed no address for {name}"))
     }
 
-    /// Generate the signers of a quorum domain: `<name>.keys` for the
-    /// domain's producer and the public record `<name>.json`, whose path is
-    /// returned.
-    fn quorum_record(
-        &self,
-        root: &Path,
-        name: &str,
-        kind: &str,
-        count: &str,
-        chain_id: &str,
-    ) -> Result<String, String> {
-        let keys = self.ceremony_dir.join(format!("{name}.keys"));
-        let record = self
-            .ceremony_dir
-            .join(format!("{name}.json"))
-            .to_string_lossy()
-            .into_owned();
-        self.run_bin(
-            root,
-            "bud",
-            &[
-                "domain",
-                "quorum-init",
-                "--kind",
-                kind,
-                "--count",
-                count,
-                "--chain-id",
-                chain_id,
-                "--keys-out",
-                &keys.to_string_lossy(),
-                "--record-out",
-                &record,
-            ],
-        )?;
-        Ok(record)
+    /// Put every key of `keys` into the ceremony: from the prepared set where
+    /// it holds the key, made here where it does not.
+    fn gather_keys(&self, root: &Path, keys: &[keys::Key]) -> Result<(), String> {
+        let mut missing = Vec::new();
+        for key in keys {
+            let taken = match &self.prepared {
+                Some(from) => key.take(from, &self.ceremony_dir)?,
+                None => false,
+            };
+            if !taken {
+                missing.push(key);
+            }
+        }
+        if !missing.is_empty() {
+            println!(
+                "rehearsal: making {} ceremony keys; a set made with --prepare saves this",
+                missing.len()
+            );
+        }
+        missing
+            .into_iter()
+            .try_for_each(|key| key.make(root, &self.bin_dir, &self.ceremony_dir))
     }
 
     fn assemble_ceremony(&mut self, root: &Path) -> Result<(), String> {
         let operators_dir = self.ceremony_dir.join("operators");
-        // Each seat's keys are minutes of one core (a hash-based validator
-        // tree and a work-lane LMS tree) and no seat reads another's, so the
-        // seats are made side by side: one after another, eight seats took
-        // most of the native job's time limit before a node had started.
-        let this = &*self;
-        let seats: Vec<Result<String, String>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = (1..=this.seats)
-                .map(|seat| {
-                    let operators_dir = &operators_dir;
-                    scope.spawn(move || this.init_validator_seat(root, operators_dir, seat))
-                })
-                .collect();
-            handles
-                .into_iter()
-                .zip(1..)
-                .map(|(handle, seat)| {
-                    handle
-                        .join()
-                        .unwrap_or_else(|_| Err(format!("validator{seat} ceremony panicked")))
-                })
-                .collect()
-        });
+        let mut wanted: Vec<keys::Key> = (1..=self.seats)
+            .flat_map(|seat| [keys::validator(seat), keys::work(seat)])
+            .collect();
+        wanted.extend(keys::quorums());
+        self.gather_keys(root, &wanted)?;
         // Bootnodes keep seat order: the chordal ring is drawn over it.
-        for boot in seats {
-            self.bootnodes.push(boot?);
+        for seat in 1..=self.seats {
+            let boot = self.seat_bootnode(root, seat)?;
+            self.bootnodes.push(boot);
         }
 
         let faucet_key = self.ceremony_dir.join("faucet.key");
@@ -978,9 +909,8 @@ impl LocalStack {
         // that list is a genesis field.
         let alice_addr = self.ceremony_wallet(root, "alice")?;
         self.ceremony_wallet(root, "bob")?;
-        let echo_poa = self.quorum_record(root, "echo-poa", "poa", "4", "45261")?;
-        let echo_bft = self.quorum_record(root, "echo-bft", "bft", "4", "45261")?;
-        self.quorum_record(root, BANK_RECORD, "poa", "3", BANK_DOMAIN)?;
+        let record = |name: &str| self.ceremony_dir.join(name).display().to_string();
+        let (echo_poa, echo_bft) = (record("echo-poa.json"), record("echo-bft.json"));
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis());
@@ -1145,7 +1075,7 @@ impl LocalStack {
     }
 
     /// Wait until every seat in `seats` serves its metrics listener, which a
-    /// validator opens only once its keys are derived. A seat whose process
+    /// validator opens only once its signers are ready. A seat whose process
     /// ended is reported at once; either failure carries the end of the
     /// seat's log, since a timeout alone does not say why.
     fn wait_until_ready(&mut self, seats: &[usize]) -> Result<(), String> {
@@ -1761,7 +1691,7 @@ fn compose_state_healthy(state: &str) -> bool {
 
 /// Wait until the validator containers `validator{n}` for every `n` in
 /// `containers` are healthy: a validator container passes its health check
-/// only once both of its seats derived their keys and listen. A container
+/// only once both of its seats listen. A container
 /// that ended, or one still unhealthy when the budget runs out, is reported
 /// with the end of its log.
 fn compose_wait_until_ready(root: &Path, containers: &[usize]) -> Result<(), String> {
@@ -2473,7 +2403,7 @@ fn scenario_chaos(backend: &mut Backend<'_>) -> Result<String, String> {
     // produced as soon as the restart command returns must not be skipped.
     let rejoined_from = observed_tip;
     restart?;
-    // The restarted seat derives its keys again before it can produce; the
+    // The restarted seat opens its database before it can produce; the
     // rejoin window opens once it serves its metrics.
     match backend {
         Backend::Local { stack, .. } => {
@@ -2674,9 +2604,9 @@ fn run_compose(root: &Path, options: &Options) -> Result<Vec<Verdict>, String> {
         });
     }
     // `up` returns once validator1 is healthy; the other validator
-    // containers are still deriving their keys. The chain cannot be
-    // live before its seats are, so the scenarios start once every
-    // validator container is healthy.
+    // containers are still starting. The chain cannot be live before its
+    // seats are, so the scenarios start once every validator container is
+    // healthy.
     if let Err(e) = compose_wait_until_ready(root, &[1, 2, 3, 4]) {
         if !options.keep_running {
             let _ = run_checked(
@@ -2719,23 +2649,35 @@ pub fn run(root: &Path, args: &[&str]) -> Result<String, String> {
         ));
     }
 
+    let bin_dir = options
+        .bin_dir
+        .clone()
+        .unwrap_or_else(|| root.join("target/release"));
+    if options.mode == Mode::Prepare {
+        let dir = options.keys.ok_or("--prepare needs a path")?;
+        let seats = if is_eight_seat_repo(root) { 8 } else { 4 };
+        return keys::prepare(root, &bin_dir, &root.join(dir), seats);
+    }
+
     let expected = match options.mode {
         Mode::Local if options.network => CHAIN_STEPS + network::STEPS.len(),
         Mode::Local if options.large => {
             SCENARIOS + storage::STORAGE_SCENARIOS + storage::LARGE_STEPS.len()
         }
         Mode::Local => SCENARIOS + storage::STORAGE_SCENARIOS,
-        Mode::Preflight | Mode::Compose => SCENARIOS,
+        Mode::Preflight | Mode::Prepare | Mode::Compose => SCENARIOS,
     };
     let verdicts = match options.mode {
-        Mode::Preflight => Vec::new(),
+        Mode::Preflight | Mode::Prepare => Vec::new(),
         Mode::Compose => run_compose(root, &options)?,
         Mode::Local => {
-            let bin_dir = options
-                .bin_dir
-                .clone()
-                .unwrap_or_else(|| root.join("target/release"));
-            let stack = LocalStack::start(root, bin_dir, options.keep_running, options.network)?;
+            let stack = LocalStack::start(
+                root,
+                bin_dir,
+                options.keys.clone(),
+                options.keep_running,
+                options.network,
+            )?;
             let mut backend = Backend::Local { root, stack };
             let verdicts = run_scenarios(&mut backend, options.large, options.network);
             if verdicts.iter().any(|verdict| verdict.result.is_err()) {
@@ -3183,6 +3125,15 @@ mod tests {
         assert_eq!(local.mode, Mode::Local);
         assert_eq!(local.bin_dir, Some(PathBuf::from("target/debug")));
         assert!(Options::parse(&["--compose", "--local"]).is_err());
+        assert!(Options::parse(&["--local", "--prepare", "k"]).is_err());
+        assert!(Options::parse(&["--compose", "--ceremony", "k"]).is_err());
+        assert!(Options::parse(&["--ceremony", "k"]).is_err());
+        assert!(Options::parse(&["--prepare"]).is_err());
+        let prepare = Options::parse(&["--prepare", "k", "--bin-dir", "b"]).expect("prepare");
+        assert_eq!(prepare.mode, Mode::Prepare);
+        assert_eq!(prepare.keys, Some(PathBuf::from("k")));
+        let started = Options::parse(&["--local", "--ceremony", "k"]).expect("ceremony");
+        assert_eq!(started.keys, Some(PathBuf::from("k")));
         assert!(Options::parse(&["--compose", "--report"]).is_err());
     }
 
