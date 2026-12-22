@@ -53,6 +53,8 @@ pub mod byzantine_settlement;
 pub mod chain_id_registry_locks;
 #[cfg(test)]
 pub mod chaos;
+#[cfg(test)]
+pub mod chaos_values;
 pub mod consensus_bypass_locks;
 pub mod consensus_digest;
 #[cfg(test)]
@@ -119,6 +121,8 @@ pub mod migration_v2;
 #[cfg(test)]
 pub mod multi_consensus_locks;
 pub mod network_hardening_locks;
+#[cfg(test)]
+pub mod payload_chaos;
 #[cfg(test)]
 pub mod permissionless;
 #[cfg(test)]

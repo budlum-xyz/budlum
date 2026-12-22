@@ -5384,7 +5384,8 @@ impl Blockchain {
             expected_nonce,
             spendable_balance,
             crate::core::account::TxAuthority::Inline,
-        )
+        )?;
+        crate::network::proto_conversions::check_wire_form(tx)
     }
 
     pub fn tx_precheck(&self, tx: &Transaction) -> serde_json::Value {
@@ -5412,6 +5413,9 @@ impl Blockchain {
             }
         } else if !tx.verify_in(&self.state.scheme_registry) {
             reasons.push("invalid_signature".to_string());
+        }
+        if crate::network::proto_conversions::check_wire_form(tx).is_err() {
+            reasons.push("not_in_wire_form".to_string());
         }
         // The admission floor, not the bare base fee: a transfer also pays
         // the proportional cut, a proposal the escalated fee and any

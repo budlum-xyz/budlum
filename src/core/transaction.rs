@@ -1335,9 +1335,12 @@ impl Transaction {
         tx.hash = tx.calculate_hash();
         tx
     }
-    /// Canonical V4 signing preimage. Every execution-relevant variant
-    /// Field is committed explicitly; serde/bincode/JSON are never used as a
-    /// Consensus signing encoding.
+    /// The hash the sender signs, and the id of the transaction.
+    ///
+    /// The preimage names every field one by one and ends with the payload in
+    /// its wire form, so two transactions with one hash execute alike. A
+    /// variant without fields ends with its named part, which is all a
+    /// transfer-only wallet has to reproduce.
     #[must_use]
     pub fn signing_hash(&self) -> [u8; 32] {
         let mut preimage = Vec::new();
@@ -1371,6 +1374,17 @@ impl Transaction {
             put_u32(&mut preimage, auth.threshold);
         }
         encode_transaction_type_payload(&self.tx_type, &mut preimage);
+        // The fields above are named by hand, and a nested one is easy to
+        // miss: the kind and length of a content id, the message envelope and
+        // most of a user intent were signed by nobody, so a relay could
+        // rewrite them under the same signature, transaction id and block
+        // hash. The payload's own bytes leave nothing out. Four bytes are the
+        // variant index of a payload without fields, which the tag signs.
+        let payload =
+            bincode::serialize(&self.tx_type).unwrap_or_else(|_| TX_SERIALIZE_FAILED.to_vec());
+        if payload.len() > 4 {
+            put_bytes(&mut preimage, &payload);
+        }
 
         let mut hasher = Sha3_256::new();
         let domain = if self.signature_version == SIGNATURE_VERSION_V9 {
@@ -2860,6 +2874,8 @@ fn encode_message(message: &crate::cross_domain::message::CrossDomainMessage, ou
         out,
         crate::cross_domain::message::quantum_class_code(message.source_quantum_class),
     );
+    put_bytes(out, &message.sender_public_key);
+    put_bytes(out, &message.sender_signature);
 }
 /// Canonical preimage of a `PoA` admission transaction.
 ///
@@ -3191,7 +3207,7 @@ fn encode_credential_commitment(
 fn encode_pollen_asset(asset: &crate::data_market::DataAsset, out: &mut Vec<u8>) {
     put_fixed(out, &asset.asset_id.0);
     put_fixed(out, asset.owner.as_bytes());
-    put_fixed(out, &asset.manifest_id.digest);
+    encode_bud_content_id(&asset.manifest_id, out);
     put_fixed(out, &asset.metadata_commitment);
     put_u8(out, u8::from(asset.encrypted));
     put_u8(
@@ -3393,7 +3409,7 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
             put_fixed(out, &res.external_state_root);
         }
         TransactionType::AiOfferData { cid, price } => {
-            put_fixed(out, &cid.digest);
+            encode_bud_content_id(cid, out);
             put_u64(out, *price);
         }
         TransactionType::AiPurchaseData { offer_id } => put_u64(out, *offer_id),
@@ -3409,7 +3425,7 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
             match manifest_id {
                 Some(id) => {
                     put_u8(out, 1);
-                    put_fixed(out, &id.digest);
+                    encode_bud_content_id(id, out);
                 }
                 None => put_u8(out, 0),
             }
@@ -3439,7 +3455,7 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
                 Some(p) => {
                     put_u8(out, 1);
                     put_fixed(out, &p.asset_id.0);
-                    put_fixed(out, &p.content_id.digest);
+                    encode_bud_content_id(&p.content_id, out);
                     put_u8(out, p.kind.perception_tag());
                     put_u32(out, p.declared_units);
                 }
@@ -3514,6 +3530,15 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
             }
             put_bytes(out, &sub.authorization_sig);
             put_fixed(out, &sub.public_digest);
+            match &sub.proof_bundle {
+                Some(bundle) => {
+                    put_u8(out, 1);
+                    let bundle =
+                        bincode::serialize(bundle).unwrap_or_else(|_| TX_SERIALIZE_FAILED.to_vec());
+                    put_bytes(out, &bundle);
+                }
+                None => put_u8(out, 0),
+            }
         }
         TransactionType::PrivacyNoteInsert(commitment) => put_fixed(out, commitment),
         TransactionType::AiAttachExecutionProof { request_id, proof } => {

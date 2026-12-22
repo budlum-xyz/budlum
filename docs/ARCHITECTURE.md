@@ -136,6 +136,13 @@ sequenceDiagram
   E -->> C: state transition or typed rejection
 ```
 
+The signing hash names every field of a transaction one by one and ends with
+the payload in its wire form, so nothing a transaction does is outside its
+signature. A payload without fields (a transfer, a stake) has no such tail.
+The pool refuses a transaction whose wire form a peer would read as another
+value: the hash would no longer match at the peer, and one block with such a
+transaction would be refused by every node but its producer.
+
 ## 4. Cross-domain bridge lifecycle
 
 ```mermaid

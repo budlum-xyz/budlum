@@ -108,26 +108,19 @@ pub struct PrivateTransferSubmit {
     pub public_digest: [u8; 32],
     /// The zero-knowledge bundle the wallet produced alongside this transfer.
     ///
-    /// Optional only for wire compatibility with transfers built before the
-    /// bundle was part of the transaction. A transfer that omits it is
-    /// **refused** by the executor on any chain where privacy transfers are
-    /// enabled: without the bundle there is no ownership proof, no value
-    /// conservation proof and no nullifier freshness proof, and `nullifiers`
-    /// plus `output_commitments` alone let a spender mint any amount.
+    /// A transfer that omits it is **refused** by the executor on any chain
+    /// where privacy transfers are enabled: without the bundle there is no
+    /// ownership proof, no value conservation proof and no nullifier freshness
+    /// proof, and `nullifiers` plus `output_commitments` alone let a spender
+    /// mint any amount.
     ///
     /// This is the field whose absence made the whole privacy path unverifiable:
     /// `verify_confidential_bundle` was complete and only reachable from
     /// `process_confidential_transfer_bundle`, which had no caller.
     ///
-    /// SIGNING: excluded - the bundle is not signed by the sender, deliberately.
-    /// It is the evidence a relay carries to the executor, and the executor
-    /// refuses a transfer that arrives without it. What the sender signs is the
-    /// digest over the commitments and nullifiers it owns; signing the evidence
-    /// as well would make the sender vouch for data it has no way to verify, and
-    /// it would break callers that build the bundle after signing. What was
-    /// wrong on this path was the executor accepting a transfer with no bundle,
-    /// and that door now refuses on any chain where privacy transfers are
-    /// enabled.
+    /// The sender signs it with the rest of the transfer. A bundle outside the
+    /// signature could be stripped or swapped by any relay: the transaction id
+    /// and the block hash stayed the same while the block stopped executing.
     #[serde(default)]
     pub proof_bundle: Option<crate::privacy::ConfidentialTransferProofBundle>,
 }
