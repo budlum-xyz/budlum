@@ -22,6 +22,8 @@ mod door_signer;
 mod external_cli;
 #[path = "support/faucet_client.rs"]
 mod faucet_client;
+#[path = "support/governance_draft.rs"]
+mod governance_draft;
 #[path = "support/identity_cli.rs"]
 mod identity_cli;
 #[path = "support/party_cli.rs"]
@@ -380,6 +382,12 @@ enum GovernanceAction {
         /// Voting period, in epochs.
         #[arg(long, required = true)]
         duration: u64,
+    },
+    /// Write the proposal file of a decision about a domain, a bridge ceiling
+    /// or a trust anchor. Nothing is sent.
+    Draft {
+        #[command(subcommand)]
+        action: governance_draft::DraftAction,
     },
     /// Vote on a proposal: for, or against with `--against`.
     Vote {
@@ -1004,6 +1012,9 @@ enum DomainAction {
         #[command(subcommand)]
         action: settlement_cli::TemplateAction,
     },
+    /// Register a domain whose state advances by validity proofs of the
+    /// programs you allow (`zk-program`), with the wallet as its operator.
+    RegisterZk(settlement_cli::RegisterZkArgs),
     /// Allow a zk program to advance your zk domain, or take it off the list.
     ZkProgram(settlement_cli::ZkProgramArgs),
     /// Advance a zk domain with a proof of an allowed program.
@@ -2898,6 +2909,7 @@ fn run_governance(rpc_url: &str, action: &GovernanceAction) -> Result<(), String
             proposal_file,
             duration,
         } => send_vote(rpc_url, signer, proposal_payload(proposal_file, *duration)?),
+        GovernanceAction::Draft { action } => governance_draft::run(rpc_url, action),
         GovernanceAction::Vote {
             signer,
             proposal,
@@ -6693,6 +6705,7 @@ fn main() {
             DomainAction::Poa { action } => poa_cli::run(&cli.rpc_url, action),
             DomainAction::Template { action } => settlement_cli::run_template(&cli.rpc_url, action),
             DomainAction::ZkProgram(args) => settlement_cli::run_zk_program(&cli.rpc_url, args),
+            DomainAction::RegisterZk(args) => settlement_cli::run_register_zk(&cli.rpc_url, args),
             DomainAction::ZkProof(args) => settlement_cli::run_zk_proof(&cli.rpc_url, args),
             DomainAction::Deliver(args) => settlement_cli::run_deliver(&cli.rpc_url, args),
             DomainAction::External { action } => external_cli::run(&cli.rpc_url, action),

@@ -492,6 +492,85 @@ impl AdapterSpec {
         )
     }
 
+    /// The anchors governance has to pin for this spec's network before the
+    /// domain can register, one `PinExternalAnchor` decision each. The spec
+    /// repeats its anchor and the registration compares the two, so the
+    /// decision can be written from the spec alone.
+    ///
+    /// Empty for `BudZKVM` proofs: the program hash in the spec is the anchor,
+    /// and it stands for itself. A Cardano spec names one per epoch.
+    ///
+    /// Public: exposed for the client that drafts the decision.
+    ///
+    /// # Errors
+    ///
+    /// A spec without its anchor, or one that cannot be encoded.
+    pub fn governance_anchors(&self) -> Result<Vec<PinnedExternalAnchor>, String> {
+        use PinnedExternalAnchor as Anchor;
+        if let Some(pin) = self.inline_spec_pin() {
+            return pin.map(|pin| vec![Anchor::InlineSpec(pin)]);
+        }
+        let one = match self {
+            Self::ZkVm { .. } => return Ok(Vec::new()),
+            Self::OuroborosMithril { pinned, .. } => {
+                return pinned
+                    .as_ref()
+                    .map(|pin| {
+                        pin.epochs
+                            .iter()
+                            .cloned()
+                            .map(Anchor::OuroborosEpoch)
+                            .collect()
+                    })
+                    .ok_or_else(|| "the spec carries no anchor".into())
+            }
+            Self::TendermintCommit {
+                chain_id,
+                validator_set_hash,
+                ..
+            } => validator_set_hash.map(|validator_set_hash| {
+                Anchor::Tendermint(
+                    crate::cross_domain::external::tendermint::PinnedTendermintAnchor {
+                        chain_id: chain_id.clone(),
+                        validator_set_hash,
+                    },
+                )
+            }),
+            Self::EthereumSync { committee, .. } => committee.clone().map(Anchor::Ethereum),
+            Self::BitcoinSpv { anchor, .. } => anchor.clone().map(Anchor::Bitcoin),
+            Self::DataAvailability { committee, .. } => committee.clone().map(Anchor::Da),
+            Self::HotStuffQc { committee, .. } => committee.clone().map(Anchor::HotStuff),
+            Self::DagCertificate { committee, .. } => committee.clone().map(Anchor::Dag),
+            Self::CasperFfg { committee, .. } => committee.clone().map(Anchor::CasperFfg),
+            Self::MysticetiDag { committee, .. } => committee.clone().map(Anchor::Mysticeti),
+            Self::BitVmCovenant { anchor, .. } => anchor.clone().map(Anchor::BitVm),
+            Self::BabylonEots { pinned, .. } => pinned.clone().map(Anchor::BabylonEots),
+            Self::NipopowSuperblock { genesis, .. } => genesis.clone().map(Anchor::Nipopow),
+            Self::Ghostdag { anchor, .. } => anchor.clone().map(Anchor::Ghostdag),
+            Self::HoneyBadgerBft { committee, .. } => committee.clone().map(Anchor::HoneyBadger),
+            Self::PolkadotGrandpa { pinned, .. } => pinned.clone().map(Anchor::Grandpa),
+            Self::AvalancheWarp { pinned, .. } => pinned.clone().map(Anchor::AvalancheSubnet),
+            // The inline families were answered above when they carry their
+            // anchor.
+            Self::SolanaTowerBft { .. }
+            | Self::PoSpaceVdf { .. }
+            | Self::AptosJolteonBft { .. }
+            | Self::NearDoomslugBft { .. }
+            | Self::ChainKeyNiDkg { .. }
+            | Self::HeterogeneousMultiProver { .. }
+            | Self::StarkValidityRollup { .. }
+            | Self::AuxPowPop { .. }
+            | Self::BasedPreconf { .. }
+            | Self::MinaSuccinctRecursive { .. }
+            | Self::RestakingAvs { .. }
+            | Self::SimplexBft { .. }
+            | Self::StellarScp { .. }
+            | Self::TonCatchainBft { .. } => None,
+        };
+        one.map(|anchor| vec![anchor])
+            .ok_or_else(|| "the spec carries no anchor".into())
+    }
+
     /// Whether `family` (an `ExternalVerifierFamily` byte) is one whose trust
     /// anchor travels inline in its spec.
     #[must_use]
@@ -6728,6 +6807,52 @@ mod tests {
             .expect("pinned Tendermint anchor must admit cleanly");
         assert!(intake.registry.domain(&key).is_some());
         assert_tendermint_anchor_rotation_doors();
+    }
+
+    /// The decision a spec needs is written from the spec alone, and the
+    /// anchor it carries is the one registration then compares.
+    #[test]
+    fn a_spec_names_the_anchor_governance_has_to_pin() {
+        for spec in variant_table::every_variant_unpinned() {
+            let named = spec.governance_anchors();
+            if matches!(spec, AdapterSpec::ZkVm { .. }) {
+                assert_eq!(named, Ok(Vec::new()), "a program is its own anchor");
+            } else {
+                assert!(named.is_err(), "{}", variant_table::variant_name(&spec));
+            }
+        }
+        for spec in variant_table::inline_pinned_family_specs() {
+            let mut state = IntakeState::new();
+            for anchor in spec.governance_anchors().expect("an anchor") {
+                state.install_pinned_anchor(spec.network(), anchor);
+            }
+            assert_eq!(
+                state.pinned_inline_specs.get(spec.network()).cloned(),
+                spec.inline_spec_pin().and_then(Result::ok),
+                "{}",
+                variant_table::variant_name(&spec)
+            );
+        }
+        let spec = a_bitcoin_spec();
+        let mut state = IntakeState::new();
+        for anchor in spec.governance_anchors().expect("an anchor") {
+            state.install_pinned_anchor(spec.network(), anchor);
+        }
+        let AdapterSpec::BitcoinSpv { network, anchor } = &spec else {
+            panic!("a bitcoin spec");
+        };
+        assert_eq!(state.pinned_bitcoin_anchors.get(network), anchor.as_ref());
+    }
+
+    fn a_bitcoin_spec() -> AdapterSpec {
+        AdapterSpec::BitcoinSpv {
+            network: "mainnet".into(),
+            anchor: Some(PinnedBitcoinAnchor {
+                height: 1,
+                block_hash: [7; 32],
+                bits: 0x1d00_ffff,
+            }),
+        }
     }
 
     #[test]
