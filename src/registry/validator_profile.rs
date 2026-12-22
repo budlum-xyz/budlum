@@ -44,6 +44,19 @@ pub fn validator_profile(state: &AccountState, address: &Address) -> Option<serd
             })
         })
         .collect();
+    // The validator's own stake on its way out: still slashable, so it is
+    // part of the record until each entry is released.
+    let own_exits: Vec<serde_json::Value> = state
+        .unbonding_queue
+        .iter()
+        .filter(|entry| entry.address == *address)
+        .map(|entry| {
+            serde_json::json!({
+                "amount": entry.amount,
+                "releaseEpoch": entry.release_epoch,
+            })
+        })
+        .collect();
     Some(serde_json::json!({
         "address": hex0x(address),
         "stake": validator.stake,
@@ -51,6 +64,7 @@ pub fn validator_profile(state: &AccountState, address: &Address) -> Option<serd
         "delegatedStake": delegated,
         "delegators": delegators,
         "pendingDelegationExit": pending_exit,
+        "pendingSelfExit": own_exits,
         "commissionPpm": commission_ppm,
         "commissionLastChangeEpoch": commission.map(|c| c.last_change_epoch),
         // The first epoch the live rate prices, so a delegator can see a
@@ -112,6 +126,18 @@ mod tests {
         assert_eq!(profile["delegators"], 1);
         assert_eq!(profile["commissionPpm"], 50_000);
         assert_eq!(profile["slashCount"], 0);
+        assert_eq!(profile["pendingSelfExit"], serde_json::json!([]));
+        state
+            .unbonding_queue
+            .push(crate::core::account::UnbondingEntry {
+                address: validator,
+                amount: 40,
+                release_epoch: 9,
+            });
+        assert_eq!(
+            validator_profile(&state, &validator).unwrap()["pendingSelfExit"],
+            serde_json::json!([{ "amount": 40, "releaseEpoch": 9 }])
+        );
         assert!(profile["declaredRegion"].is_null());
         assert!(profile.get("score").is_none() && profile.get("apy").is_none());
 

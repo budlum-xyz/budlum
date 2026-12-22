@@ -32,6 +32,8 @@ mod poa_cli;
 mod settlement_cli;
 #[path = "support/storage_cli.rs"]
 mod storage_cli;
+#[path = "support/validator_cli.rs"]
+mod validator_cli;
 
 use budlum_core::core::address::Address;
 use budlum_core::core::transaction::{Transaction, TransactionType};
@@ -598,6 +600,43 @@ enum ValidatorAction {
         /// Fee (base units; defaults to the network base fee).
         #[arg(long, value_parser = parse_positive_fee)]
         fee: Option<u64>,
+    },
+    /// Leave the set, or take out a part of the stake (`Unstake`). The stake
+    /// is released after the unbonding delay and stays slashable until then;
+    /// a rest below the network's minimum ends the seat with the epoch.
+    Exit {
+        /// The key set `bud validator init` wrote.
+        #[arg(long, required = true)]
+        key_file: std::path::PathBuf,
+        /// Whole BUD to unbond; the validator's whole own stake when omitted.
+        #[arg(long)]
+        amount_bud: Option<u64>,
+        /// Fee (base units; defaults to the network base fee).
+        #[arg(long, value_parser = parse_positive_fee)]
+        fee: Option<u64>,
+    },
+    /// Send base units from the validator's own account, where its rewards
+    /// and a released stake arrive, to a wallet.
+    Send {
+        /// The key set `bud validator init` wrote.
+        #[arg(long, required = true)]
+        key_file: std::path::PathBuf,
+        /// The receiving address (hex).
+        #[arg(long, required = true)]
+        to: String,
+        /// Base units to send.
+        #[arg(long, required = true)]
+        amount: u64,
+        /// Fee (base units; defaults to the network base fee).
+        #[arg(long, value_parser = parse_positive_fee)]
+        fee: Option<u64>,
+    },
+    /// What the chain holds about a validator: stake, jail and slash record,
+    /// missed checkpoints, exits under way.
+    Status {
+        /// The validator's address (hex).
+        #[arg(long, required = true)]
+        address: String,
     },
     /// Relay the heir's ledger (one-lane mode): read the `BudlumHeirLog`
     /// entries and the storage proof of its `count` and `acc` at the heir
@@ -6517,6 +6556,20 @@ fn main() {
             }) => run_validator_handover(&cli.rpc_url, key_file, *era_start, *standby, *fee),
             Some(ValidatorAction::Standby { key_file, fee }) => {
                 run_validator_standby(&cli.rpc_url, key_file, *fee)
+            }
+            Some(ValidatorAction::Exit {
+                key_file,
+                amount_bud,
+                fee,
+            }) => validator_cli::exit(&cli.rpc_url, key_file, *amount_bud, *fee),
+            Some(ValidatorAction::Send {
+                key_file,
+                to,
+                amount,
+                fee,
+            }) => validator_cli::send(&cli.rpc_url, key_file, to, *amount, *fee),
+            Some(ValidatorAction::Status { address }) => {
+                validator_cli::status(&cli.rpc_url, address)
             }
             Some(ValidatorAction::HeirSync {
                 key_file,

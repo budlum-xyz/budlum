@@ -1,0 +1,123 @@
+//! `bud validator exit`, `send` and `status`: what an operator does with a
+//! seat it already holds.
+//!
+//! A validator's stake and rewards sit in the account of its own key set, not
+//! in a wallet. `bud validator join` put the stake there; without these three
+//! an operator had no command that took it out again, moved a reward, or read
+//! whether the seat is jailed.
+
+use std::path::Path;
+
+use budlum_core::core::address::Address;
+use budlum_core::core::transaction::TransactionType;
+use budlum_core::crypto::primitives::ValidatorKeys;
+use budlum_core::tokenomics::BUD_UNIT;
+use serde_json::{json, Value};
+
+use super::door_signer::wait_for_receipt;
+use super::{
+    check_key_file_mode, parse_address, print_rpc_read, rpc_call, send_signed, send_signed_with,
+};
+
+/// The key set at `path`.
+fn load(path: &Path) -> Result<ValidatorKeys, String> {
+    check_key_file_mode(path)?;
+    ValidatorKeys::load(path).map_err(|e| format!("cannot load {}: {e}", path.display()))
+}
+
+/// The base units an exit unbonds: `amount_bud`, or the whole self stake the
+/// profile names. What others delegated is theirs and stays.
+fn exit_amount(profile: &Value, amount_bud: Option<u64>) -> Result<u64, String> {
+    let own = profile
+        .get("selfStake")
+        .and_then(Value::as_u64)
+        .ok_or("the chain knows no validator with this key set")?;
+    let amount = match amount_bud {
+        Some(bud) => bud
+            .checked_mul(BUD_UNIT)
+            .ok_or("the amount overflows the base unit")?,
+        None => own,
+    };
+    if amount == 0 {
+        return Err("nothing is bonded: an earlier exit took the whole stake".into());
+    }
+    if amount > own {
+        return Err(format!(
+            "the validator's own stake is {own} base units, less than the {amount} asked for"
+        ));
+    }
+    Ok(amount)
+}
+
+/// `bud validator exit`: `Unstake` from the validator's own account.
+pub(super) fn exit(
+    rpc_url: &str,
+    key_file: &Path,
+    amount_bud: Option<u64>,
+    fee: Option<u64>,
+) -> Result<(), String> {
+    let keys = load(key_file)?;
+    let address = keys.address().to_hex();
+    let profile = rpc_call(rpc_url, "bud_validatorProfile", json!([address]))?;
+    let amount = exit_amount(&profile, amount_bud)?;
+    let hash = send_signed(rpc_url, &keys, amount, fee, TransactionType::Unstake)?;
+    println!("sent: {hash}");
+    wait_for_receipt(rpc_url, &hash)?;
+    let after = rpc_call(rpc_url, "bud_validatorProfile", json!([address]))?;
+    println!(
+        "unbonding {amount} base units; they stay slashable until their release: {}",
+        after.get("pendingSelfExit").unwrap_or(&Value::Null)
+    );
+    println!("keep the node running until the epoch ends: until then it holds its seat");
+    Ok(())
+}
+
+/// `bud validator send`: a transfer out of the validator's own account.
+pub(super) fn send(
+    rpc_url: &str,
+    key_file: &Path,
+    to: &str,
+    amount: u64,
+    fee: Option<u64>,
+) -> Result<(), String> {
+    let to = parse_address(to)?;
+    if to == Address::zero() {
+        return Err("the zero address is nobody's account".into());
+    }
+    let keys = load(key_file)?;
+    let hash = send_signed_with(
+        rpc_url,
+        &keys.sig_key,
+        to,
+        amount,
+        fee,
+        Vec::new(),
+        TransactionType::Transfer,
+    )?;
+    println!("sent: {hash}");
+    wait_for_receipt(rpc_url, &hash)
+}
+
+/// `bud validator status`: what the chain holds about a validator.
+pub(super) fn status(rpc_url: &str, address: &str) -> Result<(), String> {
+    let address = parse_address(address)?;
+    print_rpc_read(rpc_url, "bud_validatorProfile", json!([address.to_hex()]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An exit takes the validator's own stake and nothing of its delegators.
+    #[test]
+    fn an_exit_takes_the_own_stake_and_no_more() {
+        let profile = json!({ "stake": 5_000 * BUD_UNIT, "selfStake": 2_000 * BUD_UNIT });
+        assert_eq!(exit_amount(&profile, None), Ok(2_000 * BUD_UNIT));
+        assert_eq!(exit_amount(&profile, Some(500)), Ok(500 * BUD_UNIT));
+        assert!(exit_amount(&profile, Some(2_001)).is_err());
+        assert!(exit_amount(&profile, Some(0)).is_err());
+        assert!(exit_amount(&profile, Some(u64::MAX)).is_err());
+        assert!(exit_amount(&json!({ "selfStake": 0 }), None).is_err());
+        assert!(exit_amount(&json!({ "found": false }), None).is_err());
+    }
+}
