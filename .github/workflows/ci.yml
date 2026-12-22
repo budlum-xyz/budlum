@@ -1955,7 +1955,7 @@ jobs:
             # 60 second budget; long coverage in fuzz-nightly.
             budl_wots_reject
             # BUDL-2 and LMS verifiers on untrusted keys and signatures of
-            # the production byte-digit shapes (directive IP-02).
+            # the production byte-digit shapes.
             fuzz_budl_verify
             fuzz_lms_verify
             # Light-client header segment linking: one hash per header and at
