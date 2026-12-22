@@ -90,6 +90,8 @@ pub mod fuzz_entry_seeds;
 #[cfg(test)]
 pub mod genesis_repro;
 #[cfg(test)]
+pub mod governance_door;
+#[cfg(test)]
 pub mod hardening;
 #[cfg(test)]
 pub mod hardening_h2_locks;

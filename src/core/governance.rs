@@ -627,26 +627,62 @@ impl Proposal {
         current_epoch >= self.activation_epoch()
     }
 
-    /// Performs the requested operation.
+    /// One address's ballot across both lanes: `stake` weighs in lane A and
+    /// `bond` in lane B.
+    ///
+    /// An address may hold a validator seat and a work bond at once, and
+    /// [`LaneTotals`] then counts it in both lanes. A ballot that weighed in
+    /// one lane only would leave the other weight in its lane's total with
+    /// nobody able to cast it, so one ballot carries both. Each lane takes an
+    /// address once; an address that joined its second lane after it voted
+    /// may add that weight, in the same direction.
     ///
     /// # Errors
     ///
-    /// Returns an error if the operation fails.
-    pub fn add_vote(
+    /// The proposal is not active, its window is closed, the address holds no
+    /// weight it has not cast yet, or it voted the other way before. Nothing
+    /// is recorded on a refusal.
+    pub fn cast_vote(
         &mut self,
         voter: Address,
         stake: u64,
+        bond: u128,
+        vote_for: bool,
+        current_epoch: u64,
+    ) -> Result<(), String> {
+        let lane_a = stake > 0 && !self.voter_weights.contains_key(&voter);
+        let lane_b = bond > 0 && !self.lane_b_weights.contains_key(&voter);
+        if !lane_a && !lane_b {
+            self.check_ballot(&voter, vote_for, current_epoch)?;
+            return Err(if stake == 0 && bond == 0 {
+                "Governance vote weight must be non-zero".into()
+            } else {
+                "Already voted".into()
+            });
+        }
+        // Both lanes refuse on the same conditions, so a ballot the first
+        // lane took is one the second takes too: no half-recorded vote.
+        if lane_a {
+            self.add_vote(voter, stake, vote_for, current_epoch)?;
+        }
+        if lane_b {
+            self.add_lane_b_vote(voter, bond, vote_for, current_epoch)?;
+        }
+        Ok(())
+    }
+
+    /// What every ballot is held to, whichever lane weighs it.
+    fn check_ballot(
+        &self,
+        voter: &Address,
         vote_for: bool,
         current_epoch: u64,
     ) -> Result<(), String> {
         if self.status != ProposalStatus::Active {
             return Err("Proposal is not active".into());
         }
-        if voter == Address::zero() {
+        if *voter == Address::zero() {
             return Err("Zero address cannot vote on governance proposals".into());
-        }
-        if stake == 0 {
-            return Err("Governance vote stake must be non-zero".into());
         }
         if current_epoch < self.start_epoch {
             return Err("Voting period has not started".into());
@@ -655,7 +691,35 @@ impl Proposal {
         if current_epoch >= self.end_epoch {
             return Err("Voting period has ended".into());
         }
-        if self.voters.contains_key(&voter) {
+        if self
+            .voters
+            .get(voter)
+            .is_some_and(|earlier| *earlier != vote_for)
+        {
+            return Err("Already voted the other way".into());
+        }
+        Ok(())
+    }
+
+    /// A lane A (validator) vote, weighted by its stake. Lane A takes an
+    /// address once.
+    ///
+    /// # Errors
+    ///
+    /// The ballot conditions of [`Proposal::cast_vote`], a zero stake, or an
+    /// address lane A already counted.
+    pub fn add_vote(
+        &mut self,
+        voter: Address,
+        stake: u64,
+        vote_for: bool,
+        current_epoch: u64,
+    ) -> Result<(), String> {
+        self.check_ballot(&voter, vote_for, current_epoch)?;
+        if stake == 0 {
+            return Err("Governance vote stake must be non-zero".into());
+        }
+        if self.voter_weights.contains_key(&voter) {
             return Err("Already voted".into());
         }
 
@@ -670,12 +734,13 @@ impl Proposal {
     }
 
     /// A lane B (work lane) member's vote, weighted by its bond. The voter
-    /// map is shared with lane A: the lanes are disjoint, and nobody votes
-    /// twice.
+    /// map is shared with lane A, so an address in both lanes votes one way;
+    /// lane B takes an address once.
     ///
     /// # Errors
     ///
-    /// The proposal is not active, its window closed, or the voter voted.
+    /// The ballot conditions of [`Proposal::cast_vote`], a zero bond, or an
+    /// address lane B already counted.
     pub fn add_lane_b_vote(
         &mut self,
         voter: Address,
@@ -683,23 +748,11 @@ impl Proposal {
         vote_for: bool,
         current_epoch: u64,
     ) -> Result<(), String> {
-        if self.status != ProposalStatus::Active {
-            return Err("Proposal is not active".into());
-        }
-        // The same voter bounds as the validator lane.
-        if voter == Address::zero() {
-            return Err("Zero address cannot vote on governance proposals".into());
-        }
+        self.check_ballot(&voter, vote_for, current_epoch)?;
         if bond == 0 {
             return Err("Governance vote bond must be non-zero".into());
         }
-        if current_epoch < self.start_epoch {
-            return Err("Voting period has not started".into());
-        }
-        if current_epoch >= self.end_epoch {
-            return Err("Voting period has ended".into());
-        }
-        if self.voters.contains_key(&voter) {
+        if self.lane_b_weights.contains_key(&voter) {
             return Err("Already voted".into());
         }
         if vote_for {
@@ -1568,6 +1621,58 @@ mod tests {
             .unwrap();
         p.finalize(totals, 10);
         assert_eq!(p.status, ProposalStatus::Passed);
+    }
+
+    /// An address that holds a validator seat and a work bond is counted in
+    /// both lane totals, so its one ballot must weigh in both. The executor
+    /// used to put it in lane A alone, and its bond stayed in lane B's total
+    /// as weight nobody could cast.
+    #[test]
+    fn one_ballot_carries_both_lane_weights_of_an_address() {
+        let dual = Address::from([7u8; 32]);
+        let fresh = || Proposal::new(0, dual, ProposalType::ChangeBaseFee(2), 0, 10);
+        let totals = LaneTotals {
+            lane_a: 100,
+            lane_b: 60,
+        };
+
+        let mut p = fresh();
+        p.cast_vote(dual, 100, 60, true, 0).unwrap();
+        assert_eq!((p.votes_for, p.lane_b_for), (100, 60));
+        assert_eq!(
+            p.cast_vote(dual, 100, 60, true, 0).unwrap_err(),
+            "Already voted"
+        );
+        assert_eq!((p.votes_for, p.lane_b_for), (100, 60));
+        p.finalize(totals, 10);
+        assert_eq!(p.status, ProposalStatus::Passed);
+
+        // A bond posted after the lane A ballot adds its weight once, and
+        // only in the direction the address already took.
+        let mut late = fresh();
+        late.cast_vote(dual, 100, 0, true, 0).unwrap();
+        assert_eq!(
+            late.cast_vote(dual, 100, 60, false, 1).unwrap_err(),
+            "Already voted the other way"
+        );
+        assert_eq!((late.votes_for, late.lane_b_against), (100, 0));
+        late.cast_vote(dual, 100, 60, true, 1).unwrap();
+        assert_eq!((late.votes_for, late.lane_b_for), (100, 60));
+        assert!(late.cast_vote(dual, 100, 60, true, 1).is_err());
+
+        // Weight that left a lane does not come back with a second ballot.
+        late.reduce_lane_b_vote_weight(&dual, u128::MAX);
+        assert_eq!(late.lane_b_for, 0);
+        assert!(late.cast_vote(dual, 0, 60, true, 1).is_err());
+
+        // No weight, no ballot; and nothing is recorded for the address.
+        let mut none = fresh();
+        assert!(none.cast_vote(dual, 0, 0, true, 0).is_err());
+        assert!(none.voters.is_empty());
+        // The window and the zero address bind the combined ballot too.
+        assert!(none.cast_vote(dual, 1, 1, true, 10).is_err());
+        assert!(none.cast_vote(Address::zero(), 1, 1, true, 0).is_err());
+        assert!(none.voters.is_empty());
     }
 
     use super::*;

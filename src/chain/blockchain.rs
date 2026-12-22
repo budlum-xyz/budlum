@@ -5841,8 +5841,8 @@ impl Blockchain {
                 }
             }
             crate::core::transaction::TransactionType::Vote => {
-                if self.state.get_validator(&tx.from).is_none() {
-                    reasons.push("not_a_validator".to_string());
+                if self.state.check_vote_sender(tx).is_err() {
+                    reasons.push("vote_sender_holds_no_seat".to_string());
                 }
                 if tx.data.len() > 9
                     && tx.fee < self.state.required_governance_proposal_fee(&tx.from)

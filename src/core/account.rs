@@ -3434,9 +3434,7 @@ impl AccountState {
                 }
             }
             TransactionType::Vote => {
-                if !self.validators.contains_key(&tx.from) {
-                    return Err("Only validators can vote".into());
-                }
+                self.check_vote_sender(tx)?;
                 if tx.data.len() > 9 {
                     let required_fee = self.required_governance_proposal_fee(&tx.from);
                     if tx.fee < required_fee {
@@ -4297,6 +4295,60 @@ impl AccountState {
                     tracing::warn!(owner = %owner, %error, "class change to Full dropped");
                 }
             }
+        }
+    }
+
+    /// The weight `voter` casts in each governance lane: its stake as an
+    /// eligible validator (lane A) and its bond as a work-lane member (lane
+    /// B); zero where it holds no seat. Admission and the executor both ask
+    /// this, and [`Self::governance_lane_totals`] counts the same seats, so
+    /// every weight in a total has a voter who can cast it.
+    #[must_use]
+    pub fn governance_weights_of(&self, voter: &Address) -> (u64, u128) {
+        let stake = self
+            .get_validator(voter)
+            .filter(|v| v.is_eligible(self.epoch_index))
+            .map_or(0, |v| v.stake);
+        let bond = self
+            .settlement
+            .work_lane
+            .members
+            .get(&voter.0)
+            .map_or(0, |m| m.bond);
+        (stake, bond)
+    }
+
+    /// Whether the sender may send this form of a `Vote` transaction.
+    ///
+    /// A ballot (nine data bytes, no recipient) is open to both lanes. It was
+    /// once open to validators alone while a decision needed two thirds of
+    /// the work lane as well, so no proposal could pass on a live chain: the
+    /// executor counted lane B ballots that no block could carry. A proposal
+    /// needs an eligible validator, and so does a vote on a validator.
+    ///
+    /// # Errors
+    ///
+    /// The sender holds no seat the form needs.
+    pub fn check_vote_sender(&self, tx: &Transaction) -> Result<(), String> {
+        if tx.to != Address::zero() {
+            return if self.validators.contains_key(&tx.from) {
+                Ok(())
+            } else {
+                Err("Only validators can vote on a validator".into())
+            };
+        }
+        let (stake, bond) = self.governance_weights_of(&tx.from);
+        if tx.data.len() > 9 {
+            return if stake > 0 {
+                Ok(())
+            } else {
+                Err("Only eligible validators can create proposals".into())
+            };
+        }
+        if stake > 0 || bond > 0 {
+            Ok(())
+        } else {
+            Err("Only eligible validators and work-lane members can vote in governance".into())
         }
     }
 
