@@ -352,6 +352,9 @@ pub mod universal_finality_properties;
 pub mod block_lock_chain;
 #[cfg(test)]
 pub mod ldf_scenarios;
+// One-lane mode: the heir ledger, the witnessed leak, succession, return.
+#[cfg(test)]
+pub mod heir_succession;
 
 // The launch echo domains: genesis set, producer, settlement door, grade.
 #[cfg(test)]

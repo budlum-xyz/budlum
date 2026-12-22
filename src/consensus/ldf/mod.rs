@@ -51,6 +51,7 @@ pub mod lock;
 pub mod params;
 pub mod seal;
 pub mod sig;
+pub mod succession;
 pub mod wire;
 pub mod work_key;
 
@@ -169,6 +170,10 @@ pub struct LdfState {
     #[serde(default)]
     #[serde(with = "crate::core::map_keys")]
     pub echo_signers: BTreeMap<(u64, u32), Vec<EchoSigner>>,
+    /// One-lane mode: the heir's ledger cursor, the open section, the lane
+    /// states and every succession and return certificate.
+    #[serde(default)]
+    pub succession: succession::SuccessionState,
 }
 
 /// One signer of a counted echo: its member id and the weight it carried.
@@ -283,6 +288,7 @@ impl Default for LdfState {
             dead_lane_schemes: BTreeSet::new(),
             reveal_digests: EpochSeeds::default(),
             epoch_seed: [0u8; 32],
+            succession: succession::SuccessionState::default(),
         }
     }
 }
@@ -434,7 +440,7 @@ impl LdfState {
         work_lane: &mut WorkLaneState,
         policy_id: u32,
     ) -> Result<[u8; 32], LdfError> {
-        if cert.subject.prev_certificate != self.last_certificate
+        if cert.subject.prev_certificate != self.chain_prev()
             && self.certificates.get(&cert.subject.height) != Some(&cert.digest())
         {
             return Err(LdfError::ChainBroken);
@@ -457,10 +463,20 @@ impl LdfState {
             lanes.accept_leaf(member, *leaf).map_err(LdfError::Lane)?;
         }
         self.record_certificate(cert.subject.height, verified.digest)?;
+        self.succession.on_full_certificate(
+            cert.subject.height,
+            verified.digest,
+            params::LdfParams::for_chain(cert.subject.chain_id).checkpoint_blocks,
+        );
         self.lane_a_leaves
             .extend(verified.budl_epochs.iter().copied());
         let interval = params::LdfParams::for_chain(cert.subject.chain_id).deep_lock_interval;
-        if interval > 0 && cert.subject.height.is_multiple_of(interval) {
+        // One-lane mode takes no deep lock: the canonical anchors, kept with
+        // their ledger positions, stand in its place until the return.
+        if interval > 0
+            && cert.subject.height.is_multiple_of(interval)
+            && !self.succession.one_lane_mode()
+        {
             self.pending_deep_lock = Some(PendingDeepLock {
                 height: cert.subject.height,
                 certificate: verified.digest,
@@ -565,18 +581,19 @@ impl LdfState {
             &self.lane_a,
             &self.committee,
             policy_id,
-            self.leak_missed(cert.subject.chain_id),
+            self.leak_view(cert.subject.chain_id),
             &params::LdfParams::for_chain(cert.subject.chain_id),
             &self.dead_lane_schemes,
         )
     }
 
-    /// The missed checkpoints the leak may count on `chain_id`: the plain
-    /// count where the chain runs an unwitnessed leak (a development chain
-    /// alone may), none otherwise: a lane melts only by a witnessed leak
-    /// (guardrail 12, INV-K3), whose count comes from the heir's anchors.
+    /// The leak in force on `chain_id`: the plain count on both lanes where
+    /// the chain runs an unwitnessed leak (a development chain alone may);
+    /// otherwise the witnessed count of the heir's canonical anchors, on the
+    /// lane that is not the section's anchor lane, and nothing without an
+    /// anchor (guardrail 12, INV-K3). A dead lane is melted through.
     #[must_use]
-    pub fn leak_missed(&self, chain_id: u64) -> u64 {
+    pub fn leak_view(&self, chain_id: u64) -> leak::LeakView {
         let params = params::LdfParams::for_chain(chain_id);
         if crate::core::constitution::guard::check_leak_witnessed(
             params::is_dev_chain(chain_id),
@@ -584,10 +601,9 @@ impl LdfState {
         )
         .is_ok()
         {
-            self.checkpoints_without_quorum
-        } else {
-            0
+            return leak::LeakView::both(self.checkpoints_without_quorum);
         }
+        self.succession.leak_view(&params)
     }
 
     /// This function is exposed for the tests in `src/tests/ldf_scenarios.rs`.
@@ -660,6 +676,7 @@ impl LdfState {
                 let can_certify = !self.lane_a.is_empty() && !self.committee.is_empty();
                 if closing > 0 && closing > self.final_height && can_certify {
                     self.note_missed_checkpoint();
+                    self.open_section_if_witnessed(view.chain_id);
                 }
             }
         }
@@ -1455,6 +1472,11 @@ impl LdfState {
                 &Self::key_map_root(b"BDLM_LANE_A_NEXT_STANDBY_V1", &self.lane_a_next_standby),
                 &dead,
             ])
+        };
+        let core = if self.succession == succession::SuccessionState::default() {
+            core
+        } else {
+            hash_fields_bytes(&[b"BDLM_LDF_SUCCESSION_V1", &core, &self.succession.digest()])
         };
         if self.epoch_seed == [0u8; 32] && self.reveal_digests.is_empty() {
             return core;

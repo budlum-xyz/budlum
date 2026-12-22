@@ -15,6 +15,59 @@ use std::collections::BTreeSet;
 use super::lanes::LaneSet;
 use super::params::LdfParams;
 
+/// Which lane melts, and over how many missed checkpoints.
+///
+/// On a development chain that runs the unwitnessed leak both lanes melt
+/// over the plain count. Everywhere else only the lane that is not the
+/// section's anchor lane melts, over the checkpoints the heir's canonical
+/// anchors witnessed (`witnessed_missed`); the anchor lane never melts in
+/// its own section, and without an anchor nothing melts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LeakView {
+    /// The missed checkpoints the leak counts.
+    pub missed: u64,
+    /// The lane that melts; `None` with a non-zero count melts both.
+    pub leaking: Option<super::sig::Lane>,
+}
+
+impl LeakView {
+    /// No leak.
+    #[must_use]
+    pub const fn none() -> Self {
+        Self {
+            missed: 0,
+            leaking: None,
+        }
+    }
+
+    /// Both lanes melt over `missed` (the unwitnessed development leak).
+    #[must_use]
+    pub const fn both(missed: u64) -> Self {
+        Self {
+            missed,
+            leaking: None,
+        }
+    }
+
+    /// Only `lane` melts, over `missed` witnessed checkpoints.
+    #[must_use]
+    pub const fn lane(lane: super::sig::Lane, missed: u64) -> Self {
+        Self {
+            missed,
+            leaking: Some(lane),
+        }
+    }
+
+    /// The missed count that applies to `lane`.
+    #[must_use]
+    pub fn missed_for(&self, lane: super::sig::Lane) -> u64 {
+        match self.leaking {
+            Some(leaking) if leaking != lane => 0,
+            _ => self.missed,
+        }
+    }
+}
+
 /// The lane `set` after `missed` checkpoints without a certificate, with the
 /// weight of every member not in `present` melted. A member that melts to
 /// zero leaves the set.

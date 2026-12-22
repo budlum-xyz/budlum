@@ -599,6 +599,34 @@ enum ValidatorAction {
         #[arg(long, value_parser = parse_positive_fee)]
         fee: Option<u64>,
     },
+    /// Relay the heir's ledger (one-lane mode): read the `BudlumHeirLog`
+    /// entries and the storage proof of its `count` and `acc` at the heir
+    /// block whose state root the chain anchored, and send them as a
+    /// `LaneTx::HeirSync` signed with this key set. Anyone may relay; the
+    /// chain checks everything it is sent.
+    HeirSync {
+        /// The key set that signs and pays the fee.
+        #[arg(long, required = true)]
+        key_file: std::path::PathBuf,
+        /// The heir's (Ethereum) JSON-RPC endpoint.
+        #[arg(long, required = true)]
+        eth_rpc: String,
+        /// The `BudlumHeirLog` contract address.
+        #[arg(long, required = true)]
+        ledger: String,
+        /// The heir block whose state root the chain anchored.
+        #[arg(long, required = true)]
+        heir_block: u64,
+        /// The chain's ledger cursor: entries already replayed.
+        #[arg(long, default_value_t = 0)]
+        from_count: u64,
+        /// The chain's ledger cursor digest (hex; zero at the start).
+        #[arg(long)]
+        from_acc: Option<String>,
+        /// Fee (base units; defaults to the network base fee).
+        #[arg(long, value_parser = parse_positive_fee)]
+        fee: Option<u64>,
+    },
     /// Set the commission this validator takes from its delegators'
     /// rewards (`SetValidatorCommission`), in parts per million. The chain
     /// caps it and limits how fast it may change per epoch.
@@ -3036,6 +3064,83 @@ fn run_validator_standby(
         TransactionType::Lane(LaneTx::SetStandby { key }),
     )?;
     println!("standby key sent: {sent} (era starts at slot {slot})");
+    Ok(())
+}
+
+/// `bud validator heir-sync`: relay the heir's ledger to the chain.
+#[allow(clippy::too_many_arguments)]
+fn run_heir_sync(
+    rpc_url: &str,
+    key_file: &std::path::Path,
+    eth_rpc: &str,
+    ledger: &str,
+    heir_block: u64,
+    from_count: u64,
+    from_acc: Option<&str>,
+    fee: Option<u64>,
+) -> Result<(), String> {
+    use budlum_core::consensus::ldf::lane_tx::LaneTx;
+    use budlum_core::consensus::ldf::succession::{ACC_SLOT, COUNT_SLOT};
+    check_key_file_mode(key_file)?;
+    let keys = budlum_core::crypto::primitives::ValidatorKeys::load(key_file)
+        .map_err(|e| format!("cannot load {}: {e}", key_file.display()))?;
+    let cursor_acc: [u8; 32] = match from_acc {
+        None => [0; 32],
+        Some(h) => hex::decode(h.trim_start_matches("0x"))
+            .ok()
+            .and_then(|b| b.try_into().ok())
+            .ok_or("--from-acc is not 32 bytes of hex")?,
+    };
+    let block_tag = format!("0x{heir_block:x}");
+    let block = rpc_call(
+        eth_rpc,
+        "eth_getBlockByNumber",
+        serde_json::json!([block_tag, false]),
+    )?;
+    let root_hex = block["stateRoot"]
+        .as_str()
+        .ok_or("the heir block carries no stateRoot")?;
+    let root: [u8; 32] = hex::decode(root_hex.trim_start_matches("0x"))
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .ok_or("the heir stateRoot is not 32 bytes")?;
+    let proof = rpc_call(
+        eth_rpc,
+        "eth_getProof",
+        serde_json::json!([
+            ledger,
+            [
+                format!("0x{}", hex::encode(COUNT_SLOT)),
+                format!("0x{}", hex::encode(ACC_SLOT))
+            ],
+            block_tag
+        ]),
+    )?;
+    let topic = format!(
+        "0x{}",
+        hex::encode(budlum_core::relayer::heir::entry_topic())
+    );
+    let logs = rpc_call(
+        eth_rpc,
+        "eth_getLogs",
+        serde_json::json!([{
+            "address": ledger,
+            "fromBlock": "0x0",
+            "toBlock": block_tag,
+            "topics": [topic],
+        }]),
+    )?;
+    let logs = logs.as_array().cloned().unwrap_or_default();
+    let sync = budlum_core::relayer::heir::assemble(root, &proof, &logs, from_count, cursor_acc)?;
+    let (count, entries) = (sync.count, sync.entries.len());
+    let sent = send_signed(
+        rpc_url,
+        &keys,
+        0,
+        fee,
+        TransactionType::Lane(LaneTx::HeirSync(Box::new(sync))),
+    )?;
+    println!("heir sync sent: {sent} ({entries} entries, ledger count {count})");
     Ok(())
 }
 
@@ -6413,6 +6518,24 @@ fn main() {
             Some(ValidatorAction::Standby { key_file, fee }) => {
                 run_validator_standby(&cli.rpc_url, key_file, *fee)
             }
+            Some(ValidatorAction::HeirSync {
+                key_file,
+                eth_rpc,
+                ledger,
+                heir_block,
+                from_count,
+                from_acc,
+                fee,
+            }) => run_heir_sync(
+                &cli.rpc_url,
+                key_file,
+                eth_rpc,
+                ledger,
+                *heir_block,
+                *from_count,
+                from_acc.as_deref(),
+                *fee,
+            ),
         },
         Command::Wallet { action } => match action {
             WalletAction::Create {

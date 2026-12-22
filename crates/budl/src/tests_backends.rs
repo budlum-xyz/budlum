@@ -303,7 +303,10 @@ fn kat_vectors_regenerated_for_v1_domains() {
     // signer-and-position bound chain, key, leaf and node tags at v1 and the
     // message binding at v2.
     assert_eq!(crate::domains::WOTS_CHAIN_STEP, b"BUDL-WOTS-CHAIN-STEP-v1");
-    assert_eq!(crate::domains::WOTS_VK_COMPRESS, b"BUDL-WOTS-VK-COMPRESS-v1");
+    assert_eq!(
+        crate::domains::WOTS_VK_COMPRESS,
+        b"BUDL-WOTS-VK-COMPRESS-v1"
+    );
     assert_eq!(crate::domains::MERKLE_LEAF, b"BUDL-MERKLE-LEAF-v1");
     assert_eq!(crate::domains::MERKLE_NODE, b"BUDL-MERKLE-NODE-v1");
     assert_eq!(crate::domains::MESSAGE_BIND_V2, b"BUDL-MESSAGE-BIND-v2");

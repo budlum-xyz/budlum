@@ -4553,6 +4553,33 @@ fn encode_lane_tx(tx: &crate::consensus::ldf::lane_tx::LaneTx, out: &mut Vec<u8>
             put_u8(out, 7);
             put_bytes(out, &key.to_bytes());
         }
+        LaneTx::HeirSync(sync) => {
+            use crate::consensus::ldf::succession::HeirProof;
+            let put_list = |out: &mut Vec<u8>, items: &[Vec<u8>]| {
+                put_u64(out, items.len() as u64);
+                for item in items {
+                    put_bytes(out, item);
+                }
+            };
+            put_u8(out, 8);
+            put_fixed(out, &sync.root_ref);
+            put_u64(out, sync.count);
+            put_fixed(out, &sync.acc);
+            match &sync.proof {
+                HeirProof::Evm {
+                    account_proof,
+                    count_proof,
+                    acc_proof,
+                } => {
+                    put_u8(out, 0);
+                    put_list(out, account_proof);
+                    put_list(out, count_proof);
+                    put_list(out, acc_proof);
+                }
+                HeirProof::Fake => put_u8(out, 1),
+            }
+            put_list(out, &sync.entries);
+        }
         LaneTx::SubmitEvidence(evidence) => {
             put_u8(out, 4);
             match evidence.as_ref() {

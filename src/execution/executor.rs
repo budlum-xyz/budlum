@@ -340,6 +340,30 @@ impl Executor {
         Self::apply_transaction_checked(state, tx).map_err(|e| e.message().to_string())
     }
 
+    /// Execute the door entries the heir sync just passed, in ledger order
+    /// (directive section 10). Each is a whole transaction with its own full
+    /// signature, checked as at the ingest gate; one that does not decode,
+    /// verify or apply is void and leaves no trace, and the next runs. The
+    /// chain cannot skip a door entry: the sync that passes it executes it.
+    pub fn execute_door_entries(state: &mut AccountState) {
+        let queue = std::mem::take(&mut state.settlement.ldf.succession.door_queue);
+        for bytes in queue {
+            let Ok(tx) = bincode::deserialize::<Transaction>(&bytes) else {
+                continue;
+            };
+            if !crate::consensus::ldf::succession::door_admits(&tx)
+                || !tx.verify_in(&state.scheme_registry)
+                || state.validate_transaction(&tx).is_err()
+            {
+                continue;
+            }
+            let mut next = state.clone();
+            if Self::apply_transaction_checked(&mut next, &tx).is_ok() {
+                *state = next;
+            }
+        }
+    }
+
     /// Audit a zero-knowledge `ProofClass::Hiding` + `YK1..YK4` confidential
     /// transfer witness bundle against `chain_id`.
     ///
@@ -4967,6 +4991,9 @@ impl Executor {
                     BudlumError::validation("balance_underflow", "balance underflow")
                 })?;
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
+                if matches!(lane_tx, crate::consensus::ldf::lane_tx::LaneTx::HeirSync(_)) {
+                    Self::execute_door_entries(state);
+                }
             }
             TransactionType::RoleBond { role } => {
                 // The verifier family's production
