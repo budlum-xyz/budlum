@@ -364,11 +364,14 @@ impl BindingProof {
     }
 }
 
+/// Decode an opening. Trailing bytes are refused: the envelope digest hashes
+/// the opening bytes, so bytes the decoder ignores would give one fact many
+/// envelope digests.
 fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
     use bincode::Options;
     bincode::DefaultOptions::new()
         .with_fixint_encoding()
-        .allow_trailing_bytes()
+        .reject_trailing_bytes()
         .with_limit(MAX_OPENING_BYTES as u64)
         .deserialize(bytes)
         .map_err(|e| format!("the opening does not decode: {e}"))
@@ -649,6 +652,18 @@ mod tests {
         let mut archived = event_proof(&tree, 1);
         archived.archive = Some([3; 32]);
         assert!(archived.verify(&state).is_err());
+    }
+
+    #[test]
+    fn an_opening_with_trailing_bytes_is_refused() {
+        let (state, tree, _) = hub();
+        let honest = event_proof(&tree, 1);
+        assert!(honest.verify(&state).is_ok());
+        let mut padded = honest.clone();
+        padded.opening.bytes.push(0);
+        assert_ne!(padded.digest(), honest.digest());
+        let err = padded.verify(&state).unwrap_err();
+        assert!(err.contains("does not decode"), "{err}");
     }
 
     #[test]
