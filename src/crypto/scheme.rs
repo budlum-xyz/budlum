@@ -651,6 +651,36 @@ impl SchemeStatusRegistry {
         Self { schemes }
     }
 
+    /// The registry of a chain that disabled the schemes `disabled` and
+    /// changed nothing else: what a tool without the chain's state knows from
+    /// a node's `disabledSchemes`.
+    ///
+    /// # Errors
+    ///
+    /// An identifier the scheme table does not list.
+    pub fn with_disabled(disabled: &[u16]) -> Result<Self, String> {
+        let mut registry = Self::genesis();
+        for id in disabled {
+            let status = registry
+                .schemes
+                .get_mut(id)
+                .filter(|status| **status != SchemeStatus::Burned)
+                .ok_or_else(|| format!("scheme 0x{id:04x} is not in the scheme table"))?;
+            *status = SchemeStatus::Disabled;
+        }
+        Ok(registry)
+    }
+
+    /// The identifiers of the schemes this chain disabled, ascending.
+    #[must_use]
+    pub fn disabled(&self) -> Vec<u16> {
+        self.schemes
+            .iter()
+            .filter(|(_, status)| **status == SchemeStatus::Disabled)
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
     /// A registry that lists no scheme, so nothing verifies under it. The
     /// fail-closed stand-in for a caller that holds no chain registry and
     /// must not accept a signature.
@@ -950,6 +980,20 @@ mod tests {
             Some(SchemeStatus::Reserved)
         );
         assert_eq!(reg.scheme_status(SchemeId(0x7777)), None);
+    }
+
+    #[test]
+    fn a_tool_rebuilds_the_statuses_from_the_disabled_schemes() {
+        let told = [SchemeId::ED25519.0, SchemeId::BUDL2_L5_W8.0];
+        let registry = SchemeStatusRegistry::with_disabled(&told).unwrap();
+        assert_eq!(registry.disabled(), told);
+        assert!(!registry.scheme_verifies(SchemeId::ED25519));
+        assert!(registry.scheme_verifies(SchemeId::ML_DSA_87));
+        let genesis = SchemeStatusRegistry::with_disabled(&[]).unwrap();
+        assert!(genesis.is_genesis() && genesis.disabled().is_empty());
+        for unknown in [0xfffe, BURNED_SCHEME_IDS[0]] {
+            assert!(SchemeStatusRegistry::with_disabled(&[unknown]).is_err());
+        }
     }
 
     #[test]

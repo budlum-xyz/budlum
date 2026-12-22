@@ -399,6 +399,17 @@ impl ConsensusDomainRegistry {
         self.observed.get(&id).cloned().unwrap_or_default()
     }
 
+    /// The quantum class of `domain`: what its finality adapter observed, or
+    /// what its consensus kind implies while nothing has been observed. Every
+    /// door and every answer of the node reads it here.
+    #[must_use]
+    pub fn quantum_class(&self, domain: &ConsensusDomain) -> crate::crypto::facts::QuantumClass {
+        self.observed
+            .get(&domain.id)
+            .and_then(CryptoFacts::quantum_class)
+            .unwrap_or_else(|| crate::crypto::facts::domain_quantum_class(&domain.kind))
+    }
+
     /// Restore a domain loaded back from storage.
     ///
     /// Persistence is not registration: a domain that was frozen before a
@@ -721,11 +732,7 @@ impl ConsensusDomainRegistry {
             if domain.status != DomainStatus::Active {
                 continue;
             }
-            let class = self
-                .observed(id)
-                .quantum_class()
-                .unwrap_or_else(|| crate::crypto::facts::domain_quantum_class(&domain.kind));
-            if class == QuantumClass::Classical {
+            if self.quantum_class(domain) == QuantumClass::Classical {
                 if let Some(domain) = self.domains.get_mut(&id) {
                     domain.status = DomainStatus::Frozen;
                     frozen.push(id);

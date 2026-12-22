@@ -425,20 +425,23 @@ pub struct AuthPolicyTx {
 impl AuthPolicyTx {
     /// The digest the root key signs: the chain, the account, the policy
     /// version the change applies to, the opening and the change.
-    #[must_use]
-    pub fn change_digest(&self, chain_id: u64, version: u64) -> [u8; 32] {
-        let opening = bincode::serialize(&self.opening)
-            .unwrap_or_else(|_| b"budlum/serialize-failed/opening".to_vec());
-        let change = bincode::serialize(&self.change)
-            .unwrap_or_else(|_| b"budlum/serialize-failed/change".to_vec());
-        hash_fields_bytes(&[
+    ///
+    /// # Errors
+    ///
+    /// [`AuthPolicyError::Unencodable`]: a change that does not encode has no
+    /// digest, so nothing signs or accepts it.
+    pub fn change_digest(&self, chain_id: u64, version: u64) -> Result<[u8; 32], AuthPolicyError> {
+        let opening =
+            bincode::serialize(&self.opening).map_err(|_| AuthPolicyError::Unencodable)?;
+        let change = bincode::serialize(&self.change).map_err(|_| AuthPolicyError::Unencodable)?;
+        Ok(hash_fields_bytes(&[
             CHANGE_TAG,
             &chain_id.to_le_bytes(),
             self.account.as_bytes(),
             &version.to_le_bytes(),
             &opening,
             &change,
-        ])
+        ]))
     }
 }
 
@@ -513,13 +516,8 @@ pub fn session_class(tx_type: &TransactionType) -> Option<SessionClass> {
         | T::NftBoost { .. }
         | T::NftUpdateLight { .. }
         | T::NftTag { .. } => Some(SessionClass::Nft),
-        T::AiOfferData { .. }
-        | T::AiPurchaseData { .. }
-        | T::PollenRegisterDataAsset { .. }
-        | T::PollenAuthorizeSale { .. }
-        | T::PollenGrantAccess { .. }
-        | T::PollenRevokeGrant { .. }
-        | T::PollenRevokeDataAsset { .. } => Some(SessionClass::Data),
+        T::AiOfferData { .. } | T::AiPurchaseData { .. } => Some(SessionClass::Data),
+        data if data.is_data_asset_operation() => Some(SessionClass::Data),
         T::AiInferenceRequest { .. }
         | T::AiRequestCancel { .. }
         | T::AiFeeReclaim { .. }
@@ -575,6 +573,8 @@ pub enum AuthPolicyError {
     /// The policy version, a device counter or a session identifier is
     /// exhausted.
     Exhausted,
+    /// The change has no encoding, so no digest to sign.
+    Unencodable,
 }
 
 impl core::fmt::Display for AuthPolicyError {
@@ -594,6 +594,7 @@ impl core::fmt::Display for AuthPolicyError {
             Self::DuplicateDevice => write!(f, "the device is already listed"),
             Self::TooManyDevices => write!(f, "the policy lists the most devices it may"),
             Self::LastDevice => write!(f, "the device cannot be removed: the threshold needs it"),
+            Self::Unencodable => write!(f, "the policy change does not encode"),
             Self::BadThreshold => write!(f, "the threshold must be between one and the devices"),
             Self::SchemeNotAllowed(id) => {
                 write!(
@@ -1219,7 +1220,7 @@ impl AuthPolicyRegistry {
                 ));
             }
         } else {
-            let digest = tx.change_digest(ctx.chain_id, policy.version);
+            let digest = tx.change_digest(ctx.chain_id, policy.version)?;
             policy_keys::verify_root_in(registry, &tx.root_key, &digest, &tx.root_signature)
                 .map_err(|e| AuthPolicyError::RootSignature(e.to_string()))?;
         }
@@ -1564,7 +1565,7 @@ mod tests {
             root_signature: Vec::new(),
         };
         tx.root_signature =
-            policy_keys::sign_root(root_seed, &tx.change_digest(DEVNET, version)).unwrap();
+            policy_keys::sign_root(root_seed, &tx.change_digest(DEVNET, version).unwrap()).unwrap();
         tx
     }
 
@@ -2061,7 +2062,7 @@ mod tests {
     }
 
     #[test]
-    fn no_live_leg_allows_only_root_and_recovery() {
+    fn an_account_without_a_live_leg_is_reached_by_root_and_recovery_alone() {
         let (mut reg, mut s, from) = opened(26);
         let mut schemes = genesis();
         for id in [SchemeId::ML_DSA_87, SchemeId::ED25519, SchemeId::BUDL2_TEST] {

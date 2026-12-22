@@ -221,18 +221,10 @@ fn deliver_message(
             "the message sender is not the event's emitter".into(),
         ));
     }
-    let derived = state
-        .settlement
-        .domains
+    let domains = &state.settlement.domains;
+    let derived = domains
         .get(message.source_domain)
-        .map(|domain| {
-            state
-                .settlement
-                .domains
-                .observed(message.source_domain)
-                .quantum_class()
-                .unwrap_or_else(|| crate::crypto::facts::domain_quantum_class(&domain.kind))
-        });
+        .map(|domain| domains.quantum_class(domain));
     if message.source_quantum_class != derived {
         return Err(SettlementTxError::Refused(format!(
             "the message carries source class {:?}; the chain derives {derived:?}",

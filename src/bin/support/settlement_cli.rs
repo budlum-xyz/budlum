@@ -211,7 +211,7 @@ pub(super) fn run_template(rpc_url: &str, action: &TemplateAction) -> Result<(),
         TemplateAction::Register { signer, template } => {
             let evidence = compliance(template)?;
             let door = signer.open()?;
-            let (record, _) = fetch_domain(rpc_url, template.domain)?;
+            let record = fetch_domain(rpc_url, template.domain)?.record;
             let template = template_of(template, evidence, &record, door.address())?;
             println!("template id: 0x{}", hex::encode(template.template_id));
             let write = SettlementTx::RegisterSovereignTemplate(Box::new(template));
@@ -434,7 +434,7 @@ pub(super) fn run_zk_program(rpc_url: &str, args: &ZkProgramArgs) -> Result<(), 
 pub(super) fn run_zk_proof(rpc_url: &str, args: &ZkProofArgs) -> Result<(), String> {
     let bytecode = read_bytecode(&args.bytecode)?;
     let door = args.signer.open()?;
-    let (record, _) = fetch_domain(rpc_url, args.domain)?;
+    let record = fetch_domain(rpc_url, args.domain)?.record;
     let program = zk_program_hash(&program_words(&bytecode));
     if !record.zk_program_allowlist.contains(&program) {
         return Err(format!(

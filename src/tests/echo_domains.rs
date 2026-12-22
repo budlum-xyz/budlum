@@ -117,8 +117,10 @@ fn a_genesis_seeded_poa_domain_finalizes_a_block_and_its_echo_raises_the_grade()
     let authorities = poa_authority_keys(&record.poa_authority_keys).expect("keys");
     let signers = keys.authority_keypairs().expect("seeds");
     let block = first_block(&domain);
-    let signatures = sign_poa_shares(&block, &authorities, &signers[..3]).expect("signs");
-    let built = combine_poa_commitment(&block, &authorities, &signatures).expect("builds");
+    let signatures = sign_poa_shares(&state.scheme_registry, &block, &authorities, &signers[..3])
+        .expect("signs");
+    let built = combine_poa_commitment(&state.scheme_registry, &block, &authorities, &signatures)
+        .expect("builds");
     assert_eq!(grade(&state), FinalityGrade::Dual);
     submit(&mut state, built).expect("the hub finalizes the block");
     assert_eq!(seeded(&state, POA).last_committed_height, 1);

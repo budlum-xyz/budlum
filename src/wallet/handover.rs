@@ -429,7 +429,8 @@ impl ServiceKey {
         };
         tx.root_signature = sign_root(
             account.root_seed.as_slice(),
-            &tx.change_digest(chain_id, version),
+            &tx.change_digest(chain_id, version)
+                .map_err(|e| e.to_string())?,
         )
         .map_err(|e| format!("root signature: {e}"))?;
         self.asked = Some(Instant::now());

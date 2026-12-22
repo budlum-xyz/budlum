@@ -124,7 +124,7 @@ fn a_policy_account_spends_with_every_device_and_never_reuses_a_leaf() {
     };
     change.root_signature = policy::sign_root(
         first.root_seed.as_slice(),
-        &change.change_digest(DEFAULT_CHAIN_ID, 0),
+        &change.change_digest(DEFAULT_CHAIN_ID, 0).unwrap(),
     )
     .unwrap();
     let mut door = Transaction::new_with_chain_id(
@@ -205,7 +205,7 @@ fn the_root_alone_recovers_an_account_whose_devices_are_lost() {
     };
     change.root_signature = policy::sign_root(
         lost.root_seed.as_slice(),
-        &change.change_digest(DEFAULT_CHAIN_ID, 0),
+        &change.change_digest(DEFAULT_CHAIN_ID, 0).unwrap(),
     )
     .unwrap();
     let mut door = Transaction::new_with_chain_id(
@@ -254,7 +254,7 @@ fn a_device_carries_its_own_policy_change_on_a_fresh_account() {
     };
     change.root_signature = policy::sign_root(
         first.root_seed.as_slice(),
-        &change.change_digest(DEFAULT_CHAIN_ID, 0),
+        &change.change_digest(DEFAULT_CHAIN_ID, 0).unwrap(),
     )
     .unwrap();
     let mut door = Transaction::new_with_chain_id(
@@ -340,7 +340,7 @@ fn a_restored_wallet_lists_a_new_device_with_the_root_key_alone() {
     };
     drop_lost.root_signature = policy::sign_root(
         restored.root_seed.as_slice(),
-        &drop_lost.change_digest(DEFAULT_CHAIN_ID, 1),
+        &drop_lost.change_digest(DEFAULT_CHAIN_ID, 1).unwrap(),
     )
     .unwrap();
     let mut carrier = Transaction::new_with_chain_id(

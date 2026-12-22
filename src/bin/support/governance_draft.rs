@@ -170,7 +170,7 @@ pub(super) fn run(rpc_url: &str, action: &DraftAction) -> Result<(), String> {
             reasons,
             out,
         } => {
-            let (record, _) = fetch_domain(rpc_url, *domain)?;
+            let record = fetch_domain(rpc_url, *domain)?.record;
             write_draft(
                 &out.out,
                 &ProposalType::UnfreezeConsensusDomain {

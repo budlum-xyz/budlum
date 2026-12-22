@@ -19,7 +19,7 @@ use budlum_core::core::account::AccountState;
 use budlum_core::core::transaction::{Transaction, TransactionType};
 use budlum_core::cross_domain::external::IntakeState;
 use budlum_core::cross_domain::hub_events::EventList;
-use budlum_core::crypto::facts::{domain_quantum_class, QuantumClass};
+use budlum_core::crypto::facts::QuantumClass;
 use budlum_core::domain::{ConsensusDomain, DomainStatus};
 use budlum_core::light_client::ldf_proof::checkpoint_proof;
 use budlum_core::settlement::domains::{execute_settlement_tx, SettlementTxContext};
@@ -162,13 +162,7 @@ impl EchoHub {
     }
 
     fn class(&self, domain: &ConsensusDomain) -> QuantumClass {
-        let hub = self.0.lock().unwrap();
-        hub.state
-            .settlement
-            .domains
-            .observed(domain.id)
-            .quantum_class()
-            .unwrap_or_else(|| domain_quantum_class(&domain.kind))
+        self.with_state(|state| state.settlement.domains.quantum_class(domain))
     }
 
     /// Run `write` on the hub's state.
@@ -258,11 +252,19 @@ impl EchoHub {
         module
             .register_method("bud_getDomainInfo", |_, hub, _| {
                 let domain = hub.domain();
-                let admitted = hub.with_state(|state| state.poa_admission(domain.id));
+                let (admitted, changes, disabled) = hub.with_state(|state| {
+                    (
+                        state.poa_admission(domain.id),
+                        state.settlement.domains.signer_set_changes(domain.id),
+                        state.scheme_registry.disabled(),
+                    )
+                });
                 json!({
                     "record": serde_json::to_string(&domain).unwrap(),
                     "quantumClass": hub.class(&domain).as_str(),
                     "admittedAuthorities": admitted,
+                    "signerSetChanges": format!("0x{changes:x}"),
+                    "disabledSchemes": disabled,
                 })
             })
             .unwrap();

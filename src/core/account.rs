@@ -1959,13 +1959,7 @@ impl AccountState {
                 message.source_domain
             ));
         }
-        let derived = Some(
-            self.settlement
-                .domains
-                .observed(message.source_domain)
-                .quantum_class()
-                .unwrap_or_else(|| crate::crypto::facts::domain_quantum_class(&source_domain.kind)),
-        );
+        let derived = Some(self.settlement.domains.quantum_class(source_domain));
         if message.source_quantum_class != derived {
             return Err(format!(
                 "relayed message carries source quantum class {:?}, the chain derives {:?} for source domain {}",

@@ -3579,34 +3579,23 @@ fn read_public_json<T: serde::de::DeserializeOwned>(
     serde_json::from_str(&text).map_err(|e| format!("{} is not {what}: {e}", path.display()))
 }
 
-/// The record of domain `id` on the node's chain and how often the domain
-/// changed its signer set.
-fn fetch_domain(
-    rpc_url: &str,
-    id: u32,
-) -> Result<(budlum_core::domain::ConsensusDomain, u64), String> {
+/// Domain `id` as the node's chain holds it.
+fn fetch_domain(rpc_url: &str, id: u32) -> Result<budlum_core::domain::follow::HubDomain, String> {
     let info = rpc_call(rpc_url, "bud_getDomainInfo", serde_json::json!([id]))?;
-    let record = info
-        .get("record")
-        .and_then(|record| record.as_str())
-        .ok_or_else(|| format!("domain {id} is not registered"))?;
-    let domain: budlum_core::domain::ConsensusDomain = serde_json::from_str(record)
-        .map_err(|e| format!("the node's record of domain {id}: {e}"))?;
-    if domain.id != id {
-        return Err(format!("the node answered with domain {}", domain.id));
+    let domain = budlum_core::domain::follow::HubDomain::from_info(&info)
+        .map_err(|e| format!("domain {id}: {e}"))?;
+    if domain.record.id != id {
+        return Err(format!(
+            "the node answered with domain {}",
+            domain.record.id
+        ));
     }
-    let changes = info
-        .get("signerSetChanges")
-        .and_then(|count| count.as_str())
-        .and_then(|count| u64::from_str_radix(count.trim_start_matches("0x"), 16).ok())
-        .ok_or("the node does not say how often the domain changed its set")?;
-    Ok((domain, changes))
+    Ok(domain)
 }
 
 /// `bud domain record`.
 fn run_domain_record(rpc_url: &str, id: u32, out: &std::path::Path) -> Result<(), String> {
-    let (domain, _) = fetch_domain(rpc_url, id)?;
-    write_public_json(out, &domain)?;
+    write_public_json(out, &fetch_domain(rpc_url, id)?.record)?;
     println!("record of domain {id}: {}", out.display());
     Ok(())
 }
@@ -3620,11 +3609,9 @@ fn run_set_change_plan(
     out: &std::path::Path,
 ) -> Result<(), String> {
     let hub_chain_id = node_chain_id(rpc_url)?;
-    let (domain, index) = fetch_domain(rpc_url, id)?;
     let plan = budlum_core::settlement::set_rotation::SetChangePlan::new(
         hub_chain_id,
-        domain,
-        index,
+        fetch_domain(rpc_url, id)?,
         &read_quorum_records(current)?,
         &read_quorum_records(next)?,
     )?;
@@ -3683,7 +3670,8 @@ fn run_set_change_submit(
         .iter()
         .map(|path| read_public_json(path, "a set change share"))
         .collect::<Result<Vec<_>, _>>()?;
-    let change = plan.complete(shares)?;
+    let hub = fetch_domain(rpc_url, plan.domain.id)?;
+    let change = plan.refreshed(hub)?.complete(shares)?;
     let key = open_wallet(signer)?;
     let tx_type = TransactionType::Settlement(
         budlum_core::settlement::domains::SettlementTx::ChangeSignerSet(Box::new(change)),
@@ -4618,7 +4606,9 @@ fn run_wallet_device(rpc_url: &str, action: &DeviceAction) -> Result<(), String>
     };
     policy_tx.root_signature = sign_root(
         own.root_seed.as_slice(),
-        &policy_tx.change_digest(chain_id, version),
+        &policy_tx
+            .change_digest(chain_id, version)
+            .map_err(|e| e.to_string())?,
     )
     .map_err(|e| format!("root signature: {e}"))?;
     let tx = v5_template(

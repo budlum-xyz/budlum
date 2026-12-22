@@ -473,6 +473,82 @@ pub struct ReturnCertificate {
     pub sequence: u64,
 }
 
+/// The bytes of [`SuccessionState::encoded`]: little-endian numbers, counted
+/// lists, one byte before an optional value.
+#[derive(Default)]
+struct StateBytes(Vec<u8>);
+
+impl StateBytes {
+    fn raw(&mut self, bytes: &[u8]) {
+        self.0.extend_from_slice(bytes);
+    }
+
+    fn number(&mut self, number: u64) {
+        self.raw(&number.to_le_bytes());
+    }
+
+    fn length(&mut self, length: usize) {
+        self.number(length as u64);
+    }
+
+    fn flag(&mut self, set: bool) {
+        self.0.push(u8::from(set));
+    }
+
+    fn lane(&mut self, lane: Lane) {
+        let index: u32 = match lane {
+            Lane::A => 0,
+            Lane::B => 1,
+        };
+        self.raw(&index.to_le_bytes());
+    }
+
+    fn optional_lane(&mut self, lane: Option<Lane>) {
+        self.flag(lane.is_some());
+        if let Some(lane) = lane {
+            self.lane(lane);
+        }
+    }
+
+    fn section(&mut self, section: &Section) {
+        let Section {
+            start_height,
+            start_digest,
+            anchor_lane,
+            tip_height,
+            tip_digest,
+            witness_base,
+            alive_total,
+            pending,
+        } = section;
+        self.number(*start_height);
+        self.raw(start_digest);
+        self.optional_lane(*anchor_lane);
+        self.number(*tip_height);
+        self.raw(tip_digest);
+        self.number(*witness_base);
+        for weight in alive_total {
+            self.raw(&weight.to_le_bytes());
+        }
+        self.flag(pending.is_some());
+        if let Some(PendingAnchor {
+            lane,
+            subject_digest,
+            total,
+            bytes,
+            next,
+        }) = pending
+        {
+            self.lane(*lane);
+            self.raw(subject_digest);
+            self.raw(&total.to_le_bytes());
+            self.length(bytes.len());
+            self.raw(bytes);
+            self.raw(&next.to_le_bytes());
+        }
+    }
+}
+
 /// The chain's one-lane state.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SuccessionState {
@@ -503,8 +579,80 @@ impl SuccessionState {
     /// The digest the LDF state root folds in.
     #[must_use]
     pub fn digest(&self) -> [u8; 32] {
-        let encoded = bincode::serialize(self).unwrap_or_default();
-        hash_fields_bytes(&[b"BDLM_HEIR_SUCCESSION_STATE_V1", &encoded])
+        hash_fields_bytes(&[b"BDLM_HEIR_SUCCESSION_STATE_V1", &self.encoded()])
+    }
+
+    /// The encoding the digest covers: byte for byte the stored one, written
+    /// here by a function that cannot fail, so no two states share a digest.
+    fn encoded(&self) -> Vec<u8> {
+        let Self {
+            cursor: HeirCursor { count, acc },
+            section,
+            dead,
+            joint,
+            joint_first,
+            joint_last,
+            anchors,
+            successions,
+            returns,
+            door_queue,
+        } = self;
+        let mut out = StateBytes::default();
+        out.number(*count);
+        out.raw(acc);
+        out.flag(section.is_some());
+        if let Some(section) = section {
+            out.section(section);
+        }
+        out.optional_lane(*dead);
+        for number in [joint, joint_first, joint_last] {
+            out.number(*number);
+        }
+        out.length(anchors.len());
+        for CanonicalAnchor {
+            height,
+            digest,
+            lane,
+            sequence,
+        } in anchors
+        {
+            out.number(*height);
+            out.raw(digest);
+            out.lane(*lane);
+            out.number(*sequence);
+        }
+        out.length(successions.len());
+        for SuccessionCertificate {
+            half,
+            height,
+            heir,
+            sequence,
+        } in successions
+        {
+            out.raw(half);
+            out.number(*height);
+            out.raw(&heir.to_le_bytes());
+            out.number(*sequence);
+        }
+        out.length(returns.len());
+        for ReturnCertificate {
+            anchor,
+            from,
+            to,
+            sequence,
+        } in returns
+        {
+            out.raw(anchor);
+            for number in [from, to, sequence] {
+                out.number(*number);
+            }
+        }
+        out.length(door_queue.len());
+        for entry in door_queue {
+            out.length(entry.len());
+            out.raw(entry);
+        }
+        out.0
     }
 
     /// Whether a lane is dead: the chain is in one-lane mode.
@@ -1141,5 +1289,65 @@ impl super::LdfState {
             section.witness_base = section.tip_height;
         }
         EntryOutcome::Alive
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The digest covers the stored encoding, whatever the state holds.
+    #[test]
+    fn the_digest_covers_the_stored_encoding() {
+        let mut state = SuccessionState::default();
+        let stored = |state: &SuccessionState| bincode::serialize(state).unwrap();
+        assert_eq!(state.encoded(), stored(&state));
+        state.cursor = HeirCursor {
+            count: 7,
+            acc: [1; 32],
+        };
+        state.dead = Some(Lane::B);
+        (state.joint, state.joint_first, state.joint_last) = (3, 40, 50);
+        state.section = Some(Section {
+            start_height: 10,
+            start_digest: [2; 32],
+            anchor_lane: Some(Lane::A),
+            tip_height: 25,
+            tip_digest: [3; 32],
+            witness_base: 15,
+            alive_total: [u128::MAX, 9],
+            pending: None,
+        });
+        assert_eq!(state.encoded(), stored(&state));
+        if let Some(section) = state.section.as_mut() {
+            section.anchor_lane = None;
+            section.pending = Some(PendingAnchor {
+                lane: Lane::B,
+                subject_digest: [4; 32],
+                total: 300,
+                bytes: vec![5; 3],
+                next: 2,
+            });
+        }
+        state.anchors = vec![CanonicalAnchor {
+            height: 20,
+            digest: [6; 32],
+            lane: Lane::B,
+            sequence: 4,
+        }];
+        state.successions = vec![SuccessionCertificate {
+            half: [7; 32],
+            height: 20,
+            heir: 3,
+            sequence: 4,
+        }];
+        state.returns = vec![ReturnCertificate {
+            anchor: [8; 32],
+            from: 40,
+            to: 50,
+            sequence: 9,
+        }];
+        state.door_queue = vec![vec![1, 2], Vec::new()];
+        assert_eq!(state.encoded(), stored(&state));
     }
 }

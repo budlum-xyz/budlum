@@ -32,6 +32,7 @@
 
 use budlum_core::core::address::Address;
 use budlum_core::core::transaction::{Transaction, TransactionType};
+use budlum_core::crypto::scheme::SchemeStatusRegistry;
 use budlum_core::domain::quorum_keys::QuorumKeys;
 use budlum_core::settlement::domains::SettlementTx;
 use budlum_core::wallet::bind_signing_chain_id;
@@ -144,6 +145,11 @@ struct Cli {
         ]
     )]
     write_share: Option<PathBuf>,
+    /// A signature scheme the hub disabled (`0x0001`), as `disabledSchemes` of
+    /// `bud_getDomainInfo` lists it; repeatable. An authority leaves the half
+    /// of such a scheme zero. `--follow` reads them from the hub itself.
+    #[arg(long, value_parser = parse_scheme_id, conflicts_with = "follow")]
+    disabled_scheme: Vec<u16>,
     /// Write the payload to this file and exit without submitting it.
     #[arg(long)]
     write_payload: Option<PathBuf>,
@@ -303,6 +309,18 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &PathBuf, what: &str) -> Resu
     .map_err(|e| format!("{} is not a {what}: {e}", path.display()))
 }
 
+fn parse_scheme_id(text: &str) -> Result<u16, String> {
+    text.strip_prefix("0x")
+        .filter(|digits| digits.len() == 4)
+        .and_then(|digits| u16::from_str_radix(digits, 16).ok())
+        .ok_or_else(|| format!("`{text}` is not a scheme id like 0x0001"))
+}
+
+/// The scheme statuses a job is signed and checked under.
+fn job_schemes(cli: &Cli) -> Result<SchemeStatusRegistry, String> {
+    SchemeStatusRegistry::with_disabled(&cli.disabled_scheme)
+}
+
 fn quorum_key_file(cli: &Cli) -> Result<&std::path::Path, String> {
     cli.quorum_keys
         .as_deref()
@@ -358,7 +376,12 @@ fn sign_poa(
         &job.block,
         job.admitted.as_ref(),
     )?;
-    budlum_core::domain::producer::sign_poa_shares(&job.block, &job.authorities, &signers)
+    budlum_core::domain::producer::sign_poa_shares(
+        &job_schemes(cli)?,
+        &job.block,
+        &job.authorities,
+        &signers,
+    )
 }
 
 fn build_bft(
@@ -386,7 +409,7 @@ fn build_bft(
         &job.members,
         &shares,
     )?;
-    budlum_core::domain::producer::finalized(&job.block.domain, built, None)
+    budlum_core::domain::producer::finalized(&job_schemes(cli)?, &job.block.domain, built, None)
 }
 
 /// `--write-share`: the signatures of this machine's keys over the job.
@@ -437,12 +460,19 @@ fn build_poa(
     if cli.quorum_keys.is_some() {
         signatures.extend(sign_poa(cli, &job)?);
     }
+    let schemes = job_schemes(cli)?;
     let built = budlum_core::domain::producer::combine_poa_commitment(
+        &schemes,
         &job.block,
         &job.authorities,
         &signatures,
     )?;
-    budlum_core::domain::producer::finalized(&job.block.domain, built, job.admitted.as_ref())
+    budlum_core::domain::producer::finalized(
+        &schemes,
+        &job.block.domain,
+        built,
+        job.admitted.as_ref(),
+    )
 }
 
 fn build_dag(
@@ -452,6 +482,7 @@ fn build_dag(
     let job: DagJob = read_json(path, "DagJob")?;
     let signers = load_authority_signers(cli)?;
     budlum_core::domain::producer::build_dag_commitment(
+        &job_schemes(cli)?,
         &job.block,
         job.round,
         &job.authorities,
@@ -466,6 +497,7 @@ fn build_poh(
     let job: PohJob = read_json(path, "PohJob")?;
     let signers = load_authority_signers(cli)?;
     budlum_core::domain::producer::build_poh_commitment(
+        &job_schemes(cli)?,
         &job.block,
         job.seed_tick,
         job.tick_count,
@@ -493,6 +525,7 @@ fn build_pospace(
         budlum_core::domain::producer::mine_pospace_block_hash(&mut job.block, &prover_addr)?;
     }
     budlum_core::domain::producer::build_pospace_commitment(
+        &job_schemes(cli)?,
         &job.block,
         job.prover_index,
         &job.authorities,
@@ -789,6 +822,7 @@ mod tests {
             key_file: None,
             password_file: None,
             fee: 1_000,
+            disabled_scheme: Vec::new(),
             follow: domain_follow::FollowArgs::default(),
             signing_chain_id: None,
         };
@@ -833,6 +867,7 @@ mod tests {
             password_file: Some(files.password.clone()),
             signing_chain_id: Some(45262),
             fee: 1_000,
+            disabled_scheme: Vec::new(),
             follow: domain_follow::FollowArgs::default(),
         };
         let (url, calls, server) = rpc(45260).await;
@@ -917,6 +952,7 @@ mod tests {
             password_file: None,
             signing_chain_id: None,
             fee: 1_000,
+            disabled_scheme: Vec::new(),
             follow: domain_follow::FollowArgs::default(),
         };
         let loaded = load_payload(&cli).unwrap();

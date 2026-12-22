@@ -19,10 +19,12 @@
 use std::collections::{BTreeSet, VecDeque};
 
 use crate::consensus::ldf::params::LdfParams;
+use crate::core::address::Address;
 use crate::core::block::{Block, BlockHeader};
 use crate::cross_domain::hub_events::EventList;
 use crate::cross_domain::message::MessageId;
 use crate::crypto::facts::QuantumClass;
+use crate::crypto::scheme::SchemeStatusRegistry;
 use crate::domain::finality_adapter::PoWHeader;
 use crate::domain::outbox::{BlockEvents, OutboxMessage, Source};
 use crate::domain::producer::{mine_pow_header, work_commitment, QuorumBlockSpec};
@@ -90,6 +92,71 @@ impl FinalCheckpoint {
             certificate_digest: self.certificate_digest,
             delivered_root: delivered_root(delivered),
         }
+    }
+}
+
+/// A domain as the hub holds it: what a signer, a carrier or the author of a
+/// set change reads before it acts.
+#[derive(Debug, Clone)]
+pub struct HubDomain {
+    pub record: ConsensusDomain,
+    /// How often the domain changed its signer set.
+    pub set_changes: u64,
+    /// The quantum class the hub derives for it.
+    pub class: QuantumClass,
+    /// The authorities whose signature counts; `None` for the whole set.
+    pub admitted: Option<BTreeSet<Address>>,
+    /// The schemes the hub disabled. A signature half of one of them has to
+    /// be zero.
+    pub schemes: SchemeStatusRegistry,
+}
+
+impl HubDomain {
+    /// Read an answer of `bud_getDomainInfo`.
+    ///
+    /// # Errors
+    ///
+    /// A domain the hub does not hold, or a field that is missing or does not
+    /// parse.
+    pub fn from_info(info: &serde_json::Value) -> Result<Self, String> {
+        let bad = |field: &str| format!("bud_getDomainInfo: {field} is missing or malformed");
+        let text = |field: &str| info.get(field).and_then(serde_json::Value::as_str);
+        let list = |field: &str| info.get(field).and_then(serde_json::Value::as_array);
+        let record = text("record").ok_or("the hub does not hold this domain")?;
+        let disabled = list("disabledSchemes")
+            .and_then(|ids| {
+                ids.iter()
+                    .map(|id| u16::try_from(id.as_u64()?).ok())
+                    .collect::<Option<Vec<u16>>>()
+            })
+            .ok_or_else(|| bad("disabledSchemes"))?;
+        let admitted = match info.get("admittedAuthorities") {
+            None => return Err(bad("admittedAuthorities")),
+            Some(serde_json::Value::Null) => None,
+            Some(_) => Some(
+                list("admittedAuthorities")
+                    .and_then(|members| {
+                        members
+                            .iter()
+                            .map(|member| Address::from_hex(member.as_str()?).ok())
+                            .collect::<Option<BTreeSet<_>>>()
+                    })
+                    .ok_or_else(|| bad("admittedAuthorities"))?,
+            ),
+        };
+        Ok(Self {
+            record: serde_json::from_str(record)
+                .map_err(|e| format!("the domain's record: {e}"))?,
+            set_changes: text("signerSetChanges")
+                .and_then(|count| u64::from_str_radix(count.trim_start_matches("0x"), 16).ok())
+                .ok_or_else(|| bad("signerSetChanges"))?,
+            class: [QuantumClass::Classical, QuantumClass::Hash]
+                .into_iter()
+                .find(|class| text("quantumClass") == Some(class.as_str()))
+                .ok_or_else(|| bad("quantumClass"))?,
+            admitted,
+            schemes: SchemeStatusRegistry::with_disabled(&disabled)?,
+        })
     }
 }
 

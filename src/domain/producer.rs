@@ -12,6 +12,7 @@
 //! block will verify. It writes no state; the block verifies the proof again.
 
 use crate::core::address::Address;
+use crate::crypto::scheme::SchemeStatusRegistry;
 use crate::domain::finality_adapter::{
     decode_compact_bits, hash_finality_proof, hash_pow_header, leading_zero_bits,
     target_leading_zero_bits, BitcoinHeader, FinalityProof, PoWHeader,
@@ -917,6 +918,7 @@ fn validate_authority_set(
 }
 
 fn sign_authority_quorum(
+    schemes: &SchemeStatusRegistry,
     authorities: &[crate::domain::finality_adapter::PoAAuthorityKey],
     signers: &[crate::crypto::authority::AuthorityKeypair],
     digest: &[u8; 32],
@@ -949,8 +951,9 @@ fn sign_authority_quorum(
             use rand::Rng;
             rand::rng().fill_bytes(&mut rnd);
         }
-        let signature = crate::consensus::authority_signature::sign_poa(keypair, digest, &rnd)
-            .map_err(|e| e.to_string())?;
+        let signature =
+            crate::consensus::authority_signature::sign_poa(schemes, keypair, digest, &rnd)
+                .map_err(|e| e.to_string())?;
         signatures.push(crate::domain::finality_adapter::PoAAuthoritySignature {
             authority,
             signature,
@@ -970,12 +973,15 @@ pub(crate) fn poa_block_digest(spec: &QuorumBlockSpec) -> Hash32 {
 
 /// The signatures of `signers`, authorities of the domain of `spec`, over its
 /// block. Each authority signs on its own machine;
-/// [`combine_poa_commitment`] takes the signatures of all of them.
+/// [`combine_poa_commitment`] takes the signatures of all of them. `schemes`
+/// are the hub's scheme statuses: a half whose scheme it disabled stays zero,
+/// as the hub asks.
 ///
 /// # Errors
 ///
 /// A set the domain did not register, or a signer outside it.
 pub fn sign_poa_shares(
+    schemes: &SchemeStatusRegistry,
     spec: &QuorumBlockSpec,
     authorities: &[crate::domain::finality_adapter::PoAAuthorityKey],
     signers: &[crate::crypto::authority::AuthorityKeypair],
@@ -987,25 +993,20 @@ pub fn sign_poa_shares(
         ));
     }
     validate_authority_set(&spec.domain, authorities)?;
-    sign_authority_quorum(authorities, signers, &poa_block_digest(spec))
-}
-
-/// The scheme statuses a signer's own tools check their work under. They run
-/// without a node; the hub checks the same signatures again under the statuses
-/// governance set.
-pub(crate) fn offline_registry() -> crate::crypto::scheme::SchemeStatusRegistry {
-    crate::crypto::scheme::SchemeStatusRegistry::genesis()
+    sign_authority_quorum(schemes, authorities, signers, &poa_block_digest(spec))
 }
 
 /// `built` once the adapter of its `PoA`, BFT or `PoS` domain finalizes it: a
 /// payload with too few signatures would cost its carrier a fee and finalize
 /// nothing. `admitted` names the authorities of a permissioned `PoA` domain
 /// whose signature counts; `None` counts the registered set as a whole.
+/// `schemes` are the hub's scheme statuses.
 ///
 /// # Errors
 ///
 /// What the adapter refuses with, or a quorum that is not reached.
 pub fn finalized(
+    schemes: &SchemeStatusRegistry,
     domain: &ConsensusDomain,
     built: VerifiedDomainCommitment,
     admitted: Option<&std::collections::BTreeSet<crate::core::address::Address>>,
@@ -1014,10 +1015,10 @@ pub fn finalized(
         BftFinalityAdapter, DomainFinalityAdapter, FinalityStatus, PoAFinalityAdapter,
         PoSFinalityAdapter,
     };
-    let (registry, commitment, proof) = (&offline_registry(), &built.commitment, &built.proof);
+    let (commitment, proof) = (&built.commitment, &built.proof);
     let status = match domain.kind {
         ConsensusKind::PoA => PoAFinalityAdapter::default().verify_finality_admitted_observed_in(
-            registry,
+            schemes,
             domain,
             commitment,
             proof,
@@ -1025,9 +1026,9 @@ pub fn finalized(
             &mut crate::crypto::facts::NullObserver,
         ),
         ConsensusKind::PoS => {
-            PoSFinalityAdapter.verify_finality_in(registry, domain, commitment, proof)
+            PoSFinalityAdapter.verify_finality_in(schemes, domain, commitment, proof)
         }
-        _ => BftFinalityAdapter::default().verify_finality_in(registry, domain, commitment, proof),
+        _ => BftFinalityAdapter::default().verify_finality_in(schemes, domain, commitment, proof),
     }
     .map_err(|e| format!("the signatures do not finalize the block: {}", e.0))?;
     if status == FinalityStatus::Finalized {
@@ -1040,13 +1041,14 @@ pub fn finalized(
 }
 
 /// Build a `PoA` commitment from the signatures its authorities made, each on
-/// its own machine.
+/// its own machine, under the hub's scheme statuses `schemes`.
 ///
 /// # Errors
 ///
 /// A set the domain did not register, no signature, a signature from outside
 /// the set, two of one authority, or one that does not verify on this block.
 pub fn combine_poa_commitment(
+    schemes: &SchemeStatusRegistry,
     spec: &QuorumBlockSpec,
     authorities: &[crate::domain::finality_adapter::PoAAuthorityKey],
     signatures: &[crate::domain::finality_adapter::PoAAuthoritySignature],
@@ -1059,7 +1061,6 @@ pub fn combine_poa_commitment(
     }
     let set_hash = validate_authority_set(&spec.domain, authorities)?;
     let digest = poa_block_digest(spec);
-    let registry = offline_registry();
     let mut by_authority = std::collections::BTreeMap::new();
     for signature in signatures {
         let authority = signature.authority;
@@ -1068,7 +1069,7 @@ pub fn combine_poa_commitment(
             .find(|key| key.authority == authority)
             .ok_or_else(|| format!("{authority} is not in the authority set"))?;
         crate::consensus::authority_signature::verify_poa(
-            &registry,
+            schemes,
             authority.as_bytes(),
             &key.public_key,
             &digest,
@@ -1100,6 +1101,7 @@ pub fn combine_poa_commitment(
 /// Wrong domain kind, invalid authority/signer set, a self-referential anchor,
 /// or a signing/hashing failure.
 pub fn build_dag_commitment(
+    schemes: &SchemeStatusRegistry,
     spec: &QuorumBlockSpec,
     round: u64,
     authorities: &[crate::domain::finality_adapter::PoAAuthorityKey],
@@ -1132,7 +1134,7 @@ pub fn build_dag_commitment(
         parent_anchor,
         &unsigned_commitment,
     );
-    let signatures = sign_authority_quorum(authorities, signers, &digest)?;
+    let signatures = sign_authority_quorum(schemes, authorities, signers, &digest)?;
     let proof = FinalityProof::DagPq {
         round,
         anchor,
@@ -1207,6 +1209,7 @@ pub fn mine_pospace_block_hash(
 /// Wrong domain kind, `tick_count` outside `2..=DAG_FAMILY_MAX_POH_TICKS`,
 /// invalid authority/signer set, or a signing/hashing failure.
 pub fn build_poh_commitment(
+    schemes: &SchemeStatusRegistry,
     spec: &QuorumBlockSpec,
     seed_tick: Hash32,
     tick_count: usize,
@@ -1263,7 +1266,7 @@ pub fn build_poh_commitment(
         first,
         &unsigned_commitment,
     );
-    let signatures = sign_authority_quorum(authorities, signers, &digest)?;
+    let signatures = sign_authority_quorum(schemes, authorities, signers, &digest)?;
     let proof = FinalityProof::PohPq {
         chain,
         authorities: authorities.to_vec(),
@@ -1283,6 +1286,7 @@ pub fn build_poh_commitment(
 /// Wrong domain kind, `prover_index` out of range, the prover outside `authorities`,
 /// plot quality below `DAG_FAMILY_QUALITY_BITS`, or a signing/hashing failure.
 pub fn build_pospace_commitment(
+    schemes: &SchemeStatusRegistry,
     spec: &QuorumBlockSpec,
     prover_index: usize,
     authorities: &[crate::domain::finality_adapter::PoAAuthorityKey],
@@ -1339,10 +1343,14 @@ pub fn build_pospace_commitment(
         use rand::Rng;
         rand::rng().fill_bytes(&mut prover_rnd);
     }
-    let prover_signature =
-        crate::consensus::authority_signature::sign_poa(prover_keypair, &digest, &prover_rnd)
-            .map_err(|e| e.to_string())?;
-    let signatures = sign_authority_quorum(authorities, signers, &digest)?;
+    let prover_signature = crate::consensus::authority_signature::sign_poa(
+        schemes,
+        prover_keypair,
+        &digest,
+        &prover_rnd,
+    )
+    .map_err(|e| e.to_string())?;
+    let signatures = sign_authority_quorum(schemes, authorities, signers, &digest)?;
     let proof = FinalityProof::PospacePq {
         prover,
         plot_id,
@@ -1367,8 +1375,14 @@ mod tests {
         authorities: &[crate::domain::finality_adapter::PoAAuthorityKey],
         signers: &[crate::crypto::authority::AuthorityKeypair],
     ) -> Result<VerifiedDomainCommitment, String> {
-        let signatures = sign_poa_shares(spec, authorities, signers)?;
-        combine_poa_commitment(spec, authorities, &signatures)
+        let signatures =
+            sign_poa_shares(&SchemeStatusRegistry::genesis(), spec, authorities, signers)?;
+        combine_poa_commitment(
+            &SchemeStatusRegistry::genesis(),
+            spec,
+            authorities,
+            &signatures,
+        )
     }
 
     fn spec(blocks: usize) -> PowChainSpec {
@@ -1742,18 +1756,20 @@ mod tests {
                 &authorities,
             )
             .expect("dag set hash");
-        let dag_built = build_dag_commitment(&dag_spec, 7, &authorities, quorum).expect("dag");
+        let schemes = SchemeStatusRegistry::genesis();
+        let dag_built =
+            build_dag_commitment(&schemes, &dag_spec, 7, &authorities, quorum).expect("dag");
         assert!(matches!(dag_built.proof, FinalityProof::DagPq { .. }));
         let dag_status = crate::domain::finality_adapter::DagFinalityAdapter
             .verify_finality(&dag_spec.domain, &dag_built.commitment, &dag_built.proof)
             .expect("dag adapter");
         assert_eq!(dag_status, FinalityStatus::Finalized);
-        assert!(build_dag_commitment(&dag_spec, 7, &authorities, &[]).is_err());
+        assert!(build_dag_commitment(&schemes, &dag_spec, 7, &authorities, &[]).is_err());
         // The same signer twice: signer 0 is re-derived from its seeds, so the
         // two key pairs hold identical public keys and the builder's
         // duplicate-signer rejection is exactly what this exercises.
         let dup_signers = [authority_keypair_at(0), authority_keypair_at(0)];
-        assert!(build_dag_commitment(&dag_spec, 7, &authorities, &dup_signers).is_err());
+        assert!(build_dag_commitment(&schemes, &dag_spec, 7, &authorities, &dup_signers).is_err());
 
         // 2. PoH PQ commitment + fail-closed rejections
         let mut poh_spec = quorum_spec(crate::domain::ConsensusKind::Poh, "poh-hash-chain-v1");
@@ -1764,13 +1780,16 @@ mod tests {
             )
             .expect("poh set hash");
         let poh_built =
-            build_poh_commitment(&poh_spec, [0x42; 32], 8, &authorities, quorum).expect("poh");
+            build_poh_commitment(&schemes, &poh_spec, [0x42; 32], 8, &authorities, quorum)
+                .expect("poh");
         assert!(matches!(poh_built.proof, FinalityProof::PohPq { .. }));
         let poh_status = crate::domain::finality_adapter::PohFinalityAdapter
             .verify_finality(&poh_spec.domain, &poh_built.commitment, &poh_built.proof)
             .expect("poh adapter");
         assert_eq!(poh_status, FinalityStatus::Finalized);
-        assert!(build_poh_commitment(&poh_spec, [0x42; 32], 1, &authorities, quorum).is_err());
+        assert!(
+            build_poh_commitment(&schemes, &poh_spec, [0x42; 32], 1, &authorities, quorum).is_err()
+        );
 
         // 3. PoSpace PQ commitment via `mine_pospace_block_hash`
         let mut pospace_spec =
@@ -1786,7 +1805,8 @@ mod tests {
             mine_pospace_block_hash(&mut pospace_spec, &prover_addr).expect("mines challenge");
         assert!(mined_bits >= crate::domain::finality_adapter::DAG_FAMILY_QUALITY_BITS);
         let pospace_built =
-            build_pospace_commitment(&pospace_spec, 0, &authorities, quorum).expect("pospace");
+            build_pospace_commitment(&schemes, &pospace_spec, 0, &authorities, quorum)
+                .expect("pospace");
         assert!(matches!(
             pospace_built.proof,
             FinalityProof::PospacePq { .. }

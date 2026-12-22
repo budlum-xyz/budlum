@@ -227,14 +227,9 @@ impl AuthorityKeypair {
         &self.public
     }
 
-    /// Sign `payload` under `ctx` with both halves, as at genesis, where
-    /// both schemes live. `rnd` is 32 bytes of randomness for the hedged
-    /// ML-DSA-87 signature (all zero is the deterministic variant).
-    ///
-    /// # Errors
-    ///
-    /// [`AuthorityError::BadContext`] or an ML-DSA-87 signing failure.
-    pub fn sign(
+    /// Sign as at genesis, where both schemes live.
+    #[cfg(test)]
+    pub(crate) fn sign(
         &self,
         ctx: &[u8],
         payload: &[u8],
@@ -244,13 +239,15 @@ impl AuthorityKeypair {
     }
 
     /// Sign `payload` under `ctx` as the chain's scheme statuses ask: a dead
-    /// half is skipped and left zero, the living half signs.
+    /// half is skipped and left zero, the living half signs. `rnd` is 32
+    /// bytes of randomness for the hedged ML-DSA-87 signature (all zero is the
+    /// deterministic variant).
     ///
     /// # Errors
     ///
     /// [`AuthorityError::BadContext`], [`AuthorityError::BothHalvesDead`],
     /// or an ML-DSA-87 signing failure.
-    fn sign_in(
+    pub fn sign_in(
         &self,
         registry: &SchemeStatusRegistry,
         ctx: &[u8],

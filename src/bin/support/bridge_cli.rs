@@ -404,7 +404,7 @@ struct Place {
 
 /// Where the event of a new transfer on `domain` goes.
 fn event_place(rpc_url: &str, domain: u32, asked: &EventPlace) -> Result<Place, String> {
-    let (record, _) = fetch_domain(rpc_url, domain)?;
+    let record = fetch_domain(rpc_url, domain)?.record;
     let height = event_height(&record, node_chain_id(rpc_url)?, asked.domain_height)?;
     let index = match asked.event_index {
         Some(index) => index,

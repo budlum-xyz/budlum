@@ -228,6 +228,7 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
     register_funded_domain(&mut state, operator, dag_domain).unwrap();
     let dag_registered = state.settlement.domains.get(103).unwrap().clone();
     let dag_built = build_dag_commitment(
+        &SchemeStatusRegistry::genesis(),
         &QuorumBlockSpec {
             domain: dag_registered.clone(),
             parent_hash: [0u8; 32],
@@ -258,6 +259,7 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
     register_funded_domain(&mut state, operator, poh_domain).unwrap();
     let poh_registered = state.settlement.domains.get(104).unwrap().clone();
     let poh_built = build_poh_commitment(
+        &SchemeStatusRegistry::genesis(),
         &QuorumBlockSpec {
             domain: poh_registered.clone(),
             parent_hash: [0u8; 32],
@@ -306,8 +308,14 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
         sent: Vec::new(),
     };
     mine_pospace_block_hash(&mut pospace_spec, &comp_authorities[0].authority).unwrap();
-    let pospace_built =
-        build_pospace_commitment(&pospace_spec, 0, &comp_authorities, &comp_keys[..3]).unwrap();
+    let pospace_built = build_pospace_commitment(
+        &SchemeStatusRegistry::genesis(),
+        &pospace_spec,
+        0,
+        &comp_authorities,
+        &comp_keys[..3],
+    )
+    .unwrap();
 
     // Adversarial pre-submission check: mutating 1 bit in each structural family's
     // proof must be rejected fail-closed by `execute_settlement_tx` without mutating

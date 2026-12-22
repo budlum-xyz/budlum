@@ -444,14 +444,7 @@ pub fn register_relayed_cross_domain_on_state(
             message.source_height
         ));
     }
-    let derived = Some(
-        state
-            .settlement
-            .domains
-            .observed(message.source_domain)
-            .quantum_class()
-            .unwrap_or_else(|| crate::crypto::facts::domain_quantum_class(&source_domain.kind)),
-    );
+    let derived = Some(state.settlement.domains.quantum_class(source_domain));
     if message.source_quantum_class != derived {
         return Err(format!(
             "relayed message carries source quantum class {:?}, the chain derives {:?} for source domain {}",

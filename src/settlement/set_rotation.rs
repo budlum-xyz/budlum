@@ -41,6 +41,7 @@ use crate::crypto::scheme::SchemeStatusRegistry;
 use crate::domain::finality_adapter::{
     poa_pq_authority_set_hash, PoAAuthorityKey, PoAAuthoritySignature, PoAFinalityAdapter,
 };
+use crate::domain::follow::HubDomain;
 use crate::domain::quorum_keys::{
     bft_validator_set_hash, check_authority_key, check_validator_entry, poa_authority_keys,
     rotation_height, sign_set_change, signs_block_at, DomainQuorumRecord, DomainValidatorRecord,
@@ -431,11 +432,18 @@ pub struct SetChangePlan {
     pub index: u64,
     pub current: SignerSet,
     pub next: SignerSet,
+    /// The signature schemes the hub disabled, as it said last.
+    #[serde(default)]
+    pub disabled_schemes: Vec<u16>,
+    /// The authorities the hub admits to the domain, as it said last; `None`
+    /// counts the whole set.
+    #[serde(default)]
+    pub admitted: Option<BTreeSet<Address>>,
 }
 
 impl SetChangePlan {
-    /// The plan that hands `domain` from the signers of `current` to those of
-    /// `next`.
+    /// The plan that hands the domain `hub` holds from the signers of
+    /// `current` to those of `next`.
     ///
     /// # Errors
     ///
@@ -443,11 +451,12 @@ impl SetChangePlan {
     /// register, or a next set the hub would refuse.
     pub fn new(
         hub_chain_id: u64,
-        domain: ConsensusDomain,
-        index: u64,
+        hub: HubDomain,
         current: &DomainQuorumRecord,
         next: &DomainQuorumRecord,
     ) -> Result<Self, String> {
+        let disabled_schemes = hub.schemes.disabled();
+        let (domain, index, admitted) = (hub.record, hub.set_changes, hub.admitted);
         for record in [current, next] {
             if !record.bft_validators.is_empty() && record.chain_id != domain.domain_chain_id {
                 return Err(format!(
@@ -462,6 +471,8 @@ impl SetChangePlan {
             current: SignerSet::from_record(current)?,
             next: SignerSet::from_record(next)?,
             domain,
+            disabled_schemes,
+            admitted,
         };
         plan.check()?;
         Ok(plan)
@@ -490,7 +501,7 @@ impl SetChangePlan {
             &self.domain,
             &self.current,
             &self.next,
-            None,
+            self.admitted.as_ref(),
             takes_production_keys_only(self.hub_chain_id),
         )?;
         Ok(next)
@@ -516,11 +527,14 @@ impl SetChangePlan {
         let digest = self.digest()?;
         match &self.current {
             SignerSet::Authorities(authorities) => {
+                let schemes = SchemeStatusRegistry::with_disabled(&self.disabled_schemes)?;
                 let mut signatures = Vec::new();
                 for pair in QuorumKeys::load(key_file)?.authority_keypairs()? {
                     let public = pair.public_key();
                     let authority = Address::from(public.ed);
-                    if !authorities.iter().any(|key| key.authority == authority) {
+                    if !authorities.iter().any(|key| key.authority == authority)
+                        || !self.counts(&authority)
+                    {
                         continue;
                     }
                     let mut rnd = [0u8; 32];
@@ -528,13 +542,16 @@ impl SetChangePlan {
                     signatures.push(PoAAuthoritySignature {
                         authority,
                         signature: crate::consensus::authority_signature::sign_poa(
-                            &pair, &digest, &rnd,
+                            &schemes, &pair, &digest, &rnd,
                         )
                         .map_err(|e| e.to_string())?,
                     });
                 }
                 if signatures.is_empty() {
-                    return Err("the key file holds no key of the current set".into());
+                    return Err(
+                        "the key file holds no key of the current set that counts on the hub"
+                            .into(),
+                    );
                 }
                 Ok(SetApproval::Authorities(signatures))
             }
@@ -545,7 +562,34 @@ impl SetChangePlan {
         }
     }
 
-    /// The change with the signatures of `shares`, once they make a quorum.
+    /// Whether the hub counts a signature of `authority`.
+    fn counts(&self, authority: &Address) -> bool {
+        self.admitted
+            .as_ref()
+            .is_none_or(|admitted| admitted.contains(authority))
+    }
+
+    /// The plan under what `hub` says now of the disabled schemes and the
+    /// admitted authorities: signatures are collected over days.
+    ///
+    /// # Errors
+    ///
+    /// An answer for another domain or for one that changed its set since.
+    pub fn refreshed(mut self, hub: HubDomain) -> Result<Self, String> {
+        if hub.record.id != self.domain.id || hub.set_changes != self.index {
+            return Err(format!(
+                "the plan is for set change {} of domain {}; the hub answered for change {} of domain {}",
+                self.index, self.domain.id, hub.set_changes, hub.record.id
+            ));
+        }
+        self.disabled_schemes = hub.schemes.disabled();
+        self.admitted = hub.admitted;
+        Ok(self)
+    }
+
+    /// The change with the signatures of `shares`, once they make a quorum. A
+    /// signature of an authority the hub does not admit is left out: one of
+    /// them would make the hub refuse the whole change.
     ///
     /// # Errors
     ///
@@ -560,17 +604,17 @@ impl SetChangePlan {
         for share in shares {
             match (&mut approval, share) {
                 (SetApproval::Authorities(all), SetApproval::Authorities(more)) => {
-                    all.extend(more);
+                    all.extend(more.into_iter().filter(|one| self.counts(&one.authority)));
                 }
                 (SetApproval::Validators(all), SetApproval::Validators(more)) => all.extend(more),
                 _ => return Err("a share is not signed by the kind of set the domain has".into()),
             }
         }
         check_approval(
-            &crate::domain::producer::offline_registry(),
+            &SchemeStatusRegistry::with_disabled(&self.disabled_schemes)?,
             &self.domain,
             &self.current,
-            None,
+            self.admitted.as_ref(),
             &digest,
             &approval,
         )?;
