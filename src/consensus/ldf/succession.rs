@@ -275,7 +275,9 @@ impl LaneAlive {
 
 /// The door entry carrying `tx`.
 ///
-/// WIRING: for the writer of the heir's ledger; no node writes to it yet.
+/// WIRING: the relayer that posts a refused transaction to the heir's
+/// ledger builds its entry with this; the chain side replays such entries
+/// through `HeirSync`. No CLI posts door entries yet.
 ///
 /// # Errors
 ///
@@ -785,7 +787,11 @@ impl SuccessionState {
 /// once lane A is dead, always; while it is only silent, after
 /// `fallback_gap_slots` empty slots.
 ///
-/// WIRING: for the lane B fallback producer; no node proposes under it yet.
+/// WIRING: block production does not call the fallback proposer yet; a
+/// node with lane A silent waits. The rule, its gap and the fork choice
+/// (`lane_a_block_wins`) are fixed here and tested in
+/// `src/tests/heir_succession.rs`, so the producer change is a call and
+/// not a new rule.
 #[must_use]
 pub fn fallback_allowed(
     parent_ms: u128,
@@ -805,7 +811,8 @@ pub fn fallback_allowed(
 /// Fork choice between a lane A block and a fallback block on the same
 /// parent: the lane A block wins at the same or an earlier slot.
 ///
-/// WIRING: for the lane B fallback producer; no node proposes under it yet.
+/// WIRING: called by fork choice once the fallback proposer produces blocks
+/// (see `fallback_allowed`).
 #[must_use]
 pub const fn lane_a_block_wins(lane_a_slot: u64, fallback_slot: u64) -> bool {
     lane_a_slot <= fallback_slot
@@ -910,7 +917,8 @@ impl super::LdfState {
     /// `fallback_gap_slots` slots after its parent at `parent_ms`, or lane A
     /// is dead. `None` otherwise: the block belongs to lane A.
     ///
-    /// WIRING: for the lane B fallback producer; no node proposes under it yet.
+    /// WIRING: the producer's call once the fallback is wired (see
+    /// `fallback_allowed`).
     #[must_use]
     pub fn fallback_proposer(
         &self,

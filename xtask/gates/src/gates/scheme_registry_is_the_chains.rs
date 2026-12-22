@@ -57,6 +57,11 @@ const INITIAL_STATE: &[(&str, &str, &str)] = &[
         "validate_launch_lanes",
         "the launch check reads the genesis file under the statuses the first block starts from",
     ),
+    (
+        "src/crypto/authority.rs",
+        "sign",
+        "a signer with no chain at hand (a ceremony or a domain tool) signs both halves; it verifies nothing, and the chain verifies under its own registry",
+    ),
 ];
 
 /// Directories that are never production source.

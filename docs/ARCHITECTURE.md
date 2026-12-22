@@ -100,7 +100,7 @@ flowchart TB
   Chain --> Net[P2P / Gossip]
   Exec --> ZK[BudZero / BudZKVM]
   State --> XD[Cross-domain / bridge state]
-  State --> Apps["BNS, B.U.D., Pollen, app registry, SocialFi, AI"]
+  State --> Apps["BNS, B.U.D., data market, app registry, SocialFi, AI"]
 ```
 
 ## 2. Consensus-domain isolation
@@ -987,7 +987,7 @@ flowchart TD
 
   subgraph sg56[AI inference data gate]
 
-    Req[AiInferenceRequest] --> InputRef["input_ref: Pollen data reference?"]
+    Req[AiInferenceRequest] --> InputRef["input_ref: data market reference?"]
     InputRef -->|no poll| Legacy["Legacy opaque path, no grant needed"]
     InputRef -->|yes poll| GrantCheck{valid AccessGrant exists?}
     GrantCheck -->|no grant| Deny1[REJECT: ai_data_access_denied]
@@ -1004,7 +1004,7 @@ flowchart TD
 
     BNSName[BNS name] --> Profile[DwebPassportProfile]
     Profile --> Evidence[EvidenceCard: BNS verified/expired]
-    Profile --> PollenSummary[Pollen lineage counts]
+    Profile --> PollenSummary[Data market lineage counts]
     Profile --> Bundle[PassportProofBundle deterministic root]
     Bundle --> Warning["Warning hash only, NO plaintext"]
     Profile --> RPC[bud_passportGetProfile read-only]
@@ -1243,7 +1243,7 @@ flowchart LR
   Sale --> Buyer[Buyer purchases access]
   Buyer --> Purchase[PollenPurchaseReceipt]
   Grant --> AI[AI inference request]
-  AI --> Gate[Pollen data gate: valid grant required]
+  AI --> Gate[Data market gate: valid grant required]
   Gate -->|grant valid| Allow[Allow data read]
   Gate -->|no grant| Deny["Deny, strict default-deny"]
   Encrypt[EncryptionPolicy DAO-managed] -. parameters .-> Asset
@@ -1379,7 +1379,7 @@ flowchart LR
   Manifest --> Flags[SDK feature flags]
   Flags --> Offline[Offline default: no external network]
   Flags --> Safety[Safety fixtures: verified proof required]
-  Safety --> NoMock[Pollen fixture cannot bypass AI grant]
+  Safety --> NoMock[Data market fixture cannot bypass AI grant]
   Project --> Traversal[Path traversal rejection]
 ```
 
