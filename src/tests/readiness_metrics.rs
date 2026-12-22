@@ -200,6 +200,24 @@ fn state_root_mismatch_is_counted_at_the_refusal() {
         .contains("budlum_state_root_mismatch_total 1"));
 }
 
+/// The finalized checkpoint is exported as a height and a hash prefix, so a
+/// monitor sees two nodes that finalized different blocks at one height.
+#[test]
+fn nodes_that_finalized_different_blocks_export_different_prefixes() {
+    let exported = |hash: &str| {
+        let (mut bc, metrics) = chain_with_metrics(45_262);
+        bc.finalized_height = 30;
+        bc.finalized_hash = hash.to_string();
+        bc.emit_chain_metrics();
+        assert_eq!(metrics.finalized_height.get(), 30);
+        metrics.finalized_hash_prefix.get()
+    };
+    let hash = format!("0123456789abc{}", "d".repeat(51));
+    assert_eq!(exported(&hash), 0x0123_4567_89ab_c);
+    assert_eq!(exported(&"f".repeat(64)), (1 << 52) - 1);
+    assert_ne!(exported(&hash), exported(&"a".repeat(64)));
+}
+
 /// The B.U.D. health series read the rooted registry.
 ///
 /// Custody is split by validator class because the mobile floor is a promise
@@ -438,9 +456,13 @@ fn ldf_health_gauges_follow_the_chain_and_the_lane_b_key() {
     assert_eq!(metrics.lane_b_leaves_left.get(), 25);
     assert_eq!(metrics.lane_b_leaves_total.get(), 32);
 
-    // Domain 8 stops echoing: once the window drops its last echo, the
-    // gauge reads one domain fewer.
-    bc.state.settlement.ldf.echoes.remove(&(2, 8));
+    // Domain 8 stops echoing, then domain 7. Their records stay, because no
+    // newer echo pushes them out: a domain counts until its last echo is
+    // more than eight checkpoints (80 blocks here) behind finality.
+    bc.state.settlement.ldf.final_height = 85;
+    bc.emit_chain_metrics();
+    assert_eq!(metrics.echo_domains_in_window.get(), 0);
+    bc.state.settlement.ldf.final_height = 84;
     // The lock catches up and the network recovers: the gauges describe the
     // gap, not a latch.
     bc.state.settlement.ldf.ladder = (5, [9; 32]);

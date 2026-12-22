@@ -137,6 +137,7 @@ key stops the node at start.
 |---|---|---|
 | `BudlumChainHalted` | Peer count; logs for "validate" refusals; clock (NTP) | Restart a stuck node; if every node is stuck, collect logs from all and escalate. |
 | `BudlumForkSuspected` / `BudlumNodesDisagreeOnHeight` | Compare `bud_getBlockByNumber` hashes across nodes at the same height | Stop the minority node, restore or resync it; keep its database for the report. |
+| `BudlumNodesDisagreeOnFinality` | `budlum_finalized_height` and `budlum_finalized_hash_prefix` of every node: which nodes share a value; `bud_getBlockByNumber` at that height on each side | Two finalized states cannot merge. Stop the faucet, bridge and relayer services, stop no validator until the sides are known, keep every database and escalate. The side whose nodes also count `budlum_state_root_mismatch_total` computed another state. |
 | `BudlumPeerCountLow` | Firewall on 5001; bootnodes and DNS seeds | Fix the peer source; a node with no peer source refuses to start. |
 | `BudlumRpcRateLimitedSpike` | `budlum_rpc_rate_limited_total` by node and the source-IP distribution | Check for an abuse burst or a trusted-proxy mistake before changing the per-IP quota. |
 | `BudlumRpcRefusalRateHigh` | The limited/total RPC ratio beside the affected routes and clients | Separate attack traffic from a client retry loop; fix the client or edge policy rather than hiding the alert. |

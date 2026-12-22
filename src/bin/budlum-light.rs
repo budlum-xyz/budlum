@@ -51,11 +51,13 @@
 //! the same structures from `GetHeaders` / `GetLdfCertificate` wire messages is
 //! spelled out by `LightClient::sync_plan`.
 //!
-//! Two subcommands work on a running chain (`support/light_follow.rs`):
-//! `budlum-light trust --genesis <file>` prints the trust a client starts from,
-//! and `budlum-light follow` walks from a stored trust to the newest certified
+//! The subcommands work on a running chain (`support/light_follow.rs`):
+//! `budlum-light trust --genesis <file>` prints the trust a client starts from;
+//! `budlum-light follow` walks from a stored trust to the newest certified
 //! checkpoints of a node and writes the registry roots it verified to the
-//! checkpoint file the gateway reads.
+//! checkpoint file the gateway reads; `budlum-light export` writes the proofs
+//! of one walk to a file, and `budlum-light verify` checks that file from the
+//! genesis file alone, without a node.
 
 use std::fs;
 use std::path::PathBuf;

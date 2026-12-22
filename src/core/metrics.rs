@@ -52,6 +52,8 @@ pub struct Metrics {
     pub transactions_processed: IntCounter,
     pub reorgs_total: IntCounter,
     pub finalized_height: IntGauge,
+    /// The leading 52 bits of the finalized checkpoint's block hash.
+    pub finalized_hash_prefix: IntGauge,
     /// Active `PoS` validators in the rooted validator set.
     pub active_validators: IntGauge,
     /// Finality certificates waiting for checkpoint processing.
@@ -435,6 +437,10 @@ impl Metrics {
             IntCounter::new("budlum_transactions_processed", "Total transactions")?;
         let reorgs_total = IntCounter::new("budlum_reorgs_total", "Total chain reorgs")?;
         let finalized_height = IntGauge::new("budlum_finalized_height", "Finalized block height")?;
+        let finalized_hash_prefix = IntGauge::new(
+            "budlum_finalized_hash_prefix",
+            "Leading 52 bits of the finalized checkpoint's block hash; nodes at one finalized height export one value",
+        )?;
         let active_validators = IntGauge::new(
             "budlum_active_validators",
             "Active PoS validators in the rooted validator set",
@@ -525,7 +531,7 @@ impl Metrics {
         )?;
         let echo_domains_in_window = IntGauge::new(
             "budlum_echo_domains_in_window",
-            "Distinct echo domains with an attestation in the LDF certificate window",
+            "Echo domains that attested one of the last eight final checkpoints",
         )?;
         let lane_b_leaves_left = IntGauge::new(
             "budlum_lane_b_leaves_left",
@@ -1033,6 +1039,7 @@ impl Metrics {
         registry.register(Box::new(transactions_processed.clone()))?;
         registry.register(Box::new(reorgs_total.clone()))?;
         registry.register(Box::new(finalized_height.clone()))?;
+        registry.register(Box::new(finalized_hash_prefix.clone()))?;
         registry.register(Box::new(active_validators.clone()))?;
         registry.register(Box::new(pending_finality_certificates.clone()))?;
         registry.register(Box::new(liveness_tracked_validators.clone()))?;
@@ -1195,6 +1202,7 @@ impl Metrics {
             transactions_processed,
             reorgs_total,
             finalized_height,
+            finalized_hash_prefix,
             active_validators,
             pending_finality_certificates,
             liveness_tracked_validators,
