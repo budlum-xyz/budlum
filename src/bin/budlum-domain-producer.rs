@@ -22,6 +22,10 @@
 //! shares are public, and whoever collects them builds the payload with
 //! `--share`, with or without keys of its own.
 //!
+//! `--follow <domain>` runs an echo domain: it writes the echo of every
+//! checkpoint the hub finalizes into the domain's next block and carries it,
+//! until it is stopped (`support/domain_follow.rs`).
+//!
 //! `--write-payload` stores the result without submitting it. The signer is a V5 wallet key
 //! file sealed with a password (`bud wallet create`); neither the key nor the
 //! password is ever taken on the command line.
@@ -35,9 +39,15 @@ use clap::Parser;
 use serde_json::Value;
 use std::path::PathBuf;
 
+#[path = "support/domain_follow.rs"]
+mod domain_follow;
+
 #[cfg(test)]
 #[path = "test_support/domain_clients.rs"]
 mod domain_client_test_support;
+#[cfg(test)]
+#[path = "test_support/echo_hub.rs"]
+mod echo_hub_test_support;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -58,7 +68,8 @@ struct Cli {
             "poa_spec",
             "dag_spec",
             "poh_spec",
-            "pospace_spec"
+            "pospace_spec",
+            "follow"
         ],
         conflicts_with_all = [
             "pow_spec",
@@ -135,7 +146,7 @@ struct Cli {
     #[arg(long)]
     write_payload: Option<PathBuf>,
     /// The V5 wallet key file (`bud wallet create`), sealed with a password.
-    #[arg(long, required_unless_present_any = ["write_payload", "write_share"])]
+    #[arg(long, required_unless_present_any = ["write_payload", "write_share", "follow"])]
     key_file: Option<PathBuf>,
     /// A mode-0600 file holding the wallet password; else
     /// `BUD_WALLET_PASSWORD`.
@@ -151,6 +162,8 @@ struct Cli {
     /// Transaction fee in atoms.
     #[arg(long, default_value_t = 1_000)]
     fee: u64,
+    #[command(flatten)]
+    follow: domain_follow::FollowArgs,
 }
 
 fn quantity(value: &Value, field: &str) -> Result<u64, String> {
@@ -333,11 +346,10 @@ fn sign_poa(
     cli: &Cli,
     job: &PoaJob,
 ) -> Result<Vec<budlum_core::domain::finality_adapter::PoAAuthoritySignature>, String> {
-    budlum_core::domain::producer::sign_poa_shares(
-        &job.block,
-        &job.authorities,
-        &load_authority_signers(cli)?,
-    )
+    // The journal keeps the key file locked until the block is signed.
+    let (signers, _journal) =
+        budlum_core::domain::quorum_keys::poa_signers(quorum_key_file(cli)?, &job.block)?;
+    budlum_core::domain::producer::sign_poa_shares(&job.block, &job.authorities, &signers)
 }
 
 fn build_bft(
@@ -548,7 +560,88 @@ fn http_client() -> Result<reqwest::Client, String> {
         .map_err(|e| format!("HTTP client: {e}"))
 }
 
+/// The account that carries domain blocks and pays for them.
+struct Wallet {
+    key: budlum_core::wallet::SigningKey,
+    chain_id: u64,
+    fee: u64,
+}
+
+/// The chain id of the node at `url`, which has to be the one the operator
+/// named.
+async fn hub_chain_id(client: &reqwest::Client, url: &str, requested: u64) -> Result<u64, String> {
+    bind_signing_chain_id(
+        quantity(
+            &rpc_call(client, url, "bud_chainId", serde_json::json!([])).await?,
+            "bud_chainId",
+        )?,
+        requested,
+    )
+}
+
+impl Wallet {
+    /// The wallet `--key-file` names, or `None` without one.
+    fn open(cli: &Cli) -> Result<Option<Self>, String> {
+        let Some(key_file) = &cli.key_file else {
+            return Ok(None);
+        };
+        let chain_id = cli.signing_chain_id.ok_or_else(|| {
+            "--signing-chain-id is required to submit a domain commitment".to_string()
+        })?;
+        Ok(Some(Self {
+            key: budlum_core::wallet::open_key_file(key_file, cli.password_file.as_deref())?,
+            chain_id,
+            fee: cli.fee,
+        }))
+    }
+
+    /// Sign `payload` into a transaction and send it to the node at `url`.
+    /// The caller has checked that the node answers for this wallet's chain.
+    async fn submit(
+        &self,
+        client: &reqwest::Client,
+        url: &str,
+        payload: budlum_core::domain::VerifiedDomainCommitment,
+    ) -> Result<(), String> {
+        let sender = self.key.address();
+        let nonce = quantity(
+            &rpc_call(
+                client,
+                url,
+                "bud_getNonce",
+                serde_json::json!([sender.to_hex()]),
+            )
+            .await?,
+            "bud_getNonce",
+        )?;
+        let mut transaction = Transaction::new_with_chain_id(
+            sender,
+            Address::zero(),
+            0,
+            self.fee,
+            nonce,
+            Vec::new(),
+            self.chain_id,
+            TransactionType::Settlement(SettlementTx::SubmitCommitment(Box::new(payload))),
+        );
+        self.key.sign(&mut transaction)?;
+        let hash = transaction.hash.clone();
+        let result = rpc_call(
+            client,
+            url,
+            "bud_sendRawTransaction",
+            serde_json::json!([transaction]),
+        )
+        .await?;
+        println!("submitted domain commitment transaction {hash}: {result}");
+        Ok(())
+    }
+}
+
 async fn run(cli: Cli) -> Result<(), String> {
+    if let Some(domain) = cli.follow.follow {
+        return domain_follow::run(&cli, domain).await;
+    }
     if let Some(path) = &cli.write_share {
         return write_share(&cli, path);
     }
@@ -561,54 +654,11 @@ async fn run(cli: Cli) -> Result<(), String> {
         println!("wrote domain commitment payload to {}", path.display());
         return Ok(());
     }
-    let key_file = cli
-        .key_file
-        .as_ref()
-        .ok_or_else(|| "--key-file is required to submit".to_string())?;
-    let key = budlum_core::wallet::open_key_file(key_file, cli.password_file.as_deref())?;
+    let wallet =
+        Wallet::open(&cli)?.ok_or_else(|| "--key-file is required to submit".to_string())?;
     let client = http_client()?;
-    let requested_chain_id = cli.signing_chain_id.ok_or_else(|| {
-        "--signing-chain-id is required to submit a domain commitment".to_string()
-    })?;
-    let chain_id = bind_signing_chain_id(
-        quantity(
-            &rpc_call(&client, &cli.rpc_url, "bud_chainId", serde_json::json!([])).await?,
-            "bud_chainId",
-        )?,
-        requested_chain_id,
-    )?;
-    let sender = key.address();
-    let nonce = quantity(
-        &rpc_call(
-            &client,
-            &cli.rpc_url,
-            "bud_getNonce",
-            serde_json::json!([sender.to_hex()]),
-        )
-        .await?,
-        "bud_getNonce",
-    )?;
-    let mut transaction = Transaction::new_with_chain_id(
-        sender,
-        Address::zero(),
-        0,
-        cli.fee,
-        nonce,
-        Vec::new(),
-        chain_id,
-        TransactionType::Settlement(SettlementTx::SubmitCommitment(Box::new(payload))),
-    );
-    key.sign(&mut transaction)?;
-    let hash = transaction.hash.clone();
-    let result = rpc_call(
-        &client,
-        &cli.rpc_url,
-        "bud_sendRawTransaction",
-        serde_json::json!([transaction]),
-    )
-    .await?;
-    println!("submitted domain commitment transaction {hash}: {result}");
-    Ok(())
+    hub_chain_id(&client, &cli.rpc_url, wallet.chain_id).await?;
+    wallet.submit(&client, &cli.rpc_url, payload).await
 }
 
 #[tokio::main]
@@ -662,6 +712,7 @@ mod tests {
             key_file: None,
             password_file: None,
             fee: 1_000,
+            follow: domain_follow::FollowArgs::default(),
             signing_chain_id: None,
         };
         let err = load_authority_signers(&cli).expect_err("0644 quorum keys file must be refused");
@@ -705,6 +756,7 @@ mod tests {
             password_file: Some(files.password.clone()),
             signing_chain_id: Some(45262),
             fee: 1_000,
+            follow: domain_follow::FollowArgs::default(),
         };
         let (url, calls, server) = rpc(45260).await;
         let error = super::run(cli(url))
@@ -788,6 +840,7 @@ mod tests {
             password_file: None,
             signing_chain_id: None,
             fee: 1_000,
+            follow: domain_follow::FollowArgs::default(),
         };
         let loaded = load_payload(&cli).unwrap();
         let direct = build_bitcoin_spv_commitment(&spec).unwrap();
@@ -1211,5 +1264,312 @@ mod tests {
         .await
         .expect_err("out-of-bounds prover_index must fail closed");
         assert!(err.contains("prover_index"), "{err}");
+    }
+
+    /// The follow mode against a hub that verifies what it is given.
+    #[cfg(unix)]
+    mod follow {
+        use super::super::domain_client_test_support::Files;
+        use super::super::echo_hub_test_support::{EchoHub, CHAIN};
+        use super::super::Cli;
+        use budlum_core::consensus::ldf::params::LdfParams;
+        use budlum_core::consensus::ldf::sig::BudlRow;
+        use budlum_core::consensus::universal_finality::FinalityGrade;
+        use budlum_core::domain::finality_adapter::poa_pq_authority_set_hash;
+        use budlum_core::domain::quorum_keys::{
+            bft_validator_set_hash, generate_bft, generate_poa, poa_authority_keys,
+            DomainQuorumRecord, QuorumKeys,
+        };
+        use budlum_core::domain::{
+            default_domain, ConsensusDomain, ConsensusKind, PoWDomainParameters,
+            POW_HEADER_CHAIN_ADAPTER,
+        };
+        use clap::Parser as _;
+        use std::path::{Path, PathBuf};
+
+        fn interval() -> u64 {
+            LdfParams::for_chain(CHAIN).checkpoint_blocks
+        }
+
+        async fn follow(url: &str, args: &[&str]) -> Result<(), String> {
+            let chain = CHAIN.to_string();
+            let fixed = [
+                "budlum-domain-producer",
+                "--rpc-url",
+                url,
+                "--signing-chain-id",
+                &chain,
+            ];
+            let cli = Cli::try_parse_from(fixed.iter().chain(args)).map_err(|e| e.to_string())?;
+            super::super::run(cli).await
+        }
+
+        /// Give the hub a checkpoint every one and a half seconds while `work`
+        /// runs.
+        async fn while_the_hub_runs<T>(
+            hub: &EchoHub,
+            work: impl std::future::Future<Output = T>,
+        ) -> T {
+            let ticking = hub.clone();
+            let ticker = tokio::spawn(async move {
+                for _ in 0..14 {
+                    tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+                    ticking.finalize_checkpoint();
+                }
+            });
+            let done = tokio::time::timeout(std::time::Duration::from_secs(45), work)
+                .await
+                .expect("the producer finishes in time");
+            ticker.abort();
+            done
+        }
+
+        struct Quorum {
+            dir: tempfile::TempDir,
+            domain: ConsensusDomain,
+            /// One key file per operator.
+            key_files: Vec<PathBuf>,
+        }
+
+        impl Quorum {
+            fn record(&self) -> PathBuf {
+                self.dir.path().join("record.json")
+            }
+
+            fn work_dir(&self) -> PathBuf {
+                self.dir.path().join("work")
+            }
+        }
+
+        /// A quorum domain of four signers whose keys two operators hold, two
+        /// each.
+        fn quorum(kind: ConsensusKind) -> Quorum {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join("work")).unwrap();
+            let split = |keys: QuorumKeys| {
+                [0..2, 2..4].map(|half: std::ops::Range<usize>| QuorumKeys {
+                    bls_seeds: keys
+                        .bls_seeds
+                        .get(half.clone())
+                        .map(<[_]>::to_vec)
+                        .unwrap_or_default(),
+                    lane_seeds: keys
+                        .lane_seeds
+                        .get(half.clone())
+                        .map(<[_]>::to_vec)
+                        .unwrap_or_default(),
+                    authorities: keys
+                        .authorities
+                        .get(half)
+                        .map(<[_]>::to_vec)
+                        .unwrap_or_default(),
+                })
+            };
+            let (keys, record, domain): (_, DomainQuorumRecord, _) = if kind == ConsensusKind::PoA {
+                let (keys, record) = generate_poa(4, CHAIN).unwrap();
+                let mut domain = default_domain(4, kind, CHAIN, "poa-authority-quorum", 1);
+                let set = poa_authority_keys(&record.poa_authority_keys).unwrap();
+                domain.validator_set_hash = poa_pq_authority_set_hash(&domain, &set).unwrap();
+                (keys, record, domain)
+            } else {
+                let set = generate_bft(4, CHAIN, BudlRow::TestFast, 0).unwrap();
+                let mut domain = default_domain(3, kind, CHAIN, "bft-quorum-commit", 1);
+                let entries: Vec<_> = set
+                    .record
+                    .bft_validators
+                    .iter()
+                    .map(|record| record.entry().unwrap())
+                    .collect();
+                domain.validator_set_hash = bft_validator_set_hash(&entries).unwrap();
+                (set.keys, set.record, domain)
+            };
+            let mut key_files = Vec::new();
+            for (i, half) in split(keys).into_iter().enumerate() {
+                let file = dir.path().join(format!("operator{i}.keys"));
+                half.write_new(&file, None).unwrap();
+                key_files.push(file);
+            }
+            let made = Quorum {
+                dir,
+                domain,
+                key_files,
+            };
+            std::fs::write(made.record(), serde_json::to_vec(&record).unwrap()).unwrap();
+            made
+        }
+
+        fn text(path: &Path) -> &str {
+            path.to_str().unwrap()
+        }
+
+        /// The work domain's echo counts once six of its own blocks stand on
+        /// it, and the producer goes on by itself.
+        #[tokio::test]
+        async fn a_work_domain_echoes_checkpoint_after_checkpoint() {
+            let mut domain =
+                default_domain(1, ConsensusKind::PoW, CHAIN, POW_HEADER_CHAIN_ADAPTER, 6);
+            domain.bridge_enabled = false;
+            domain.pow_parameters = Some(PoWDomainParameters {
+                min_difficulty_bits: 4,
+                max_difficulty_bits: 8,
+                min_cumulative_work: 6 * (1 << 4),
+                max_headers: 64,
+            });
+            let hub = EchoHub::new(domain);
+            let (url, server) = hub.serve().await;
+            let files = Files::new();
+            let wallet = [
+                "--key-file",
+                text(&files.key),
+                "--password-file",
+                text(&files.password),
+            ];
+            let run: Vec<&str> = ["--follow", "1", "--blocks", "4"]
+                .into_iter()
+                .chain(wallet)
+                .collect();
+            while_the_hub_runs(&hub, follow(&url, &run)).await.unwrap();
+            assert_eq!(hub.domain().last_committed_height, 4);
+            assert_eq!(hub.grade(interval()), FinalityGrade::DualFamily);
+            assert_eq!(hub.refused(), Vec::<String>::new());
+
+            let error = follow(&url, &["--follow", "1"]).await.unwrap_err();
+            assert!(error.contains("--key-file"), "{error}");
+            server.stop().unwrap();
+        }
+
+        /// Two operators hold two keys each and a third one only carries. No
+        /// one of them can finish a block alone.
+        #[tokio::test]
+        async fn a_quorum_domain_echoes_with_its_keys_on_two_machines() {
+            for kind in [ConsensusKind::Bft, ConsensusKind::PoA] {
+                let set = quorum(kind.clone());
+                let id = set.domain.id.to_string();
+                let hub = EchoHub::new(set.domain.clone());
+                let (url, server) = hub.serve().await;
+                let files = Files::new();
+                let (record, work) = (set.record(), set.work_dir());
+                let common = [
+                    "--follow",
+                    &id,
+                    "--blocks",
+                    "2",
+                    "--quorum-record",
+                    text(&record),
+                    "--work-dir",
+                    text(&work),
+                ];
+                let with = |more: &[&'static str], path: &str| -> Vec<String> {
+                    common
+                        .iter()
+                        .chain(more)
+                        .map(ToString::to_string)
+                        .chain([path.to_owned()])
+                        .collect()
+                };
+                // A block nobody of the set proposed: it names another state
+                // root than the hub gives. Nobody signs it, and the carrier
+                // replaces it.
+                let mut forged = budlum_core::domain::follow::quorum_block(
+                    &set.domain,
+                    &budlum_core::domain::follow::FinalCheckpoint {
+                        hub_chain_id: CHAIN,
+                        height: interval(),
+                        block_hash: [9; 32],
+                        certificate_digest: [9; 32],
+                    },
+                    &[],
+                    1,
+                )
+                .unwrap();
+                forged.state_root = [9; 32];
+                std::fs::write(
+                    work.join("block-1.json"),
+                    serde_json::to_vec(&forged).unwrap(),
+                )
+                .unwrap();
+
+                let one = with(&["--quorum-keys"], text(&set.key_files[0]));
+                let two = with(&["--quorum-keys"], text(&set.key_files[1]));
+                let mut carrier = with(&["--key-file"], text(&files.key));
+                carrier.extend(["--password-file".into(), text(&files.password).to_owned()]);
+                let run = |args: Vec<String>| {
+                    let url = url.clone();
+                    async move {
+                        follow(&url, &args.iter().map(String::as_str).collect::<Vec<_>>()).await
+                    }
+                };
+                let (one, two, carried) = while_the_hub_runs(&hub, async {
+                    tokio::join!(run(one), run(two), run(carrier))
+                })
+                .await;
+                one.unwrap();
+                two.unwrap();
+                carried.unwrap();
+                assert_eq!(hub.domain().last_committed_height, 2, "{kind:?}");
+                assert!(hub.is_active());
+                assert_eq!(hub.refused(), Vec::<String>::new());
+                assert_eq!(hub.grade(interval()), FinalityGrade::DualFamily);
+                server.stop().unwrap();
+            }
+        }
+
+        /// A signer whose co-signers are away spends no key on a block that
+        /// may have to be replaced before they are back.
+        #[tokio::test]
+        async fn a_signer_waits_for_its_co_signers_before_it_signs() {
+            let set = quorum(ConsensusKind::Bft);
+            let hub = EchoHub::new(set.domain.clone());
+            let (url, server) = hub.serve().await;
+            let files = Files::new();
+            let (record, work) = (set.record(), set.work_dir());
+            let args = [
+                "--follow",
+                "3",
+                "--quorum-record",
+                text(&record),
+                "--work-dir",
+                text(&work),
+                "--quorum-keys",
+                text(&set.key_files[0]),
+                "--key-file",
+                text(&files.key),
+                "--password-file",
+                text(&files.password),
+            ];
+            let alone =
+                tokio::time::timeout(std::time::Duration::from_secs(4), follow(&url, &args)).await;
+            assert!(alone.is_err(), "it goes on waiting");
+            assert_eq!(hub.domain().last_committed_height, 0);
+            let names: Vec<String> = std::fs::read_dir(&work)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            assert!(names.iter().any(|name| name.starts_with("ready-1-")));
+            assert!(!names.iter().any(|name| name.starts_with("share-")));
+            assert!(
+                !set.key_files[0].with_extension("keys.spent").exists(),
+                "no leaf is spent"
+            );
+            // The records of another set and a missing work directory end the
+            // run before the loop starts.
+            let other = quorum(ConsensusKind::Bft);
+            let record = other.record();
+            let args = [
+                "--follow",
+                "3",
+                "--quorum-keys",
+                text(&other.key_files[0]),
+                "--quorum-record",
+                text(&record),
+                "--work-dir",
+                text(&work),
+            ];
+            let error = follow(&url, &args).await.unwrap_err();
+            assert!(error.contains("does not hold the set"), "{error}");
+            let error = follow(&url, &args[..4]).await.unwrap_err();
+            assert!(error.contains("--work-dir"), "{error}");
+            server.stop().unwrap();
+        }
     }
 }

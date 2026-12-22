@@ -117,17 +117,58 @@ against these keys, so a genesis (`--echo-domain-record`) and a registration
 never a list of addresses. A PoA set has 3 to 16 authorities, a BFT set 4 to
 48 validators: the proof of a larger set does not fit a transaction.
 
-The producer signs with the key file:
-`budlum-domain-producer --bft-spec <job> --quorum-keys ./secrets/echo-bft.keys`
-(`--poa-spec` for a PoA domain). `bud domain record --id <id> --out <file>`
-writes the `domain` field of the job. The signers do not have to share a
-machine: each one checks the job, signs it with its own key file and
-`--write-share <file>`, and any one of them builds the payload with one
-`--share <file>` per signer. A share holds signatures only.
+### Running an echo domain
 
-A BFT signer's hash-signature key signs one block per leaf. The producer
-writes each leaf it spends to `<key file>.spent` before it signs and refuses a
-second block at a height. Keep that file with the key file, never restore an
+```
+budlum-domain-producer --follow 1 --signing-chain-id 45261 \
+  --key-file <wallet>
+
+budlum-domain-producer --follow 3 --signing-chain-id 45261 \
+  --quorum-record ./echo-bft.json --work-dir ./echo-bft \
+  --quorum-keys ./secrets/echo-bft.keys --key-file <wallet>
+```
+
+`--follow <domain>` echoes checkpoint after checkpoint until it is stopped. It
+reads the hub through `--rpc-url`; that has to be a hub node you run yourself,
+because the producer checks the certificate's signatures but takes the lane
+sets from the node. `--witness-rpc <url>` names further nodes that have to give
+the same certificate before it is echoed. The wallet pays one fee per block.
+
+- The PoW producer (domain 1) mines three blocks per checkpoint
+  (`--work-blocks`). A block goes to the hub when enough of the domain's next
+  blocks stand on it: six for a block with an echo. The grade therefore rises
+  two checkpoints after the checkpoint is final. When another miner's block
+  comes first, the producer mines on from that one.
+- The signers of a PoA or BFT domain share a work directory (a shared mount or
+  a synchronized folder; it holds public data). One process carries the
+  blocks: it has the wallet key (`--key-file`) and proposes. Every process
+  with `--quorum-keys` checks the proposal against its own hub node, says that
+  it is ready, and signs once two thirds of the set are ready. One process may
+  do both. Run one carrier per domain; when it is gone, start another one with
+  the same work directory.
+- `--every <n>` echoes every n-th checkpoint only. On the testnet, with a
+  checkpoint every 15 seconds, a BFT signer's key lasts about eleven days at
+  one block per checkpoint. The producer says when a key comes near its end:
+  change the signer set before it does (below).
+
+A signer signs one block per height and writes that to `<key file>.spent`
+before it signs. For a BFT signer it is the leaf of a one-time key; for a PoA
+authority two blocks at one height would freeze the domain. Should a signed
+block become one the hub refuses (the carrier stayed away for minutes between
+the signatures and the submission), change the signer set: new keys sign that
+height again.
+
+### Signing a single block
+
+`--bft-spec <job>` and `--poa-spec <job>` sign one block from a JSON job;
+`bud domain record --id <id> --out <file>` writes the `domain` field of the
+job. Signers on separate machines each sign it with `--write-share <file>`,
+and any one of them builds the payload with one `--share <file>` per signer. A
+share holds signatures only.
+
+### The key files
+
+Keep `<key file>.spent` with the key file, never restore an
 older copy of it, and never run two copies of the keys. The
 `<key file>.*.leaves` files hold public leaf rows that save deriving a tree of
 65,536 keys for each block; the producer rebuilds a missing one. A key signs
