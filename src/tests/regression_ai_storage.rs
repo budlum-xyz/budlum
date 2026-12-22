@@ -151,6 +151,7 @@ fn execution_proof_binds_commitments_and_weights() {
         gas_used: 1,
         weights_digest: Some([7u8; 32]),
         public_inputs: None,
+        model_weights: None,
     };
     let check = |p: &AiExecutionProof| {
         crate::ai::execution::verify_execution_proof_structural_with_model(
@@ -248,6 +249,7 @@ fn attach_after_cancel_is_refused() {
         gas_used: 1,
         weights_digest: None,
         public_inputs: None,
+        model_weights: None,
     };
     let err = state
         .ai_registry

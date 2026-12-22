@@ -2929,6 +2929,7 @@ mod registry_security_regression_tests {
             gas_used: 16,
             weights_digest: None,
             public_inputs: None,
+            model_weights: None,
         };
         let mut proof_b = proof_a.clone();
         proof_b.proof_bytes = vec![9, 9, 9, 9];

@@ -651,6 +651,52 @@ pub fn compress_with_domain(
     )
 }
 
+/// Hash any number of field elements to four: the 256-bit sponge.
+///
+/// Rate eight, capacity four. The capacity starts as `[tag, len, 0, 0]`, so
+/// two uses with different tags, or two inputs of different lengths, start
+/// from different states and the zero padding of the last block cannot be
+/// confused with data. Each block of eight elements is added into the rate
+/// lanes and the state is permuted; an empty input is one all-zero block. The
+/// output is the first four lanes.
+///
+/// Every binding in a security path (note commitments, nullifiers, tree
+/// nodes, image and batch commitments) goes through this function or through
+/// the fixed-arity [`hash`] and [`compress`], which are single blocks of it
+/// without the tag and length. None of them passes a 64-bit intermediate
+/// value: the chaining state is the full twelve lanes.
+///
+/// Inputs at or above the modulus are reduced. Use [`try_hash_many`] where an
+/// unreduced input must be refused instead.
+#[must_use]
+pub fn hash_many(tag: u64, inputs: &[u64]) -> [u64; OUTPUT] {
+    let mut state = [0u64; WIDTH];
+    state[RATE] = add(tag, 0);
+    state[RATE + 1] = add(inputs.len() as u64, 0);
+    let mut blocks = inputs.chunks(RATE);
+    let mut block = blocks.next().unwrap_or(&[]);
+    loop {
+        for (lane, value) in state.iter_mut().zip(block.iter()) {
+            *lane = add(*lane, *value);
+        }
+        state = permute(state);
+        match blocks.next() {
+            Some(next) => block = next,
+            None => break,
+        }
+    }
+    [state[0], state[1], state[2], state[3]]
+}
+
+/// [`hash_many`], refusing a tag or an input at or above `GOLDILOCKS_P`.
+#[must_use]
+pub fn try_hash_many(tag: u64, inputs: &[u64]) -> Option<[u64; OUTPUT]> {
+    if tag >= GOLDILOCKS_P || inputs.iter().any(|&v| v >= GOLDILOCKS_P) {
+        return None;
+    }
+    Some(hash_many(tag, inputs))
+}
+
 /// Pack four canonical field elements into a 32-byte note hash, refusing any
 /// element at or above `GOLDILOCKS_P`.
 ///
@@ -764,6 +810,61 @@ mod tests {
         let max_valid = [1, 2, GOLDILOCKS_P - 1, 4];
         assert!(try_hash_from_elements(max_valid).is_some());
         assert_eq!(try_hash([GOLDILOCKS_P, 0, 0, 0, 0, 0, 0, 0]), None);
+    }
+
+    #[test]
+    fn the_sponge_separates_tags_lengths_and_padding() {
+        let data = [1u64, 2, 3, 4, 5, 6, 7, 8, 9];
+        let base = hash_many(7, &data);
+        assert_eq!(base, hash_many(7, &data));
+        assert_ne!(base, hash_many(8, &data), "the tag is part of the state");
+        // a trailing zero is data, not padding
+        assert_ne!(hash_many(7, &[1, 2, 3]), hash_many(7, &[1, 2, 3, 0]));
+        assert_ne!(hash_many(7, &[]), hash_many(7, &[0]));
+        // a full block and a full block followed by an empty tail differ
+        assert_ne!(
+            hash_many(7, &data[..8]),
+            hash_many(7, &[1, 2, 3, 4, 5, 6, 7, 8, 0])
+        );
+        // every position matters, across the block boundary too
+        for index in 0..data.len() {
+            let mut changed = data;
+            changed[index] += 1;
+            assert_ne!(base, hash_many(7, &changed), "element {index} is not bound");
+        }
+    }
+
+    #[test]
+    fn the_sponge_is_the_permutation_chained_over_blocks() {
+        // one block: capacity [tag, len], rate = the input
+        let mut state = [0u64; WIDTH];
+        state[..3].copy_from_slice(&[10, 20, 30]);
+        state[RATE] = 5;
+        state[RATE + 1] = 3;
+        let one = permute(state);
+        assert_eq!(
+            hash_many(5, &[10, 20, 30]),
+            [one[0], one[1], one[2], one[3]]
+        );
+
+        // two blocks: the second is added into the permuted state
+        let data: [u64; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        let mut state = [0u64; WIDTH];
+        state[..RATE].copy_from_slice(&data[..8]);
+        state[RATE] = 5;
+        state[RATE + 1] = 10;
+        let mut state = permute(state);
+        state[0] = add(state[0], 9);
+        state[1] = add(state[1], 10);
+        let two = permute(state);
+        assert_eq!(hash_many(5, &data), [two[0], two[1], two[2], two[3]]);
+    }
+
+    #[test]
+    fn the_checked_sponge_refuses_unreduced_values() {
+        assert!(try_hash_many(1, &[GOLDILOCKS_P]).is_none());
+        assert!(try_hash_many(GOLDILOCKS_P, &[1]).is_none());
+        assert_eq!(try_hash_many(1, &[2, 3]), Some(hash_many(1, &[2, 3])));
     }
 
     #[test]

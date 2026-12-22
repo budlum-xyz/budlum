@@ -833,12 +833,19 @@ impl From<&Transaction> for pb::ProtoTransaction {
                                 sender: pi.sender,
                                 nonce: pi.nonce,
                                 block_height: pi.block_height,
+                                memory_words: pi.memory_words,
                                 gas_limit: pi.gas_limit,
                                 gas_used: pi.gas_used,
                                 exit_code: pi.exit_code,
                                 trace_len: pi.trace_len,
                                 event_digest: pi.event_digest.to_vec(),
                                 state_writes_digest: pi.state_writes_digest.to_vec(),
+                            }
+                        }),
+                        model_weights: proof.model_weights.as_ref().map(|w| {
+                            pb::ProtoAiExecutionWeights {
+                                weights: w.weights.clone(),
+                                biases: w.biases.clone(),
                             }
                         }),
                     },
@@ -2198,6 +2205,7 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                                 sender: pi.sender,
                                 nonce: pi.nonce,
                                 block_height: pi.block_height,
+                                memory_words: pi.memory_words,
                                 gas_limit: pi.gas_limit,
                                 gas_used: pi.gas_used,
                                 exit_code: pi.exit_code,
@@ -2209,6 +2217,12 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                                 )?,
                             }),
                         },
+                        model_weights: payload.model_weights.map(|w| {
+                            crate::ai::types::AiExecutionWeights {
+                                weights: w.weights,
+                                biases: w.biases,
+                            }
+                        }),
                     },
                 }
             }

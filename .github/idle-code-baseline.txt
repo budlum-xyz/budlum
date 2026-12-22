@@ -210,7 +210,6 @@ src/ai/execution/guest.rs	fn	estimate_full_gas
 src/ai/execution/guest.rs	fn	estimate_guest_instruction_count
 src/ai/execution/guest.rs	fn	estimate_structural_gas
 src/ai/execution/guest.rs	fn	for_spec
-src/ai/execution/guest.rs	fn	input_dim
 src/ai/execution/guest.rs	fn	program_hash_from_words
 src/ai/execution/guest.rs	fn	prove_mlp_inference
 src/ai/execution/guest.rs	fn	read_guest_output

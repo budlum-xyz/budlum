@@ -34,7 +34,7 @@ use std::collections::BTreeSet;
 use std::time::Instant;
 
 use bincode::Options;
-use bud_vm::{poseidon4_hash, Vm};
+use bud_vm::Vm;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
@@ -104,6 +104,32 @@ pub enum UlpDomainKind {
     SimplexBft = 12,
     /// Hash-based STARK / zkVM validity-rollup state-transition finality.
     ZkValidityRollup = 14,
+}
+
+/// How a domain's finality reached the hub, as a light client must read it.
+///
+/// `ULP-1` checks the range and the arithmetic of every snapshot field and
+/// hashes it; it does not verify any family's consensus. A snapshot is
+/// therefore as good as the hub's own verification of that domain, and says
+/// so. `ZkVerified` is reserved for a family whose finality check is a
+/// registered circuit inside the proof (directive T11); no family has one,
+/// and [`UlpDomainSnapshot::validate`] and the circuit refuse it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum UlpVerificationMode {
+    /// The hub verified the domain's finality natively; the proof carries the
+    /// result, not a proof of it.
+    #[default]
+    HubVerified = 1,
+    /// The domain's finality is proven inside the universal proof.
+    ZkVerified = 2,
+}
+
+impl UlpVerificationMode {
+    /// Canonical code absorbed into the leaf digest.
+    #[must_use]
+    pub const fn code(self) -> u64 {
+        self as u64
+    }
 }
 
 impl UlpDomainKind {
@@ -209,6 +235,9 @@ pub struct UlpDomainSnapshot {
     pub pq_attested: bool,
     /// Rolling window outflow utilization in basis points (`0..=2_500`).
     pub outflow_bps: u16,
+    /// Whether the proof verifies this domain's finality or carries the
+    /// hub's verification of it.
+    pub verification_mode: UlpVerificationMode,
 }
 
 impl UlpDomainSnapshot {
@@ -217,7 +246,7 @@ impl UlpDomainSnapshot {
     /// for limb inside [`compile_ulp_program`].
     #[must_use]
     pub fn leaf_hash(&self) -> Hash32 {
-        let mut limbs = Vec::with_capacity(12 + 3 * DIGEST_LIMBS);
+        let mut limbs = Vec::with_capacity(13 + 3 * DIGEST_LIMBS);
         limbs.push(u64::from(self.domain_id));
         limbs.push(u64::from(self.kind.code()));
         limbs.extend_from_slice(&split_u64_limbs(self.external_chain_id));
@@ -226,6 +255,7 @@ impl UlpDomainSnapshot {
         limbs.extend_from_slice(&split_u64_limbs(self.security_weight));
         limbs.push(u64::from(self.outflow_bps));
         limbs.push(u64::from(self.pq_attested));
+        limbs.push(self.verification_mode.code());
         limbs.extend_from_slice(&digest_limbs(&self.state_root));
         limbs.extend_from_slice(&digest_limbs(&self.event_root));
         limbs.extend_from_slice(&digest_limbs(&self.anchor_hash));
@@ -241,6 +271,12 @@ impl UlpDomainSnapshot {
     pub fn validate(&self) -> Result<(), UlpError> {
         if self.domain_id == 0 {
             return Err(UlpError::InvalidDomain("domain_id cannot be zero"));
+        }
+        if self.verification_mode != UlpVerificationMode::HubVerified {
+            return Err(UlpError::InvalidDomain(
+                "no consensus family has a registered in-circuit finality circuit; \
+                 every domain is HubVerified",
+            ));
         }
         if self.finalized_height <= self.prev_height {
             return Err(UlpError::InvalidDomain(
@@ -454,17 +490,16 @@ pub fn prove_ulp_domain_inclusion(
     Some(UlpDomainInclusionProof { steps })
 }
 
+/// Derives the domain-separating Goldilocks constant of a canonical `BDLM_*`
+/// byte tag.
 #[must_use]
-fn tag_seeds(tag: &[u8]) -> (u64, u64, u64) {
+fn tag_seed(tag: &[u8]) -> u64 {
     let digest = h(&[tag]);
-    let word = |start: usize| -> u64 {
-        let mut bytes = [0u8; 8];
-        if let Some(slice) = digest.get(start..start + 8) {
-            bytes.copy_from_slice(slice);
-        }
-        u64::from_le_bytes(bytes) % GOLDILOCKS_MODULUS
-    };
-    (word(0), word(8), word(16))
+    let mut bytes = [0u8; 8];
+    if let Some(slice) = digest.get(0..8) {
+        bytes.copy_from_slice(slice);
+    }
+    u64::from_le_bytes(bytes) % GOLDILOCKS_MODULUS
 }
 
 #[must_use]
@@ -482,25 +517,15 @@ fn digest_limbs(digest: &Hash32) -> [u64; DIGEST_LIMBS] {
     out
 }
 
+/// The 256-bit digest of `limbs` under `tag`: the machine's wide hash
+/// ([`bud_vm::hash4`]), its four lanes written as little-endian bytes. It is
+/// what the guest computes with [`Asm::hash_begin`], one absorb per pair of
+/// limbs and [`Asm::hash_squeeze_limbs`], so every link of it carries four
+/// field elements. The construction this replaced ran two independent 64-bit
+/// chains.
 #[must_use]
 fn poseidon_sponge_256(tag: &[u8], limbs: &[u64]) -> Hash32 {
-    let (seed_a, seed_b, squeeze_base) = tag_seeds(tag);
-    let mut acc_a = seed_a;
-    for &limb in limbs {
-        acc_a = poseidon4_hash(acc_a, limb);
-    }
-    let mut acc_b = seed_b;
-    for &limb in limbs.iter().rev() {
-        acc_b = poseidon4_hash(acc_b, limb);
-    }
-    let mut out = [0u8; 32];
-    for (i, chunk) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let domain_i = squeeze_base.wrapping_add(i as u64) % GOLDILOCKS_MODULUS;
-        let mixed = poseidon4_hash(poseidon4_hash(acc_a, domain_i), acc_b);
-        let limb32 = (mixed & U32_MASK) as u32;
-        chunk.copy_from_slice(&limb32.to_le_bytes());
-    }
-    out
+    bud_vm::chain_lanes_to_bytes(bud_vm::hash4(tag_seed(tag), limbs))
 }
 
 /// Computes the canonical in-circuit `ULP-1` `input_hash` binding the
@@ -577,28 +602,24 @@ fn emit_load_source(a: &mut Asm, dst: Reg, src: LimbSource) {
     }
 }
 
+/// Hash `sources` under `tag` with the wide hash and publish the digest to
+/// storage slots `start_slot..start_slot + 8`.
 fn emit_dual_poseidon_swrite(a: &mut Asm, tag: &[u8], sources: &[LimbSource], start_slot: u32) {
     let [_, r1, r2, _, _, _, _, _, _, _, r10, r11, r12, ..] = R;
-    let (seed_a, seed_b, squeeze_base) = tag_seeds(tag);
-    a.li(r10, seed_a);
-    for &src in sources {
-        emit_load_source(a, r1, src);
-        a.poseidon(r10, r10, r1);
+    a.hash_begin(tag_seed(tag), sources.len() as u64, r1, r2);
+    for pair in sources.chunks(2) {
+        if let Some(first) = pair.first() {
+            emit_load_source(a, r1, *first);
+        }
+        match pair.get(1) {
+            Some(second) => emit_load_source(a, r2, *second),
+            None => a.li(r2, 0),
+        }
+        a.hash_absorb(r1, r2);
     }
-    a.li(r11, seed_b);
-    for &src in sources.iter().rev() {
-        emit_load_source(a, r1, src);
-        a.poseidon(r11, r11, r1);
-    }
-    a.li(r12, U32_MASK);
-    for i in 0..DIGEST_LIMBS_U32 {
-        let domain_i = squeeze_base.wrapping_add(u64::from(i)) % GOLDILOCKS_MODULUS;
-        a.li(r1, domain_i);
-        a.poseidon(r2, r10, r1);
-        a.poseidon(r2, r2, r11);
-        a.and(r2, r2, r12);
-        a.swrite(start_slot + i, r2);
-    }
+    a.hash_squeeze_limbs(r10, r2, r12, r11, |a, i, limb| {
+        a.swrite(start_slot + i, limb);
+    });
 }
 
 fn emit_nonzero_digest_sub(a: &mut Asm, ptr_reg: Reg) {
@@ -614,61 +635,43 @@ fn emit_nonzero_digest_sub(a: &mut Asm, ptr_reg: Reg) {
     a.ret();
 }
 
+/// Subroutine: the leaf digest of the `leaf_cells` limbs at `src_ptr`, stored
+/// at `dst_ptr`.
 fn emit_leaf_poseidon_sub(a: &mut Asm, src_ptr: Reg, dst_ptr: Reg, leaf_cells: u64) {
     let [_, r1, r2, _, _, _, _, _, _, _, r10, r11, r12, ..] = R;
-    let (seed_a, seed_b, squeeze_base) = tag_seeds(TAG_ULP_LEAF);
-    a.li(r10, seed_a);
-    for idx in 0..leaf_cells {
+    a.hash_begin(tag_seed(TAG_ULP_LEAF), leaf_cells, r1, r2);
+    let mut idx = 0;
+    while idx < leaf_cells {
         a.load(r1, src_ptr, idx);
-        a.poseidon(r10, r10, r1);
+        if idx + 1 < leaf_cells {
+            a.load(r2, src_ptr, idx + 1);
+        } else {
+            a.li(r2, 0);
+        }
+        a.hash_absorb(r1, r2);
+        idx += 2;
     }
-    a.li(r11, seed_b);
-    for idx in (0..leaf_cells).rev() {
-        a.load(r1, src_ptr, idx);
-        a.poseidon(r11, r11, r1);
-    }
-    a.li(r12, U32_MASK);
-    for i in 0..DIGEST_LIMBS_U32 {
-        let domain_i = squeeze_base.wrapping_add(u64::from(i)) % GOLDILOCKS_MODULUS;
-        a.li(r1, domain_i);
-        a.poseidon(r2, r10, r1);
-        a.poseidon(r2, r2, r11);
-        a.and(r2, r2, r12);
-        a.store(dst_ptr, u64::from(i), r2);
-    }
+    a.hash_squeeze_limbs(r10, r2, r12, r11, |a, i, limb| {
+        a.store(dst_ptr, u64::from(i), limb);
+    });
     a.ret();
 }
 
+/// Subroutine: the node digest of the two child digests at `left_ptr` and
+/// `right_ptr`, stored at `dst_ptr`.
 fn emit_node_poseidon_sub(a: &mut Asm, left_ptr: Reg, right_ptr: Reg, dst_ptr: Reg) {
     let [_, r1, r2, _, _, _, _, _, _, _, r10, r11, r12, ..] = R;
-    let (seed_a, seed_b, squeeze_base) = tag_seeds(TAG_ULP_NODE);
-    a.li(r10, seed_a);
-    for idx in 0..DIGEST_LIMBS as u64 {
-        a.load(r1, left_ptr, idx);
-        a.poseidon(r10, r10, r1);
+    a.hash_begin(tag_seed(TAG_ULP_NODE), 2 * DIGEST_LIMBS as u64, r1, r2);
+    for ptr in [left_ptr, right_ptr] {
+        for idx in (0..DIGEST_LIMBS as u64).step_by(2) {
+            a.load(r1, ptr, idx);
+            a.load(r2, ptr, idx + 1);
+            a.hash_absorb(r1, r2);
+        }
     }
-    for idx in 0..DIGEST_LIMBS as u64 {
-        a.load(r1, right_ptr, idx);
-        a.poseidon(r10, r10, r1);
-    }
-    a.li(r11, seed_b);
-    for idx in (0..DIGEST_LIMBS as u64).rev() {
-        a.load(r1, right_ptr, idx);
-        a.poseidon(r11, r11, r1);
-    }
-    for idx in (0..DIGEST_LIMBS as u64).rev() {
-        a.load(r1, left_ptr, idx);
-        a.poseidon(r11, r11, r1);
-    }
-    a.li(r12, U32_MASK);
-    for i in 0..DIGEST_LIMBS_U32 {
-        let domain_i = squeeze_base.wrapping_add(u64::from(i)) % GOLDILOCKS_MODULUS;
-        a.li(r1, domain_i);
-        a.poseidon(r2, r10, r1);
-        a.poseidon(r2, r2, r11);
-        a.and(r2, r2, r12);
-        a.store(dst_ptr, u64::from(i), r2);
-    }
+    a.hash_squeeze_limbs(r10, r2, r12, r11, |a, i, limb| {
+        a.store(dst_ptr, u64::from(i), limb);
+    });
     a.ret();
 }
 
@@ -688,6 +691,7 @@ struct DomainCells {
     security_weight: u64,
     outflow_bps: u64,
     pq_flag: u64,
+    verification_mode: u64,
     state_root: u64,
     event_root: u64,
     anchor_hash: u64,
@@ -740,7 +744,7 @@ pub fn compile_ulp_program(
         .map_err(|_| UlpError::InvalidDomainSet("domain_count overflow"))?;
     let [_, r1, r2, r3, r4, r5, r6, r7, r8, r9, _, _, r12, r13, r14, r15, r16, _, _, _, r20, r21, r22, r23, ..] =
         R;
-    let domain_leaf_cells = 12u64 + 3 * (DIGEST_LIMBS as u64);
+    let domain_leaf_cells = 13u64 + 3 * (DIGEST_LIMBS as u64);
 
     let mut a = Asm::new();
     let nonzero_sub = a.label();
@@ -764,6 +768,7 @@ pub fn compile_ulp_program(
             security_weight: a.alloc(2),
             outflow_bps: a.alloc(1),
             pq_flag: a.alloc(1),
+            verification_mode: a.alloc(1),
             state_root: a.alloc(DIGEST_LIMBS as u64),
             event_root: a.alloc(DIGEST_LIMBS as u64),
             anchor_hash: a.alloc(DIGEST_LIMBS as u64),
@@ -882,6 +887,12 @@ pub fn compile_ulp_program(
         a.lt(r5, r1, r2);
         a.assert(r5);
         a.and(r8, r8, r1);
+
+        // The proof verifies no family's consensus: every domain is HubVerified.
+        a.load_abs(r1, dc.verification_mode);
+        a.li(r2, UlpVerificationMode::HubVerified.code());
+        a.eq(r5, r1, r2);
+        a.assert(r5);
     }
 
     // Bind aggregate all_pq_flag, exact max_outflow_bps, and exact total_security_weight.
@@ -1225,6 +1236,7 @@ pub fn prove_universal_light_proof(
         write_u64_cells(&mut vm, dc.security_weight, snap.security_weight);
         write_cell(&mut vm, dc.outflow_bps, u64::from(snap.outflow_bps));
         write_cell(&mut vm, dc.pq_flag, u64::from(snap.pq_attested));
+        write_cell(&mut vm, dc.verification_mode, snap.verification_mode.code());
         write_digest_cells(&mut vm, dc.state_root, &snap.state_root);
         write_digest_cells(&mut vm, dc.event_root, &snap.event_root);
         write_digest_cells(&mut vm, dc.anchor_hash, &snap.anchor_hash);
@@ -1689,6 +1701,42 @@ pub fn open_universal_light_proof(
 mod modern_domain_kind_tests {
     use super::*;
 
+    fn hub_snapshot() -> UlpDomainSnapshot {
+        UlpDomainSnapshot {
+            domain_id: 9,
+            external_chain_id: 900,
+            kind: UlpDomainKind::TendermintBft,
+            prev_height: 10,
+            finalized_height: 11,
+            state_root: [0x31; 32],
+            event_root: [0x32; 32],
+            anchor_hash: [0x33; 32],
+            security_weight: 5,
+            pq_attested: false,
+            outflow_bps: 100,
+            verification_mode: UlpVerificationMode::HubVerified,
+        }
+    }
+
+    /// Directive T11: the snapshot says how the domain's finality reached the
+    /// hub, the leaf digest commits to it, and a snapshot that claims a proven
+    /// finality check is refused while no family has one.
+    #[test]
+    fn verification_mode_is_committed_and_zk_verified_is_refused() {
+        let hub = hub_snapshot();
+        assert!(hub.validate().is_ok());
+        let zk = UlpDomainSnapshot {
+            verification_mode: UlpVerificationMode::ZkVerified,
+            ..hub.clone()
+        };
+        assert!(zk.validate().is_err());
+        assert_ne!(hub.leaf_hash(), zk.leaf_hash());
+        assert_eq!(
+            UlpVerificationMode::default(),
+            UlpVerificationMode::HubVerified
+        );
+    }
+
     #[test]
     fn ulp_expected_settlement_epoch_matches_consensus_derivation() {
         // Devnet (45262) epoch length is 10: checkpoint height 25 -> epoch 2.
@@ -1734,6 +1782,7 @@ mod modern_domain_kind_tests {
                     security_weight: weight,
                     pq_attested: true,
                     outflow_bps: 400,
+                    verification_mode: UlpVerificationMode::HubVerified,
                 }
             })
             .collect();
@@ -1846,6 +1895,7 @@ mod modern_domain_kind_tests {
                     security_weight: weight,
                     pq_attested: true,
                     outflow_bps: 400 + u16::try_from(i * 50).expect("fits u16"),
+                    verification_mode: UlpVerificationMode::HubVerified,
                 }
             })
             .collect();
@@ -2001,6 +2051,7 @@ mod modern_domain_kind_tests {
             security_weight: 1_000,
             pq_attested: true,
             outflow_bps: 500,
+            verification_mode: UlpVerificationMode::HubVerified,
         };
         let single_root = ulp_domains_root(std::slice::from_ref(&single));
         let make_vm = || {
@@ -2020,6 +2071,11 @@ mod modern_domain_kind_tests {
             write_u64_cells(&mut vm, dc.security_weight, single.security_weight);
             write_cell(&mut vm, dc.outflow_bps, u64::from(single.outflow_bps));
             write_cell(&mut vm, dc.pq_flag, u64::from(single.pq_attested));
+            write_cell(
+                &mut vm,
+                dc.verification_mode,
+                single.verification_mode.code(),
+            );
             write_digest_cells(&mut vm, dc.state_root, &single.state_root);
             write_digest_cells(&mut vm, dc.event_root, &single.event_root);
             write_digest_cells(&mut vm, dc.anchor_hash, &single.anchor_hash);
@@ -2168,6 +2224,7 @@ mod input_hash_binding_tests {
                     security_weight: weight,
                     pq_attested: true,
                     outflow_bps: 400,
+                    verification_mode: UlpVerificationMode::HubVerified,
                 }
             })
             .collect();

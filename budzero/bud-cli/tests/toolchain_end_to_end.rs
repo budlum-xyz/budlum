@@ -69,10 +69,8 @@ fn public_inputs_with_writes(
     // trace rather than assumed to be zero. Programs that seed neither fold to
     // zero and land on the same all-zero root.
     let initial_state_root = bud_proof::initial_state_root_of(
-        bud_proof::memory_image_commitment_of_reads(&bud_proof::initial_memory_reads(&vm.trace)),
-        bud_proof::register_image_commitment_of_reads(&bud_proof::initial_register_reads(
-            &vm.trace,
-        )),
+        &bud_proof::initial_memory_reads(&vm.trace),
+        &bud_proof::initial_register_reads(&vm.trace),
     );
     ExecutionPublicInputs {
         chain_id: 1,
@@ -84,6 +82,8 @@ fn public_inputs_with_writes(
         sender: vm.context.sender,
         nonce: vm.context.nonce,
         block_height: vm.context.block_height,
+        sender_words: vm.syscall_sender_words(),
+        memory_words: vm.memory_words(),
         gas_limit: vm.gas_limit,
         gas_used: vm.gas_used,
         exit_code: 0,

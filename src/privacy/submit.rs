@@ -265,23 +265,23 @@ impl PrivateTransferSubmit {
         words_to_absorb.push(self.aggregate_nullifier_binding_fe());
 
         let mut prog = Vec::with_capacity(8 + words_to_absorb.len() * 10);
-        // r11 = 1, r10 = 2^32, r1 = rolling Poseidon accumulator (starts at 0).
+        // r11 = 1, r10 = 2^32. Every public word is logged as one event, so
+        // the proof's event digest is the 256-bit event chain over the whole
+        // transcript. A rolling 64-bit register used to stand in between.
         prog.push(enc(Opcode::Load, 11, 0, 0, 1));
         prog.push(enc(Opcode::Load, 10, 0, 0, i32::MAX));
         prog.push(enc(Opcode::Add, 10, 10, 11, 0));
         prog.push(enc(Opcode::Add, 10, 10, 10, 0));
-        prog.push(enc(Opcode::Load, 1, 0, 0, 0));
 
-        let mut rolling = 0u64;
+        let mut chain = [0u64; 4];
         for limb in words_to_absorb {
             emit_load_u64_const(&mut prog, 2, limb);
-            prog.push(enc(Opcode::Poseidon, 1, 1, 2, 0));
-            rolling = bud_vm::poseidon4_hash(rolling, limb);
+            prog.push(enc(Opcode::Log, 0, 2, 0, 0));
+            chain = bud_vm::event_chain_step(chain, limb, 0, 1);
         }
-        prog.push(enc(Opcode::Log, 0, 1, 0, 0));
         prog.push(enc(Opcode::Halt, 0, 0, 0, 0));
 
-        let event_digest = bud_proof::event_digest_from_events(&[rolling]);
+        let event_digest = bud_vm::chain_lanes_to_bytes(chain);
         (prog, event_digest)
     }
 
@@ -394,7 +394,7 @@ impl PrivateTransferSubmit {
         if !receipt.success {
             return Err(format!("hiding transfer VM failed: {:?}", receipt.error));
         }
-        let event_digest = bud_proof::event_digest_from_events(&receipt.events);
+        let event_digest = receipt.event_digest;
         if event_digest != expected_event_digest {
             return Err("hiding transfer VM event digest mismatch".into());
         }
@@ -403,17 +403,15 @@ impl PrivateTransferSubmit {
             chain_id,
             program_hash,
             initial_state_root: bud_proof::initial_state_root_of(
-                bud_proof::memory_image_commitment_of_reads(&bud_proof::initial_memory_reads(
-                    &vm.trace,
-                )),
-                bud_proof::register_image_commitment_of_reads(&bud_proof::initial_register_reads(
-                    &vm.trace,
-                )),
+                &bud_proof::initial_memory_reads(&vm.trace),
+                &bud_proof::initial_register_reads(&vm.trace),
             ),
             final_state_root: receipt.state_writes_digest,
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -808,11 +806,13 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
             trace_len: vm.trace.len() as u64,
-            event_digest: bud_proof::event_digest_from_events(&receipt.events),
+            event_digest: receipt.event_digest,
             state_writes_digest: [0u8; 32],
         };
         let halt_pkg = bud_proof::hiding::prove_hiding(&vm.trace, &halt_pi, &halt_prog, &salt)

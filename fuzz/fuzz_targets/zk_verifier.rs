@@ -13,8 +13,8 @@ use libfuzzer_sys::fuzz_target;
 
 // The exact strings `Plonky3Adapter::verify` requires.
 const BACKEND: &str = "Plonky3-Keccak-Goldilocks";
-const P3_VERSION: &str = "0.5.2";
-const FRI_ID: &str = "test_fri_params";
+const P3_VERSION: &str = "0.8.0";
+const FRI_ID: &str = "fri-blowup8-q76-pow16";
 
 fn take(data: &[u8], i: &mut usize) -> u8 {
     let b = data.get(*i).copied().unwrap_or(0);
@@ -127,6 +127,8 @@ fuzz_target!(|data: &[u8]| {
         sender: take_u64(data, &mut i),
         nonce: take_u64(data, &mut i),
         block_height: take_u64(data, &mut i),
+        sender_words: [0; 4],
+        memory_words: take_u64(data, &mut i),
         gas_limit: take_u64(data, &mut i),
         gas_used: take_u64(data, &mut i),
         exit_code: take_u64(data, &mut i),

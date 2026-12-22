@@ -428,6 +428,10 @@ pub fn prove_mlp_inference_with_context(
         gas_used: pi.gas_used,
         weights_digest: Some(weights_digest(spec)),
         public_inputs: Some(crate::ai::types::AiExecutionPublicInputs::from_execution_inputs(&pi)),
+        model_weights: Some(crate::ai::types::AiExecutionWeights {
+            weights: spec.weights.clone(),
+            biases: spec.biases.clone(),
+        }),
     };
     Ok((proof, host_output))
 }
@@ -492,6 +496,10 @@ pub fn prove_mlp_inference(
         // *commitment*, not the input) cannot rebuild `initial_state_root` or
         // the gas counters, and so cannot check the proof at all.
         public_inputs: Some(crate::ai::types::AiExecutionPublicInputs::from_execution_inputs(&pi)),
+        model_weights: Some(crate::ai::types::AiExecutionWeights {
+            weights: spec.weights.clone(),
+            biases: spec.biases.clone(),
+        }),
     };
     Ok((proof, host_output))
 }
@@ -566,19 +574,19 @@ mod tests {
         let cases: &[(&[u16], &str)] = &[
             (
                 &[2, 3, 2],
-                "4c4e86b4d34230df02acb991eb3111e459fb8bf06dd2b65b78c143b7f8b7e8c7",
+                "f007608b0b149cb2706caeecd263558684495e359dbc70028f5b20a815bd8dd8",
             ),
             (
                 &[3, 4, 2],
-                "0d3fac206034bd666834220cb4a6b29e9aeda4c9124a02914cce74ad8d29f541",
+                "58795991c6fe2ffc9abdec868327429c745cae5e7584f2e3b5995d94f485f9c3",
             ),
             (
                 &[1, 1],
-                "2216a1ff61cda10e45cf6a98b124895913dd04d37eb67eeb5e475774e8e04799",
+                "b75ee1e126d30c6a93a82bc887124031ced3eff42187cbf0cf34008155434ae1",
             ),
             (
                 &[4, 4, 4, 4, 2],
-                "de98ca525e706cb13eaa267cc815d608d5366de43b462085e4615c74d6a555ad",
+                "40ffb82dac603f6358af1bcb882615478a5aaf1f30d8cba01effcf5fe380e218",
             ),
         ];
         for (dims, pin) in cases {
@@ -1042,7 +1050,6 @@ const R_W: u8 = 5; // weight
 const R_X: u8 = 6; // activation
 const R_T: u8 = 7; // product / temporary
 const R_SEL: u8 = 8; // ReLU selector bit
-const R_HASH: u8 = 9; // rolling Poseidon commitment over outputs
 
 /// Emit the instruction sequence that materialises `FIELD_HALF` in `R_HALF`.
 ///
@@ -1070,9 +1077,8 @@ fn emit_load_half(prog: &mut Vec<u64>) {
 /// Returns an error if `spec` validation fails.
 pub fn estimate_guest_instruction_count(spec: &FixedPointMlpSpec) -> Result<usize, String> {
     spec.validate()?;
-    // Prologue: Load 0, Sub->zero, Load 1, 7 rows for FIELD_HALF, 1 row to
-    // zero the rolling commitment.
-    let mut ops = 3usize + 7 + 1;
+    // Prologue: Load 0, Sub->zero, Load 1, 7 rows for FIELD_HALF.
+    let mut ops = 3usize + 7;
     let n_layers = spec.dims.len() - 1;
     for (layer_idx, w) in spec.dims.windows(2).enumerate() {
         let in_d = w[0] as usize;
@@ -1090,8 +1096,8 @@ pub fn estimate_guest_instruction_count(spec: &FixedPointMlpSpec) -> Result<usiz
             // Store into the next layer's scratch.
             ops = ops.checked_add(1).ok_or("ops overflow")?;
             if !is_hidden {
-                // Final layer also stores into the output region and folds the
-                // value into the rolling commitment.
+                // Final layer also stores into the output region and logs the
+                // value.
                 ops = ops.checked_add(2).ok_or("ops overflow")?;
             }
         }
@@ -1102,8 +1108,8 @@ pub fn estimate_guest_instruction_count(spec: &FixedPointMlpSpec) -> Result<usiz
                 .ok_or("ops overflow")?;
         }
     }
-    // Log + Halt.
-    ops = ops.checked_add(2).ok_or("ops overflow")?;
+    // Halt.
+    ops = ops.checked_add(1).ok_or("ops overflow")?;
     if ops > MAX_GUEST_OPS {
         return Err(format!(
             "guest program too large: {ops} ops > MAX_GUEST_OPS {MAX_GUEST_OPS}"
@@ -1133,8 +1139,6 @@ pub fn build_matmul_guest_program(spec: &FixedPointMlpSpec) -> Result<Vec<u64>, 
     prog.push(inst(Opcode::Sub, R_ZERO, R_ZERO, R_ZERO, 0));
     prog.push(inst(Opcode::Load, R_ONE, 0, 0, 1));
     emit_load_half(&mut prog);
-    // The rolling commitment starts at zero.
-    prog.push(inst(Opcode::Add, R_HASH, R_ZERO, R_ZERO, 0));
 
     let mut w_off = 0usize;
     let mut b_off = 0usize;
@@ -1173,9 +1177,10 @@ pub fn build_matmul_guest_program(spec: &FixedPointMlpSpec) -> Result<Vec<u64>, 
             if !is_hidden {
                 let out_addr = layout.byte_addr(layout.output_base + o)?;
                 prog.push(inst(Opcode::Store, 0, R_ZERO, R_ACC, out_addr));
-                // Fold the output into the rolling Poseidon commitment so the
-                // logged value depends on every output, not on a pointer.
-                prog.push(inst(Opcode::Poseidon, R_HASH, R_HASH, R_ACC, 0));
+                // Log the output. The event digest of the proof is the
+                // 256-bit event chain over every output in order, so it
+                // depends on each of them at the width of the chain.
+                prog.push(inst(Opcode::Log, 0, R_ACC, 0, 0));
             }
         }
 
@@ -1193,7 +1198,6 @@ pub fn build_matmul_guest_program(spec: &FixedPointMlpSpec) -> Result<Vec<u64>, 
         b_off += out_d;
     }
 
-    prog.push(inst(Opcode::Log, 0, R_HASH, 0, 0));
     prog.push(inst(Opcode::Halt, 0, 0, 0, 0));
 
     let emitted = prog.len();

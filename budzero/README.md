@@ -2,7 +2,7 @@
 
 STARK-provable execution for **[Budlum](https://github.com/budlum-xyz/budlum)**, the consensus of consensuses.
 
-A compact deterministic ISA, a gas-metered VM that emits execution traces, and a [Plonky3](https://github.com/Plonky3/Plonky3) 0.5.x STARK prover/verifier. Domains produce state; BudZKVM proves the computation that produced it.
+A compact deterministic ISA, a gas-metered VM that emits execution traces, and a [Plonky3](https://github.com/Plonky3/Plonky3) 0.8.0 STARK prover/verifier (an exactly pinned fork in `bud-proof/src/bud_stark`). Domains produce state; BudZKVM proves the computation that produced it.
 
 [![CI](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml/badge.svg)](https://github.com/budlum-xyz/budlum/actions)
 [![License: PolyForm Shield 1.0.0](https://img.shields.io/badge/License-PolyForm_Shield_1.0.0-blue.svg)](../LICENSE.md)
@@ -72,9 +72,14 @@ This crate set is the [`budzero/`](./) tree **inside this monorepo** (there is n
 
 | Item | Status |
 | --- | --- |
-| Public inputs (Z-A) | Bound (incl. event_digest Log fix ) |
-| Soundness negative taxonomy (`tests/soundness_negatives.rs`) | Four-layer suite: (1) VM-step mutation -> real prove/verify refusal, (2) Direct AIR-witness & independent Register / Memory+Storage / Program LogUp + Div(0)/Inv(0)/padding mutations -> `prove_matrix_envelope` -> verifier refusal, (3) Public-input, program & `BudL` private `witness` binding, (4) Serialized proof corruption + `ZkVerificationPolicy::StrictZeroKnowledgePcs` guard |
-| Private `witness` input (`BudL` + `bud-vm`) | `witness { name: u64 }` / `witness::name` staged in `[WITNESS_BASE, HEAP_BASE)` (`2048..4096`), proved through `initial_memory_reads` & Memory LogUp (`budzero/bud-proof/src/hiding.rs` explicitly rejects `StrictZeroKnowledgePcs` on `TwoAdicFriPcs` `Pcs::ZK == false` to avoid unblinded LogUp lookup-terminal leakage) |
+| Public inputs (Z-A) | Every public input has a row in `PUBLIC_INPUT_BINDINGS` (`plonky3_air.rs`) naming its constraint; the `public-inputs-are-bound` gate refuses a row without one. `trace_len` is counted in the AIR, the event digest is a four-lane hash chain, and the 32-byte caller (syscalls 10 to 13) is proven against four public words |
+| Initial image | Memory, registers and salt are hashed into the image chain; the root is a public input |
+| Hiding class | `prove_hiding` uses the hiding PCS (random codewords, salted Merkle leaves, OS-seeded masks); the open class does not hide |
+| 256-bit binding | `hash4` (`HashInit`/`HashAbsorb`/`HashSqueeze`) is the binding hash; `Map<K, V>` entries, shielded notes and adapter bindings use it; the `no-64-bit-binding` gate refuses a 64-bit hash on those paths |
+| Faults | A fault row is proven: the program ROM is looked up and gas is constrained after it |
+| Recursion | Not implemented. Proofs are verified one by one; `docs/pq/RECURSION_PLAN.md` is the plan |
+| Soundness negative taxonomy (`tests/soundness_negatives.rs`) | Four-layer suite: (1) VM-step mutation -> real prove/verify refusal, (2) Direct AIR-witness & independent Register / Memory+Storage / Program LogUp + Div(0)/Inv(0)/padding mutations -> `prove_matrix_envelope` -> verifier refusal, (3) Public-input, program & `BudL` private `witness` binding, (4) Serialized proof corruption |
+| Private `witness` input (`BudL` + `bud-vm`) | `witness { name: u64 }` / `witness::name` staged in `[WITNESS_BASE, HEAP_BASE)` (`2048..4096`), proved through `initial_memory_reads` & Memory LogUp; a private witness needs the hiding class (`budzero/bud-proof/src/hiding.rs`), because the open class reveals trace values at the opened points |
 | `VerifyMerkle` path AIR (Z-B) | Expansion + Poseidon round checks; pre-round currents, single-round path hash, original-only root check, expand gas |
 | Valid 64-level prove | `proves_verify_merkle_over_256_bit_nodes`: one `VerifyMerkle` walk of all 64 levels proves and verifies (explicit test activation) |
 | Production gate | `MainnetActivation::default()` keeps `VerifyMerkle` and `VerifyInference` closed; ISA `is_experimental()==false` |

@@ -11,7 +11,7 @@ use sha3::{Digest, Keccak256};
 /// bounded independently by `bud_vm::MAX_CONTRACT_TRACE_STEPS` (`2^14`), which
 /// every execution entry point applies through `with_step_limit`, and by
 /// `MAX_PROVER_WITNESS_ROWS` (`2^17`) inside the prover. Witness rows are
-/// `next_pow2(3 * steps + 1)`, so the step cap holds one call at `2^16` rows,
+/// `bud_proof::plonky3_prover::bud_air_rows(steps)`, so the step cap holds one call at `2^16` rows,
 /// inside the prover ceiling, whatever the gas budget is. Setting this constant
 /// to the step count does not make proving safer; it only misprices a call.
 ///
@@ -31,8 +31,10 @@ const _: () = assert!(
 );
 
 const _: () = assert!(
-    (3 * bud_vm::MAX_CONTRACT_TRACE_STEPS + 1).next_power_of_two()
-        <= bud_proof::plonky3_prover::MAX_PROVER_WITNESS_ROWS,
+    matches!(
+        bud_proof::plonky3_prover::bud_air_rows(bud_vm::MAX_CONTRACT_TRACE_STEPS),
+        Some(rows) if rows <= bud_proof::plonky3_prover::MAX_PROVER_WITNESS_ROWS
+    ),
     "MAX_CONTRACT_TRACE_STEPS must stay within MAX_PROVER_WITNESS_ROWS"
 );
 
@@ -66,12 +68,14 @@ const _: () = assert!(
 
 /// The witness matrix rows one call can materialise must fit the prover cap.
 ///
-/// `next_pow2(3 * steps + 1)` is the shape `trace_matrix` produces, so a step
+/// `bud_air_rows(steps)` is the shape `trace_matrix` produces, so a step
 /// cap above `MAX_PROVER_WITNESS_ROWS` would let a single `ContractCall` ask
 /// the prover for a matrix it refuses to build (prover OOM).
 const _: () = assert!(
-    (3 * bud_vm::MAX_CONTRACT_TRACE_STEPS + 1).next_power_of_two()
-        <= bud_proof::plonky3_prover::MAX_PROVER_WITNESS_ROWS,
+    matches!(
+        bud_proof::plonky3_prover::bud_air_rows(bud_vm::MAX_CONTRACT_TRACE_STEPS),
+        Some(rows) if rows <= bud_proof::plonky3_prover::MAX_PROVER_WITNESS_ROWS
+    ),
     "MAX_CONTRACT_TRACE_STEPS must stay within MAX_PROVER_WITNESS_ROWS"
 );
 
@@ -262,7 +266,14 @@ impl ZkVmExecutor {
         let program = decode_program(bytecode)?;
         let mut vm = Vm::with_mainnet_mode(CONTRACT_VM_MEMORY_BYTES, gas_limit, mainnet)
             .with_step_limit(bud_vm::MAX_CONTRACT_TRACE_STEPS);
-        vm.context.sender = ctx.sender;
+        // The full 32-byte caller, so `Syscall` 10 to 13 return its four
+        // words. Setting only `sender` left them returning the first eight
+        // bytes and three zeros in mainnet mode.
+        if ctx.sender_words == [0u64; 4] {
+            vm.context.sender = ctx.sender;
+        } else {
+            vm.context.set_sender_words(ctx.sender_words);
+        }
         vm.context.nonce = ctx.nonce;
         vm.context.block_height = ctx.block_height;
 
@@ -453,7 +464,14 @@ fn prove_bytecode_inner_with_memory(
     };
     let mut vm = Vm::with_mainnet_mode(CONTRACT_VM_MEMORY_BYTES, gas_limit, mainnet)
         .with_step_limit(max_steps);
-    vm.context.sender = ctx.sender;
+    // The full 32-byte caller, so `Syscall` 10 to 13 return its four
+    // words. Setting only `sender` left them returning the first eight
+    // bytes and three zeros in mainnet mode.
+    if ctx.sender_words == [0u64; 4] {
+        vm.context.sender = ctx.sender;
+    } else {
+        vm.context.set_sender_words(ctx.sender_words);
+    }
     vm.context.nonce = ctx.nonce;
     vm.context.block_height = ctx.block_height;
     if let Some(setup) = setup {
@@ -516,10 +534,8 @@ fn build_public_inputs_for_chain(
     // bytes 8..16 the register file. Programs that seed neither fold to zero
     // and keep the old value.
     let initial_state_root = bud_proof::initial_state_root_of(
-        bud_proof::memory_image_commitment_of_reads(&bud_proof::initial_memory_reads(&vm.trace)),
-        bud_proof::register_image_commitment_of_reads(&bud_proof::initial_register_reads(
-            &vm.trace,
-        )),
+        &bud_proof::initial_memory_reads(&vm.trace),
+        &bud_proof::initial_register_reads(&vm.trace),
     );
     // Public inputs must match BudZero AIR bindings.
     // `event_digest` is NOT a keccak of events, the AIR binds an additive
@@ -543,6 +559,8 @@ fn build_public_inputs_for_chain(
         sender: vm.context.sender,
         nonce: vm.context.nonce,
         block_height: vm.context.block_height,
+        sender_words: vm.syscall_sender_words(),
+        memory_words: vm.memory_words(),
         gas_limit: vm.gas_limit,
         gas_used: receipt.gas_used,
         exit_code: receipt.exit_code,

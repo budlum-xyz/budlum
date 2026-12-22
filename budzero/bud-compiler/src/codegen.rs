@@ -13,6 +13,16 @@ use bud_isa::{Instruction, IsaProfile, Opcode};
 /// This mirrors the semantic analyzer, whose environment already maps
 /// Each variable to a `Type` (including `Type::Struct(name)`); codegen
 /// Is a separate pass and therefore keeps its own minimal type record.
+/// Registers holding one `Map` entry, see [`Codegen::emit_map_entry`].
+struct MapEntry {
+    /// The slot of the value; the four digest lanes follow it.
+    value_slot: u8,
+    /// The entry's 256-bit digest, one lane per register.
+    lanes: [u8; 4],
+    /// 1 when the block already belongs to this key, 0 when it is empty.
+    owned: u8,
+}
+
 #[derive(Clone)]
 struct VarInfo {
     reg: u8,
@@ -98,6 +108,24 @@ impl Codegen {
             let offset = crate::WITNESS_BASE + (idx as i32) * 8;
             self.witness_offsets.insert(w.name.clone(), offset);
         }
+        // The built-in `Digest4` struct that `hash4(...)` returns: the four
+        // lanes of the machine's 256-bit hash. A user struct of that name is a
+        // duplicate below.
+        let digest_fields: Vec<String> = crate::DIGEST4_FIELDS
+            .iter()
+            .map(|f| (*f).to_string())
+            .collect();
+        self.struct_field_types.insert(
+            crate::DIGEST4_STRUCT.to_string(),
+            digest_fields
+                .iter()
+                .map(|f| (f.clone(), "u64".to_string()))
+                .collect(),
+        );
+        self.struct_layouts
+            .insert(crate::DIGEST4_STRUCT.to_string(), digest_fields);
+        self.function_returns
+            .insert("hash4".to_string(), crate::DIGEST4_STRUCT.to_string());
         // Populate struct layouts, refusing a repeated struct or field name:
         // the second declaration would silently replace the first layout.
         for s in &contract.structs {
@@ -321,14 +349,14 @@ impl Codegen {
                 };
                 let key_reg = self.generate_expr(key, scope, storage);
                 let val_reg = self.generate_expr(val, scope, storage);
-
-                let base_reg = self.alloc_reg();
-                self.emit(Opcode::Load, base_reg, 0, 0, base_slot);
-
-                let target_slot_reg = self.alloc_reg();
-                self.emit(Opcode::Poseidon, target_slot_reg, base_reg, key_reg, 0);
-
-                self.emit(Opcode::SWrite, 0, val_reg, target_slot_reg, -1);
+                let entry = self.emit_map_entry(base_slot, key_reg);
+                self.emit(Opcode::SWrite, 0, val_reg, entry.value_slot, -1);
+                for (i, lane) in entry.lanes.iter().enumerate() {
+                    let slot = self.alloc_reg();
+                    self.emit(Opcode::Load, slot, 0, 0, (i + 1) as i32);
+                    self.emit(Opcode::Add, slot, entry.value_slot, slot, 0);
+                    self.emit(Opcode::SWrite, 0, *lane, slot, -1);
+                }
                 self.next_reg = saved_reg;
             }
             Stmt::Assign(name, expr) => {
@@ -820,16 +848,22 @@ impl Codegen {
                         return 0;
                     }
                 };
+                let saved_next_reg = self.next_reg;
                 let key_reg = self.generate_expr(key, scope, storage);
-
-                let base_reg = self.alloc_reg();
-                self.emit(Opcode::Load, base_reg, 0, 0, base_slot);
-
-                let target_slot_reg = self.alloc_reg();
-                self.emit(Opcode::Poseidon, target_slot_reg, base_reg, key_reg, 0);
-
-                let res_reg = self.alloc_reg();
-                self.emit(Opcode::SRead, res_reg, 0, target_slot_reg, -1);
+                let entry = self.emit_map_entry(base_slot, key_reg);
+                let value = self.alloc_reg();
+                self.emit(Opcode::SRead, value, 0, entry.value_slot, -1);
+                // An empty entry reads as zero whatever its value slot holds.
+                self.emit(Opcode::Mul, value, value, entry.owned, 0);
+                let res_reg = if saved_next_reg < 31 {
+                    saved_next_reg
+                } else {
+                    value
+                };
+                if res_reg != value {
+                    self.emit(Opcode::Add, res_reg, value, 0, 0);
+                }
+                self.next_reg = res_reg + 1;
                 res_reg
             }
             Expr::StructLiteral(name, fields) => {
@@ -1009,6 +1043,9 @@ impl Codegen {
                         return 0;
                     }
                 }
+                if name == "hash4" {
+                    return self.generate_hash4_call(args, scope, storage);
+                }
                 if name == "poseidon" {
                     let saved1 = self.next_reg;
                     let r1 = self.generate_expr(&args[0], scope, storage);
@@ -1117,6 +1154,143 @@ impl Codegen {
                     res_reg
                 }
             }
+        }
+    }
+
+    /// `hash4(tag, w1, .., wn)`: the machine's 256-bit hash, the same value
+    /// as `bud_vm::hash4(tag, &[w1, .., wn])`, returned as a pointer to a
+    /// fresh `Digest4 { l0, l1, l2, l3 }` on the heap.
+    fn generate_hash4_call(
+        &mut self,
+        args: &[Expr],
+        scope: &std::collections::HashMap<String, VarInfo>,
+        storage: &std::collections::HashMap<String, i32>,
+    ) -> u8 {
+        if args.is_empty() || args.len() > crate::HASH4_MAX_WORDS + 1 {
+            if self.error.is_none() {
+                self.error = Some(CompileError::CodegenError(format!(
+                    "hash4 takes a tag and 0 to {} words, got {} argument(s)",
+                    crate::HASH4_MAX_WORDS,
+                    args.len()
+                )));
+            }
+            return 0;
+        }
+        let saved_next_reg = self.next_reg;
+        // Every argument is evaluated before the hash starts: a call inside an
+        // argument could use the hash accumulator too.
+        let mut regs = Vec::with_capacity(args.len());
+        for arg in args {
+            let r = self.generate_expr(arg, scope, storage);
+            // A temporary result stays allocated so a later argument cannot
+            // reuse its register; a variable's register is stable already.
+            if r >= saved_next_reg && self.next_reg <= r {
+                self.next_reg = r + 1;
+            }
+            regs.push(r);
+        }
+        self.emit_wide_hash(regs[0], &regs[1..]);
+        let ptr = self.alloc_reg();
+        self.emit(Opcode::Add, ptr, 31, 0, 0);
+        let size = self.alloc_reg();
+        self.emit(Opcode::Load, size, 0, 0, 32);
+        self.emit(Opcode::Add, 31, 31, size, 0);
+        let lane = size;
+        for i in 0..4 {
+            self.emit(Opcode::HashSqueeze, lane, 0, 0, 0);
+            self.emit(Opcode::Store, 0, ptr, lane, i * 8);
+        }
+        let res = if saved_next_reg < 31 {
+            saved_next_reg
+        } else {
+            ptr
+        };
+        if res != ptr {
+            self.emit(Opcode::Add, res, ptr, 0, 0);
+        }
+        self.next_reg = res + 1;
+        res
+    }
+
+    /// The wide hash over registers that already hold the tag and the words:
+    /// `HashInit`, `HashAbsorb(tag, n)`, one `HashAbsorb` per pair of words,
+    /// an odd tail padded with `r0`. The accumulator then holds
+    /// `bud_vm::hash4(tag, words)`.
+    fn emit_wide_hash(&mut self, tag_reg: u8, words: &[u8]) {
+        let len_reg = self.alloc_reg();
+        self.emit(Opcode::Load, len_reg, 0, 0, words.len() as i32);
+        self.emit(Opcode::HashInit, 0, 0, 0, 0);
+        self.emit(Opcode::HashAbsorb, 0, tag_reg, len_reg, 0);
+        for pair in words.chunks(2) {
+            let second = pair.get(1).copied().unwrap_or(0);
+            self.emit(Opcode::HashAbsorb, 0, pair[0], second, 0);
+        }
+    }
+
+    /// The storage entry of `map[key]`, bound to the key at 256 bits.
+    ///
+    /// The entry is `d = hash4(MAP_ENTRY_TAG, [base_slot, key])`. Its block
+    /// is eight slots at `8 * (d0 & (2^60 - 1))`: the value, then the four
+    /// lanes of `d`. A block whose four lane slots are zero is empty; one whose
+    /// lanes equal `d` belongs to this key; anything else belongs to another
+    /// key whose 60-bit block index collided with this one, and the access
+    /// fails an `Assert`. A block is therefore never shared by two keys unless
+    /// their full 256-bit digests are equal, so finding two keys for one slot
+    /// costs a 256-bit collision, not the 64-bit one a single `Poseidon` lane
+    /// gave.
+    fn emit_map_entry(&mut self, base_slot: i32, key_reg: u8) -> MapEntry {
+        let base_reg = self.alloc_reg();
+        self.emit(Opcode::Load, base_reg, 0, 0, base_slot);
+        let tag_reg = self.generate_expr(
+            &Expr::Int(crate::MAP_ENTRY_TAG),
+            &Default::default(),
+            &Default::default(),
+        );
+        self.emit_wide_hash(tag_reg, &[base_reg, key_reg]);
+        let lanes = [
+            self.alloc_reg(),
+            self.alloc_reg(),
+            self.alloc_reg(),
+            self.alloc_reg(),
+        ];
+        for lane in lanes {
+            self.emit(Opcode::HashSqueeze, lane, 0, 0, 0);
+        }
+        let value_slot = self.alloc_reg();
+        let mask = self.generate_expr(
+            &Expr::Int(crate::MAP_BLOCK_INDEX_MASK),
+            &Default::default(),
+            &Default::default(),
+        );
+        self.emit(Opcode::And, value_slot, lanes[0], mask, 0);
+        let eight = self.alloc_reg();
+        self.emit(Opcode::Load, eight, 0, 0, 8);
+        self.emit(Opcode::Mul, value_slot, value_slot, eight, 0);
+        let owned = self.alloc_reg();
+        let empty = self.alloc_reg();
+        self.emit(Opcode::Load, owned, 0, 0, 1);
+        self.emit(Opcode::Load, empty, 0, 0, 1);
+        let slot = self.alloc_reg();
+        let held = self.alloc_reg();
+        let same = self.alloc_reg();
+        for (i, lane) in lanes.iter().enumerate() {
+            self.emit(Opcode::Load, slot, 0, 0, (i + 1) as i32);
+            self.emit(Opcode::Add, slot, value_slot, slot, 0);
+            self.emit(Opcode::SRead, held, 0, slot, -1);
+            self.emit(Opcode::Eq, same, held, *lane, 0);
+            self.emit(Opcode::Mul, owned, owned, same, 0);
+            self.emit(Opcode::Eq, same, held, 0, 0);
+            self.emit(Opcode::Mul, empty, empty, same, 0);
+        }
+        // `owned` and `empty` are each 0 or 1 and are both 1 only for an
+        // all-zero digest; their sum is zero exactly when another key holds
+        // the block.
+        self.emit(Opcode::Add, same, owned, empty, 0);
+        self.emit(Opcode::Assert, 0, same, 0, 0);
+        MapEntry {
+            value_slot,
+            lanes,
+            owned,
         }
     }
 

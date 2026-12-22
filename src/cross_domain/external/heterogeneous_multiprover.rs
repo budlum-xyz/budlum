@@ -899,10 +899,20 @@ impl HeterogeneousMultiProverAdapter {
         }
 
         let legs = verify_present_legs(&self.network, pinned, &bundle, policy.now)?;
-        if legs.len() < REQUIRED_PROVER_FAMILIES {
+        // The STARK leg reads the batch parent through the proof's
+        // initial-image public input. While that input is not a
+        // collision-resistant commitment the leg is not an independent family:
+        // it is still verified and must still agree with the claim, but it is
+        // not counted toward the quorum. The other two families settle alone.
+        let stark_counts = super::stark_admission::stark_continuity_admission_open();
+        let counted = legs
+            .iter()
+            .filter(|l| stark_counts || l.family != ProverFamily::HashStark)
+            .count();
+        if counted < REQUIRED_PROVER_FAMILIES {
             return Err(AdapterError::ConsensusRule {
                 rule: format!(
-                    "MultiProver requires >= {REQUIRED_PROVER_FAMILIES} independent verified legs; got {}",
+                    "MultiProver requires >= {REQUIRED_PROVER_FAMILIES} independent verified legs; got {counted} counted of {} present",
                     legs.len()
                 ),
             });
@@ -931,7 +941,7 @@ impl HeterogeneousMultiProverAdapter {
         }
 
         let transition_digest = bundle.claim.transition_digest(&self.network);
-        let has_stark = legs.iter().any(|l| l.family == ProverFamily::HashStark);
+        let has_stark = stark_counts && legs.iter().any(|l| l.family == ProverFamily::HashStark);
         let security = if has_stark {
             SecurityBacking::Zk {
                 system: ProofSystem::BudlumZkVm,
@@ -1137,12 +1147,8 @@ mod tests {
         let receipt = vm.run_receipt(&program);
         assert!(receipt.success, "rollup batch guest must halt cleanly");
         let pre_root = bud_proof::initial_state_root_of(
-            bud_proof::memory_image_commitment_of_reads(&bud_proof::initial_memory_reads(
-                &vm.trace,
-            )),
-            bud_proof::register_image_commitment_of_reads(&bud_proof::initial_register_reads(
-                &vm.trace,
-            )),
+            &bud_proof::initial_memory_reads(&vm.trace),
+            &bud_proof::initial_register_reads(&vm.trace),
         );
         assert_ne!(
             pre_root, [0u8; 32],
@@ -1160,11 +1166,13 @@ mod tests {
             sender: vm.context.sender,
             nonce: vm.context.nonce,
             block_height: BATCH_INDEX,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
             trace_len: vm.trace.len() as u64,
-            event_digest: bud_proof::event_digest_from_events(&receipt.events),
+            event_digest: receipt.event_digest,
             state_writes_digest: post_root,
         };
         let envelope =
@@ -1312,6 +1320,7 @@ mod tests {
 
     #[test]
     fn multiprover_settles_instant_stark_plus_classical_committee_and_passes_admission() {
+        let _open = super::super::stark_admission::OpenStarkContinuityForTest::new();
         let fx = make_fixture();
         let committee = sign_committee_leg(&fx, fx.claim.post_state_root, fx.claim.withdrawal_root);
         let bundle = MultiProverEvidence {
@@ -1370,6 +1379,7 @@ mod tests {
 
     #[test]
     fn multiprover_refuses_single_leg_premature_fault_window_and_halts_on_disagreement() {
+        let _open = super::super::stark_admission::OpenStarkContinuityForTest::new();
         let fx = make_fixture();
         let adapter = HeterogeneousMultiProverAdapter::new(NET, Some(fx.pinned.clone()));
 
@@ -1501,5 +1511,51 @@ mod tests {
             ),
             "require_slashable=true must fail closed with UnslashableBacking"
         );
+    }
+
+    /// With the switch closed the STARK leg is verified but not counted: STARK
+    /// plus one other family is one counted family, and two are required. The
+    /// production position is open.
+    #[test]
+    fn multiprover_stark_leg_is_not_counted_while_admission_is_closed() {
+        assert!(
+            super::super::stark_admission::stark_continuity_admission_open(),
+            "the production position of the switch is open"
+        );
+        let _closed = super::super::stark_admission::ClosedStarkContinuityForTest::new();
+        let fx = make_fixture();
+        let committee = sign_committee_leg(&fx, fx.claim.post_state_root, fx.claim.withdrawal_root);
+        let bundle = MultiProverEvidence {
+            claim: fx.claim.clone(),
+            stark_leg: Some(fx.stark.clone()),
+            fault_leg: None,
+            committee_leg: Some(committee),
+        };
+        let raw = RawConsensusEvidence {
+            adapter: AdapterId::from_name(ADAPTER_NAME),
+            network: NET.into(),
+            evidence_version: EVIDENCE_VERSION,
+            declared_height: fx.claim.batch_index,
+            declared_root: fx.claim.post_state_root,
+            payload: encode_multiprover_evidence(&bundle).unwrap(),
+            submitter: crate::core::address::Address([0x09; 32]),
+        };
+        let adapter = HeterogeneousMultiProverAdapter::new(NET, Some(fx.pinned));
+        let policy = VerificationPolicy {
+            min_depth: 0,
+            max_age: 3_600,
+            now: BATCH_TS + 12,
+            require_declared_match: true,
+            require_slashable: false,
+        };
+        let err = adapter.verify(&raw, &policy).unwrap_err();
+        assert!(
+            matches!(&err, AdapterError::ConsensusRule { rule } if rule.contains("1 counted of 2 present")),
+            "the STARK leg must not count toward the quorum: {err:?}"
+        );
+        // The same bundle settles once the switch is open, so the refusal
+        // above is the switch and nothing else.
+        let _open = super::super::stark_admission::OpenStarkContinuityForTest::new();
+        adapter.verify(&raw, &policy).expect("settles when counted");
     }
 }

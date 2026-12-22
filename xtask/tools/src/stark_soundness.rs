@@ -81,7 +81,7 @@ pub const TARGET_BITS: f64 = 128.0;
 /// (the `soundcalc` and `p3-security` cap).
 const LIST_M_CAP: u32 = 1000;
 /// Output size of the Merkle hash (Keccak-256).
-const HASH_OUTPUT_BITS: f64 = 256.0;
+const HASH_OUTPUT_BITS: u32 = 256;
 
 /// Upper bound on the number of AIR constraints (hand-read from `plonky3_air.rs`:
 /// 252 assertion sites, some inside loops over bit decompositions of at most 64 bits).
@@ -127,6 +127,8 @@ pub struct Setup {
     pub log_trace: u32,
     /// Committed columns batched into the low-degree test.
     pub batched_columns: u32,
+    /// Output length of the Merkle hash in bits.
+    pub hash_bits: u32,
 }
 
 /// `-log2(error)` per named term.
@@ -306,8 +308,8 @@ fn batch_unique(setup: &Setup) -> Option<f64> {
     Some((field_bits(setup) - (error + (f(setup.batched_columns) - 1.0).log2())).max(0.0))
 }
 
-fn collision_bits() -> f64 {
-    HASH_OUTPUT_BITS / 2.0
+fn collision_bits(setup: &Setup) -> f64 {
+    f(setup.hash_bits) / 2.0
 }
 
 fn push_opt(terms: &mut Vec<(String, f64)>, name: &str, bits: Option<f64>) {
@@ -332,7 +334,7 @@ fn provable_unique(setup: &Setup) -> Reading {
     push_opt(&mut terms, "fri-commit", commit_unique(setup));
     push_opt(&mut terms, "batching", batch_unique(setup));
     terms.push(("logup".into(), logup_bits(setup)));
-    terms.push(("merkle-collision".into(), collision_bits()));
+    terms.push(("merkle-collision".into(), collision_bits(setup)));
     Reading {
         name: "provable".into(),
         terms,
@@ -367,7 +369,7 @@ fn provable_list_at(setup: &Setup, m: u32) -> Reading {
     );
     push_opt(&mut terms, "batching", batch_list(setup, m));
     terms.push(("logup".into(), logup_bits(setup)));
-    terms.push(("merkle-collision".into(), collision_bits()));
+    terms.push(("merkle-collision".into(), collision_bits(setup)));
     Reading {
         name: "provable".into(),
         terms,
@@ -420,7 +422,7 @@ pub fn assumed(setup: &Setup) -> Reading {
     terms.push(("fri-query".into(), query));
     push_opt(&mut terms, "fri-commit", commit_unique(setup));
     terms.push(("logup".into(), logup_bits(setup)));
-    terms.push(("merkle-collision".into(), collision_bits()));
+    terms.push(("merkle-collision".into(), collision_bits(setup)));
     Reading {
         name: "assumed".into(),
         terms,
@@ -435,7 +437,7 @@ pub fn legacy_ethstark_query_bits(fri: &Fri) -> f64 {
 }
 
 /// The quantum reading of a classical composite: search terms count half, the hash
-/// collision term counts `n / 3`.
+/// collision term counts `n / 3` (its classical value is `n / 2`).
 #[must_use]
 pub fn quantum(classical: &Reading, name: &str) -> Reading {
     let terms = classical
@@ -443,7 +445,7 @@ pub fn quantum(classical: &Reading, name: &str) -> Reading {
         .iter()
         .map(|(label, bits)| {
             if label == "merkle-collision" {
-                (label.clone(), HASH_OUTPUT_BITS / 3.0)
+                (label.clone(), bits * 2.0 / 3.0)
             } else {
                 (label.clone(), bits / 2.0)
             }
@@ -594,6 +596,70 @@ fn const_value(src: &str, name: &str) -> Result<u64, String> {
         .map_err(|e| format!("`{name}` is not a plain integer: {e}"))
 }
 
+fn const_u32(src: &str, name: &str) -> Result<u32, String> {
+    let code = strip_line_comments(src);
+    let marker = format!("const {name}: u32 =");
+    let rest = code
+        .split(&marker)
+        .nth(1)
+        .ok_or_else(|| format!("no `{name}` constant"))?;
+    rest.split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .replace('_', "")
+        .parse::<u32>()
+        .map_err(|e| format!("`{name}` is not a plain integer: {e}"))
+}
+
+/// The post-quantum proof profile: the `PQ_PROFILE_*` constants of the prover source,
+/// over the trace shape of `base`.
+///
+/// # Errors
+///
+/// When a constant is missing or not a plain integer.
+pub fn parse_pq_profile(prover_src: &str, base: &Setup) -> Result<Setup, String> {
+    let c = |name: &str| const_u32(prover_src, name);
+    let ext_degree = c("PQ_PROFILE_EXT_DEGREE")?;
+    if !AVAILABLE_DEGREES.contains(&ext_degree) {
+        return Err(format!(
+            "PQ_PROFILE_EXT_DEGREE = {ext_degree} is not a Goldilocks extension degree"
+        ));
+    }
+    let base_ext = u64::from(base.ext_degree);
+    let base_cols = u64::from(base.batched_columns);
+    let trace_cols = base_cols - 3 * base_ext - constraint_chunks_u64() * base_ext;
+    let batched =
+        trace_cols + u64::from(3 * ext_degree) + constraint_chunks_u64() * u64::from(ext_degree);
+    Ok(Setup {
+        fri: Fri {
+            log_blowup: c("PQ_PROFILE_LOG_BLOWUP")?,
+            max_log_arity: c("PQ_PROFILE_MAX_LOG_ARITY")?,
+            log_final_poly_len: c("PQ_PROFILE_LOG_FINAL_POLY_LEN")?,
+            num_queries: c("PQ_PROFILE_NUM_QUERIES")?,
+            commit_pow_bits: c("PQ_PROFILE_COMMIT_POW_BITS")?,
+            query_pow_bits: c("PQ_PROFILE_QUERY_POW_BITS")?,
+        },
+        ext_degree,
+        log_trace: base.log_trace,
+        batched_columns: u32::try_from(batched).map_err(|e| format!("column count: {e}"))?,
+        hash_bits: c("PQ_PROFILE_MERKLE_HASH_BITS")?,
+    })
+}
+
+/// The base setup and the post-quantum profile.
+///
+/// # Errors
+///
+/// When a source file is missing or cannot be parsed.
+pub fn read_setups(root: &Path) -> Result<(Setup, Setup), String> {
+    let base = read_setup(root)?;
+    let prover = std::fs::read_to_string(root.join(PROVER_REL))
+        .map_err(|e| format!("{PROVER_REL} could not be read: {e}"))?;
+    let pq = parse_pq_profile(&prover, &base)?;
+    Ok((base, pq))
+}
+
 fn log2_exact(value: u64) -> Result<u32, String> {
     if value.is_power_of_two() {
         Ok(value.trailing_zeros())
@@ -628,6 +694,7 @@ pub fn read_setup(root: &Path) -> Result<Setup, String> {
         ext_degree,
         log_trace: log2_exact(max_trace)?,
         batched_columns: u32::try_from(batched).map_err(|e| format!("column count: {e}"))?,
+        hash_bits: HASH_OUTPUT_BITS,
     })
 }
 
@@ -708,9 +775,65 @@ fn render_parameters(setup: &Setup) -> String {
     s
 }
 
+/// The post-quantum profile subsection.
+fn render_pq_profile(pq: &Setup) -> String {
+    let v = verdict(pq);
+    let fri = &pq.fri;
+    let mut s = String::new();
+    s.push_str("\n### Post-quantum profile\n\n");
+    s.push_str(
+        "The `PQ_PROFILE_*` constants of `plonky3_prover.rs`, over the same trace shape. The profile is a \
+specification: no prover in the tree builds proofs with it yet, so its numbers describe the parameters a \
+post-quantum proof must use, not a proof that exists.\n\n",
+    );
+    s.push_str("| Parameter | Value |\n|---|---|\n");
+    let _ = writeln!(s, "| `log_blowup` | {} |", fri.log_blowup);
+    let _ = writeln!(s, "| `max_log_arity` | {} |", fri.max_log_arity);
+    let _ = writeln!(s, "| `log_final_poly_len` | {} |", fri.log_final_poly_len);
+    let _ = writeln!(s, "| `num_queries` | {} |", fri.num_queries);
+    let _ = writeln!(
+        s,
+        "| `commit_proof_of_work_bits` | {} |",
+        fri.commit_pow_bits
+    );
+    let _ = writeln!(s, "| `query_proof_of_work_bits` | {} |", fri.query_pow_bits);
+    let _ = writeln!(
+        s,
+        "| extension degree over Goldilocks | {} |",
+        pq.ext_degree
+    );
+    let _ = writeln!(s, "| challenge field size | 2^{:.1} |", field_bits(pq));
+    let _ = writeln!(s, "| batched columns | {} |", pq.batched_columns);
+    let _ = writeln!(s, "| Merkle hash output | {} bit |", pq.hash_bits);
+    s.push_str("\n| Reading | Bits | Binding term | Regime |\n|---|---|---|---|\n");
+    for (label, r) in [
+        ("Provable (no assumption)", &v.provable),
+        ("Quantum reading of the provable value", &v.quantum),
+    ] {
+        let _ = writeln!(
+            s,
+            "| {label} | {:.1} | {} | {} |",
+            r.bits(),
+            r.binding(),
+            r.regime
+        );
+    }
+    let _ = writeln!(
+        s,
+        "\nThe target is {TARGET_BITS:.0} bits in the quantum reading: {}.\n",
+        if v.quantum.bits() >= TARGET_BITS {
+            "met"
+        } else {
+            "not met"
+        }
+    );
+    s.push_str(&terms_table(&[&v.provable, &v.quantum]));
+    s
+}
+
 /// The generated section, without the markers.
 #[must_use]
-pub fn render_section(setup: &Setup) -> String {
+pub fn render_section(setup: &Setup, pq: &Setup) -> String {
     let v = verdict(setup);
     let fri = &setup.fri;
     let mut s = String::new();
@@ -770,6 +893,7 @@ because the comment in `config.rs` quotes it, and it ignores every other term.",
             .map_or_else(|| "not reachable".to_string(), |q| q.to_string());
         let _ = writeln!(s, "| {degree} | {:.0} | {q} |", field_bits(&probe));
     }
+    s.push_str(&render_pq_profile(pq));
     s.push_str("\n### Bounds that are stated, not derived\n\n");
     let _ = writeln!(
         s,
@@ -780,7 +904,7 @@ only lower the reported bits.\n"
     );
     s.push_str(
         "The quantum reading halves every search-type term (Fiat-Shamir challenges, grinding included) and \
-takes the Merkle collision term as `256 / 3` bits (Brassard-Hoyer-Tapp). It follows the quadratic loss of \
+takes the Merkle collision term as `n / 3` bits for an `n` bit hash (Brassard-Hoyer-Tapp). It follows the quadratic loss of \
 Fiat-Shamir in the quantum random oracle model (Chiesa, Manohar, Spooner, eprint 2019/834) and is a reading \
 of that bound, not a separate proof.\n",
     );
@@ -852,6 +976,7 @@ pub fn self_test() -> Result<String, String> {
         ext_degree: 2,
         log_trace: 10,
         batched_columns: 10,
+        hash_bits: HASH_OUTPUT_BITS,
     };
     let weak_bits = provable(&weak).bits();
     if weak_bits > 5.0 {
@@ -871,6 +996,7 @@ pub fn self_test() -> Result<String, String> {
         ext_degree: 5,
         log_trace: 20,
         batched_columns: 900,
+        hash_bits: HASH_OUTPUT_BITS,
     };
     let strong_bits = provable(&strong).bits();
     if strong_bits < TARGET_BITS {
@@ -908,11 +1034,11 @@ pub fn cli(args: &[&str], root: &Path) -> Report {
             Err(e) => Report::fail_with(format!("{e}\n"), 1),
         };
     }
-    let setup = match read_setup(root) {
+    let (setup, pq) = match read_setups(root) {
         Ok(s) => s,
         Err(e) => return Report::fail_with(format!("{e}\n"), 1),
     };
-    let section = render_section(&setup);
+    let section = render_section(&setup, &pq);
     let doc_path = root.join(DOC_REL);
     match mode {
         "write" => {
@@ -938,14 +1064,24 @@ pub fn cli(args: &[&str], root: &Path) -> Report {
             if bits < TARGET_BITS {
                 return Report::fail_with(
                     format!(
-                        "the provable reading is {bits:.1} bits, below thetarget of {TARGET_BITS:.0}\n"
+                        "the provable reading is {bits:.1} bits, below the target of {TARGET_BITS:.0}\n"
+                    ),
+                    1,
+                );
+            }
+            let pq_bits = verdict(&pq).quantum.bits();
+            if pq_bits < TARGET_BITS {
+                return Report::fail_with(
+                    format!(
+                        "the post-quantum profile reads {pq_bits:.1} quantum bits, below the target of {TARGET_BITS:.0}\n"
                     ),
                     1,
                 );
             }
             if current_block(&doc) == Some(wrap(&section).trim_end_matches('\n')) {
                 Report::ok(format!(
-                    "stark-soundness section is current, provable reading {bits:.1} bits\n"
+                    "stark-soundness section is current, provable reading {bits:.1} bits, \
+post-quantum profile {pq_bits:.1} quantum bits\n"
                 ))
             } else {
                 Report::fail_with(
@@ -965,6 +1101,17 @@ run `cargo run --manifest-path xtask/tools/Cargo.toml -- stark-soundness --write
                     out,
                     "degree {degree}: minimal queries for {TARGET_BITS:.0} bit provable = {q:?}"
                 );
+            }
+            for q in 1..=400 {
+                let mut trial = pq;
+                trial.fri.num_queries = q;
+                if verdict(&trial).quantum.bits() >= TARGET_BITS {
+                    let _ = writeln!(
+                        out,
+                        "post-quantum profile: minimal queries for {TARGET_BITS:.0} bit quantum = {q}"
+                    );
+                    break;
+                }
             }
             Report::ok(out)
         }
@@ -1027,6 +1174,7 @@ fn build_config() {\n\
             ext_degree: 5,
             log_trace: 20,
             batched_columns: 900,
+            hash_bits: HASH_OUTPUT_BITS,
         };
         let mut last = 0.0;
         for q in [10, 20, 40, 80] {
@@ -1044,6 +1192,7 @@ fn build_config() {\n\
             ext_degree: 5,
             log_trace: 20,
             batched_columns: 900,
+            hash_bits: HASH_OUTPUT_BITS,
         };
         let v = verdict(&setup);
         assert!(v.quantum.bits() < v.provable.bits());
@@ -1059,11 +1208,52 @@ fn build_config() {\n\
                 ext_degree: degree,
                 log_trace: 20,
                 batched_columns: 900,
+                hash_bits: HASH_OUTPUT_BITS,
             })
             .bits()
         };
         assert!(at(3) >= at(2));
         assert!(at(5) >= at(3));
+    }
+
+    #[test]
+    fn the_pq_profile_is_read_and_a_missing_constant_is_an_error() {
+        let base = Setup {
+            fri: parse_fri(SRC).expect("fri"),
+            ext_degree: 3,
+            log_trace: 20,
+            batched_columns: 100 + 9 + 24,
+            hash_bits: HASH_OUTPUT_BITS,
+        };
+        let src = "pub const PQ_PROFILE_EXT_DEGREE: u32 = 5;\n\
+pub const PQ_PROFILE_LOG_BLOWUP: u32 = 4;\n\
+pub const PQ_PROFILE_MAX_LOG_ARITY: u32 = 2;\n\
+pub const PQ_PROFILE_LOG_FINAL_POLY_LEN: u32 = 0;\n\
+pub const PQ_PROFILE_NUM_QUERIES: u32 = 140;\n\
+pub const PQ_PROFILE_COMMIT_POW_BITS: u32 = 16;\n\
+pub const PQ_PROFILE_QUERY_POW_BITS: u32 = 16;\n\
+pub const PQ_PROFILE_MERKLE_HASH_BITS: u32 = 512;\n";
+        let pq = parse_pq_profile(src, &base).expect("profile");
+        assert_eq!(pq.ext_degree, 5);
+        assert_eq!(pq.hash_bits, 512);
+        assert_eq!(pq.batched_columns, 100 + 15 + 40);
+        let missing = src.replace("PQ_PROFILE_NUM_QUERIES", "OTHER");
+        assert!(parse_pq_profile(&missing, &base).is_err());
+    }
+
+    #[test]
+    fn a_256_bit_hash_caps_the_quantum_reading_below_the_target() {
+        let setup = Setup {
+            fri: Fri {
+                num_queries: 400,
+                ..parse_fri(SRC).expect("fri")
+            },
+            ext_degree: 5,
+            log_trace: 20,
+            batched_columns: 900,
+            hash_bits: 256,
+        };
+        assert!(verdict(&setup).quantum.bits() < TARGET_BITS);
     }
 
     #[test]
