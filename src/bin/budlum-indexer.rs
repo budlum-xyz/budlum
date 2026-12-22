@@ -42,6 +42,10 @@ const BLOCKS_PER_STEP: u64 = 100;
 const FOLLOW_INTERVAL: Duration = Duration::from_secs(2);
 /// The largest page a list endpoint returns.
 const MAX_PAGE: usize = 100;
+/// The bytes after which a list endpoint ends its page. A block can hold a
+/// megabyte, so a page counted in entries alone would let one cheap request
+/// build an answer of a hundred.
+const MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
 /// Leave capacity on a 600/minute node for the index follower and other local services.
 const PUBLIC_NODE_CALLS_PER_MINUTE: usize = 120;
 const PUBLIC_NODE_CONCURRENCY: usize = 8;
@@ -253,6 +257,27 @@ impl Node {
     }
 }
 
+/// The entries of `raws` up to `limit`, ending early once the page holds
+/// [`MAX_PAGE_BYTES`]. The first entry is always in it, whatever its size.
+fn page(raws: impl Iterator<Item = sled::IVec>, limit: usize) -> Vec<serde_json::Value> {
+    let mut held = 0usize;
+    raws.take(limit)
+        .take_while(|raw| {
+            let first = held == 0;
+            held = held.saturating_add(raw.len());
+            first || held <= MAX_PAGE_BYTES
+        })
+        .filter_map(|raw| serde_json::from_slice(&raw).ok())
+        .collect()
+}
+
+/// An address as the index keys it, or `None` for anything else: a shorter
+/// key would read the histories of every address it is a prefix of.
+fn address_key(address: &str) -> Option<String> {
+    let key = normalize(address);
+    (key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())).then_some(key)
+}
+
 /// A hex id without a `0x` prefix, lower case.
 fn normalize(id: &str) -> String {
     id.strip_prefix("0x").unwrap_or(id).to_ascii_lowercase()
@@ -315,8 +340,20 @@ impl Index {
     ///
     /// A block without a transaction list is refused: the node pruned its
     /// body, and an index that passed over it would answer "no such
-    /// transaction" for good.
+    /// transaction" for good. So is a block that does not follow the indexed
+    /// one: the node is on another chain than the one this index holds, and
+    /// one index over two chains would answer for neither.
     fn add_block(&self, height: u64, block: &serde_json::Value) -> Result<(), String> {
+        let parent = height.checked_sub(1).and_then(|below| self.block(below));
+        if let Some(indexed) = parent.as_ref().and_then(|b| b.get("hash")?.as_str()) {
+            let named = block.get("parentHash").and_then(|h| h.as_str());
+            if named.map(normalize) != Some(normalize(indexed)) {
+                return Err(format!(
+                    "block {height} of the node does not follow the indexed block {indexed}: \
+                     the node is on another chain; index it into an empty --db"
+                ));
+            }
+        }
         let txs = block
             .get("transactions")
             .and_then(|t| t.as_array())
@@ -414,13 +451,8 @@ impl Index {
     }
 
     fn latest_blocks(&self, limit: usize) -> Vec<serde_json::Value> {
-        self.blocks
-            .iter()
-            .rev()
-            .take(limit)
-            .filter_map(std::result::Result::ok)
-            .filter_map(|(_, raw)| serde_json::from_slice(&raw).ok())
-            .collect()
+        let newest = self.blocks.iter().rev().filter_map(Result::ok);
+        page(newest.map(|(_, raw)| raw), limit)
     }
 
     fn tx(&self, hash: &str) -> Option<serde_json::Value> {
@@ -428,23 +460,29 @@ impl Index {
         serde_json::from_slice(&raw).ok()
     }
 
-    /// An address's transactions, newest first, below `before` when given.
+    /// The transactions of the address `key`, newest first, below the block
+    /// height and the position in it `before` names. The position lets a page
+    /// end inside a block without losing the rest of it.
     fn address_history(
         &self,
-        address: &str,
-        before: Option<u64>,
+        key: &str,
+        before: Option<(u64, u32)>,
         limit: usize,
     ) -> Vec<serde_json::Value> {
-        let prefix = normalize(address).into_bytes();
+        let prefix = key.as_bytes().to_vec();
+        let (height, position) = before.unwrap_or((u64::MAX, 0));
         let mut upper = prefix.clone();
-        upper.extend_from_slice(&before.unwrap_or(u64::MAX).to_be_bytes());
-        self.address_txs
-            .range(prefix.clone()..upper)
+        upper.extend_from_slice(&height.to_be_bytes());
+        upper.extend_from_slice(&position.to_be_bytes());
+        let newest = self
+            .address_txs
+            .range(prefix..upper)
             .rev()
-            .take(limit)
-            .filter_map(std::result::Result::ok)
-            .filter_map(|(_, hash)| std::str::from_utf8(&hash).ok().and_then(|h| self.tx(h)))
-            .collect()
+            .filter_map(Result::ok);
+        page(
+            newest.filter_map(|(_, hash)| self.txs.get(&hash).ok().flatten()),
+            limit,
+        )
     }
 
     fn producers(&self) -> Vec<serde_json::Value> {
@@ -635,10 +673,18 @@ async fn route(
         ["v1", "blocks", height] => found(height.parse().ok().and_then(|h| index.block(h))),
         ["v1", "txs", hash] => found(index.tx(hash)),
         ["v1", "addresses", address, "txs"] => {
-            let before = param(query, "before").and_then(|b| b.parse().ok());
+            let Some(key) = address_key(address) else {
+                return found(None);
+            };
+            let before = param(query, "before")
+                .and_then(|b| b.parse().ok())
+                .map(|height| {
+                    let position = param(query, "beforeIndex").and_then(|p| p.parse().ok());
+                    (height, position.unwrap_or(0))
+                });
             json_response(
                 StatusCode::OK,
-                &serde_json::Value::Array(index.address_history(address, before, limit(query))),
+                &serde_json::Value::Array(index.address_history(&key, before, limit(query))),
             )
         }
         ["v1", "producers"] => {
@@ -810,6 +856,7 @@ mod tests {
         serde_json::json!({
             "number": format!("0x{height:x}"),
             "hash": format!("0x{:064x}", height + 1),
+            "parentHash": format!("0x{height:064x}"),
             "producer": producer,
             "transactions": txs,
         })
@@ -900,15 +947,83 @@ mod tests {
         assert!(index.block(1).is_some());
         assert!(index.block_by_hash(&format!("{:064x}", 2)).is_some());
         assert_eq!(index.tx("0xt1").expect("indexed")["blockNumber"], 1);
-        assert_eq!(
-            index.address_history(&format!("0x{bob}"), None, 10).len(),
-            1
-        );
-        assert_eq!(index.address_history(&alice, Some(1), 10).len(), 0);
+        let key = address_key(&format!("0x{bob}")).expect("an address");
+        assert_eq!(index.address_history(&key, None, 10).len(), 1);
+        assert_eq!(index.address_history(&alice, Some((1, 0)), 10).len(), 0);
+        assert_eq!(index.address_history(&alice, Some((1, 1)), 10).len(), 1);
         let producers = index.producers();
         assert_eq!(producers.len(), 1);
         assert_eq!(producers[0]["blocks"], 2);
         assert_eq!(index.latest_blocks(1)[0]["number"], "0x1");
+    }
+
+    /// An address with more transactions in one block than a page holds sees
+    /// each of them once, and part of an address is not an address.
+    #[test]
+    fn a_history_pages_through_a_block_without_losing_a_transaction() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let index = Index::open(dir.path().to_str().expect("utf-8")).expect("opens");
+        let alice = "aa".repeat(32);
+        let txs: Vec<serde_json::Value> = (0..5)
+            .map(|i| serde_json::json!({"hash": format!("0x{i}"), "from": alice, "to": alice}))
+            .collect();
+        index
+            .add_block(0, &block(0, "p1", serde_json::json!(txs)))
+            .expect("indexes");
+        let mut seen = Vec::new();
+        let mut before = None;
+        loop {
+            let page = index.address_history(&alice, before, 2);
+            let Some(last) = page.last() else { break };
+            before = Some((
+                last["blockNumber"].as_u64().expect("a height"),
+                u32::try_from(last["index"].as_u64().expect("a position")).expect("fits"),
+            ));
+            seen.extend(page.iter().map(|tx| tx["index"].as_u64()));
+        }
+        assert_eq!(seen, [4u64, 3, 2, 1, 0].map(Some));
+        assert_eq!(address_key("aa"), None);
+        assert_eq!(address_key(&"zz".repeat(32)), None);
+    }
+
+    /// A page ends at its byte budget, and a block larger than the budget is
+    /// still served.
+    #[test]
+    fn a_page_of_large_blocks_ends_at_its_byte_budget() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let index = Index::open(dir.path().to_str().expect("utf-8")).expect("opens");
+        for height in 0..4 {
+            let tx = serde_json::json!({
+                "hash": format!("0xt{height}"),
+                "signature": "ab".repeat(MAX_PAGE_BYTES / 5),
+            });
+            index
+                .add_block(height, &block(height, "p1", serde_json::json!([tx])))
+                .expect("indexes");
+        }
+        assert_eq!(index.latest_blocks(MAX_PAGE).len(), 2);
+        let huge = serde_json::json!([{"hash": "0xt4", "signature": "ab".repeat(MAX_PAGE_BYTES)}]);
+        index.add_block(4, &block(4, "p1", huge)).expect("indexes");
+        assert_eq!(index.latest_blocks(MAX_PAGE).len(), 1);
+    }
+
+    /// An index kept over a network reset must not put two chains in one
+    /// history.
+    #[test]
+    fn a_block_of_another_chain_is_not_indexed_over_this_one() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let index = Index::open(dir.path().to_str().expect("utf-8")).expect("opens");
+        index
+            .add_block(0, &block(0, "p1", serde_json::json!([])))
+            .expect("indexes");
+        let mut other = block(1, "p1", serde_json::json!([]));
+        other["parentHash"] = serde_json::json!(format!("0x{}", "ee".repeat(32)));
+        let refused = index.add_block(1, &other).expect_err("another chain");
+        assert!(refused.contains("another chain"), "{refused}");
+        assert_eq!(index.next_height(), 1);
+        assert!(index
+            .add_block(1, &block(1, "p1", serde_json::json!([])))
+            .is_ok());
     }
 
     /// The cursor is the last write of a block. A crash before it indexes the
