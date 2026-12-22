@@ -3668,6 +3668,27 @@ impl BudlumApiServer for RpcServer {
         Ok(self.chain.get_pending_deliveries(domain_id).await)
     }
 
+    async fn get_domain_events(
+        &self,
+        domain_id: u32,
+        domain_height: u64,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        if domain_id == 0 {
+            return Err(ErrorObjectOwned::owned(
+                -32602,
+                "domain_id 0 is reserved",
+                None::<()>,
+            ));
+        }
+        let events = self
+            .chain
+            .get_domain_events(domain_id, domain_height)
+            .await
+            .ok_or_else(|| ErrorObjectOwned::owned(-32603, "actor_dropped", None::<()>))?;
+        serde_json::to_value(events)
+            .map_err(|e| ErrorObjectOwned::owned(-32603, e.to_string(), None::<()>))
+    }
+
     async fn get_consensus_domains(&self) -> Result<serde_json::Value, ErrorObjectOwned> {
         let domains = self.chain.get_consensus_domains().await;
         Ok(serde_json::Value::Array(
@@ -5444,12 +5465,12 @@ impl BudlumApiServer for RpcServer {
         if let Some(resolved) = self.chain.bns_resolve_full(name.clone()).await {
             // The name answers for its hub address and every account bound
             // to it on other chains.
-            let accounts = self
+            let bound = self
                 .chain
                 .bound_accounts(resolved.address.unwrap_or(resolved.owner))
                 .await;
             Ok(serde_json::json!({
-                "accounts": accounts,
+                "accounts": bound["accounts"].clone(),
                 "name": resolved.name,
                 "owner": Self::to_0x_hash(resolved.owner.to_hex()),
                 "address": resolved.address.map(|a| Self::to_0x_hash(a.to_hex())),
@@ -5562,7 +5583,22 @@ impl BudlumApiServer for RpcServer {
                        .map(|guardian| Self::to_0x_hash(guardian.to_hex()))
                        .collect::<Vec<_>>(),
                    "recoveryThreshold": record.recovery_threshold,
+                   // A guardian signs its approval over both numbers, so it
+                   // counts in this epoch and for the next recovery only.
+                   "recoveryNonce": record.recovery_nonce,
+                   "epoch": epoch,
                }))
+    }
+
+    async fn identity_accounts(
+        &self,
+        address: String,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let clean = address.strip_prefix("0x").unwrap_or(&address);
+        let hub = Address::from_hex(clean).map_err(|e| {
+            ErrorObjectOwned::owned(-32602, format!("Invalid address: {e}"), None::<()>)
+        })?;
+        Ok(self.chain.bound_accounts(hub).await)
     }
 
     async fn identity_credential(

@@ -412,6 +412,25 @@ impl QuorumKeys {
             .collect()
     }
 
+    /// The account of authority `index`: the Ed25519 half of its key, whose
+    /// public half is the address the domain lists for it. An authority
+    /// applies for its own membership with it (`bud domain poa apply`).
+    ///
+    /// # Errors
+    ///
+    /// An authority the file does not hold, or a malformed seed.
+    pub fn authority_account(
+        &self,
+        index: usize,
+    ) -> Result<crate::crypto::primitives::KeyPair, String> {
+        let [_, ed_seed] = self
+            .authorities
+            .get(index)
+            .ok_or_else(|| format!("no authority {index} in this key file"))?;
+        let seed = zeroize::Zeroizing::new(decode_seed::<32>(ed_seed, "an Ed25519 seed")?);
+        crate::crypto::primitives::KeyPair::from_seed(&seed).map_err(|e| e.to_string())
+    }
+
     /// The BLS key pair of member `index`.
     ///
     /// # Errors

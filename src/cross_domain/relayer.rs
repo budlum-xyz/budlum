@@ -389,6 +389,14 @@ impl UniversalRelayer {
         self.pending.get(message_id)
     }
 
+    /// The relays waiting for block `height` of `domain`, in message id
+    /// order.
+    pub fn pending_of(&self, domain: DomainId, height: u64) -> impl Iterator<Item = &PendingRelay> {
+        self.pending.values().filter(move |relay| {
+            relay.source_domain == domain && relay.source_event.domain_height == height
+        })
+    }
+
     /// Check if a message has been relayed.
     #[must_use]
     pub fn is_relayed(&self, message_id: &MessageId) -> bool {

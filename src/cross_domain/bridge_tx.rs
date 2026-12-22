@@ -291,6 +291,76 @@ pub fn register_asset(
         .map_err(|e| e.to_string())
 }
 
+/// Refuse an event index another pending event of the same domain block holds.
+/// A domain block has one event per index, and the fact a mint records names
+/// the event by its index: of two events that share one, only the first could
+/// ever be minted.
+fn ensure_event_index_free(
+    state: &AccountState,
+    domain: DomainId,
+    height: u64,
+    index: u32,
+) -> Result<(), String> {
+    let queued = state
+        .settlement
+        .relayer
+        .pending_of(domain, height)
+        .map(|relay| &relay.source_event);
+    // A `BridgeBurn` of the running block joins the queue when the block ends.
+    let of_this_block = state
+        .pending_bridge_burns
+        .iter()
+        .filter(|event| event.domain_id == domain && event.domain_height == height);
+    if queued
+        .chain(of_this_block)
+        .any(|event| event.event_index == index)
+    {
+        return Err(format!(
+            "Event {index} of block {height} on domain {domain} is taken by another transfer"
+        ));
+    }
+    Ok(())
+}
+
+/// The rules of both burn doors ([`BridgeTx::BurnWithEvent`] and the
+/// `BridgeBurn` transaction) on the event a burn names: its index is free, and
+/// somebody can collect it.
+///
+/// A burn without an expiry is never refunded, so its units must be able to
+/// leave: through a claim of the Ethereum address it names, or through an
+/// unlock proven against the block that will carry its event. A block the
+/// domain has committed already, and a domain whose finality binds no event
+/// root, give no such proof.
+///
+/// # Errors
+///
+/// The rule the burn breaks.
+pub(crate) fn ensure_burn_event(
+    state: &AccountState,
+    burn: &crate::cross_domain::bridge::BridgeBurnParams,
+) -> Result<(), String> {
+    ensure_event_index_free(state, burn.domain, burn.domain_height, burn.event_index)?;
+    if burn.expiry_height != 0 || burn.recipient_eth != [0; 20] {
+        return Ok(());
+    }
+    let Some(domain) = state.settlement.domains.get(burn.domain) else {
+        return Ok(());
+    };
+    if !crate::settlement::domains::CommitmentAttestation::for_domain(domain).event_root {
+        return Err(format!(
+            "Domain {} proves no events: a burn there needs an expiry height or an Ethereum recipient",
+            burn.domain
+        ));
+    }
+    if burn.domain_height <= domain.last_committed_height {
+        return Err(format!(
+            "Block {} of domain {} is committed already: a burn it can no longer carry needs an expiry height or an Ethereum recipient",
+            burn.domain_height, burn.domain
+        ));
+    }
+    Ok(())
+}
+
 /// Maximum lock expiry window above `source_height`, matching `MAX_BURN_EXPIRY_BLOCKS`.
 pub const MAX_BRIDGE_LOCK_EXPIRY_BLOCKS: u64 = 100_000;
 
@@ -323,6 +393,12 @@ pub fn lock(
     if params.source_domain == params.target_domain {
         return Err("Bridge source and target domains must differ".into());
     }
+    ensure_event_index_free(
+        state,
+        params.source_domain,
+        params.source_height,
+        params.event_index,
+    )?;
     if params.amount == 0 {
         return Err("Bridge transfer amount must be non-zero".into());
     }
@@ -388,16 +464,6 @@ pub fn lock(
     Ok(result)
 }
 
-/// Mint against a verified lock event: the recipient receives the transfer
-/// amount less the relayer fee, and `relayer` receives the fee. Both come
-/// from the arriving asset, which is what lets a user bridge into Budlum
-/// without holding any $BUD yet.
-///
-/// # Errors
-///
-/// A closed or unsettled source domain, a proof the verifier refuses, an
-/// event that is not this transfer's lock, or the supply ceiling. Every
-/// check runs before the bridge state moves.
 /// The hub finality gate of a bridge value door: the hub checkpoint that
 /// recorded the source commitment must be LDF-final before value moves on
 /// it. A commitment the registry holds no acceptance height for was
@@ -419,6 +485,16 @@ fn ensure_source_commitment_final(
     })
 }
 
+/// Mint against a verified lock event: the recipient receives the transfer
+/// amount less the relayer fee, and `relayer` receives the fee. Both come
+/// from the arriving asset, which is what lets a user bridge into Budlum
+/// without holding any $BUD yet.
+///
+/// # Errors
+///
+/// A closed or unsettled source domain, a proof the verifier refuses, an
+/// event that is not this transfer's lock, or the supply ceiling. Every
+/// check runs before the bridge state moves.
 pub fn mint_from_verified_event(
     state: &mut AccountState,
     proven: &ProvenBridgeEvent,
@@ -699,6 +775,17 @@ pub fn burn_with_event(
         }
         ensure_classical_bridge_not_stopped(state, request.domain)?;
     }
+    ensure_burn_event(
+        state,
+        &crate::cross_domain::bridge::BridgeBurnParams {
+            message_id: request.message_id,
+            domain: request.domain,
+            domain_height: request.domain_height,
+            event_index: request.event_index,
+            expiry_height: request.expiry_height,
+            recipient_eth: request.recipient_eth,
+        },
+    )?;
     let message_id = request.message_id;
     // Burn is the debit half of mint. The recipient
     // holds what the mint credited to it - the amount less the relayer fee -
@@ -2462,6 +2549,106 @@ mod tests {
         burn_with_event(&mut state, &zero_exp, FEE, 50)
             .expect("zero expiry_height is a final burn with no refund window");
         assert_ne!(state.bridge_state.root(), root_before);
+    }
+
+    /// A burn without an expiry is never refunded. Without an Ethereum
+    /// recipient it can leave only through a proof against the domain's own
+    /// block, so a block that proves no events, or was committed before the
+    /// burn, refuses it instead of taking the units for good.
+    #[test]
+    fn a_final_burn_nobody_could_collect_is_refused() {
+        let (mut state, _) = bridged();
+        crate::settlement::domains::register_domain(
+            &mut state,
+            default_domain(3, ConsensusKind::PoW, 1339, POW_HEADER_CHAIN_ADAPTER, 1),
+        )
+        .unwrap();
+        let owner = Address::from([0x51; 32]);
+        let recipient = Address::from([0x22; 32]);
+        state.add_balance(&owner, 1_000 + FEE);
+        state.add_balance(&recipient, 2_000 + FEE);
+        let minted_on = |target_domain| {
+            let request = LockRequest {
+                target_domain,
+                ..lock_request(1_000)
+            };
+            let mut state = state.clone();
+            let (transfer, event) = lock(&mut state, owner, &request, FEE, 10).unwrap();
+            state
+                .bridge_state
+                .mint(&event.message.unwrap(), 15)
+                .unwrap();
+            (state, transfer.message_id)
+        };
+        let request = |message_id, domain, domain_height, expiry_height| BurnRequest {
+            message_id,
+            domain,
+            domain_height,
+            event_index: 0,
+            expiry_height,
+            recipient_eth: [0; 20],
+        };
+
+        // Domain 2 finalizes with a certificate over the block hash alone.
+        let (mut state, id) = minted_on(2);
+        let balance = state.get_balance(&recipient);
+        let refused = burn_with_event(&mut state, &request(id, 2, 50, 0), FEE, 50).unwrap_err();
+        assert!(refused.contains("proves no events"), "{refused}");
+        assert_eq!(state.get_balance(&recipient), balance);
+        burn_with_event(&mut state, &request(id, 2, 50, 400), FEE, 50)
+            .expect("a burn with an expiry is refunded");
+
+        // Domain 3 proves events, but only of blocks it has not written yet.
+        let (mut state, id) = minted_on(3);
+        state
+            .settlement
+            .domains
+            .get_mut(3)
+            .expect("domain 3")
+            .last_committed_height = 7;
+        let refused = burn_with_event(&mut state, &request(id, 3, 7, 0), FEE, 50).unwrap_err();
+        assert!(refused.contains("committed already"), "{refused}");
+        // The `BridgeBurn` transaction is the other door to the same burn.
+        state.current_block_height = 50;
+        let other_door = crate::cross_domain::bridge::BridgeBurnParams {
+            message_id: id,
+            domain: 3,
+            domain_height: 7,
+            event_index: 0,
+            expiry_height: 0,
+            recipient_eth: [0; 20],
+        };
+        let refused =
+            crate::cross_domain::bridge::apply_burn_to_state(&mut state, &other_door, recipient)
+                .unwrap_err();
+        assert!(refused.contains("committed already"), "{refused}");
+        burn_with_event(&mut state, &request(id, 3, 8, 0), FEE, 50)
+            .expect("the next block can carry the burn");
+    }
+
+    /// Two transfers that name one event of one block could not both be
+    /// minted, so the second is refused before any value moves.
+    #[test]
+    fn a_domain_block_has_one_transfer_per_event_index() {
+        let (mut state, _) = bridged();
+        let other_asset = AssetId::for_domain(1, b"second");
+        register_asset(&mut state, other_asset, 1).unwrap();
+        let (first, second) = (Address::from([0x33; 32]), Address::from([0x34; 32]));
+        state.add_balance(&first, 1_000);
+        state.add_balance(&second, 1_000);
+        lock(&mut state, first, &lock_request(1_000), 0, 5).unwrap();
+        let request = LockRequest {
+            asset_id: other_asset,
+            ..lock_request(1_000)
+        };
+        let refused = lock(&mut state, second, &request, 0, 5).unwrap_err();
+        assert!(refused.contains("is taken"), "{refused}");
+        assert_eq!(state.get_balance(&second), 1_000);
+        let next = LockRequest {
+            event_index: 1,
+            ..request
+        };
+        lock(&mut state, second, &next, 0, 5).expect("the next index is free");
     }
 
     #[test]

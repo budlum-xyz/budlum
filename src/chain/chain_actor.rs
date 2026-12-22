@@ -276,7 +276,8 @@ pub enum ChainCommand {
     GetContentMirrors([u8; 32], oneshot::Sender<serde_json::Value>),
     /// One atomic bundle.
     GetBundle([u8; 32], oneshot::Sender<serde_json::Value>),
-    /// The accounts a hub address answers for: itself and every bound one.
+    /// The accounts a hub address answers for, itself and every bound one,
+    /// and the number its next binding statement carries.
     GetBoundAccounts(
         crate::core::address::Address,
         oneshot::Sender<serde_json::Value>,
@@ -326,6 +327,12 @@ pub enum ChainCommand {
     GetPendingDeliveries(
         crate::domain::types::DomainId,
         oneshot::Sender<serde_json::Value>,
+    ),
+    /// The bridge events the hub recorded for one block of a domain.
+    GetDomainEvents(
+        crate::domain::types::DomainId,
+        u64,
+        oneshot::Sender<crate::cross_domain::hub_events::EventList>,
     ),
     GetGlobalHeader(
         u64,
@@ -1726,8 +1733,9 @@ impl ChainHandle {
             .unwrap_or_else(|_| serde_json::json!({ "error": "actor_dropped" }))
     }
 
-    /// The accounts a hub address answers for: itself and every account
-    /// bound to it, in CAIP-10 and ERC-7930 forms.
+    /// The accounts a hub address answers for, itself and every account
+    /// bound to it in CAIP-10 and ERC-7930 forms, and the number its next
+    /// binding statement carries.
     pub async fn bound_accounts(&self, hub: crate::core::address::Address) -> serde_json::Value {
         let (tx, rx) = oneshot::channel();
         let _ = self.tx.send(ChainCommand::GetBoundAccounts(hub, tx)).await;
@@ -1883,6 +1891,21 @@ impl ChainHandle {
             .await;
         rx.await
             .unwrap_or_else(|_| serde_json::json!({ "error": "actor_dropped" }))
+    }
+
+    /// The bridge events the hub recorded for block `height` of `domain`;
+    /// `None` when the actor is gone.
+    pub async fn get_domain_events(
+        &self,
+        domain: crate::domain::types::DomainId,
+        height: u64,
+    ) -> Option<crate::cross_domain::hub_events::EventList> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::GetDomainEvents(domain, height, tx))
+            .await;
+        rx.await.ok()
     }
 
     pub async fn get_settlement_info(&self) -> serde_json::Value {
@@ -3772,7 +3795,7 @@ impl ChainActor {
                 ChainCommand::GetBoundAccounts(hub, tx) => {
                     // A shared borrow: the lookup cannot write the registry.
                     let identity = &self.blockchain.state.identity;
-                    let _ = tx.send(crate::registry::account_binding::accounts_json(
+                    let _ = tx.send(crate::registry::account_binding::bindings_json(
                         identity.account_bindings(),
                         self.blockchain.chain_id,
                         &hub,
@@ -3841,6 +3864,13 @@ impl ChainActor {
                         &self.blockchain.state,
                         self.blockchain.chain_id,
                         domain,
+                    ));
+                }
+                ChainCommand::GetDomainEvents(domain, height, tx) => {
+                    let _ = tx.send(crate::cross_domain::hub_events::EventList::read(
+                        &self.blockchain.state,
+                        domain,
+                        height,
                     ));
                 }
                 ChainCommand::GetSettlementInfo(tx) => {
