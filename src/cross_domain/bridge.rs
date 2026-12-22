@@ -2095,26 +2095,37 @@ mod bridge_fee_split {
     }
 
     #[test]
-    fn both_unlock_paths_call_the_same_domain_rule() {
+    fn the_only_unlock_path_calls_the_shared_domain_rule() {
         // The rule used to live in `submit_relay_proof` and not in the
         // executor's external-result handler, so which check applied depended
         // on which entry point a message arrived through - and an attacker
-        // picks the entry point. This test reads the two call sites rather
-        // than the behaviour, because the defect was structural: the logic
-        // was correct wherever it existed, and absent where it did not.
-        let chain = include_str!("bridge_tx.rs");
-        let executor = include_str!("../execution/executor.rs");
-        for (name, src) in [("bridge_tx.rs", chain), ("executor.rs", executor)] {
-            assert!(
-                src.contains("check_burn_matches_lock_domain"),
-                "{name} unlocks a bridge transfer without calling the shared domain rule"
-            );
-        }
+        // picks the entry point. The executor no longer has such an entry
+        // point: a relayer result refuses every bridge value effect, and the
+        // bridge transaction is the one door that unlocks. This test reads
+        // the sources rather than the behaviour, because the defect was
+        // structural: the logic was correct wherever it existed, and absent
+        // where it did not.
+        let door = include_str!("bridge_tx.rs");
+        assert!(
+            door.contains("check_burn_matches_lock_domain"),
+            "bridge_tx.rs unlocks a bridge transfer without calling the shared domain rule"
+        );
         // And nobody has re-inlined the old comparison.
         assert!(
-            !chain.contains("Relayed burn target domain does not match lock source"),
+            !door.contains("Relayed burn target domain does not match lock source"),
             "the inline check came back; one rule, one home"
         );
+        let executor = include_str!("../execution/executor.rs");
+        assert!(
+            executor.contains("relayer_bridge_effect_requires_domain_event"),
+            "a relayer result must refuse bridge value effects"
+        );
+        for second_door in [".unlock(", ".mint(msg", "try_mint_balance"] {
+            assert!(
+                !executor.contains(second_door),
+                "executor.rs moves bridge value again through `{second_door}`"
+            );
+        }
     }
 
     /// A burn whose message expires unrelayed must not strand the row.

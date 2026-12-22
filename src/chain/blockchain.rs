@@ -7375,27 +7375,6 @@ impl Blockchain {
         // replay paths commit identical roots across every block.
         next_state.drain_pending_poa_compliance(block.index);
         let drained_unfreezes = std::mem::take(&mut next_state.pending_domain_unfreezes);
-        if !drained_unfreezes.is_empty() {
-            const MAX_APPLIED_DOMAIN_UNFREEZES: usize = 256;
-            for item in &drained_unfreezes {
-                next_state
-                    .governance
-                    .applied_domain_unfreezes
-                    .retain(|u| u.domain_id != item.domain_id);
-                next_state
-                    .governance
-                    .applied_domain_unfreezes
-                    .push(item.clone());
-            }
-            if next_state.governance.applied_domain_unfreezes.len() > MAX_APPLIED_DOMAIN_UNFREEZES {
-                let excess = next_state.governance.applied_domain_unfreezes.len()
-                    - MAX_APPLIED_DOMAIN_UNFREEZES;
-                next_state
-                    .governance
-                    .applied_domain_unfreezes
-                    .drain(..excess);
-            }
-        }
         // The domains live in the state now, so the unfreeze applies here,
         // before the root, and nowhere else.
         let unfrozen =
@@ -16278,8 +16257,27 @@ mod bond_and_reorg_tests {
             expected_validator_set_hash: [0x11; 32],
             justification_hash: [0x22; 32],
         };
-        live.state.pending_domain_unfreezes.push(req.clone());
-        replayer.state.pending_domain_unfreezes.push(req);
+        for node in [&mut live, &mut replayer] {
+            let mut frozen = crate::domain::plugin::default_domain(
+                99,
+                crate::domain::ConsensusKind::PoW,
+                999,
+                crate::domain::types::POW_HEADER_CHAIN_ADAPTER,
+                1,
+            );
+            frozen.validator_set_hash = [0x11; 32];
+            node.state
+                .settlement
+                .domains
+                .register(frozen)
+                .expect("the domain registers");
+            node.state
+                .settlement
+                .domains
+                .set_status(99, crate::domain::DomainStatus::Frozen)
+                .expect("the domain is known");
+            node.state.pending_domain_unfreezes.push(req.clone());
+        }
 
         let b1 = live.produce_block(miner).expect("produce block 1");
         replayer
@@ -16294,9 +16292,14 @@ mod bond_and_reorg_tests {
             replayer.state.calculate_state_root()
         );
         assert_eq!(
-            replayer.state.governance.applied_domain_unfreezes.len(),
-            1,
+            replayer.state.governance.applied_domain_unfreezes,
+            vec![req],
             "committed unfreezes survive replay inside consensus GovernanceState"
+        );
+        assert_eq!(
+            replayer.state.settlement.domains.get(99).unwrap().status,
+            crate::domain::DomainStatus::Active,
+            "the ledger names an unfreeze that took effect"
         );
     }
 

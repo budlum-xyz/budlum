@@ -174,7 +174,7 @@ const TRANSFER_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/execution/executor.rs",
-        8,
+        7,
         "two in `pay_claim_fees`: the aggregator share and the producer share \
          of the claim fees of a block. `ClaimSettlement` charges each claim \
          fee to the transaction that pays for the claim, and \
@@ -184,9 +184,7 @@ const TRANSFER_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
          supply; a sender who cannot cover its claims is not executed and \
          is charged nothing. One in `pay_agreeing_verifiers` (the requester's escrowed AI request \
          fee `max_fee`, already debited when the request opened, split across \
-         the agreeing verifiers without creating supply), one bridge unlock \
-         inside a RelayerResult (the owner's burned share is returned; the \
-         relayer's cut was already minted on target arrival), and the two \
+         the agreeing verifiers without creating supply), and the two \
          fee-split recipients of a transaction fee that was already paid - the \
          application share to the recipient and the protocol share to the \
          producer. The protocol share is split two more ways without growing: \
@@ -195,8 +193,8 @@ const TRANSFER_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
          and with a lane B lock the work share of it goes to the lock leader \
          while the producer keeps the rest - `producer_share` is the protocol \
          share less the leader share, so the two credits sum to the share. \
-         The bridge mint inside a RelayerResult is not on this list: \
-         it creates supply and goes through `try_mint_balance`.",
+         A RelayerResult moves no bridge value at all: the bridge mint and \
+         unlock live in `src/cross_domain/bridge_tx.rs`.",
     ),
     (
         "src/settlement/domains.rs",

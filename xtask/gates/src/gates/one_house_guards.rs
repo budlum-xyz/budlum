@@ -53,11 +53,6 @@ const FAMILIES: &[Family] = &[
               the same supply ceiling and the same mint",
         siblings: &[
             Sibling {
-                name: "executor-bridge-mint",
-                file: "src/execution/executor.rs",
-                start: "MessageKind::BridgeLock => {",
-            },
-            Sibling {
                 name: "bridge-door-verified-mint",
                 file: "src/cross_domain/bridge_tx.rs",
                 start: "pub fn mint_from_verified_event(",
@@ -92,11 +87,6 @@ const FAMILIES: &[Family] = &[
         why: "every path that unlocks a burned bridge transfer must run the same \
               domain check, the same recorded burn debit check and the same refund",
         siblings: &[
-            Sibling {
-                name: "executor-bridge-unlock",
-                file: "src/execution/executor.rs",
-                start: "MessageKind::BridgeBurn => {",
-            },
             Sibling {
                 name: "bridge-door-verified-unlock",
                 file: "src/cross_domain/bridge_tx.rs",
@@ -342,14 +332,13 @@ pub fn self_test() -> Result<String, String> {
         || std::env::current_dir().unwrap_or_default(),
         std::path::PathBuf::from,
     );
-    if !root.join("src/execution/executor.rs").is_file() {
+    if !root.join("src/cross_domain/bridge_tx.rs").is_file() {
         return Err(String::from(
             "canary: real tree not found (run from the repo root)",
         ));
     }
     let tmp = crate::gates::rust_literals::exclusive_scratch_dir("budlum-gates-ohg")?;
     let files = [
-        "src/execution/executor.rs",
         "src/cross_domain/bridge_tx.rs",
         "src/consensus/pow.rs",
         "src/consensus/poa.rs",

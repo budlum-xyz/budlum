@@ -631,12 +631,12 @@ impl Executor {
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
 
                 let delegated_stake = state.registry.delegated_stake(&tx.from);
-                let min_stake = if delegated_stake > 0 {
-                    Self::validator_active_floor(state, &tx.from, tx.chain_id)
-                } else {
-                    crate::core::chain_config::Network::from_chain_id(tx.chain_id)
-                        .map_or(1, |network| network.min_stake())
-                };
+                // The floor every exit path enforces. A bond without
+                // delegations used to be held to the network constant alone,
+                // so a voted `min_stake` stopped applying to it: one more
+                // unit staked put a validator below the voted floor back in
+                // the active set.
+                let min_stake = Self::validator_active_floor(state, &tx.from, tx.chain_id);
                 let liveness_suspended = state.liveness.is_suspended(&tx.from);
                 let validator = state.get_validator_mut(&tx.from);
 
@@ -847,12 +847,8 @@ impl Executor {
                     .map_err(|error| BudlumError::validation("lane_key_in_use", error))?;
 
                 let delegated_stake = state.registry.delegated_stake(&tx.from);
-                let min_stake = if delegated_stake > 0 {
-                    Self::validator_active_floor(state, &tx.from, tx.chain_id)
-                } else {
-                    crate::core::chain_config::Network::from_chain_id(tx.chain_id)
-                        .map_or(1, |network| network.min_stake())
-                };
+                // The same floor as the stake door above.
+                let min_stake = Self::validator_active_floor(state, &tx.from, tx.chain_id);
                 let liveness_suspended = state.liveness.is_suspended(&tx.from);
                 let epoch = state.epoch_index;
                 let validator = state.get_validator_mut(&tx.from).ok_or_else(|| {
@@ -1172,9 +1168,10 @@ impl Executor {
                         // The full escalating proposal price checked above. Do
                         // Not levy a second hidden debit: the fee-only protocol
                         // Must route the charged amount through block settlement.
+                        let stakes = state.proposer_stakes(&tx.from);
                         state
                             .governance
-                            .create_proposal(tx.from, p_type, state.epoch_index, duration)
+                            .open_proposal(tx.from, p_type, state.epoch_index, duration, &stakes)
                             .map_err(|e| {
                                 BudlumError::validation("governance_proposal_creation_failed", e)
                             })?;
@@ -2485,142 +2482,6 @@ impl Executor {
                             "relayer_bridge_effect_requires_domain_event",
                             "Bridge value effects require a domain-event proof through the Bridge transaction",
                         ));
-                    }
-                    if res.success {
-                        match msg.kind {
-                            crate::cross_domain::message::MessageKind::BridgeLock => {
-                                // Inbound lock from external chain -> Mint on Budlum.
-                                // The amounts and the ceiling are settled before the
-                                // bridge state moves: once `mint` has run, the replay
-                                // id is spent and the transfer reads as minted, so a
-                                // refusal after it would leave a consumed lock with
-                                // nothing, or only part, credited.
-                                let transfer = state
-                                    .bridge_state
-                                    .get_transfer(&msg.message_id)
-                                    .ok_or_else(|| {
-                                        BudlumError::validation(
-                                            "bridge_mint_failed",
-                                            "Unknown bridge transfer for mint",
-                                        )
-                                    })?
-                                    .clone();
-                                let params = *state.registry.params();
-                                let (final_amount, fee) =
-                                    crate::cross_domain::bridge::split_bridge_fee(
-                                        transfer.amount,
-                                        params.bridge_relayer_fee_ppm,
-                                        params.bridge_relayer_min_fee,
-                                    )
-                                    .map_err(|e| {
-                                        BudlumError::validation("bridge_fee_below_minimum", e.0)
-                                    })?;
-                                // The split legs arrive as Bud, the money
-                                // type: bounded by construction, and the
-                                // legs rejoin through u64 arithmetic at the
-                                // balance boundary, in plain sight.
-                                let minted =
-                                    final_amount.get().checked_add(fee.get()).ok_or_else(|| {
-                                        BudlumError::validation(
-                                            "bridge_mint_failed",
-                                            "Bridge amount exceeds maximum representable balance",
-                                        )
-                                    })?;
-                                state.ensure_mint_headroom(minted).map_err(|e| {
-                                    BudlumError::validation("bridge_mint_overflow", &e)
-                                })?;
-                                state
-                                    .bridge_state
-                                    .mint(msg, state.current_block_height)
-                                    .map_err(|e| {
-                                        BudlumError::validation("bridge_mint_failed", e.0)
-                                    })?;
-                                // This is the supply-creating path: the on-chain
-                                // counterpart of the asset arriving from the bridge
-                                // is minted here, the same as in
-                                // `Blockchain::mint_bridge_transfer_from_verified_event`.
-                                // `try_mint_balance` asks the fixed ceiling; a plain
-                                // `try_add_balance` only guarded `u64` overflow, so a
-                                // chain already at `BUD_TOTAL_SUPPLY` kept minting
-                                // through this entry point while the RPC entry point
-                                // refused. The relayer fee comes out of the same mint
-                                // and is subject to the same ceiling.
-                                state
-                                    .try_mint_balance(&transfer.recipient, final_amount.get())
-                                    .map_err(|e| {
-                                        BudlumError::validation("bridge_mint_overflow", &e)
-                                    })?;
-                                // Credit relayer fee to tx.from (the
-                                // Relayer who submitted the proof). Previously the fee was
-                                // Silently dropped - BUD lost to the void. The submit_relay_proof
-                                // Path correctly credits the relayer; this path should too.
-                                if !fee.is_zero() {
-                                    state.try_mint_balance(&tx.from, fee.get()).map_err(|e| {
-                                        BudlumError::validation("bridge_fee_overflow", &e)
-                                    })?;
-                                }
-                            }
-                            crate::cross_domain::message::MessageKind::BridgeBurn => {
-                                // Inbound burn (from target back to source) -> Unlock on Budlum
-                                // Correlation_id is MANDATORY - without it
-                                // We cannot identify which transfer to unlock. Also, owner
-                                // Balance must be refunded after unlock (1% relayer fee
-                                // Deducted, consistent with submit_relay_proof).
-                                let transfer_id = msg.correlation_id.ok_or_else(|| {
-                                    BudlumError::validation(
-                                        "bridge_unlock_failed",
-                                        "Bridge burn message missing correlation_id",
-                                    )
-                                })?;
-                                let transfer = state
-                                    .bridge_state
-                                    .get_transfer(&transfer_id)
-                                    .ok_or_else(|| {
-                                        BudlumError::validation(
-                                            "bridge_unlock_failed",
-                                            "Unknown bridge transfer for unlock",
-                                        )
-                                    })?
-                                    .clone();
-                                // The check the other unlock path already had.
-                                // Both paths now call the same rule, so the
-                                // answer no longer depends on which entry
-                                // point the message came through.
-                                crate::cross_domain::bridge::check_burn_matches_lock_domain(
-                                    transfer.source_domain,
-                                    msg.target_domain,
-                                )
-                                .map_err(|e| {
-                                    BudlumError::validation("bridge_unlock_failed", e.0)
-                                })?;
-                                state
-                                    .bridge_state
-                                    .unlock(
-                                        transfer_id,
-                                        msg.source_domain,
-                                        state.current_block_height,
-                                    )
-                                    .map_err(|e| {
-                                        BudlumError::validation("bridge_unlock_failed", e.0)
-                                    })?;
-                                // Credit the exact units recorded when the burn debited
-                                // the holder, never a fresh split from live fee params.
-                                if transfer.burned_amount == 0 {
-                                    return Err(BudlumError::validation(
-                                        "bridge_unlock_failed",
-                                        "Bridge burn recorded no debit for this transfer",
-                                    ));
-                                }
-                                let final_amount =
-                                    crate::core::money::Bud::new(transfer.burned_amount);
-                                state
-                                    .try_add_balance(&transfer.owner, final_amount.get())
-                                    .map_err(|e| {
-                                        BudlumError::validation("bridge_unlock_overflow", &e)
-                                    })?;
-                            }
-                            _ => {}
-                        }
                     }
                 }
 
@@ -4303,10 +4164,9 @@ impl Executor {
                         ),
                     ));
                 }
-                let network = crate::core::chain_config::Network::from_chain_id(tx.chain_id);
                 match validator_tx {
                     ValidatorTx::Register(registration) => {
-                        let floor = network.map_or(1, |n| n.class_floor(registration.class));
+                        let floor = state.class_stake_floor(registration.class, tx.chain_id);
                         state
                             .validator_directory
                             .register_verified(registration, tx.amount, floor, epoch, tx.chain_id)
@@ -4329,7 +4189,7 @@ impl Executor {
                         }
                     }
                     ValidatorTx::ChangeClass { new_class, seat } => {
-                        let full_floor = network.map_or(1, |n| n.min_stake_full());
+                        let full_floor = state.full_validator_stake_floor(tx.chain_id);
                         state
                             .validator_directory
                             .request_class_change(
@@ -5930,14 +5790,31 @@ impl Executor {
                 expected_validator_set_hash,
                 justification_hash,
             } => {
-                // Governance-controlled domain unfreeze: queue for Blockchain to apply to ConsensusDomainRegistry.
-                state
+                // Governance-controlled domain unfreeze: queued for the end of
+                // the block, where the node also releases its quarantine
+                // rows. The checks the queue is drained under run here too:
+                // a request dropped at the drain leaves the vote recorded as
+                // executed while the domain stays frozen.
+                let request = crate::core::account::PendingDomainUnfreeze {
+                    domain_id,
+                    expected_validator_set_hash,
+                    justification_hash,
+                };
+                if state
                     .pending_domain_unfreezes
-                    .push(crate::core::account::PendingDomainUnfreeze {
-                        domain_id,
-                        expected_validator_set_hash,
-                        justification_hash,
-                    });
+                    .iter()
+                    .any(|queued| queued.domain_id == domain_id)
+                {
+                    return Ok(Err(format!(
+                        "domain unfreeze: domain {domain_id} is already unfrozen by an earlier decision of this block"
+                    )));
+                }
+                if let Err(reason) =
+                    crate::settlement::domains::check_domain_unfreeze(state, &request)
+                {
+                    return Ok(Err(format!("domain unfreeze: {reason}")));
+                }
+                state.pending_domain_unfreezes.push(request);
                 tracing::info!(
                     "Queued governance domain unfreeze: domain={} expected_hash={} justification={}",
                     domain_id,
@@ -5951,14 +5828,18 @@ impl Executor {
                 target_hash,
                 justification_hash,
             } => {
-                state
-                    .pending_domain_tip_resets
-                    .push(crate::core::account::PendingDomainTipReset {
-                        domain_id,
-                        target_height,
-                        target_hash,
-                        justification_hash,
-                    });
+                let request = crate::core::account::PendingDomainTipReset {
+                    domain_id,
+                    target_height,
+                    target_hash,
+                    justification_hash,
+                };
+                if let Err(reason) =
+                    crate::settlement::domains::check_domain_tip_reset(state, &request)
+                {
+                    return Ok(Err(format!("domain tip reset: {reason}")));
+                }
+                state.pending_domain_tip_resets.push(request);
                 tracing::info!(
                     "Queued governance domain tip reset: domain={} target_height={} target_hash={} justification={}",
                     domain_id,

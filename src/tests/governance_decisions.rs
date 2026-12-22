@@ -1,0 +1,439 @@
+//! What a passed decision does when it comes due.
+//!
+//! A decision ends in one of two records: `Executed`, with its effect in the
+//! state, or `Refused`, with nothing written. Several kinds are queued and
+//! applied later in the block, and a queue that drops a request in silence
+//! leaves a vote recorded as executed with nothing behind it. Every test here
+//! compares the record with the state.
+
+use crate::core::account::{AccountState, PendingDomainTipReset, PendingDomainUnfreeze};
+use crate::core::address::Address;
+use crate::core::governance::{Proposal, ProposalStatus, ProposalType};
+use crate::core::transaction::DEFAULT_CHAIN_ID;
+use crate::domain::plugin::default_domain;
+use crate::domain::types::{Hash32, POW_HEADER_CHAIN_ADAPTER};
+use crate::domain::{ConsensusDomain, ConsensusKind, DomainCommitment, DomainStatus};
+use crate::execution::executor::Executor;
+use crate::settlement::domains::{
+    accept_verified_commitment, apply_domain_tip_resets, apply_domain_unfreezes,
+};
+
+const SET_HASH: Hash32 = [0x11; 32];
+const REASON: Hash32 = [0x22; 32];
+
+fn addr(byte: u8) -> Address {
+    Address::from([byte; 32])
+}
+
+/// A state whose proposal table holds `kinds` as passed decisions, all due,
+/// with ids from 1 in the given order.
+fn due(mut state: AccountState, kinds: Vec<ProposalType>) -> AccountState {
+    for (id, kind) in (1u64..).zip(kinds) {
+        let mut proposal = Proposal::new(id, addr(0x51), kind, 0, 10);
+        proposal.status = ProposalStatus::Passed;
+        state.governance.proposals.push(proposal);
+    }
+    state.epoch_index = 50;
+    state
+}
+
+fn status(state: &AccountState, id: u64) -> ProposalStatus {
+    state
+        .governance
+        .proposals
+        .iter()
+        .find(|p| p.id == id)
+        .map(|p| p.status.clone())
+        .expect("the proposal stays in the table")
+}
+
+fn apply_due(state: &mut AccountState) {
+    Executor::finalize_block_checked(state, &[], None)
+        .expect("no decision may stop the block it comes due in");
+}
+
+fn pow_domain(id: u32) -> ConsensusDomain {
+    let mut domain = default_domain(
+        id,
+        ConsensusKind::PoW,
+        u64::from(id) + 900,
+        POW_HEADER_CHAIN_ADAPTER,
+        1,
+    );
+    domain.validator_set_hash = SET_HASH;
+    domain
+}
+
+/// A state with `id` registered as a proof-of-work domain in `status`.
+fn with_domain(id: u32, status: DomainStatus) -> AccountState {
+    let mut state = AccountState::new();
+    state
+        .settlement
+        .domains
+        .register(pow_domain(id))
+        .expect("the domain registers");
+    state
+        .settlement
+        .domains
+        .set_status(id, status)
+        .expect("the domain is known");
+    state
+}
+
+const fn unfreeze(domain_id: u32, expected_validator_set_hash: Hash32) -> ProposalType {
+    ProposalType::UnfreezeConsensusDomain {
+        domain_id,
+        expected_validator_set_hash,
+        justification_hash: REASON,
+    }
+}
+
+const fn tip_reset(domain_id: u32, target_height: u64, target_hash: Hash32) -> ProposalType {
+    ProposalType::ResetConsensusDomainTip {
+        domain_id,
+        target_height,
+        target_hash,
+        justification_hash: REASON,
+    }
+}
+
+/// A vote that unfroze nothing is not recorded as executed: an unknown
+/// domain, an active one, and one whose validator set changed since the vote.
+#[test]
+fn an_unfreeze_the_domain_does_not_allow_is_refused() {
+    let cases = [
+        (
+            "unknown",
+            with_domain(40, DomainStatus::Frozen),
+            41,
+            SET_HASH,
+        ),
+        (
+            "active",
+            with_domain(40, DomainStatus::Active),
+            40,
+            SET_HASH,
+        ),
+        (
+            "another validator set",
+            with_domain(40, DomainStatus::Frozen),
+            40,
+            [0x12; 32],
+        ),
+    ];
+    for (name, state, target, expected) in cases {
+        let before = state.settlement.domains.get(40).unwrap().status;
+        let mut state = due(state, vec![unfreeze(target, expected)]);
+        apply_due(&mut state);
+        assert_eq!(status(&state, 1), ProposalStatus::Refused, "{name}");
+        assert!(state.pending_domain_unfreezes.is_empty(), "{name}");
+        assert_eq!(
+            state.settlement.domains.get(40).unwrap().status,
+            before,
+            "{name}"
+        );
+        assert!(
+            state.governance.applied_domain_unfreezes.is_empty(),
+            "{name}"
+        );
+    }
+}
+
+/// Two votes to unfreeze one domain can both pass. The first unfreezes it;
+/// the second finds nothing left to do and says so.
+#[test]
+fn one_block_unfreezes_a_domain_once() {
+    let state = with_domain(40, DomainStatus::Frozen);
+    let mut state = due(state, vec![unfreeze(40, SET_HASH), unfreeze(40, [0; 32])]);
+    apply_due(&mut state);
+    assert_eq!(status(&state, 1), ProposalStatus::Executed);
+    assert_eq!(status(&state, 2), ProposalStatus::Refused);
+    assert_eq!(state.pending_domain_unfreezes.len(), 1);
+
+    let pending = std::mem::take(&mut state.pending_domain_unfreezes);
+    assert_eq!(apply_domain_unfreezes(&mut state, &pending), vec![40]);
+    assert_eq!(
+        state.settlement.domains.get(40).unwrap().status,
+        DomainStatus::Active
+    );
+    assert_eq!(state.governance.applied_domain_unfreezes, pending);
+}
+
+/// The ledger of applied unfreezes holds decisions that applied. A request the
+/// drain refuses used to be written to it as well.
+#[test]
+fn a_dropped_unfreeze_is_not_recorded_as_applied() {
+    let mut state = with_domain(40, DomainStatus::Frozen);
+    let request = |domain_id, expected_validator_set_hash| PendingDomainUnfreeze {
+        domain_id,
+        expected_validator_set_hash,
+        justification_hash: REASON,
+    };
+    let unfrozen = apply_domain_unfreezes(
+        &mut state,
+        &[
+            request(41, SET_HASH),
+            request(40, [0x12; 32]),
+            request(40, SET_HASH),
+        ],
+    );
+    assert_eq!(unfrozen, vec![40]);
+    assert_eq!(
+        state.governance.applied_domain_unfreezes,
+        vec![request(40, SET_HASH)]
+    );
+}
+
+fn poa_commitment(height: u64, parent: u8, block: u8) -> DomainCommitment {
+    DomainCommitment {
+        domain_id: 60,
+        domain_height: height,
+        domain_block_hash: [block; 32],
+        parent_domain_block_hash: [parent; 32],
+        state_root: [block ^ 0x80; 32],
+        tx_root: [0x22; 32],
+        event_root: [0x33; 32],
+        finality_proof_hash: [0x44; 32],
+        consensus_kind: ConsensusKind::PoA,
+        validator_set_hash: [0u8; 32],
+        timestamp_ms: u128::from(1_000 + height),
+        sequence: height,
+        producer: None,
+        state_updates: std::collections::BTreeMap::new(),
+        hub_echo: None,
+        echo_opening: None,
+        delivered: Vec::new(),
+    }
+}
+
+/// A `PoA` domain with id 60, committed up to height 3: block hashes `0x71`,
+/// `0x72` and `0x73` over the genesis `0x70`.
+fn committed_domain() -> AccountState {
+    let mut state = AccountState::new();
+    let mut domain = default_domain(60, ConsensusKind::PoA, 960, "poa-v1", 0);
+    domain.last_committed_hash = [0x70; 32];
+    domain.genesis_state_root = [0x70; 32];
+    state
+        .settlement
+        .domains
+        .register(domain)
+        .expect("the domain registers");
+    for height in 1u8..=3 {
+        accept_verified_commitment(
+            &mut state,
+            poa_commitment(u64::from(height), 0x6F + height, 0x70 + height),
+        )
+        .expect("the domain commits");
+    }
+    assert_eq!(
+        state
+            .settlement
+            .domains
+            .get(60)
+            .unwrap()
+            .last_committed_height,
+        3
+    );
+    state
+}
+
+/// The tip goes back to a block the domain committed. A vote that names
+/// another hash at that height left the tip and the stored commitment
+/// disagreeing, and the next honest commitment then froze the domain.
+#[test]
+fn a_tip_reset_names_the_block_the_domain_committed() {
+    let cases = [
+        ("unknown domain", tip_reset(61, 1, [0x71; 32])),
+        ("above the tip", tip_reset(60, 4, [0x74; 32])),
+        ("another block at the height", tip_reset(60, 2, [0x7F; 32])),
+        (
+            "height 0 without the genesis root",
+            tip_reset(60, 0, [0x71; 32]),
+        ),
+    ];
+    for (name, kind) in cases {
+        let mut state = due(committed_domain(), vec![kind]);
+        apply_due(&mut state);
+        assert_eq!(status(&state, 1), ProposalStatus::Refused, "{name}");
+        assert!(state.pending_domain_tip_resets.is_empty(), "{name}");
+    }
+
+    let mut state = due(committed_domain(), vec![tip_reset(60, 2, [0x72; 32])]);
+    apply_due(&mut state);
+    assert_eq!(status(&state, 1), ProposalStatus::Executed);
+    let pending = std::mem::take(&mut state.pending_domain_tip_resets);
+    assert_eq!(apply_domain_tip_resets(&mut state, &pending), vec![60]);
+    let domain = state.settlement.domains.get(60).unwrap();
+    assert_eq!(domain.last_committed_height, 2);
+    assert_eq!(domain.last_committed_hash, [0x72; 32]);
+    // The honest successor still links to the tip.
+    accept_verified_commitment(&mut state, poa_commitment(3, 0x72, 0x73))
+        .expect("the domain goes on from the restored tip");
+    assert_eq!(
+        state.settlement.domains.get(60).unwrap().status,
+        DomainStatus::Active
+    );
+}
+
+/// Two resets of one domain in one block: the second is measured against the
+/// tip the first leaves, so it may go further back and never forward again.
+#[test]
+fn a_second_tip_reset_of_a_block_only_goes_further_back() {
+    let mut state = due(
+        committed_domain(),
+        vec![
+            tip_reset(60, 1, [0x71; 32]),
+            tip_reset(60, 2, [0x72; 32]),
+            tip_reset(60, 0, [0x70; 32]),
+        ],
+    );
+    apply_due(&mut state);
+    assert_eq!(status(&state, 1), ProposalStatus::Executed);
+    assert_eq!(status(&state, 2), ProposalStatus::Refused);
+    assert_eq!(status(&state, 3), ProposalStatus::Executed);
+    let heights: Vec<u64> = state
+        .pending_domain_tip_resets
+        .iter()
+        .map(|reset: &PendingDomainTipReset| reset.target_height)
+        .collect();
+    assert_eq!(heights, vec![1, 0]);
+    let pending = std::mem::take(&mut state.pending_domain_tip_resets);
+    assert_eq!(apply_domain_tip_resets(&mut state, &pending), vec![60, 60]);
+    assert_eq!(
+        state
+            .settlement
+            .domains
+            .get(60)
+            .unwrap()
+            .last_committed_height,
+        0
+    );
+}
+
+/// The epoch boundary has no writer for the kinds the executor applies. It
+/// recorded them as executed anyway, so a decision whose tally became final in
+/// the boundary block was closed there and never reached the executor.
+#[test]
+fn the_epoch_boundary_leaves_the_executors_decisions_open() {
+    use crate::cross_domain::economic_guard::DomainCeilingPolicy;
+    use crate::cross_domain::external::intake::PinnedExternalAnchor;
+    use crate::cross_domain::external::spec::SecurityBacking;
+
+    let (anchor, _, golden) = crate::cross_domain::external::nipopow::tests::make_golden_fixture();
+    let kinds = vec![
+        unfreeze(60, [0; 32]),
+        tip_reset(60, 1, [0x71; 32]),
+        ProposalType::PinExternalAnchor {
+            network: golden.network,
+            anchor: PinnedExternalAnchor::Nipopow(anchor),
+            expected_previous: None,
+            justification_hash: REASON,
+        },
+        ProposalType::InstallBridgeCeiling {
+            domain_id: 60,
+            policy: DomainCeilingPolicy {
+                backing: SecurityBacking::Work {
+                    difficulty_bits: 20,
+                },
+                work_window_cap_atoms: 1_000_000,
+                ..DomainCeilingPolicy::default()
+            },
+            justification_hash: REASON,
+        },
+        ProposalType::ChangeBaseFee(100),
+    ];
+    for kind in &kinds[..4] {
+        assert!(kind.applied_by_the_executor_alone(), "{kind:?}");
+        let proposal = Proposal::new(9, addr(0x51), kind.clone(), 0, 10);
+        assert!(
+            committed_domain().execute_proposal(&proposal).is_err(),
+            "{kind:?} has no writer outside the executor"
+        );
+    }
+    let mut state = due(committed_domain(), kinds);
+    state
+        .settlement
+        .domains
+        .set_status(60, DomainStatus::Frozen)
+        .unwrap();
+    state.advance_epoch(1_000, DEFAULT_CHAIN_ID);
+    for id in 1..=4 {
+        assert_eq!(status(&state, id), ProposalStatus::Passed, "proposal {id}");
+    }
+    assert_eq!(
+        status(&state, 5),
+        ProposalStatus::Executed,
+        "the boundary still applies its own kinds"
+    );
+
+    apply_due(&mut state);
+    for id in 1..=2 {
+        assert_eq!(
+            status(&state, id),
+            ProposalStatus::Executed,
+            "the next block applies proposal {id}"
+        );
+    }
+}
+
+/// A freeze or an unfreeze by an admin without a seat on the domain, or for an
+/// account nobody froze, is refused at the vote instead of dropped at the end
+/// of the block.
+#[test]
+fn a_compliance_decision_without_its_ground_is_refused() {
+    let operator = addr(70);
+    let base = || {
+        let mut state = AccountState::new();
+        let mut domain = default_domain(70, ConsensusKind::PoA, 970, "poa-authority-quorum", 0);
+        domain.operator = Some(operator);
+        state
+            .settlement
+            .domains
+            .register(domain)
+            .expect("the domain registers");
+        state
+    };
+    let freeze = |domain_id, admin, address| ProposalType::FreezePoaAccount {
+        domain_id,
+        admin,
+        address,
+        reason_hash: REASON,
+    };
+    let release = |domain_id, admin, address| ProposalType::UnfreezePoaAccount {
+        domain_id,
+        admin,
+        address,
+        reason_hash: REASON,
+    };
+    let member = addr(0x44);
+
+    let mut state = due(
+        base(),
+        vec![
+            freeze(70, addr(0x45), member),
+            freeze(71, operator, member),
+            release(70, operator, member),
+        ],
+    );
+    state.advance_epoch(1_000, DEFAULT_CHAIN_ID);
+    for id in 1..=3 {
+        assert_eq!(status(&state, id), ProposalStatus::Refused, "proposal {id}");
+    }
+    assert!(state.pending_poa_freezes.is_empty());
+    assert!(state.pending_poa_unfreezes.is_empty());
+
+    // The operator's freeze lands, and a release of the same block answers it.
+    let mut state = due(
+        base(),
+        vec![freeze(70, operator, member), release(70, operator, member)],
+    );
+    state.advance_epoch(1_000, DEFAULT_CHAIN_ID);
+    assert_eq!(status(&state, 1), ProposalStatus::Executed);
+    assert_eq!(status(&state, 2), ProposalStatus::Executed);
+    assert_eq!(state.drain_pending_poa_compliance(1), 2);
+    assert!(!state.poa_compliance.is_frozen(
+        crate::registry::ComplianceDomainKind::PoA,
+        70,
+        &member
+    ));
+}

@@ -2332,6 +2332,27 @@ impl AccountState {
             .max(1)
     }
 
+    /// The bond floor of a validator class on `chain_id`, for every door of the
+    /// validator directory: the voted seat floor for a class that holds a
+    /// consensus seat, the network's mobile floor for the others. The voted
+    /// `min_stake` prices a seat and does not bind a phone.
+    #[must_use]
+    pub(crate) fn class_stake_floor(
+        &self,
+        class: crate::validators::ValidatorClass,
+        chain_id: u64,
+    ) -> u64 {
+        if class.holds_seat() {
+            return self.full_validator_stake_floor(chain_id);
+        }
+        crate::core::chain_config::Network::from_chain_id(chain_id)
+            .map_or_else(
+                || self.registry.params().min_stake / 100,
+                |network| network.class_floor(class),
+            )
+            .max(1)
+    }
+
     /// The accounts whose duty batches the pool's free lane admits on the
     /// default chain.
     #[must_use]
@@ -2350,13 +2371,10 @@ impl AccountState {
         &self,
         chain_id: u64,
     ) -> std::collections::BTreeSet<Address> {
-        let network = crate::core::chain_config::Network::from_chain_id(chain_id);
-        let registry_floor = self.registry.params().min_stake.max(1);
         let full_floor = self.full_validator_stake_floor(chain_id);
         let base_floor = self.validator_stake_floor(chain_id);
-        let mobile_floor = network
-            .map_or_else(|| (registry_floor / 100).max(1), |n| n.min_stake_mobile())
-            .max(1);
+        let mobile_floor =
+            self.class_stake_floor(crate::validators::ValidatorClass::Mobile, chain_id);
         let mut signers = std::collections::BTreeSet::new();
         for (address, validator) in &self.validators {
             let needed = if validator.hcle.is_some() {
@@ -3912,7 +3930,6 @@ impl AccountState {
                 "a validator transaction needs a zero recipient and empty data",
             ));
         }
-        let network = crate::core::chain_config::Network::from_chain_id(tx.chain_id);
         match vtx {
             ValidatorTx::Register(registration) => {
                 if registration.owner != tx.from {
@@ -3921,7 +3938,7 @@ impl AccountState {
                         "the owner of a registration must be the sender",
                     ));
                 }
-                let floor = network.map_or(1, |n| n.class_floor(registration.class));
+                let floor = self.class_stake_floor(registration.class, tx.chain_id);
                 if tx.amount < floor {
                     return Err(refuse(
                         "validator_stake_below_class_floor",
@@ -4199,8 +4216,7 @@ impl AccountState {
                 epoch,
             )
             .map_err(|e| format!("{e:?}"))?;
-        let floor = crate::core::chain_config::Network::from_chain_id(chain_id)
-            .map_or(1, |n| n.min_stake_full());
+        let floor = self.full_validator_stake_floor(chain_id);
         self.add_validator_with_floor(owner, stake, floor);
         let validator = self
             .validators
@@ -4335,7 +4351,6 @@ impl AccountState {
     /// at the epoch boundary, after the epoch index moved.
     fn activate_validator_changes(&mut self, chain_id: u64) {
         let due = self.validator_directory.activate_due(self.epoch_index);
-        let network = crate::core::chain_config::Network::from_chain_id(chain_id);
         for (owner, class, seat) in due {
             if !class.holds_seat() {
                 self.validator_directory
@@ -4346,8 +4361,7 @@ impl AccountState {
             else {
                 continue;
             };
-            let floor = network.map_or(1, |n| n.class_floor(class));
-            if record.stake < floor {
+            if record.stake < self.class_stake_floor(class, chain_id) {
                 tracing::warn!(owner = %owner, "class change to Full dropped: the bond is below the Full floor");
                 continue;
             }
@@ -4387,6 +4401,19 @@ impl AccountState {
             .get(&voter.0)
             .map_or(0, |m| m.bond);
         (stake, bond)
+    }
+
+    /// The live eligible stake of `proposer` and of everyone with a governance
+    /// proposal open, which is what decides who keeps a proposal slot
+    /// ([`crate::core::governance::GovernanceState::open_proposal`]).
+    pub(crate) fn proposer_stakes(&self, proposer: &Address) -> BTreeMap<Address, u64> {
+        self.governance
+            .active_proposals()
+            .into_iter()
+            .map(|open| open.proposer)
+            .chain(std::iter::once(*proposer))
+            .map(|address| (address, self.governance_weights_of(&address).0))
+            .collect()
     }
 
     /// Whether the sender may send this form of a `Vote` transaction.
@@ -4464,6 +4491,7 @@ impl AccountState {
         for proposal in &self.governance.proposals {
             if proposal.status != crate::core::governance::ProposalStatus::Passed
                 || !proposal.activation_ready(current_epoch)
+                || proposal.p_type.applied_by_the_executor_alone()
             {
                 continue;
             }
@@ -4848,10 +4876,10 @@ impl AccountState {
                         if proposal.status == crate::core::governance::ProposalStatus::Active {
                             proposal.reduce_vote_weight(address, u64::MAX);
                         }
-                        tracing::info!(
-                            "Executing Governance: Slashed validator {address} (evidence-verified)"
-                        );
                     }
+                    tracing::info!(
+                        "Executing Governance: Slashed validator {address} (evidence-verified)"
+                    );
                 } else {
                     return Err(format!(
                         "SlashValidator {address}: no eligible unconsumed validator slashing record matching the committed evidence_hash"
@@ -4902,15 +4930,19 @@ impl AccountState {
                 address,
                 reason_hash,
             } => {
-                // Queued for the blockchain layer, which
-                // reads the domain kind from the domain record and verifies
-                // the named admin before the ledger moves.
-                self.pending_poa_freezes.push(PendingPoaCompliance {
-                    domain_id: *domain_id,
-                    admin: *admin,
-                    target: *address,
-                    reason_hash: *reason_hash,
-                });
+                // Queued for the end of the block, which verifies the named
+                // admin again before the ledger moves. A decision the drain
+                // would drop is refused here, where the ledger records it.
+                self.queue_poa_compliance(
+                    PendingPoaCompliance {
+                        domain_id: *domain_id,
+                        admin: *admin,
+                        target: *address,
+                        reason_hash: *reason_hash,
+                    },
+                    false,
+                )
+                .map_err(|reason| format!("FreezePoaAccount domain {domain_id}: {reason}"))?;
                 tracing::info!(
                     "Executing Governance: PoA freeze of {address} on domain {domain_id} queued"
                 );
@@ -4921,12 +4953,16 @@ impl AccountState {
                 address,
                 reason_hash,
             } => {
-                self.pending_poa_unfreezes.push(PendingPoaCompliance {
-                    domain_id: *domain_id,
-                    admin: *admin,
-                    target: *address,
-                    reason_hash: *reason_hash,
-                });
+                self.queue_poa_compliance(
+                    PendingPoaCompliance {
+                        domain_id: *domain_id,
+                        admin: *admin,
+                        target: *address,
+                        reason_hash: *reason_hash,
+                    },
+                    true,
+                )
+                .map_err(|reason| format!("UnfreezePoaAccount domain {domain_id}: {reason}"))?;
                 tracing::info!(
                     "Executing Governance: PoA unfreeze of {address} on domain {domain_id} queued"
                 );
@@ -5048,16 +5084,17 @@ impl AccountState {
                     }
                 }
             }
-            ProposalType::UnfreezeConsensusDomain { domain_id, .. } => {
-                // Domain unfreeze is handled via GovernanceAction -> pending_domain_unfreezes queue
-                // And applied in Blockchain layer to ConsensusDomainRegistry (durable).
-                tracing::info!("Executing Governance: UnfreezeConsensusDomain {domain_id} queued for Blockchain registry");
-            }
-            ProposalType::ResetConsensusDomainTip { domain_id, .. } => {
-                // Handled via GovernanceAction -> pending_domain_tip_resets queue
-                // and drained deterministically inside apply_block_effects.
-                tracing::info!(
-                    "Executing Governance: ResetConsensusDomainTip {domain_id} queued for Blockchain registry"
+            // Written by the executor's `GovernanceAction` arms alone, inside
+            // block execution. A second writer here would apply the same vote
+            // twice on two paths, and an `Ok` would record it as executed
+            // with nothing changed.
+            ProposalType::UnfreezeConsensusDomain { .. }
+            | ProposalType::ResetConsensusDomainTip { .. }
+            | ProposalType::PinExternalAnchor { .. }
+            | ProposalType::InstallBridgeCeiling { .. } => {
+                return Err(
+                    "this decision is applied by the block executor, not at the epoch boundary"
+                        .into(),
                 );
             }
             ProposalType::BnsSetPrimarySellers { sellers } => {
@@ -5071,24 +5108,6 @@ impl AccountState {
                     ),
                     Err(e) => return Err(format!("BnsSetPrimarySellers: {e}")),
                 }
-            }
-            ProposalType::PinExternalAnchor { network, .. } => {
-                // Applied by the executor's `GovernanceAction::PinExternalAnchor`
-                // arm, inside block execution, which is where every node sees
-                // the same anchor. A second writer here would install the same
-                // vote twice on two different paths.
-                tracing::warn!(
-                    "PinExternalAnchor for network {network} reached execute_proposal; \
-                     the anchor is installed by the GovernanceAction path"
-                );
-            }
-            ProposalType::InstallBridgeCeiling { domain_id, .. } => {
-                // Applied by the executor's `GovernanceAction::InstallBridgeCeiling`
-                // arm inside block execution, like `PinExternalAnchor`.
-                tracing::warn!(
-                    "InstallBridgeCeiling for domain {domain_id} reached execute_proposal; \
-                     the ceiling is installed by the GovernanceAction path"
-                );
             }
             ProposalType::BnsSetBaseCost { base_cost } => {
                 match self.bns_registry.set_base_cost(*base_cost) {
@@ -5213,12 +5232,6 @@ impl AccountState {
         }
     }
 
-    /// Deterministically drain governance-queued `PoA` compliance requests inside
-    /// block execution (`apply_block_effects`), BEFORE `calculate_state_root`.
-    ///
-    /// Authority is verified purely against `self.poa_onboarding` so block
-    /// producers, validators, startup replay, reorg rebuilds and snapshot
-    /// rebuilds all derive the exact same `poa_compliance` state root.
     /// Apply a `PoA` compliance freeze/unfreeze after verifying the domain record
     /// is genuinely `ConsensusKind::PoA` and `admin` holds domain authority.
     pub(crate) fn apply_poa_compliance_request(
@@ -5266,6 +5279,76 @@ impl AccountState {
         result.map_err(|e| format!("{e:?}"))
     }
 
+    /// Queue a governance `PoA` freeze or unfreeze for the end of the block.
+    ///
+    /// [`Self::drain_pending_poa_compliance`] drops a request it cannot apply
+    /// without a word. Everything it checks is therefore checked here first,
+    /// so the proposal is recorded as refused and not as executed with
+    /// nothing in the ledger behind it.
+    ///
+    /// # Errors
+    ///
+    /// The named admin holds no authority on a registered `PoA` domain, an
+    /// unfreeze names an account that is not frozen there, or the freeze
+    /// ledger is full.
+    fn queue_poa_compliance(
+        &mut self,
+        request: PendingPoaCompliance,
+        unfreeze: bool,
+    ) -> Result<(), String> {
+        let PendingPoaCompliance {
+            domain_id,
+            admin,
+            target,
+            reason_hash,
+        } = request;
+        if target == Address::zero() || reason_hash == [0u8; 32] {
+            return Err("the account or the reason hash is zero".into());
+        }
+        if !self.poa_admin_may_act(domain_id, &admin) {
+            return Err(format!(
+                "admin {} holds no authority on a registered PoA domain",
+                admin.to_hex()
+            ));
+        }
+        // Freezes drain before unfreezes, so an unfreeze may answer a freeze
+        // of the same block.
+        let on_domain = |queued: &&PendingPoaCompliance| queued.domain_id == domain_id;
+        if unfreeze {
+            let frozen = self.poa_compliance.is_frozen(
+                crate::registry::ComplianceDomainKind::PoA,
+                domain_id,
+                &target,
+            ) || self
+                .pending_poa_freezes
+                .iter()
+                .filter(on_domain)
+                .any(|queued| queued.target == target);
+            if !frozen {
+                return Err(format!("account {} is not frozen", target.to_hex()));
+            }
+            self.pending_poa_unfreezes.push(request);
+            return Ok(());
+        }
+        self.poa_compliance
+            .check_freeze_room(
+                domain_id,
+                &target,
+                self.pending_poa_freezes.len(),
+                self.pending_poa_freezes.iter().filter(on_domain).count(),
+            )
+            .map_err(|e| format!("{e:?}"))?;
+        self.pending_poa_freezes.push(request);
+        Ok(())
+    }
+
+    /// Drain the governance-queued `PoA` compliance requests inside block
+    /// execution, before the state root is taken, freezes first. Returns how
+    /// many of them moved the ledger.
+    ///
+    /// Authority is read from the domain record and `self.poa_onboarding`
+    /// alone, so block producers, validators, startup replay, reorg rebuilds
+    /// and snapshot rebuilds derive the same `poa_compliance` root.
     pub fn drain_pending_poa_compliance(&mut self, height: u64) -> usize {
         let freezes = std::mem::take(&mut self.pending_poa_freezes);
         let unfreezes = std::mem::take(&mut self.pending_poa_unfreezes);
@@ -6018,10 +6101,13 @@ impl AccountState {
     /// The aggregate ledger cannot cover the recorded amount - that would
     /// mean the two ledgers disagree, and paying anyway would hide it.
     pub fn release_pool_deposit_row(&mut self, key: &str) -> Result<u64, String> {
-        let Some((owner, amount)) = self.pool_deposit_rows.remove(key) else {
+        let Some((owner, amount)) = self.pool_deposit_rows.get(key).copied() else {
             return Ok(0);
         };
+        // The row goes only once its deposit went: removed first, a refused
+        // release would leave the escrow holding money no row names.
         self.release_pool_deposit(&owner, amount)?;
+        self.pool_deposit_rows.remove(key);
         Ok(amount)
     }
 
@@ -8238,6 +8324,35 @@ mod tests {
         assert_eq!(state.total_staked_supply(), 2_000);
         assert_eq!(state.total_unbonding_supply(), 3_000);
         assert_eq!(state.total_bud_committed(), 6_000);
+    }
+
+    /// A release the escrow cannot cover keeps the row that names the deposit.
+    /// The row used to go first, so a refused release left the escrow holding
+    /// money no row accounted for.
+    #[test]
+    fn a_refused_deposit_release_keeps_its_row() {
+        let depositor = test_addr_from_byte(44u8);
+        let other = test_addr_from_byte(45u8);
+        let mut state = AccountState::new();
+        state.add_balance(&depositor, 1_000);
+        state
+            .lock_pool_deposit_row("row", &depositor, 400)
+            .expect("a funded depositor locks");
+        // The claim behind the row rides away, as a rollover moves it.
+        assert_eq!(state.move_pool_deposit_claim(&depositor, &other, 400), 400);
+        let before = state.calculate_state_root();
+        assert!(state.release_pool_deposit_row("row").is_err());
+        assert_eq!(
+            state.pool_deposit_rows.get("row"),
+            Some(&(depositor, 400)),
+            "the refused release leaves the row"
+        );
+        assert_eq!(state.calculate_state_root(), before);
+
+        assert_eq!(state.move_pool_deposit_claim(&other, &depositor, 400), 400);
+        assert_eq!(state.release_pool_deposit_row("row"), Ok(400));
+        assert_eq!(state.get_balance(&depositor), 1_000);
+        assert!(state.pool_deposit_rows.is_empty());
     }
 
     #[test]

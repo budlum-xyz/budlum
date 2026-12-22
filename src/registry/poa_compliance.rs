@@ -345,6 +345,35 @@ impl PoaComplianceRegistry {
         Ok(())
     }
 
+    /// Whether the ledger has room to freeze `address` on `domain_id` once the
+    /// freezes already queued ahead of it land: `queued` of them over every
+    /// domain, `queued_on_domain` on this one. An account that is already
+    /// frozen there takes no new row.
+    ///
+    /// # Errors
+    ///
+    /// [`PoaComplianceError::CapacityExceeded`] when either table is full.
+    pub fn check_freeze_room(
+        &self,
+        domain_id: DomainId,
+        address: &Address,
+        queued: usize,
+        queued_on_domain: usize,
+    ) -> Result<(), PoaComplianceError> {
+        if self.freezes.contains_key(&(domain_id, *address)) {
+            return Ok(());
+        }
+        if self.freezes.len().saturating_add(queued) >= MAX_POA_COMPLIANCE_ENTRIES_GLOBAL
+            || self
+                .domain_freeze_count(domain_id)
+                .saturating_add(queued_on_domain)
+                >= MAX_POA_COMPLIANCE_ENTRIES_PER_DOMAIN
+        {
+            return Err(PoaComplianceError::CapacityExceeded);
+        }
+        Ok(())
+    }
+
     /// Freeze on the authority of a NAMED admin, scoped to `domain_id`, not a
     /// bare `bool` or chain-wide map anybody could hijack across `PoA` domains.
     /// The caller verifies the admin against `domain_id`'s admin set first;
@@ -370,15 +399,7 @@ impl PoaComplianceRegistry {
             return Err(PoaComplianceError::ZeroSubjectAddress);
         }
         let evidence_hash = Self::ensure_non_zero(reason_hash)?;
-        let key = (domain_id, address);
-        if !self.freezes.contains_key(&key) {
-            if self.freezes.len() >= MAX_POA_COMPLIANCE_ENTRIES_GLOBAL {
-                return Err(PoaComplianceError::CapacityExceeded);
-            }
-            if self.domain_freeze_count(domain_id) >= MAX_POA_COMPLIANCE_ENTRIES_PER_DOMAIN {
-                return Err(PoaComplianceError::CapacityExceeded);
-            }
-        }
+        self.check_freeze_room(domain_id, &address, 0, 0)?;
         self.freezes.insert(
             (domain_id, address),
             FreezeRecord {

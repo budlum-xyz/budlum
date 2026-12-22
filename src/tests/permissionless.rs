@@ -915,6 +915,61 @@ fn separate_consensus_key_transaction_activates_bonded_validator() {
     assert_ne!(hash_before, hash_after);
 }
 
+/// Governance may vote the bond floor above the network's. The exits already
+/// held a validator to the voted floor; the two doors that seat one, `Stake`
+/// and `RegisterConsensusKeys`, held it to the network constant alone, so one
+/// more unit staked, or the keys sent again, put it back in the active set.
+#[test]
+fn a_voted_bond_floor_binds_the_doors_that_seat_a_validator() {
+    let chain_id = Network::Devnet.chain_id().value();
+    let network_floor = Network::Devnet.min_stake();
+    let voted_floor = network_floor * 4;
+    let mut state = AccountState::new();
+    let mut params = *state.registry.params();
+    params.min_stake = voted_floor;
+    state.registry.set_params(params);
+
+    let keys = ValidatorKeys::generate().expect("validator keys");
+    let validator = Address::from(keys.sig_key.public_key_bytes());
+    let fee = state.base_fee.max(1);
+    state.add_balance(&validator, voted_floor + fee * 10);
+    state.add_validator_with_floor(validator, network_floor, voted_floor);
+    state.get_validator_mut(&validator).unwrap().active = false;
+
+    let mut keys_tx = Transaction::new_consensus_key_registration(
+        validator,
+        fee,
+        0,
+        chain_id,
+        consensus_key_registration(&keys, chain_id, &validator),
+    );
+    keys_tx.sign(&keys.sig_key);
+    Executor::apply_transaction(&mut state, &keys_tx).expect("a bonded validator sets its keys");
+    let seated = state.get_validator(&validator).unwrap();
+    assert!(seated.is_consensus_ready());
+    assert!(
+        !seated.active,
+        "keys at the network floor must not seat a validator below the voted floor"
+    );
+
+    let stake = |state: &mut AccountState, amount: u64, nonce: u64| {
+        let tx = signed_stake_tx(&keys.sig_key, amount, nonce, chain_id, fee);
+        Executor::apply_transaction(state, &tx).expect("the stake applies");
+        state.get_validator(&validator).unwrap().active
+    };
+    assert!(
+        !stake(&mut state, 1, 1),
+        "one more unit at the network floor must not seat it either"
+    );
+    let missing = voted_floor - state.get_validator(&validator).unwrap().stake;
+    assert!(
+        !stake(&mut state, missing - 1, 2),
+        "one unit below the vote"
+    );
+    assert!(stake(&mut state, 1, 3), "the voted floor seats it");
+    assert!(state.registry.is_active(&validator, roles::VALIDATOR));
+}
+
 #[test]
 fn malformed_consensus_key_registration_is_atomic() {
     let mut state = AccountState::new();

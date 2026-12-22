@@ -1432,11 +1432,6 @@ pub fn accept_commitment(
     }
     let domain_id = commitment.domain_id;
     let budlum_height = state.current_block_height;
-    let expected_da_hash =
-        crate::domain::commitment_registry::DomainCommitmentRegistry::canonical_commitment_hash(
-            &commitment,
-        );
-    let _ = expected_da_hash;
     state
         .settlement
         .commitments
@@ -1537,20 +1532,6 @@ fn apply_pending_commitments(
     })
 }
 
-/// Accept a verified commitment and anchor its state root as the domain's
-/// external root, the value the relayer gate reads.
-///
-/// Only a proof that binds the root can anchor one. A `PoS` or BFT certificate
-/// signs the checkpoint hash and nothing else, so a commitment under it carries
-/// no root this layer could honestly anchor - the anchor stays unwritten and
-/// the commitment advances the domain's height and hash alone. A relayer that
-/// carried a genuine certificate could otherwise claim any state root, and the
-/// map written here is the value the relayer gate reads when it accepts an
-/// "intent executed" result.
-///
-/// # Errors
-///
-/// A zero state root, or any refusal of [`accept_commitment`].
 /// The canonical external chains this chain can hold a finalized-root anchor
 /// for: the ones its genesis seeds a consensus domain for.
 ///
@@ -1582,11 +1563,20 @@ pub fn anchor_recognized_chain(id: u32) -> Option<crate::core::transaction::Exte
     ANCHOR_RECOGNIZED_CHAINS.contains(&chain).then_some(chain)
 }
 
-/// Performs the requested operation.
+/// Accept a verified commitment and anchor its state root as the domain's
+/// external root, the value the relayer gate reads.
+///
+/// Only a proof that binds the root can anchor one. A `PoS` or BFT certificate
+/// signs the checkpoint hash and nothing else, so a commitment under it carries
+/// no root this layer could honestly anchor - the anchor stays unwritten and
+/// the commitment advances the domain's height and hash alone. A relayer that
+/// carried a genuine certificate could otherwise claim any state root, and the
+/// map written here is the value the relayer gate reads when it accepts an
+/// "intent executed" result.
 ///
 /// # Errors
 ///
-/// Returns an error if the operation fails.
+/// A zero state root, or any refusal of [`accept_commitment`].
 pub fn accept_verified_commitment(
     state: &mut AccountState,
     commitment: DomainCommitment,
@@ -2001,39 +1991,62 @@ pub fn submit_zk_proof(
     }
 }
 
+/// Whether a governance domain unfreeze can apply to `state` as it stands.
+///
+/// The executor asks before it queues the request and
+/// [`apply_domain_unfreezes`] asks again when it applies it, so a vote whose
+/// domain is unknown, already active or under another validator set is recorded
+/// as refused instead of as executed with nothing behind it.
+///
+/// # Errors
+///
+/// The reason the domain keeps its status.
+pub fn check_domain_unfreeze(
+    state: &AccountState,
+    req: &crate::core::account::PendingDomainUnfreeze,
+) -> Result<(), String> {
+    let domain_id = req.domain_id;
+    let domain = state
+        .settlement
+        .domains
+        .get(domain_id)
+        .ok_or_else(|| format!("domain {domain_id} is not registered"))?;
+    if domain.status != DomainStatus::Frozen {
+        return Err(format!(
+            "domain {domain_id} is not frozen (current status {:?})",
+            domain.status
+        ));
+    }
+    if req.expected_validator_set_hash != [0u8; 32]
+        && domain.validator_set_hash != req.expected_validator_set_hash
+    {
+        return Err(format!(
+            "domain {domain_id} validator set hash is {} but the vote expected {}; it needs a new proposal",
+            hex::encode(domain.validator_set_hash),
+            hex::encode(req.expected_validator_set_hash)
+        ));
+    }
+    Ok(())
+}
+
 /// Apply the governance-queued domain unfreezes a block drains, inside the
 /// `(state, block) -> state` transition. Each request unfreezes a frozen
 /// domain whose validator set still matches the one the vote saw; a request
-/// that no longer matches is skipped and needs a new proposal. Returns the
-/// domains it unfroze, so the node can release its observational ledgers.
+/// that no longer matches is skipped and needs a new proposal. The governance
+/// ledger records the decisions that applied, the newest one per domain, and
+/// never a refused one. Returns the domains it unfroze, so the node can release
+/// its observational ledgers.
 pub fn apply_domain_unfreezes(
     state: &mut AccountState,
     pending: &[crate::core::account::PendingDomainUnfreeze],
 ) -> Vec<DomainId> {
+    /// The newest applied decisions the governance ledger keeps.
+    const MAX_APPLIED_DOMAIN_UNFREEZES: usize = 256;
     let mut unfrozen = Vec::new();
     for req in pending {
         let domain_id = req.domain_id;
-        let Some(domain) = state.settlement.domains.get(domain_id) else {
-            tracing::warn!("UnfreezeGovernance: domain {domain_id} not found");
-            continue;
-        };
-        if domain.status != DomainStatus::Frozen {
-            tracing::warn!(
-                "UnfreezeGovernance: domain {} is not frozen (current={:?}) - rejected",
-                domain_id,
-                domain.status
-            );
-            continue;
-        }
-        if req.expected_validator_set_hash != [0u8; 32]
-            && domain.validator_set_hash != req.expected_validator_set_hash
-        {
-            tracing::warn!(
-                "UnfreezeGovernance: domain {} validator_set_hash mismatch expected={} actual={} - requires new proposal",
-                domain_id,
-                hex::encode(req.expected_validator_set_hash),
-                hex::encode(domain.validator_set_hash)
-            );
+        if let Err(reason) = check_domain_unfreeze(state, req) {
+            tracing::warn!("UnfreezeGovernance: {reason}");
             continue;
         }
         match state
@@ -2046,6 +2059,11 @@ pub fn apply_domain_unfreezes(
                     .settlement
                     .relayer_policy
                     .record_domain_unfreeze(domain_id, state.current_block_height);
+                let applied = &mut state.governance.applied_domain_unfreezes;
+                applied.retain(|earlier| earlier.domain_id != domain_id);
+                applied.push(req.clone());
+                let excess = applied.len().saturating_sub(MAX_APPLIED_DOMAIN_UNFREEZES);
+                applied.drain(..excess);
                 tracing::info!(
                     "Governance unfreeze: domain {} unfrozen via justification {}",
                     domain_id,
@@ -2083,6 +2101,67 @@ pub fn overdue_pending_commitments_for_domain(
     )
 }
 
+/// Whether a governance tip reset can apply to `state` as it stands.
+///
+/// The executor asks before it queues the request, when an earlier reset of
+/// the same domain may still wait in this block: the tip is then the one that
+/// reset leaves. [`apply_domain_tip_resets`] asks again after the queue is
+/// drained, when the domain record holds the tip.
+///
+/// # Errors
+///
+/// The reason the tip stays where it is.
+pub fn check_domain_tip_reset(
+    state: &AccountState,
+    req: &crate::core::account::PendingDomainTipReset,
+) -> Result<(), String> {
+    let domain_id = req.domain_id;
+    let domain = state
+        .settlement
+        .domains
+        .get(domain_id)
+        .ok_or_else(|| format!("domain {domain_id} is not registered"))?;
+    let tip = state
+        .pending_domain_tip_resets
+        .iter()
+        .rev()
+        .find(|queued| queued.domain_id == domain_id)
+        .map_or(domain.last_committed_height, |queued| queued.target_height);
+    if req.target_height > tip {
+        return Err(format!(
+            "domain {domain_id} target height {} exceeds the committed height {tip}",
+            req.target_height
+        ));
+    }
+    if req.target_height == 0 {
+        if req.target_hash != domain.genesis_state_root {
+            return Err(format!(
+                "domain {domain_id} target height 0 must restore the genesis state root"
+            ));
+        }
+        return Ok(());
+    }
+    // The commitment at the target height stays, with its state root anchored
+    // again. A tip hash that names another block would leave a record whose
+    // tip and stored commitment disagree, and the next honest commitment
+    // would then freeze the domain over its parent link.
+    if let Some(stored) = state
+        .settlement
+        .commitments
+        .find_by_height(domain_id, req.target_height)
+    {
+        if stored.domain_block_hash != req.target_hash {
+            return Err(format!(
+                "domain {domain_id} committed block {} at height {}, not {}",
+                hex::encode(stored.domain_block_hash),
+                req.target_height,
+                hex::encode(req.target_hash)
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Apply governance-queued consensus domain tip rollbacks inside the
 /// deterministic `(state, block) -> state` transition, rolling back the
 /// domain's `last_committed_height`/`last_committed_hash`, any accepted proof
@@ -2095,27 +2174,14 @@ pub fn apply_domain_tip_resets(
     let mut reset = Vec::new();
     for req in pending {
         let domain_id = req.domain_id;
+        if let Err(reason) = check_domain_tip_reset(state, req) {
+            tracing::warn!("ResetConsensusDomainTip: {reason}");
+            continue;
+        }
         let attests_state_root = {
             let Some(domain) = state.settlement.domains.get_mut(domain_id) else {
-                tracing::warn!("ResetConsensusDomainTip: domain {domain_id} not found");
                 continue;
             };
-            if req.target_height > domain.last_committed_height {
-                tracing::warn!(
-                    "ResetConsensusDomainTip: domain {} target_height {} exceeds committed height {}",
-                    domain_id,
-                    req.target_height,
-                    domain.last_committed_height
-                );
-                continue;
-            }
-            if req.target_height == 0 && req.target_hash != domain.genesis_state_root {
-                tracing::warn!(
-                    "ResetConsensusDomainTip: domain {} target_height 0 must restore genesis_state_root",
-                    domain_id
-                );
-                continue;
-            }
             domain.last_committed_height = req.target_height;
             domain.last_committed_hash = req.target_hash;
             CommitmentAttestation::for_domain(domain).state_root

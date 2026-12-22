@@ -199,11 +199,6 @@ impl DomainCommitmentRegistry {
         Some(commitment)
     }
 
-    /// Count queued commitments for `domain_id` strictly above `committed_height`.
-    ///
-    /// WIRING: Checked by `settlement::domains::accept_commitment` before
-    /// queueing out-of-order commitments above a domain's committed tip.
-    #[must_use]
     /// Quarantine a stored commitment whose underlying data-availability payload
     /// proved unavailable after submission, removing it from active lookup
     /// queues and blocking re-admission of the same `(domain_id, height, block_hash)`.
@@ -234,6 +229,11 @@ impl DomainCommitmentRegistry {
             .contains(&(domain_id, domain_height, domain_block_hash))
     }
 
+    /// Count queued commitments for `domain_id` strictly above `committed_height`.
+    ///
+    /// WIRING: Checked by `settlement::domains::accept_commitment` before
+    /// queueing out-of-order commitments above a domain's committed tip.
+    #[must_use]
     pub fn pending_count_above(&self, domain_id: DomainId, committed_height: u64) -> usize {
         let start = committed_height.saturating_add(1);
         self.commitments

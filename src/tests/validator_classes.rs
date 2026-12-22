@@ -173,6 +173,63 @@ fn validator_registration_requires_class_min_stake() {
     assert_eq!(state.validator_directory.get(&m.owner).unwrap().stake, 100);
 }
 
+/// Governance may vote the bond floor of a seat above the network's. The
+/// `Register` door and the class change read the network constant alone, so a
+/// bond the vote had ruled out still bought a seat. The vote prices a seat; a
+/// phone keeps its own floor.
+#[test]
+fn a_voted_bond_floor_binds_the_registration_door() {
+    let mut state = AccountState::new();
+    let mut params = *state.registry.params();
+    params.min_stake = 4_000;
+    state.registry.set_params(params);
+
+    let f = fixture(0x81, DEFAULT_CHAIN_ID);
+    state.add_balance(&f.owner, 10_000);
+    let register = |amount, class, n, f: &Fixture| {
+        tx(
+            f.owner,
+            amount,
+            0,
+            DEFAULT_CHAIN_ID,
+            ValidatorTx::Register(Box::new(registration(f, class, n))),
+        )
+    };
+    for below in [1_000, 3_999] {
+        assert_eq!(
+            apply(&mut state, &register(below, ValidatorClass::Full, 0x81, &f)).unwrap_err(),
+            "validator_stake_below_class_floor",
+            "a bond of {below} under a voted floor of 4,000"
+        );
+    }
+    assert!(!state.validators.contains_key(&f.owner));
+    apply(&mut state, &register(4_000, ValidatorClass::Full, 0x81, &f)).unwrap();
+    assert!(state.validators.get(&f.owner).unwrap().active);
+
+    let m = fixture(0x82, DEFAULT_CHAIN_ID);
+    state.add_balance(&m.owner, 10_000);
+    apply(
+        &mut state,
+        &register(1_000, ValidatorClass::Mobile, 0x82, &m),
+    )
+    .expect("the vote does not price a phone");
+    let to_full = tx(
+        m.owner,
+        0,
+        1,
+        DEFAULT_CHAIN_ID,
+        ValidatorTx::ChangeClass {
+            new_class: ValidatorClass::Full,
+            seat: Some(m.seat.clone()),
+        },
+    );
+    assert_eq!(
+        apply(&mut state, &to_full).unwrap_err(),
+        "validator_stake_below_class_floor",
+        "a mobile bond at the network floor does not buy a seat under the vote"
+    );
+}
+
 /// A Mobile bond leaves its owner's balance for the directory record and for
 /// nothing else, so the supply ledger has to find it there. It did not: each
 /// non-seat registration took its bond out of `total_bud_committed` and gave

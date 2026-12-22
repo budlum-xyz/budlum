@@ -92,6 +92,13 @@ pub const fn activation_delay_epochs(p_type: &ProposalType) -> u64 {
     }
 }
 
+/// Proposals open for votes at once, over every proposer. A bound on state and
+/// on the work of an epoch boundary; see [`GovernanceState::open_proposal`] for
+/// who holds a slot once it is reached.
+const MAX_ACTIVE_PROPOSALS: usize = 100;
+/// Proposals one proposer may have open at once.
+const MAX_ACTIVE_PROPOSALS_PER_PROPOSER: usize = 8;
+
 /// Minimal on-chain governance is parameter-only and whitelist-bound.
 pub const GOVERNANCE_PARAMETER_WHITELIST: &[&str] = &[
     "min_stake",
@@ -485,12 +492,28 @@ impl ProposalType {
         use crate::consensus::universal_finality::GatedAction;
         match self {
             Self::UnfreezeConsensusDomain { .. }
+            | Self::ResetConsensusDomainTip { .. }
             | Self::PoaAddAdmin { .. }
             | Self::PoaRemoveAdmin { .. }
             | Self::InstallBridgeCeiling { .. } => GatedAction::DomainRegistry,
             Self::TakedownContent { .. } => GatedAction::GovernanceTakedown,
             _ => GatedAction::GovernanceParam,
         }
+    }
+
+    /// Whether only the block executor can apply this kind, out of
+    /// [`GovernanceState::take_passed_actions`]. The epoch boundary has no
+    /// writer for them, so it leaves such a decision `Passed` instead of
+    /// recording it as executed with nothing changed.
+    #[must_use]
+    pub const fn applied_by_the_executor_alone(&self) -> bool {
+        matches!(
+            self,
+            Self::UnfreezeConsensusDomain { .. }
+                | Self::ResetConsensusDomainTip { .. }
+                | Self::PinExternalAnchor { .. }
+                | Self::InstallBridgeCeiling { .. }
+        )
     }
 }
 
@@ -812,6 +835,15 @@ impl Proposal {
         }
     }
 
+    /// Close an open proposal without a tally. Its window ends now, so the
+    /// retention of closed proposals counts from here and not from an
+    /// activation epoch it never reaches.
+    fn close_untallied(&mut self, current_epoch: u64) {
+        self.status = ProposalStatus::Failed;
+        self.end_epoch = self.end_epoch.min(current_epoch);
+        self.activation_epoch = Some(current_epoch);
+    }
+
     /// Tally the proposal once its window has closed: it passes when the
     /// weight voting for it reaches two thirds of the whole eligible weight
     /// of each lane, lane A and lane B separately. There is no participation
@@ -957,17 +989,48 @@ impl GovernanceState {
         hasher.finalize().into()
     }
 
-    /// Performs the requested operation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn create_proposal(
+    /// [`Self::open_proposal`] for a table where no proposer carries stake: a
+    /// full table refuses the newcomer.
+    #[cfg(test)]
+    pub(crate) fn create_proposal(
         &mut self,
         proposer: Address,
         p_type: ProposalType,
         current_epoch: u64,
         duration: u64,
+    ) -> Result<u64, String> {
+        self.open_proposal(
+            proposer,
+            p_type,
+            current_epoch,
+            duration,
+            &std::collections::BTreeMap::new(),
+        )
+    }
+
+    /// Open a proposal for `proposer` and return its id.
+    ///
+    /// `stakes` holds the live eligible stake of the proposer and of everyone
+    /// who has a proposal open. It decides who keeps a slot once
+    /// [`MAX_ACTIVE_PROPOSALS`] are open. The table used to refuse every
+    /// newcomer then, and a slot costs one flat fee and stays taken for the
+    /// whole voting window: a dozen validators at the bond floor could hold
+    /// every slot for years and leave the chain with no way to vote on
+    /// anything, a scheme retirement or a domain unfreeze included. The
+    /// weakest open proposal now yields to a proposer with more stake.
+    ///
+    /// # Errors
+    ///
+    /// The proposal carries a value its execution would refuse, the duration
+    /// is out of bounds, or no slot is open to this proposer. Nothing is
+    /// written on a refusal.
+    pub fn open_proposal(
+        &mut self,
+        proposer: Address,
+        p_type: ProposalType,
+        current_epoch: u64,
+        duration: u64,
+        stakes: &std::collections::BTreeMap<Address, u64>,
     ) -> Result<u64, String> {
         if proposer == Address::zero() {
             return Err("governance proposer must be non-zero".into());
@@ -1010,7 +1073,13 @@ impl GovernanceState {
                     return Err("ChangeBlockReward must be 0: validator income is fee-only".into());
                 }
             }
-            ProposalType::SlashValidator { evidence_hash, .. } => {
+            ProposalType::SlashValidator {
+                address,
+                evidence_hash,
+            } => {
+                if *address == Address::zero() {
+                    return Err("SlashValidator address must be non-zero".into());
+                }
                 if evidence_hash == &[0u8; 32] {
                     return Err("SlashValidator evidence_hash must be non-zero".into());
                 }
@@ -1163,7 +1232,31 @@ impl GovernanceState {
                     return Err("PoA compliance reason_hash must be non-zero".into());
                 }
             }
-            _ => {}
+            ProposalType::WhitelistVerifier { address }
+            | ProposalType::DewhitelistVerifier { address } => {
+                if *address == Address::zero() {
+                    return Err("the verifier address must be non-zero".into());
+                }
+            }
+            // The two B.U.D. kinds: an input execution always refuses must
+            // not take a slot, and a takedown without a reason leaves no
+            // trail.
+            ProposalType::RecommitSegment { space_root, .. } => {
+                if space_root == &[0u8; 32] {
+                    return Err("RecommitSegment space_root must be non-zero".into());
+                }
+            }
+            ProposalType::TakedownContent {
+                content,
+                reason_hash,
+            } => {
+                if content.kind != crate::bud::content_id::ContentIdKind::Public {
+                    return Err("TakedownContent reaches public content only".into());
+                }
+                if reason_hash == &[0u8; 32] {
+                    return Err("TakedownContent reason_hash must be non-zero".into());
+                }
+            }
         }
 
         // Validate proposal duration
@@ -1180,20 +1273,8 @@ impl GovernanceState {
             ));
         }
 
-        // Limit active proposals to prevent state bloat
-        const MAX_ACTIVE_PROPOSALS: usize = 100;
-        const MAX_ACTIVE_PROPOSALS_PER_PROPOSER: usize = 8;
-        // Epochs a Failed or Executed proposal stays in state after its
-        // activation epoch.
+        // Epochs a closed proposal stays in state after its activation epoch.
         const CLOSED_PROPOSAL_RETENTION_EPOCHS: u64 = 1_000;
-        let active_count = self
-            .proposals
-            .iter()
-            .filter(|p| p.status == ProposalStatus::Active)
-            .count();
-        if active_count >= MAX_ACTIVE_PROPOSALS {
-            return Err("Too many active proposals".into());
-        }
         // The fee multiplier is keyed per epoch, so spreading proposals over
         // many epochs keeps every one at 1x. Bound the open slots one
         // proposer can hold at once.
@@ -1205,6 +1286,7 @@ impl GovernanceState {
         if proposer_active >= MAX_ACTIVE_PROPOSALS_PER_PROPOSER {
             return Err("Too many active proposals for this proposer".into());
         }
+        let displaced = self.slot_to_displace(&proposer, stakes)?;
 
         // Proposal bandwidth is fee-gated, not hard-capped per proposer. Keep
         // Only the current/future epoch counters so the fee schedule itself does
@@ -1240,6 +1322,18 @@ impl GovernanceState {
             .checked_add(1)
             .ok_or_else(|| "Proposal id space is exhausted".to_string())?;
         let mut proposal = Proposal::new(id, proposer, p_type, current_epoch, duration);
+        let activation_epoch = end_epoch
+            .checked_add(activation_delay_epochs(&proposal.p_type))
+            .ok_or_else(|| "Proposal activation_epoch overflow".to_string())?;
+        // Nothing below refuses, so a displaced proposal always makes room
+        // for one that opens.
+        if let Some(weakest) = displaced.and_then(|id| self.find_proposal_mut(id)) {
+            tracing::info!(
+                "Governance proposal {} yields its slot to proposal {id}",
+                weakest.id
+            );
+            weakest.close_untallied(current_epoch);
+        }
         // Every proposal type gets a delay.
         //
         // Only `ParameterUpdate` used to. The other eight fell through to
@@ -1251,11 +1345,7 @@ impl GovernanceState {
         // A delay is what turns a passed vote into something observable before
         // it binds. Without it, the first time anyone learns a domain was
         // unfrozen is when it is already unfrozen.
-        proposal.activation_epoch = Some(
-            end_epoch
-                .checked_add(activation_delay_epochs(&proposal.p_type))
-                .ok_or_else(|| "Proposal activation_epoch overflow".to_string())?,
-        );
+        proposal.activation_epoch = Some(activation_epoch);
         self.proposals.push(proposal);
         self.next_proposal_id = next_proposal_id;
         // Increment only after proposal creation succeeds; the next submission
@@ -1266,6 +1356,31 @@ impl GovernanceState {
             .or_insert(0);
         *count += 1;
         Ok(id)
+    }
+
+    /// The open proposal that yields its slot to `proposer`, or `None` while a
+    /// slot is free.
+    ///
+    /// An open proposal weighs the larger of its proposer's live stake and the
+    /// stake that voted for it, so support protects a proposal whoever opened
+    /// it. The lightest one yields, the newest among equals, and only to a
+    /// proposer that outweighs it.
+    fn slot_to_displace(
+        &self,
+        proposer: &Address,
+        stakes: &std::collections::BTreeMap<Address, u64>,
+    ) -> Result<Option<u64>, String> {
+        let stake_of = |address: &Address| stakes.get(address).copied().unwrap_or(0);
+        let open = self.active_proposals();
+        if open.len() < MAX_ACTIVE_PROPOSALS {
+            return Ok(None);
+        }
+        open.into_iter()
+            .map(|p| (stake_of(&p.proposer).max(p.votes_for), p.id))
+            .min_by_key(|(weight, id)| (*weight, std::cmp::Reverse(*id)))
+            .filter(|(weight, _)| stake_of(proposer) > *weight)
+            .map(|(_, id)| Some(id))
+            .ok_or_else(|| "Too many active proposals".into())
     }
 
     pub fn find_proposal_mut(&mut self, id: u64) -> Option<&mut Proposal> {
@@ -1280,8 +1395,6 @@ impl GovernanceState {
             .collect()
     }
 
-    /// Cancel a proposal. Only the original proposer can cancel.
-    /// The proposal must still be Active.
     /// Fee multiplier for the proposer's next submission in this epoch.
     /// With `count` already accepted proposals, next cost is `2^count`:
     /// First = 1x, second = 2x, third = 4x. Overflow saturates fail-closed.
@@ -1298,11 +1411,12 @@ impl GovernanceState {
             .unwrap_or(u64::MAX)
     }
 
-    /// Performs the requested operation.
+    /// Cancel a proposal. Only the original proposer can cancel, and only
+    /// while the proposal is still `Active`.
     ///
     /// # Errors
     ///
-    /// Returns an error if the operation fails.
+    /// No such proposal, another proposer's, or one that is already closed.
     pub fn cancel_proposal(&mut self, proposal_id: u64, caller: &Address) -> Result<(), String> {
         let proposal = self
             .proposals
@@ -2313,6 +2427,169 @@ mod l4_tests {
         assert!(gov
             .create_proposal(other, ProposalType::ChangeBaseFee(100), 100, 10)
             .is_ok());
+    }
+
+    /// A table filled by thirteen proposers with `stake` each, every slot for
+    /// the longest window a proposal may ask for.
+    fn full_table(stake: u64) -> (GovernanceState, std::collections::BTreeMap<Address, u64>) {
+        let mut gov = GovernanceState::default();
+        let mut stakes = std::collections::BTreeMap::new();
+        for seat in 1u8..=13 {
+            let squatter = Address::from([seat; 32]);
+            stakes.insert(squatter, stake);
+            for _ in 0..MAX_ACTIVE_PROPOSALS_PER_PROPOSER {
+                if gov.active_proposal_count() == MAX_ACTIVE_PROPOSALS {
+                    break;
+                }
+                gov.open_proposal(
+                    squatter,
+                    ProposalType::ChangeBaseFee(100),
+                    0,
+                    100_000,
+                    &stakes,
+                )
+                .unwrap_or_else(|e| panic!("seat {seat}: {e}"));
+            }
+        }
+        assert_eq!(gov.active_proposal_count(), MAX_ACTIVE_PROPOSALS);
+        (gov, stakes)
+    }
+
+    /// Thirteen validators at the bond floor could hold every proposal slot
+    /// for 100,000 epochs, and nobody else could then vote on anything. The
+    /// newest of the lightest proposals now yields to more stake, and an
+    /// equal or a smaller stake still finds the table full.
+    #[test]
+    fn a_full_table_yields_its_lightest_slot_to_more_stake() {
+        let (mut gov, mut stakes) = full_table(1_000);
+        let newest = gov.active_proposals().last().unwrap().id;
+
+        for (byte, stake) in [(0xC1u8, 999u64), (0xC2, 1_000)] {
+            let light = Address::from([byte; 32]);
+            stakes.insert(light, stake);
+            let before = gov.root();
+            let err = gov
+                .open_proposal(light, ProposalType::ChangeBaseFee(200), 7, 10, &stakes)
+                .expect_err("no more stake than the lightest proposal, no slot");
+            assert_eq!(err, "Too many active proposals");
+            assert_eq!(gov.root(), before, "a refusal writes nothing");
+        }
+
+        let heavy = Address::from([0xC3; 32]);
+        stakes.insert(heavy, 1_001);
+        let opened = gov
+            .open_proposal(heavy, ProposalType::ChangeBaseFee(200), 7, 10, &stakes)
+            .expect("more stake than the lightest proposal takes its slot");
+        assert_eq!(gov.active_proposal_count(), MAX_ACTIVE_PROPOSALS);
+        assert_eq!(
+            gov.find_proposal_mut(opened).unwrap().status,
+            ProposalStatus::Active
+        );
+        let displaced = gov.find_proposal_mut(newest).unwrap();
+        assert_eq!(displaced.status, ProposalStatus::Failed);
+        assert_eq!(displaced.end_epoch, 7);
+        assert_eq!(
+            displaced.activation_epoch(),
+            7,
+            "retention counts from the epoch the proposal closed in"
+        );
+    }
+
+    /// Support protects a proposal whoever opened it: the slot goes to the
+    /// lightest proposal, counted by its proposer's stake or by its votes,
+    /// whichever is larger.
+    #[test]
+    fn votes_keep_a_small_proposers_slot() {
+        let (mut gov, mut stakes) = full_table(1_000);
+        let ids: Vec<u64> = gov.active_proposals().iter().map(|p| p.id).collect();
+        let (unbacked, backed) = ids.split_first().unwrap();
+        for id in backed {
+            gov.find_proposal_mut(*id)
+                .unwrap()
+                .add_vote(Address::from([0xD0; 32]), 50_000, true, 0)
+                .unwrap();
+        }
+        let heavy = Address::from([0xD1; 32]);
+        stakes.insert(heavy, 40_000);
+        gov.open_proposal(heavy, ProposalType::ChangeBaseFee(200), 1, 10, &stakes)
+            .expect("the one proposal without votes yields");
+        assert_eq!(
+            gov.find_proposal_mut(*unbacked).unwrap().status,
+            ProposalStatus::Failed
+        );
+        assert_eq!(
+            gov.open_proposal(heavy, ProposalType::ChangeBaseFee(200), 1, 10, &stakes)
+                .expect_err("every other open proposal outweighs this proposer"),
+            "Too many active proposals"
+        );
+    }
+
+    /// A value the execution of a passed vote always refuses must not take a
+    /// slot for a whole voting window.
+    #[test]
+    fn a_vote_that_could_never_apply_is_refused_when_it_opens() {
+        use crate::bud::content_id::{ContentId, ContentIdKind};
+        let content = |kind| ContentId {
+            kind,
+            digest: [0x71; 32],
+            len: 32,
+        };
+        let member = Address::from([0x72; 32]);
+        let cases = [
+            (
+                ProposalType::SlashValidator {
+                    address: Address::zero(),
+                    evidence_hash: [1; 32],
+                },
+                ProposalType::SlashValidator {
+                    address: member,
+                    evidence_hash: [1; 32],
+                },
+            ),
+            (
+                ProposalType::WhitelistVerifier {
+                    address: Address::zero(),
+                },
+                ProposalType::WhitelistVerifier { address: member },
+            ),
+            (
+                ProposalType::DewhitelistVerifier {
+                    address: Address::zero(),
+                },
+                ProposalType::DewhitelistVerifier { address: member },
+            ),
+            (
+                ProposalType::TakedownContent {
+                    content: content(ContentIdKind::Sealed),
+                    reason_hash: [2; 32],
+                },
+                ProposalType::TakedownContent {
+                    content: content(ContentIdKind::Public),
+                    reason_hash: [2; 32],
+                },
+            ),
+            (
+                ProposalType::TakedownContent {
+                    content: content(ContentIdKind::Public),
+                    reason_hash: [0; 32],
+                },
+                ProposalType::TakedownContent {
+                    content: content(ContentIdKind::Public),
+                    reason_hash: [3; 32],
+                },
+            ),
+        ];
+        let proposer = Address::from([0x73; 32]);
+        for (refused, accepted) in cases {
+            let mut gov = GovernanceState::default();
+            assert!(
+                gov.create_proposal(proposer, refused.clone(), 0, 10)
+                    .is_err(),
+                "{refused:?} can never apply"
+            );
+            assert!(gov.proposals.is_empty());
+            assert!(gov.create_proposal(proposer, accepted, 0, 10).is_ok());
+        }
     }
 
     /// Closed proposals leave state after the retention window.
