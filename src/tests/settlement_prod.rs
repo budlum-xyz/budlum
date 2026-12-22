@@ -1492,8 +1492,11 @@ mod settlement_prod_tests {
         assert!(err.contains("not active"));
     }
 
+    /// A lock holds the units its owner paid, not the asset: a second holder
+    /// locks beside it, and neither can lock the asset on a domain it is not
+    /// registered for.
     #[test]
-    fn attack_bridge_double_lock_same_asset() {
+    fn attack_bridge_lock_of_one_unit_cannot_close_an_asset() {
         let mut bc = test_chain();
         let pow = domain(1, ConsensusKind::PoW);
         bc.register_consensus_domain(pow.clone()).unwrap();
@@ -1504,14 +1507,18 @@ mod settlement_prod_tests {
         bc.state.bridge_state.register_asset(asset, 1).unwrap();
         bc.state
             .bridge_state
-            .lock(1, 2, 1, 0, asset, owner, recipient, 100, 500)
+            .lock(1, 2, 1, 0, asset, owner, recipient, 1, 500)
+            .unwrap();
+        bc.state
+            .bridge_state
+            .lock(1, 3, 2, 0, asset, recipient, owner, 100, 500)
             .unwrap();
         let err = bc
             .state
             .bridge_state
-            .lock(1, 3, 2, 0, asset, owner, recipient, 100, 500)
+            .lock(3, 1, 2, 0, asset, owner, recipient, 100, 500)
             .unwrap_err();
-        assert!(err.to_string().contains("not active"));
+        assert!(err.to_string().contains("not registered for"));
     }
 
     #[test]

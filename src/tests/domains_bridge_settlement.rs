@@ -490,22 +490,29 @@ fn app_binding_is_open_on_devnet() {
 /// committed `DomainEventTree` proofs and exact supply conservation.
 #[test]
 fn bridge_e2e_lock_mint_burn_unlock() {
+    // Six confirmations: below that a work domain's finality admits no
+    // cross-domain value.
+    bridge_round(&ConsensusKind::PoW, POW_HEADER_CHAIN_ADAPTER, 6);
+}
+
+/// The same round between two banks. Their authority quorums have no stake to
+/// lose, so each domain moves value on the bond of a prover with a pinned key
+/// and on nothing less: the ceiling governance installs opens nothing alone.
+#[test]
+fn a_bank_domain_bridges_on_its_provers_bond() {
+    bridge_round(&ConsensusKind::PoA, "poa-authority-quorum", 1);
+}
+
+fn bridge_round(kind: &ConsensusKind, adapter: &str, confirmations: u64) {
     const SOURCE: u32 = 11;
     const TARGET: u32 = 12;
     let mut bc = Blockchain::new(Arc::new(PoWEngine::new(0)), None, TESTNET_CHAIN_ID, None);
     let op1 = addr(0x41);
     let op2 = addr(0x42);
     // Testnet genesis already holds its bootstrap domains, so the bridged
-    // pair takes ids of its own. Six confirmations: below that a work
-    // domain's finality admits no cross-domain value.
+    // pair takes ids of its own.
     for (id, op) in [(SOURCE, op1), (TARGET, op2)] {
-        let mut d = default_domain(
-            id,
-            ConsensusKind::PoW,
-            TESTNET_CHAIN_ID,
-            POW_HEADER_CHAIN_ADAPTER,
-            6,
-        );
+        let mut d = default_domain(id, kind.clone(), TESTNET_CHAIN_ID, adapter, confirmations);
         d.operator = Some(op);
         d.bridge_enabled = true;
         // A domain that claims a committed height carries the commitment at
@@ -529,14 +536,20 @@ fn bridge_e2e_lock_mint_burn_unlock() {
                 1,
                 tip_hash,
                 [0xE5; 32],
-                ConsensusKind::PoW,
+                kind.clone(),
             ))
             .expect("insert committed tip");
     }
     // Lock-and-mint opens once both ends carry a ceiling: a strict guard
     // refuses value into a target domain it holds no record for.
-    crate::cross_domain::bridge_tx::install_test_ceiling(&mut bc.state, SOURCE);
-    crate::cross_domain::bridge_tx::install_test_ceiling(&mut bc.state, TARGET);
+    let bonded = *kind == ConsensusKind::PoA;
+    for domain in [SOURCE, TARGET] {
+        if bonded {
+            install_authority_ceiling(&mut bc.state, domain);
+        } else {
+            crate::cross_domain::bridge_tx::install_test_ceiling(&mut bc.state, domain);
+        }
+    }
 
     let asset = AssetId::for_domain(SOURCE, &[0x77; 32]);
     let relayer = addr(0x43);
@@ -609,29 +622,32 @@ fn bridge_e2e_lock_mint_burn_unlock() {
             1,
             src_block_hash,
             lock_root,
-            ConsensusKind::PoW,
+            kind.clone(),
         ))
         .expect("insert source commitment");
 
     // 3) Relayer mints on target domain.
-    execute_bridge_tx(
-        &mut bc.state,
-        &BridgeTxContext {
-            sender: relayer,
-            fee: 0,
-            height: 25,
-            chain_id: 45_262,
-        },
-        &BridgeTx::Mint(Box::new(ProvenBridgeEvent {
-            domain: SOURCE,
-            height: 20,
-            sequence: 1,
-            expected_block_hash: src_block_hash,
-            event: lock_event,
-            proof: lock_proof,
-        })),
-    )
-    .expect("mint from verified lock event");
+    let mint_ctx = BridgeTxContext {
+        sender: relayer,
+        fee: 0,
+        height: 25,
+        chain_id: 45_262,
+    };
+    let mint = BridgeTx::Mint(Box::new(ProvenBridgeEvent {
+        domain: SOURCE,
+        height: 20,
+        sequence: 1,
+        expected_block_hash: src_block_hash,
+        event: lock_event,
+        proof: lock_proof,
+    }));
+    if bonded {
+        let refused = execute_bridge_tx(&mut bc.state, &mint_ctx, &mint)
+            .expect_err("no bond stands behind the bank yet");
+        assert!(refused.to_string().contains("ceiling"), "{refused}");
+        bond_a_prover(&mut bc.state, SOURCE, addr(0x46));
+    }
+    execute_bridge_tx(&mut bc.state, &mint_ctx, &mint).expect("mint from verified lock event");
 
     let params = *bc.state.registry.params();
     let (held_bud, relayer_fee_bud) = crate::cross_domain::bridge::split_bridge_fee(
@@ -655,7 +671,7 @@ fn bridge_e2e_lock_mint_burn_unlock() {
             domain_height: 30,
             event_index: 0,
             expiry_height: 600,
-            recipient_eth: [0xEE; 20],
+            recipient_eth: [0; 20],
         },
         10,
         30,
@@ -675,24 +691,28 @@ fn bridge_e2e_lock_mint_burn_unlock() {
             1,
             dst_block_hash,
             burn_root,
-            ConsensusKind::PoW,
+            kind.clone(),
         ))
         .expect("insert target commitment");
 
     // 5) Relayer unlocks on source domain; owner receives exact `burned_amount`.
-    unlock_from_verified_event(
-        &mut bc.state,
-        &ProvenBridgeEvent {
-            domain: TARGET,
-            height: 30,
-            sequence: 1,
-            expected_block_hash: dst_block_hash,
-            event: burn_event,
-            proof: burn_proof,
-        },
-        35,
-    )
-    .expect("unlock from verified burn event");
+    let burned = ProvenBridgeEvent {
+        domain: TARGET,
+        height: 30,
+        sequence: 1,
+        expected_block_hash: dst_block_hash,
+        event: burn_event,
+        proof: burn_proof,
+    };
+    if bonded {
+        assert!(
+            unlock_from_verified_event(&mut bc.state, &burned, 35).is_err(),
+            "the burn domain's own prover answers for the release"
+        );
+        bond_a_prover(&mut bc.state, TARGET, addr(0x47));
+    }
+    unlock_from_verified_event(&mut bc.state, &burned, 35)
+        .expect("unlock from verified burn event");
     assert_eq!(bc.state.get_balance(&owner), 9_000 + held_bud.get());
     assert_eq!(
         bc.state.get_balance(&owner)
@@ -701,6 +721,53 @@ fn bridge_e2e_lock_mint_burn_unlock() {
         10_000 + 100 + min_relayer,
         "full bridge round-trip conserves every atom"
     );
+}
+
+/// The ceiling an `InstallBridgeCeiling` decision leaves for a bank's domain.
+fn install_authority_ceiling(state: &mut AccountState, domain: u32) {
+    state
+        .bridge_state
+        .economic_guard
+        .configure_domain(
+            domain,
+            crate::cross_domain::economic_guard::DomainCeilingPolicy {
+                backing: crate::cross_domain::external::spec::SecurityBacking::Authority {
+                    count: 3,
+                },
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("a ceiling within the bounds");
+}
+
+/// Put a prover's bond behind `domain` and pin the key it answers with, both
+/// through the bridge door.
+fn bond_a_prover(state: &mut AccountState, domain: u32, prover: Address) {
+    let key = crate::crypto::primitives::KeyPair::generate().expect("a prover key");
+    state.add_balance(&prover, 10_000);
+    for write in [
+        BridgeTx::PostProverBond {
+            domain,
+            bond_atoms: 10_000,
+        },
+        BridgeTx::PinProver {
+            domain,
+            prover_ed25519_pubkey: key.public_key_bytes(),
+        },
+    ] {
+        execute_bridge_tx(
+            state,
+            &BridgeTxContext {
+                sender: prover,
+                fee: 0,
+                height: 24,
+                chain_id: 45_262,
+            },
+            &write,
+        )
+        .expect("the prover backs the domain");
+    }
 }
 
 #[test]

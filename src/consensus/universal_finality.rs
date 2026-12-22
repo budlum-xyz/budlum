@@ -1324,6 +1324,24 @@ impl FinalityGuarantee {
         }
     }
 
+    /// Whether value may leave this source on a prover's bond although the
+    /// source has nothing of its own at stake: a quorum that authenticates its
+    /// events and tolerates a fault, whose members lose nothing by lying. The
+    /// bridge guard bounds what such a domain moves by that bond
+    /// (`cross_domain::economic_guard`). Work too shallow to count and sampled
+    /// data are no quorum, and a bond does not repair them.
+    #[must_use]
+    pub(crate) const fn moves_value_on_a_bond(&self) -> bool {
+        self.attestation.event_root
+            && self.fault_tolerance_bps > 0
+            && self.fault_tolerance_bps <= BPS_SCALE
+            && !self.slashable_backing
+            && matches!(
+                self.reversibility,
+                FinalityReversibility::DeterministicQuorum
+            )
+    }
+
     /// Deterministic human-readable security label describing the exact
     /// reversibility class, quantum posture, slashable backing, and basis-point
     /// fault tolerance without any heuristic score or ranking.

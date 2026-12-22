@@ -234,6 +234,12 @@ impl std::error::Error for BridgeError {}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct BridgeState {
+    /// The home domain of each registered asset, `Active` for as long as the
+    /// asset is registered. What is under way stands in `transfers`, one row
+    /// per lock, so an asset has as many transfers at once as it has users:
+    /// when this row followed the last transfer instead, a lock of one unit
+    /// closed the asset to everybody else, for good once it was minted and
+    /// never burned.
     asset_locations: BTreeMap<AssetId, BridgeStatus>,
     #[serde(with = "crate::core::map_keys")]
     transfers: BTreeMap<MessageId, BridgeTransfer>,
@@ -249,7 +255,7 @@ pub struct BridgeState {
     #[serde(default)]
     pub consensus_sentry: super::external::sentry::ConsensusSentry,
     /// Settled queue: the height a transfer reached a terminal status
-    /// (`Unlocked`, or `Active` again after its lock expired) -> `[message_id]`.
+    /// (`Unlocked`, or `Active` after its lock expired) -> `[message_id]`.
     /// `sweep_expired_locks` drops those rows `SETTLED_RETENTION_BLOCKS`
     /// later. Without it `transfers` only ever grew: every row stayed for
     /// the life of the chain, and with it the per-block cost of `root()`,
@@ -272,8 +278,8 @@ pub struct BridgeState {
 /// status, before `sweep_expired_locks` drops it.
 ///
 /// Terminal means nothing can move it again: `unlock` is the last step of the
-/// lock/mint/burn/unlock chain, and an expired lock's asset is already back in
-/// `Active`. The row is kept for a while so a block explorer or a relayer's
+/// lock/mint/burn/unlock chain, and an expired lock's units are back with
+/// their owner. The row is kept for a while so a block explorer or a relayer's
 /// audit can still read the receipt of a recent settlement; ten times the
 /// replay store's finality depth is long past any reorg the consensus
 /// tolerates. Rows in `Locked`, `Minted` or `Burned` are never dropped: they
@@ -544,12 +550,7 @@ impl BridgeState {
                 "The bridge holds its maximum of {MAX_BRIDGE_TRANSFERS} live transfers"
             )));
         }
-        self.require_asset_status(
-            asset_id,
-            BridgeStatus::Active {
-                domain: source_domain,
-            },
-        )?;
+        self.require_home_domain(asset_id, source_domain)?;
         let nonce = self.replay.next_nonce(source_domain, target_domain, owner);
         let payload_hash = bridge_payload_hash(asset_id, amount);
         let message = CrossDomainMessage::new(CrossDomainMessageParams {
@@ -592,12 +593,6 @@ impl BridgeState {
             claim_issued_height: None,
         };
 
-        self.asset_locations.insert(
-            asset_id,
-            BridgeStatus::Locked {
-                domain: source_domain,
-            },
-        );
         self.transfers.insert(transfer.message_id, transfer.clone());
         if expiry_height > 0 {
             self.expiry_queue
@@ -751,12 +746,6 @@ impl BridgeState {
         transfer.status = BridgeStatus::Minted {
             domain: message.target_domain,
         };
-        self.asset_locations.insert(
-            transfer.asset_id,
-            BridgeStatus::Minted {
-                domain: message.target_domain,
-            },
-        );
         Ok(())
     }
 
@@ -882,8 +871,6 @@ impl BridgeState {
         // field now holds the burn message expiry, so the sweep knows when an
         // unrelayed burn must return to Minted.
         transfer.expiry_height = expiry_height;
-        self.asset_locations
-            .insert(transfer.asset_id, BridgeStatus::Burned { domain });
         if expiry_height > 0 {
             self.expiry_queue
                 .entry(expiry_height)
@@ -903,7 +890,7 @@ impl BridgeState {
         }
     }
 
-    /// Return a burned transfer's asset to its source domain.
+    /// Release a burned transfer's units on its source domain.
     ///
     /// `settled_height` is the block this unlock lands in; the row becomes
     /// history at that height and is dropped by the sweep
@@ -987,11 +974,10 @@ impl BridgeState {
                 "Unlock must originate from the burn (target) domain".into(),
             ));
         }
-        // The asset returns to Active on the original source domain, where
-        // the lock was made. Enforce the adaptive economic ceiling and
-        // admin-keyless contradiction freeze before mutating any field.
+        // The units are released on the domain the lock was made on. Enforce
+        // the adaptive economic ceiling and admin-keyless contradiction
+        // freeze before mutating any field.
         let original_source = transfer.source_domain;
-        let asset_id = transfer.asset_id;
         let unlock_flow_atoms = u128::from(transfer.amount.get());
         self.economic_guard
             .ensure_domain_not_frozen(original_source)
@@ -1026,12 +1012,6 @@ impl BridgeState {
         // height is what stops the expiry sweep from paying `recipient` for the
         // same units, even if a later edit moves this row back to `Burned`.
         transfer.delivered_height = Some(settled_height);
-        self.asset_locations.insert(
-            asset_id,
-            BridgeStatus::Active {
-                domain: original_source,
-            },
-        );
         self.mark_settled(message_id, settled_height);
         Ok(())
     }
@@ -1241,6 +1221,29 @@ impl BridgeState {
         Ok(transfer)
     }
 
+    /// Whether [`Self::record_burn_message_processed`] would take the burn's
+    /// nonce. Asked before the units are released, so the record that follows
+    /// the release cannot refuse.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError`] if the replay store would refuse the nonce.
+    pub(crate) fn check_burn_message_processable(
+        &self,
+        message: &CrossDomainMessage,
+        settled_height: u64,
+    ) -> Result<(), BridgeError> {
+        self.replay
+            .check_processed_at(
+                message.source_domain,
+                message.target_domain,
+                &message.sender,
+                message.nonce,
+                settled_height,
+            )
+            .map_err(BridgeError)
+    }
+
     /// Record a delivered `BridgeBurn` message nonce in the replay store.
     ///
     /// # Errors
@@ -1263,25 +1266,21 @@ impl BridgeState {
     }
 
     /// Sweep all `Locked` and `Burned` transfers whose `expiry_height` has been
-    /// reached at `current_height`, returning their `asset_id` so an abandoned
-    /// transfer can never permanently stall the bridge. Returns the
+    /// reached at `current_height`, so an abandoned transfer never keeps the
+    /// units it took. Returns the
     /// `(address, amount)` list of released refunds for the caller's audit log.
     ///
     /// Idempotent: transfers already past `expiry_height` stay `Active`
     /// Once released; subsequent calls are no-ops.
     /// Undo the last `lock` of `message_id`: removes the
-    /// row and restores the asset's location. The replay nonce is left
+    /// row and its sweep entry. The replay nonce is left
     /// advanced on purpose - a skipped nonce is harmless, an un-consumed one
-    /// would allow an id collision. Replaces "clone the whole `BridgeState`
+    /// would allow an id collision; a caller that undoes the lock in the same
+    /// step takes the nonce back itself ([`ReplayNonceStore::take_back`]).
+    /// Replaces "clone the whole `BridgeState`
     /// and restore it" as the rollback of a refused registration.
-    pub fn unwind_lock(&mut self, message_id: &MessageId, source_domain: DomainId) {
+    pub fn unwind_lock(&mut self, message_id: &MessageId) {
         if let Some(transfer) = self.transfers.remove(message_id) {
-            self.asset_locations.insert(
-                transfer.asset_id,
-                BridgeStatus::Active {
-                    domain: source_domain,
-                },
-            );
             if transfer.expiry_height > 0 {
                 if let Some(bucket) = self.expiry_queue.get_mut(&transfer.expiry_height) {
                     bucket.retain(|id| id != message_id);
@@ -1294,7 +1293,7 @@ impl BridgeState {
     }
 
     /// Undo the last `burn` of `message_id`: restores the
-    /// pre-burn status, the asset's location and the lock expiry the burn
+    /// pre-burn status and the lock expiry the burn
     /// overwrote, drops the burn's sweep entry and clears the declared
     /// Ethereum destination, so the root is the one from before the burn.
     /// Same rollback contract as [`Self::unwind_lock`] - the balance debit,
@@ -1310,10 +1309,8 @@ impl BridgeState {
             let burn_expiry = transfer.expiry_height;
             transfer.recipient_eth = None;
             transfer.burned_amount = 0;
-            transfer.status = previous_status.clone();
+            transfer.status = previous_status;
             transfer.expiry_height = previous_expiry_height;
-            self.asset_locations
-                .insert(transfer.asset_id, previous_status);
             if burn_expiry > 0 {
                 if let Some(bucket) = self.expiry_queue.get_mut(&burn_expiry) {
                     // One entry only: the lock's own entry may sit in the
@@ -1368,8 +1365,6 @@ impl BridgeState {
                             // Only release if it's still Locked (might have been minted/burned already)
                             BridgeStatus::Locked { domain } => {
                                 t.status = BridgeStatus::Active { domain };
-                                self.asset_locations
-                                    .insert(t.asset_id, BridgeStatus::Active { domain });
                                 released.push((t.owner, t.amount));
                                 self.mark_settled(mid, current_height);
                             }
@@ -1398,8 +1393,6 @@ impl BridgeState {
                                 t.expiry_height = 0;
                                 t.recipient_eth = None;
                                 t.burned_amount = 0;
-                                self.asset_locations
-                                    .insert(t.asset_id, BridgeStatus::Minted { domain });
                                 released.push((t.recipient, returned));
                             }
                             _ => {}
@@ -1443,18 +1436,15 @@ impl BridgeState {
         }
     }
 
-    fn require_asset_status(
-        &self,
-        asset_id: AssetId,
-        expected: BridgeStatus,
-    ) -> Result<(), BridgeError> {
-        let current = self
+    /// An asset is locked on the domain it is registered for and nowhere else.
+    fn require_home_domain(&self, asset_id: AssetId, domain: DomainId) -> Result<(), BridgeError> {
+        let home = self
             .asset_locations
             .get(&asset_id)
             .ok_or_else(|| BridgeError("Unknown asset".into()))?;
-        if current != &expected {
+        if home != &(BridgeStatus::Active { domain }) {
             return Err(BridgeError(
-                "Asset is not active in the source domain".into(),
+                "Asset is not registered for the source domain".into(),
             ));
         }
         Ok(())
@@ -1554,7 +1544,7 @@ mod tests {
     }
 
     #[test]
-    fn bridge_rejects_double_lock_and_out_of_order_transitions() {
+    fn bridge_rejects_a_foreign_lock_and_out_of_order_transitions() {
         let mut bridge = BridgeState::new();
         let asset = AssetId(hash_fields_bytes(&[b"asset"]));
         let owner = Address::from([1u8; 32]);
@@ -1565,8 +1555,9 @@ mod tests {
             .lock(1, 2, 10, 0, asset, owner, recipient, 100, 1000)
             .unwrap();
 
+        // The asset is locked on its home domain only.
         assert!(bridge
-            .lock(1, 2, 11, 0, asset, owner, recipient, 100, 1000)
+            .lock(2, 1, 11, 0, asset, owner, recipient, 100, 1000)
             .is_err());
         assert!(bridge.burn(transfer.message_id, 2, [9u8; 20]).is_err());
         assert!(bridge.unlock(transfer.message_id, 1, 0).is_err());
@@ -1581,6 +1572,51 @@ mod tests {
         assert!(bridge.unlock(transfer.message_id, 9, 0).is_err());
         assert!(bridge.unlock(transfer.message_id, 1, 0).is_err()); // source domain != burn domain
         bridge.unlock(transfer.message_id, 2, 0).unwrap(); // burn domain -> succeeds
+    }
+
+    /// An asset has as many transfers under way as it has users. Its row used
+    /// to follow the last transfer, so a lock of one unit refused every other
+    /// holder until it was over, and for good once it was minted and kept.
+    #[test]
+    fn one_holders_transfer_does_not_close_the_asset_to_the_others() {
+        let mut bridge = BridgeState::new();
+        let asset = AssetId(hash_fields_bytes(&[b"shared"]));
+        let (first, second) = (Address::from([1u8; 32]), Address::from([2u8; 32]));
+        bridge.register_asset(asset, 1).unwrap();
+
+        let (kept, event) = bridge
+            .lock(1, 2, 10, 0, asset, first, first, 1, 1_000)
+            .unwrap();
+        let (moved, second_event) = bridge
+            .lock(1, 3, 10, 1, asset, second, second, 500, 1_000)
+            .expect("the first lock holds its own units, not the asset");
+        assert_ne!(kept.message_id, moved.message_id);
+
+        // The first transfer is minted and never burned; the second runs its
+        // whole course beside it, and the asset stays open afterwards.
+        bridge.mint(&event.message.unwrap(), 20).unwrap();
+        bridge.mint(&second_event.message.unwrap(), 20).unwrap();
+        bridge
+            .burn_with_event(moved.message_id, 3, 30, 0, 900, [0; 20])
+            .unwrap();
+        assert!(bridge.unlock(kept.message_id, 2, 40).is_err());
+        bridge.unlock(moved.message_id, 3, 40).unwrap();
+        assert_eq!(
+            bridge.get_transfer(&kept.message_id).unwrap().status,
+            BridgeStatus::Minted { domain: 2 }
+        );
+        let (third, _) = bridge
+            .lock(1, 2, 50, 0, asset, second, first, 7, 1_000)
+            .expect("the asset is still at home on domain 1");
+        // An expired lock gives back its own units and no other row moves.
+        assert_eq!(
+            bridge.sweep_expired_locks(1_000),
+            vec![(second, Bud::new(7))]
+        );
+        assert_eq!(
+            bridge.get_transfer(&third.message_id).unwrap().status,
+            BridgeStatus::Active { domain: 1 }
+        );
     }
 
     fn settled_round(bridge: &mut BridgeState, asset_seed: u8, unlock_height: u64) -> MessageId {
@@ -1947,24 +1983,36 @@ pub fn apply_burn_to_state(
             "Insufficient spendable balance for bridge burn: burner has {burner_balance}, needed {amount}"
         ));
     }
-    // The message is registered BEFORE the row flips, so a refused
-    // registration leaves the transfer and the balance exactly as they were.
-    // `burn_with_event` is built once on a copy to learn the message without
-    // writing anything.
-    let mut trial = state.bridge_state.clone();
-    let trial_event = trial
-        .burn_with_event(
-            burn.message_id,
-            burn.domain,
-            burn.domain_height,
-            burn.event_index,
-            burn.expiry_height,
-            burn.recipient_eth,
-        )
-        .map_err(|e| e.to_string())?;
-    if let Some(message) = trial_event.message.clone() {
-        crate::cross_domain::message::register_cross_domain_on_state(state, &message)?;
-    }
+    let event = burn_and_register(state, burn, |state, message| {
+        crate::cross_domain::message::register_cross_domain_on_state(state, &message)
+    })?;
+    let burner_account = state.get_or_create(&burner);
+    burner_account.balance = burner_account.balance.saturating_sub(amount);
+    state.mark_dirty(&burner);
+    state.bridge_state.record_burn_debit(&burn.message_id, held);
+    Ok(event)
+}
+
+/// Burn the transfer's row and hand its message to `register`: both happen or
+/// neither does. A refusal undoes the burn field by field; copying the whole
+/// bridge first made every burn pay for every transfer the bridge holds.
+///
+/// # Errors
+///
+/// The bridge state's refusal, or `register`'s.
+pub(crate) fn burn_and_register(
+    state: &mut crate::core::account::AccountState,
+    burn: &BridgeBurnParams,
+    register: impl FnOnce(
+        &mut crate::core::account::AccountState,
+        CrossDomainMessage,
+    ) -> Result<(), String>,
+) -> Result<DomainEvent, String> {
+    let before = state
+        .bridge_state
+        .get_transfer(&burn.message_id)
+        .map(|transfer| (transfer.status.clone(), transfer.expiry_height))
+        .ok_or_else(|| "Unknown bridge transfer".to_string())?;
     let event = state
         .bridge_state
         .burn_with_event(
@@ -1976,10 +2024,22 @@ pub fn apply_burn_to_state(
             burn.recipient_eth,
         )
         .map_err(|e| e.to_string())?;
-    let burner_account = state.get_or_create(&burner);
-    burner_account.balance = burner_account.balance.saturating_sub(amount);
-    state.mark_dirty(&burner);
-    state.bridge_state.record_burn_debit(&burn.message_id, held);
+    if let Some(message) = event.message.clone() {
+        let channel = (
+            message.source_domain,
+            message.target_domain,
+            message.sender,
+            message.nonce,
+        );
+        if let Err(refusal) = register(state, message) {
+            let (status, expiry_height) = before;
+            state
+                .bridge_state
+                .unwind_burn(&burn.message_id, status, expiry_height);
+            state.bridge_state.replay.take_back(channel);
+            return Err(refusal);
+        }
+    }
     Ok(event)
 }
 
@@ -2392,16 +2452,12 @@ mod bridge_fee_split {
         let a = AssetId(hash_fields_bytes(&[b"NONCE-OOO"]));
         let owner = Address::from([1u8; 32]);
         let recipient = Address::from([2u8; 32]);
-        // Two assets: one asset sits in one place, so the second lock of the
-        // same asset would be refused before any nonce is compared.
-        let b = AssetId(hash_fields_bytes(&[b"NONCE-OOO-2"]));
         bridge.register_asset(a, 1).unwrap();
-        bridge.register_asset(b, 1).unwrap();
         let (t0, e0) = bridge
             .lock(1, 2, 10, 0, a, owner, recipient, 10, 500)
             .unwrap();
         let (t1, e1) = bridge
-            .lock(1, 2, 11, 1, b, owner, recipient, 10, 500)
+            .lock(1, 2, 11, 1, a, owner, recipient, 10, 500)
             .unwrap();
         let m0 = e0.message.unwrap();
         let m1 = e1.message.unwrap();
@@ -2518,7 +2574,7 @@ mod bridge_fee_split {
             .lock(1, 2, 10, 0, asset, owner, recipient, 100, 99)
             .unwrap();
         assert!(bridge.expiry_queue.contains_key(&99));
-        bridge.unwind_lock(&transfer.message_id, 1);
+        bridge.unwind_lock(&transfer.message_id);
         assert!(!bridge.expiry_queue.contains_key(&99));
     }
 
