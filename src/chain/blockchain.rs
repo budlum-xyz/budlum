@@ -8,7 +8,7 @@ use crate::consensus::global_block::GlobalBlockHeader;
 use crate::consensus::ldf::certificate::LdfCertificate;
 use crate::consensus::pos::SlashingEvidence;
 use crate::consensus::ConsensusEngine;
-use crate::core::account::{AccountState, GENESIS_BALANCE};
+use crate::core::account::{Account, AccountState, GENESIS_BALANCE};
 use crate::core::address::Address;
 use crate::core::block::Block;
 use crate::core::chain_config::Network;
@@ -293,6 +293,9 @@ pub struct Blockchain {
     /// Epoch index at which persisted `sled` `BUD_SYM:` keys were last swept
     /// for expired unconfirmed objects lacking tombstones.
     last_bud_disk_prune_epoch: u64,
+    /// Whether the account rows in the store are the ones of `state`. False
+    /// until the first durable commit of this process, which writes them all.
+    stored_accounts_match: bool,
 }
 
 /// Heights one finality event looks at for witness pruning: finality
@@ -843,11 +846,25 @@ impl Blockchain {
 
         let mut loaded_chain = false;
         if let Some(ref store) = storage {
-            if let Ok(c) = store.load_chain() {
-                if !c.is_empty() {
-                    chain_vec = c;
+            match store.load_chain() {
+                Ok(stored) if stored.is_empty() => {}
+                Ok(stored) => {
+                    chain_vec = stored;
                     loaded_chain = true;
                     info!("Loaded chain from DB: {} blocks", chain_vec.len());
+                }
+                // Not an empty store. Reading the error as one wrote a new
+                // genesis over the blocks still held, and a validator that
+                // starts again from height 0 signs heights it signed before.
+                Err(e) => {
+                    error!(
+                        "CRITICAL ERROR: the stored chain cannot be read: {e}. Refusing startup. \
+                         Run --check-db, or restore a backup."
+                    );
+                    #[cfg(not(test))]
+                    std::process::exit(1);
+                    #[cfg(test)]
+                    panic!("The stored chain cannot be read: {e}");
                 }
             }
         }
@@ -993,9 +1010,16 @@ impl Blockchain {
                     global_headers: Vec::new(),
                     bridge_state: Some(state.bridge_state.clone()),
                     accounts: accounts_to_save,
+                    removed_accounts: Vec::new(),
                 };
+                // Every later block is stored on top of this one. A store
+                // without it cannot be loaded again.
                 if let Err(e) = store.commit_durable_batch(&batch) {
-                    error!("Failed to persist genesis block to storage: {:?}", e);
+                    error!("CRITICAL ERROR: the genesis block cannot be stored: {e}");
+                    #[cfg(not(test))]
+                    std::process::exit(1);
+                    #[cfg(test)]
+                    panic!("The genesis block cannot be stored: {e}");
                 }
             }
             chain_vec.push(genesis);
@@ -1244,6 +1268,17 @@ impl Blockchain {
             }
         }
 
+        if let Some(tip) = chain_vec.last().filter(|tip| tip.index > 0) {
+            if let Err(e) = Self::check_replayed_tip(&mut state, tip) {
+                // The node would refuse every block that follows, or build on
+                // a state its peers do not have. Tests fund accounts outside
+                // blocks, which no replay can see, so there it is only logged.
+                error!("CRITICAL ERROR: {e}. Refusing startup.");
+                #[cfg(not(test))]
+                std::process::exit(1);
+            }
+        }
+
         let mempool_config = Network::from_chain_id(chain_id)
             .map(|network| network.mempool_config())
             .unwrap_or_default();
@@ -1262,8 +1297,16 @@ impl Blockchain {
                         let _ = store.remove_mempool_tx(&tx.hash);
                         continue;
                     }
+                    // A transaction the pool refuses leaves the store too:
+                    // only a pooled one is ever removed again, so its row
+                    // stayed for good and was tried at every start.
+                    let hash = tx.hash.clone();
+                    if let Err(e) = mempool.add_transaction(tx) {
+                        tracing::debug!("stored transaction {hash} not restored: {e}");
+                        let _ = store.remove_mempool_tx(&hash);
+                        continue;
+                    }
                     count += 1;
-                    let _ = mempool.add_transaction(tx);
                 }
                 if count > 0 {
                     info!("Restored {count} transactions from mempool persistence");
@@ -1424,6 +1467,7 @@ impl Blockchain {
             reorg_anchors: init_reorg_anchors,
             bud_symbols: crate::bud::symbol_protocol::BudSymbolStore::default(),
             last_bud_disk_prune_epoch: 0,
+            stored_accounts_match: false,
         };
 
         if let Some(first) = bc.chain.first() {
@@ -3911,12 +3955,6 @@ impl Blockchain {
             self.finalized_height,
             crate::core::chain_config::finality_checkpoint_interval_for_chain_id(self.chain_id),
         );
-
-        if let Some(store) = &self.storage {
-            if let Err(e) = store.save_canonical_height(self.finalized_height) {
-                tracing::error!(error = %e, height = self.finalized_height, "Failed to save canonical height");
-            }
-        }
 
         // The rescan may have restored finality; let the engine
         // promote any parked boundary checkpoints it covers.
@@ -6587,8 +6625,36 @@ impl Blockchain {
         }
     }
 
+    /// The account rows a commit of `next` has to write, and the addresses
+    /// whose rows go.
+    ///
+    /// The store holds the rows of `self.state` once a commit of this process
+    /// succeeded, so only the difference is written. The first commit after a
+    /// start writes every row: the store may come from an older build or a
+    /// restored backup.
+    fn account_row_changes(&self, next: &AccountState) -> (Vec<(Address, Account)>, Vec<Address>) {
+        let mut changed = Vec::new();
+        let mut removed = Vec::new();
+        // Both maps are ordered by address, so one pass over the two finds
+        // every difference.
+        let mut stored = self.state.accounts.iter().peekable();
+        for (address, account) in &next.accounts {
+            while let Some((gone, _)) = stored.next_if(|(key, _)| *key < address) {
+                removed.push(*gone);
+            }
+            let held = stored.next_if(|(key, _)| *key == address);
+            let unchanged =
+                self.stored_accounts_match && held.is_some_and(|(_, held)| held == account);
+            if !unchanged {
+                changed.push((*address, account.clone()));
+            }
+        }
+        removed.extend(stored.map(|(address, _)| *address));
+        (changed, removed)
+    }
+
     fn commit_block_durable(
-        &self,
+        &mut self,
         block: &Block,
         committed_state: &AccountState,
     ) -> Result<(), String> {
@@ -6597,10 +6663,7 @@ impl Blockchain {
             .as_ref()
             .map(|metrics| metrics.storage_write_seconds.start_timer());
         if let Some(ref store) = self.storage {
-            let mut accounts_to_save = Vec::new();
-            for (pubkey, account) in &committed_state.accounts {
-                accounts_to_save.push((*pubkey, account.clone()));
-            }
+            let (accounts, removed_accounts) = self.account_row_changes(committed_state);
 
             // The durable batch stores the cert ONLY
             // when it certifies THIS block. A pending cert is just a queued
@@ -6624,13 +6687,58 @@ impl Blockchain {
                 finality_cert,
                 global_headers,
                 bridge_state: Some(committed_state.bridge_state.clone()),
-                accounts: accounts_to_save,
+                accounts,
+                removed_accounts,
             };
 
             store
                 .commit_durable_batch(&batch)
                 .map_err(|e| format!("Failed to commit durable batch: {e}"))?;
+            self.stored_accounts_match = true;
         }
+        Ok(())
+    }
+
+    /// Write the fork `new_chain` takes from `fork_point` on in place of the
+    /// blocks this chain holds there, in one atomic batch.
+    ///
+    /// Runs before the reorg changes anything in memory. When the write fails
+    /// the reorg is refused, and the store and the memory still agree.
+    fn commit_reorg_durable(
+        &mut self,
+        new_chain: &[Block],
+        fork_point: usize,
+        committed_state: &AccountState,
+    ) -> Result<(), String> {
+        let _storage_timer = self
+            .metrics
+            .as_ref()
+            .map(|metrics| metrics.storage_write_seconds.start_timer());
+        let Some(ref store) = self.storage else {
+            return Ok(());
+        };
+        let orphaned = self.chain.get(fork_point..).unwrap_or_default();
+        let (tip, adopted) = new_chain
+            .get(fork_point..)
+            .and_then(<[Block]>::split_last)
+            .ok_or_else(|| "Reorg candidate ends at the fork point".to_string())?;
+        let (accounts, removed_accounts) = self.account_row_changes(committed_state);
+        // No certificate rides along: the pending ones were collected for the
+        // chain that leaves. The header archive is reconciled by the caller,
+        // and a start reconciles it again from the replayed state.
+        let batch = crate::persistence::traits::DurableCommitBatch {
+            block: tip.clone(),
+            state_root: tip.state_root.clone(),
+            finality_cert: None,
+            global_headers: Vec::new(),
+            bridge_state: Some(committed_state.bridge_state.clone()),
+            accounts,
+            removed_accounts,
+        };
+        store
+            .commit_reorg(orphaned, adopted, &batch)
+            .map_err(|e| format!("Failed to store the reorg from height {fork_point}: {e}"))?;
+        self.stored_accounts_match = true;
         Ok(())
     }
 
@@ -8719,13 +8827,15 @@ impl Blockchain {
 
         let (new_state, new_subjects) = self.replay_candidate_chain(&new_chain)?;
 
-        // Replay the new fork the way it will be persisted, BEFORE anything
-        // changes. A state root mismatch here (for example the PoA stamp
-        // mismatch) now refuses the reorg while memory and disk still agree,
-        // instead of leaving memory on the new chain and disk on neither
-        // fork. Only a real disk error can still fail later.
+        // Replay the new fork the way it is persisted and write it, BEFORE
+        // anything changes in memory. A state root mismatch (for example the
+        // PoA stamp mismatch) or a disk error refuses the reorg while memory
+        // and disk still agree, instead of leaving memory on the new chain and
+        // disk on neither fork.
         let replayed_snapshots = if self.storage.is_some() {
-            Some(self.replay_reorg_blocks(&new_chain, fork_point, |_, _| Ok(()))?)
+            let (snapshots, committed) = self.replay_reorg_blocks(&new_chain, fork_point)?;
+            self.commit_reorg_durable(&new_chain, fork_point, &committed)?;
+            Some(snapshots)
         } else {
             None
         };
@@ -8863,8 +8973,10 @@ impl Blockchain {
 
         let mut new_pending = Vec::new();
 
+        // Only the blocks past the fork point can hold one of them: the shared
+        // prefix was already canonical when the orphaned blocks were built.
         let mut chain_txs = std::collections::HashSet::new();
-        for block in &self.chain {
+        for block in self.chain.iter().skip(fork_point) {
             for tx in &block.transactions {
                 chain_txs.insert(tx.hash.clone());
             }
@@ -8902,23 +9014,6 @@ impl Blockchain {
             let _ = self.mempool.add_transaction(tx);
         }
 
-        if let Some(ref store) = self.storage {
-            for block in &old_chain[fork_point..] {
-                let _ = store.delete_block(block.index);
-                for tx in &block.transactions {
-                    let _ = store.delete_tx_index(&tx.hash);
-                }
-            }
-            self.replay_reorg_blocks(&self.chain, fork_point, |block, committed| {
-                self.commit_block_durable(block, committed)
-            })?;
-            if let Some(last) = self.chain.last() {
-                if let Err(e) = store.save_last_hash(&last.hash) {
-                    tracing::error!(error = %e, "Failed to persist last_hash after reorg");
-                }
-            }
-        }
-
         if let Some(last_block) = self.chain.last() {
             self.consensus
                 .record_block_with_chain(last_block, &self.chain, self.storage.as_ref());
@@ -8928,20 +9023,15 @@ impl Blockchain {
         Ok(true)
     }
 
-    /// Replays `chain[fork_point.]` on the state at the fork point, checks
-    /// every state root and hands each block with its committed state to
-    /// `on_block`. Returns the validator set of every epoch the replay went
-    /// through. It reads `self` only, so it can run before a reorg changes
-    /// anything.
-    fn replay_reorg_blocks<F>(
+    /// Replays `chain[fork_point..]` on the state at the fork point and checks
+    /// every state root. Returns the validator set of every epoch the replay
+    /// went through and the state after the last block. It reads `self` only,
+    /// so it can run before a reorg changes anything.
+    fn replay_reorg_blocks(
         &self,
         chain: &[Block],
         fork_point: usize,
-        mut on_block: F,
-    ) -> Result<BTreeMap<u64, ValidatorSetSnapshot>, String>
-    where
-        F: FnMut(&Block, &AccountState) -> Result<(), String>,
-    {
+    ) -> Result<(BTreeMap<u64, ValidatorSetSnapshot>, AccountState), String> {
         // A replay never starts at the configured genesis: `try_reorg` refuses
         // a candidate that would replace it before it gets here, and a fresh
         // `AccountState::new()` is not the genesis state (`build_state` seeds
@@ -8996,9 +9086,21 @@ impl Blockchain {
                     self.chain_id,
                 ),
             );
-            on_block(block, &current_state)?;
         }
-        Ok(snapshots)
+        Ok((snapshots, current_state))
+    }
+
+    /// Whether a replay ended in the state the block it stopped at committed.
+    fn check_replayed_tip(state: &mut AccountState, tip: &Block) -> Result<(), String> {
+        let replayed = state.calculate_state_root();
+        if replayed == tip.state_root {
+            return Ok(());
+        }
+        Err(format!(
+            "replaying the stored chain ends in state root {replayed} at height {}, but the \
+             block there committed {}; this build does not execute the chain as it was produced",
+            tip.index, tip.state_root
+        ))
     }
 
     /// The committed state after `chain[fork_point - 1]`, and the height of
@@ -9382,9 +9484,10 @@ impl Blockchain {
         }
 
         // Snapshot restore replaces the account map. Mark all restored
-        // Accounts dirty so the next durable commit cannot leave the database
-        // With pre-restore balances/nonces.
+        // Accounts dirty and have the next durable commit write every row, so
+        // the database cannot keep pre-restore balances/nonces.
         snapshot_state.mark_all_accounts_dirty();
+        self.stored_accounts_match = false;
         snapshot_state.current_block_unix_secs = Self::block_timestamp_secs(block.timestamp);
         snapshot_state.current_block_entropy =
             Self::block_context_entropy(&block.previous_hash, &block.hcle_reveal);
@@ -9479,6 +9582,7 @@ impl Blockchain {
         // V2 restore also replaces the account map; make the replacement
         // Durable on the next commit rather than relying on a later mutation.
         v2_state.mark_all_accounts_dirty();
+        self.stored_accounts_match = false;
         v2_state.current_block_unix_secs = Self::block_timestamp_secs(block.timestamp);
         v2_state.current_block_entropy =
             Self::block_context_entropy(&block.previous_hash, &block.hcle_reveal);
@@ -9631,9 +9735,6 @@ impl Blockchain {
         if let Some(ref store) = self.storage {
             if let Err(e) = store.save_finality_cert(self.finalized_height, &cert) {
                 tracing::error!("Failed to persist finality cert: {e}");
-            }
-            if let Err(e) = store.save_canonical_height(self.finalized_height) {
-                tracing::error!(error = %e, height = self.finalized_height, "Failed to save canonical height");
             }
         }
 
@@ -14959,15 +15060,8 @@ mod bond_and_reorg_tests {
     fn reorg_replay_refuses_to_start_at_the_configured_genesis() {
         let (left, right) = build_divergent_pow_chains();
         let chain_before = left.chain.clone();
-        let mut seen = 0usize;
-        let error = left
-            .replay_reorg_blocks(&right.chain, 0, |_, _| {
-                seen += 1;
-                Ok(())
-            })
-            .unwrap_err();
+        let error = left.replay_reorg_blocks(&right.chain, 0).unwrap_err();
         assert!(error.contains("configured genesis"), "unexpected: {error}");
-        assert_eq!(seen, 0);
         assert_eq!(left.chain, chain_before);
     }
 
@@ -15046,34 +15140,175 @@ mod bond_and_reorg_tests {
         assert!(error.contains("at or below finalized height"));
     }
 
-    /// The persistence replay of a reorg runs before anything changes.
-    /// A block with a wrong state root is refused and the callback never sees it.
+    /// The persistence replay of a reorg runs before anything changes. It ends
+    /// in the state the last block committed, and a block with a wrong state
+    /// root is refused.
     #[test]
     fn reorg_replay_refuses_a_wrong_state_root_without_touching_the_chain() {
         let (left, right) = build_divergent_pow_chains();
         let fork_point = left.find_fork_point(&right.chain).unwrap();
-        let mut calls = 0usize;
-        left.replay_reorg_blocks(&right.chain, fork_point, |_, _| {
-            calls += 1;
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(calls, right.chain.len() - fork_point);
+        let (_, mut committed) = left.replay_reorg_blocks(&right.chain, fork_point).unwrap();
+        assert_eq!(
+            committed.calculate_state_root(),
+            right.chain.last().unwrap().state_root
+        );
 
-        let mut tampered = right.chain.clone();
+        let mut tampered = right.chain;
         let last = tampered.len() - 1;
         tampered[last].state_root = "00".repeat(32);
         let chain_before = left.chain.clone();
-        let mut seen = 0usize;
-        let error = left
-            .replay_reorg_blocks(&tampered, fork_point, |_, _| {
-                seen += 1;
-                Ok(())
-            })
-            .unwrap_err();
+        let error = left.replay_reorg_blocks(&tampered, fork_point).unwrap_err();
         assert!(error.contains("state root mismatch"), "unexpected: {error}");
-        assert_eq!(seen, last - fork_point);
         assert_eq!(left.chain, chain_before);
+    }
+
+    /// Two chains that share three blocks. The left one is stored at `path`,
+    /// the right one is longer and wins the fork choice.
+    fn stored_divergent_chains(path: &str) -> (Blockchain, Blockchain) {
+        use crate::consensus::PoWEngine;
+        use std::sync::Arc;
+
+        let storage = Storage::new(path).unwrap();
+        let mut left = Blockchain::new(Arc::new(PoWEngine::new(0)), Some(storage), 45262, None);
+        let mut right = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
+        for _ in 0..3 {
+            left.produce_block(Address::from([1u8; 32])).unwrap();
+            right.produce_block(Address::from([1u8; 32])).unwrap();
+        }
+        for _ in 0..2 {
+            left.produce_block(Address::from([2u8; 32])).unwrap();
+        }
+        for _ in 0..3 {
+            right.produce_block(Address::from([3u8; 32])).unwrap();
+        }
+        (left, right)
+    }
+
+    /// A reorg replaces the stored suffix in one write: a restart finds the
+    /// new chain, the new tip and account rows that match its state.
+    #[test]
+    fn a_stored_reorg_survives_a_restart_with_the_same_state() {
+        use crate::consensus::PoWEngine;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reorg.db");
+        let path = path.to_str().unwrap();
+        let (mut left, right) = stored_divergent_chains(path);
+        let orphaned = left.chain.last().unwrap().hash.clone();
+
+        assert!(left.try_reorg(right.chain.clone()).unwrap());
+        let store = left.storage.as_ref().unwrap();
+        assert!(
+            store.get_block(&orphaned).unwrap().is_none(),
+            "the block that left the chain left the store"
+        );
+        let rows = store.load_all_accounts().unwrap();
+        assert_eq!(rows.len(), left.state.accounts.len());
+        for (address, account) in &left.state.accounts {
+            assert_eq!(rows.get(address), Some(account), "row of {address}");
+        }
+        assert!(store.check_integrity().unwrap().is_empty());
+        let root = left.chain.last().unwrap().state_root.clone();
+        drop(left);
+
+        let mut reopened = Blockchain::new(
+            Arc::new(PoWEngine::new(0)),
+            Some(Storage::new(path).unwrap()),
+            45262,
+            None,
+        );
+        assert_eq!(reopened.chain, right.chain);
+        assert_eq!(reopened.state.calculate_state_root(), root);
+        assert!(reopened.produce_block(Address::from([4u8; 32])).is_some());
+    }
+
+    /// A reorg whose write fails is refused before anything in memory moves.
+    #[test]
+    fn a_reorg_the_store_refuses_leaves_the_chain_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refused.db");
+        let (mut left, right) = stored_divergent_chains(path.to_str().unwrap());
+        // The removal of the orphaned rows reads this one first.
+        let row = format!("HEIGHT:{}", left.chain.len() - 1);
+        left.storage
+            .as_ref()
+            .unwrap()
+            .db()
+            .insert(row.as_bytes(), &[0xFFu8, 0xFE][..])
+            .unwrap();
+        let chain_before = left.chain.clone();
+        let root_before = left.state.calculate_state_root();
+
+        let error = left.try_reorg(right.chain).unwrap_err();
+        assert!(
+            error.contains("Failed to store the reorg"),
+            "unexpected: {error}"
+        );
+        assert_eq!(left.chain, chain_before);
+        assert_eq!(left.state.calculate_state_root(), root_before);
+    }
+
+    /// After the first commit of a process a block writes the account rows it
+    /// changed, not every account of the chain.
+    #[test]
+    fn a_commit_writes_only_the_account_rows_that_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rows.db");
+        let (mut left, _) = stored_divergent_chains(path.to_str().unwrap());
+        assert!(left.stored_accounts_match);
+        let (changed, removed) = left.account_row_changes(&left.state);
+        assert!(changed.is_empty() && removed.is_empty());
+
+        let new = Address::from([0x77; 32]);
+        let mut next = left.state.clone();
+        next.get_or_create(&new).nonce = 3;
+        let gone = *next.accounts.keys().next().unwrap();
+        next.accounts.remove(&gone);
+        let (changed, removed) = left.account_row_changes(&next);
+        let addresses: Vec<Address> = changed.iter().map(|(address, _)| *address).collect();
+        assert_eq!(addresses, vec![new]);
+        assert_eq!(removed, vec![gone]);
+
+        // Rows of unknown origin are all written again.
+        left.stored_accounts_match = false;
+        let (changed, _) = left.account_row_changes(&left.state);
+        assert_eq!(changed.len(), left.state.accounts.len());
+    }
+
+    /// The store names a tip whose record is gone. Starting over would write a
+    /// new genesis on top of the blocks that are left.
+    #[test]
+    #[should_panic(expected = "The stored chain cannot be read")]
+    fn a_start_refuses_a_store_that_lost_its_tip_record() {
+        use crate::consensus::PoWEngine;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lost.db");
+        let path = path.to_str().unwrap();
+        let (left, _) = stored_divergent_chains(path);
+        let tip = left.chain.last().unwrap().hash.clone();
+        let store = left.storage.as_ref().unwrap();
+        store.db().remove(tip.as_bytes()).unwrap();
+        store.db().flush().unwrap();
+        drop(left);
+
+        let store = Storage::new(path).unwrap();
+        let _ = Blockchain::new(Arc::new(PoWEngine::new(0)), Some(store), 45262, None);
+    }
+
+    /// The state a replay ends in has to be the one the tip committed.
+    #[test]
+    fn a_replay_that_ends_in_another_state_root_is_refused() {
+        let (left, _) = build_divergent_pow_chains();
+        let tip = left.chain.last().unwrap();
+        let mut state = left.state.clone();
+        assert!(Blockchain::check_replayed_tip(&mut state, tip).is_ok());
+
+        state.get_or_create(&Address::from([0x55; 32])).nonce = 1;
+        let error = Blockchain::check_replayed_tip(&mut state, tip).unwrap_err();
+        assert!(error.contains("does not execute the chain"), "{error}");
     }
 
     /// A reorg must keep the validator sets of the epochs it did not
