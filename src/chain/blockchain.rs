@@ -4771,7 +4771,7 @@ impl Blockchain {
         if !self
             .state
             .scheme_registry
-            .scheme_signs(crate::crypto::scheme::SchemeId::ED25519)
+            .scheme_verifies(crate::crypto::scheme::SchemeId::ED25519)
         {
             block.signature = None;
         }

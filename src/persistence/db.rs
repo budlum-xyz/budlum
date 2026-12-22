@@ -2828,6 +2828,31 @@ mod tests {
     use crate::core::block::Block;
     use tempfile::tempdir;
 
+    /// A member without a next or a standby key is the common one. Its optional
+    /// keys were left out of the row, a row says nothing about what it leaves
+    /// out, and no set with such a member could be read back: after a restart a
+    /// node had no proof for a client that trusts an earlier set.
+    #[test]
+    fn a_lane_set_reads_back_with_and_without_the_optional_keys() {
+        use crate::consensus::ldf::certificate::tests::lanes;
+        let dir = tempdir().unwrap();
+        let storage = Storage::new(dir.path().to_str().unwrap()).unwrap();
+        let bare = lanes(3).b;
+        let next = bare.members.values().next().unwrap().key.clone();
+        for (with_next, with_standby) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let mut set = bare.clone();
+            for member in set.members.values_mut() {
+                member.next = with_next.then(|| next.clone());
+                member.standby = with_standby.then(|| next.clone());
+            }
+            storage.save_lane_set(&set).unwrap();
+            assert_eq!(storage.get_lane_set(&set.root()).unwrap(), Some(set));
+        }
+        assert_eq!(storage.get_lane_set(&[7; 32]).unwrap(), None);
+    }
+
     #[test]
     fn the_party_store_keeps_its_sessions_across_a_restart() {
         use crate::bud::party::session::{PartyKind, PartySession, SessionSecret};

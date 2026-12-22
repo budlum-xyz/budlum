@@ -964,6 +964,15 @@ impl LaneSigner {
         }
     }
 
+    /// The LMS tree of this signer; `None` for BUDL.
+    #[must_use]
+    pub fn into_lms(self) -> Option<LmsSigner> {
+        match self.inner {
+            LaneSignerInner::Lms { signer, .. } => Some(*signer),
+            LaneSignerInner::Budl(_) => None,
+        }
+    }
+
     /// The lowest leaf an LMS signer may still sign; `None` for BUDL.
     #[must_use]
     pub fn next_leaf(&self) -> Option<u32> {

@@ -1051,8 +1051,10 @@ impl LdfState {
         tree.root()
     }
 
-    /// Record which lane key schemes `registry` no longer signs with: the
-    /// schemes of the current and pending lanes' primary and standby keys.
+    /// Record which lane key schemes `registry` no longer verifies: the
+    /// schemes of the current and pending lanes' primary and standby keys. A
+    /// deprecated scheme takes no new key, and the registered ones go on
+    /// signing.
     /// Runs at each checkpoint inside the block transition, so the lanes
     /// move to their standby keys from the checkpoint a scheme is disabled
     /// at.
@@ -1065,7 +1067,7 @@ impl LdfState {
         }
         self.dead_lane_schemes = ids
             .into_iter()
-            .filter(|id| !registry.scheme_signs(crate::crypto::scheme::SchemeId(*id)))
+            .filter(|id| !registry.scheme_verifies(crate::crypto::scheme::SchemeId(*id)))
             .collect();
     }
 
@@ -2177,9 +2179,10 @@ mod tests {
 
     #[test]
     fn a_block_carries_the_next_certificate_within_two_checkpoints() {
-        let mut l = lanes(3);
-        let (mut s, mut w) = state_with(&l);
         let iv = params::LdfParams::for_chain(1).checkpoint_blocks;
+        // Two checkpoints lie in one era of the test keys.
+        let mut l = lanes_in_era(3, 5, iv);
+        let (mut s, mut w) = state_with(&l);
         let cert = {
             let sub = subject(&l, iv, 1);
             certify(&mut l, sub, 2, 2)

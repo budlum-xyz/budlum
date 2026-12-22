@@ -110,13 +110,15 @@ fn read_aggregator_seed(path: &str) -> Result<zeroize::Zeroizing<[u8; 32]>, Stri
 /// The aggregator's LMS key: the seed of `path`, at the height of the network
 /// (`H20` on the test network, `H10` on a development network), resumed at
 /// the leaf counter kept in `<path>.next_leaf`. Every signature first writes
-/// the new counter there, so a restart never signs a leaf twice.
+/// the new counter there, so a restart never signs a leaf twice. The tree's
+/// leaves are kept beside the seed file, like those of a lane key.
 fn load_aggregator_key(
     path: &str,
     network: budlum_core::core::chain_config::Network,
 ) -> Result<budlum_core::aggregation::agg_key::AggregatorKey, String> {
     use budlum_budl::lms::LmsHeight;
     use budlum_core::aggregation::agg_key::{AggregatorKey, NETWORK_HEIGHT};
+    use budlum_core::consensus::ldf::leaf_rows::LeafRowCache;
     let seed = read_aggregator_seed(path)?;
     let height = if network == budlum_core::core::chain_config::Network::Devnet {
         LmsHeight::H10
@@ -145,7 +147,10 @@ fn load_aggregator_key(
             .map_err(|e| e.to_string())?;
         std::fs::rename(&tmp, &journal_path).map_err(|e| e.to_string())
     };
-    Ok(AggregatorKey::resume(&seed, height, next_leaf).with_journal(Box::new(journal)))
+    let rows = LeafRowCache::beside(std::path::Path::new(path));
+    let key = AggregatorKey::open(&seed, height, next_leaf, &rows)
+        .map_err(|e| format!("cannot open aggregator key {path}: {e}"))?;
+    Ok(key.with_journal(Box::new(journal)))
 }
 
 /// Claims `path` for a new secret key file. It fails when the path already exists, so key

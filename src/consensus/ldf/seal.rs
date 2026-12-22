@@ -1,7 +1,7 @@
 //! The producer's seal (T0).
 //!
 //! A block carries two producer signatures over its hash: the Ed25519
-//! identity signature, while the chain lets Ed25519 sign, and the seal, the
+//! identity signature, while the chain verifies Ed25519, and the seal, the
 //! role 0 (block) signature of the producer's live lane A key at the block's
 //! slot under `BDLM/LDF/SEAL/V2` ([`crate::core::block::seal_message`]). A
 //! producer whose lane A key moves one slot per block, as every production
@@ -60,7 +60,7 @@ pub fn sealing_key(ldf: &LdfState, producer: &[u8; 32], height: u64) -> Option<L
 }
 
 /// Check the seal of `block` against the lane A record of the chain before
-/// it. `ed25519_signs` says whether the chain still lets Ed25519 sign.
+/// it. `ed25519_verifies` says whether the chain still takes Ed25519.
 ///
 /// # Errors
 ///
@@ -69,7 +69,7 @@ pub fn sealing_key(ldf: &LdfState, producer: &[u8; 32], height: u64) -> Option<L
 pub fn check_block_seal(
     block: &Block,
     ldf: &LdfState,
-    ed25519_signs: bool,
+    ed25519_verifies: bool,
 ) -> Result<(), SealError> {
     if block.index == 0 {
         return Ok(());
@@ -89,7 +89,7 @@ pub fn check_block_seal(
             .map(|_| ())
             .map_err(|_| SealError::Bad)
         }
-        None if !ed25519_signs => Err(SealError::NoIdentity),
+        None if !ed25519_verifies => Err(SealError::NoIdentity),
         None if !block.seal.is_empty() => Err(SealError::Unexpected),
         None => Ok(()),
     }

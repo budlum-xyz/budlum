@@ -1364,7 +1364,7 @@ impl ConsensusEngine for PoSEngine {
                 &state.settlement.ldf,
                 state
                     .scheme_registry
-                    .scheme_signs(crate::crypto::scheme::SchemeId::ED25519),
+                    .scheme_verifies(crate::crypto::scheme::SchemeId::ED25519),
             )
             .map_err(|e| ConsensusError(format!("Invalid block seal: {e}")))?;
             let expected_set_hash = state

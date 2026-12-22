@@ -46,13 +46,13 @@ pub struct LaneMember {
     /// the middle of an epoch, and a set holds its seats at least to the end
     /// of the epoch: from the slot `key`'s era ends at, the member signs with
     /// this one ([`Self::live_key`]). The leaf commits it when present.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub next: Option<LaneKey>,
     /// The member's standby key, from the other hash family than `key`
     /// (LMS behind a lane A BUDL-2 key, BUDL-2 behind a lane B LMS key). The
     /// lane signs with it from the checkpoint the primary's scheme is
     /// disabled at ([`Self::live_key`]). The leaf commits it when present.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub standby: Option<LaneKey>,
 }
 
@@ -438,7 +438,7 @@ pub struct WorkMember {
     pub joined_epoch: u64,
     /// Its standby key: a BUDL-2 key the lane signs with once the LMS
     /// scheme is disabled ([`LaneMember::live_key`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub standby: Option<LaneKey>,
 }
 

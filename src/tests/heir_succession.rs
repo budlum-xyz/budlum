@@ -560,9 +560,11 @@ fn captured_lane_cannot_skip_door_entry() {
 
 #[test]
 fn return_needs_sixteen_joint_checkpoints_and_anchor() {
-    // The dead lane has to be live again at the anchor that returns it: past
-    // its death, one succession and the joint run.
-    let returns_at = death_checkpoints() + 1 + params().return_checkpoints + 1;
+    // The dead lane has to be live at the anchor that returns it: past its
+    // death, a joint run one short of a return, the anchor that breaks it off,
+    // the whole joint run and the anchor over it.
+    let run = params().return_checkpoints;
+    let returns_at = death_checkpoints() + (run - 1) + 1 + run + 1;
     let mut w = world_in_era(returns_at * cp());
     kill_lane_b(&mut w);
     let p = params();

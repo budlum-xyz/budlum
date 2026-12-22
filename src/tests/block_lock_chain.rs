@@ -720,6 +720,8 @@ fn a_member_signs_on_after_the_chain_took_its_attestation() {
             assert!(block.parent_lock.is_some(), "no lock over {}", block.index);
         }
         assert_eq!(node.state.settlement.ldf.final_height, checkpoint);
+        // The BLS round of the votes above; the next vote waits for it.
+        node.finalized_height = checkpoint;
         checkpoint += interval;
     }
 }
@@ -806,6 +808,8 @@ fn finality_goes_on_across_the_end_of_an_era() {
                 leader.produce_lane_b_attestation(height).is_some(),
                 "no lane B attestation at {height}"
             );
+            // The BLS round of the vote above; the next vote waits for it.
+            leader.finalized_height = height;
         }
     }
     for node in [&leader, &follower] {
