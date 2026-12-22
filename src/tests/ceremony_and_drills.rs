@@ -55,8 +55,9 @@ fn rehearsal_ceremony_assembles_eight_full_validators_deterministically() {
             allocations: Vec::new(),
             bns_primary_sellers: Vec::new(),
             work_members: crate::chain::genesis_ceremony::fixtures::work_members(),
-            poa_authorities: crate::chain::genesis_ceremony::fixtures::poa_authorities(),
-            bft_validators: crate::chain::genesis_ceremony::fixtures::bft_validators(),
+            echo_domains: crate::chain::genesis_ceremony::fixtures::echo_domains(
+                Network::Testnet.chain_id().value(),
+            ),
         },
     )
     .expect("8-validator rehearsal ceremony must assemble");
@@ -70,8 +71,9 @@ fn rehearsal_ceremony_assembles_eight_full_validators_deterministically() {
             allocations: Vec::new(),
             bns_primary_sellers: Vec::new(),
             work_members: crate::chain::genesis_ceremony::fixtures::work_members(),
-            poa_authorities: crate::chain::genesis_ceremony::fixtures::poa_authorities(),
-            bft_validators: crate::chain::genesis_ceremony::fixtures::bft_validators(),
+            echo_domains: crate::chain::genesis_ceremony::fixtures::echo_domains(
+                Network::Testnet.chain_id().value(),
+            ),
         },
     )
     .expect("reversed operator order must assemble identically");
@@ -92,8 +94,9 @@ fn rehearsal_ceremony_assembles_eight_full_validators_deterministically() {
             allocations: Vec::new(),
             bns_primary_sellers: Vec::new(),
             work_members: crate::chain::genesis_ceremony::fixtures::work_members(),
-            poa_authorities: crate::chain::genesis_ceremony::fixtures::poa_authorities(),
-            bft_validators: crate::chain::genesis_ceremony::fixtures::bft_validators(),
+            echo_domains: crate::chain::genesis_ceremony::fixtures::echo_domains(
+                Network::Testnet.chain_id().value(),
+            ),
         },
     )
     .is_err());

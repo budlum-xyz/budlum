@@ -103,6 +103,28 @@ checkpoint whose LDF certificate you verified yourself. The hub checks every
 echo against its own LDF window: an echo that names another certificate or
 another block for a checkpoint the hub recorded freezes the domain.
 
+The signers of a PoA or BFT domain make their keys with
+
+```
+bud domain quorum-init --kind bft --count 4 --chain-id 45261 \
+  --keys-out ./secrets/echo-bft.keys --record-out ./echo-bft.json
+```
+
+The record holds public keys only. The hub checks every block of the domain
+against these keys, so a genesis (`--echo-domain-record`) and a registration
+(`bud domain register-poa --record`, `register-bft --record`) take the record,
+never a list of addresses. The producer signs with the key file:
+`budlum-domain-producer --bft-spec <job> --quorum-keys ./secrets/echo-bft.keys`
+(`--poa-spec` for a PoA domain). One producer holds the keys of every signer
+it signs for; there is no way yet to combine the signatures of two producers.
+
+A BFT signer's hash-signature key signs one block per leaf. The producer
+writes each leaf it spends to `<key file>.spent` before it signs and refuses a
+second block at a height. Keep that file with the key file, never restore an
+older copy of it, and never run two copies of the keys. The
+`<key file>.*.leaves` files hold public leaf rows that save deriving a tree of 65,536 keys for each
+block; the producer rebuilds a missing one. A key serves 65,536 domain blocks.
+
 ## 1. What a lane A validator does
 
 - Proposes blocks when its HCLE reveal wins the slot (leader rounds widen
@@ -159,7 +181,8 @@ bud validator init --lane a \
 
 ## 4. Launch validators: the genesis ceremony
 
-The testnet genesis is assembled from at least four operators' records. The
+The testnet genesis is assembled from at least eight operators' records, at
+least eight work-lane records and the records of the echo domains' signers. The
 template in `config/testnet-genesis.json` has no validators; a node refuses
 it.
 
@@ -172,11 +195,14 @@ it.
      --community <faucet address> \
      --liquidity <address> --ecosystem <address> \
      --team <address> --burn-reserve <address> \
+     --work-members ./work-records \
+     --echo-domain-record ./echo-poa.json --echo-domain-record ./echo-bft.json \
      --out config/testnet-genesis.json
    ```
 
    The tool checks every proof of possession against chain 45261 and the
-   operator's address, requires at least four validators, checks that the
+   operator's address, requires at least eight members in each lane and the
+   keys of at least four PoA authorities and four BFT validators, checks that the
    genesis holds exactly the 100M fixed supply (the validators' stake and the
    reward pool are drawn from the ecosystem share), and prints the genesis
    hash.

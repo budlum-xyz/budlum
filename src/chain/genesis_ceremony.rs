@@ -12,14 +12,16 @@
 //!
 //! A work-lane member (lane B) runs `bud work init` and publishes a
 //! [`WorkMemberRecord`]: its account, its LMS public key and the head of its
-//! HCLE chain. The coordinator also names the four `PoA` authorities and the
-//! four BFT validators of the echo domains. The genesis seats both lanes of
-//! dual-lane finality from these records.
+//! HCLE chain. The `PoA` authorities and the BFT validators of the echo
+//! domains publish a [`DomainQuorumRecord`] (`bud domain quorum-init`): their
+//! public keys, which the hub checks every block of their domain against. The
+//! genesis seats both lanes of dual-lane finality from these records.
 
 use crate::chain::genesis::GenesisConfig;
 use crate::core::address::Address;
 use crate::core::chain_config::Network;
 use crate::core::transaction::ConsensusKeyRegistration;
+use crate::domain::quorum_keys::{poa_authority_keys, DomainQuorumRecord};
 use crate::tokenomics::TokenomicsAddresses;
 use serde::{Deserialize, Serialize};
 
@@ -89,10 +91,9 @@ pub struct CeremonyInputs {
     pub bns_primary_sellers: Vec<Address>,
     /// The work-lane member records, in any order.
     pub work_members: Vec<WorkMemberRecord>,
-    /// The authorities of the `PoA` echo domain.
-    pub poa_authorities: Vec<Address>,
-    /// The validators of the BFT echo domain.
-    pub bft_validators: Vec<Address>,
+    /// The authorities of the `PoA` echo domain and the validators of the
+    /// BFT echo domain, with their public keys.
+    pub echo_domains: DomainQuorumRecord,
 }
 
 /// A published testnet/mainnet ceremony needs eight full validators.
@@ -235,23 +236,49 @@ pub fn assemble(network: Network, inputs: CeremonyInputs) -> Result<GenesisConfi
         return Err("two work-member records name the same account".into());
     }
     genesis.work_lane = work.iter().map(WorkMemberRecord::genesis_member).collect();
-    let sorted_hex = |mut set: Vec<Address>| -> Vec<String> {
-        set.sort();
-        set.dedup();
-        set.iter().map(Address::to_hex).collect()
-    };
-    let poa = sorted_hex(inputs.poa_authorities);
-    let bft = sorted_hex(inputs.bft_validators);
-    for domain in &mut genesis.bootstrap_domains {
-        match domain.kind.as_str() {
-            "poa" if !poa.is_empty() => domain.poa_authorities.clone_from(&poa),
-            "bft" if !bft.is_empty() => domain.bft_validators.clone_from(&bft),
-            _ => {}
-        }
-    }
+    seat_echo_domains(&mut genesis, inputs.echo_domains)?;
     supply_audit(&genesis)?;
     genesis.validate_consensus_ceremony(network)?;
     Ok(genesis)
+}
+
+/// Name the `PoA` authorities and the BFT validators of the echo domains,
+/// sorted by address, each with the key its domain's proofs are checked
+/// against.
+fn seat_echo_domains(
+    genesis: &mut GenesisConfig,
+    echo_domains: DomainQuorumRecord,
+) -> Result<(), String> {
+    let poa = poa_authority_keys(&echo_domains.poa_authority_keys)?;
+    let mut bft = echo_domains.bft_validators;
+    bft.sort_by_key(|record| record.address);
+    if bft
+        .windows(2)
+        .any(|pair| matches!(pair, [a, b] if a.address == b.address))
+    {
+        return Err("two BFT validator records name the same validator".into());
+    }
+    if !bft.is_empty() && echo_domains.chain_id != genesis.chain_id {
+        return Err(format!(
+            "the BFT validator records are for chain {}, this genesis is chain {}",
+            echo_domains.chain_id, genesis.chain_id
+        ));
+    }
+    for domain in &mut genesis.bootstrap_domains {
+        match domain.kind.as_str() {
+            "poa" if !poa.is_empty() => {
+                domain.poa_authorities = poa.iter().map(|key| key.authority.to_hex()).collect();
+                domain.poa_authority_keys =
+                    poa.iter().map(|key| hex::encode(&key.public_key)).collect();
+            }
+            "bft" if !bft.is_empty() => {
+                domain.bft_validators = bft.iter().map(|record| record.address.to_hex()).collect();
+                domain.bft_validator_keys.clone_from(&bft);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// The hash of the genesis block `genesis` builds: what every operator
@@ -299,16 +326,59 @@ pub mod fixtures {
             .clone()
     }
 
-    /// Four `PoA` authorities.
-    #[must_use]
-    pub fn poa_authorities() -> Vec<Address> {
-        (0x61u8..0x65).map(|b| Address::from([b; 32])).collect()
+    /// The ceremony's own echo domain step on `genesis`.
+    ///
+    /// # Errors
+    ///
+    /// The refusal of that step.
+    pub fn seat_echo_domains(
+        genesis: &mut crate::chain::genesis::GenesisConfig,
+        record: crate::domain::quorum_keys::DomainQuorumRecord,
+    ) -> Result<(), String> {
+        super::seat_echo_domains(genesis, record)
     }
 
-    /// Four BFT validators.
+    /// Four `PoA` authorities and four BFT validators, as the ceremony of
+    /// the chain with `chain_id` takes them. The lane keys sit on the
+    /// production row; their roots are stand-ins, since nothing here signs.
     #[must_use]
-    pub fn bft_validators() -> Vec<Address> {
-        (0x71u8..0x75).map(|b| Address::from([b; 32])).collect()
+    pub fn echo_domains(chain_id: u64) -> crate::domain::quorum_keys::DomainQuorumRecord {
+        use crate::consensus::ldf::sig::{BudlRow, LaneKey};
+        use crate::crypto::authority::AuthorityKeypair;
+        use crate::crypto::primitives::BlsKeypair;
+        use crate::domain::quorum_keys::{
+            DomainQuorumRecord, DomainValidatorRecord, DOMAIN_LANE_WINDOW,
+        };
+        DomainQuorumRecord {
+            chain_id,
+            poa_authority_keys: (0x61u8..0x65)
+                .map(|b| {
+                    let pair =
+                        AuthorityKeypair::from_seeds(&[b; 32], &[b; 32]).expect("an authority key");
+                    hex::encode(pair.public_key().encode())
+                })
+                .collect(),
+            bft_validators: (0x71u8..0x75)
+                .map(|b| {
+                    let address = Address::from([b; 32]);
+                    let bls = BlsKeypair::from_seed(&[b; 64]).expect("a BLS key");
+                    DomainValidatorRecord {
+                        address,
+                        bls_public_key: hex::encode(&bls.public_key),
+                        pop_signature: hex::encode(bls.generate_pop(chain_id, &address)),
+                        lane_key: hex::encode(
+                            LaneKey::Budl {
+                                row: BudlRow::L5,
+                                root: [b; 32],
+                                window: DOMAIN_LANE_WINDOW,
+                                era_start: 0,
+                            }
+                            .to_bytes(),
+                        ),
+                    }
+                })
+                .collect(),
+        }
     }
 }
 
@@ -348,8 +418,7 @@ mod tests {
             allocations: Vec::new(),
             bns_primary_sellers: Vec::new(),
             work_members: fixtures::work_members(),
-            poa_authorities: fixtures::poa_authorities(),
-            bft_validators: fixtures::bft_validators(),
+            echo_domains: fixtures::echo_domains(TESTNET),
         }
     }
 
@@ -416,8 +485,11 @@ mod tests {
             u128::from(crate::tokenomics::BUD_TOTAL_SUPPLY)
         );
         assert_eq!(state.supply_capacity_remaining(), 0);
-        for authority in super::fixtures::poa_authorities() {
-            assert!(!state.validators.contains_key(&authority));
+        let authorities =
+            poa_authority_keys(&fixtures::echo_domains(TESTNET).poa_authority_keys).expect("keys");
+        assert_eq!(authorities.len(), 4);
+        for key in authorities {
+            assert!(!state.validators.contains_key(&key.authority));
         }
         // Both lanes are seated from genesis: the first block is locked.
         let ldf = &state.settlement.ldf;
@@ -608,11 +680,11 @@ mod tests {
     #[test]
     fn the_echo_domains_need_four_authorities_and_four_validators() {
         let mut short_poa = inputs(operators(8));
-        short_poa.poa_authorities.truncate(3);
+        short_poa.echo_domains.poa_authority_keys.truncate(3);
         let err = assemble(Network::Testnet, short_poa).unwrap_err();
         assert!(err.contains("authorities"), "{err}");
         let mut short_bft = inputs(operators(8));
-        short_bft.bft_validators.truncate(3);
+        short_bft.echo_domains.bft_validators.truncate(3);
         let err = assemble(Network::Testnet, short_bft).unwrap_err();
         assert!(err.contains("BFT domain"), "{err}");
     }
@@ -630,7 +702,25 @@ mod tests {
             assert_eq!(domain.kind, kind);
             assert!(domain.is_active(), "domain {id} is active at genesis");
         }
+        // The registered hashes are the ones the domains' proofs are checked
+        // against: they cover the keys, not the addresses alone.
+        let poa = state.settlement.domains.get(4).expect("registered");
+        let echo = fixtures::echo_domains(TESTNET);
+        let keys = poa_authority_keys(&echo.poa_authority_keys).expect("keys");
+        assert_eq!(
+            Ok(poa.validator_set_hash),
+            crate::domain::finality_adapter::poa_pq_authority_set_hash(poa, &keys)
+                .map_err(|e| e.to_string())
+        );
         let bft = state.settlement.domains.get(3).expect("registered");
-        assert_ne!(bft.validator_set_hash, [0; 32]);
+        let entries: Vec<_> = echo
+            .bft_validators
+            .iter()
+            .map(|record| record.entry().expect("hex"))
+            .collect();
+        assert_eq!(
+            Ok(bft.validator_set_hash),
+            crate::domain::quorum_keys::bft_validator_set_hash(&entries)
+        );
     }
 }

@@ -53,6 +53,10 @@ const LOCAL_P2P_BASE: u16 = 25000;
 const LOCAL_VAL_RPC_BASE: u16 = 28800;
 const LOCAL_VAL_OP_BASE: u16 = 28820;
 const LOCAL_VAL_METRICS_BASE: u16 = 29100;
+/// The chain id and domain id of the rehearsal's bank domain, a PoA domain
+/// registered after genesis, and the name of its authority record.
+const BANK_DOMAIN: &str = "4242";
+const BANK_RECORD: &str = "bank-poa";
 /// A throwaway password for the rehearsal's throwaway wallets.
 const WALLET_PASSWORD: &str = "rehearsal-only-password";
 const PAUSE: Duration = Duration::from_secs(2);
@@ -798,6 +802,44 @@ impl LocalStack {
             .ok_or_else(|| format!("bud wallet create printed no address for {name}"))
     }
 
+    /// Generate the signers of a quorum domain: `<name>.keys` for the
+    /// domain's producer and the public record `<name>.json`, whose path is
+    /// returned.
+    fn quorum_record(
+        &self,
+        root: &Path,
+        name: &str,
+        kind: &str,
+        count: &str,
+        chain_id: &str,
+    ) -> Result<String, String> {
+        let keys = self.ceremony_dir.join(format!("{name}.keys"));
+        let record = self
+            .ceremony_dir
+            .join(format!("{name}.json"))
+            .to_string_lossy()
+            .into_owned();
+        self.run_bin(
+            root,
+            "bud",
+            &[
+                "domain",
+                "quorum-init",
+                "--kind",
+                kind,
+                "--count",
+                count,
+                "--chain-id",
+                chain_id,
+                "--keys-out",
+                &keys.to_string_lossy(),
+                "--record-out",
+                &record,
+            ],
+        )?;
+        Ok(record)
+    }
+
     fn assemble_ceremony(&mut self, root: &Path) -> Result<(), String> {
         let operators_dir = self.ceremony_dir.join("operators");
         // Each seat's keys are minutes of one core (a hash-based validator
@@ -840,6 +882,9 @@ impl LocalStack {
         // that list is a genesis field.
         let alice_addr = self.ceremony_wallet(root, "alice")?;
         self.ceremony_wallet(root, "bob")?;
+        let echo_poa = self.quorum_record(root, "echo-poa", "poa", "4", "45261")?;
+        let echo_bft = self.quorum_record(root, "echo-bft", "bft", "4", "45261")?;
+        self.quorum_record(root, BANK_RECORD, "poa", "3", BANK_DOMAIN)?;
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis());
@@ -870,24 +915,10 @@ impl LocalStack {
                 &alice_addr,
                 "--work-members",
                 &self.ceremony_dir.join("work").to_string_lossy(),
-                // Stand-in sets of the PoA and BFT echo domains: the
-                // rehearsal runs the hub, not the domains' producers.
-                "--poa-authority",
-                "6161616161616161616161616161616161616161616161616161616161616161",
-                "--poa-authority",
-                "6262626262626262626262626262626262626262626262626262626262626262",
-                "--poa-authority",
-                "6363636363636363636363636363636363636363636363636363636363636363",
-                "--poa-authority",
-                "6464646464646464646464646464646464646464646464646464646464646464",
-                "--bft-validator",
-                "7171717171717171717171717171717171717171717171717171717171717171",
-                "--bft-validator",
-                "7272727272727272727272727272727272727272727272727272727272727272",
-                "--bft-validator",
-                "7373737373737373737373737373737373737373737373737373737373737373",
-                "--bft-validator",
-                "7474747474747474747474747474747474747474747474747474747474747474",
+                "--echo-domain-record",
+                &echo_poa,
+                "--echo-domain-record",
+                &echo_bft,
                 "--bud-param",
                 storage::GENESIS_BUD_PARAMS[0],
                 "--bud-param",
@@ -1316,6 +1347,14 @@ impl Backend<'_> {
                 .join(format!("{name}.key"))
                 .display()
                 .to_string(),
+        }
+    }
+
+    /// Where the ceremony left the public file `name`, as `bud` reads it.
+    fn ceremony_file(&self, name: &str) -> String {
+        match self {
+            Self::Compose { .. } => format!("/home/budlum/ceremony/{name}"),
+            Self::Local { stack, .. } => stack.ceremony_dir.join(name).display().to_string(),
         }
     }
 
@@ -1954,19 +1993,17 @@ fn scenario_bns(backend: &Backend<'_>, wallets: &Wallets) -> Result<String, Stri
 }
 
 fn scenario_app_binding(backend: &Backend<'_>, wallets: &Wallets) -> Result<String, String> {
-    const DOMAIN: &str = "4242";
+    const DOMAIN: &str = BANK_DOMAIN;
     const ORIGIN: &str = "00000000000000000000000000000000000000aa";
     // AppBinding deliberately refuses an arbitrary PoW domain as a trust
     // anchor: its operator chooses the difficulty floor and could self-mine a
     // root that authorizes a claim. The old rehearsal registered exactly that
     // unsafe shape, so the Register transaction was correctly refused in block
     // execution and both native and Compose jobs waited 120 s for a row that
-    // could never exist. Register an explicit PoA authority set instead. The
-    // same three ceremony validators that already secure this rehearsal are
-    // committed into the domain's validator_set_hash by the CLI.
-    let authority1 = backend.validator_address(1)?;
-    let authority2 = backend.validator_address(2)?;
-    let authority3 = backend.validator_address(3)?;
+    // could never exist. Register an explicit PoA authority set instead: the
+    // ceremony made the bank's three authorities, and the CLI commits their
+    // keys into the domain's validator_set_hash.
+    let record = backend.ceremony_file(&format!("{BANK_RECORD}.json"));
     backend.bud(&[
         "domain",
         "register-poa",
@@ -1975,13 +2012,9 @@ fn scenario_app_binding(backend: &Backend<'_>, wallets: &Wallets) -> Result<Stri
         "--id",
         DOMAIN,
         "--chain-id",
-        "4242",
-        "--authority",
-        &authority1,
-        "--authority",
-        &authority2,
-        "--authority",
-        &authority3,
+        BANK_DOMAIN,
+        "--record",
+        &record,
     ])?;
     wait_for(60, || {
         call("bud_getDomainInfo", &format!("[{DOMAIN}]"))

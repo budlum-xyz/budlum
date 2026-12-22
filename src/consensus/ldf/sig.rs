@@ -389,6 +389,69 @@ impl LaneSigner {
         .map_err(|e| format!("{e:?}"))
     }
 
+    /// The lane A signer of the registered `key` from its seed and its stored
+    /// leaf row, without deriving the tree again. `spent_through` is as in
+    /// [`Self::lane_a_from_chain`].
+    ///
+    /// # Errors
+    ///
+    /// A lane B key, or a row or a seed that does not belong to `key`.
+    pub fn lane_a_from_row(
+        key: &LaneKey,
+        seed: [u8; 32],
+        leaf_row: Vec<[u8; 32]>,
+        spent_through: Option<u32>,
+    ) -> Result<Self, String> {
+        let LaneKey::Budl {
+            row,
+            root,
+            window,
+            era_start,
+        } = key
+        else {
+            return Err("not a lane A key".into());
+        };
+        let window = EpochWindow(*window);
+        match row {
+            BudlRow::L5 => BudlSigner::<ParamsL5, CanonicalHash>::from_leaf_row(
+                seed,
+                &BudlPublicKey::from_parts_in_era(
+                    *root,
+                    window,
+                    <ParamsL5 as budlum_budl::BudlParams>::NAME,
+                    *era_start,
+                ),
+                leaf_row,
+                spent_through,
+            )
+            .map(|s| Self::BudlL5(Box::new(s))),
+            BudlRow::TestFast => BudlSigner::<ParamsTestFast, CanonicalHash>::from_leaf_row(
+                seed,
+                &BudlPublicKey::from_parts_in_era(
+                    *root,
+                    window,
+                    <ParamsTestFast as budlum_budl::BudlParams>::NAME,
+                    *era_start,
+                ),
+                leaf_row,
+                spent_through,
+            )
+            .map(|s| Self::BudlTestFast(Box::new(s))),
+        }
+        .map_err(|e| format!("{e:?}"))
+    }
+
+    /// The leaf row of a lane A signer's tree: public data that
+    /// [`Self::lane_a_from_row`] takes back. Empty for lane B.
+    #[must_use]
+    pub fn leaf_row(&self) -> &[[u8; 32]] {
+        match self {
+            Self::BudlL5(s) => s.leaf_row(),
+            Self::BudlTestFast(s) => s.leaf_row(),
+            Self::Lms(_) => &[],
+        }
+    }
+
     /// A lane B signer that has never signed.
     #[must_use]
     pub fn lms(height: LmsHeight, seed: [u8; 32], identifier: [u8; 16]) -> Self {

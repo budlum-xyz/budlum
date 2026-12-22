@@ -41,6 +41,12 @@ pq_companion = "ML-DSA-87 over the same message representative; both are require
 category = "a"
 
 [[entry]]
+path = "src/domain/quorum_keys.rs"
+function = "poa_authority_keys"
+pq_companion = "ML-DSA-87 half of the same authority key; the check refuses a weak Ed25519 half before the set is registered, and a proof needs both"
+category = "a"
+
+[[entry]]
 path = "src/chain/finality.rs"
 function = "*"
 pq_companion = "LDF certificate of the same checkpoint: BUDL L5 lane A and LMS lane B signatures (consensus/ldf); finality needs both"

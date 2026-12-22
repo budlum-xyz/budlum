@@ -51,7 +51,12 @@ pub struct SigningLock {
 }
 
 impl SigningLock {
-    fn take(path: &Path) -> Result<Self, String> {
+    /// Lock the key file at `path` for this process.
+    ///
+    /// # Errors
+    ///
+    /// Another process holds the lock, or the lock file cannot be opened.
+    pub(crate) fn take(path: &Path) -> Result<Self, String> {
         let mut name = path.as_os_str().to_owned();
         name.push(".lock");
         let lock_path = PathBuf::from(name);

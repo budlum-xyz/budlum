@@ -6,6 +6,7 @@ pub mod plugin;
 pub mod plugin_registry;
 pub mod pq_canonical;
 pub mod producer;
+pub mod quorum_keys;
 pub mod registry;
 pub mod sovereign;
 pub mod types;

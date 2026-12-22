@@ -5,8 +5,9 @@
 # mainnet (45260) hubs finalise with the PoS engine and the two LDF lanes, and
 # a node refuses to start on those chain ids with any other engine, so this
 # persona uses the devnet profile. An institution's domain on the hub itself
-# is registered with `bud domain register-poa` and carried by
-# `budlum-domain-producer`; it needs no node of this kind.
+# takes its authority keys from `bud domain quorum-init`, is registered with
+# `bud domain register-poa` and carried by `budlum-domain-producer`; it needs
+# no node of this kind.
 
 [network]
 profile = "devnet"

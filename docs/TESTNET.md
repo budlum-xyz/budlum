@@ -51,6 +51,7 @@ and the indexer speak plain HTTP on loopback. The explorer API contract is
 | Provisional blocks | after round 2 without a lock |
 | Deep lock | every 3,600 s (1,200 blocks) |
 | Echo domains at genesis | PoW (work), BFT (stake quorum), PoA (authority) |
+| PoW echo domain | 20 leading zero bits, bridge off: it echoes and carries no value |
 | Echo counted | BFT and PoA after their own finality; PoW after 6 confirmations; a domain silent for 8 checkpoints is stale |
 | Minimum validator stake | 1,000 BUD in either lane |
 | Work lane share | 25% of net fees and 25% of the consensus share of the epoch reward |

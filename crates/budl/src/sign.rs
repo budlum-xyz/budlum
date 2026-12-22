@@ -348,17 +348,7 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
             if at < position {
                 continue;
             }
-            walker.advance_to::<H>(at)?;
-            let mut seed = walker.epoch_seed::<H>();
-            let mut chains = wots::epoch_secret_chains::<H, P>(&seed);
-            let derived = merkle::leaf::<H, P>(&wots::vk_of_chains::<H, P>(&chains));
-            seed.fill(0);
-            core::hint::black_box(&mut seed);
-            for lane in &mut chains {
-                lane.fill(0);
-            }
-            core::hint::black_box(&mut chains);
-            if derived != *stored {
+            if Self::derive_leaf(&mut walker, at)? != *stored {
                 return Err(BudlError::Malformed(
                     "the stored link does not derive the stored leaf row",
                 ));
@@ -385,6 +375,86 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
                     signer.highest_epoch_minted = Some(below);
                 }
             }
+        }
+        Ok(signer)
+    }
+
+    /// The leaf of the tree at chain epoch `position`, derived from `walker`,
+    /// which moves there. Every secret on the way is wiped.
+    fn derive_leaf(walker: &mut SeedChain, position: u64) -> Result<[u8; 32], BudlError> {
+        walker.advance_to::<H>(position)?;
+        let mut seed = walker.epoch_seed::<H>();
+        let mut chains = wots::epoch_secret_chains::<H, P>(&seed);
+        let leaf = merkle::leaf::<H, P>(&wots::vk_of_chains::<H, P>(&chains));
+        seed.fill(0);
+        core::hint::black_box(&mut seed);
+        for lane in &mut chains {
+            lane.fill(0);
+        }
+        core::hint::black_box(&mut chains);
+        Ok(leaf)
+    }
+
+    /// The signer of `public` from the root seed and a stored leaf row,
+    /// without deriving the tree again.
+    ///
+    /// Deriving a production tree walks every one of its leaves, which takes
+    /// about a minute on one core. The leaf row is public data, so a device
+    /// that signs from a new process each time stores it once and folds it
+    /// here. The row is not trusted: it must fold to the registered root, and
+    /// the seed must derive the first leaf the device may still sign, so a
+    /// row or a seed of another key is refused before anything is signed.
+    /// `spent_through` is as in [`BudlSigner::from_chain_log`].
+    ///
+    /// exposed for: the domain producer, which signs each block from a
+    /// process of its own.
+    ///
+    /// # Errors
+    ///
+    /// [`BudlError::Malformed`] for a row that does not fold to the root of
+    /// `public`, a seed that does not derive the row, or a spent era.
+    pub fn from_leaf_row(
+        mut root_seed: [u8; 32],
+        public: &BudlPublicKey<P>,
+        leaf_row: Vec<[u8; 32]>,
+        spent_through: Option<u32>,
+    ) -> Result<Self, BudlError> {
+        crate::params::ensure_valid_params::<P>()?;
+        let mut chain = SeedChain::start::<H>(&root_seed);
+        root_seed.fill(0);
+        core::hint::black_box(&mut root_seed);
+        if leaf_row.len() != 1usize << P::T_LOG2 {
+            return Err(BudlError::Malformed(
+                "the stored leaf row does not match the parameter row",
+            ));
+        }
+        let (root, levels) = merkle::fold_leaves::<H, P>(leaf_row)?;
+        if root != public.root {
+            return Err(BudlError::Malformed(
+                "the stored leaf row does not fold to the registered root",
+            ));
+        }
+        chain.advance_to::<H>(public.era_start)?;
+        let mut signer = BudlSigner {
+            levels,
+            chain,
+            public: public.clone(),
+            per_epoch_counts: alloc::collections::BTreeMap::new(),
+            quota_known: false,
+            highest_epoch_minted: None,
+            _hash: core::marker::PhantomData,
+        };
+        signer.mark_spent_through(spent_through)?;
+        let position = signer.chain.position();
+        let stored = position
+            .checked_sub(public.era_start)
+            .and_then(|leaf| usize::try_from(leaf).ok())
+            .and_then(|leaf| signer.leaf_row().get(leaf).copied())
+            .ok_or(BudlError::Malformed("every leaf of the era is spent"))?;
+        if Self::derive_leaf(&mut signer.chain.fork(), position)? != stored {
+            return Err(BudlError::Malformed(
+                "the seed does not derive the stored leaf row",
+            ));
         }
         Ok(signer)
     }
@@ -1054,6 +1124,39 @@ mod sign_tests {
             None
         )
         .is_err());
+    }
+
+    #[test]
+    fn a_stored_leaf_row_signs_like_the_derived_tree() {
+        let window = EpochWindow(8);
+        let mut derived = BudlSigner::<P, H>::from_chain_log([5u8; 32], window, 16, Some(1))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let row = derived.leaf_row().to_vec();
+        let public = derived.public().clone();
+        let mut stored =
+            BudlSigner::<P, H>::from_leaf_row([5u8; 32], &public, row.clone(), Some(1))
+                .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(stored.public(), &public);
+        // Leaf 1 of the era is spent for both; leaf 2 signs the same bytes.
+        assert!(stored.sign_at_height(17 * 8, b"m").is_err());
+        let a = derived
+            .sign_at_height(18 * 8, b"m")
+            .unwrap_or_else(|e| panic!("{e}"));
+        let b = stored
+            .sign_at_height(18 * 8, b"m")
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(a.to_bytes(), b.to_bytes());
+        verify_at_height::<H, P>(&public, 18 * 8, b"m", &b).unwrap_or_else(|e| panic!("{e}"));
+
+        // A changed row, another key's seed and a spent era are refused.
+        let mut bent = row.clone();
+        bent[3][0] ^= 1;
+        assert!(BudlSigner::<P, H>::from_leaf_row([5u8; 32], &public, bent, None).is_err());
+        assert!(
+            BudlSigner::<P, H>::from_leaf_row([6u8; 32], &public, row.clone(), None).is_err()
+        );
+        let last = u32::try_from(row.len() - 1).unwrap_or_else(|e| panic!("{e}"));
+        assert!(BudlSigner::<P, H>::from_leaf_row([5u8; 32], &public, row, Some(last)).is_err());
     }
 
     #[test]

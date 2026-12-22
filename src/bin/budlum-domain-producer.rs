@@ -10,15 +10,19 @@
 //! build the payload itself: `--pow-spec` takes the domain, the parent and
 //! the block contents, mines the header chain and binds the commitment to it
 //! (`domain::producer`). For a BFT domain `--bft-spec` signs the checkpoint
-//! with the validators' BLS keys (and their disabled signature profile keys for the QC half),
-//! and for a `PoA` domain `--poa-spec` signs with the authorities'
-//! keys; the keys come from a separate mode-0600 file (`--quorum-keys`).
+//! with the validators' BLS keys and their lane A keys, and for a `PoA`
+//! domain `--poa-spec` signs with the authorities' keys. The keys come from a
+//! separate mode-0600 file (`--quorum-keys`, from `bud domain quorum-init`),
+//! sealed or plain. A lane A key signs one block per leaf, so the tool keeps
+//! the spent leaves in `<keys>.spent` and refuses to sign a second block at a
+//! height; the file must move with the keys.
 //! `--write-payload` stores the result without submitting it. The signer is a V5 wallet key
 //! file sealed with a password (`bud wallet create`); neither the key nor the
 //! password is ever taken on the command line.
 
 use budlum_core::core::address::Address;
 use budlum_core::core::transaction::{Transaction, TransactionType};
+use budlum_core::domain::quorum_keys::QuorumKeys;
 use budlum_core::settlement::domains::SettlementTx;
 use budlum_core::wallet::bind_signing_chain_id;
 use clap::Parser;
@@ -100,7 +104,8 @@ struct Cli {
     /// JSON `PospaceJob`: prove plot quality and sign with prover and authorities' keys.
     #[arg(long, requires = "quorum_keys")]
     pospace_spec: Option<PathBuf>,
-    /// A mode-0600 JSON file with the signing seeds (`QuorumKeys`).
+    /// A mode-0600 JSON file with the signing seeds (`bud domain
+    /// quorum-init`); a sealed one opens with the node key password.
     #[arg(long)]
     quorum_keys: Option<PathBuf>,
     /// Write the payload to this file and exit without submitting it.
@@ -240,20 +245,6 @@ struct PospaceJob {
     authorities: Vec<budlum_core::domain::finality_adapter::PoAAuthorityKey>,
 }
 
-/// The signing seeds, hex. For BFT, `bls_seeds` (64 bytes) and optional
-/// `lane_seeds` (32 bytes, the BUDL lane key seed) align with the job's
-/// members. For `PoA`, `authorities` holds one `[ml_dsa_87_seed,
-/// ed25519_seed]` pair (32 bytes each) per signing authority.
-#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
-struct QuorumKeys {
-    #[serde(default)]
-    bls_seeds: Vec<String>,
-    #[serde(default)]
-    lane_seeds: Vec<String>,
-    #[serde(default)]
-    authorities: Vec<[String; 2]>,
-}
-
 fn read_json<T: serde::de::DeserializeOwned>(path: &PathBuf, what: &str) -> Result<T, String> {
     serde_json::from_slice(
         &std::fs::read(path).map_err(|e| format!("cannot read {what} {}: {e}", path.display()))?,
@@ -261,90 +252,10 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &PathBuf, what: &str) -> Resu
     .map_err(|e| format!("{} is not a {what}: {e}", path.display()))
 }
 
-fn seed<const N: usize>(text: &str, what: &str) -> Result<[u8; N], String> {
-    hex::decode(text.strip_prefix("0x").unwrap_or(text))
-        .ok()
-        .and_then(|bytes| bytes.try_into().ok())
-        .ok_or_else(|| format!("{what} is not {N} bytes of hex"))
-}
-
-fn read_keys(cli: &Cli) -> Result<QuorumKeys, String> {
-    use std::io::Read;
-    const MAX_QUORUM_KEYS_BYTES: u64 = 1_048_576;
-    let path = cli
-        .quorum_keys
-        .as_ref()
-        .ok_or_else(|| "--quorum-keys is required".to_string())?;
-    let file = std::fs::File::open(path)
-        .map_err(|e| format!("cannot open QuorumKeys {}: {e}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = file
-            .metadata()
-            .map_err(|e| format!("cannot inspect {}: {e}", path.display()))?
-            .permissions()
-            .mode();
-        if mode & 0o077 != 0 {
-            return Err(format!(
-                "{} has mode {:03o}; use chmod 600",
-                path.display(),
-                mode & 0o777
-            ));
-        }
-    }
-    let mut raw = Vec::new();
-    file.take(MAX_QUORUM_KEYS_BYTES.saturating_add(1))
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("cannot read QuorumKeys {}: {e}", path.display()))?;
-    if raw.len() as u64 > MAX_QUORUM_KEYS_BYTES {
-        return Err(format!(
-            "QuorumKeys {} exceeds {MAX_QUORUM_KEYS_BYTES}-byte limit",
-            path.display()
-        ));
-    }
-    serde_json::from_slice(&raw).map_err(|e| format!("{} is not a QuorumKeys: {e}", path.display()))
-}
-
-fn bft_members(
-    cli: &Cli,
-    entries: Vec<budlum_core::chain::finality::ValidatorEntry>,
-) -> Result<Vec<budlum_core::domain::producer::BftMember>, String> {
-    let keys = read_keys(cli)?;
-    if keys.bls_seeds.len() != entries.len() {
-        return Err("one BLS seed per member is required".into());
-    }
-    let mut members = Vec::with_capacity(entries.len());
-    for (index, entry) in entries.into_iter().enumerate() {
-        let bls = budlum_core::crypto::primitives::BlsKeypair::from_seed(&seed::<64>(
-            &keys.bls_seeds[index],
-            "a BLS seed",
-        )?)
-        .map_err(|e| format!("a BLS seed: {e}"))?;
-        let lane = match keys.lane_seeds.get(index) {
-            Some(text) => {
-                // The row and window come from the lane key the member
-                // registers; the seed must re-derive exactly that key.
-                use budlum_core::consensus::ldf::sig::{LaneKey, LaneSigner};
-                let lane_seed = seed::<32>(text, "a lane key seed")?;
-                let LaneKey::Budl { row, window, .. } = LaneKey::from_bytes(&entry.lane_key)
-                    .map_err(|e| format!("member {index} lane key: {e:?}"))?
-                else {
-                    return Err(format!("member {index} registers no lane A key"));
-                };
-                let signer = LaneSigner::lane_a(row, lane_seed, window)?;
-                if signer.key().to_bytes() != entry.lane_key {
-                    return Err(format!(
-                        "lane seed {index} does not derive the member's lane key"
-                    ));
-                }
-                Some(signer)
-            }
-            None => None,
-        };
-        members.push(budlum_core::domain::producer::BftMember { entry, bls, lane });
-    }
-    Ok(members)
+fn quorum_key_file(cli: &Cli) -> Result<&std::path::Path, String> {
+    cli.quorum_keys
+        .as_deref()
+        .ok_or_else(|| "--quorum-keys is required".to_string())
 }
 
 fn build_bft(
@@ -352,7 +263,20 @@ fn build_bft(
     path: &PathBuf,
 ) -> Result<budlum_core::domain::VerifiedDomainCommitment, String> {
     let job: BftJob = read_json(path, "BftJob")?;
-    let mut members = bft_members(cli, job.members)?;
+    let lane_message = budlum_core::domain::finality_adapter::domain_checkpoint_lane_message(
+        job.chain_id,
+        job.epoch,
+        job.block.height,
+        &hex::encode(job.block.block_hash),
+    );
+    // The journal keeps the key file locked until the block is signed.
+    let (mut members, _journal) = budlum_core::domain::quorum_keys::bft_members(
+        quorum_key_file(cli)?,
+        job.members,
+        &job.signers,
+        job.block.height,
+        &lane_message,
+    )?;
     budlum_core::domain::producer::build_bft_commitment(
         &job.block,
         job.chain_id,
@@ -366,18 +290,7 @@ fn build_bft(
 fn load_authority_signers(
     cli: &Cli,
 ) -> Result<Vec<budlum_core::crypto::authority::AuthorityKeypair>, String> {
-    let keys = read_keys(cli)?;
-    let mut signers = Vec::with_capacity(keys.authorities.len());
-    for [pq_seed, ed_seed] in &keys.authorities {
-        signers.push(
-            budlum_core::crypto::authority::AuthorityKeypair::from_seeds(
-                &seed::<32>(pq_seed, "an ML-DSA-87 seed")?,
-                &seed::<32>(ed_seed, "an Ed25519 seed")?,
-            )
-            .map_err(|e| e.to_string())?,
-        );
-    }
-    Ok(signers)
+    QuorumKeys::load(quorum_key_file(cli)?)?.authority_keypairs()
 }
 
 fn build_poa(
@@ -589,24 +502,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_gap_04_quantity_and_seed_parsers_enforce_canonical_bounds() {
+    fn test_gap_04_quantity_parser_enforces_canonical_bounds() {
         assert_eq!(quantity(&serde_json::json!("0x2a"), "nonce").unwrap(), 42);
         assert_eq!(quantity(&serde_json::json!("100"), "nonce").unwrap(), 100);
         assert!(quantity(&serde_json::json!(42), "nonce").is_err());
         assert!(quantity(&serde_json::json!("0xzz"), "nonce").is_err());
-
-        let hex32 = "11".repeat(32);
-        assert_eq!(seed::<32>(&hex32, "seed").unwrap(), [0x11; 32]);
-        assert_eq!(
-            seed::<32>(&format!("0x{hex32}"), "seed").unwrap(),
-            [0x11; 32]
-        );
-        assert!(seed::<32>("1111", "seed").is_err());
     }
 
     #[cfg(unix)]
     #[test]
-    fn test_gap_04_read_keys_refuses_group_or_world_accessible_file() {
+    fn test_gap_04_the_key_file_door_refuses_group_or_world_accessible_file() {
         use std::os::unix::fs::PermissionsExt;
         let path = std::env::temp_dir().join(format!(
             "budlum_domain_producer_keys_{}.json",
@@ -632,7 +537,7 @@ mod tests {
             fee: 1_000,
             signing_chain_id: None,
         };
-        let err = read_keys(&cli).expect_err("0644 quorum keys file must be refused");
+        let err = load_authority_signers(&cli).expect_err("0644 quorum keys file must be refused");
         let _ = std::fs::remove_file(&path);
         assert!(err.contains("chmod 600"), "unexpected error: {err}");
     }
@@ -829,11 +734,8 @@ mod tests {
                 authority_seeds.push([hex::encode(pq_seed), hex::encode(ed_seed)]);
             }
         }
-        let keys = QuorumKeys {
-            bls_seeds: Vec::new(),
-            lane_seeds: Vec::new(),
-            authorities: authority_seeds,
-        };
+        let mut keys = QuorumKeys::default();
+        keys.authorities = authority_seeds;
         std::fs::write(&keys_path, serde_json::to_vec(&keys).unwrap()).unwrap();
         std::fs::set_permissions(&keys_path, std::fs::Permissions::from_mode(0o600)).unwrap();
 

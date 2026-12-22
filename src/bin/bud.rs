@@ -773,14 +773,12 @@ enum GenesisAction {
         /// eight.
         #[arg(long)]
         work_members: Option<std::path::PathBuf>,
-        /// An authority of the `PoA` echo domain (hex address); repeatable,
-        /// at least four on a testnet or mainnet genesis.
+        /// A public record of the echo domains' signers (`bud domain
+        /// quorum-init`); repeatable, the members of all records add up. A
+        /// testnet or mainnet genesis takes at least four `PoA` authorities
+        /// and four BFT validators.
         #[arg(long)]
-        poa_authority: Vec<String>,
-        /// A validator of the BFT echo domain (hex address); repeatable, at
-        /// least four on a testnet or mainnet genesis.
-        #[arg(long)]
-        bft_validator: Vec<String>,
+        echo_domain_record: Vec<std::path::PathBuf>,
         /// A B.U.D. parameter of the chain, `<governance key>=<value>`
         /// (for example `bud.audit.full_ppm=1000000`); repeatable, applied
         /// in order over the network's set and checked as governance checks
@@ -968,9 +966,39 @@ enum DomainAction {
         #[arg(long, default_value_t = 6)]
         min_confirmations: u64,
     },
-    /// Register a proof-of-authority domain with an explicit authority-set
-    /// commitment. Repeat `--authority` at least three times; order does not
-    /// matter, but duplicate authorities are refused.
+    /// Generate the signing keys of a quorum domain (`poa` or `bft`) and
+    /// write their public record.
+    ///
+    /// The key file stays with the domain's producer
+    /// (`budlum-domain-producer --quorum-keys`), sealed with the node key
+    /// password (`BUDLUM_KEY_PASSWORD_FILE` or `BUDLUM_KEY_PASSWORD`). The
+    /// record holds public keys only: `bud genesis assemble`, `register-poa`
+    /// and `register-bft` read it. A BFT set derives one hash-signature key
+    /// per validator, about a minute of one core each.
+    QuorumInit {
+        /// The domain's consensus: `poa` or `bft`.
+        #[arg(long, required = true)]
+        kind: String,
+        /// How many authorities or validators.
+        #[arg(long, required = true)]
+        count: usize,
+        /// The domain's own chain id, which the proofs of possession name.
+        /// The echo domains of a genesis take the hub's chain id.
+        #[arg(long, required = true)]
+        chain_id: u64,
+        /// Where to write the secret key file (created mode 0600, never
+        /// overwritten).
+        #[arg(long, required = true)]
+        keys_out: std::path::PathBuf,
+        /// Where to write the public record.
+        #[arg(long, required = true)]
+        record_out: std::path::PathBuf,
+        /// Write the key file unsealed (devnet only).
+        #[arg(long)]
+        plaintext: bool,
+    },
+    /// Register a proof-of-authority domain with the authority keys of
+    /// `--record`: at least three distinct authorities, any order.
     RegisterPoa {
         #[command(flatten)]
         signer: V5Signer,
@@ -980,10 +1008,26 @@ enum DomainAction {
         /// The domain's own chain id.
         #[arg(long, required = true)]
         chain_id: u64,
-        /// An authority address (hex, `0x` prefix optional). Repeat for every
-        /// authority in the set.
-        #[arg(long = "authority", required = true)]
-        authorities: Vec<String>,
+        /// A public record of the authorities (`bud domain quorum-init`);
+        /// repeatable, the authorities of all records add up.
+        #[arg(long = "record", required = true)]
+        records: Vec<std::path::PathBuf>,
+    },
+    /// Register a BFT domain with the validator keys of `--record`: at least
+    /// four distinct validators, any order.
+    RegisterBft {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// The domain id to claim.
+        #[arg(long, required = true)]
+        id: u32,
+        /// The domain's own chain id.
+        #[arg(long, required = true)]
+        chain_id: u64,
+        /// A public record of the validators (`bud domain quorum-init`);
+        /// repeatable, the validators of all records add up.
+        #[arg(long = "record", required = true)]
+        records: Vec<std::path::PathBuf>,
     },
     /// Run an adapter's admission self-test offline: the golden sample must
     /// verify and every fault probe must be refused. Exits non-zero when
@@ -3085,27 +3129,21 @@ fn run_domain_register_pow(
 
 /// Build the exact `PoA` domain row committed by `bud domain register-poa`.
 ///
-/// The authority list is part of consensus security, not display metadata: a
-/// future finality proof is accepted only when its authority set reproduces
-/// `validator_set_hash`. Requiring three explicit, distinct addresses keeps
+/// The authority set is part of consensus security, not display metadata: a
+/// finality proof is accepted only when its authority keys reproduce
+/// `validator_set_hash`, and a public network takes only the composite proof,
+/// whose set hash covers the keys. Requiring three distinct authorities keeps
 /// this convenience command from creating a bridge-enabled domain whose proof
 /// gate is either unset or accidentally single-key.
 fn poa_domain(
     id: u32,
     chain_id: u64,
     operator: Address,
-    authorities: &[String],
+    record: &budlum_core::domain::quorum_keys::DomainQuorumRecord,
 ) -> Result<budlum_core::domain::ConsensusDomain, String> {
-    if authorities.len() < 3 {
-        return Err("register-poa needs at least three --authority addresses".into());
-    }
-    let parsed: Vec<Address> = authorities
-        .iter()
-        .map(|raw| parse_address(raw.strip_prefix("0x").unwrap_or(raw)))
-        .collect::<Result<_, _>>()?;
-    let unique: std::collections::BTreeSet<Address> = parsed.iter().copied().collect();
-    if unique.len() != parsed.len() {
-        return Err("register-poa authority addresses must be unique".into());
+    let keys = budlum_core::domain::quorum_keys::poa_authority_keys(&record.poa_authority_keys)?;
+    if keys.len() < 3 {
+        return Err("register-poa needs the keys of at least three PoA authorities".into());
     }
     let mut domain = budlum_core::domain::plugin::default_domain(
         id,
@@ -3116,26 +3154,133 @@ fn poa_domain(
     );
     domain.operator = Some(operator);
     domain.validator_set_hash =
-        budlum_core::domain::finality_adapter::poa_authority_set_hash(&domain, &parsed)
+        budlum_core::domain::finality_adapter::poa_pq_authority_set_hash(&domain, &keys)
             .map_err(|error| format!("cannot commit the PoA authority set: {error}"))?;
     Ok(domain)
 }
 
-/// `bud domain register-poa`: a `PoA` domain with a committed authority set and
-/// the wallet as operator.
-fn run_domain_register_poa(
+/// Build the exact BFT domain row committed by `bud domain register-bft`:
+/// every validator proves its keys for the domain's own chain id first.
+fn bft_domain(
+    id: u32,
+    chain_id: u64,
+    operator: Address,
+    record: &budlum_core::domain::quorum_keys::DomainQuorumRecord,
+) -> Result<budlum_core::domain::ConsensusDomain, String> {
+    if record.bft_validators.len() < 4 {
+        return Err("register-bft needs the keys of at least four BFT validators".into());
+    }
+    let entries = record
+        .bft_validators
+        .iter()
+        .map(|validator| validator.verified_entry(chain_id, false))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut domain = budlum_core::domain::plugin::default_domain(
+        id,
+        budlum_core::domain::ConsensusKind::Bft,
+        chain_id,
+        "bft-quorum-commit",
+        1,
+    );
+    domain.operator = Some(operator);
+    domain.validator_set_hash = budlum_core::domain::quorum_keys::bft_validator_set_hash(&entries)?;
+    Ok(domain)
+}
+
+/// The row a quorum domain registers: its id, chain id, operator and the
+/// public record of its signers.
+type QuorumDomainRow = fn(
+    u32,
+    u64,
+    Address,
+    &budlum_core::domain::quorum_keys::DomainQuorumRecord,
+) -> Result<budlum_core::domain::ConsensusDomain, String>;
+
+/// `bud domain register-poa` and `register-bft`: the domain `row` builds from
+/// the signers of `records`, with the wallet as operator.
+fn run_domain_register_quorum(
     rpc_url: &str,
     signer: &V5Signer,
     id: u32,
     chain_id: u64,
-    authorities: &[String],
+    records: &[std::path::PathBuf],
+    row: QuorumDomainRow,
 ) -> Result<(), String> {
+    let record = read_quorum_records(records)?;
+    if record.chain_id != chain_id {
+        return Err(format!(
+            "the quorum record is for chain {}, the domain is chain {chain_id}",
+            record.chain_id
+        ));
+    }
     let key = open_wallet(signer)?;
-    let domain = poa_domain(id, chain_id, key.address(), authorities)?;
+    let domain = row(id, chain_id, key.address(), &record)?;
     let tx_type = TransactionType::Settlement(
         budlum_core::settlement::domains::SettlementTx::RegisterDomain(Box::new(domain)),
     );
     send_v5(rpc_url, &key, v5_template(tx_type, 0, signer.fee), None)
+}
+
+/// `bud domain quorum-init`: fresh keys, the key file and the public record.
+fn run_domain_quorum_init(
+    kind: &str,
+    count: usize,
+    chain_id: u64,
+    keys_out: &std::path::Path,
+    record_out: &std::path::Path,
+    plaintext: bool,
+) -> Result<(), String> {
+    use budlum_core::domain::quorum_keys::{generate_bft, generate_poa, LeafRowCache};
+    const MAX_MEMBERS: usize = 64;
+    if count == 0 || count > MAX_MEMBERS {
+        return Err(format!("--count takes 1 to {MAX_MEMBERS} members"));
+    }
+    let password = key_password(plaintext)?;
+    if keys_out.exists() {
+        return Err(format!(
+            "{} exists; a key file is never overwritten",
+            keys_out.display()
+        ));
+    }
+    let seal = password.as_ref().map(|p| p.as_str());
+    let record = match kind {
+        "poa" => {
+            let (keys, record) = generate_poa(count, chain_id)?;
+            keys.write_new(keys_out, seal)?;
+            record
+        }
+        "bft" => {
+            let set = generate_bft(
+                count,
+                chain_id,
+                budlum_core::consensus::ldf::sig::BudlRow::L5,
+            )?;
+            set.keys.write_new(keys_out, seal)?;
+            // The producer signs from these rows instead of deriving a tree
+            // of 65,536 keys for every block.
+            let rows = LeafRowCache::beside(keys_out);
+            for signer in &set.signers {
+                rows.store(signer)?;
+            }
+            set.record
+        }
+        other => return Err(format!("unknown kind '{other}' (poa or bft)")),
+    };
+    let json = serde_json::to_string_pretty(&record).map_err(|e| e.to_string())?;
+    std::fs::write(record_out, json + "\n")
+        .map_err(|e| format!("cannot write {}: {e}", record_out.display()))?;
+    println!(
+        "key file (secret, mode 0600, {}): {}",
+        if password.is_some() {
+            "sealed"
+        } else {
+            "plaintext, devnet only"
+        },
+        keys_out.display()
+    );
+    println!("public record: {}", record_out.display());
+    println!("members: {count}");
+    Ok(())
 }
 
 /// `bud domain selftest`: the admission harness
@@ -3537,16 +3682,7 @@ fn run_genesis_assemble(
             .map(|entry| parse_address(entry))
             .collect::<Result<_, _>>()?,
         work_members,
-        poa_authorities: lanes
-            .poa_authorities
-            .iter()
-            .map(|entry| parse_address(entry.strip_prefix("0x").unwrap_or(entry)))
-            .collect::<Result<_, _>>()?,
-        bft_validators: lanes
-            .bft_validators
-            .iter()
-            .map(|entry| parse_address(entry.strip_prefix("0x").unwrap_or(entry)))
-            .collect::<Result<_, _>>()?,
+        echo_domains: read_quorum_records(lanes.echo_domain_records)?,
     };
     let mut genesis = assemble(network, inputs)?;
     if !grants.bud_params.is_empty() {
@@ -3592,8 +3728,19 @@ struct GenesisGrantInputs<'a> {
 /// The lane and echo-domain inputs of `bud genesis assemble`.
 struct GenesisLaneInputs<'a> {
     work_members: Option<&'a std::path::Path>,
-    poa_authorities: &'a [String],
-    bft_validators: &'a [String],
+    echo_domain_records: &'a [std::path::PathBuf],
+}
+
+/// The members of every domain quorum record in `paths`, as one record.
+fn read_quorum_records(
+    paths: &[std::path::PathBuf],
+) -> Result<budlum_core::domain::quorum_keys::DomainQuorumRecord, String> {
+    use budlum_core::domain::quorum_keys::DomainQuorumRecord;
+    let mut merged = DomainQuorumRecord::default();
+    for path in paths {
+        merged.merge(DomainQuorumRecord::load(path)?)?;
+    }
+    Ok(merged)
 }
 
 /// Every `*.json` record in `dir`, in file-name order.
@@ -5719,12 +5866,40 @@ fn main() {
                 chain_id,
                 min_confirmations,
             } => run_domain_register_pow(&cli.rpc_url, signer, *id, *chain_id, *min_confirmations),
+            DomainAction::QuorumInit {
+                kind,
+                count,
+                chain_id,
+                keys_out,
+                record_out,
+                plaintext,
+            } => run_domain_quorum_init(kind, *count, *chain_id, keys_out, record_out, *plaintext),
             DomainAction::RegisterPoa {
                 signer,
                 id,
                 chain_id,
-                authorities,
-            } => run_domain_register_poa(&cli.rpc_url, signer, *id, *chain_id, authorities),
+                records,
+            } => run_domain_register_quorum(
+                &cli.rpc_url,
+                signer,
+                *id,
+                *chain_id,
+                records,
+                poa_domain,
+            ),
+            DomainAction::RegisterBft {
+                signer,
+                id,
+                chain_id,
+                records,
+            } => run_domain_register_quorum(
+                &cli.rpc_url,
+                signer,
+                *id,
+                *chain_id,
+                records,
+                bft_domain,
+            ),
             DomainAction::Selftest {
                 adapter,
                 network,
@@ -5942,8 +6117,7 @@ fn main() {
                 fund,
                 bns_primary_seller,
                 work_members,
-                poa_authority,
-                bft_validator,
+                echo_domain_record,
                 bud_param,
                 out,
             } => run_genesis_assemble(
@@ -5958,8 +6132,7 @@ fn main() {
                 },
                 &GenesisLaneInputs {
                     work_members: work_members.as_deref(),
-                    poa_authorities: poa_authority,
-                    bft_validators: bft_validator,
+                    echo_domain_records: echo_domain_record,
                 },
                 out,
             ),
@@ -7016,39 +7189,58 @@ mod rpc_auth_tests {
     }
 
     #[test]
-    fn register_poa_commits_three_explicit_unique_authorities() {
+    fn register_poa_commits_the_authority_keys() {
+        use budlum_core::domain::finality_adapter::poa_pq_authority_set_hash;
+        use budlum_core::domain::quorum_keys::{generate_poa, poa_authority_keys};
         let operator = Address::from([0x41; 32]);
-        let authority_addresses = [
-            Address::from([0x51; 32]),
-            Address::from([0x52; 32]),
-            Address::from([0x53; 32]),
-        ];
-        let authorities: Vec<String> = authority_addresses.iter().map(Address::to_hex).collect();
-        let domain = poa_domain(4242, 4242, operator, &authorities).expect("valid PoA domain");
+        let (_, record) = generate_poa(3, 4242).expect("keys");
+        let domain = poa_domain(4242, 4242, operator, &record).expect("valid PoA domain");
         assert_eq!(domain.kind, budlum_core::domain::ConsensusKind::PoA);
         assert_eq!(domain.operator, Some(operator));
         assert!(domain.bridge_enabled);
+        let keys = poa_authority_keys(&record.poa_authority_keys).expect("keys");
         assert_eq!(
             domain.validator_set_hash,
-            budlum_core::domain::finality_adapter::poa_authority_set_hash(
-                &domain,
-                &authority_addresses
-            )
-            .unwrap()
+            poa_pq_authority_set_hash(&domain, &keys).unwrap()
         );
 
-        let too_short = authorities[..2].to_vec();
+        let mut too_short = record.clone();
+        too_short.poa_authority_keys.truncate(2);
         assert!(poa_domain(4242, 4242, operator, &too_short)
             .unwrap_err()
             .contains("at least three"));
-        let duplicate = vec![
-            authorities[0].clone(),
-            authorities[1].clone(),
-            authorities[1].clone(),
-        ];
+        let mut duplicate = record;
+        duplicate.poa_authority_keys[2] = duplicate.poa_authority_keys[1].clone();
         assert!(poa_domain(4242, 4242, operator, &duplicate)
             .unwrap_err()
-            .contains("must be unique"));
+            .contains("twice"));
+    }
+
+    #[test]
+    fn register_bft_commits_keys_that_prove_themselves() {
+        use budlum_core::consensus::ldf::sig::BudlRow;
+        use budlum_core::domain::quorum_keys::{bft_validator_set_hash, generate_bft};
+        let operator = Address::from([0x42; 32]);
+        let record = generate_bft(4, 4243, BudlRow::TestFast)
+            .expect("keys")
+            .record;
+        let domain = bft_domain(4243, 4243, operator, &record).expect("valid BFT domain");
+        let entries: Vec<_> = record
+            .bft_validators
+            .iter()
+            .map(|validator| validator.entry().unwrap())
+            .collect();
+        assert_eq!(
+            domain.validator_set_hash,
+            bft_validator_set_hash(&entries).unwrap()
+        );
+        // The proofs of possession name the chain id.
+        assert!(bft_domain(4243, 4244, operator, &record).is_err());
+        let mut short = record;
+        short.bft_validators.truncate(3);
+        assert!(bft_domain(4243, 4243, operator, &short)
+            .unwrap_err()
+            .contains("at least four"));
     }
 
     #[test]

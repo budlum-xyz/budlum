@@ -548,12 +548,29 @@ pub fn poa_pq_authority_set_hash(
 /// lane A tag, then the BLS checkpoint message of the certificate.
 #[must_use]
 pub fn domain_lane_message(cert: &FinalityCert) -> Vec<u8> {
-    let mut message = vec![crate::consensus::ldf::sig::Lane::A.tag()];
-    message.extend_from_slice(&crate::chain::finality::checkpoint_signing_message(
+    domain_checkpoint_lane_message(
         cert.chain_id,
         cert.epoch,
         cert.checkpoint_height,
         &cert.checkpoint_hash,
+    )
+}
+
+/// [`domain_lane_message`] of a checkpoint whose certificate does not exist
+/// yet: the producer reserves the one-time leaf for it before it signs.
+#[must_use]
+pub fn domain_checkpoint_lane_message(
+    chain_id: u64,
+    epoch: u64,
+    checkpoint_height: u64,
+    checkpoint_hash: &str,
+) -> Vec<u8> {
+    let mut message = vec![crate::consensus::ldf::sig::Lane::A.tag()];
+    message.extend_from_slice(&crate::chain::finality::checkpoint_signing_message(
+        chain_id,
+        epoch,
+        checkpoint_height,
+        checkpoint_hash,
     ));
     message
 }
@@ -565,10 +582,16 @@ pub fn domain_lane_message(cert: &FinalityCert) -> Vec<u8> {
 /// attestation from anyone else, or a second one from the same signer, is
 /// refused.
 ///
+/// A lane key signs once per leaf and a domain commits every height, so a key
+/// whose epoch window covers more than one block is refused: its member would
+/// sign several blocks with one one-time key, and two such signatures let
+/// anybody sign a third. The key's scheme must still verify on this chain.
+///
 /// # Errors
 ///
 /// A message naming the first missing, duplicate or invalid signature.
 fn verify_lane_quorum(
+    registry: &crate::crypto::scheme::SchemeStatusRegistry,
     cert: &FinalityCert,
     snapshot: &ValidatorSetSnapshot,
     lanes: &[crate::consensus::ldf::certificate::LaneAttestation],
@@ -602,6 +625,21 @@ fn verify_lane_quorum(
             .ok_or_else(|| format!("signer {} has no lane signature", entry.address))?;
         let key = LaneKey::from_bytes(&entry.lane_key)
             .map_err(|_| format!("signer {} registers no lane key", entry.address))?;
+        if !registry.scheme_verifies(key.scheme_id()) {
+            return Err(format!(
+                "signer {} registers a lane key of a scheme this chain no longer verifies",
+                entry.address
+            ));
+        }
+        if key
+            .leaf_map()
+            .is_none_or(|map| map.window.0 != crate::domain::quorum_keys::DOMAIN_LANE_WINDOW)
+        {
+            return Err(format!(
+                "signer {} registers no lane A key that signs one domain block per leaf",
+                entry.address
+            ));
+        }
         key.verify(cert.checkpoint_height, &message, signature)
             .map_err(|_| format!("signer {} lane signature does not verify", entry.address))?;
     }
@@ -1169,7 +1207,7 @@ impl DomainFinalityAdapter for PoSFinalityAdapter {
 
     fn verify_finality_in(
         &self,
-        _registry: &crate::crypto::scheme::SchemeStatusRegistry,
+        registry: &crate::crypto::scheme::SchemeStatusRegistry,
         domain: &ConsensusDomain,
         commitment: &DomainCommitment,
         proof: &FinalityProof,
@@ -1188,10 +1226,12 @@ impl DomainFinalityAdapter for PoSFinalityAdapter {
                 if status != FinalityStatus::Finalized {
                     return Ok(status);
                 }
-                Ok(match verify_lane_quorum(cert, validator_snapshot, lanes) {
-                    Ok(()) => FinalityStatus::Finalized,
-                    Err(e) => FinalityStatus::Rejected(format!("PoS lane quorum: {e}")),
-                })
+                Ok(
+                    match verify_lane_quorum(registry, cert, validator_snapshot, lanes) {
+                        Ok(()) => FinalityStatus::Finalized,
+                        Err(e) => FinalityStatus::Rejected(format!("PoS lane quorum: {e}")),
+                    },
+                )
             }
             _ => Err(FinalityError("Expected PoS finality proof".into())),
         }
@@ -1526,19 +1566,23 @@ impl PoAFinalityAdapter {
     }
 }
 
-/// Re-derive the `validator_set_hash` a `PoA` domain would have been registered
-/// with, from an authority list carried inside a finality proof.
-///
-/// A `PoA` domain records its authority set as a `validator_set_hash` at
-/// registration: `genesis.rs` builds one `ValidatorEntry` per authority with
-/// `stake: 1` (`PoA` is equal-weight and has no stake concept), hashes them with
-/// `ValidatorSetSnapshot::compute_hash`, and normalises the result. This
-/// reproduces that derivation so an adapter can check a proof's claimed
+/// Re-derive the address-only `validator_set_hash` of a `PoA` domain from an
+/// authority list carried inside a classical finality proof
+/// (`FinalityProof::PoA`), so an adapter can check a proof's claimed
 /// authorities against the registered commitment instead of trusting them.
+///
+/// Only a local chain takes the classical proof; a public network's domain
+/// registers [`poa_pq_authority_set_hash`], which covers the keys. A genesis
+/// that names authorities without keys registers this value: one
+/// `ValidatorEntry` per authority with `stake: 1` (`PoA` is equal-weight and has
+/// no stake concept), hashed with `ValidatorSetSnapshot::compute_hash`.
 ///
 /// `compute_hash` sorts by address, so the ordering of `authorities` does not
 /// matter, and duplicates must be removed by the caller before hashing,
 /// otherwise a proof could pad its list to change the digest.
+///
+/// exposed for: the classical proof tests of `src/tests`, which register their
+/// domains with it.
 ///
 /// # Errors
 ///
@@ -1798,7 +1842,7 @@ impl DomainFinalityAdapter for BftFinalityAdapter {
 
     fn verify_finality_in(
         &self,
-        _registry: &crate::crypto::scheme::SchemeStatusRegistry,
+        registry: &crate::crypto::scheme::SchemeStatusRegistry,
         domain: &ConsensusDomain,
         commitment: &DomainCommitment,
         proof: &FinalityProof,
@@ -1822,10 +1866,12 @@ impl DomainFinalityAdapter for BftFinalityAdapter {
                 if status != FinalityStatus::Finalized {
                     return Ok(status);
                 }
-                Ok(match verify_lane_quorum(cert, validator_snapshot, lanes) {
-                    Ok(()) => FinalityStatus::Finalized,
-                    Err(e) => FinalityStatus::Rejected(format!("BFT lane quorum: {e}")),
-                })
+                Ok(
+                    match verify_lane_quorum(registry, cert, validator_snapshot, lanes) {
+                        Ok(()) => FinalityStatus::Finalized,
+                        Err(e) => FinalityStatus::Rejected(format!("BFT lane quorum: {e}")),
+                    },
+                )
             }
             _ => Err(FinalityError("Expected BFT finality proof".into())),
         }
@@ -5068,6 +5114,10 @@ mod tests {
         );
     }
 
+    fn genesis_schemes() -> crate::crypto::scheme::SchemeStatusRegistry {
+        crate::crypto::scheme::SchemeStatusRegistry::genesis()
+    }
+
     /// Three validators with lane keys, a certificate whose bitmap names the
     /// first two, and their signers.
     fn pq_quorum_fixture() -> (
@@ -5079,7 +5129,7 @@ mod tests {
         let mut validators = Vec::new();
         let mut keys = Vec::new();
         for i in 0..3u8 {
-            let key = crate::consensus::ldf::sig::LaneSigner::budl_test([i + 1; 32], 10)
+            let key = crate::consensus::ldf::sig::LaneSigner::budl_test([i + 1; 32], 1)
                 .expect("a test lane key");
             validators.push(ValidatorEntry {
                 address: crate::core::address::Address::from([i + 1; 32]),
@@ -5094,7 +5144,7 @@ mod tests {
         let cert = FinalityCert {
             chain_id: crate::core::transaction::DEFAULT_CHAIN_ID,
             epoch: 4,
-            checkpoint_height: 40,
+            checkpoint_height: 12,
             checkpoint_hash: hex::encode([9u8; 32]),
             agg_sig_bls: vec![],
             bitmap: vec![0b011],
@@ -5126,20 +5176,61 @@ mod tests {
     fn lane_signatures_of_every_bls_signer_complete_the_quorum() {
         let (cert, snapshot, mut keys) = pq_quorum_fixture();
         let lanes = lanes_signed_by(&cert, &snapshot, &mut keys, &[0, 1]);
-        assert_eq!(verify_lane_quorum(&cert, &snapshot, &lanes), Ok(()));
+        assert_eq!(
+            verify_lane_quorum(&genesis_schemes(), &cert, &snapshot, &lanes),
+            Ok(())
+        );
         let mut twice = lanes.clone();
         twice.push(lanes[0].clone());
-        assert!(verify_lane_quorum(&cert, &snapshot, &twice).is_err());
+        assert!(verify_lane_quorum(&genesis_schemes(), &cert, &snapshot, &twice).is_err());
+    }
+
+    #[test]
+    fn a_domain_lane_key_whose_window_covers_two_blocks_is_refused() {
+        // Two consecutive domain heights fall into one window and so on one
+        // leaf: the key would sign both blocks with one one-time key.
+        let (mut cert, snapshot, _) = pq_quorum_fixture();
+        let mut validators = snapshot.validators;
+        let mut keys: Vec<_> = (0..3u8)
+            .map(|i| {
+                crate::consensus::ldf::sig::LaneSigner::budl_test([i + 1; 32], 2)
+                    .expect("a test lane key")
+            })
+            .collect();
+        for (validator, key) in validators.iter_mut().zip(&keys) {
+            validator.lane_key = key.key().to_bytes();
+        }
+        assert_eq!(keys[0].key().chain_epoch(12), keys[0].key().chain_epoch(13));
+        let snapshot = ValidatorSetSnapshot::new(4, validators);
+        cert.set_hash = snapshot.set_hash.clone();
+        let lanes = lanes_signed_by(&cert, &snapshot, &mut keys, &[0, 1]);
+        let refusal = verify_lane_quorum(&genesis_schemes(), &cert, &snapshot, &lanes)
+            .expect_err("a two-block window is refused");
+        assert!(refusal.contains("one domain block per leaf"), "{refusal}");
+    }
+
+    #[test]
+    fn a_domain_lane_key_of_a_disabled_scheme_is_refused() {
+        use crate::crypto::scheme::{SchemeId, SchemeStatus, TransitionSource};
+        let (cert, snapshot, mut keys) = pq_quorum_fixture();
+        let lanes = lanes_signed_by(&cert, &snapshot, &mut keys, &[0, 1]);
+        let mut registry = genesis_schemes();
+        for to in [SchemeStatus::Deprecated, SchemeStatus::Disabled] {
+            registry
+                .transition_scheme(SchemeId::BUDL2_TEST, to, TransitionSource::ProtocolDecision)
+                .expect("one rung forward");
+        }
+        assert!(verify_lane_quorum(&registry, &cert, &snapshot, &lanes).is_err());
     }
 
     #[test]
     fn lane_signatures_missing_a_bls_signer_are_refused() {
         let (cert, snapshot, mut keys) = pq_quorum_fixture();
         let lanes = lanes_signed_by(&cert, &snapshot, &mut keys, &[0]);
-        assert!(verify_lane_quorum(&cert, &snapshot, &lanes).is_err());
+        assert!(verify_lane_quorum(&genesis_schemes(), &cert, &snapshot, &lanes).is_err());
         let (cert, snapshot, mut keys) = pq_quorum_fixture();
         let lanes = lanes_signed_by(&cert, &snapshot, &mut keys, &[0, 2]);
-        assert!(verify_lane_quorum(&cert, &snapshot, &lanes).is_err());
+        assert!(verify_lane_quorum(&genesis_schemes(), &cert, &snapshot, &lanes).is_err());
     }
 
     #[test]
@@ -5148,7 +5239,7 @@ mod tests {
         let mut other = cert.clone();
         other.checkpoint_hash = hex::encode([8u8; 32]);
         let lanes = lanes_signed_by(&other, &snapshot, &mut keys, &[0, 1]);
-        assert!(verify_lane_quorum(&cert, &snapshot, &lanes).is_err());
+        assert!(verify_lane_quorum(&genesis_schemes(), &cert, &snapshot, &lanes).is_err());
     }
 
     /// A zero quorum denominator is a configuration error, and it used to

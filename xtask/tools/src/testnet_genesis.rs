@@ -11,13 +11,13 @@
 //!     --community <faucet account> --liquidity <addr> --ecosystem <addr> \
 //!     --team <addr> --burn-reserve <addr> \
 //!     --work-members <dir of work-member records> \
-//!     --poa-authority <addr> (x4) --bft-validator <addr> (x4) \
+//!     --echo-domain-record <PoA record> --echo-domain-record <BFT record> \
 //!     --out config/testnet-genesis.json
 //! ```
 //!
 //! Each operator writes its record with `bud validator init`, each
-//! work-lane member with `bud work init`; the records hold public keys
-//! only. The genesis seats both lanes of dual-lane finality (at least eight
+//! work-lane member with `bud work init`, and the signers of the echo domains
+//! theirs with `bud domain quorum-init`; the records hold public keys only. The genesis seats both lanes of dual-lane finality (at least eight
 //! members each) and the `PoW`, BFT and `PoA` echo domains. The tool prints
 //! the genesis hash every operator compares before starting its node.
 
@@ -31,12 +31,13 @@ fn check_args(args: &[&str]) -> Result<(), String> {
     }
     if !args.contains(&"--operators")
         || !args.contains(&"--work-members")
+        || !args.contains(&"--echo-domain-record")
         || !args.contains(&"--out")
     {
         return Err(
             "usage: testnet-genesis --operators <dir> --work-members <dir> --community <faucet> \
              --liquidity <addr> --ecosystem <addr> --team <addr> --burn-reserve <addr> \
-             --poa-authority <addr> (x4) --bft-validator <addr> (x4) --out <file>"
+             --echo-domain-record <PoA record> --echo-domain-record <BFT record> --out <file>"
                 .into(),
         );
     }
@@ -103,7 +104,19 @@ pub fn self_test() -> Result<String, String> {
     if check_args(&["--operators", "d", "--out", "f"]).is_ok() {
         return Err("a list without --work-members passed".into());
     }
-    check_args(&["--operators", "d", "--work-members", "w", "--out", "f"])?;
+    if check_args(&["--operators", "d", "--work-members", "w", "--out", "f"]).is_ok() {
+        return Err("a list without --echo-domain-record passed".into());
+    }
+    check_args(&[
+        "--operators",
+        "d",
+        "--work-members",
+        "w",
+        "--echo-domain-record",
+        "e",
+        "--out",
+        "f",
+    ])?;
     Ok(String::from(
         "testnet-genesis canary OK: the network is fixed and the required flags are checked.",
     ))

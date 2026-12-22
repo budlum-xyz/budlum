@@ -23,6 +23,28 @@ pub const GENESIS_TIMESTAMP: u128 = 0;
 /// mainnet floor the genesis parameters in this file are built with.
 pub const MAINNET_BRIDGE_POW_MIN_DIFFICULTY_BITS: u32 = 64;
 
+/// Minimum per-header difficulty (leading zero bits) of the public testnet's
+/// `PoW` echo domain while its bridge is off.
+///
+/// The domain exists to echo the hub's checkpoints, and an echo counts for
+/// eight checkpoints (120 seconds): a producer has to mine the target header
+/// and its six confirmations well inside that. Seven headers at this floor
+/// are about 7.3 million hashes, seconds of one core. The floor protects no
+/// value: a bridge-enabled testnet `PoW` domain keeps the mainnet floor, and
+/// an echo raises a grade but never decides finality.
+const TESTNET_ECHO_POW_MIN_DIFFICULTY_BITS: u32 = 20;
+
+/// The difficulty floor genesis registers for a `PoW` domain on `chain_id`;
+/// `None` keeps the default of a local chain.
+fn pow_difficulty_floor(chain_id: u64, bridge_enabled: bool) -> Option<u32> {
+    match Network::from_chain_id(chain_id) {
+        Some(Network::Mainnet) => Some(MAINNET_BRIDGE_POW_MIN_DIFFICULTY_BITS),
+        Some(Network::Testnet) if bridge_enabled => Some(MAINNET_BRIDGE_POW_MIN_DIFFICULTY_BITS),
+        Some(Network::Testnet) => Some(TESTNET_ECHO_POW_MIN_DIFFICULTY_BITS),
+        _ => None,
+    }
+}
+
 /// The domain configuration bootstrapped at genesis.
 /// Serialisation-safe (serde); it starts with placeholder addresses and the
 /// launch ceremony replaces them.
@@ -43,15 +65,126 @@ pub struct BootstrapDomainConfig {
     /// The launch ceremony replaces them with real institutional addresses.
     #[serde(default)]
     pub poa_authorities: Vec<String>,
-    /// The validator addresses of a BFT domain (only for a BFT domain). The
-    /// ceremony names them; their set hash becomes the domain's registered
-    /// validator set, so the domain's quorum proofs verify from genesis. An
+    /// The validator addresses of a BFT domain (only for a BFT domain). An
     /// empty list leaves the set unregistered.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bft_validators: Vec<String>,
+    /// The public keys of the `PoA` authorities (hex, Ed25519 then
+    /// ML-DSA-87), one for each address in `poa_authorities`. The domain
+    /// registers the set hash over these keys, the one a composite authority
+    /// proof (`FinalityProof::PoAPq`) is checked against. A public network
+    /// takes no other `PoA` proof, so its genesis refuses a set without keys.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub poa_authority_keys: Vec<String>,
+    /// The key records of the BFT validators, one for each address in
+    /// `bft_validators`. The domain registers the snapshot hash of these
+    /// entries, the one its certificates name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bft_validator_keys: Vec<crate::domain::quorum_keys::DomainValidatorRecord>,
 }
 
 impl BootstrapDomainConfig {
+    const fn empty() -> Self {
+        Self {
+            id: 0,
+            kind: String::new(),
+            finality_adapter: String::new(),
+            bridge_enabled: false,
+            min_confirmations: 0,
+            poa_authorities: Vec::new(),
+            bft_validators: Vec::new(),
+            poa_authority_keys: Vec::new(),
+            bft_validator_keys: Vec::new(),
+        }
+    }
+
+    /// The set hash this entry registers for `domain`, whose authorities are
+    /// `poa_authorities` (its own list, or the genesis-wide one). `None` for
+    /// an entry that names no set.
+    ///
+    /// Each kind registers exactly the value its finality adapter compares a
+    /// proof with. An entry that names addresses without keys registers the
+    /// address-only commitment, which only a local chain's classical proof
+    /// can meet.
+    fn registered_set_hash(
+        &self,
+        domain: &crate::domain::ConsensusDomain,
+        poa_authorities: &[String],
+    ) -> Result<Option<[u8; 32]>, String> {
+        use crate::domain::quorum_keys::{bft_validator_set_hash, poa_authority_keys};
+        let named: &[String] = match domain.kind {
+            crate::domain::ConsensusKind::PoA => poa_authorities,
+            crate::domain::ConsensusKind::Bft => &self.bft_validators,
+            _ => return Ok(None),
+        };
+        let kind = match domain.kind {
+            crate::domain::ConsensusKind::Bft => "BFT",
+            _ => "PoA",
+        };
+        let mut addresses = std::collections::BTreeSet::new();
+        for authority in named {
+            let address = Address::from_hex(authority).map_err(|e| {
+                format!(
+                    "Invalid {kind} authority '{authority}' in bootstrap domain {}: {e}",
+                    self.id
+                )
+            })?;
+            addresses.insert(address);
+        }
+        let same_members = |keyed: std::collections::BTreeSet<Address>| {
+            if keyed == addresses {
+                Ok(())
+            } else {
+                Err(format!(
+                    "bootstrap domain {} names one {kind} set by address and another by key",
+                    self.id
+                ))
+            }
+        };
+        if domain.kind == crate::domain::ConsensusKind::PoA && !self.poa_authority_keys.is_empty() {
+            let keys = poa_authority_keys(&self.poa_authority_keys)
+                .map_err(|e| format!("bootstrap domain {}: {e}", self.id))?;
+            same_members(keys.iter().map(|key| key.authority).collect())?;
+            return crate::domain::finality_adapter::poa_pq_authority_set_hash(domain, &keys)
+                .map(Some)
+                .map_err(|e| e.to_string());
+        }
+        if domain.kind == crate::domain::ConsensusKind::Bft && !self.bft_validator_keys.is_empty() {
+            let entries = self
+                .bft_validator_keys
+                .iter()
+                .map(crate::domain::quorum_keys::DomainValidatorRecord::entry)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("bootstrap domain {}: {e}", self.id))?;
+            same_members(entries.iter().map(|entry| entry.address).collect())?;
+            return bft_validator_set_hash(&entries)
+                .map(Some)
+                .map_err(|e| format!("bootstrap domain {}: {e}", self.id));
+        }
+        if addresses.is_empty() {
+            return Ok(None);
+        }
+        let entries: Vec<ValidatorEntry> = addresses
+            .into_iter()
+            .map(|address| ValidatorEntry {
+                address,
+                stake: 1,
+                bls_public_key: Vec::new(),
+                pop_signature: Vec::new(),
+                lane_key: Vec::new(),
+            })
+            .collect();
+        if domain.kind == crate::domain::ConsensusKind::Bft {
+            return bft_validator_set_hash(&entries).map(Some);
+        }
+        Ok(Some(crate::domain::validator_set_commitment(
+            b"bootstrap_validator_set_hash",
+            self.id,
+            &crate::domain::RootScheme::Sha3_256,
+            ValidatorSetSnapshot::compute_hash(&entries).as_bytes(),
+        )))
+    }
+
     /// The four-domain bootstrap list for mainnet (`PoW`, `PoS`, BFT and `PoA`
     /// placeholders).
     ///
@@ -73,8 +206,7 @@ impl BootstrapDomainConfig {
                 finality_adapter: "pow-header-chain-v1".to_string(),
                 bridge_enabled: true,
                 min_confirmations: 6,
-                poa_authorities: vec![],
-                bft_validators: vec![],
+                ..Self::empty()
             },
             Self {
                 id: 2,
@@ -82,8 +214,7 @@ impl BootstrapDomainConfig {
                 finality_adapter: "pos-qc-finality".to_string(),
                 bridge_enabled: true,
                 min_confirmations: 1,
-                poa_authorities: vec![],
-                bft_validators: vec![],
+                ..Self::empty()
             },
             Self {
                 id: 3,
@@ -91,8 +222,7 @@ impl BootstrapDomainConfig {
                 finality_adapter: "bft-quorum-commit".to_string(),
                 bridge_enabled: true,
                 min_confirmations: 1,
-                poa_authorities: vec![],
-                bft_validators: vec![],
+                ..Self::empty()
             },
             // PoA domain: placeholder authority addresses (policy:
             // start with a placeholder; the launch ceremony turns these into
@@ -111,7 +241,7 @@ impl BootstrapDomainConfig {
                     "0x0000000000000000000000000000000000000000000000000000000000000AA3"
                         .to_string(),
                 ],
-                bft_validators: vec![],
+                ..Self::empty()
             },
         ]
     }
@@ -132,6 +262,11 @@ impl BootstrapDomainConfig {
         for domain in &mut domains {
             domain.poa_authorities.clear();
             domain.bft_validators.clear();
+            // The testnet PoW domain echoes and carries no value, so its own
+            // producer can meet its floor (`pow_difficulty_floor`).
+            if domain.kind == "pow" {
+                domain.bridge_enabled = false;
+            }
         }
         domains
     }
@@ -485,20 +620,18 @@ impl GenesisConfig {
                 );
                 domain.bridge_enabled = cfg.bridge_enabled;
 
-                // The default PoW floor (8 bits, about 1.5k hashes
-                // for six headers) lets anyone mine a "finalized" header
-                // chain for a bridge-enabled domain. On mainnet and the public
-                // testnet the floor is raised to a work level that is not
-                // self-mineable.
-                if domain.bridge_enabled
-                    && (self.chain_id == Network::Mainnet.chain_id().value()
-                        || self.chain_id == Network::Testnet.chain_id().value())
-                {
-                    if let Some(params) = domain.pow_parameters.as_mut() {
-                        params.min_difficulty_bits = MAINNET_BRIDGE_POW_MIN_DIFFICULTY_BITS;
-                        params.min_cumulative_work = u128::from(cfg.min_confirmations.max(1))
-                            .saturating_mul(1u128 << MAINNET_BRIDGE_POW_MIN_DIFFICULTY_BITS);
-                    }
+                // The default PoW floor (8 bits, about 1.5k hashes for six
+                // headers) lets anyone mine a "finalized" header chain. A
+                // public network raises it: to a work level that is not
+                // self-mineable where the domain carries value, and to one
+                // its own echo producer can meet where it does not.
+                if let (Some(params), Some(bits)) = (
+                    domain.pow_parameters.as_mut(),
+                    pow_difficulty_floor(self.chain_id, cfg.bridge_enabled),
+                ) {
+                    params.min_difficulty_bits = bits;
+                    params.min_cumulative_work =
+                        u128::from(cfg.min_confirmations.max(1)).saturating_mul(1u128 << bits);
                 }
 
                 let poa_authorities: Vec<String> =
@@ -513,41 +646,8 @@ impl GenesisConfig {
                     } else {
                         cfg.poa_authorities.clone()
                     };
-                let named_set: &[String] = match domain.kind {
-                    crate::domain::ConsensusKind::PoA => &poa_authorities,
-                    crate::domain::ConsensusKind::Bft => &cfg.bft_validators,
-                    _ => &[],
-                };
-                if !named_set.is_empty() {
-                    let mut entries = Vec::with_capacity(named_set.len());
-                    for authority in named_set {
-                        let address = Address::from_hex(authority).map_err(|e| {
-                            format!(
-                                "Invalid {} authority '{}' in bootstrap domain {}: {}",
-                                if domain.kind == crate::domain::ConsensusKind::Bft {
-                                    "BFT"
-                                } else {
-                                    "PoA"
-                                },
-                                authority,
-                                cfg.id,
-                                e
-                            )
-                        })?;
-                        entries.push(ValidatorEntry {
-                            address,
-                            stake: 1,
-                            bls_public_key: Vec::new(),
-                            pop_signature: Vec::new(),
-                            lane_key: Vec::new(),
-                        });
-                    }
-                    domain.validator_set_hash = crate::domain::validator_set_commitment(
-                        b"bootstrap_validator_set_hash",
-                        cfg.id,
-                        &crate::domain::RootScheme::Sha3_256,
-                        ValidatorSetSnapshot::compute_hash(&entries).as_bytes(),
-                    );
+                if let Some(set_hash) = cfg.registered_set_hash(&domain, &poa_authorities)? {
+                    domain.validator_set_hash = set_hash;
                 }
 
                 Ok(domain)
@@ -982,7 +1082,13 @@ impl GenesisConfig {
 
     /// The launch echo domains: a `PoW` domain, a BFT domain with at least
     /// four validators and a `PoA` domain with at least four authorities
-    /// (3f+1 each), every set unique.
+    /// (3f+1 each), every set unique and every member named with its keys.
+    ///
+    /// The keys are what makes the domain work: the hub takes only the
+    /// post-quantum proof forms on a public network, and those are checked
+    /// against a set hash over the keys. A set of bare addresses registers a
+    /// domain that can never finalize a block, so no echo would ever raise a
+    /// grade and every exit that waits for one would stay closed.
     fn validate_launch_domains(&self, network: Network) -> Result<(), String> {
         const MIN_DOMAIN_SET: usize = 4;
         if !self.bootstrap_domains.iter().any(|d| d.kind == "pow") {
@@ -1024,6 +1130,18 @@ impl GenesisConfig {
                 bft.id
             ));
         }
+        if bft.bft_validator_keys.len() != bft_count {
+            return Err(format!(
+                "{network} BFT domain {} names {bft_count} validators and {} key records; every validator needs one",
+                bft.id,
+                bft.bft_validator_keys.len()
+            ));
+        }
+        for record in &bft.bft_validator_keys {
+            record
+                .verified_entry(self.chain_id, true)
+                .map_err(|e| format!("{network} domain {}: {e}", bft.id))?;
+        }
         let poa = self
             .bootstrap_domains
             .iter()
@@ -1041,7 +1159,15 @@ impl GenesisConfig {
                 poa.id
             ));
         }
-        Ok(())
+        if poa.poa_authority_keys.len() != poa_count {
+            return Err(format!(
+                "{network} PoA domain {} names {poa_count} authorities and {} authority keys; every authority needs one",
+                poa.id,
+                poa.poa_authority_keys.len()
+            ));
+        }
+        // The seeded sets are the ones the keys derive.
+        self.bootstrap_consensus_domains().map(|_| ())
     }
 
     fn validate_mainnet_pow_parameters(&self) -> Result<(), String> {
@@ -1784,18 +1910,14 @@ mod tests {
 
     #[test]
     fn a_launch_echo_domain_must_sit_at_an_id_only_genesis_seeds() {
-        let mut config = mainnet_genesis();
-        for domain in &mut config.bootstrap_domains {
-            match domain.kind.as_str() {
-                "poa" => {
-                    domain.poa_authorities = (0x91..0x95).map(|b| address(b).to_hex()).collect();
-                }
-                "bft" => {
-                    domain.bft_validators = (0xA1..0xA5).map(|b| address(b).to_hex()).collect();
-                }
-                _ => {}
-            }
-        }
+        let mut config = testnet_genesis();
+        crate::chain::genesis_ceremony::fixtures::seat_echo_domains(
+            &mut config,
+            crate::chain::genesis_ceremony::fixtures::echo_domains(
+                Network::Testnet.chain_id().value(),
+            ),
+        )
+        .expect("the echo domains take their signers");
         assert_eq!(config.validate_launch_domains(Network::Testnet), Ok(()));
         for kind in ["pow", "bft", "poa"] {
             let mut moved = config.clone();
@@ -1809,6 +1931,61 @@ mod tests {
                 .expect_err("an echo domain off the genesis ids is refused");
             assert!(refusal.contains("only genesis seeds"), "{kind}: {refusal}");
         }
+    }
+
+    #[test]
+    fn a_launch_genesis_that_names_its_echo_signers_without_keys_is_refused() {
+        use crate::chain::genesis_ceremony::fixtures::{self, seat_echo_domains};
+        use crate::consensus::ldf::sig::BudlRow;
+        use crate::domain::quorum_keys::generate_bft;
+        let chain = Network::Testnet.chain_id().value();
+        let mut genesis = testnet_genesis();
+        seat_echo_domains(&mut genesis, fixtures::echo_domains(chain)).expect("seats");
+        assert_eq!(genesis.validate_launch_domains(Network::Testnet), Ok(()));
+
+        for kind in ["poa", "bft"] {
+            let mut bare = genesis.clone();
+            for domain in &mut bare.bootstrap_domains {
+                if domain.kind == kind {
+                    domain.poa_authority_keys.clear();
+                    domain.bft_validator_keys.clear();
+                }
+            }
+            let refusal = bare
+                .validate_launch_domains(Network::Testnet)
+                .expect_err("a set of bare addresses can never finalize");
+            assert!(refusal.contains("needs one"), "{kind}: {refusal}");
+        }
+
+        // A key record of somebody the address list does not name.
+        let mut foreign = genesis.clone();
+        for domain in &mut foreign.bootstrap_domains {
+            if domain.kind == "poa" {
+                domain.poa_authorities[0] = Address::from([0x99; 32]).to_hex();
+            }
+        }
+        assert!(foreign
+            .validate_launch_domains(Network::Testnet)
+            .expect_err("the lists disagree")
+            .contains("by address and another by key"));
+
+        // Proofs of possession made for another chain, and test lane keys.
+        let mut other_chain = fixtures::echo_domains(chain + 1);
+        assert!(seat_echo_domains(&mut testnet_genesis(), other_chain.clone()).is_err());
+        other_chain.chain_id = chain;
+        let mut replayed = testnet_genesis();
+        seat_echo_domains(&mut replayed, other_chain).expect("seats");
+        assert!(replayed
+            .validate_launch_domains(Network::Testnet)
+            .expect_err("a proof of possession for another chain")
+            .contains("proof of possession"));
+        let mut test_keys = genesis;
+        let weak = generate_bft(4, chain, BudlRow::TestFast).expect("keys");
+        seat_echo_domains(&mut test_keys, weak.record).expect("seats");
+        assert!(test_keys
+            .validate_launch_domains(Network::Testnet)
+            .expect_err("a test lane key")
+            .contains("test lane key"));
     }
 
     #[test]
