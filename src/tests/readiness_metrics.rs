@@ -456,9 +456,13 @@ fn ldf_health_gauges_follow_the_chain_and_the_lane_b_key() {
     assert_eq!(metrics.lane_b_leaves_left.get(), 25);
     assert_eq!(metrics.lane_b_leaves_total.get(), 32);
 
-    // Domain 8 stops echoing: once the window drops its last echo, the
-    // gauge reads one domain fewer.
-    bc.state.settlement.ldf.echoes.remove(&(2, 8));
+    // Domain 8 stops echoing, then domain 7. Their records stay, because no
+    // newer echo pushes them out: a domain counts until its last echo is
+    // more than eight checkpoints (80 blocks here) behind finality.
+    bc.state.settlement.ldf.final_height = 85;
+    bc.emit_chain_metrics();
+    assert_eq!(metrics.echo_domains_in_window.get(), 0);
+    bc.state.settlement.ldf.final_height = 84;
     // The lock catches up and the network recovers: the gauges describe the
     // gap, not a latch.
     bc.state.settlement.ldf.ladder = (5, [9; 32]);

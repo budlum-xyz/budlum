@@ -108,8 +108,9 @@ groups:
           summary: "{{ $value }} leader rounds skipped over the last 100 blocks on {{ $labels.node }}"
 
       - alert: BudlumEchoDomainStale
-        # An echo domain that stops attesting drops out of the certificate
-        # window: fewer domains now than at any point of the last six hours.
+        # An echo domain that attested none of the last eight checkpoints no
+        # longer counts: fewer domains now than at any point of the last six
+        # hours.
         expr: budlum_echo_domains_in_window < max_over_time(budlum_echo_domains_in_window[6h])
         for: 30m
         labels:

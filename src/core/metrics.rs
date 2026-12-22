@@ -531,7 +531,7 @@ impl Metrics {
         )?;
         let echo_domains_in_window = IntGauge::new(
             "budlum_echo_domains_in_window",
-            "Distinct echo domains with an attestation in the LDF certificate window",
+            "Echo domains that attested one of the last eight final checkpoints",
         )?;
         let lane_b_leaves_left = IntGauge::new(
             "budlum_lane_b_leaves_left",

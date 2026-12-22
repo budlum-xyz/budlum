@@ -435,8 +435,19 @@ impl Blockchain {
         });
         m.provisional_blocks_recent.set(to_gauge(provisional));
         m.skipped_leader_rounds_recent.set(to_gauge(skipped));
-        let domains: std::collections::BTreeSet<u32> =
-            ldf.echoes.keys().map(|(_, domain)| *domain).collect();
+        // The record keeps an echo until newer ones push it out, and when no
+        // domain echoes any more nothing does. An echo as old as the hub
+        // would refuse a new one says nothing about the domain today.
+        let params = crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id);
+        let stale_after = params
+            .echo_stale_checkpoints
+            .saturating_mul(params.checkpoint_blocks);
+        let oldest = ldf.final_height.saturating_sub(stale_after);
+        let domains: std::collections::BTreeSet<u32> = ldf
+            .echoes
+            .range((oldest, 0)..)
+            .map(|((_, domain), _)| *domain)
+            .collect();
         m.echo_domains_in_window
             .set(to_gauge(u64::try_from(domains.len()).unwrap_or(u64::MAX)));
         let (left, total) = self.consensus.lane_b_leaves().unwrap_or((0, 0));
