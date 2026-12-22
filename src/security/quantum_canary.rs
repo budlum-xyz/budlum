@@ -1761,10 +1761,11 @@ mod tests {
 
     /// The puzzles are part of genesis. Any change to the label, the
     /// try-and-increment rule, a DST or a library output moves these digests
-    /// and has to be a deliberate, reviewed change.
+    /// and has to be a deliberate, reviewed change. A hash collision has no
+    /// puzzle text, so the three hash rows pin the digest of nothing.
     #[test]
     fn puzzles_are_pinned() {
-        let pins: [(CanaryId, &str); 8] = [
+        let pins: [(CanaryId, &str); 14] = [
             (
                 CanaryId::Ecc192,
                 "ae67a3a51d598e4b6f925c7323baa6a30b936d2d95cee72e27f65cc8f3a07d3f",
@@ -1797,23 +1798,40 @@ mod tests {
                 CanaryId::Slh256s,
                 "b7deea0b5b5a771b92d515f688a2573fc3637332e9b53312be816b74fcbfbfc9",
             ),
+            (
+                CanaryId::HashSha3,
+                "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a",
+            ),
+            (
+                CanaryId::HashSha256,
+                "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a",
+            ),
+            (
+                CanaryId::HashKeccak,
+                "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a",
+            ),
+            (
+                CanaryId::Budl2,
+                "e73a110dfed26cbb47f4d22595f2f3f06f1ddea9833d6290c0b12677b612c8f4",
+            ),
+            (
+                CanaryId::LmsSha256,
+                "4d0c750e3b36db127d5d75e0182e038ff089468568ca60c7e91e66a12e484bab",
+            ),
+            (
+                CanaryId::Zk,
+                "8c3359862825159d9d33f24804b5f226d4fb9b51b90e861887dbaccb188157e2",
+            ),
         ];
-        for (id, expected) in pins {
-            assert_eq!(
-                hex::encode(Sha3_256::digest(id.puzzle())),
-                expected,
-                "{} puzzle changed",
-                id.name()
-            );
-        }
+        let puzzles = CanaryId::ALL.map(|id| (id, hex::encode(Sha3_256::digest(id.puzzle()))));
+        assert_eq!(puzzles, pins.map(|(id, pin)| (id, pin.to_string())));
         // The label carries its length, so the signature puzzles
         // (`C-LAT-87`, `C-SLH-256S`) and the set digest were
         // re-derived when the XOF started absorbing that length: without it
         // `label` and the bytes after it were not injective, and two puzzle
         // families could be made to share a key.
         // Re-derived again when the code-6 puzzle was retired from the set,
-        // and when the BUDL-2, LMS and proof canaries (codes 12 to 14)
-        // joined it.
+        // and when the BUDL-2, LMS and execution proof puzzles joined it.
         assert_eq!(
             hex::encode(genesis_digest()),
             "895a637d4c08819d2116d12c2684cc39fe200e72847931a63002f33ab1395337"

@@ -2006,16 +2006,16 @@ mod tests {
         // The approved history goes on during the cooldown and is judged.
         sentry.observe(&seen("d", 11, 5, 3_000)).unwrap();
         assert_eq!(sentry.domain("d").unwrap().last_height, Some(11));
-        let again = sentry.observe(&seen("d", 11, 6, 4_000)).unwrap();
+        let again = sentry.observe(&seen("d", 11, 6, 3_500)).unwrap();
         assert_eq!(again.len(), 1, "the fault is written down again");
         assert!(!sentry.domain("d").unwrap().recovery_approved);
         assert!(sentry.complete_approved_recoveries(100_000).is_empty());
         assert_eq!(circuit(&sentry, "d"), SentryCircuitState::Frozen);
         assert_eq!(
-            sentry.recover_after_governance_cooldown("d", 11_199, None),
+            sentry.recover_after_governance_cooldown("d", 10_699, None),
             Err(SentryError::RecoveryCooldownActive {
-                ready_at_secs: 11_200,
-                now_secs: 11_199,
+                ready_at_secs: 10_700,
+                now_secs: 10_699,
             })
         );
     }

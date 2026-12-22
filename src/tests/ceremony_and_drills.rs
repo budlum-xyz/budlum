@@ -132,7 +132,7 @@ fn a_client_reads_from_the_genesis_file_the_trust_its_nodes_serve() {
     let genesis = assemble(
         Network::Testnet,
         CeremonyInputs {
-            operators: (0..4).map(make_operator_record).collect(),
+            operators: (0..8).map(make_operator_record).collect(),
             tokenomics_addresses: rehearsal_destinations(),
             timestamp_ms: Some(1_800_000_000_000),
             allocations: Vec::new(),

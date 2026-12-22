@@ -19,7 +19,7 @@
 //! property tests of `consensus::universal_finality::co_finality` and of
 //! `universal_finality_properties`.
 
-use crate::consensus::ldf::certificate::tests::{certify, lanes, subject, Lanes};
+use crate::consensus::ldf::certificate::tests::{certify, lanes, lanes_in_era, subject, Lanes};
 use crate::consensus::ldf::certificate::CertificateError;
 use crate::consensus::ldf::echo::{
     check_echo, EchoAttestation, EchoContext, EchoDomain, EchoRefusal,
@@ -47,43 +47,8 @@ fn cert(
     certify(l, s, a, b)
 }
 
-/// A certificate whose lane A half comes from restored copies of the lane A
-/// keys. A lane A key signs once per leaf and an honest device refuses a
-/// second signature, so a conflicting quorate certificate for a height the
-/// honest devices already signed needs keys an attacker restored elsewhere:
-/// a restored device has no memory of what the original spent.
-fn certify_with_restored_lane_a(
-    l: &mut Lanes,
-    subject: crate::consensus::ldf::certificate::CheckpointSubject,
-    a: usize,
-    b: usize,
-) -> crate::consensus::ldf::certificate::LdfCertificate {
-    use crate::consensus::ldf::certificate::LaneAttestation;
-    use crate::consensus::ldf::sig::LaneSigner;
-    let height = subject.height;
-    let message = subject.message(Lane::A);
-    let lane_a =
-        l.sa.iter()
-            .take(a)
-            .map(|(id, _)| LaneAttestation {
-                member: *id,
-                signature: LaneSigner::budl_test(*id, 5)
-                    .expect("restored lane A key")
-                    .sign(height, &message)
-                    .expect("a restored key signs its leaf"),
-            })
-            .collect();
-    let lane_b = certify(l, subject.clone(), 0, b).lane_b;
-    crate::consensus::ldf::certificate::LdfCertificate {
-        subject,
-        lane_a,
-        lane_b,
-    }
-}
-
-fn state_with(l: &Lanes) -> (LdfState, WorkLaneState) {
-    let mut s = LdfState::default();
-    s.rotate_lanes(l.a.clone(), l.b.clone(), Vec::new());
+/// The work lane of `l`: every lane B member registered with its bond.
+fn work_lane(l: &Lanes) -> WorkLaneState {
     let mut w = WorkLaneState::default();
     for m in l.b.members.values() {
         w.members.insert(
@@ -100,7 +65,13 @@ fn state_with(l: &Lanes) -> (LdfState, WorkLaneState) {
             },
         );
     }
-    (s, w)
+    w
+}
+
+fn state_with(l: &Lanes) -> (LdfState, WorkLaneState) {
+    let mut s = LdfState::default();
+    s.rotate_lanes(l.a.clone(), l.b.clone(), Vec::new());
+    (s, work_lane(l))
 }
 
 #[test]
@@ -139,7 +110,10 @@ fn a_turned_lane_b_cannot_finalize_a_conflicting_checkpoint() {
             ..
         }))
     ));
-    let thin = cert(&mut l, 10, 0xBB, 1, 3);
+    // A key signs once per leaf in this lane too: the thin certificate is the
+    // forged one with a single lane A signature added.
+    let mut thin = forged.clone();
+    thin.lane_a = cert(&mut l, 10, 0xBB, 1, 0).lane_a;
     assert!(s.apply_certificate(&thin, &mut w, P).is_err());
     assert_eq!(s.final_height, 0);
 }
@@ -152,9 +126,10 @@ fn the_honest_checkpoint_still_finalizes_and_the_attacker_cannot_overwrite_it() 
     s.apply_certificate(&honest, &mut w, P).unwrap();
     assert_eq!(s.final_height, 10);
     // A second, quorate certificate for the same height is a conflict, not
-    // a replacement: the recorded one stays.
-    let conflicting = subject(&l, 10, 2);
-    let other = certify_with_restored_lane_a(&mut l, conflicting, 3, 3);
+    // a replacement: the recorded one stays. An honest device refuses to sign
+    // a leaf twice, so the attacker's comes from restored copies of the keys,
+    // which have no memory of what the originals spent.
+    let other = cert(&mut lanes(3), 10, 2, 3, 3);
     assert!(s.apply_certificate(&other, &mut w, P).is_err());
     assert_eq!(s.certificates.get(&10), Some(&honest.digest()));
 }
@@ -180,6 +155,7 @@ fn a_chain_at_a_checkpoint_of_four() -> (crate::chain::blockchain::Blockchain, L
         .settlement
         .ldf
         .rotate_lanes(l.a.clone(), l.b.clone(), Vec::new());
+    chain.state.settlement.work_lane = work_lane(&l);
     chain
         .ldf_subjects
         .get_mut(&interval)
@@ -309,7 +285,7 @@ fn echo(checkpoint: u64, hash: [u8; 32], cert: [u8; 32], domain: u32) -> EchoAtt
 
 #[test]
 fn an_echo_domain_that_stops_or_freezes_lowers_the_grade_and_finality_goes_on() {
-    let mut l = lanes(3);
+    let mut l = lanes_in_era(3, 5, 10);
     let (mut s, mut w) = state_with(&l);
     let c1 = cert(&mut l, 10, 1, 2, 2);
     let d1 = s.apply_certificate(&c1, &mut w, P).unwrap();
@@ -727,13 +703,14 @@ fn a_lock_record_fits_the_witness_budget_and_leaves_only_header_fields() {
         pruned: None,
     };
     lock.signature = signer.sign(lock.height, &lock.message()).unwrap();
-    // About 2.4 KB, nearly all of it the LMS signature.
+    // About 1.5 KB, most of it the LMS signature. A key of a public network
+    // has a tree fifteen levels higher, 32 bytes a level.
     let record = lock.record_bytes();
     assert!(
-        (2_000..=3_072).contains(&record),
+        (1_024..=1_536).contains(&record),
         "a lock record of {record} bytes"
     );
-    assert!(lock.signature.len() * 10 > record * 9);
+    assert!(lock.signature.len() * 10 > record * 8);
 
     let mut block = Block::new(10, "00".repeat(32), vec![]);
     block.parent_lock_hash = lock.hash();

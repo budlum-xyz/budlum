@@ -650,8 +650,7 @@ impl PolicyKey {
     /// cannot sign.
     pub fn sign(&self, tx: &mut crate::core::transaction::Transaction) -> Result<(), String> {
         // The account's first transaction opens its policy: only the device
-        // that opened the account can carry the opening. Refused before a
-        // leaf is reserved, so a refusal spends nothing.
+        // that opened the account can carry the opening.
         let opening = tx.nonce == 0;
         if opening && !self.opener {
             return Err(

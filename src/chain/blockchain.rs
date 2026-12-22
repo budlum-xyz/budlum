@@ -9369,9 +9369,7 @@ impl Blockchain {
         // commit path never sees it. Let the engine look at it first: two
         // signed blocks from one producer at one height are slashable.
         if usize::try_from(block.index).is_ok_and(|index| index < self.chain.len()) {
-            if let Err(error) = self.consensus.observe_received_block(&block) {
-                tracing::debug!("Rival block observation skipped: {error}");
-            }
+            self.observe_rival(&block);
         }
 
         // Finality checkpoint conflict check MUST run before tip-height
@@ -10244,9 +10242,25 @@ impl Blockchain {
             .filter(|at| *at > 0 && *at < self.chain.len())
             .and_then(|at| candidate.get(at));
         if let Some(rival) = rival {
-            if let Err(error) = self.consensus.observe_received_block(rival) {
-                tracing::debug!("Rival block of a fork was not observed: {error}");
-            }
+            self.observe_rival(rival);
+        }
+    }
+
+    /// Show the engine a block that rivals a committed one, when its producer
+    /// sealed it. The pool holds one proof per producer: a block somebody else
+    /// made up, or the producer itself without a good seal, would take that
+    /// place with a proof no block can carry.
+    fn observe_rival(&self, rival: &Block) {
+        let header = crate::core::block::BlockHeader::from_block(rival);
+        if !crate::consensus::ldf::sealed_by_its_producer(&header, &self.state.settlement.ldf) {
+            tracing::debug!(
+                "A rival block at height {} carries no seal of its producer",
+                rival.index
+            );
+            return;
+        }
+        if let Err(error) = self.consensus.observe_received_block(rival) {
+            tracing::debug!("Rival block observation skipped: {error}");
         }
     }
 
@@ -13802,28 +13816,130 @@ mod tests {
         );
     }
 
-    pub(super) fn double_sign_evidence(
+    /// The lane A signer the evidence tests give `keys`: eight blocks a slot,
+    /// so its sixteen leaves reach height 63. Every call starts it anew, which
+    /// is what an equivocator does.
+    fn evidence_signer(
+        keys: &crate::crypto::primitives::ValidatorKeys,
+    ) -> crate::consensus::ldf::sig::LaneSigner {
+        crate::consensus::ldf::sig::LaneSigner::budl_test(keys.sig_key.public_key_bytes(), 8)
+            .unwrap()
+    }
+
+    /// Seat `keys` as a validator whose lane A key is the one of
+    /// [`evidence_signer`].
+    fn seat_with_lane_key(
+        state: &mut AccountState,
+        keys: &crate::crypto::primitives::ValidatorKeys,
+        stake: u64,
+    ) -> Address {
+        let address = Address::from(keys.sig_key.public_key_bytes());
+        if state.get_validator(&address).is_none() {
+            state.add_validator(address, stake);
+        }
+        state
+            .settlement
+            .ldf
+            .lane_a
+            .insert(crate::consensus::ldf::lanes::LaneMember {
+                id: address.0,
+                weight: 1,
+                key: evidence_signer(keys).key(),
+                export_key: Vec::new(),
+                next: None,
+                standby: None,
+            })
+            .unwrap();
+        address
+    }
+
+    /// A block of `keys` at `index`, signed, and sealed with `signer`.
+    fn sealed_with(
+        keys: &crate::crypto::primitives::ValidatorKeys,
+        mut signer: crate::consensus::ldf::sig::LaneSigner,
+        index: u64,
+        timestamp: u128,
+    ) -> Block {
+        let mut block = Block::new(index, "prev".into(), vec![]);
+        block.timestamp = timestamp;
+        block.sign(&keys.sig_key);
+        block.seal = signer
+            .sign_role(
+                index,
+                crate::consensus::ldf::sig::LaneRole::Block,
+                &block.seal_message(),
+            )
+            .unwrap();
+        block
+    }
+
+    fn sealed_block(
+        keys: &crate::crypto::primitives::ValidatorKeys,
+        index: u64,
+        timestamp: u128,
+    ) -> Block {
+        sealed_with(keys, evidence_signer(keys), index, timestamp)
+    }
+
+    fn double_sign_evidence(
         keys: &crate::crypto::primitives::ValidatorKeys,
         index: u64,
     ) -> SlashingEvidence {
+        evidence_of([1_000, 1_001].map(|at| sealed_block(keys, index, at)))
+    }
+
+    /// Two sealed blocks of `index` under the lane A key a devnet validator
+    /// registers.
+    pub(super) fn devnet_evidence(
+        keys: &crate::crypto::primitives::ValidatorKeys,
+        index: u64,
+    ) -> SlashingEvidence {
+        evidence_of([1_000, 1_001].map(|at| {
+            let signer = keys.lane_signer(45262).unwrap();
+            sealed_with(keys, signer, index, at)
+        }))
+    }
+
+    fn evidence_of([first, second]: [Block; 2]) -> SlashingEvidence {
         use crate::core::block::BlockHeader;
 
-        let producer = Address::from(keys.sig_key.public_key_bytes());
-        let mut b1 = Block::new(index, "prev".into(), vec![]);
-        b1.producer = Some(producer);
-        b1.hash = b1.calculate_hash();
-        let sig1 = keys.sig_key.sign(&b1.calculate_hash_bytes()).to_vec();
-        let mut b2 = Block::new(index, "prev".into(), vec![]);
-        b2.timestamp += 1;
-        b2.producer = Some(producer);
-        b2.hash = b2.calculate_hash();
-        let sig2 = keys.sig_key.sign(&b2.calculate_hash_bytes()).to_vec();
         SlashingEvidence::new(
-            BlockHeader::from_block(&b1),
-            BlockHeader::from_block(&b2),
-            sig1,
-            sig2,
+            BlockHeader::from_block(&first),
+            BlockHeader::from_block(&second),
+            first.signature.unwrap(),
+            second.signature.unwrap(),
         )
+    }
+
+    /// The pool holds one proof per producer. A rival block without a good
+    /// seal, whoever made it, does not take that place, and a chain that
+    /// closed Ed25519 still finds an equivocation.
+    #[test]
+    fn a_rival_counts_when_its_producer_sealed_it() {
+        let engine = Arc::new(crate::consensus::PoSEngine::new(
+            crate::consensus::pos::PoSConfig::default(),
+            None,
+        ));
+        let mut bc = Blockchain::new(engine, None, 45262, None);
+        let keys = crate::crypto::primitives::ValidatorKeys::generate().unwrap();
+        let offender = seat_with_lane_key(&mut bc.state, &keys, 2000);
+        let committed = sealed_block(&keys, 10, 1_000);
+        bc.consensus.record_block(&committed, None).unwrap();
+
+        let mut forged = sealed_block(&keys, 10, 1_001);
+        forged.seal[0] ^= 0xFF;
+        bc.observe_rival(&forged);
+        forged.seal.clear();
+        bc.observe_rival(&forged);
+        assert!(bc.drain_local_slashing_evidence().is_empty());
+
+        let mut rival = sealed_block(&keys, 10, 1_002);
+        rival.signature = None;
+        bc.observe_rival(&rival);
+        let pool = bc.drain_local_slashing_evidence();
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].header1.producer, Some(offender));
+        assert_eq!(pool[0].header2.hash, rival.hash);
     }
 
     #[test]
@@ -13839,15 +13955,24 @@ mod tests {
     #[test]
     fn a_block_with_unverifiable_evidence_is_refused_by_every_engine() {
         let keys = crate::crypto::primitives::ValidatorKeys::generate().unwrap();
+        let mut state = AccountState::new();
+        seat_with_lane_key(&mut state, &keys, 2000);
         let mut evidence = double_sign_evidence(&keys, 10);
         let mut block = Block::new(11, "prev".into(), vec![]);
         block.slashing_evidence = Some(vec![evidence.clone()]);
         assert!(Blockchain::check_block_slashing_evidence(&block).is_ok());
+        assert!(Blockchain::check_block_evidence_seals(&block, &state).is_ok());
 
-        evidence.signature1[0] ^= 0xFF;
+        evidence.header1.seal[0] ^= 0xFF;
+        block.slashing_evidence = Some(vec![evidence.clone()]);
+        let err = Blockchain::check_block_evidence_seals(&block, &state)
+            .expect_err("a forged seal must be refused");
+        assert!(err.contains("is not proven by two seals"), "{err}");
+
+        evidence.header1.seal.clear();
         block.slashing_evidence = Some(vec![evidence]);
         let err = Blockchain::check_block_slashing_evidence(&block)
-            .expect_err("a forged signature must be refused");
+            .expect_err("a block without a seal proves nothing");
         assert!(err.contains("Invalid slashing evidence"), "{err}");
     }
 
@@ -13898,8 +14023,7 @@ mod tests {
 
         for _ in 0..=MAX_PENDING_SLASHING_EVIDENCE {
             let offender = new_keys();
-            bc.state
-                .add_validator(Address::from(offender.sig_key.public_key_bytes()), 2000);
+            seat_with_lane_key(&mut bc.state, &offender, 2000);
             let room = bc.pending_slashing_evidence.len() < MAX_PENDING_SLASHING_EVIDENCE;
             assert_eq!(
                 bc.submit_slashing_evidence(double_sign_evidence(&offender, 10)),
@@ -13924,11 +14048,10 @@ mod tests {
             None,
         );
         let keys = crate::crypto::primitives::ValidatorKeys::generate().unwrap();
-        let offender = Address::from(keys.sig_key.public_key_bytes());
-        bc.state.add_validator(offender, 2000);
+        let offender = seat_with_lane_key(&mut bc.state, &keys, 2000);
 
         let mut forged = double_sign_evidence(&keys, 9);
-        forged.signature2[0] ^= 0xFF;
+        forged.header2.seal[0] ^= 0xFF;
         assert!(bc.submit_slashing_evidence(forged).is_err());
         let mut foreign = double_sign_evidence(&keys, 9);
         foreign.header2.chain_id += 1;
@@ -14828,9 +14951,8 @@ mod tests {
 
     #[test]
     fn test_slashing_execution() {
-        use crate::consensus::pos::{PoSConfig, SlashingEvidence};
+        use crate::consensus::pos::PoSConfig;
         use crate::consensus::PoSEngine;
-        use crate::core::block::BlockHeader;
 
         let alice_keys = crate::crypto::primitives::ValidatorKeys::generate().unwrap();
         let alice_key = alice_keys.sig_key.clone();
@@ -14870,27 +14992,11 @@ mod tests {
             v.active = true;
         }
         blockchain.state.add_balance(&alice_pub, 100);
-
-        let mut real_b1 = Block::new(10, "prev".into(), vec![]);
-        real_b1.producer = Some(alice_pub);
-        real_b1.hash = real_b1.calculate_hash();
-        let sig1 = alice_key.sign(&real_b1.calculate_hash_bytes()).to_vec();
-        real_b1.signature = Some(sig1.clone());
-        let h1 = BlockHeader::from_block(&real_b1);
-
-        let mut real_b2 = Block::new(10, "prev".into(), vec![]);
-        real_b2.timestamp += 1;
-        real_b2.producer = Some(alice_pub);
-        real_b2.hash = real_b2.calculate_hash();
-        let sig2 = alice_key.sign(&real_b2.calculate_hash_bytes()).to_vec();
-        real_b2.signature = Some(sig2.clone());
-        let h2 = BlockHeader::from_block(&real_b2);
-
-        let evidence = SlashingEvidence::new(h1, h2, sig1, sig2);
+        seat_with_lane_key(&mut blockchain.state, &alice_keys, 2000);
 
         {
             let mut guard = engine.slashing_evidence.write().unwrap();
-            guard.push(evidence);
+            guard.push(double_sign_evidence(&alice_keys, 10));
         }
 
         let produced = blockchain
@@ -14917,6 +15023,7 @@ mod tests {
             v.active = true;
         }
         blockchain2.state.add_balance(&alice_pub, 100);
+        seat_with_lane_key(&mut blockchain2.state, &alice_keys, 2000);
         blockchain2
             .validate_and_add_block(produced_block.clone())
             .unwrap();
@@ -17076,13 +17183,47 @@ mod bond_and_reorg_tests {
 
         let keys = crate::crypto::primitives::ValidatorKeys::generate().unwrap();
         let offender = Address::from(keys.sig_key.public_key_bytes());
+        let mut genesis = GenesisConfig::new(45262).with_validator(offender);
+        let bls = keys.bls_key.as_ref().unwrap();
+        genesis
+            .validator_consensus_keys
+            .push(crate::chain::genesis::GenesisConsensusKeys {
+                validator: offender,
+                registration: crate::core::transaction::ConsensusKeyRegistration {
+                    scheme_id: crate::chain::finality::BLS_SCHEME_RFC9380_V1.to_string(),
+                    bls_public_key: bls.public_key.clone(),
+                    pop_signature: bls.generate_pop(45262, &offender),
+                    lane_key: keys.lane_key_bytes(45262).unwrap(),
+                    hcle_commitment: keys.hcle_chain(45262).unwrap().commitment(),
+                    hcle_length: crate::consensus::hash_chain_election::chain_length_for_network(
+                        45262,
+                    ),
+                },
+                peer_key: None,
+                lane_standby_key: None,
+            });
+        // Genesis seats lane A, whose keys prove the offence, beside a work
+        // lane.
+        let work = crate::consensus::ldf::sig::LaneSigner::lms(
+            budlum_budl::lms::LmsHeight::H5,
+            [0x57; 32],
+            [0x57; 16],
+        );
+        genesis
+            .work_lane
+            .push(crate::chain::genesis::GenesisWorkMember {
+                address: Address::from([0x57; 32]),
+                lane_key: hex::encode(work.key().to_bytes()),
+                hcle_commitment: hex::encode([0x58; 32]),
+                standby_key: None,
+            });
         let node = || {
             Blockchain::new_with_genesis(
                 Arc::new(crate::consensus::pow::PoWEngine::new(0)),
                 None,
                 45262,
                 None,
-                Some(GenesisConfig::new(45262).with_validator(offender)),
+                Some(genesis.clone()),
             )
         };
         let slashed = |node: &Blockchain| node.state.get_validator(&offender).unwrap().slashed;
@@ -17090,7 +17231,7 @@ mod bond_and_reorg_tests {
         let common = left.produce_block(Address::from([1; 32])).unwrap();
         right.validate_and_add_block(common).unwrap();
 
-        let evidence = super::tests::double_sign_evidence(&keys, 1);
+        let evidence = super::tests::devnet_evidence(&keys, 1);
         assert_eq!(left.submit_slashing_evidence(evidence.clone()), Ok(true));
         let dropped = left.produce_block(Address::from([2; 32])).unwrap();
         assert_eq!(dropped.slashing_evidence, Some(vec![evidence.clone()]));

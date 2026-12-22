@@ -1448,7 +1448,7 @@ mod tests {
     fn quorum_spec(kind: crate::domain::ConsensusKind, adapter: &str) -> QuorumBlockSpec {
         QuorumBlockSpec {
             domain: crate::domain::plugin::default_domain(8, kind, 45_262, adapter, 0),
-            height: 11,
+            height: 5,
             block_hash: [0x21; 32],
             parent_hash: [0x20; 32],
             state_root: [0x22; 32],

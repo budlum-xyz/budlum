@@ -138,6 +138,23 @@ fn poa_hub(set: &PoaSet) -> AccountState {
     genesis.build_state()
 }
 
+/// Admit every authority of `set` to the domain. The set the genesis names is
+/// admitted from the start; one that takes over later applies first.
+fn admit(state: &mut AccountState, set: &PoaSet) {
+    let admin = Address::from([0xAD; 32]);
+    state.poa_onboarding.add_admin(POA, admin);
+    for key in set.authorities() {
+        state
+            .poa_onboarding
+            .submit_application(POA, key.authority, [1; 32], 0)
+            .expect("applies");
+        state
+            .poa_onboarding
+            .approve(POA, admin, key.authority, 0, 1_000)
+            .expect("admits");
+    }
+}
+
 fn poa_plan(state: &AccountState, from: &PoaSet, to: &PoaSet) -> SetChangePlan {
     SetChangePlan::new(
         testnet(),
@@ -153,6 +170,7 @@ fn poa_plan(state: &AccountState, from: &PoaSet, to: &PoaSet) -> SetChangePlan {
 fn a_poa_domain_follows_the_set_its_quorum_named() {
     let (old, new) = (PoaSet::new(), PoaSet::new());
     let mut state = poa_hub(&old);
+    admit(&mut state, &new);
     let before = domain(&state, POA);
     let roots = |state: &AccountState| {
         (
@@ -201,6 +219,7 @@ fn a_poa_domain_follows_the_set_its_quorum_named() {
 fn a_set_change_is_no_change_a_second_time() {
     let (a, b) = (PoaSet::new(), PoaSet::new());
     let mut state = poa_hub(&a);
+    admit(&mut state, &b);
     let plan = poa_plan(&state, &a, &b);
     let there = plan.clone().complete(a.sign_change(&plan)).expect("signed");
     change(&mut state, testnet(), there.clone()).expect("a to b");
@@ -225,6 +244,7 @@ fn a_set_change_is_no_change_a_second_time() {
 fn a_change_signed_for_one_hub_or_domain_is_none_for_another() {
     let (old, new) = (PoaSet::new(), PoaSet::new());
     let mut state = poa_hub(&old);
+    admit(&mut state, &new);
     let plan = poa_plan(&state, &old, &new);
     let signed = plan
         .clone()
@@ -291,6 +311,7 @@ fn commitments_waiting_above_the_tip_leave_with_the_set_that_signed_them() {
         1,
         "the block waits"
     );
+    admit(&mut state, &new);
     let plan = poa_plan(&state, &old, &new);
     let signed = plan
         .clone()
@@ -304,21 +325,6 @@ fn commitments_waiting_above_the_tip_leave_with_the_set_that_signed_them() {
 fn a_permissioned_domain_takes_no_authority_nobody_admitted() {
     let (old, new) = (PoaSet::new(), PoaSet::new());
     let mut state = poa_hub(&old);
-    let admin = Address::from([0xAD; 32]);
-    state.poa_onboarding.add_admin(POA, admin);
-    let admit = |state: &mut AccountState, set: &PoaSet| {
-        for key in set.authorities() {
-            state
-                .poa_onboarding
-                .submit_application(POA, key.authority, [1; 32], 0)
-                .expect("applies");
-            state
-                .poa_onboarding
-                .approve(POA, admin, key.authority, 0, 1_000)
-                .expect("admits");
-        }
-    };
-    admit(&mut state, &old);
     let plan = poa_plan(&state, &old, &new);
     let signed = plan
         .clone()
@@ -530,7 +536,7 @@ fn a_next_bft_set_proves_its_keys_and_never_moves_a_spent_tree() {
     }
     .to_bytes();
     refused(mixed, false, "in another form");
-    refused(Vec::new(), false, "names 0 validators");
+    refused(Vec::new(), false, "is empty");
 }
 
 #[test]
@@ -618,6 +624,7 @@ fn the_largest_sets_fit_one_transaction() {
     use crate::domain::finality_adapter::PoAAuthoritySignature;
     use crate::domain::quorum_keys::{AUTHORITY_SET_SIZES, VALIDATOR_SET_SIZES};
     use crate::settlement::set_rotation::SetChangeSignature;
+    use budlum_budl::{BudlSignature, ParamsL5W8};
     let budget = crate::consensus::budget::MAX_TX_BYTES as u64;
     let (keys, record) = generate_poa(1, testnet()).expect("keys");
     let key = poa_authority_keys(&record.poa_authority_keys).expect("a key")[0].clone();
@@ -649,9 +656,8 @@ fn the_largest_sets_fit_one_transaction() {
             SetChangeSignature {
                 member: Address::zero(),
                 slot: 0,
-                // A production signature: 16 path nodes and 67 chains of 32
-                // bytes, with its epoch.
-                signature: vec![0; 2_700],
+                // A signature of the row every public network signs with.
+                signature: vec![0; BudlSignature::<ParamsL5W8>::encoded_len()],
             };
             most
         ]),

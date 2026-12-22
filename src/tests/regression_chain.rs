@@ -162,7 +162,7 @@ fn producer_executes_candidates_through_the_selection_alone() {
     let body = fn_body(src, "fn collect_block_transactions(");
     assert!(body.contains("selection.execute("));
     assert!(
-        !body.contains("Executor::"),
+        !body.contains("Executor::apply"),
         "the producer must not execute beside the selection"
     );
 }

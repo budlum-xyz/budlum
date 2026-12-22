@@ -2006,16 +2006,15 @@ impl ConsensusEngine for PoSEngine {
         let producer = block
             .producer
             .ok_or(ConsensusError("Block has no producer".into()))?;
+        let header = BlockHeader::from_block(block);
+        // The proof is the seal. The identity signature goes along when it is
+        // one: a block carries none once Ed25519 is disabled, and whoever
+        // relays a sealed rival can put anything in its place.
         let signature = block
             .signature
             .clone()
-            .ok_or(ConsensusError("Block has no signature".into()))?;
-        let header = BlockHeader::from_block(block);
-        // Only a verified signature may produce evidence. Otherwise anyone
-        // could frame a producer with a forged rival block.
-        if !header.verify_signature(&signature) {
-            return Err(ConsensusError("Invalid block signature".into()));
-        }
+            .filter(|signature| header.verify_signature(signature))
+            .unwrap_or_default();
         let existing = {
             let seen_blocks = self
                 .seen_blocks
@@ -2261,6 +2260,14 @@ mod tests {
     use crate::crypto::primitives::{KeyPair, ValidatorKeys};
     use crate::execution::executor::Executor;
 
+    /// Sign `block` and give it a seal. The engine pairs two sealed blocks of
+    /// one slot; whether the seals verify is the chain's question
+    /// (`a_rival_counts_when_its_producer_sealed_it`).
+    fn sign_and_seal(block: &mut Block, keys: &KeyPair) {
+        block.sign(keys);
+        block.seal = vec![1; 8];
+    }
+
     fn create_stake_tx(keypair: &KeyPair, amount: u64, nonce: u64) -> Transaction {
         let from = Address::from(keypair.public_key_bytes());
         let mut tx = Transaction::new_stake(from, amount, nonce);
@@ -2309,13 +2316,13 @@ mod tests {
         let mut block1 = Block::new(10, "prev".into(), vec![]);
         block1.producer = Some(alice_addr);
         block1.hash = "hash1".to_string();
-        block1.sign(&alice);
+        sign_and_seal(&mut block1, &alice);
 
         let mut block2 = Block::new(10, "prev".into(), vec![]);
         block2.timestamp += 1000;
         block2.producer = Some(alice_addr);
         block2.hash = "hash2".to_string();
-        block2.sign(&alice);
+        sign_and_seal(&mut block2, &alice);
 
         engine.record_block(&block1, None).unwrap();
         engine.record_block(&block2, None).unwrap();
@@ -2326,38 +2333,44 @@ mod tests {
         assert!(engine.verify_evidence(&evidence));
     }
 
-    /// A signed rival block seen on the receive path (it never
-    /// commits) must still produce double-sign evidence, and a forged one must
-    /// not.
+    /// A sealed rival block seen on the receive path (it never commits) must
+    /// still produce double-sign evidence. A block without a seal proves
+    /// nothing, and an identity signature that is none stays out of the
+    /// evidence.
     #[test]
-    fn observe_received_block_turns_a_signed_rival_into_evidence() {
+    fn observe_received_block_turns_a_sealed_rival_into_evidence() {
         let engine = PoSEngine::new(PoSConfig::default(), None);
         let alice = KeyPair::generate().unwrap();
 
         let mut committed = Block::new(10, "prev".into(), vec![]);
-        committed.sign(&alice);
+        sign_and_seal(&mut committed, &alice);
         engine.record_block(&committed, None).unwrap();
 
         // The same block again is not a rival.
         engine.observe_received_block(&committed).unwrap();
         assert!(engine.slashing_evidence.read().unwrap().is_empty());
 
+        // A rival with nothing but the identity signature is refused and adds
+        // nothing.
+        let mut unsealed = Block::new(10, "prev".into(), vec![]);
+        unsealed.timestamp += 2000;
+        unsealed.sign(&alice);
+        assert!(engine.observe_received_block(&unsealed).is_err());
+        assert!(engine.slashing_evidence.read().unwrap().is_empty());
+
+        // A chain that closed Ed25519 carries no identity signature, and a
+        // relay can put anything in its place: the seal is the proof.
         let mut rival = Block::new(10, "prev".into(), vec![]);
         rival.timestamp += 1000;
-        rival.sign(&alice);
+        sign_and_seal(&mut rival, &alice);
+        rival.signature = Some(vec![0u8; 64]);
         engine.observe_received_block(&rival).unwrap();
+        rival.signature = None;
         engine.observe_received_block(&rival).unwrap();
         let pool = engine.slashing_evidence.read().unwrap().clone();
         assert_eq!(pool.len(), 1, "one rival gives one evidence record");
         assert!(engine.verify_evidence(&pool[0]));
-
-        // A rival with a bad signature is refused and adds nothing.
-        let mut forged = Block::new(10, "prev".into(), vec![]);
-        forged.timestamp += 2000;
-        forged.sign(&alice);
-        forged.signature = Some(vec![0u8; 64]);
-        assert!(engine.observe_received_block(&forged).is_err());
-        assert_eq!(engine.slashing_evidence.read().unwrap().len(), 1);
+        assert!(pool[0].signature2.is_empty());
     }
 
     /// However many rival blocks one producer signs, the pool keeps one pair
@@ -2369,7 +2382,7 @@ mod tests {
         let signed = |keys: &KeyPair, index: u64, delay: u128| {
             let mut block = Block::new(index, "prev".into(), vec![]);
             block.timestamp = 1_000 + delay;
-            block.sign(keys);
+            sign_and_seal(&mut block, keys);
             block
         };
         let (alice, bob) = (KeyPair::generate().unwrap(), KeyPair::generate().unwrap());
@@ -2452,11 +2465,11 @@ mod tests {
         let engine = PoSEngine::new(PoSConfig::default(), None);
         let alice = KeyPair::generate().unwrap();
         let mut first = Block::new(10, "prev".into(), vec![]);
-        first.sign(&alice);
+        sign_and_seal(&mut first, &alice);
         engine.record_block(&first, None).unwrap();
         let mut rival = Block::new(10, "prev".into(), vec![]);
         rival.timestamp += 1000;
-        rival.sign(&alice);
+        sign_and_seal(&mut rival, &alice);
         engine.observe_received_block(&rival).unwrap();
         assert_eq!(engine.slashing_evidence.read().unwrap().len(), 1);
 
@@ -2744,13 +2757,13 @@ mod tests {
         let alice = KeyPair::generate().unwrap();
         let mut first = Block::new(10, "parent-a".into(), vec![]);
         first.nonce = 0;
-        first.sign(&alice);
+        sign_and_seal(&mut first, &alice);
         engine.record_block(&first, None).unwrap();
 
         let mut next_round = Block::new(10, "parent-a".into(), vec![]);
         next_round.nonce = 1;
         next_round.timestamp = first.timestamp + 4_000;
-        next_round.sign(&alice);
+        sign_and_seal(&mut next_round, &alice);
         let ev_round = SlashingEvidence::new(
             BlockHeader::from_block(&first),
             BlockHeader::from_block(&next_round),
@@ -2764,7 +2777,7 @@ mod tests {
 
         let mut other_parent = Block::new(10, "parent-b".into(), vec![]);
         other_parent.nonce = 1;
-        other_parent.sign(&alice);
+        sign_and_seal(&mut other_parent, &alice);
         let ev_parent = SlashingEvidence::new(
             BlockHeader::from_block(&next_round),
             BlockHeader::from_block(&other_parent),

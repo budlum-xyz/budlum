@@ -1607,7 +1607,7 @@ impl PqPrecommitHarness {
     }
 
     fn build(with_committee: bool) -> Result<Self, String> {
-        use crate::consensus::ldf::lanes::LaneMember;
+        use crate::consensus::ldf::lanes::{LaneMember, WorkMember};
         use crate::consensus::ldf::sig::LaneSigner;
         let mut node = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
         let mut keys = Vec::new();
@@ -1666,6 +1666,19 @@ impl PqPrecommitHarness {
                         standby: None,
                     })
                     .map_err(|error| format!("{error:?}"))?;
+                node.state.settlement.work_lane.members.insert(
+                    id,
+                    WorkMember {
+                        bond: 10_000,
+                        key: signer.key(),
+                        hcle_commitment: [0; 32],
+                        last_leaf: None,
+                        recent_leaves: Vec::new(),
+                        work_credit: 0,
+                        joined_epoch: 0,
+                        standby: None,
+                    },
+                );
                 committee.push((id, signer));
             }
         }
