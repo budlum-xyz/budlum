@@ -407,7 +407,6 @@ src/core/governance.rs	const	GOVERNANCE_PARAMETER_WHITELIST
 src/core/governance.rs	const	GOVERNANCE_POLICY_ACTIVATION_DELAY_EPOCHS
 src/core/governance.rs	const	GOVERNANCE_TARGETED_ACTION_DELAY_EPOCHS
 src/core/governance.rs	fn	activation_delay_epochs
-src/core/governance.rs	fn	active_proposals
 src/core/governance.rs	fn	cancel_proposal
 src/core/governance.rs	fn	is_governance_parameter_whitelisted
 src/core/governance.rs	fn	validate_governance_parameter_update
