@@ -10,7 +10,9 @@
 //! [`EchoAttestation`]: the checkpoint's grade rises, its finality does not
 //! change. An echo that names another certificate or another block for a
 //! checkpoint the hub recorded is a contradiction: the domain is frozen and
-//! all its echoes leave the window.
+//! all its echoes leave the window. A work domain that carries no value has no
+//! signer who answers for what a block says, so there the contradicting echo
+//! only does not count ([`crate::settlement::domains::rival_freezes`]).
 //!
 //! An external chain may echo too, on request: whoever wants the echo pays
 //! the chain's fee to write it, into an EVM echo contract, a Bitcoin
@@ -177,6 +179,11 @@ pub fn record_commitment_echo(
                 return EchoOutcome::NotCounted(
                     "the external echo names another certificate or block than the hub recorded"
                         .into(),
+                );
+            }
+            if !crate::settlement::domains::rival_freezes(&domain) {
+                return EchoOutcome::NotCounted(
+                    "a mined block names another certificate or block than the hub recorded".into(),
                 );
             }
             let reason = format!(
@@ -743,6 +750,43 @@ mod tests {
         assert_eq!(
             state.settlement.ldf.co_finality(10).unwrap().grade,
             FinalityGrade::Dual
+        );
+    }
+
+    /// The work echo domain of a testnet carries no value and its floor is one
+    /// anybody meets in seconds, so a mined block that lies about a
+    /// certificate must not be a way to switch the domain off.
+    #[test]
+    fn a_mined_lie_about_a_certificate_does_not_switch_a_valueless_work_domain_off() {
+        let (mut state, mut domain) = hub();
+        domain.bridge_enabled = false;
+        state
+            .settlement
+            .domains
+            .get_mut(DOMAIN)
+            .expect("the hub registers it")
+            .bridge_enabled = false;
+        let good = mined(&domain, Some(echo()), 7);
+        assert!(matches!(
+            record_commitment_echo(&mut state, DEV, &good.commitment, &good.proof),
+            EchoOutcome::Recorded(_)
+        ));
+        let grade = state.settlement.ldf.co_finality(10).unwrap().grade;
+        let mut wrong = echo();
+        wrong.certificate_digest = [9; 32];
+        let bad = mined(&domain, Some(wrong), 7);
+        assert!(matches!(
+            record_commitment_echo(&mut state, DEV, &bad.commitment, &bad.proof),
+            EchoOutcome::NotCounted(_)
+        ));
+        assert_eq!(
+            state.settlement.domains.get(DOMAIN).unwrap().status,
+            DomainStatus::Active
+        );
+        assert_eq!(
+            state.settlement.ldf.co_finality(10).unwrap().grade,
+            grade,
+            "the lie neither counts nor drops the honest echo"
         );
     }
 

@@ -141,8 +141,10 @@ also carries the commitments it gathers from gossip itself, as signed
 settlement transactions in its own block (see `docs/SETTLEMENT.md`,
 "Carriage without relayers").
 Equivocation or a parent mismatch freezes the domain in the block; a
-governance unfreeze is applied in a later block. Custom plugin domains that
-cannot be verified in a block are refused.
+governance unfreeze is applied in a later block. A PoW domain whose bridge is
+off is the exception: the rival is refused and the domain goes on, because
+anybody can mine one (`docs/SETTLEMENT.md`, "Reorg rule"). Custom plugin
+domains that cannot be verified in a block are refused.
 
 The registered set hash names the signers of a quorum domain. The set changes
 only through `SettlementTx::ChangeSignerSet`: a quorum of the current set signs
