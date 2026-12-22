@@ -272,23 +272,23 @@ impl PrivateTransferSubmit {
         words_to_absorb.push(self.aggregate_nullifier_binding_fe());
 
         let mut prog = Vec::with_capacity(8 + words_to_absorb.len() * 10);
-        // r11 = 1, r10 = 2^32, r1 = rolling Poseidon accumulator (starts at 0).
+        // r11 = 1, r10 = 2^32. Every public word is logged as one event, so
+        // the proof's event digest is the 256-bit event chain over the whole
+        // transcript. A rolling 64-bit register used to stand in between.
         prog.push(enc(Opcode::Load, 11, 0, 0, 1));
         prog.push(enc(Opcode::Load, 10, 0, 0, i32::MAX));
         prog.push(enc(Opcode::Add, 10, 10, 11, 0));
         prog.push(enc(Opcode::Add, 10, 10, 10, 0));
-        prog.push(enc(Opcode::Load, 1, 0, 0, 0));
 
-        let mut rolling = 0u64;
+        let mut chain = [0u64; 4];
         for limb in words_to_absorb {
             emit_load_u64_const(&mut prog, 2, limb);
-            prog.push(enc(Opcode::Poseidon, 1, 1, 2, 0));
-            rolling = bud_vm::poseidon4_hash(rolling, limb);
+            prog.push(enc(Opcode::Log, 0, 2, 0, 0));
+            chain = bud_vm::event_chain_step(chain, limb, 0, 1);
         }
-        prog.push(enc(Opcode::Log, 0, 1, 0, 0));
         prog.push(enc(Opcode::Halt, 0, 0, 0, 0));
 
-        let event_digest = bud_proof::event_digest_from_events(&[rolling]);
+        let event_digest = bud_vm::chain_lanes_to_bytes(chain);
         (prog, event_digest)
     }
 

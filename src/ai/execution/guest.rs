@@ -1050,7 +1050,6 @@ const R_W: u8 = 5; // weight
 const R_X: u8 = 6; // activation
 const R_T: u8 = 7; // product / temporary
 const R_SEL: u8 = 8; // ReLU selector bit
-const R_HASH: u8 = 9; // rolling Poseidon commitment over outputs
 
 /// Emit the instruction sequence that materialises `FIELD_HALF` in `R_HALF`.
 ///
@@ -1078,9 +1077,8 @@ fn emit_load_half(prog: &mut Vec<u64>) {
 /// Returns an error if `spec` validation fails.
 pub fn estimate_guest_instruction_count(spec: &FixedPointMlpSpec) -> Result<usize, String> {
     spec.validate()?;
-    // Prologue: Load 0, Sub->zero, Load 1, 7 rows for FIELD_HALF, 1 row to
-    // zero the rolling commitment.
-    let mut ops = 3usize + 7 + 1;
+    // Prologue: Load 0, Sub->zero, Load 1, 7 rows for FIELD_HALF.
+    let mut ops = 3usize + 7;
     let n_layers = spec.dims.len() - 1;
     for (layer_idx, w) in spec.dims.windows(2).enumerate() {
         let in_d = w[0] as usize;
@@ -1098,8 +1096,8 @@ pub fn estimate_guest_instruction_count(spec: &FixedPointMlpSpec) -> Result<usiz
             // Store into the next layer's scratch.
             ops = ops.checked_add(1).ok_or("ops overflow")?;
             if !is_hidden {
-                // Final layer also stores into the output region and folds the
-                // value into the rolling commitment.
+                // Final layer also stores into the output region and logs the
+                // value.
                 ops = ops.checked_add(2).ok_or("ops overflow")?;
             }
         }
@@ -1110,8 +1108,8 @@ pub fn estimate_guest_instruction_count(spec: &FixedPointMlpSpec) -> Result<usiz
                 .ok_or("ops overflow")?;
         }
     }
-    // Log + Halt.
-    ops = ops.checked_add(2).ok_or("ops overflow")?;
+    // Halt.
+    ops = ops.checked_add(1).ok_or("ops overflow")?;
     if ops > MAX_GUEST_OPS {
         return Err(format!(
             "guest program too large: {ops} ops > MAX_GUEST_OPS {MAX_GUEST_OPS}"
@@ -1141,8 +1139,6 @@ pub fn build_matmul_guest_program(spec: &FixedPointMlpSpec) -> Result<Vec<u64>, 
     prog.push(inst(Opcode::Sub, R_ZERO, R_ZERO, R_ZERO, 0));
     prog.push(inst(Opcode::Load, R_ONE, 0, 0, 1));
     emit_load_half(&mut prog);
-    // The rolling commitment starts at zero.
-    prog.push(inst(Opcode::Add, R_HASH, R_ZERO, R_ZERO, 0));
 
     let mut w_off = 0usize;
     let mut b_off = 0usize;
@@ -1181,9 +1177,10 @@ pub fn build_matmul_guest_program(spec: &FixedPointMlpSpec) -> Result<Vec<u64>, 
             if !is_hidden {
                 let out_addr = layout.byte_addr(layout.output_base + o)?;
                 prog.push(inst(Opcode::Store, 0, R_ZERO, R_ACC, out_addr));
-                // Fold the output into the rolling Poseidon commitment so the
-                // logged value depends on every output, not on a pointer.
-                prog.push(inst(Opcode::Poseidon, R_HASH, R_HASH, R_ACC, 0));
+                // Log the output. The event digest of the proof is the
+                // 256-bit event chain over every output in order, so it
+                // depends on each of them at the width of the chain.
+                prog.push(inst(Opcode::Log, 0, R_ACC, 0, 0));
             }
         }
 
@@ -1201,7 +1198,6 @@ pub fn build_matmul_guest_program(spec: &FixedPointMlpSpec) -> Result<Vec<u64>, 
         b_off += out_d;
     }
 
-    prog.push(inst(Opcode::Log, 0, R_HASH, 0, 0));
     prog.push(inst(Opcode::Halt, 0, 0, 0, 0));
 
     let emitted = prog.len();

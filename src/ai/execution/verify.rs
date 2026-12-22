@@ -195,9 +195,11 @@ pub fn expected_initial_state_root_for_proof(
 /// canonical fixed-point MLP guest logs for `output_ref` when the model's final
 /// layer has dimension `output_dim`.
 ///
-/// The guest initializes `R_HASH = 0`, folds each final-layer neuron via
-/// `Opcode::Poseidon(R_HASH, R_HASH, R_ACC)`, and emits a single `Opcode::Log`
-/// over `R_HASH`. Comparing that derived digest against `pi.event_digest` stops
+/// The guest emits one `Opcode::Log` per final-layer neuron, in order, so the
+/// digest is the 256-bit event chain over the outputs. A rolling 64-bit
+/// register used to stand between the outputs and the log, and a second
+/// output vector with the same 64-bit value would have shared the digest.
+/// Comparing that derived digest against `pi.event_digest` stops
 /// a prover from running the genuine guest on one input, keeping the valid
 /// STARK, and substituting an arbitrary `AiInferenceResult::output_ref`.
 ///
@@ -224,15 +226,15 @@ pub fn expected_mlp_output_event_digest(
             output_dim
         ));
     }
-    let mut rolling = 0u64;
+    let mut chain = [0u64; 4];
     for chunk in output_ref.as_chunks::<4>().0 {
         let mut word = [0u8; 4];
         word.copy_from_slice(chunk);
         let limb = i32::from_le_bytes(word);
         let field_val = crate::ai::execution::guest::i32_to_field(limb);
-        rolling = bud_vm::poseidon4_hash(rolling, field_val);
+        chain = bud_vm::event_chain_step(chain, field_val, 0, 1);
     }
-    Ok(bud_proof::event_digest_from_events(&[rolling]))
+    Ok(bud_vm::chain_lanes_to_bytes(chain))
 }
 
 /// Full chain path: structural checks plus the STARK, one call, `program` and the
