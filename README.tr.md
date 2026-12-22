@@ -126,23 +126,16 @@ her biri kendi adaptörüyle bağlanır.
 |---|---|---|
 | `in_block` (blokta) | A şeridi önerdi, B şeridi kilitledi | 3 sn |
 | `final` (kesin) | İki şerit de kontrol noktasını imzaladı (LDF sertifikası) | yaklaşık 15 ile 30 sn |
-| derece | O kontrol noktasını kaç bağımsız konsensüsün yankıladığı: `succession` (tek şerit ve vâris defteri), `dual` (LDF), `dual_family` (başka aileden bir yankıyla), `triple`, `triple_family` | BFT ve PoA yankısı yaklaşık 15 ile 30 sn daha; PoW onay derinliğinden sonra |
+| derece | O kontrol noktasını kaç bağımsız konsensüsün yankıladığı: `dual` (LDF), `dual_family` (başka aileden bir yankıyla), `triple`, `triple_family` | BFT ve PoA yankısı yaklaşık 15 ile 30 sn daha; PoW onay derinliğinden sonra |
 
 Kesinlik her zaman iki sağlıklı bacak ister. Bir şerit nisabını
 kaybederse bloklar `provisional` (geçici) işaretlenir: işlemler sürer,
-kesinlik durur, kesinlik isteyen işlemler bekler. Ayakta kalan şerit,
-genesis'in adını verdiği vâris zincirindeki deftere (Ethereum Sepolia
-üzerinde sahipsiz, yükseltilemez bir sözleşme) üçte iki imzalı yarım
-sertifikalar yazar. Defterde tanıklı her kontrol noktası susan şeridi biraz
-eritir; susan şerit geçerli bir yaşam işareti yazarsa erime geri alınır.
-Tanıklı sürenin tamamı (testnette 480 kontrol noktası) yaşam işaretsiz
-geçerse şerit ölür ve zincir tek şerit kipine geçer: ayakta kalan şeridin
-defterde kanonik çapası olan yarım sertifikası `succession` derecesiyle
-kesinleşir. Vâris imza vermez, yalnız sıra verir. Ölen şerit tabanını
-yeniden sayıp art arda 16 ortak kontrol noktası imzalayınca dönüş
-sertifikasıyla iki şeride dönülür. Köprü çıkışları ve yönetişim
-`succession` derecesini yetersiz sayar ve dönüşü bekler. Durum
-`bud_getLaneStatus` ile okunur.
+kesinlik durur, kesinlik isteyen işlemler bekler. Şerit geri dönünce
+bir yetişme kilidi geçici bölümü kapatır. Uzak kalan bir şerit, üçte ikisi
+yeniden imzalayana kadar kesinliği bekletir. Tek şerit kipi (`succession`
+derecesi) kodda vardır ama açık ağlarda henüz başlamaz; nedeni ve tasarımı
+[BUDLUM.md](BUDLUM.md) dosyasındadır. Şeritlerin durumu `bud_getLaneStatus`
+ile okunur.
 
 Değer doğuran veya bırakan, veri silen, anahtar bırakan işlemler ancak
 `final` durumunda yürürlüğe girer. Başka zincirlere yüksek tutarlı değer

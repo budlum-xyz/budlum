@@ -8,8 +8,7 @@
 //! `AccountState::register_relayed_cross_domain_message` reads
 //! [`classical_intake`]. Rules are pinned by this file's tests.
 //!
-//! The levels, from the alarm of `quantum_canary` (signature directive,
-//! section 14):
+//! The levels, from the alarm of `quantum_canary` (`BUDLUM.md`, "Canaries"):
 //!
 //! | Level | Effect |
 //! |---|---|

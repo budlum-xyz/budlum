@@ -225,7 +225,7 @@ impl RootSecret {
 
     /// The recovery secret `x` of `(account, index)` at lock generation
     /// `generation`. Each recovery opens its lock once and must set the next
-    /// generation's lock. The input the directive calls the mnemonic entropy
+    /// generation's lock. The input, the mnemonic entropy,
     /// is taken per account from the root, so revealing one account's secret
     /// opens no other account's lock.
     #[must_use]

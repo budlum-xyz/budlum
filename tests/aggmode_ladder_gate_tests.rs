@@ -83,7 +83,7 @@ fn testnet_and_mainnet_refuse_agg_mode_on_when_ladder_conditions_not_met() {
     .is_err());
 }
 
-/// The stamp activation gate (signature directive, section 8): `AggMode::On`
+/// The stamp activation gate (`BUDLUM.md`, "The stamp"): `AggMode::On`
 /// opens on a network only once the four conditions are measured and
 /// recorded. No record exists, so the public testnet refuses `On` even with
 /// every rung-4 flag pinned, in startup validation and at the block door.

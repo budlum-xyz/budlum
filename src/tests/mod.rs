@@ -355,6 +355,8 @@ pub mod ldf_scenarios;
 // One-lane mode: the heir ledger, the witnessed leak, succession, return.
 #[cfg(test)]
 pub mod heir_succession;
+#[cfg(test)]
+pub mod lane_floor;
 
 // The launch echo domains: genesis set, producer, settlement door, grade.
 #[cfg(test)]

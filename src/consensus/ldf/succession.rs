@@ -1,6 +1,13 @@
 //! One-lane mode: the heir's ledger, the anchor chain, the witnessed leak,
 //! the alive mark, death, succession finality, the door and the return
-//! (section 10 of the signature directive).
+//! (`BUDLUM.md`, "Finality").
+//!
+//! Status: the rules below run on a development chain and in the tests. On a
+//! public network the mode does not start, and a silent lane pauses finality
+//! until it returns. Three parts are missing: no domain of a public genesis
+//! anchors the state root of the heir's ledger, so every [`HeirSync`] is
+//! refused; no node writes anchors, alive marks or door entries to the ledger;
+//! and no lane B member proposes a block in the place of a silent lane A.
 //!
 //! A section opens at the first checkpoint that passes without a
 //! certificate. From then on the chain reads the heir's ledger through
@@ -267,6 +274,8 @@ impl LaneAlive {
 }
 
 /// The door entry carrying `tx`.
+///
+/// WIRING: for the writer of the heir's ledger; no node writes to it yet.
 ///
 /// # Errors
 ///
@@ -775,6 +784,8 @@ impl SuccessionState {
 /// `block_ms` as its own may be proposed by the lane B fallback proposer:
 /// once lane A is dead, always; while it is only silent, after
 /// `fallback_gap_slots` empty slots.
+///
+/// WIRING: for the lane B fallback producer; no node proposes under it yet.
 #[must_use]
 pub fn fallback_allowed(
     parent_ms: u128,
@@ -793,6 +804,8 @@ pub fn fallback_allowed(
 
 /// Fork choice between a lane A block and a fallback block on the same
 /// parent: the lane A block wins at the same or an earlier slot.
+///
+/// WIRING: for the lane B fallback producer; no node proposes under it yet.
 #[must_use]
 pub const fn lane_a_block_wins(lane_a_slot: u64, fallback_slot: u64) -> bool {
     lane_a_slot <= fallback_slot
@@ -896,6 +909,8 @@ impl super::LdfState {
     /// when lane A is silent and the block at `block_ms` comes at least
     /// `fallback_gap_slots` slots after its parent at `parent_ms`, or lane A
     /// is dead. `None` otherwise: the block belongs to lane A.
+    ///
+    /// WIRING: for the lane B fallback producer; no node proposes under it yet.
     #[must_use]
     pub fn fallback_proposer(
         &self,

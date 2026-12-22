@@ -3,8 +3,8 @@
 //! the D3 device row), on every core of the host.
 //!
 //! Each witness is an Ed25519 signature and a `BUDL2_L3_DEVICE_W8`
-//! signature over one policy message: 953 bytes, the size the directive
-//! table fixes. The harness also times the D3 device key generation (1,024
+//! signature over one policy message: 953 bytes, the size of a
+//! session. The harness also times the D3 device key generation (1,024
 //! leaves), the work a phone does in the background once per era.
 //!
 //! It checks itself: a witness of another length, one that fails or a
@@ -21,9 +21,9 @@ use budlum_core::crypto::auth_policy::{
 use budlum_core::crypto::ctx;
 use budlum_core::crypto::scheme::SchemeStatusRegistry;
 
-/// Session transactions in a full block (directive section 11).
+/// Session transactions in a full block (`docs/pq/MEASUREMENTS.md`).
 const TXS: usize = 2_098;
-/// The session witness size the directive fixes.
+/// The session witness size.
 const SESSION_BYTES: usize = 953;
 /// The chain the harness signs for.
 const CHAIN: u64 = 7;

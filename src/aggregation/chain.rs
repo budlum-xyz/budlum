@@ -559,7 +559,7 @@ pub fn check_block_with_backend_and_airs<B: AggBackend>(
                 );
             }
             Some(Network::Testnet) => {
-                // The activation gate (signature directive, section 8): the
+                // The activation gate (`BUDLUM.md`, "The stamp"): the
                 // four conditions measured and recorded for this network.
                 if !crate::aggregation::stamp::gate_recorded(Network::Testnet) {
                     return Err(
@@ -592,7 +592,7 @@ pub fn check_block_with_backend_and_airs<B: AggBackend>(
     }
     // The quantum alarm closes the stamp: a broken proof system or lattice
     // leg, or the alarm at Restrict, counts the layer as off from the block
-    // after the alarm (signature directive, sections 9 and 14).
+    // after the alarm (`BUDLUM.md`, "Canaries").
     if effective_params.mode == AggMode::On
         && accounts.is_some_and(|state| {
             crate::security::alarm_effects::stamp_closed(state.settlement.quantum.alarm())
@@ -600,7 +600,7 @@ pub fn check_block_with_backend_and_airs<B: AggBackend>(
     {
         effective_params.mode = AggMode::Off;
     }
-    // The stamp's block door (signature directive, section 8): stamped
+    // The stamp's block door (`BUDLUM.md`, "The stamp"): stamped
     // transactions and an annex root only while the stamp is open, never in
     // one-lane mode, and never without a frame.
     let one_lane = accounts.is_some_and(|state| state.settlement.ldf.succession.one_lane_mode());

@@ -2,8 +2,8 @@
 pragma solidity ^0.8.24;
 
 /// @title BudlumHeirLog
-/// @notice The heir's ledger of one-lane mode (signature directive,
-///         section 10): an append-only, counted log Budlum reads through a
+/// @notice The heir's ledger of one-lane mode (BUDLUM.md,
+///         "Finality"): an append-only, counted log Budlum reads through a
 ///         storage proof of `count` (slot 0) and `acc` (slot 1) against the
 ///         heir's finalized state root, and replays entry by entry from the
 ///         `Entry` events.

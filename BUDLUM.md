@@ -25,7 +25,19 @@ Two lanes certify every checkpoint: lane A signs with `BUDL2_L5_W8` (SHAKE-256),
 registry disables a family, its lane signs with the standbys. A lane counts only with at least
 eight live members, and a certificate needs two thirds of each lane.
 
-When one lane loses its quorum, the other anchors two-thirds half certificates in the heir's
+A lane does not fall below eight by itself: a member that leaves, is suspended or is slashed keeps
+its seat, and its stake or bond, until another member takes it. When the keys of too many members ran
+out, no certificate can count the lane, and the next epoch boundary seats the sets the chain has
+committed without one; a light client then takes a new trust.
+
+**When a lane goes silent today.** On testnet and mainnet finality pauses until two thirds of the lane
+sign again. No weight melts, and a lane that loses more than a third of its weight for good does not
+become final again. A silent lane B leaves the blocks provisional; without lane A no block is
+produced. The mode below is implemented and tested, and it does not start on a public network yet: no
+genesis domain anchors the state root of the heir's chain, no node writes to the ledger, and no lane B
+member proposes blocks.
+
+**One-lane mode, as designed.** When one lane loses its quorum, the other anchors two-thirds half certificates in the heir's
 ledger: [contracts/BudlumHeirLog.sol](contracts/BudlumHeirLog.sol), ownerless and not upgradeable,
 on the chain the genesis names (Ethereum Sepolia for testnet). Every witnessed checkpoint melts the
 silent lane a little; a valid alive mark undoes it. After the full witnessed period the silent

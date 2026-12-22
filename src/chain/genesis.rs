@@ -561,8 +561,8 @@ pub struct GenesisConfig {
     /// The bounty of the first credited claim on each quantum canary, in
     /// atoms. The genesis moves `bounty × canaries` out of the ecosystem
     /// share into the keyless canary escrow; a claim is paid from there and
-    /// nothing is minted. A mainnet genesis refuses zero (signature
-    /// directive, section 14): a break nobody is paid to reveal is a break
+    /// nothing is minted. A mainnet genesis refuses zero
+    /// (`BUDLUM.md`, "Canaries"): a break nobody is paid to reveal is a break
     /// that is sold instead.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub canary_bounty_atoms: u64,
@@ -2889,6 +2889,34 @@ mod tests {
                      settlement layer refuses to anchor for",
                     domain.id
                 );
+            }
+        }
+    }
+
+    /// One-lane mode reads the heir's ledger against the state root the chain
+    /// anchored for the heir domain. The domain the public genesis files name as
+    /// heir is the hub's own `PoW` echo domain, which may not write the root of
+    /// an external chain, so no sync is ever accepted and the mode does not
+    /// start. `BUDLUM.md`, `docs/TESTNET.md` and `docs/pq/THREAT_MODEL.md` say
+    /// so: whoever makes this test fail changes them with it.
+    #[test]
+    fn no_public_genesis_anchors_the_root_of_its_heirs_ledger() {
+        use crate::consensus::ldf::heir::HeirConfig;
+        use crate::core::transaction::ExternalChain;
+        for (network, config) in [
+            (Network::Mainnet, mainnet_genesis()),
+            (Network::Testnet, testnet_genesis()),
+        ] {
+            let heir = HeirConfig::template(network).expect("a public network names an heir");
+            let domains = config
+                .bootstrap_consensus_domains()
+                .expect("bootstrap domains materialize");
+            assert!(!heir.heir_order.is_empty());
+            for id in heir.heir_order {
+                let domain = domains.iter().find(|d| d.id == id).expect("a seeded heir");
+                let named = ExternalChain::from_domain_id(id).expect("a reserved id");
+                assert_eq!(domain.domain_chain_id, config.chain_id);
+                assert_ne!(domain.domain_chain_id, named.canonical_chain_id());
             }
         }
     }

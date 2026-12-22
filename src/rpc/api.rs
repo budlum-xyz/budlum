@@ -260,7 +260,7 @@ pub trait BudlumApi {
     #[method(name = "bud_getLdfTrust")]
     async fn get_ldf_trust(&self) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// The lane status (signature directive, section 10): the grade of the
+    /// The lane status (`BUDLUM.md`, "Finality"): the grade of the
     /// newest final height (`succession` below `dual`), each lane's state
     /// (`healthy`, `silent`, `leaking`, `dead`, `returning`), one-lane mode,
     /// `lane_family_shared` and the heir ledger position replayed.

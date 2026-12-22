@@ -76,7 +76,7 @@ yet carries `planned:` and status `none`.
 
 ## Signature and finality invariants
 
-The seventeen invariants of the signature and finality directive. Each holds in every change; the
+The seventeen invariants of the signature and finality design (`BUDLUM.md`). Each holds in every change; the
 constitution's guards enforce them in code and the tests named here prove them.
 
 | ID | Layer | Rung | Status | Evidence | Statement |
@@ -87,7 +87,7 @@ constitution's guards enforce them in code and the tests named here prove them.
 | INV-H4 | accounts | I-0 | I-0 | `test:device_leaf_must_increase`, `test:a_policy_account_spends_with_every_device_and_never_reuses_a_leaf` | The chain never accepts the same device leaf twice. |
 | INV-H5 | accounts | I-0 | I-0 | `test:session_respects_budget_expiry_and_classes`, `test:denylisted_types_never_in_session`, `test:session_rejected_at_restrict` | A session opens only under a full signature, cannot outlive its expiry or exceed its budget, and cannot carry a forbidden class. |
 | INV-K1 | finality | I-0 | I-0 | `test:guard_two_healthy_legs_rejects`, `test:leaked_certificate_with_single_signer_is_rejected`, `test:light_client_accepts_succession_only_with_canonical_proof` | Finality needs two healthy legs and at least one of them is a lane. |
-| INV-K2 | finality | I-0 | I-0 | `test:certificate_needs_eight_live_members_per_lane`, `test:guard_no_empty_lane_counted_rejects` | A lane with fewer than eight live members is counted in no certificate. |
+| INV-K2 | finality | I-0 | I-0 | `test:certificate_needs_eight_live_members_per_lane`, `test:guard_no_empty_lane_counted_rejects`, `test:a_lane_at_its_floor_keeps_a_leaving_member_until_another_takes_the_seat`, `test:the_next_sets_take_over_from_a_lane_no_certificate_can_count` | A lane with fewer than eight live members is counted in no certificate, and a lane that has nobody to spare keeps the seat of a member that leaves. |
 | INV-K3 | finality | I-0 | I-0 | `test:unwitnessed_leak_only_on_devnet`, `test:guard_leak_needs_witness_rejects` | Outside devnet there is no leak without a witness. |
 | INV-K4 | finality | I-0 | I-0 | `test:captured_lane_cannot_leak_living_lane`, `test:lane_alive_resets_and_undoes_leak` | A lane does not melt or die while a valid alive mark stands. |
 | INV-K5 | finality | I-0 | I-0 | `test:heir_sync_rejects_gaps_and_missing_data`, `test:captured_lane_cannot_skip_door_entry`, `test:light_client_rejects_skipped_heir_entry` | No ledger entry can be skipped, and no later anchor counts before a door entry is executed. |

@@ -468,7 +468,7 @@ pub enum SessionClass {
 const SESSION_CLASS_MASK: u32 = (1 << 6) - 1;
 
 /// The class of a transaction type under a session, `None` for a type no
-/// session may ever carry. The types the directive names as never openable
+/// session may ever carry. The types that are never openable
 /// (policy, lanes, validators, consensus keys, HCLE, stake, role and AI
 /// operator bonds, vaults, bridges, identity, PoA onboarding, votes) are
 /// listed first; every type not in a class falls with them.

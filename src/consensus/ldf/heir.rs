@@ -1,14 +1,17 @@
 //! The heir and the protocol cutoffs a genesis names.
 //!
 //! The heir is the external ledger whose anchors order the checkpoints of a
-//! silent lane (section 10 of the signature directive). It is never an
+//! silent lane (`BUDLUM.md`, "Finality"). It is never an
 //! authority (guardrail 7): its anchors count missed checkpoints, so the
 //! leak is witnessed (guardrail 12), and in one-lane mode a canonical anchor
 //! is the second healthy leg (guardrail 2). A domain is an heir only when
 //! the genesis seeds it as an echo domain, it is an Ethereum ledger (a light
 //! client can prove that no earlier anchor exists; Bitcoin cannot) and it is
-//! listed in `heir_order`. Mainnet names `[1]` on Ethereum (chain id 1),
-//! testnet domain 1 on an Ethereum test network.
+//! listed in `heir_order`. Mainnet names `[1]` with a ledger on Ethereum
+//! (chain id 1), testnet `[1]` with one on Ethereum Sepolia. Domain 1 of both
+//! is still the hub's own `PoW` echo domain, which anchors no Ethereum state
+//! root: until a genesis seeds a verified Ethereum domain the heir is named but
+//! never read, and one-lane mode does not start (`succession`).
 //!
 //! The protocol cutoffs are the heights at which Ed25519 is deprecated and
 //! disabled by `TransitionSource::ProtocolCutoff`: on a public network no
@@ -140,7 +143,7 @@ pub struct ProtocolCutoffs {
 }
 
 impl ProtocolCutoffs {
-    /// The last heights the directive allows for a chain that starts at
+    /// The last heights allowed for a chain that starts at
     /// `genesis_ms` with `slot_secs` slots: the block at each date.
     #[must_use]
     pub fn latest(genesis_ms: u128, slot_secs: u64) -> Self {
@@ -164,7 +167,7 @@ impl ProtocolCutoffs {
     /// # Errors
     ///
     /// A cutoff at the genesis, a disable that does not follow the
-    /// deprecation, or a cutoff later than the directive's date.
+    /// deprecation, or a cutoff later than the last date allowed.
     pub fn validate(&self, genesis_ms: u128, slot_secs: u64) -> Result<(), String> {
         if self.ed25519_deprecated_height == 0 {
             return Err("Ed25519 cannot be deprecated at the genesis".into());

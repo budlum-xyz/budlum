@@ -2082,6 +2082,24 @@ mod tests {
         assert!(verify_v5(&genesis(), &view, &r, &w).is_ok());
     }
 
+    /// A device that joined later signs under its own key and tag for the
+    /// address the first device opened.
+    #[test]
+    fn a_joined_device_signs_for_the_address_of_the_first() {
+        let first = signer(31);
+        let address = first.address();
+        let own = signer(32).with_tag(1);
+        assert_ne!(own.address(), address);
+        let mut view = view_of(&first);
+        let mut second = view.devices[0].clone();
+        (second.tag, second.key) = (1, own.device());
+        view.devices.push(second);
+        let mut joined = own.with_first_device(0, first.device());
+        assert_eq!(joined.address(), address);
+        let w = full(&mut joined, &address, b"p", 0);
+        assert!(verify_v5(&genesis(), &view, &req(&address, b"p"), &w).is_ok());
+    }
+
     #[test]
     fn device_successor_keeps_the_signer_parameter() {
         let mut s = signer(11);

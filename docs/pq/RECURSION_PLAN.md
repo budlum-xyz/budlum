@@ -12,7 +12,7 @@ the raw witnesses for large windows, but the saving that matters is one proof
 per many windows (a handoff period of 86,400 blocks is 8,640 windows). That
 needs a proof that verifies other proofs.
 
-The stamp of the signature and finality directive does not wait for this
+The stamp (`BUDLUM.md`) does not wait for this
 plan: it proves only the ML-DSA-87 legs of one block, `AggMode` opens off on
 every network, and it is switched on per network only with the measurement
 record of its activation gate (`src/aggregation/stamp.rs`). Recursion would

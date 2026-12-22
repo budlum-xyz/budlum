@@ -477,6 +477,10 @@ impl Blockchain {
             .set(to_gauge(u64::try_from(domains.len()).unwrap_or(u64::MAX)));
         m.validator_suspended
             .set(i64::from(self.own_validator_suspended()));
+        let (spare, held) =
+            crate::consensus::ldf::lane_tx::lane_margin(&self.state, self.chain_id, head_height);
+        m.lane_spare_members.set(spare);
+        m.lane_held_seats.set(held);
         let (left, total) = self.consensus.lane_b_leaves().unwrap_or((0, 0));
         m.lane_b_leaves_left.set(i64::from(left));
         m.lane_b_leaves_total.set(i64::from(total));

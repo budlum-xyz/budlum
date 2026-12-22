@@ -924,24 +924,62 @@ impl LdfState {
     /// The sets the last checkpoint of the epoch at `checkpoint` commits:
     /// lane A from `derived_lane_a` and the committee drawn for the next
     /// epoch from the work-lane members that joined before the draw's seed
-    /// could be known ([`WorkLaneState::seatable_set_at`]). A lane whose new set
-    /// would be empty keeps its current set. `None` when both lanes stay
-    /// empty.
+    /// could be known ([`WorkLaneState::seatable_set_at`]) and whose keys last
+    /// through that epoch. A lane whose new set would be empty keeps its
+    /// current set, and one whose new set would fall below the live members a
+    /// certificate needs keeps as many of its present members as fill it
+    /// ([`lanes::hold_floor`]; those in `slashed` last). `None` when both lanes
+    /// stay empty.
     #[must_use]
     pub fn prospective_sets(
         &self,
         derived_lane_a: LaneSet,
+        slashed: &BTreeSet<[u8; 32]>,
         work_lane: &WorkLaneState,
         chain_id: u64,
         checkpoint: u64,
     ) -> Option<PendingSets> {
         let params = params::LdfParams::for_chain(chain_id);
+        let floor = params::LdfParams::min_live_lane_members(chain_id);
         let epoch_blocks = params.epoch_blocks().max(1);
         let next_epoch = checkpoint / epoch_blocks + 1;
-        let lane_b = work_lane.seatable_set_at(
+        // The next epoch's last checkpoint: a key that ends before it leaves
+        // its lane short inside the epoch, when no set can change.
+        let live_at = (
+            checkpoint.saturating_add(epoch_blocks),
+            &self.dead_lane_schemes,
+        );
+        let lane_a = if derived_lane_a.is_empty() {
+            self.lane_a.clone()
+        } else {
+            let none = LaneSet::new(sig::Lane::B);
+            lanes::hold_floor(derived_lane_a, &self.lane_a, &none, slashed, live_at, floor)
+        };
+        let mut lane_b = work_lane.seatable_set_at(
             next_epoch,
             checkpoint.saturating_add(params.checkpoint_blocks),
         );
+        if lane_b
+            .members
+            .values()
+            .any(|m| m.live_key(live_at.0, live_at.1).is_some())
+        {
+            lane_b
+                .members
+                .retain(|_, m| m.live_key(live_at.0, live_at.1).is_some());
+        }
+        if !lane_b.is_empty() {
+            // A member that moved over while lane A cannot spare it stays there.
+            lane_b = lanes::without_shared_members(lane_b, &lane_a);
+            let ended = self
+                .committee
+                .members
+                .keys()
+                .filter(|id| work_lane.key_of(id).is_none())
+                .copied()
+                .collect();
+            lane_b = lanes::hold_floor(lane_b, &self.committee, &lane_a, &ended, live_at, floor);
+        }
         let seats = if lane_b.is_empty() {
             Vec::new()
         } else {
@@ -951,11 +989,6 @@ impl LdfState {
             (self.committee.clone(), self.committee_seats.clone())
         } else {
             (lanes::committee_set(&lane_b, &seats), seats)
-        };
-        let lane_a = if derived_lane_a.is_empty() {
-            self.lane_a.clone()
-        } else {
-            derived_lane_a
         };
         let lane_a = lanes::without_shared_members(lane_a, &committee);
         if lane_a.is_empty() && committee.is_empty() {
@@ -1118,10 +1151,13 @@ impl LdfState {
     }
 
     /// Hand over to the pending sets at the first block of a later epoch,
-    /// once the checkpoint that committed them is LDF-final. While the
-    /// current lanes cannot certify at all (either is empty), the hand-over
-    /// does not wait for finality: that is the bootstrap from genesis.
-    /// Returns whether the lanes changed.
+    /// once the checkpoint that committed them is LDF-final. Where that
+    /// checkpoint can never be, because one of the current lanes held fewer
+    /// live members there than a certificate needs, the hand-over does not wait
+    /// for finality: neither at the bootstrap from genesis (an empty lane) nor
+    /// after the keys of too many members ran out. The next sets are the only
+    /// way back then, and a client that follows the lanes by their certificates
+    /// needs a new trust. Returns whether the lanes changed.
     pub fn maybe_rotate(&mut self, height: u64, chain_id: u64) -> bool {
         let Some(pending) = &self.pending_sets else {
             return false;
@@ -1130,7 +1166,9 @@ impl LdfState {
         if height / epoch_blocks <= pending.checkpoint / epoch_blocks {
             return false;
         }
-        let can_certify = !self.lane_a.is_empty() && !self.committee.is_empty();
+        let floor = params::LdfParams::min_live_lane_members(chain_id);
+        let (live_a, live_b) = self.live_sets(pending.checkpoint);
+        let can_certify = live_a.len() >= floor && live_b.len() >= floor;
         let gate = crate::consensus::universal_finality::GatedAction::LaneSetChange.admits(
             &crate::consensus::universal_finality::GateContext::ldf_only(
                 self.final_height >= pending.checkpoint,
@@ -1704,8 +1742,13 @@ mod tests {
             if !F::positional(height, DEV).has(F::EPOCH_LAST) {
                 return None;
             }
-            l.ldf
-                .prospective_sets(LaneSet::new(Lane::A), &l.work, DEV, height)
+            l.ldf.prospective_sets(
+                LaneSet::new(Lane::A),
+                &BTreeSet::new(),
+                &l.work,
+                DEV,
+                height,
+            )
         }
 
         fn apply(

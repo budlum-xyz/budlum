@@ -869,7 +869,7 @@ pub(crate) mod tests {
             .is_ok());
     }
 
-    /// The T1 sizes of the directive's table: two thirds of lane A signing
+    /// The T1 sizes of `docs/pq/MEASUREMENTS.md`: two thirds of lane A signing
     /// with `BUDL2_L5_W8` and 22 of the 32 committee seats with
     /// `LMS_SHA256_W8`; the certificate's signature bytes. And the T0 row:
     /// the identity signature, the seal and the lock.

@@ -160,7 +160,7 @@ mod tests {
             b.charge(Section::Annex, 1),
             Err(BudgetError::OverBudget(Section::Annex))
         );
-        // The directive's count: 864 stamped transactions fill the annex.
+        // The count the budget is sized for: 864 stamped transactions fill the annex.
         let mut annex = BlockBudget::new();
         let per_stamped = ANNEX_BUDGET_BYTES / MAX_STAMPED_TX_PER_BLOCK;
         for _ in 0..MAX_STAMPED_TX_PER_BLOCK {

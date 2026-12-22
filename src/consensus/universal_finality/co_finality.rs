@@ -474,7 +474,7 @@ impl GatedAction {
     pub const fn admits(self, ctx: &GateContext) -> Result<(), GateRefusal> {
         let req = self.requirement();
         // In one-lane mode value leaves only after the return, governance
-        // is deferred and no deep lock is taken (directive section 10).
+        // is deferred and no deep lock is taken (`BUDLUM.md`, "Finality").
         if ctx.one_lane && self.waits_for_return() {
             return Err(GateRefusal::OneLaneMode);
         }

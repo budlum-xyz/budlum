@@ -91,7 +91,7 @@ pub enum LaneTx {
     /// after a switch.
     SetStandby { key: LaneKey },
     /// The next entries of the heir's ledger, proved against the heir's
-    /// anchored state root (directive section 10). Anyone may relay it;
+    /// anchored state root (`BUDLUM.md`, "Finality"). Anyone may relay it;
     /// it pays the ordinary lane fee and carries no amount.
     HeirSync(Box<super::succession::HeirSync>),
 }
@@ -179,6 +179,9 @@ pub enum LaneTxError {
     NotMember,
     /// No exit, or the exit has not matured.
     ExitNotMatured,
+    /// The member still holds a committee seat: the lane cannot spare it until
+    /// another member joins, and its bond answers for what it signs there.
+    StillSeated,
     /// The member's balance cannot take the returned bond.
     BalanceOverflow,
     /// A lane write was refused.
@@ -287,19 +290,24 @@ impl LaneEvidence {
                 {
                     return Err(LaneTxError::Evidence("message too large"));
                 }
-                let lane = lane_of(state, &r.member);
-                let keys = lane_keys(state, lane, &r.member);
+                let keys: Vec<(Lane, LaneKey)> = lanes_of(state, &r.member)
+                    .into_iter()
+                    .flat_map(|lane| {
+                        let keys = lane_keys(state, lane, &r.member);
+                        keys.into_iter().map(move |key| (lane, key))
+                    })
+                    .collect();
                 if keys.is_empty() {
                     return Err(LaneTxError::Evidence("unknown member"));
                 }
                 let mut signed = false;
-                for key in &keys {
+                for (lane, key) in &keys {
                     let leaf =
                         |m: &SignedLaneMessage| key.verify_any_slot(&m.message, &m.signature);
                     match (leaf(&r.first), leaf(&r.second)) {
                         (Ok(first), Ok(second)) if first == second => {
                             return Ok(vec![Offender {
-                                lane,
+                                lane: *lane,
                                 member: r.member,
                             }]);
                         }
@@ -342,18 +350,21 @@ impl LaneEvidence {
     }
 }
 
-/// The lane `member` answers for: the work lane while it holds a membership
-/// or a seat there, else lane A.
-fn lane_of(state: &AccountState, member: &[u8; 32]) -> Lane {
+/// The lanes `member` answers for: the work lane while it holds a membership
+/// or a seat there, and lane A while it holds a seat there or belongs to no
+/// work lane. A member that changed lanes after the next sets were committed
+/// answers for both.
+fn lanes_of(state: &AccountState, member: &[u8; 32]) -> Vec<Lane> {
     let work = &state.settlement.work_lane;
-    if work.members.contains_key(member)
-        || work.exits.contains_key(member)
-        || state.settlement.ldf.committee.get(member).is_some()
-    {
-        Lane::B
-    } else {
-        Lane::A
+    let seated = |lane| seated_sets(state, lane).any(|set| set.get(member).is_some());
+    let mut lanes = Vec::new();
+    if work.members.contains_key(member) || work.exits.contains_key(member) || seated(Lane::B) {
+        lanes.push(Lane::B);
     }
+    if lanes.is_empty() || seated(Lane::A) {
+        lanes.push(Lane::A);
+    }
+    lanes
 }
 
 /// The sets of `lane` the chain has seated or committed: the one that signs
@@ -589,6 +600,9 @@ pub fn apply(
             let exit = work.exits.get(&member).ok_or(LaneTxError::ExitNotMatured)?;
             if ctx.epoch < exit.release_epoch {
                 return Err(LaneTxError::ExitNotMatured);
+            }
+            if seated_sets(state, Lane::B).any(|set| set.get(&member).is_some()) {
+                return Err(LaneTxError::StillSeated);
             }
             let bond = u64::try_from(exit.bond).map_err(|_| LaneTxError::ExitNotMatured)?;
             // The credit is computed before the exit row goes: a balance that
@@ -1280,9 +1294,41 @@ pub fn prospective_sets(
         height.saturating_add(super::params::LdfParams::for_chain(chain_id).checkpoint_blocks);
     state.settlement.ldf.prospective_sets(
         derived_lane_a_at(state, Some(first_signed)),
+        &slashed_validators(state),
         &state.settlement.work_lane,
         chain_id,
         height,
+    )
+}
+
+fn slashed_validators(state: &AccountState) -> std::collections::BTreeSet<[u8; 32]> {
+    let slashed = state.validators.iter().filter(|(_, v)| v.slashed);
+    slashed.map(|(address, _)| address.0).collect()
+}
+
+/// How far the lanes are from the members a certificate needs: the live
+/// members at `height` the shorter lane has beyond them (below zero no
+/// checkpoint can be final), and the seats of members that left, are suspended
+/// or are slashed, which a lane without a spare one keeps
+/// ([`super::lanes::hold_floor`]). Zero for a chain without both lanes.
+#[must_use]
+pub fn lane_margin(state: &AccountState, chain_id: u64, height: u64) -> (i64, i64) {
+    let count = |members: usize| i64::try_from(members).unwrap_or(i64::MAX);
+    let ldf = &state.settlement.ldf;
+    if ldf.lane_a.is_empty() || ldf.committee.is_empty() {
+        return (0, 0);
+    }
+    let floor = super::params::LdfParams::min_live_lane_members(chain_id);
+    let (lane_a, lane_b) = ldf.live_sets(height);
+    let eligible = derived_lane_a(state);
+    let members = &state.settlement.work_lane.members;
+    let left_a = ldf.lane_a.members.keys();
+    let left_b = ldf.committee.members.keys();
+    let held = left_a.filter(|id| eligible.get(id).is_none()).count()
+        + left_b.filter(|id| !members.contains_key(*id)).count();
+    (
+        count(lane_a.len().min(lane_b.len())) - count(floor),
+        count(held),
     )
 }
 
@@ -1818,13 +1864,22 @@ mod tests {
             first: one,
             second: two,
         });
-        assert_eq!(
-            reuse.verify(&state),
-            Ok(vec![Offender {
-                lane: Lane::A,
-                member: who.0
-            }])
-        );
+        let offender = Ok(vec![Offender {
+            lane: Lane::A,
+            member: who.0,
+        }]);
+        assert_eq!(reuse.verify(&state), offender);
+        // It went over to the work lane after the next sets were committed and
+        // before they took over: it answers for the leaves it signs in lane A.
+        let mut moved = state.clone();
+        let committed = derived_lane_a(&moved);
+        register(&mut moved, who, 8);
+        assert!(moved.settlement.work_lane.members.contains_key(&who.0));
+        moved
+            .settlement
+            .ldf
+            .rotate_lanes(committed, LaneSet::new(Lane::B), Vec::new());
+        assert_eq!(reuse.verify(&moved), offender);
         apply(
             &mut state,
             &ctx(Address([9; 32]), 0),

@@ -1,6 +1,6 @@
 # Budlum BUDL-2 Security Argument
 
-Status: UPDATED for the signature and finality directive (BUDL-2, hardened).
+Status: UPDATED for BUDL-2 (hardened).
 Sections 1, 2, 3, 5a, 6a, 7, 8a, 9 and 10 describe the construction the
 chain signs with today: the lane row `BUDL2_L5_W8` and the device rows
 `BUDL2_L5_DEVICE_W8` (D5) and `BUDL2_L3_DEVICE_W8` (D3, 192-bit). Sections
@@ -33,7 +33,7 @@ Production rows (`crates/budl/src/params.rs`):
 | `BUDL2_L3_DEVICE_W8` (D3) | the default device row | 24 | 256 | 24 + 2 | 2^10 | 884 B | 40 B |
 
 Does not cover: the protocol that consumes the signatures (lanes, account
-policy, finality; argued in the directive and bound to tests in
+policy, finality; described in `BUDLUM.md` and bound to tests in
 `docs/pq/CLAIMS.md`), and side channels beyond the code-read of section 8.
 There is no committee: the earlier cold-committee use (a 3-of-6 anchor
 committee) is retired, and nothing in the tree signs as one.
@@ -408,7 +408,7 @@ targets, at w = 256 exactly as at w = 16 (the checksum argument does not
 depend on w; LEN2 = 2 at w = 256 is pinned by the parameter check).
 
 That floor holds only while no position signs twice. State management
-follows RFC 10033, the rules the directive ties this scheme to:
+follows RFC 10033, the rules this scheme is tied to:
 
 - a lane leaf is a function of the slot and the role, never of a counter
   file (`leaf_is_twice_slot_offset_plus_role`), so a restarted lane signer

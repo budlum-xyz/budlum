@@ -246,7 +246,7 @@ pub fn assemble(network: Network, inputs: CeremonyInputs) -> Result<GenesisConfi
     if let Some(timestamp) = inputs.timestamp_ms {
         genesis.timestamp = timestamp;
     }
-    // The Ed25519 cutoffs fall on the directive's dates counted from this
+    // The Ed25519 cutoffs fall on the dates `heir` fixes, counted from this
     // chain's own start.
     if genesis.protocol_cutoffs.is_some() {
         genesis.protocol_cutoffs = Some(crate::consensus::ldf::heir::ProtocolCutoffs::latest(

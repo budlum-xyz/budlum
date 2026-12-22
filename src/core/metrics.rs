@@ -104,6 +104,12 @@ pub struct Metrics {
     pub echo_domains_in_window: IntGauge,
     /// 1 while the validator of this node is suspended for its missed epochs.
     pub validator_suspended: IntGauge,
+    /// Live members the shorter finality lane has beyond the ones a
+    /// certificate needs. Below zero no checkpoint can be final.
+    pub lane_spare_members: IntGauge,
+    /// Finality seats of members that left, are suspended or are slashed: a
+    /// lane without a spare member keeps them until others join.
+    pub lane_held_seats: IntGauge,
     /// LMS leaves this node's lane B key has left; 0 without a lane B key.
     pub lane_b_leaves_left: IntGauge,
     /// LMS leaves of this node's lane B key; 0 without a lane B key.
@@ -544,6 +550,14 @@ impl Metrics {
         let validator_suspended = IntGauge::new(
             "budlum_validator_suspended",
             "1 while this node's validator is suspended for its missed epochs",
+        )?;
+        let lane_spare_members = IntGauge::new(
+            "budlum_lane_spare_members",
+            "Live members of the shorter finality lane beyond the ones a certificate needs",
+        )?;
+        let lane_held_seats = IntGauge::new(
+            "budlum_lane_held_seats",
+            "Finality seats of members that left, are suspended or are slashed",
         )?;
         let lane_b_leaves_left = IntGauge::new(
             "budlum_lane_b_leaves_left",
@@ -1085,6 +1099,8 @@ impl Metrics {
         registry.register(Box::new(skipped_leader_rounds_recent.clone()))?;
         registry.register(Box::new(echo_domains_in_window.clone()))?;
         registry.register(Box::new(validator_suspended.clone()))?;
+        registry.register(Box::new(lane_spare_members.clone()))?;
+        registry.register(Box::new(lane_held_seats.clone()))?;
         registry.register(Box::new(lane_b_leaves_left.clone()))?;
         registry.register(Box::new(lane_b_leaves_total.clone()))?;
         registry.register(Box::new(lane_b_eras_ahead.clone()))?;
@@ -1251,6 +1267,8 @@ impl Metrics {
             skipped_leader_rounds_recent,
             echo_domains_in_window,
             validator_suspended,
+            lane_spare_members,
+            lane_held_seats,
             lane_b_leaves_left,
             lane_b_leaves_total,
             lane_b_eras_ahead,

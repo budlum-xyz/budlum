@@ -390,6 +390,55 @@ pub fn without_shared_members(mut lane_a: LaneSet, committee: &LaneSet) -> LaneS
     lane_a
 }
 
+/// `next` filled up to `floor` members live at `height` (with the schemes in
+/// `dead` disabled) from the members of `seated` it leaves out.
+///
+/// A lane below its floor is counted in no certificate, and a lane set is
+/// handed over by a certificate alone: a set below the floor could never be
+/// replaced and finality would stop for good. A member that leaves, is
+/// suspended or is jailed therefore keeps its seat until another one takes it.
+/// The members in `last_resort` (slashed ones) are taken after all others and
+/// weigh one unit, then the heavier one first, then the lower id. A member that
+/// `other`, the other lane, holds is never taken.
+#[must_use]
+pub fn hold_floor(
+    mut next: LaneSet,
+    seated: &LaneSet,
+    other: &LaneSet,
+    last_resort: &BTreeSet<[u8; 32]>,
+    (height, dead): (u64, &BTreeSet<u16>),
+    floor: usize,
+) -> LaneSet {
+    let mut missing = floor.saturating_sub(next.live_view(height, dead).len());
+    if missing == 0 {
+        return next;
+    }
+    let mut leaving: Vec<LaneMember> = without_shared_members(seated.clone(), other)
+        .members
+        .into_values()
+        .filter(|m| !next.members.contains_key(&m.id) && m.live_key(height, dead).is_some())
+        .collect();
+    leaving.sort_by_key(|m| {
+        (
+            last_resort.contains(&m.id),
+            std::cmp::Reverse(m.weight),
+            m.id,
+        )
+    });
+    for mut member in leaving {
+        if missing == 0 {
+            break;
+        }
+        if last_resort.contains(&member.id) {
+            member.weight = 1;
+        }
+        if next.insert(member).is_ok() {
+            missing -= 1;
+        }
+    }
+    next
+}
+
 /// The intersection of two weighted sets, in basis points of the smaller
 /// set's weight: `10_000 * Σ min(wa, wb) / min(W_a, W_b)` over shared ids.
 #[must_use]

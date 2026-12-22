@@ -120,7 +120,10 @@ bud --rpc-url http://127.0.0.1:18545 work status --address <wallet address>
 
 `bud work exit` leaves the lane: the member draws no further seat, and it
 keeps the seats it holds until the epoch ends, so keep its node running until
-then. `bud work withdraw` returns the bond after the unbonding delay. The key
+then. A lane that has nobody to spare (eight members on the testnet) keeps the
+seat until another member joins: the node goes on until then, and
+`bud work withdraw` answers `StillSeated`. Otherwise it returns the bond after
+the unbonding delay. The key
 file is spent with that: the chain drops the leaf record of the membership and
 refuses its key from then on, so joining again needs a fresh `bud work init`.
 
@@ -433,6 +436,11 @@ after the unbonding period; `status` shows each entry with its release epoch
 (`pendingSelfExit`). Stake in the queue stays slashable: a fault proven during
 unbonding cuts the queue entry by the same ratio. A jailed validator cannot
 exit until its jail ends (`jailUntilEpoch`).
+
+Keep the node running until the next epoch. A lane A that has nobody to spare
+(eight validators on the testnet) keeps the seat of a validator that leaves
+whole, and its stake waits in the queue, until another validator has joined:
+`budlum_lane_held_seats` counts such seats.
 
 Rewards and released stake arrive in the account of the key set.
 `bud validator send --key-file validator.key --to <wallet> --amount <base units>`

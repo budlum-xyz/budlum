@@ -1867,7 +1867,7 @@ mod state_tests {
         assert_eq!(CanaryId::from_code(255), None);
     }
 
-    /// The three canaries of the signature directive (section 14): each
+    /// The three canaries (`BUDLUM.md`, "Canaries"): each
     /// names its own break, its key is fixed by the label, and a proof that
     /// is not a forgery is refused.
     #[test]

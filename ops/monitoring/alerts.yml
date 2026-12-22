@@ -128,6 +128,27 @@ groups:
         annotations:
           summary: "The validator on {{ $labels.node }} is suspended"
 
+      - alert: BudlumLaneSeatsHeld
+        # A lane never falls below the members a certificate needs: one that
+        # has nobody to spare keeps the seat of a member that left. An epoch
+        # boundary clears it as soon as another member has joined.
+        expr: budlum_lane_held_seats > 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} finality seats wait for a new member ({{ $labels.node }})"
+
+      - alert: BudlumLaneBelowFloor
+        # Too few members with a live key: no checkpoint can be final until the
+        # next epoch boundary seats more.
+        expr: budlum_lane_spare_members < 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "A finality lane is {{ $value }} members from a countable one ({{ $labels.node }})"
+
       - alert: BudlumLaneBLeavesLow
         # A lane B key signs one era of slots. Under a tenth of it left and no
         # later era registered, the member goes silent when it ends.
