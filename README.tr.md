@@ -159,6 +159,12 @@ Her blok, modül kökü bütün modüllerin durumunu bağlayan tek bir
 `GlobalBlockHeader` (V12) taşır. Doğrulayıcı anahtarları bir PKCS#11
 imzalayıcısının arkasında durabilir. Şema için [İngilizce README](README.md#architecture)'ye bakın.
 
+BudZero kanıtları map girdilerini, gizli notları ve 32 baytlık çağıranı
+256 bitlik `hash4` makine özetiyle bağlar. Gizli tanıklar gizleyen sınıfta
+kanıtlanır ([`budzero/bud-proof/src/hiding.rs`](budzero/bud-proof/src/hiding.rs)).
+Evrensel hafif kanıt her domainin `UlpVerificationMode` değerini kaydeder;
+bugün her domain merkezden doğrulanır ve kanıt birleştirme özyinelemeli değildir.
+
 ## Broad Universal Database
 
 ```text

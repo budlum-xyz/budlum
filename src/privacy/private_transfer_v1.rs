@@ -7,9 +7,13 @@
 //! or account-level signature exists anywhere in the statement or proof; the
 //! transaction fee is paid directly out of spent note value.
 //!
-//! Every transfer proves, inside a single witness-hiding Plonky3 STARK
-//! (`ProofClass::Hiding`) over a verifier-reconstructed straight-line `BudZKVM`
-//! circuit:
+//! Every transfer proves, inside a single Plonky3 STARK of the hiding class
+//! (`ProofClass::Hiding`: the hiding PCS adds random codewords to every
+//! committed batch and salts every Merkle leaf, so the openings do not reveal
+//! the trace) over a verifier-reconstructed straight-line `BudZKVM` circuit.
+//! Every digest of the statement (owner key, note commitment, Merkle node,
+//! nullifier, output `rho`) is a four-limb 256-bit output of
+//! [`bud_vm::hash4`]; no 64-bit hash sits on the binding path:
 //!
 //! 1. **Arity bounds:** `1..=16` spent input notes and `1..=16` created output
 //!    notes ([`MAX_TRANSFER_V1_IO`]).
@@ -20,8 +24,9 @@
 //! 3. **Spend-key ownership:** `owner_pk == derive_owner_pk(spend_key)` over
 //!    full 256-bit four-limb Goldilocks digests ([`Digest4`]).
 //! 4. **Depth-32 Merkle membership:** every input note commitment folds across
-//!    32 boolean-directed, level-domain-separated wide-pipe Poseidon steps to
-//!    the public `anchor_root` ([`NOTE_TREE_DEPTH`]).
+//!    32 boolean-directed, level-domain-separated steps of the machine's
+//!    256-bit hash ([`bud_vm::hash4`]) to the public `anchor_root`
+//!    ([`NOTE_TREE_DEPTH`]).
 //! 5. **Nullifier uniqueness binding:** every public `nullifiers[i]` equals
 //!    `derive_note_nullifier(spend_key[i], rho[i], leaf_position[i])` where
 //!    `leaf_position[i]` is reconstructed from the verified Merkle path bits.
@@ -952,11 +957,8 @@ fn build_transfer_v1_circuit(
         prog.push(enc(Opcode::Add, R_A2, R_ZERO, R_ZERO, 0));
         prog.push(enc(Opcode::Add, R_A3, R_ZERO, R_ZERO, 0));
         emit_wide_compress4(&mut prog, DOMAIN_NOTE_COMMIT_A);
-        // Temporarily stash phase_a in R_POS/R_POW2? No: compute phase_b after moving phase_a.
-        // We save phase_a into R_NF0_0..R_NF0_3 only for in_idx == 0 before nullifier is set,
-        // or reload phase_a via owner_pk offset. Easier: compute phase_b first, keep it in B,
-        // wait: wide_compress4 reads A and B and writes C! So read rho & rcm, compute phase_b -> C,
-        // save phase_b into memory? No memory writes needed: remember owner_pk offset!
+        // phase_a is in R_C0..R_C3. Read rho into A and rcm into B, park phase_a in
+        // the four scratch words after the witness, then compress phase_b into C.
         let rho_word_base = cursor;
         emit_read_word(&mut prog, R_A0, &mut cursor)?;
         emit_read_word(&mut prog, R_A1, &mut cursor)?;
@@ -966,15 +968,6 @@ fn build_transfer_v1_circuit(
         emit_read_word(&mut prog, R_B1, &mut cursor)?;
         emit_read_word(&mut prog, R_B2, &mut cursor)?;
         emit_read_word(&mut prog, R_B3, &mut cursor)?;
-        // Save phase_a limbs (currently in R_C0..R_C3): recompute phase_b into C,
-        // so first compute phase_a -> reload owner_pk? Instead, do phase_b now -> C,
-        // move C -> B won't survive phase_a. We have 4 spare words only if we reload!
-        // Let's keep guest state_writes_digest == 0 and reload phase_a? No, simply
-        // save phase_a into R_POS, R_POW2, R_VAL (val already added to R_SUM_IN!) and
-        // reload the 4th limb? Even cleaner: compute phase_a and save its 3 limbs in
-        // R_VAL, R_POS, R_POW2 - wait we need 4 limbs! Use `Opcode::Push` / `Opcode::Pop`!
-        // No: check if Push/Pop is simpler than Store to scratch memory at end of buffer.
-        // Scratch memory after all witness words is already allocated (4 guard words)!
         let scratch_base = total_witness_words(n_in, n_out) - 4;
         for (k, c_reg) in [R_C0, R_C1, R_C2, R_C3].into_iter().enumerate() {
             let off = i32::try_from((scratch_base + k) * WORD_BYTES)

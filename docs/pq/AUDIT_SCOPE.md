@@ -85,16 +85,34 @@ Evidence: INV-06, INV-10, INV-13 and INV-14 tests (see `CLAIMS.md`).
 
 ## A5 BudZero parameters, VerifyMerkle, Poseidon set
 
-Scope: `budzero/bud-proof/src/plonky3_prover.rs` (`build_config`), the
-`stark-soundness` tool, the Poseidon set in `budzero/bud-vm` and the AIR,
-the 256-bit VerifyMerkle node, the `budzero/bud-pul` chips.
+Scope: `budzero/bud-proof/src/plonky3_prover.rs` (`build_config`, the
+`PQ_PROFILE_*` constants), the `stark-soundness` tool, the Poseidon set in
+`budzero/bud-vm` and the AIR, the 256-bit VerifyMerkle node, the
+`budzero/bud-pul` chips, and the circuits added by the ZK closure work:
+
+- the wide hash (`HashInit`, `HashAbsorb`, `HashSqueeze`) in `bud-vm` and
+  `plonky3_air.rs`, and the `hash4` intrinsic and 256-bit `Map<K, V>` entries
+  in `budzero/bud-compiler/src/codegen.rs`;
+- the image chain that binds the initial memory, registers and salt;
+- the proven fault rows and the memory and call-depth bounds;
+- the 32-byte caller words (syscalls 10 to 13) and the
+  `PUBLIC_INPUT_BINDINGS` table;
+- the hiding PCS in `budzero/bud-proof/src/hiding.rs` and
+  `budzero/bud-proof/src/bud_stark`;
+- the shielded transfer circuit in `src/privacy/private_transfer_v1.rs`;
+- the universal light proof circuit and its verification mode in
+  `src/aggregation/universal_light_proof.rs`.
 
 Threat: a soundness level below 128 provable bits; a 64-bit binding; a VM and
-AIR mismatch.
+AIR mismatch; a hiding proof that reveals its witness; a public input the AIR
+does not constrain.
 
 Evidence: the `stark-soundness` tool output in `MEASUREMENTS.md`, the
-`security-parameters` and `no-pairing-snark-in-verification-path` gates, VM
-and AIR parity tests.
+`security-parameters`, `no-pairing-snark-in-verification-path`,
+`no-64-bit-binding` and `public-inputs-are-bound` gates, the
+`vm_air_differential` fuzz target, VM and AIR parity tests, and the proof of
+concept tests in `budzero/bud-proof/tests/zk_audit_pocs.rs` and
+`tests/zk_audit_pocs.rs`.
 
 ## A6 Network PQ layer and HPKE
 

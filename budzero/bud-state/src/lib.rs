@@ -16,7 +16,7 @@ pub type Hash = [u8; 32];
 pub const MAX_STATE_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
 // The privacy layer note/UTXO model - separate from the account model
-// Izole, paralel subtree.
+// An isolated, parallel subtree.
 pub mod note;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
