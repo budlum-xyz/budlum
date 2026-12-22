@@ -388,18 +388,33 @@ impl VerifiedLdfCheckpoint {
     }
 }
 
+/// The BUDL parameter row of a decoded lane key (the node's `BudlRow`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BudlRowWire {
+    L5,
+    TestFast,
+    L5W8,
+    TestFastW8,
+}
+
 /// A decoded lane key.
+#[derive(Debug, PartialEq, Eq)]
 enum LaneKeyWire {
     Budl {
-        test_row: bool,
+        row: BudlRowWire,
+        param: [u8; 16],
         root: [u8; 32],
         window: u64,
         era_start: u64,
     },
     Lms {
         public_key: Vec<u8>,
+        era_start: u64,
     },
 }
+
+/// The leaves a slot spends: one block message, one finality message.
+const LANE_ROLES: u64 = 2;
 
 fn read_u32(bytes: &[u8], at: &mut usize) -> Option<u32> {
     let slice = bytes.get(*at..*at + 4)?;
@@ -423,17 +438,22 @@ impl LaneKeyWire {
         let mut at = 0usize;
         let key = match read_u32(bytes, &mut at)? {
             0 => {
-                let test_row = match read_u32(bytes, &mut at)? {
-                    0 => false,
-                    1 => true,
+                let row = match read_u32(bytes, &mut at)? {
+                    0 => BudlRowWire::L5,
+                    1 => BudlRowWire::TestFast,
+                    2 => BudlRowWire::L5W8,
+                    3 => BudlRowWire::TestFastW8,
                     _ => return None,
                 };
+                let param: [u8; 16] = bytes.get(at..at + 16)?.try_into().ok()?;
+                at += 16;
                 let root: [u8; 32] = bytes.get(at..at + 32)?.try_into().ok()?;
                 at += 32;
                 let window = read_u64(bytes, &mut at)?;
                 let era_start = read_u64(bytes, &mut at)?;
                 Self::Budl {
-                    test_row,
+                    row,
+                    param,
                     root,
                     window,
                     era_start,
@@ -443,7 +463,11 @@ impl LaneKeyWire {
                 let len = usize::try_from(read_u64(bytes, &mut at)?).ok()?;
                 let public_key = bytes.get(at..at.checked_add(len)?)?.to_vec();
                 at += len;
-                Self::Lms { public_key }
+                let era_start = read_u64(bytes, &mut at)?;
+                Self::Lms {
+                    public_key,
+                    era_start,
+                }
             }
             _ => return None,
         };
@@ -460,66 +484,100 @@ impl LaneKeyWire {
     fn digest(&self) -> [u8; 32] {
         match self {
             Self::Budl {
-                test_row,
+                row,
+                param,
                 root,
                 window,
                 era_start,
             } => hash_fields(&[
-                b"BDLM_LANE_KEY_V1",
-                &[LANE_A_TAG, u8::from(*test_row)],
+                b"BDLM_LANE_KEY_V2",
+                &[LANE_A_TAG, *row as u8],
+                param,
                 root,
                 &window.to_le_bytes(),
                 &era_start.to_le_bytes(),
             ]),
-            Self::Lms { public_key } => {
-                hash_fields(&[b"BDLM_LANE_KEY_V1", &[LANE_B_TAG], public_key])
-            }
+            Self::Lms {
+                public_key,
+                era_start,
+            } => hash_fields(&[
+                b"BDLM_LANE_KEY_V2",
+                &[LANE_B_TAG],
+                public_key,
+                &era_start.to_le_bytes(),
+            ]),
         }
     }
 
+    /// Verify a finality-role (role 1) signature made at the slot of
+    /// `height`: the leaf the signature carries must be
+    /// `2 * (slot - era_start) + 1`.
     fn verify(&self, height: u64, message: &[u8], signature: &[u8]) -> bool {
         use budlum_budl::lms::{self, LmsPublicKey};
         use budlum_budl::params::ParamsTestFast;
-        use budlum_budl::sign::{verify_at_height, BudlPublicKey, BudlSignature};
-        use budlum_budl::{BudlParams, CanonicalHash, EpochWindow, ParamsL5};
+        use budlum_budl::{ParamsL5, ParamsL5W8, ParamsTestFastW8};
+        const ROLE: u64 = 1;
         match self {
             Self::Budl {
-                test_row,
+                row,
+                param,
                 root,
                 window,
                 era_start,
             } => {
-                let window = EpochWindow(*window);
-                if *test_row {
-                    let pk = BudlPublicKey::<ParamsTestFast>::from_parts_in_era(
-                        *root,
-                        window,
-                        <ParamsTestFast as BudlParams>::NAME,
-                        *era_start,
-                    );
-                    BudlSignature::<ParamsTestFast>::from_bytes(signature).is_ok_and(|sig| {
-                        verify_at_height::<CanonicalHash, ParamsTestFast>(
-                            &pk, height, message, &sig,
-                        )
-                        .is_ok()
-                    })
-                } else {
-                    let pk = BudlPublicKey::<ParamsL5>::from_parts_in_era(
-                        *root,
-                        window,
-                        <ParamsL5 as BudlParams>::NAME,
-                        *era_start,
-                    );
-                    BudlSignature::<ParamsL5>::from_bytes(signature).is_ok_and(|sig| {
-                        verify_at_height::<CanonicalHash, ParamsL5>(&pk, height, message, &sig)
-                            .is_ok()
-                    })
+                let key = (*param, *root, *window, *era_start);
+                match row {
+                    BudlRowWire::L5 => budl_verify::<ParamsL5>(key, height, message, signature),
+                    BudlRowWire::TestFast => {
+                        budl_verify::<ParamsTestFast>(key, height, message, signature)
+                    }
+                    BudlRowWire::L5W8 => {
+                        budl_verify::<ParamsL5W8>(key, height, message, signature)
+                    }
+                    BudlRowWire::TestFastW8 => {
+                        budl_verify::<ParamsTestFastW8>(key, height, message, signature)
+                    }
                 }
             }
-            Self::Lms { public_key } => LmsPublicKey::from_bytes(public_key)
-                .is_ok_and(|pk| lms::verify(&pk, message, signature).is_ok()),
+            Self::Lms {
+                public_key,
+                era_start,
+            } => {
+                let Ok(q) = lms::signature_leaf(signature) else {
+                    return false;
+                };
+                let expected = height
+                    .checked_sub(*era_start)
+                    .and_then(|offset| offset.checked_mul(LANE_ROLES))
+                    .and_then(|leaf| leaf.checked_add(ROLE));
+                expected == Some(u64::from(q))
+                    && LmsPublicKey::from_bytes(public_key)
+                        .is_ok_and(|pk| lms::verify(&pk, message, signature).is_ok())
+            }
         }
     }
+}
+
+fn budl_verify<P: budlum_budl::BudlParams>(
+    key: ([u8; 16], [u8; 32], u64, u64),
+    height: u64,
+    message: &[u8],
+    signature: &[u8],
+) -> bool {
+    use budlum_budl::sign::{verify_role, BudlPublicKey, BudlSignature};
+    use budlum_budl::{CanonicalHash, EpochWindow};
+    let (param, root, window, era_start) = key;
+    let pk = BudlPublicKey::<P>::from_parts_in_era(
+        param,
+        root,
+        EpochWindow(window),
+        P::NAME,
+        era_start,
+    )
+    .with_roles(LANE_ROLES);
+    BudlSignature::<P>::from_bytes(signature).is_ok_and(|sig| {
+        verify_role::<CanonicalHash, P>(&pk, height, 1, message, &sig).is_ok()
+    })
 }
 
 /// A keyed Merkle root (the node's `KeyedMerkle`): leaves in key order,
@@ -825,28 +883,44 @@ mod tests {
         let mut lms = 1u32.to_le_bytes().to_vec();
         lms.extend_from_slice(&3u64.to_le_bytes());
         lms.extend_from_slice(&[7, 8, 9]);
-        assert!(LaneKeyWire::decode(&lms).is_some());
+        assert!(
+            LaneKeyWire::decode(&lms).is_none(),
+            "an LMS key names its era"
+        );
+        lms.extend_from_slice(&11u64.to_le_bytes());
+        assert_eq!(
+            LaneKeyWire::decode(&lms),
+            Some(LaneKeyWire::Lms {
+                public_key: vec![7, 8, 9],
+                era_start: 11
+            })
+        );
         let mut trailing = lms.clone();
         trailing.push(0);
         assert!(LaneKeyWire::decode(&trailing).is_none());
         let mut budl = 0u32.to_le_bytes().to_vec();
-        budl.extend_from_slice(&1u32.to_le_bytes());
+        budl.extend_from_slice(&2u32.to_le_bytes());
+        budl.extend_from_slice(&[4u8; 16]);
         budl.extend_from_slice(&[5u8; 32]);
         budl.extend_from_slice(&40u64.to_le_bytes());
         assert!(
             LaneKeyWire::decode(&budl).is_none(),
-            "a lane A key names its era"
+            "a BUDL key names its era"
         );
         budl.extend_from_slice(&7u64.to_le_bytes());
         assert!(matches!(
             LaneKeyWire::decode(&budl),
             Some(LaneKeyWire::Budl {
-                test_row: true,
+                row: BudlRowWire::L5W8,
+                param: [4u8; 16],
                 window: 40,
                 era_start: 7,
                 ..
             })
         ));
+        let mut bad_row = budl.clone();
+        bad_row[4] = 9;
+        assert!(LaneKeyWire::decode(&bad_row).is_none());
         assert!(LaneKeyWire::decode(&2u32.to_le_bytes()).is_none());
     }
 

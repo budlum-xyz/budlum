@@ -449,13 +449,19 @@ pub fn verify_lock(
         return Err(LockError::BadSignature);
     }
     let member = verify_lock_fields(lock, ctx, hcle_commitment)?;
-    match member
+    // A lock is a block message: role 0 at the block's own slot.
+    member
         .key
-        .verify(lock.height, &lock.message(), &lock.signature)
-    {
-        Ok(Some(leaf)) => Ok(leaf),
-        _ => Err(LockError::BadSignature),
-    }
+        .verify_role(
+            super::sig::LaneRole::Block,
+            lock.height,
+            &lock.message(),
+            &lock.signature,
+        )
+        .ok()
+        .filter(|_| matches!(member.key, super::sig::LaneKey::Lms { .. }))
+        .and_then(|leaf| u32::try_from(leaf).ok())
+        .ok_or(LockError::BadSignature)
 }
 
 /// Verify a pruned `lock` on every rule but its signature, and return what

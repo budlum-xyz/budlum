@@ -369,7 +369,23 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
         era_start: u64,
         spent_through: Option<u32>,
     ) -> Result<Self, BudlError> {
-        let mut signer = Self::build_from_seed(root_seed, EpochWindow(1), era_start, 2)?;
+        Self::lane_key_in_window(root_seed, EpochWindow(1), era_start, spent_through)
+    }
+
+    /// A two-role lane key whose slot is `window` blocks long. Production
+    /// slots are one block ([`BudlSigner::lane_key`]); the test battery runs
+    /// longer slots.
+    ///
+    /// # Errors
+    ///
+    /// The key generation error.
+    pub fn lane_key_in_window(
+        root_seed: [u8; 32],
+        window: EpochWindow,
+        era_start: u64,
+        spent_through: Option<u32>,
+    ) -> Result<Self, BudlError> {
+        let mut signer = Self::build_from_seed(root_seed, window, era_start, 2)?;
         signer.mark_spent_through(spent_through)?;
         Ok(signer)
     }

@@ -50,6 +50,8 @@ const CHANGE_TAG: &[u8] = b"BDLM_AUTH_POLICY_CHANGE_V1";
 pub struct DeviceRecord {
     /// The parameter row byte (`DeviceRow::byte`).
     pub row: u8,
+    /// The BUDL-2 signer parameter.
+    pub param: [u8; 16],
     /// The leaf tree root.
     pub root: [u8; 32],
 }
@@ -60,6 +62,7 @@ impl DeviceRecord {
     pub const fn of(key: &DeviceKey) -> Self {
         Self {
             row: key.row.byte(),
+            param: key.param,
             root: key.root,
         }
     }
@@ -73,6 +76,7 @@ impl DeviceRecord {
         let row = DeviceRow::from_byte(self.row).ok_or(AuthPolicyError::UnknownRow)?;
         Ok(DeviceKey {
             row,
+            param: self.param,
             root: self.root,
         })
     }

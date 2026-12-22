@@ -510,6 +510,7 @@ fn a_next_bft_set_proves_its_keys_and_never_moves_a_spent_tree() {
     // would sign new blocks with keys that signed old ones.
     let LaneKey::Budl {
         row: params,
+        param,
         root,
         window,
         era_start,
@@ -519,6 +520,7 @@ fn a_next_bft_set_proves_its_keys_and_never_moves_a_spent_tree() {
     };
     mixed[0].lane_key = LaneKey::Budl {
         row: params,
+        param,
         root,
         window,
         era_start: era_start + 3,

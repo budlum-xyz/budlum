@@ -4485,7 +4485,12 @@ impl Blockchain {
     /// The leaf counter lives in the key file. A file restored from a backup
     /// starts behind the chain: each of its signatures opened a leaf a second
     /// time, and no block took any of them.
-    fn lane_b_sign(&self, height: u64, message: &[u8]) -> Result<([u8; 32], Vec<u8>), String> {
+    fn lane_b_sign(
+        &self,
+        role: crate::consensus::ldf::sig::LaneRole,
+        height: u64,
+        message: &[u8],
+    ) -> Result<([u8; 32], Vec<u8>), String> {
         let spent = self
             .consensus
             .lane_b_member()
@@ -4495,7 +4500,7 @@ impl Blockchain {
         }
         let lane = crate::consensus::ldf::sig::Lane::B;
         self.consensus
-            .lane_sign(lane, self.chain_id, height, message)
+            .lane_sign(lane, role, self.chain_id, height, message)
     }
 
     /// This node's lane attestation of the subject of `height` in `lane`:
@@ -4531,10 +4536,19 @@ impl Blockchain {
         let signed = match lane {
             crate::consensus::ldf::sig::Lane::A if !self.prepare_lane_a(height) => return None,
             crate::consensus::ldf::sig::Lane::A => {
-                self.consensus
-                    .lane_sign(lane, self.chain_id, height, &message)
+                self.consensus.lane_sign(
+                    lane,
+                    crate::consensus::ldf::sig::LaneRole::Finality,
+                    self.chain_id,
+                    height,
+                    &message,
+                )
             }
-            crate::consensus::ldf::sig::Lane::B => self.lane_b_sign(height, &message),
+            crate::consensus::ldf::sig::Lane::B => self.lane_b_sign(
+                crate::consensus::ldf::sig::LaneRole::Finality,
+                height,
+                &message,
+            ),
         };
         let (member, signature) = match signed {
             Ok(signed) => signed,
@@ -4746,7 +4760,13 @@ impl Blockchain {
                 signature: signature.clone(),
             });
         }
-        let (member, signature) = self.lane_b_sign(height, &message).ok()?;
+        let (member, signature) = self
+            .lane_b_sign(
+                crate::consensus::ldf::sig::LaneRole::Finality,
+                height,
+                &message,
+            )
+            .ok()?;
         let att = crate::consensus::ldf::aggregate::LdfAttestation {
             lane: Lane::B,
             checkpoint_height: height,
@@ -5296,7 +5316,11 @@ impl Blockchain {
         };
         let mut lock =
             ldf.unsigned_lock(self.chain_id, height, proposal_commit, rank, member, reveal);
-        let (signer, signature) = match self.lane_b_sign(height, &lock.message()) {
+        let (signer, signature) = match self.lane_b_sign(
+            crate::consensus::ldf::sig::LaneRole::Block,
+            height,
+            &lock.message(),
+        ) {
             Ok(signed) => signed,
             Err(e) => {
                 tracing::debug!(height, "no block lock from this node: {e}");

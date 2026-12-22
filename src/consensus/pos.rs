@@ -1424,6 +1424,7 @@ impl ConsensusEngine for PoSEngine {
     fn lane_sign(
         &self,
         lane: crate::consensus::ldf::sig::Lane,
+        role: crate::consensus::ldf::sig::LaneRole,
         chain_id: u64,
         height: u64,
         msg: &[u8],
@@ -1445,7 +1446,7 @@ impl ConsensusEngine for PoSEngine {
                     );
                 }
                 let signer = slot.as_mut().ok_or("no lane A signer")?;
-                let signature = signer.sign(height, msg)?;
+                let signature = signer.sign_role(height, role, msg)?;
                 Ok((keys.address().0, signature))
             }
             Lane::B => {
@@ -1454,14 +1455,16 @@ impl ConsensusEngine for PoSEngine {
                     .lock()
                     .map_err(|_| "lane B signer lock is poisoned")?;
                 let (member, signer) = slot.as_mut().ok_or("no lane B signer on this node")?;
-                // Write-ahead: the leaf is marked spent on disk before it
-                // signs, so a crash between the two loses a leaf, never
-                // reuses one.
-                if let (Some((store, _)), Some(next)) = (&self.lane_b_store, signer.next_leaf()) {
-                    crate::consensus::ldf::work_key::write_next_leaf(store, next.saturating_add(1))
+                // Write-ahead: the leaf the slot rule gives is marked spent
+                // on disk before it signs, so a crash between the two loses
+                // a leaf, never reuses one. A restart resumes above it and
+                // so waits for the next slot.
+                if let Some((store, _)) = &self.lane_b_store {
+                    let leaf = signer.leaf_for(height, role)?;
+                    crate::consensus::ldf::work_key::write_next_leaf(store, leaf.saturating_add(1))
                         .map_err(|e| format!("cannot record the lane B leaf: {e}"))?;
                 }
-                let signature = signer.sign(height, msg)?;
+                let signature = signer.sign_role(height, role, msg)?;
                 Ok((*member, signature))
             }
         }
@@ -2666,7 +2669,8 @@ mod tests {
             Some(ValidatorKeys::generate().unwrap()),
         );
         let registered = LaneKey::Budl {
-            row: BudlRow::L5,
+            row: BudlRow::L5W8,
+            param: [3; 16],
             root: [3; 32],
             window: 5,
             era_start: 0,

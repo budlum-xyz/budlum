@@ -2304,6 +2304,7 @@ mod tests {
         };
         let device = DeviceRecord {
             row: 3,
+            param: [6; 16],
             root: [7; 32],
         };
         let openings = [
@@ -2634,8 +2635,9 @@ fn encode_auth_policy_tx(
         AuthPolicyTx, DeviceRecord, PolicyChange, PolicyOpening,
     };
     fn device(record: &DeviceRecord, body: &mut Vec<u8>) {
-        let DeviceRecord { row, root } = record;
+        let DeviceRecord { row, param, root } = record;
         put_u8(body, *row);
+        put_fixed(body, param);
         put_fixed(body, root);
     }
     // Naming every field makes a new one a compile error here until someone

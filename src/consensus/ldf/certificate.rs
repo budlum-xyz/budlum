@@ -213,7 +213,13 @@ fn verify_lane_with(
                 lane,
                 member: a.member,
             })?;
-        if let Some(leaf) = leaf {
+        // The LMS leaves feed the chain's once-only leaf record; a BUDL
+        // leaf is pinned by its slot and needs none.
+        if matches!(member.key, super::sig::LaneKey::Lms { .. }) {
+            let leaf = u32::try_from(leaf).map_err(|_| CertificateError::BadSignature {
+                lane,
+                member: a.member,
+            })?;
             leaves.push((a.member, leaf));
         }
     }

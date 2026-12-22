@@ -1065,11 +1065,13 @@ fn a_lane_key_seats_one_validator_and_a_dust_bond_cannot_squat_it() {
     let shifted = match LaneKey::from_bytes(&lane(&honest)).unwrap() {
         LaneKey::Budl {
             row,
+            param,
             root,
             window,
             era_start,
         } => LaneKey::Budl {
             row,
+            param,
             root,
             window,
             era_start: era_start + 1,

@@ -475,6 +475,17 @@ fn lane_a_member(v: &Value) -> Result<LaneMember, String> {
         weight: u128::from(num(v, "weight")?),
         key: LaneKey::Budl {
             row,
+            param: key
+                .get("param")
+                .and_then(Value::as_str)
+                .map(|p| {
+                    hex::decode(p)
+                        .ok()
+                        .and_then(|b| <[u8; 16]>::try_from(b.as_slice()).ok())
+                        .ok_or_else(|| "param is not 16 hex bytes".to_string())
+                })
+                .transpose()?
+                .unwrap_or([0; 16]),
             root: hex32(key, "root")?,
             window: num(key, "window")?,
             era_start: num(key, "era_start")?,
@@ -489,6 +500,7 @@ fn lane_b_member(v: &Value) -> Result<LaneMember, String> {
         weight: u128::from(num(v, "weight")?),
         key: LaneKey::Lms {
             public_key: hex_bytes(v, "public_key")?,
+            era_start: v.get("era_start").and_then(Value::as_u64).unwrap_or(0),
         },
         export_key: Vec::new(),
     })
@@ -599,6 +611,7 @@ fn production_reproduces_the_published_dual_seal_vectors() -> Result<(), String>
                 weight: total,
                 key: LaneKey::Lms {
                     public_key: vec![0u8; 56],
+                    era_start: 0,
                 },
                 export_key: Vec::new(),
             })

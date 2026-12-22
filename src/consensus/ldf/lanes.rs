@@ -1201,6 +1201,7 @@ mod tests {
     fn budl_key(i: u8) -> LaneKey {
         LaneKey::Budl {
             row: crate::consensus::ldf::sig::BudlRow::TestFast,
+            param: [i; 16],
             root: [i; 32],
             window: 5,
             era_start: 0,

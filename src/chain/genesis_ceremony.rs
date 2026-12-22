@@ -368,7 +368,8 @@ pub mod fixtures {
                         pop_signature: hex::encode(bls.generate_pop(chain_id, &address)),
                         lane_key: hex::encode(
                             LaneKey::Budl {
-                                row: BudlRow::L5,
+                                row: BudlRow::L5W8,
+                                param: [b; 16],
                                 root: [b; 32],
                                 window: DOMAIN_LANE_WINDOW,
                                 era_start: 0,

@@ -5,9 +5,11 @@
 //! password on the testnet (`crypto::key_file`); the environment names the
 //! file ([`WORK_LANE_KEY_FILE_ENV`]), never the config or a log. The LMS
 //! identifier and the HCLE seed are derived from the seed under their own
-//! tags. The next unused leaf lives in the key file itself (its `next_leaf`
-//! line) and is written, by a crash-safe replace of the whole file, before
-//! every signature, so a restart never signs with a leaf it already spent.
+//! tags. There is no leaf counter: the leaf of a signature is
+//! `2 * (slot - era_start) + role`. The key file keeps a crash-safe record of
+//! the highest leaf it signed (its `next_leaf` line), written by a crash-safe
+//! replace of the whole file before every signature, so a restart never signs
+//! with a leaf it already spent and waits for the next slot.
 //! One process signs with a key file at a time ([`load_for_signing`]).
 
 use std::path::{Path, PathBuf};
@@ -240,7 +242,8 @@ pub fn load_for_signing(path: &Path) -> Result<WorkLaneKey, String> {
 /// Load the key file at `path`.
 ///
 /// The secret part holds `member=<64 hex>`, `seed=<64 hex>` and, optionally,
-/// `height=<5|20>` (20 by default), one per line. On the testnet it is
+/// `height=<5|20>` (20 by default) and `era_start=<slot>` (0 by default), one
+/// per line. On the testnet it is
 /// sealed (`crypto::key_file`) and opened with the node key password; the
 /// `next_leaf=<n>` counter (0 by default) is a clear line of the same file
 /// either way, so the counter is written without the password.
@@ -277,7 +280,7 @@ fn load_text(text: &str, password: Option<&str>, path: &Path) -> Result<WorkLane
         }
         None => text,
     };
-    let (mut member, mut seed, mut height) = (None, None, LmsHeight::H20);
+    let (mut member, mut seed, mut height, mut era_start) = (None, None, LmsHeight::H20, 0u64);
     for line in secret.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let (k, v) = line
             .split_once('=')
@@ -292,6 +295,12 @@ fn load_text(text: &str, password: Option<&str>, path: &Path) -> Result<WorkLane
                     other => return Err(format!("unknown LMS height {other}")),
                 }
             }
+            "era_start" => {
+                era_start = v
+                    .trim()
+                    .parse()
+                    .map_err(|_| String::from("the work-lane key era_start is not a number"))?;
+            }
             "next_leaf" => {}
             other => return Err(format!("unknown work-lane key field {other}")),
         }
@@ -301,7 +310,16 @@ fn load_text(text: &str, password: Option<&str>, path: &Path) -> Result<WorkLane
     let counter_path = path.to_path_buf();
     Ok(WorkLaneKey {
         member,
-        signer: LaneSigner::lms_resume(height, seed, lms_identifier(&seed), next_leaf),
+        // The leaf of each signature follows from its slot; the record only
+        // says which leaves are spent, so a restored node never signs one of
+        // them again and waits for the next slot.
+        signer: LaneSigner::lms_in_era(
+            height,
+            seed,
+            lms_identifier(&seed),
+            era_start,
+            next_leaf.checked_sub(1),
+        ),
         hcle: WorkHcleChain::new(member, hcle_seed(&seed), hcle_chain_length(height)),
         counter_path,
         lock: None,

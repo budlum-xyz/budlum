@@ -415,6 +415,7 @@ fn golden_lane_b() -> LaneSet {
             weight: 1_000 * n + 7 * n * n,
             key: LaneKey::Lms {
                 public_key: vec![i; 56],
+                era_start: 0,
             },
             export_key: Vec::new(),
         })

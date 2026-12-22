@@ -80,6 +80,7 @@ mod tests {
                 weight: 64,
                 key: LaneKey::Budl {
                     row: BudlRow::TestFast,
+                    param: [i; 16],
                     root: [i; 32],
                     window: 5,
                     era_start: 0,

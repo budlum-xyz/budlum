@@ -59,8 +59,8 @@ pub const ED25519_SEED_LEN: usize = 32;
 pub const ML_DSA_87_PUBLIC_KEY_LEN: usize = 2592;
 /// The ML-DSA-87 signature length.
 pub const ML_DSA_87_SIGNATURE_LEN: usize = 4627;
-/// The encoded device key length: row byte and root.
-const DEVICE_KEY_LEN: usize = 33;
+/// The encoded device key length: row byte, signer parameter and root.
+const DEVICE_KEY_LEN: usize = 49;
 /// This constant is exposed for the `pq_measure` example, which prints the size table.
 ///
 /// The encoded policy keys length.
@@ -133,6 +133,8 @@ impl DeviceRow {
 pub struct DeviceKey {
     /// The parameter row.
     pub row: DeviceRow,
+    /// The BUDL-2 signer parameter `P`.
+    pub param: [u8; 16],
     /// The leaf tree root.
     pub root: [u8; 32],
 }
@@ -141,15 +143,17 @@ impl DeviceKey {
     /// The digest a policy lists the device under.
     #[must_use]
     pub fn digest(&self) -> [u8; 32] {
-        fields(&[DEVICE_TAG, &[self.row.byte()], &self.root])
+        fields(&[DEVICE_TAG, &[self.row.byte()], &self.param, &self.root])
     }
 
-    /// The 33-byte encoding: row byte, root.
+    /// The 49-byte encoding: row byte, signer parameter, root.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; DEVICE_KEY_LEN] {
         let mut out = [0u8; DEVICE_KEY_LEN];
-        let (row, root) = out.split_at_mut(1);
+        let (row, rest) = out.split_at_mut(1);
+        let (param, root) = rest.split_at_mut(16);
         row.copy_from_slice(&[self.row.byte()]);
+        param.copy_from_slice(&self.param);
         root.copy_from_slice(&self.root);
         out
     }
@@ -162,14 +166,17 @@ impl DeviceKey {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, PolicyError> {
         let bytes = <&[u8; DEVICE_KEY_LEN]>::try_from(bytes)
             .map_err(|_| PolicyError::Malformed("device key length"))?;
-        let (row, root) = bytes.split_at(1);
+        let (row, rest) = bytes.split_at(1);
+        let (param, root) = rest.split_at(16);
         let row = row
             .first()
             .copied()
             .and_then(DeviceRow::from_byte)
             .ok_or(PolicyError::Malformed("device row"))?;
+        let param =
+            <[u8; 16]>::try_from(param).map_err(|_| PolicyError::Malformed("device param"))?;
         let root = <[u8; 32]>::try_from(root).map_err(|_| PolicyError::Malformed("device root"))?;
-        Ok(Self { row, root })
+        Ok(Self { row, param, root })
     }
 
     /// Verify a BUDL signature of this device at `leaf`.
@@ -186,6 +193,7 @@ impl DeviceKey {
         match self.row {
             DeviceRow::L5 => {
                 let pk = BudlPublicKey::<ParamsL5Device>::from_parts(
+                    self.param,
                     self.root,
                     window,
                     ParamsL5Device::NAME,
@@ -197,6 +205,7 @@ impl DeviceKey {
             }
             DeviceRow::TestFast => {
                 let pk = BudlPublicKey::<ParamsTestFast>::from_parts(
+                    self.param,
                     self.root,
                     window,
                     ParamsTestFast::NAME,
@@ -614,7 +623,7 @@ impl PolicySigner {
                     Some(entry) => BudlSigner::resume(device_seed, window, [entry]),
                 }
                 .map_err(err)?;
-                let root = s.public().root;
+                let root = (s.public().param, s.public().root);
                 (DeviceSigner::L5(Box::new(s)), root)
             }
             DeviceRow::TestFast => {
@@ -626,7 +635,7 @@ impl PolicySigner {
                     Some(entry) => BudlSigner::resume(device_seed, window, [entry]),
                 }
                 .map_err(err)?;
-                let root = s.public().root;
+                let root = (s.public().param, s.public().root);
                 (DeviceSigner::TestFast(Box::new(s)), root)
             }
         };
@@ -640,7 +649,11 @@ impl PolicySigner {
             keys: PolicyKeys {
                 ed25519,
                 ml_dsa_87,
-                device: DeviceKey { row, root },
+                device: DeviceKey {
+                    row,
+                    param: root.0,
+                    root: root.1,
+                },
                 root_digest,
             },
         })

@@ -212,6 +212,7 @@ mod integration_tests {
                 bond: 10_000,
                 key: crate::consensus::ldf::sig::LaneKey::Lms {
                     public_key: vec![0; 56],
+                    era_start: 0,
                 },
                 hcle_commitment: [0; 32],
                 last_leaf: None,

@@ -269,11 +269,10 @@ impl LaneEvidence {
                 if key.lane() != Lane::B {
                     return Err(LaneTxError::Evidence("not a work-lane key"));
                 }
-                let leaf =
-                    |m: &SignedLaneMessage| match key.verify(m.height, &m.message, &m.signature) {
-                        Ok(Some(leaf)) => Ok(leaf),
-                        _ => Err(LaneTxError::Evidence("leaf signature")),
-                    };
+                let leaf = |m: &SignedLaneMessage| {
+                    key.verify_any_slot(&m.message, &m.signature)
+                        .map_err(|_| LaneTxError::Evidence("leaf signature"))
+                };
                 if leaf(&r.first)? != leaf(&r.second)? {
                     return Err(LaneTxError::Evidence("two different leaves"));
                 }
@@ -568,7 +567,7 @@ fn check_work_key(
     key: &LaneKey,
 ) -> Result<(), LaneTxError> {
     use LaneTxError::WorkKey as K;
-    let LaneKey::Lms { public_key } = key else {
+    let LaneKey::Lms { public_key, .. } = key else {
         return Err(LaneTxError::Lane(LaneError::WrongLane));
     };
     if budlum_budl::lms::LmsPublicKey::from_bytes(public_key).is_err() {
@@ -669,16 +668,14 @@ fn check_handover(
         .map_err(|_| H("the validator holds no lane A key"))?;
     let (
         LaneKey::Budl {
-            row,
-            root,
-            window,
-            era_start: _,
+            row, root, window, ..
         },
         LaneKey::Budl {
             row: next_row,
             root: next_root,
             window: next_window,
             era_start: next_start,
+            ..
         },
     ) = (&current, next)
     else {
@@ -1076,7 +1073,14 @@ mod tests {
         // Bytes that are no LMS key can never sign.
         for public_key in [Vec::new(), vec![0; 56], vec![7; 4_096]] {
             assert_eq!(
-                join(&mut state, CHAIN, LaneKey::Lms { public_key }),
+                join(
+                    &mut state,
+                    CHAIN,
+                    LaneKey::Lms {
+                        public_key,
+                        era_start: 0
+                    }
+                ),
                 Err(LaneTxError::WorkKey("the key is not an LMS public key"))
             );
         }

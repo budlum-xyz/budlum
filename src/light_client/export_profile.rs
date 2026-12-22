@@ -198,7 +198,7 @@ pub fn g1_neg_eip2537(compressed: &[u8]) -> Option<Vec<u8>> {
 #[must_use]
 pub fn lms_public_key(member: &LaneMemberWire) -> Option<Vec<u8>> {
     match crate::consensus::ldf::sig::LaneKey::from_bytes(&member.key).ok()? {
-        crate::consensus::ldf::sig::LaneKey::Lms { public_key } => Some(public_key),
+        crate::consensus::ldf::sig::LaneKey::Lms { public_key, .. } => Some(public_key),
         crate::consensus::ldf::sig::LaneKey::Budl { .. } => None,
     }
 }

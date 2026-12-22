@@ -103,7 +103,10 @@ pub mod wots;
 
 pub use epoch::{epoch_of, EpochWindow, LeafMap};
 pub use hash::{BudlHash, Sha3_256Hash};
-pub use params::{BudlParams, ParamsL3, ParamsL5, ParamsL5Device};
+pub use params::{
+    BudlParams, ParamsL3, ParamsL3DeviceW8, ParamsL5, ParamsL5Device, ParamsL5DeviceW8, ParamsL5W8,
+    ParamsTestFastL3W8, ParamsTestFastW8,
+};
 pub use seed_chain::SeedChain;
 pub use shake256::Shake256Hash;
 

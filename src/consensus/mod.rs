@@ -444,9 +444,17 @@ pub trait ConsensusEngine: Send + Sync {
     /// Lane A (the stake lane) signs with BUDL over SHAKE-256 inside the
     /// precommit; lane B (the work lane committee) signs with LMS over
     /// SHA-256 in its own attestation. Both halves make the LDF certificate.
+    ///
+    /// `role` picks the leaf of the slot: [`LaneRole::Block`] for a seal or
+    /// a lock, [`LaneRole::Finality`] for an attestation, a deep-lock bridge
+    /// or a liveness beacon (`leaf = 2 * (slot - era_start) + role`).
+    ///
+    /// [`LaneRole::Block`]: crate::consensus::ldf::sig::LaneRole::Block
+    /// [`LaneRole::Finality`]: crate::consensus::ldf::sig::LaneRole::Finality
     fn lane_sign(
         &self,
         _lane: crate::consensus::ldf::sig::Lane,
+        _role: crate::consensus::ldf::sig::LaneRole,
         _chain_id: u64,
         _height: u64,
         _msg: &[u8],

@@ -387,7 +387,7 @@ fn ldf_health_gauges_follow_the_chain_and_the_lane_b_key() {
 
     const MEMBER: [u8; 32] = [0x4d; 32];
     // Seven leaves already spent of the 32 an H5 key holds.
-    let signer = LaneSigner::lms_resume(LmsHeight::H5, [0x11; 32], [0x22; 16], 7);
+    let signer = LaneSigner::lms_in_era(LmsHeight::H5, [0x11; 32], [0x22; 16], 0, Some(6));
     let hcle = WorkHcleChain::new(MEMBER, [0x52; 32], 16);
     let engine =
         PoSEngine::new(PoSConfig::default(), None).with_lane_b_signer(MEMBER, signer, hcle);
