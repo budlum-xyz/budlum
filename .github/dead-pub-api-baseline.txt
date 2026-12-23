@@ -50,9 +50,6 @@ src/ai_inference/social.rs:tag_ai_nft
 src/bns/types.rs:with_address
 src/budlumxyz/mod.rs:list_apps
 src/budlumxyz/mod.rs:update_app
-src/chain/blockchain.rs:emit_mempool_cleanup
-src/chain/blockchain.rs:emit_mempool_eviction
-src/chain/blockchain.rs:emit_reorg
 src/chain/blockchain.rs:mine_pending_transactions
 src/chain/blockchain.rs:print_info
 src/chain/blockchain.rs:sovereign_template_root

@@ -2078,41 +2078,6 @@ mod integration_tests {
     }
 
     #[test]
-    fn test_blockchain_emit_reorg_increments() {
-        use crate::chain::blockchain::Blockchain;
-        use crate::consensus::pow::PoWEngine;
-        use crate::core::metrics::Metrics;
-        use std::sync::Arc;
-
-        let consensus = Arc::new(PoWEngine::new(0));
-        let metrics = Arc::new(Metrics::new().expect("metric names are literals"));
-        let bc = Blockchain::new(consensus, None, 45262, None).with_metrics(metrics.clone());
-
-        assert_eq!(metrics.reorgs_total.get(), 0);
-        bc.emit_reorg();
-        assert_eq!(metrics.reorgs_total.get(), 1);
-    }
-
-    #[test]
-    fn test_blockchain_emit_mempool_events() {
-        use crate::chain::blockchain::Blockchain;
-        use crate::consensus::pow::PoWEngine;
-        use crate::core::metrics::Metrics;
-        use std::sync::Arc;
-
-        let consensus = Arc::new(PoWEngine::new(0));
-        let metrics = Arc::new(Metrics::new().expect("metric names are literals"));
-        let bc = Blockchain::new(consensus, None, 45262, None).with_metrics(metrics.clone());
-
-        bc.emit_mempool_eviction();
-        bc.emit_mempool_eviction();
-        assert_eq!(metrics.mempool_evictions.get(), 2);
-
-        bc.emit_mempool_cleanup();
-        assert_eq!(metrics.mempool_expired_cleanups.get(), 1);
-    }
-
-    #[test]
     fn test_metrics_default_encodes_help_text() {
         use crate::core::metrics::Metrics;
 

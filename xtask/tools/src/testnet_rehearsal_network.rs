@@ -990,7 +990,8 @@ fn lane_loss(
     watch: impl Fn(&Standing) -> Result<String, String>,
 ) -> Result<String, String> {
     // What an earlier drill rang has to be over, or this one proves nothing.
-    alarms::silent(&[], 900)?;
+    // The alarm of a split that healed looks back 15 minutes.
+    alarms::silent(&[], 1_200)?;
     let (root, stack) = local(backend)?;
     stack.relane(root, loss.seats, loss.left)?;
     let sent = probe(backend, wallets);
