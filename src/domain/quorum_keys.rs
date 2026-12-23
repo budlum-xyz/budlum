@@ -524,8 +524,9 @@ pub struct GeneratedBftSet {
 /// `from_height` on: 0 for a new domain, a later height for the next set of
 /// a running one.
 ///
-/// Deriving a production lane key hashes its whole tree; the keys are derived
-/// in parallel.
+/// Deriving a production lane key hashes its whole tree: the keys are derived
+/// one after another, each on every core, so an operator who makes one key
+/// does not wait for one core.
 ///
 /// # Errors
 ///
@@ -541,28 +542,15 @@ pub fn generate_bft(
         keys.bls_seeds.push(random_hex::<64>());
         keys.lane_seeds.push(random_hex::<32>());
     }
-    let seeds = &keys;
-    let derived: Vec<Result<LaneSigner, String>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..count)
-            .map(|index| {
-                scope.spawn(move || {
-                    let seed = seeds
-                        .lane_seed(index)?
-                        .ok_or_else(|| format!("no lane seed for member {index}"))?;
-                    LaneSigner::lane_a_from_chain(row, *seed, DOMAIN_LANE_WINDOW, from_height, None)
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| {
-                handle
-                    .join()
-                    .unwrap_or_else(|_| Err("a lane key derivation stopped".into()))
-            })
-            .collect()
-    });
-    let signers = derived.into_iter().collect::<Result<Vec<_>, String>>()?;
+    let rows = LeafRowCache::default();
+    let signers = (0..count)
+        .map(|index| {
+            let seed = keys
+                .lane_seed(index)?
+                .ok_or_else(|| format!("no lane seed for member {index}"))?;
+            rows.lane_a(row, &seed, DOMAIN_LANE_WINDOW, from_height, None)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
     let mut bft_validators = Vec::with_capacity(count);
     for (index, signer) in signers.iter().enumerate() {
         let bls = keys.bls_keypair(index)?;

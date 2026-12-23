@@ -764,6 +764,25 @@ pub struct RpcServer {
     aptos_upstream: Option<String>,
 }
 
+/// Bind `addr` for `what`. A public node opens three listeners, two of them
+/// at addresses nobody configured, so a failure names the one it is about and
+/// the variable that moves it.
+async fn bind_listener(
+    what: &str,
+    addr: &str,
+    moved_by: Option<&str>,
+) -> std::io::Result<tokio::net::TcpListener> {
+    tokio::net::TcpListener::bind(addr).await.map_err(|e| {
+        let hint = moved_by.map_or_else(String::new, |variable| {
+            format!("; {variable} names another address, or `none`")
+        });
+        std::io::Error::new(
+            e.kind(),
+            format!("the {what} listener cannot bind {addr}: {e}{hint}"),
+        )
+    })
+}
+
 /// One dedicated, loopback-only Aptos HTTP listener. It reuses the RPC
 /// admission layer and TLS acceptor, but it has no JSON-RPC dispatcher.
 struct AptosListener {
@@ -777,7 +796,8 @@ struct AptosListener {
 
 impl AptosListener {
     async fn start(self) -> Result<SocketAddr, Box<dyn std::error::Error + Send + Sync>> {
-        let listener = tokio::net::TcpListener::bind(self.addr.clone()).await?;
+        let listener =
+            bind_listener("Aptos REST", &self.addr, Some("BUDLUM_APTOS_LISTENER")).await?;
         let local_addr = listener.local_addr()?;
         let connection_limit = self
             .security
@@ -887,7 +907,8 @@ impl SolanaListener {
             ))
             .set_config(config)
             .to_service_builder();
-        let listener = tokio::net::TcpListener::bind(self.addr).await?;
+        let listener =
+            bind_listener("Solana RPC", &self.addr, Some("BUDLUM_SOLANA_LISTENER")).await?;
         let local_addr = listener.local_addr()?;
         let connections =
             ListenerConnectionLimiter::new(connection_limit, MAX_CONNECTIONS_PER_SOURCE);
@@ -1306,7 +1327,7 @@ impl RpcServer {
         let connection_permits =
             ListenerConnectionLimiter::new(connection_cap, MAX_CONNECTIONS_PER_SOURCE);
         let svc_builder = builder.to_service_builder();
-        let listener = tokio::net::TcpListener::bind(addr.clone()).await?;
+        let listener = bind_listener("JSON-RPC", &addr, None).await?;
         let (stop_handle, server_handle) = stop_channel();
         info!(
             "RPC Server ({mode_label}) started on {addr} ({})",
