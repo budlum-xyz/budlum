@@ -799,6 +799,7 @@ use crate::chain::state_recovery::tick::{
     Checkpoint, CheckpointView, StateRecoveryTick, TickOutcome,
 };
 use crate::network::gossip_dedup::{DedupResult, GossipDedup};
+use crate::network::local_txs::LocalTxs;
 use crate::network::peer_manager::PeerManager;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
@@ -810,7 +811,8 @@ pub enum NodeCommand {
     /// `Node::request_headers_from_peer`). Used by the operator `sync`
     /// command; a `GetHeaders` must not travel over gossip.
     RequestSync,
-    BroadcastTx(crate::core::transaction::Transaction),
+    /// Offer the transactions kept in [`LocalTxs`] that are due.
+    OfferLocalTxs,
     /// The chain runs the aggregation layer and this node its aggregator:
     /// join `agg/object` and `agg/frame`, and send a signed quantum-safe
     /// transaction as an object from here on.
@@ -881,6 +883,7 @@ pub struct NodeClient {
     pub peer_count: Arc<AtomicUsize>,
     sync_state: Arc<AtomicUsize>,
     party: Option<Arc<crate::network::party::PartyService>>,
+    local_txs: Arc<Mutex<LocalTxs>>,
 }
 impl NodeClient {
     /// The node's party service, when this node is a validator that keeps
@@ -895,15 +898,19 @@ impl NodeClient {
     pub async fn broadcast(&self, topic: String, msg: NetworkMessage) {
         let _ = self.sender.send(NodeCommand::Broadcast(topic, msg)).await;
     }
-    pub async fn broadcast_tx(&self, tx: crate::core::transaction::Transaction) {
-        let _ = self.sender.send(NodeCommand::BroadcastTx(tx)).await;
-    }
     /// Join the two aggregation topics; see [`NodeCommand::EnableAggregation`].
     pub async fn enable_aggregation(&self) {
         let _ = self.sender.send(NodeCommand::EnableAggregation).await;
     }
+    /// Offer a transaction this node's pool admitted to the network, now and
+    /// again until the pool lets it go.
     pub fn broadcast_tx_sync(&self, tx: crate::core::transaction::Transaction) {
-        let _ = self.sender.try_send(NodeCommand::BroadcastTx(tx));
+        self.local_txs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .note(tx, std::time::Instant::now());
+        // A full queue loses only the haste: the reconcile beat offers it.
+        let _ = self.sender.try_send(NodeCommand::OfferLocalTxs);
     }
     pub async fn list_peers(&self) {
         let _ = self.sender.send(NodeCommand::ListPeers).await;
@@ -1136,6 +1143,13 @@ pub const DHT_BOOTSTRAP_INTERVAL: Duration = Duration::from_mins(5);
 /// Reconcile beats (four seconds each) in a row without a new block or
 /// without finality after which the lost bootstrap peers are dialled again.
 const LOST_PEER_REDIAL_TICKS: u8 = 8;
+
+/// How long a handshaked peer may stay without naming a gossip topic. Its
+/// list is the first thing on a connection, so it is there within a round
+/// trip or not at all.
+const GOSSIP_HELLO_PATIENCE: Duration = Duration::from_secs(8);
+/// The least time between two reconnects to one such peer.
+const GOSSIP_HELLO_RETRY: Duration = Duration::from_mins(1);
 
 /// Writes the identity key file. On unix the file is created with mode 0600,
 /// so it is never readable by other users, not even briefly, and the write is
@@ -1418,6 +1432,11 @@ pub struct Node {
     /// sweep passes this deadline, so this is what lets the node tell a
     /// squatter from a peer that is still handshaking.
     peer_connected_at: HashMap<PeerId, std::time::Instant>,
+    /// Peers dropped because they named no gossip topic, and when. Entries
+    /// leave after [`GOSSIP_HELLO_RETRY`].
+    gossip_hello_lost: HashMap<PeerId, std::time::Instant>,
+    /// The transactions this node took itself, until its pool lets them go.
+    local_txs: Arc<Mutex<LocalTxs>>,
     pub sync_state: Arc<AtomicUsize>,
     /// Timestamp when `sync_state` was set to 1.
     pub sync_started_at: Arc<AtomicU64>,
@@ -2066,6 +2085,8 @@ impl Node {
     }
 
     async fn handle_sync_reconcile_tick(&mut self) {
+        self.reconnect_peers_without_topics();
+        self.offer_local_txs().await;
         self.expire_stuck_sync_round();
         let tip = self.chain.get_height().await;
         let finalized = self.chain.get_finalized_height().await;
@@ -2143,6 +2164,100 @@ impl Node {
                     .saturating_mul(interval);
                 self.request_finality_cert(peer, next_cp);
             }
+        }
+    }
+
+    fn local_txs_lock(&self) -> std::sync::MutexGuard<'_, LocalTxs> {
+        self.local_txs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Publish the transactions this node took itself that are due and still
+    /// in its pool. One no peer took stays due for the next beat.
+    async fn offer_local_txs(&mut self) {
+        /// The most transactions one beat offers.
+        const PER_BEAT: usize = 256;
+        let topic = gossipsub::IdentTopic::new("transactions");
+        let due = self
+            .local_txs_lock()
+            .due(std::time::Instant::now(), PER_BEAT);
+        for offer in due {
+            if !self.chain.mempool_contains(offer.hash.clone()).await {
+                self.local_txs_lock().forget(&offer.hash);
+                continue;
+            }
+            let published = self
+                .swarm
+                .behaviour_mut()
+                .gossipsub
+                .publish(topic.clone(), offer.message);
+            match published {
+                Ok(_) | Err(gossipsub::PublishError::Duplicate) => self
+                    .local_txs_lock()
+                    .sent(&offer.hash, std::time::Instant::now()),
+                Err(e) => {
+                    warn!(
+                        "Transaction {} waits for a peer: {e}",
+                        log_prefix(&offer.hash, 8)
+                    );
+                    // What stops one stops the rest of the beat.
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Reconnect to the peers whose gossip topics this node never learned.
+    ///
+    /// Gossipsub tells a peer its topics once, on the first of the
+    /// connections between the two. While a peer still holds an older
+    /// connection of this node (this node restarted, or both dialed at once),
+    /// the new one gets no list, and none follows when the old one ends.
+    /// This node then reads what the peer forwards and sends it nothing: with
+    /// every peer in that state its transactions, votes and blocks stay here.
+    /// A connection that is the only one starts with the list.
+    fn reconnect_peers_without_topics(&mut self) {
+        use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
+
+        let now = std::time::Instant::now();
+        self.gossip_hello_lost
+            .retain(|_, dropped| now.duration_since(*dropped) < GOSSIP_HELLO_RETRY);
+        for peer in self.gossip_hello_lost.keys().copied().collect::<Vec<_>>() {
+            if self.swarm.is_connected(&peer) || self.peer_manager_lock().is_banned(&peer) {
+                continue;
+            }
+            // Kademlia knows the addresses this node reached it at.
+            let dial = DialOpts::peer_id(peer)
+                .condition(PeerCondition::DisconnectedAndNotDialing)
+                .allocate_new_port()
+                .build();
+            if let Err(e) = self.swarm.dial(dial) {
+                tracing::debug!("Redial of {peer} for its gossip topics failed: {e}");
+            }
+        }
+        let silent: Vec<PeerId> = self
+            .swarm
+            .behaviour()
+            .gossipsub
+            .all_peers()
+            .filter(|(_, topics)| topics.is_empty())
+            .map(|(peer, _)| *peer)
+            .collect();
+        for peer in silent {
+            let waited = self
+                .peer_connected_at
+                .get(&peer)
+                .is_some_and(|since| now.duration_since(*since) >= GOSSIP_HELLO_PATIENCE);
+            if !waited
+                || self.gossip_hello_lost.contains_key(&peer)
+                || !self.peer_manager_lock().is_handshaked(&peer)
+            {
+                continue;
+            }
+            info!("Peer {peer} named no gossip topic; reconnecting to it");
+            self.gossip_hello_lost.insert(peer, now);
+            let _ = self.swarm.disconnect_peer_id(peer);
         }
     }
 
@@ -2766,18 +2881,10 @@ impl Node {
         for tx in txs {
             if self.chain.add_transaction(tx.clone()).await.is_ok() {
                 accepted += 1;
-                let msg = NetworkMessage::Transaction(tx);
-                let topic = gossipsub::IdentTopic::new("transactions");
-                if let Err(e) = self
-                    .swarm
-                    .behaviour_mut()
-                    .gossipsub
-                    .publish(topic, msg.to_bytes())
-                {
-                    warn!("Failed to gossip a re-offered transaction: {e}");
-                }
+                self.local_txs_lock().note(tx, std::time::Instant::now());
             }
         }
+        self.offer_local_txs().await;
         info!(
             accepted,
             "State recovery: re-offered the stashed transactions after re-growth"
@@ -3640,6 +3747,8 @@ impl Node {
             dns_transport_available,
             peer_count,
             peer_connected_at: HashMap::new(),
+            gossip_hello_lost: HashMap::new(),
+            local_txs: Arc::default(),
             sync_state,
             sync_started_at,
             sync_round_started_at,
@@ -4078,6 +4187,7 @@ impl Node {
             peer_count: self.peer_count.clone(),
             sync_state: self.sync_state.clone(),
             party: self.party.clone(),
+            local_txs: self.local_txs.clone(),
         }
     }
     /// Listens for TCP and QUIC P2P connections on `0.0.0.0:<port>`.
@@ -5162,13 +5272,7 @@ impl Node {
                                     info!(" - {peer}");
                                 }
                             }
-                            NodeCommand::BroadcastTx(tx) => {
-                                let topic = gossipsub::IdentTopic::new("transactions");
-                                let msg = NetworkMessage::Transaction(tx);
-                                if let Err(e) = self.swarm.behaviour_mut().gossipsub.publish(topic, msg.to_bytes()) {
-                                    warn!("Failed to gossip transaction: {e}");
-                                }
-                            }
+                            NodeCommand::OfferLocalTxs => self.offer_local_txs().await,
                             NodeCommand::EnableAggregation => {
                                 self.aggregation = true;
                                 for topic in AGGREGATION_TOPICS {
@@ -10871,6 +10975,106 @@ mod identity_file_tests {
             routed_peers.contains(&stranger_peer),
             "ordinary public peer must remain in sentry's Kademlia routing table"
         );
+    }
+
+    /// A node that restarts while a peer still holds its old connection gets
+    /// no gossip topics from that peer. It has to notice: until it does, the
+    /// peer's blocks arrive and its own go nowhere.
+    #[tokio::test]
+    async fn a_restarted_node_reaches_a_peer_that_still_holds_its_old_connection() {
+        use crate::chain::blockchain::Blockchain;
+        use crate::chain::chain_actor::ChainActor;
+        use crate::consensus::pow::PoWEngine;
+
+        let sender = crate::crypto::primitives::KeyPair::generate().expect("ed25519 key");
+        let from = crate::core::address::Address::from(sender.public_key_bytes());
+        let make_node = |key: identity::Keypair, bootstrap: Vec<String>| {
+            let consensus = std::sync::Arc::new(PoWEngine::new(1));
+            let mut blockchain = Blockchain::new(consensus, None, 45262, None);
+            blockchain.state.add_balance(&from, 1_000);
+            let (actor, chain) = ChainActor::new(blockchain);
+            tokio::spawn(async move {
+                actor.run().await;
+            });
+            let mut node = Node::with_key(chain.clone(), key, false, false).expect("build node");
+            node.swarm
+                .listen_on("/ip4/127.0.0.1/tcp/0".parse().expect("loopback tcp 0"))
+                .expect("listen");
+            node.bootstrap_peers = bootstrap;
+            (node, chain)
+        };
+        async fn start(node: Node) -> (NodeClient, Arc<Mutex<PeerManager>>, PeerId) {
+            let (client, peers, id) = (node.get_client(), node.peer_manager.clone(), node.peer_id);
+            let mut node = node;
+            tokio::spawn(async move { node.run().await });
+            for topic in ["blocks", "transactions"] {
+                client.subscribe(topic.to_string()).await;
+            }
+            (client, peers, id)
+        }
+        async fn until(what: &str, secs: u64, mut done: impl AsyncFnMut() -> bool) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+            while !done().await {
+                assert!(tokio::time::Instant::now() < deadline, "timed out: {what}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+        let knows = |peers: &Arc<Mutex<PeerManager>>, id: &PeerId| {
+            peers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_handshaked(id)
+        };
+
+        let (mut peer, peer_chain) = make_node(identity::Keypair::generate_ed25519(), Vec::new());
+        let peer_addr = loop {
+            if let SwarmEvent::NewListenAddr { address, .. } = peer.swarm.select_next_some().await {
+                break format!("{address}/p2p/{}", peer.peer_id);
+            }
+        };
+        let (_, peer_sees, peer_id) = start(peer).await;
+
+        let key = identity::Keypair::generate_ed25519();
+        let (mut before, _) = make_node(key.clone(), vec![peer_addr.clone()]);
+        let id = before.peer_id;
+        before.bootstrap(&peer_addr).expect("dial the peer");
+        let before_task = tokio::spawn(async move { before.run().await });
+        until("the first run connects", 10, async || {
+            knows(&peer_sees, &id)
+        })
+        .await;
+
+        let (mut after, after_chain) = make_node(key, vec![peer_addr.clone()]);
+        after.bootstrap(&peer_addr).expect("dial the peer again");
+        let (after, after_sees, _) = start(after).await;
+        until("the second run connects", 10, async || {
+            knows(&after_sees, &peer_id)
+        })
+        .await;
+        before_task.abort();
+
+        // Blocks also travel by request; a transaction travels by gossip alone.
+        let mut tx = crate::core::transaction::Transaction::new_with_chain_id(
+            from,
+            crate::core::address::Address::from([9; 32]),
+            1,
+            1,
+            0,
+            vec![],
+            45262,
+            crate::core::transaction::TransactionType::Transfer,
+        );
+        tx.sign(&sender);
+        let hash = tx.hash.clone();
+        after_chain
+            .add_transaction(tx.clone())
+            .await
+            .expect("the restarted node takes the transfer");
+        after.broadcast_tx_sync(tx);
+        until("the peer hears of the transfer", 40, async || {
+            peer_chain.mempool_contains(hash.clone()).await
+        })
+        .await;
     }
 
     #[tokio::test]
