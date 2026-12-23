@@ -1,6 +1,6 @@
 use super::{
     affordable_leader_round, now_millis, ConsensusEngine, ConsensusError, RoundPriceBook,
-    MAX_LEADER_ROUNDS, MIN_BLOCK_INTERVAL_MS, ROUND_TIMEOUT_MS,
+    MAX_LEADER_ROUNDS, MIN_BLOCK_INTERVAL_MS, NOT_ELECTED, ROUND_TIMEOUT_MS,
 };
 use crate::core::account::AccountState;
 use crate::core::address::Address;
@@ -117,9 +117,6 @@ type LaneBStore = (
 
 /// The answer a derivation gives while its thread still runs.
 const STILL_DERIVING: &str = "the lane signer is still being derived off the event loop";
-
-/// The refusal of a block preview by a validator that does not lead the slot.
-pub(crate) const NOT_ELECTED: &str = "Not elected to lead this slot";
 
 /// What a lane A signer is derived for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1089,10 +1086,9 @@ impl PoSEngine {
                     && validator.stake >= self.config.min_stake
                 {
                     if block.hcle_reveal == [0u8; 32] {
-                        // Leader rounds. A stalled slot widens the
-                        // threshold and re-rolls the seed as wall time
-                        // advances, instead of retrying the same losing draw
-                        // forever. The round a producer may claim is priced by
+                        // Leader rounds. A stalled slot re-rolls the seed as
+                        // wall time advances, instead of retrying the same
+                        // losing draw forever. The round a producer may claim is priced by
                         // wall time since the parent landed - one round per
                         // `ROUND_TIMEOUT_MS` - and validation re-prices the
                         // claim against the block timestamp floor

@@ -111,8 +111,11 @@ groups:
 
       - alert: BudlumMissedSlotsHigh
         # Leader rounds that passed without a block, summed over the last 100
-        # blocks: above 50, half a round is lost per block on average.
-        expr: budlum_skipped_leader_rounds_recent > 50
+        # blocks. A draw that elects nobody costs one, and with every
+        # validator present that is 52 to 58 of them (`LEADER_BASE_PROB`):
+        # above 90 about a third of the stake does not answer, or locks come
+        # late.
+        expr: budlum_skipped_leader_rounds_recent > 90
         for: 10m
         labels:
           severity: warning

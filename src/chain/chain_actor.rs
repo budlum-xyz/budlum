@@ -3407,7 +3407,8 @@ impl ChainActor {
                     let _ = res_tx.send(self.blockchain.add_transaction_bundle(txs));
                 }
                 ChainCommand::ProduceBlock(producer, tx) => {
-                    let result = self.blockchain.produce_block(producer);
+                    let now = crate::consensus::now_millis();
+                    let result = self.blockchain.produce_block_at(producer, now);
                     if result.is_some() {
                         self.blockchain.start_pending_finality_round();
                     }

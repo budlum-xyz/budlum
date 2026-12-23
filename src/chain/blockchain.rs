@@ -1805,10 +1805,21 @@ impl Blockchain {
         ])
     }
 
-    /// The timestamp a block at `index` is stamped with when produced.
+    /// When the slot of the block at `index` opens on the chain's schedule.
     fn planned_block_timestamp(&self, index: u64) -> u128 {
         let slot_ms = crate::core::chain_config::slot_ms_for_chain_id(self.chain_id);
         self.genesis_time + (u128::from(index) * u128::from(slot_ms))
+    }
+
+    /// The stamp of a block made on the tip at `now_ms`: that time, unless the
+    /// block would come too close to its parent.
+    fn block_timestamp_at(&self, now_ms: u128) -> u128 {
+        self.chain.last().map_or(now_ms, |tip| {
+            now_ms.max(
+                tip.timestamp
+                    .saturating_add(crate::consensus::MIN_BLOCK_INTERVAL_MS),
+            )
+        })
     }
 
     /// The chain tip.
@@ -7986,7 +7997,7 @@ impl Blockchain {
         let Some(tip) = self.chain.last() else {
             return DryRun::Skipped;
         };
-        let timestamp = self.planned_block_timestamp(self.chain.len() as u64);
+        let timestamp = self.block_timestamp_at(crate::consensus::now_millis());
         let mut state = self.next_block_state(timestamp, &tip.hash);
         for pending in self.mempool.sender_transactions(&tx.from) {
             if pending.nonce < tx.nonce
@@ -8779,15 +8790,37 @@ impl Blockchain {
         }
     }
 
+    /// The next block with the stamp of its slot, whatever the time is: for a
+    /// chain that is built in a loop and not lived. A node calls
+    /// [`Self::produce_block_at`].
     pub fn produce_block(&mut self, producer_address: Address) -> Option<Block> {
-        self.build_block(producer_address, None)
+        let timestamp = self.planned_block_timestamp(self.chain.len() as u64);
+        self.build_block(producer_address, timestamp, None)
+    }
+
+    /// The next block, made at `now_ms`: `None` before its slot opens, and
+    /// when another validator leads.
+    ///
+    /// The block carries the time it was made at and not the time of its slot.
+    /// A slot can pass without a leader, so a chain falls behind its schedule
+    /// and stays there. A stamp that lags with it makes every leader round of
+    /// the next block affordable at once
+    /// ([`crate::consensus::affordable_leader_round`]), makes lane A look
+    /// silent to the fallback rule ([`crate::consensus::ldf::fallback`]), and
+    /// puts the present of an outside chain into this chain's future.
+    pub fn produce_block_at(&mut self, producer_address: Address, now_ms: u128) -> Option<Block> {
+        if now_ms < self.planned_block_timestamp(self.chain.len() as u64) {
+            return None;
+        }
+        let timestamp = self.block_timestamp_at(now_ms);
+        self.build_block(producer_address, timestamp, None)
     }
 
     /// Propose in lane A's place, when this node holds a lane B key whose turn
     /// it is ([`crate::consensus::ldf::fallback`]).
     pub fn produce_fallback_block(&mut self) -> Option<Block> {
         let duty = self.fallback_duty()?;
-        let block = self.build_block(Address(duty.leader), Some(duty))?;
+        let block = self.build_block(Address(duty.leader), duty.timestamp, Some(duty))?;
         info!(
             height = block.index,
             "proposed a fallback block: lane A is silent"
@@ -8843,11 +8876,31 @@ impl Blockchain {
         })
     }
 
-    /// Build, sign and commit the next block: lane A's own, or the fallback
-    /// block of `duty`.
+    /// Whether the engine lets this node propose `block` on the tip; the
+    /// engine writes the round, the epoch and its evidence into it.
+    fn previews(&self, block: &mut Block) -> bool {
+        let Err(error) = self
+            .consensus
+            .preview_block_with_chain(block, &self.state, &self.chain)
+        else {
+            return true;
+        };
+        // Not to lead a round is the normal case, once a second on every
+        // validator; the rest is worth a warning.
+        if error.0 == crate::consensus::NOT_ELECTED {
+            tracing::debug!("no block from this node: {error}");
+        } else {
+            warn!("Local block preview failed: {error}");
+        }
+        false
+    }
+
+    /// Build, sign and commit the next block with the stamp `block_timestamp`:
+    /// lane A's own, or the fallback block of `duty`.
     fn build_block(
         &mut self,
         producer_address: Address,
+        block_timestamp: u128,
         duty: Option<FallbackDuty>,
     ) -> Option<Block> {
         let _consensus_timer = self
@@ -8876,9 +8929,33 @@ impl Blockchain {
             .chain
             .last()
             .map_or_else(|| "0".repeat(64), |block| block.hash.clone());
-        let block_timestamp = duty
-            .as_ref()
-            .map_or_else(|| self.planned_block_timestamp(index), |d| d.timestamp);
+        // The lock over the parent, if a ranked leader delivered one. Without
+        // it the block can only be provisional, and a provisional block has
+        // to claim a leader round of at least `provisional_min_round`: the
+        // election starts there, so the block waits out the rounds the lock
+        // leaders get and then goes on without them.
+        let parent_lock = self.take_parent_lock(index);
+        let first_round =
+            if parent_lock.is_none() && index > 1 && self.state.settlement.ldf.locks_active() {
+                u64::from(
+                    crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id)
+                        .provisional_min_round,
+                )
+            } else {
+                0
+            };
+        // The election looks at no transaction, so it comes before the work
+        // of choosing them.
+        if duty.is_none() {
+            let mut empty =
+                Block::new_with_chain_id(index, previous_hash.clone(), Vec::new(), self.chain_id);
+            empty.producer = Some(producer_address);
+            empty.timestamp = block_timestamp;
+            empty.nonce = first_round;
+            if !self.previews(&mut empty) {
+                return None;
+            }
+        }
         self.stage_block_frame();
         // The frame waits for this block only: taken here, used or dropped.
         // A frame one of whose transactions cannot pay for its claims is
@@ -9120,18 +9197,7 @@ impl Blockchain {
         block.timestamp = block_timestamp;
         block.validator_set_hash = self.get_validator_set_hash();
 
-        // The lock over the parent, if a ranked leader delivered one. Without
-        // it the block can only be provisional, and a provisional block has
-        // to claim a leader round of at least `provisional_min_round`: the
-        // election starts there, so the block waits out the rounds the lock
-        // leaders get and then goes on without them.
-        let parent_lock = self.take_parent_lock(block.index);
-        if parent_lock.is_none() && block.index > 1 && self.state.settlement.ldf.locks_active() {
-            block.nonce = u64::from(
-                crate::consensus::ldf::params::LdfParams::for_chain(block.chain_id)
-                    .provisional_min_round,
-            );
-        }
+        block.nonce = first_round;
 
         if duty.is_some() {
             use crate::consensus::ldf::lock::LaneFlags;
@@ -9151,17 +9217,7 @@ impl Blockchain {
             block.hcle_reveal = head.and_then(|head| self.consensus.lane_b_hcle_reveal(&head))?;
         }
 
-        if let Err(error) =
-            self.consensus
-                .preview_block_with_chain(&mut block, &self.state, &self.chain)
-        {
-            // Not to lead a round is the normal case, once a second on every
-            // validator; the rest is worth a warning.
-            if error.0 == crate::consensus::pos::NOT_ELECTED {
-                tracing::debug!("no block from this node: {error}");
-            } else {
-                warn!("Local block preview failed: {error}");
-            }
+        if !self.previews(&mut block) {
             return None;
         }
 

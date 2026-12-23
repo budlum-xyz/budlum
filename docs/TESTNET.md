@@ -40,7 +40,7 @@ and the indexer speak plain HTTP on loopback. The explorer API contract is
 
 | Parameter | Value |
 |---|---|
-| Slot | 3 s |
+| Slot | 3 s: no block comes before its slot, and a height nobody wins is drawn again after 3 s. A block carries the time it was made at |
 | Epoch | 50 slots (150 s) |
 | Checkpoint | every 5 blocks |
 | Finality | LDF certificate: two thirds of lane A weight and two thirds of lane B committee seats, each counted separately |
