@@ -67,10 +67,10 @@ yet carries `planned:` and status `none`.
 |---|---|---|---|---|---|
 | INV-01 | signatures | I-1 | none | `planned: ` | No transaction, block, vote, evidence, anchor, certificate or snapshot is accepted on a classical signature alone on mainnet. |
 | INV-02 | signatures | I-1 | none | `planned: ` | Every signed payload signs its scheme id, its suite and its domain tag. |
-| INV-03 | signatures | I-1 | none | `planned: ` | A scheme is never inferred from a length. |
+| INV-03 | signatures | I-0 | I-0 | `gate:scheme-is-never-inferred` | A scheme is never inferred from a length. |
 | INV-04 | hashes | I-1 | none | `planned: ` | Every hash output that binds security is at least 256 bits wide. |
 | INV-05 | signatures | I-1 | none | `planned: ` | Consensus ML-DSA verification gives the same decision on every platform. |
-| INV-06 | storage | I-1 | none | `planned: ` | A witness is deleted only after finality and the retention period. |
+| INV-06 | storage | I-0 | I-0 | `test:a_witness_above_finality_is_kept`, `test:a_finalized_witness_waits_for_the_retention_period` | A witness is deleted only after finality and the retention period. |
 | INV-07 | signatures | I-1 | none | `planned: ` | The recovery path is open only while the ML-DSA family is `Disabled`. |
 | INV-08 | transport | I-2 | none | `planned: ` | No TLS or Noise session on mainnet is established with X25519 alone. |
 | INV-09 | consensus | I-3 | none | `planned: ` | A verified canary proof changes the state in the same block on every node. |
