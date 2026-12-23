@@ -4311,6 +4311,38 @@ mod tests {
         );
     }
 
+    /// `Eq` and `Neq` trust the zero test only as far as its inverse witness
+    /// is forced. Here the prover leaves the witness at zero for two values
+    /// that differ, and gives the result that follows from it: the result
+    /// agrees with the witness, the program and the register table agree with
+    /// the result, and only `diff * (1 - z) == 0` refuses the row.
+    #[test]
+    fn rejects_unequal_values_with_the_inverse_witness_dropped() {
+        for (opcode, claimed) in [(Opcode::Eq, 1), (Opcode::Neq, 0)] {
+            let program = vec![
+                inst(Opcode::Load, 2, 0, 0, 7),
+                inst(Opcode::Load, 3, 0, 0, 9),
+                inst(opcode, 1, 2, 3, 0),
+                inst(Opcode::Halt, 0, 0, 0, 0),
+            ];
+            let mut vm = Vm::new(1024);
+            assert!(vm.run_receipt(&program).success, "the honest run");
+            let honest = verify_forged_trace(&program, &vm.trace, vm.gas_limit, vm.gas_used);
+            assert!(honest.is_ok(), "{opcode:?} honest: {honest:?}");
+            let mut trace = vm.trace.clone();
+            assert_eq!(trace[2].dst_val, 1 - claimed);
+            trace[2].dst_val = claimed;
+            let verdict =
+                verify_forged_matrix(&program, &trace, vm.gas_limit, vm.gas_used, |values| {
+                    values[2 * TRACE_WIDTH + COL_EQ_DIFF_INV] = Goldilocks::ZERO;
+                });
+            assert!(
+                verdict.is_err(),
+                "{opcode:?} of 7 and 9 was proven as {claimed}. verdict={verdict:?}"
+            );
+        }
+    }
+
     /// `Gt` reads the same 64-bit decomposition as `Lt` but takes the opposite
     /// side. A test on `Lt` alone leaves the reversed reading unwatched.
     #[test]
