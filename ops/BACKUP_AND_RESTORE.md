@@ -11,13 +11,16 @@ database directory.
 | `<storage.data_dir>` (sled) | `src/storage/db.rs` | yes | yes, the `.budbak` file is a full dump of it |
 | `./data/<network>/vote-history.json` | `src/network/node.rs::save_vote_history` | **yes, every network** | **no**: copy it, and see below |
 | `/home/budlum/data/validator<seat>/vote-history.json` | local two-seat testnet (`ops/testnet-local-validator.py`) | **yes, one file per seat** | **no**: back up and restore each seat separately |
+| `<validator key file>.next_leaf` | `src/consensus/ldf/leaf_mark.rs` | testnet validators | **no**, and never bring back an old copy: it holds the next leaf the key may sign. After a restore on the same machine it is still beside the key file, and it is newer than the database |
 | `./data/<network>/banned-peers.json` | `src/network/node.rs` | where `security.persist_banned_peers` is set | **no**: copy it |
 | faucet `--state-file` | `src/bin/budlum-faucet.rs` | when the faucet is enabled | **no**: copy it with the funding-key backup |
 | `relayer-pending.json` beside the relayer cursor | `src/relayer/worker.rs` | when the relayer is enabled | **no**: copy it before restarting external actions |
 | `<storage.snapshot_dir>` | the snapshot task | only when configured | no: a snapshot is derived, not state. **On a pruned node copy it**: the blocks it was derived from are gone, and the node does not start without it |
 | `<storage.backup_dir>` | `--backup-now` | yes | no: this is the destination |
 
-The vote history is the one that matters. A restored node without its vote
+The vote history and the leaf counter are the ones that matter. A database
+older than the last block a validator sealed would have it seal that height
+again; the counter beside the key file refuses. A restored node without its vote
 high-water marks will re-sign a height it already voted at. On a chain that has
 not moved that is harmless; across a reorg it is equivocation, and the penalty
 is `double_sign_slash_ratio_fixed`, 50% of the bond, for what was a crash and a

@@ -175,6 +175,38 @@ pub fn validator_profiles(state: &AccountState) -> Vec<serde_json::Value> {
 mod tests {
     use super::*;
 
+    /// Whoever delegates to a validator reads its slashes here, the ones for
+    /// two sealed blocks included, and one fault stands there once.
+    #[test]
+    fn a_double_sign_stands_in_the_profile_once() {
+        let validator = Address::from([0x63; 32]);
+        let mut state = AccountState::new();
+        state.add_validator(validator, 10_000);
+        let header = |at: u128| {
+            let mut block = crate::core::block::Block::new(7, "parent".into(), vec![]);
+            block.producer = Some(validator);
+            block.timestamp = at;
+            block.hash = block.calculate_hash();
+            crate::core::block::BlockHeader::from_block(&block)
+        };
+        let evidence =
+            crate::consensus::pos::SlashingEvidence::new(header(1), header(2), vec![], vec![]);
+        for _ in 0..2 {
+            state.apply_slashing(std::slice::from_ref(&evidence), 500_000);
+        }
+        let profile = validator_profile(&state, &validator).unwrap();
+        assert_eq!(profile["slashed"], true);
+        assert_eq!(profile["slashCount"], 1);
+        assert_eq!(
+            profile["slashes"][0],
+            serde_json::json!({
+                "condition": "DoubleSign",
+                "penalty": 5_000,
+                "remainingStake": 5_000,
+            })
+        );
+    }
+
     #[test]
     fn a_profile_states_bond_delegation_and_commission_facts() {
         let validator = Address::from([0x61; 32]);

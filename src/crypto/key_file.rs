@@ -91,6 +91,26 @@ pub fn write_atomic_owner_only(path: &Path, bytes: &[u8]) -> Result<(), std::io:
     result
 }
 
+/// [`write_atomic_owner_only`], and the directory is synced after it: without
+/// that a power cut could bring the old file back, and with it a leaf that has
+/// signed since.
+///
+/// # Errors
+///
+/// Any I/O error: a caller that writes down what it is about to sign must not
+/// sign then.
+pub fn write_durable_owner_only(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    write_atomic_owner_only(path, bytes)?;
+    #[cfg(unix)]
+    std::fs::File::open(
+        path.parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new(".")),
+    )?
+    .sync_all()?;
+    Ok(())
+}
+
 /// The mode a key file is allowed to have: owner read/write, nothing else.
 pub const KEY_FILE_MODE: u32 = 0o600;
 

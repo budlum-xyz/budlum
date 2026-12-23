@@ -78,7 +78,9 @@ what it dropped, so three things follow:
    files to their original seat paths before restarting either process; follow
    the sidecar steps in `ops/BACKUP_AND_RESTORE.md` for banned peers and faucet
    state as well. If a signing validator's marks cannot be recovered, stop and
-   investigate before bringing that key back online.
+   investigate before bringing that key back online. The leaf counter
+   `<validator key file>.next_leaf` is not part of a restore: leave the one that
+   is there, and never replace it by an older copy.
 6. Start the node; it replays any blocks after the backup from its peers.
 
 ## 4. Upgrades

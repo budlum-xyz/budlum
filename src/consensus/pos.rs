@@ -8,7 +8,7 @@ use crate::core::address::Address;
 use crate::consensus::split_resolver::{resolve_split_tie, SplitCandidate, SplitDecision};
 use crate::core::block::Block;
 use sha3::{Digest, Sha3_256};
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
 
 #[derive(Debug, Clone)]
 pub struct PoSConfig {
@@ -303,6 +303,9 @@ pub struct PoSEngine {
     /// at start-up by the node ([`PoSEngine::with_lane_a_signer`]), else on
     /// first use. The key generation is the expensive step.
     lane_a: Arc<std::sync::Mutex<Option<crate::consensus::ldf::sig::LaneSigner>>>,
+    /// The mark of the leaves this key signed, written before every lane A
+    /// signature. `None` keeps none, which is for tests and a devnet.
+    lane_a_mark: Option<Arc<std::sync::Mutex<crate::consensus::ldf::leaf_mark::LeafMark>>>,
     /// A production-row lane A signer being derived off the event loop.
     lane_a_deriving: LaneADerivation,
     /// The keys of the era handover this node last computed, kept so the
@@ -362,6 +365,7 @@ impl PoSEngine {
             hcle_chain: None,
             round_prices: RoundPriceBook::new(),
             lane_a: Arc::new(std::sync::Mutex::new(None)),
+            lane_a_mark: None,
             lane_a_deriving: Arc::new(std::sync::Mutex::new(OffLoopDerivation::new())),
             lane_a_handover: Arc::new(std::sync::Mutex::new(None)),
             lane_a_handover_deriving: Arc::new(std::sync::Mutex::new(OffLoopDerivation::new())),
@@ -379,26 +383,8 @@ impl PoSEngine {
         signer: Arc<dyn ConsensusSigner>,
     ) -> Self {
         Self {
-            config,
-            seen_blocks: RwLock::new(HashMap::new()),
-            signed_rounds: RwLock::new(HashMap::new()),
-            slashing_evidence: RwLock::new(Vec::new()),
-            checkpoints: RwLock::new(Vec::new()),
-            pending_checkpoints: RwLock::new(Vec::new()),
-            validator_keys,
             signer: Some(signer),
-            epoch_seed: RwLock::new([0u8; 32]),
-            hcle_chain: None,
-            round_prices: RoundPriceBook::new(),
-            lane_a: Arc::new(std::sync::Mutex::new(None)),
-            lane_a_deriving: Arc::new(std::sync::Mutex::new(OffLoopDerivation::new())),
-            lane_a_handover: Arc::new(std::sync::Mutex::new(None)),
-            lane_a_handover_deriving: Arc::new(std::sync::Mutex::new(OffLoopDerivation::new())),
-            lane_b: Arc::new(std::sync::Mutex::new(None)),
-            lane_b_secret: None,
-            lane_b_deriving: Arc::new(std::sync::Mutex::new(OffLoopDerivation::new())),
-            lane_b_hcle: None,
-            lane_b_store: None,
+            ..Self::new(config, validator_keys)
         }
     }
 
@@ -471,6 +457,13 @@ impl PoSEngine {
         if let Ok(mut slot) = self.lane_a.lock() {
             *slot = Some(signer);
         }
+        self
+    }
+
+    /// Sign for lane A above `mark` only, and keep it.
+    #[must_use]
+    pub fn with_lane_a_mark(mut self, mark: crate::consensus::ldf::leaf_mark::LeafMark) -> Self {
+        self.lane_a_mark = Some(Arc::new(std::sync::Mutex::new(mark)));
         self
     }
 
@@ -1315,19 +1308,13 @@ pub fn slashing_evidence_is_valid(evidence: &SlashingEvidence) -> bool {
     if evidence.header1.hash == evidence.header2.hash {
         return false;
     }
-    // Two headers at one height are only an equivocation when they claim the
-    // same leader round on the same parent. The round is folded into `nonce`
-    // (and priced into `timestamp`), so a producer that re-proposes a height
-    // whose earlier block was orphaned signs a different hash without
-    // equivocating; treating that pair as double signing burns an honest
-    // validator's bond.
-    if evidence.header1.nonce != evidence.header2.nonce
-        || evidence.header1.previous_hash != evidence.header2.previous_hash
-        || evidence.header1.epoch != evidence.header2.epoch
-        || evidence.header1.slot != evidence.header2.slot
-    {
-        return false;
-    }
+    // Neither the leader round nor the parent matters. A height has one leaf
+    // of the producer's lane A key, and its signer refuses a second message
+    // for it ([`crate::consensus::ldf::sig::LaneSigner::sign_role`]): a
+    // producer whose block was orphaned leaves the height to others, in every
+    // later round. Two seals at one height are two holders of one key, or a
+    // changed client.
+    //
     // The proof is two seals of the producer's lane A key
     // ([`crate::consensus::ldf::seals_prove_double_sign`], which needs the
     // chain's lane record): an Ed25519 signature alone proves nothing, so a
@@ -1661,6 +1648,17 @@ impl ConsensusEngine for PoSEngine {
                     );
                 }
                 let signer = slot.as_mut().ok_or("no lane A signer")?;
+                if let Some(mark) = &self.lane_a_mark {
+                    signer.leaf_for(height, role)?;
+                    let leaf = signer
+                        .key()
+                        .lane_leaf(height, role)
+                        .ok_or("the lane A key has no slot")?;
+                    mark.lock()
+                        .map_err(|_| "lane A mark lock is poisoned")?
+                        .spend(leaf)
+                        .map_err(|e| format!("lane A: {e}"))?;
+                }
                 let signature = signer.sign_role(height, role, msg)?;
                 Ok((keys.address().0, signature))
             }
@@ -1930,59 +1928,55 @@ impl ConsensusEngine for PoSEngine {
             .write()
             .map_err(|_| ConsensusError("Lock error on seen_blocks".into()))?;
 
-        let same_round_conflict = seen_blocks.get(&key).and_then(|existing| {
-            (existing.0.hash != header.hash
-                && existing.0.nonce == header.nonce
-                && existing.0.previous_hash == header.previous_hash
-                && existing.0.epoch == header.epoch
-                && existing.0.slot == header.slot)
-                .then(|| existing.clone())
-        });
-        let identical_seen = seen_blocks
+        // A proof that does not hold would take the one place its producer
+        // has in the pool, and blocks without a seal prove nothing.
+        let evidence = seen_blocks
             .get(&key)
-            .is_some_and(|existing| existing.0.hash == header.hash);
-
-        if let Some(existing) = same_round_conflict {
+            .cloned()
+            .map(|(seen, seen_signature)| {
+                SlashingEvidence::new(seen, header.clone(), seen_signature, signature.clone())
+            })
+            .filter(|evidence| self.verify_evidence(evidence));
+        let proven = evidence.is_some();
+        if let Some(evidence) = evidence {
             warn!(
-                "DOUBLE-SIGN: {} signed two blocks for slot {} round {}!",
-                producer, header.index, header.nonce
+                "DOUBLE-SIGN: {} signed two blocks for height {}",
+                producer, header.index
             );
-            // The persisted seen-block record is the double-sign
-            // evidence across restarts, so the FIRST header must stay
-            // the durable one.
-            let evidence = SlashingEvidence::new(existing.0, header, existing.1, signature);
-            // A proof that does not hold would take the one place its
-            // producer has in the pool.
-            if self.verify_evidence(&evidence) {
-                self.keep_evidence(evidence)?;
+            self.keep_evidence(evidence)?;
+        }
+
+        // Parked whether or not the block was seen before: one that came first
+        // as a rival and won its height later is the boundary all the same.
+        if block.index > 0 && block.index.is_multiple_of(epoch_length) {
+            // The boundary block is parked, not checkpointed.
+            // A checkpoint written at local commit time splits the net
+            // whenever two leaders exist at the boundary: each node
+            // commits the block it saw first and then refuses the other
+            // chain forever. The checkpoint is promoted only when the
+            // chain reports the height as quorum-finalised
+            // (`note_finalized_height`). The pending entry is pure
+            // memory, so a crash before promotion simply re-parks it on
+            // the replay of this same block.
+            let checkpoint = Checkpoint {
+                block_index: block.index,
+                block_hash: block.hash.clone(),
+                timestamp: block.timestamp,
+            };
+            let mut pending = self
+                .pending_checkpoints
+                .write()
+                .map_err(|_| ConsensusError("Lock error on pending_checkpoints".to_string()))?;
+            if !pending.iter().any(|c| {
+                c.block_index == checkpoint.block_index && c.block_hash == checkpoint.block_hash
+            }) {
+                pending.retain(|c| c.block_index != checkpoint.block_index);
+                pending.push(checkpoint);
             }
-        } else if !identical_seen {
-            if block.index > 0 && block.index.is_multiple_of(epoch_length) {
-                // The boundary block is parked, not checkpointed.
-                // A checkpoint written at local commit time splits the net
-                // whenever two leaders exist at the boundary: each node
-                // commits the block it saw first and then refuses the other
-                // chain forever. The checkpoint is promoted only when the
-                // chain reports the height as quorum-finalised
-                // (`note_finalized_height`). The pending entry is pure
-                // memory, so a crash before promotion simply re-parks it on
-                // the replay of this same block.
-                let checkpoint = Checkpoint {
-                    block_index: block.index,
-                    block_hash: block.hash.clone(),
-                    timestamp: block.timestamp,
-                };
-                let mut pending = self
-                    .pending_checkpoints
-                    .write()
-                    .map_err(|_| ConsensusError("Lock error on pending_checkpoints".to_string()))?;
-                if !pending.iter().any(|c| {
-                    c.block_index == checkpoint.block_index && c.block_hash == checkpoint.block_hash
-                }) {
-                    pending.retain(|c| c.block_index != checkpoint.block_index);
-                    pending.push(checkpoint);
-                }
-            }
+        }
+        // The persisted seen-block record is the double-sign evidence across
+        // restarts, so the FIRST of two sealed headers stays the durable one.
+        if !proven {
             if let Some(store) = storage {
                 // Not `let _ =`: the seen-block record is the double-sign
                 // evidence. A record that fails to persist means a restart
@@ -2086,21 +2080,19 @@ impl ConsensusEngine for PoSEngine {
             .filter(|signature| header.verify_signature(signature))
             .unwrap_or_default();
         let existing = {
-            let seen_blocks = self
+            let mut seen_blocks = self
                 .seen_blocks
-                .read()
+                .write()
                 .map_err(|_| ConsensusError("Lock error on seen_blocks".into()))?;
-            match seen_blocks.get(&(producer, header.index)) {
-                Some(entry)
-                    if entry.0.hash != header.hash
-                        && entry.0.nonce == header.nonce
-                        && entry.0.previous_hash == header.previous_hash
-                        && entry.0.epoch == header.epoch
-                        && entry.0.slot == header.slot =>
-                {
-                    entry.clone()
+            match seen_blocks.entry((producer, header.index)) {
+                Entry::Occupied(seen) if seen.get().0.hash != header.hash => seen.get().clone(),
+                Entry::Occupied(_) => return Ok(()),
+                // Neither of two rivals has to win the height: another
+                // producer's block often does. The first one is remembered.
+                Entry::Vacant(place) => {
+                    place.insert((header, signature));
+                    return Ok(());
                 }
-                _ => return Ok(()),
             }
         };
         let evidence = SlashingEvidence::new(existing.0, header, existing.1, signature);
@@ -2441,6 +2433,44 @@ mod tests {
         assert_eq!(pool.len(), 1, "one rival gives one evidence record");
         assert!(engine.verify_evidence(&pool[0]));
         assert!(pool[0].signature2.is_empty());
+    }
+
+    /// Two machines with one key can both lose the height to another producer.
+    /// Neither block is ever committed here, and the pair is the proof.
+    #[test]
+    fn two_rivals_are_evidence_when_neither_is_committed() {
+        let engine = PoSEngine::new(PoSConfig::default(), None);
+        let alice = KeyPair::generate().unwrap();
+        let rival = |delay: u128| {
+            let mut block = Block::new(10, "prev".into(), vec![]);
+            block.timestamp = 1_000 + delay;
+            sign_and_seal(&mut block, &alice);
+            block
+        };
+        engine.observe_received_block(&rival(0)).unwrap();
+        engine.observe_received_block(&rival(0)).unwrap();
+        assert!(engine.slashing_evidence.read().unwrap().is_empty());
+        engine.observe_received_block(&rival(1)).unwrap();
+        let pool = engine.slashing_evidence.read().unwrap().clone();
+        assert_eq!(pool.len(), 1);
+        assert!(engine.verify_evidence(&pool[0]));
+    }
+
+    /// The last block of an epoch can come as a rival first and win its height
+    /// later. Its checkpoint is parked then, and its record is kept on disk.
+    #[test]
+    fn a_rival_that_wins_its_height_is_recorded_like_any_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = crate::persistence::db::Storage::new(dir.path().to_str().unwrap()).unwrap();
+        let engine = PoSEngine::new(PoSConfig::default(), None);
+        let mut block = Block::new(engine.config.epoch_length, "prev".into(), vec![]);
+        sign_and_seal(&mut block, &KeyPair::generate().unwrap());
+        engine.observe_received_block(&block).unwrap();
+        engine.record_block(&block, Some(&storage)).unwrap();
+        let parked = engine.pending_checkpoints.read().unwrap().clone();
+        assert_eq!(parked.len(), 1);
+        assert_eq!(parked[0].block_hash, block.hash);
+        assert_eq!(storage.load_all_seen_blocks().unwrap().len(), 1);
     }
 
     /// However many rival blocks one producer signs, the pool keeps one pair
@@ -2821,40 +2851,80 @@ mod tests {
         );
     }
 
+    /// A height has one block leaf of a lane A key, so no honest producer
+    /// seals it twice: not in a later round, and not on another parent after
+    /// its block was orphaned. Whoever does pays for it. Blocks without a
+    /// seal prove nothing, and the later one is the one to remember.
     #[test]
-    fn later_round_or_different_parent_reproposal_is_not_double_signing() {
-        let engine = PoSEngine::new(PoSConfig::default(), None);
+    fn two_seals_at_one_height_are_a_double_sign_in_any_round_on_any_parent() {
         let alice = KeyPair::generate().unwrap();
-        let mut first = Block::new(10, "parent-a".into(), vec![]);
-        first.nonce = 0;
-        sign_and_seal(&mut first, &alice);
-        engine.record_block(&first, None).unwrap();
-
-        let mut next_round = Block::new(10, "parent-a".into(), vec![]);
-        next_round.nonce = 1;
-        next_round.timestamp = first.timestamp + 4_000;
-        sign_and_seal(&mut next_round, &alice);
-        let ev_round = SlashingEvidence::new(
-            BlockHeader::from_block(&first),
-            BlockHeader::from_block(&next_round),
-            first.signature.clone().unwrap(),
-            next_round.signature.clone().unwrap(),
-        );
-        assert!(!slashing_evidence_is_valid(&ev_round));
-        engine.observe_received_block(&next_round).unwrap();
-        engine.record_block(&next_round, None).unwrap();
+        let block = |parent: &str, round: u64, sealed: bool| {
+            let mut block = Block::new(10, parent.into(), vec![]);
+            block.nonce = round;
+            block.timestamp = 1_000 + 3_000 * u128::from(round);
+            sign_and_seal(&mut block, &alice);
+            if !sealed {
+                block.seal.clear();
+            }
+            block
+        };
+        let first = block("parent-a", 0, true);
+        for rival in [block("parent-a", 1, true), block("parent-b", 1, true)] {
+            for committed in [false, true] {
+                let engine = PoSEngine::new(PoSConfig::default(), None);
+                engine.record_block(&first, None).unwrap();
+                if committed {
+                    engine.record_block(&rival, None).unwrap();
+                } else {
+                    engine.observe_received_block(&rival).unwrap();
+                }
+                let pool = engine.slashing_evidence.read().unwrap().clone();
+                assert_eq!(pool.len(), 1);
+                assert!(slashing_evidence_is_valid(&pool[0]));
+                let seen = engine.seen_blocks.read().unwrap();
+                let (kept, _) = seen.values().next().unwrap();
+                assert_eq!(kept.hash, first.hash, "the first header is the proof");
+            }
+        }
+        let engine = PoSEngine::new(PoSConfig::default(), None);
+        let later = block("parent-b", 1, false);
+        engine
+            .record_block(&block("parent-a", 0, false), None)
+            .unwrap();
+        engine.record_block(&later, None).unwrap();
         assert!(engine.slashing_evidence.read().unwrap().is_empty());
+        let seen = engine.seen_blocks.read().unwrap();
+        assert_eq!(seen.values().next().unwrap().0.hash, later.hash);
+    }
 
-        let mut other_parent = Block::new(10, "parent-b".into(), vec![]);
-        other_parent.nonce = 1;
-        sign_and_seal(&mut other_parent, &alice);
-        let ev_parent = SlashingEvidence::new(
-            BlockHeader::from_block(&next_round),
-            BlockHeader::from_block(&other_parent),
-            next_round.signature.clone().unwrap(),
-            other_parent.signature.clone().unwrap(),
-        );
-        assert!(!slashing_evidence_is_valid(&ev_parent));
+    /// A validator whose database came back from a backup is at an older
+    /// height than its last seal, and neither its chain nor its new process
+    /// knows of that seal. The mark beside the key file does.
+    #[test]
+    fn a_validator_restored_from_a_backup_seals_no_height_twice() {
+        use crate::consensus::ldf::leaf_mark::LeafMark;
+        use crate::consensus::ldf::sig::{Lane, LaneRole, LaneSigner};
+
+        let dir = tempfile::tempdir().unwrap();
+        let key_file = dir.path().join("validator.key");
+        let keys = ValidatorKeys::generate().unwrap();
+        let start = || {
+            PoSEngine::new(PoSConfig::default(), Some(keys.clone()))
+                .with_lane_a_signer(LaneSigner::budl_test([1; 32], 1).unwrap())
+                .with_lane_a_mark(LeafMark::beside(&key_file).unwrap())
+        };
+        let seal = |engine: &PoSEngine, height, message: &[u8]| {
+            engine.lane_sign(Lane::A, LaneRole::Block, 45_261, height, message)
+        };
+        let engine = start();
+        seal(&engine, 3, b"the block the network has").unwrap();
+        drop(engine);
+        let restored = start();
+        for height in [2, 3] {
+            let refused = seal(&restored, height, b"another block").unwrap_err();
+            assert!(refused.contains("may have signed before"), "{refused}");
+        }
+        seal(&restored, 4, b"the next block").unwrap();
     }
 
     /// The build below waits on a gate the test holds shut: a derivation

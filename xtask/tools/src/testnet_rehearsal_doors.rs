@@ -19,8 +19,8 @@ use std::time::Instant;
 
 use super::network::{self, field, local, tries, ECHO_DOMAINS};
 use super::{
-    balance, ballots, bank, identity, line_value, nonce, signed_tx_hash, wait_for, wallet, Backend,
-    LocalStack, Verdict, Wallets, BANK_RECORD, PARTNER_RECORD, TREASURY,
+    balance, ballots, bank, identity, life, line_value, nonce, signed_tx_hash, wait_for, wallet,
+    Backend, LocalStack, Verdict, Wallets, BANK_RECORD, PARTNER_RECORD, TREASURY,
 };
 use crate::json::{self, Value};
 
@@ -42,7 +42,7 @@ pub(super) struct DoorStep {
 const FIRST: usize = super::CHAIN_STEPS + 1;
 
 /// The door steps, in order.
-pub(super) const STEPS: [DoorStep; 13] = [
+pub(super) const STEPS: [DoorStep; 14] = [
     DoorStep {
         name: "6. the seats are funded, the echoes run",
         needs: &[],
@@ -54,57 +54,62 @@ pub(super) const STEPS: [DoorStep; 13] = [
         run: bank::registered,
     },
     DoorStep {
-        name: "8. the first ballot opens",
+        name: "8. two machines sign with one validator's keys",
+        needs: &[6],
+        run: life::signs_twice,
+    },
+    DoorStep {
+        name: "9. the first ballot opens",
         needs: &[6],
         run: ballots::open,
     },
     DoorStep {
-        name: "9. the first ballot is counted",
-        needs: &[8],
+        name: "10. the first ballot is counted",
+        needs: &[9],
         run: ballots::counted,
     },
     DoorStep {
-        name: "10. a parameter changes when its decision comes due",
-        needs: &[9],
+        name: "11. a parameter changes when its decision comes due",
+        needs: &[10],
         run: ballots::share_changes,
     },
     DoorStep {
-        name: "11. the bank admits its authorities and produces",
-        needs: &[7, 9],
+        name: "12. the bank admits its authorities and produces",
+        needs: &[7, 10],
         run: bank::admits,
     },
     DoorStep {
-        name: "12. value goes to the partner and back",
-        needs: &[11],
+        name: "13. value goes to the partner and back",
+        needs: &[12],
         run: bank::round,
     },
     DoorStep {
-        name: "13. a revoked authority does not count, a double signature freezes",
-        needs: &[12],
+        name: "14. a revoked authority does not count, a double signature freezes",
+        needs: &[13],
         run: bank::freezes,
     },
     DoorStep {
-        name: "14. the second ballot opens",
-        needs: &[13],
+        name: "15. the second ballot opens",
+        needs: &[14],
         run: ballots::second,
     },
     DoorStep {
-        name: "15. an auditor checks the bank's template and its blocks",
-        needs: &[11],
+        name: "16. an auditor checks the bank's template and its blocks",
+        needs: &[12],
         run: bank::audited,
     },
     DoorStep {
-        name: "16. governance lets the bank go on, a dossier lapses",
-        needs: &[14],
+        name: "17. governance lets the bank go on, a dossier lapses",
+        needs: &[15],
         run: bank::goes_on,
     },
     DoorStep {
-        name: "17. an institution's own chain holds identities",
+        name: "18. an institution's own chain holds identities",
         needs: &[],
         run: identity::citizens,
     },
     DoorStep {
-        name: "18. an account of another chain and a name are bound",
+        name: "19. an account of another chain and a name are bound",
         needs: &[6],
         run: identity::bindings,
     },
@@ -262,29 +267,37 @@ impl World<'_, '_> {
         }
     }
 
+    /// Hand in the treasury's payment number `nonce` of `bud` BUD, and do not
+    /// wait for it.
+    pub(super) fn hand_in(&self, address: &str, bud: u64, nonce: u64) -> Result<(), String> {
+        let amount = bud.saturating_mul(BUD);
+        self.backend
+            .bud(&[
+                "tx",
+                "send",
+                "--key-file",
+                &self.backend.wallet_path(TREASURY),
+                "--to",
+                address,
+                "--amount",
+                &amount.to_string(),
+                "--fee",
+                &network::fee_for(amount).to_string(),
+                "--nonce",
+                &nonce.to_string(),
+            ])
+            .map(|_| ())
+    }
+
     /// Pay out of the treasury, in whole BUD, and return once all of it
     /// landed.
     pub(super) fn pay(&self, to: &[(String, u64)]) -> Result<(), String> {
         let treasury = self.address(Signer::Wallet(TREASURY))?;
-        let file = self.backend.wallet_path(TREASURY);
         // A sender keeps a short queue in the pool.
         for part in to.chunks(16) {
             let first = nonce(&treasury);
             for ((address, bud), place) in part.iter().zip(0u64..) {
-                self.backend.bud(&[
-                    "tx",
-                    "send",
-                    "--key-file",
-                    &file,
-                    "--to",
-                    address,
-                    "--amount",
-                    &bud.saturating_mul(BUD).to_string(),
-                    "--fee",
-                    &network::fee_for(bud.saturating_mul(BUD)).to_string(),
-                    "--nonce",
-                    &(first + place).to_string(),
-                ])?;
+                self.hand_in(address, *bud, first + place)?;
             }
             let last = first + u64::try_from(part.len()).unwrap_or(0);
             wait_for(tries(180), || (nonce(&treasury) >= last).then_some(())).ok_or_else(|| {

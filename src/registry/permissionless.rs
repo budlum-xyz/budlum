@@ -1160,7 +1160,7 @@ impl PermissionlessRegistry {
     /// Trimming from the front keeps the newest records, which are the ones
     /// jail checks and operator tooling read. Anything older belongs in an
     /// archive built from block history, not in live consensus state.
-    fn record_slash(&mut self, record: SlashingRecord) {
+    pub(crate) fn record_slash(&mut self, record: SlashingRecord) {
         self.slashing_history.push(record);
         if self.slashing_history.len() > MAX_SLASHING_HISTORY {
             let excess = self.slashing_history.len() - MAX_SLASHING_HISTORY;

@@ -15,6 +15,8 @@ use crate::core::transaction::{Transaction, TransactionType};
 use crate::cross_domain::message_registry::CrossDomainMessageRegistry;
 use crate::cross_domain::BridgeState;
 use crate::persistence::db::Storage;
+use crate::registry::evidence::{DoubleSignKind, SlashingProof, SlashingReport};
+use crate::registry::permissionless::SlashingRecord;
 use crate::registry::role::{roles, RoleId};
 #[cfg(not(miri))]
 use rayon::prelude::*;
@@ -3642,11 +3644,18 @@ impl AccountState {
     pub fn apply_slashing(&mut self, evidences: &[SlashingEvidence], slash_ratio_fixed: u64) {
         for evidence in evidences {
             if let Some(producer) = &evidence.header1.producer {
-                let _ = self.slash_validator(
-                    producer,
-                    slash_ratio_fixed,
-                    "consensus slashing evidence",
-                );
+                // The seals that prove it are in the block that carries the
+                // evidence; the record names the pair.
+                let proof = SlashingProof::DoubleSign {
+                    height: evidence.header1.index,
+                    kind: DoubleSignKind::BlockHeader,
+                    epoch: None,
+                    block_hash_1: evidence.header1.hash.clone(),
+                    block_hash_2: evidence.header2.hash.clone(),
+                    signature_1: evidence.signature1.clone(),
+                    signature_2: evidence.signature2.clone(),
+                };
+                let _ = self.slash_validator_for(producer, slash_ratio_fixed, proof);
             }
         }
     }
@@ -3662,9 +3671,41 @@ impl AccountState {
         slash_ratio_fixed: u64,
         reason: &str,
     ) -> Option<u64> {
+        let proof = SlashingProof::Other {
+            tag: reason.to_string(),
+            data: Vec::new(),
+        };
+        self.slash_validator_for(address, slash_ratio_fixed, proof)
+    }
+
+    /// [`Self::slash_validator`] for what `proof` names, and write it into the
+    /// slashing history: who delegates to a validator reads its past there,
+    /// and governance escalates only a slash that stands there.
+    fn slash_validator_for(
+        &mut self,
+        address: &Address,
+        slash_ratio_fixed: u64,
+        proof: SlashingProof,
+    ) -> Option<u64> {
         let committed_before = self.total_bud_committed();
+        let standing = self
+            .validators
+            .get(address)
+            .is_some_and(|validator| !validator.slashed);
+        let reason = match &proof {
+            SlashingProof::Other { tag, .. } => tag,
+            _ => "consensus slashing evidence",
+        };
         let penalty = self.slash_validator_uncounted(address, slash_ratio_fixed, reason);
         self.record_destroyed_since(committed_before);
+        if let (true, Some(penalty)) = (standing, penalty) {
+            self.registry.record_slash(SlashingRecord {
+                report: SlashingReport::new_verified(*address, roles::VALIDATOR, proof, None),
+                penalty,
+                remaining_stake: self.validators.get(address).map_or(0, |v| v.stake),
+                slashed_epoch: self.epoch_index,
+            });
+        }
         penalty
     }
 

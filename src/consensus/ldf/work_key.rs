@@ -407,10 +407,8 @@ fn field_name(line: &str) -> Option<&str> {
 
 /// Write `next` into the key file at `path` durably: the file is rewritten
 /// whole to an owner-only sibling, synced, and renamed over itself, so it is
-/// always either the old or the new file, and the directory is synced after
-/// it: without that a power cut could bring the old file, and with it the
-/// spent leaf, back. The counter never moves back: a lower `next` than the
-/// file holds keeps the file's.
+/// always either the old or the new file. The counter never moves back: a
+/// lower `next` than the file holds keeps the file's.
 ///
 /// # Errors
 ///
@@ -432,15 +430,7 @@ pub fn write_next_leaf(path: &Path, next: u64) -> std::io::Result<()> {
     }
     out.push_str(&format!("next_leaf={}\n", next.max(stored)));
     let out = zeroize::Zeroizing::new(out);
-    crate::crypto::key_file::write_atomic_owner_only(path, out.as_bytes())?;
-    #[cfg(unix)]
-    std::fs::File::open(
-        path.parent()
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new(".")),
-    )?
-    .sync_all()?;
-    Ok(())
+    crate::crypto::key_file::write_durable_owner_only(path, out.as_bytes())
 }
 
 /// The leaf counter a key file's clear lines hold, 0 when none.
