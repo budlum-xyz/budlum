@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-use super::ballots::{self, ADMIN, BANK_CEILING, PARTNER_CEILING};
+use super::ballots::{self, ADMIN, BANK_CEILING, PARTNER_CEILING, UNFREEZE};
 use super::doors::{note, Signer, World, BUD};
 use super::network::{tries, Produced};
 use super::{
@@ -617,6 +617,148 @@ pub(super) fn freezes(world: &mut World<'_, '_>) -> Result<String, String> {
         "the domain went on without its revoked authority and refuses a block that one signed; \
          a second block at height {height} froze it in the block that carried it; no mint and no \
          lock after that, and the transfer that was on its way returned whole at its end"
+    ))
+}
+
+/// The bank states what its domain is, and an auditor holds the statement and
+/// a stretch of blocks against the chain.
+pub(super) fn audited(world: &mut World<'_, '_>) -> Result<String, String> {
+    let (policy, jurisdiction, evidence) = ("a1".repeat(32), "a2".repeat(32), "a3".repeat(32));
+    let statement = |class: &'static str| {
+        [
+            "domain",
+            "template",
+            "register",
+            "--domain",
+            BANK_DOMAIN,
+            "--class",
+            class,
+            "--requires-kyc",
+            "--policy-hash",
+            &policy,
+            "--jurisdiction-hash",
+            &jurisdiction,
+            "--audit-commitment",
+            &evidence,
+        ]
+    };
+    // Nobody states it in the bank's name.
+    world.refused(PARTNER, &statement("enterprise-poa"), "operator")?;
+    world.door(BANK, &statement("enterprise-poa"))?;
+    let tip = domain_tip(BANK_DOMAIN).ok_or("the hub names no tip of the bank's domain")?;
+    let out = world.paper("audit.json")?;
+    let last = tip.to_string();
+    let export = |to: &str| {
+        let args = [
+            "domain",
+            "template",
+            "export-audit",
+            "--domain",
+            BANK_DOMAIN,
+            "--from-height",
+            "1",
+            "--to-height",
+            to,
+            "--out",
+            &out,
+        ];
+        world.backend.bud(&args)
+    };
+    // The block that came last may stand before the next checkpoint only.
+    wait_for(tries(60), || export(&last).ok())
+        .ok_or_else(|| format!("no audit export of blocks 1 to {tip} after 60 s"))?;
+    if export(&(tip + 1_000).to_string()).is_ok() {
+        return Err("an export of blocks the chain does not hold was written".into());
+    }
+    let check = |file: &str| {
+        world
+            .backend
+            .bud(&["domain", "template", "check-audit", "--file", file])
+    };
+    let said = check(&out)?;
+    if !said.contains("matches the template and the blocks") {
+        return Err(format!("check-audit answered: {said}"));
+    }
+    let text = fs::read_to_string(&out).map_err(|e| format!("cannot read {out}: {e}"))?;
+    let mut claimed = json::parse(&text)?;
+    let from = claimed.get_mut("from_height");
+    *from.ok_or("an audit export has no from_height")? = Value::Number("2".into());
+    let false_claim = format!("{out}.changed");
+    fs::write(&false_claim, claimed.to_string())
+        .map_err(|e| format!("cannot write {false_claim}: {e}"))?;
+    match check(&false_claim) {
+        Err(said) if said.contains("commitment root") => {}
+        other => return Err(format!("an export of other blocks: {other:?}")),
+    }
+    Ok(format!(
+        "the export of blocks 1 to {tip} matches the chain, one that claims other blocks does \
+         not, and nobody but the operator states what the domain is"
+    ))
+}
+
+/// Governance answers the freeze and the domain goes on where it stood. An
+/// authority taken in again for a minute falls out by itself when its dossier
+/// lapses, and comes back when the admin renews it.
+pub(super) fn goes_on(world: &mut World<'_, '_>) -> Result<String, String> {
+    let stood = domain_tip(BANK_DOMAIN);
+    ballots::in_force(world, UNFREEZE)?;
+    let status = domain_status(BANK_DOMAIN);
+    if status.as_deref() != Some("Active") {
+        return Err(format!(
+            "the decision is in force and domain {BANK_DOMAIN} is {status:?}"
+        ));
+    }
+    grows(world, BANK_PRODUCED, 2)?;
+    note("the bank's domain goes on");
+    let member = world.address(Signer::Authority(BANK_RECORD, 2))?;
+    let papers = "e2".repeat(32);
+    world.door(
+        Signer::Authority(BANK_RECORD, 2),
+        &[
+            "domain",
+            "poa",
+            "apply",
+            "--domain",
+            BANK_DOMAIN,
+            "--kyc-commitment",
+            &papers,
+        ],
+    )?;
+    world.door(BANK_ADMIN, &approval(&member, "20"))?;
+    let holds = || admitted(BANK_DOMAIN).is_some_and(|set| set.contains(&member));
+    if !holds() {
+        return Err(format!("{member} is approved and not admitted"));
+    }
+    wait_for(tries(150), || (!holds()).then_some(()))
+        .ok_or("a dossier of 20 blocks still admits its authority after 150 s")?;
+    note("a dossier lapsed");
+    grows(world, BANK_PRODUCED, 2)?;
+    world.door(
+        BANK_ADMIN,
+        &[
+            "domain",
+            "poa",
+            "renew-kyc",
+            "--domain",
+            BANK_DOMAIN,
+            "--member",
+            &member,
+            "--kyc-commitment",
+            &papers,
+            "--valid-for",
+            HORIZON,
+        ],
+    )?;
+    if !holds() {
+        return Err(format!(
+            "the dossier of {member} is renewed and does not count"
+        ));
+    }
+    let tip = grows(world, BANK_PRODUCED, 2)?;
+    Ok(format!(
+        "the domain went from block {} to {tip}; an authority admitted for 20 blocks fell out by \
+         itself, the domain went on without it, and it counts again since its renewal",
+        stood.unwrap_or(0)
     ))
 }
 

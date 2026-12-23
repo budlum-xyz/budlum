@@ -31,6 +31,7 @@ const TOO_FEW: &str = "carried by five of eight in both lanes";
 pub(super) const ADMIN: &str = "an admin for the bank domain";
 pub(super) const BANK_CEILING: &str = "a bridge ceiling for the bank domain";
 pub(super) const PARTNER_CEILING: &str = "a bridge ceiling for its partner";
+pub(super) const UNFREEZE: &str = "the bank domain goes on";
 
 /// A proposal as the chain holds it.
 pub(super) struct Standing {
@@ -237,7 +238,6 @@ pub(super) fn open(world: &mut World<'_, '_>) -> Result<String, String> {
             everyone.clone(),
         ),
     ];
-    let mut votes = 0;
     // The work lane votes and does not propose. One proposer keeps at most
     // eight proposals open, and each more of one epoch costs twice the one
     // before: they come from several seats.
@@ -248,7 +248,29 @@ pub(super) fn open(world: &mut World<'_, '_>) -> Result<String, String> {
         &refused,
         "Only eligible validators can create proposals",
     )?;
-    let proposers = lane(true, 8);
+    let proposals = asks.len();
+    let votes = put(world, asks)?;
+    Ok(format!(
+        "{proposals} proposals hold {votes} votes; refused: a second vote, one without stake{}",
+        if world.slashed.is_some() {
+            ", one of a slashed validator"
+        } else {
+            ""
+        }
+    ))
+}
+
+/// Put `asks` on the ballot, each with its paper and the votes of its voters,
+/// and return how many votes that took.
+fn put(
+    world: &mut World<'_, '_>,
+    asks: Vec<(&'static str, String, Vec<Signer>)>,
+) -> Result<usize, String> {
+    let mut votes = 0;
+    let proposers: Vec<Signer> = electorate(world)
+        .into_iter()
+        .filter(|voter| matches!(voter, Signer::Seat(_)))
+        .collect();
     for ((asked, paper, voters), proposer) in asks.into_iter().zip(proposers.iter().cycle()) {
         let id = propose(world, *proposer, &paper)?;
         vote(world, id, &voters)?;
@@ -258,15 +280,23 @@ pub(super) fn open(world: &mut World<'_, '_>) -> Result<String, String> {
             no_further_vote(world, id)?;
         }
     }
-    Ok(format!(
-        "{} proposals hold {votes} votes; refused: a second vote, one without stake{}",
-        world.ballots.len(),
-        if world.slashed.is_some() {
-            ", one of a slashed validator"
-        } else {
-            ""
-        }
-    ))
+    Ok(votes)
+}
+
+/// What the second ballot decides: the bank's domain may go on.
+pub(super) fn second(world: &mut World<'_, '_>) -> Result<String, String> {
+    let reasons = reasons(world)?;
+    let unfreeze = [
+        "unfreeze-domain",
+        "--domain",
+        BANK_DOMAIN,
+        "--reasons-file",
+        &reasons,
+    ];
+    let paper = draft(world, "unfreeze.json", &unfreeze)?;
+    let everyone = electorate(world);
+    let votes = put(world, vec![(UNFREEZE, paper, everyone)])?;
+    Ok(format!("1 proposal holds {votes} votes: {UNFREEZE}"))
 }
 
 /// Proposal `id` takes no second vote of a member, none of an account that
@@ -331,6 +361,9 @@ pub(super) fn in_force(world: &World<'_, '_>, asked: &'static str) -> Result<(),
         .ballots
         .get(asked)
         .ok_or_else(|| format!("\"{asked}\" was never on the ballot"))?;
+    if standing(id).is_some_and(|proposal| proposal.status == "Active") {
+        moved_on(id, "Active", COUNT_SECS)?;
+    }
     // Twenty epochs of a decision about a domain, and finality after them.
     let now = moved_on(id, "Passed", 25 * EPOCH_SECS)?;
     if now.status == "Executed" {

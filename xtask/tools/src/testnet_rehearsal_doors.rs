@@ -42,7 +42,7 @@ pub(super) struct DoorStep {
 const FIRST: usize = super::CHAIN_STEPS + 1;
 
 /// The door steps, in order.
-pub(super) const STEPS: [DoorStep; 8] = [
+pub(super) const STEPS: [DoorStep; 11] = [
     DoorStep {
         name: "6. the seats are funded, the echoes run",
         needs: &[],
@@ -82,6 +82,21 @@ pub(super) const STEPS: [DoorStep; 8] = [
         name: "13. a revoked authority does not count, a double signature freezes",
         needs: &[12],
         run: bank::freezes,
+    },
+    DoorStep {
+        name: "14. the second ballot opens",
+        needs: &[13],
+        run: ballots::second,
+    },
+    DoorStep {
+        name: "15. an auditor checks the bank's template and its blocks",
+        needs: &[11],
+        run: bank::audited,
+    },
+    DoorStep {
+        name: "16. governance lets the bank go on, a dossier lapses",
+        needs: &[14],
+        run: bank::goes_on,
     },
 ];
 
