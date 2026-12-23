@@ -804,6 +804,19 @@
       "x-listener": "public"
     },
     {
+      "description": "The anchor a silent lane's section needs next: the newest half\ncertificate of the live lane this node gathered, as `write(bytes)`\ncalls to the heir's ledger, in order. `null` while no lane has two\nthirds alone.",
+      "name": "bud_getHeirAnchor",
+      "paramStructure": "by-position",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "The anchor a silent lane's section needs next: the newest half certificate of the live lane this node gathered, as `write(bytes)` calls to the heir's ledger, in order.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
       "description": "The export proof of the LDF checkpoint at `height` for a target chain\n(`profile`: `evm-ldf` or `wasm-ldf`): the certified subject, lane A\nwith its BLS keys, lane A's BLS quorum, the committee with its LMS\nsignatures and, at the last checkpoint of an epoch, the rotation the\nblock's `next_lane_set_root` commits. There is no BLS-only profile.",
       "name": "bud_getLdfExportProof",
       "paramStructure": "by-position",

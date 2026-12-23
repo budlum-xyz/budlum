@@ -4210,6 +4210,45 @@ mod rpc_tests {
         assert!(not_json_rpc.contains("No Aptos REST route"));
     }
 
+    /// A second node of one machine meets the first one's compatibility
+    /// listeners, which no operator typed: the error says which it is and what
+    /// moves it.
+    #[tokio::test]
+    async fn a_taken_compatibility_listener_is_named() {
+        let consensus = Arc::new(PoWEngine::new(0));
+        let blockchain = Blockchain::new(consensus, None, 45267, None);
+        let (chain_actor, chain) = ChainActor::new(blockchain);
+        tokio::spawn(async move {
+            chain_actor.run().await;
+        });
+        let client = Node::new(chain.clone()).unwrap().get_client();
+        let taken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let taken = (taken.local_addr().unwrap().to_string(), taken);
+        for (variable, solana) in [
+            ("BUDLUM_APTOS_LISTENER", false),
+            ("BUDLUM_SOLANA_LISTENER", true),
+        ] {
+            let server = RpcServer::with_security_and_mode(
+                chain.clone(),
+                client.clone(),
+                RpcSecurityConfig::operator_default(),
+                RpcMode::Public,
+            );
+            let server = if solana {
+                server.with_solana_listener(taken.0.clone())
+            } else {
+                server.with_aptos_listener(taken.0.clone())
+            };
+            let error = server
+                .run(free_loopback().await.to_string())
+                .await
+                .expect_err("the address is taken")
+                .to_string();
+            assert!(error.contains(&taken.0), "{error}");
+            assert!(error.contains(variable), "{error}");
+        }
+    }
+
     #[tokio::test]
     async fn aptos_shared_listener_uses_rpc_admission() {
         let consensus = Arc::new(PoWEngine::new(0));
