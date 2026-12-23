@@ -2758,7 +2758,7 @@ fn step_evm_frame(
                 ) {
                     Ok(PreparedTarget::Bytecode(child)) => {
                         *pending_ret = Some((ret_off, ret_len));
-                        return Ok(EvmFrameOutcome::CallChild(Box::new(child)));
+                        return Ok(EvmFrameOutcome::CallChild(child));
                     }
                     Ok(PreparedTarget::Finished(OutcomeStatus::Success, sub_out)) => {
                         if host.commit_top_overlay().is_ok() {
@@ -2899,7 +2899,7 @@ struct EvmTargetDispatch<'a> {
 
 enum PreparedTarget {
     Finished(OutcomeStatus, Vec<u8>),
-    Bytecode(EvmExecFrame),
+    Bytecode(Box<EvmExecFrame>),
 }
 
 fn prepare_evm_target(
@@ -2989,7 +2989,7 @@ fn prepare_evm_target(
         return Ok(PreparedTarget::Finished(st, out));
     }
     let jumpdests = valid_jumpdests(&code);
-    Ok(PreparedTarget::Bytecode(EvmExecFrame {
+    Ok(PreparedTarget::Bytecode(Box::new(EvmExecFrame {
         self_addr: *storage_addr,
         caller20: *caller20,
         value_wei,
@@ -3003,7 +3003,7 @@ fn prepare_evm_target(
         pc: 0,
         jumpdests,
         pending_ret: None,
-    }))
+    })))
 }
 
 fn dispatch_evm_target(
@@ -3021,7 +3021,7 @@ fn dispatch_evm_target(
             host.discard_top_overlay();
             return Ok((status, out));
         }
-        Ok(PreparedTarget::Bytecode(frame)) => frame,
+        Ok(PreparedTarget::Bytecode(frame)) => *frame,
         Err(e) => {
             host.discard_top_overlay();
             return Err(e);

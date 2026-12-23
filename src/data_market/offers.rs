@@ -491,6 +491,11 @@ impl MarketplaceRegistry {
     /// Returns an error if the operation fails.
     pub fn register_data_asset(&mut self, asset: DataAsset) -> Result<AssetId, String> {
         asset.validate()?;
+        // The per-owner ceiling counts active rows, so a row that arrives
+        // already revoked would take table space no ceiling sees.
+        if !asset.is_active() {
+            return Err("DataAsset must be registered active".into());
+        }
         if self.data_assets.contains_key(&asset.asset_id) {
             return Err("DataAsset already registered".into());
         }
@@ -553,8 +558,14 @@ impl MarketplaceRegistry {
     /// # Errors
     ///
     /// Every check of [`Self::create_access_grant`] but the embedded
-    /// signature.
+    /// signature, and a record that is already used or revoked.
     pub fn create_access_grant_by_owner(&mut self, grant: AccessGrant) -> Result<GrantId, String> {
+        // The record comes from the transaction as the sender wrote it. One
+        // that is already spent or revoked passes under the per-owner
+        // ceiling, which counts live rows only.
+        if grant.status != super::data_rights::AccessGrantStatus::Active || grant.reads_used != 0 {
+            return Err("AccessGrant must be recorded active and unused".into());
+        }
         self.create_access_grant_checked(grant, false)
     }
 
@@ -589,7 +600,7 @@ impl MarketplaceRegistry {
         if self.access_grants.contains_key(&grant.grant_id) {
             return Err("AccessGrant already registered".into());
         }
-        self.check_access_grant_capacity(&grant.owner)?;
+        self.check_access_grant_capacity(&grant.owner, grant.issued_at_block)?;
         // DAO policy is applied here. Until now `encryption_policies` was a
         // record that was only written and read: `set_encryption_policy`
         // validated and stored it, `active_encryption_policies` listed it, and
@@ -606,22 +617,32 @@ impl MarketplaceRegistry {
     }
 
     /// Single capacity gate shared by every path that inserts into `access_grants`.
-    fn check_access_grant_capacity(&self, owner: &Address) -> Result<(), String> {
-        let owner_active = self
+    ///
+    /// `now` is a height the chain has reached. A grant that can no longer
+    /// authorize a read (revoked, expired or used up) takes no owner slot,
+    /// and a full table drops those rows before it refuses: they would
+    /// otherwise hold the shared table for good.
+    fn check_access_grant_capacity(&mut self, owner: &Address, now: u64) -> Result<(), String> {
+        let is_live = |grant: &AccessGrant| {
+            grant.status == super::data_rights::AccessGrantStatus::Active
+                && now <= grant.expires_at_block
+                && grant.reads_used < grant.max_reads
+        };
+        let owner_live = self
             .access_grants
             .values()
-            .filter(|existing| {
-                existing.owner == *owner
-                    && existing.status == super::data_rights::AccessGrantStatus::Active
-            })
+            .filter(|existing| existing.owner == *owner && is_live(existing))
             .count();
-        if owner_active >= MAX_ACCESS_GRANTS_PER_OWNER {
+        if owner_live >= MAX_ACCESS_GRANTS_PER_OWNER {
             return Err(format!(
                 "owner reached maximum active access grants ({MAX_ACCESS_GRANTS_PER_OWNER})"
             ));
         }
         if self.access_grants.len() >= MAX_ACCESS_GRANTS {
-            return Err("access grant registry is full".into());
+            self.access_grants.retain(|_, grant| is_live(grant));
+            if self.access_grants.len() >= MAX_ACCESS_GRANTS {
+                return Err("access grant registry is full".into());
+            }
         }
         Ok(())
     }
@@ -736,7 +757,8 @@ impl MarketplaceRegistry {
         &mut self,
         authorization: SaleAuthorization,
     ) -> Result<SaleAuthorizationId, String> {
-        self.create_sale_authorization_checked(authorization, true)
+        // No height is known here, so no row counts as expired.
+        self.create_sale_authorization_checked(authorization, true, 0)
     }
 
     /// Record a sale authorization whose seller signed the carrying
@@ -745,18 +767,28 @@ impl MarketplaceRegistry {
     /// # Errors
     ///
     /// Every check of [`Self::create_sale_authorization`] but the embedded
-    /// signature.
+    /// signature, and a record that is already used up or expired.
     pub fn create_sale_authorization_by_seller(
         &mut self,
         authorization: SaleAuthorization,
+        current_block: u64,
     ) -> Result<SaleAuthorizationId, String> {
-        self.create_sale_authorization_checked(authorization, false)
+        // As with grants, the counter is what the sender wrote: a record that
+        // arrives used up or expired escapes the per-seller ceiling.
+        if authorization.grants_issued != 0 {
+            return Err("SaleAuthorization must be recorded with no grants issued".into());
+        }
+        if authorization.expires_at_block < current_block {
+            return Err("SaleAuthorization is already expired".into());
+        }
+        self.create_sale_authorization_checked(authorization, false, current_block)
     }
 
     fn create_sale_authorization_checked(
         &mut self,
         authorization: SaleAuthorization,
         check_embedded_signature: bool,
+        now: u64,
     ) -> Result<SaleAuthorizationId, String> {
         authorization.validate_shape()?;
         let asset = self
@@ -788,13 +820,15 @@ impl MarketplaceRegistry {
         {
             return Err("SaleAuthorization already registered".into());
         }
+        // An expired authorization can sell nothing, so it takes no seller
+        // slot, and a full table drops such rows before it refuses.
+        let is_live = |existing: &SaleAuthorization| {
+            now <= existing.expires_at_block && existing.grants_issued < existing.max_grants
+        };
         let seller_live = self
             .sale_authorizations
             .values()
-            .filter(|existing| {
-                existing.seller == authorization.seller
-                    && existing.grants_issued < existing.max_grants
-            })
+            .filter(|existing| existing.seller == authorization.seller && is_live(existing))
             .count();
         if seller_live >= MAX_SALE_AUTHORIZATIONS_PER_SELLER {
             return Err(format!(
@@ -802,7 +836,11 @@ impl MarketplaceRegistry {
             ));
         }
         if self.sale_authorizations.len() >= MAX_SALE_AUTHORIZATIONS {
-            return Err("sale authorization registry is full".into());
+            self.sale_authorizations
+                .retain(|_, existing| is_live(existing));
+            if self.sale_authorizations.len() >= MAX_SALE_AUTHORIZATIONS {
+                return Err("sale authorization registry is full".into());
+            }
         }
         let id = authorization.authorization_id;
         self.sale_authorizations.insert(id, authorization);
@@ -913,7 +951,7 @@ impl MarketplaceRegistry {
         if self.access_grants.contains_key(&grant.grant_id) {
             return Err("AccessGrant already registered".into());
         }
-        self.check_access_grant_capacity(&grant.owner)?;
+        self.check_access_grant_capacity(&grant.owner, current_block)?;
         // The seller's authorization window is not a SECURITY ceiling: the
         // seller sets it. The DAO's ceiling is applied identically on both
         // paths, or a marketplace purchase would be a side door around it.
@@ -2469,5 +2507,104 @@ mod tests {
             true,
         );
         reg.register_data_asset(honest).unwrap();
+    }
+
+    /// A dead row takes no slot and no table space: expired authorizations
+    /// used to count against their seller for good, and with no way to spend
+    /// them on chain a seller had 256 authorizations in a lifetime.
+    #[test]
+    fn a_dead_row_holds_neither_a_slot_nor_the_table() {
+        let asset = DataAsset::new(addr(1), ContentId::public(b"dead rows"), [1u8; 32], true);
+        let mut reg = MarketplaceRegistry::new();
+        reg.register_data_asset(asset.clone()).unwrap();
+        let sale = |price: u64, from: u64, until: u64| {
+            let mut a = SaleAuthorization::new_unsigned(
+                asset.asset_id,
+                asset.owner,
+                price,
+                from,
+                until,
+                1,
+                [2u8; 32],
+            );
+            a.seller_signature = Signature64::from([9u8; 64]);
+            a
+        };
+        let slots = MAX_SALE_AUTHORIZATIONS_PER_SELLER as u64;
+        for price in 1..=slots {
+            reg.create_sale_authorization_by_seller(sale(price, 1, 20), 10)
+                .unwrap();
+        }
+        let next = sale(slots + 1, 1, 90);
+        assert!(reg
+            .create_sale_authorization_by_seller(next.clone(), 20)
+            .is_err());
+        reg.create_sale_authorization_by_seller(next, 21).unwrap();
+
+        // The full shared table drops what can no longer sell.
+        let filler = sale(1, 1, 20);
+        for n in 0..MAX_SALE_AUTHORIZATIONS {
+            let mut id = [0xEE; 32];
+            id[..8].copy_from_slice(&(n as u64).to_le_bytes());
+            reg.sale_authorizations.insert(AssetId(id), filler.clone());
+        }
+        reg.create_sale_authorization_by_seller(sale(slots + 2, 1, 90), 21)
+            .unwrap();
+        assert_eq!(reg.sale_authorizations.len(), 2);
+
+        let grant = |purpose: u8, from: u64, until: u64| {
+            let mut g = AccessGrant::new_unsigned(
+                asset.asset_id,
+                asset.owner,
+                addr(2),
+                addr(2),
+                1,
+                from,
+                until,
+                1,
+                [purpose; 32],
+            );
+            g.owner_signature = Signature64::from([9u8; 64]);
+            g
+        };
+        let filler = grant(1, 10, 20);
+        for n in 0..MAX_ACCESS_GRANTS {
+            let mut id = [0xEE; 32];
+            id[..8].copy_from_slice(&(n as u64).to_le_bytes());
+            reg.access_grants.insert(AssetId(id), filler.clone());
+        }
+        assert!(reg.create_access_grant_by_owner(grant(2, 20, 90)).is_err());
+        reg.create_access_grant_by_owner(grant(2, 21, 90)).unwrap();
+        assert_eq!(reg.access_grants.len(), 1);
+    }
+
+    /// The ceilings count live rows, so a row the sender wrote as already
+    /// dead would fill the shared table past all of them.
+    #[test]
+    fn a_row_that_arrives_dead_is_refused() {
+        let asset = DataAsset::new(addr(1), ContentId::public(b"born dead"), [1u8; 32], true);
+        let mut reg = MarketplaceRegistry::new();
+        let mut revoked = asset.clone();
+        revoked.status = DataAssetStatus::Revoked;
+        assert!(reg.register_data_asset(revoked).is_err());
+        reg.register_data_asset(asset.clone()).unwrap();
+
+        let mut spent = signed_sale_authorization(&asset);
+        spent.grants_issued = spent.max_grants;
+        assert!(reg.create_sale_authorization_by_seller(spent, 15).is_err());
+        let sale = signed_sale_authorization(&asset);
+        assert!(reg
+            .create_sale_authorization_by_seller(sale.clone(), 21)
+            .is_err());
+        reg.create_sale_authorization_by_seller(sale, 20).unwrap();
+
+        let mut used = signed_grant(&asset, addr(2), 1);
+        used.reads_used = 1;
+        assert!(reg.create_access_grant_by_owner(used).is_err());
+        let mut revoked = signed_grant(&asset, addr(2), 1);
+        revoked.status = AccessGrantStatus::Revoked;
+        assert!(reg.create_access_grant_by_owner(revoked).is_err());
+        reg.create_access_grant_by_owner(signed_grant(&asset, addr(2), 1))
+            .unwrap();
     }
 }
