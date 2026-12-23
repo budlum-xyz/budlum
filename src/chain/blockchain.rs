@@ -2368,8 +2368,7 @@ impl Blockchain {
     /// # Errors
     ///
     /// Evidence no node can use: signed for another chain, larger than a block
-    /// carries, or without two valid signatures over two blocks of one leader
-    /// round.
+    /// carries, or without two seals over two blocks of one height.
     pub fn submit_slashing_evidence(&mut self, evidence: SlashingEvidence) -> Result<bool, String> {
         // Cheap checks first. Any peer can sign headers with a throwaway key,
         // so the producer must be a known validator and the headers must be
@@ -9735,10 +9734,16 @@ impl Blockchain {
             .as_ref()
             .map(|metrics| metrics.consensus_round_seconds.start_timer());
 
-        // A block that rivals a committed height is rejected below, so the
-        // commit path never sees it. Let the engine look at it first: two
-        // signed blocks from one producer at one height are slashable.
-        if usize::try_from(block.index).is_ok_and(|index| index < self.chain.len()) {
+        // A block that rivals a committed height, or that stands on another
+        // parent than the tip, is rejected below, so the commit path never
+        // sees it. Let the engine look at it first: two sealed blocks from one
+        // producer at one height are slashable.
+        let height = self.chain.len() as u64;
+        let on_the_tip = self
+            .chain
+            .last()
+            .is_some_and(|tip| tip.hash == block.previous_hash);
+        if block.index < height || (block.index == height && !on_the_tip) {
             self.observe_rival(&block);
         }
 
@@ -10649,11 +10654,19 @@ impl Blockchain {
         }
     }
 
-    /// Show the engine a block that rivals a committed one, when its producer
+    /// Show the engine a block this chain does not take, when its producer
     /// sealed it. The pool holds one proof per producer: a block somebody else
     /// made up, or the producer itself without a good seal, would take that
     /// place with a proof no block can carry.
+    ///
+    /// The engine remembers two epochs of blocks, so an older rival has nothing
+    /// to be compared with and is not worth the check of its seal.
     fn observe_rival(&mut self, rival: &Block) {
+        let remembered =
+            crate::core::chain_config::epoch_len_for_chain_id(self.chain_id).saturating_mul(2);
+        if rival.index.saturating_add(remembered) < self.chain.len() as u64 {
+            return;
+        }
         if rival.is_fallback() {
             self.observe_rival_fallback(rival);
             return;
@@ -14367,6 +14380,29 @@ mod tests {
         assert_eq!(pool.len(), 1);
         assert_eq!(pool[0].header1.producer, Some(offender));
         assert_eq!(pool[0].header2.hash, rival.hash);
+    }
+
+    /// A block on another parent than the tip is refused, and it is still one
+    /// half of a proof: its producer may have sealed a second one.
+    #[test]
+    fn refused_blocks_of_one_height_prove_a_double_sign() {
+        let engine = Arc::new(crate::consensus::PoSEngine::new(
+            crate::consensus::pos::PoSConfig::default(),
+            None,
+        ));
+        let mut bc = Blockchain::new(engine, None, 45262, None);
+        let keys = crate::crypto::primitives::ValidatorKeys::generate().unwrap();
+        let offender = seat_with_lane_key(&mut bc.state, &keys, 2000);
+        let height = bc.chain.len() as u64;
+        for at in [1_000, 1_001] {
+            assert!(bc.drain_local_slashing_evidence().is_empty());
+            let refused = bc.validate_and_add_block(sealed_block(&keys, height, at));
+            assert!(refused.is_err());
+        }
+        let pool = bc.drain_local_slashing_evidence();
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].header1.producer, Some(offender));
+        assert_eq!(bc.chain.len() as u64, height);
     }
 
     #[test]

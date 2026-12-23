@@ -20,7 +20,7 @@ Settlement state transitions (Commitment + Domain Height Update + Hash Update) a
 ## 2. Validator Economics (PoS)
 
 ### 2.1 Slashing Evidence
-Double-signing evidence consists of two conflicting headers signed by the same validator.
+Double-signing evidence consists of two different headers of one height, each sealed with the lane A key of the same validator. The leader round and the parent do not matter: a height has one block leaf of a lane key, and no signer uses it twice.
 - **Propagation**: Evidence is gossiped via `NetworkMessage::SlashingEvidence`.
 - **Execution**: When evidence is included in a block, the validator's stake is reduced by `slash_ratio_fixed` and they are moved to the `jailed` state.
 

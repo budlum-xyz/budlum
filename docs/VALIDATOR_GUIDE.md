@@ -39,14 +39,25 @@ writes one for a devnet only.
 
 Hash signature keys are stateful. The work-lane node keeps the LMS leaf
 counter in the key file itself (its `next_leaf` line, outside the sealed
-part) and replaces the whole file crash-safely before every signature. The lane A node resumes above the
-last leaf the chain accepted from its key (section 7). A work-lane node whose
-counter is behind the chain, as after a restored backup, passes over the 64
-leaves above the highest one the chain took from it. That is a safety net and
-not a backup plan: the chain does not know what the node signed and no block
-carried.
-Never copy a key file to a second machine and never restore an old copy of a
-work key: signing twice with one leaf is slashable.
+part) and replaces the whole file crash-safely before every signature. The
+lane A node keeps its counter in `<key file>.next_leaf` beside the validator
+key file, written the same way, and also resumes above the last leaf the chain
+accepted from its key (section 7). Both nodes need write access to the folder
+of the key file, and refuse to start while another process signs with it. A
+work-lane node whose counter is behind the chain, as after a restored backup,
+passes over the 64 leaves above the highest one the chain took from it. That is
+a safety net and not a backup plan: the chain does not know what the node
+signed and no block carried.
+
+Never run one key on two machines, and never bring back an old copy of a work
+key or of a `.next_leaf` file: signing twice with one leaf is slashable. Two
+blocks sealed for one height are a double signature in any round and on any
+parent. When a validator moves, stop the old machine for good and copy the
+key file with its `.next_leaf` file. An old image of the whole machine brings
+an old counter back too: start such a node without its keys, let it reach the
+tip, and only then give it the keys again. A validator without a single peer
+produces nothing on testnet and mainnet, because it cannot know whether its tip
+is old.
 
 ## Lane A duties
 

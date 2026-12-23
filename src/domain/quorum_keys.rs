@@ -731,7 +731,7 @@ impl LaneJournal {
     fn record(&mut self, name: String, leaf: u32, message: String) -> Result<(), String> {
         self.spent.insert(name, SpentLeaf { leaf, message });
         let bytes = serde_json::to_vec_pretty(&self.spent).map_err(|e| e.to_string())?;
-        crate::crypto::key_file::write_atomic_owner_only(&self.path, &bytes)
+        crate::crypto::key_file::write_durable_owner_only(&self.path, &bytes)
             .map_err(|e| format!("cannot write {}: {e}", self.path.display()))
     }
 }

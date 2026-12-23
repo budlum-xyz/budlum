@@ -118,6 +118,7 @@ fn load_aggregator_key(
 ) -> Result<budlum_core::aggregation::agg_key::AggregatorKey, String> {
     use budlum_budl::lms::LmsHeight;
     use budlum_core::aggregation::agg_key::{AggregatorKey, NETWORK_HEIGHT};
+    use budlum_core::consensus::ldf::leaf_mark::LeafMark;
     use budlum_core::consensus::ldf::leaf_rows::LeafRowCache;
     let seed = read_aggregator_seed(path)?;
     let height = if network == budlum_core::core::chain_config::Network::Devnet {
@@ -125,28 +126,10 @@ fn load_aggregator_key(
     } else {
         NETWORK_HEIGHT
     };
-    let journal_path = format!("{path}.next_leaf");
-    let next_leaf = match std::fs::read_to_string(&journal_path) {
-        Ok(text) => text
-            .trim()
-            .parse::<u32>()
-            .map_err(|e| format!("aggregator leaf journal {journal_path} is malformed: {e}"))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-        Err(e) => {
-            return Err(format!(
-                "cannot read aggregator leaf journal {journal_path}: {e}"
-            ))
-        }
-    };
-    let journal = move |next: u32| -> Result<(), String> {
-        use std::io::Write;
-        let tmp = format!("{journal_path}.tmp");
-        let mut file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-        file.write_all(next.to_string().as_bytes())
-            .and_then(|()| file.sync_all())
-            .map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, &journal_path).map_err(|e| e.to_string())
-    };
+    let mut mark = LeafMark::beside(std::path::Path::new(path))?;
+    let next_leaf = u32::try_from(mark.next())
+        .map_err(|_| format!("the leaf counter of {path} is past any tree"))?;
+    let journal = move |next: u32| mark.raise(u64::from(next));
     let rows = LeafRowCache::beside(std::path::Path::new(path));
     let key = AggregatorKey::open(&seed, height, next_leaf, &rows)
         .map_err(|e| format!("cannot open aggregator key {path}: {e}"))?;
@@ -190,6 +173,17 @@ fn claim_new_key_file_or_exit(path: &str) {
 /// costs this node a handful of slots rather than the block times it would
 /// have led.
 const PRODUCER_SYNC_HOLD: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether a producer had a peer for a whole slot. A node nobody talks to
+/// cannot know that its tip is old: right after a restore it would seal
+/// heights the network filled long ago, some of them with its own blocks. The
+/// slot after the first connection is for the handshake, which opens a sync
+/// round when the peer's chain is the taller one.
+const fn in_company(peers: usize, before: &mut bool) -> bool {
+    let had_peers = *before;
+    *before = peers > 0;
+    had_peers && peers > 0
+}
 
 /// The daemon block-production loop runs for every engine that produces from this process.
 /// `PoA` is included: the engine signs only when this node is the elected leader, and
@@ -1235,6 +1229,24 @@ async fn async_main() {
             let engine = match hcle_chain {
                 Some(chain) => engine.with_hcle_chain(chain),
                 None => engine,
+            };
+            // What this validator key signed is written down before it signs.
+            // A devnet key seals no block and is nobody's stake.
+            let engine = match &config.validator_key_file {
+                Some(path)
+                    if config.network != budlum_core::core::chain_config::Network::Devnet =>
+                {
+                    match budlum_core::consensus::ldf::leaf_mark::LeafMark::beside(
+                        std::path::Path::new(path),
+                    ) {
+                        Ok(mark) => engine.with_lane_a_mark(mark),
+                        Err(e) => {
+                            eprintln!("CRITICAL: {e}; refusing to sign with {path}");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                _ => engine,
             };
             // Work-lane key: a node that is also a lane B member locks and
             // attests with it. The file is named by the environment only.
@@ -2361,6 +2373,8 @@ async fn async_main() {
         if cli_producer_address.is_some() || holds_lane_b {
             let chain_p = chain.clone();
             let client_p = client.clone();
+            // One node alone is a whole devnet.
+            let may_be_alone = config.network == budlum_core::core::chain_config::Network::Devnet;
             let interval_ms = network_params
                 .slot_ms
                 .max(u64::try_from(budlum_core::consensus::MIN_BLOCK_INTERVAL_MS).unwrap_or(1_000));
@@ -2376,8 +2390,15 @@ async fn async_main() {
                 // every tick that produces, so a fresh round starts a fresh
                 // window and a stale one cannot accumulate.
                 let mut hold_deadline: Option<tokio::time::Instant> = None;
+                let mut had_peers = false;
                 loop {
                     tick.tick().await;
+                    let peers = client_p
+                        .peer_count
+                        .load(std::sync::atomic::Ordering::SeqCst);
+                    if !in_company(peers, &mut had_peers) && !may_be_alone {
+                        continue;
+                    }
                     // A node that is catching up produces nothing. Two nodes on
                     // a mesh that is still forming otherwise build the same
                     // height at once - each has only genesis, each is the
@@ -2524,10 +2545,22 @@ async fn async_main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        claim_new_key_file, console_producer, daemon_producer_loop_runs, prune_database_backups,
-        try_load_signing_key, write_database_backup,
+        claim_new_key_file, console_producer, daemon_producer_loop_runs, in_company,
+        prune_database_backups, try_load_signing_key, write_database_backup,
     };
     use budlum_core::cli::ConsensusType;
+
+    #[test]
+    fn a_producer_waits_for_a_peer_and_one_slot_more() {
+        let mut before = false;
+        let slots = [0, 0, 2, 2, 1, 0, 1, 1];
+        let may = slots.map(|peers| in_company(peers, &mut before));
+        assert_eq!(
+            may,
+            [false, false, false, true, true, false, false, true],
+            "the slot after a node found company belongs to the handshake"
+        );
+    }
 
     #[test]
     fn zero_retention_refuses_backup_without_deleting_existing_files() {

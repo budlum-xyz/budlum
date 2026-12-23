@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 #[cfg(feature = "p2p-mdns")]
 use libp2p::{mdns, swarm::behaviour::toggle::Toggle};
@@ -6083,6 +6083,12 @@ impl Node {
                                                 if our_block.hash != block.hash {
                                                     info!("Fork detected at height {} (ours: {}... theirs: {}...)", block.index, log_prefix(&our_block.hash, 8), log_prefix(&block.hash, 8));
 
+                                                    // The chain refuses the block and keeps what it
+                                                    // proves: a producer that sealed two for one
+                                                    // height is slashed, whichever block won.
+                                                    if let Err(refusal) = self.chain.validate_and_add_block((*block).clone()).await {
+                                                        debug!("Rival block #{} not taken: {refusal}", block.index);
+                                                    }
                                                     info!("Fork detected at height {} - initiating sync to resolve fork", block.index);
                                                     if self.sync_state.load(Ordering::SeqCst) == 0 {
                                                         let locator = self.chain.get_locator().await;

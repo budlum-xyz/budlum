@@ -139,7 +139,7 @@ pub fn sealed_by_its_producer(header: &BlockHeader, ldf: &LdfState) -> bool {
 
 /// Whether both headers of `evidence` carry a seal of the producer's lane A
 /// keys: the only proof of a double sign the chain takes. The structural
-/// rules (one height, one round, one parent, two hashes) are
+/// rules (one height, one producer, two hashes) are
 /// [`crate::consensus::pos::slashing_evidence_is_valid`].
 #[must_use]
 pub fn seals_prove_double_sign(evidence: &SlashingEvidence, ldf: &LdfState) -> bool {
