@@ -312,9 +312,10 @@ pub(super) fn one_history(backend: &mut Backend<'_>) -> Result<String, String> {
 /// same global header for its checkpoint, and at one tip the same external
 /// intake digest.
 fn same_state(height: u64) -> Result<(), String> {
-    let ours = block_at(RPC_PORT, height).ok_or("the RPC node lost its finalized block")?;
-    let theirs =
-        block_at(FOLLOWER.public, height).ok_or("the follower lost its finalized block")?;
+    let ours = wait_for(tries(120), || block_at(RPC_PORT, height))
+        .ok_or("the RPC node lost its finalized block")?;
+    let theirs = wait_for(tries(120), || block_at(FOLLOWER.public, height))
+        .ok_or("the follower lost its finalized block")?;
     if ours != theirs {
         return Err(format!(
             "two full nodes hold two blocks at finalized height {height}: {ours:?} and {theirs:?}"
@@ -332,8 +333,15 @@ fn same_state(height: u64) -> Result<(), String> {
             field(&header, "settlementFinalityRoot")?,
         ))
     };
-    let (ours, theirs) = (global(RPC_PORT), global(FOLLOWER.public));
-    if ours.is_none() || ours != theirs {
+    // A listener whose budget of the minute is spent refuses the question. That
+    // is no answer about the header, so it is asked again.
+    let answered = |port| {
+        wait_for(tries(120), || global(port)).ok_or_else(|| {
+            format!("port {port} named no global header below block {height} for 120 s")
+        })
+    };
+    let (ours, theirs) = (answered(RPC_PORT)?, answered(FOLLOWER.public)?);
+    if ours != theirs {
         return Err(format!(
             "two full nodes hold two global headers below block {height}: {ours:?} and {theirs:?}"
         ));
@@ -357,22 +365,24 @@ fn same_state(height: u64) -> Result<(), String> {
 }
 
 /// The newest global header whose checkpoint is at or below block `height`,
-/// by bisection: global heights are dense from 0.
+/// by bisection: global heights are dense from 0. `None` as well when one
+/// question went unanswered, since a refusal says nothing about the header.
 fn newest_global_header(port: u16, height: u64) -> Option<u64> {
     let covered = |at: u64| {
-        call_at(port, "bud_getGlobalHeader", &format!("[{at}]"))
-            .as_ref()
-            .and_then(|header| header.get("checkpointHeight"))
-            .and_then(quantity)
-            .is_some_and(|checkpoint| checkpoint <= height)
+        call_at(port, "bud_getGlobalHeader", &format!("[{at}]")).map(|header| {
+            header
+                .get("checkpointHeight")
+                .and_then(quantity)
+                .is_some_and(|checkpoint| checkpoint <= height)
+        })
     };
     let (mut low, mut high) = (0u64, height.checked_add(1)?);
-    if !covered(low) {
+    if !covered(low)? {
         return None;
     }
     while high.checked_sub(low)? > 1 {
         let middle = low + (high - low) / 2;
-        if covered(middle) {
+        if covered(middle)? {
             low = middle;
         } else {
             high = middle;
@@ -410,7 +420,7 @@ pub(super) fn quiet_again(backend: &mut Backend<'_>, secs: u64) -> Result<(), St
 /// Where the chain says a transaction stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Standing {
-    block: u64,
+    pub(super) block: u64,
     is_final: bool,
     provisional: bool,
     grade: Option<String>,

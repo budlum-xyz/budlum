@@ -8,8 +8,8 @@ use super::doors::{note, Signer, World, BUD};
 use super::keys::{JOINER, JOINER_WORK};
 use super::network::{back_up, field, gauge, restore, seat_port, tries};
 use super::{
-    call, nonce, seat_bootnodes, wait_for, Lanes, ValidatorNode, LOCAL_VAL_METRICS_BASE, RPC_NODE,
-    TREASURY,
+    call, finalized, nonce, seat_bootnodes, wait_for, Lanes, ValidatorNode, LOCAL_VAL_METRICS_BASE,
+    RPC_NODE, TREASURY,
 };
 use crate::json::{self, Value};
 
@@ -238,11 +238,9 @@ pub(super) fn restored(world: &mut World<'_, '_>) -> Result<String, String> {
     ))
 }
 
-/// An operator who was not at the genesis starts a node, bonds in both lanes
-/// and gets a seat in each. A seat held for a slashed validator is free then.
-pub(super) fn joins(world: &mut World<'_, '_>) -> Result<String, String> {
-    let begun = Instant::now();
-    let paper = |world: &World<'_, '_>, name: &str, what: &str| {
+/// The accounts of the ninth validator and work-lane member, without `0x`.
+fn ninth(world: &World<'_, '_>) -> Result<(String, String), String> {
+    let paper = |name: &str, what: &str| {
         let path = world.file(&format!("{name}.json"));
         fs::read_to_string(&path)
             .map_err(|e| format!("cannot read {path}: {e}"))
@@ -250,8 +248,14 @@ pub(super) fn joins(world: &mut World<'_, '_>) -> Result<String, String> {
             .and_then(|record| field(&record, what).ok_or_else(|| format!("{path} has no {what}")))
             .map(|address| address.trim_start_matches("0x").to_string())
     };
-    let validator = paper(world, JOINER, "validator")?;
-    let member = paper(world, JOINER_WORK, "address")?;
+    Ok((paper(JOINER, "validator")?, paper(JOINER_WORK, "address")?))
+}
+
+/// An operator who was not at the genesis starts a node, bonds in both lanes
+/// and gets a seat in each. A seat held for a slashed validator is free then.
+pub(super) fn joins(world: &mut World<'_, '_>) -> Result<String, String> {
+    let begun = Instant::now();
+    let (validator, member) = ninth(world)?;
     let [key, work_key, work_wallet] = [
         format!("{JOINER}.key"),
         format!("{JOINER_WORK}.key"),
@@ -325,6 +329,110 @@ pub(super) fn joins(world: &mut World<'_, '_>) -> Result<String, String> {
         "proposed block {proposed} and signed leaf {signed} of lane B, {} s after its node \
          started; no seat is held any more",
         begun.elapsed().as_secs()
+    ))
+}
+
+/// Epochs a stake or a bond waits on the testnet after its owner leaves.
+const WAITING_EPOCHS: u64 = 1_152;
+
+/// Whether the committees of the newest certified checkpoint hold `validator`
+/// (lane A) and `member` (lane B).
+fn seated(validator: &str, member: &str) -> Option<(bool, bool)> {
+    let proof = call("bud_getLdfCheckpointProof", "[null]")?;
+    let holds = |set: &str, id: &str| {
+        Some(proof.get(set)?.as_array()?.iter().any(|seat| {
+            field(seat, "id").is_some_and(|seated| seated.trim_start_matches("0x") == id)
+        }))
+    };
+    Some((holds("laneASet", validator)?, holds("laneBSet", member)?))
+}
+
+/// Whether each lane has fewer than eight whole members among the genesis
+/// seats, and so cannot spare one more.
+fn short_lanes(world: &World<'_, '_>) -> Result<(bool, bool), String> {
+    let (mut stake, mut work) = (0, 0);
+    for seat in 1..=8 {
+        stake += usize::from(holds(&profile(world, seat)?, "eligible"));
+        let member = world.address(Signer::Work(seat))?;
+        let profile = call("bud_workMemberProfile", &format!("[\"0x{member}\"]"));
+        let status = profile.as_ref().and_then(|own| field(own, "status"));
+        work += usize::from(status.as_deref() == Some("member"));
+    }
+    Ok((stake < 8, work < 8))
+}
+
+/// The ninth validator leaves both lanes. Its stake and its bond wait and the
+/// committees go on without it; its node runs until then. A lane that would
+/// fall below eight members keeps the seat, and the node with it.
+pub(super) fn leaves(world: &mut World<'_, '_>) -> Result<String, String> {
+    let begun = Instant::now();
+    let (validator, member) = ninth(world)?;
+    wait_for(tries(1_800), || {
+        seated(&validator, &member).filter(|seats| *seats == (true, true))
+    })
+    .ok_or("the ninth validator got no seat in both lanes in 1800 s")?;
+    let key = world.file(&format!("{JOINER}.key"));
+    let wallet = world.file(&format!("{JOINER_WORK}.wallet"));
+    world
+        .backend
+        .bud(&["validator", "exit", "--key-file", &key])?;
+    world
+        .backend
+        .bud(&["work", "exit", "--key-file", &wallet])?;
+    let stake_free = wait_for(tries(120), || {
+        let profile = profile_of(&validator).ok()?;
+        let exit = profile.get("pendingSelfExit")?.as_array()?.first()?;
+        exit.get("releaseEpoch")?.as_u64()
+    })
+    .ok_or("the validator's exit is not on the chain after 120 s")?;
+    let bond_free = wait_for(tries(120), || {
+        call("bud_workMemberProfile", &format!("[\"0x{member}\"]"))
+            .filter(|profile| field(profile, "status").as_deref() == Some("exiting"))?
+            .get("releaseEpoch")?
+            .as_u64()
+    })
+    .ok_or("the member's exit is not on the chain after 120 s")?;
+    if stake_free.abs_diff(bond_free) > 1 || stake_free < WAITING_EPOCHS {
+        return Err(format!(
+            "the stake waits until epoch {stake_free} and the bond until epoch {bond_free}"
+        ));
+    }
+    match world
+        .backend
+        .bud(&["work", "withdraw", "--key-file", &wallet])
+    {
+        Err(said) if said.contains("waiting time") => {}
+        other => return Err(format!("a bond that waits could be withdrawn: {other:?}")),
+    }
+    note("the ninth validator left both lanes");
+    let kept = short_lanes(world)?;
+    let settled = || {
+        let held = gauge(RPC_NODE.metrics, "budlum_lane_held_seats")?;
+        (seated(&validator, &member)? == kept && held == u64::from(kept.0) + u64::from(kept.1))
+            .then_some(())
+    };
+    wait_for(tries(1_800), settled)
+        .ok_or_else(|| format!("the lanes do not come to hold the seats {kept:?} in 1800 s"))?;
+    let after = begun.elapsed().as_secs();
+    let (blocks, node) = if kept == (false, false) {
+        world.stack()?.1.dismiss(JOINER);
+        (20, "the lanes let both seats go, and its node stopped")
+    } else {
+        // Two epochs: a seat that is only late to go is gone by then.
+        (
+            100,
+            "a lane with seven other members keeps its seat, and its node runs on",
+        )
+    };
+    let before = finalized();
+    wait_for(tries(900), || {
+        (finalized() >= before + blocks).then_some(())
+    })
+    .ok_or("finality did not go on after the ninth validator left")?;
+    settled().ok_or_else(|| format!("the lanes no longer hold the seats {kept:?}"))?;
+    Ok(format!(
+        "stake and bond wait until epochs {stake_free} and {bond_free}; {node}, {after} s after \
+         it asked to leave"
     ))
 }
 
