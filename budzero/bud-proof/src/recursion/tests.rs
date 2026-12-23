@@ -329,3 +329,44 @@ fn a_tree(fan_in: usize, levels: usize) {
 fn a_tree_verifies_and_binds_the_list_of_children() {
     a_tree(2, 2);
 }
+
+/// Two executions under one batch: another order, another list and a false
+/// statement are refused.
+#[test]
+fn a_batch_binds_every_execution() {
+    let activation = MainnetActivation::default();
+    let runs = [execution(1, 2), execution(3, 4)];
+    let list: Vec<_> = runs
+        .iter()
+        .map(|(program, vm, public_inputs)| Execution {
+            trace: &vm.trace,
+            public_inputs,
+            program,
+        })
+        .collect();
+    let proof = prove_batch(&list, activation).expect("the batch proves");
+    let statement = |at: usize| ExecutionStatement {
+        public_inputs: &runs[at].2,
+        program: &runs[at].0,
+    };
+    let verify = |list: &[ExecutionStatement<'_>]| verify_batch(list, activation, &proof);
+    verify(&[statement(0), statement(1)]).expect("the batch verifies");
+    assert!(verify(&[statement(1), statement(0)]).is_err());
+    assert!(verify(&[statement(0)]).is_err());
+    assert!(verify(&[]).is_err());
+    let mut lie = runs[1].2.clone();
+    lie.gas_used += 1;
+    let lie = ExecutionStatement {
+        public_inputs: &lie,
+        program: &runs[1].0,
+    };
+    assert!(verify(&[statement(0), lie]).is_err());
+}
+
+#[test]
+fn an_empty_batch_has_no_roots() {
+    let activation = MainnetActivation::default();
+    let proof = prove_batch(&[], activation).expect("nothing to prove");
+    assert!(proof.roots.is_empty());
+    verify_batch(&[], activation, &proof).expect("nothing to verify");
+}

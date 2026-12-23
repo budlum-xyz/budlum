@@ -18,6 +18,7 @@
 //! Children are proven under [`config`], where every hash is Poseidon.
 
 mod air;
+mod batch;
 mod builder;
 mod config;
 mod verifier;
@@ -34,6 +35,9 @@ use p3_symmetric::{CryptographicHasher, PaddingFreeSponge};
 use serde::{Deserialize, Serialize};
 
 pub use air::{RecursionAir, RECURSION_AUX_WIDTH};
+pub use batch::{
+    prove_batch, verify_batch, BatchError, BatchProof, Execution, ExecutionStatement, MAX_BATCH,
+};
 pub use config::{
     recursion_config, recursion_hiding_config, recursion_hiding_setup_config, RecursionConfig,
     RecursionHidingConfig, DIGEST,

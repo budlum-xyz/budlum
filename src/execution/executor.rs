@@ -3741,12 +3741,18 @@ impl Executor {
                             "public inputs event_digest must commit to logged guest outputs",
                         ));
                     }
-                    let expected_sender =
-                        crate::execution::zkvm::address_to_four_words(&tx.from)[0];
-                    if claimed_inputs.sender != expected_sender {
+                    let sender_words = crate::execution::zkvm::address_to_four_words(&tx.from);
+                    if claimed_inputs.sender != sender_words[0] {
                         return Err(BudlumError::validation(
                             "ai_exec_sender_mismatch",
                             "public inputs sender is not bound to attaching tx.from",
+                        ));
+                    }
+                    if claimed_inputs.memory_words != crate::execution::zkvm::CONTRACT_MEMORY_WORDS
+                    {
+                        return Err(BudlumError::validation(
+                            "ai_exec_memory_mismatch",
+                            "public inputs memory_words is not the memory the guest runs with",
                         ));
                     }
                     if claimed_inputs.nonce != tx.nonce {
@@ -3761,7 +3767,7 @@ impl Executor {
                             "public inputs block_height precedes the inference request",
                         ));
                     }
-                    let expected_inputs = claimed_inputs.to_execution_inputs();
+                    let expected_inputs = claimed_inputs.to_execution_inputs(sender_words);
                     let program = crate::ai::execution::guest_program_for_model(spec)
                         .map_err(|e| BudlumError::validation("ai_exec_program_rebuild", e))?;
                     stark_input = Some((program, expected_inputs));

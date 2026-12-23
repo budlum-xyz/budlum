@@ -4542,7 +4542,7 @@ mod tests {
         assert!(crate::ai::execution::verify_execution_proof_stark(
             &proof,
             &words,
-            &forged_pi.to_execution_inputs(),
+            &forged_pi.to_execution_inputs([0; 4]),
         )
         .is_err());
 
@@ -4551,7 +4551,7 @@ mod tests {
         assert!(crate::ai::execution::verify_execution_proof_stark(
             &proof,
             &words,
-            &forged_ev.to_execution_inputs(),
+            &forged_ev.to_execution_inputs([0; 4]),
         )
         .is_err());
     }

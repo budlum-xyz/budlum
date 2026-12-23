@@ -261,7 +261,7 @@ pub fn verify_execution_proof_full(
     };
     if let Some((program, pi)) = program_and_pi {
         if let Some(claimed) = proof.public_inputs.as_ref() {
-            if &claimed.to_execution_inputs() != pi {
+            if &claimed.to_execution_inputs(pi.sender_words) != pi {
                 rep.stark_ok = Some(false);
                 rep.stark_error = Some(
                     "execution proof carried public_inputs disagree with expected inputs".into(),
@@ -851,10 +851,52 @@ mod stark_path_e2e {
         );
         assert_eq!(claimed.exit_code, 0, "the run must have succeeded");
 
-        verify_execution_proof_stark(&proof, &program, &claimed.to_execution_inputs())
+        verify_execution_proof_stark(&proof, &program, &claimed.to_execution_inputs([0; 4]))
             .expect("the STARK must verify against the rebuilt program");
 
         assert_eq!(host_output, vec![5], "forward pass output");
+    }
+
+    /// A proof made for a real sender verifies against that sender's words,
+    /// which the chain takes from the attaching transaction, and against no
+    /// others. The chain used to put zeros there, so it refused every honest
+    /// proof from an address.
+    #[test]
+    fn a_proof_for_a_sender_verifies_for_that_sender_only() {
+        use crate::ai::execution::guest::ProveInferenceContext;
+        use crate::execution::zkvm::{address_to_four_words, CONTRACT_MEMORY_WORDS};
+        let spec = crate::ai::execution::FixedPointMlpSpec {
+            dims: vec![2, 1],
+            weights: vec![2, 3],
+            biases: vec![1],
+        };
+        let sender = crate::core::address::Address::from([0x11; 32]);
+        let ctx = ProveInferenceContext {
+            chain_id: 42,
+            sender,
+            nonce: 7,
+            block_height: 9,
+        };
+        let (proof, _) = crate::ai::execution::prove_mlp_inference_with_context(
+            &spec,
+            crate::ai::types::AiModelId([7u8; 32]),
+            &[4, 5],
+            5_000_000,
+            ctx,
+        )
+        .expect("prove");
+        let program = crate::ai::execution::build_matmul_guest_program(&spec).unwrap();
+        let claimed = proof.public_inputs.as_ref().unwrap();
+        assert_eq!(claimed.memory_words, CONTRACT_MEMORY_WORDS);
+        let words = address_to_four_words(&sender);
+        let verify = |words| {
+            verify_execution_proof_stark(&proof, &program, &claimed.to_execution_inputs(words))
+        };
+        verify(words).expect("the sender's own words");
+        assert!(verify([0; 4]).is_err());
+        let mut other = words;
+        other[3] ^= 1;
+        assert!(verify(other).is_err());
     }
 
     /// The initial image is the verifier's value. An operator who runs the
@@ -1016,7 +1058,8 @@ mod stark_path_e2e {
         let mut forged = proof.public_inputs.clone().unwrap();
         forged.gas_used = forged.gas_used.wrapping_add(1);
         assert!(
-            verify_execution_proof_stark(&proof, &program, &forged.to_execution_inputs()).is_err(),
+            verify_execution_proof_stark(&proof, &program, &forged.to_execution_inputs([0; 4]))
+                .is_err(),
             "edited public inputs must not verify: the envelope commits to their hash"
         );
     }
@@ -1077,8 +1120,12 @@ mod stark_path_e2e {
         let wrong_program = guest_program_for_model(&wrong).expect("rebuild");
         let claimed = proof.public_inputs.as_ref().unwrap();
         assert!(
-            verify_execution_proof_stark(&proof, &wrong_program, &claimed.to_execution_inputs())
-                .is_err(),
+            verify_execution_proof_stark(
+                &proof,
+                &wrong_program,
+                &claimed.to_execution_inputs([0; 4])
+            )
+            .is_err(),
             "a proof must not verify against a program rebuilt from different dims"
         );
     }
@@ -1211,7 +1258,7 @@ mod stark_path_e2e {
             .public_inputs
             .as_ref()
             .expect("public inputs present")
-            .to_execution_inputs();
+            .to_execution_inputs([0; 4]);
 
         // Honest proof and result pass full verification.
         let ok_rep = verify_execution_proof_full(
