@@ -54,6 +54,43 @@ enum Step {
     Done,
 }
 
+/// What the walk took from an answer ([`LdfFollower::taken`]).
+/// exposed for: clients that keep their answers for somebody else to check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LdfTaken {
+    /// Nothing: no proof, or a deep lock that does not lead on and is passed
+    /// over. The walk goes on without it.
+    Nothing,
+    /// The certified checkpoint, with the rotation it carries.
+    Checkpoint,
+    /// A deep lock certified by sets the client reached, as its new anchor.
+    /// The deep lock before it is the node's word until the next one is
+    /// bridged from here.
+    Anchor,
+    /// The next deep lock, bridged by the committee of the one before it.
+    DeepLock,
+}
+
+impl LdfTaken {
+    /// `proof` without the parts the walk did not check: `None` when it took
+    /// nothing from it. A walk over what is left takes the same steps.
+    #[must_use]
+    pub fn of(self, mut proof: LdfCheckpointProof) -> Option<LdfCheckpointProof> {
+        proof.disabled_schemes.clear();
+        match self {
+            Self::Nothing => return None,
+            Self::Checkpoint => proof.deep_lock = None,
+            Self::Anchor => {
+                if let Some(deep) = &mut proof.deep_lock {
+                    deep.bridge.clear();
+                }
+            }
+            Self::DeepLock => {}
+        }
+        Some(proof)
+    }
+}
+
 /// One walk from a trust to a checkpoint.
 #[derive(Debug, Clone)]
 pub struct LdfFollower {
@@ -62,6 +99,7 @@ pub struct LdfFollower {
     target: Option<LdfCheckpointProof>,
     verified: Option<VerifiedLdfCheckpoint>,
     step: Step,
+    taken: LdfTaken,
 }
 
 impl LdfFollower {
@@ -74,6 +112,7 @@ impl LdfFollower {
             target: None,
             verified: None,
             step: Step::Target,
+            taken: LdfTaken::Nothing,
         }
     }
 
@@ -103,6 +142,12 @@ impl LdfFollower {
         self.verified.as_ref()
     }
 
+    /// What the walk took from the last answer.
+    #[must_use]
+    pub const fn taken(&self) -> LdfTaken {
+        self.taken
+    }
+
     /// Take the answer to [`Self::request`]: the proof, or `None` when the
     /// node had none (a `null` or an error).
     ///
@@ -115,10 +160,12 @@ impl LdfFollower {
     pub fn answer(&mut self, proof: Option<&LdfCheckpointProof>) -> Result<(), LdfVerifyError> {
         let step = self.step;
         self.step = Step::Done;
+        self.taken = LdfTaken::Nothing;
         self.step = match (step, proof) {
             (Step::Done, _) => Step::Done,
             (Step::Target, Some(proof)) if proof.certificate.subject.height == self.height => {
                 self.target = Some(proof.clone());
+                self.taken = LdfTaken::Checkpoint;
                 self.settle(Step::Bridge(self.next_deep_lock(self.trust.height), 0))?
             }
             (Step::Bridge(height, misses), proof) => {
@@ -127,6 +174,7 @@ impl LdfFollower {
                     .and_then(|proof| follow_deep_lock(&self.trust, proof).ok());
                 if let Some(next) = next {
                     self.trust = next;
+                    self.taken = LdfTaken::DeepLock;
                     self.settle(Step::Bridge(self.next_deep_lock(height), 0))?
                 } else {
                     self.walk(Step::Bridge(
@@ -142,6 +190,7 @@ impl LdfFollower {
                     return Err(LdfVerifyError::NotForward);
                 }
                 self.trust = next;
+                self.taken = LdfTaken::Checkpoint;
                 let onward = self
                     .reachable_anchor()
                     .map_or(Step::Rotation, |height| Step::Anchor(height, true));
@@ -154,6 +203,7 @@ impl LdfFollower {
                 let anchored = next.is_some();
                 if let Some(next) = next {
                     self.trust = next;
+                    self.taken = LdfTaken::Anchor;
                 }
                 match (onward, anchored) {
                     (false, _) => Step::Done,

@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use budlum_core::chain::genesis::GenesisConfig;
-use budlum_types::follow::{LdfFollower, LdfRequest};
+use budlum_types::follow::{LdfFollower, LdfRequest, LdfTaken};
 use budlum_types::ldf::{LdfCheckpointProof, LdfTrust};
 use budlum_types::module_proof::ModuleProof;
 use serde_json::{json, Value};
@@ -404,17 +404,22 @@ async fn newest_module(
 
 /// Walk from `trust` to the checkpoint of `module`, the root of state module
 /// `tag`, with the proofs of `source`. `trust` keeps every step that verified,
-/// whatever comes after it. `record` is given every answer.
+/// whatever comes after it.
+///
+/// `walked` is given every answer with what the walk took from it, for an
+/// export. Such a walk ends with the checkpoint: the anchor a client looks for
+/// after it is of no use to a reader.
 async fn verified_root(
     source: &mut Source<'_>,
     trust: &mut LdfTrust,
     (tag, module): (&str, &ModuleProof),
-    mut record: impl FnMut(LdfRequest, Option<LdfCheckpointProof>),
+    mut walked: Option<&mut Vec<(LdfTaken, ExportStep)>>,
 ) -> Result<VerifiedRoot, String> {
     let mut walk = LdfFollower::new(trust.clone(), module.height);
     let mut steps = 0usize;
     let outcome = loop {
-        let Some(request) = walk.request() else {
+        let over = walked.is_some() && walk.verified().is_some();
+        let Some(request) = walk.request().filter(|_| !over) else {
             break Ok(());
         };
         steps = steps.saturating_add(1);
@@ -428,7 +433,16 @@ async fn verified_root(
         if let Err(refused) = walk.answer(proof.as_ref()) {
             break Err(format!("{} {}: {refused}", request.method, request.height));
         }
-        record(request, proof);
+        if let Some(walked) = &mut walked {
+            walked.push((
+                walk.taken(),
+                ExportStep {
+                    method: request.method.to_string(),
+                    height: request.height,
+                    proof,
+                },
+            ));
+        }
     };
     trust.clone_from(walk.trust());
     outcome?;
@@ -449,6 +463,35 @@ async fn verified_root(
     })
 }
 
+/// The steps of an export: what the walk rests on and nothing else, or its
+/// reader would be told that a proof verifies which nobody checked. An anchor
+/// no deep lock was bridged from led nowhere: its walk goes on as if the node
+/// had not served it, without the deep locks asked for in vain after it.
+fn rested_on(walked: Vec<(LdfTaken, ExportStep)>) -> Vec<ExportStep> {
+    let mut steps: Vec<ExportStep> = Vec::with_capacity(walked.len());
+    let mut unused = None;
+    for (taken, step) in walked {
+        match taken {
+            LdfTaken::Nothing => {}
+            LdfTaken::Anchor => unused = Some(steps.len()),
+            LdfTaken::DeepLock => unused = None,
+            LdfTaken::Checkpoint => {
+                if let Some(anchor) = unused.take() {
+                    steps.truncate(anchor + 1);
+                    if let Some(anchor) = steps.last_mut() {
+                        anchor.proof = None;
+                    }
+                }
+            }
+        }
+        steps.push(ExportStep {
+            proof: step.proof.and_then(|proof| taken.of(proof)),
+            ..step
+        });
+    }
+    steps
+}
+
 /// The export of the walk from `trust` to the newest checkpoint `url` proves
 /// module `tag` at.
 async fn export(
@@ -460,24 +503,18 @@ async fn export(
     let proof = newest_module(&client, url, tag, None)
         .await?
         .ok_or("the node has no certified checkpoint")?;
-    let mut steps = Vec::new();
+    let mut walked = Vec::new();
     let root = verified_root(
         &mut Source::Node(&client, url),
         &mut trust,
         (tag, &proof),
-        |request, proof| {
-            steps.push(ExportStep {
-                method: request.method.to_string(),
-                height: request.height,
-                proof,
-            });
-        },
+        Some(&mut walked),
     )
     .await?;
     let text = serde_json::to_string(&Export {
         module: tag.to_string(),
         proof,
-        steps,
+        steps: rested_on(walked),
     })
     .map_err(|e| e.to_string())?;
     Ok((text, root))
@@ -487,7 +524,9 @@ async fn export(
 ///
 /// The file is taken only in the bytes `export` writes. A field this program
 /// does not know, or a second spelling of a value, would otherwise be passed
-/// over in silence, and the reader would be told a changed file verifies.
+/// over in silence, and the reader would be told a changed file verifies. For
+/// the same reason the walk writes the file again: a proof it did not check is
+/// one `export` does not write.
 async fn verify_export(raw: &[u8], mut trust: LdfTrust) -> Result<(VerifiedRoot, String), String> {
     let export: Export = serde_json::from_slice(raw).map_err(|e| format!("export: {e}"))?;
     if serde_json::to_vec(&export).map_err(|e| e.to_string())? != raw {
@@ -495,13 +534,17 @@ async fn verify_export(raw: &[u8], mut trust: LdfTrust) -> Result<(VerifiedRoot,
     }
     let mut source = Source::File(export.steps.into_iter());
     let wanted = (export.module.as_str(), &export.proof);
-    let root = verified_root(&mut source, &mut trust, wanted, |_, _| {}).await?;
-    match source {
-        Source::File(rest) if rest.len() > 0 => {
-            Err("the export goes on after its checkpoint".into())
-        }
-        _ => Ok((root, export.module)),
+    let mut walked = Vec::new();
+    let root = verified_root(&mut source, &mut trust, wanted, Some(&mut walked)).await?;
+    let again = Export {
+        steps: rested_on(walked),
+        module: export.module,
+        proof: export.proof,
+    };
+    if serde_json::to_vec(&again).map_err(|e| e.to_string())? != raw {
+        return Err("the export holds a proof its walk does not rest on".into());
     }
+    Ok((root, again.module))
 }
 
 /// Ask the nodes in order until one leads to a checkpoint that is new.
@@ -518,7 +561,7 @@ async fn step(
             Ok(None) => idle = true,
             Ok(Some(module)) => {
                 let mut source = Source::Node(client, url);
-                match verified_root(&mut source, trust, (BNS_MODULE, &module), |_, _| {}).await {
+                match verified_root(&mut source, trust, (BNS_MODULE, &module), None).await {
                     Ok(root) => return Ok(Some(root)),
                     Err(e) => refused.push(format!("{url}: {e}")),
                 }
@@ -672,6 +715,70 @@ mod tests {
         }]))
         .unwrap();
         assert!(refusal(&without).contains("bud_getLdfCheckpointProof 5"));
+    }
+
+    /// An export holds what its walk checked: no bridge of an anchor, no deep
+    /// lock of a plain checkpoint, and no anchor that led nowhere.
+    #[test]
+    fn an_export_holds_only_what_its_walk_rests_on() {
+        let proof: LdfCheckpointProof = serde_json::from_value(json!({
+            "certificate": {
+                "subject": {
+                    "chainId": 45_261,
+                    "height": 5,
+                    "blockHash": "11".repeat(32),
+                    "stateRoot": "22".repeat(32),
+                    "lockHash": "33".repeat(32),
+                    "laneARoot": "44".repeat(32),
+                    "laneBRoot": "55".repeat(32),
+                    "policyId": 1,
+                    "prevCertificate": "66".repeat(32),
+                },
+                "laneA": [],
+                "laneB": [],
+            },
+            "laneASet": [],
+            "laneBSet": [],
+            "deepLock": {
+                "previous": "77".repeat(32),
+                "bridge": [{ "member": "88".repeat(32), "signature": "99" }],
+            },
+        }))
+        .unwrap();
+        let walked = |taken: &[LdfTaken]| {
+            let steps = (0u64..).zip(taken).map(|(height, taken)| {
+                let step = ExportStep {
+                    method: "bud_getLdfCheckpointProof".into(),
+                    height,
+                    proof: Some(proof.clone()),
+                };
+                (*taken, step)
+            });
+            rested_on(steps.collect())
+        };
+        let held = |steps: &[ExportStep]| -> Vec<(u64, Option<Option<usize>>)> {
+            let bridge =
+                |proof: &LdfCheckpointProof| proof.deep_lock.as_ref().map(|deep| deep.bridge.len());
+            steps
+                .iter()
+                .map(|step| (step.height, step.proof.as_ref().map(bridge)))
+                .collect()
+        };
+        use LdfTaken::{Anchor, Checkpoint, DeepLock, Nothing};
+        assert_eq!(
+            held(&walked(&[Checkpoint, Anchor, Nothing, DeepLock, Nothing])),
+            [
+                (0, Some(None)),
+                (1, Some(Some(0))),
+                (2, None),
+                (3, Some(Some(1))),
+                (4, None)
+            ]
+        );
+        assert_eq!(
+            held(&walked(&[Checkpoint, Anchor, Nothing, Nothing, Checkpoint])),
+            [(0, Some(None)), (1, None), (4, Some(None))]
+        );
     }
 
     #[test]

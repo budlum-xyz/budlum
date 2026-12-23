@@ -167,9 +167,9 @@ budlum-light verify --genesis <file> --export proof.json
 ```
 
 `export` walks from the published genesis (or from a stored `--trust`) to the
-newest certified checkpoint and writes every proof it used, with the root of
-one state module (`--module`, the `.bud` registry by default) under that
-checkpoint's state root. `verify` walks the file again and prints the height
+newest certified checkpoint and writes the proofs the walk rests on, with the
+root of one state module (`--module`, the `.bud` registry by default) under
+that checkpoint's state root. `verify` walks the file again and prints the height
 and the two roots. It takes the reader's own genesis or trust file, never one
 from the export, and refuses a file that differs in any byte from what
 `export` wrote.
