@@ -85,11 +85,7 @@ where
         preprocessed_width,
         main_width: air.width(),
         num_public_values: air.num_public_values(),
-        permutation_width: if has_aux_trace {
-            crate::plonky3_air::AUX_WIDTH
-        } else {
-            0
-        },
+        permutation_width: if has_aux_trace { config.aux_width() } else { 0 },
         num_permutation_challenges: if has_aux_trace { 3 } else { 0 },
         ..Default::default()
     };
@@ -562,8 +558,9 @@ where
     let (base_alpha_powers, ext_alpha_powers) = constraint_layout.decompose_alpha(alpha);
 
     (0..quotient_size)
+        .into_par_iter()
         .step_by(PackedVal::<SC>::WIDTH)
-        .flat_map(|i_start| {
+        .flat_map_iter(|i_start| {
             let i_range = i_start..i_start + PackedVal::<SC>::WIDTH;
 
             let is_first_row = *PackedVal::<SC>::from_slice(&sels.is_first_row[i_range.clone()]);

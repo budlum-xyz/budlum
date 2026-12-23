@@ -8,6 +8,11 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Prove on all cores. Off by default: the proof is the same either way, and a
+# node must not take every core of its host unless the operator asks for it.
+parallel = ["p3-maybe-rayon/parallel"]
+
 [dependencies]
 bud-vm = { path = "../bud-vm", features = ["experimental"] }
 bud-isa = { path = "../bud-isa", features = ["experimental"] }

@@ -78,6 +78,12 @@ pub trait StarkGenericConfig: Clone {
     /// instance. A constant unrelated to the configuration would satisfy the
     /// type and bind nothing.
     fn security_parameters(&self) -> Vec<Val<Self>>;
+
+    /// Width of the auxiliary (LogUp) trace in extension columns, for an AIR
+    /// that has one. The verifier takes it from here, never from the proof.
+    fn aux_width(&self) -> usize {
+        crate::plonky3_air::AUX_WIDTH
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -92,6 +98,8 @@ pub struct StarkConfig<Pcs, Challenge, Challenger> {
     /// because `Pcs` has no generic accessor for them, and adding one would
     /// mean changing an upstream trait rather than this crate.
     security: Vec<u64>,
+    /// See [`StarkGenericConfig::aux_width`].
+    aux_width: usize,
     _phantom: PhantomData<Challenge>,
 }
 
@@ -115,6 +123,7 @@ impl<Pcs, Challenge, Challenger> StarkConfig<Pcs, Challenge, Challenger> {
             pcs,
             challenger,
             security,
+            aux_width: crate::plonky3_air::AUX_WIDTH,
             _phantom: PhantomData,
         })
     }
@@ -138,8 +147,17 @@ impl<Pcs, Challenge, Challenger> StarkConfig<Pcs, Challenge, Challenger> {
             pcs,
             challenger,
             security: sanitized,
+            aux_width: crate::plonky3_air::AUX_WIDTH,
             _phantom: PhantomData,
         }
+    }
+
+    /// The same configuration for an AIR whose auxiliary trace has
+    /// `aux_width` extension columns.
+    #[must_use]
+    pub fn with_aux_width(mut self, aux_width: usize) -> Self {
+        self.aux_width = aux_width;
+        self
     }
 }
 
@@ -166,6 +184,10 @@ where
 
     fn is_zk(&self) -> bool {
         Self::Pcs::ZK
+    }
+
+    fn aux_width(&self) -> usize {
+        self.aux_width
     }
 
     /// Supplied by the concrete configuration through [`SecurityParameters`],
