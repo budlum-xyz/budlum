@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 
 use super::ballots::{self, ADMIN, BANK_CEILING, PARTNER_CEILING};
-use super::doors::{Signer, World, BUD};
+use super::doors::{note, Signer, World, BUD};
 use super::network::{tries, Produced};
 use super::{
     balance, call, line_value, log_tail, quantity, wait_for, BANK_DOMAIN, BANK_RECORD,
@@ -243,6 +243,12 @@ pub(super) fn grows(
 /// What the two provers put behind their domains, in whole BUD. A ceiling of
 /// authorities moves at most this, less the haircut.
 const PROVER_BOND: &str = "200";
+/// The keys the two provers pin: the public keys of the first two test
+/// vectors of RFC 8032. Nothing here signs with them.
+const PROVER_KEYS: [&str; 2] = [
+    "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+    "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+];
 /// What one round moves, and what reaches its recipient: the relayer takes
 /// one per cent.
 const ROUND: u64 = 5 * BUD;
@@ -325,8 +331,13 @@ pub(super) fn round(world: &mut World<'_, '_>) -> Result<String, String> {
         ],
     )?;
     let asset = line_value(&said, "bridge asset id: ").ok_or("register-asset printed no id")?;
-    // Without a bond behind it a ceiling of authorities lets nothing out.
+    let (customer, payee) = (world.address(CUSTOMER)?, world.address(PAYEE)?);
     let early = lock(world, &asset, ROUND, &[])?;
+    // Nobody mints the second one.
+    let forgotten = lock(world, &asset, ROUND, &["--expires-in", "20"])?;
+    let locked = balance(&customer);
+    note("two transfers are locked");
+    // Without a bond behind it a ceiling of authorities lets nothing out.
     let refusal = wait_for(tries(240), || {
         match world.door(RELAYER, &["bridge", "mint", "--message", &early]) {
             Ok(_) => Some(Err("a mint went through with no prover bond".to_string())),
@@ -337,59 +348,8 @@ pub(super) fn round(world: &mut World<'_, '_>) -> Result<String, String> {
         }
     })
     .ok_or("the block with the first lock never came to the hub")??;
-    for (operator, domain, key) in [(BANK, BANK_DOMAIN, "5a"), (PARTNER, PARTNER_DOMAIN, "5b")] {
-        world.door(
-            operator,
-            &[
-                "bridge",
-                "post-bond",
-                "--domain",
-                domain,
-                "--bond-bud",
-                PROVER_BOND,
-            ],
-        )?;
-        let key = key.repeat(32);
-        world.door(
-            operator,
-            &[
-                "bridge",
-                "pin-prover",
-                "--domain",
-                domain,
-                "--prover-ed25519-pubkey",
-                &key,
-            ],
-        )?;
-    }
-
-    let (customer, payee) = (world.address(CUSTOMER)?, world.address(PAYEE)?);
-    let of_payee = balance(&payee);
-    carry(world, "mint", &early)?;
-    expect_transfer(&early, "Minted")?;
-    let minted = balance(&payee).saturating_sub(of_payee);
-    if minted != ROUND_NET {
-        return Err(format!(
-            "a lock of {ROUND} minted {minted} and not {ROUND_NET}"
-        ));
-    }
-    world.refused(RELAYER, &["bridge", "mint", "--message", &early], "")?;
-    let said = world.door(PAYEE, &["bridge", "burn", "--transfer", &early])?;
-    let burn = line_value(&said, "message id: ").ok_or("a burn printed no message id")?;
-    expect_transfer(&early, "Burned")?;
-    let of_customer = balance(&customer);
-    carry(world, "unlock", &burn)?;
-    expect_transfer(&early, "Unlocked")?;
-    let released = balance(&customer).saturating_sub(of_customer);
-    if released != ROUND_NET {
-        return Err(format!(
-            "a burn of {ROUND_NET} released {released} to who locked it"
-        ));
-    }
-
-    // A lock nobody mints goes back whole.
-    let forgotten = lock(world, &asset, ROUND, &["--expires-in", "20"])?;
-    let locked = balance(&customer);
+    note("a mint without a prover bond is refused");
+    // A lock nobody minted goes back whole.
     wait_for(tries(180), || {
         (transfer(&forgotten).as_deref() == Some("Active")).then_some(())
     })
@@ -403,6 +363,60 @@ pub(super) fn round(world: &mut World<'_, '_>) -> Result<String, String> {
     if returned != ROUND {
         return Err(format!("an expired lock of {ROUND} returned {returned}"));
     }
+    note("the expired lock is back");
+    for (operator, domain, key) in [
+        (BANK, BANK_DOMAIN, PROVER_KEYS[0]),
+        (PARTNER, PARTNER_DOMAIN, PROVER_KEYS[1]),
+    ] {
+        world.door(
+            operator,
+            &[
+                "bridge",
+                "post-bond",
+                "--domain",
+                domain,
+                "--bond-bud",
+                PROVER_BOND,
+            ],
+        )?;
+        world.door(
+            operator,
+            &[
+                "bridge",
+                "pin-prover",
+                "--domain",
+                domain,
+                "--prover-ed25519-pubkey",
+                key,
+            ],
+        )?;
+    }
+
+    let of_payee = balance(&payee);
+    carry(world, "mint", &early)?;
+    expect_transfer(&early, "Minted")?;
+    let minted = balance(&payee).saturating_sub(of_payee);
+    if minted != ROUND_NET {
+        return Err(format!(
+            "a lock of {ROUND} minted {minted} and not {ROUND_NET}"
+        ));
+    }
+    world.refused(RELAYER, &["bridge", "mint", "--message", &early], "")?;
+    note("the transfer is minted");
+    let said = world.door(PAYEE, &["bridge", "burn", "--transfer", &early])?;
+    let burn = line_value(&said, "message id: ").ok_or("a burn printed no message id")?;
+    expect_transfer(&early, "Burned")?;
+    note("the units are burned");
+    let of_customer = balance(&customer);
+    carry(world, "unlock", &burn)?;
+    expect_transfer(&early, "Unlocked")?;
+    let released = balance(&customer).saturating_sub(of_customer);
+    if released != ROUND_NET {
+        return Err(format!(
+            "a burn of {ROUND_NET} released {released} to who locked it"
+        ));
+    }
+
     Ok(format!(
         "{ROUND} locked in {BANK_DOMAIN}, {ROUND_NET} minted for {PARTNER_DOMAIN}, burned and \
          released again, one per cent with the relayer; no mint before the prover's bond \

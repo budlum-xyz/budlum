@@ -266,6 +266,14 @@ impl World<'_, '_> {
     }
 }
 
+/// Tell what a long step has reached.
+pub(super) fn note(what: &str) {
+    println!(
+        "rehearsal:    {what}, {} s after the start",
+        super::elapsed_secs()
+    );
+}
+
 fn read_json(path: &str) -> Result<Value, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
     json::parse(&text).map_err(|e| format!("{path} is no JSON: {e}"))
