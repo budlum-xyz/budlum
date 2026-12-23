@@ -17,17 +17,17 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
-use super::network::{self, field, local, tries};
+use super::network::{self, field, local, tries, ECHO_DOMAINS};
 use super::{
-    balance, call, line_value, nonce, quantity, wait_for, wallet, Backend, LocalStack, Verdict,
-    Wallets, TREASURY,
+    balance, ballots, bank, line_value, nonce, signed_tx_hash, wait_for, wallet, Backend,
+    LocalStack, Verdict, Wallets, BANK_RECORD, PARTNER_RECORD, TREASURY,
 };
 use crate::json::{self, Value};
 
 /// Base units of one BUD.
 pub(super) const BUD: u64 = 1_000_000;
 /// Votes a proposal takes, in epochs: the least the chain accepts.
-const BALLOT_EPOCHS: &str = "10";
+pub(super) const BALLOT_EPOCHS: &str = "10";
 
 type Step = for<'w, 'b, 'r> fn(&'w mut World<'b, 'r>) -> Result<String, String>;
 
@@ -42,11 +42,43 @@ pub(super) struct DoorStep {
 const FIRST: usize = super::CHAIN_STEPS + 1;
 
 /// The door steps, in order.
-pub(super) const STEPS: [DoorStep; 1] = [DoorStep {
-    name: "6. the seats are funded, the echoes run",
-    needs: &[],
-    run: funds,
-}];
+pub(super) const STEPS: [DoorStep; 7] = [
+    DoorStep {
+        name: "6. the seats are funded, the echoes run",
+        needs: &[],
+        run: funds,
+    },
+    DoorStep {
+        name: "7. a bank and its partner register their domains",
+        needs: &[6],
+        run: bank::registered,
+    },
+    DoorStep {
+        name: "8. the first ballot opens",
+        needs: &[6],
+        run: ballots::open,
+    },
+    DoorStep {
+        name: "9. the first ballot is counted",
+        needs: &[8],
+        run: ballots::counted,
+    },
+    DoorStep {
+        name: "10. a parameter changes when its decision comes due",
+        needs: &[9],
+        run: ballots::share_changes,
+    },
+    DoorStep {
+        name: "11. the bank admits its authorities and produces",
+        needs: &[7, 9],
+        run: bank::admits,
+    },
+    DoorStep {
+        name: "12. value goes to the partner and back",
+        needs: &[11],
+        run: bank::round,
+    },
+];
 
 /// What the steps hand to each other.
 pub(super) struct World<'b, 'r> {
@@ -54,6 +86,8 @@ pub(super) struct World<'b, 'r> {
     pub(super) wallets: &'b Wallets,
     /// The proposals on the ballot, by what they ask.
     pub(super) ballots: BTreeMap<&'static str, u64>,
+    /// The seat whose validator was slashed.
+    pub(super) slashed: Option<usize>,
 }
 
 /// Who signs a transaction.
@@ -119,6 +153,48 @@ impl World<'_, '_> {
         self.backend.bud(&full)
     }
 
+    /// Register `PoA` domain `domain` with the authorities of `record`.
+    pub(super) fn register_poa(
+        &self,
+        operator: Signer,
+        domain: &str,
+        record: &str,
+    ) -> Result<(), String> {
+        let record = self.file(&format!("{record}.json"));
+        self.settled(
+            operator,
+            &[
+                "domain",
+                "register-poa",
+                "--id",
+                domain,
+                "--chain-id",
+                domain,
+                "--record",
+                &record,
+            ],
+        )
+        .map(|_| ())
+    }
+
+    /// [`Self::door`] for a command that returns before its transaction is in
+    /// a block.
+    pub(super) fn settled(&self, signer: Signer, args: &[&str]) -> Result<String, String> {
+        let signs = self.signs(signer);
+        let mut full = args.to_vec();
+        full.extend(signs.iter().map(String::as_str));
+        let said = self.backend.bud(&full)?;
+        let hash = signed_tx_hash(&said)
+            .ok_or_else(|| format!("`bud {}` printed no transaction hash", args.join(" ")))?;
+        wait_for(tries(120), || network::standing(&hash)).ok_or_else(|| {
+            format!(
+                "the transaction of `bud {}` is in no block after 120 s",
+                args.join(" ")
+            )
+        })?;
+        Ok(said)
+    }
+
     /// [`Self::door`] for a transaction the chain has to refuse with a reason
     /// that contains `why`.
     pub(super) fn refused(&self, signer: Signer, args: &[&str], why: &str) -> Result<(), String> {
@@ -147,7 +223,7 @@ impl World<'_, '_> {
                     "--key-file",
                     &self.backend.wallet_path(name),
                 ])?;
-                line_value(&said, "address: 0x")
+                line_value(&said, "0x")
                     .ok_or_else(|| format!("bud wallet address named none for {name}"))
             }
             Signer::Authority(set, place) => authority(&self.file(&format!("{set}.json")), place),
@@ -223,6 +299,7 @@ pub(super) fn run(
         backend,
         wallets,
         ballots: BTreeMap::new(),
+        slashed: None,
     };
     let mut fallen: Vec<usize> = Vec::new();
     for (step, number) in STEPS.iter().zip(FIRST..) {
@@ -255,12 +332,43 @@ pub(super) fn run(
     }
 }
 
+/// Whole BUD an account gets that only pays fees.
+const FOR_FEES: u64 = 20;
+
+/// Pay every account the steps sign with, and start the echo domains.
 fn funds(world: &mut World<'_, '_>) -> Result<String, String> {
-    let _ = (
-        balance(""),
-        quantity(&Value::Null),
-        call("", ""),
-        wallet(world.backend, ""),
-    );
-    Err("not written".into())
+    let mut to = Vec::new();
+    for seat in 1..=8 {
+        for signer in [Signer::Seat(seat), Signer::Work(seat)] {
+            to.push((world.address(signer)?, FOR_FEES));
+        }
+    }
+    for set in [BANK_RECORD, PARTNER_RECORD] {
+        for place in 0..bank::AUTHORITIES {
+            to.push((world.address(Signer::Authority(set, place))?, FOR_FEES));
+        }
+    }
+    let carriers = ECHO_DOMAINS
+        .iter()
+        .chain([&bank::BANK_PRODUCED, &bank::PARTNER_PRODUCED])
+        .map(|domain| (network::carrier(domain.id), FOR_FEES));
+    let accounts = bank::ACCOUNTS.map(|(name, bud)| (name.to_string(), bud));
+    for (name, bud) in carriers.chain(accounts) {
+        let file = world.backend.wallet_path(&name);
+        to.push((wallet(world.backend, &file)?, bud));
+    }
+    world.pay(&to)?;
+    let short: Vec<&str> = to
+        .iter()
+        .filter(|(address, bud)| balance(address) < bud * BUD)
+        .map(|(address, _)| address.as_str())
+        .collect();
+    if !short.is_empty() {
+        return Err(format!("{short:?} hold less than they were paid"));
+    }
+    let (root, stack) = world.stack()?;
+    for domain in ECHO_DOMAINS {
+        stack.start_producer(root, domain)?;
+    }
+    Ok(format!("{} accounts hold their BUD", to.len()))
 }

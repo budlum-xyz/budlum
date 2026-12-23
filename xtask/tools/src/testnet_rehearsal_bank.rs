@@ -1,0 +1,415 @@
+//! A bank's domain, as steps of `testnet_rehearsal_doors.rs`.
+//!
+//! An institution runs a `PoA` domain with its own three authorities, takes
+//! in members through its own admin, and moves value to a partner's domain.
+//! The steps go through what `docs/BANK_ONBOARDING.md` describes with the
+//! programs an institution has, and read every outcome back from the chain.
+
+use std::collections::BTreeSet;
+
+use super::ballots::{self, ADMIN, BANK_CEILING, PARTNER_CEILING};
+use super::doors::{Signer, World, BUD};
+use super::network::{tries, Produced};
+use super::{
+    balance, call, line_value, log_tail, quantity, wait_for, BANK_DOMAIN, BANK_RECORD,
+    PARTNER_DOMAIN, PARTNER_RECORD,
+};
+use crate::json::Value;
+
+/// The institution, its partner, and the admin who takes in its members.
+const BANK: Signer = Signer::Wallet("bank");
+const PARTNER: Signer = Signer::Wallet("partner");
+const BANK_ADMIN: Signer = Signer::Wallet("bank-admin");
+/// Who sends value over the bridge, who receives it, and who carries the
+/// proofs for the fee.
+const CUSTOMER: Signer = Signer::Wallet("customer");
+const PAYEE: Signer = Signer::Wallet("payee");
+const RELAYER: Signer = Signer::Wallet("relayer");
+/// The wallets these steps sign with, and the whole BUD each one is paid.
+pub(super) const ACCOUNTS: [(&str, u64); 6] = [
+    ("bank", 1_000),
+    ("partner", 1_000),
+    ("bank-admin", 10),
+    ("customer", 100),
+    ("payee", 10),
+    ("relayer", 10),
+];
+
+/// The authorities of each of the two domains.
+pub(super) const AUTHORITIES: usize = 3;
+/// The bond of a domain's operator.
+const OPERATOR_BOND: u64 = 50 * BUD;
+
+pub(super) const BANK_PRODUCED: Produced = Produced {
+    id: 4242,
+    records: &[BANK_RECORD],
+};
+pub(super) const PARTNER_PRODUCED: Produced = Produced {
+    id: 4243,
+    records: &[PARTNER_RECORD],
+};
+
+/// A field of `bud_getDomainInfo`.
+fn info(domain: &str, name: &str) -> Option<Value> {
+    call("bud_getDomainInfo", &format!("[{domain}]"))?
+        .get(name)
+        .cloned()
+}
+
+/// The last height of `domain` the hub holds.
+pub(super) fn domain_tip(domain: &str) -> Option<u64> {
+    info(domain, "lastCommittedHeight")
+        .as_ref()
+        .and_then(quantity)
+}
+
+pub(super) fn domain_status(domain: &str) -> Option<String> {
+    info(domain, "status")?.as_str().map(str::to_string)
+}
+
+/// The authorities whose signatures count on `domain` now; `None` when the
+/// domain has no admin and every key of its set counts.
+fn admitted(domain: &str) -> Option<BTreeSet<String>> {
+    Some(
+        info(domain, "admittedAuthorities")?
+            .as_array()?
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|address| address.trim_start_matches("0x").to_string())
+            .collect(),
+    )
+}
+
+/// The bank and its partner register their domains, each with a bond.
+pub(super) fn registered(world: &mut World<'_, '_>) -> Result<String, String> {
+    for (operator, domain, record) in [
+        (BANK, BANK_DOMAIN, BANK_RECORD),
+        (PARTNER, PARTNER_DOMAIN, PARTNER_RECORD),
+    ] {
+        let account = world.address(operator)?;
+        let before = balance(&account);
+        world.register_poa(operator, domain, record)?;
+        wait_for(tries(60), || {
+            (info(domain, "registered")? == Value::Bool(true)).then_some(())
+        })
+        .ok_or_else(|| format!("domain {domain} is not registered 60 s after its transaction"))?;
+        let bond = info(domain, "operatorBond").as_ref().and_then(quantity);
+        if bond != Some(OPERATOR_BOND) || before.saturating_sub(balance(&account)) < OPERATOR_BOND {
+            return Err(format!(
+                "the operator bond of domain {domain} reads {bond:?} and its operator went from \
+                 {before} to {}",
+                balance(&account)
+            ));
+        }
+        if admitted(domain).is_some() {
+            return Err(format!("domain {domain} has admitted authorities at birth"));
+        }
+    }
+    // A domain id belongs to who took it first.
+    let again = world.register_poa(PARTNER, BANK_DOMAIN, BANK_RECORD);
+    match again {
+        Err(said) if said.contains("already") => {}
+        other => {
+            return Err(format!(
+                "a second registration of domain {BANK_DOMAIN}: {other:?}"
+            ))
+        }
+    }
+    world.refused(
+        Signer::Authority(BANK_RECORD, 0),
+        &[
+            "domain",
+            "poa",
+            "apply",
+            "--domain",
+            BANK_DOMAIN,
+            "--kyc-commitment",
+            &dossier(0),
+        ],
+        "runs no admission control",
+    )?;
+    Ok(format!(
+        "domains {BANK_DOMAIN} and {PARTNER_DOMAIN} are registered with a bond of 50 BUD each; the \
+         id is not given out twice, and nobody applies to a domain without an admin"
+    ))
+}
+
+/// The commitment to the dossier of authority `place`.
+fn dossier(place: usize) -> String {
+    format!("{:02x}", 0xd0 + place).repeat(32)
+}
+
+/// The admin governance named takes in the bank's authorities, and only then
+/// the domain produces.
+pub(super) fn admits(world: &mut World<'_, '_>) -> Result<String, String> {
+    ballots::in_force(world, ADMIN)?;
+    if admitted(BANK_DOMAIN) != Some(BTreeSet::new()) {
+        return Err(format!(
+            "domain {BANK_DOMAIN} has an admin and admitted authorities: {:?}",
+            admitted(BANK_DOMAIN)
+        ));
+    }
+    let (root, stack) = world.stack()?;
+    stack.start_producer(root, BANK_PRODUCED)?;
+    // Three checkpoints pass, which is three blocks of a domain that runs.
+    std::thread::sleep(std::time::Duration::from_secs(45));
+    if domain_tip(BANK_DOMAIN) != Some(0) {
+        return Err(format!(
+            "domain {BANK_DOMAIN} stands at {:?} and nobody is admitted",
+            domain_tip(BANK_DOMAIN)
+        ));
+    }
+    let members: Vec<String> = (0..AUTHORITIES)
+        .map(|place| world.address(Signer::Authority(BANK_RECORD, place)))
+        .collect::<Result<_, _>>()?;
+    for place in 0..AUTHORITIES {
+        world.door(
+            Signer::Authority(BANK_RECORD, place),
+            &[
+                "domain",
+                "poa",
+                "apply",
+                "--domain",
+                BANK_DOMAIN,
+                "--kyc-commitment",
+                &dossier(place),
+            ],
+        )?;
+    }
+    if admitted(BANK_DOMAIN) != Some(BTreeSet::new()) {
+        return Err("an application alone admitted an authority".into());
+    }
+    world.refused(
+        BANK,
+        &approval(&members[0], HORIZON),
+        "is not an admin of PoA domain",
+    )?;
+    for member in &members {
+        world.door(BANK_ADMIN, &approval(member, HORIZON))?;
+    }
+    let expected: BTreeSet<String> = members.into_iter().collect();
+    if admitted(BANK_DOMAIN).as_ref() != Some(&expected) {
+        return Err(format!(
+            "the admin approved {expected:?} and domain {BANK_DOMAIN} admits {:?}",
+            admitted(BANK_DOMAIN)
+        ));
+    }
+    let height = grows(world, BANK_PRODUCED, 3)?;
+    Ok(format!(
+        "no block in 45 s with nobody admitted; {AUTHORITIES} applications approved by the admin \
+         governance named, and by nobody else; block {height} is on the hub"
+    ))
+}
+
+/// Hub blocks a membership holds: a day.
+const HORIZON: &str = "28800";
+
+fn approval<'a>(member: &'a str, horizon: &'a str) -> [&'a str; 9] {
+    [
+        "domain",
+        "poa",
+        "approve",
+        "--domain",
+        BANK_DOMAIN,
+        "--member",
+        member,
+        "--valid-for",
+        horizon,
+    ]
+}
+
+/// Wait until the hub took `blocks` more blocks of the domain.
+pub(super) fn grows(
+    world: &mut World<'_, '_>,
+    domain: Produced,
+    blocks: u64,
+) -> Result<u64, String> {
+    let id = domain.id.to_string();
+    let from = domain_tip(&id).unwrap_or(0);
+    let (_, stack) = world.stack()?;
+    wait_for(tries(60 + 60 * blocks), || {
+        domain_tip(&id).filter(|tip| *tip >= from + blocks)
+    })
+    .ok_or_else(|| {
+        format!(
+            "domain {id} went from block {from} to {:?} in {} s; its producer's log ends:\n{}",
+            domain_tip(&id),
+            60 + 60 * blocks,
+            log_tail(&stack.work_dir.join(format!("logs/producer{id}.log")), 12)
+        )
+    })
+}
+
+/// What the two provers put behind their domains, in whole BUD. A ceiling of
+/// authorities moves at most this, less the haircut.
+const PROVER_BOND: &str = "200";
+/// What one round moves, and what reaches its recipient: the relayer takes
+/// one per cent.
+const ROUND: u64 = 5 * BUD;
+const ROUND_NET: u64 = ROUND - ROUND / 100;
+
+/// Where the chain says a transfer stands.
+fn transfer(id: &str) -> Option<String> {
+    match call("bud_getBridgeTransfer", &format!("[\"{id}\"]"))?.get("status")? {
+        Value::Object(status) => status.first().map(|(name, _)| name.clone()),
+        other => other.as_str().map(str::to_string),
+    }
+}
+
+fn expect_transfer(id: &str, status: &str) -> Result<(), String> {
+    let now = transfer(id);
+    if now.as_deref() == Some(status) {
+        Ok(())
+    } else {
+        Err(format!("transfer {id} is {now:?} and not {status}"))
+    }
+}
+
+/// Lock `amount` of the customer for the payee and return the message id.
+fn lock(world: &World<'_, '_>, asset: &str, amount: u64, more: &[&str]) -> Result<String, String> {
+    let payee = world.address(PAYEE)?;
+    let amount = amount.to_string();
+    let mut args = vec![
+        "bridge",
+        "lock",
+        "--from-domain",
+        BANK_DOMAIN,
+        "--to-domain",
+        PARTNER_DOMAIN,
+        "--asset",
+        asset,
+        "--recipient",
+        &payee,
+        "--amount",
+        &amount,
+    ];
+    args.extend_from_slice(more);
+    line_value(&world.door(CUSTOMER, &args)?, "message id: ")
+        .ok_or_else(|| "a lock printed no message id".into())
+}
+
+/// Send `bud bridge <door> --message <id>` as the relayer, once the domain's
+/// block with the event is on the hub and final.
+fn carry(world: &World<'_, '_>, door: &str, id: &str) -> Result<(), String> {
+    let mut last = String::new();
+    wait_for(tries(240), || {
+        match world.door(RELAYER, &["bridge", door, "--message", id]) {
+            Ok(_) => Some(()),
+            Err(said) => {
+                last = said;
+                None
+            }
+        }
+    })
+    .ok_or_else(|| format!("`bridge {door}` did not go through in 240 s: {last}"))
+}
+
+/// One round of value: locked at home, minted at the partner's, burned there
+/// and released at home, with every unit accounted for.
+pub(super) fn round(world: &mut World<'_, '_>) -> Result<String, String> {
+    for ceiling in [BANK_CEILING, PARTNER_CEILING] {
+        ballots::in_force(world, ceiling)?;
+    }
+    let (root, stack) = world.stack()?;
+    stack.start_producer(root, PARTNER_PRODUCED)?;
+    grows(world, PARTNER_PRODUCED, 2)?;
+    let said = world.door(
+        BANK,
+        &[
+            "bridge",
+            "register-asset",
+            "--domain",
+            BANK_DOMAIN,
+            "--local-asset",
+            LOCAL_ASSET,
+        ],
+    )?;
+    let asset = line_value(&said, "bridge asset id: ").ok_or("register-asset printed no id")?;
+    // Without a bond behind it a ceiling of authorities lets nothing out.
+    let early = lock(world, &asset, ROUND, &[])?;
+    let refusal = wait_for(tries(240), || {
+        match world.door(RELAYER, &["bridge", "mint", "--message", &early]) {
+            Ok(_) => Some(Err("a mint went through with no prover bond".to_string())),
+            Err(said) if said.contains("holds no block") || said.contains("not on the applied") => {
+                None
+            }
+            Err(said) => Some(Ok(said)),
+        }
+    })
+    .ok_or("the block with the first lock never came to the hub")??;
+    for (operator, domain, key) in [(BANK, BANK_DOMAIN, "5a"), (PARTNER, PARTNER_DOMAIN, "5b")] {
+        world.door(
+            operator,
+            &[
+                "bridge",
+                "post-bond",
+                "--domain",
+                domain,
+                "--bond-bud",
+                PROVER_BOND,
+            ],
+        )?;
+        let key = key.repeat(32);
+        world.door(
+            operator,
+            &[
+                "bridge",
+                "pin-prover",
+                "--domain",
+                domain,
+                "--prover-ed25519-pubkey",
+                &key,
+            ],
+        )?;
+    }
+
+    let (customer, payee) = (world.address(CUSTOMER)?, world.address(PAYEE)?);
+    let of_payee = balance(&payee);
+    carry(world, "mint", &early)?;
+    expect_transfer(&early, "Minted")?;
+    let minted = balance(&payee).saturating_sub(of_payee);
+    if minted != ROUND_NET {
+        return Err(format!(
+            "a lock of {ROUND} minted {minted} and not {ROUND_NET}"
+        ));
+    }
+    world.refused(RELAYER, &["bridge", "mint", "--message", &early], "")?;
+    let said = world.door(PAYEE, &["bridge", "burn", "--transfer", &early])?;
+    let burn = line_value(&said, "message id: ").ok_or("a burn printed no message id")?;
+    expect_transfer(&early, "Burned")?;
+    let of_customer = balance(&customer);
+    carry(world, "unlock", &burn)?;
+    expect_transfer(&early, "Unlocked")?;
+    let released = balance(&customer).saturating_sub(of_customer);
+    if released != ROUND_NET {
+        return Err(format!(
+            "a burn of {ROUND_NET} released {released} to who locked it"
+        ));
+    }
+
+    // A lock nobody mints goes back whole.
+    let forgotten = lock(world, &asset, ROUND, &["--expires-in", "20"])?;
+    let locked = balance(&customer);
+    wait_for(tries(180), || {
+        (transfer(&forgotten).as_deref() == Some("Active")).then_some(())
+    })
+    .ok_or_else(|| {
+        format!(
+            "a lock of 20 blocks is still {:?} after 180 s",
+            transfer(&forgotten)
+        )
+    })?;
+    let returned = balance(&customer).saturating_sub(locked);
+    if returned != ROUND {
+        return Err(format!("an expired lock of {ROUND} returned {returned}"));
+    }
+    Ok(format!(
+        "{ROUND} locked in {BANK_DOMAIN}, {ROUND_NET} minted for {PARTNER_DOMAIN}, burned and \
+         released again, one per cent with the relayer; no mint before the prover's bond \
+         ({}); a lock nobody minted returned whole",
+        refusal.lines().last().unwrap_or("").trim()
+    ))
+}
+
+/// The bank's asset on its own domain.
+const LOCAL_ASSET: &str = "0xb0d1a55e7000000000000000000000000000b0d1";

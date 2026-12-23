@@ -44,6 +44,10 @@ use crate::{checked_repo_root, has_program, rpc, run_checked};
 
 #[path = "testnet_rehearsal_alarms.rs"]
 mod alarms;
+#[path = "testnet_rehearsal_ballots.rs"]
+mod ballots;
+#[path = "testnet_rehearsal_bank.rs"]
+mod bank;
 #[path = "testnet_rehearsal_doors.rs"]
 mod doors;
 #[path = "testnet_rehearsal_keys.rs"]
@@ -796,6 +800,22 @@ enum Lanes {
     Work,
 }
 
+/// A validator process: a seat of the genesis, or one a step starts beside
+/// them.
+struct ValidatorNode {
+    /// Names its work folder and its log.
+    name: String,
+    /// Its place in the port ranges: the seats come first.
+    place: u16,
+    /// Its key files. The work-lane key has a file of its own.
+    stake_key: PathBuf,
+    work_key: PathBuf,
+    identity: PathBuf,
+    lanes: Lanes,
+    /// The nodes it dials, the first one as its bootstrap node.
+    peers: Vec<String>,
+}
+
 /// A node with a public RPC listener.
 struct FullNode {
     name: &'static str,
@@ -928,7 +948,7 @@ impl LocalStack {
             links: None,
             _machine: watch,
         };
-        stack.assemble_ceremony(root)?;
+        stack.assemble_ceremony(root, scope)?;
         if scope == Scope::Network {
             stack.links = Some(links::Links::open(
                 usize::from(network::FOLLOWER.index),
@@ -940,6 +960,14 @@ impl LocalStack {
             stack
                 .doors
                 .push(stack.full_node_identity(root, &network::FOLLOWER)?);
+        }
+        if scope == Scope::Doors {
+            // A seat takes no more than four loopback peers it does not know,
+            // so it is told who is going to call.
+            for (guest, place) in life::GUESTS {
+                let peer = stack.make_identity(root, guest, LOCAL_P2P_BASE + place)?;
+                stack.doors.push(peer);
+            }
         }
         for seat in 1..=seats {
             stack.spawn_validator(root, seat)?;
@@ -1083,11 +1111,14 @@ impl LocalStack {
             .try_for_each(|key| key.make(root, &self.bin_dir, &self.ceremony_dir))
     }
 
-    fn assemble_ceremony(&mut self, root: &Path) -> Result<(), String> {
+    fn assemble_ceremony(&mut self, root: &Path, scope: Scope) -> Result<(), String> {
         let mut wanted: Vec<keys::Key> = (1..=self.seats)
             .flat_map(|seat| [keys::validator(seat), keys::work(seat)])
             .collect();
         wanted.extend(keys::quorums());
+        if scope == Scope::Doors {
+            wanted.extend(keys::joiners());
+        }
         self.gather_keys(root, &wanted)?;
         // Bootnodes keep seat order: the chordal ring is drawn over it.
         for seat in 1..=self.seats {
@@ -1141,23 +1172,42 @@ impl LocalStack {
 
     /// Start the process of `seat` with the keys of `lanes`.
     fn spawn_seat(&mut self, root: &Path, seat: usize, lanes: Lanes) -> Result<(), String> {
-        let seat_u16 = u16::try_from(seat).map_err(|_| "seat overflow")?;
-        let seat_dir = self.work_dir.join(format!("validator{seat}"));
-        fs::create_dir_all(&seat_dir)
-            .map_err(|e| format!("cannot create {}: {e}", seat_dir.display()))?;
-        let peers = seat_bootnodes(seat - 1, &self.seats_seen_by(seat));
-        let first_boot = peers
+        let child = self.spawn_validator_node(
+            root,
+            &ValidatorNode {
+                name: format!("validator{seat}"),
+                place: u16::try_from(seat).map_err(|_| "seat overflow")?,
+                stake_key: self.ceremony_dir.join(format!("validator{seat}.key")),
+                work_key: self.ceremony_dir.join(format!("work{seat}.key")),
+                identity: self.ceremony_dir.join(format!("validator{seat}.p2p")),
+                lanes,
+                peers: seat_bootnodes(seat - 1, &self.seats_seen_by(seat)),
+            },
+        )?;
+        if let Some(slot) = self.validators.get_mut(seat - 1) {
+            *slot = Some(child);
+        }
+        Ok(())
+    }
+
+    /// Start `node`; its log goes on where an earlier process of the name
+    /// left it.
+    fn spawn_validator_node(&self, root: &Path, node: &ValidatorNode) -> Result<Child, String> {
+        let name = &node.name;
+        let home = self.work_dir.join(name);
+        fs::create_dir_all(&home).map_err(|e| format!("cannot create {}: {e}", home.display()))?;
+        let first_boot = node
+            .peers
             .first()
-            .cloned()
-            .ok_or_else(|| format!("validator{seat} has no bootnode"))?;
-        let toml_path = seat_dir.join("node.toml");
+            .ok_or_else(|| format!("{name} has no bootnode"))?;
+        let toml_path = home.join("node.toml");
         let toml_body = format!(
             "{}\n[custody]\nenabled = true\n",
             seat_p2p(
-                &peers,
+                &node.peers,
                 &self.doors,
-                &seat_dir.join("vote-history.json").display().to_string(),
-                &seat_dir.join("banned-peers.json").display().to_string(),
+                &home.join("vote-history.json").display().to_string(),
+                &home.join("banned-peers.json").display().to_string(),
             )
         );
         fs::write(&toml_path, toml_body)
@@ -1166,32 +1216,20 @@ impl LocalStack {
         let log_file = fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(
-                self.work_dir
-                    .join("logs")
-                    .join(format!("validator{seat}.log")),
-            )
-            .map_err(|e| format!("cannot open validator{seat}.log: {e}"))?;
+            .open(self.work_dir.join("logs").join(format!("{name}.log")))
+            .map_err(|e| format!("cannot open {name}.log: {e}"))?;
         let err_file = log_file
             .try_clone()
             .map_err(|e| format!("cannot clone log fd: {e}"))?;
 
         let mut command = Command::new(self.bin_dir.join("budlum-core"));
-        if lanes != Lanes::Work {
-            command.arg(format!(
-                "--validator-key-file={}",
-                self.ceremony_dir
-                    .join(format!("validator{seat}.key"))
-                    .display()
-            ));
+        if node.lanes != Lanes::Work {
+            command.arg(format!("--validator-key-file={}", node.stake_key.display()));
         }
-        if lanes != Lanes::Stake {
-            command.env(
-                "BUDLUM_WORK_LANE_KEY_FILE",
-                self.ceremony_dir.join(format!("work{seat}.key")),
-            );
+        if node.lanes != Lanes::Stake {
+            command.env("BUDLUM_WORK_LANE_KEY_FILE", &node.work_key);
         }
-        let child = command
+        command
             .arg(format!("--config={}", toml_path.display()))
             .arg("--network=testnet")
             .arg(format!(
@@ -1200,25 +1238,20 @@ impl LocalStack {
             ))
             .arg("--consensus=pos")
             .arg("--role=validator")
-            .arg(format!(
-                "--p2p-identity-file={}",
-                self.ceremony_dir
-                    .join(format!("validator{seat}.p2p"))
-                    .display()
-            ))
-            .arg(format!("--port={}", LOCAL_P2P_BASE + seat_u16))
-            .arg(format!("--db-path={}", seat_dir.join("db").display()))
+            .arg(format!("--p2p-identity-file={}", node.identity.display()))
+            .arg(format!("--port={}", LOCAL_P2P_BASE + node.place))
+            .arg(format!("--db-path={}", home.join("db").display()))
             .arg(format!(
                 "--rpc-public-listener=127.0.0.1:{}",
-                LOCAL_VAL_RPC_BASE + seat_u16
+                LOCAL_VAL_RPC_BASE + node.place
             ))
             .arg(format!(
                 "--rpc-operator-listener=127.0.0.1:{}",
-                LOCAL_VAL_OP_BASE + seat_u16
+                LOCAL_VAL_OP_BASE + node.place
             ))
             .arg(format!(
                 "--metrics-listener=127.0.0.1:{}",
-                LOCAL_VAL_METRICS_BASE + seat_u16
+                LOCAL_VAL_METRICS_BASE + node.place
             ))
             .arg(format!("--bootstrap={first_boot}"))
             .env("RUST_LOG", "info")
@@ -1227,12 +1260,7 @@ impl LocalStack {
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(err_file))
             .spawn()
-            .map_err(|e| format!("cannot spawn validator{seat}: {e}"))?;
-
-        if let Some(slot) = self.validators.get_mut(seat - 1) {
-            *slot = Some(child);
-        }
-        Ok(())
+            .map_err(|e| format!("cannot spawn {name}: {e}"))
     }
 
     fn validator_log(&self, seat: usize) -> PathBuf {
@@ -1297,7 +1325,13 @@ impl LocalStack {
 
     /// Make (or read) the P2P identity of `node` and return its peer id.
     fn full_node_identity(&self, root: &Path, node: &FullNode) -> Result<String, String> {
-        let dir = self.work_dir.join(node.name);
+        self.make_identity(root, node.name, LOCAL_P2P_BASE + node.index)
+    }
+
+    /// Make (or read) `node-id.key` in the work folder `name`, for a node
+    /// that listens on `port`, and return its peer id.
+    fn make_identity(&self, root: &Path, name: &str, port: u16) -> Result<String, String> {
+        let dir = self.work_dir.join(name);
         fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         let out = self.run_bin(
             root,
@@ -1310,15 +1344,11 @@ impl LocalStack {
                 "--host",
                 "127.0.0.1",
                 "--port",
-                &(LOCAL_P2P_BASE + node.index).to_string(),
+                &port.to_string(),
             ],
         )?;
-        line_value(&out, "peer id: ").ok_or_else(|| {
-            format!(
-                "node identity printed no peer id for the {} node",
-                node.name
-            )
-        })
+        line_value(&out, "peer id: ")
+            .ok_or_else(|| format!("node identity printed no peer id for the {name} node"))
     }
 
     /// Start `node` and wait until it answers.
