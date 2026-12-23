@@ -135,9 +135,16 @@ STARK proving on every call.
 
 ## 8. WASM (CosmWasm ABI) and Cosmos Compatibility Gateway
 
-- Out-of-process worker: `budlum-ee-wasm` (`execution/wasm/`, `wasmi = "=2.0.2"`),
+- Out-of-process worker: `budlum-ee-wasm` (`execution/wasm/`, `wasmi = "=2.0.3"`),
  floating-point instructions forbidden (`floats(false)`), 64 MiB linear-memory limit,
  IBC entry points and `StakingMsg` / `DistributionMsg` / `GovMsg` / `IbcMsg` refused.
+- What the worker charges beside `1 fuel = 1 BGU`: `1 BGU` per byte of module and
+ storage a call loads, `200 BGU` per byte of key and value stored, `100 BGU` plus
+ `1 BGU` per byte for each memory region a host function copies, and `8 BGU` per
+ logged byte. A query a contract makes runs on that contract's own fuel, at most
+ `8` contracts deep.
+- The coordinator charges a callee's gas while the callee runs. A worker counts it
+ against its own limit and does not charge it again.
 - Foreign transaction lane: `Foreign::Cosmos` (`src/execution/coordinator/foreign/cosmos.rs`),
  `cosmos.tx.v1beta1.TxRaw` under `SIGN_MODE_DIRECT` (`budlum-testnet-1`).
 - Gateways (`src/rpc/compat/cosmos/`): CometBFT JSON-RPC on `127.0.0.1:18550` and

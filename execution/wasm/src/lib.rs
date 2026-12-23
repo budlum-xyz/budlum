@@ -31,7 +31,8 @@ use sha2::{Digest as _, Sha256};
 use wasmi::errors::HostError as WasmiHostError;
 use wasmi::{
     Caller, CompilationMode, Config, Engine, Error as WasmiError, Extern, ExternType, Instance,
-    Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, TypedResumableCall, Val,
+    Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, TrapCode, TypedResumableCall,
+    Val,
 };
 
 use crate::abi::{StoredCodeMeta, StoredContractInfo, WasmTxAction, WasmViewAction};
@@ -61,6 +62,14 @@ pub const QUERY_FUEL_LIMIT: u64 = 24_000_000;
 const MAX_QUERY_DEPTH: u32 = 8;
 /// Base price in BGU of a query a contract makes while it runs.
 const CHAIN_QUERY_BASE_BGU: u64 = 1_000;
+/// Price in BGU of each region of guest memory a host function reads or fills,
+/// to which every byte of it adds `1`.
+const REGION_BASE_BGU: u64 = 100;
+/// Price in BGU per byte of key and value a contract stores, as in the node's
+/// own CosmWasm environment.
+const STORE_BYTE_BGU: u64 = 200;
+/// Price in BGU per byte of the attributes and events a contract logs.
+const LOG_BYTE_BGU: u64 = 8;
 /// `1 ubud` = `10^12` attoBUD.
 pub const ATTOS_PER_UBUD: u128 = 1_000_000_000_000;
 /// Maximum nested submessage depth within WASM (`8`).
@@ -333,8 +342,28 @@ fn caller_memory<T>(caller: &Caller<'_, T>) -> Result<Memory, WasmiError> {
     }
 }
 
+/// Takes `bgu` from the fuel of the contract that called a host function.
+///
+/// The engine meters instructions, and a host function is one instruction
+/// however much it copies or stores.
+fn burn_fuel(caller: &mut Caller<'_, GuestStoreState>, bgu: u64) -> Result<(), WasmiError> {
+    let left = caller.get_fuel()?.checked_sub(bgu);
+    caller.set_fuel(left.unwrap_or(0))?;
+    if left.is_none() {
+        return Err(WasmiError::from(TrapCode::OutOfFuel));
+    }
+    Ok(())
+}
+
+fn burn_region_fuel(
+    caller: &mut Caller<'_, GuestStoreState>,
+    bytes: usize,
+) -> Result<(), WasmiError> {
+    burn_fuel(caller, REGION_BASE_BGU.saturating_add(bytes as u64))
+}
+
 fn read_region_from_caller(
-    caller: &Caller<'_, GuestStoreState>,
+    caller: &mut Caller<'_, GuestStoreState>,
     region_ptr: i32,
 ) -> Result<Vec<u8>, WasmiError> {
     if region_ptr <= 0 {
@@ -342,7 +371,7 @@ fn read_region_from_caller(
     }
     let mem = caller_memory(caller)?;
     let mut hdr = [0u8; 12];
-    mem.read(caller, region_ptr as usize, &mut hdr)
+    mem.read(&*caller, region_ptr as usize, &mut hdr)
         .map_err(|_| WasmiError::new("Region header out of bounds"))?;
     let offset = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
     let capacity = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
@@ -350,9 +379,10 @@ fn read_region_from_caller(
     if length > capacity || length > MAX_REGION_BYTES {
         return Err(WasmiError::new("Region length exceeds capacity or ceiling"));
     }
+    burn_region_fuel(caller, length)?;
     let mut out = vec![0u8; length];
     if length > 0 {
-        mem.read(caller, offset, &mut out)
+        mem.read(&*caller, offset, &mut out)
             .map_err(|_| WasmiError::new("Region payload out of bounds"))?;
     }
     Ok(out)
@@ -366,6 +396,7 @@ fn write_into_existing_region_caller(
     if region_ptr <= 0 || bytes.len() > MAX_REGION_BYTES {
         return Err(WasmiError::new("invalid destination Region"));
     }
+    burn_region_fuel(caller, bytes.len())?;
     let mem = caller_memory(caller)?;
     let mut hdr = [0u8; 12];
     mem.read(&*caller, region_ptr as usize, &mut hdr)
@@ -481,7 +512,7 @@ fn encode_cw_sections(parts: &[&[u8]]) -> Vec<u8> {
 }
 
 fn host_db_read(mut caller: Caller<'_, GuestStoreState>, key_ptr: i32) -> Result<i32, WasmiError> {
-    let key = read_region_from_caller(&caller, key_ptr)?;
+    let key = read_region_from_caller(&mut caller, key_ptr)?;
     let maybe_val = caller.data().kv.get(&key).cloned();
     match maybe_val {
         Some(val) => alloc_and_write_caller(&mut caller, &val),
@@ -498,8 +529,10 @@ fn host_db_write(
         let msg = String::from("db_write forbidden in read-only query context");
         return Err(WasmiError::host(GuestAbort(msg)));
     }
-    let key = read_region_from_caller(&caller, key_ptr)?;
-    let val = read_region_from_caller(&caller, val_ptr)?;
+    let key = read_region_from_caller(&mut caller, key_ptr)?;
+    let val = read_region_from_caller(&mut caller, val_ptr)?;
+    let bytes = (key.len() as u64).saturating_add(val.len() as u64);
+    burn_fuel(&mut caller, bytes.saturating_mul(STORE_BYTE_BGU))?;
     let st = caller.data_mut();
     st.kv.insert(key.clone(), val.clone());
     st.dirty_keys.insert(key, Some(val));
@@ -511,7 +544,7 @@ fn host_db_remove(mut caller: Caller<'_, GuestStoreState>, key_ptr: i32) -> Resu
         let msg = String::from("db_remove forbidden in read-only query context");
         return Err(WasmiError::host(GuestAbort(msg)));
     }
-    let key = read_region_from_caller(&caller, key_ptr)?;
+    let key = read_region_from_caller(&mut caller, key_ptr)?;
     let st = caller.data_mut();
     st.kv.remove(&key);
     st.dirty_keys.insert(key, None);
@@ -527,12 +560,12 @@ fn host_db_scan(
     let start = if start_ptr == 0 {
         None
     } else {
-        Some(read_region_from_caller(&caller, start_ptr)?)
+        Some(read_region_from_caller(&mut caller, start_ptr)?)
     };
     let end = if end_ptr == 0 {
         None
     } else {
-        Some(read_region_from_caller(&caller, end_ptr)?)
+        Some(read_region_from_caller(&mut caller, end_ptr)?)
     };
     if order != 1 && order != 2 {
         return Err(WasmiError::new("invalid CosmWasm Order (expected 1 or 2)"));
@@ -542,7 +575,11 @@ fn host_db_scan(
             "maximum open db_scan iterators exceeded",
         ))));
     }
-    let mut snapshot_bytes = caller.data().scan_snapshot_bytes;
+    // The scan compares every key there is, and copies the entries it finds.
+    let keys = caller.data().kv.len() as u64;
+    burn_fuel(&mut caller, keys)?;
+    let taken = caller.data().scan_snapshot_bytes;
+    let mut snapshot_bytes = taken;
     let mut items: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     for (k, v) in &caller.data().kv {
         let after = start.as_ref().is_none_or(|s| k.as_slice() >= s.as_slice());
@@ -563,6 +600,7 @@ fn host_db_scan(
     if order == 2 {
         items.reverse();
     }
+    burn_fuel(&mut caller, snapshot_bytes.saturating_sub(taken) as u64)?;
     let st = caller.data_mut();
     let id = st.next_iter_id;
     st.next_iter_id = st.next_iter_id.checked_add(1).ok_or_else(|| {
@@ -638,7 +676,7 @@ fn host_addr_validate(
     mut caller: Caller<'_, GuestStoreState>,
     src_ptr: i32,
 ) -> Result<i32, WasmiError> {
-    let raw = read_region_from_caller(&caller, src_ptr)?;
+    let raw = read_region_from_caller(&mut caller, src_ptr)?;
     let Ok(s) = std::str::from_utf8(&raw) else {
         return alloc_and_write_caller(&mut caller, b"address is not valid UTF-8");
     };
@@ -653,7 +691,7 @@ fn host_addr_canonicalize(
     src_ptr: i32,
     dst_ptr: i32,
 ) -> Result<i32, WasmiError> {
-    let raw = read_region_from_caller(&caller, src_ptr)?;
+    let raw = read_region_from_caller(&mut caller, src_ptr)?;
     let Ok(s) = std::str::from_utf8(&raw) else {
         return alloc_and_write_caller(&mut caller, b"address is not valid UTF-8");
     };
@@ -671,7 +709,7 @@ fn host_addr_humanize(
     src_ptr: i32,
     dst_ptr: i32,
 ) -> Result<i32, WasmiError> {
-    let raw = read_region_from_caller(&caller, src_ptr)?;
+    let raw = read_region_from_caller(&mut caller, src_ptr)?;
     match bud_addr_humanize(&raw) {
         Ok(human) => {
             write_into_existing_region_caller(&mut caller, dst_ptr, human.as_bytes())?;
@@ -681,13 +719,13 @@ fn host_addr_humanize(
     }
 }
 
-fn host_debug(caller: Caller<'_, GuestStoreState>, msg_ptr: i32) -> Result<(), WasmiError> {
-    let _ = read_region_from_caller(&caller, msg_ptr)?;
+fn host_debug(mut caller: Caller<'_, GuestStoreState>, msg_ptr: i32) -> Result<(), WasmiError> {
+    let _ = read_region_from_caller(&mut caller, msg_ptr)?;
     Ok(())
 }
 
-fn host_abort(caller: Caller<'_, GuestStoreState>, msg_ptr: i32) -> Result<(), WasmiError> {
-    let raw = read_region_from_caller(&caller, msg_ptr).unwrap_or_default();
+fn host_abort(mut caller: Caller<'_, GuestStoreState>, msg_ptr: i32) -> Result<(), WasmiError> {
+    let raw = read_region_from_caller(&mut caller, msg_ptr).unwrap_or_default();
     let text = String::from_utf8_lossy(&raw).into_owned();
     Err(WasmiError::host(GuestAbort(text)))
 }
@@ -696,7 +734,7 @@ fn host_chain_query(
     mut caller: Caller<'_, GuestStoreState>,
     req_ptr: i32,
 ) -> Result<i32, WasmiError> {
-    let request_bytes = read_region_from_caller(&caller, req_ptr)?;
+    let request_bytes = read_region_from_caller(&mut caller, req_ptr)?;
     caller.data_mut().pending_op = Some(PendingHostOp::ChainQuery { request_bytes });
     Err(WasmiError::host(SuspendForHostQuery))
 }
@@ -992,6 +1030,11 @@ fn drive_resumable(
                 };
             }
             TypedResumableCall::HostTrap(trap) => {
+                if trap_status(trap.host_error()) == OutcomeStatus::OutOfGas {
+                    return WasmInvokeOutcome::OutOfFuel {
+                        fuel_used: initial_fuel,
+                    };
+                }
                 let pending = store.data_mut().pending_op.take();
                 let Some(PendingHostOp::ChainQuery { request_bytes }) = pending else {
                     return WasmInvokeOutcome::Trap {
@@ -1025,6 +1068,11 @@ fn drive_resumable(
                 };
                 match trap.resume(&mut *store, &[Val::I32(resp_ptr)]) {
                     Ok(next) => cur = next,
+                    Err(e) if trap_status(&e) == OutcomeStatus::OutOfGas => {
+                        return WasmInvokeOutcome::OutOfFuel {
+                            fuel_used: initial_fuel,
+                        };
+                    }
                     Err(e) => {
                         let rem2 = store.get_fuel().unwrap_or(0);
                         return WasmInvokeOutcome::Trap {
@@ -1292,6 +1340,16 @@ fn derive_instantiate2_address(
     bud_addr_humanize(&digest)
 }
 
+/// How a call ends when the engine stops with `err`: a host function that ran
+/// out of fuel stops it like an instruction that did.
+fn trap_status(err: &WasmiError) -> OutcomeStatus {
+    if matches!(err.as_trap_code(), Some(TrapCode::OutOfFuel)) {
+        OutcomeStatus::OutOfGas
+    } else {
+        OutcomeStatus::Revert
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn invoke_contract_entry(
     ctx: &BlockContext,
@@ -1338,26 +1396,26 @@ fn invoke_contract_entry(
     let env_json = serde_json::to_vec(&make_cw_env(ctx, contract_addr))
         .map_err(|e| (OutcomeStatus::Revert, e.to_string(), spent(&store)))?;
     let env_ptr = alloc_and_write_store(&instance, &mut store, &env_json)
-        .map_err(|e| (OutcomeStatus::Revert, e.to_string(), spent(&store)))?;
+        .map_err(|e| (trap_status(&e), e.to_string(), spent(&store)))?;
     let msg_ptr = alloc_and_write_store(&instance, &mut store, msg_bytes)
-        .map_err(|e| (OutcomeStatus::Revert, e.to_string(), spent(&store)))?;
+        .map_err(|e| (trap_status(&e), e.to_string(), spent(&store)))?;
 
     let resumable = if let Some(info) = info_opt {
         let info_json = serde_json::to_vec(info)
             .map_err(|e| (OutcomeStatus::Revert, e.to_string(), spent(&store)))?;
         let info_ptr = alloc_and_write_store(&instance, &mut store, &info_json)
-            .map_err(|e| (OutcomeStatus::Revert, e.to_string(), spent(&store)))?;
+            .map_err(|e| (trap_status(&e), e.to_string(), spent(&store)))?;
         let func = instance
             .get_typed_func::<(i32, i32, i32), i32>(&store, entry)
             .map_err(|e| (OutcomeStatus::InvalidCode, e.to_string(), spent(&store)))?;
         func.call_resumable(&mut store, (env_ptr, info_ptr, msg_ptr))
-            .map_err(|e| (OutcomeStatus::Revert, e.to_string(), spent(&store)))?
+            .map_err(|e| (trap_status(&e), e.to_string(), spent(&store)))?
     } else {
         let func = instance
             .get_typed_func::<(i32, i32), i32>(&store, entry)
             .map_err(|e| (OutcomeStatus::InvalidCode, e.to_string(), spent(&store)))?;
         func.call_resumable(&mut store, (env_ptr, msg_ptr))
-            .map_err(|e| (OutcomeStatus::Revert, e.to_string(), spent(&store)))?
+            .map_err(|e| (trap_status(&e), e.to_string(), spent(&store)))?
     };
 
     let contract_id = EeIdentity {
@@ -1439,10 +1497,20 @@ fn invoke_contract_entry(
             "attributes": resp.attributes,
             "events": resp.events,
         });
+        let log_bytes = serde_json::to_vec(&log_json).unwrap_or_default();
+        total_fuel =
+            total_fuel.saturating_add((log_bytes.len() as u64).saturating_mul(LOG_BYTE_BGU));
+        if total_fuel > fuel_budget {
+            return Err((
+                OutcomeStatus::OutOfGas,
+                String::from("WASM out of fuel"),
+                fuel_budget,
+            ));
+        }
         if let Err(err) = host.emit_log(EeLog {
             emitter: contract_id.clone(),
             topics: vec![b"wasm".to_vec()],
-            data: serde_json::to_vec(&log_json).unwrap_or_default(),
+            data: log_bytes,
         }) {
             let status = if matches!(err, budlum_uel_abi::HostError::OutOfGas) {
                 OutcomeStatus::OutOfGas
@@ -2548,7 +2616,7 @@ mod tests {
     use crate::budlum_msg::{b64_encode, bud_addr_canonicalize, bud_addr_humanize};
     use crate::{
         build_linker, build_wasm_engine, compile_and_validate_module, GuestStoreState, WasmWorker,
-        ATTOS_PER_UBUD, CHAIN_QUERY_BASE_BGU, MAX_QUERY_DEPTH,
+        ATTOS_PER_UBUD, CHAIN_QUERY_BASE_BGU, MAX_QUERY_DEPTH, STORE_BYTE_BGU,
     };
     use std::collections::BTreeMap;
     use wasmi::Store;
@@ -3564,7 +3632,7 @@ mod tests {
             5_000_000,
         );
         assert_eq!(out.status, OutcomeStatus::Success);
-        assert!(out.gas_used < last + load);
+        assert!(out.gas_used < last + load + 4 * message.len() as u64);
 
         // What the caller cannot pay for does not run.
         let limit = load + CHAIN_QUERY_BASE_BGU + load / 2;
@@ -3641,5 +3709,32 @@ mod tests {
         let out = run(&mut host, EeCallKind::Call, Vec::new(), input, 300_000);
         assert_ne!(out.status, OutcomeStatus::Success);
         assert!(out.gas_used > 299_000, "{}", out.gas_used);
+    }
+
+    /// Storing a large value is one instruction for the engine, and is paid
+    /// for by its bytes.
+    #[test]
+    fn stored_and_loaded_bytes_are_paid_for() {
+        let Ok(code) = counter_cw_wasm() else {
+            panic!("counter");
+        };
+        let mut host = MemoryHost::new(1_000_000_000);
+        let contract = deployed(&mut host, code);
+        let state = host.state.clone();
+        let mut store = |bytes: usize, limit: u64| {
+            host.state = state.clone();
+            let input = vec![b'1'; bytes];
+            let out = run(&mut host, EeCallKind::Call, contract.clone(), input, limit);
+            (out, host.state != state)
+        };
+        let (small, _) = store(10, 10_000_000);
+        let (large, stored) = store(10_010, 10_000_000);
+        assert_eq!(small.status, OutcomeStatus::Success);
+        assert_eq!(large.status, OutcomeStatus::Success);
+        assert!(stored);
+        assert!(large.gas_used >= small.gas_used + 10_000 * STORE_BYTE_BGU);
+
+        let (out, stored) = store(10_010, 1_000_000);
+        assert_eq!((out.status, stored), (OutcomeStatus::OutOfGas, false));
     }
 }
