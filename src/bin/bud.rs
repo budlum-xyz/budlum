@@ -44,6 +44,7 @@ use budlum_core::consensus::ldf::params::LdfParams;
 use budlum_core::core::address::Address;
 use budlum_core::core::transaction::{Transaction, TransactionType};
 use budlum_core::crypto::primitives::KeyPair;
+use budlum_core::domain::quorum_keys::DomainQuorumRecord;
 use budlum_core::project_manifest::{ProjectManifest, ProofFixtureStatus};
 use budlum_core::wallet::bind_signing_chain_id as chain_id_binding;
 use clap::{Parser, Subcommand};
@@ -3427,7 +3428,7 @@ fn poa_domain(
     id: u32,
     chain_id: u64,
     operator: Address,
-    record: &budlum_core::domain::quorum_keys::DomainQuorumRecord,
+    record: &DomainQuorumRecord,
 ) -> Result<budlum_core::domain::ConsensusDomain, String> {
     use budlum_core::domain::quorum_keys::AUTHORITY_SET_SIZES;
     let keys = budlum_core::domain::quorum_keys::poa_authority_keys(&record.poa_authority_keys)?;
@@ -3459,7 +3460,7 @@ fn bft_domain(
     id: u32,
     chain_id: u64,
     operator: Address,
-    record: &budlum_core::domain::quorum_keys::DomainQuorumRecord,
+    record: &DomainQuorumRecord,
 ) -> Result<budlum_core::domain::ConsensusDomain, String> {
     use budlum_core::domain::quorum_keys::VALIDATOR_SET_SIZES;
     if !VALIDATOR_SET_SIZES.contains(&record.bft_validators.len()) {
@@ -3493,7 +3494,7 @@ type QuorumDomainRow = fn(
     u32,
     u64,
     Address,
-    &budlum_core::domain::quorum_keys::DomainQuorumRecord,
+    &DomainQuorumRecord,
 ) -> Result<budlum_core::domain::ConsensusDomain, String>;
 
 /// `bud domain register-poa` and `register-bft`: the domain `row` builds from
@@ -3506,7 +3507,7 @@ fn run_domain_register_quorum(
     records: &[std::path::PathBuf],
     row: QuorumDomainRow,
 ) -> Result<(), String> {
-    let record = read_quorum_records(records)?;
+    let record = DomainQuorumRecord::load_all(records)?;
     if record.chain_id != chain_id {
         return Err(format!(
             "the quorum record is for chain {}, the domain is chain {chain_id}",
@@ -3638,8 +3639,8 @@ fn run_set_change_plan(
     let plan = budlum_core::settlement::set_rotation::SetChangePlan::new(
         hub_chain_id,
         fetch_domain(rpc_url, id)?,
-        &read_quorum_records(current)?,
-        &read_quorum_records(next)?,
+        &DomainQuorumRecord::load_all(current)?,
+        &DomainQuorumRecord::load_all(next)?,
     )?;
     write_public_json(out, &plan)?;
     print_set_change(&plan);
@@ -4104,7 +4105,7 @@ fn run_genesis_assemble(
             .map(|entry| parse_address(entry))
             .collect::<Result<_, _>>()?,
         work_members,
-        echo_domains: read_quorum_records(lanes.echo_domain_records)?,
+        echo_domains: DomainQuorumRecord::load_all(lanes.echo_domain_records)?,
         heir_ledger_address: lanes.heir_ledger.map(str::to_string),
         heir_checkpoint: lanes
             .heir_checkpoint
@@ -4174,17 +4175,6 @@ fn heir_committee_root(committee: &str) -> Result<String, String> {
 }
 
 /// The members of every domain quorum record in `paths`, as one record.
-fn read_quorum_records(
-    paths: &[std::path::PathBuf],
-) -> Result<budlum_core::domain::quorum_keys::DomainQuorumRecord, String> {
-    use budlum_core::domain::quorum_keys::DomainQuorumRecord;
-    let mut merged = DomainQuorumRecord::default();
-    for path in paths {
-        merged.merge(DomainQuorumRecord::load(path)?)?;
-    }
-    Ok(merged)
-}
-
 /// Every `*.json` record in `dir`, in file-name order.
 fn read_json_records<T: serde::de::DeserializeOwned>(
     dir: &std::path::Path,

@@ -284,13 +284,29 @@ impl DomainQuorumRecord {
             .map_err(|e| format!("{} is not a domain quorum record: {e}", path.display()))
     }
 
+    /// Read the record files of one domain, one for each operator that made
+    /// keys, as one set in the order of `paths`. No file names no member.
+    ///
+    /// # Errors
+    ///
+    /// A file [`Self::load`] refuses, or records of two chains.
+    pub fn load_all(paths: &[PathBuf]) -> Result<Self, String> {
+        let mut merged = Self::default();
+        for path in paths {
+            merged.merge(Self::load(path)?)?;
+        }
+        Ok(merged)
+    }
+
     /// Append the members of `other`, a record another operator published for
     /// the same domain.
+    ///
+    /// exposed for: the tests that join generated records without files.
     ///
     /// # Errors
     ///
     /// Records of two chains.
-    pub fn merge(&mut self, other: Self) -> Result<(), String> {
+    pub(crate) fn merge(&mut self, other: Self) -> Result<(), String> {
         let empty = self.poa_authority_keys.is_empty() && self.bft_validators.is_empty();
         if empty {
             self.chain_id = other.chain_id;

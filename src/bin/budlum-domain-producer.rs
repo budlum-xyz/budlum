@@ -1075,12 +1075,12 @@ mod tests {
             let (keys, record) = generate_poa(1, CHAIN).unwrap();
             keys.write_new(at(format!("poa{machine}.keys")).as_ref(), None)
                 .unwrap();
-            poa.merge(record).unwrap();
+            poa.poa_authority_keys.extend(record.poa_authority_keys);
             let set = generate_bft(1, CHAIN, BudlRow::TestFast, 0).unwrap();
             set.keys
                 .write_new(at(format!("bft{machine}.keys")).as_ref(), None)
                 .unwrap();
-            bft.merge(set.record).unwrap();
+            bft.bft_validators.extend(set.record.bft_validators);
         }
         let authorities = poa_authority_keys(&poa.poa_authority_keys).unwrap();
         let members: Vec<_> = bft
@@ -1452,6 +1452,33 @@ mod tests {
                 self.dir.path().join("record.json")
             }
 
+            /// The record as two operators publish it, each its own signers.
+            fn split_record(&self) -> [PathBuf; 2] {
+                let whole = DomainQuorumRecord::load(&self.record()).unwrap();
+                [0, 2].map(|first| {
+                    let half = DomainQuorumRecord {
+                        chain_id: whole.chain_id,
+                        poa_authority_keys: whole
+                            .poa_authority_keys
+                            .iter()
+                            .skip(first)
+                            .take(2)
+                            .cloned()
+                            .collect(),
+                        bft_validators: whole
+                            .bft_validators
+                            .iter()
+                            .skip(first)
+                            .take(2)
+                            .cloned()
+                            .collect(),
+                    };
+                    let path = self.dir.path().join(format!("record{first}.json"));
+                    std::fs::write(&path, serde_json::to_vec(&half).unwrap()).unwrap();
+                    path
+                })
+            }
+
             fn work_dir(&self) -> PathBuf {
                 self.dir.path().join("work")
             }
@@ -1564,14 +1591,16 @@ mod tests {
                 let hub = EchoHub::new(set.domain.clone());
                 let (url, server) = hub.serve().await;
                 let files = Files::new();
-                let (record, work) = (set.record(), set.work_dir());
+                let (records, work) = (set.split_record(), set.work_dir());
                 let common = [
                     "--follow",
                     &id,
                     "--blocks",
                     "2",
                     "--quorum-record",
-                    text(&record),
+                    text(&records[0]),
+                    "--quorum-record",
+                    text(&records[1]),
                     "--work-dir",
                     text(&work),
                 ];
@@ -1925,7 +1954,7 @@ mod tests {
                 text(&work),
             ];
             let error = follow(&url, &args).await.unwrap_err();
-            assert!(error.contains("does not hold the set"), "{error}");
+            assert!(error.contains("do not hold the set"), "{error}");
             let error = follow(&url, &args[..4]).await.unwrap_err();
             assert!(error.contains("--work-dir"), "{error}");
             server.stop().unwrap();
