@@ -806,6 +806,9 @@ struct FullNode {
     metrics: u16,
     /// Requests per minute and client its public listener serves.
     budget: u64,
+    /// Its genesis file, under the work directory, when it is not a node of
+    /// the rehearsal's chain. Such a node knows no seat.
+    genesis: Option<&'static str>,
 }
 
 /// The node every client of the rehearsal talks to, and the storage door.
@@ -819,6 +822,7 @@ const RPC_NODE: FullNode = FullNode {
     // per-IP budget. Use the actual testnet profile's 600/minute, not the
     // server's fallback 120; retain a bounded limiter.
     budget: TESTNET_RPC_RATE_LIMIT_PER_MINUTE,
+    genesis: None,
 };
 
 /// Run the program `bin` of `bin_dir` to its end and return what it printed.
@@ -1328,7 +1332,22 @@ impl LocalStack {
         } else {
             ""
         };
-        let seats = self.seats_seen_by(usize::from(node.index));
+        // A node of another chain is given an address nobody listens at: a
+        // public node does not start without one.
+        let (genesis, seats) = match node.genesis {
+            Some(own) => (
+                self.work_dir.join(own),
+                self.bootnodes
+                    .first()
+                    .and_then(|seat| seat.rsplit_once("/p2p/"))
+                    .map(|(_, peer)| vec![format!("/ip4/127.0.0.1/tcp/1/p2p/{peer}")])
+                    .unwrap_or_default(),
+            ),
+            None => (
+                self.ceremony_dir.join("genesis.json"),
+                self.seats_seen_by(usize::from(node.index)),
+            ),
+        };
         fs::write(
             &rpc_toml,
             format!(
@@ -1357,10 +1376,7 @@ impl LocalStack {
         let rpc_child = Command::new(self.bin_dir.join("budlum-core"))
             .arg(format!("--config={}", rpc_toml.display()))
             .arg("--network=testnet")
-            .arg(format!(
-                "--genesis-file={}",
-                self.ceremony_dir.join("genesis.json").display()
-            ))
+            .arg(format!("--genesis-file={}", genesis.display()))
             .arg("--consensus=pos")
             .arg("--role=rpc")
             .arg(format!("--port={}", LOCAL_P2P_BASE + node.index))

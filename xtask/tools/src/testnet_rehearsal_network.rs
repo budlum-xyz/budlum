@@ -58,7 +58,22 @@ pub(super) const FOLLOWER: FullNode = FullNode {
     metrics: 29091,
     // Three producers ask it several times a second.
     budget: 6_000,
+    genesis: None,
 };
+
+/// A node that starts from the genesis the ceremony wrapper published. It is
+/// no node of the rehearsal's chain: the wrapper names its own destinations.
+const CEREMONY_NODE: FullNode = FullNode {
+    name: "ceremony-wrapper",
+    index: 20,
+    public: 28549,
+    operator: 28550,
+    metrics: 29092,
+    budget: TESTNET_RPC_RATE_LIMIT_PER_MINUTE,
+    genesis: Some("ceremony-wrapper/published/rehearsal-genesis.json"),
+};
+/// The published script around `bud genesis assemble`.
+const CEREMONY_WRAPPER: &str = "ops/rehearsal/genesis_rehearsal.py";
 
 type Step = fn(&mut Backend<'_>, &Wallets) -> Result<String, String>;
 
@@ -472,6 +487,14 @@ impl LocalStack {
     /// Kill the second full node, as a power cut would.
     pub(super) fn kill_follower(&mut self) {
         if let Some(mut child) = self.follower.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    /// Stop the process a step started under `name`.
+    pub(super) fn dismiss(&mut self, name: &str) {
+        if let Some(mut child) = self.guests.remove(name) {
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -1205,7 +1228,77 @@ fn same_genesis(backend: &mut Backend<'_>, _: &Wallets) -> Result<String, String
             "the ceremony named genesis {hash} and block 0 of the chain is {block}"
         ));
     }
-    Ok(format!("the same bytes, and block 0 is {hash}"))
+    let published = published_ceremony(root, stack)?;
+    Ok(format!(
+        "the same bytes, and block 0 is {hash}; {CEREMONY_WRAPPER} published genesis \
+         {published} from the same records, a node starts from it, and a second call left it alone"
+    ))
+}
+
+/// Run the ceremony wrapper over the public records of this rehearsal, start
+/// a node from what it published, and run it again. Returns the genesis hash.
+fn published_ceremony(root: &Path, stack: &mut LocalStack) -> Result<String, String> {
+    let home = stack.work_dir.join(CEREMONY_NODE.name);
+    fs::create_dir_all(&home).map_err(|e| format!("cannot create {}: {e}", home.display()))?;
+    let args = wrapper_args(&stack.genesis_args, &home.join("published"));
+    let bud = stack.bin_dir.join("bud");
+    let run = || {
+        let out = Command::new("python3")
+            .arg(CEREMONY_WRAPPER)
+            .args(&args)
+            .env("BUD_BIN", &bud)
+            .current_dir(root)
+            .output()
+            .map_err(|e| format!("cannot run {CEREMONY_WRAPPER}: {e}"))?;
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        if out.status.success() {
+            Ok(said)
+        } else {
+            Err(format!(
+                "{CEREMONY_WRAPPER} failed: {said}{}",
+                String::from_utf8_lossy(&out.stderr)
+            ))
+        }
+    };
+    let said = run()?;
+    let hash = line_value(&said, "genesis hash: ").ok_or("the wrapper named no genesis hash")?;
+    let node = stack.spawn_full_node(root, &CEREMONY_NODE)?;
+    let block = block_at(CEREMONY_NODE.public, 0);
+    stack.guests.insert(CEREMONY_NODE.name.into(), node);
+    stack.dismiss(CEREMONY_NODE.name);
+    let (block, _) = block.ok_or("the node of the published genesis serves no block 0")?;
+    if block.trim_start_matches("0x") != hash.trim_start_matches("0x") {
+        return Err(format!(
+            "the wrapper named genesis {hash} and a node of its file has block 0 {block}"
+        ));
+    }
+    let again = run()?;
+    if !again.contains("existing rehearsal genesis verified") {
+        return Err(format!(
+            "a second call of the wrapper did not keep the ceremony: {again}"
+        ));
+    }
+    Ok(hash)
+}
+
+/// The wrapper's arguments for the records an `assemble` call names.
+fn wrapper_args(assemble: &[String], published: &Path) -> Vec<String> {
+    let mut operators = String::new();
+    let mut rest = Vec::new();
+    for pair in assemble.windows(2) {
+        match pair[0].as_str() {
+            "--operators" => operators.clone_from(&pair[1]),
+            "--work-members"
+            | "--echo-domain-record"
+            | "--heir-ledger"
+            | "--heir-period"
+            | "--heir-committee" => rest.extend_from_slice(pair),
+            _ => {}
+        }
+    }
+    let mut args = vec![operators, published.display().to_string()];
+    args.append(&mut rest);
+    args
 }
 
 #[cfg(test)]
@@ -1242,6 +1335,24 @@ mod tests {
                 "{metric} below {limit} is not what an alert reads"
             );
         }
+    }
+
+    #[test]
+    fn the_wrapper_is_given_every_record_and_the_heir_of_an_assemble_call() {
+        let call = super::super::genesis_args(Path::new("c"), 1, "aa", "bb", "cc");
+        let args = wrapper_args(&call, Path::new("out"));
+        assert_eq!(args[..2], ["c/operators".to_string(), "out".into()]);
+        let count = |flag: &str| args.iter().filter(|arg| *arg == flag).count();
+        assert_eq!(count("--work-members"), 1);
+        assert_eq!(
+            count("--echo-domain-record"),
+            call.iter().filter(|a| *a == "--echo-domain-record").count()
+        );
+        assert!(count("--echo-domain-record") > 1);
+        for flag in ["--heir-ledger", "--heir-period", "--heir-committee"] {
+            assert_eq!(count(flag), 1, "{flag}");
+        }
+        assert_eq!(count("--timestamp-ms") + count("--community"), 0);
     }
 
     #[test]
