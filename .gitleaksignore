@@ -13,3 +13,6 @@ fd7b941d273c0bc199e1aa3425c7a7ef502b573b:src/wallet/mod.rs:generic-api-key:19
 d4134230c23076f3c5eb355dbb7346de65315ace:fuzz/Cargo.lock:generic-api-key:2659
 60167037c82b825ac80c89678411f78e226df191:crates/ai-inference/crates/ai-tune/src/schema.rs:generic-api-key:377
 496cfbe6baac41e43bb69f1463dd65713224e01d:src/rpc/server.rs:generic-api-key:11500
+# The Sec-WebSocket-Key printed as the example in RFC 6455 section 1.3, base64
+# of "the sample nonce": public text in a listener test, no credential.
+ba90fc6cfbcd4cbaeeffa8921f2822fd01b50175:src/rpc/tests.rs:generic-api-key:4328

@@ -556,7 +556,7 @@ impl ExecutionState {
             b"BDLM_UEL_CONTEXT_V1",
             &frozen,
             &base_fee.to_le_bytes(),
-            &self.foreign_lane.commitment_bytes(),
+            &self.foreign_lane.root_bytes(),
         ]))
     }
 }
@@ -881,6 +881,65 @@ mod tests {
         assert_eq!(restored.alias_owners.rows, 38);
     }
 
+    /// Each step changes one field of the lane, and each moves the bytes the
+    /// root commits to.
+    #[test]
+    fn every_field_of_the_foreign_lane_is_in_its_root_bytes() {
+        use crate::execution::coordinator::alias::{AccountQuantumClass, ForeignScheme};
+        use crate::execution::coordinator::foreign::{
+            ForeignAccountRecord, ForeignLaneState, QuantumAlertLevel,
+        };
+        fn record(lane: &mut ForeignLaneState) -> &mut ForeignAccountRecord {
+            lane.accounts
+                .entry(Address::from([1; 32]))
+                .or_insert_with(|| ForeignAccountRecord {
+                    budlum_address: Address::from([1; 32]),
+                    scheme: ForeignScheme::EthereumSecp256k1,
+                    local_id: vec![1, 2],
+                    quantum_class: AccountQuantumClass::Classical,
+                    account_number: 0,
+                    next_nonce: 0,
+                    adopted_into: None,
+                })
+        }
+        let steps: [fn(&mut ForeignLaneState); 15] = [
+            |l| l.quantum_alert_level = QuantumAlertLevel::Level1Advisory,
+            |l| l.next_cosmos_account_number = 9,
+            |l| {
+                record(l);
+            },
+            |l| record(l).budlum_address = Address::from([2; 32]),
+            |l| record(l).scheme = ForeignScheme::Aptos,
+            |l| record(l).local_id.push(3),
+            |l| record(l).quantum_class = AccountQuantumClass::Contract,
+            |l| record(l).account_number = 4,
+            |l| record(l).next_nonce = 5,
+            |l| record(l).adopted_into = Some(Address::from([6; 32])),
+            |l| l.recent_blockhashes.push_back([7; 32]),
+            |l| {
+                l.seen_solana_signatures.insert([8; 64]);
+            },
+            |l| {
+                l.solana_sigs_by_blockhash.insert([7; 32], Vec::new());
+            },
+            |l| {
+                l.solana_sigs_by_blockhash.insert([7; 32], vec![[8; 64]]);
+            },
+            |l| {
+                l.native_pq_accounts.insert(Address::from([9; 32]));
+            },
+        ];
+        let mut lane = ForeignLaneState::new();
+        let mut seen = std::collections::BTreeSet::from([lane.root_bytes()]);
+        for (step, change) in steps.iter().enumerate() {
+            change(&mut lane);
+            assert!(
+                seen.insert(lane.root_bytes()),
+                "step {step} left the bytes as they were"
+            );
+        }
+    }
+
     /// Whatever decides a later call moves the root, and a proof still opens
     /// the root it moved to.
     #[test]
@@ -919,63 +978,6 @@ mod tests {
                 assert!(!uel_proof_matches_root(&proof, &root));
             }
             root = moved;
-        }
-    }
-
-    /// No part of the foreign lane can differ between two nodes that agree on
-    /// the root.
-    #[test]
-    fn the_root_binds_every_field_of_the_foreign_lane() {
-        use crate::execution::coordinator::alias::{AccountQuantumClass, ForeignScheme};
-        use crate::execution::coordinator::foreign::{ForeignAccountRecord, QuantumAlertLevel};
-        type Change = fn(&mut ForeignLaneState);
-        fn record(lane: &mut ForeignLaneState) -> &mut ForeignAccountRecord {
-            let address = Address::from([1; 32]);
-            lane.accounts
-                .entry(address)
-                .or_insert_with(|| ForeignAccountRecord {
-                    budlum_address: address,
-                    scheme: ForeignScheme::Aptos,
-                    local_id: vec![2; 32],
-                    quantum_class: AccountQuantumClass::Classical,
-                    account_number: 0,
-                    next_nonce: 0,
-                    adopted_into: None,
-                })
-        }
-        let changes: [Change; 15] = [
-            |l| l.quantum_alert_level = QuantumAlertLevel::Level2Restricted,
-            |l| l.next_cosmos_account_number = 1,
-            |l| {
-                record(l);
-            },
-            |l| record(l).budlum_address = Address::from([9; 32]),
-            |l| record(l).scheme = ForeignScheme::SolanaEd25519,
-            |l| record(l).local_id.push(0),
-            |l| record(l).quantum_class = AccountQuantumClass::Contract,
-            |l| record(l).account_number = 1,
-            |l| record(l).next_nonce = 1,
-            |l| record(l).adopted_into = Some(Address::from([0; 32])),
-            |l| l.recent_blockhashes.push_back([3; 32]),
-            |l| l.recent_blockhashes.push_front([4; 32]),
-            |l| {
-                l.seen_solana_signatures.insert([5; 64]);
-            },
-            |l| {
-                l.solana_sigs_by_blockhash.insert([3; 32], vec![[5; 64]]);
-            },
-            |l| {
-                l.native_pq_accounts.insert(Address::from([6; 32]));
-            },
-        ];
-        let mut state = ExecutionState::new();
-        let mut roots = BTreeSet::from([state.execution_root()]);
-        for (index, change) in changes.into_iter().enumerate() {
-            change(&mut state.foreign_lane);
-            assert!(
-                roots.insert(state.execution_root()),
-                "change {index} left the root alone"
-            );
         }
     }
 }

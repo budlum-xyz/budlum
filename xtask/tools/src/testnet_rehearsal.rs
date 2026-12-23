@@ -32,7 +32,7 @@
 //! The network, door and long runs are watched by a real Prometheus with the
 //! rules of `ops/monitoring/alerts.yml` (`testnet_rehearsal_alarms.rs`).
 //!
-//! `--prepare <dir>` makes the keys of a ceremony, which takes an hour or two
+//! `--prepare <dir>` makes the keys of a ceremony, which takes about two hours
 //! of a four-core machine, and `--local --ceremony <dir>` starts from a copy
 //! of them (`testnet_rehearsal_keys.rs`).
 //!
@@ -997,9 +997,10 @@ impl LocalStack {
         let all: Vec<usize> = (1..=seats).collect();
         stack.wait_until_ready(&all)?;
         // The door steps have dozens of clients at once behind one address,
-        // and measure no limiter: the network steps do that.
+        // the long run three producers that ask every second. Neither measures
+        // a limiter: the network steps do that.
         let rpc_node = FullNode {
-            budget: if scope == Scope::Doors {
+            budget: if matches!(scope, Scope::Doors | Scope::Soak) {
                 10 * RPC_NODE.budget
             } else {
                 RPC_NODE.budget

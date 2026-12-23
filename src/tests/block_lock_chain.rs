@@ -311,6 +311,14 @@ fn a_checkpoint_certificate_rides_in_the_next_block_and_raises_final_height() {
         .expect("the next block carries the certificate");
     assert_eq!(*carried, gathered);
     assert_eq!(next.ldf_certificate_digest, Some(gathered.digest()));
+    let shown = crate::rpc::server::RpcServer::block_json(next.clone());
+    assert_eq!(shown["ldfCertificate"]["checkpoint"], interval);
+    assert_eq!(
+        shown["ldfCertificate"]["digest"],
+        format!("0x{}", hex::encode(gathered.digest()))
+    );
+    let shown = crate::rpc::server::RpcServer::block_json(checkpoint);
+    assert!(shown["ldfCertificate"].is_null());
     let ldf = &leader.state.settlement.ldf;
     assert_eq!(ldf.final_height, interval);
     assert_eq!(ldf.last_certificate, gathered.digest());
