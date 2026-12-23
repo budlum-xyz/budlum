@@ -8029,6 +8029,13 @@ impl Blockchain {
     }
 
     fn apply_system_effects(state: &mut AccountState, block: &Block) {
+        // A fallback block is a work-lane member's, who is no validator.
+        if let Some(validator) = block
+            .producer
+            .and_then(|producer| state.validators.get_mut(&producer))
+        {
+            validator.last_proposed_block = Some(block.index);
+        }
         if let Some(evidences) = &block.slashing_evidence {
             // (security audit) the slashing ratio
             // For on-chain `slashing_evidence` is a critical
@@ -14403,6 +14410,80 @@ mod tests {
         assert_eq!(pool.len(), 1);
         assert_eq!(pool[0].header1.producer, Some(offender));
         assert_eq!(bc.chain.len() as u64, height);
+    }
+
+    /// A suspended validator that asks for its seat gets it, and has the time
+    /// to sign something. The block that brings it back closes an epoch it was
+    /// away in, and that alone used to suspend it again, every time.
+    #[test]
+    fn a_resumed_validator_keeps_its_seat_while_it_can_come_back() {
+        use crate::registry::liveness::RESUME_GRACE_EPOCHS;
+        const EPOCH: u64 = 10;
+        for comes_back in [true, false] {
+            let keys = crate::crypto::primitives::ValidatorKeys::generate().unwrap();
+            let mut state = AccountState::new();
+            let who = seat_with_lane_key(&mut state, &keys, 2_000_000_000);
+            let seat = state.validators.get_mut(&who).unwrap();
+            let bls = keys.bls_key.as_ref().unwrap();
+            seat.bls_public_key = bls.public_key.clone();
+            seat.pop_signature = bls.generate_pop(45262, &who);
+            seat.lane_key = keys.lane_key_bytes(45262).unwrap();
+            let limit = state.registry.params().liveness_max_missed_epochs;
+            let close = |state: &mut AccountState, epoch: u64, producer: Option<Address>| {
+                let mut block = Block::new(epoch * EPOCH, "parent".into(), vec![]);
+                block.chain_id = 45262;
+                block.producer = producer;
+                Blockchain::apply_system_effects(state, &block);
+                Blockchain::apply_epoch_close_liveness(state, &block, &[]);
+                (
+                    state.validators[&who].active,
+                    state.liveness.is_suspended(&who),
+                )
+            };
+            for epoch in 1..limit {
+                assert_eq!(close(&mut state, epoch, None), (true, false));
+            }
+            assert_eq!(close(&mut state, limit, None), (false, true));
+            state.liveness.request_resume(&who, state.epoch_index);
+            for epoch in 1..RESUME_GRACE_EPOCHS {
+                let seated = close(&mut state, limit + epoch, None);
+                assert_eq!(
+                    seated,
+                    (true, false),
+                    "epoch close {epoch} after the request"
+                );
+            }
+            let last = close(
+                &mut state,
+                limit + RESUME_GRACE_EPOCHS,
+                comes_back.then_some(who),
+            );
+            assert_eq!(last, (comes_back, !comes_back));
+            let missed = state.liveness.missed_count(&who);
+            assert_eq!(missed, if comes_back { 0 } else { limit });
+        }
+    }
+
+    /// The profile names the last block of a validator, whoever applied it.
+    #[test]
+    fn a_block_is_its_producers_last_one() {
+        let mut state = AccountState::new();
+        let [first, second] = [1u8, 2].map(|seed| Address::from([seed; 32]));
+        for validator in [first, second] {
+            state.add_validator(validator, 1_000);
+        }
+        for (height, producer) in [(1, first), (2, second), (3, first)] {
+            let mut block = Block::new(height, "parent".into(), vec![]);
+            block.producer = Some(producer);
+            Blockchain::apply_system_effects(&mut state, &block);
+        }
+        let last = |validator| {
+            crate::registry::validator_profile::validator_profile(&state, validator).unwrap()
+                ["lastProposedBlock"]
+                .as_u64()
+        };
+        assert_eq!(last(&first), Some(3));
+        assert_eq!(last(&second), Some(2));
     }
 
     #[test]

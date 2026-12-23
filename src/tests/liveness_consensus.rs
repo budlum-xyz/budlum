@@ -462,9 +462,9 @@ fn a_liveness_suspension_is_releasable_and_never_slashes() {
     // ResumeValidator lifts the suspension one epoch later.
     let epoch = bc.state.epoch_index;
     bc.state.liveness.request_resume(&offender, epoch);
-    assert!(bc.state.liveness.activate_due_resumes(epoch).is_empty());
+    assert!(bc.state.liveness.activate_due_resumes(epoch, 20).is_empty());
     assert_eq!(
-        bc.state.liveness.activate_due_resumes(epoch + 1),
+        bc.state.liveness.activate_due_resumes(epoch + 1, 20),
         vec![offender]
     );
     assert!(!bc.state.liveness.is_suspended(&offender));

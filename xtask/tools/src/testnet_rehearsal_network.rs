@@ -34,7 +34,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -801,6 +801,17 @@ fn crashes(backend: &mut Backend<'_>, _: &Wallets) -> Result<String, String> {
 fn restore_follower(root: &Path, stack: &mut LocalStack) -> Result<String, String> {
     stack.kill_follower();
     let home = stack.work_dir.join(FOLLOWER.name);
+    let backup = back_up(root, stack, &home)?;
+    restore(root, stack, &home, &backup)?;
+    stack.start_follower(root)?;
+    let height = follower_caught_up(300)?;
+    Ok(format!(
+        "a restored backup passed its audit and caught up at block {height}"
+    ))
+}
+
+/// Back up the database of the stopped node in `home`.
+pub(super) fn back_up(root: &Path, stack: &LocalStack, home: &Path) -> Result<PathBuf, String> {
     let db = home.join("db").display().to_string();
     let backups = home.join("backups");
     let from = std::time::SystemTime::now();
@@ -817,6 +828,18 @@ fn restore_follower(root: &Path, stack: &mut LocalStack) -> Result<String, Strin
     )?;
     let backup = backup_drill::newest_backup(&backups)?;
     backup_drill::ensure_fresh(&backup, from)?;
+    Ok(backup)
+}
+
+/// Put `backup` in the place of the database of the stopped node in `home`,
+/// and check it.
+pub(super) fn restore(
+    root: &Path,
+    stack: &LocalStack,
+    home: &Path,
+    backup: &Path,
+) -> Result<(), String> {
+    let db = home.join("db").display().to_string();
     let before = home.join("db-before");
     fs::rename(home.join("db"), &before)
         .map_err(|e| format!("cannot set the old database aside: {e}"))?;
@@ -831,12 +854,7 @@ fn restore_follower(root: &Path, stack: &mut LocalStack) -> Result<String, Strin
         ],
     )?;
     let audit = stack.run_bin(root, "budlum-core", &["--db-path", &db, "--check-db"])?;
-    backup_drill::integrity_line(&audit)?;
-    stack.start_follower(root)?;
-    let height = follower_caught_up(300)?;
-    Ok(format!(
-        "a restored backup passed its audit and caught up at block {height}"
-    ))
+    backup_drill::integrity_line(&audit).map(|_| ())
 }
 
 /// The finalized height of every seat in `seats`.

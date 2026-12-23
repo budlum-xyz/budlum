@@ -20,6 +20,11 @@ use crate::registry::params::RegistryParams;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Epoch closes a resumed validator has before its absence suspends it again:
+/// the one that brings it back, the epoch it waits for its lane seat in, and
+/// two in which it can sign.
+pub const RESUME_GRACE_EPOCHS: u64 = 4;
+
 /// Non-slashing suspension emitted when a validator exceeds its absence window.
 /// Convenience: exposed for epoch-close suspension handling.
 ///
@@ -106,10 +111,14 @@ impl LivenessTracker {
     }
 
     /// Apply resumes whose epoch has come; returns the reactivated
-    /// validators. The accrued miss streak survives until `record_epoch`
-    /// observes genuine on-chain participation, preventing a non-participating
-    /// validator from resetting its streak with control-plane resumes alone.
-    pub fn activate_due_resumes(&mut self, epoch: u64) -> Vec<Address> {
+    /// validators. The miss streak is not forgotten: only on-chain
+    /// participation ends it, so nobody stays in the set by asking again and
+    /// again. It is set back to [`RESUME_GRACE_EPOCHS`] below `threshold`. At
+    /// the threshold, where the suspension left it, the first epoch without a
+    /// signature suspended the validator again, and that one always came: the
+    /// block that brings it back also closes an epoch it was away in, and its
+    /// lane seat is handed over an epoch later.
+    pub fn activate_due_resumes(&mut self, epoch: u64, threshold: u64) -> Vec<Address> {
         let due: Vec<Address> = self
             .reported
             .iter()
@@ -118,6 +127,9 @@ impl LivenessTracker {
             .collect();
         for addr in &due {
             self.reported.remove(addr);
+            if let Some(missed) = self.missed.get_mut(addr) {
+                *missed = (*missed).min(threshold.saturating_sub(RESUME_GRACE_EPOCHS));
+            }
         }
         due
     }
@@ -390,8 +402,8 @@ mod tests {
         assert_eq!(t.record_epoch(1, &[v], |_| false, &p), vec![v]);
         assert!(t.is_suspended(&v));
         t.request_resume(&v, 5);
-        assert!(t.activate_due_resumes(5).is_empty());
-        assert_eq!(t.activate_due_resumes(6), vec![v]);
+        assert!(t.activate_due_resumes(5, 20).is_empty());
+        assert_eq!(t.activate_due_resumes(6, 20), vec![v]);
         assert!(!t.is_suspended(&v));
         // Resume keeps the historical streak until real epoch participation.
         assert_eq!(t.missed_count(&v), 1);
@@ -428,7 +440,7 @@ mod tests {
             "zero address must not enter reported map"
         );
         assert_eq!(t.root(), empty_root);
-        assert!(t.activate_due_resumes(11).is_empty());
+        assert!(t.activate_due_resumes(11, 20).is_empty());
 
         // For an actually suspended validator, repeating request_resume later
         // or at u64::MAX must not postpone or cancel an earlier scheduled resume.
@@ -437,8 +449,8 @@ mod tests {
         t.request_resume(&active, 5); // scheduled for epoch 6
         t.request_resume(&active, 100); // must not postpone past 6
         t.request_resume(&active, u64::MAX); // must not overwrite with sentinel
-        assert!(t.activate_due_resumes(5).is_empty());
-        assert_eq!(t.activate_due_resumes(6), vec![active]);
+        assert!(t.activate_due_resumes(5, 20).is_empty());
+        assert_eq!(t.activate_due_resumes(6, 20), vec![active]);
     }
 
     #[test]
@@ -453,7 +465,7 @@ mod tests {
 
         // Even at epoch u64::MAX, a validator that never requested a resume
         // (stored with u64::MAX sentinel) must NOT be reactivated.
-        let due = t.activate_due_resumes(u64::MAX);
+        let due = t.activate_due_resumes(u64::MAX, 20);
         assert!(
             due.is_empty(),
             "never-resumed validator must not activate at u64::MAX sentinel"

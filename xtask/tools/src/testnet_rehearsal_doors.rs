@@ -42,7 +42,7 @@ pub(super) struct DoorStep {
 const FIRST: usize = super::CHAIN_STEPS + 1;
 
 /// The door steps, in order.
-pub(super) const STEPS: [DoorStep; 14] = [
+pub(super) const STEPS: [DoorStep; 18] = [
     DoorStep {
         name: "6. the seats are funded, the echoes run",
         needs: &[],
@@ -64,52 +64,72 @@ pub(super) const STEPS: [DoorStep; 14] = [
         run: ballots::open,
     },
     DoorStep {
-        name: "10. the first ballot is counted",
+        name: "10. a validator comes back from an old backup",
+        needs: &[6],
+        run: life::restored,
+    },
+    DoorStep {
+        name: "11. the first ballot is counted",
         needs: &[9],
         run: ballots::counted,
     },
     DoorStep {
-        name: "11. a parameter changes when its decision comes due",
-        needs: &[10],
+        name: "12. a parameter changes when its decision comes due",
+        needs: &[11],
         run: ballots::share_changes,
     },
     DoorStep {
-        name: "12. the bank admits its authorities and produces",
-        needs: &[7, 10],
+        name: "13. a ninth validator joins both lanes",
+        needs: &[6],
+        run: life::joins,
+    },
+    DoorStep {
+        name: "14. the bank admits its authorities and produces",
+        needs: &[7, 11],
         run: bank::admits,
     },
     DoorStep {
-        name: "13. value goes to the partner and back",
-        needs: &[12],
+        name: "15. value goes to the partner and back",
+        needs: &[14],
         run: bank::round,
     },
     DoorStep {
-        name: "14. a revoked authority does not count, a double signature freezes",
-        needs: &[13],
+        name: "16. a revoked authority does not count, a double signature freezes",
+        needs: &[15],
         run: bank::freezes,
     },
     DoorStep {
-        name: "15. the second ballot opens",
-        needs: &[14],
+        name: "17. the second ballot opens",
+        needs: &[16],
         run: ballots::second,
     },
     DoorStep {
-        name: "16. an auditor checks the bank's template and its blocks",
-        needs: &[12],
+        name: "18. a validator falls silent",
+        needs: &[6],
+        run: life::falls_silent,
+    },
+    DoorStep {
+        name: "19. an auditor checks the bank's template and its blocks",
+        needs: &[14],
         run: bank::audited,
     },
     DoorStep {
-        name: "17. governance lets the bank go on, a dossier lapses",
-        needs: &[15],
+        name: "20. governance lets the bank go on, a dossier lapses",
+        needs: &[17],
         run: bank::goes_on,
     },
     DoorStep {
-        name: "18. an institution's own chain holds identities",
+        name: "21. the silent validator is suspended and returns",
+        needs: &[18],
+        run: life::returns,
+    },
+    DoorStep {
+        name: "22. an institution's own chain holds identities",
         needs: &[],
         run: identity::citizens,
     },
     DoorStep {
-        name: "19. an account of another chain and a name are bound",
+        name: "23. an account of another chain and a name are bound",
         needs: &[6],
         run: identity::bindings,
     },

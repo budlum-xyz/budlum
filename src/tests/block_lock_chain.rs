@@ -1452,7 +1452,7 @@ fn a_node_reports_the_suspension_of_its_own_validator() {
     assert_eq!(metrics.validator_suspended.get(), 1);
 
     node.state.liveness.request_resume(&own, 2);
-    assert_eq!(node.state.liveness.activate_due_resumes(3), vec![own]);
+    assert_eq!(node.state.liveness.activate_due_resumes(3, 20), vec![own]);
     node.emit_chain_metrics();
     assert_eq!(metrics.validator_suspended.get(), 0);
 }
