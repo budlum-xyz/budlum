@@ -191,7 +191,10 @@ fn files_of(dir: &Path, name: &str) -> Result<Vec<String>, String> {
         let entry = entry.map_err(|e| format!("cannot list {}: {e}", dir.display()))?;
         let file = entry.file_name().to_string_lossy().into_owned();
         // The lock of a signing process is nothing to take along.
-        if file.starts_with(&prefix) && !file.ends_with(".lock") && entry.path().is_file() {
+        if file.starts_with(&prefix)
+            && entry.path().extension() != Some("lock".as_ref())
+            && entry.path().is_file()
+        {
             names.push(file);
         }
     }

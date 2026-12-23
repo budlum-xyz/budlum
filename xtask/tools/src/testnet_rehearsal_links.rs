@@ -128,7 +128,7 @@ impl Links {
     }
 
     /// `bootnodes` (seat order) as the node at place `dialer` dials them.
-    pub(super) fn bootnodes(&self, dialer: usize, bootnodes: &[String]) -> Vec<String> {
+    pub(super) fn bootnodes(dialer: usize, bootnodes: &[String]) -> Vec<String> {
         bootnodes
             .iter()
             .zip(1..)
@@ -216,9 +216,6 @@ mod tests {
 
     #[test]
     fn a_dialer_is_given_its_own_port_towards_each_seat() {
-        let links = Links {
-            state: Arc::new(Mutex::new(State::default())),
-        };
         let boots: Vec<String> = (1..=3)
             .map(|seat| {
                 format!(
@@ -228,7 +225,7 @@ mod tests {
             })
             .collect();
         assert_eq!(
-            links.bootnodes(2, &boots),
+            Links::bootnodes(2, &boots),
             [
                 "/ip4/127.0.0.1/tcp/26033/p2p/peer1",
                 "/ip4/127.0.0.1/tcp/25002/p2p/peer2",
