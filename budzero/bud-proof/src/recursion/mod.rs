@@ -45,7 +45,7 @@ use crate::bud_stark::{
     prove_with_preprocessed, setup_preprocessed, verify_with_preprocessed, PreprocessedProverData,
     PreprocessedVerifierKey, Proof, ProverConstraintFolder, SymbolicAirBuilder,
 };
-use air::{aux_trace, PRE_WIDTH};
+use air::{aux_trace, PRE_WIDTH, RECURSION_MAX_LOG_ROWS};
 use builder::{Builder, Circuit};
 use config::F;
 
@@ -358,6 +358,11 @@ fn node_circuit(
 impl Level {
     fn new(circuit: Circuit) -> Result<Self, RecursionError> {
         let log_rows = p3_util::log2_strict_usize(circuit.preprocessed.values.len() / PRE_WIDTH);
+        if log_rows > RECURSION_MAX_LOG_ROWS {
+            return Err(RecursionError::Size(format!(
+                "a circuit of 2^{log_rows} rows"
+            )));
+        }
         let size = CircuitSize {
             log_rows,
             permutations: circuit.hash_rows,
@@ -420,6 +425,7 @@ impl Tree {
                 "a tree over one child has one level".to_string(),
             ));
         }
+        shape.check().map_err(RecursionError::Size)?;
         let circuit = leaf_circuit(&shape, fan_in, None).map_err(RecursionError::Size)?;
         let mut built = vec![Level::new(circuit)?];
         while built.len() < levels {

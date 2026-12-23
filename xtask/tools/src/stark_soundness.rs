@@ -69,6 +69,7 @@ use std::path::Path;
 pub const PROVER_REL: &str = "budzero/bud-proof/src/plonky3_prover.rs";
 const ADAPTER_REL: &str = "budzero/bud-proof/src/adapter.rs";
 const AIR_REL: &str = "budzero/bud-proof/src/plonky3_air.rs";
+const RECURSION_REL: &str = "budzero/bud-proof/src/recursion/air.rs";
 /// The generated section of the measurements document.
 pub const DOC_REL: &str = "docs/pq/MEASUREMENTS.md";
 
@@ -96,6 +97,8 @@ const AIR_COMBO: u32 = 2;
 const LOGUP_INTERACTIONS_BOUND: u32 = 16;
 /// Widest `LogUp` message: the program tuple has eight fields.
 const LOGUP_WIDTH_BOUND: u32 = 8;
+/// The bounds above, for the VM.
+const VM_BUS: (u32, u32) = (LOGUP_INTERACTIONS_BOUND, LOGUP_WIDTH_BOUND);
 /// Extension degrees `p3-goldilocks` provides: binomial 2, cubic trinomial 3, binomial 5.
 pub const AVAILABLE_DEGREES: [u32; 3] = [2, 3, 5];
 
@@ -129,6 +132,9 @@ pub struct Setup {
     pub batched_columns: u32,
     /// Output length of the Merkle hash in bits.
     pub hash_bits: u32,
+    /// Upper bounds on the `LogUp` interactions per row and on the fields of
+    /// one message.
+    pub bus: (u32, u32),
 }
 
 /// `-log2(error)` per named term.
@@ -223,8 +229,9 @@ fn deep_bits(setup: &Setup, list: f64) -> f64 {
 }
 
 fn logup_bits(setup: &Setup) -> f64 {
-    let n_log = f(setup.log_trace) + f(LOGUP_INTERACTIONS_BOUND).log2();
-    (field_bits(setup) - n_log - (f(LOGUP_WIDTH_BOUND) + 2.0).log2()).max(0.0)
+    let (interactions, width) = setup.bus;
+    let n_log = f(setup.log_trace) + f(interactions).log2();
+    (field_bits(setup) - n_log - (f(width) + 2.0).log2()).max(0.0)
 }
 
 /// FRI commit-phase error in the unique-decoding regime. `None` when no fold occurs.
@@ -644,6 +651,7 @@ pub fn parse_pq_profile(prover_src: &str, base: &Setup) -> Result<Setup, String>
         log_trace: base.log_trace,
         batched_columns: u32::try_from(batched).map_err(|e| format!("column count: {e}"))?,
         hash_bits: c("PQ_PROFILE_MERKLE_HASH_BITS")?,
+        bus: VM_BUS,
     })
 }
 
@@ -658,6 +666,29 @@ pub fn read_setups(root: &Path) -> Result<(Setup, Setup), String> {
         .map_err(|e| format!("{PROVER_REL} could not be read: {e}"))?;
     let pq = parse_pq_profile(&prover, &base)?;
     Ok((base, pq))
+}
+
+/// The setup of recursion: the FRI parameters are the VM's, the shape is the
+/// largest one a tree admits, for the recursive proofs and their children.
+///
+/// # Errors
+///
+/// When a source file is missing or cannot be parsed.
+pub fn read_recursion(root: &Path, base: &Setup) -> Result<Setup, String> {
+    let air = std::fs::read_to_string(root.join(RECURSION_REL))
+        .map_err(|e| format!("{RECURSION_REL} could not be read: {e}"))?;
+    let const_u32 = |src: &str, name: &str| {
+        u32::try_from(const_value(src, name)?).map_err(|e| format!("`{name}`: {e}"))
+    };
+    Ok(Setup {
+        log_trace: const_u32(&air, "RECURSION_MAX_LOG_ROWS")?,
+        batched_columns: const_u32(&air, "MAX_CHILD_COLUMNS")?,
+        bus: (
+            const_u32(&air, "RECURSION_BUS_PORTS")?,
+            const_u32(&air, "RECURSION_BUS_FIELDS")?,
+        ),
+        ..*base
+    })
 }
 
 fn log2_exact(value: u64) -> Result<u32, String> {
@@ -695,6 +726,7 @@ pub fn read_setup(root: &Path) -> Result<Setup, String> {
         log_trace: log2_exact(max_trace)?,
         batched_columns: u32::try_from(batched).map_err(|e| format!("column count: {e}"))?,
         hash_bits: HASH_OUTPUT_BITS,
+        bus: VM_BUS,
     })
 }
 
@@ -831,9 +863,48 @@ post-quantum proof must use, not a proof that exists.\n\n",
     s
 }
 
+fn render_recursion(setup: &Setup) -> String {
+    let v = verdict(setup);
+    let mut s = String::new();
+    s.push_str("\n### Recursion\n\n");
+    let _ = writeln!(
+        s,
+        "The same FRI parameters over the largest shape `Tree::new` admits for a child or a recursive proof: \
+2^{} rows, {} batched columns, {} `LogUp` ports of {} fields per row. The Merkle hash is the width-12 Poseidon \
+permutation with four lanes of capacity and output. The statement of a tree rests on every level, so the \
+error of a tree is at most the sum over its proofs.\n",
+        setup.log_trace, setup.batched_columns, setup.bus.0, setup.bus.1
+    );
+    s.push_str("| Reading | Bits | Binding term | Regime |\n|---|---|---|---|\n");
+    for (label, r) in [
+        ("Assumed (ethSTARK, conjectured)", &v.assumed),
+        ("Provable (no assumption)", &v.provable),
+        ("Quantum reading of the provable value", &v.quantum),
+    ] {
+        let _ = writeln!(
+            s,
+            "| {label} | {:.1} | {} | {} |",
+            r.bits(),
+            r.binding(),
+            r.regime
+        );
+    }
+    let _ = writeln!(
+        s,
+        "\nThe target is {TARGET_BITS:.0} bits provable for one proof: {}.\n",
+        if v.provable.bits() >= TARGET_BITS {
+            "met"
+        } else {
+            "not met"
+        }
+    );
+    s.push_str(&terms_table(&[&v.assumed, &v.provable, &v.quantum]));
+    s
+}
+
 /// The generated section, without the markers.
 #[must_use]
-pub fn render_section(setup: &Setup, pq: &Setup) -> String {
+pub fn render_section(setup: &Setup, pq: &Setup, recursion: &Setup) -> String {
     let v = verdict(setup);
     let fri = &setup.fri;
     let mut s = String::new();
@@ -893,6 +964,7 @@ because the comment in `config.rs` quotes it, and it ignores every other term.",
             .map_or_else(|| "not reachable".to_string(), |q| q.to_string());
         let _ = writeln!(s, "| {degree} | {:.0} | {q} |", field_bits(&probe));
     }
+    s.push_str(&render_recursion(recursion));
     s.push_str(&render_pq_profile(pq));
     s.push_str("\n### Bounds that are stated, not derived\n\n");
     let _ = writeln!(
@@ -977,6 +1049,7 @@ pub fn self_test() -> Result<String, String> {
         log_trace: 10,
         batched_columns: 10,
         hash_bits: HASH_OUTPUT_BITS,
+        bus: VM_BUS,
     };
     let weak_bits = provable(&weak).bits();
     if weak_bits > 5.0 {
@@ -997,6 +1070,7 @@ pub fn self_test() -> Result<String, String> {
         log_trace: 20,
         batched_columns: 900,
         hash_bits: HASH_OUTPUT_BITS,
+        bus: VM_BUS,
     };
     let strong_bits = provable(&strong).bits();
     if strong_bits < TARGET_BITS {
@@ -1038,7 +1112,11 @@ pub fn cli(args: &[&str], root: &Path) -> Report {
         Ok(s) => s,
         Err(e) => return Report::fail_with(format!("{e}\n"), 1),
     };
-    let section = render_section(&setup, &pq);
+    let recursion = match read_recursion(root, &setup) {
+        Ok(s) => s,
+        Err(e) => return Report::fail_with(format!("{e}\n"), 1),
+    };
+    let section = render_section(&setup, &pq, &recursion);
     let doc_path = root.join(DOC_REL);
     match mode {
         "write" => {
@@ -1065,6 +1143,15 @@ pub fn cli(args: &[&str], root: &Path) -> Report {
                 return Report::fail_with(
                     format!(
                         "the provable reading is {bits:.1} bits, below the target of {TARGET_BITS:.0}\n"
+                    ),
+                    1,
+                );
+            }
+            let recursion_bits = provable(&recursion).bits();
+            if recursion_bits < TARGET_BITS {
+                return Report::fail_with(
+                    format!(
+                        "recursion reads {recursion_bits:.1} provable bits, below the target of {TARGET_BITS:.0}\n"
                     ),
                     1,
                 );
@@ -1175,6 +1262,7 @@ fn build_config() {\n\
             log_trace: 20,
             batched_columns: 900,
             hash_bits: HASH_OUTPUT_BITS,
+            bus: VM_BUS,
         };
         let mut last = 0.0;
         for q in [10, 20, 40, 80] {
@@ -1193,6 +1281,7 @@ fn build_config() {\n\
             log_trace: 20,
             batched_columns: 900,
             hash_bits: HASH_OUTPUT_BITS,
+            bus: VM_BUS,
         };
         let v = verdict(&setup);
         assert!(v.quantum.bits() < v.provable.bits());
@@ -1209,6 +1298,7 @@ fn build_config() {\n\
                 log_trace: 20,
                 batched_columns: 900,
                 hash_bits: HASH_OUTPUT_BITS,
+                bus: VM_BUS,
             })
             .bits()
         };
@@ -1224,6 +1314,7 @@ fn build_config() {\n\
             log_trace: 20,
             batched_columns: 100 + 9 + 24,
             hash_bits: HASH_OUTPUT_BITS,
+            bus: VM_BUS,
         };
         let src = "pub const PQ_PROFILE_EXT_DEGREE: u32 = 5;\n\
 pub const PQ_PROFILE_LOG_BLOWUP: u32 = 4;\n\
@@ -1252,6 +1343,7 @@ pub const PQ_PROFILE_MERKLE_HASH_BITS: u32 = 512;\n";
             log_trace: 20,
             batched_columns: 900,
             hash_bits: 256,
+            bus: VM_BUS,
         };
         assert!(verdict(&setup).quantum.bits() < TARGET_BITS);
     }

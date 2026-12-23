@@ -2,12 +2,12 @@
 //! proof, in steps that can run one at a time.
 //!
 //! ```text
-//! cargo run --release -p bud-pul --features parallel --example window_tree -- DIR leaf 0
-//! ...                                                                        DIR leaf 7
+//! cargo run --release -p bud-pul --features parallel --example window_tree -- DIR leaf 0 1 2 3 4 5 6 7
 //! cargo run --release -p bud-pul --features parallel --example window_tree -- DIR root
 //! ```
 //!
-//! `leaf N` proves the windows `8N..8N+8` and one proof over them; `root`
+//! `leaf N...` proves, for each `N`, the windows `8N..8N+8` and one proof over
+//! them; `root`
 //! proves and verifies the proof over the eight leaves, then checks that a
 //! swapped, a dropped and a repeated window are refused.
 
@@ -103,22 +103,25 @@ fn check(verifier: &TreeVerifier, proof: &RecursionEnvelope) -> Outcome<()> {
 }
 
 fn main() -> Outcome<()> {
-    let usage = "usage: window_tree DIR (leaf 0..=7 | root)";
+    let usage = "usage: window_tree DIR (leaf 0..=7 ... | root)";
     let args: Vec<String> = std::env::args().skip(1).collect();
     let dir = Path::new(args.first().ok_or(usage)?);
     let shape = batch_child_shape(&window(0)).map_err(|e| format!("{e:?}"))?;
     let start = Instant::now();
     let tree = Tree::new(shape, FAN_IN, LEVELS)?;
     println!("setup {:.1?}: {:?}", start.elapsed(), tree.sizes());
-    match (args.get(1).map(String::as_str), args.get(2)) {
-        (Some("leaf"), Some(index)) => {
-            let index: usize = index.parse()?;
-            if index >= FAN_IN {
-                return Err(usage.into());
+    match args.get(1).map(String::as_str) {
+        Some("leaf") => {
+            for index in args.iter().skip(2) {
+                let index: usize = index.parse()?;
+                if index >= FAN_IN {
+                    return Err(usage.into());
+                }
+                leaf(&tree, dir, index)?;
             }
-            leaf(&tree, dir, index)
+            Ok(())
         }
-        (Some("root"), None) => root(&tree, dir),
+        Some("root") => root(&tree, dir),
         _ => Err(usage.into()),
     }
 }

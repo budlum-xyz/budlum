@@ -26,6 +26,7 @@ use p3_goldilocks::Goldilocks;
 use p3_merkle_tree::PrunedMerklePaths;
 use p3_symmetric::{MerkleCap, Permutation};
 
+use super::air::{MAX_CHILD_COLUMNS, RECURSION_MAX_LOG_ROWS};
 use super::builder::{Builder, Lane, Wire};
 use super::config::{RecursionConfig, RecursionHidingConfig, DIGEST, EF, F, RATE, WIDTH};
 use crate::bud_stark::{get_log_num_quotient_chunks, Commitments, OpenedValues, Proof};
@@ -118,6 +119,23 @@ impl ChildShape {
     #[must_use]
     pub const fn public_values(&self) -> usize {
         self.public_values
+    }
+
+    /// Refuse a shape outside the one the soundness figures are for.
+    pub(super) fn check(&self) -> Result<(), String> {
+        let columns: usize = self
+            .claims()
+            .iter()
+            .flatten()
+            .map(|points| points.first().copied().unwrap_or(0))
+            .sum();
+        if columns > MAX_CHILD_COLUMNS {
+            return Err(format!("a child of {columns} columns"));
+        }
+        if self.degree_bits > RECURSION_MAX_LOG_ROWS {
+            return Err(format!("a child of 2^{} rows", self.degree_bits));
+        }
+        Ok(())
     }
 
     const fn mask(&self) -> usize {

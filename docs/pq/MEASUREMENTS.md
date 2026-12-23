@@ -59,6 +59,28 @@ Other parameters as above, extension degree varied over the degrees `p3-goldiloc
 | 3 | 192 | 76 |
 | 5 | 320 | 75 |
 
+### Recursion
+
+The same FRI parameters over the largest shape `Tree::new` admits for a child or a recursive proof: 2^20 rows, 4096 batched columns, 37 `LogUp` ports of 4 fields per row. The Merkle hash is the width-12 Poseidon permutation with four lanes of capacity and output. The statement of a tree rests on every level, so the error of a tree is at most the sum over its proofs.
+
+| Reading | Bits | Binding term | Regime |
+|---|---|---|---|
+| Assumed (ethSTARK, conjectured) | 128.0 | merkle-collision | conjectured (random words) |
+| Provable (no assumption) | 128.0 | merkle-collision | list decoding, m = 28 |
+| Quantum reading of the provable value | 64.0 | fri-query | list decoding, m = 28 |
+
+The target is 128 bits provable for one proof: met.
+
+| Term | assumed | provable | quantum (provable) |
+|---|---|---|---|
+| air-composition | 180.0 | 173.7 | 86.8 |
+| deep-ali | 168.7 | 162.3 | 81.2 |
+| fri-query | 241.5 | 128.1 | 64.0 |
+| fri-commit | 183.4 | 155.3 | 77.7 |
+| logup | 164.2 | 164.2 | 82.1 |
+| merkle-collision | 128.0 | 128.0 | 85.3 |
+| batching | n/a | 128.9 | 64.5 |
+
 ### Post-quantum profile
 
 The `PQ_PROFILE_*` constants of `plonky3_prover.rs`, over the same trace shape. The profile is a specification: no prover in the tree builds proofs with it yet, so its numbers describe the parameters a post-quantum proof must use, not a proof that exists.
@@ -189,6 +211,27 @@ A threshold that is not met is a failure: the package does not close, and the im
 faster first (more cores, vectorisation). If W=256 verification still misses its threshold, the W=16
 rows are reopened by a `ProtocolDecision`.
 
+## Recursion
+
+Measured on 4 virtual cores of an Intel Xeon at 2.10 GHz with 15 GB of memory, all cores in use
+(`--features parallel`). The harness for the tree is
+`budzero/bud-pul/examples/window_tree.rs`; the single children are the tests
+`a_parent_verifies_an_open_child` and `a_parent_verifies_a_hiding_child` of `bud-proof`. The build was
+a release build with `opt-level = 2` and without link-time optimisation. The timings are the machine's;
+rows, permutations and multiply-adds follow from the circuit.
+
+| Proof | Rows | Permutations | Multiply-adds | Proof bytes | Prover | Verifier |
+|---|---|---|---|---|---|---|
+| one open VM execution (16 rows) | 2^15 | 17,719 | 40,836 | 417,329 | 19.0 s | 47 ms |
+| leaf over 8 stamp windows | 2^18 | 250,893 | 557,363 | 496,938 to 510,762 | 110.5 s to 155.3 s | - |
+| root over 8 leaves, 64 windows | 2^18 | 150,277 | 374,643 | 505,066 | 166.7 s | 102 ms, statement included |
+
+Building the two circuits and committing to them took 71 s to 111 s; it happens once per tree shape.
+Hiding child, one core: 2^15 rows, 24,575 permutations, 64,833 multiply-adds, 421,969 bytes, 48.6 s.
+
+The conclusion for the stamp gate below is negative: at these figures one machine of this size does
+not cover 256 statements within a slot, and one recursive proof is larger than 262,144 bytes.
+
 ## Stamp activation gate
 
 `AggMode` opens off on every network. A network moves it to `On` only when its record below meets
@@ -207,4 +250,4 @@ in the same change, and the block door and `validate_params` refuse `On` without
 |---|---|---|---|---|---|---|---|
 | none recorded | - | - | - | - | - | - | - |
 
-BudZero v2 has no recursion, and no network has a record; `AggMode` stays off.
+No network has a record; `AggMode` stays off.

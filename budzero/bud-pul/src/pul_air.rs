@@ -802,6 +802,7 @@ mod tests {
     /// accepts it only for its own statement list.
     #[test]
     fn a_window_is_a_child_of_a_recursive_proof() {
+        use crate::archive::{self, KeepRaw};
         use bud_proof::recursion::Tree;
         let window = [statement(1), statement(2)];
         let other = [statement(1), statement(3)];
@@ -823,6 +824,29 @@ mod tests {
         let verifier = tree.verifier();
         assert_eq!(verifier.verify(&envelope, &[expected]), Ok(()));
         assert!(verifier.verify(&envelope, &[relabelled.statement]).is_err());
+
+        // R-9: the archive may drop the raw proof only when the aggregate
+        // saves half of the bytes and verifies for this very window.
+        let bytes = envelope.proof.len();
+        let decide = |window: &[PulStatement], witness_bytes: usize, proof: &_| {
+            archive::confirm(&verifier, &[window.to_vec()], witness_bytes, proof)
+        };
+        let span = decide(&window, 2 * bytes + 1, &envelope).expect("replaceable");
+        assert_eq!((span.windows(), span.saved_bytes()), (1, bytes + 1));
+        assert_eq!(
+            decide(&window, 2 * bytes, &envelope).err(),
+            Some(KeepRaw::TooLarge)
+        );
+        assert!(matches!(
+            decide(&other, 4 * bytes, &envelope),
+            Err(KeepRaw::Unverified(_))
+        ));
+        let mut damaged = envelope.clone();
+        damaged.proof[bytes / 2] ^= 1;
+        assert!(matches!(
+            decide(&window, 4 * bytes, &damaged),
+            Err(KeepRaw::Unverified(_))
+        ));
     }
 
     #[test]

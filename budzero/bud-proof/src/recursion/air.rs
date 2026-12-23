@@ -78,6 +78,21 @@ const GROUPS: usize = (PORTS + CONST_PORTS).div_ceil(GROUP);
 /// Auxiliary trace width in extension columns: the groups and the running sum.
 pub const RECURSION_AUX_WIDTH: usize = GROUPS + 1;
 
+// What `stark-soundness` reads: the largest shapes a tree admits.
+
+/// Rows of the longest circuit or child, as a power of two.
+pub const RECURSION_MAX_LOG_ROWS: usize = 20;
+/// Columns of the widest child, all commitments together.
+pub const MAX_CHILD_COLUMNS: usize = 4096;
+/// Ports of the recursion bus per row.
+const RECURSION_BUS_PORTS: usize = 37;
+/// Fields of one port: the address and three value limbs.
+const RECURSION_BUS_FIELDS: usize = 4;
+const _: () = {
+    assert!(PORTS + CONST_PORTS == RECURSION_BUS_PORTS);
+    assert!(RECURSION_BUS_FIELDS == 4);
+};
+
 /// A linear form over the state and S-box columns.
 #[derive(Clone)]
 struct Form {
