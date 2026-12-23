@@ -65,7 +65,7 @@ const TIMESTAMP_LIMBS: usize = 4;
 /// for ever.
 const MAX_VERIFIED_PROG_DIGESTS: usize = 16_384;
 /// Bitmask asserting canonical 32-bit unsigned limbs inside `BudVM`.
-const U32_MASK: u64 = 0xFFFF_FFFF;
+pub(super) const U32_MASK: u64 = 0xFFFF_FFFF;
 
 /// Derives the domain-separating Goldilocks constant of a canonical `BDLM_*`
 /// byte tag.
@@ -80,7 +80,7 @@ fn tag_seed(tag: &[u8]) -> u64 {
 }
 
 #[must_use]
-const fn split_u64_limbs(value: u64) -> [u64; 2] {
+pub(super) const fn split_u64_limbs(value: u64) -> [u64; 2] {
     [value & U32_MASK, value >> 32]
 }
 
@@ -201,7 +201,7 @@ pub fn domain_transition_claim(
 /// A single operand fed into the in-circuit dual-lane Poseidon sponge: either a
 /// constant baked into bytecode or a range-checked 32-bit witness cell.
 #[derive(Clone, Copy)]
-enum LimbSource {
+pub(super) enum LimbSource {
     Const(u64),
     Cell(u64),
 }
@@ -216,7 +216,7 @@ fn emit_load_source(a: &mut Asm, dst: super::programs::asm::Reg, src: LimbSource
 /// Emits the absorb phase of the wide hash over `sources` under `tag`. The
 /// digest is then read with [`Asm::hash_squeeze_limbs`]. `R[1]` and `R[2]`
 /// are clobbered.
-fn emit_wide_hash(a: &mut Asm, tag: &[u8], sources: &[LimbSource]) {
+pub(super) fn emit_wide_hash(a: &mut Asm, tag: &[u8], sources: &[LimbSource]) {
     a.hash_begin(tag_seed(tag), sources.len() as u64, R[1], R[2]);
     for pair in sources.chunks(2) {
         if let Some(first) = pair.first() {
@@ -230,7 +230,7 @@ fn emit_wide_hash(a: &mut Asm, tag: &[u8], sources: &[LimbSource]) {
     }
 }
 
-fn push_cell_range(out: &mut Vec<LimbSource>, first: u64, count: usize) {
+pub(super) fn push_cell_range(out: &mut Vec<LimbSource>, first: u64, count: usize) {
     for i in 0..count as u64 {
         out.push(LimbSource::Cell(first + i));
     }
@@ -402,7 +402,7 @@ pub fn compile_domain_transition(
 /// is proven or finalized: the domain is active, and the commitment names its
 /// consensus kind and validator set and a non-zero block hash distinct from
 /// its parent's.
-fn commitment_shape_refusal(
+pub(super) fn commitment_shape_refusal(
     domain: &ConsensusDomain,
     commitment: &DomainCommitment,
 ) -> Option<&'static str> {

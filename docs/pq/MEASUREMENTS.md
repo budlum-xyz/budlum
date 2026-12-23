@@ -229,6 +229,22 @@ rows, permutations and multiply-adds follow from the circuit.
 Building the two circuits and committing to them took 71 s to 111 s; it happens once per tree shape.
 Hiding child, one core: 2^15 rows, 24,575 permutations, 64,833 multiply-adds, 421,969 bytes, 48.6 s.
 
+### Proofs built on the VM circuit
+
+Same machine, test build with `opt-level = 3` for the prover crates and one core per proof unless stated.
+
+| Proof | Steps | Proof bytes | Prover | Verifier | Measured by |
+|---|---|---|---|---|---|
+| universal light proof, 1 domain, post-quantum profile | 860 | 1,905,680 | 9.0 s | 133 ms | `ulp_v1_multi_domain_scaling_and_multi_hop_canary_alarm_and_outflow_enforcement` |
+| universal light proof, 3 domains, post-quantum profile | 1,974 | 1,978,709 | 17.8 s | 419 ms | same |
+| universal light proof, 6 domains, post-quantum profile | 3,645 | 2,078,047 | 36.1 s | 424 ms | same |
+| Bitcoin header chain, 1 header, open class | 20,284 | 1,077,162 | 62.8 s | - | `a_proven_header_finalizes_its_domain` |
+
+Other tests ran beside the light proofs, so their times are upper values. The smallest proof of the profile, 16
+rows, is 1,523,630 bytes and takes 98 ms on four cores (`a_proof_under_the_profile_verifies_and_binds_its_statement`,
+release build with `opt-level = 2`). An open proof of the same execution verifies faster and is several times smaller;
+the profile is for proofs that are kept.
+
 The conclusion for the stamp gate below is negative: at these figures one machine of this size does
 not cover 256 statements within a slot, and one recursive proof is larger than 262,144 bytes.
 

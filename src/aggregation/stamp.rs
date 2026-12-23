@@ -349,9 +349,9 @@ impl StampGateRecord {
     }
 }
 
-/// The gate records adopted so far: none. `BudZero` v2 has no recursion, a
-/// trace bound of 2^20 rows and an unmeasured ML-DSA-87 verification cost,
-/// so it cannot pass the gate; `AggMode` stays off.
+/// The gate records adopted so far: none. The measured recursion covers 64
+/// windows in minutes on the test machine and its proof is larger than the gate
+/// allows (`docs/pq/MEASUREMENTS.md`), so `AggMode` stays off.
 pub const RECORDED_STAMP_GATES: &[StampGateRecord] = &[];
 
 /// Whether `network` has a passing gate record in `records`.

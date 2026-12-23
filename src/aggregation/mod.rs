@@ -42,6 +42,7 @@ pub mod node;
 pub mod object;
 pub mod params;
 pub mod pool;
+pub mod pow_chain;
 pub mod programs;
 pub mod schemes;
 pub mod stamp;

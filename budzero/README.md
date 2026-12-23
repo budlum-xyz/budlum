@@ -77,7 +77,7 @@ This crate set is the [`budzero/`](./) tree **inside this monorepo** (there is n
 | Hiding class | `prove_hiding` uses the hiding PCS (random codewords, salted Merkle leaves, OS-seeded masks); the open class does not hide |
 | 256-bit binding | `hash4` (`HashInit`/`HashAbsorb`/`HashSqueeze`) is the binding hash; `Map<K, V>` entries, shielded notes and adapter bindings use it; the `no-64-bit-binding` gate refuses a 64-bit hash on those paths |
 | Faults | A fault row is proven: the program ROM is looked up and gas is constrained after it |
-| Recursion | Not implemented. Proofs are verified one by one; `docs/pq/RECURSION_PLAN.md` is the plan |
+| Recursion | Trees over VM executions and stamp windows (`bud-proof/src/recursion`); no circuit for ML-DSA signatures or polynomial openings |
 | Soundness negative taxonomy (`tests/soundness_negatives.rs`) | Four-layer suite: (1) VM-step mutation -> real prove/verify refusal, (2) Direct AIR-witness & independent Register / Memory+Storage / Program LogUp + Div(0)/Inv(0)/padding mutations -> `prove_matrix_envelope` -> verifier refusal, (3) Public-input, program & `BudL` private `witness` binding, (4) Serialized proof corruption |
 | Private `witness` input (`BudL` + `bud-vm`) | `witness { name: u64 }` / `witness::name` staged in `[WITNESS_BASE, HEAP_BASE)` (`2048..4096`), proved through `initial_memory_reads` & Memory LogUp; a private witness needs the hiding class (`budzero/bud-proof/src/hiding.rs`), because the open class reveals trace values at the opened points |
 | `VerifyMerkle` path AIR (Z-B) | Expansion + Poseidon round checks; pre-round currents, single-round path hash, original-only root check, expand gas |

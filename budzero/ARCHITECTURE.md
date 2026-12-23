@@ -40,10 +40,16 @@ is proven.
   hashed into the image chain and bound to the initial state root.
 - **Hiding class**: `prove_hiding` and `prove_hiding_salted` use the hiding PCS
   (random codewords and salted Merkle leaves).
-- **Aggregation**: there is no recursive proof composition. Proofs are verified one
-  by one; the aggregation layer in the node folds verified results under a bonded
-  aggregator signature with a fraud challenge (`src/aggregation/fraud.rs`). The
-  recursion plan is `docs/pq/RECURSION_PLAN.md`.
+- **Post-quantum profile**: `prove_pq` and `verify_pq` use Keccak-512, the degree 5
+  extension and rate 1/16. The universal light proof is built with it.
+- **Recursion** (`bud-proof/src/recursion`): a tree of proofs checks child proofs in
+  the AIR, FRI included. Its inner commitments use Poseidon. `prove_batch` proves a
+  list of executions, one tree per trace height. The plan and what each step holds
+  is in `docs/pq/RECURSION_PLAN.md`.
+- **Aggregation in the node**: a frame folds verified results under a bonded
+  aggregator signature with a fraud challenge (`src/aggregation/fraud.rs`). For
+  program claims `src/aggregation/leaf_proof.rs` replaces that trust by a recursive
+  proof; signature and polynomial claims have no circuit.
 
 ## 5. State Layer: bud-state
 - **Merkle Roots**: a depth-64 sparse Merkle tree over Keccak-256 with leaf and node

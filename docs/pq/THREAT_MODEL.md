@@ -81,5 +81,7 @@ binds only within one proof.
   quantum value is lower; the Fiat-Shamir loss in the quantum random oracle model is quadratic in the number of oracle
   queries (Chiesa, Manohar, Spooner, eprint 2019/834).
 - It does not claim an independent audit before rung I-4.
-- The BudZero proof system does not support recursion today. The size gains that depend on it are tracked in the
-  recursion plan and no claim depends on them.
+- It does not claim the recursion trees are post-quantum at 128 bits. They use the cubic extension and Poseidon
+  commitments of 256 bits; only the post-quantum profile, which the universal light proof uses, reads 128 quantum bits.
+- It does not claim that a frame of signatures is proven. Recursion covers program executions; signature leaves rest on
+  the bonded aggregator and the challenge window.
