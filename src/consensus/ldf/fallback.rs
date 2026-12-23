@@ -29,6 +29,8 @@ use crate::core::account::AccountState;
 use crate::core::block::Block;
 
 /// Why a fallback block was refused.
+///
+/// exposed for: the error `PosConsensus::validate_block` prints.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FallbackError {
     /// It names no producer, or is the genesis block.

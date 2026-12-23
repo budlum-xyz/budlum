@@ -304,12 +304,16 @@ pub(super) fn heir_write(rpc_url: &str, door: Option<&Path>) -> Result<(), Strin
         .get("calldata")
         .and_then(Value::as_array)
         .ok_or("no anchor to write: both lanes certify, or no lane has two thirds")?;
+    let text = |key: &str| anchor.get(key).and_then(Value::as_str).unwrap_or("?");
     eprintln!(
         "anchor of lane {} at height {}: send each call, in order, to {} with at least \
          2,000,000 x the block's base fee",
-        anchor["lane"].as_str().unwrap_or("?"),
-        anchor["height"],
-        anchor["ledger"].as_str().unwrap_or("?"),
+        text("lane"),
+        anchor
+            .get("height")
+            .and_then(Value::as_u64)
+            .unwrap_or_default(),
+        text("ledger"),
     );
     for call in calls.iter().filter_map(Value::as_str) {
         println!("{call}");

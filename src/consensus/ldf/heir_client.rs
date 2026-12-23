@@ -47,6 +47,9 @@ const HEIR_NETWORK: &str = "heir";
 const NEXT_COMMITTEE_GINDEX: [u64; 2] = [55, 87];
 
 /// One entry of the heir's fork schedule.
+///
+/// exposed for: the schedule field of `HeirCheckpoint`, which the genesis
+/// names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeirFork {
     /// The epoch the fork activates at.
@@ -153,6 +156,8 @@ impl HeirCheckpoint {
 
 /// The committee of the next period, proved under the finality update's
 /// attested state.
+///
+/// exposed for: the field of `HeirHeader` that `LaneTx::HeirHeader` carries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NextCommittee {
     /// `hash_tree_root` of the next `SyncCommittee`.

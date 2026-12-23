@@ -841,8 +841,10 @@ impl SuccessionState {
 /// When the first lane B lock leader may propose on a parent stamped
 /// `parent_ms`: in the next slot when lane A is dead, else after
 /// `fallback_gap_slots` slots.
+///
+/// WIRING: [`LdfState::fallback_rank`] opens the ranks with it.
 #[must_use]
-pub const fn fallback_opens(parent_ms: u128, params: &LdfParams, lane_a: LaneState) -> u128 {
+pub(crate) const fn fallback_opens(parent_ms: u128, params: &LdfParams, lane_a: LaneState) -> u128 {
     let gap = match lane_a {
         LaneState::Dead => 1,
         _ => params.fallback_gap_slots,
