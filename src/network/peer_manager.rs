@@ -96,6 +96,11 @@ pub(crate) const TX_UNITS_BURST: f64 = 100.0;
 /// delivered again within the round: gossipsub holds its bytes for a duplicate.
 const RELAYED_BALLOTS_PER_SEC: f64 = 16.0;
 const RELAYED_BALLOTS_BURST: f64 = 256.0;
+/// The same for a peer's own: a prevote and a precommit repeated every two
+/// seconds, a lock over each block and an attestation at each checkpoint, with
+/// room for as much again. Past it the peer is charged and at last banned.
+const OWN_BALLOTS_PER_SEC: f64 = 4.0;
+const OWN_BALLOTS_BURST: f64 = 40.0;
 /// What a forwarded ballot costs on top when the chain refuses it. A useful
 /// one arrives once; without the surcharge the wide budget would pay for
 /// signature checks that lead nowhere.
@@ -137,9 +142,9 @@ impl Default for TokenBuckets {
             rate_last_refill: Instant::now(),
             aux_last_refill: Instant::now(),
             tx_tokens: TX_UNITS_BURST,
-            vote_tokens: 10.0,
-            votes_per_sec: 2.0,
-            votes_burst: 20.0,
+            vote_tokens: OWN_BALLOTS_BURST / 2.0,
+            votes_per_sec: OWN_BALLOTS_PER_SEC,
+            votes_burst: OWN_BALLOTS_BURST,
             blob_tokens: 5.0,
             agg_frame_tokens: 10.0,
         }
@@ -801,7 +806,8 @@ impl PeerManager {
         false
     }
 
-    pub fn check_vote_rate_limit(&mut self, peer_id: &PeerId) -> bool {
+    #[cfg(test)]
+    pub(crate) fn check_vote_rate_limit(&mut self, peer_id: &PeerId) -> bool {
         self.check_vote_rate_limit_from(peer_id, true)
     }
 
@@ -849,7 +855,8 @@ impl PeerManager {
         }
     }
 
-    pub fn check_blob_rate_limit(&mut self, peer_id: &PeerId) -> bool {
+    #[cfg(test)]
+    pub(crate) fn check_blob_rate_limit(&mut self, peer_id: &PeerId) -> bool {
         self.check_blob_rate_limit_from(peer_id, true)
     }
 
