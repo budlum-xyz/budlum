@@ -125,11 +125,12 @@ same way, each through its own adapter.
 | `final` | Both lanes signed the checkpoint (LDF certificate) | about 15 to 30 s |
 | grade | How many independent consensuses echoed that checkpoint: `dual` (LDF), `dual_family` (plus an echo from another family), `triple`, `triple_family` | BFT and PoA echoes about 15 to 30 s more; PoW after its confirmation depth |
 
-There is no single-lane "final". If lane B cannot lock, blocks are marked
-`provisional`: transactions keep flowing, finality pauses, and operations that
-need finality wait. When the lane returns, a catch-up lock closes the
-provisional stretch. A lane that stays away keeps finality paused until two
-thirds of it sign again.
+There is no single-lane "final". If a lane loses its quorum, transactions keep
+flowing, finality pauses until two thirds of the lane sign again, and operations
+that need finality wait. A block that none of its three lane B lock leaders
+locked is marked `provisional`; a catch-up lock closes that stretch when the
+lane returns. If lane A proposes nothing for a minute, the lock leaders propose
+in its place.
 
 Operations that create or release value, delete data or release keys take
 effect only at `final`. High-value releases to other chains also ask for an
