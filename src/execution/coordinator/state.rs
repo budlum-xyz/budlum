@@ -22,6 +22,7 @@ use crate::execution::coordinator::alias::{
     alias_storage_key, derive_alias_bytes, ALIAS_NAMESPACE,
 };
 use crate::execution::coordinator::foreign::ForeignLaneState;
+use crate::execution::coordinator::gas::MIN_UEL_BASE_FEE_ATTOS;
 use budlum_uel_abi::EeId;
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
@@ -464,31 +465,83 @@ impl ExecutionState {
         ];
         let base =
             fold_execution_root_v1_or_v2_or_v3(v1, expansion, self.group_root(RootGroup::Rv32));
-        let with_migrations = if self.pending_evm_migrations.is_empty() {
-            base
-        } else {
-            let mut h = Sha3_256::new();
-            h.update(b"BDLM_UEL_MIGRATIONS_V1");
-            h.update(base);
-            h.update((self.pending_evm_migrations.len() as u64).to_le_bytes());
-            for (contract_hex, plan) in &self.pending_evm_migrations {
-                h.update((contract_hex.len() as u64).to_le_bytes());
-                h.update(contract_hex.as_bytes());
-                h.update(plan.commitment());
-            }
-            h.finalize().into()
-        };
-        if self.storage_deposit_attos_per_byte == 0 {
-            with_migrations
-        } else {
-            // The deposit rate is consensus-visible state: folding it into the
-            // root means two chains with different pricing never share a root.
-            hash_fields_bytes(&[
-                b"BDLM_UEL_DEPOSIT_RATE_V1",
-                &with_migrations,
-                &self.storage_deposit_attos_per_byte.to_le_bytes(),
-            ])
+        let migrations = self.pending_migration_commitments();
+        fold_outside_the_groups(
+            base,
+            &migrations,
+            self.storage_deposit_attos_per_byte,
+            self.context_digest(),
+        )
+    }
+
+    /// The staged EVM imports as the root commits to them.
+    fn pending_migration_commitments(&self) -> Vec<(String, [u8; 32])> {
+        self.pending_evm_migrations
+            .iter()
+            .map(|(contract_hex, plan)| (contract_hex.clone(), plan.commitment()))
+            .collect()
+    }
+
+    /// Digest of what decides how the next call runs without being a
+    /// namespace row: the frozen environments, the base fee and the foreign
+    /// lane. `None` while all three are at their defaults. An unset base fee
+    /// is charged as the floor, so the two read the same here.
+    fn context_digest(&self) -> Option<[u8; 32]> {
+        let base_fee = self.base_fee_per_bgu_attos.max(MIN_UEL_BASE_FEE_ATTOS);
+        if self.deploy_frozen_ees.is_empty()
+            && base_fee == MIN_UEL_BASE_FEE_ATTOS
+            && self.foreign_lane == ForeignLaneState::default()
+        {
+            return None;
         }
+        let frozen: Vec<u8> = self.deploy_frozen_ees.iter().copied().collect();
+        // Serializing owned maps into memory has no failing path; the marker
+        // only keeps a failure from reading as an empty lane.
+        let lane = bincode::serialize(&self.foreign_lane)
+            .unwrap_or_else(|_| crate::core::account::STATE_SERIALIZE_FAILED.to_vec());
+        Some(hash_fields_bytes(&[
+            b"BDLM_UEL_CONTEXT_V1",
+            &frozen,
+            &base_fee.to_le_bytes(),
+            &lane,
+        ]))
+    }
+}
+
+/// Folds what stands beside the namespace groups into `execution_root`. The
+/// state and the proof verifier share it, so a proof opens every root the
+/// state can produce.
+fn fold_outside_the_groups(
+    base: [u8; 32],
+    migrations: &[(String, [u8; 32])],
+    storage_deposit_attos_per_byte: u128,
+    context: Option<[u8; 32]>,
+) -> [u8; 32] {
+    let mut root = base;
+    if !migrations.is_empty() {
+        let mut h = Sha3_256::new();
+        h.update(b"BDLM_UEL_MIGRATIONS_V1");
+        h.update(root);
+        h.update((migrations.len() as u64).to_le_bytes());
+        for (contract_hex, commitment) in migrations {
+            h.update((contract_hex.len() as u64).to_le_bytes());
+            h.update(contract_hex.as_bytes());
+            h.update(commitment);
+        }
+        root = h.finalize().into();
+    }
+    if storage_deposit_attos_per_byte != 0 {
+        // The deposit rate is consensus-visible state: folding it into the
+        // root means two chains with different pricing never share a root.
+        root = hash_fields_bytes(&[
+            b"BDLM_UEL_DEPOSIT_RATE_V1",
+            &root,
+            &storage_deposit_attos_per_byte.to_le_bytes(),
+        ]);
+    }
+    match context {
+        Some(context) => hash_fields_bytes(&[b"BDLM_UEL_CONTEXT_ROOT_V1", &root, &context]),
+        None => root,
     }
 }
 
@@ -561,6 +614,16 @@ pub struct UelExecutionProof {
     /// RV32 expansion group root (`EeId::RV32 = 0x0C`).
     #[serde(default)]
     pub rv32_root: [u8; 32],
+    /// The staged EVM imports: contract key and commitment, in key order.
+    #[serde(default)]
+    pub pending_migrations: Vec<(String, [u8; 32])>,
+    /// The per-byte storage deposit rate the root names.
+    #[serde(default)]
+    pub storage_deposit_attos_per_byte: u128,
+    /// Digest of the frozen environments, the base fee and the foreign lane,
+    /// when one of them is not at its default.
+    #[serde(default)]
+    pub context_digest: Option<[u8; 32]>,
 }
 
 impl ExecutionState {
@@ -618,6 +681,9 @@ impl ExecutionState {
             group_roots,
             expansion_roots,
             rv32_root,
+            pending_migrations: self.pending_migration_commitments(),
+            storage_deposit_attos_per_byte: self.storage_deposit_attos_per_byte,
+            context_digest: self.context_digest(),
         })
     }
 }
@@ -710,6 +776,57 @@ pub fn uel_proof_matches_root(
     }
     let [g0, g1, g2, g3, g4, g5, g6] = proof.group_roots;
     let v1 = hash_fields_bytes(&[b"BDLM_UEL_ROOT_V1", &g0, &g1, &g2, &g3, &g4, &g5, &g6]);
-    fold_execution_root_v1_or_v2_or_v3(v1, proof.expansion_roots, proof.rv32_root)
-        == *expected_execution_root
+    let base = fold_execution_root_v1_or_v2_or_v3(v1, proof.expansion_roots, proof.rv32_root);
+    fold_outside_the_groups(
+        base,
+        &proof.pending_migrations,
+        proof.storage_deposit_attos_per_byte,
+        proof.context_digest,
+    ) == *expected_execution_root
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whatever decides a later call moves the root, and a proof still opens
+    /// the root it moved to.
+    #[test]
+    fn the_root_binds_the_execution_context_and_every_proof_opens_it() {
+        type Change = (&'static str, fn(&mut ExecutionState));
+        let changes: [Change; 4] = [
+            ("deposit rate", |s| s.set_storage_deposit_rate(7)),
+            ("frozen environment", |s| {
+                s.set_deploy_enabled(EeId::SVM, false);
+            }),
+            ("base fee", |s| {
+                s.base_fee_per_bgu_attos = MIN_UEL_BASE_FEE_ATTOS + 1;
+            }),
+            ("foreign lane", |s| {
+                s.foreign_lane
+                    .register_native_pq_account(Address::from([5; 32]));
+            }),
+        ];
+        let mut state = ExecutionState::new();
+        state
+            .write(NS_EVM_STORAGE, b"slot", Some(b"value"))
+            .unwrap();
+        let mut root = state.execution_root();
+        state.base_fee_per_bgu_attos = MIN_UEL_BASE_FEE_ATTOS;
+        assert_eq!(state.execution_root(), root, "the floor is the default");
+        for (name, change) in changes {
+            change(&mut state);
+            let moved = state.execution_root();
+            assert_ne!(moved, root, "the root does not bind the {name}");
+            for key in [&b"slot"[..], b"absent"] {
+                let proof = state.build_execution_proof(NS_EVM_STORAGE, key).unwrap();
+                assert!(
+                    uel_proof_matches_root(&proof, &moved),
+                    "no proof with {name}"
+                );
+                assert!(!uel_proof_matches_root(&proof, &root));
+            }
+            root = moved;
+        }
+    }
 }

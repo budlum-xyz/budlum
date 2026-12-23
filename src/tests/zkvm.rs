@@ -158,8 +158,8 @@ mod zkvm_tests {
         let calls: Vec<Transaction> = (0..=allowed)
             .map(|nonce| signed_contract_tx(&keypair, 1, nonce as u64, logging_program(1)))
             .collect();
-        assert!(Executor::check_contract_call_count(allowed as u64).is_ok());
-        let err = Executor::check_contract_call_count(allowed as u64 + 1).unwrap_err();
+        assert!(Executor::check_contract_gas(MAX_BLOCK_CONTRACT_GAS).is_ok());
+        let err = Executor::check_contract_gas(MAX_BLOCK_CONTRACT_GAS + 1).unwrap_err();
         assert!(err.message().contains("block budget"), "{}", err.message());
 
         let mut state = AccountState::new();

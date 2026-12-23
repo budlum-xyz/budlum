@@ -572,12 +572,15 @@ impl TxOverlay {
             return quote;
         }
         for ((ns, hex_key), val) in &self.writes {
+            // A row costs its key and its value, as `namespace_bytes` counts
+            // it: a long key over an empty value is state too.
+            let row_len = |value: &Vec<u8>| (hex_key.len() / 2).saturating_add(value.len());
             let old_len = committed
                 .namespaces
                 .get(ns)
                 .and_then(|bucket| bucket.get(hex_key))
-                .map_or(0, Vec::len);
-            let new_len = val.as_ref().map_or(0, Vec::len);
+                .map_or(0, row_len);
+            let new_len = val.as_ref().map_or(0, row_len);
             let delta = new_len as i128 - old_len as i128;
             if delta == 0 {
                 continue;
@@ -754,5 +757,31 @@ mod tests {
         assert_eq!(held(&state), [100, 50, 0]);
         assert!(!state.accounts.contains_key(&fresh));
         assert_eq!(read(&overlay, &state, b"k"), None);
+    }
+
+    /// A row is priced by its key and its value, and deleting it refunds what
+    /// writing it cost.
+    #[test]
+    fn the_storage_deposit_counts_the_key_of_a_row() {
+        let ns = crate::execution::coordinator::state::NS_EVM_STORAGE;
+        let mut state = AccountState::default();
+        state.execution_state.set_storage_deposit_rate(2);
+        let cache = BlockReadCache::new();
+        let quote = |state: &AccountState, value: Option<&[u8]>| {
+            let mut overlay = TxOverlay::new(state, EeId::EVM, 1_000);
+            overlay.write(ns, &[7; 40], value).unwrap();
+            overlay.storage_deposit_quote(&state.execution_state)
+        };
+        assert_eq!(quote(&state, Some(b"")).net_charge_attos, 80);
+        assert_eq!(quote(&state, Some(b"abc")).net_charge_attos, 86);
+        assert_eq!(quote(&state, None), StorageDepositQuote::default());
+
+        let mut overlay = TxOverlay::new(&state, EeId::EVM, 1_000);
+        overlay.write(ns, &[7; 40], Some(b"abc")).unwrap();
+        overlay
+            .commit_root(&mut state.execution_state, &cache)
+            .unwrap();
+        assert_eq!(quote(&state, Some(b"abcd")).net_charge_attos, 2);
+        assert_eq!(quote(&state, None).net_refund_attos, 86);
     }
 }

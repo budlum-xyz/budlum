@@ -439,27 +439,41 @@ impl Executor {
         Ok(())
     }
 
-    /// Refuse a block whose `ContractCall`s exceed the proving budget.
+    /// Refuse a block whose `ContractCall`s exceed the contract gas budget.
     ///
-    /// Counted before anything executes, at the per-call limit each, so the
-    /// refusal costs no proving work. See
+    /// Counted before anything executes, at what each call may spend, so the
+    /// refusal costs no execution. See
     /// [`crate::execution::zkvm::MAX_BLOCK_CONTRACT_GAS`] for the number.
     pub(crate) fn check_block_contract_gas(transactions: &[Transaction]) -> BudlumResult<()> {
-        let calls = transactions
-            .iter()
-            .filter(|tx| tx.tx_type == TransactionType::ContractCall)
-            .count() as u64;
-        Self::check_contract_call_count(calls)
+        Self::check_contract_gas(transactions.iter().fold(0u64, |asked, tx| {
+            asked.saturating_add(Self::contract_gas_asked(tx))
+        }))
     }
 
-    /// The same budget, for a producer counting calls as it packs a block.
-    pub fn check_contract_call_count(calls: u64) -> BudlumResult<()> {
-        let asked = calls.saturating_mul(DEFAULT_CONTRACT_GAS_LIMIT);
+    /// The contract gas `tx` may spend: the per-call limit of the VM, or the
+    /// limit a UEL envelope names when that is higher. The engine meters every
+    /// envelope as a block of its own, so its limit counts only here: at the
+    /// VM's limit a block of sixty EVM envelopes asked for thirty times the
+    /// block's budget and was accepted.
+    pub(crate) fn contract_gas_asked(tx: &Transaction) -> u64 {
+        if tx.tx_type != TransactionType::ContractCall {
+            return 0;
+        }
+        // A payload that does not decode is refused by the executor before it
+        // spends anything.
+        crate::execution::coordinator::UelTx::decode(&tx.data)
+            .map_or(DEFAULT_CONTRACT_GAS_LIMIT, |uel| {
+                uel.gas_limit_bgu.max(DEFAULT_CONTRACT_GAS_LIMIT)
+            })
+    }
+
+    /// The same budget, for a producer adding up calls as it packs a block.
+    pub fn check_contract_gas(asked: u64) -> BudlumResult<()> {
         if asked > crate::execution::zkvm::MAX_BLOCK_CONTRACT_GAS {
             return Err(BudlumError::validation(
                 "block_contract_gas_exceeded",
                 format!(
-                    "block asks {asked} contract gas over {calls} calls; the block budget is {}",
+                    "block asks {asked} contract gas; the block budget is {}",
                     crate::execution::zkvm::MAX_BLOCK_CONTRACT_GAS
                 ),
             ));
@@ -6498,6 +6512,37 @@ mod tests {
             cost_under_fee(0) + u128::from(fee) * u128::from(ATTOS_PER_ATOM),
             "the envelope's fee leaves the sender's account"
         );
+
+        // A block pays for the gas an envelope asks, not for one VM call.
+        let gas_at = UEL_TX_WIRE_MAGIC.len() + 74 + 4 + code.len() + 32 + 16;
+        let asking = |gas_limit_bgu: u64| {
+            let mut data = data.clone();
+            data[gas_at..gas_at + 8].copy_from_slice(&gas_limit_bgu.to_le_bytes());
+            assert_eq!(
+                UelTx::decode(&data).map(|uel| uel.gas_limit_bgu),
+                Ok(gas_limit_bgu)
+            );
+            Transaction::new_with_chain_id(
+                sender,
+                Address::zero(),
+                0,
+                fee,
+                0,
+                data,
+                chain_id,
+                TransactionType::ContractCall,
+            )
+        };
+        let full = asking(30_000_000);
+        assert!(Executor::check_block_contract_gas(&[full.clone(), full.clone()]).is_ok());
+        let over = [full.clone(), full, asking(1)];
+        let mut state = AccountState::new();
+        for refused in [
+            Executor::check_block_contract_gas(&over),
+            Executor::apply_block_checked(&mut state, &over, None),
+        ] {
+            assert_eq!(refused.unwrap_err().code(), "block_contract_gas_exceeded");
+        }
     }
 
     #[test]

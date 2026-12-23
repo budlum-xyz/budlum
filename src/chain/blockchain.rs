@@ -7417,7 +7417,7 @@ impl Blockchain {
                 if tx.amount != 0 {
                     reasons.push("contract_amount_must_be_zero".to_string());
                 }
-                if tx.data.is_empty() || !tx.data.len().is_multiple_of(8) {
+                if !crate::execution::coordinator::is_contract_call_data(&tx.data) {
                     reasons.push("invalid_contract_bytecode".to_string());
                 }
             }
@@ -7872,7 +7872,7 @@ impl Blockchain {
         let mut refused: BTreeMap<String, String> = BTreeMap::new();
         let mut refusals: usize = 0;
         let mut progress = true;
-        let mut contract_calls: u64 = 0;
+        let mut contract_gas: u64 = 0;
         // The count cap above is not the binding limit: `validate_block_size`
         // also caps the JSON-serialized block at `MAX_BLOCK_SIZE`, and for
         // typical transactions that byte budget fills long before 5000
@@ -7921,8 +7921,9 @@ impl Blockchain {
                 // The producer keeps to the block's contract gas budget, so
                 // the block it builds passes the check every validator runs
                 // in `apply_block_checked`; a call past the budget waits.
-                let is_call = tx.tx_type == crate::core::transaction::TransactionType::ContractCall;
-                if is_call && Executor::check_contract_call_count(contract_calls + 1).is_err() {
+                let gas_with_tx = contract_gas.saturating_add(Executor::contract_gas_asked(tx));
+                if gas_with_tx > contract_gas && Executor::check_contract_gas(gas_with_tx).is_err()
+                {
                     continue;
                 }
                 // Serialized-size budget (see above): +1 for the separator
@@ -7938,9 +7939,7 @@ impl Blockchain {
                 // selection; a refused one is undone whole.
                 match selection.execute(tx) {
                     Ok(()) => {
-                        if is_call {
-                            contract_calls += 1;
-                        }
+                        contract_gas = gas_with_tx;
                         block_bytes += tx_bytes;
                         refused.remove(&tx.hash);
                         included.insert(tx.hash.clone());

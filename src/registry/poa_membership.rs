@@ -426,7 +426,7 @@ impl PoaMembershipRegistry {
                 return Err(PoaMembershipError::AlreadyApplied { account, domain });
             }
         } else {
-            // A rejected record holds nothing the audit trail does not, and
+            // A rejected record has no standing the audit trail does not, and
             // its account may apply again. It makes room, else applications
             // nobody wants would close a full domain for good.
             if self.domain_member_count(domain) >= MAX_POA_MEMBERS_PER_DOMAIN {
