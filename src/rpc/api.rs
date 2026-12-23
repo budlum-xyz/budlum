@@ -522,6 +522,19 @@ pub trait BudlumApi {
         domain_id: crate::domain::types::DomainId,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
+    /// The roots of an audit export over the blocks `from_height` to
+    /// `to_height` of a domain: the Merkle root over their commitments and the
+    /// hash of the first global header that commits all of them.
+    #[method(name = "bud_getSovereignAuditRoots")]
+    async fn get_sovereign_audit_roots(
+        &self,
+        domain_id: crate::domain::types::DomainId,
+        from_height: u64,
+        to_height: u64,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Check an audit export against the registered template and against the
+    /// roots this chain states for the blocks it covers.
     #[method(name = "bud_validateSovereignAuditExport")]
     async fn validate_sovereign_audit_export(
         &self,

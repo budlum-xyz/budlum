@@ -1408,6 +1408,45 @@
       "x-listener": "public"
     },
     {
+      "description": "The roots of an audit export over the blocks `from_height` to\n`to_height` of a domain: the Merkle root over their commitments and the\nhash of the first global header that commits all of them.",
+      "name": "bud_getSovereignAuditRoots",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "domain_id",
+          "required": true,
+          "schema": {
+            "title": "DomainId",
+            "type": "object"
+          }
+        },
+        {
+          "name": "from_height",
+          "required": true,
+          "schema": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        {
+          "name": "to_height",
+          "required": true,
+          "schema": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "The roots of an audit export over the blocks `from_height` to `to_height` of a domain: the Merkle root over their commitments and the hash of the first global header that commits all of them.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
+      "description": "Check an audit export against the registered template and against the\nroots this chain states for the blocks it covers.",
       "name": "bud_validateSovereignAuditExport",
       "paramStructure": "by-position",
       "params": [
@@ -1424,7 +1463,7 @@
         "name": "result",
         "schema": {}
       },
-      "summary": "bud_validateSovereignAuditExport",
+      "summary": "Check an audit export against the registered template and against the roots this chain states for the blocks it covers.",
       "x-effect": "read",
       "x-listener": "public"
     },

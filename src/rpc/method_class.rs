@@ -150,6 +150,7 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     row("bud_registerConsensusDomain", Operator, Refused),
     row("bud_registerSovereignTemplate", Operator, Refused),
     row("bud_getSovereignTemplate", Public, Read),
+    row("bud_getSovereignAuditRoots", Public, Read),
     row("bud_validateSovereignAuditExport", Public, Read),
     row("bud_submitDomainCommitment", Public, Refused),
     // /: refused; the door is `SettlementTx::SubmitCommitment`.
