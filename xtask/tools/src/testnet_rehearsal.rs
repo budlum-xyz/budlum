@@ -2701,7 +2701,7 @@ fn run_scenarios(backend: &mut Backend<'_>, scope: Scope, steps: &[usize]) -> Ve
             return verdicts;
         }
         Scope::Doors => {
-            doors::run(backend, &wallets, steps, &mut verdicts);
+            doors::run(backend, steps, &mut verdicts);
             return verdicts;
         }
         Scope::Soak => {

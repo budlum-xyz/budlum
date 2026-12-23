@@ -83,9 +83,9 @@ pub(super) enum TemplateAction {
     /// (`SettlementTx::RegisterSovereignTemplate`).
     Register {
         #[command(flatten)]
-        signer: DoorSigner,
+        signer: Box<DoorSigner>,
         #[command(flatten)]
-        template: TemplateArgs,
+        template: Box<TemplateArgs>,
     },
     /// The template the chain holds (`bud_getSovereignTemplate`).
     Show {

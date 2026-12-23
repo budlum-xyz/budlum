@@ -20,7 +20,7 @@ use std::time::Instant;
 use super::network::{self, field, local, tries, ECHO_DOMAINS};
 use super::{
     balance, ballots, bank, line_value, nonce, signed_tx_hash, wait_for, wallet, Backend,
-    LocalStack, Verdict, Wallets, BANK_RECORD, PARTNER_RECORD, TREASURY,
+    LocalStack, Verdict, BANK_RECORD, PARTNER_RECORD, TREASURY,
 };
 use crate::json::{self, Value};
 
@@ -103,7 +103,6 @@ pub(super) const STEPS: [DoorStep; 11] = [
 /// What the steps hand to each other.
 pub(super) struct World<'b, 'r> {
     pub(super) backend: &'b mut Backend<'r>,
-    pub(super) wallets: &'b Wallets,
     /// The proposals on the ballot, by what they ask.
     pub(super) ballots: BTreeMap<&'static str, u64>,
     /// The seat whose validator was slashed.
@@ -319,15 +318,9 @@ fn authority(path: &str, place: usize) -> Result<String, String> {
 }
 
 /// The steps a run leaves out, with the reason, and the ones it lands.
-pub(super) fn run(
-    backend: &mut Backend<'_>,
-    wallets: &Wallets,
-    only: &[usize],
-    verdicts: &mut Vec<Verdict>,
-) {
+pub(super) fn run(backend: &mut Backend<'_>, only: &[usize], verdicts: &mut Vec<Verdict>) {
     let mut world = World {
         backend,
-        wallets,
         ballots: BTreeMap::new(),
         slashed: None,
         asset: None,
