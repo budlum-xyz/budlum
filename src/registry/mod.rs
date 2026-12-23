@@ -47,16 +47,15 @@ pub use identity::{
     IdentityOp, IdentityRecord, IdentityRegistry, IdentityTx, MethodKind, StatementCheck,
     SubjectConsent, VerificationMethod, DID_METHOD_NAME,
 };
-// The signing-digest helpers and the wallet-side fill
-// API have no production caller in this tree - test-only until a wallet
-// binary consumes them (idle-code policy: test-only, not shipped).
+// The signing-digest helpers have no production caller in this tree
+// (idle-code policy: test-only, not shipped).
 #[cfg(test)]
 pub use identity::{credential_issue_digest, credential_revoke_digest};
 #[cfg(test)]
-pub use identity_fill::{build_presentation, check_receipt, fill_template};
+pub use identity_fill::test_support;
 pub use identity_fill::{
-    check_receipt_at, credential_proof, document_digest_of, template_slots, value_digest_of,
-    FillError, PresentationReceipt, ReceiptEntry, SlotDisclosure,
+    build_presentation, check_receipt_at, template_slots, value_digest_of, FillError,
+    PresentationReceipt, ReceiptEntry, SlotDisclosure,
 };
 pub use invalid_vote::InvalidVoteTracker;
 pub use liveness::{LivenessTracker, SuspensionNotice};

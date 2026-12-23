@@ -1048,25 +1048,7 @@ impl AuthPolicyRegistry {
         payload: &[u8],
         witness: &[u8],
     ) -> Result<Authorized, AuthPolicyError> {
-        if policy_keys::PolicyWitness::mode_of(witness)? != Mode::Full {
-            return Err(AuthPolicyError::WrongAuthority(
-                "a statement is signed in FULL mode",
-            ));
-        }
-        let (view, carried, creates) = match (self.policies.get(account), opening.is_empty()) {
-            (Some(_), false) => {
-                let carried = policy_keys::PolicyOpening::decode(opening)?;
-                if Address::from(carried.address()) != *account {
-                    return Err(AuthPolicyError::OpeningMismatch);
-                }
-                let (view, _) = self.resolve(account, &[], chain_id)?;
-                (view, Some(carried), false)
-            }
-            _ => {
-                let (view, created) = self.resolve(account, opening, chain_id)?;
-                (view, created, true)
-            }
-        };
+        let (view, carried, creates) = self.statement_view(account, opening, chain_id, witness)?;
         let mut req = VerifyRequest::full(ctx, chain_id, account.as_bytes(), payload);
         req.opening_lattice = carried.as_ref().map(|o| o.ml_dsa_87.as_slice());
         let verified = policy_keys::verify_v5(registry, &view, &req, witness)?;
@@ -1079,6 +1061,62 @@ impl AuthPolicyRegistry {
             opening: if creates { carried } else { None },
             spend: 0,
         })
+    }
+
+    /// Verify a statement that stands after its account signed on: a
+    /// presentation a reader checks again tomorrow. It is
+    /// [`Self::verify_statement`] without the rule that a device spends its
+    /// leaves in order, so a door that has to take a statement once only
+    /// must not use it. A device that was removed or handed over to its next
+    /// tree speaks for nothing here either. `said` is a request for a full
+    /// signature ([`VerifyRequest::full`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::verify_statement`].
+    pub fn verify_standing_statement(
+        &self,
+        registry: &SchemeStatusRegistry,
+        said: &VerifyRequest<'_>,
+        opening: &[u8],
+        witness: &[u8],
+    ) -> Result<(), AuthPolicyError> {
+        let account = Address::from(*said.address);
+        let (mut view, carried, _) =
+            self.statement_view(&account, opening, said.chain_id, witness)?;
+        for device in &mut view.devices {
+            device.next_leaf = 0;
+        }
+        let mut req = VerifyRequest::full(said.ctx, said.chain_id, said.address, said.payload);
+        req.opening_lattice = carried.as_ref().map(|o| o.ml_dsa_87.as_slice());
+        policy_keys::verify_v5(registry, &view, &req, witness)?;
+        Ok(())
+    }
+
+    /// The policy a statement of `account` is checked against, the opening
+    /// it carries, and whether that opening opens the account.
+    fn statement_view(
+        &self,
+        account: &Address,
+        opening: &[u8],
+        chain_id: u64,
+        witness: &[u8],
+    ) -> Result<(PolicyView, Option<policy_keys::PolicyOpening>, bool), AuthPolicyError> {
+        if policy_keys::PolicyWitness::mode_of(witness)? != Mode::Full {
+            return Err(AuthPolicyError::WrongAuthority(
+                "a statement is signed in FULL mode",
+            ));
+        }
+        if opening.is_empty() || !self.policies.contains_key(account) {
+            let (view, created) = self.resolve(account, opening, chain_id)?;
+            return Ok((view, created, true));
+        }
+        let carried = policy_keys::PolicyOpening::decode(opening)?;
+        if Address::from(carried.address()) != *account {
+            return Err(AuthPolicyError::OpeningMismatch);
+        }
+        let (view, _) = self.resolve(account, &[], chain_id)?;
+        Ok((view, Some(carried), false))
     }
 
     fn check_reveal(

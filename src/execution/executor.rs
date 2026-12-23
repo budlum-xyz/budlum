@@ -4113,13 +4113,13 @@ impl Executor {
                     crate::registry::identity::StatementCheck {
                         schemes: &state.scheme_registry,
                         policies: &state.auth_policies,
+                        chain_id: tx.chain_id,
                     },
                     &mut state.identity,
                     &tx.from,
                     identity_tx.clone(),
                     &state.execution_domain,
                     state.epoch_index,
-                    tx.chain_id,
                 ) {
                     // A registry refusal releases the freshly locked
                     // deposit in the same breath: a refused row must not
