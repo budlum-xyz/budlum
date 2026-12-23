@@ -6708,6 +6708,17 @@ impl Blockchain {
         payload: crate::domain::VerifiedDomainCommitment,
     ) -> Result<bool, String> {
         let commitment = &payload.commitment;
+        // A domain this node does not know, or holds closed, is a difference
+        // of view between two nodes, not a fault of the peer that relayed.
+        if !self
+            .state
+            .settlement
+            .domains
+            .get(commitment.domain_id)
+            .is_some_and(crate::domain::types::ConsensusDomain::is_active)
+        {
+            return Ok(false);
+        }
         let held = self
             .state
             .settlement
@@ -6737,7 +6748,19 @@ impl Blockchain {
             crate::cross_domain::external::IntakeState::production_bls,
         )?;
         if self.pending_carriage.len() >= MAX_PENDING_CARRIAGE {
-            self.pending_carriage.remove(0);
+            // The domain that holds the most makes room, so one that finalizes
+            // blocks by the thousand does not push out the others.
+            let mut held: BTreeMap<DomainId, usize> = BTreeMap::new();
+            for waiting in &self.pending_carriage {
+                *held.entry(waiting.commitment.domain_id).or_default() += 1;
+            }
+            let fullest = held.iter().max_by_key(|(_, count)| **count);
+            let oldest = fullest.and_then(|(domain, _)| {
+                self.pending_carriage
+                    .iter()
+                    .position(|waiting| waiting.commitment.domain_id == *domain)
+            });
+            self.pending_carriage.remove(oldest.unwrap_or(0));
         }
         self.pending_carriage.push(payload);
         Ok(true)
@@ -6747,12 +6770,28 @@ impl Blockchain {
     /// from this validator, into the pool its next block draws from. The
     /// carrier pays the fee and, when the commitment advances its domain,
     /// earns the inclusion share back. Returns how many were admitted.
+    ///
+    /// Each one is executed on a copy of the state first. The finality proof
+    /// says that the domain settled the block, not that this chain takes it:
+    /// anyone can register a domain and finalize blocks that do not continue
+    /// it. A refused one in the pool would hold the validator's nonce, and its
+    /// custody duty, deep lock and evidence would wait behind it.
     fn submit_carriage(&mut self) -> usize {
         let Some(sender) = self.consensus.validator_address() else {
             return 0;
         };
-        let mut nonce = self.state.get_nonce(&sender);
-        nonce = nonce.saturating_add(self.mempool.sender_transactions(&sender).len() as u64);
+        let Some(previous) = self.chain.last().map(|tip| tip.hash.clone()) else {
+            return 0;
+        };
+        let timestamp = self.block_timestamp_at(crate::consensus::now_millis());
+        let mut trial = Selection::new(self.next_block_state(timestamp, &previous), Vec::new());
+        for waiting in self.mempool.sender_transactions(&sender) {
+            if let Err(e) = trial.execute(&waiting) {
+                tracing::debug!("carriage waits behind {}: {e}", waiting.hash);
+                return 0;
+            }
+        }
+        let mut nonce = trial.state().get_nonce(&sender);
         let mut submitted = 0;
         let mut payloads: Vec<_> = self.pending_carriage.drain(..).collect();
         // Lower heights first: a domain advances one commitment at a time.
@@ -6784,6 +6823,7 @@ impl Blockchain {
             let admitted = self
                 .consensus
                 .sign_transaction(&mut tx)
+                .and_then(|()| trial.execute(&tx))
                 .and_then(|()| self.add_transaction(tx));
             match admitted {
                 Ok(()) => {
@@ -19819,6 +19859,97 @@ mod bond_and_reorg_tests {
         let block = bc.produce_block(Address::from([1u8; 32])).unwrap();
         assert_eq!(block.transactions.len(), 2);
         assert!(bc.mempool.is_empty());
+    }
+
+    /// Anyone can register a work domain and mine a block that does not
+    /// continue it. Its proof is good and the chain refuses it, so it must not
+    /// take a nonce of the validator that carries: everything the validator
+    /// sends after it would wait behind.
+    #[test]
+    fn a_commitment_the_chain_refuses_takes_no_nonce_of_its_carrier() {
+        use crate::domain::producer::{build_pow_commitment, PowBlockContent, PowChainSpec};
+        use std::sync::Arc;
+
+        let keys = crate::crypto::primitives::ValidatorKeys::generate().unwrap();
+        let engine = Arc::new(crate::consensus::PoSEngine::new(
+            crate::consensus::pos::PoSConfig::default(),
+            Some(keys),
+        ));
+        let mut bc = Blockchain::new(engine, None, 45262, None);
+        let carrier = bc.consensus.validator_address().unwrap();
+        bc.state.add_balance(&carrier, 1_000_000_000);
+        let tip = [9u8; 32];
+        for id in [77, 78] {
+            let mut domain = crate::domain::plugin::default_domain(
+                id,
+                crate::domain::ConsensusKind::PoW,
+                45262,
+                crate::domain::types::POW_HEADER_CHAIN_ADAPTER,
+                1,
+            );
+            domain.bridge_enabled = false;
+            domain.last_committed_height = 1;
+            domain.last_committed_hash = tip;
+            bc.state.settlement.domains.register(domain).unwrap();
+        }
+        let mined = |bc: &Blockchain, id: DomainId, parent_hash: [u8; 32]| {
+            let domain = bc.state.settlement.domains.get(id).unwrap().clone();
+            build_pow_commitment(&PowChainSpec {
+                parent_hash,
+                height: 2,
+                difficulty_bits: domain.pow_parameters.as_ref().unwrap().min_difficulty_bits,
+                sequence: 1,
+                producer: None,
+                blocks: (0..7u8)
+                    .map(|i| PowBlockContent {
+                        state_root: [i + 2; 32],
+                        tx_root: [i + 2; 32],
+                        event_root: [i + 2; 32],
+                        timestamp_ms: 1_000 + u128::from(i),
+                        hub_echo: None,
+                        delivered: Vec::new(),
+                    })
+                    .collect(),
+                domain,
+            })
+            .unwrap()
+        };
+        let stray = mined(&bc, 77, [1; 32]);
+        let next = mined(&bc, 77, tip);
+        assert_eq!(bc.gather_carriage(stray.clone()), Ok(true));
+        assert_eq!(bc.gather_carriage(next.clone()), Ok(true));
+        assert_eq!(bc.submit_carriage(), 1);
+        let waiting = bc.mempool.sender_transactions(&carrier);
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].nonce, 0, "the refused one left no gap");
+        assert!(matches!(
+            &waiting[0].tx_type,
+            crate::core::transaction::TransactionType::Settlement(
+                crate::settlement::domains::SettlementTx::SubmitCommitment(payload)
+            ) if payload.commitment.parent_domain_block_hash == tip
+        ));
+
+        // A domain that finalizes many blocks pushes out its own, not others'.
+        let quiet = mined(&bc, 78, tip);
+        assert_eq!(bc.gather_carriage(quiet), Ok(true));
+        for height in 0..MAX_PENDING_CARRIAGE as u64 {
+            let mut busy = stray.clone();
+            busy.commitment.domain_height = 100 + height;
+            if bc.pending_carriage.len() < MAX_PENDING_CARRIAGE {
+                bc.pending_carriage.push(busy);
+            }
+        }
+        assert_eq!(bc.gather_carriage(stray), Ok(true));
+        assert_eq!(bc.pending_carriage.len(), MAX_PENDING_CARRIAGE);
+        assert!(bc
+            .pending_carriage
+            .iter()
+            .any(|p| p.commitment.domain_id == 78));
+
+        // A domain this node does not know is no fault of the peer.
+        let mut unknown = next;
+        unknown.commitment.domain_id = 79;
+        assert_eq!(bc.gather_carriage(unknown), Ok(false));
     }
 
     /// A call that asks more gas than a whole block may hold fits no block,

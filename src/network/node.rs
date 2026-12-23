@@ -6356,10 +6356,12 @@ impl Node {
                                                 let _ = self.request_headers_from_peer(Some(peer_id), locator, 500);
                                             }
                                         }
-                                        {
-                                            let mut pm = self.peer_manager_lock();
-                                            pm.report_good_behavior(&peer_id);
-                                        }
+                                        // Self-consistent headers cost nothing to
+                                        // make and prove no block: a batch may start
+                                        // a sync round, and earns neither credit nor
+                                        // a forward to the mesh.
+                                        self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
+                                        continue;
                                     }
 
                                     NetworkMessage::GetBlocksRange { from, to } => {
@@ -7264,7 +7266,11 @@ impl Node {
                                         // next block carries it as a signed
                                         // Settlement transaction. No relayer and
                                         // no bond: the proof decides.
-                                        let rate_limit_ok = self.peer_manager_lock().check_blob_rate_limit(&peer_id);
+                                        // A relay is not charged for what others publish.
+                                        let authored = handshake_origin_matches_peer(peer_id, message.source);
+                                        let rate_limit_ok = self
+                                            .peer_manager_lock()
+                                            .check_blob_rate_limit_from(&peer_id, authored);
                                         if !rate_limit_ok {
                                             self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
                                             continue;
