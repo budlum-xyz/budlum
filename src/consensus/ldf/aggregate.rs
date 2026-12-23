@@ -206,7 +206,7 @@ impl LdfRound {
         let live = set.live_view(self.subject.height, dead_schemes);
         let signatures: Vec<LaneAttestation> = signed
             .iter()
-            .filter(|(member, _)| live.get(*member).is_some())
+            .filter(|(member, _)| live.get(member).is_some())
             .map(|(member, signature)| LaneAttestation {
                 member: *member,
                 signature: signature.clone(),

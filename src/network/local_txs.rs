@@ -205,7 +205,7 @@ mod tests {
         kept.forget(&first.hash);
         kept.forget(&first.hash);
         let due: Vec<String> = kept.due(now, 8).into_iter().map(|tx| tx.hash).collect();
-        assert_eq!(due, [second.hash.clone()]);
+        assert_eq!(due, std::slice::from_ref(&second.hash));
         kept.forget(&second.hash);
         assert_eq!((kept.kept.len(), kept.bytes), (0, 0));
     }
