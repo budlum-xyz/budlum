@@ -540,6 +540,43 @@ fn a_fallback_turn_waits_for_the_signer() {
     assert!(worker.block_locks_signed.contains_key(&1));
 }
 
+/// A chain falls behind its schedule, and its blocks were stamped with it: an
+/// hour behind, the parent of every block was an hour old the moment it was
+/// made. A lock leader could then take the next height from lane A at once,
+/// and an elected validator had all its leader rounds at once.
+#[test]
+fn a_block_of_a_late_chain_is_as_old_as_it_is() {
+    let keys = ValidatorKeys::generate().unwrap();
+    let (mut leader, producer) = chain(&keys, true);
+    let now = crate::consensus::now_millis();
+    assert!(now - leader.genesis_time > 3_600_000, "late");
+    let block = leader.produce_block_at(producer, now).expect("block 1");
+    assert_eq!(block.timestamp, now);
+    let ldf = &leader.state.settlement.ldf;
+    let turn = |at| ldf.fallback_rank(DEV, 2, block.timestamp, at, &MEMBER);
+    assert_eq!(turn(now + 1_000), None, "lane A is not silent");
+    let params = LdfParams::for_chain(DEV);
+    let gap = u128::from(params.fallback_gap_slots * params.slot_secs) * 1_000;
+    assert_eq!(turn(now + gap), Some(0));
+    let round = crate::consensus::affordable_leader_round(block.timestamp, now + 1_000);
+    assert_eq!(round, 0, "one round for every timeout");
+
+    let (mut follower, _) = chain(&keys, false);
+    follower.validate_and_add_block(block).expect("the block");
+}
+
+/// The other side: a chain is never ahead of its schedule.
+#[test]
+fn a_block_waits_for_its_slot() {
+    let keys = ValidatorKeys::generate().unwrap();
+    let (mut leader, producer) = chain(&keys, true);
+    let slot =
+        leader.genesis_time + u128::from(crate::core::chain_config::slot_ms_for_chain_id(DEV));
+    assert!(leader.produce_block_at(producer, slot - 1).is_none());
+    let block = leader.produce_block_at(producer, slot).expect("block 1");
+    assert_eq!(block.timestamp, slot);
+}
+
 /// While lane A may still come, the block of its producer goes first.
 #[test]
 fn a_fallback_block_waits_for_the_gap_and_yields_to_lane_a() {

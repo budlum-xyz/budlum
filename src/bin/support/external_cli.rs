@@ -13,7 +13,7 @@ use budlum_core::core::address::Address;
 use budlum_core::core::transaction::TransactionType;
 use budlum_core::cross_domain::external::external_tx::ExternalDomainTx;
 use budlum_core::cross_domain::external::intake::{
-    admit_spec, AdapterSpec, RegistrationRequest, ScheduledForkChallenge,
+    admit_spec, golden_refusal, AdapterSpec, RegistrationRequest, ScheduledForkChallenge,
 };
 use budlum_core::cross_domain::external::quorum::QuorumPolicy;
 use budlum_core::cross_domain::external::rollup_l1::{RollupDomainSpec, RollupRegistrationRequest};
@@ -145,7 +145,8 @@ pub(super) enum ExternalAction {
         #[command(flatten)]
         evidence: Payload,
     },
-    /// Require several provers to agree (`SetQuorumPolicy`).
+    /// Require several provers to agree (`SetQuorumPolicy`). Claims accepted
+    /// before, on one prover's word, are withdrawn: carry them again.
     QuorumPolicy {
         #[command(flatten)]
         signer: DoorSigner,
@@ -528,11 +529,13 @@ fn admitted_policy(
         if report.admitted {
             return Ok(policy);
         }
-        why = format!(
-            "golden sample verified = {}, probes that were not refused: {:?}",
-            report.golden_verified,
-            report.failing_probe_names()
-        );
+        why = match golden_refusal(spec, golden, &policy) {
+            Some(why) => format!("the golden sample is refused: {why}"),
+            None => format!(
+                "probes that were not refused: {:?}",
+                report.failing_probe_names()
+            ),
+        };
     }
     Err(format!(
         "the adapter does not pass its self-test ({why}); `bud domain selftest` prints the report"

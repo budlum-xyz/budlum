@@ -32,6 +32,9 @@ impl fmt::Display for ConsensusError {
     }
 }
 impl Error for ConsensusError {}
+/// The refusal of a block preview by a node that does not lead the height in
+/// any round open to it.
+pub(crate) const NOT_ELECTED: &str = "Not elected to lead this slot";
 pub const MAX_FUTURE_BLOCK_TIME_MS: u128 = 15 * 1000;
 pub const MAX_PAST_BLOCK_TIME_MS: u128 = 2 * 60 * 60 * 1000;
 pub const MIN_BLOCK_INTERVAL_MS: u128 = 1000;
@@ -39,9 +42,7 @@ pub const MIN_BLOCK_INTERVAL_MS: u128 = 1000;
 ///
 /// A slot with no elected leader used to stall forever: the VRF seed had no
 /// retry term, so every retry tick drew the same (empty) result. A round term
-/// in the seed re-rolls the election, and the round threshold multiplier
-/// widens eligibility geometrically, so a slot fills after a bounded number
-/// of rounds even with a minority of the validators online.
+/// in the seed re-rolls the election at the same chance.
 pub const MAX_LEADER_ROUNDS: u64 = 16;
 /// Wall-clock spacing between leader rounds of one slot.
 ///
@@ -79,13 +80,12 @@ pub fn now_millis() -> u128 {
 /// When this node first adopted a block it committed, keyed by hash.
 ///
 /// The round price is "how long ago did the parent land", and a header cannot
-/// answer that: production stamps blocks from the slot schedule
-/// (`genesis_time + index * slot_ms`), so a chain that has fallen behind its
-/// schedule carries parent stamps that are minutes older than the moment the
-/// parent actually landed. Pricing straight off the stamp let the gate
-/// saturate - at 49 s of lag every round up to [`MAX_LEADER_ROUNDS`] was
-/// affordable at once (CWE-807) - while capping the stamp instead froze the
-/// retry ladder for genuinely stalled slots.
+/// answer that: its stamp is its producer's word, and one that lies minutes
+/// before the moment the parent landed saturates the gate - at 49 s every
+/// round up to [`MAX_LEADER_ROUNDS`] is affordable at once (CWE-807) - while
+/// capping the stamp instead froze the retry ladder for genuinely stalled
+/// slots. An honest node stamps a block with the time it was made at
+/// ([`crate::chain::blockchain::Blockchain::produce_block_at`]).
 ///
 /// A node does know when it adopted a block, and that fact cannot be inflated:
 /// a peer can delay delivery, which only makes this node stricter (and

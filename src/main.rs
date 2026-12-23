@@ -174,15 +174,28 @@ fn claim_new_key_file_or_exit(path: &str) {
 /// have led.
 const PRODUCER_SYNC_HOLD: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Whether a producer had a peer for a whole slot. A node nobody talks to
+/// How often a producer asks whether it leads the next height. The parent and
+/// its lane B lock arrive at any moment of a slot: a producer that asked once
+/// a slot answered a slot late, and the chain ran a quarter behind its
+/// schedule.
+const PRODUCER_TICK: std::time::Duration = std::time::Duration::from_millis(1_000);
+
+/// Whether a producer had a peer for a whole `slot`. A node nobody talks to
 /// cannot know that its tip is old: right after a restore it would seal
 /// heights the network filled long ago, some of them with its own blocks. The
 /// slot after the first connection is for the handshake, which opens a sync
 /// round when the peer's chain is the taller one.
-const fn in_company(peers: usize, before: &mut bool) -> bool {
-    let had_peers = *before;
-    *before = peers > 0;
-    had_peers && peers > 0
+fn in_company(
+    peers: usize,
+    since: &mut Option<tokio::time::Instant>,
+    now: tokio::time::Instant,
+    slot: std::time::Duration,
+) -> bool {
+    if peers == 0 {
+        *since = None;
+        return false;
+    }
+    now.duration_since(*since.get_or_insert(now)) >= slot
 }
 
 /// The daemon block-production loop runs for every engine that produces from this process.
@@ -2375,28 +2388,26 @@ async fn async_main() {
             let client_p = client.clone();
             // One node alone is a whole devnet.
             let may_be_alone = config.network == budlum_core::core::chain_config::Network::Devnet;
-            let interval_ms = network_params
-                .slot_ms
-                .max(u64::try_from(budlum_core::consensus::MIN_BLOCK_INTERVAL_MS).unwrap_or(1_000));
+            let slot = std::time::Duration::from_millis(network_params.slot_ms);
             tracing::info!(
                 "Daemon block producer active: validator {}, lane B fallback {holds_lane_b}",
                 cli_producer_address.map_or_else(|| "none".to_string(), |p| p.to_string())
             );
             tokio::spawn(async move {
-                let mut tick = tokio::time::interval(std::time::Duration::from_millis(interval_ms));
+                let mut tick = tokio::time::interval(PRODUCER_TICK);
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 // First instant at which a sync round has been holding this
                 // producer, or `None` when no round was holding it. Cleared on
                 // every tick that produces, so a fresh round starts a fresh
                 // window and a stale one cannot accumulate.
                 let mut hold_deadline: Option<tokio::time::Instant> = None;
-                let mut had_peers = false;
+                let mut company = None;
                 loop {
-                    tick.tick().await;
+                    let now = tick.tick().await;
                     let peers = client_p
                         .peer_count
                         .load(std::sync::atomic::Ordering::SeqCst);
-                    if !in_company(peers, &mut had_peers) && !may_be_alone {
+                    if !in_company(peers, &mut company, now, slot) && !may_be_alone {
                         continue;
                     }
                     // A node that is catching up produces nothing. Two nodes on
@@ -2419,7 +2430,6 @@ async fn async_main() {
                     // catch-up, and producing on a stale tip afterwards costs
                     // this slot a losing race, not the mesh its liveness.
                     if client_p.is_syncing() {
-                        let now = tokio::time::Instant::now();
                         let deadline =
                             *hold_deadline.get_or_insert_with(|| now + PRODUCER_SYNC_HOLD);
                         if now < deadline {
@@ -2552,12 +2562,18 @@ mod tests {
 
     #[test]
     fn a_producer_waits_for_a_peer_and_one_slot_more() {
-        let mut before = false;
-        let slots = [0, 0, 2, 2, 1, 0, 1, 1];
-        let may = slots.map(|peers| in_company(peers, &mut before));
+        let start = tokio::time::Instant::now();
+        let slot = std::time::Duration::from_secs(2);
+        let mut since = None;
+        let mut second = 0;
+        let may = [0, 2, 2, 2, 1, 0, 1, 1, 1].map(|peers| {
+            second += 1;
+            let now = start + std::time::Duration::from_secs(second);
+            in_company(peers, &mut since, now, slot)
+        });
         assert_eq!(
             may,
-            [false, false, false, true, true, false, false, true],
+            [false, false, false, true, true, false, false, false, true],
             "the slot after a node found company belongs to the handshake"
         );
     }

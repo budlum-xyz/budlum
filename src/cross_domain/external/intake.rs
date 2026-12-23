@@ -1008,12 +1008,43 @@ pub fn admit_spec(
     golden: RawConsensusEvidence,
     policy: &VerificationPolicy,
 ) -> crate::cross_domain::external::AdmissionReport {
-    let bls: Option<Box<dyn BlsVerifier>> = if matches!(spec, AdapterSpec::EthereumSync { .. }) {
+    admit(spec.build(author_bls(spec), Some(golden)).as_ref(), policy)
+}
+
+/// Why `golden` does not verify under `spec`, in the adapter's words; none
+/// when it does. [`admit_spec`] counts, this says what to mend.
+#[must_use]
+pub fn golden_refusal(
+    spec: &AdapterSpec,
+    golden: &RawConsensusEvidence,
+    policy: &VerificationPolicy,
+) -> Option<String> {
+    let adapter = spec.build(author_bls(spec), None);
+    adapter.verify(golden, policy).err().map(|e| e.to_string())
+}
+
+fn author_bls(spec: &AdapterSpec) -> Option<Box<dyn BlsVerifier>> {
+    if matches!(spec, AdapterSpec::EthereumSync { .. }) {
         Some(Box::new(PairingBls))
     } else {
         None
-    };
-    admit(spec.build(bls, Some(golden)).as_ref(), policy)
+    }
+}
+
+/// The refusal of a self-test that did not pass, with the reason the golden
+/// sample was refused for.
+fn admission_refused(
+    adapter: &dyn ExternalFinalityAdapter,
+    golden: &RawConsensusEvidence,
+    policy: &VerificationPolicy,
+    report: &AdmissionReport,
+) -> IntakeError {
+    IntakeError::AdmissionRefused {
+        golden_refusal: adapter.verify(golden, policy).err().map(|e| e.to_string()),
+        passed: report.passed(),
+        total: report.total(),
+        failing: report.failing_probe_names(),
+    }
 }
 
 fn box_with_golden<A: ExternalFinalityAdapter + 'static>(
@@ -1618,20 +1649,29 @@ pub enum IntakeError {
     UnknownDomain,
     #[error("the ethereum adapter needs a BLS verifier and none is installed")]
     MissingBlsVerifier,
-    #[error("ethereum sync admission is closed: no sync committee is pinned")]
+    #[error(
+        "admission is closed: governance pinned no trust anchor equal to the one named for this network"
+    )]
     CommitteeNotPinned,
     #[error(
-        "admission failed: golden={golden_verified}, {passed}/{total} probes passed, failing: {}",
+        "admission failed: the golden sample {}; {passed}/{total} probes passed, failing: {}",
+        golden_refusal.as_ref().map_or_else(
+            || "verified".to_string(),
+            |why| format!("was refused ({why})"),
+        ),
         failing.join(", ")
     )]
     AdmissionRefused {
-        golden_verified: bool,
+        /// Why the golden sample was refused; none when it verified.
+        golden_refusal: Option<String>,
         passed: usize,
         total: usize,
         /// Names of the probes that did not pass, in run order; a refusal
         /// that only counts its failures cannot be diagnosed from a log line.
         failing: Vec<String>,
     },
+    #[error("this external family is closed: {0}")]
+    FamilyClosed(&'static str),
     #[error("the declared economics reward lying at the routing ceiling")]
     DishonestEconomics,
     #[error(transparent)]
@@ -2189,12 +2229,12 @@ impl IntakeState {
         let rebuilt = new_spec.build(None, Some(new_golden.clone()));
         let new_admission = admit(rebuilt.as_ref(), &new_policy);
         if !new_admission.admitted {
-            return Err(IntakeError::AdmissionRefused {
-                golden_verified: new_admission.golden_verified,
-                passed: new_admission.passed(),
-                total: new_admission.total(),
-                failing: new_admission.failing_probe_names(),
-            });
+            return Err(admission_refused(
+                rebuilt.as_ref(),
+                &new_golden,
+                &new_policy,
+                &new_admission,
+            ));
         }
         Ok((*key, new_spec, new_golden, new_policy, new_admission))
     }
@@ -2270,12 +2310,12 @@ impl IntakeState {
             );
             let new_admission = admit(rebuilt.as_ref(), &new_policy);
             if !new_admission.admitted {
-                return Err(IntakeError::AdmissionRefused {
-                    golden_verified: new_admission.golden_verified,
-                    passed: new_admission.passed(),
-                    total: new_admission.total(),
-                    failing: new_admission.failing_probe_names(),
-                });
+                return Err(admission_refused(
+                    rebuilt.as_ref(),
+                    next_golden,
+                    &new_policy,
+                    &new_admission,
+                ));
             }
             staged.push((*key, new_spec, new_policy, new_admission));
         }
@@ -2358,12 +2398,12 @@ impl IntakeState {
             let rebuilt = new_spec.build(None, Some(next_golden.clone()));
             let new_admission = admit(rebuilt.as_ref(), &entry.policy);
             if !new_admission.admitted {
-                return Err(IntakeError::AdmissionRefused {
-                    golden_verified: new_admission.golden_verified,
-                    passed: new_admission.passed(),
-                    total: new_admission.total(),
-                    failing: new_admission.failing_probe_names(),
-                });
+                return Err(admission_refused(
+                    rebuilt.as_ref(),
+                    next_golden,
+                    &entry.policy,
+                    &new_admission,
+                ));
             }
             staged.push((*key, new_spec, new_admission));
         }
@@ -2989,6 +3029,12 @@ impl IntakeState {
             if program_hash.is_none() || chain_id.is_none() {
                 return Err(IntakeError::CommitteeNotPinned);
             }
+            // The adapter refuses its golden sample for the same reason, but
+            // only after it read a proof no transaction can hold.
+            return Err(IntakeError::FamilyClosed(
+                "its proof does not bind the chain it was made for; register the network as a \
+                 zk domain (`SettlementTx::RegisterDomain`) instead",
+            ));
         }
         // BitcoinSpv admission requires a governance-pinned checkpoint for `network`
         // so a permissionless registrant cannot install a low-work regtest anchor.
@@ -3208,12 +3254,12 @@ impl IntakeState {
         let adapter = spec.build(bls, Some(golden.clone()));
         let admission = admit(adapter.as_ref(), &policy);
         if !admission.admitted {
-            return Err(IntakeError::AdmissionRefused {
-                golden_verified: admission.golden_verified,
-                passed: admission.passed(),
-                total: admission.total(),
-                failing: admission.failing_probe_names(),
-            });
+            return Err(admission_refused(
+                adapter.as_ref(),
+                &golden,
+                &policy,
+                &admission,
+            ));
         }
         let descriptor = adapter.descriptor();
         // The spec variant, not the adapter's own descriptor, decides which
@@ -8148,7 +8194,7 @@ mod tests {
         );
 
         let err = IntakeError::AdmissionRefused {
-            golden_verified: report.golden_verified,
+            golden_refusal: None,
             passed: report.passed(),
             total: report.total(),
             failing: report.failing_probe_names(),
@@ -8290,7 +8336,7 @@ mod tests {
             matches!(
                 intake.register_domain(babylon_request(Some(malformed), economics, addr(9)), None),
                 Err(IntakeError::AdmissionRefused {
-                    golden_verified: false,
+                    golden_refusal: Some(_),
                     ..
                 })
             ),

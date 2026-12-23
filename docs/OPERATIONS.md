@@ -133,6 +133,19 @@ alone cannot connect. On mainnet a public RPC listener off loopback needs TLS;
 a loopback listener behind a TLS front stays valid. A certificate without its
 key stops the node at start.
 
+### What one RPC client may hold
+
+`max_connections` counts sockets, and behind a TLS proxy every client arrives
+on the proxy's. The node therefore also counts by client address, the same one
+the rate limit uses (`trusted_proxies` decides whose `X-Forwarded-For` it
+believes): at most 32 unfinished requests and WebSockets for each address or
+IPv6 `/64`; the next one is answered `429`. A request has 30 seconds for its
+headers and 60 for its body and the call (`408`), its answer 60 seconds to be
+read, and a connection without a request 150 seconds. A WebSocket that leaves
+a ping unanswered is closed after 40 seconds; every browser and WebSocket
+library answers by itself. A caller on loopback that names no client, such as
+an indexer on the same machine, has no share of its own to use up.
+
 ## 6. Incidents
 
 | Alert | First checks | Actions |
@@ -148,7 +161,7 @@ key stops the node at start.
 | `BudlumCheckpointsWithoutQuorum` | `budlum_checkpoints_without_quorum` on every node; lane A and lane B attendance | Growing everywhere is a lane under quorum; on one node it is that node's view. Compare `bud_getStatus` before acting. |
 | `BudlumProvisionalBlocks` | Which lane B members stopped locking, and their key and clock | None of the three lock leaders of a height delivered, so most of lane B is away; one that only lost its quorum still locks blocks. Finality pauses, and a catch-up lock closes the stretch when the lane returns. Restore the lane, not the node. |
 | `BudlumFallbackBlocks` | Which lane A validators are online, their clocks and their peers | Lane A proposes nothing and the lane B lock leaders keep the chain at one block a minute, without finality. Bring the validators back: the first of them that proposes takes over again at once. |
-| `BudlumMissedSlotsHigh` | `budlum_consensus_round_seconds`, peer count and NTP on the validators | Rounds pass when the elected leader does not deliver. Find the validators that are offline or late before suspecting the election. |
+| `BudlumMissedSlotsHigh` | `budlum_consensus_round_seconds`, peer count and NTP on the validators | A round passes when the draw elects nobody, which costs a healthy network 52 to 58 rounds in 100 blocks, and when the elected leader does not deliver. Above 90, about a third of the stake is missing: find the validators that are offline or late; `BudlumProvisionalBlocks` tells whether it is the locks that come late. |
 | `BudlumEchoDomainStale` | `budlum_echo_domains_in_window` over six hours, and the stopped domain's own node | Finality goes on and only the grade drops. Restart the echo domain; its echo returns with its next commitment. |
 | `BudlumValidatorSuspended` | Why the validator was away: its log, clock and peers over the last 20 epochs; `bud validator status --address <validator>` | Bring the node back to the head first. Then run `bud validator resume` with its key file: the seat returns one epoch later. The stake is untouched. A validator that resumes and stays away is suspended again. |
 | `BudlumLaneSeatsHeld` | `budlum_lane_held_seats` and `budlum_lane_spare_members`; which seated member left, is suspended or was slashed | A lane needs eight members with a live key on the testnet, and one that has nobody to spare keeps the seat of a member that leaves. Its stake or bond is paid out once the seat is taken. Let another validator join the lane, or bring the suspended one back (`bud validator resume`). A leaving operator keeps the node running until then. |

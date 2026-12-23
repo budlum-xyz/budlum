@@ -34,7 +34,7 @@ const MAINNET_HEADERS: [&str; 7] = [
     "01000000fc33f596f822a0a1951ffdbf2a897b095636ad871707bf5d3162729b00000000379dfb96a5ea8c81700ea4ac6b97ae9a9312b2d4301a29580e924ee6761a2520adc46649ffff001d189c4c97",
 ];
 
-fn headers() -> Vec<[u8; HEADER_LEN]> {
+pub(super) fn headers() -> Vec<[u8; HEADER_LEN]> {
     MAINNET_HEADERS
         .iter()
         .map(|h| {

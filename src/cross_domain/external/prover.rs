@@ -282,8 +282,10 @@ pub struct DomainEconomics {
     pub routing_ceiling_atoms: u128,
     pub fee: ProverFee,
     pub challenge: ChallengeReward,
-    /// How many heights a prover has to wait before withdrawing a bond. A bond
-    /// that can be pulled the moment a lie is detected is not a bond.
+    /// The waiting period the registrant states. Nothing reads it: a bond
+    /// leaves only after the chain's own evidence window
+    /// (`RegistryParams::unbonding_epochs`), which no registrant can shorten.
+    /// The field stays because registrations are signed over it.
     pub unbonding_heights: u64,
 }
 

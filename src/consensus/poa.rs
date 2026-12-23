@@ -528,9 +528,7 @@ impl ConsensusEngine for PoAEngine {
                     .map(|kp| Address::from(kp.public_key_bytes()))
                     == Some(expected);
             if !is_us {
-                return Err(ConsensusError(
-                    "Not selected as leader for any affordable round".to_string(),
-                ));
+                return Err(ConsensusError(super::NOT_ELECTED.into()));
             }
         }
         Ok(())

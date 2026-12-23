@@ -1805,10 +1805,21 @@ impl Blockchain {
         ])
     }
 
-    /// The timestamp a block at `index` is stamped with when produced.
+    /// When the slot of the block at `index` opens on the chain's schedule.
     fn planned_block_timestamp(&self, index: u64) -> u128 {
         let slot_ms = crate::core::chain_config::slot_ms_for_chain_id(self.chain_id);
         self.genesis_time + (u128::from(index) * u128::from(slot_ms))
+    }
+
+    /// The stamp of a block made on the tip at `now_ms`: that time, unless the
+    /// block would come too close to its parent.
+    fn block_timestamp_at(&self, now_ms: u128) -> u128 {
+        self.chain.last().map_or(now_ms, |tip| {
+            now_ms.max(
+                tip.timestamp
+                    .saturating_add(crate::consensus::MIN_BLOCK_INTERVAL_MS),
+            )
+        })
     }
 
     /// The chain tip.
@@ -7986,7 +7997,7 @@ impl Blockchain {
         let Some(tip) = self.chain.last() else {
             return DryRun::Skipped;
         };
-        let timestamp = self.planned_block_timestamp(self.chain.len() as u64);
+        let timestamp = self.block_timestamp_at(crate::consensus::now_millis());
         let mut state = self.next_block_state(timestamp, &tip.hash);
         for pending in self.mempool.sender_transactions(&tx.from) {
             if pending.nonce < tx.nonce
@@ -8000,18 +8011,34 @@ impl Blockchain {
             .map_or_else(|e| DryRun::Refused(e.to_string()), |()| DryRun::Taken)
     }
 
-    fn adjust_base_fee(state: &mut AccountState, tx_count: usize, chain_id: u64) {
-        let tx_count = tx_count as u64;
+    /// Move the base fee after a block of `transactions`: up when the block
+    /// was more than half full, down when it was less.
+    ///
+    /// A block is full when it runs out of bytes or of transactions, whichever
+    /// comes first. Some 45 transactions with a hash-based witness fill one,
+    /// so by the count alone the price of a congested chain did not move.
+    fn adjust_base_fee(state: &mut AccountState, transactions: &[Transaction], chain_id: u64) {
+        const TARGET_COUNT: usize = 50;
+        // On the wire, the one form every node measures alike. The block's
+        // own limit is on its JSON, where a witness byte takes 3.6 characters:
+        // an eighth of that limit on the wire is about half of a full block.
+        const TARGET_BYTES: usize = crate::consensus::MAX_BLOCK_SIZE / 8;
+        let bytes = transactions.iter().fold(0usize, |sum, tx| {
+            sum.saturating_add(crate::mempool::pool::charged_bytes(tx))
+        });
+        let load = transactions
+            .len()
+            .cmp(&TARGET_COUNT)
+            .max(bytes.cmp(&TARGET_BYTES));
         // The fee decays back to the network's genesis value and no lower.
         let floor = crate::core::chain_config::Network::from_chain_id(chain_id)
             .map_or(crate::core::account::MIN_TX_FEE, |network| {
                 network.gas_schedule().base_fee
             })
             .max(crate::core::account::MIN_TX_FEE);
-        let target = 50u64;
         let max_base_fee = 10_000_000;
 
-        if tx_count > target {
+        if load.is_gt() {
             // The step is at least one unit. Below eight the eighth rounds to
             // zero, so a fee of 1 (the testnet and devnet genesis value) or 7
             // (where an idle mainnet decays to: 7 - 7/8 = 7) could never rise
@@ -8019,7 +8046,7 @@ impl Blockchain {
             // congestion price that cannot move is no spam defense.
             let step = (state.base_fee / 8).max(1);
             state.base_fee = state.base_fee.saturating_add(step).min(max_base_fee);
-        } else if tx_count < target && state.base_fee > floor {
+        } else if load.is_lt() && state.base_fee > floor {
             // The step down is at least one unit too. With the eighth alone a
             // fee below eight could rise but never fall, so one busy block on
             // a testnet left every later transaction paying more for good.
@@ -8068,7 +8095,7 @@ impl Blockchain {
         }
 
         if block.index > 0 {
-            Self::adjust_base_fee(state, block.transactions.len(), block.chain_id);
+            Self::adjust_base_fee(state, &block.transactions, block.chain_id);
         }
 
         // PoA admission is recomputed here, once, at a point every node
@@ -8779,15 +8806,37 @@ impl Blockchain {
         }
     }
 
+    /// The next block with the stamp of its slot, whatever the time is: for a
+    /// chain that is built in a loop and not lived. A node calls
+    /// [`Self::produce_block_at`].
     pub fn produce_block(&mut self, producer_address: Address) -> Option<Block> {
-        self.build_block(producer_address, None)
+        let timestamp = self.planned_block_timestamp(self.chain.len() as u64);
+        self.build_block(producer_address, timestamp, None)
+    }
+
+    /// The next block, made at `now_ms`: `None` before its slot opens, and
+    /// when another validator leads.
+    ///
+    /// The block carries the time it was made at and not the time of its slot.
+    /// A slot can pass without a leader, so a chain falls behind its schedule
+    /// and stays there. A stamp that lags with it makes every leader round of
+    /// the next block affordable at once
+    /// ([`crate::consensus::affordable_leader_round`]), makes lane A look
+    /// silent to the fallback rule ([`crate::consensus::ldf::fallback`]), and
+    /// puts the present of an outside chain into this chain's future.
+    pub fn produce_block_at(&mut self, producer_address: Address, now_ms: u128) -> Option<Block> {
+        if now_ms < self.planned_block_timestamp(self.chain.len() as u64) {
+            return None;
+        }
+        let timestamp = self.block_timestamp_at(now_ms);
+        self.build_block(producer_address, timestamp, None)
     }
 
     /// Propose in lane A's place, when this node holds a lane B key whose turn
     /// it is ([`crate::consensus::ldf::fallback`]).
     pub fn produce_fallback_block(&mut self) -> Option<Block> {
         let duty = self.fallback_duty()?;
-        let block = self.build_block(Address(duty.leader), Some(duty))?;
+        let block = self.build_block(Address(duty.leader), duty.timestamp, Some(duty))?;
         info!(
             height = block.index,
             "proposed a fallback block: lane A is silent"
@@ -8843,11 +8892,31 @@ impl Blockchain {
         })
     }
 
-    /// Build, sign and commit the next block: lane A's own, or the fallback
-    /// block of `duty`.
+    /// Whether the engine lets this node propose `block` on the tip; the
+    /// engine writes the round, the epoch and its evidence into it.
+    fn previews(&self, block: &mut Block) -> bool {
+        let Err(error) = self
+            .consensus
+            .preview_block_with_chain(block, &self.state, &self.chain)
+        else {
+            return true;
+        };
+        // Not to lead a round is the normal case, once a second on every
+        // validator; the rest is worth a warning.
+        if error.0 == crate::consensus::NOT_ELECTED {
+            tracing::debug!("no block from this node: {error}");
+        } else {
+            warn!("Local block preview failed: {error}");
+        }
+        false
+    }
+
+    /// Build, sign and commit the next block with the stamp `block_timestamp`:
+    /// lane A's own, or the fallback block of `duty`.
     fn build_block(
         &mut self,
         producer_address: Address,
+        block_timestamp: u128,
         duty: Option<FallbackDuty>,
     ) -> Option<Block> {
         let _consensus_timer = self
@@ -8876,9 +8945,33 @@ impl Blockchain {
             .chain
             .last()
             .map_or_else(|| "0".repeat(64), |block| block.hash.clone());
-        let block_timestamp = duty
-            .as_ref()
-            .map_or_else(|| self.planned_block_timestamp(index), |d| d.timestamp);
+        // The lock over the parent, if a ranked leader delivered one. Without
+        // it the block can only be provisional, and a provisional block has
+        // to claim a leader round of at least `provisional_min_round`: the
+        // election starts there, so the block waits out the rounds the lock
+        // leaders get and then goes on without them.
+        let parent_lock = self.take_parent_lock(index);
+        let first_round =
+            if parent_lock.is_none() && index > 1 && self.state.settlement.ldf.locks_active() {
+                u64::from(
+                    crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id)
+                        .provisional_min_round,
+                )
+            } else {
+                0
+            };
+        // The election looks at no transaction, so it comes before the work
+        // of choosing them.
+        if duty.is_none() {
+            let mut empty =
+                Block::new_with_chain_id(index, previous_hash.clone(), Vec::new(), self.chain_id);
+            empty.producer = Some(producer_address);
+            empty.timestamp = block_timestamp;
+            empty.nonce = first_round;
+            if !self.previews(&mut empty) {
+                return None;
+            }
+        }
         self.stage_block_frame();
         // The frame waits for this block only: taken here, used or dropped.
         // A frame one of whose transactions cannot pay for its claims is
@@ -9120,18 +9213,7 @@ impl Blockchain {
         block.timestamp = block_timestamp;
         block.validator_set_hash = self.get_validator_set_hash();
 
-        // The lock over the parent, if a ranked leader delivered one. Without
-        // it the block can only be provisional, and a provisional block has
-        // to claim a leader round of at least `provisional_min_round`: the
-        // election starts there, so the block waits out the rounds the lock
-        // leaders get and then goes on without them.
-        let parent_lock = self.take_parent_lock(block.index);
-        if parent_lock.is_none() && block.index > 1 && self.state.settlement.ldf.locks_active() {
-            block.nonce = u64::from(
-                crate::consensus::ldf::params::LdfParams::for_chain(block.chain_id)
-                    .provisional_min_round,
-            );
-        }
+        block.nonce = first_round;
 
         if duty.is_some() {
             use crate::consensus::ldf::lock::LaneFlags;
@@ -9151,17 +9233,7 @@ impl Blockchain {
             block.hcle_reveal = head.and_then(|head| self.consensus.lane_b_hcle_reveal(&head))?;
         }
 
-        if let Err(error) =
-            self.consensus
-                .preview_block_with_chain(&mut block, &self.state, &self.chain)
-        {
-            // Not to lead a round is the normal case, once a second on every
-            // validator; the rest is worth a warning.
-            if error.0 == crate::consensus::pos::NOT_ELECTED {
-                tracing::debug!("no block from this node: {error}");
-            } else {
-                warn!("Local block preview failed: {error}");
-            }
+        if !self.previews(&mut block) {
             return None;
         }
 
@@ -14023,6 +14095,37 @@ mod tests {
     use super::*;
     use crate::consensus::poa::{PoAConfig, PoAEngine};
 
+    fn many(count: usize) -> Vec<Transaction> {
+        vec![Transaction::new(Address::zero(), Address::zero(), 1, Vec::new()); count]
+    }
+
+    /// Transactions with a hash-based witness fill a block before they reach
+    /// the target count, and a few of the largest size do too: the price moves
+    /// on the bytes as it does on the count.
+    #[test]
+    fn a_block_full_of_bytes_raises_the_base_fee_like_one_full_of_transactions() {
+        let testnet = crate::core::chain_config::Network::Testnet.chain_id().0;
+        let after = |count: usize, witness: usize| {
+            let mut transactions = many(count);
+            for tx in &mut transactions {
+                tx.signature = Some(vec![200; witness]);
+            }
+            let mut state = AccountState::new();
+            state.base_fee = 80;
+            Blockchain::adjust_base_fee(&mut state, &transactions, testnet);
+            // What the block holds, by its own measure.
+            let json = serde_json::to_vec(&transactions).unwrap().len();
+            (
+                state.base_fee,
+                json * 100 / crate::consensus::MAX_BLOCK_SIZE,
+            )
+        };
+        assert_eq!(after(20, 5_580), (70, 45), "less than half a block");
+        assert_eq!(after(23, 5_580), (90, 52), "more than half");
+        assert_eq!(after(1, 150_000), (90, 60), "one large transaction");
+        assert_eq!(after(51, 500), (90, 12), "many small ones");
+    }
+
     /// A full block raises the base fee from every value, including the
     /// testnet and devnet genesis value of 1 (the eighth of a value below
     /// eight is 0, so it used to stay put forever).
@@ -14032,16 +14135,16 @@ mod tests {
         let mainnet = crate::core::chain_config::Network::Mainnet.chain_id().0;
         let mut state = AccountState::new();
         state.base_fee = 1;
-        Blockchain::adjust_base_fee(&mut state, 51, testnet);
+        Blockchain::adjust_base_fee(&mut state, &many(51), testnet);
         assert_eq!(state.base_fee, 2, "a fee of 1 must rise under load");
 
         // Sustained load climbs to the ceiling and no further.
         for _ in 0..512 {
-            Blockchain::adjust_base_fee(&mut state, 51, mainnet);
+            Blockchain::adjust_base_fee(&mut state, &many(51), mainnet);
         }
         assert_eq!(state.base_fee, 10_000_000);
         // A block at the target leaves the fee alone.
-        Blockchain::adjust_base_fee(&mut state, 50, mainnet);
+        Blockchain::adjust_base_fee(&mut state, &many(50), mainnet);
         assert_eq!(state.base_fee, 10_000_000);
     }
 
@@ -14055,23 +14158,23 @@ mod tests {
         let mut state = AccountState::new();
         state.base_fee = 1;
         for _ in 0..4 {
-            Blockchain::adjust_base_fee(&mut state, 51, testnet);
+            Blockchain::adjust_base_fee(&mut state, &many(51), testnet);
         }
         assert_eq!(state.base_fee, 5);
         for _ in 0..64 {
-            Blockchain::adjust_base_fee(&mut state, 0, testnet);
+            Blockchain::adjust_base_fee(&mut state, &many(0), testnet);
         }
         assert_eq!(state.base_fee, 1, "testnet decays to its genesis fee");
 
         // Mainnet decays to its genesis fee of 10, not past it.
         state.base_fee = 1_000;
         for _ in 0..512 {
-            Blockchain::adjust_base_fee(&mut state, 0, mainnet);
+            Blockchain::adjust_base_fee(&mut state, &many(0), mainnet);
         }
         assert_eq!(state.base_fee, 10);
         // A fee already below the floor is not pushed up by an idle block.
         state.base_fee = 7;
-        Blockchain::adjust_base_fee(&mut state, 0, mainnet);
+        Blockchain::adjust_base_fee(&mut state, &many(0), mainnet);
         assert_eq!(state.base_fee, 7);
     }
 

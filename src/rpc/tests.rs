@@ -4277,6 +4277,87 @@ mod rpc_tests {
         assert!(refusal.message().contains("bud_sendRawTransaction"));
     }
 
+    /// Every client of a TLS proxy reaches the node from the proxy's address.
+    /// One that opens requests and never finishes them, and WebSockets it
+    /// never uses, reaches its own limit and not the listener's.
+    #[tokio::test]
+    async fn one_client_behind_a_proxy_does_not_take_the_listener() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const SHARE: usize = 32;
+        let (_, chain) = setup().await;
+        let node = Node::new(chain.clone()).expect("node");
+        let security = RpcSecurityConfig {
+            auth_required: false,
+            allowed_ips: Vec::new(),
+            trusted_proxies: vec!["127.0.0.1".into()],
+            rate_limit_per_minute: Some(10_000),
+            max_connections: Some(500),
+            ..RpcSecurityConfig::default()
+        };
+        let server =
+            RpcServer::with_security_and_mode(chain, node.get_client(), security, RpcMode::Public);
+        let addr = free_loopback().await;
+        server.run(addr.to_string()).await.expect("the listener");
+
+        let ask = |client: &'static str| async move {
+            let forwarded = format!("X-Forwarded-For: {client}\r\n");
+            let body = r#"{"jsonrpc":"2.0","id":1,"method":"bud_blockNumber","params":[]}"#;
+            let request = format!(
+                "POST / HTTP/1.1\r\nHost: {addr}\r\n{forwarded}content-type: application/json\r\n\
+                 content-length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            stream.write_all(request.as_bytes()).await.expect("write");
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).await.expect("read");
+            answer
+        };
+        let taken = "203.0.113.7";
+        let first = ask(taken).await;
+        assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+
+        let mut open = Vec::new();
+        for n in 0..SHARE {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            let rest = if n % 2 == 0 {
+                "content-type: application/json\r\ncontent-length: 10\r\n\r\n{"
+            } else {
+                "Upgrade: websocket\r\nConnection: Upgrade\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            };
+            let method = if n % 2 == 0 { "POST" } else { "GET" };
+            let head = format!(
+                "{method} / HTTP/1.1\r\nHost: {addr}\r\nX-Forwarded-For: {taken}\r\n{rest}"
+            );
+            stream.write_all(head.as_bytes()).await.expect("write");
+            if n % 2 == 1 {
+                let mut seen = [0u8; 12];
+                stream.read_exact(&mut seen).await.expect("an answer");
+                assert_eq!(&seen, b"HTTP/1.1 101", "WebSocket {n}");
+            }
+            open.push(stream);
+        }
+        let settles = |status: &'static str| async move {
+            for _ in 0..100 {
+                if ask(taken).await.starts_with(status) {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            false
+        };
+        assert!(settles("HTTP/1.1 429").await, "the client holds its share");
+        let neighbour = ask("203.0.113.8").await;
+        assert!(neighbour.starts_with("HTTP/1.1 200"), "{neighbour}");
+        drop(open);
+        assert!(
+            settles("HTTP/1.1 200").await,
+            "a closed connection holds on"
+        );
+    }
+
     #[tokio::test]
     async fn solana_dedicated_listener_enforces_admission_and_method_filter() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

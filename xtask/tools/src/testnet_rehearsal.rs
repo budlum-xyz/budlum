@@ -50,6 +50,8 @@ mod ballots;
 mod bank;
 #[path = "testnet_rehearsal_doors.rs"]
 mod doors;
+#[path = "testnet_rehearsal_external.rs"]
+mod external;
 #[path = "testnet_rehearsal_identity.rs"]
 mod identity;
 #[path = "testnet_rehearsal_keys.rs"]

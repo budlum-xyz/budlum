@@ -8,6 +8,7 @@ use crate::network::node::NodeClient;
 use crate::rpc::compat::aptos::{self, AptosGateway};
 use crate::rpc::compat::ethereum::opening as ethereum;
 use crate::rpc::compat::solana;
+use crate::rpc::connection::{Clients, Deadline, HttpConnection, CALL_LIMIT};
 use bincode;
 use futures::future::BoxFuture;
 use hex;
@@ -187,6 +188,8 @@ struct RpcSecurityLayer {
     metrics: Option<Arc<crate::core::metrics::Metrics>>,
     mode: RpcMode,
     remote_addr: Option<SocketAddr>,
+    clients: Arc<Clients>,
+    connection: Option<Arc<HttpConnection>>,
 }
 
 impl RpcSecurityLayer {
@@ -202,12 +205,17 @@ impl RpcSecurityLayer {
             metrics,
             mode,
             remote_addr: None,
+            clients: Arc::new(Clients::default()),
+            connection: None,
         }
     }
 
-    const fn for_remote_addr(mut self, remote_addr: SocketAddr) -> Self {
+    /// The layer of one accepted connection, and that connection.
+    fn for_remote_addr(mut self, remote_addr: SocketAddr) -> (Self, Arc<HttpConnection>) {
+        let connection = HttpConnection::new(self.clients.clone());
         self.remote_addr = Some(remote_addr);
-        self
+        self.connection = Some(connection.clone());
+        (self, connection)
     }
 }
 
@@ -223,6 +231,7 @@ impl<S> Layer<S> for RpcSecurityLayer {
             metrics: self.metrics.clone(),
             mode: self.mode.clone(),
             remote_addr: self.remote_addr,
+            connection: self.connection.clone(),
         }
     }
 }
@@ -236,6 +245,7 @@ struct RpcSecurityService<S> {
     metrics: Option<Arc<crate::core::metrics::Metrics>>,
     mode: RpcMode,
     remote_addr: Option<SocketAddr>,
+    connection: Option<Arc<HttpConnection>>,
 }
 
 impl<S, B> Service<HttpRequest<B>> for RpcSecurityService<S>
@@ -296,7 +306,12 @@ where
         } else {
             &self.per_ip_rates
         };
-        if !is_per_ip_rate_limited(&self.config, rate_bucket, client_ip) {
+        let within_rate = is_per_ip_rate_limited(&self.config, rate_bucket, client_ip);
+        let call = match &self.connection {
+            Some(connection) if within_rate && authed => connection.begin(client_ip).map(Some),
+            _ => Some(None),
+        };
+        let (true, Some(call)) = (within_rate, call) else {
             if let Some(ref m) = self.metrics {
                 m.rpc_rate_limited_total.inc();
             }
@@ -308,7 +323,7 @@ where
                 }
                 Ok(response)
             });
-        }
+        };
 
         if !authed {
             return Box::pin(async move {
@@ -327,8 +342,23 @@ where
         let start = std::time::Instant::now();
         let metrics = self.metrics.clone();
         let mut inner = self.inner.clone();
+        let operator = self.mode == RpcMode::Operator;
         Box::pin(async move {
-            let mut result = inner.call(req).await;
+            let _call = call;
+            let answer = inner.call(req);
+            let mut result = if operator {
+                answer.await
+            } else {
+                // A body that does not end and a call that does not end look
+                // the same from here.
+                match tokio::time::timeout(CALL_LIMIT, answer).await {
+                    Ok(result) => result,
+                    Err(_) => Ok(text_response(
+                        StatusCode::REQUEST_TIMEOUT,
+                        "The request took too long",
+                    )),
+                }
+            };
             // Without the headers a browser withholds even a successful body
             // from JavaScript; the allow decision only counts if it is visible
             // on the response.
@@ -457,13 +487,15 @@ struct WsFrameGateStream<IO> {
     last_refill: Instant,
     window: VecDeque<Instant>,
     pace_sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    deadline: Deadline,
 }
 
 impl<IO> WsFrameGateStream<IO> {
-    fn new(inner: IO) -> Self {
+    fn new(inner: IO, connection: Arc<HttpConnection>) -> Self {
         Self {
             inner,
             upgraded: false,
+            deadline: Deadline::new(connection),
             hdr_buf: [0u8; 14],
             hdr_len: 0,
             frame_payload_left: 0,
@@ -514,7 +546,18 @@ impl<IO: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for WsFrameGateStrea
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         let this = &mut *self;
-        if !this.upgraded || buf.remaining() == 0 {
+        if !this.upgraded {
+            let before = buf.filled().len();
+            let read = std::pin::Pin::new(&mut this.inner).poll_read(cx, buf);
+            if read.is_pending() {
+                return this.deadline.poll_over(cx).map(Err);
+            }
+            if buf.filled().len() > before {
+                this.deadline.read();
+            }
+            return read;
+        }
+        if buf.remaining() == 0 {
             return std::pin::Pin::new(&mut this.inner).poll_read(cx, buf);
         }
         if let Some(sleep) = this.pace_sleep.as_mut() {
@@ -611,14 +654,27 @@ impl<IO: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for WsFrameGateStr
         if !self.upgraded && buf.starts_with(b"HTTP/1.1 101 ") {
             self.upgraded = true;
         }
-        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+        let this = &mut *self;
+        let written = std::pin::Pin::new(&mut this.inner).poll_write(cx, buf);
+        if this.upgraded {
+            return written;
+        }
+        this.deadline.writes();
+        if written.is_pending() {
+            return this.deadline.poll_over(cx).map(Err);
+        }
+        written
     }
 
     fn poll_flush(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        let flushed = std::pin::Pin::new(&mut self.inner).poll_flush(cx);
+        if !self.upgraded && flushed.is_ready() {
+            self.deadline.wrote();
+        }
+        flushed
     }
 
     fn poll_shutdown(
@@ -638,6 +694,7 @@ async fn serve_tls_connection<S, B, P>(
     service: S,
     stopped: impl std::future::Future<Output = ()>,
     _permit: P,
+    connection: Arc<HttpConnection>,
 ) where
     P: Send + 'static,
     S: tower::Service<HttpRequest<hyper::body::Incoming>, Response = hyper::Response<B>>
@@ -653,7 +710,7 @@ async fn serve_tls_connection<S, B, P>(
     let handshake = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(socket));
     match handshake.await {
         Ok(Ok(stream)) => {
-            let gated = WsFrameGateStream::new(stream);
+            let gated = WsFrameGateStream::new(stream, connection);
             let _ = jsonrpsee::server::serve_with_graceful_shutdown(gated, service, stopped).await;
         }
         Ok(Err(error)) => {
@@ -673,6 +730,7 @@ async fn serve_plain_connection<S, B, P>(
     service: S,
     stopped: impl std::future::Future<Output = ()>,
     _permit: P,
+    connection: Arc<HttpConnection>,
 ) where
     P: Send + 'static,
     S: tower::Service<HttpRequest<hyper::body::Incoming>, Response = hyper::Response<B>>
@@ -685,7 +743,7 @@ async fn serve_plain_connection<S, B, P>(
     B: hyper::body::Body<Data = hyper::body::Bytes> + Send + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    let gated = WsFrameGateStream::new(socket);
+    let gated = WsFrameGateStream::new(socket, connection);
     let _ = jsonrpsee::server::serve_with_graceful_shutdown(gated, service, stopped).await;
 }
 
@@ -831,20 +889,17 @@ impl AptosListener {
                     continue;
                 };
                 let gateway_for_service = gateway.clone();
-                let service =
-                    security
-                        .clone()
-                        .for_remote_addr(remote_addr)
-                        .layer(tower::service_fn(
-                            move |req: HttpRequest<hyper::body::Incoming>| {
-                                let gateway_for_request = gateway_for_service.clone();
-                                async move {
-                                    Ok::<_, std::convert::Infallible>(
-                                        gateway_for_request.handle_request(req, body_limit).await,
-                                    )
-                                }
-                            },
-                        ));
+                let (security, connection) = security.clone().for_remote_addr(remote_addr);
+                let service = security.layer(tower::service_fn(
+                    move |req: HttpRequest<hyper::body::Incoming>| {
+                        let gateway_for_request = gateway_for_service.clone();
+                        async move {
+                            Ok::<_, std::convert::Infallible>(
+                                gateway_for_request.handle_request(req, body_limit).await,
+                            )
+                        }
+                    },
+                ));
                 match tls.clone() {
                     Some(acceptor) => {
                         tokio::spawn(serve_tls_connection(
@@ -854,6 +909,7 @@ impl AptosListener {
                             service,
                             std::future::pending::<()>(),
                             permit,
+                            connection,
                         ));
                     }
                     None => {
@@ -862,6 +918,7 @@ impl AptosListener {
                             service,
                             std::future::pending::<()>(),
                             permit,
+                            connection,
                         ));
                     }
                 }
@@ -900,6 +957,7 @@ impl SolanaListener {
             .max_subscriptions_per_connection(MAX_SUBSCRIPTIONS_PER_CONNECTION)
             .set_message_buffer_capacity(64)
             .set_batch_request_config(BatchRequestConfig::Limit(100))
+            .enable_ws_ping(jsonrpsee::server::PingConfig::new())
             .build();
         let builder = ServerBuilder::default()
             .set_rpc_middleware(jsonrpsee::core::middleware::RpcServiceBuilder::new().layer(
@@ -944,18 +1002,15 @@ impl SolanaListener {
                 let builder_for_service = builder.clone();
                 let methods_for_service = methods.clone();
                 let stop_for_service = stop_handle.clone();
-                let service =
-                    security
-                        .clone()
-                        .for_remote_addr(remote_addr)
-                        .layer(tower::service_fn(
-                            move |req: HttpRequest<hyper::body::Incoming>| {
-                                let mut service = builder_for_service
-                                    .clone()
-                                    .build(methods_for_service.clone(), stop_for_service.clone());
-                                async move { service.call(req).await }
-                            },
-                        ));
+                let (security, connection) = security.clone().for_remote_addr(remote_addr);
+                let service = security.layer(tower::service_fn(
+                    move |req: HttpRequest<hyper::body::Incoming>| {
+                        let mut service = builder_for_service
+                            .clone()
+                            .build(methods_for_service.clone(), stop_for_service.clone());
+                        async move { service.call(req).await }
+                    },
+                ));
                 let stopped = stop_handle.clone().shutdown();
                 match tls.clone() {
                     Some(acceptor) => {
@@ -966,10 +1021,13 @@ impl SolanaListener {
                             service,
                             stopped,
                             permit,
+                            connection,
                         ));
                     }
                     None => {
-                        tokio::spawn(serve_plain_connection(socket, service, stopped, permit));
+                        tokio::spawn(serve_plain_connection(
+                            socket, service, stopped, permit, connection,
+                        ));
                     }
                 }
             }
@@ -1236,7 +1294,8 @@ impl RpcServer {
         config = config
             .max_subscriptions_per_connection(MAX_SUBSCRIPTIONS_PER_CONNECTION)
             .set_message_buffer_capacity(64)
-            .set_batch_request_config(BatchRequestConfig::Limit(100));
+            .set_batch_request_config(BatchRequestConfig::Limit(100))
+            .enable_ws_ping(jsonrpsee::server::PingConfig::new());
         let builder = ServerBuilder::default()
             .set_rpc_middleware(jsonrpsee::core::middleware::RpcServiceBuilder::new().layer(
                 RpcCallRateLimitLayer::new(self.security.clone(), self.metrics.clone()),
@@ -1361,29 +1420,25 @@ impl RpcServer {
                 let svc_builder_for_service = svc_builder.clone();
                 let methods_for_service = methods.clone();
                 let aptos_for_service = aptos_gateway.clone();
-                let svc = security
-                    .clone()
-                    .for_remote_addr(remote_addr)
-                    .layer(tower::service_fn(
-                        move |req: HttpRequest<hyper::body::Incoming>| {
-                            let is_aptos =
-                                serve_aptos_on_primary && aptos::owns_path(req.uri().path());
-                            let aptos_for_request = aptos_for_service.clone();
-                            let mut svc = svc_builder_for_service.clone().build(
-                                methods_for_service.clone(),
-                                stop_handle_for_service.clone(),
-                            );
-                            async move {
-                                if is_aptos {
-                                    Ok(aptos_for_request
-                                        .handle_request(req, aptos_body_limit)
-                                        .await)
-                                } else {
-                                    svc.call(req).await
-                                }
+                let (security, connection) = security.clone().for_remote_addr(remote_addr);
+                let svc = security.layer(tower::service_fn(
+                    move |req: HttpRequest<hyper::body::Incoming>| {
+                        let is_aptos = serve_aptos_on_primary && aptos::owns_path(req.uri().path());
+                        let aptos_for_request = aptos_for_service.clone();
+                        let mut svc = svc_builder_for_service
+                            .clone()
+                            .build(methods_for_service.clone(), stop_handle_for_service.clone());
+                        async move {
+                            if is_aptos {
+                                Ok(aptos_for_request
+                                    .handle_request(req, aptos_body_limit)
+                                    .await)
+                            } else {
+                                svc.call(req).await
                             }
-                        },
-                    ));
+                        }
+                    },
+                ));
 
                 let shutdown = stop_handle.clone().shutdown();
                 match tls.clone() {
@@ -1395,10 +1450,13 @@ impl RpcServer {
                             svc,
                             shutdown,
                             permit,
+                            connection,
                         ));
                     }
                     None => {
-                        tokio::spawn(serve_plain_connection(socket, svc, shutdown, permit));
+                        tokio::spawn(serve_plain_connection(
+                            socket, svc, shutdown, permit, connection,
+                        ));
                     }
                 }
             }
@@ -4386,7 +4444,6 @@ impl BudlumApiServer for RpcServer {
                                .to_string(),
                        },
                        "challenge": to_val("Challenge", serde_json::to_value(economics.challenge))?,
-                       "unbondingHeights": economics.unbonding_heights,
         // The registration-time inequality, re-evaluated live: lying must
         // cost more, net of the challenger's share, than honest fees earn, at
         // the ceiling and across the whole routed range.
@@ -11124,6 +11181,28 @@ mod tests {
         }
     }
 
+    /// A body whose last byte never comes keeps its call open: the call has an
+    /// end, and with it the connection.
+    #[tokio::test(start_paused = true)]
+    async fn a_public_call_that_does_not_end_is_ended() {
+        let layer = RpcSecurityLayer::new(
+            RpcSecurityConfig {
+                auth_required: false,
+                ..Default::default()
+            },
+            None,
+            RpcMode::Public,
+        );
+        let inner = tower::service_fn(|_req: HttpRequest<()>| {
+            std::future::pending::<Result<HttpResponse, std::convert::Infallible>>()
+        });
+        let mut req = HttpRequest::builder().uri("/").body(()).unwrap();
+        req.extensions_mut()
+            .insert(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40000));
+        let answer = layer.layer(inner).call(req).await.unwrap();
+        assert_eq!(answer.status(), StatusCode::REQUEST_TIMEOUT);
+    }
+
     #[tokio::test]
     async fn operator_rejects_foreign_host() {
         let op = RpcMode::Operator;
@@ -11780,6 +11859,10 @@ mod client_identity_tests {
 
         let mut header = [0u8; 2];
         stream.read_exact(&mut header).await.unwrap();
+        // The server's own pings are not answers.
+        while header == [0x89, 0] {
+            stream.read_exact(&mut header).await.unwrap();
+        }
         let len_code = header[1] & 0x7F;
         let len = match len_code {
             0..=125 => usize::from(len_code),
@@ -11832,6 +11915,7 @@ mod client_identity_tests {
             .max_request_body_size(1024 * 1024)
             .max_connections(16)
             .set_batch_request_config(BatchRequestConfig::Limit(100))
+            .enable_ws_ping(jsonrpsee::server::PingConfig::new())
             .build();
         let svc_builder = ServerBuilder::default()
             .set_rpc_middleware(
@@ -11858,19 +11942,19 @@ mod client_identity_tests {
                 let svc_builder = svc_builder.clone();
                 let methods = methods.clone();
                 let stop_for_svc = stop_handle.clone();
-                let svc = security
-                    .clone()
-                    .for_remote_addr(remote_addr)
-                    .layer(tower::service_fn(
-                        move |req: HttpRequest<hyper::body::Incoming>| {
-                            let mut inner = svc_builder
-                                .clone()
-                                .build(methods.clone(), stop_for_svc.clone());
-                            async move { inner.call(req).await }
-                        },
-                    ));
+                let (security, connection) = security.clone().for_remote_addr(remote_addr);
+                let svc = security.layer(tower::service_fn(
+                    move |req: HttpRequest<hyper::body::Incoming>| {
+                        let mut inner = svc_builder
+                            .clone()
+                            .build(methods.clone(), stop_for_svc.clone());
+                        async move { inner.call(req).await }
+                    },
+                ));
                 let shutdown = stop_handle.clone().shutdown();
-                tokio::spawn(serve_plain_connection(socket, svc, shutdown, permit));
+                tokio::spawn(serve_plain_connection(
+                    socket, svc, shutdown, permit, connection,
+                ));
             }
         });
 

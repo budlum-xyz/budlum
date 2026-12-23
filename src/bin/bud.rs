@@ -3734,9 +3734,11 @@ fn selftest_spec_report(
             .map_err(|e| format!("{} is not a verification policy: {e}", path.display()))?,
         None => VerificationPolicy::strict(now),
     };
-    Ok(budlum_core::cross_domain::external::intake::admit_spec(
-        &spec, golden, &policy,
-    ))
+    use budlum_core::cross_domain::external::intake::{admit_spec, golden_refusal};
+    if let Some(why) = golden_refusal(&spec, &golden, &policy) {
+        eprintln!("the golden sample is refused: {why}");
+    }
+    Ok(admit_spec(&spec, golden, &policy))
 }
 
 fn run_domain_selftest(args: DomainSelftestArgs<'_>) -> Result<(), String> {

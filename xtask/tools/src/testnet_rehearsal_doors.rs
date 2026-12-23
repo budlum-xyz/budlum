@@ -19,8 +19,8 @@ use std::time::Instant;
 
 use super::network::{self, field, local, tries, ECHO_DOMAINS};
 use super::{
-    balance, ballots, bank, identity, life, line_value, nonce, signed_tx_hash, wait_for, wallet,
-    zk, Backend, LocalStack, Verdict, Wallets, BANK_RECORD, PARTNER_RECORD, TREASURY,
+    balance, ballots, bank, external, identity, life, line_value, nonce, signed_tx_hash, wait_for,
+    wallet, zk, Backend, LocalStack, Verdict, Wallets, BANK_RECORD, PARTNER_RECORD, TREASURY,
 };
 use crate::json::{self, Value};
 
@@ -42,7 +42,7 @@ pub(super) struct DoorStep {
 const FIRST: usize = super::CHAIN_STEPS + 1;
 
 /// The door steps, in order.
-pub(super) const STEPS: [DoorStep; 19] = [
+pub(super) const STEPS: [DoorStep; 22] = [
     DoorStep {
         name: "6. the seats are funded, the echoes run",
         needs: &[],
@@ -138,6 +138,21 @@ pub(super) const STEPS: [DoorStep; 19] = [
         needs: &[6],
         run: zk::proves_its_rule,
     },
+    DoorStep {
+        name: "25. two outside networks are read by their own finality",
+        needs: &[11],
+        run: external::registered,
+    },
+    DoorStep {
+        name: "26. a false claim costs its prover's bond and stops the domain",
+        needs: &[25],
+        run: external::refuted,
+    },
+    DoorStep {
+        name: "27. the refuted domain comes back, and retires",
+        needs: &[26],
+        run: external::retired,
+    },
 ];
 
 /// What the steps hand to each other.
@@ -150,6 +165,10 @@ pub(super) struct World<'b, 'r> {
     pub(super) slashed: Option<usize>,
     /// The bridge id of the bank's asset.
     pub(super) asset: Option<String>,
+    /// The key of the outside chain a claim is refuted on.
+    pub(super) outside: Option<String>,
+    /// The block after which that domain stood refuted.
+    pub(super) refuted_at: Option<u64>,
 }
 
 /// Who signs a transaction.
@@ -379,6 +398,8 @@ pub(super) fn run(
         ballots: BTreeMap::new(),
         slashed: None,
         asset: None,
+        outside: None,
+        refuted_at: None,
     };
     let mut fallen: Vec<usize> = Vec::new();
     for (step, number) in STEPS.iter().zip(FIRST..) {

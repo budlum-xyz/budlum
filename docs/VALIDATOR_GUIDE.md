@@ -257,10 +257,11 @@ it one of the 16 changes its key can sign.
 
 ## 1. What a lane A validator does
 
-- Proposes blocks when its HCLE reveal wins the slot (leader rounds widen
-  when a slot stalls, so a missing leader does not stop the chain). The
-  reveal is the next link of a hash chain the validator registered; nobody
-  else knows it before the block.
+- Proposes blocks when its HCLE reveal wins the height. The chance is its
+  share of the stake, and a height that nobody wins, or whose winner is
+  missing, is drawn again every 3 s. The reveal is the next link of a hash
+  chain the validator registered; nobody else knows it before the block. A
+  block carries the time it was made at: keep the clock on NTP.
 - Signs finality votes (BLS and its BUDL-2 hash signature) at every finality
   checkpoint. A checkpoint is final only when two thirds of each lane have
   signed it: lane A by stake, lane B by committee seat.

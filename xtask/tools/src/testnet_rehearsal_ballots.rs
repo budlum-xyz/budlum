@@ -10,7 +10,7 @@ use std::fs;
 
 use super::doors::{Signer, World, BALLOT_EPOCHS};
 use super::network::{gauge, tries};
-use super::{call, quantity, wait_for, BANK_DOMAIN, PARTNER_DOMAIN, RPC_NODE};
+use super::{call, external, quantity, wait_for, BANK_DOMAIN, PARTNER_DOMAIN, RPC_NODE};
 use crate::json::Value;
 
 /// The seats, each with a validator and a member of the work lane.
@@ -31,7 +31,12 @@ const TOO_FEW: &str = "carried by five of eight in both lanes";
 pub(super) const ADMIN: &str = "an admin for the bank domain";
 pub(super) const BANK_CEILING: &str = "a bridge ceiling for the bank domain";
 pub(super) const PARTNER_CEILING: &str = "a bridge ceiling for its partner";
+pub(super) const BITCOIN_ANCHOR: &str = "a trust anchor for Bitcoin";
+pub(super) const TENDERMINT_ANCHOR: &str = "a trust anchor for a Tendermint chain";
 pub(super) const UNFREEZE: &str = "the bank domain goes on";
+
+/// What a proposal asks, its paper, and who votes for it.
+type Ask = (&'static str, String, Vec<Signer>);
 
 /// A proposal as the chain holds it.
 pub(super) struct Standing {
@@ -164,12 +169,8 @@ pub(super) fn reasons(world: &mut World<'_, '_>) -> Result<String, String> {
     )
 }
 
-/// Everything the first ballot asks, and who votes for it.
-pub(super) fn open(world: &mut World<'_, '_>) -> Result<String, String> {
-    let share = gauge(RPC_NODE.metrics, SHARE_GAUGE);
-    if share != Some(SHARE_BEFORE) {
-        return Err(format!("{SHARE_GAUGE} starts at {share:?}"));
-    }
+/// Each proposal of the first ballot with its paper and its voters.
+fn first_asks(world: &mut World<'_, '_>) -> Result<Vec<Ask>, String> {
     let everyone = electorate(world);
     let lane = |stake: bool, many: usize| -> Vec<Signer> {
         everyone
@@ -197,7 +198,7 @@ pub(super) fn open(world: &mut World<'_, '_>) -> Result<String, String> {
             &reasons,
         ]
     };
-    let asks: Vec<(&'static str, String, Vec<Signer>)> = vec![
+    let mut asks: Vec<Ask> = vec![
         (
             SHARE,
             plain(world, "share.json", &parameter(SHARE_AFTER))?,
@@ -238,6 +239,31 @@ pub(super) fn open(world: &mut World<'_, '_>) -> Result<String, String> {
             everyone.clone(),
         ),
     ];
+    for (asked, name) in [
+        (BITCOIN_ANCHOR, "bitcoin"),
+        (TENDERMINT_ANCHOR, "tendermint"),
+    ] {
+        let spec = external::vector(world.stack()?.0, &format!("{name}-spec.json"));
+        let pin = [
+            "pin-anchor",
+            "--spec-file",
+            &spec,
+            "--reasons-file",
+            &reasons,
+        ];
+        let paper = draft(world, &format!("anchor-{name}.json"), &pin)?;
+        asks.push((asked, paper, everyone.clone()));
+    }
+    Ok(asks)
+}
+
+/// Everything the first ballot asks, and who votes for it.
+pub(super) fn open(world: &mut World<'_, '_>) -> Result<String, String> {
+    let share = gauge(RPC_NODE.metrics, SHARE_GAUGE);
+    if share != Some(SHARE_BEFORE) {
+        return Err(format!("{SHARE_GAUGE} starts at {share:?}"));
+    }
+    let asks = first_asks(world)?;
     // The work lane votes and does not propose. One proposer keeps at most
     // eight proposals open, and each more of one epoch costs twice the one
     // before: they come from several seats.
@@ -262,10 +288,7 @@ pub(super) fn open(world: &mut World<'_, '_>) -> Result<String, String> {
 
 /// Put `asks` on the ballot, each with its paper and the votes of its voters,
 /// and return how many votes that took.
-fn put(
-    world: &mut World<'_, '_>,
-    asks: Vec<(&'static str, String, Vec<Signer>)>,
-) -> Result<usize, String> {
+fn put(world: &mut World<'_, '_>, asks: Vec<Ask>) -> Result<usize, String> {
     let mut votes = 0;
     let proposers: Vec<Signer> = electorate(world)
         .into_iter()
