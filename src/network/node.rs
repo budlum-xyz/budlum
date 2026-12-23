@@ -647,31 +647,42 @@ pub(crate) fn subnet_bucket(addr: &Multiaddr) -> Option<crate::network::peer_man
     None
 }
 
-/// Whether a `Blockchain::add_transaction` refusal reflects benign mempool or
-/// block-inclusion ordering rather than a malformed or forged gossip payload.
-fn tx_refusal_is_pool_race(
+/// Whether the transaction `err` refused is one no node could have taken, so
+/// that the peer which passed it on is to blame.
+///
+/// Everything else is a matter of this node's own state: a block it has and
+/// the peer does not, or a rival transaction of the same account in its pool.
+/// Such a refusal says nothing about the peer. An account that puts one
+/// transaction into the peer's pool and its rival into everyone else's could
+/// make every further one of its transactions look unaffordable, and have the
+/// peer banned for passing them on.
+fn tx_refusal_blames_the_peer(
     tx: &crate::core::transaction::Transaction,
     err: &str,
-    expected_chain_id: u64,
+    chain_id: u64,
     registry: &crate::crypto::scheme::SchemeStatusRegistry,
 ) -> bool {
-    if tx.from == crate::core::address::Address::zero()
-        || tx.chain_id != expected_chain_id
-        || !tx.verify_in(registry)
-    {
-        return false;
-    }
-    matches!(
-        err,
-        "Mempool error: DuplicateTransaction"
-            | "Mempool error: PoolFull"
-            | "Mempool error: PoolBytesFull"
-            | "Mempool error: FeeTooLow"
-            | "Mempool error: RbfFeeTooLow"
-            | "Mempool error: SenderLimitReached"
-            | "Mempool error: TransactionExpired"
-            | "Mempool error: InvalidNonce"
-    ) || err.starts_with("Invalid transaction: Invalid nonce:")
+    let misshapen = tx.from == crate::core::address::Address::zero()
+        || tx.chain_id != chain_id
+        || tx.auth_claim.is_some()
+        || (tx.signature.is_none() && tx.authorization.is_none())
+        || tx.hash != tx.calculate_hash()
+        || (tx.max_fee != 0 && tx.max_fee != tx.fee)
+        || tx.priority_fee != 0
+        || crate::execution::executor::check_transaction_features(chain_id, &tx.tx_type).is_err()
+        || crate::network::proto_conversions::check_wire_form(tx).is_err();
+    // The admission compares nonce, fee and balance before it looks at the
+    // signature, and a refusal for one of them needs no signature check here
+    // either: it would make a transaction nobody can pay for the dearest one.
+    let by_state = [
+        "Mempool error: ",
+        "Invalid transaction: Invalid nonce",
+        "Invalid transaction: Fee too low",
+        "Invalid transaction: Insufficient balance",
+    ]
+    .iter()
+    .any(|reason| err.starts_with(reason));
+    misshapen || (!by_state && !tx.verify_in(registry))
 }
 
 /// Whether an address a peer advertised may enter the routing table.
@@ -909,7 +920,7 @@ impl NodeClient {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .note(tx, std::time::Instant::now());
-        // A full queue loses only the haste: the reconcile beat offers it.
+        // A full queue loses only the haste: the next beat offers it.
         let _ = self.sender.try_send(NodeCommand::OfferLocalTxs);
     }
     pub async fn list_peers(&self) {
@@ -2086,7 +2097,6 @@ impl Node {
 
     async fn handle_sync_reconcile_tick(&mut self) {
         self.reconnect_peers_without_topics();
-        self.offer_local_txs().await;
         self.expire_stuck_sync_round();
         let tip = self.chain.get_height().await;
         let finalized = self.chain.get_finalized_height().await;
@@ -2174,14 +2184,11 @@ impl Node {
     }
 
     /// Publish the transactions this node took itself that are due and still
-    /// in its pool. One no peer took stays due for the next beat.
+    /// in its pool, no faster than its peers take them. One no peer took stays
+    /// due for the next beat.
     async fn offer_local_txs(&mut self) {
-        /// The most transactions one beat offers.
-        const PER_BEAT: usize = 256;
         let topic = gossipsub::IdentTopic::new("transactions");
-        let due = self
-            .local_txs_lock()
-            .due(std::time::Instant::now(), PER_BEAT);
+        let due = self.local_txs_lock().due(std::time::Instant::now());
         for offer in due {
             if !self.chain.mempool_contains(offer.hash.clone()).await {
                 self.local_txs_lock().forget(&offer.hash);
@@ -4642,6 +4649,7 @@ impl Node {
         let mut finality_health_interval = tokio::time::interval(Duration::from_secs(30));
         let mut ldf_retry_interval = tokio::time::interval(LDF_RETRY_DELAY);
         let mut sync_reconcile_interval = tokio::time::interval(Duration::from_secs(4));
+        let mut local_txs_interval = tokio::time::interval(Duration::from_secs(1));
         let mut slashing_gossip_interval = tokio::time::interval(Duration::from_secs(5));
         let mut dht_interval = tokio::time::interval(DHT_BOOTSTRAP_INTERVAL);
         let mut banning_interval = tokio::time::interval(Duration::from_mins(1));
@@ -4738,6 +4746,9 @@ impl Node {
                     let finalized = self.chain.get_finalized_height().await;
                     self.pending_ldf_fetches.retain(|pending| pending.height > finalized);
                     self.drain_ldf_fetches();
+                }
+                _ = local_txs_interval.tick() => {
+                    self.offer_local_txs().await;
                 }
                 _ = sync_reconcile_interval.tick() => {
                     self.handle_sync_reconcile_tick().await;
@@ -5862,10 +5873,19 @@ impl Node {
 
                             let gossip_authored =
                                 handshake_origin_matches_peer(peer_id, message.source);
-                            if !self
-                                .peer_manager_lock()
-                                .check_rate_limit_from(&peer_id, gossip_authored)
-                            {
+                            let within_budget = {
+                                let mut pm = self.peer_manager_lock();
+                                if NetworkMessage::wire_is_transaction(&message.data) {
+                                    pm.check_transaction_rate_from(
+                                        &peer_id,
+                                        gossip_authored,
+                                        message.data.len(),
+                                    )
+                                } else {
+                                    pm.check_rate_limit_from(&peer_id, gossip_authored)
+                                }
+                            };
+                            if !within_budget {
                                 warn!("Rate limit exceeded or lock error for peer {peer_id}");
                                 self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
                                 continue;
@@ -6145,10 +6165,9 @@ impl Node {
                                                 let expected_chain_id =
                                                     self.chain.get_chain_id().await;
                                                 // A chain that does not answer
-                                                // leaves the refusal unexplained,
-                                                // so it is not excused.
-                                                let pool_race = match self.chain.scheme_registry().await {
-                                                    Some(registry) => tx_refusal_is_pool_race(
+                                                // blames nobody.
+                                                let blame = match self.chain.scheme_registry().await {
+                                                    Some(registry) => tx_refusal_blames_the_peer(
                                                         &tx,
                                                         &e,
                                                         expected_chain_id,
@@ -6158,20 +6177,20 @@ impl Node {
                                                 };
                                                 warn!(
                                                     peer = %peer_id,
-                                                    pool_race,
+                                                    blame,
                                                     "Failed to add transaction: {e}"
                                                 );
-                                                if !pool_race {
+                                                if blame {
                                                     let mut pm = self.peer_manager_lock();
                                                     pm.report_invalid_tx(&peer_id);
                                                 }
                                                 self.report_gossip(
                                                     &id,
                                                     &peer_id,
-                                                    if pool_race {
-                                                        gossipsub::MessageAcceptance::Ignore
-                                                    } else {
+                                                    if blame {
                                                         gossipsub::MessageAcceptance::Reject
+                                                    } else {
+                                                        gossipsub::MessageAcceptance::Ignore
                                                     },
                                                 );
                                                 continue;
@@ -9954,7 +9973,7 @@ mod subnet_policy_tests {
 
 #[cfg(test)]
 mod finality_publish_tests {
-    use super::{publish_reached_the_mesh, subnet_bucket, tx_refusal_is_pool_race};
+    use super::{publish_reached_the_mesh, subnet_bucket, tx_refusal_blames_the_peer};
     use libp2p::gossipsub::PublishError;
     use libp2p::Multiaddr;
 
@@ -10495,7 +10514,7 @@ mod finality_publish_tests {
     }
 
     #[test]
-    fn loopback_subnet_exemption_and_signed_tx_pool_race_classification() {
+    fn loopback_is_no_subnet_and_a_refusal_by_state_blames_nobody() {
         let lo: Multiaddr = "/ip4/127.0.0.1/tcp/25001".parse().unwrap();
         let lo6: Multiaddr = "/ip6/::1/tcp/25001".parse().unwrap();
         let pub_addr: Multiaddr = "/ip4/203.0.113.7/tcp/5001".parse().unwrap();
@@ -10512,50 +10531,41 @@ mod finality_publish_tests {
         signed.chain_id = 45261;
         signed.nonce = 7;
         signed.sign(&signer);
-        assert!(tx_refusal_is_pool_race(
-            &signed,
+        for by_state in [
             "Invalid transaction: Invalid nonce: expected 8, got 7",
-            45261,
-            &registry,
-        ));
-        assert!(tx_refusal_is_pool_race(
-            &signed,
+            "Invalid transaction: Fee too low: fee 1 < required 2 (base_fee 2, amount 1)",
+            "Invalid transaction: Insufficient balance: 0 < 1001 (amount: 1000, fee: 1)",
+            "Invalid transaction: account policy: the leaf is spent",
             "Mempool error: DuplicateTransaction",
-            45261,
-            &registry,
+            "Mempool error: PoolFull",
+        ] {
+            assert!(
+                !tx_refusal_blames_the_peer(&signed, by_state, 45261, &registry),
+                "{by_state}"
+            );
+        }
+        // Another chain's transaction, one that names a wrong hash, one with
+        // no witness and one with a bad signature are wrong in every state.
+        let nonce = "Invalid transaction: Invalid nonce: expected 1, got 0";
+        assert!(tx_refusal_blames_the_peer(&signed, nonce, 45262, &registry));
+        let mut renamed = signed.clone();
+        renamed.hash = "00".repeat(32);
+        assert!(tx_refusal_blames_the_peer(
+            &renamed, nonce, 45261, &registry
         ));
-        assert!(!tx_refusal_is_pool_race(
-            &signed,
-            "Invalid transaction: Invalid Chain ID: expected 45261, got 1",
-            45261,
-            &registry,
+        let mut unsigned = signed.clone();
+        unsigned.signature = None;
+        assert!(tx_refusal_blames_the_peer(
+            &unsigned, nonce, 45261, &registry
         ));
-        assert!(!tx_refusal_is_pool_race(
-            &signed,
-            "Mempool error: DuplicateTransaction",
-            45262,
-            &registry,
-        ));
-        assert!(!tx_refusal_is_pool_race(
-            &signed,
-            "custom wrapper mentioning DuplicateTransaction",
+        let mut forged = signed;
+        forged.amount = 2_000;
+        forged.hash = forged.calculate_hash();
+        assert!(tx_refusal_blames_the_peer(
+            &forged,
+            "Invalid transaction: Invalid signature",
             45261,
-            &registry,
-        ));
-
-        let unsigned =
-            crate::core::transaction::Transaction::new(sender, recipient, 1_000, Vec::new());
-        assert!(!tx_refusal_is_pool_race(
-            &unsigned,
-            "Invalid transaction: Invalid nonce: expected 1, got 0",
-            45261,
-            &registry,
-        ));
-        assert!(!tx_refusal_is_pool_race(
-            &unsigned,
-            "Mempool error: DuplicateTransaction",
-            45261,
-            &registry,
+            &registry
         ));
     }
 
@@ -11043,6 +11053,115 @@ mod identity_file_tests {
         );
     }
 
+    /// Run `node` and join the two topics every node joins.
+    async fn start(node: Node) -> (NodeClient, Arc<Mutex<PeerManager>>, PeerId) {
+        let (client, peers, id) = (node.get_client(), node.peer_manager.clone(), node.peer_id);
+        let mut node = node;
+        tokio::spawn(async move { node.run().await });
+        for topic in ["blocks", "transactions"] {
+            client.subscribe(topic.to_string()).await;
+        }
+        (client, peers, id)
+    }
+    async fn until(what: &str, secs: u64, mut done: impl AsyncFnMut() -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+        while !done().await {
+            assert!(tokio::time::Instant::now() < deadline, "timed out: {what}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// Whether the node behind `peers` finished its handshake with `id`.
+    fn knows(peers: &Arc<Mutex<PeerManager>>, id: &PeerId) -> bool {
+        peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_handshaked(id)
+    }
+
+    /// The payments of many users reach one node at once. Its peer takes all
+    /// of them and does not ban the node for the burst.
+    #[tokio::test]
+    async fn a_burst_of_payments_reaches_the_peer_and_bans_nobody() {
+        use crate::chain::blockchain::Blockchain;
+        use crate::chain::chain_actor::ChainActor;
+        use crate::consensus::pow::PoWEngine;
+
+        const EACH: u64 = 60;
+        let senders: Vec<_> = (0..3)
+            .map(|_| crate::crypto::primitives::KeyPair::generate().expect("ed25519 key"))
+            .collect();
+        let make_node = || {
+            let consensus = std::sync::Arc::new(PoWEngine::new(1));
+            let mut blockchain = Blockchain::new(consensus, None, 45262, None);
+            for sender in &senders {
+                let from = crate::core::address::Address::from(sender.public_key_bytes());
+                blockchain.state.add_balance(&from, 1_000);
+            }
+            let (actor, chain) = ChainActor::new(blockchain);
+            tokio::spawn(async move {
+                actor.run().await;
+            });
+            let mut node = Node::with_key(
+                chain.clone(),
+                identity::Keypair::generate_ed25519(),
+                false,
+                false,
+            )
+            .expect("build node");
+            node.swarm
+                .listen_on("/ip4/127.0.0.1/tcp/0".parse().expect("loopback tcp 0"))
+                .expect("listen");
+            (node, chain)
+        };
+        let (mut peer, peer_chain) = make_node();
+        let peer_addr = loop {
+            if let SwarmEvent::NewListenAddr { address, .. } = peer.swarm.select_next_some().await {
+                break format!("{address}/p2p/{}", peer.peer_id);
+            }
+        };
+        let (_, peer_sees, _) = start(peer).await;
+        let (mut node, chain) = make_node();
+        node.bootstrap(&peer_addr).expect("dial the peer");
+        let (node, _, node_id) = start(node).await;
+        until("the two connect", 10, async || knows(&peer_sees, &node_id)).await;
+
+        let mut hashes = Vec::new();
+        for nonce in 0..EACH {
+            for sender in &senders {
+                let mut tx = crate::core::transaction::Transaction::new_with_chain_id(
+                    crate::core::address::Address::from(sender.public_key_bytes()),
+                    crate::core::address::Address::from([9; 32]),
+                    1,
+                    1,
+                    nonce,
+                    vec![],
+                    45262,
+                    crate::core::transaction::TransactionType::Transfer,
+                );
+                tx.sign(sender);
+                hashes.push(tx.hash.clone());
+                chain
+                    .add_transaction(tx.clone())
+                    .await
+                    .expect("the node takes the payment");
+                node.broadcast_tx_sync(tx);
+            }
+        }
+        until("the peer hears of every payment", 60, async || {
+            let mut heard = 0;
+            for hash in &hashes {
+                heard += usize::from(peer_chain.mempool_contains(hash.clone()).await);
+            }
+            heard == hashes.len()
+        })
+        .await;
+        let peers = peer_sees
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(!peers.is_banned(&node_id) && peers.get_score(&node_id) >= 0);
+    }
+
     /// A node that restarts while a peer still holds its old connection gets
     /// no gossip topics from that peer. It has to notice: until it does, the
     /// peer's blocks arrive and its own go nowhere.
@@ -11068,28 +11187,6 @@ mod identity_file_tests {
                 .expect("listen");
             node.bootstrap_peers = bootstrap;
             (node, chain)
-        };
-        async fn start(node: Node) -> (NodeClient, Arc<Mutex<PeerManager>>, PeerId) {
-            let (client, peers, id) = (node.get_client(), node.peer_manager.clone(), node.peer_id);
-            let mut node = node;
-            tokio::spawn(async move { node.run().await });
-            for topic in ["blocks", "transactions"] {
-                client.subscribe(topic.to_string()).await;
-            }
-            (client, peers, id)
-        }
-        async fn until(what: &str, secs: u64, mut done: impl AsyncFnMut() -> bool) {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
-            while !done().await {
-                assert!(tokio::time::Instant::now() < deadline, "timed out: {what}");
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-        }
-        let knows = |peers: &Arc<Mutex<PeerManager>>, id: &PeerId| {
-            peers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_handshaked(id)
         };
 
         let (mut peer, peer_chain) = make_node(identity::Keypair::generate_ed25519(), Vec::new());
