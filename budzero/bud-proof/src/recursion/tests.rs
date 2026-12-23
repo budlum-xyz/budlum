@@ -13,7 +13,7 @@ use super::*;
 type Digest4 = [super::builder::Wire; DIGEST];
 use crate::adapter::ExecutionPublicInputs;
 
-fn execution(a: i32, b: i32) -> (Vec<u64>, Vm, ExecutionPublicInputs) {
+pub(crate) fn execution(a: i32, b: i32) -> (Vec<u64>, Vm, ExecutionPublicInputs) {
     let enc = |opcode, rd, rs1, rs2, imm| {
         Instruction {
             opcode,

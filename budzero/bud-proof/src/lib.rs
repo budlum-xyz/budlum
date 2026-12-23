@@ -11,6 +11,7 @@ pub mod chips;
 pub mod hiding;
 pub mod plonky3_air;
 pub mod plonky3_prover;
+pub mod pq;
 pub mod predicates;
 pub mod quarantine;
 pub mod recursion;

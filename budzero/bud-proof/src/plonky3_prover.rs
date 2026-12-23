@@ -14,7 +14,7 @@ use p3_challenger::{HashChallenger, SerializingChallenger64};
 use p3_commit::ExtensionMmcs;
 use p3_dft::Radix2DitParallel;
 use p3_field::extension::CubicTrinomialExtensionField;
-use p3_field::{Field, PrimeCharacteristicRing, PrimeField64};
+use p3_field::{ExtensionField, PrimeCharacteristicRing, PrimeField64};
 use p3_fri::TwoAdicFriPcs;
 use p3_goldilocks::Goldilocks;
 use p3_keccak::Keccak256Hash;
@@ -81,14 +81,15 @@ pub const PROOF_CLASS_TAG_HIDING: u64 = 1;
 pub const PROOF_CLASS_TAG_RECURSION_OPEN: u64 = 2;
 /// See [`PROOF_CLASS_TAG_RECURSION_OPEN`].
 pub const PROOF_CLASS_TAG_RECURSION_HIDING: u64 = 3;
+/// A proof under the post-quantum profile ([`crate::pq`]).
+pub const PROOF_CLASS_TAG_PQ: u64 = 4;
 
 /// The post-quantum proof profile. `stark-soundness` reads these constants and
 /// requires its quantum reading (Grover halves every search term, the Merkle
-/// collision term counts a third of the hash output) to reach 128 bits. The
-/// profile is a specification: no prover in this crate builds proofs with it yet,
-/// because it needs a degree 5 challenge field and a 512 bit Merkle hash. A
-/// 256 bit hash caps the quantum collision term at 85 bits, below the target, so
-/// the profile cannot be met by the current Keccak-256 commitments.
+/// collision term counts a third of the hash output) to reach 128 bits.
+/// [`crate::pq`] builds proofs with it: they need a degree 5 challenge field and
+/// a 512 bit Merkle hash. A 256 bit hash caps the quantum collision term at 85 bits, below the target, so
+/// the Keccak-256 commitments of the other classes cannot meet the profile.
 pub const PQ_PROFILE_EXT_DEGREE: u32 = 5;
 /// `log2(1 / rho)` of the profile.
 pub const PQ_PROFILE_LOG_BLOWUP: u32 = 4;
@@ -2312,36 +2313,36 @@ pub fn trace_matrix_class(
     Ok((RowMajorMatrix::new(values, TRACE_WIDTH), n_cpu))
 }
 
-fn register_term(
-    alpha: MyExtensionField,
-    beta: MyExtensionField,
+fn register_term<EF: ExtensionField<Goldilocks>>(
+    alpha: EF,
+    beta: EF,
     table_id: Goldilocks,
     clk: Goldilocks,
     idx: Goldilocks,
     val: Goldilocks,
     is_write: Goldilocks,
-) -> MyExtensionField {
+) -> EF {
     let b2 = beta * beta;
     let b3 = b2 * beta;
     let b4 = b3 * beta;
     let b5 = b4 * beta;
     alpha
-        + beta * MyExtensionField::from(table_id)
-        + b2 * MyExtensionField::from(clk)
-        + b3 * MyExtensionField::from(idx)
-        + b4 * MyExtensionField::from(val)
-        + b5 * MyExtensionField::from(is_write)
+        + beta * EF::from(table_id)
+        + b2 * EF::from(clk)
+        + b3 * EF::from(idx)
+        + b4 * EF::from(val)
+        + b5 * EF::from(is_write)
 }
 
 #[allow(clippy::type_complexity)]
-pub(crate) fn aux_trace_generator(
+pub(crate) fn aux_trace_generator<EF: ExtensionField<Goldilocks>>(
     main_trace: RowMajorMatrix<Goldilocks>,
     trace_len: usize,
     program: Vec<u64>,
-) -> Box<dyn FnOnce(&[MyExtensionField]) -> RowMajorMatrix<Goldilocks>> {
+) -> Box<dyn FnOnce(&[EF]) -> RowMajorMatrix<Goldilocks>> {
     Box::new(move |random_challenges| {
         let num_rows = main_trace.height();
-        let mut aux_values = vec![MyExtensionField::ZERO; num_rows * AUX_WIDTH]; // Reg, Mem, Prog, Image
+        let mut aux_values = vec![EF::ZERO; num_rows * AUX_WIDTH]; // Reg, Mem, Prog, Image
         let alpha = random_challenges[0];
         let beta = random_challenges[1];
         let gamma = random_challenges[2];
@@ -2354,10 +2355,10 @@ pub(crate) fn aux_trace_generator(
         let b7 = b6 * beta;
         let b8 = b7 * beta;
 
-        let mut s_reg = MyExtensionField::ZERO;
-        let mut s_mem = MyExtensionField::ZERO;
-        let mut s_prog = MyExtensionField::ZERO;
-        let mut s_img = MyExtensionField::ZERO;
+        let mut s_reg = EF::ZERO;
+        let mut s_mem = EF::ZERO;
+        let mut s_prog = EF::ZERO;
+        let mut s_img = EF::ZERO;
 
         aux_values[0] = s_reg;
         aux_values[1] = s_mem;
@@ -2629,14 +2630,14 @@ pub(crate) fn aux_trace_generator(
             let rs2_col = row[COL_RS2_IDX];
             let imm_col = row[COL_IMM];
             let term_cpu_prog = alpha
-                + beta * MyExtensionField::from(pc)
-                + b2 * MyExtensionField::from(raw_inst)
-                + b3 * MyExtensionField::from(opcode_col)
-                + b4 * MyExtensionField::from(rd_col)
-                + b5 * MyExtensionField::from(rs1_col)
-                + b6 * MyExtensionField::from(rs2_col)
-                + b7 * MyExtensionField::from(imm_col)
-                + b8 * MyExtensionField::from(row[COL_INST_COST]);
+                + beta * EF::from(pc)
+                + b2 * EF::from(raw_inst)
+                + b3 * EF::from(opcode_col)
+                + b4 * EF::from(rd_col)
+                + b5 * EF::from(rs1_col)
+                + b6 * EF::from(rs2_col)
+                + b7 * EF::from(imm_col)
+                + b8 * EF::from(row[COL_INST_COST]);
 
             let pre_pc = Goldilocks::from_u64(i as u64);
             let pre_inst_word = program.get(i).copied().unwrap_or(0);
@@ -2662,14 +2663,14 @@ pub(crate) fn aux_trace_generator(
                 Goldilocks::from_u64(pre_imm_signed as u64)
             };
             let term_pre_prog = alpha
-                + beta * MyExtensionField::from(pre_pc)
-                + b2 * MyExtensionField::from(pre_inst)
-                + b3 * MyExtensionField::from(pre_opcode)
-                + b4 * MyExtensionField::from(pre_rd)
-                + b5 * MyExtensionField::from(pre_rs1)
-                + b6 * MyExtensionField::from(pre_rs2)
-                + b7 * MyExtensionField::from(pre_imm)
-                + b8 * MyExtensionField::from(pre_cost);
+                + beta * EF::from(pre_pc)
+                + b2 * EF::from(pre_inst)
+                + b3 * EF::from(pre_opcode)
+                + b4 * EF::from(pre_rd)
+                + b5 * EF::from(pre_rs1)
+                + b6 * EF::from(pre_rs2)
+                + b7 * EF::from(pre_imm)
+                + b8 * EF::from(pre_cost);
 
             let diff_cpu_prog = gamma - term_cpu_prog;
             let diff_pre_prog = gamma - term_pre_prog;
@@ -2693,7 +2694,7 @@ pub(crate) fn aux_trace_generator(
             if i < program.len() {
                 let mult = row[COL_PROG_MULT];
                 if mult != Goldilocks::ZERO {
-                    s_prog -= diff_pre_prog.inverse() * MyExtensionField::from(mult);
+                    s_prog -= diff_pre_prog.inverse() * EF::from(mult);
                 }
             }
 
@@ -3394,6 +3395,7 @@ mod tests {
     use super::*;
     use bud_isa::{Instruction, Opcode};
     use bud_vm::Vm;
+    use p3_field::Field;
     use p3_field::PrimeField64;
 
     #[test]
