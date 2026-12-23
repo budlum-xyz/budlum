@@ -22,6 +22,7 @@ use crate::adapter::{ExecutionPublicInputs, ProverError, VerifyError};
 /// Proofs under one proof.
 const FAN_IN: usize = 2;
 /// Most executions of one height in a batch.
+/// exposed for: a caller that splits its executions into batches.
 pub const MAX_BATCH: usize = 1 << MAX_LEVELS;
 
 /// One execution to prove.

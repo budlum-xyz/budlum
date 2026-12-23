@@ -13,7 +13,7 @@
 //! such a call is refused by position instead of being half proven. Validators
 //! re-execute every block; this proof is evidence for a reader that does not.
 //!
-//! WIRING: library. No consensus rule reads it.
+//! WIRING: library - a reader that does not re-execute blocks calls it. No consensus rule reads it.
 
 use bud_proof::adapter::ExecutionPublicInputs;
 use bud_proof::recursion::{

@@ -20,6 +20,7 @@ use bud_proof::plonky3_prover::MAX_PROVER_WITNESS_ROWS;
 use bud_vm::Vm;
 use budlum_core::aggregation::programs::asm::Program;
 use budlum_core::aggregation::programs::chain_rules;
+use budlum_core::aggregation::programs::object::ObjectRules;
 use budlum_core::aggregation::programs::verify_sig::verify_sig;
 use budlum_core::aggregation::stamp::leg_statement;
 use budlum_core::crypto::ctx;
@@ -127,14 +128,19 @@ fn main() {
             encoded.len()
         ));
     }
-    let rules = chain_rules();
-    let Ok(program) = verify_sig(&rules.object) else {
+    // The chain's program rules name the context of the claim layer; a leg is
+    // signed under the policy context.
+    let rules = ObjectRules {
+        context: ctx::TX_V10,
+        ..chain_rules().object
+    };
+    let Ok(program) = verify_sig(&rules) else {
         fail("verify_sig does not assemble");
     };
     let signer = {
         use sha3::{Digest, Sha3_256};
         let mut hasher = Sha3_256::new();
-        hasher.update(rules.object.address_tag);
+        hasher.update(rules.address_tag);
         hasher.update(&public_key);
         let digest: [u8; 32] = hasher.finalize().into();
         digest

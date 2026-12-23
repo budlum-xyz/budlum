@@ -218,7 +218,6 @@ impl<Fd: Field> BaseAir<Fd> for RecursionAir {
 }
 
 impl<AB: PermutationAirBuilder> Air<AB> for RecursionAir {
-    #[allow(clippy::too_many_lines)]
     fn eval(&self, builder: &mut AB) {
         let main = builder.main();
         let local: Vec<AB::Expr> = main.current_slice().iter().map(|v| (*v).into()).collect();

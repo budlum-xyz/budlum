@@ -145,7 +145,7 @@ fn upper_half(asm: &mut Asm, out: Reg, value: Reg, low: Reg) {
 }
 
 /// `out` is the xor of the rotations of `x` by the three factors.
-fn three_rotations(asm: &mut Asm, out: Reg, x: Reg, factors: [Reg; 3]) {
+fn rotations(asm: &mut Asm, out: Reg, x: Reg, factors: [Reg; 3]) {
     let [f0, f1, f2] = factors;
     let [t0, t1, t2, t3] = [T[0], T[1], T[2], T[3]];
     asm.mul(t0, x, f0);
@@ -159,7 +159,7 @@ fn three_rotations(asm: &mut Asm, out: Reg, x: Reg, factors: [Reg; 3]) {
 }
 
 /// `out` is the xor of two rotations of `x` and one shift.
-fn two_rotations_and_a_shift(asm: &mut Asm, out: Reg, x: Reg, factors: [Reg; 3]) {
+fn rotations_and_shift(asm: &mut Asm, out: Reg, x: Reg, factors: [Reg; 3]) {
     let [rotate0, rotate1, shift] = factors;
     let [t0, t1, t2, t3] = [T[0], T[1], T[2], T[3]];
     asm.mul(t0, x, rotate0);
@@ -255,9 +255,9 @@ impl Sha256 {
         );
         let next = asm.here();
         asm.load(x, POINTER, self.schedule + 1);
-        two_rotations_and_a_shift(asm, s0, x, [ROT[0], ROT[1], ROT[2]]);
+        rotations_and_shift(asm, s0, x, [ROT[0], ROT[1], ROT[2]]);
         asm.load(x, POINTER, self.schedule + 14);
-        two_rotations_and_a_shift(asm, s1, x, [ROT[3], ROT[4], ROT[5]]);
+        rotations_and_shift(asm, s1, x, [ROT[3], ROT[4], ROT[5]]);
         asm.add(s0, s0, s1);
         asm.load(older, POINTER, self.schedule);
         asm.add(s0, s0, older);
@@ -286,7 +286,7 @@ impl Sha256 {
         for round in 0..UNROLLED {
             let [a, b, c, d, e, f, g, h] = words;
             // t = h + Sigma1(e) + ch(e, f, g) + k + w
-            three_rotations(asm, t, e, [ROT[0], ROT[1], ROT[2]]);
+            rotations(asm, t, e, [ROT[0], ROT[1], ROT[2]]);
             asm.add(t, t, h);
             asm.and(u, e, f);
             asm.add(t, t, u);
@@ -298,7 +298,7 @@ impl Sha256 {
             asm.load(u, POINTER, self.schedule + round);
             asm.add(t, t, u);
             // d becomes e and h becomes a.
-            three_rotations(asm, sum, a, [ROT[3], ROT[4], ROT[5]]);
+            rotations(asm, sum, a, [ROT[3], ROT[4], ROT[5]]);
             asm.add(d, d, t);
             asm.and(d, d, MASK);
             asm.and(majority, a, b);

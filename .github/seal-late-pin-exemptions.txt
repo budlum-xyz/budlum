@@ -21,3 +21,4 @@ e0f622ba0899c4f0afe577feba86c8f35c5a8cc4aa74fba2213b141bedd3519e xtask/gates/pin
 621ec12a84ac9ab5f28812c216bff9849e28444dceb6b013f62a708c388ad64c xtask/gates/pins/budzero-tree.pins budzero/ budzero pins regenerated one commit after the verifier-registry hardening moved those sources
 4518fb3f6db15d98c9f3059adcbc5e4ba65299c812d3a05c65fc6c6b63837197 .github/gate-source-provenance-baseline.txt xtask/gates/ provenance seal was re-measured in a shared commit without changes to its pinned gate tree
 ae3b01200bae4ee27fce42b90a4a4db41024e63d9237bd5885a991743df66d9a xtask/gates/pins/budzero-tree.pins budzero/ budzero pins regenerated one commit after the bud-cli borrow cleanup in a pushed history
+a0f4400d8f79f78365cffd9f83d10cd9eb28200129311e5edc3f435c36dd23e8 xtask/gates/pins/budzero-tree.pins budzero/ budzero pins regenerated one commit after the proof system sources they digest, in a pushed history

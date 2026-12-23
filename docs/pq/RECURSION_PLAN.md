@@ -1,13 +1,13 @@
 # BudZero recursion plan
 
 Status: R-1 to R-9 are implemented in `budzero/bud-proof/src/recursion` and
-`budzero/bud-pul/src/archive.rs`. Each step below names the test that carries
+the `archive` module of the stamp crate. Each step below names the test that carries
 its acceptance. The circuit has had no independent review (audit package A5),
 and no consensus rule rests on it.
 
 ## Why recursion
 
-PUL-Full proves the post-quantum half of every
+The full stamp proves the post-quantum half of every
 signature in a finality window. One proof per window is already smaller than
 the raw witnesses for large windows, but the saving that matters is one proof
 per many windows (a handoff period of 86,400 blocks is 8,640 windows). That
@@ -95,7 +95,7 @@ Done: the same test changes one opened value of every commitment and point, for 
 ### R-6 Single-child recursion
 
 Compose R-1 to R-5 into a parent circuit that verifies exactly one child
-proof and exposes the child's public inputs (the statement root of PUL-Full)
+proof and exposes the child's public inputs (the statement root of the full stamp)
 as its own.
 
 Accept: end to end, `verify(parent)` implies the child statement; the parent

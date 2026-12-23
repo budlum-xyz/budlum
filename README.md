@@ -193,7 +193,7 @@ BudZero proofs bind map entries, shielded notes and the 32-byte caller with
 the 256-bit `hash4` machine hash. Private witnesses are proven in the hiding
 class ([`budzero/bud-proof/src/hiding.rs`](budzero/bud-proof/src/hiding.rs)).
 A universal light proof records each domain's `UlpVerificationMode` (today
-every domain is hub-verified) and is proven under the post-quantum profile.
+every domain is hub-verified) and is proven under the post-quantum profile. <!-- claim:L-PROOF-03 -->
 Recursion ([`budzero/bud-proof/src/recursion/`](budzero/bud-proof/src/recursion))
 covers program executions; frame signatures still rest on bonded aggregators.
 

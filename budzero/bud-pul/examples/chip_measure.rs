@@ -1,7 +1,7 @@
-//! Proof size and proving time of the PUL chips per batch size.
+//! Proof size and proving time of the stamp chips per batch size.
 //!
 //! Prints a Markdown table. Today the only chip is Keccak-f[1600]: the ML-DSA-87
-//! verification chips and `PulAir` do not exist yet, so this measures the Keccak
+//! verification chips and `WindowAir` do not exist yet, so this measures the Keccak
 //! chip only and says so in its output. Timings depend on the machine and are not committed.
 //!
 //! The batch sizes default to 1, 4, 16 and 64 permutations; other sizes are given

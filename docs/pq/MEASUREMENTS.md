@@ -194,18 +194,19 @@ Signature bytes only: the subjects, signer sets and headers of each record are n
 ## Signature and finality thresholds
 
 The thresholds the design has to meet (`BUDLUM.md`). A row closes only with a value
-measured on a named host; a row without one says so and counts as open. Run the four harnesses with
+measured on a named host; a row without one says so and counts as open. The values below come from an optimised build without
+link-time optimisation. Run the four harnesses with
 `cargo bench --bench <name>`; each checks itself and prints nothing when a check fails.
 
 | Measurement | Harness | Reference | Threshold | Measured | Host |
 |---|---|---|---|---|---|
-| T1 certificate verification, 100 lane A members and 22 lane B seats | `lms_verify` (lane B half) | 8 cores | at most 250 ms | not measured yet | - |
-| Signature check of a full session block, 2,098 transactions | `block_verify_full_session` | 8 cores | at most 1 s | not measured yet | - |
-| Lane key generation, per tree (2^20 leaves) | `lane_keygen` (`LANE_KEYGEN_FULL=1` for the production trees) | 8 cores | at most 30 min | not measured yet | - |
-| Device key generation, D3 | `block_verify_full_session` (D3 key generation line) | mid-range phone | at most 15 s, in the background | not measured yet | - |
+| T1 certificate verification, 100 lane A members and 22 lane B seats | `lms_verify` (lane B half) | 8 cores | at most 250 ms | lane B half 8.9 ms on one core; the lane A half has no harness yet, so the row is open | 4 virtual cores, Intel Xeon 2.10 GHz |
+| Signature check of a full session block, 2,098 transactions | `block_verify_full_session` | 8 cores | at most 1 s | 1.24 s on 4 cores; the 8 core reference host is not measured, so the row is open | 4 virtual cores, Intel Xeon 2.10 GHz |
+| Lane key generation, per tree (2^20 leaves) | `lane_keygen` (`LANE_KEYGEN_FULL=1` for the production trees) | 8 cores | at most 30 min | extrapolated to 2^20 leaves on one core: LMS 14.3 min (from 1,024 leaves), BUDL-2 20.8 min (from 16 leaves); the full trees are not measured, so the row is open | 4 virtual cores, Intel Xeon 2.10 GHz |
+| Device key generation, D3 | `block_verify_full_session` (D3 key generation line) | mid-range phone | at most 15 s, in the background | 0.95 s on one server core; a phone is not measured, so the row is open | 4 virtual cores, Intel Xeon 2.10 GHz |
 | Transaction signature bytes | `test:tx_v10_full_pinned_is_5580_bytes`, `test:tx_v10_session_is_953_bytes` | encoded transaction | exactly 5,580 and exactly 953 | 5,580 and 953 (the tests assert the encoded lengths) | any |
 | T1 certificate signature bytes, 100 lane A members | `test:t1_size_matches_budget_table` | encoded certificate | at most 160,000 | the test asserts the bound | any |
-| Lattice leg trace for the stamp | `mldsa_leg_trace` | 1 core | recorded, no threshold | not measured yet | - |
+| Lattice leg trace for the stamp | `mldsa_leg_trace` | 1 core | recorded, no threshold | 11,870,686 steps, 0.93 s on the VM; 272 proofs at the prover's row limit | 4 virtual cores, Intel Xeon 2.10 GHz |
 
 A threshold that is not met is a failure: the package does not close, and the implementation is made
 faster first (more cores, vectorisation). If W=256 verification still misses its threshold, the W=16
@@ -215,7 +216,7 @@ rows are reopened by a `ProtocolDecision`.
 
 Measured on 4 virtual cores of an Intel Xeon at 2.10 GHz with 15 GB of memory, all cores in use
 (`--features parallel`). The harness for the tree is
-`budzero/bud-pul/examples/window_tree.rs`; the single children are the tests
+the `window_tree` example of the stamp crate; the single children are the tests
 `a_parent_verifies_an_open_child` and `a_parent_verifies_a_hiding_child` of `bud-proof`. The build was
 a release build with `opt-level = 2` and without link-time optimisation. The timings are the machine's;
 rows, permutations and multiply-adds follow from the circuit.
