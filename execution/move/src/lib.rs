@@ -32,7 +32,7 @@ use budlum_uel_abi::{
 
 use crate::framework::{
     bcs_encode_bool_and_bytes, derive_move_randomness, is_disabled_framework_module,
-    verify_move_module_bytes, CompiledMoveModule, MoveOp, FRAMEWORK_ADDRESS,
+    verify_move_module_bytes, verify_move_script, CompiledMoveModule, MoveOp, FRAMEWORK_ADDRESS,
 };
 
 /// Canonical UEL namespace for Move modules and account resources.
@@ -115,6 +115,9 @@ impl MoveWorker {
         Self
     }
 }
+
+/// Price in BGU per byte of an event a module emits.
+const MOVE_LOG_BYTE_BGU: u64 = 8;
 
 #[derive(Default)]
 struct MoveJournal {
@@ -370,7 +373,7 @@ impl MoveWorker {
                     .ok_or_else(|| {
                         StepErr::Revert("budlum_universal::call missing target".to_string())
                     })
-                    .and_then(|b| decode_bcs_bytes(b, "target").or_else(|_| Ok(b.clone())))?;
+                    .and_then(|b| decode_bcs_bytes(b, "target").map_err(StepErr::Revert))?;
                 let target = EeIdentity::new(to_ee, target_bytes)
                     .map_err(|e| StepErr::Revert(e.to_string()))?;
                 let input = args
@@ -378,7 +381,7 @@ impl MoveWorker {
                     .ok_or_else(|| {
                         StepErr::Revert("budlum_universal::call missing input".to_string())
                     })
-                    .and_then(|b| decode_bcs_bytes(b, "input").or_else(|_| Ok(b.clone())))?;
+                    .and_then(|b| decode_bcs_bytes(b, "input").map_err(StepErr::Revert))?;
                 let value_octas = args
                     .get(3)
                     .ok_or_else(|| {
@@ -563,6 +566,10 @@ impl MoveWorker {
                     event_type,
                     payload,
                 } => {
+                    let byte_cost = u64::try_from(payload.len())
+                        .unwrap_or(u64::MAX)
+                        .saturating_mul(MOVE_LOG_BYTE_BGU);
+                    charge_bgu(host, gas_used, byte_cost, cap)?;
                     logs.push(EeLog {
                         emitter: move_identity(signer),
                         topics: vec![event_type.as_bytes().to_vec()],
@@ -776,17 +783,21 @@ impl MoveWorker {
                     }
                 }
             }
-            MovePayload::Script { ops, args } => self.execute_ops(
-                signer,
-                ops,
-                args,
-                &ns,
-                &mut journal,
-                &mut logs,
-                &mut gas_used,
-                cap,
-                host,
-            ),
+            MovePayload::Script { ops, args } => verify_move_script(ops)
+                .map_err(StepErr::Revert)
+                .and_then(|()| {
+                    self.execute_ops(
+                        signer,
+                        ops,
+                        args,
+                        &ns,
+                        &mut journal,
+                        &mut logs,
+                        &mut gas_used,
+                        cap,
+                        host,
+                    )
+                }),
         };
 
         match res {
@@ -1029,9 +1040,9 @@ impl ExecutionEnvironment for MoveWorker {
 mod tests {
     use super::*;
     use crate::framework::{
-        derive_move_alias, encode_move_module, is_scheme_byte_unused_in_pinned_aptos,
-        MoveFunctionDef, APTOS_PINNED_COMMIT, APTOS_USED_SCHEME_BYTES,
-        BUDLUM_MOVE_ALIAS_SCHEME_BYTE,
+        bcs_push_uleb128, derive_move_alias, encode_move_module,
+        is_scheme_byte_unused_in_pinned_aptos, move_type_tag, MoveFunctionDef, APTOS_PINNED_COMMIT,
+        APTOS_USED_SCHEME_BYTES, BUDLUM_MOVE_ALIAS_SCHEME_BYTE,
     };
     use budlum_uel_abi::mock::MemoryHost;
     use budlum_uel_abi::transport::{serve_connection, EeClient};
@@ -1058,6 +1069,13 @@ mod tests {
             depth: 0,
             tx_hash: [0xAB; 32],
         }
+    }
+
+    fn bcs_bytes(raw: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        bcs_push_uleb128(&mut out, raw.len() as u64);
+        out.extend_from_slice(raw);
+        out
     }
 
     /// Address-scheme gate: `move_alias_scheme_byte_is_unused`.
@@ -1157,7 +1175,7 @@ mod tests {
                     is_entry: true,
                     is_view: false,
                     code: vec![MoveOp::WriteResourceFromArg {
-                        resource_tag: "0x33::counter::Message".to_string(),
+                        resource_tag: move_type_tag(&publisher, "counter", "Message"),
                         arg_index: 0,
                     }],
                 },
@@ -1167,7 +1185,7 @@ mod tests {
                     is_view: true,
                     code: vec![MoveOp::ReadResource {
                         owner: Some(publisher),
-                        resource_tag: "0x33::counter::Message".to_string(),
+                        resource_tag: move_type_tag(&publisher, "counter", "Message"),
                     }],
                 },
             ],
@@ -1230,11 +1248,16 @@ mod tests {
 
     #[test]
     fn budlum_universal_call_transfers_octas_and_encodes_bcs_result() {
+        // Read as a length, the first byte of this address leaves the other 19.
+        let mut target = [0xAA; 20];
+        target[0] = 19;
         let mut worker = MoveWorker::new();
-        let mut host = MemoryHost::new(5_000_000).with_universal_handler(Box::new(|call| {
+        let mut host = MemoryHost::new(5_000_000).with_universal_handler(Box::new(move |call| {
             assert_eq!(call.to_ee, EeId::EVM);
             assert_eq!(call.value.0, 5 * ATTO_PER_OCTA);
             assert_eq!(call.gas_limit, 75_000);
+            assert_eq!(call.target.id, target);
+            assert_eq!(call.input, [0x01, 0x02]);
             Ok(UniversalResult {
                 success: true,
                 output: vec![0xCA, 0xFE],
@@ -1249,8 +1272,8 @@ mod tests {
             ty_args: Vec::new(),
             args: vec![
                 vec![EeId::EVM.0],
-                vec![0xAA; 20],
-                vec![0x01, 0x02],
+                bcs_bytes(&target),
+                bcs_bytes(&[0x01, 0x02]),
                 5u64.to_le_bytes().to_vec(),
                 75_000u64.to_le_bytes().to_vec(),
             ],
@@ -1338,24 +1361,36 @@ mod tests {
 
         // Multi-byte `ee` arg (`vec![1, 2]`), trailing 6th arg, and `gas_bgu == 0` must revert.
         for bad_args in [
+            // An address that is not BCS. It is nobody's 19-byte one either.
+            vec![
+                vec![EeId::EVM.0],
+                {
+                    let mut raw = vec![0xAA; 21];
+                    raw[0] = 19;
+                    raw
+                },
+                bcs_bytes(&[0x01]),
+                0u64.to_le_bytes().to_vec(),
+                50_000u64.to_le_bytes().to_vec(),
+            ],
             vec![
                 vec![EeId::EVM.0, 0x99],
-                vec![0xAA; 20],
-                vec![0x01],
+                bcs_bytes(&[0xAA; 20]),
+                bcs_bytes(&[0x01]),
                 0u64.to_le_bytes().to_vec(),
                 50_000u64.to_le_bytes().to_vec(),
             ],
             vec![
                 vec![EeId::EVM.0],
-                vec![0xAA; 20],
-                vec![0x01],
+                bcs_bytes(&[0xAA; 20]),
+                bcs_bytes(&[0x01]),
                 0u64.to_le_bytes().to_vec(),
                 0u64.to_le_bytes().to_vec(),
             ],
             vec![
                 vec![EeId::EVM.0],
-                vec![0xAA; 20],
-                vec![0x01],
+                bcs_bytes(&[0xAA; 20]),
+                bcs_bytes(&[0x01]),
                 0u64.to_le_bytes().to_vec(),
                 50_000u64.to_le_bytes().to_vec(),
                 vec![0xFF],

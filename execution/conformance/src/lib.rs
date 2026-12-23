@@ -6,7 +6,9 @@
 use bud_isa::{Instruction, Opcode};
 use budlum_ee_budzero::BudZeroWorker;
 use budlum_ee_evm::EvmWorker;
-use budlum_ee_move::framework::{encode_move_module, CompiledMoveModule, MoveFunctionDef, MoveOp};
+use budlum_ee_move::framework::{
+    encode_move_module, move_type_tag, CompiledMoveModule, MoveFunctionDef, MoveOp,
+};
 use budlum_ee_move::{MovePayload, MoveWorker, APTOS_GAS_TO_BGU};
 use budlum_ee_svm::programs::{
     SvmAccountMeta, SvmInstructionEnvelope, ATTOS_PER_LAMPORT, SYSTEM_PROGRAM_ID,
@@ -433,7 +435,7 @@ pub fn run_canonical_multi_ee_block_with_wasm(
             is_entry: true,
             is_view: false,
             code: vec![MoveOp::WriteResource {
-                resource_tag: "0x77::vault::State".to_string(),
+                resource_tag: move_type_tag(&[0x77; 32], "vault", "State"),
                 value: b"uel-ready".to_vec(),
             }],
         }],
@@ -735,7 +737,7 @@ mod tests {
         assert!(full_host.state.keys().any(|(ns, _)| ns == NS_MOVE_STATE));
         let Ok(view_in) = serde_json::to_vec(&MoveQuery::Resource {
             account: [0x77u8; 32],
-            resource_tag: "0x77::vault::State".to_string(),
+            resource_tag: move_type_tag(&[0x77; 32], "vault", "State"),
         }) else {
             panic!("view json");
         };

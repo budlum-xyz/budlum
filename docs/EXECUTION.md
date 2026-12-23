@@ -78,7 +78,7 @@ All environments share the single Budlum BUD supply:
  per-block base-fee step).
 - State growth: `EVM` and `WASM` price the bytes they store in their own schedules. For
  `SVM`, `Move` and `BudZero` the host charges `16 BGU` per byte of key and value written
- and `1 BGU` per byte of each row read. A call that cannot pay for a read ends out of gas.
+ and `1 BGU` per byte of key and value read. A call that cannot pay for a read ends out of gas.
 - Environment soft caps: `EVM = 30M BGU`, `WASM = 24M BGU`, `SVM = 24M BGU`,
  `Move = 24M BGU`, `BudZero = MAX_BLOCK_CONTRACT_GAS`.
 - Fee distribution (`settle_uel_fee_attos` in `src/execution/coordinator/gas.rs`): `10%` of base fee burned, `90%` of
@@ -178,6 +178,9 @@ STARK proving on every call.
  `aptos-core` (`81d89f428fe8e4b69d53b4916993e9a930afc37c`), `0x1` staking/governance
  modules disabled, `0x1::randomness` bound to `BlockContext`, and
  `0x1::budlum_universal::call`.
+- A module stores and emits only types it declares, named in full
+ (`0x<64 hex digits>::module::Type`). A script declares none and can do neither. Byte
+ arguments of `0x1::budlum_universal::call` are BCS and nothing else.
 - Foreign envelope (`src/execution/coordinator/foreign/aptos.rs`): BCS `SignedTransaction`
  for chain ID `205` (`45261 mod 256`), verifying `Ed25519`, `MultiEd25519`, and
  `SingleKey` (`Ed25519` / `Secp256k1Ecdsa`) authenticators while refusing OIDC keyless
