@@ -993,19 +993,67 @@ impl Mempool {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis());
-        self.sorted_transactions_at(limit, now_ms, u64::MAX)
+        self.sorted_transactions_at(limit, now_ms, u64::MAX, &std::collections::HashSet::new())
     }
 
     /// As [`Self::get_sorted_transactions`], for the block at `height`: what a
     /// block built here refused to execute is left out until its wait is over
     /// ([`Self::hold_back`]), so it takes neither a fee-order place nor the
     /// overdue reserve from the others.
+    ///
+    /// `ready` answers for one sender: given its pending transactions in nonce
+    /// order, how many from the first on the state can take one after the
+    /// other. The rest is left out too, and so is everything behind a held
+    /// back transaction. Such a transaction pays nothing whatever it bids, so
+    /// offered by its bid it would keep the ones that do pay out of the list.
     #[must_use]
-    pub fn block_candidates(&self, limit: usize, height: u64) -> Vec<Transaction> {
+    pub fn block_candidates(
+        &self,
+        limit: usize,
+        height: u64,
+        ready: impl Fn(&Address, &[&Transaction]) -> usize,
+    ) -> Vec<Transaction> {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis());
-        self.sorted_transactions_at(limit, now_ms, height)
+        let mut waiting = std::collections::HashSet::new();
+        for (sender, nonces) in &self.by_sender {
+            let pending: Vec<&PendingTx> = nonces
+                .values()
+                .filter_map(|hash| self.transactions.get(hash))
+                .collect();
+            let open = pending
+                .iter()
+                .take_while(|entry| entry.offered_from <= height)
+                .count();
+            let chain: Vec<&Transaction> =
+                pending.iter().take(open).map(|entry| &entry.tx).collect();
+            let runs = ready(sender, &chain).min(open);
+            waiting.extend(pending.iter().skip(runs).map(|e| e.tx.hash.as_str()));
+        }
+        self.sorted_transactions_at(limit, now_ms, height, &waiting)
+    }
+
+    /// Remove what `keep` does not cover: given one sender's pending
+    /// transactions in nonce order, it answers how many from the first on
+    /// stay. Returns the removed ones.
+    pub fn truncate_senders(
+        &mut self,
+        keep: impl Fn(&Address, &[&Transaction]) -> usize,
+    ) -> Vec<Transaction> {
+        let mut dead: Vec<String> = Vec::new();
+        for (sender, nonces) in &self.by_sender {
+            let pending: Vec<&Transaction> = nonces
+                .values()
+                .filter_map(|hash| self.transactions.get(hash))
+                .map(|entry| &entry.tx)
+                .collect();
+            let kept = keep(sender, &pending);
+            dead.extend(pending.iter().skip(kept).map(|tx| tx.hash.clone()));
+        }
+        dead.iter()
+            .filter_map(|hash| self.remove_transaction(hash))
+            .collect()
     }
 
     /// Note that the block at `height` refused to execute a transaction. It is
@@ -1024,7 +1072,14 @@ impl Mempool {
         self.remove_transaction(hash).is_some()
     }
 
-    fn sorted_transactions_at(&self, limit: usize, now_ms: u128, height: u64) -> Vec<Transaction> {
+    /// `waiting` holds the hashes left out whatever they bid.
+    fn sorted_transactions_at(
+        &self,
+        limit: usize,
+        now_ms: u128,
+        height: u64,
+        waiting: &std::collections::HashSet<&str>,
+    ) -> Vec<Transaction> {
         let mut result = Vec::with_capacity(limit);
         let mut taken = std::collections::HashSet::new();
         let duty_cap = self.config.duty_block_bytes;
@@ -1045,6 +1100,7 @@ impl Mempool {
             .values()
             .filter(|pending| {
                 pending.offered_from <= height
+                    && !waiting.contains(pending.tx.hash.as_str())
                     && now_ms.saturating_sub(pending.added_at) >= u128::from(OVERDUE_INCLUSION_MS)
             })
             .collect();
@@ -1074,7 +1130,7 @@ impl Mempool {
                 if result.len() >= limit {
                     return result;
                 }
-                if taken.contains(hash.as_str()) {
+                if taken.contains(hash.as_str()) || waiting.contains(hash.as_str()) {
                     continue;
                 }
                 let Some(pending) = self
@@ -1595,6 +1651,7 @@ mod tests {
             pool.add_transaction(create_test_tx_from_seed(seed, 0, 1_000))
                 .expect("admit");
         }
+        let none = std::collections::HashSet::new();
         let start = pool.transactions[&starved.hash].added_at;
         // The bids arrived a slot after the low one.
         for pending in pool.transactions.values_mut() {
@@ -1603,11 +1660,11 @@ mod tests {
             }
         }
         // Fresh: the fee order leaves the low bid out of a four-slot block.
-        let fresh = pool.sorted_transactions_at(4, start, 1);
+        let fresh = pool.sorted_transactions_at(4, start, 1, &none);
         assert!(fresh.iter().all(|tx| tx.hash != starved.hash));
         // Overdue: it goes first.
         let late = start + u128::from(OVERDUE_INCLUSION_MS);
-        let overdue = pool.sorted_transactions_at(4, late, 1);
+        let overdue = pool.sorted_transactions_at(4, late, 1, &none);
         assert_eq!(
             overdue.first().map(|tx| tx.hash.as_str()),
             Some(starved.hash.as_str())
@@ -1618,7 +1675,7 @@ mod tests {
         for pending in pool.transactions.values_mut() {
             pending.added_at = start;
         }
-        let all = pool.sorted_transactions_at(8, late, 1);
+        let all = pool.sorted_transactions_at(8, late, 1, &none);
         let unique: std::collections::HashSet<_> = all.iter().map(|tx| &tx.hash).collect();
         assert_eq!(unique.len(), all.len());
         assert_eq!(all.len(), 8);
@@ -1640,7 +1697,7 @@ mod tests {
         pool.add_transaction(refused.clone()).unwrap();
         pool.add_transaction(other.clone()).unwrap();
         let offered = |pool: &Mempool, height| -> Vec<String> {
-            pool.block_candidates(8, height)
+            pool.block_candidates(8, height, |_, chain| chain.len())
                 .into_iter()
                 .map(|tx| tx.hash)
                 .collect()

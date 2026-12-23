@@ -6068,6 +6068,59 @@ impl Blockchain {
         }
     }
 
+    /// How many of `chain`, one sender's pending transactions in nonce order,
+    /// the state can take one after the other from the first on: the nonces
+    /// follow the account's, `fits` holds, and the balance pays for all of
+    /// them together.
+    fn payable_run(
+        &self,
+        sender: &Address,
+        chain: &[&Transaction],
+        fits: impl Fn(&Transaction) -> bool,
+    ) -> usize {
+        let mut nonce = self.state.get_nonce(sender);
+        let mut balance = self.state.spendable_balance(sender);
+        chain
+            .iter()
+            .take_while(|tx| {
+                let left = tx
+                    .checked_liquid_cost()
+                    .and_then(|cost| balance.checked_sub(cost));
+                let (Some(left), true, true) = (left, tx.nonce == nonce, fits(tx)) else {
+                    return false;
+                };
+                balance = left;
+                nonce = nonce.saturating_add(1);
+                true
+            })
+            .count()
+    }
+
+    /// Take out of the pool what its sender can no longer pay for. Admission
+    /// asks for the balance once; a sender that then replaces its first
+    /// transaction with one that empties the account left the others at the
+    /// top of the pool by bids nobody would ever pay. One behind a missing
+    /// nonce stays: its sender may still send the missing one.
+    fn drop_unpayable(&mut self) {
+        let mut mempool = std::mem::take(&mut self.mempool);
+        let dropped = mempool.truncate_senders(|sender, chain| {
+            let run = self.payable_run(sender, chain, |_| true);
+            let follows = u64::try_from(run)
+                .ok()
+                .and_then(|taken| self.state.get_nonce(sender).checked_add(taken));
+            match chain.get(run) {
+                Some(next) if Some(next.nonce) == follows => run,
+                _ => chain.len(),
+            }
+        });
+        self.mempool = mempool;
+        if let Some(ref store) = self.storage {
+            for tx in &dropped {
+                let _ = store.remove_mempool_tx(&tx.hash);
+            }
+        }
+    }
+
     /// How many heights of lane B locks the pool keeps behind the tip.
     const LOCK_POOL_WINDOW: u64 = 8;
 
@@ -6812,6 +6865,9 @@ impl Blockchain {
         // must not wait here: the block built from it would be invalid.
         crate::aggregation::chain::check_pool_transaction(&self.aggregation_params(), tx)?;
         crate::settlement::domains::check_ingest_garden_domain_reservation(tx)?;
+        // A call that asks more than a whole block's budget fits no block.
+        Executor::check_contract_gas(Executor::contract_gas_asked(tx))
+            .map_err(|error| error.message().to_string())?;
         if self.deep_lock_is_settled(tx) {
             return Err(
                 "the chain already holds a deep lock at or above this record's height".into(),
@@ -7850,9 +7906,13 @@ impl Blockchain {
         frame_bytes: usize,
     ) -> SelectedTransactions {
         let height = self.chain.len() as u64;
-        let pending_txs = self
-            .mempool
-            .block_candidates(crate::consensus::MAX_TRANSACTIONS_PER_BLOCK, height);
+        let pending_txs = self.mempool.block_candidates(
+            crate::consensus::MAX_TRANSACTIONS_PER_BLOCK,
+            height,
+            |sender, chain| {
+                self.payable_run(sender, chain, |tx| tx.fee >= self.state.required_fee(tx))
+            },
+        );
         let aggregation = self.aggregation_params();
         let mut valid_txs = Vec::new();
         let mut temp_state = self.next_block_state(block_timestamp_ms, previous_hash);
@@ -7871,6 +7931,8 @@ impl Blockchain {
         // Why each pending transaction was refused, by its latest attempt.
         let mut refused: BTreeMap<String, String> = BTreeMap::new();
         let mut refusals: usize = 0;
+        // Refused by the state's own check, which is asked once a block.
+        let mut unfit = std::collections::HashSet::new();
         let mut progress = true;
         let mut contract_gas: u64 = 0;
         // The count cap above is not the binding limit: `validate_block_size`
@@ -7904,10 +7966,18 @@ impl Blockchain {
                 {
                     break;
                 }
-                if included.contains(&tx.hash) {
+                if included.contains(&tx.hash) || unfit.contains(&tx.hash) {
                     continue;
                 }
-                if selection.state().validate_transaction(tx).is_err() {
+                if let Err(reason) = selection.state().validate_transaction(tx) {
+                    // Behind another transaction of its sender it only waits.
+                    // At its own nonce it is refused like one that failed to
+                    // execute: it pays nothing, and offered again in every
+                    // block it would hold a place its bid never pays for.
+                    if tx.nonce == selection.state().get_nonce(&tx.from) {
+                        unfit.insert(tx.hash.clone());
+                        refused.insert(tx.hash.clone(), reason);
+                    }
                     continue;
                 }
                 if crate::settlement::domains::check_ingest_garden_domain_reservation(tx).is_err() {
@@ -7929,7 +7999,7 @@ impl Blockchain {
                 // Serialized-size budget (see above): +1 for the separator
                 // between array entries. An unserializable transaction can
                 // never enter a valid block; treat it as infinitely large
-                // here and let the discard scan below deal with it.
+                // here and leave it out.
                 let tx_bytes = serde_json::to_vec(tx)
                     .map_or(usize::MAX, |bytes| bytes.len().saturating_add(1));
                 if block_bytes.saturating_add(tx_bytes) > tx_byte_budget {
@@ -7950,12 +8020,6 @@ impl Blockchain {
                         refused.insert(tx.hash.clone(), reason);
                     }
                 }
-            }
-        }
-
-        for tx in &pending_txs {
-            if !included.contains(&tx.hash) && self.state.validate_transaction(tx).is_err() {
-                warn!("Discarding invalid transaction: {}", tx.hash);
             }
         }
 
@@ -9436,6 +9500,7 @@ impl Blockchain {
         }
         self.drop_settled_deep_locks();
         self.drop_spent_nonces();
+        self.drop_unpayable();
         self.hold_carried_certificates(self.chain.len().saturating_sub(1));
         // A block this node made is committed like one it received: the
         // snapshot that is due is written, and old bodies go behind it. Only
@@ -10093,6 +10158,7 @@ impl Blockchain {
         }
         self.drop_settled_deep_locks();
         self.drop_spent_nonces();
+        self.drop_unpayable();
         self.hold_carried_certificates(self.chain.len().saturating_sub(1));
 
         self.snapshot_after_commit();
@@ -19697,6 +19763,109 @@ mod bond_and_reorg_tests {
             .list_bud_symbol_objects()
             .expect("list after restart")
             .is_empty());
+    }
+
+    /// Bids nobody pays must not hold the places of the ones that do. A sender
+    /// queued high bids, then replaced the first with a transfer that emptied
+    /// the account: the rest could never execute, and stayed at the top of the
+    /// list a block is built from until their time to live.
+    #[test]
+    fn bids_an_emptied_account_left_behind_leave_the_pool() {
+        use crate::consensus::PoWEngine;
+        use crate::core::transaction::TransactionType;
+        use crate::crypto::primitives::KeyPair;
+        use std::sync::Arc;
+
+        let chain_id = 45262;
+        let kp = KeyPair::generate().unwrap();
+        let sender = Address::from(kp.public_key_bytes());
+        let mut bc = Blockchain::new(Arc::new(PoWEngine::new(0)), None, chain_id, None);
+        bc.state.add_balance(&sender, 1_000_000);
+        let transfer = |amount: u64, fee: u64, nonce: u64| {
+            let mut tx = Transaction::new_with_chain_id(
+                sender,
+                Address::from([0x44; 32]),
+                amount,
+                fee,
+                nonce,
+                Vec::new(),
+                chain_id,
+                TransactionType::Transfer,
+            );
+            tx.sign(&kp);
+            tx
+        };
+        let queued: Vec<Transaction> = (0..4).map(|n| transfer(1, 100_000, n)).collect();
+        for tx in &queued {
+            bc.add_transaction(tx.clone()).unwrap();
+        }
+        // While the account pays for them, all four are offered.
+        let count = |bc: &Blockchain| {
+            bc.mempool
+                .block_candidates(100, 1, |s, chain| bc.payable_run(s, chain, |_| true))
+                .len()
+        };
+        assert_eq!(count(&bc), 4);
+
+        // One payable transaction stays payable behind the drain.
+        let drain = transfer(1_000_000 - 120_000 - 100_001, 120_000, 0);
+        bc.add_transaction(drain.clone()).unwrap();
+        assert_eq!(count(&bc), 2, "only what the balance still covers");
+        bc.drop_unpayable();
+        assert_eq!(bc.mempool.len(), 2);
+        assert!(bc.mempool.get(&drain.hash).is_some());
+        assert!(bc.mempool.get(&queued[1].hash).is_some());
+
+        let block = bc.produce_block(Address::from([1u8; 32])).unwrap();
+        assert_eq!(block.transactions.len(), 2);
+        assert!(bc.mempool.is_empty());
+    }
+
+    /// A call that asks more gas than a whole block may hold fits no block,
+    /// so it never pays its bid: the pool does not take it.
+    #[test]
+    fn a_call_over_the_block_gas_budget_does_not_enter_the_pool() {
+        use crate::consensus::PoWEngine;
+        use crate::core::transaction::TransactionType;
+        use crate::crypto::primitives::KeyPair;
+        use crate::execution::coordinator::{UelTx, UEL_TX_WIRE_MAGIC};
+        use std::sync::Arc;
+
+        let chain_id = 45262;
+        let kp = KeyPair::generate().unwrap();
+        let sender = Address::from(kp.public_key_bytes());
+        let mut bc = Blockchain::new(Arc::new(PoWEngine::new(0)), None, chain_id, None);
+        bc.state.add_balance(&sender, 1_000_000);
+        let call = |gas_limit_bgu: u64| {
+            let mut data = UEL_TX_WIRE_MAGIC.to_vec();
+            data.extend_from_slice(&[1; 32]);
+            data.extend_from_slice(sender.as_bytes());
+            data.extend_from_slice(&0u64.to_le_bytes());
+            // The EVM, a call, a 20 byte target and no input.
+            data.extend_from_slice(&[1, 1, 20, 0, 0, 0]);
+            data.extend_from_slice(&[7; 20]);
+            data.extend_from_slice(&[0; 4]);
+            data.extend_from_slice(&[0; 16]);
+            data.extend_from_slice(&gas_limit_bgu.to_le_bytes());
+            data.extend_from_slice(&[0; 16 + 16 + 4 + 4]);
+            assert_eq!(UelTx::decode(&data).unwrap().gas_limit_bgu, gas_limit_bgu);
+            let mut tx = Transaction::new_with_chain_id(
+                sender,
+                Address::zero(),
+                0,
+                1_000,
+                0,
+                data,
+                chain_id,
+                TransactionType::ContractCall,
+            );
+            tx.sign(&kp);
+            tx
+        };
+        let budget = crate::execution::zkvm::MAX_BLOCK_CONTRACT_GAS;
+        let error = bc.add_transaction(call(budget + 1)).unwrap_err();
+        assert!(error.contains("contract gas"), "{error}");
+        bc.add_transaction(call(budget)).unwrap();
     }
 
     /// Every validator submits the deep lock record of the same checkpoint
