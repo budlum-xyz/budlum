@@ -32,7 +32,7 @@
 //! The network, door and long runs are watched by a real Prometheus with the
 //! rules of `ops/monitoring/alerts.yml` (`testnet_rehearsal_alarms.rs`).
 //!
-//! `--prepare <dir>` makes the keys of a ceremony, which takes an hour or two
+//! `--prepare <dir>` makes the keys of a ceremony, which takes about two hours
 //! of a four-core machine, and `--local --ceremony <dir>` starts from a copy
 //! of them (`testnet_rehearsal_keys.rs`).
 //!

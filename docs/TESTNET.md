@@ -267,7 +267,11 @@ Local rehearsals:
   again. After each step every node has to hold one finalized history. A
   Prometheus with the rules of `ops/monitoring/alerts.yml` (`--prometheus`)
   watches: the alarms of a drill have to ring, and none on a network that is
-  well. `churn-nightly.yml` runs it.
+  well. `--doors` drives every open door of the chain from its own client:
+  ballots, a bank domain with its bridge round, identities, external and zk
+  domains and the life of a validator. `--soak` lets the chain run until a
+  thousand checkpoints in a row are final on both lanes, more than four
+  hours. `churn-nightly.yml` runs all three.
 - `ops/docker-compose.yml`: the devnet the CI smoke drives
   (`cargo run --manifest-path xtask/tools/Cargo.toml -- devnet-multinode-smoke`).
 

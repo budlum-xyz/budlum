@@ -9,8 +9,8 @@ name: Testnet Rehearsal
 # - `rehearsal` (`budlum-tools testnet-rehearsal --compose`) boots the full
 #   Docker Compose + Prometheus + Grafana stack from ops/testnet-local.yml.
 #
-# Twenty keys of the ceremony are trees of 2^20 one-time keys, an hour or more
-# of a runner together. The native job makes them once per change of the key
+# Twenty-two keys of the ceremony are trees of 2^20 one-time keys, about two
+# hours of a runner together. The native job makes them once per change of the key
 # code and keeps them in the cache; every job starts from a copy of them. They
 # are throwaway keys whose password is in this repository.
 
@@ -50,7 +50,7 @@ jobs:
   testnet-native-e2e:
     name: Testnet Native E2E (chain 45261)
     runs-on: ubuntu-24.04
-    # A run without cached keys makes them first (over an hour). The storage
+    # A run without cached keys makes them first (about two hours). The storage
     # steps wait on epochs of 150 s: a placement is drawn three epochs after
     # its registration, a stopped holder is lost after ten minutes and a
     # handover is drawn three epochs after the deletion.

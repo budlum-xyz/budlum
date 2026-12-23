@@ -18,8 +18,8 @@
 # member, so all sixteen lane seats are online and no quorum is reduced.
 # The other destinations are local stand-ins. Keys stay in the ceremony volume.
 #
-# Twenty of the ceremony's keys are trees of 2^20 one-time keys: together an
-# hour or two of four cores. Made once, they start every later stack:
+# Twenty of the ceremony's keys are trees of 2^20 one-time keys: together about
+# two hours of four cores. Made once, they start every later stack:
 #
 #   budlum-tools testnet-rehearsal --prepare <dir>
 #   chmod -R a+rX <dir>       # the containers run as user 1000
