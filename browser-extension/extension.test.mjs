@@ -1,6 +1,7 @@
 // Copyright budlum-xyz (https://github.com/budlum-xyz)
 // Licensed under PolyForm Shield License 1.0.0.
 
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
@@ -14,6 +15,7 @@ import {
   encodePaymentRequestUri,
   formatPaymentPrompt,
 } from "./payment_uri.js";
+import { targetRules } from "./host_rules.js";
 import { followChain, trustRefusal } from "./light_client.js";
 
 test("rejects punycode and RFC 5891 R-LDH homograph labels", () => {
@@ -191,4 +193,78 @@ test("the popup refuses a trust that names no lane sets or no epoch", () => {
   assert.match(trustRefusal("[]"), /object/);
   assert.match(trustRefusal(JSON.stringify({ ...trust, laneBRoot: "ab" })), /laneBRoot/);
   assert.match(trustRefusal(JSON.stringify({ ...trust, epochBlocks: 0 })), /epochBlocks/);
+});
+
+const STATIC_RULES = JSON.parse(readFileSync(new URL("./rules.json", import.meta.url), "utf8"));
+
+test("every address of a name reaches the resolver, whatever its port, dot or depth", () => {
+  const caught = (url) =>
+    STATIC_RULES.some((rule) => new RegExp(rule.condition.regexFilter).test(new URL(url).href));
+  for (const url of [
+    "http://alice.bud",
+    "https://alice.bud/a?b=1&target=x",
+    "https://pay.alice.bud/",
+    "http://alice.bud./",
+    "http://alice.bud:8080/",
+    "http://alice.bud.:8080/",
+    "http://user@alice.bud/",
+    "http://a.b.c.bud/",
+    `http://${"a".repeat(40)}.bud/`,
+    "https://alice.budlum.xyz/",
+    "https://alice.budlum.xyz./",
+    "https://alice.budlum.xyz:8443/x"
+  ]) {
+    assert.equal(caught(url), true, url);
+  }
+  for (const url of [
+    "https://budlum.xyz/",
+    "https://evil.com/x.bud/",
+    "https://evil.com/?q=a.bud/",
+    "https://alice.bud.evil.com/",
+    "https://rosebud/"
+  ]) {
+    assert.equal(caught(url), false, url);
+  }
+});
+
+// Chromium compiles each pattern within 2 KB and drops a rule that needs more
+// (`memoryLimitExceeded`); counted repetitions are what went over it.
+test("no rule counts repetitions or leans on a placeholder a rules file does not substitute", () => {
+  for (const rule of STATIC_RULES) {
+    assert.doesNotMatch(rule.condition.regexFilter, /[{}]/);
+    assert.deepEqual(rule.action.redirect, { extensionPath: "/resolver.html" });
+  }
+});
+
+test("the installed rules carry the address and win over the static ones", () => {
+  const rules = targetRules(STATIC_RULES, "chrome-extension://abc/resolver.html");
+  assert.equal(rules.length, STATIC_RULES.length);
+  rules.forEach((rule, i) => {
+    assert.ok(rule.priority > STATIC_RULES[i].priority);
+    assert.deepEqual(rule.condition, STATIC_RULES[i].condition);
+    assert.equal(
+      rule.action.redirect.regexSubstitution,
+      "chrome-extension://abc/resolver.html?target=\\0"
+    );
+  });
+});
+
+// A redirect needs the host permission of the address it leaves: without the
+// http one, http://name.budlum.xyz loaded unverified.
+test("the extension may redirect both schemes of both suffixes", () => {
+  const manifest = JSON.parse(readFileSync(new URL("./manifest.json", import.meta.url), "utf8"));
+  for (const scheme of ["http", "https"]) {
+    for (const suffix of ["bud", "budlum.xyz"]) {
+      assert.ok(manifest.host_permissions.includes(`${scheme}://*.${suffix}/*`), `${scheme} ${suffix}`);
+    }
+  }
+});
+
+// A link on any site to a name is redirected on behalf of that site, so the
+// page it lands on must be open to it, and nothing else of the extension is.
+test("only the resolver page is open to sites, and to all of them", () => {
+  const manifest = JSON.parse(readFileSync(new URL("./manifest.json", import.meta.url), "utf8"));
+  assert.deepEqual(manifest.web_accessible_resources, [
+    { resources: ["resolver.html"], matches: ["http://*/*", "https://*/*"] }
+  ]);
 });
