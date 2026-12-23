@@ -191,6 +191,16 @@ mod range_coder {
                     low += mid;
                     range -= mid;
                 }
+                // Renormalising onto a byte boundary can leave a range too
+                // small to split; a zero range never grows back, and the
+                // loop below would write bytes forever. The format is
+                // frozen, so such content is refused and another codec
+                // carries it.
+                if range == 0 {
+                    return Err(CodecError::Encode(String::from(
+                        "the range coder ran out of range",
+                    )));
+                }
                 while (low ^ (low + range)) < u64::from(TOP)
                     || (range < u64::from(TOP)
                         && ((low.wrapping_neg()) & u64::from(TOP - 1)) < range)

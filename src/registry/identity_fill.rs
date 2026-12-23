@@ -546,9 +546,9 @@ pub fn build_presentation(
             max: MAX_RECEIPT_DOCUMENT_BYTES,
         });
     }
-    if let Some(slot) = first_unsupported_entry_slot(&filled, &entries) {
-        return Err(FillError::DisclosureMismatch { slot });
-    }
+    let unread = UnreadDocument::new(filled, &entries);
+    unread.read()?;
+    let filled = unread.document;
     let receipt = PresentationReceipt {
         requester: *requester,
         subject: *subject,
@@ -598,7 +598,7 @@ fn empty_receipt_error() -> FillError {
 /// prevents both fabricating unsupported claims and recycling a single rendered
 /// occurrence (or overlapping substring such as `"aa"` inside `"aaa"`) to back
 /// multiple slots claiming the same value.
-fn first_unsupported_entry_slot(document: &str, entries: &[ReceiptEntry]) -> Option<String> {
+fn first_unsupported_entry_slot(document: &str, entries: &[ShownValue]) -> Option<String> {
     let mut needed: std::collections::BTreeMap<[u8; 32], usize> = std::collections::BTreeMap::new();
     for entry in entries {
         let count = needed.entry(entry.value_digest).or_insert(0);
@@ -656,10 +656,55 @@ fn first_unsupported_entry_slot(document: &str, entries: &[ReceiptEntry]) -> Opt
     None
 }
 
+/// What one entry of a receipt says the document shows.
+struct ShownValue {
+    slot: String,
+    value_digest: [u8; 32],
+}
+
+/// A receipt whose signature, credentials and openings hold, and whose
+/// document has not been read yet: the presentation is good once
+/// [`Self::read`] says so.
+///
+/// The reading hashes every short substring of the document, up to about a
+/// million, and needs nothing of the chain. It is a step of its own so that
+/// the thread that builds blocks does not do it.
+#[must_use = "the presentation holds only once the document is read"]
+pub struct UnreadDocument {
+    document: String,
+    shown: Vec<ShownValue>,
+}
+
+impl UnreadDocument {
+    fn new(document: String, entries: &[ReceiptEntry]) -> Self {
+        let shown = entries
+            .iter()
+            .map(|entry| ShownValue {
+                slot: entry.slot.clone(),
+                value_digest: entry.value_digest,
+            })
+            .collect();
+        Self { document, shown }
+    }
+
+    /// Whether the document shows every value the receipt opened.
+    ///
+    /// # Errors
+    ///
+    /// [`FillError::DisclosureMismatch`] with the first slot it does not show.
+    pub fn read(&self) -> Result<(), FillError> {
+        match first_unsupported_entry_slot(&self.document, &self.shown) {
+            Some(slot) => Err(FillError::DisclosureMismatch { slot }),
+            None => Ok(()),
+        }
+    }
+}
+
 /// Re-verify a receipt the way the receiving side must: said by the subject,
 /// bound to this requester and this document, and - through the registry -
 /// backed by credentials that are valid at the receipt's epoch and at
-/// `current_epoch`, whose opened values the document shows. A credential
+/// `current_epoch`. Whether the document shows the opened values is left to
+/// the answer's [`UnreadDocument::read`]. A credential
 /// revoked since then turns yesterday's presentation unverifiable today; that
 /// is the point, not a limitation.
 ///
@@ -677,9 +722,9 @@ pub fn check_receipt_at(
     registry: &IdentityRegistry,
     receipt: &PresentationReceipt,
     requester: &Address,
-    document: &str,
+    document: String,
     current_epoch: u64,
-) -> Result<(), FillError> {
+) -> Result<UnreadDocument, FillError> {
     if receipt.entries.is_empty() {
         return Err(empty_receipt_error());
     }
@@ -704,7 +749,7 @@ pub fn check_receipt_at(
     // Through `document_digest_of`, never a second copy of the tag: two
     // spellings of one domain tag is a verifier that silently stops matching
     // the day either one is edited.
-    if document_digest_of(document) != receipt.document_digest {
+    if document_digest_of(&document) != receipt.document_digest {
         return Err(FillError::WrongDocument);
     }
     if receipt.epoch > current_epoch {
@@ -768,10 +813,7 @@ pub fn check_receipt_at(
             });
         }
     }
-    if let Some(slot) = first_unsupported_entry_slot(document, &receipt.entries) {
-        return Err(FillError::DisclosureMismatch { slot });
-    }
-    Ok(())
+    Ok(UnreadDocument::new(document, &receipt.entries))
 }
 
 /// The digest of a document's *filled* text.
@@ -885,7 +927,7 @@ pub mod test_support {
         build_presentation(find, requester, subject, template, disclosures, epoch)
     }
 
-    /// [`check_receipt_at`] at genesis scheme statuses, with no account
+    /// [`check_receipt_at`] and [`UnreadDocument::read`] at genesis scheme statuses, with no account
     /// opened, on [`CHAIN`].
     pub fn check(
         registry: &IdentityRegistry,
@@ -901,7 +943,15 @@ pub mod test_support {
             policies: &policies,
             chain_id: CHAIN,
         };
-        check_receipt_at(check, registry, receipt, requester, document, now)
+        check_receipt_at(
+            check,
+            registry,
+            receipt,
+            requester,
+            document.to_owned(),
+            now,
+        )?
+        .read()
     }
 }
 

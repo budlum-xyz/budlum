@@ -502,15 +502,19 @@ pub fn read_public_range<O: ObjectAt + ?Sized>(
             if offset + want > block_start + block_len {
                 return Ok(false);
             }
+            // The map's writer chose the hint: a sum past u64 is a refusal,
+            // not an overflow that stops the reader.
+            let head_at = start.checked_add(hint - 1).ok_or("block frame: hint")?;
+            let body_at = head_at.checked_add(6).ok_or("block frame: hint")?;
             let mut head = [0u8; 6];
-            object.read_at(start + hint - 1, &mut head)?;
+            object.read_at(head_at, &mut head)?;
             let codec = u16::from_le_bytes([head[0], head[1]]);
             let len = u64::from(u32::from_le_bytes([head[2], head[3], head[4], head[5]]));
             if len > 2 * bud_codec::MAX_BLOCK_BYTES {
                 return Err("block frame: block length".into());
             }
             let mut body = vec![0u8; usize::try_from(len).map_err(|e| e.to_string())?];
-            object.read_at(start + hint - 1 + 6, &mut body)?;
+            object.read_at(body_at, &mut body)?;
             let decoded = bud_codec::decode_frame_block(codec, &body, block_len)
                 .map_err(|e| format!("{e:?}"))?;
             let from = usize::try_from(offset - block_start).map_err(|e| e.to_string())?;

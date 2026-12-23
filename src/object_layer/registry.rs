@@ -1317,7 +1317,8 @@ impl ObjectLayerRegistry {
 
     /// Migrate assets held by `Holder::Home` to `Holder::Account(account)`
     /// using a finality-verified home event signed by the home address whose
-    /// payload commits to `account.as_bytes()`.
+    /// payload commits to `account.as_bytes()`. The home calls numbered
+    /// before the event are void afterwards.
     ///
     /// # Errors
     ///
@@ -1349,14 +1350,19 @@ impl ObjectLayerRegistry {
         self.atomic(|r| {
             r.use_arrival(proof)?;
             let expected = r.home_nonces.get(&identity).copied().unwrap_or(0);
-            if nonce != expected {
+            // An older adoption stays spent. A gap is allowed: the endpoint
+            // counts a home call that can never run here, and the adoption
+            // must not wait behind it for good. Only the account the home
+            // owner named can submit it, so nobody else skips the calls
+            // before it.
+            if nonce < expected {
                 return Err(Refusal::HomeNonce {
                     expected,
                     got: nonce,
                 });
             }
             r.home_nonces
-                .insert(identity, expected.checked_add(1).ok_or(Refusal::Overflow)?);
+                .insert(identity, nonce.checked_add(1).ok_or(Refusal::Overflow)?);
             let mut moved: u64 = 0;
             let fungible_keys: Vec<(AssetClassId, u128)> = r
                 .balances

@@ -744,6 +744,81 @@ fn escape_removes_asset_from_object_layer() {
     assert_eq!(w.reg.unique.get(&asset).unwrap().holder, None);
 }
 
+/// The escaped event has a transaction door: without one the asset was out at
+/// home and still for sale here.
+#[test]
+fn an_escape_reaches_the_registry_through_the_departure_door() {
+    let mut w = World::new(HomeVmFamily::Evm);
+    let asset = w
+        .arrive_unique(4, &w.fx.address(0x31), Some(alice()))
+        .unwrap();
+    let raw = w.fx.escaped(
+        &w.endpoint,
+        AssetKind::Unique,
+        &w.unique,
+        &w.fx.native_id(4),
+        &w.fx.address(0x31),
+    );
+    let tx = ObjectLayerTx::ConfirmDeparture(w.proof(raw));
+    let ctx = TxContext {
+        height: 1,
+        signer: Address([0x77; 32]),
+        activation: ACTIVATION,
+        finality: &YES,
+        domain_active: &|_| true,
+        home_state_root: None,
+        require_home_state_proofs: false,
+        home_stipend_verifier: None,
+    };
+    let unproven = TxContext {
+        finality: &Proven(false),
+        ..ctx
+    };
+    assert_eq!(
+        tx.apply(&mut w.reg, &unproven),
+        Err(TxRefusal::Refused(Refusal::UnprovenEvent))
+    );
+    let ctx = TxContext {
+        finality: &YES,
+        ..unproven
+    };
+    tx.apply(&mut w.reg, &ctx).unwrap();
+    assert_eq!(w.reg.unique.get(&asset).unwrap().location, Location::Home);
+    assert_eq!(
+        w.reg.call(alice(), &[w.unique_call(4, alice(), bob())]),
+        Err(Refusal::AssetNotHere)
+    );
+}
+
+/// A home call that can never run holds back the calls after it, not the
+/// adoption that ends the home identity.
+#[test]
+fn an_adoption_passes_a_home_call_that_cannot_run() {
+    let mut w = World::new(HomeVmFamily::Evm);
+    let home = w.fx.address(0x31);
+    let asset = w.arrive_unique(3, &home, None).unwrap();
+    let Holder::Account(alice_addr) = alice() else {
+        unreachable!()
+    };
+    let raw = w.fx.call(&w.endpoint, &home, 0, b"not a call list");
+    let stuck = w.proof(raw);
+    assert_eq!(w.reg.home_call(&stuck, &YES), Err(Refusal::BadCallList));
+    let raw = w.fx.call(&w.endpoint, &home, 1, alice_addr.as_bytes());
+    let adopt = w.proof(raw);
+    assert_eq!(w.reg.adopt_with_proof(alice_addr, &adopt, &YES), Ok(1));
+    assert_eq!(w.reg.unique.get(&asset).unwrap().holder, Some(alice()));
+    // The calls numbered before the adoption are void.
+    let raw = w.fx.call(&w.endpoint, &home, 1, alice_addr.as_bytes());
+    let older = w.proof(raw);
+    assert_eq!(
+        w.reg.adopt_with_proof(alice_addr, &older, &YES),
+        Err(Refusal::HomeNonce {
+            expected: 2,
+            got: 1
+        })
+    );
+}
+
 #[test]
 fn tentative_events_are_refused_until_step_6() {
     let mut w = World::new(HomeVmFamily::Evm);
@@ -1188,7 +1263,7 @@ fn settlement_charter_requires_domain_operator_and_refresh_requires_state_proof(
     assert_ne!(attacker, operator);
     let ctx_attacker = crate::settlement::domains::SettlementTxContext {
         sender: attacker,
-        chain_id: crate::core::chain_config::Network::Testnet
+        chain_id: crate::core::chain_config::Network::Devnet
             .chain_id()
             .value(),
         fee: 0,

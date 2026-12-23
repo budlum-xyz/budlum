@@ -318,8 +318,18 @@ impl ObjectLayerTx {
             } => {
                 registry.depart(me, *class, native_id, *amount, home_to.clone(), ctx.height)?;
             }
+            // The endpoint says an asset left, on a departure or by the
+            // emergency exit. Both close the object layer's record of it: an
+            // escaped asset that stayed here could still be sold here.
             Self::ConfirmDeparture(proof) => {
-                registry.confirm_departure(proof, ctx.finality)?;
+                match registry.confirm_departure(proof, ctx.finality) {
+                    Err(Refusal::UnexpectedEvent) => {
+                        registry.record_escape(proof, ctx.finality)?;
+                    }
+                    other => {
+                        other?;
+                    }
+                }
             }
             Self::AuditCode { class } => {
                 registry.audit_code(*class)?;

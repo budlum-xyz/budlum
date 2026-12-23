@@ -866,11 +866,10 @@ impl ForeignLaneState {
             .ok_or_else(|| ForeignAdmissionError::InvalidAdoptProof(String::from("missing record")))
     }
 
-    /// Admits and applies a [`ForeignTx`] against `exec_state` and `account_state`.
+    /// Admits and applies a [`ForeignTx`] against `account_state`.
     pub fn process_foreign_tx(
         &mut self,
         tx: &ForeignTx,
-        exec_state: &ExecutionState,
         account_state: &mut AccountState,
         now_timestamp_secs: u64,
     ) -> Result<VerifiedForeignOutcome, ForeignAdmissionError> {
@@ -881,7 +880,8 @@ impl ForeignLaneState {
             } => {
                 let decoded = decode_ethereum_tx(raw_rlp, BUDLUM_EVM_CHAIN_ID)
                     .map_err(ForeignAdmissionError::Ethereum)?;
-                exec_state
+                account_state
+                    .execution_state
                     .check_evm_alias_collision(&decoded.sender)
                     .map_err(|_| ForeignAdmissionError::AliasCollision)?;
                 let intent = match direct_native_pq_recipient {
@@ -931,7 +931,10 @@ impl ForeignLaneState {
                 direct_native_pq_recipient,
             } => {
                 let decoded = decode_solana_tx(raw_wire).map_err(ForeignAdmissionError::Solana)?;
-                if exec_state.has_registered_alias_collision(EeId::SVM, &decoded.fee_payer) {
+                if account_state
+                    .execution_state
+                    .has_registered_alias_collision(EeId::SVM, &decoded.fee_payer)
+                {
                     return Err(ForeignAdmissionError::AliasCollision);
                 }
                 if !self.recent_blockhashes.contains(&decoded.recent_blockhash) {
@@ -983,7 +986,10 @@ impl ForeignLaneState {
             } => {
                 let decoded = decode_aptos_tx(raw_bcs, BUDLUM_APTOS_CHAIN_ID, now_timestamp_secs)
                     .map_err(ForeignAdmissionError::Aptos)?;
-                if exec_state.has_registered_alias_collision(EeId::MOVE, &decoded.sender) {
+                if account_state
+                    .execution_state
+                    .has_registered_alias_collision(EeId::MOVE, &decoded.sender)
+                {
                     return Err(ForeignAdmissionError::AliasCollision);
                 }
                 let intent = match direct_native_pq_recipient {
@@ -1027,7 +1033,10 @@ impl ForeignLaneState {
                 )
                 .map_err(ForeignAdmissionError::Cosmos)?;
                 let cosmos_bech32 = derive_foreign_cosmos_bech32(&decoded.sender_addr20);
-                if exec_state.has_registered_alias_collision(EeId::WASM, cosmos_bech32.as_bytes()) {
+                if account_state
+                    .execution_state
+                    .has_registered_alias_collision(EeId::WASM, cosmos_bech32.as_bytes())
+                {
                     return Err(ForeignAdmissionError::AliasCollision);
                 }
                 let intent = match direct_native_pq_recipient {
@@ -1071,14 +1080,13 @@ impl ForeignLaneState {
                     advisory_warning,
                 })
             }
-            ForeignTx::Adopt(adopt) => self.apply_adopt_tx(adopt, exec_state, account_state),
+            ForeignTx::Adopt(adopt) => self.apply_adopt_tx(adopt, account_state),
         }
     }
 
     fn apply_adopt_tx(
         &mut self,
         adopt: &AdoptForeignAccountTx,
-        exec_state: &ExecutionState,
         account_state: &mut AccountState,
     ) -> Result<VerifiedForeignOutcome, ForeignAdmissionError> {
         let _ = self.ensure_alert_allows(ForeignIntentKind::Adopt)?;
@@ -1122,12 +1130,23 @@ impl ForeignLaneState {
             &adopt.local_id,
             &digest,
             &adopt.classical_proof,
-            exec_state,
+            &account_state.execution_state,
         )?;
 
-        let (foreign_address, _, _) =
-            self.foreign_account_expectation(adopt.scheme, &adopt.local_id)?;
+        // An adopted account can sign nothing more, so what is paid to it later
+        // would stay there for good. The heir named the first time may sweep it
+        // again. Nobody may name another one.
+        let foreign_address = derive_foreign_account(adopt.scheme, &adopt.local_id);
         let total_attos = account_state.spendable_attos(&foreign_address);
+        let heir = self
+            .accounts
+            .get(&foreign_address)
+            .and_then(|rec| rec.adopted_into);
+        if let Some(heir) = heir {
+            if heir != adopt.native_pq_target || total_attos == 0 {
+                return Err(ForeignAdmissionError::AccountAlreadyAdopted(heir));
+            }
+        }
         let atom_scale = u128::from(ATTOS_PER_ATOM);
         let moved_atoms = u64::try_from(total_attos / atom_scale).unwrap_or(u64::MAX);
         let moved_frac_attos = u64::try_from(total_attos % atom_scale).unwrap_or(0);
@@ -1141,9 +1160,11 @@ impl ForeignLaneState {
                 )
                 .map_err(ForeignAdmissionError::InvalidAdoptProof)?;
         }
-        self.register_native_pq_account(adopt.native_pq_target);
-        let rec = self.upsert_foreign_account(adopt.scheme, &adopt.local_id)?;
-        rec.adopted_into = Some(adopt.native_pq_target);
+        if heir.is_none() {
+            self.register_native_pq_account(adopt.native_pq_target);
+            let rec = self.upsert_foreign_account(adopt.scheme, &adopt.local_id)?;
+            rec.adopted_into = Some(adopt.native_pq_target);
+        }
 
         Ok(VerifiedForeignOutcome::Adopted {
             foreign_address,

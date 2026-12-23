@@ -128,6 +128,10 @@ fn read_uleb128_u32(buf: &[u8], cur: &mut usize) -> Result<u32, AptosEnvelopeErr
             .get(*cur)
             .ok_or_else(|| AptosEnvelopeError::MalformedBcs(String::from("unexpected EOF")))?;
         *cur += 1;
+        // The fifth byte has room for the top four bits only.
+        if shift == 28 && b > 0x0f {
+            break;
+        }
         val |= u32::from(b & 0x7f) << shift;
         if b & 0x80 == 0 {
             if shift > 0 && b == 0 {
@@ -659,5 +663,19 @@ mod hardening_tests {
             matches!(err, AptosEnvelopeError::Expired { .. }),
             "transaction at exact expiration timestamp must be refused with Expired, got: {err:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod uleb_tests {
+    use super::*;
+
+    #[test]
+    fn a_length_past_32_bits_is_not_cut_to_a_shorter_one() {
+        let read = |raw: &[u8]| read_uleb128_u32(raw, &mut 0).ok();
+        assert_eq!(read(&[0xff, 0xff, 0xff, 0xff, 0x0f]), Some(u32::MAX));
+        // Bit 32 on top of 1: cut to 32 bits, it reads as 1.
+        assert_eq!(read(&[0x81, 0x80, 0x80, 0x80, 0x10]), None);
+        assert_eq!(read(&[0x81, 0x80, 0x80, 0x80, 0x80, 0x01]), None);
     }
 }

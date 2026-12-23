@@ -990,9 +990,8 @@ impl ExecutionCoordinator {
         tx: &ForeignTx,
         now_timestamp_secs: u64,
     ) -> Result<VerifiedForeignOutcome, ForeignAdmissionError> {
-        let exec_snapshot = state.execution_state.clone();
         let mut lane = state.execution_state.foreign_lane.clone();
-        let outcome = lane.process_foreign_tx(tx, &exec_snapshot, state, now_timestamp_secs)?;
+        let outcome = lane.process_foreign_tx(tx, state, now_timestamp_secs)?;
         state.execution_state.foreign_lane = lane;
         Ok(outcome)
     }
@@ -1312,11 +1311,12 @@ impl ExecutionCoordinator {
                                 tx.max_fee_per_bgu_attos,
                                 tx.max_priority_fee_per_bgu_attos,
                             )
-                            .and_then(|(base_total, tip_total)| {
+                            // A sum past `u128` is more than anyone holds, so
+                            // it reverts this transaction and not the block.
+                            .map(|(base_total, tip_total)| {
                                 base_total
-                                    .checked_add(tip_total)
-                                    .and_then(|fee| fee.checked_add(deposit.net_charge_attos))
-                                    .ok_or_else(|| String::from("UEL fee + deposit overflow"))
+                                    .saturating_add(tip_total)
+                                    .saturating_add(deposit.net_charge_attos)
                             })
                             .map_err(AttemptError::Deterministic)?;
                             if state.spendable_attos(&tx.sender) < owed {
@@ -1460,7 +1460,7 @@ fn claim_alias_deposit(
     overlay.transfer_attos(state, &waiting, owner, attos, BudEnvUnit::EvmWei)
 }
 
-/// BGU per byte of a row read by an environment that charges by the step.
+/// BGU per byte of key and value read by an environment that charges by the step.
 const READ_BYTE_BGU: u64 = 1;
 
 /// The EVM worker runs the code at the last 20 bytes of a longer target, and the
@@ -1605,8 +1605,9 @@ impl HostRead for HostBridge<'_> {
             .read(&self.state.execution_state, self.cache, ns.as_str(), key)?;
         // As with the bytes they write, these three do not price what they
         // load, and a program is decoded and checked again on every call.
-        if let (EeId::SVM | EeId::MOVE | EeId::BUDZERO, Some(value)) = (self.frame_actor.ee, &row) {
-            let bytes = u64::try_from(value.len()).unwrap_or(u64::MAX);
+        if let EeId::SVM | EeId::MOVE | EeId::BUDZERO = self.frame_actor.ee {
+            let value_bytes = row.as_ref().map_or(0, Vec::len);
+            let bytes = u64::try_from(key.len().saturating_add(value_bytes)).unwrap_or(u64::MAX);
             if self
                 .overlay
                 .owe_read(bytes.saturating_mul(READ_BYTE_BGU))

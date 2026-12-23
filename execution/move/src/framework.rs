@@ -61,6 +61,9 @@ pub const FRAMEWORK_ADDRESS: [u8; 32] = {
     out
 };
 
+/// Most operations one function or script may hold.
+pub const MAX_MOVE_FUNCTION_OPS: usize = 4_096;
+
 /// Disabled Aptos-specific governance and staking module names under `0x1`
 /// (canonical Move block context specification).
 pub const DISABLED_FRAMEWORK_MODULES: &[&str] = &[
@@ -179,6 +182,68 @@ pub fn is_valid_move_tag(tag: &str) -> bool {
     !tag.is_empty()
         && tag.len() <= MAX_MOVE_TAG_LEN
         && tag.bytes().all(|b| (0x21..=0x7E).contains(&b))
+}
+
+/// Full name of `name` as module `module` at `address` declares it.
+///
+/// The address is always written out in full, so a type has one spelling and
+/// one key.
+#[must_use]
+pub fn move_type_tag(address: &[u8; 32], module: &str, name: &str) -> String {
+    format!("0x{}::{module}::{name}", hex::encode(address))
+}
+
+/// Refuses an operation on a type its module does not declare.
+///
+/// Move lets only the module that declares a type store a value of it or emit
+/// it. Without this rule any module, once called, could overwrite what another
+/// one keeps in its caller's account.
+fn check_type_owner(op: &MoveOp, module: &CompiledMoveModule) -> Result<(), String> {
+    let (MoveOp::WriteResource {
+        resource_tag: tag, ..
+    }
+    | MoveOp::WriteResourceFromArg {
+        resource_tag: tag, ..
+    }
+    | MoveOp::EmitEvent {
+        event_type: tag, ..
+    }) = op
+    else {
+        return Ok(());
+    };
+    let own = move_type_tag(&module.address, &module.name, "");
+    if tag.strip_prefix(&own).is_some_and(is_valid_move_ident) {
+        return Ok(());
+    }
+    Err(format!(
+        "Move module writes or emits '{tag}', which is not a type of its own ({own}...)"
+    ))
+}
+
+/// Checks the operations of a script, which declares no type and so can neither
+/// store a resource nor emit an event.
+///
+/// # Errors
+///
+/// Returns an error for an operation a script may not run.
+pub fn verify_move_script(ops: &[MoveOp]) -> Result<(), String> {
+    if ops.len() > MAX_MOVE_FUNCTION_OPS {
+        return Err(format!(
+            "Move script exceeds {MAX_MOVE_FUNCTION_OPS}-instruction cap"
+        ));
+    }
+    for op in ops {
+        if matches!(
+            op,
+            MoveOp::WriteResource { .. }
+                | MoveOp::WriteResourceFromArg { .. }
+                | MoveOp::EmitEvent { .. }
+        ) {
+            return Err("a Move script cannot store resources or emit events".to_string());
+        }
+        validate_move_op(op, false)?;
+    }
+    Ok(())
 }
 
 fn validate_move_op(op: &MoveOp, is_view: bool) -> Result<(), String> {
@@ -353,14 +418,15 @@ pub fn verify_move_module_bytes(
                 func.name
             ));
         }
-        if func.code.len() > 4_096 {
+        if func.code.len() > MAX_MOVE_FUNCTION_OPS {
             return Err(format!(
-                "Move function '{}' exceeds 4096-instruction cap",
+                "Move function '{}' exceeds {MAX_MOVE_FUNCTION_OPS}-instruction cap",
                 func.name
             ));
         }
         for op in &func.code {
             validate_move_op(op, func.is_view)?;
+            check_type_owner(op, &module)?;
         }
     }
     Ok(module)
@@ -466,11 +532,11 @@ mod tests {
     fn red_verify_move_module_rejects_mutating_op_inside_view_function() {
         let mutating_ops = vec![
             MoveOp::WriteResource {
-                resource_tag: "0x33::vault::State".to_string(),
+                resource_tag: move_type_tag(&[0x33; 32], "vault", "State"),
                 value: vec![1],
             },
             MoveOp::WriteResourceFromArg {
-                resource_tag: "0x33::vault::State".to_string(),
+                resource_tag: move_type_tag(&[0x33; 32], "vault", "State"),
                 arg_index: 0,
             },
             MoveOp::TransferOctas {
@@ -478,7 +544,7 @@ mod tests {
                 octas: 1,
             },
             MoveOp::EmitEvent {
-                event_type: "0x33::vault::Evt".to_string(),
+                event_type: move_type_tag(&[0x33; 32], "vault", "Evt"),
                 payload: vec![1],
             },
             MoveOp::UniversalCall {
@@ -570,7 +636,7 @@ mod tests {
                 is_view: false,
                 code: vec![
                     MoveOp::WriteResource {
-                        resource_tag: "0x33::vault::State".to_string(),
+                        resource_tag: move_type_tag(&[0x33; 32], "vault", "State"),
                         value: vec![1, 2, 3],
                     },
                     MoveOp::TransferOctas {
@@ -578,7 +644,7 @@ mod tests {
                         octas: 50,
                     },
                     MoveOp::EmitEvent {
-                        event_type: "0x33::vault::Done".to_string(),
+                        event_type: move_type_tag(&[0x33; 32], "vault", "Done"),
                         payload: vec![9],
                     },
                     MoveOp::UniversalCall {
@@ -597,7 +663,7 @@ mod tests {
                 code: vec![
                     MoveOp::ReadResource {
                         owner: None,
-                        resource_tag: "0x33::vault::State".to_string(),
+                        resource_tag: move_type_tag(&[0x33; 32], "vault", "State"),
                     },
                     MoveOp::UniversalCall {
                         target_ee: 0x01,
@@ -648,5 +714,50 @@ mod tests {
             }],
         }]);
         assert!(encode_move_module(&huge_const).is_err());
+    }
+
+    #[test]
+    fn a_module_stores_and_emits_only_the_types_it_declares() {
+        let verify = |tag: String| {
+            [
+                MoveOp::WriteResource {
+                    resource_tag: tag.clone(),
+                    value: vec![1],
+                },
+                MoveOp::WriteResourceFromArg {
+                    resource_tag: tag.clone(),
+                    arg_index: 0,
+                },
+                MoveOp::EmitEvent {
+                    event_type: tag,
+                    payload: vec![1],
+                },
+            ]
+            .map(|op| {
+                assert!(verify_move_script(std::slice::from_ref(&op)).is_err());
+                let m = sample_module(vec![MoveFunctionDef {
+                    name: "write".to_string(),
+                    is_entry: true,
+                    is_view: false,
+                    code: vec![op],
+                }]);
+                let mut raw = MOVE_MODULE_MAGIC.to_vec();
+                raw.extend_from_slice(&MOVE_MAX_VERSION.to_le_bytes());
+                raw.extend(serde_json::to_vec(&m).unwrap());
+                verify_move_module_bytes(&raw, None).is_ok()
+            })
+        };
+        let own = [0x33; 32];
+        assert_eq!(verify(move_type_tag(&own, "vault", "State")), [true; 3]);
+        for foreign in [
+            move_type_tag(&[0x34; 32], "vault", "State"),
+            move_type_tag(&own, "bank", "State"),
+            move_type_tag(&own, "vault", ""),
+            move_type_tag(&own, "vault", "a::b"),
+            "0x33::vault::State".to_string(),
+            "0x1::coin::CoinStore".to_string(),
+        ] {
+            assert_eq!(verify(foreign), [false; 3]);
+        }
     }
 }

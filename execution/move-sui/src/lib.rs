@@ -208,7 +208,8 @@ pub fn decode_sui_package_bundle(raw: &[u8]) -> Result<Vec<SuiCompiledModule>, E
     if mods.is_empty() || mods.len() > 256 {
         return Err(ee_bad_code("invalid Sui package module count".into()));
     }
-    for (idx, m) in mods.iter().enumerate() {
+    let mut module_names = std::collections::BTreeSet::new();
+    for m in &mods {
         if m.name.is_empty()
             || m.exported_functions.is_empty()
             || m.exported_functions.len() > 1_024
@@ -217,15 +218,13 @@ pub fn decode_sui_package_bundle(raw: &[u8]) -> Result<Vec<SuiCompiledModule>, E
                 "empty or oversized module/function table".into(),
             ));
         }
-        if mods[(idx + 1)..].iter().any(|other| other.name == m.name) {
+        if !module_names.insert(m.name.as_str()) {
             return Err(ee_bad_code("duplicate Sui module name in package".into()));
         }
-        for (f_idx, fn_name) in m.exported_functions.iter().enumerate() {
-            if fn_name.is_empty()
-                || m.exported_functions[(f_idx + 1)..]
-                    .iter()
-                    .any(|other| other == fn_name)
-            {
+        // A set, not a pairwise scan: a full package holds 256 tables of 1,024 names.
+        let mut function_names = std::collections::BTreeSet::new();
+        for fn_name in &m.exported_functions {
+            if fn_name.is_empty() || !function_names.insert(fn_name.as_str()) {
                 return Err(ee_bad_code(
                     "empty or duplicate Sui exported function".into(),
                 ));
@@ -235,9 +234,15 @@ pub fn decode_sui_package_bundle(raw: &[u8]) -> Result<Vec<SuiCompiledModule>, E
     Ok(mods)
 }
 
-fn derive_sui_object_id(tx_hash: &[u8; 32], ordinal: u64) -> [u8; 32] {
+/// The id of the `ordinal`-th object a transaction creates.
+///
+/// The sender is part of it: `tx_hash` is a field the sender fills in, so an id
+/// taken from it alone could be occupied first by anyone who saw the
+/// transaction waiting, and its owner's call then failed as "already exists".
+fn derive_sui_object_id(sender: &[u8; 32], tx_hash: &[u8; 32], ordinal: u64) -> [u8; 32] {
     let mut h = Blake2b256::new();
-    h.update(b"BDLM_SUI_OBJ_ID_V1");
+    h.update(b"BDLM_SUI_OBJ_ID_V2");
+    h.update(sender);
     h.update(tx_hash);
     h.update(ordinal.to_le_bytes());
     h.finalize().into()
@@ -404,7 +409,7 @@ impl ExecutionEnvironment for MoveSuiWorker {
                     gas_used,
                 ));
             };
-            let pkg_id = derive_sui_object_id(&call.tx_hash, 0);
+            let pkg_id = derive_sui_object_id(&sender32, &call.tx_hash, 0);
             if let Err(outcome) = ensure_fresh_object_id(
                 host,
                 &pkg_id,
@@ -469,7 +474,7 @@ impl ExecutionEnvironment for MoveSuiWorker {
                             return Err(ee_reverted(b"bad Sui modules".to_vec(), gas_used));
                         }
                         let pkg_ord = next_ordinal(&mut ordinal, gas_used)?;
-                        let pkg_id = derive_sui_object_id(&call.tx_hash, pkg_ord);
+                        let pkg_id = derive_sui_object_id(&sender32, &call.tx_hash, pkg_ord);
                         ensure_fresh_object_id(
                             host,
                             &pkg_id,
@@ -509,7 +514,7 @@ impl ExecutionEnvironment for MoveSuiWorker {
                                 ));
                             }
                             let coin_ord = next_ordinal(&mut ordinal, gas_used)?;
-                            let coin_id = derive_sui_object_id(&call.tx_hash, coin_ord);
+                            let coin_id = derive_sui_object_id(&sender32, &call.tx_hash, coin_ord);
                             ensure_fresh_object_id(
                                 host,
                                 &coin_id,
@@ -547,7 +552,7 @@ impl ExecutionEnvironment for MoveSuiWorker {
                             ));
                         }
                         let coin_ord = next_ordinal(&mut ordinal, gas_used)?;
-                        let coin_id = derive_sui_object_id(&call.tx_hash, coin_ord);
+                        let coin_id = derive_sui_object_id(&sender32, &call.tx_hash, coin_ord);
                         ensure_fresh_object_id(
                             host,
                             &coin_id,
@@ -606,7 +611,7 @@ impl ExecutionEnvironment for MoveSuiWorker {
                             };
                             rem = next_rem;
                             let new_ord = next_ordinal(&mut ordinal, gas_used)?;
-                            let new_id = derive_sui_object_id(&call.tx_hash, new_ord);
+                            let new_id = derive_sui_object_id(&sender32, &call.tx_hash, new_ord);
                             ensure_fresh_object_id(
                                 host,
                                 &new_id,
@@ -883,7 +888,7 @@ impl ExecutionEnvironment for MoveSuiWorker {
                             }
                         }
                         let out_ord = next_ordinal(&mut ordinal, gas_used)?;
-                        let out_id = derive_sui_object_id(&call.tx_hash, out_ord);
+                        let out_id = derive_sui_object_id(&sender32, &call.tx_hash, out_ord);
                         // Price both the fresh permanent object bytes and the receipt log copy.
                         let write_and_log_cost = (arg_bytes.len() as u64)
                             .saturating_mul(2)
@@ -1658,7 +1663,7 @@ mod tests {
         );
         assert_eq!(unfunded.status, OutcomeStatus::Revert);
         assert!(
-            read_sui_object(&host, &derive_sui_object_id(&[0x90; 32], 0))
+            read_sui_object(&host, &derive_sui_object_id(&[0x55; 32], &[0x90; 32], 0))
                 .expect("read")
                 .is_none()
         );
@@ -1678,6 +1683,40 @@ mod tests {
         assert_eq!(self_merge.status, OutcomeStatus::Revert);
         let after = read_sui_object(&host, &coin).expect("read").expect("coin");
         assert_eq!(after.contents, 250u64.to_le_bytes().to_vec());
+    }
+
+    #[test]
+    fn a_full_function_table_decodes_and_a_repeat_in_it_is_refused() {
+        let mut module = SuiCompiledModule {
+            name: "wide".to_string(),
+            exported_functions: (0..1_024).map(|i| format!("f{i}")).collect(),
+            bytecode: vec![1],
+        };
+        let raw = encode_sui_package_bundle(std::slice::from_ref(&module)).expect("encode");
+        assert!(decode_sui_package_bundle(&raw).is_ok());
+
+        let raw = encode_sui_package_bundle(&[module.clone(), module.clone()]).expect("encode");
+        assert!(decode_sui_package_bundle(&raw).is_err(), "module twice");
+
+        module.exported_functions[1_023] = "f0".to_string();
+        let raw = encode_sui_package_bundle(&[module]).expect("encode");
+        assert!(decode_sui_package_bundle(&raw).is_err(), "function twice");
+    }
+
+    /// `tx_hash` is a field the sender fills in. Mallory copies it from the owner's waiting
+    /// transaction and gets in first; the owner's own publish must still go through.
+    #[test]
+    fn a_copied_tx_hash_does_not_occupy_another_senders_object_ids() {
+        let mut worker = MoveSuiWorker::with_activation_height(Some(0));
+        let mut host = MemoryHost::new(100_000_000);
+        let mallory = EeIdentity {
+            ee: EeId::MOVE_SUI,
+            id: vec![0xBB; 32],
+        };
+        let owner = publisher();
+        let (taken, _) = publish(&mut worker, &mut host, &mallory, "counter", 0xD0);
+        let (pkg, _) = publish(&mut worker, &mut host, &owner, "counter", 0xD0);
+        assert_ne!(taken, pkg);
     }
 
     #[test]
@@ -1736,7 +1775,7 @@ mod tests {
             0xA3,
         );
         assert_eq!(first.status, OutcomeStatus::Success);
-        let minted_id = derive_sui_object_id(&[0xA3; 32], 0);
+        let minted_id = derive_sui_object_id(&[0x66; 32], &[0xA3; 32], 0);
 
         let overwrite = run(
             &mut worker,

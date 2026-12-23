@@ -573,6 +573,25 @@ mod tests {
         }
     }
 
+    /// Some contents drive the coder's range to zero. The encoder used to
+    /// write bytes forever on them; now it either refuses or round trips.
+    #[test]
+    fn a_context_mix_encoder_out_of_range_refuses_instead_of_running_on() {
+        let content = noise(1 << 20);
+        let mut refused = 0usize;
+        for piece in content.chunks(1 << 17) {
+            match codecs::encode_codec(CONTEXT_MIX_ID, piece) {
+                Ok(encoded) => assert_eq!(
+                    decode(CONTEXT_MIX_ID, &encoded, piece.len() as u64).unwrap(),
+                    piece
+                ),
+                Err(CodecError::Encode(_)) => refused += 1,
+                Err(other) => panic!("unexpected refusal: {other:?}"),
+            }
+        }
+        assert!(refused > 0, "no piece reached the zero range");
+    }
+
     /// The control for the two tests above: no stream the encoder writes reads past its own
     /// last byte, so refusing at the end of the payload never refuses a real object.
     #[test]
