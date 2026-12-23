@@ -171,8 +171,10 @@ newest certified checkpoint and writes the proofs the walk rests on, with the
 root of one state module (`--module`, the `.bud` registry by default) under
 that checkpoint's state root. `verify` walks the file again and prints the height
 and the two roots. It takes the reader's own genesis or trust file, never one
-from the export, and refuses a file that differs in any byte from what
-`export` wrote.
+from the export, and refuses a file whose proofs differ in any byte from what
+`export` wrote. One number is not proven: `leafCount`, how many modules the
+state has. It says which way the path takes, and a wrong one opens the same
+module root or none.
 
 ### What the client checks
 

@@ -61,7 +61,9 @@ pub struct ModuleProof {
     pub module_root: [u8; 32],
     /// The leaf's position in tag order.
     pub index: u64,
-    /// How many modules the tree holds.
+    /// How many modules the tree holds. It says which way the path takes and
+    /// is not proven: with a wrong count the path opens the same module root
+    /// or none, since the leaf holds the tag.
     pub leaf_count: u64,
     /// The siblings from the leaf up; a level where the node moved up
     /// unpaired contributes none.
@@ -185,6 +187,16 @@ mod tests {
             ..proof()
         };
         assert_eq!(long.state_root(), None);
+        // A count that leaves the path as it is changes nothing it proves.
+        let root = proof().state_root().unwrap();
+        for leaf_count in 1..40 {
+            let counted = ModuleProof {
+                leaf_count,
+                ..proof()
+            };
+            let opened = counted.verified_root("bns_v1", 20, &root);
+            assert_eq!(opened, (leaf_count == 3).then_some([1; 32]));
+        }
         let short = ModuleProof {
             siblings: Vec::new(),
             ..proof()
