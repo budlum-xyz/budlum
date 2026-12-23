@@ -16,7 +16,7 @@ use crate::consensus::ldf::lanes::{CommitteeSeat, WorkLaneState, WorkMember};
 use crate::consensus::ldf::params::LdfParams;
 use crate::consensus::ldf::sig::{Lane, LaneSigner};
 use crate::consensus::ldf::succession::{
-    door_entry, fallback_allowed, heir_acc, lane_a_block_wins, EntryOutcome, HalfCertificate,
+    door_entry, fallback_opens, heir_acc, lane_a_block_wins, EntryOutcome, HalfCertificate,
     HeirProof, HeirSync, LaneAlive, LaneState, SuccessionError,
 };
 use crate::consensus::ldf::LdfState;
@@ -637,27 +637,46 @@ fn no_heir_means_no_leak_and_no_succession() {
 #[test]
 fn fallback_proposer_only_after_gap() {
     let p = params();
-    let gap_ms = u128::from(p.fallback_gap_slots) * u128::from(p.slot_secs) * 1_000;
-    assert!(!fallback_allowed(0, gap_ms - 1, &p, LaneState::Silent));
-    assert!(fallback_allowed(0, gap_ms, &p, LaneState::Silent));
-    assert!(fallback_allowed(0, 1, &p, LaneState::Dead));
+    let slot_ms = u128::from(p.slot_secs) * 1_000;
+    let gap_ms = u128::from(p.fallback_gap_slots) * slot_ms;
+    assert_eq!(fallback_opens(7, &p, LaneState::Silent), 7 + gap_ms);
+    assert_eq!(fallback_opens(7, &p, LaneState::Healthy), 7 + gap_ms);
+    assert_eq!(fallback_opens(7, &p, LaneState::Dead), 7 + slot_ms);
     let mut w = world();
-    w.ldf.committee_seats = vec![CommitteeSeat {
-        seat: 0,
-        member: [0x81; 32],
-    }];
-    assert_eq!(w.ldf.fallback_proposer(CHAIN, 10, 0, gap_ms - 1), None);
+    w.ldf.committee_seats = (0..5)
+        .map(|seat| CommitteeSeat {
+            seat,
+            member: [0x81 + u8::try_from(seat).unwrap(); 32],
+        })
+        .collect();
+    // Every seat gets its turn, one slot after the one before it, past the
+    // ranks a lock may have: the chain does not wait for one leader for ever.
+    let mut ranks = Vec::new();
+    for seat in &w.ldf.committee_seats {
+        let rank_at = |ms| w.ldf.fallback_rank(CHAIN, 10, 0, ms, &seat.member);
+        let rank = rank_at(u128::MAX).expect("every committee member has a rank");
+        let turn = gap_ms + u128::from(rank) * slot_ms;
+        assert_eq!(rank_at(turn - 1), None);
+        assert_eq!(rank_at(turn), Some(rank));
+        ranks.push(rank);
+    }
+    ranks.sort_unstable();
+    assert_eq!(ranks, [0, 1, 2, 3, 4]);
     assert_eq!(
-        w.ldf.fallback_proposer(CHAIN, 10, 0, gap_ms),
-        Some([0x81; 32])
+        w.ldf.fallback_rank(CHAIN, 10, 0, u128::MAX, &[0x99; 32]),
+        None
     );
 }
 
 #[test]
 fn lane_a_block_beats_fallback_block() {
-    assert!(lane_a_block_wins(40, 40));
-    assert!(lane_a_block_wins(39, 40));
-    assert!(!lane_a_block_wins(41, 40));
+    let p = params();
+    let slot_ms = u128::from(p.slot_secs) * 1_000;
+    let at = |slot: u128| slot * slot_ms;
+    assert!(lane_a_block_wins(at(40), at(40), &p));
+    assert!(lane_a_block_wins(at(41) - 1, at(40), &p), "the same slot");
+    assert!(lane_a_block_wins(at(39), at(40), &p));
+    assert!(!lane_a_block_wins(at(41), at(40), &p));
 }
 
 #[test]

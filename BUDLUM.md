@@ -35,6 +35,13 @@ one-lane mode takes over. That mode needs two things from operators: somebody re
 headers and entries, and the surviving lane's anchors are written to the heir's ledger by hand; no
 node pays Ethereum gas by itself. While nobody does either, no weight melts and finality waits.
 
+**When lane A stops proposing.** Lane A elects the producer of every block. Once its last block is
+`fallback_gap_slots` slots old (20 on both public networks), or as soon as it is dead, the lane B
+lock leaders of the height propose in its place, rank by rank, one slot apart
+([src/consensus/ldf/fallback.rs](src/consensus/ldf/fallback.rs)). The block carries the `FALLBACK`
+flag and one signature, the leader's lock over it, which binds the whole header. On one parent and at
+one ladder step a lane A block of the same or an earlier slot goes first.
+
 **One-lane mode.** When one lane loses its quorum, the other anchors two-thirds half certificates in the heir's
 ledger: [contracts/BudlumHeirLog.sol](contracts/BudlumHeirLog.sol), ownerless and not upgradeable,
 on the chain the genesis names (Ethereum Sepolia for testnet). Every witnessed checkpoint melts the

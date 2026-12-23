@@ -105,6 +105,7 @@ pub enum ChainCommand {
         oneshot::Sender<Result<(), crate::mempool::pool::BundleRefusal>>,
     ),
     ProduceBlock(Address, oneshot::Sender<Option<Block>>),
+    ProduceFallbackBlock(oneshot::Sender<Option<Block>>),
     ValidateAndAddBlock(Box<Block>, oneshot::Sender<Result<(), String>>),
     GetTransactionByHash(String, oneshot::Sender<Option<Transaction>>),
     GetTxReceipt(String, oneshot::Sender<Option<serde_json::Value>>),
@@ -925,6 +926,13 @@ impl ChainHandle {
             tracing::error!(error = %e, "Failed to send ProduceBlock command to chain actor");
             return None;
         }
+        rx.await.unwrap_or(None)
+    }
+
+    /// The fallback block of this node's lane B key, when its turn has come.
+    pub async fn produce_fallback_block(&self) -> Option<Block> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.tx.send(ChainCommand::ProduceFallbackBlock(tx)).await;
         rx.await.unwrap_or(None)
     }
 
@@ -3359,6 +3367,13 @@ impl ChainActor {
                 }
                 ChainCommand::ProduceBlock(producer, tx) => {
                     let result = self.blockchain.produce_block(producer);
+                    if result.is_some() {
+                        self.blockchain.start_pending_finality_round();
+                    }
+                    let _ = tx.send(result);
+                }
+                ChainCommand::ProduceFallbackBlock(tx) => {
+                    let result = self.blockchain.produce_fallback_block();
                     if result.is_some() {
                         self.blockchain.start_pending_finality_round();
                     }

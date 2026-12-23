@@ -41,6 +41,7 @@ pub mod aggregate;
 pub mod certificate;
 pub mod deep_lock;
 pub mod echo;
+pub mod fallback;
 pub mod heir;
 pub mod heir_client;
 pub mod lane_era;

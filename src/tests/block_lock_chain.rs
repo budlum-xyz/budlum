@@ -439,6 +439,140 @@ fn a_validator_hands_its_lane_a_key_over_before_the_era_ends() {
     assert_eq!(key_of(&follower), first);
 }
 
+/// Lane A is dead on this chain: the fallback comes in the next slot.
+fn without_lane_a(mut node: Blockchain) -> Blockchain {
+    node.state.settlement.ldf.succession.dead = Some(Lane::A);
+    node
+}
+
+/// A work-lane operator without a validator key, whose turn it is at once:
+/// the devnet genesis is long past and the node has watched it since.
+fn waiting_worker(keys: &ValidatorKeys) -> Blockchain {
+    let (mut worker, _) = chain_as(keys, Role::WorkerOnly);
+    assert!(
+        worker.produce_fallback_block().is_none(),
+        "a node that just saw the tip waits out the gap itself"
+    );
+    worker.tip_first_seen = Some((worker.chain[0].hash.clone(), 0));
+    worker
+}
+
+#[test]
+fn a_silent_lane_a_leaves_the_block_to_the_lock_leader() {
+    let keys = ValidatorKeys::generate().unwrap();
+    let mut worker = without_lane_a(chain_as(&keys, Role::WorkerOnly).0);
+    let (follower, _) = chain(&keys, false);
+    let mut follower = without_lane_a(follower);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+    for height in 1..=3u64 {
+        let block = loop {
+            if let Some(block) = worker.produce_fallback_block() {
+                break block;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no fallback block at height {height}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        };
+        assert!(block.is_fallback());
+        assert_eq!(block.producer, Some(Address(MEMBER)));
+        assert!(block.signature.as_ref().is_none_or(Vec::is_empty));
+        // The seal of the parent is the lock this block carries.
+        let lock = block.parent_lock.as_ref().expect("the lock of the parent");
+        if height > 1 {
+            let parent = worker.chain[usize::try_from(height).unwrap() - 1].clone();
+            assert_eq!(lock.signature, parent.seal);
+            assert_eq!(lock.proposal_commit, parent.proposal_commit);
+        }
+        assert!(block.lane_flags.has(LaneFlags::LOCKED));
+        follower
+            .validate_and_add_block(block)
+            .unwrap_or_else(|e| panic!("follower refused block {height}: {e}"));
+    }
+    assert_eq!(
+        follower.state.settlement.ldf.ladder,
+        worker.state.settlement.ldf.ladder
+    );
+    assert_eq!(
+        follower.state.calculate_state_root(),
+        worker.state.calculate_state_root()
+    );
+}
+
+/// While lane A may still come, the block of its producer goes first.
+#[test]
+fn a_fallback_block_waits_for_the_gap_and_yields_to_lane_a() {
+    let keys = ValidatorKeys::generate().unwrap();
+    let mut worker = waiting_worker(&keys);
+    let (mut leader, producer) = chain(&keys, true);
+    let own = leader.produce_block(producer).expect("lane A's block 1");
+    let fallback = worker.produce_fallback_block().expect("a fallback block 1");
+    // The next one has to wait for its own gap.
+    assert!(worker.produce_fallback_block().is_none());
+
+    // Whichever came first, both nodes end on lane A's block.
+    assert!(worker.prefers_candidate(&[worker.chain[0].clone(), own]));
+    assert!(!leader.prefers_candidate(&[leader.chain[0].clone(), fallback]));
+}
+
+#[test]
+fn a_fallback_block_is_bound_by_its_one_signature() {
+    let keys = ValidatorKeys::generate().unwrap();
+    let block = waiting_worker(&keys)
+        .produce_fallback_block()
+        .expect("a fallback block");
+    type Change = Box<dyn Fn(&mut crate::core::block::Block)>;
+    let changes: Vec<(&str, Change)> = vec![
+        ("round", Box::new(|b| b.nonce = 1)),
+        ("time", Box::new(|b| b.timestamp -= 1)),
+        ("reveal", Box::new(|b| b.hcle_reveal[0] ^= 1)),
+        (
+            "producer",
+            Box::new(|b| b.producer = Some(Address([9; 32]))),
+        ),
+        ("evidence", Box::new(|b| b.slashing_evidence = Some(vec![]))),
+        ("seal", Box::new(|b| b.seal[40] ^= 1)),
+        ("no seal", Box::new(|b| b.seal.clear())),
+        ("identity", Box::new(|b| b.signature = Some(vec![1; 64]))),
+        (
+            "lane A's block",
+            Box::new(|b| b.lane_flags.0 &= !LaneFlags::FALLBACK),
+        ),
+    ];
+    for (what, change) in changes {
+        let mut forged = block.clone();
+        change(&mut forged);
+        // As an attacker would: every unsigned commitment made anew.
+        forged.proposal_commit = forged.proposal_commitment();
+        forged.hash = forged.calculate_hash();
+        let (mut follower, _) = chain(&keys, false);
+        assert!(follower.validate_and_add_block(forged).is_err(), "{what}");
+    }
+    let (mut follower, _) = chain(&keys, false);
+    follower.validate_and_add_block(block).unwrap();
+}
+
+/// A lock leader that seals two fallback blocks of one height has locked
+/// twice, and pays for it.
+#[test]
+fn two_fallback_blocks_of_one_leader_are_a_lock_equivocation() {
+    let keys = ValidatorKeys::generate().unwrap();
+    let first = waiting_worker(&keys)
+        .produce_fallback_block()
+        .expect("a fallback block");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let second = waiting_worker(&keys)
+        .produce_fallback_block()
+        .expect("another one from a copy of the key");
+    assert_ne!(first.hash, second.hash);
+    let (mut follower, _) = chain(&keys, false);
+    follower.validate_and_add_block(first).unwrap();
+    assert!(follower.validate_and_add_block(second).is_err());
+    assert_eq!(follower.pending_lock_equivocations.len(), 1);
+    assert_eq!(follower.pending_lock_equivocations[0].first.leader, MEMBER);
+}
+
 /// The leader at its first checkpoint, before either lane attested it.
 fn leader_at_a_checkpoint() -> (Blockchain, Address, u64) {
     let keys = ValidatorKeys::generate().unwrap();
