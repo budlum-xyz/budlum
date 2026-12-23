@@ -30,16 +30,16 @@
 //! still relevant will be republished by nobody, which is exactly the failure
 //! this module removes for the common case (one or two open rounds).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use crate::chain::finality::{Precommit, Prevote};
+use crate::core::address::Address;
 
 /// Votes held for rounds this node has not opened, at most.
 ///
-/// Two votes per validator per round and a handful of rounds in flight is
-/// single digits; the cap is set far above that so a stall does not lose the
-/// vote that would have ended it, and far below anything a peer can grow.
-const DEFERRED_VOTE_CAP: usize = 128;
+/// Two votes per validator per round: the cap holds two rounds of a set of
+/// 256, and is far below anything a peer can grow.
+const DEFERRED_VOTE_CAP: usize = 1024;
 
 /// Maximum deferred slots one validator identity may occupy at once across
 /// upcoming rounds (prevote + precommit across the 8-checkpoint early-vote horizon).
@@ -53,7 +53,7 @@ pub(crate) enum DeferredVote {
 }
 
 impl DeferredVote {
-    fn voter_id(&self) -> crate::core::address::Address {
+    fn voter_id(&self) -> Address {
         match self {
             Self::Prevote(v) => v.voter_id,
             Self::Precommit(v) => v.voter_id,
@@ -85,7 +85,9 @@ impl DeferredVotes {
 
     /// Hold `vote` for `epoch`/`height`, deduplicating per
     /// `(round, checkpoint_hash, voter, kind)`, bounding each voter's share,
-    /// and dropping the oldest overall when full.
+    /// and dropping the oldest vote of the voter that holds the most when full:
+    /// a few validators that vote far ahead do not push out the single votes of
+    /// the others.
     pub(crate) fn push(&mut self, epoch: u64, height: u64, vote: DeferredVote) {
         let voter = vote.voter_id();
         let is_precommit = vote.is_precommit();
@@ -113,9 +115,24 @@ impl DeferredVotes {
                 let _ = self.inner.remove(pos);
             }
         } else if self.inner.len() >= DEFERRED_VOTE_CAP {
-            self.inner.pop_front();
+            self.drop_from_fullest_voter();
         }
         self.inner.push_back((epoch, height, vote));
+    }
+
+    fn drop_from_fullest_voter(&mut self) {
+        let mut held: BTreeMap<Address, usize> = BTreeMap::new();
+        for (_, _, vote) in &self.inner {
+            *held.entry(vote.voter_id()).or_default() += 1;
+        }
+        let most = held.values().max().copied().unwrap_or(0);
+        let oldest = self
+            .inner
+            .iter()
+            .position(|(_, _, vote)| held.get(&vote.voter_id()) == Some(&most));
+        if let Some(at) = oldest {
+            let _ = self.inner.remove(at);
+        }
     }
 
     /// Drop every vote at or below a finalized height, since finalized rounds
@@ -175,7 +192,6 @@ impl DeferredVotes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::address::Address;
 
     fn prevote(height: u64, salt: u8) -> Prevote {
         Prevote {
@@ -240,15 +256,22 @@ mod tests {
     fn the_store_is_bounded_and_drops_the_oldest() {
         let mut held = DeferredVotes::new();
         for index in 0..(DEFERRED_VOTE_CAP + 8) {
-            let salt = u8::try_from(index % 251).unwrap_or(1);
-            held.push(0, 1, DeferredVote::Prevote(prevote(1, salt)));
+            let mut vote = prevote(1, 1);
+            let mut voter = [0u8; 32];
+            voter[..8].copy_from_slice(&(index as u64).to_le_bytes());
+            vote.voter_id = Address::from(voter);
+            held.push(0, 1, DeferredVote::Prevote(vote));
         }
         let kept = held.take_for(0, 1);
         assert_eq!(kept.len(), DEFERRED_VOTE_CAP);
         match kept.first() {
             Some(DeferredVote::Prevote(vote)) => assert_eq!(
                 vote.voter_id,
-                Address::from([8u8; 32]),
+                {
+                    let mut ninth = [0u8; 32];
+                    ninth[0] = 8;
+                    Address::from(ninth)
+                },
                 "the oldest eight were dropped"
             ),
             other => panic!("unexpected first deferred vote: {other:?}"),
@@ -270,6 +293,21 @@ mod tests {
             2,
             "a single voter flooding rounds must only evict its own slots"
         );
+    }
+
+    /// Validators that fill their share of a full store push out each other's
+    /// votes, not the one vote of an honest validator.
+    #[test]
+    fn many_voters_far_ahead_do_not_evict_single_votes() {
+        let mut held = DeferredVotes::new();
+        held.push(0, 8, DeferredVote::Prevote(prevote(8, 1)));
+        for salt in 100..200 {
+            for round in 10..(10 + MAX_DEFERRED_PER_VOTER as u64) {
+                held.push(0, round, DeferredVote::Prevote(prevote(round, salt)));
+            }
+        }
+        assert_eq!(held.inner.len(), DEFERRED_VOTE_CAP);
+        assert_eq!(held.take_for(0, 8).len(), 1);
     }
 
     #[test]

@@ -1363,6 +1363,21 @@ fn oversized_checkpoint_hash_is_refused_and_oversized_pending_report_is_dropped(
         "got: {precommit_err}"
     );
 
+    // A kept early vote must not carry a megabyte in its lane half.
+    let long_lane = node
+        .handle_precommit(Precommit {
+            chain_id: crate::core::transaction::DEFAULT_CHAIN_ID,
+            epoch: 0,
+            checkpoint_height: 10,
+            checkpoint_hash: "b".repeat(64),
+            voter_id: voter,
+            sig_bls: vec![0; 48],
+            auth_sig: vec![0; 48],
+            lane_sig: vec![0; crate::consensus::ldf::wire::MAX_LANE_SIGNATURE_BYTES + 1],
+        })
+        .expect_err("an oversized lane half must be refused");
+    assert!(long_lane.contains("lane A signature"), "got: {long_lane}");
+
     // Seed an oversized report (> 65,536 bytes) directly into the local queue:
     // block production must drop the un-embeddable entry rather than wedging.
     node.pending_registry_slashing_reports.push(
