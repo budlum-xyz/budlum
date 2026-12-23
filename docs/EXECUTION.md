@@ -77,7 +77,8 @@ All environments share the single Budlum BUD supply:
 - Block limit: `60,000,000 BGU`; EIP-1559 target: `30,000,000 BGU` (`12.5%` max
  per-block base-fee step).
 - State growth: `EVM` and `WASM` price the bytes they store in their own schedules. For
- `SVM`, `Move` and `BudZero` the host charges `16 BGU` per byte of key and value written.
+ `SVM`, `Move` and `BudZero` the host charges `16 BGU` per byte of key and value written
+ and `1 BGU` per byte of each row read. A call that cannot pay for a read ends out of gas.
 - Environment soft caps: `EVM = 30M BGU`, `WASM = 24M BGU`, `SVM = 24M BGU`,
  `Move = 24M BGU`, `BudZero = MAX_BLOCK_CONTRACT_GAS`.
 - Fee distribution (`settle_uel_fee_attos` in `src/execution/coordinator/gas.rs`): `10%` of base fee burned, `90%` of

@@ -917,6 +917,7 @@ fn host_bridge_refuses_cross_ee_namespace_write_and_static_write() {
             id: vec![0x11; 20],
         },
         transport_failure: None,
+        read_refused: std::cell::Cell::new(false),
     };
 
     let wasm_ns = Namespace::new("ee/wasm/store").unwrap();

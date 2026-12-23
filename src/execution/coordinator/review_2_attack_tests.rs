@@ -1151,6 +1151,7 @@ fn batch3_bridge_auth_and_evm_value_deploy_and_checkpoint_isolation() {
             id: vec![0x99u8; 20],
         },
         transport_failure: None,
+        read_refused: std::cell::Cell::new(false),
     };
     let wasm_ns =
         budlum_uel_abi::Namespace::new(crate::execution::coordinator::state::NS_WASM_STORE)

@@ -2068,6 +2068,7 @@ fn a_frame_never_pays_from_an_account_that_signs() {
             frame_actor: id(target),
             frame_caller: id(derive_svm_alias(&mallory).expect("alias").0),
             transport_failure: None,
+            read_refused: std::cell::Cell::new(false),
         };
         assert_eq!(
             bridge

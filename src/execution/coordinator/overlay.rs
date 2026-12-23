@@ -14,6 +14,7 @@ use crate::core::address::Address;
 use crate::execution::coordinator::alias::ALIAS_NAMESPACE;
 use crate::execution::coordinator::state::{ExecutionState, RootGroup};
 use budlum_uel_abi::{EeId, EeLog, HostError};
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -120,6 +121,8 @@ pub struct TxOverlay {
     logs: Vec<(EeId, EeLog)>,
     gas_limit_bgu: u64,
     gas_used_bgu: u64,
+    /// Price of the rows read since the last charge, which the next one pays.
+    unpaid_reads_bgu: Cell<u64>,
     next_checkpoint_id: u64,
     checkpoints: Vec<FrameCheckpoint>,
 }
@@ -144,6 +147,7 @@ impl TxOverlay {
             logs: Vec::new(),
             gas_limit_bgu,
             gas_used_bgu: 0,
+            unpaid_reads_bgu: Cell::new(0),
             next_checkpoint_id: 1,
             checkpoints: Vec::new(),
         }
@@ -238,7 +242,28 @@ impl TxOverlay {
                 rem = rem.min(limit.saturating_sub(frame.frame_gas_used_bgu));
             }
         }
-        rem
+        rem.saturating_sub(self.unpaid_reads_bgu.get())
+    }
+
+    /// Owes `bgu` for a row the active frame read. A host reads through a
+    /// shared reference, so the next charge collects it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the remaining budget cannot cover it.
+    pub(crate) fn owe_read(&self, bgu: u64) -> Result<(), budlum_uel_abi::OutOfGas> {
+        if bgu > self.remaining_bgu() {
+            return Err(budlum_uel_abi::OutOfGas);
+        }
+        self.unpaid_reads_bgu
+            .set(self.unpaid_reads_bgu.get().saturating_add(bgu));
+        Ok(())
+    }
+
+    /// Charges the reads still owed. [`Self::owe_read`] left room for them.
+    pub(crate) fn settle_reads(&mut self) {
+        let owed = self.unpaid_reads_bgu.take();
+        let _ = self.charge_bgu(owed);
     }
 
     /// Charges `bgu` against the transaction and every active frame budget.
@@ -247,6 +272,7 @@ impl TxOverlay {
     ///
     /// Returns an error if the operation fails.
     pub fn charge_bgu(&mut self, bgu: u64) -> Result<(), budlum_uel_abi::OutOfGas> {
+        let bgu = bgu.saturating_add(self.unpaid_reads_bgu.take());
         let avail = self.remaining_bgu();
         if bgu > avail {
             for frame in &mut self.frames {
@@ -301,6 +327,8 @@ impl TxOverlay {
         if self.frames.iter().any(|f| f.ee == target_ee) {
             return Err(HostError::Denied(String::from("ReentrancyForbidden")));
         }
+        // The caller owes what it read, not the frame it opens.
+        self.settle_reads();
         let inherited_static = self.is_static() || call_static;
         let mark = self.mark();
         self.frames.push(FrameSnapshot {

@@ -1065,3 +1065,53 @@ fn stored_bytes_are_priced_in_every_environment() {
         assert_eq!((spent, stored), (300_000, 0), "{ee:?}");
     }
 }
+
+/// A program is loaded, decoded and checked on every call, so a call pays for
+/// the bytes it loads, and one that cannot pay for them ends there.
+#[test]
+fn an_svm_call_pays_for_the_program_it_loads() {
+    let (alice_seed, alice) = super::test_uel_signer(0x7a);
+    let proposer = Address::from([0x7b; 32]);
+    let ee = EeId::SVM;
+    let run = |code: Vec<u8>, call_gas: u64| {
+        let mut state = funded(&[alice, proposer]);
+        let mut coord = ExecutionCoordinator::new();
+        let mut send = |nonce: u64, action: UelAction, gas_limit_bgu: u64| {
+            let tx = UelTx {
+                tx_hash: [0x66 + u8::try_from(nonce).unwrap(); 32],
+                sender: alice,
+                nonce,
+                ee,
+                action,
+                value_attos: 0,
+                gas_limit_bgu,
+                max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
+                max_priority_fee_per_bgu_attos: 100,
+                auth: super::UelTxAuth::default(),
+            }
+            .signed(sample_ctx().chain_id, &alice_seed);
+            state
+                .execute_uel_block(&mut coord, sample_ctx(), proposer, &[tx])
+                .expect("block")
+                .remove(0)
+        };
+        let salt = [0x0b; 32];
+        let deployed = send(0, UelAction::Deploy { code, salt }, 20_000_000);
+        assert_eq!(deployed.status, UelReceiptStatus::Success);
+        let target = deployed.output;
+        let input = Vec::new();
+        let receipt = send(1, UelAction::Call { target, input }, call_gas);
+        assert_eq!(coord.supervisor.fault_count(ee), 0);
+        (receipt.status, receipt.gas_used_bgu)
+    };
+    let code = |len: usize| {
+        let mut code = vec![0x7f, b'E', b'L', b'F'];
+        code.resize(len, 0);
+        code
+    };
+    let (_, small) = run(code(64), 20_000_000);
+    let (_, large) = run(code(64 + 50_000), 20_000_000);
+    assert!(large >= small + 50_000, "{small} -> {large}");
+    let (status, spent) = run(code(64 + 50_000), 40_000);
+    assert_eq!((status, spent), (UelReceiptStatus::OutOfGas, 40_000));
+}

@@ -60,6 +60,7 @@ use budlum_uel_abi::{
     OutOfGas, OutcomeStatus, RefusalCode, UniversalCall, UniversalResult,
 };
 use sha2::{Digest, Sha256};
+use std::cell::Cell;
 
 /// Maximum `BudZero` contract bytecode size accepted at deployment (256 KiB).
 pub const MAX_BUDZERO_CODE_BYTES: usize = 256 * 1024;
@@ -1459,6 +1460,9 @@ fn claim_alias_deposit(
     overlay.transfer_attos(state, &waiting, owner, attos, BudEnvUnit::EvmWei)
 }
 
+/// BGU per byte of a row read by an environment that charges by the step.
+const READ_BYTE_BGU: u64 = 1;
+
 /// The EVM worker runs the code at the last 20 bytes of a longer target, and the
 /// host credits a 32-byte id as an account of its own. With value, the contract
 /// would see a `msg.value` that was paid to an address nobody holds.
@@ -1511,6 +1515,8 @@ struct HostBridge<'a> {
     frame_actor: EeIdentity,
     frame_caller: EeIdentity,
     transport_failure: Option<WorkerError>,
+    /// The frame asked for a row it could not pay for.
+    read_refused: Cell<bool>,
 }
 
 fn run_ee_call(
@@ -1538,9 +1544,20 @@ fn run_ee_call(
         },
         frame_caller: call.caller.clone(),
         transport_failure: None,
+        read_refused: Cell::new(false),
     };
-    let res = endpoint.execute(ctx, call, &mut bridge);
+    let mut res = endpoint.execute(ctx, call, &mut bridge);
     let nested_transport = bridge.transport_failure.take();
+    bridge.overlay.settle_reads();
+    // An engine may take a refused read for a missing row and go on. What it
+    // did after that rests on a state that is not there.
+    if let (true, Ok(Ok(outcome))) = (bridge.read_refused.get(), &mut res) {
+        *outcome = EeOutcome {
+            status: OutcomeStatus::OutOfGas,
+            output: Vec::new(),
+            gas_used: call.gas_limit,
+        };
+    }
     supervisor.register(endpoint);
     if let Some(t_err) = nested_transport {
         return Err(AttemptError::Transport(t_err));
@@ -1583,8 +1600,23 @@ impl HostRead for HostBridge<'_> {
                 ns.as_str()
             )));
         }
-        self.overlay
-            .read(&self.state.execution_state, self.cache, ns.as_str(), key)
+        let row = self
+            .overlay
+            .read(&self.state.execution_state, self.cache, ns.as_str(), key)?;
+        // As with the bytes they write, these three do not price what they
+        // load, and a program is decoded and checked again on every call.
+        if let (EeId::SVM | EeId::MOVE | EeId::BUDZERO, Some(value)) = (self.frame_actor.ee, &row) {
+            let bytes = u64::try_from(value.len()).unwrap_or(u64::MAX);
+            if self
+                .overlay
+                .owe_read(bytes.saturating_mul(READ_BYTE_BGU))
+                .is_err()
+            {
+                self.read_refused.set(true);
+                return Err(HostError::OutOfGas);
+            }
+        }
+        Ok(row)
     }
 
     fn bud_balance(&self, who: &EeIdentity) -> Result<BudAmount, HostError> {
