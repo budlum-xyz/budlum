@@ -257,6 +257,16 @@ fn charge_bgu(
     Ok(())
 }
 
+/// Counts a callee's gas against the caller's limit. The host has charged it.
+fn count_child_gas(gas_used: &mut u64, child: u64, cap: u64) -> Result<(), StepErr> {
+    let next = gas_used.saturating_add(child);
+    if next > cap {
+        return Err(StepErr::OutOfGas);
+    }
+    *gas_used = next;
+    Ok(())
+}
+
 fn map_host_err(err: HostError) -> StepErr {
     match err {
         HostError::OutOfGas => StepErr::OutOfGas,
@@ -401,7 +411,7 @@ impl MoveWorker {
                         is_static: false,
                     })
                     .map_err(map_host_err)?;
-                charge_bgu(host, gas_used, resp.gas_used, cap)?;
+                count_child_gas(gas_used, resp.gas_used, cap)?;
                 Ok(Some(bcs_encode_bool_and_bytes(resp.success, &resp.output)))
             }
             _ => Ok(None),
@@ -546,7 +556,7 @@ impl MoveWorker {
                             is_static: false,
                         })
                         .map_err(map_host_err)?;
-                    charge_bgu(host, gas_used, resp.gas_used, cap)?;
+                    count_child_gas(gas_used, resp.gas_used, cap)?;
                     last_ret = bcs_encode_bool_and_bytes(resp.success, &resp.output);
                 }
                 MoveOp::EmitEvent {

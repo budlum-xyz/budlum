@@ -24,8 +24,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use budlum_uel_abi::transport::panic_digest;
 use budlum_uel_abi::{
     BlockContext, BudAmount, CodeInfo, EeCall, EeCallKind, EeFault, EeId, EeIdentity, EeLog,
-    EeOutcome, EeQuery, EeRefusal, ExecutionEnvironment, HostApi, HostRead, Namespace,
-    OutcomeStatus, RefusalCode, UniversalCall,
+    EeOutcome, EeQuery, EeRefusal, ExecutionEnvironment, HostApi, HostError, HostRead, Namespace,
+    OutcomeStatus, RefusalCode, UniversalCall, UniversalResult,
 };
 use sha2::{Digest as _, Sha256};
 use wasmi::errors::HostError as WasmiHostError;
@@ -57,6 +57,10 @@ pub const MAX_WASM_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_REGION_BYTES: usize = 2 * 1024 * 1024;
 /// Read-only `query` fuel ceiling (`24_000_000` BGU).
 pub const QUERY_FUEL_LIMIT: u64 = 24_000_000;
+/// Contracts a query may be nested in (contract A asks B, which asks C, ...).
+const MAX_QUERY_DEPTH: u32 = 8;
+/// Base price in BGU of a query a contract makes while it runs.
+const CHAIN_QUERY_BASE_BGU: u64 = 1_000;
 /// `1 ubud` = `10^12` attoBUD.
 pub const ATTOS_PER_UBUD: u128 = 1_000_000_000_000;
 /// Maximum nested submessage depth within WASM (`8`).
@@ -755,10 +759,14 @@ impl QuerierAccess<'_> {
     }
 }
 
+/// Answers a query a running contract made. `fuel` is what the contract has
+/// left; what the query uses is taken from it.
 fn service_chain_query(
     ctx: &BlockContext,
     access: &mut QuerierAccess<'_>,
     request_bytes: &[u8],
+    query_depth: u32,
+    fuel: &mut u64,
 ) -> Vec<u8> {
     let sys_res: CwSystemResult<CwContractResult<String>> = match serde_json::from_slice::<
         CwQueryRequest,
@@ -866,7 +874,8 @@ fn service_chain_query(
                         access.as_read(),
                         &contract_addr,
                         &query_json,
-                        QUERY_FUEL_LIMIT / 2,
+                        query_depth.saturating_add(1),
+                        fuel,
                     ) {
                         Ok(out_bytes) => {
                             CwSystemResult::Ok(CwContractResult::Ok(b64_encode(&out_bytes)))
@@ -911,10 +920,14 @@ fn service_chain_query(
                         },
                         value: BudAmount(0),
                         input: input_bytes,
-                        gas_limit: gas_limit_bgu,
+                        gas_limit: gas_limit_bgu.min(*fuel),
                         is_static: true,
                     };
-                    match host.universal_call(ucall) {
+                    let answer = host.universal_call(ucall);
+                    if let Ok(res) = &answer {
+                        *fuel = fuel.saturating_sub(res.gas_used);
+                    }
+                    match answer {
                         Ok(res) if res.success => {
                             CwSystemResult::Ok(CwContractResult::Ok(b64_encode(&res.output)))
                         }
@@ -954,6 +967,7 @@ fn drive_resumable(
     access: &mut QuerierAccess<'_>,
     initial: TypedResumableCall<i32>,
     initial_fuel: u64,
+    query_depth: u32,
 ) -> WasmInvokeOutcome {
     let mut cur = initial;
     loop {
@@ -985,7 +999,24 @@ fn drive_resumable(
                         fuel_used: used_so_far,
                     };
                 };
-                let response_json = service_chain_query(ctx, access, &request_bytes);
+                // The contract that asks pays for the answer from its own fuel,
+                // and the query runs on no more than it has left.
+                let mut left = rem.saturating_sub(CHAIN_QUERY_BASE_BGU);
+                let response_json =
+                    service_chain_query(ctx, access, &request_bytes, query_depth, &mut left);
+                let left = left.checked_sub(response_json.len() as u64);
+                let Some(left) = left.filter(|_| rem >= CHAIN_QUERY_BASE_BGU) else {
+                    return WasmInvokeOutcome::OutOfFuel {
+                        fuel_used: initial_fuel,
+                    };
+                };
+                if let Err(e) = store.set_fuel(left) {
+                    return WasmInvokeOutcome::Trap {
+                        reason: e.to_string(),
+                        fuel_used: initial_fuel,
+                    };
+                }
+                let used_so_far = initial_fuel.saturating_sub(left);
                 let Ok(resp_ptr) = alloc_and_write_store(instance, store, &response_json) else {
                     return WasmInvokeOutcome::Trap {
                         reason: String::from("failed to allocate chain_query response Region"),
@@ -1027,11 +1058,19 @@ fn make_cw_env(ctx: &BlockContext, contract_addr: &str) -> CwEnv {
     }
 }
 
+/// A contract's module, its storage, and what loading them cost in BGU.
+type LoadedContract = (Module, BTreeMap<Vec<u8>, Vec<u8>>, u64);
+
+/// Loads a contract's module and storage for `1 BGU` per byte, or `None` when
+/// `fuel_budget` does not cover that. Each run compiles the module and reads the whole store
+/// again, however little the contract then does, so a call that only paid for
+/// its instructions got that work for free.
 fn load_contract_module(
     engine: &Engine,
     host: &dyn HostRead,
     contract_addr: &str,
-) -> Result<(StoredContractInfo, Module), EeRefusal> {
+    fuel_budget: u64,
+) -> Result<Option<LoadedContract>, EeRefusal> {
     let ns_contract = Namespace::new(NS_WASM_CONTRACT).map_err(|e| EeRefusal {
         code: RefusalCode::Denied,
         message: e.to_string(),
@@ -1068,8 +1107,19 @@ fn load_contract_module(
             message: format!("missing code blob for code_id {}", info.code_id),
         });
     };
+    let kv = load_contract_kv(host, contract_addr).map_err(|m| EeRefusal {
+        code: RefusalCode::Denied,
+        message: m,
+    })?;
+    let mut cost = wasm_bytes.len() as u64;
+    for (key, value) in &kv {
+        cost = cost.saturating_add((key.len() as u64).saturating_add(value.len() as u64));
+    }
+    if cost > fuel_budget {
+        return Ok(None);
+    }
     let module = compile_and_validate_module(engine, &wasm_bytes)?;
-    Ok((info, module))
+    Ok(Some((module, kv, cost)))
 }
 
 fn run_smart_query_on_read(
@@ -1077,26 +1127,63 @@ fn run_smart_query_on_read(
     host: &dyn HostRead,
     contract_addr: &str,
     query_json: &[u8],
-    fuel_budget: u64,
+    query_depth: u32,
+    fuel: &mut u64,
 ) -> Result<Vec<u8>, EeRefusal> {
+    if query_depth > MAX_QUERY_DEPTH {
+        return Err(EeRefusal {
+            code: RefusalCode::Denied,
+            message: String::from("CosmWasm query depth limit exceeded"),
+        });
+    }
     let engine = build_wasm_engine();
-    let (_, module) = load_contract_module(&engine, host, contract_addr)?;
+    let Some((module, kv, load_cost)) = load_contract_module(&engine, host, contract_addr, *fuel)?
+    else {
+        *fuel = 0;
+        return Err(EeRefusal {
+            code: RefusalCode::Denied,
+            message: String::from("WASM query exhausted fuel"),
+        });
+    };
+    *fuel = fuel.saturating_sub(load_cost);
     let linker = build_linker(&engine).map_err(|m| EeRefusal {
         code: RefusalCode::InvalidCode,
         message: m,
     })?;
-    let kv = load_contract_kv(host, contract_addr).map_err(|m| EeRefusal {
-        code: RefusalCode::Denied,
-        message: m,
-    })?;
     let mut store = Store::new(&engine, GuestStoreState::new(kv, true));
     store.limiter(|s| &mut s.limits);
-    store.set_fuel(fuel_budget).map_err(|e| EeRefusal {
+    store.set_fuel(*fuel).map_err(|e| EeRefusal {
         code: RefusalCode::Denied,
         message: e.to_string(),
     })?;
+    let result = run_loaded_query(
+        ctx,
+        host,
+        contract_addr,
+        query_json,
+        query_depth,
+        (&linker, &module, &mut store),
+    );
+    // Whatever way the query ended, its fuel is spent.
+    *fuel = store.get_fuel().unwrap_or(0);
+    result
+}
+
+fn run_loaded_query(
+    ctx: &BlockContext,
+    host: &dyn HostRead,
+    contract_addr: &str,
+    query_json: &[u8],
+    query_depth: u32,
+    (linker, module, store): (
+        &Linker<GuestStoreState>,
+        &Module,
+        &mut Store<GuestStoreState>,
+    ),
+) -> Result<Vec<u8>, EeRefusal> {
+    let fuel_budget = store.get_fuel().unwrap_or(0);
     let instance = linker
-        .instantiate_and_start(&mut store, &module)
+        .instantiate_and_start(&mut *store, module)
         .map_err(|e| EeRefusal {
             code: RefusalCode::InvalidCode,
             message: format!("WASM instantiate failed: {e}"),
@@ -1106,24 +1193,22 @@ fn run_smart_query_on_read(
             code: RefusalCode::Denied,
             message: e.to_string(),
         })?;
-    let env_ptr =
-        alloc_and_write_store(&instance, &mut store, &env_bytes).map_err(|e| EeRefusal {
-            code: RefusalCode::Denied,
-            message: e.to_string(),
-        })?;
-    let msg_ptr =
-        alloc_and_write_store(&instance, &mut store, query_json).map_err(|e| EeRefusal {
-            code: RefusalCode::Denied,
-            message: e.to_string(),
-        })?;
+    let env_ptr = alloc_and_write_store(&instance, store, &env_bytes).map_err(|e| EeRefusal {
+        code: RefusalCode::Denied,
+        message: e.to_string(),
+    })?;
+    let msg_ptr = alloc_and_write_store(&instance, store, query_json).map_err(|e| EeRefusal {
+        code: RefusalCode::Denied,
+        message: e.to_string(),
+    })?;
     let query_fn = instance
-        .get_typed_func::<(i32, i32), i32>(&store, "query")
+        .get_typed_func::<(i32, i32), i32>(&*store, "query")
         .map_err(|e| EeRefusal {
             code: RefusalCode::InvalidCode,
             message: format!("missing 'query' export: {e}"),
         })?;
     let resumable = query_fn
-        .call_resumable(&mut store, (env_ptr, msg_ptr))
+        .call_resumable(&mut *store, (env_ptr, msg_ptr))
         .map_err(|e| EeRefusal {
             code: RefusalCode::Denied,
             message: format!("WASM query trap: {e}"),
@@ -1132,10 +1217,11 @@ fn run_smart_query_on_read(
     match drive_resumable(
         ctx,
         &instance,
-        &mut store,
+        store,
         &mut access,
         resumable,
         fuel_budget,
+        query_depth,
     ) {
         WasmInvokeOutcome::Ok { bytes, .. } => {
             let parsed: CwContractResult<String> =
@@ -1225,43 +1311,53 @@ fn invoke_contract_entry(
         ));
     }
     let engine = build_wasm_engine();
-    let (_, module) = load_contract_module(&engine, host, contract_addr)
-        .map_err(|e| (OutcomeStatus::InvalidCode, e.message, 0))?;
-    let linker = build_linker(&engine).map_err(|m| (OutcomeStatus::InvalidCode, m, 0))?;
-    let initial_kv =
-        load_contract_kv(host, contract_addr).map_err(|m| (OutcomeStatus::Revert, m, 0))?;
+    let Some((module, initial_kv, load_cost)) =
+        load_contract_module(&engine, host, contract_addr, fuel_budget)
+            .map_err(|e| (OutcomeStatus::InvalidCode, e.message, 0))?
+    else {
+        return Err((
+            OutcomeStatus::OutOfGas,
+            String::from("WASM out of fuel"),
+            fuel_budget,
+        ));
+    };
+    let linker = build_linker(&engine).map_err(|m| (OutcomeStatus::InvalidCode, m, load_cost))?;
     let mut store = Store::new(&engine, GuestStoreState::new(initial_kv, false));
     store.limiter(|s| &mut s.limits);
     store
-        .set_fuel(fuel_budget)
-        .map_err(|e| (OutcomeStatus::Revert, e.to_string(), 0))?;
+        .set_fuel(fuel_budget.saturating_sub(load_cost))
+        .map_err(|e| (OutcomeStatus::Revert, e.to_string(), load_cost))?;
+    // A step that fails after this point has run guest code (a start function,
+    // `allocate`), and is paid for like one that succeeds.
+    let spent =
+        |store: &Store<GuestStoreState>| fuel_budget.saturating_sub(store.get_fuel().unwrap_or(0));
     let instance = linker
         .instantiate_and_start(&mut store, &module)
-        .map_err(|e| (OutcomeStatus::InvalidCode, e.to_string(), 0))?;
+        .map_err(|e| (OutcomeStatus::InvalidCode, e.to_string(), spent(&store)))?;
 
     let env_json = serde_json::to_vec(&make_cw_env(ctx, contract_addr))
-        .map_err(|e| (OutcomeStatus::Revert, e.to_string(), 0))?;
+        .map_err(|e| (OutcomeStatus::Revert, e.to_string(), spent(&store)))?;
     let env_ptr = alloc_and_write_store(&instance, &mut store, &env_json)
-        .map_err(|e| (OutcomeStatus::Revert, e.to_string(), 0))?;
+        .map_err(|e| (OutcomeStatus::Revert, e.to_string(), spent(&store)))?;
     let msg_ptr = alloc_and_write_store(&instance, &mut store, msg_bytes)
-        .map_err(|e| (OutcomeStatus::Revert, e.to_string(), 0))?;
+        .map_err(|e| (OutcomeStatus::Revert, e.to_string(), spent(&store)))?;
 
     let resumable = if let Some(info) = info_opt {
-        let info_json =
-            serde_json::to_vec(info).map_err(|e| (OutcomeStatus::Revert, e.to_string(), 0))?;
+        let info_json = serde_json::to_vec(info)
+            .map_err(|e| (OutcomeStatus::Revert, e.to_string(), spent(&store)))?;
         let info_ptr = alloc_and_write_store(&instance, &mut store, &info_json)
-            .map_err(|e| (OutcomeStatus::Revert, e.to_string(), 0))?;
+            .map_err(|e| (OutcomeStatus::Revert, e.to_string(), spent(&store)))?;
         let func = instance
             .get_typed_func::<(i32, i32, i32), i32>(&store, entry)
-            .map_err(|e| (OutcomeStatus::InvalidCode, e.to_string(), 0))?;
+            .map_err(|e| (OutcomeStatus::InvalidCode, e.to_string(), spent(&store)))?;
         func.call_resumable(&mut store, (env_ptr, info_ptr, msg_ptr))
-            .map_err(|e| (OutcomeStatus::Revert, e.to_string(), 0))?
+            .map_err(|e| (OutcomeStatus::Revert, e.to_string(), spent(&store)))?
     } else {
         let func = instance
             .get_typed_func::<(i32, i32), i32>(&store, entry)
-            .map_err(|e| (OutcomeStatus::InvalidCode, e.to_string(), 0))?;
+            .map_err(|e| (OutcomeStatus::InvalidCode, e.to_string(), spent(&store)))?;
         func.call_resumable(&mut store, (env_ptr, msg_ptr))
-            .map_err(|e| (OutcomeStatus::Revert, e.to_string(), 0))?
+            .map_err(|e| (OutcomeStatus::Revert, e.to_string(), spent(&store)))?
     };
 
     let contract_id = EeIdentity {
@@ -1277,6 +1373,7 @@ fn invoke_contract_entry(
             &mut access,
             resumable,
             fuel_budget,
+            0,
         )
     };
     let (resp_bytes, mut total_fuel) = match invoke_res {
@@ -1445,7 +1542,8 @@ fn invoke_contract_entry(
                 &reply_json,
                 fuel_budget.saturating_sub(total_fuel),
                 submsg_depth.saturating_add(1),
-            )?;
+            )
+            .map_err(|(status, msg, used)| (status, msg, total_fuel.saturating_add(used)))?;
             total_fuel = total_fuel.saturating_add(reply_used);
             if !reply_data.is_empty() {
                 final_data = reply_data;
@@ -1945,8 +2043,75 @@ fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
     }
 }
 
+/// The host, and the gas it charged for the calls this contract made into other
+/// environments. That gas is part of what the call used, but the host has it
+/// already.
+struct ChildGasHost<'a> {
+    host: &'a mut dyn HostApi,
+    child_gas: u64,
+}
+
+impl ChildGasHost<'_> {
+    /// Charges what a call used, less what the host charged for its children.
+    fn settle(&mut self, used: u64) -> Result<(), budlum_uel_abi::OutOfGas> {
+        self.host.charge(used.saturating_sub(self.child_gas))
+    }
+}
+
+impl HostRead for ChildGasHost<'_> {
+    fn read(&self, ns: &Namespace, key: &[u8]) -> Result<Option<Vec<u8>>, HostError> {
+        self.host.read(ns, key)
+    }
+
+    fn bud_balance(&self, who: &EeIdentity) -> Result<BudAmount, HostError> {
+        self.host.bud_balance(who)
+    }
+}
+
+impl HostApi for ChildGasHost<'_> {
+    fn write(&mut self, ns: &Namespace, key: &[u8], value: Option<&[u8]>) -> Result<(), HostError> {
+        self.host.write(ns, key, value)
+    }
+
+    fn universal_call(&mut self, call: UniversalCall) -> Result<UniversalResult, HostError> {
+        let result = self.host.universal_call(call)?;
+        self.child_gas = self.child_gas.saturating_add(result.gas_used);
+        Ok(result)
+    }
+
+    fn emit_log(&mut self, log: EeLog) -> Result<(), HostError> {
+        self.host.emit_log(log)
+    }
+
+    fn charge(&mut self, bgu: u64) -> Result<(), budlum_uel_abi::OutOfGas> {
+        self.host.charge(bgu)
+    }
+
+    fn bud_transfer(
+        &mut self,
+        from: &EeIdentity,
+        to: &EeIdentity,
+        attos: u128,
+    ) -> Result<(), HostError> {
+        self.host.bud_transfer(from, to, attos)
+    }
+
+    fn checkpoint_begin(&mut self) -> Result<u64, HostError> {
+        self.host.checkpoint_begin()
+    }
+
+    fn checkpoint_commit(&mut self, id: u64) -> Result<(), HostError> {
+        self.host.checkpoint_commit(id)
+    }
+
+    fn checkpoint_rollback(&mut self, id: u64) -> Result<(), HostError> {
+        self.host.checkpoint_rollback(id)
+    }
+}
+
 impl WasmWorker {
     fn execute_inner(ctx: &BlockContext, call: &EeCall, host: &mut dyn HostApi) -> EeOutcome {
+        let host = &mut ChildGasHost { host, child_gas: 0 };
         let Ok(sender) = sender_string(&call.caller) else {
             return EeOutcome {
                 status: OutcomeStatus::Revert,
@@ -1966,9 +2131,9 @@ impl WasmWorker {
         if call.kind == EeCallKind::Deploy {
             return match store_wasm_code(host, &sender, &call.input) {
                 Ok((out, gas)) => {
-                    if gas > call.gas_limit || host.charge(gas).is_err() {
+                    if gas > call.gas_limit || host.settle(gas).is_err() {
                         let _ = host.checkpoint_rollback(top_cp);
-                        let _ = host.charge(call.gas_limit);
+                        let _ = host.settle(call.gas_limit);
                         return EeOutcome {
                             status: OutcomeStatus::OutOfGas,
                             output: Vec::new(),
@@ -1992,7 +2157,7 @@ impl WasmWorker {
                 Err((status, msg, gas)) => {
                     let _ = host.checkpoint_rollback(top_cp);
                     let g = gas.min(call.gas_limit);
-                    let _ = host.charge(g);
+                    let _ = host.settle(g);
                     EeOutcome {
                         status,
                         output: msg.into_bytes(),
@@ -2211,9 +2376,9 @@ impl WasmWorker {
 
         match res {
             Ok((out, used)) => {
-                if used > call.gas_limit || host.charge(used).is_err() {
+                if used > call.gas_limit || host.settle(used).is_err() {
                     let _ = host.checkpoint_rollback(top_cp);
-                    let _ = host.charge(call.gas_limit);
+                    let _ = host.settle(call.gas_limit);
                     return EeOutcome {
                         status: OutcomeStatus::OutOfGas,
                         output: Vec::new(),
@@ -2236,7 +2401,7 @@ impl WasmWorker {
             }
             Err((OutcomeStatus::OutOfGas, _, _)) => {
                 let _ = host.checkpoint_rollback(top_cp);
-                let _ = host.charge(call.gas_limit);
+                let _ = host.settle(call.gas_limit);
                 EeOutcome {
                     status: OutcomeStatus::OutOfGas,
                     output: Vec::new(),
@@ -2246,7 +2411,7 @@ impl WasmWorker {
             Err((status, msg, used)) => {
                 let _ = host.checkpoint_rollback(top_cp);
                 let g = used.min(call.gas_limit);
-                let _ = host.charge(g);
+                let _ = host.settle(g);
                 EeOutcome {
                     status,
                     output: msg.into_bytes(),
@@ -2303,7 +2468,9 @@ impl ExecutionEnvironment for WasmWorker {
                         code: RefusalCode::InvalidCode,
                         message: m,
                     })?;
-                    run_smart_query_on_read(ctx, host, &contract, &query_json, QUERY_FUEL_LIMIT)
+                    run_smart_query_on_read(ctx, host, &contract, &query_json, 0, &mut {
+                        QUERY_FUEL_LIMIT
+                    })
                 }
                 WasmViewAction::RawQuery { contract, key_b64 } => {
                     let raw_key = b64_decode(&key_b64).map_err(|m| EeRefusal {
@@ -2361,7 +2528,7 @@ impl ExecutionEnvironment for WasmWorker {
                 message: String::from("WASM query target must be UTF-8 bud1 contract address"),
             });
         };
-        run_smart_query_on_read(ctx, host, contract, &q.input, QUERY_FUEL_LIMIT)
+        run_smart_query_on_read(ctx, host, contract, &q.input, 0, &mut { QUERY_FUEL_LIMIT })
     }
 }
 
@@ -2373,7 +2540,7 @@ mod tests {
     use budlum_uel_abi::mock::MemoryHost;
     use budlum_uel_abi::transport::{serve_connection, EeClient};
     use budlum_uel_abi::{
-        BlockContext, BudAmount, EeCall, EeCallKind, EeId, EeIdentity, EeQuery,
+        BlockContext, BudAmount, EeCall, EeCallKind, EeId, EeIdentity, EeOutcome, EeQuery,
         ExecutionEnvironment, OutcomeStatus, RefusalCode, UniversalResult,
     };
 
@@ -2381,7 +2548,7 @@ mod tests {
     use crate::budlum_msg::{b64_encode, bud_addr_canonicalize, bud_addr_humanize};
     use crate::{
         build_linker, build_wasm_engine, compile_and_validate_module, GuestStoreState, WasmWorker,
-        ATTOS_PER_UBUD,
+        ATTOS_PER_UBUD, CHAIN_QUERY_BASE_BGU, MAX_QUERY_DEPTH,
     };
     use std::collections::BTreeMap;
     use wasmi::Store;
@@ -2855,6 +3022,8 @@ mod tests {
         };
 
         // First call to `execute` ("cold" function never called during instantiate) vs second call ("warm").
+        // Both start from the same storage, whose bytes a call pays to load.
+        let state = host.state.clone();
         let Ok(cold_exec) = worker.execute(
             &ctx,
             &EeCall {
@@ -2871,6 +3040,7 @@ mod tests {
         ) else {
             panic!("cold execute failed");
         };
+        host.state = state;
         let Ok(warm_exec) = worker.execute(
             &ctx,
             &EeCall {
@@ -3251,5 +3421,225 @@ mod tests {
             Some(1_000 * crate::ATTOS_PER_UBUD),
             "invalid Bech32 BankSend burned caller funds"
         );
+    }
+
+    /// A contract whose `execute` and `query` hand the message they got to
+    /// `chain_query`, so a test says in the message what the contract asks.
+    fn asking_contract(start: &str) -> Vec<u8> {
+        let ok = r#"{\"ok\":{\"messages\":[],\"attributes\":[],\"events\":[],\"data\":null}}"#;
+        let wat_src = format!(
+            r#"
+            (module
+                (import "env" "chain_query" (func $ask (param i32) (result i32)))
+                (memory (export "memory") 8)
+                (global $bump (mut i32) (i32.const 4096))
+                (data (i32.const 800) "{ok}")
+                (data (i32.const 768) "\20\03\00\00\3e\00\00\00\3e\00\00\00")
+                (data (i32.const 512) "{{\"ok\":\"NDI=\"}}")
+                (data (i32.const 480) "\00\02\00\00\0d\00\00\00\0d\00\00\00")
+                (func $spin (loop $l (br $l)))
+                {start}
+                (func (export "allocate") (param $size i32) (result i32)
+                    (local $hdr i32) (local $buf i32)
+                    (local.set $hdr (global.get $bump))
+                    (local.set $buf (i32.add (local.get $hdr) (i32.const 16)))
+                    (global.set $bump (i32.add (local.get $buf) (local.get $size)))
+                    (i32.store (local.get $hdr) (local.get $buf))
+                    (i32.store (i32.add (local.get $hdr) (i32.const 4)) (local.get $size))
+                    (i32.store (i32.add (local.get $hdr) (i32.const 8)) (i32.const 0))
+                    (local.get $hdr)
+                )
+                (func (export "deallocate") (param i32))
+                (func (export "instantiate") (param i32 i32 i32) (result i32) (i32.const 768))
+                (func (export "execute") (param i32 i32) (param $msg i32) (result i32)
+                    (drop (call $ask (local.get $msg)))
+                    (i32.const 768)
+                )
+                (func (export "query") (param i32) (param $msg i32) (result i32)
+                    (drop (call $ask (local.get $msg)))
+                    (i32.const 480)
+                )
+            )
+            "#
+        );
+        match wat::parse_str(&wat_src) {
+            Ok(code) => code,
+            Err(e) => panic!("wat: {e}"),
+        }
+    }
+
+    fn wasm_id(id: Vec<u8>) -> EeIdentity {
+        EeIdentity { ee: EeId::WASM, id }
+    }
+
+    fn run(
+        host: &mut MemoryHost,
+        kind: EeCallKind,
+        target: Vec<u8>,
+        input: Vec<u8>,
+        gas_limit: u64,
+    ) -> EeOutcome {
+        let Ok(sender) = bud_addr_humanize(&[0x31u8; 32]) else {
+            panic!("humanize");
+        };
+        let before = host.gas_charged;
+        let call = EeCall {
+            kind,
+            caller: wasm_id(sender.into_bytes()),
+            target: wasm_id(target),
+            value: BudAmount(0),
+            input,
+            gas_limit,
+            depth: 0,
+            tx_hash: [0x31; 32],
+        };
+        let Ok(out) = WasmWorker.execute(&sample_ctx(), &call, host) else {
+            panic!("faulted");
+        };
+        assert_eq!(
+            host.gas_charged - before,
+            out.gas_used,
+            "the host is charged what the outcome reports, once"
+        );
+        out
+    }
+
+    fn deployed(host: &mut MemoryHost, code: Vec<u8>) -> Vec<u8> {
+        let out = run(host, EeCallKind::Deploy, Vec::new(), code, 50_000_000);
+        assert_eq!(out.status, OutcomeStatus::Success);
+        let action = WasmTxAction::Instantiate {
+            code_id: 1,
+            admin: None,
+            label: String::from("asker"),
+            msg_b64: b64_encode(b"{}"),
+            funds_ubud: 0,
+        };
+        let input = serde_json::to_vec(&action).unwrap_or_default();
+        let out = run(host, EeCallKind::Call, Vec::new(), input, 1_000_000);
+        assert_eq!(out.status, OutcomeStatus::Success);
+        out.output
+    }
+
+    fn smart_query(contract: &[u8], inner: &[u8]) -> Vec<u8> {
+        serde_json::json!({ "wasm": { "smart": {
+            "contract_addr": String::from_utf8_lossy(contract),
+            "msg": b64_encode(inner),
+        } } })
+        .to_string()
+        .into_bytes()
+    }
+
+    /// A contract pays for the queries it makes: each used to run on a budget
+    /// of its own that nobody was charged for, and could make further ones.
+    #[test]
+    fn a_query_is_paid_by_the_contract_that_makes_it() {
+        let code = asking_contract("");
+        let load = code.len() as u64;
+        let mut host = MemoryHost::new(1_000_000_000);
+        let contract = deployed(&mut host, code);
+
+        let mut message = b"{}".to_vec();
+        let mut last = 0;
+        for depth in 0..=u64::from(MAX_QUERY_DEPTH) {
+            let out = run(
+                &mut host,
+                EeCallKind::Call,
+                contract.clone(),
+                message.clone(),
+                5_000_000,
+            );
+            assert_eq!(out.status, OutcomeStatus::Success);
+            // The contract itself and every contract it asked were loaded.
+            assert!(out.gas_used >= (depth + 1) * (load + CHAIN_QUERY_BASE_BGU));
+            assert!(out.gas_used > last);
+            last = out.gas_used;
+            message = smart_query(&contract, &message);
+        }
+        // One level more is refused before anything is loaded for it.
+        let out = run(
+            &mut host,
+            EeCallKind::Call,
+            contract.clone(),
+            smart_query(&contract, &message),
+            5_000_000,
+        );
+        assert_eq!(out.status, OutcomeStatus::Success);
+        assert!(out.gas_used < last + load);
+
+        // What the caller cannot pay for does not run.
+        let limit = load + CHAIN_QUERY_BASE_BGU + load / 2;
+        let out = run(
+            &mut host,
+            EeCallKind::Call,
+            contract.clone(),
+            smart_query(&contract, b"{}"),
+            limit,
+        );
+        assert_eq!((out.status, out.gas_used), (OutcomeStatus::OutOfGas, limit));
+        let out = run(
+            &mut host,
+            EeCallKind::Call,
+            contract,
+            b"{}".to_vec(),
+            load / 2,
+        );
+        assert_eq!(out.status, OutcomeStatus::OutOfGas);
+    }
+
+    /// A view into another environment runs on the fuel its caller has left,
+    /// and is charged once.
+    #[test]
+    fn a_view_into_another_environment_is_paid_once() {
+        let mut host = MemoryHost::new(1_000_000_000).with_universal_handler(Box::new(|ucall| {
+            assert!(ucall.is_static);
+            assert!(ucall.gas_limit <= 200_000, "{}", ucall.gas_limit);
+            Ok(UniversalResult {
+                success: true,
+                output: vec![1],
+                gas_used: 70_000,
+            })
+        }));
+        let contract = deployed(&mut host, asking_contract(""));
+        let view = serde_json::json!({ "custom": { "universal_view": {
+            "target_ee": 1,
+            "target": b64_encode(&[7u8; 20]),
+            "input": b64_encode(b"x"),
+            "gas_limit_bgu": u64::MAX,
+        } } });
+        let out = run(
+            &mut host,
+            EeCallKind::Call,
+            contract,
+            view.to_string().into_bytes(),
+            200_000,
+        );
+        assert_eq!(out.status, OutcomeStatus::Success);
+        assert_eq!(host.universal_calls.len(), 1);
+        assert!(out.gas_used > 70_000 && out.gas_used < 140_000);
+    }
+
+    /// Code that fails before its entry point has run, and is paid for.
+    #[test]
+    fn a_start_function_that_never_ends_is_paid_for() {
+        let mut host = MemoryHost::new(1_000_000_000);
+        let out = run(
+            &mut host,
+            EeCallKind::Deploy,
+            Vec::new(),
+            asking_contract("(start $spin)"),
+            50_000_000,
+        );
+        assert_eq!(out.status, OutcomeStatus::Success);
+        let action = WasmTxAction::Instantiate {
+            code_id: 1,
+            admin: None,
+            label: String::from("spin"),
+            msg_b64: b64_encode(b"{}"),
+            funds_ubud: 0,
+        };
+        let input = serde_json::to_vec(&action).unwrap_or_default();
+        let out = run(&mut host, EeCallKind::Call, Vec::new(), input, 300_000);
+        assert_ne!(out.status, OutcomeStatus::Success);
+        assert!(out.gas_used > 299_000, "{}", out.gas_used);
     }
 }
