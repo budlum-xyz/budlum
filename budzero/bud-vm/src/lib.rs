@@ -1228,19 +1228,7 @@ impl Vm {
         // STATE CHAIN over the executed (slot, val) pairs in EXECUTION ORDER
         // (matching the trace, which feeds the gadget on each SWrite row in
         // program order). 32 bytes = first 4 lanes of the final accumulator.
-        let mut acc = [0u64; 4];
-        for (slot, val) in &self.state_writes {
-            let mut st = [0u64; POSEIDON_WIDTH];
-            st[0] = *slot;
-            st[1] = *val;
-            st[2..6].copy_from_slice(&acc);
-            let out = poseidon_full_state(st);
-            acc.copy_from_slice(&out[..4]);
-        }
-        let mut state_writes_digest = [0u8; 32];
-        for k in 0..4 {
-            state_writes_digest[k * 8..k * 8 + 8].copy_from_slice(&acc[k].to_le_bytes());
-        }
+        let state_writes_digest = state_writes_digest(&self.state_writes);
 
         ExecutionReceipt {
             success: error.is_none(),
@@ -1496,6 +1484,26 @@ pub fn event_chain_step(acc: [u64; 4], first: u64, second: u64, count: u64) -> [
     st[7] = EVENT_CHAIN_TAG;
     let out = poseidon_full_state(st);
     [out[0], out[1], out[2], out[3]]
+}
+
+/// The state-write digest of `writes`, `(slot, value)` pairs in the order they
+/// were made: a Poseidon chain, one permutation a write, four lanes wide. No
+/// write gives the all-zero digest.
+///
+/// A program cannot compute it: `hash4` carries a tag in the lane that is zero
+/// here. Whoever holds the writes can, which is how the settlement layer
+/// checks the old state a program says it continued.
+pub fn state_writes_digest(writes: &[(u64, u64)]) -> [u8; 32] {
+    let mut acc = [0u64; 4];
+    for (slot, val) in writes {
+        let mut st = [0u64; POSEIDON_WIDTH];
+        st[0] = *slot;
+        st[1] = *val;
+        st[2..6].copy_from_slice(&acc);
+        let out = poseidon_full_state(st);
+        acc.copy_from_slice(&out[..4]);
+    }
+    chain_lanes_to_bytes(acc)
 }
 
 /// Domain tag of a hash accumulator link ("HASH4_CH").

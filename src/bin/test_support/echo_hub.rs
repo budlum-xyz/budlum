@@ -266,6 +266,7 @@ impl EchoHub {
                     "record": serde_json::to_string(&domain).unwrap(),
                     "quantumClass": hub.class(&domain).as_str(),
                     "admittedAuthorities": admitted,
+                    "zkState": null,
                     "signerSetChanges": format!("0x{changes:x}"),
                     "disabledSchemes": disabled,
                 })

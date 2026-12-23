@@ -2232,6 +2232,9 @@ mod zk_finality_real_proof {
             proof: proof.clone(),
             public_inputs: pi.clone(),
             program: program.to_vec(),
+            parent_state: Vec::new(),
+            state: Vec::new(),
+            proof_parts: Vec::new(),
         }
     }
 

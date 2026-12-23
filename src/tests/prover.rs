@@ -115,6 +115,9 @@ fn submission(
         proof: proof.clone(),
         public_inputs: pi.clone(),
         program: program.to_vec(),
+        parent_state: Vec::new(),
+        state: Vec::new(),
+        proof_parts: Vec::new(),
     }
 }
 
@@ -401,6 +404,7 @@ fn conflicting_claim_same_domain_height_rejected() {
             final_state_root: conflicting_root,
             prover: addr(0x08),
             rewarded: false,
+            state: Vec::new(),
         })
         .expect("seed claim fits the registry");
     assert_eq!(bc.state.settlement.proof_claims.len(), 1);

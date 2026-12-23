@@ -190,6 +190,9 @@ fn zk_domain_refuses_empty_halt_proof() {
         proof: envelope.clone(),
         public_inputs: pi.clone(),
         program: halt_words.clone(),
+        parent_state: Vec::new(),
+        state: Vec::new(),
+        proof_parts: Vec::new(),
     };
     sub.message.payload_hash = sub.expected_payload_hash();
     let err = submit_zk_proof(&mut state, &sub, TESTNET_CHAIN_ID, 1, 10)

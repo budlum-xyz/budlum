@@ -95,6 +95,7 @@ fn hub_view(state: &AccountState, id: u32) -> HubDomain {
         class: crate::crypto::facts::QuantumClass::Classical,
         admitted: state.poa_admission(id),
         schemes: state.scheme_registry.clone(),
+        zk_state: None,
     }
 }
 

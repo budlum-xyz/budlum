@@ -514,6 +514,48 @@ where
     )
 }
 
+/// A proven run together with the writes behind its final root, in the order
+/// the program made them: what the next proof of a zk domain continues.
+///
+/// Convenience: `bud domain zk-proof` publishes these writes with the proof.
+///
+/// # Errors
+///
+/// Returns an error if memory setup, VM execution, or STARK proving/verification fails.
+pub fn prove_transition<F>(
+    bytecode: &[u8],
+    gas_limit: u64,
+    chain_id: u64,
+    setup: F,
+) -> Result<ProvenTransition, String>
+where
+    F: FnOnce(&mut [u8]) -> Result<(), String>,
+{
+    let ((proof, public_inputs, program), state) = prove_run(
+        bytecode,
+        gas_limit,
+        true,
+        chain_id,
+        TxContext::default(),
+        Some(Box::new(setup)),
+    )?;
+    Ok(ProvenTransition {
+        proof,
+        public_inputs,
+        program,
+        state,
+    })
+}
+
+/// WIRING: what [`prove_transition`] returns.
+pub struct ProvenTransition {
+    pub proof: ProofEnvelope,
+    pub public_inputs: ExecutionPublicInputs,
+    pub program: Vec<u64>,
+    /// `(slot, value)` of every state write.
+    pub state: Vec<(u64, u64)>,
+}
+
 fn prove_bytecode_inner(
     bytecode: &[u8],
     gas_limit: u64,
@@ -539,6 +581,23 @@ fn prove_bytecode_inner_with_memory(
     ctx: TxContext,
     setup: Option<MemorySetup<'_>>,
 ) -> Result<(ProofEnvelope, ExecutionPublicInputs, Vec<u64>), String> {
+    prove_run(bytecode, gas_limit, mainnet, chain_id, ctx, setup).map(|(proven, _)| proven)
+}
+
+/// The proof, its public inputs and the program, and the run's state writes.
+type ProvenRun = (
+    (ProofEnvelope, ExecutionPublicInputs, Vec<u64>),
+    Vec<(u64, u64)>,
+);
+
+fn prove_run(
+    bytecode: &[u8],
+    gas_limit: u64,
+    mainnet: bool,
+    chain_id: u64,
+    ctx: TxContext,
+    setup: Option<MemorySetup<'_>>,
+) -> Result<ProvenRun, String> {
     if bytecode.is_empty() {
         return Err("Empty BudZKVM bytecode".into());
     }
@@ -599,7 +658,7 @@ fn prove_bytecode_inner_with_memory(
     // produced an "ok" envelope that no verifier would accept.
     Prover::verify(&proof, &public_inputs, &program)
         .map_err(|err| format!("BudZKVM produced a proof it cannot verify: {err:?}"))?;
-    Ok((proof, public_inputs, program))
+    Ok(((proof, public_inputs, program), vm.state_writes))
 }
 
 fn build_public_inputs(

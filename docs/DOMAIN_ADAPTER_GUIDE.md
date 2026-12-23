@@ -213,3 +213,92 @@ Every external verifier family carries a wire class
 A family moves to `network` only in the change that adds its vectors; the
 test `network_wire_class_requires_three_mainnet_vectors` refuses a `network`
 class with fewer than three.
+
+## 7. A consensus the hub has no adapter for
+
+A chain whose finality rule is none of the kinds above still settles on the
+hub: you write its rule as a `BudZKVM` program, and the domain advances when a
+proof shows that the program accepted the next block. The hub runs no code of
+yours. It checks the proof, that the program is one the domain's operator
+allowed, and that the run continued the state the domain stands on.
+
+`budzero/work_chain` holds a complete example, a small work chain: its rule
+(`work_chain.bud`), the compiled program (`work_chain.budc`), its first state
+(`genesis.json`) and two blocks. The commands below are the ones the testnet
+rehearsal runs. `OPERATOR` and `PROVER` are wallet files; they may be the same
+one, and any account may prove.
+
+### The rule as a program
+
+A program takes the old state and the new block as `witness` fields, checks
+the block with `constrain`, and writes the new state to `storage`. The state
+root of a domain is a hash over those writes, in the order they were made.
+
+The program has to **open** the state it continues. Its first events are the
+marker `6004496033388644686`, then for every write of the old state the slot
+and the value, and no other event follows. The hub computes the root of that
+list and compares it with the root the domain stands on, so an old state of
+the prover's own making is refused. The program may use the values it named,
+and nothing else, as the old state.
+
+A state holds at most 64 writes. A chain with more keeps the root of a tree of
+its own in a few slots and opens it from the witness with `hash4`.
+
+Compile it with the toolchain in `budzero/`:
+
+```
+cd budzero
+cargo run --release -p bud-cli -- deploy \
+    --program work_chain/work_chain.bud --output work_chain/work_chain.budc
+```
+
+### Register, allow, prove
+
+```
+bud domain register-zk --key-file OPERATOR --id 4711 --chain-id 4711 \
+    --genesis-state-file budzero/work_chain/genesis.json
+bud domain zk-program --key-file OPERATOR --domain 4711 \
+    --bytecode budzero/work_chain/work_chain.budc
+bud domain zk-proof --key-file PROVER --domain 4711 --opens-state \
+    --state-file budzero/work_chain/genesis.json \
+    --bytecode budzero/work_chain/work_chain.budc \
+    --witness-file budzero/work_chain/block-1.json
+bud domain zk-proof --key-file PROVER --domain 4711 --opens-state \
+    --bytecode budzero/work_chain/work_chain.budc \
+    --witness-file budzero/work_chain/block-2.json
+```
+
+- `--genesis-state-file` is a JSON list of `[slot, value]`: the writes the
+  first state consists of.
+- A domain accepts no proof before its operator allowed a program. Allowing
+  another one is how the rule changes; `zk-program --revoke` ends the old one.
+  Who holds the operator's key decides the rule.
+- `--witness-file` holds the program's own witness fields, here a payload and
+  a nonce. `zk-proof` puts the old state in front of them.
+- Only the first proof needs `--state-file`. A proof publishes the state it
+  reached, the hub keeps the newest one (`zkState` of `bud_getDomainInfo`),
+  and anybody can prove the next step from it. After a governance reset of the
+  domain's height the file is needed once more.
+- A witness is not hidden by the proof.
+
+A proof takes about 930,000 bytes, and one transaction holds at most 160 KiB.
+`zk-proof` therefore posts it in parts of 128 KiB
+(`SettlementTx::PostProofPart`), waits until they are on the chain, and sends
+the submission that names them. A part stays 60 blocks. Three parts fill a
+block, so a proof uses the room of about three blocks: prove several of your
+blocks in one run where you can. A claim may move the domain up to 1,024
+heights at once (`--height`).
+
+### What this gives, and what it does not
+
+- The domain's root is final on the hub with the block that took the proof.
+  `bud_getDomainInfo` shows it.
+- The proof shows that the rule held. Whether the rule is the right one for
+  your chain, and whether another valid history exists beside this one, is
+  for the program: a rule that lets two blocks follow the same parent lets
+  whoever proves first decide.
+- A zk domain attests a state root and no event root, so the bridge does not
+  mint or unlock from it, and it does not raise the hub's finality grade.
+- The `ZkVm` family of external domains (`bud domain external register`) is
+  closed on every network: its proof does not bind the chain it was made for.
+  A registration is refused with that reason. The way in is the one above.

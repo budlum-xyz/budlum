@@ -143,6 +143,9 @@ fn settlement_refuses_a_fault_proof_as_a_state_transition() {
         proof,
         public_inputs: pi,
         program,
+        parent_state: Vec::new(),
+        state: Vec::new(),
+        proof_parts: Vec::new(),
     };
     let balance_before = state.get_balance(&submitter);
     let burned_before = state.burned_total;

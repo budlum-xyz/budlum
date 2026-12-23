@@ -109,6 +109,9 @@ pub struct HubDomain {
     /// The schemes the hub disabled. A signature half of one of them has to
     /// be zero.
     pub schemes: SchemeStatusRegistry,
+    /// The writes behind the root of a zk domain, when its last proof
+    /// published them.
+    pub zk_state: Option<crate::prover::ZkState>,
 }
 
 impl HubDomain {
@@ -130,6 +133,22 @@ impl HubDomain {
                     .collect::<Option<Vec<u16>>>()
             })
             .ok_or_else(|| bad("disabledSchemes"))?;
+        let quantity = |word: &serde_json::Value| {
+            u64::from_str_radix(word.as_str()?.strip_prefix("0x")?, 16).ok()
+        };
+        let write = |pair: &serde_json::Value| match pair.as_array()?.as_slice() {
+            [slot, value] => Some((quantity(slot)?, quantity(value)?)),
+            _ => None,
+        };
+        let zk_state = match info.get("zkState") {
+            None => return Err(bad("zkState")),
+            Some(serde_json::Value::Null) => None,
+            Some(_) => Some(
+                list("zkState")
+                    .and_then(|writes| writes.iter().map(write).collect())
+                    .ok_or_else(|| bad("zkState"))?,
+            ),
+        };
         let admitted = match info.get("admittedAuthorities") {
             None => return Err(bad("admittedAuthorities")),
             Some(serde_json::Value::Null) => None,
@@ -156,6 +175,7 @@ impl HubDomain {
                 .ok_or_else(|| bad("quantumClass"))?,
             admitted,
             schemes: SchemeStatusRegistry::with_disabled(&disabled)?,
+            zk_state,
         })
     }
 }

@@ -20,7 +20,7 @@ use std::time::Instant;
 use super::network::{self, field, local, tries, ECHO_DOMAINS};
 use super::{
     balance, ballots, bank, identity, life, line_value, nonce, signed_tx_hash, wait_for, wallet,
-    Backend, LocalStack, Verdict, Wallets, BANK_RECORD, PARTNER_RECORD, TREASURY,
+    zk, Backend, LocalStack, Verdict, Wallets, BANK_RECORD, PARTNER_RECORD, TREASURY,
 };
 use crate::json::{self, Value};
 
@@ -42,7 +42,7 @@ pub(super) struct DoorStep {
 const FIRST: usize = super::CHAIN_STEPS + 1;
 
 /// The door steps, in order.
-pub(super) const STEPS: [DoorStep; 18] = [
+pub(super) const STEPS: [DoorStep; 19] = [
     DoorStep {
         name: "6. the seats are funded, the echoes run",
         needs: &[],
@@ -132,6 +132,11 @@ pub(super) const STEPS: [DoorStep; 18] = [
         name: "23. an account of another chain and a name are bound",
         needs: &[6],
         run: identity::bindings,
+    },
+    DoorStep {
+        name: "24. a chain without an adapter proves its own rule",
+        needs: &[6],
+        run: zk::proves_its_rule,
     },
 ];
 

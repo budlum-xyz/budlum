@@ -55,6 +55,9 @@ pub struct DomainView {
     /// The authorities whose signature counts; `None` without admission
     /// control ([`crate::core::account::AccountState::poa_admission`]).
     pub admitted: Option<std::collections::BTreeSet<crate::core::address::Address>>,
+    /// What stands behind the root of a zk domain
+    /// ([`crate::prover::ProofClaimRegistry::standing_state`]).
+    pub zk_state: Option<crate::prover::ZkState>,
 }
 
 #[derive(Debug)]
@@ -4075,6 +4078,7 @@ impl ChainActor {
                         domain: domain.clone(),
                         signer_set_changes: domains.signer_set_changes(domain_id),
                         admitted: state.poa_admission(domain_id),
+                        zk_state: state.settlement.proof_claims.standing_state(domain),
                     }));
                 }
                 ChainCommand::GetAppBindingPaymentProof(payment_id, tx) => {

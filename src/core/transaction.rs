@@ -4346,6 +4346,10 @@ fn encode_settlement_tx(tx: &crate::settlement::domains::SettlementTx, out: &mut
             // The bytes of this variant are signed once, whole, at the end of
             // the preimage (`signing_hash`); the tag keeps variants apart.
         }
+        SettlementTx::PostProofPart(part) => {
+            put_u8(out, 19);
+            put_fixed(out, &part.id());
+        }
     }
 }
 
