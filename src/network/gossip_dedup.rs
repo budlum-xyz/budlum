@@ -76,6 +76,7 @@ pub const MAX_DUPLICATE_COUNT: u64 = 1_000;
 /// Score the duplicate penalty regains per second. A relay is charged for
 /// a duplicate it cannot tell apart from a fresh message, so the charge
 /// must fade: slow replays then never add up to a ban, a flood still does.
+/// Exposed for `local_txs`, whose repeats stay below it.
 pub(crate) const DUPLICATE_RECOVERY_PER_SEC: f64 = 0.05;
 
 /// Result of a deduplication check.

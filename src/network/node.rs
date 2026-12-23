@@ -3487,10 +3487,14 @@ impl Node {
         }
 
         let kademlia = Kademlia::with_config(key.public().to_peer_id(), kad_store, kad_config);
-        let identify = identify::Behaviour::new(identify::Config::new(
-            "/budlum/1.0.0".to_string(),
-            key.public(),
-        ));
+        // The behaviour's own address cache would answer every dial by peer id
+        // with whatever addresses that peer named, past the check that keeps
+        // private ones out of the routing table: a peer could send this node
+        // to `127.0.0.1` or to a host of its private network. The routing
+        // table alone holds the addresses.
+        let identify = identify::Behaviour::new(
+            identify::Config::new("/budlum/1.0.0".to_string(), key.public()).with_cache_size(0),
+        );
         // Request/response timeouts: without one, a peer that opens a
         // request stream and never answers holds the request slot
         // (and the outbound queue budget) indefinitely - a slowloris
@@ -10974,6 +10978,58 @@ mod identity_file_tests {
         assert!(
             routed_peers.contains(&stranger_peer),
             "ordinary public peer must remain in sentry's Kademlia routing table"
+        );
+    }
+
+    /// What a peer says about its own addresses is no address to dial until
+    /// the node judged it: gossipsub and the sync protocol dial by peer id,
+    /// and the name alone must not lead them to a loopback or private host.
+    #[tokio::test]
+    async fn a_peer_does_not_name_the_address_it_is_dialed_at() {
+        use crate::chain::blockchain::Blockchain;
+        use crate::chain::chain_actor::ChainActor;
+        use crate::consensus::pow::PoWEngine;
+        use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
+        use libp2p::swarm::DialError;
+
+        let make_node = || {
+            let consensus = std::sync::Arc::new(PoWEngine::new(1));
+            let (_, chain) = ChainActor::new(Blockchain::new(consensus, None, 45262, None));
+            let key = identity::Keypair::generate_ed25519();
+            let mut node = Node::with_key(chain, key, false, false).expect("build node");
+            node.swarm
+                .listen_on("/ip4/127.0.0.1/tcp/0".parse().expect("loopback tcp 0"))
+                .expect("listen");
+            node
+        };
+        let (mut node, mut peer) = (make_node(), make_node());
+        let named = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                tokio::select! {
+                    event = node.swarm.select_next_some() => match event {
+                        SwarmEvent::NewListenAddr { address, .. } => {
+                            peer.swarm.dial(address).expect("the peer dials the node");
+                        }
+                        SwarmEvent::Behaviour(BudlumBehaviourEvent::Identify(
+                            identify::Event::Received { info, .. },
+                        )) if !info.listen_addrs.is_empty() => break info.listen_addrs,
+                        _ => {}
+                    },
+                    _ = peer.swarm.select_next_some() => {}
+                }
+            }
+        })
+        .await
+        .expect("the peer names itself");
+        assert!(named
+            .iter()
+            .any(|addr| addr.to_string().contains("127.0.0.1")));
+        let again = DialOpts::peer_id(peer.peer_id)
+            .condition(PeerCondition::Always)
+            .build();
+        assert!(
+            matches!(node.swarm.dial(again), Err(DialError::NoAddresses)),
+            "the node would dial {named:?} on the peer's word"
         );
     }
 
