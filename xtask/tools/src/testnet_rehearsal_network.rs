@@ -941,13 +941,13 @@ struct LaneLoss {
 }
 
 /// Take a lane's keys from the seats of `loss`, watch the chain, and give
-/// them back. `lost` says once the chain shows what the drill waits for, and
+/// them back. `sign` says once the chain shows what the drill waits for, and
 /// `watch` what the blocks of that time look like.
 fn lane_loss(
     backend: &mut Backend<'_>,
     wallets: &Wallets,
     loss: &LaneLoss,
-    lost: impl Fn(u64) -> Option<String>,
+    sign: impl Fn(u64) -> Option<String>,
     watch: impl Fn(&Standing) -> Result<String, String>,
 ) -> Result<String, String> {
     // What an earlier drill rang has to be over, or this one proves nothing.
@@ -958,7 +958,7 @@ fn lane_loss(
     let before = finalized();
     let from = tip();
     let started = Instant::now();
-    let shown = wait_for(tries(900), || lost(from));
+    let shown = wait_for(tries(900), || sign(from));
     let heard = alarms::ringing_all(loss.alarms, 900);
     let after = finalized();
     let to = tip();
@@ -1049,12 +1049,12 @@ fn lane_b_gone(backend: &mut Backend<'_>, wallets: &Wallets) -> Result<String, S
         left: Lanes::Stake,
         alarms: &[PROVISIONAL],
     };
-    let lost = |_| {
+    let sign = |_| {
         gauge(RPC_NODE.metrics, "budlum_provisional_blocks_recent")
             .filter(|recent| *recent > 10)
             .map(|recent| format!("{recent} of the last 100 blocks provisional"))
     };
-    lane_loss(backend, wallets, &loss, lost, |seen| {
+    lane_loss(backend, wallets, &loss, sign, |seen| {
         if seen.provisional {
             Ok("the transfer reads provisional".into())
         } else {
@@ -1071,12 +1071,12 @@ fn lane_a_gone(backend: &mut Backend<'_>, wallets: &Wallets) -> Result<String, S
         left: Lanes::Work,
         alarms: &[FALLBACK],
     };
-    let lost = |_| {
+    let sign = |_| {
         gauge(RPC_NODE.metrics, "budlum_fallback_blocks_recent")
             .filter(|recent| *recent >= 3)
             .map(|recent| format!("{recent} blocks proposed by lock leaders"))
     };
-    lane_loss(backend, wallets, &loss, lost, |seen| {
+    lane_loss(backend, wallets, &loss, sign, |seen| {
         if seen.provisional {
             Err(format!(
                 "lane B is whole and the block of a lock leader is provisional: {seen:?}"

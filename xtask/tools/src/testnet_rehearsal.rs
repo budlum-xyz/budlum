@@ -86,7 +86,7 @@ const LOCAL_P2P_BASE: u16 = 25000;
 const LOCAL_VAL_RPC_BASE: u16 = 28800;
 const LOCAL_VAL_OP_BASE: u16 = 28820;
 const LOCAL_VAL_METRICS_BASE: u16 = 29100;
-/// The chain id and domain id of the rehearsal's bank domain, a PoA domain
+/// The chain id and domain id of the rehearsal's bank domain, a `PoA` domain
 /// registered after genesis, and the name of its authority record.
 const BANK_DOMAIN: &str = "4242";
 const BANK_RECORD: &str = "bank-poa";
@@ -261,6 +261,12 @@ impl Options {
             }
             index += 1;
         }
+        options.checked()
+    }
+
+    /// Refuse options that do not belong together.
+    fn checked(self) -> Result<Self, String> {
+        let options = self;
         let live = matches!(options.mode, Mode::Compose | Mode::Local);
         if options.report.is_some() && !live {
             return Err("--report needs --compose or --local: nothing else runs a scenario".into());
@@ -850,6 +856,32 @@ fn run_bin(bin_dir: &Path, root: &Path, bin: &str, args: &[&str]) -> Result<Stri
     }
 }
 
+/// Every program the run of `scope` starts is there.
+fn programs_present(bin_dir: &Path, prometheus: &Path, scope: Scope) -> Result<(), String> {
+    let more: &[&str] = if scope.has_echoes() {
+        &["budlum-domain-producer"]
+    } else {
+        &[]
+    };
+    for bin in BINARIES.iter().chain(more) {
+        let path = bin_dir.join(bin);
+        if !path.is_file() {
+            return Err(format!(
+                "missing binary {}: build release binaries before running `--local`",
+                path.display()
+            ));
+        }
+    }
+    if scope.has_echoes() && !prometheus.is_file() {
+        return Err(format!(
+            "missing program {}: name the Prometheus that watches the nodes with --prometheus \
+             (ops/testnet-local.yml pins the version)",
+            prometheus.display()
+        ));
+    }
+    Ok(())
+}
+
 impl LocalStack {
     fn start(
         root: &Path,
@@ -859,28 +891,8 @@ impl LocalStack {
         scope: Scope,
         prometheus: Option<PathBuf>,
     ) -> Result<Self, String> {
-        let more: &[&str] = if scope.has_echoes() {
-            &["budlum-domain-producer"]
-        } else {
-            &[]
-        };
-        for bin in BINARIES.iter().chain(more) {
-            let path = bin_dir.join(bin);
-            if !path.is_file() {
-                return Err(format!(
-                    "missing binary {}: build release binaries before running `--local`",
-                    path.display()
-                ));
-            }
-        }
         let prometheus = prometheus.unwrap_or_else(|| bin_dir.join("prometheus"));
-        if scope.has_echoes() && !prometheus.is_file() {
-            return Err(format!(
-                "missing program {}: name the Prometheus that watches the nodes with --prometheus \
-                 (ops/testnet-local.yml pins the version)",
-                prometheus.display()
-            ));
-        }
+        programs_present(&bin_dir, &prometheus, scope)?;
 
         let eight_seat = is_eight_seat_repo(root);
         let seats = if eight_seat { 8 } else { 4 };
@@ -1131,7 +1143,7 @@ impl LocalStack {
     fn seats_seen_by(&self, dialer: usize) -> Vec<String> {
         self.links.as_ref().map_or_else(
             || self.bootnodes.clone(),
-            |links| links.bootnodes(dialer, &self.bootnodes),
+            |_| links::Links::bootnodes(dialer, &self.bootnodes),
         )
     }
 
@@ -1578,8 +1590,14 @@ impl LocalStack {
 }
 
 enum Backend<'a> {
-    Compose { root: &'a Path, eight_seat: bool },
-    Local { root: &'a Path, stack: LocalStack },
+    Compose {
+        root: &'a Path,
+        eight_seat: bool,
+    },
+    Local {
+        root: &'a Path,
+        stack: Box<LocalStack>,
+    },
 }
 
 impl Backend<'_> {
@@ -2873,7 +2891,10 @@ pub fn run(root: &Path, args: &[&str]) -> Result<String, String> {
                 options.scope,
                 options.prometheus.clone(),
             )?;
-            let mut backend = Backend::Local { root, stack };
+            let mut backend = Backend::Local {
+                root,
+                stack: Box::new(stack),
+            };
             let verdicts = run_scenarios(&mut backend, options.scope, &options.steps);
             if verdicts.iter().any(|verdict| verdict.result.is_err()) {
                 if let Backend::Local { stack, .. } = &backend {
