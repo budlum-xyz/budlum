@@ -62,6 +62,7 @@ const CALLS: &[(&str, Class)] = &[
     // How far this node reduced old blocks to headers: `&self`, a getter the
     // status answer reports.
     ("bodies_pruned_through", Read),
+    ("position_of", Read),
     ("bridge_guard_view", Read),
     // The custody duty worker's plan for this node: `&self`. Its duty
     // transactions reach the state only inside a block, as any transaction.
