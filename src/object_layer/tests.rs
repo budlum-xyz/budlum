@@ -717,6 +717,10 @@ fn object_layer_never_mints() {
         .call(alice(), &[w.fungible_call(alice(), bob(), 55)])
         .unwrap();
     let _ = w.reg.call(bob(), &[w.fungible_call(bob(), alice(), 56)]);
+    assert_eq!(
+        w.reg.depart(bob(), class, &[1], 5, w.fx.address(0x33), 1),
+        Err(Refusal::KindMismatch)
+    );
     w.reg
         .depart(bob(), class, &[], 5, w.fx.address(0x33), 1)
         .unwrap();
@@ -866,6 +870,13 @@ fn class_registration_refuses_closed_rules_and_wrong_templates() {
         Err(Refusal::TemplateNotForFamily)
     );
     reg.rule = template(TemplateId::FungibleV1);
+    let mut crowded = reg.clone();
+    let one = crowded.samples[0].clone();
+    crowded.samples = vec![one; crate::object_layer::MAX_REFERENCE_SAMPLES + 1];
+    assert_eq!(
+        w.reg.register_class(Address([9; 32]), crowded),
+        Err(Refusal::TooManySamples)
+    );
     reg.samples.truncate(2);
     assert_eq!(
         w.reg.register_class(Address([9; 32]), reg),

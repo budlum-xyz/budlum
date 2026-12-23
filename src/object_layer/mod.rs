@@ -34,7 +34,7 @@
 //!
 //! WIRING: wired - the block executor reaches this module through the
 //! `SettlementTx::ObjectLayer(Box<ObjectLayerTx>)` door (open from genesis on
-//! testnet `45261` and devnet `45262`), and RPC reads it through `bud_getCharter`,
+//! devnet `45262`, closed on the public networks), and RPC reads it through `bud_getCharter`,
 //! `bud_getAssetClass`, and `bud_getAsset`.
 
 pub mod charter;
@@ -68,6 +68,10 @@ pub const MAX_COMPOSITE_CALLS: u8 = 16;
 
 /// TESTNET-DEFAULT: reference samples a class registration carries.
 pub const DEFAULT_MIN_REFERENCE_SAMPLES: u32 = 3;
+
+/// The most reference samples one class registration carries. Every node runs
+/// each of them, and a program rule runs its program for each.
+pub const MAX_REFERENCE_SAMPLES: usize = 64;
 
 /// Blocks a class registrant has to rebut a rule-fidelity challenge.
 pub const DEFAULT_CHALLENGE_WINDOW_BLOCKS: u64 = 200;

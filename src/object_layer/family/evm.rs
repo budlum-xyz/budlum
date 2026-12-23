@@ -353,7 +353,7 @@ impl FamilyProfile for EvmFamily {
             endpoint_source_digest: source_digest(ENDPOINT_SOURCE),
             verifier_path: VERIFIER_PATH,
             verifier_source_digest: source_digest(VERIFIER_SOURCE),
-            toolchain: "forge build (solc 0.8.28, optimizer 200 runs, bytecode_hash none)",
+            toolchain: "forge build (solc 0.8.26, optimizer 200 runs, bytecode_hash none)",
         }
     }
 
