@@ -2966,6 +2966,8 @@ impl Blockchain {
             ldf.deep_lock_committee.as_ref(),
             ldf.pending_sets.as_ref().map(|p| &p.lane_a),
             ldf.pending_sets.as_ref().map(|p| &p.committee),
+            ldf.retired_sets.as_ref().map(|sets| &sets.lane_a),
+            ldf.retired_sets.as_ref().map(|sets| &sets.committee),
         ]
         .into_iter()
         .flatten()
@@ -4779,8 +4781,8 @@ impl Blockchain {
             return;
         }
         let (set, list) = match att.lane {
-            Lane::A => (&ldf.lane_a, &mut cert.lane_a),
-            Lane::B => (&ldf.committee, &mut cert.lane_b),
+            Lane::A => (ldf.sets_at(att.checkpoint_height).0, &mut cert.lane_a),
+            Lane::B => (ldf.sets_at(att.checkpoint_height).1, &mut cert.lane_b),
         };
         // A peer's certificate lists its signers in whatever order it likes.
         if list.iter().any(|held| held.member == att.member) {
@@ -4815,7 +4817,8 @@ impl Blockchain {
     /// the round takes the lane signature once the subject exists.
     fn take_lane_a_precommit(&mut self, vote: &Precommit) -> Result<(), String> {
         let member = vote.voter_id.0;
-        let is_member = self.state.settlement.ldf.lane_a.get(&member).is_some();
+        let (lane_a, _) = self.state.settlement.ldf.sets_at(vote.checkpoint_height);
+        let is_member = lane_a.get(&member).is_some();
         if vote.lane_sig.is_empty() {
             if is_member && self.ldf_required() {
                 return Err("Missing lane A attestation in precommit".into());
@@ -4851,7 +4854,7 @@ impl Blockchain {
         }
     }
 
-    /// Point this node's lane A signer at the key the active lane A set
+    /// Point this node's lane A signer at the key the lane A set of `height`
     /// holds for it, resumed above the chain's leaf map, and say whether it
     /// may sign at `height`: never at a chain epoch the leaf map already
     /// holds for it. Near the end of the key's era, while no next-era key is
@@ -4861,7 +4864,7 @@ impl Blockchain {
             return true;
         };
         let ldf = &self.state.settlement.ldf;
-        let Some(registered) = ldf.lane_a.get(&member) else {
+        let Some(registered) = ldf.sets_at(height).0.get(&member) else {
             return true;
         };
         // The key the lane takes from this member now: its primary, or its
@@ -5319,7 +5322,8 @@ impl Blockchain {
             ),
             crate::consensus::ldf::sig::Lane::B => {
                 let member = self.consensus.lane_b_member()?;
-                let seat = self.state.settlement.ldf.committee.get(&member)?;
+                let (_, committee) = self.state.settlement.ldf.sets_at(height);
+                let seat = committee.get(&member)?;
                 let role = crate::consensus::ldf::sig::LaneRole::Finality;
                 self.lane_b_sign(seat, role, height, &message)
                     .map(|signature| (member, signature))
@@ -5396,7 +5400,7 @@ impl Blockchain {
         hash: &str,
         voter_id: &Address,
     ) -> Result<Vec<u8>, String> {
-        let lane_a = &self.state.settlement.ldf.lane_a;
+        let (lane_a, _) = self.state.settlement.ldf.sets_at(height);
         let seated = lane_a.get(&voter_id.0).is_some();
         let required = (seated && self.ldf_required())
             || self
@@ -5453,7 +5457,7 @@ impl Blockchain {
         // has withdrawn stands until the lanes hand over, but no certificate
         // can carry what it signs.
         let member = self.consensus.lane_b_member()?;
-        self.state.settlement.ldf.committee.get(&member)?;
+        self.state.settlement.ldf.sets_at(height).1.get(&member)?;
         self.state.settlement.work_lane.key_of(&member)?;
         let att = self.sign_lane_attestation(crate::consensus::ldf::sig::Lane::B, height)?;
         self.take_own_attestation(att.clone());
@@ -6198,7 +6202,8 @@ impl Blockchain {
             .filter(|round| round.subject().prev_certificate == tip)
             .find_map(|round| {
                 let half = |lane, set| round.half(lane, set, &ldf.dead_lane_schemes);
-                match (half(Lane::A, &ldf.lane_a), half(Lane::B, &ldf.committee)) {
+                let (lane_a, committee) = ldf.sets_at(round.subject().height);
+                match (half(Lane::A, lane_a), half(Lane::B, committee)) {
                     (Some(one), None) | (None, Some(one)) => Some(one),
                     _ => None,
                 }
@@ -6329,10 +6334,10 @@ impl Blockchain {
     }
 
     /// The LDF certificate the block at `index` carries next to `parent_lock`:
-    /// the lowest one this node holds that continues the chain's certificate
-    /// chain, names the checkpoint block this chain holds, sits within the
-    /// certificate window and verifies against the current lanes, without the
-    /// signatures the state no longer takes
+    /// the lowest one this node holds that names the certificate the chain held
+    /// at its checkpoint and the checkpoint block this chain holds, sits
+    /// within the certificate window and verifies against the lanes of its
+    /// checkpoint, without the signatures the state no longer takes
     /// ([`crate::consensus::ldf::LdfState::carriable_certificate`]).
     fn take_block_certificate(
         &self,
@@ -6373,7 +6378,7 @@ impl Blockchain {
         candidates.into_iter().find_map(|cert| {
             let height = cert.subject.height;
             let next_of_the_chain = cert.subject.chain_id == self.chain_id
-                && cert.subject.prev_certificate == ldf.chain_prev()
+                && cert.subject.prev_certificate == ldf.prev_certificate_at(height)
                 && !ldf.certificates.contains_key(&height)
                 && self
                     .chain
@@ -8562,9 +8567,9 @@ impl Blockchain {
             }
             _ => None,
         };
-        // The certificate rule (T1): the next certificate of the chain, for a
-        // checkpoint of this chain at most two checkpoints back, recorded
-        // before the lanes may hand over.
+        // The certificate rule (T1): a certificate for a checkpoint of this
+        // chain above the last certified one and at most two checkpoints back,
+        // recorded before the lanes may hand over.
         let certificate_view = crate::consensus::ldf::BlockCertificateView {
             chain_id: block.chain_id,
             height: block.index,
@@ -8758,6 +8763,10 @@ impl Blockchain {
         // writes `state.bridge_relayer`, which is folded into the state root, so
         // draining after the commit diverged live and replayed state roots.
         Self::drain_pending_bridge_burns_in_state(&mut next_state, block.index);
+        next_state
+            .settlement
+            .ldf
+            .track_open_checkpoints(block.index, block.chain_id);
 
         // Fee settlement has a single authority: Executor::apply_block_checked
         // Credits the producer exactly once with flat fee, metabolic burn.

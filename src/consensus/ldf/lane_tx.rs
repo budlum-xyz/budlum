@@ -389,16 +389,26 @@ fn lanes_of(state: &AccountState, member: &[u8; 32]) -> Vec<Lane> {
     lanes
 }
 
-/// The sets of `lane` the chain has seated or committed: the one that signs
-/// and the one that takes over from it.
+/// The sets of `lane` the chain has seated or committed: the one that signs,
+/// the one that takes over from it, and the one it replaced while a checkpoint
+/// of that set is open.
 fn seated_sets(state: &AccountState, lane: Lane) -> impl Iterator<Item = &LaneSet> {
     let ldf = &state.settlement.ldf;
     let pending = ldf.pending_sets.as_ref();
-    let (seated, next) = match lane {
-        Lane::A => (&ldf.lane_a, pending.map(|sets| &sets.lane_a)),
-        Lane::B => (&ldf.committee, pending.map(|sets| &sets.committee)),
+    let retired = ldf.retired_sets.as_ref();
+    let (seated, next, left) = match lane {
+        Lane::A => (
+            &ldf.lane_a,
+            pending.map(|sets| &sets.lane_a),
+            retired.map(|sets| &sets.lane_a),
+        ),
+        Lane::B => (
+            &ldf.committee,
+            pending.map(|sets| &sets.committee),
+            retired.map(|sets| &sets.committee),
+        ),
     };
-    std::iter::once(seated).chain(next)
+    std::iter::once(seated).chain(next).chain(left)
 }
 
 /// Every key `member` signs or signed with on `lane` while its bond answers for

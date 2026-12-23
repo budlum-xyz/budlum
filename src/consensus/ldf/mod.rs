@@ -185,6 +185,47 @@ pub struct LdfState {
     /// states and every succession and return certificate.
     #[serde(default)]
     pub succession: succession::SuccessionState,
+    /// The checkpoints a block can still carry a certificate for, by height,
+    /// with what their subjects name from this state
+    /// ([`Self::track_open_checkpoints`]).
+    #[serde(default)]
+    pub open_checkpoints: BTreeMap<u64, OpenCheckpoint>,
+    /// The lane sets of before the last hand-over, while a checkpoint they
+    /// sign is still open.
+    #[serde(default)]
+    pub retired_sets: Option<RetiredSets>,
+}
+
+/// This type is exposed for readers of the `open_checkpoints` field that carry it.
+///
+/// What the subject of a checkpoint names from the state at the end of the
+/// checkpoint's block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenCheckpoint {
+    /// The last certificate the chain held.
+    pub prev_certificate: [u8; 32],
+    /// The roots of the lane sets in force.
+    pub lane_set_roots: LaneSetRoots,
+}
+
+/// This type is exposed for readers of the `retired_sets` field that carry it.
+///
+/// The lane sets a hand-over replaced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetiredSets {
+    /// Lane A.
+    pub lane_a: LaneSet,
+    /// The work-lane committee.
+    pub committee: LaneSet,
+}
+
+impl RetiredSets {
+    fn roots(&self) -> LaneSetRoots {
+        LaneSetRoots {
+            lane_a: self.lane_a.root(),
+            lane_b: self.committee.root(),
+        }
+    }
 }
 
 /// How many past keys of one member the chain holds for evidence before it
@@ -305,6 +346,8 @@ impl Default for LdfState {
             reveal_digests: EpochSeeds::default(),
             epoch_seed: [0u8; 32],
             succession: succession::SuccessionState::default(),
+            open_checkpoints: BTreeMap::new(),
+            retired_sets: None,
         }
     }
 }
@@ -443,20 +486,21 @@ impl LdfState {
 
     /// This function is exposed for the tests in `src/tests/ldf_scenarios.rs`.
     ///
-    /// Verify `cert` against the lanes this state holds, accept its LMS
-    /// leaves in `work_lane`, and record it.
+    /// Verify `cert` against the lanes that sign its checkpoint, accept its
+    /// LMS leaves in `work_lane`, and record it.
     ///
     /// # Errors
     ///
-    /// [`LdfError`] for a certificate that does not verify, does not chain
-    /// to the last one, reuses an LMS leaf, conflicts or regresses.
+    /// [`LdfError`] for a certificate that does not verify, names another
+    /// certificate before it than the chain held at its checkpoint, reuses an
+    /// LMS leaf, conflicts or regresses.
     pub fn apply_certificate(
         &mut self,
         cert: &LdfCertificate,
         work_lane: &mut WorkLaneState,
         policy_id: u32,
     ) -> Result<[u8; 32], LdfError> {
-        if cert.subject.prev_certificate != self.chain_prev()
+        if cert.subject.prev_certificate != self.prev_certificate_at(cert.subject.height)
             && self.certificates.get(&cert.subject.height) != Some(&cert.digest())
         {
             return Err(LdfError::ChainBroken);
@@ -493,12 +537,13 @@ impl LdfState {
             && cert.subject.height.is_multiple_of(interval)
             && !self.succession.one_lane_mode()
         {
+            let (lane_a, committee) = self.sets_at(cert.subject.height);
             self.pending_deep_lock = Some(PendingDeepLock {
                 height: cert.subject.height,
                 certificate: verified.digest,
                 subject: cert.subject.digest(),
-                lane_a: self.lane_a.clone(),
-                committee: self.committee.clone(),
+                lane_a: lane_a.clone(),
+                committee: committee.clone(),
             });
         }
         self.checkpoint_hashes
@@ -580,8 +625,8 @@ impl LdfState {
         Some(kept)
     }
 
-    /// Verify `cert` against the current lanes with the leak this state is
-    /// in: after [`params::LdfParams::leak_start_checkpoints`] checkpoints
+    /// Verify `cert` against the lanes that sign its checkpoint
+    /// ([`Self::sets_at`]) with the leak this state is in: after [`params::LdfParams::leak_start_checkpoints`] checkpoints
     /// without a certificate, the weight of the members that did not sign
     /// it melts and two thirds is measured against the rest.
     ///
@@ -593,9 +638,10 @@ impl LdfState {
         cert: &LdfCertificate,
         policy_id: u32,
     ) -> Result<certificate::VerifiedCertificate, CertificateError> {
+        let (lane_a, committee) = self.sets_at(cert.subject.height);
         cert.verify_leaked(
-            &self.lane_a,
-            &self.committee,
+            lane_a,
+            committee,
             policy_id,
             self.leak_view(cert.subject.chain_id),
             &params::LdfParams::for_chain(cert.subject.chain_id),
@@ -632,9 +678,11 @@ impl LdfState {
     /// Apply the certificate rule of one block.
     ///
     /// A block carries at most one LDF certificate, in its body, and the
-    /// header commits its digest. The certificate must be the next of the
-    /// certificate chain, for a checkpoint block this chain holds, and the
-    /// block must come after that checkpoint and at most
+    /// header commits its digest. The certificate must be for a checkpoint
+    /// block this chain holds, above the last certified one, and name the
+    /// certificate the chain held at that block
+    /// ([`Self::prev_certificate_at`]). The block must come after that
+    /// checkpoint and at most
     /// [`params::LdfParams::certificate_window`] blocks later: on a public
     /// network a checkpoint's certificate digest is in a header within two
     /// checkpoints or never. At every checkpoint block the window of the
@@ -796,6 +844,78 @@ impl LdfState {
     #[must_use]
     pub const fn reverts_final(&self, fork_point: u64) -> bool {
         fork_point < self.final_height
+    }
+
+    /// The lane sets that sign the checkpoint at `height`: those in force at
+    /// the end of its block. A checkpoint opened before a hand-over and
+    /// certified after it stays with the sets the hand-over replaced; every
+    /// other height belongs to the current ones.
+    #[must_use]
+    pub fn sets_at(&self, height: u64) -> (&LaneSet, &LaneSet) {
+        if let (Some(retired), Some(open)) =
+            (&self.retired_sets, self.open_checkpoints.get(&height))
+        {
+            if retired.roots() == open.lane_set_roots {
+                return (&retired.lane_a, &retired.committee);
+            }
+        }
+        (&self.lane_a, &self.committee)
+    }
+
+    /// The `prev_certificate` the subject of the checkpoint at `height` names:
+    /// the last certificate the chain held at the end of that block.
+    ///
+    /// Not the last one it holds now. The lanes sign a checkpoint four blocks
+    /// after it, and a testnet checkpoint comes every five blocks: a
+    /// certificate that a block carried one block later than the next
+    /// checkpoint would leave that next one, signed over the certificate
+    /// before, without a place on the chain for good.
+    ///
+    /// While the heir's anchors carry the chain on, their tip is the only
+    /// predecessor.
+    #[must_use]
+    pub fn prev_certificate_at(&self, height: u64) -> [u8; 32] {
+        let now = self.chain_prev();
+        if now != self.last_certificate {
+            return now;
+        }
+        self.open_checkpoints
+            .get(&height)
+            .map_or(now, |open| open.prev_certificate)
+    }
+
+    /// Close the checkpoints no later block can carry a certificate for, and
+    /// open the one at `height` when the block there is a checkpoint. Runs at
+    /// the end of every block, after everything that changes the certificate
+    /// chain or the lanes: the subject of a checkpoint names them as they are
+    /// then.
+    pub fn track_open_checkpoints(&mut self, height: u64, chain_id: u64) {
+        let params = params::LdfParams::for_chain(chain_id);
+        let window = params.certificate_window();
+        let certified = self.final_height;
+        self.open_checkpoints
+            .retain(|at, _| *at > certified && at.saturating_add(window) > height);
+        if height > 0
+            && params.is_checkpoint(height)
+            && !self.lane_a.is_empty()
+            && !self.committee.is_empty()
+        {
+            let open = OpenCheckpoint {
+                prev_certificate: self.chain_prev(),
+                lane_set_roots: self.lane_set_roots(),
+            };
+            self.open_checkpoints.insert(height, open);
+        }
+        if let Some(retired) = &self.retired_sets {
+            let roots = retired.roots();
+            if self
+                .open_checkpoints
+                .values()
+                .all(|open| open.lane_set_roots != roots)
+            {
+                self.retired_sets = None;
+            }
+        }
     }
 
     /// Replace the lanes at an epoch boundary (the seat table version). The
@@ -1124,22 +1244,29 @@ impl LdfState {
         !families(&a).is_disjoint(&families(&b))
     }
 
-    /// The current lanes as they sign at `height`
+    /// The lanes of `height` ([`Self::sets_at`]) as they sign there
     /// ([`lanes::LaneSet::live_view`]).
     #[must_use]
     pub fn live_sets(&self, height: u64) -> (LaneSet, LaneSet) {
+        let (lane_a, committee) = self.sets_at(height);
         (
-            self.lane_a.live_view(height, &self.dead_lane_schemes),
-            self.committee.live_view(height, &self.dead_lane_schemes),
+            lane_a.live_view(height, &self.dead_lane_schemes),
+            committee.live_view(height, &self.dead_lane_schemes),
         )
     }
 
     /// The leaf of the lane count that `member` of the committee spends on a
     /// signature of `role` at `height`: the one of the key it signs with
-    /// there. `None` for a non-member and for a member without a live key.
+    /// there. `None` for a non-member and for a member without a live key. A
+    /// checkpoint is attested by the committee of its block, a block locked by
+    /// the one in force.
     #[must_use]
     pub fn lane_b_leaf(&self, member: &[u8; 32], height: u64, role: sig::LaneRole) -> Option<u64> {
-        self.committee
+        let committee = match role {
+            sig::LaneRole::Finality => self.sets_at(height).1,
+            sig::LaneRole::Block => &self.committee,
+        };
+        committee
             .get(member)?
             .live_key(height, &self.dead_lane_schemes)?
             .lane_leaf(height, role)
@@ -1183,7 +1310,14 @@ impl LdfState {
         let Some(p) = self.pending_sets.take() else {
             return false;
         };
+        // Checkpoints after the one that committed these sets are signed by
+        // the sets that leave, and may still wait for their certificates.
+        let retired = RetiredSets {
+            lane_a: self.lane_a.clone(),
+            committee: self.committee.clone(),
+        };
         self.rotate_lanes(p.lane_a, p.committee, p.seats);
+        self.retired_sets = (retired.roots() != self.lane_set_roots()).then_some(retired);
         true
     }
 
@@ -1606,6 +1740,20 @@ impl LdfState {
         } else {
             hash_fields_bytes(&[b"BDLM_LDF_SUCCESSION_V1", &core, &self.succession.digest()])
         };
+        let core = if self.open_checkpoints.is_empty() && self.retired_sets.is_none() {
+            core
+        } else {
+            let retired = self.retired_sets.as_ref().map_or([[0; 32]; 2], |sets| {
+                [sets.lane_a.root(), sets.committee.root()]
+            });
+            hash_fields_bytes(&[
+                b"BDLM_LDF_OPEN_V1",
+                &core,
+                &self.open_checkpoints_root(),
+                &retired[0],
+                &retired[1],
+            ])
+        };
         if self.epoch_seed == [0u8; 32] && self.reveal_digests.is_empty() {
             return core;
         }
@@ -1615,6 +1763,19 @@ impl LdfState {
             &self.epoch_seed,
             &self.reveal_digests.root(),
         ])
+    }
+
+    fn open_checkpoints_root(&self) -> [u8; 32] {
+        let mut tree = KeyedMerkle::new(b"BDLM_OPEN_CHECKPOINT_V1");
+        for (height, open) in &self.open_checkpoints {
+            let named = hash_fields_bytes(&[
+                &open.prev_certificate,
+                &open.lane_set_roots.lane_a,
+                &open.lane_set_roots.lane_b,
+            ]);
+            tree.insert(height.to_be_bytes().to_vec(), named);
+        }
+        tree.root()
     }
 
     fn base_root(&self) -> [u8; 32] {
@@ -2306,6 +2467,78 @@ mod tests {
             Err(BlockCertificateError::OutsideWindow { .. })
         ));
         assert_eq!(s.final_height, iv);
+    }
+
+    /// The lanes sign a checkpoint when the next one is a block away. A
+    /// certificate that a block carried just after that next checkpoint cost
+    /// it its own: it was signed over the certificate before, and by the sets
+    /// that had handed over in the meantime.
+    #[test]
+    fn a_late_certificate_and_a_hand_over_leave_the_next_checkpoint_open() {
+        let params = params::LdfParams::for_chain(1);
+        let (iv, epoch) = (params.checkpoint_blocks, params.epoch_blocks());
+        // The checkpoint that commits the next sets, and the one after it.
+        let (first, second) = (epoch - iv, epoch);
+        let mut old = lanes_in_era(3, epoch / 3, first);
+        // Nobody of the sets that take over has signed before.
+        let mut new = lanes_in_era(6, epoch / 3, second);
+        new.a.members.retain(|id, _| old.a.get(id).is_none());
+        new.b.members.retain(|id, _| old.b.get(id).is_none());
+        new.sa.retain(|(id, _)| old.a.get(id).is_none());
+        new.sb.retain(|(id, _)| old.b.get(id).is_none());
+        let (mut s, mut w) = state_with(&old);
+        w.members.extend(state_with(&new).1.members);
+        s.pending_sets = Some(PendingSets {
+            checkpoint: first,
+            lane_a: new.a.clone(),
+            committee: new.b.clone(),
+            seats: Vec::new(),
+        });
+        s.track_open_checkpoints(first, 1);
+        s.track_open_checkpoints(second, 1);
+        // Both are signed before any block carries a certificate.
+        let sub = subject(&old, first, 1);
+        let one = certify(&mut old, sub, 2, 2);
+        let sub = subject(&old, second, 2);
+        let two = certify(&mut old, sub.clone(), 2, 2);
+        let block = |s: &mut LdfState, w: &mut WorkLaneState, height, cert: &LdfCertificate| {
+            let view = BlockCertificateView {
+                chain_id: 1,
+                height,
+                digest: Some(cert.digest()),
+                certificate: Some(cert),
+            };
+            let recorded = s.apply_block_certificate(w, &view, |_| Some(cert.subject.block_hash));
+            let rotated = s.maybe_rotate(height, 1);
+            s.track_open_checkpoints(height, 1);
+            recorded.map(|_| rotated)
+        };
+        assert_eq!(block(&mut s, &mut w, second + 1, &one), Ok(true));
+        assert_eq!(s.sets_at(second), (&old.a, &old.b));
+        assert_eq!(s.sets_at(second + iv), (&new.a, &new.b));
+        assert_eq!(s.prev_certificate_at(second), [0; 32]);
+        // The state root commits to both.
+        let mut forgets = s.clone();
+        forgets.retired_sets = None;
+        assert_ne!(forgets.root(), s.root());
+        forgets = s.clone();
+        forgets.open_checkpoints.clear();
+        assert_ne!(forgets.root(), s.root());
+        // The next checkpoint names the certificate on the chain at its block,
+        // not a later one, and only the sets of its block sign it.
+        assert_eq!(block(&mut s, &mut w, second + iv, &two), Ok(false));
+        assert_eq!(s.final_height, second);
+        // It was the last one of the old sets, and the chain goes on.
+        assert_eq!(s.retired_sets, None);
+        assert_eq!(s.open_checkpoints.len(), 1);
+        assert_eq!(s.prev_certificate_at(second + iv), two.digest());
+        let mut sub = subject(&new, second + iv, 3);
+        sub.prev_certificate = one.digest();
+        let skips = certify(&mut new, sub.clone(), 2, 2);
+        assert_eq!(
+            s.clone().apply_certificate(&skips, &mut w.clone(), P),
+            Err(LdfError::ChainBroken)
+        );
     }
 
     /// A member that attested a checkpoint can be slashed, withdraw or spend

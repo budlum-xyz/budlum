@@ -941,6 +941,41 @@ fn a_member_signs_on_after_the_chain_took_its_attestation() {
 /// checkpoint first: its key signs no earlier slot afterwards. The round of a
 /// checkpoint opens four blocks above it, when each member that had led a
 /// lock in between had lost its attestation.
+/// Every round ends when the next checkpoint stands already, as on a testnet
+/// whose blocks come a second apart. Each certificate left the checkpoint
+/// after its own without a place on the chain: every other one was never
+/// final.
+#[test]
+fn every_checkpoint_is_certified_when_the_certificates_come_late() {
+    let keys = ValidatorKeys::generate().unwrap();
+    let (mut leader, producer) = chain(&keys, true);
+    let (mut follower, _) = chain(&keys, false);
+    let interval = LdfParams::for_chain(DEV).checkpoint_blocks;
+    let mut certified = Vec::new();
+    for height in 1..=6 * interval {
+        let block = leader.produce_block(producer).unwrap();
+        follower
+            .validate_and_add_block(block.clone())
+            .unwrap_or_else(|e| panic!("follower refused block {height}: {e}"));
+        certified.extend(block.ldf_certificate.map(|cert| cert.subject.height));
+        let late = height.saturating_sub(interval);
+        if late == 0 || late % interval != 0 {
+            continue;
+        }
+        let voted = leader.chain[usize::try_from(late).unwrap()].clone();
+        leader
+            .sign_precommit(voted.epoch, late, &voted.hash, &producer)
+            .unwrap_or_else(|e| panic!("no vote at {late}: {e}"));
+        leader.produce_lane_b_attestation(late).unwrap();
+        leader.finalized_height = late;
+    }
+    let every: Vec<u64> = (1..5).map(|nth| nth * interval).collect();
+    assert_eq!(certified, every);
+    for node in [&leader, &follower] {
+        assert_eq!(node.state.settlement.ldf.final_height, 4 * interval);
+    }
+}
+
 #[test]
 fn a_lock_does_not_cost_its_leader_the_attestation() {
     let (mut node, _, interval) = leader_at_a_checkpoint();

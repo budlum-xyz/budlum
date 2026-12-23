@@ -62,8 +62,8 @@ the curve per RFC 9380). The client checks, in order:
 5. the aggregate signature verifies and carries the stake and signer quorum.
 
 The post-quantum half is an `LdfCertificate`. Its subject names the chain, <!-- claim:L-FINALITY-01 -->
-the height, the block hash, the state root, the previous certificate and the
-lane set roots; the client checks that the subject names the same header and
+the height, the block hash, the state root, the last certificate the chain
+held at the end of that block and the lane set roots in force there; the client checks that the subject names the same header and
 state root, that the lane sets it is given hash to the pinned roots, and that
 two thirds of lane A weight signed with BUDL over SHAKE-256 and two thirds of <!-- claim:L-FINALITY-01 -->
 the lane B committee signed with LMS over SHA-256. Each lane verifies in its <!-- claim:L-FINALITY-01 -->
