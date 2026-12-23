@@ -4600,6 +4600,27 @@ impl BudlumApiServer for RpcServer {
         })
     }
 
+    async fn get_sovereign_audit_roots(
+        &self,
+        domain_id: crate::domain::types::DomainId,
+        from_height: u64,
+        to_height: u64,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let roots = self
+            .chain
+            .sovereign_audit_roots(domain_id, from_height, to_height)
+            .await
+            .map_err(|e| ErrorObjectOwned::owned(-32602, e, None::<()>))?;
+        Ok(serde_json::json!({
+            "domainId": domain_id,
+            "fromHeight": from_height,
+            "toHeight": to_height,
+            "globalHeight": roots.global_height,
+            "globalHeaderRoot": Self::bytes32_to_0x(roots.global_header_root),
+            "commitmentRoot": Self::bytes32_to_0x(roots.commitment_root),
+        }))
+    }
+
     async fn validate_sovereign_audit_export(
         &self,
         bundle: crate::domain::sovereign::AuditExportBundle,

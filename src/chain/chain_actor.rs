@@ -404,6 +404,11 @@ pub enum ChainCommand {
         Box<crate::domain::sovereign::AuditExportBundle>,
         oneshot::Sender<Result<(), String>>,
     ),
+    GetSovereignAuditRoots(
+        crate::domain::types::DomainId,
+        (u64, u64),
+        oneshot::Sender<Result<crate::domain::sovereign::AuditRoots, String>>,
+    ),
     // The raw, unverified-commitment path is test-only to
     // the last hop. Production RPC answers `bud_submitDomainCommitment` with a
     // refusal, and there is no longer any command route from the actor into
@@ -2174,7 +2179,31 @@ impl ChainHandle {
         rx.await.unwrap_or(None)
     }
 
-    /// Verify an audit export against the registered template.
+    /// The roots of an audit export over the blocks `from..=to` of a domain.
+    ///
+    /// # Errors
+    ///
+    /// The chain's refusal of the stretch, or a chain that is gone.
+    pub async fn sovereign_audit_roots(
+        &self,
+        domain_id: crate::domain::types::DomainId,
+        from: u64,
+        to: u64,
+    ) -> Result<crate::domain::sovereign::AuditRoots, String> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::GetSovereignAuditRoots(
+                domain_id,
+                (from, to),
+                tx,
+            ))
+            .await;
+        rx.await
+            .unwrap_or_else(|_| Err("Actor dropped".to_string()))
+    }
+
+    /// Verify an audit export against the registered template and the chain.
     pub async fn validate_sovereign_audit_export(
         &self,
         bundle: crate::domain::sovereign::AuditExportBundle,
@@ -4145,6 +4174,9 @@ impl ChainActor {
                             .get(&domain_id)
                             .cloned(),
                     );
+                }
+                ChainCommand::GetSovereignAuditRoots(domain_id, (from, to), res_tx) => {
+                    let _ = res_tx.send(self.blockchain.sovereign_audit_roots(domain_id, from, to));
                 }
                 ChainCommand::ValidateSovereignAuditExport(bundle, res_tx) => {
                     let _ = res_tx.send(

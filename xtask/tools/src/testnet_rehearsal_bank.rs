@@ -2,7 +2,7 @@
 //!
 //! An institution runs a `PoA` domain with its own three authorities, takes
 //! in members through its own admin, and moves value to a partner's domain.
-//! The steps go through what `docs/BANK_ONBOARDING.md` describes with the
+//! The steps go through what `docs/DOMAIN_ADAPTER_GUIDE.md` describes with the
 //! programs an institution has, and read every outcome back from the chain.
 
 use std::collections::BTreeSet;

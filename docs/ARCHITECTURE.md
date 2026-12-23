@@ -1446,7 +1446,7 @@ flowchart LR
   Compliance --> NoPII[No private KYC/passport on-chain]
   Template --> Lifecycle[Lifecycle: draft -> active -> retired]
   Lifecycle --> NoReactivate[Retired cannot re-activate]
-  Template --> Audit["AuditExportBundle template + compliance root"]
+  Template --> Audit["AuditExportBundle template + compliance root + block roots"]
   Audit --> Bounded[Bounded height span]
 ```
 
@@ -1690,6 +1690,15 @@ looks the identity up in the registry first: if it does not correspond to a
 registered template the bundle is refused. Something validating itself is not
 validation.
 
+The bundle's two roots had the same defect: any two non-zero values passed as
+"matches the chain". They now have one meaning each. `commitment_root` is the
+Merkle root over the commitments of the covered domain blocks, and
+`global_header_root` is the hash of the first global header that commits all of
+them. A node states both for a stretch of at most 20,000 blocks
+(`bud_getSovereignAuditRoots`), and it refuses a bundle whose roots are not the
+ones it states. An auditor who holds the commitments and a trusted global
+header recomputes both without the operator.
+
 Both entries open outside the node (`bud_registerSovereignTemplate`,
 `bud_validateSovereignAuditExport`). Template registration requires operator
 authority; audit validation does not, because asking whether a document is valid
@@ -1710,7 +1719,7 @@ flowchart TD
   Bundle["Audit bundle: template_id"] --> L{"Identity present in registry?"}
   Acc --> L
   L -->|"no"| Rej
-  L -->|"yes"| B2["Bundle validated against the template"]
+  L -->|"yes"| B2["Bundle validated against the template and the blocks"]
 ```
 
 **Boundary.** This link guarantees the template **describes the right domain**;

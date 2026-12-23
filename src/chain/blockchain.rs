@@ -2063,15 +2063,107 @@ impl Blockchain {
         self.state.settlement.sovereign.root()
     }
 
-    /// Validate an audit export against the registered template.
+    /// The roots of an audit export over the blocks `from..=to` of a domain:
+    /// the Merkle root over their commitments, and the hash of the first
+    /// global header that commits all of them.
+    ///
+    /// # Errors
+    ///
+    /// An empty or too long stretch, a block the chain has not applied, or
+    /// one no global header commits yet.
+    pub fn sovereign_audit_roots(
+        &self,
+        domain_id: crate::domain::types::DomainId,
+        from: u64,
+        to: u64,
+    ) -> Result<crate::domain::sovereign::AuditRoots, String> {
+        if from == 0 || from > to {
+            return Err("an audit export covers the blocks of a domain, counted from 1".into());
+        }
+        if to - from >= crate::domain::sovereign::MAX_AUDIT_EXPORT_SPAN_BLOCKS {
+            return Err(format!(
+                "an audit export covers at most {} blocks",
+                crate::domain::sovereign::MAX_AUDIT_EXPORT_SPAN_BLOCKS
+            ));
+        }
+        let settlement = &self.state.settlement;
+        let tip = settlement
+            .domains
+            .get(domain_id)
+            .ok_or_else(|| format!("domain {domain_id} is not registered"))?
+            .last_committed_height;
+        if to > tip {
+            return Err(format!(
+                "domain {domain_id} is at block {tip} on this chain, before block {to}"
+            ));
+        }
+        let mut leaves = Vec::new();
+        let mut accepted = 0;
+        for height in from..=to {
+            let commitment = settlement
+                .commitments
+                .find_by_height(domain_id, height)
+                .ok_or_else(|| {
+                    format!(
+                        "this chain holds no commitment of block {height} of domain {domain_id}"
+                    )
+                })?;
+            accepted = accepted.max(
+                settlement
+                    .commitments
+                    .earliest_accepted_height(domain_id, height)
+                    .unwrap_or(0),
+            );
+            leaves.push(commitment.leaf_hash());
+        }
+        let header = self.first_global_header_from(accepted).ok_or_else(|| {
+            format!(
+                "no global header commits block {to} of domain {domain_id} yet; the next \
+                 checkpoint does"
+            )
+        })?;
+        Ok(crate::domain::sovereign::AuditRoots {
+            global_height: header.global_height,
+            global_header_root: header.calculate_hash_bytes(),
+            commitment_root: crate::settlement::commitment_tree::merkle_root(&leaves),
+        })
+    }
+
+    /// The first committed global header whose checkpoint is `height` or a
+    /// later block. Global headers are dense and their checkpoints ascend.
+    fn first_global_header_from(&self, height: u64) -> Option<GlobalBlockHeader> {
+        let latest = self
+            .state
+            .settlement
+            .global_headers
+            .latest()
+            .or_else(|| self.global_headers.last())?
+            .global_height;
+        let (mut low, mut high) = (0, latest.saturating_add(1));
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if self.global_header(middle)?.checkpoint_height < height {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        self.global_header(low)
+    }
+
+    /// Validate an audit export against the registered template and the
+    /// chain.
     ///
     /// The `template_id` the bundle carries is looked up in the registry first.
     /// The bundle being internally consistent is not enough: if the identity
     /// comes from inside the bundle, a bundle produced with an invented identity looks consistent too.
+    /// The same holds for its two roots, which have to be the ones this chain
+    /// states for the covered blocks ([`Self::sovereign_audit_roots`]).
     ///
     /// # Errors
     ///
-    /// Returns an error if the template is not registered or the bundle does not match the template.
+    /// Returns an error if the template is not registered, the bundle does not
+    /// match the template, or a root is not the chain's.
     pub fn validate_sovereign_audit_export(
         &self,
         bundle: &crate::domain::sovereign::AuditExportBundle,
@@ -2103,6 +2195,20 @@ impl Blockchain {
             return Err(format!(
                 "operator {} is frozen in domain {domain_id}; audit export refused",
                 operator.to_hex()
+            ));
+        }
+        let roots = self.sovereign_audit_roots(domain_id, bundle.from_height, bundle.to_height)?;
+        if bundle.commitment_root != roots.commitment_root {
+            return Err(format!(
+                "the commitment root is not the one of blocks {} to {} of domain {domain_id}",
+                bundle.from_height, bundle.to_height
+            ));
+        }
+        if bundle.global_header_root != roots.global_header_root {
+            return Err(format!(
+                "the global header root is not the hash of global header {}, the first that \
+                 commits block {} of domain {domain_id}",
+                roots.global_height, bundle.to_height
             ));
         }
         Ok(())
@@ -6553,6 +6659,13 @@ impl Blockchain {
         {
             return Ok(false);
         }
+        crate::settlement::domains::refuse_weak_quorum_on_public_networks(
+            &self.state,
+            self.chain_id,
+            commitment.domain_id,
+            &payload.proof,
+        )
+        .map_err(|e| e.to_string())?;
         crate::settlement::domains::verify_commitment_finality(
             &self.state,
             commitment,

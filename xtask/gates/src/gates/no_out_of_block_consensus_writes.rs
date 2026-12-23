@@ -152,6 +152,7 @@ const CALLS: &[(&str, Class)] = &[
     ("try_reorg", BlockPath),
     ("tx_precheck", Read),
     ("validate_and_add_block", BlockPath),
+    ("sovereign_audit_roots", Read),
     ("validate_sovereign_audit_export", Read),
 ];
 

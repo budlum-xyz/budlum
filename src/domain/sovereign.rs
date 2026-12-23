@@ -18,7 +18,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-pub const MAX_AUDIT_EXPORT_SPAN_BLOCKS: u64 = 1_000_000;
+/// The blocks one audit export covers at most. A node hashes the commitment
+/// of each covered block when it is asked about an export, on its public
+/// listener too; a longer history takes several exports.
+pub const MAX_AUDIT_EXPORT_SPAN_BLOCKS: u64 = 20_000;
 /// One template per registered domain, so the template ceiling is the domain
 /// ceiling. A smaller number here would let the first registrants take every
 /// template slot and silently shut later domains out of a layer the domain
@@ -279,14 +282,32 @@ impl SovereignDomainTemplate {
     }
 }
 
+/// What an operator hands to an auditor about a stretch of its domain.
+///
+/// The heights are the domain's own. The two roots tie the stretch to the
+/// chain; `Blockchain::sovereign_audit_roots` states them and
+/// `Blockchain::validate_sovereign_audit_export` holds a bundle to them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditExportBundle {
     pub template_id: Hash32,
     pub from_height: u64,
     pub to_height: u64,
+    /// The hash of the first global header that commits every covered block.
     pub global_header_root: Hash32,
+    /// The Merkle root over the leaf hashes of the covered commitments, in
+    /// height order (`settlement::commitment_tree::merkle_root`).
     pub commitment_root: Hash32,
     pub compliance_root: Hash32,
+}
+
+/// The roots of an audit export over a stretch of a domain, as the chain
+/// states them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuditRoots {
+    /// The global header [`AuditExportBundle::global_header_root`] names.
+    pub global_height: u64,
+    pub global_header_root: Hash32,
+    pub commitment_root: Hash32,
 }
 
 impl AuditExportBundle {
@@ -306,7 +327,7 @@ impl AuditExportBundle {
         if self.from_height > self.to_height {
             return Err("AuditExportBundle height range invalid".into());
         }
-        if self.to_height.saturating_sub(self.from_height) > MAX_AUDIT_EXPORT_SPAN_BLOCKS {
+        if self.to_height.saturating_sub(self.from_height) >= MAX_AUDIT_EXPORT_SPAN_BLOCKS {
             return Err("AuditExportBundle height range too large".into());
         }
         if !nonzero_hash(&self.global_header_root)

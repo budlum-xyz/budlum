@@ -93,29 +93,25 @@ pub(super) enum TemplateAction {
         #[arg(long, required = true)]
         domain: u32,
     },
-    /// Write an audit export bound to the template the chain holds, after the
-    /// node checked it.
+    /// Write an audit export of a stretch of the domain's blocks: the template
+    /// the chain holds, the root over the blocks' commitments and the hash of
+    /// the global header that commits them, as the node states them.
     ExportAudit {
         /// The settlement domain id.
         #[arg(long, required = true)]
         domain: u32,
-        /// First height the export covers.
+        /// First block of the domain the export covers.
         #[arg(long, required = true)]
         from_height: u64,
-        /// Last height the export covers.
+        /// Last block of the domain the export covers; a checkpoint of the hub
+        /// has to be past it.
         #[arg(long, required = true)]
         to_height: u64,
-        /// The root over the global headers it covers (32 bytes, hex).
-        #[arg(long, required = true)]
-        global_header_root: String,
-        /// The root over the domain commitments it covers (32 bytes, hex).
-        #[arg(long, required = true)]
-        commitment_root: String,
         /// Where the export is written.
         #[arg(long, required = true)]
         out: PathBuf,
     },
-    /// Check an audit export against the template on the chain
+    /// Check an audit export against the template and the blocks on the chain
     /// (`bud_validateSovereignAuditExport`).
     CheckAudit {
         /// The export `export-audit` wrote.
@@ -225,8 +221,6 @@ pub(super) fn run_template(rpc_url: &str, action: &TemplateAction) -> Result<(),
             domain,
             from_height,
             to_height,
-            global_header_root,
-            commitment_root,
             out,
         } => {
             let answer = rpc_call(rpc_url, "bud_getSovereignTemplate", json!([domain]))?;
@@ -235,12 +229,24 @@ pub(super) fn run_template(rpc_url: &str, action: &TemplateAction) -> Result<(),
             }
             let template: SovereignDomainTemplate =
                 serde_json::from_value(answer).map_err(|e| format!("the node's template: {e}"))?;
+            let roots = rpc_call(
+                rpc_url,
+                "bud_getSovereignAuditRoots",
+                json!([domain, from_height, to_height]),
+            )?;
+            let root = |name: &str| {
+                let text = roots.get(name).and_then(serde_json::Value::as_str);
+                hex32(
+                    text.ok_or_else(|| format!("the node's answer has no {name}"))?,
+                    name,
+                )
+            };
             let bundle = AuditExportBundle {
                 template_id: template.template_id,
                 from_height: *from_height,
                 to_height: *to_height,
-                global_header_root: hex32(global_header_root, "--global-header-root")?,
-                commitment_root: hex32(commitment_root, "--commitment-root")?,
+                global_header_root: root("globalHeaderRoot")?,
+                commitment_root: root("commitmentRoot")?,
                 compliance_root: template.compliance.root(),
             };
             bundle.validate_against_template(&template)?;
@@ -251,7 +257,7 @@ pub(super) fn run_template(rpc_url: &str, action: &TemplateAction) -> Result<(),
         }
         TemplateAction::CheckAudit { file } => {
             check_audit(rpc_url, &read_public_json(file, "an audit export")?)?;
-            println!("the export matches the template on the chain");
+            println!("the export matches the template and the blocks on the chain");
             Ok(())
         }
     }
