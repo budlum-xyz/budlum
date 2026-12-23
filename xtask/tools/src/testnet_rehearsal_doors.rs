@@ -380,7 +380,7 @@ fn read_json(path: &str) -> Result<Value, String> {
 }
 
 /// The account in the ceremony record of a work-lane member.
-fn work_member(path: &str) -> Result<String, String> {
+pub(super) fn work_member(path: &str) -> Result<String, String> {
     field(&read_json(path)?, "address")
         .map(|address| address.trim_start_matches("0x").to_string())
         .ok_or_else(|| format!("{path} names no address"))

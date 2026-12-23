@@ -548,6 +548,7 @@ pub(crate) mod tests {
         use crate::consensus::ldf::certificate::LaneAttestation;
         use crate::consensus::ldf::deep_lock::DeepLock;
         use budlum_types::follow::LdfFollower;
+        use budlum_types::follow::LdfTaken;
         let mut lanes = lanes_with_window(3, 2);
         let params = crate::consensus::ldf::params::LdfParams {
             deep_lock_interval: 4,
@@ -575,8 +576,17 @@ pub(crate) mod tests {
         );
         let mut follower = LdfFollower::new(trust, 4);
         follower.answer(Some(&first_proof)).unwrap();
+        assert_eq!(follower.taken(), LdfTaken::Checkpoint);
         assert_eq!(follower.request().unwrap().height, 4);
+        // A deep lock that does not verify is passed over, and says so.
+        let mut forged = first_proof.clone();
+        forged.certificate.lane_a[0].signature[40] ^= 1;
+        let mut without = follower.clone();
+        without.answer(Some(&forged)).unwrap();
+        assert_eq!(without.taken(), LdfTaken::Nothing);
+        assert_eq!((without.request(), without.trust().height), (None, 0));
         follower.answer(Some(&first_proof)).unwrap();
+        assert_eq!(follower.taken(), LdfTaken::Anchor);
         assert_eq!(follower.request(), None);
         let anchored = follower.trust().clone();
         assert_eq!(anchored.height, 4);
@@ -609,7 +619,21 @@ pub(crate) mod tests {
         let mut follower = LdfFollower::new(anchored, 8);
         follower.answer(Some(&second_proof)).unwrap();
         assert_eq!(follower.request().unwrap().height, 8);
+        let mut forged = second_proof.clone();
+        forged.deep_lock.as_mut().unwrap().bridge[0].signature[40] ^= 1;
+        let mut without = follower.clone();
+        without.answer(Some(&forged)).unwrap();
+        assert_eq!(without.taken(), LdfTaken::Nothing);
         follower.answer(Some(&second_proof)).unwrap();
+        assert_eq!(follower.taken(), LdfTaken::DeepLock);
+        // What the walk took is what it checked, and leads the same way.
+        let kept = |taken: LdfTaken| taken.of(second_proof.clone());
+        assert_eq!(kept(LdfTaken::Nothing), None);
+        assert_eq!(kept(LdfTaken::DeepLock), Some(second_proof.clone()));
+        assert_eq!(kept(LdfTaken::Checkpoint).unwrap().deep_lock, None);
+        let anchor = kept(LdfTaken::Anchor).unwrap().deep_lock.unwrap();
+        assert_eq!(anchor.previous, Some(first.digest()));
+        assert!(anchor.bridge.is_empty());
         assert_eq!(follower.verified().unwrap().height, 8);
         assert_eq!(follower.trust().deep_lock, Some(second.digest()));
     }

@@ -75,7 +75,7 @@ const CEREMONY_NODE: FullNode = FullNode {
 /// The published script around `bud genesis assemble`.
 const CEREMONY_WRAPPER: &str = "ops/rehearsal/genesis_rehearsal.py";
 
-type Step = fn(&mut Backend<'_>, &Wallets) -> Result<String, String>;
+pub(super) type Step = fn(&mut Backend<'_>, &Wallets) -> Result<String, String>;
 
 /// The network steps, in order.
 pub(super) const STEPS: [(&str, Step); 13] = [
@@ -148,16 +148,27 @@ const NO_QUORUM: &str = "BudlumCheckpointsWithoutQuorum";
 const PROVISIONAL: &str = "BudlumProvisionalBlocks";
 const FALLBACK: &str = "BudlumFallbackBlocks";
 
-/// Run the steps `only` names, or all of them, each followed by the check
-/// that every node holds one history. The first failure ends the run. Alone,
-/// step 7 needs no other, step 8 needs step 7 and step 9 step 6.
+/// The network steps. Alone, step 7 needs no other, step 8 needs step 7 and
+/// step 9 step 6.
 pub(super) fn run(
     backend: &mut Backend<'_>,
     wallets: &Wallets,
     only: &[usize],
     verdicts: &mut Vec<Verdict>,
 ) {
-    for ((name, step), number) in STEPS.into_iter().zip(super::CHAIN_STEPS + 1..) {
+    run_steps(&STEPS, backend, wallets, only, verdicts);
+}
+
+/// Run the steps `only` names, or all of them, each followed by the check
+/// that every node holds one history. The first failure ends the run.
+pub(super) fn run_steps(
+    steps: &[(&'static str, Step)],
+    backend: &mut Backend<'_>,
+    wallets: &Wallets,
+    only: &[usize],
+    verdicts: &mut Vec<Verdict>,
+) {
+    for (&(name, step), number) in steps.iter().zip(super::CHAIN_STEPS + 1..) {
         if !only.is_empty() && !only.contains(&number) {
             continue;
         }
@@ -367,7 +378,7 @@ fn same_state(height: u64) -> Result<(), String> {
 /// The newest global header whose checkpoint is at or below block `height`,
 /// by bisection: global heights are dense from 0. `None` as well when one
 /// question went unanswered, since a refusal says nothing about the header.
-fn newest_global_header(port: u16, height: u64) -> Option<u64> {
+pub(super) fn newest_global_header(port: u16, height: u64) -> Option<u64> {
     let covered = |at: u64| {
         call_at(port, "bud_getGlobalHeader", &format!("[{at}]")).map(|header| {
             header
@@ -633,7 +644,7 @@ fn fresh_sync(backend: &mut Backend<'_>, _: &Wallets) -> Result<String, String> 
     ))
 }
 
-fn echoes(backend: &mut Backend<'_>, wallets: &Wallets) -> Result<String, String> {
+pub(super) fn echoes(backend: &mut Backend<'_>, wallets: &Wallets) -> Result<String, String> {
     // Each domain's carrier pays for its blocks out of its own account.
     let share = balance(&wallets.alice) / 10;
     for domain in ECHO_DOMAINS {
@@ -1177,7 +1188,7 @@ fn listener_load(_: &mut Backend<'_>, _: &Wallets) -> Result<String, String> {
     ))
 }
 
-fn exported_proof(backend: &mut Backend<'_>, _: &Wallets) -> Result<String, String> {
+pub(super) fn exported_proof(backend: &mut Backend<'_>, _: &Wallets) -> Result<String, String> {
     let (root, stack) = local(backend)?;
     let genesis = stack
         .ceremony_dir

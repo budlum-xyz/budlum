@@ -1628,8 +1628,18 @@ impl RpcServer {
                 })).collect::<Vec<_>>(),
             })
         });
+        // The certificate of both lanes the block carries, and the checkpoint
+        // it makes final; a pruned block keeps the digest.
+        let ldf_certificate = b.ldf_certificate_digest.map(|digest| {
+            let certificate = b.ldf_certificate.as_deref();
+            serde_json::json!({
+                "digest": format!("0x{}", hex::encode(digest)),
+                "checkpoint": certificate.map(|certificate| certificate.subject.height),
+            })
+        });
         serde_json::json!({
             "number": Self::to_hex(b.index),
+            "ldfCertificate": ldf_certificate,
             "frameHash": b.frame_hash.map(|hash| format!("0x{}", hex::encode(hash))),
             "claimFrame": claim_frame,
             "witnessPruned": witness_pruned,
