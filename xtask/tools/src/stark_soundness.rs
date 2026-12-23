@@ -1091,6 +1091,46 @@ pub fn self_test() -> Result<String, String> {
     ))
 }
 
+/// Refuse a setup below its target or a document that states other numbers.
+fn check_document(
+    doc_path: &Path,
+    setup: &Setup,
+    pq: &Setup,
+    recursion: &Setup,
+    section: &str,
+) -> Report {
+    let Ok(doc) = std::fs::read_to_string(doc_path) else {
+        return Report::fail_with(format!("missing {DOC_REL}\n"), 1);
+    };
+    let bits = provable(setup).bits();
+    let pq_bits = verdict(pq).quantum.bits();
+    for (what, read) in [
+        ("the open class reads", bits, "provable"),
+        ("recursion reads", provable(recursion).bits(), "provable"),
+        ("the post-quantum profile reads", pq_bits, "quantum"),
+    ]
+    .map(|(what, read, unit)| (format!("{what} {read:.1} {unit} bits"), read))
+    {
+        if read < TARGET_BITS {
+            return Report::fail_with(format!("{what}, below the target of {TARGET_BITS:.0}\n"), 1);
+        }
+    }
+    if current_block(&doc) == Some(wrap(section).trim_end_matches('\n')) {
+        Report::ok(format!(
+            "stark-soundness section is current, provable reading {bits:.1} bits, \
+post-quantum profile {pq_bits:.1} quantum bits\n"
+        ))
+    } else {
+        Report::fail_with(
+            format!(
+                "the stark-soundness section of {DOC_REL} does not match {PROVER_REL}; \
+run `cargo run --manifest-path xtask/tools/Cargo.toml -- stark-soundness --write`\n"
+            ),
+            1,
+        )
+    }
+}
+
 /// Run the tool with its command line arguments.
 #[must_use]
 pub fn cli(args: &[&str], root: &Path) -> Report {
@@ -1134,52 +1174,7 @@ pub fn cli(args: &[&str], root: &Path) -> Report {
                 Err(e) => Report::fail_with(format!("{DOC_REL} could not be written: {e}\n"), 1),
             }
         }
-        "check" => {
-            let Ok(doc) = std::fs::read_to_string(&doc_path) else {
-                return Report::fail_with(format!("missing {DOC_REL}\n"), 1);
-            };
-            let bits = provable(&setup).bits();
-            if bits < TARGET_BITS {
-                return Report::fail_with(
-                    format!(
-                        "the provable reading is {bits:.1} bits, below the target of {TARGET_BITS:.0}\n"
-                    ),
-                    1,
-                );
-            }
-            let recursion_bits = provable(&recursion).bits();
-            if recursion_bits < TARGET_BITS {
-                return Report::fail_with(
-                    format!(
-                        "recursion reads {recursion_bits:.1} provable bits, below the target of {TARGET_BITS:.0}\n"
-                    ),
-                    1,
-                );
-            }
-            let pq_bits = verdict(&pq).quantum.bits();
-            if pq_bits < TARGET_BITS {
-                return Report::fail_with(
-                    format!(
-                        "the post-quantum profile reads {pq_bits:.1} quantum bits, below the target of {TARGET_BITS:.0}\n"
-                    ),
-                    1,
-                );
-            }
-            if current_block(&doc) == Some(wrap(&section).trim_end_matches('\n')) {
-                Report::ok(format!(
-                    "stark-soundness section is current, provable reading {bits:.1} bits, \
-post-quantum profile {pq_bits:.1} quantum bits\n"
-                ))
-            } else {
-                Report::fail_with(
-                    format!(
-                        "the stark-soundness section of {DOC_REL} does not match {PROVER_REL}; \
-run `cargo run --manifest-path xtask/tools/Cargo.toml -- stark-soundness --write`\n"
-                    ),
-                    1,
-                )
-            }
-        }
+        "check" => check_document(&doc_path, &setup, &pq, &recursion, &section),
         "search" => {
             let mut out = String::new();
             for degree in AVAILABLE_DEGREES {
