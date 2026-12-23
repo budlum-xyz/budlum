@@ -113,7 +113,7 @@ impl LivenessTracker {
     /// Apply resumes whose epoch has come; returns the reactivated
     /// validators. The miss streak is not forgotten: only on-chain
     /// participation ends it, so nobody stays in the set by asking again and
-    /// again. It is set back to [`RESUME_GRACE_EPOCHS`] below `threshold`. At
+    /// again. It is set back to `RESUME_GRACE_EPOCHS` below `threshold`. At
     /// the threshold, where the suspension left it, the first epoch without a
     /// signature suspended the validator again, and that one always came: the
     /// block that brings it back also closes an epoch it was away in, and its
