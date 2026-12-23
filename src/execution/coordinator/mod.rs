@@ -1177,7 +1177,7 @@ impl ExecutionCoordinator {
                 .execution_state
                 .ensure_alias_registered(&tx.sender, tx.ee)
                 .map_err(AttemptError::Deterministic)?;
-            let caller_id = EeIdentity::new(tx.ee, caller_alias)
+            let caller_id = EeIdentity::new(tx.ee, caller_alias.clone())
                 .map_err(|e| AttemptError::Deterministic(e.to_string()))?;
 
             let (kind, target_id, target_addr, input_bytes) = match &tx.action {
@@ -1211,7 +1211,7 @@ impl ExecutionCoordinator {
                 UelAction::Call { target, input } => {
                     if tx.ee == EeId::EVM && tx.value_attos > 0 && target.len() != 20 {
                         return Err(AttemptError::Deterministic(String::from(
-                            "EVM value-bearing call target must be a 20-byte address",
+                            EVM_VALUE_TARGET_NOT_20_BYTES,
                         )));
                     }
                     let c_addr =
@@ -1225,6 +1225,10 @@ impl ExecutionCoordinator {
             let mut overlay = TxOverlay::new(state, tx.ee, tx.gas_limit_bgu);
             let unit = BudEnvUnit::for_ee(tx.ee)
                 .ok_or_else(|| AttemptError::Deterministic(String::from("unsupported EE unit")))?;
+            if registration.wrote_alias {
+                claim_alias_deposit(&mut overlay, state, &tx.sender, tx.ee, &caller_alias)
+                    .map_err(|e| AttemptError::Deterministic(e.to_string()))?;
+            }
             if tx.value_attos > 0 {
                 if let Some(dst) = target_addr {
                     if overlay
@@ -1422,16 +1426,44 @@ fn resolve_identity_address_in_state(
     ee: EeId,
     id: &[u8],
 ) -> Address {
-    if id.len() == 32 {
-        let mut raw = [0u8; 32];
-        raw.copy_from_slice(id);
-        return Address::from(raw);
-    }
-    if let Some(owner) = exec_state.resolve_alias_owner(ee, id) {
-        return owner;
-    }
-    derive_contract_account(ee, id)
+    // The alias table first: an SVM or Move alias is 32 bytes long as well, and
+    // read as an address it names an account nobody holds a key for.
+    exec_state
+        .resolve_alias_owner(ee, id)
+        .unwrap_or_else(|| unregistered_identity_address(ee, id))
 }
+
+/// The account an id stands for while no account has registered it as an alias.
+fn unregistered_identity_address(ee: EeId, id: &[u8]) -> Address {
+    <[u8; 32]>::try_from(id).map_or_else(|_| derive_contract_account(ee, id), Address::from)
+}
+
+/// Pays `owner` what was sent to its alias before the alias was registered.
+///
+/// An alias is a function of the owner's address, so anyone can compute it and
+/// pay it before its owner ever used that environment. Until then the money
+/// sits on an account without a key. The overlay takes the payment back with
+/// the registration it belongs to.
+fn claim_alias_deposit(
+    overlay: &mut TxOverlay,
+    state: &mut AccountState,
+    owner: &Address,
+    ee: EeId,
+    alias: &[u8],
+) -> Result<(), HostError> {
+    let waiting = unregistered_identity_address(ee, alias);
+    let attos = state.spendable_attos(&waiting);
+    if waiting == *owner || attos == 0 {
+        return Ok(());
+    }
+    overlay.transfer_attos(state, &waiting, owner, attos, BudEnvUnit::EvmWei)
+}
+
+/// The EVM worker runs the code at the last 20 bytes of a longer target, and the
+/// host credits a 32-byte id as an account of its own. With value, the contract
+/// would see a `msg.value` that was paid to an address nobody holds.
+const EVM_VALUE_TARGET_NOT_20_BYTES: &str =
+    "EVM value-bearing call target must be a 20-byte address";
 
 fn is_system_universal_gateway(ee: EeId, target_id: &[u8]) -> bool {
     match ee {
@@ -1445,6 +1477,26 @@ fn is_system_universal_gateway(ee: EeId, target_id: &[u8]) -> bool {
             target_id == fw
         }
         _ => false,
+    }
+}
+
+impl HostBridge<'_> {
+    /// The account this frame may pay from: that of the contract it runs.
+    ///
+    /// A transaction names its own target, so the target can be a person. An
+    /// account that signs, or the alias of one, is never the contract being
+    /// run, and no frame spends its money for having named it.
+    fn frame_payer(&self) -> Option<Address> {
+        let state = &self.state.execution_state;
+        let EeIdentity { ee, id } = &self.frame_actor;
+        if state.resolve_alias_owner(*ee, id).is_some() {
+            return None;
+        }
+        let account = unregistered_identity_address(*ee, id);
+        let lane = &state.foreign_lane;
+        let signs =
+            lane.native_pq_accounts.contains(&account) || lane.accounts.contains_key(&account);
+        (!signs).then_some(account)
     }
 }
 
@@ -1577,6 +1629,11 @@ impl HostApi for HostBridge<'_> {
                 "non-zero value transfer forbidden in static universal call",
             )));
         }
+        if call.to_ee == EeId::EVM && call.value.0 > 0 && call.target.id.len() != 20 {
+            return Err(HostError::Denied(String::from(
+                EVM_VALUE_TARGET_NOT_20_BYTES,
+            )));
+        }
         // `from` is the worker's claim, and a call without value never reaches
         // the debit check below. Bind it to an identity the host already knows
         // for this frame: an identity in the executing contract's environment,
@@ -1609,11 +1666,7 @@ impl HostApi for HostBridge<'_> {
                 call.from.ee,
                 &call.from.id,
             );
-            let frame_src = resolve_identity_address_in_state(
-                &self.state.execution_state,
-                self.frame_actor.ee,
-                &self.frame_actor.id,
-            );
+            let frame_payer = self.frame_payer();
             let gateway_caller_ok =
                 is_system_universal_gateway(self.frame_actor.ee, &self.frame_actor.id)
                     && src
@@ -1623,7 +1676,7 @@ impl HostApi for HostBridge<'_> {
                             &self.frame_caller.id,
                         );
             let root_ok = parent_depth == 0 && src == self.root_actor;
-            if src != frame_src && !root_ok && !gateway_caller_ok {
+            if frame_payer != Some(src) && !root_ok && !gateway_caller_ok {
                 self.overlay.rollback_universal_frame(self.state);
                 return Err(HostError::Denied(String::from(
                     "universal call may only debit the executing contract or the root transaction sender",
@@ -1680,7 +1733,15 @@ impl HostApi for HostBridge<'_> {
                     {
                         Ok(bytes) => {
                             self.overlay.record_alias(alias_key);
-                            Ok(bytes)
+                            claim_alias_deposit(
+                                self.overlay,
+                                self.state,
+                                &owner,
+                                call.to_ee,
+                                &bytes,
+                            )
+                            .map(|()| bytes)
+                            .map_err(|e| e.to_string())
                         }
                         Err(err) => Err(err),
                     }
@@ -1800,11 +1861,7 @@ impl HostApi for HostBridge<'_> {
             .ok_or_else(|| HostError::Invalid(String::from("unsupported EE unit")))?;
         let src = resolve_identity_address_in_state(&self.state.execution_state, from.ee, &from.id);
         let dst = resolve_identity_address_in_state(&self.state.execution_state, to.ee, &to.id);
-        let frame_src = resolve_identity_address_in_state(
-            &self.state.execution_state,
-            self.frame_actor.ee,
-            &self.frame_actor.id,
-        );
+        let frame_payer = self.frame_payer();
         let frame_caller = resolve_identity_address_in_state(
             &self.state.execution_state,
             self.frame_caller.ee,
@@ -1812,7 +1869,7 @@ impl HostApi for HostBridge<'_> {
         );
         let root_caller_ok =
             self.overlay.universal_depth() == 0 && (src == frame_caller || src == self.root_actor);
-        if src != frame_src && !root_caller_ok {
+        if frame_payer != Some(src) && !root_caller_ok {
             return Err(HostError::Denied(String::from(
                 "bud transfer may only debit the executing contract or root caller",
             )));

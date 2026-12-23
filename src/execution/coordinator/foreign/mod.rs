@@ -262,6 +262,71 @@ pub struct ForeignLaneState {
     pub native_pq_accounts: BTreeSet<Address>,
 }
 
+impl ForeignLaneState {
+    /// Every field of the lane as bytes, each list with its length in front.
+    ///
+    /// Both patterns name all fields, so a field added to the lane does not
+    /// compile until it is part of `execution_root` as well.
+    pub(crate) fn commitment_bytes(&self) -> Vec<u8> {
+        let Self {
+            quantum_alert_level,
+            next_cosmos_account_number,
+            accounts,
+            recent_blockhashes,
+            seen_solana_signatures,
+            solana_sigs_by_blockhash,
+            native_pq_accounts,
+        } = self;
+        let mut out = vec![*quantum_alert_level as u8];
+        let count = |out: &mut Vec<u8>, n: usize| out.extend_from_slice(&(n as u64).to_le_bytes());
+        out.extend_from_slice(&next_cosmos_account_number.to_le_bytes());
+        count(&mut out, accounts.len());
+        for (address, record) in accounts {
+            let ForeignAccountRecord {
+                budlum_address,
+                scheme,
+                local_id,
+                quantum_class,
+                account_number,
+                next_nonce,
+                adopted_into,
+            } = record;
+            out.extend_from_slice(&address.0);
+            out.extend_from_slice(&budlum_address.0);
+            out.push(*scheme as u8);
+            count(&mut out, local_id.len());
+            out.extend_from_slice(local_id);
+            out.push(match quantum_class {
+                AccountQuantumClass::PostQuantum => 0,
+                AccountQuantumClass::Classical => 1,
+                AccountQuantumClass::Contract => 2,
+            });
+            out.extend_from_slice(&account_number.to_le_bytes());
+            out.extend_from_slice(&next_nonce.to_le_bytes());
+            match adopted_into {
+                Some(target) => {
+                    out.push(1);
+                    out.extend_from_slice(&target.0);
+                }
+                None => out.push(0),
+            }
+        }
+        count(&mut out, recent_blockhashes.len());
+        out.extend(recent_blockhashes.iter().flatten());
+        count(&mut out, seen_solana_signatures.len());
+        out.extend(seen_solana_signatures.iter().flatten());
+        count(&mut out, solana_sigs_by_blockhash.len());
+        for (blockhash, signatures) in solana_sigs_by_blockhash {
+            out.extend_from_slice(blockhash);
+            count(&mut out, signatures.len());
+            out.extend(signatures.iter().flatten());
+        }
+        count(&mut out, native_pq_accounts.len());
+        out.extend(native_pq_accounts.iter().flat_map(|address| address.0));
+        out
+    }
+}
+
 /// Verified outcome of admitting a [`ForeignTx`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerifiedForeignOutcome {

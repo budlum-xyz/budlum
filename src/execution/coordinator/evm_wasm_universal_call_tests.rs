@@ -1,8 +1,8 @@
 use crate::core::account::AccountState;
 use crate::core::address::Address;
 use crate::execution::coordinator::alias::{
-    derive_evm_alias, derive_foreign_cosmos_bech32, derive_move_alias, derive_svm_alias,
-    derive_wasm_alias,
+    derive_contract_account, derive_evm_alias, derive_foreign_cosmos_bech32, derive_move_alias,
+    derive_svm_alias, derive_wasm_alias,
 };
 use crate::execution::coordinator::assets::{
     deploy_asset_pointer, derive_pointer_address, register_asset_entry, AssetStandard,
@@ -16,15 +16,19 @@ use crate::execution::coordinator::move_ee::{MoveCallEnvelope, MOVE_BINARY_MAGIC
 use crate::execution::coordinator::state::{
     derive_uel_asset_id, NS_EVM_STORAGE, NS_MOVE_STATE, NS_SVM_ACCOUNT, NS_WASM_STORE,
 };
-use crate::execution::coordinator::svm_ee::{derive_spl_mint_address, SvmInstructionEnvelope};
+use crate::execution::coordinator::svm_ee::{
+    derive_spl_mint_address, svm_universal_program_id, SvmInstructionEnvelope, ATTOS_PER_LAMPORT,
+    SVM_SYSTEM_PROGRAM_ID,
+};
 use crate::execution::coordinator::universal_call::{
     encode_precompile_call, universal_call_executed_topic0, EVM_UNIVERSAL_PRECOMPILE,
+    EVM_UOL_PRECOMPILE,
 };
 use crate::execution::coordinator::wasm_ee::{
     build_valid_cosmwasm_module, validate_cosmwasm_bytecode, WasmEe,
 };
 use crate::execution::coordinator::{ExecutionCoordinator, UelAction, UelReceiptStatus, UelTx};
-use budlum_uel_abi::{BlockContext, EeId, ExecutionEnvironment};
+use budlum_uel_abi::{BlockContext, EeId, EeIdentity, ExecutionEnvironment, HostApi};
 
 fn sample_ctx() -> BlockContext {
     BlockContext {
@@ -1697,4 +1701,379 @@ fn home_svm_and_move_pointers_work_cross_ee_and_refuse_unauthorized_mint() {
         state.execution_state.namespace_bytes(NS_EVM_STORAGE),
         evm_before
     );
+}
+
+fn plain_tx(
+    (seed, sender): (&[u8; 32], Address),
+    nonce: u64,
+    ee: EeId,
+    action: UelAction,
+    value_attos: u128,
+) -> UelTx {
+    let mut tx_hash = [0x5A; 32];
+    tx_hash[..8].copy_from_slice(&nonce.to_le_bytes());
+    UelTx {
+        tx_hash,
+        sender,
+        nonce,
+        ee,
+        action,
+        value_attos,
+        gas_limit_bgu: 400_000,
+        max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
+        max_priority_fee_per_bgu_attos: 100,
+        auth: super::UelTxAuth::default(),
+    }
+    .signed(sample_ctx().chain_id, seed)
+}
+
+/// The EVM worker runs the code at the last 20 bytes of a longer target while
+/// the host pays the id as it was written. A call from another environment
+/// could name `[12 bytes || contract]`: the contract saw `msg.value`, and the
+/// money went to an account nobody holds.
+#[test]
+fn a_cross_environment_call_pays_the_contract_that_sees_the_value() {
+    let (seed, sender) = super::test_uel_signer(0x71);
+    let proposer = Address::from([0x72; 32]);
+    let mut state = funded(&[sender, proposer]);
+    let mut coord = ExecutionCoordinator::new();
+
+    // CALLVALUE, PUSH0, SSTORE, STOP: slot 0 is what the contract thinks it got.
+    let deploy = plain_tx(
+        (&seed, sender),
+        0,
+        EeId::EVM,
+        UelAction::Deploy {
+            code: vec![0x34, 0x5f, 0x55, 0x00],
+            salt: [0x01; 32],
+        },
+        0,
+    );
+    let receipts = state
+        .execute_uel_block(&mut coord, sample_ctx(), proposer, &[deploy])
+        .expect("deploy");
+    let contract = receipts[0].output.clone();
+    assert_eq!(contract.len(), 20);
+    let account = derive_contract_account(EeId::EVM, &contract);
+
+    let mut stray = vec![0xE7; 12];
+    stray.extend_from_slice(&contract);
+    let stray_account = Address::from(<[u8; 32]>::try_from(stray.as_slice()).expect("32 bytes"));
+
+    let paid = 7_000_000_000u128;
+    let mut nonce = 1;
+    let mut pay = |state: &mut AccountState, target: Vec<u8>| {
+        let input = serde_json::to_vec(&SvmInstructionEnvelope::UniversalCpi {
+            target_ee: EeId::EVM.0,
+            target,
+            input: Vec::new(),
+            value_attos: paid,
+            gas_limit_bgu: 200_000,
+            is_static: false,
+        })
+        .expect("json");
+        let call = plain_tx(
+            (&seed, sender),
+            nonce,
+            EeId::SVM,
+            UelAction::Call {
+                target: svm_universal_program_id().to_vec(),
+                input,
+            },
+            0,
+        );
+        nonce += 1;
+        state
+            .execute_uel_block(&mut coord, sample_ctx(), proposer, &[call])
+            .expect("block")
+            .remove(0)
+    };
+
+    let refused = pay(&mut state, stray);
+    assert_eq!(refused.status, UelReceiptStatus::Revert);
+    assert!(String::from_utf8_lossy(&refused.output).contains("20-byte address"));
+    assert_eq!(state.execution_state.namespace_bytes(NS_EVM_STORAGE), 0);
+    assert_eq!(state.get_attos_balance(&stray_account), 0);
+
+    let accepted = pay(&mut state, contract);
+    assert_eq!(
+        accepted.status,
+        UelReceiptStatus::Success,
+        "{}",
+        String::from_utf8_lossy(&accepted.output)
+    );
+    assert_eq!(
+        state.execution_state.namespace_bytes(NS_EVM_STORAGE),
+        EVM_STORAGE_ENTRY_BYTES
+    );
+    assert_eq!(state.get_attos_balance(&account), paid);
+}
+
+/// The host lets a frame pay only from the contract the frame runs. A recipient
+/// that tried to pay on out of its own balance used to be refused only when the
+/// transaction ended, and took its caller down with it.
+#[test]
+fn a_recipient_the_host_refuses_does_not_undo_its_caller() {
+    let (seed, sender) = super::test_uel_signer(0x73);
+    let proposer = Address::from([0x74; 32]);
+    let mut state = funded(&[sender, proposer]);
+    let mut coord = ExecutionCoordinator::new();
+
+    // CALL(gas, to, value) with empty input and output.
+    let call_with = |value: u8, to: &[u8]| {
+        let mut code = vec![0x5f, 0x5f, 0x5f, 0x5f, 0x60, value, 0x73];
+        code.extend_from_slice(to);
+        code.extend_from_slice(&[0x62, 0x01, 0x86, 0xa0, 0xf1]);
+        code
+    };
+    let mut nonce = 0;
+    let mut run = |state: &mut AccountState, action: UelAction, value: u128| {
+        let tx = plain_tx((&seed, sender), nonce, EeId::EVM, action, value);
+        nonce += 1;
+        state
+            .execute_uel_block(&mut coord, sample_ctx(), proposer, &[tx])
+            .expect("block")
+            .remove(0)
+    };
+
+    let mut recipient_code = call_with(3, &[0x99; 20]);
+    recipient_code.push(0x00);
+    let recipient = run(
+        &mut state,
+        UelAction::Deploy {
+            code: recipient_code,
+            salt: [0x02; 32],
+        },
+        0,
+    )
+    .output;
+    // The payer keeps the CALL result, plus one, in slot 0.
+    let mut payer_code = call_with(5, &recipient);
+    payer_code.extend_from_slice(&[0x60, 0x01, 0x01, 0x5f, 0x55, 0x00]);
+    let payer = run(
+        &mut state,
+        UelAction::Deploy {
+            code: payer_code,
+            salt: [0x03; 32],
+        },
+        0,
+    )
+    .output;
+
+    let receipt = run(
+        &mut state,
+        UelAction::Call {
+            target: payer.clone(),
+            input: Vec::new(),
+        },
+        9,
+    );
+    assert_eq!(receipt.status, UelReceiptStatus::Success);
+    let held = |state: &AccountState, id: &[u8]| {
+        state.get_attos_balance(&derive_contract_account(EeId::EVM, id))
+    };
+    assert_eq!(held(&state, &payer), 4);
+    assert_eq!(held(&state, &recipient), 5);
+    assert_eq!(held(&state, &[0x99; 20]), 0);
+    assert_eq!(
+        state.execution_state.namespace_bytes(NS_EVM_STORAGE),
+        EVM_STORAGE_ENTRY_BYTES
+    );
+}
+
+/// Neither precompile can pay value back out. `CALL` refused it, and a
+/// transaction that named one directly lost what it carried.
+#[test]
+fn a_transaction_cannot_strand_value_on_a_precompile() {
+    let (seed, sender) = super::test_uel_signer(0x75);
+    let proposer = Address::from([0x76; 32]);
+    let mut state = funded(&[sender, proposer]);
+    let mut coord = ExecutionCoordinator::new();
+    for (nonce, target) in [EVM_UNIVERSAL_PRECOMPILE, EVM_UOL_PRECOMPILE]
+        .into_iter()
+        .enumerate()
+    {
+        let tx = plain_tx(
+            (&seed, sender),
+            nonce as u64,
+            EeId::EVM,
+            UelAction::Call {
+                target: target.to_vec(),
+                input: encode_precompile_call(EeId::WASM, b"bud1nobody", b"{}", 0, 50_000),
+            },
+            11,
+        );
+        let receipt = state
+            .execute_uel_block(&mut coord, sample_ctx(), proposer, &[tx])
+            .expect("block")
+            .remove(0);
+        assert_eq!(receipt.status, UelReceiptStatus::Revert);
+        assert_eq!(receipt.output, b"universal precompile rejects msg.value");
+        assert_eq!(
+            state.get_attos_balance(&derive_contract_account(EeId::EVM, &target)),
+            0
+        );
+    }
+}
+
+/// SVM and Move aliases are 32 bytes, as long as an address. Read as one, the
+/// alias of a caller held nothing to spend, and money sent to an alias went to
+/// an account without a key.
+#[test]
+fn an_alias_spends_and_receives_for_its_owner() {
+    let (alice_seed, alice) = super::test_uel_signer(0x81);
+    let (bob_seed, bob) = super::test_uel_signer(0x82);
+    let proposer = Address::from([0x83; 32]);
+    let mut state = funded(&[alice, bob, proposer]);
+    let mut coord = ExecutionCoordinator::new();
+    let (bob_svm, _) = derive_svm_alias(&bob).expect("alias");
+    let bob_svm_account = Address::from(bob_svm);
+    let bob_evm = derive_evm_alias(&bob);
+    let bob_evm_account = derive_contract_account(EeId::EVM, &bob_evm);
+
+    let transfer = |to: [u8; 32], lamports: u64| UelAction::Call {
+        target: SVM_SYSTEM_PROGRAM_ID.to_vec(),
+        input: serde_json::to_vec(&SvmInstructionEnvelope::SystemTransfer { to, lamports })
+            .expect("json"),
+    };
+    let mut run = |state: &mut AccountState, tx: UelTx| {
+        state
+            .execute_uel_block(&mut coord, sample_ctx(), proposer, &[tx])
+            .expect("block")
+            .remove(0)
+    };
+
+    // Bob has used neither environment: both payments wait on keyless accounts.
+    let paid = run(
+        &mut state,
+        plain_tx((&alice_seed, alice), 0, EeId::SVM, transfer(bob_svm, 3), 0),
+    );
+    assert_eq!(
+        paid.status,
+        UelReceiptStatus::Success,
+        "{}",
+        String::from_utf8_lossy(&paid.output)
+    );
+    let lamport = ATTOS_PER_LAMPORT;
+    assert_eq!(state.get_attos_balance(&bob_svm_account), 3 * lamport);
+    let to_evm = UelAction::Call {
+        target: bob_evm.to_vec(),
+        input: Vec::new(),
+    };
+    let paid = run(
+        &mut state,
+        plain_tx((&alice_seed, alice), 1, EeId::EVM, to_evm.clone(), 17),
+    );
+    assert_eq!(paid.status, UelReceiptStatus::Success);
+    assert_eq!(state.get_attos_balance(&bob_evm_account), 17);
+
+    // A reverted first transaction registers nothing and claims nothing.
+    let too_much = plain_tx(
+        (&bob_seed, bob),
+        0,
+        EeId::SVM,
+        transfer([0x99; 32], u64::MAX),
+        0,
+    );
+    assert_eq!(run(&mut state, too_much).status, UelReceiptStatus::Revert);
+    assert_eq!(state.get_attos_balance(&bob_svm_account), 3 * lamport);
+
+    // The first one that succeeds pays Bob what was waiting.
+    for (nonce, ee, account, waiting) in [
+        (1, EeId::SVM, bob_svm_account, 3 * lamport),
+        (2, EeId::EVM, bob_evm_account, 17),
+    ] {
+        let before = state.get_attos_balance(&bob);
+        let action = if ee == EeId::SVM {
+            transfer([0x99; 32], 0)
+        } else {
+            UelAction::Call {
+                target: vec![0x99; 20],
+                input: Vec::new(),
+            }
+        };
+        let receipt = run(&mut state, plain_tx((&bob_seed, bob), nonce, ee, action, 0));
+        assert_eq!(receipt.status, UelReceiptStatus::Success);
+        assert_eq!(state.get_attos_balance(&account), 0);
+        let fee = receipt.fee.burned_attos
+            + receipt.fee.security_pool_attos
+            + receipt.fee.proposer_tip_attos;
+        assert_eq!(
+            state.get_attos_balance(&bob),
+            before + waiting - fee,
+            "the owner receives exactly what waited on the alias"
+        );
+    }
+
+    // From here on a payment to either alias reaches Bob at once.
+    let before = state.get_attos_balance(&bob);
+    let svm = plain_tx((&alice_seed, alice), 2, EeId::SVM, transfer(bob_svm, 5), 0);
+    assert_eq!(run(&mut state, svm).status, UelReceiptStatus::Success);
+    let evm = plain_tx((&alice_seed, alice), 3, EeId::EVM, to_evm, 19);
+    assert_eq!(run(&mut state, evm).status, UelReceiptStatus::Success);
+    assert_eq!(state.get_attos_balance(&bob), before + 5 * lamport + 19);
+}
+
+/// A transaction chooses its target. Naming a person, by address or by alias,
+/// must not let the frame pay with that person's money.
+#[test]
+fn a_frame_never_pays_from_an_account_that_signs() {
+    let (seed, mallory) = super::test_uel_signer(0x84);
+    let (victim_seed, victim) = super::test_uel_signer(0x85);
+    let proposer = Address::from([0x86; 32]);
+    let mut state = funded(&[mallory, victim, proposer]);
+    let mut coord = ExecutionCoordinator::new();
+    let memo = |s: &[u8; 32], who: Address| {
+        plain_tx(
+            (s, who),
+            0,
+            EeId::SVM,
+            UelAction::Call {
+                target: SVM_SYSTEM_PROGRAM_ID.to_vec(),
+                input: serde_json::to_vec(&SvmInstructionEnvelope::Memo {
+                    utf8_memo: String::from("hi"),
+                })
+                .expect("json"),
+            },
+            0,
+        )
+    };
+    for tx in [memo(&seed, mallory), memo(&victim_seed, victim)] {
+        state
+            .execute_uel_block(&mut coord, sample_ctx(), proposer, &[tx])
+            .expect("block");
+    }
+
+    let contract = Address::from([0xC7; 32]);
+    state.credit_account(&contract, 10);
+    let alias = derive_svm_alias(&victim).expect("alias").0;
+    let cache = crate::execution::coordinator::overlay::BlockReadCache::new();
+    let ctx = sample_ctx();
+    for (target, pays) in [(victim.0, false), (alias, false), (contract.0, true)] {
+        let mut supervisor = crate::execution::coordinator::worker::WorkerSupervisor::new();
+        let mut overlay =
+            crate::execution::coordinator::overlay::TxOverlay::new(&state, EeId::SVM, 200_000);
+        let id = |raw: [u8; 32]| EeIdentity {
+            ee: EeId::SVM,
+            id: raw.to_vec(),
+        };
+        let mut bridge = super::HostBridge {
+            supervisor: &mut supervisor,
+            state: &mut state,
+            cache: &cache,
+            overlay: &mut overlay,
+            ctx: &ctx,
+            tx_hash: [0; 32],
+            root_actor: mallory,
+            frame_actor: id(target),
+            frame_caller: id(derive_svm_alias(&mallory).expect("alias").0),
+            transport_failure: None,
+        };
+        assert_eq!(
+            bridge
+                .bud_transfer(&id(target), &id([0x99; 32]), ATTOS_PER_LAMPORT)
+                .is_ok(),
+            pays
+        );
+    }
 }

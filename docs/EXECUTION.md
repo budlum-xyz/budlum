@@ -59,6 +59,18 @@ All environments share the single Budlum BUD supply:
 - Local post-quantum accounts (`Address` V3) derive deterministic key-free <!-- claim:L-WALLET-01 -->
  aliases in every environment (`uel/alias`), including off-curve PDA-style
  `SVM` aliases (`CompressedEdwardsY::decompress.is_none`).
+- BUD sent to a registered alias reaches its owner at once. BUD sent to an alias
+ its owner has not registered yet waits on a keyless account and is paid out by
+ the transaction that registers the alias
+ (`an_alias_spends_and_receives_for_its_owner`).
+- A frame pays only from the contract it runs, or, in the root frame, from the
+ transaction sender. A target that signs, or the alias of one, is never the
+ payer (`a_frame_never_pays_from_an_account_that_signs`). An EVM contract that is
+ itself called by another contract therefore cannot send BUD: its `CALL`
+ returns `0` and its caller goes on
+ (`a_recipient_the_host_refuses_does_not_undo_its_caller`).
+- A value-bearing call into the EVM names a 20-byte target, from a transaction
+ and from another environment alike.
 
 ## 4. Universal Gas (`BGU`) and Fee Split
 
