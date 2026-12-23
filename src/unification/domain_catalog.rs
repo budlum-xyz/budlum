@@ -199,9 +199,15 @@ impl UniversalDomainCatalog {
                 .domains
                 .caip2_for_domain(domain.id)
                 .or_else(|| {
+                    // A charter's reference is its operator's word and bound
+                    // to nothing. It names the domain only where it is a
+                    // CAIP-2 id nobody holds: a refused record would drop
+                    // this domain, or the one it copied, from the catalog.
                     active_charter
-                        .map(|c| c.chain_reference.trim())
-                        .filter(|r| !r.is_empty())
+                        .map(|c| c.chain_reference.as_str())
+                        .filter(|r| crate::unification::interop::ChainId::parse(r).is_ok())
+                        .filter(|r| state.settlement.domains.domain_id_by_caip2(r).is_none())
+                        .filter(|r| !catalog.by_caip2.contains_key(*r))
                 })
                 .map_or_else(
                     || format!("budlum-domain:{}:{}", domain.domain_chain_id, domain.id),
@@ -263,7 +269,6 @@ impl UniversalDomainCatalog {
                 .domains
                 .domain_id_by_caip2(intake_network)
                 .is_some()
-                || catalog.by_caip2.contains_key(intake_network)
             {
                 continue;
             }
@@ -1005,6 +1010,14 @@ mod tests {
             "an active EVM charter is the domain's execution environment"
         );
         assert_eq!(rec3.execution_env(), Some(EeId::EVM));
+
+        // A bare chain id, as the EVM family writes it, names no CAIP-2 chain.
+        // The domain stays in the catalog under its own name.
+        let charters = &mut state.settlement.object_layer.charters;
+        charters.get_mut(&77).expect("charter").chain_reference = "31337".to_string();
+        let bare = UniversalDomainCatalog::from_chain_state(&state);
+        let named = &bare.get(77).expect("domain").caip2_reference;
+        assert!(named.starts_with("budlum-domain:"), "{named}");
 
         state
             .settlement

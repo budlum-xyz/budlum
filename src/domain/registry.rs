@@ -154,6 +154,12 @@ fn normalize_caip2(raw: &str) -> Result<String, String> {
             "CAIP-2 reference '{trimmed}' contains disallowed characters"
         ));
     }
+    // One chain, one spelling: `eip155:01` would be a second name for Ethereum.
+    if ns == "eip155" && crate::unification::interop::evm_chain_id(reference).is_none() {
+        return Err(format!(
+            "CAIP-2 reference '{trimmed}' is not a decimal chain id without leading zeros"
+        ));
+    }
     Ok(trimmed.to_string())
 }
 
@@ -1395,6 +1401,9 @@ mod tests {
             normalize_caip2("eip155:1.2").is_err(),
             "dot is disallowed in CAIP-2 reference"
         );
+        for second_name in ["eip155:01", "eip155:0x1", "eip155:one"] {
+            assert!(normalize_caip2(second_name).is_err(), "{second_name}");
+        }
     }
 
     #[test]
