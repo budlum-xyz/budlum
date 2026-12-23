@@ -3088,14 +3088,15 @@ mod tests {
     /// it to run out.
     #[test]
     fn a_testnet_lane_a_signer_is_never_derived_on_the_caller() {
-        use crate::consensus::ldf::sig::{BudlRow, LaneKey};
-        let engine = PoSEngine::new(
-            PoSConfig::default(),
-            Some(ValidatorKeys::generate().unwrap()),
-        );
+        use crate::consensus::ldf::sig::{budl_param, BudlRow, LaneKey};
+        let keys = ValidatorKeys::generate().unwrap();
+        // The identifier is the seed's own: a foreign one is refused before
+        // the tree is derived, and the answer would race the calls below.
+        let param = budl_param(keys.lane_seed.as_ref().expect("a generated lane seed"));
+        let engine = PoSEngine::new(PoSConfig::default(), Some(keys));
         let registered = LaneKey::Budl {
             row: BudlRow::L5W8,
-            param: [3; 16],
+            param,
             root: [3; 32],
             window: 1,
             era_start: 0,

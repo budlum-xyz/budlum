@@ -558,7 +558,7 @@ impl LaneKey {
 /// The signer parameter of the BUDL keys of `seed`: public, the same in every
 /// era of one signer.
 #[must_use]
-pub(super) fn budl_param(seed: &[u8; 32]) -> [u8; 16] {
+pub(in crate::consensus) fn budl_param(seed: &[u8; 32]) -> [u8; 16] {
     budlum_budl::sign::signer_param::<CanonicalHash>(seed)
 }
 
