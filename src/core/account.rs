@@ -490,7 +490,7 @@ pub struct StateRootAccountsOpening {
 /// Derived `Serialize` on owned data cannot fail. Not a panic because every
 /// node recomputes this root: an abort would stop the whole validator set at
 /// once, and a fixed marker keeps the root identical across nodes.
-pub(crate) const STATE_SERIALIZE_FAILED: &[u8] = b"budlum/serialize-failed/account-state";
+const STATE_SERIALIZE_FAILED: &[u8] = b"budlum/serialize-failed/account-state";
 
 /// Domain separator mixed into an account's Merkle leaf only when
 /// `Account.auth_program_hash` is set, preserving existing leaf hashes for

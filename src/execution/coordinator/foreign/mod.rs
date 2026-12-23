@@ -361,6 +361,76 @@ impl std::fmt::Display for ForeignAdmissionError {
 }
 
 impl ForeignLaneState {
+    /// The bytes the execution root commits to for the lane: every field in
+    /// order, each list opened with its count and each byte string with its
+    /// length, so two lanes never share their bytes. Written out by hand, for
+    /// a serializer returns a `Result` and a root has no room for a failure.
+    pub(in crate::execution::coordinator) fn root_bytes(&self) -> Vec<u8> {
+        let Self {
+            quantum_alert_level,
+            next_cosmos_account_number,
+            accounts,
+            recent_blockhashes,
+            seen_solana_signatures,
+            solana_sigs_by_blockhash,
+            native_pq_accounts,
+        } = self;
+        fn count(out: &mut Vec<u8>, len: usize) {
+            out.extend_from_slice(&(len as u64).to_le_bytes());
+        }
+        let mut out = vec![*quantum_alert_level as u8];
+        out.extend_from_slice(&next_cosmos_account_number.to_le_bytes());
+        count(&mut out, accounts.len());
+        for (address, record) in accounts {
+            let ForeignAccountRecord {
+                budlum_address,
+                scheme,
+                local_id,
+                quantum_class,
+                account_number,
+                next_nonce,
+                adopted_into,
+            } = record;
+            out.extend_from_slice(&address.0);
+            out.extend_from_slice(&budlum_address.0);
+            out.push(*scheme as u8);
+            count(&mut out, local_id.len());
+            out.extend_from_slice(local_id);
+            out.push(match quantum_class {
+                AccountQuantumClass::PostQuantum => 0,
+                AccountQuantumClass::Classical => 1,
+                AccountQuantumClass::Contract => 2,
+            });
+            out.extend_from_slice(&account_number.to_le_bytes());
+            out.extend_from_slice(&next_nonce.to_le_bytes());
+            out.push(u8::from(adopted_into.is_some()));
+            if let Some(heir) = adopted_into {
+                out.extend_from_slice(&heir.0);
+            }
+        }
+        count(&mut out, recent_blockhashes.len());
+        for hash in recent_blockhashes {
+            out.extend_from_slice(hash);
+        }
+        count(&mut out, seen_solana_signatures.len());
+        for signature in seen_solana_signatures {
+            out.extend_from_slice(signature);
+        }
+        count(&mut out, solana_sigs_by_blockhash.len());
+        for (hash, signatures) in solana_sigs_by_blockhash {
+            out.extend_from_slice(hash);
+            count(&mut out, signatures.len());
+            for signature in signatures {
+                out.extend_from_slice(signature);
+            }
+        }
+        count(&mut out, native_pq_accounts.len());
+        for address in native_pq_accounts {
+            out.extend_from_slice(&address.0);
+        }
+        out
+    }
+
     /// Creates an open (Level 0) foreign Compatibility Lane state.
     #[must_use]
     pub fn new() -> Self {
