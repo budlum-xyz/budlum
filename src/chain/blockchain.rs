@@ -4868,16 +4868,19 @@ impl Blockchain {
             return true;
         }
         // A lane A key never signs a slot below one it signed. The finality
-        // leaf of the last checkpoint is spent first, or sealing this block
-        // would leave that checkpoint without this member's signature.
-        if let Some(owed) = self
+        // leaves of the checkpoints a round may still name are spent first,
+        // or sealing this block would leave those without this member's
+        // signature. While finality stands there are several: a member that
+        // kept the last one alone had none for the round it was asked in, and
+        // finality did not return when the absent lane did.
+        let owed: Vec<u64> = self
             .ldf_subjects
-            .range(..block.index)
-            .next_back()
+            .range(self.next_finality_checkpoint().min(block.index)..block.index)
             .map(|(height, _)| *height)
             .filter(|height| !self.ldf_signed.contains_key(&(*height, Lane::A)))
-        {
-            let _ = self.sign_lane_attestation(Lane::A, owed);
+            .collect();
+        for height in owed {
+            let _ = self.sign_lane_attestation(Lane::A, height);
         }
         if !self.prepare_lane_a(block.index) {
             return false;
@@ -6194,11 +6197,8 @@ impl Blockchain {
     ) -> Option<LdfCertificate> {
         let ldf = &self.state.settlement.ldf;
         let params = crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id);
-        let window = params
-            .checkpoint_blocks
-            .saturating_mul(crate::consensus::ldf::params::CERTIFICATE_WINDOW_CHECKPOINTS);
         let first = index
-            .saturating_sub(window)
+            .saturating_sub(params.certificate_window())
             .max(ldf.final_height.saturating_add(1));
         let mut candidates: Vec<LdfCertificate> = self
             .verified_ldf_certificates
@@ -12511,50 +12511,45 @@ impl Blockchain {
     /// saw a handful of votes and none reached quorum, so the mesh produced
     /// blocks and finalized nothing. The lowest unfinalized checkpoint is
     /// that agreed number, and it only moves when a round really finalizes.
-    fn next_finality_checkpoint(&self) -> u64 {
+    pub(crate) fn next_finality_checkpoint(&self) -> u64 {
         let interval =
             crate::core::chain_config::finality_checkpoint_interval_for_chain_id(self.chain_id);
         if interval == 0 {
             return 0;
         }
-        let lowest = (self.finalized_height / interval)
+        let tip = self.chain.len().saturating_sub(1) as u64;
+        Self::voted_checkpoint(self.finalized_height, tip, interval)
+    }
+
+    /// The checkpoint a round is about while `finalized` is final and the
+    /// chain stands at `tip`.
+    ///
+    /// Under healthy progress every node stays on the lowest unfinalized
+    /// checkpoint until it finalizes. It may never do so on its own: a reorg
+    /// can replace its block after some members voted for the old one, and
+    /// nobody signs two hashes of one height; or a lane was away. So a round
+    /// lasts for a stall window of blocks. After it every node steps to the
+    /// newest checkpoint that was deep enough when the next window began, and
+    /// a certificate there finalizes the ones below it.
+    ///
+    /// It has to be the newest. Stepping one checkpoint per window left the
+    /// round ever further behind the tip where a window is longer than a
+    /// checkpoint interval, and a lane key signs no slot below one it signed:
+    /// after a pause of minutes nobody could sign the checkpoint in question,
+    /// nor any later one.
+    fn voted_checkpoint(finalized: u64, tip: u64, interval: u64) -> u64 {
+        let lowest = (finalized / interval)
             .saturating_add(1)
             .saturating_mul(interval);
-        // Under healthy progress every node stays on `lowest` until it
-        // finalizes. If a reorg replaces the block at `lowest` after a quorum
-        // fraction already prevoted the abandoned hash, `prevote_is_due`
-        // refuses to sign a second hash at `lowest`, so `lowest` can never
-        // finalize on its own. Once the tip moves a full stall window past
-        // `lowest + FINALITY_VOTE_DEPTH`, every node deterministically steps
-        // to the next checkpoint interval so honest validators sign a fresh
-        // height and transitively finalize `lowest`.
-        let tip = self.chain.len().saturating_sub(1) as u64;
-        let vote_ready = lowest.saturating_add(Self::FINALITY_VOTE_DEPTH);
-        let stall_window = interval.max(8);
-        if tip < vote_ready.saturating_add(stall_window) {
-            return lowest;
-        }
-        let skipped = (tip - vote_ready) / stall_window;
-        let max_eligible =
-            (tip.saturating_sub(Self::FINALITY_VOTE_DEPTH) / interval).saturating_mul(interval);
-        lowest
-            .saturating_add(skipped.saturating_mul(interval))
-            .min(max_eligible)
-            .max(lowest)
+        let window = interval.max(8);
+        let waited = tip.saturating_sub(lowest.saturating_add(Self::FINALITY_VOTE_DEPTH));
+        let begun = lowest.saturating_add(waited / window * window);
+        begun / interval * interval
     }
 
     /// How many blocks must sit on top of a checkpoint before this node votes
     /// on it.
-    ///
-    /// A block fork choice can still replace is not a checkpoint yet. This
-    /// node signs one hash per height - a second signature for another hash at
-    /// the same height is exactly the double vote the slasher exists for - so
-    /// a vote for a block a reorg then replaces leaves the round holding a
-    /// hash nobody else has, and the guard correctly refuses to sign the new
-    /// one: the round starves while the chain runs. Four blocks is two devnet
-    /// checkpoint intervals: long enough that a fork has been resolved, short
-    /// enough that the vote still lands in the first seconds of the round.
-    const FINALITY_VOTE_DEPTH: u64 = 4;
+    const FINALITY_VOTE_DEPTH: u64 = crate::consensus::ldf::params::FINALITY_VOTE_DEPTH;
 
     /// Start - or keep - the prevote round for the lowest unfinalized
     /// checkpoint, once this node holds the block at that height and the
@@ -15935,8 +15930,8 @@ mod tests {
 
         // If a reorg stalls `lowest` (`interval * 2`), once the chain advances
         // past `lowest + FINALITY_VOTE_DEPTH + stall_window`, every node steps
-        // deterministically to `interval * 3` so honest validators can sign a
-        // fresh height without equivocating.
+        // to the same later checkpoint, so honest validators can sign a fresh
+        // height without equivocating.
         let stall_tip =
             (interval * 2) + Blockchain::FINALITY_VOTE_DEPTH + interval.max(8) + interval;
         while (bc.chain.len().saturating_sub(1) as u64) < stall_tip {
@@ -15949,6 +15944,37 @@ mod tests {
             bc.next_finality_checkpoint() > interval * 2,
             "stalled checkpoint must deterministically step forward once past the stall window"
         );
+    }
+
+    /// While finality stands, the round stays within reach of the tip: each
+    /// member keeps the signatures of a few checkpoints and no more, and a
+    /// round on one far below finds nobody who can still sign it.
+    #[test]
+    fn a_standing_round_follows_the_tip() {
+        use crate::core::chain_config::finality_checkpoint_interval_for_chain_id as interval_of;
+        for chain_id in [45260, 45261, 45262] {
+            let interval = interval_of(chain_id);
+            let window = interval.max(8);
+            for finalized in [0, interval, 7 * interval, 7 * interval + 1] {
+                let lowest = (finalized / interval + 1) * interval;
+                let mut last = lowest;
+                let mut since = lowest + Blockchain::FINALITY_VOTE_DEPTH;
+                for tip in finalized..finalized + 5_000 {
+                    let voted = Blockchain::voted_checkpoint(finalized, tip, interval);
+                    assert!(voted.is_multiple_of(interval));
+                    if voted != last {
+                        // A step comes after a whole window, goes up, and
+                        // names a checkpoint that is deep enough at once.
+                        assert_eq!(tip - since, window, "tip {tip}");
+                        assert!(voted > last);
+                        assert!(voted + Blockchain::FINALITY_VOTE_DEPTH <= tip);
+                        (last, since) = (voted, tip);
+                    }
+                    let reach = Blockchain::FINALITY_VOTE_DEPTH + window + interval;
+                    assert!(voted + reach > tip, "round {voted} at tip {tip}");
+                }
+            }
+        }
     }
 
     /// Sequential finality: a validator signs for `h_{j+1}`

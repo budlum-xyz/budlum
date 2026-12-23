@@ -35,7 +35,19 @@ pub const MIN_LANE_VALIDATORS: usize = 8;
 /// Checkpoints within which a checkpoint's LDF certificate digest must
 /// appear in a block header. A certificate carried later is refused, and the
 /// checkpoint counts as missed.
-pub const CERTIFICATE_WINDOW_CHECKPOINTS: u64 = 2;
+const CERTIFICATE_WINDOW_CHECKPOINTS: u64 = 2;
+
+/// How many blocks must sit on top of a checkpoint before a node votes on it.
+///
+/// A block fork choice can still replace is not a checkpoint yet. A node
+/// signs one hash per height - a second signature for another hash at the
+/// same height is exactly the double vote the slasher exists for - so a vote
+/// for a block a reorg then replaces leaves the round holding a hash nobody
+/// else has, and the guard correctly refuses to sign the new one: the round
+/// starves while the chain runs. Four blocks is two devnet checkpoint
+/// intervals: long enough that a fork has been resolved, short enough that
+/// the vote still lands in the first seconds of the round.
+pub(crate) const FINALITY_VOTE_DEPTH: u64 = 4;
 
 /// Whether `chain_id` names a development chain: any chain but testnet and
 /// mainnet. The leak may run unwitnessed there and nowhere else.
@@ -397,6 +409,29 @@ impl LdfParams {
             .max(self.work_committee_min_seats.min(cap))
     }
 
+    /// Blocks past a checkpoint within which its certificate may stand in a
+    /// header: [`CERTIFICATE_WINDOW_CHECKPOINTS`] checkpoints on testnet and
+    /// mainnet. Where checkpoints come faster, as on a devnet, the votes only
+    /// start [`FINALITY_VOTE_DEPTH`] blocks above one, and the block that can
+    /// carry their certificate would be the first past two checkpoints: there
+    /// it is one checkpoint more than the votes need.
+    #[must_use]
+    pub const fn certificate_window(&self) -> u64 {
+        let first = FINALITY_VOTE_DEPTH + 1;
+        let interval = if self.checkpoint_blocks == 0 {
+            1
+        } else {
+            self.checkpoint_blocks
+        };
+        let voted = first.div_ceil(interval) + 1;
+        let checkpoints = if voted > CERTIFICATE_WINDOW_CHECKPOINTS {
+            voted
+        } else {
+            CERTIFICATE_WINDOW_CHECKPOINTS
+        };
+        interval.saturating_mul(checkpoints)
+    }
+
     /// Whether `height` is a checkpoint height.
     #[must_use]
     pub const fn is_checkpoint(&self, height: u64) -> bool {
@@ -434,6 +469,20 @@ impl LdfParams {
 mod tests {
     use super::*;
 
+    /// The votes on a checkpoint start `FINALITY_VOTE_DEPTH` blocks above it,
+    /// so the first block that can carry their certificate is one more. On a
+    /// devnet, with a checkpoint every two blocks, that block was already past
+    /// the window: no voted certificate ever entered the chain.
+    #[test]
+    fn a_voted_certificate_can_still_be_carried() {
+        for (chain_id, window) in [(45260, 20), (45261, 10), (45262, 8)] {
+            let p = LdfParams::for_chain(chain_id);
+            assert_eq!(p.certificate_window(), window);
+            assert!(p.is_checkpoint(window));
+            assert!(window >= FINALITY_VOTE_DEPTH + 1 + p.checkpoint_blocks);
+        }
+    }
+
     #[test]
     fn the_deep_lock_interval_is_an_hour_and_a_multiple_of_the_epoch() {
         let t = LdfParams::testnet();
@@ -443,6 +492,7 @@ mod tests {
         assert_eq!(t.deep_lock_interval % t.epoch_blocks(), 0);
         assert_eq!(m.deep_lock_interval % m.epoch_blocks(), 0);
         assert_eq!(t.deep_lock_interval % t.checkpoint_blocks, 0);
+        assert_eq!(t.certificate_window(), 10);
     }
 
     /// A header's height is the sender's number. The last checkpoint of an

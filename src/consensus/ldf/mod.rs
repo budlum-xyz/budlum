@@ -354,7 +354,7 @@ pub enum BlockCertificateError {
     NotACheckpoint(u64),
     /// The block is not within the certificate window of the checkpoint:
     /// after the checkpoint and at most
-    /// [`params::CERTIFICATE_WINDOW_CHECKPOINTS`] checkpoints later.
+    /// [`params::LdfParams::certificate_window`] blocks later.
     OutsideWindow { checkpoint: u64, height: u64 },
     /// The certificate names a block the chain does not hold at its height.
     UnknownCheckpoint(u64),
@@ -632,11 +632,11 @@ impl LdfState {
     /// header commits its digest. The certificate must be the next of the
     /// certificate chain, for a checkpoint block this chain holds, and the
     /// block must come after that checkpoint and at most
-    /// [`params::CERTIFICATE_WINDOW_CHECKPOINTS`] checkpoints later: a
-    /// checkpoint's certificate digest is in a header within two checkpoints
-    /// or never. At every checkpoint block the window of the checkpoint that
-    /// many checkpoints back closes; if that checkpoint is still not final,
-    /// it counts as missed (the leak counts from there).
+    /// [`params::LdfParams::certificate_window`] blocks later: on a public
+    /// network a checkpoint's certificate digest is in a header within two
+    /// checkpoints or never. At every checkpoint block the window of the
+    /// checkpoint that many blocks back closes; if that checkpoint is still
+    /// not final, it counts as missed (the leak counts from there).
     ///
     /// `checkpoint_hash(h)` is the hash of the block at height `h` of the
     /// chain the block extends. Returns the digest of the recorded
@@ -652,9 +652,7 @@ impl LdfState {
         checkpoint_hash: impl Fn(u64) -> Option<[u8; 32]>,
     ) -> Result<Option<[u8; 32]>, BlockCertificateError> {
         let p = params::LdfParams::for_chain(view.chain_id);
-        let window = p
-            .checkpoint_blocks
-            .saturating_mul(params::CERTIFICATE_WINDOW_CHECKPOINTS);
+        let window = p.certificate_window();
         let recorded = match (view.certificate, view.digest) {
             (None, None) => None,
             (Some(cert), Some(digest)) => {

@@ -87,41 +87,11 @@ fn chain_with(
         Role::Follower => PoSEngine::new(PoSConfig::default(), None),
     };
     let mut blockchain = Blockchain::new(Arc::new(engine), None, DEV, None);
-    blockchain
-        .fund_development_account(&pubkey)
-        .expect("devnet faucet");
     blockchain.state.validators.clear();
-    let mut validator = Validator::new(pubkey, 1000);
-    validator.hcle = Some(
-        crate::consensus::hash_chain_election::HcleRegistration::genesis(
-            pubkey.0,
-            slot_chain().commitment(),
-            slot_chain().length(),
-        )
-        .expect("genesis HCLE registration"),
-    );
-    // A validator counts toward the consensus set only with its BLS key, a
-    // proof of possession bound to this chain and its lane A key.
-    let bls = keys.bls_key.as_ref().expect("the keys hold a BLS key");
-    validator.bls_public_key = bls.public_key.clone();
-    validator.pop_signature = bls.generate_pop(DEV, &pubkey);
-    validator.lane_key = keys.lane_key_bytes(DEV).expect("the keys hold a lane key");
-    validator.active = true;
-    blockchain.state.validators.insert(pubkey, validator);
+    let member = lane_member(keys, keys.lane_signer(DEV).unwrap().key());
+    seat_validator(&mut blockchain, keys, member);
 
     let settlement = &mut blockchain.state.settlement;
-    settlement
-        .ldf
-        .lane_a
-        .insert(LaneMember {
-            id: pubkey.0,
-            weight: 1000,
-            key: keys.lane_signer(DEV).unwrap().key(),
-            export_key: Vec::new(),
-            next: None,
-            standby: None,
-        })
-        .unwrap();
     let lane_a = settlement.ldf.lane_a.clone();
     settlement
         .work_lane
@@ -137,6 +107,52 @@ fn chain_with(
     settlement.ldf.committee = committee_set(&lane_b, &seats);
     settlement.ldf.committee_seats = seats;
     (blockchain, pubkey)
+}
+
+/// The lane A seat of `keys` with `key`.
+fn lane_member(keys: &ValidatorKeys, key: LaneKey) -> LaneMember {
+    LaneMember {
+        id: keys.sig_key.public_key_bytes(),
+        weight: 1000,
+        key,
+        export_key: Vec::new(),
+        next: None,
+        standby: None,
+    }
+}
+
+/// Make `keys` a validator of the chain from its genesis, with the lane A
+/// seat `member`.
+fn seat_validator(blockchain: &mut Blockchain, keys: &ValidatorKeys, member: LaneMember) {
+    let pubkey = Address::from(keys.sig_key.public_key_bytes());
+    blockchain
+        .fund_development_account(&pubkey)
+        .expect("devnet faucet");
+    let slot_chain = keys.hcle_chain(DEV).expect("the validator's HCLE chain");
+    let mut validator = Validator::new(pubkey, 1000);
+    validator.hcle = Some(
+        crate::consensus::hash_chain_election::HcleRegistration::genesis(
+            pubkey.0,
+            slot_chain.commitment(),
+            slot_chain.length(),
+        )
+        .expect("genesis HCLE registration"),
+    );
+    // A validator counts toward the consensus set only with its BLS key, a
+    // proof of possession bound to this chain and its lane A key.
+    let bls = keys.bls_key.as_ref().expect("the keys hold a BLS key");
+    validator.bls_public_key = bls.public_key.clone();
+    validator.pop_signature = bls.generate_pop(DEV, &pubkey);
+    validator.lane_key = keys.lane_key_bytes(DEV).expect("the keys hold a lane key");
+    validator.active = true;
+    blockchain.state.validators.insert(pubkey, validator);
+    blockchain
+        .state
+        .settlement
+        .ldf
+        .lane_a
+        .insert(member)
+        .unwrap();
 }
 
 #[test]
@@ -876,6 +892,165 @@ fn a_lock_does_not_cost_its_leader_the_attestation() {
     // The round that opens later gets that signature.
     assert_eq!(node.produce_lane_b_attestation(interval), Some(attested));
     assert_eq!(node.consensus.lane_b_leaves(), leaves);
+}
+
+/// Three validators whose lane A keys seal every block, as on a public
+/// network, and the work-lane member on the first of them.
+fn sealing_validators() -> Vec<(Blockchain, Address)> {
+    use crate::consensus::ldf::sig::BudlRow;
+    // A test tree covers a few slots: two eras and a standby reach slot 32.
+    let keys: Vec<(ValidatorKeys, LaneMember)> = (0..3)
+        .map(|_| {
+            let keys = ValidatorKeys::generate().unwrap();
+            let seed = **keys.lane_seed.as_ref().expect("the keys hold a lane seed");
+            let first = LaneSigner::lane_a(BudlRow::TestFast, seed, 1).unwrap();
+            let next = first.next_era().unwrap().expect("BUDL has a next era");
+            let standby = keys.lane_standby_signer(DEV, next.key().era_end());
+            let member = LaneMember {
+                next: Some(next.key()),
+                standby: Some(standby.unwrap().key()),
+                ..lane_member(&keys, first.key())
+            };
+            assert_eq!(member.keys().last().unwrap().era_end(), 32);
+            (keys, member)
+        })
+        .collect();
+    let mut nodes = Vec::new();
+    for (own, _) in &keys {
+        let role = if nodes.is_empty() {
+            Role::Leader
+        } else {
+            Role::ProducerOnly
+        };
+        let (mut node, address) = chain_as(own, role);
+        node.state.validators.clear();
+        node.state.settlement.ldf.lane_a.members.clear();
+        for (keys, member) in &keys {
+            seat_validator(&mut node, keys, member.clone());
+        }
+        nodes.push((node, address));
+    }
+    nodes
+}
+
+/// Give the election to validator `leader` alone, or to all of them alike.
+fn weigh(nodes: &mut [(Blockchain, Address)], leader: Option<Address>) {
+    for (node, _) in nodes {
+        for (address, validator) in &mut node.state.validators {
+            validator.stake = match leader {
+                Some(leader) if leader != *address => 1,
+                _ => 1_000_000_000,
+            };
+        }
+    }
+}
+
+/// The next block on every node, made by validator `leader`.
+fn next_block(nodes: &mut [(Blockchain, Address)], leader: usize) -> u64 {
+    let address = nodes[leader].1;
+    weigh(nodes, Some(address));
+    let block = nodes[leader]
+        .0
+        .produce_block(address)
+        .expect("the validator with the stake leads");
+    for (node, _) in nodes.iter_mut() {
+        if node.chain.last().unwrap().index < block.index {
+            node.validate_and_add_block(block.clone())
+                .unwrap_or_else(|e| panic!("block {} refused: {e}", block.index));
+        }
+    }
+    let locks: Vec<_> = nodes
+        .iter_mut()
+        .filter_map(|(node, _)| node.produce_block_lock())
+        .collect();
+    for lock in locks {
+        for (node, _) in nodes.iter_mut() {
+            let _ = node.handle_block_lock(lock.clone());
+        }
+    }
+    block.index
+}
+
+/// One round of votes: every node votes on the checkpoint its round names,
+/// and every node hears every vote.
+fn vote_round(nodes: &mut [(Blockchain, Address)]) {
+    let mut prevotes = Vec::new();
+    for (node, address) in nodes.iter_mut() {
+        node.start_pending_finality_round();
+        let Some(round) = &node.finality_aggregator else {
+            return;
+        };
+        let (epoch, height) = (round.epoch, round.checkpoint_height);
+        let hash = round.checkpoint_hash.clone();
+        prevotes.push(node.sign_prevote(epoch, height, &hash, address).unwrap());
+    }
+    for vote in &prevotes {
+        for (node, _) in nodes.iter_mut() {
+            node.handle_prevote(vote.clone()).unwrap();
+        }
+    }
+    let mut precommits = Vec::new();
+    for (node, address) in nodes.iter_mut() {
+        let vote = &prevotes[0];
+        let signed = node.sign_precommit(
+            vote.epoch,
+            vote.checkpoint_height,
+            &vote.checkpoint_hash,
+            address,
+        );
+        precommits.push(signed.expect("every member has its half of the vote"));
+    }
+    let attested = nodes[0]
+        .0
+        .produce_lane_b_attestation(prevotes[0].checkpoint_height)
+        .expect("lane B attests");
+    for (node, _) in nodes.iter_mut() {
+        node.handle_ldf_attestation(attested.clone()).unwrap();
+        for vote in &precommits {
+            node.handle_precommit(vote.clone()).unwrap();
+        }
+    }
+}
+
+/// A lane that was away for some minutes comes back. The votes had stayed on
+/// a checkpoint ever further behind the tip, the members had sealed later
+/// blocks since, and a lane key signs no earlier slot: no vote had a lane A
+/// half, and nothing became final any more.
+#[test]
+fn finality_returns_after_a_long_stretch_without_votes() {
+    let mut nodes = sealing_validators();
+    // No member votes: one of the lanes has no quorum. Each validator leads
+    // five blocks in a row, so the others miss some checkpoints whole.
+    let mut tip = 0;
+    while tip < 15 {
+        let leader = usize::try_from(tip / 5 % 3).unwrap();
+        tip = next_block(&mut nodes, leader);
+        // Whatever a round may still name, each member that sealed this
+        // block has kept its signature of it.
+        for (node, address) in &nodes {
+            let sealed = node.chain[usize::try_from(tip).unwrap()].producer;
+            if sealed != Some(*address) {
+                continue;
+            }
+            let named = node.next_finality_checkpoint();
+            for (height, _) in node.ldf_subjects.range(named..tip) {
+                assert!(
+                    node.ldf_signed.contains_key(&(*height, Lane::A)),
+                    "block {tip} was sealed without the attestation of {height}"
+                );
+            }
+        }
+    }
+    let stood = nodes[0].0.state.settlement.ldf.final_height;
+    assert_eq!(stood, 0);
+    // The lane is back: the first round is about a recent checkpoint, every
+    // member has its half of the vote, and the next block carries it.
+    weigh(&mut nodes, None);
+    vote_round(&mut nodes);
+    next_block(&mut nodes, 0);
+    for (node, _) in &nodes {
+        assert_eq!(node.state.settlement.ldf.final_height, 10);
+    }
 }
 
 /// The key file of the work-lane member `MEMBER` with the seed `[0x51; 32]`,
