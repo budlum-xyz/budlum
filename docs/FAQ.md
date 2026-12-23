@@ -10,9 +10,11 @@ own finality. Finality never waits for the grade; high-value releases to
 other chains ask for an echo from a different consensus family.
 
 **What happens if one of the lanes stops?**
-Blocks go on as provisional, finality pauses, and operations that need
-finality wait. When the lane returns, a catch-up lock closes the provisional
-stretch. One lane alone never makes a block final.
+Blocks go on, finality pauses, and operations that need finality wait until
+two thirds of the lane sign again. When lane A proposes nothing for a minute,
+the lock leaders of lane B propose in its place, one block a minute. When none
+of the three lock leaders of a block locks it, the block is provisional, and a
+catch-up lock closes that stretch once the lane is back.
 
 **What if the echo domains stop?**
 Finality goes on; only the grade stays at `dual`.

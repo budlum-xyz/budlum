@@ -76,8 +76,10 @@ attestations of the same checkpoint subject, and both must reach two thirds.
    certificate forever (T2); echo domains raise the grade of a final
    checkpoint but never make one final.
 
-If either lane loses quorum, blocks continue as provisional and finality
-pauses until the lane returns.
+If either lane loses quorum, blocks continue and finality pauses until the
+lane returns. A block that none of its lock leaders locked is provisional. When
+lane A is silent for `fallback_gap_slots` slots, the lock leaders propose in its
+place.
 
 #### 3.2.4 BLS Finality Certificates
 The BLS prevote/precommit round is the certificate shape of the PoS and BFT

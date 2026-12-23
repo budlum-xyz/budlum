@@ -94,6 +94,9 @@ pub struct Metrics {
     pub checkpoints_without_quorum: IntGauge,
     /// Blocks among the last [`RECENT_BLOCKS`] accepted without a lane B lock.
     pub provisional_blocks_recent: IntGauge,
+    /// Blocks among the last [`RECENT_BLOCKS`] that a lane B lock leader
+    /// proposed because lane A had been silent for a minute.
+    pub fallback_blocks_recent: IntGauge,
     /// Leader rounds that passed without a block, summed over the last
     /// [`RECENT_BLOCKS`] blocks: each block's claimed round is the number of
     /// earlier rounds of its height that produced nothing.
@@ -538,6 +541,10 @@ impl Metrics {
         let provisional_blocks_recent = IntGauge::new(
             "budlum_provisional_blocks_recent",
             "Blocks among the last 100 accepted without a lane B lock (provisional)",
+        )?;
+        let fallback_blocks_recent = IntGauge::new(
+            "budlum_fallback_blocks_recent",
+            "Blocks among the last 100 that lane B proposed because lane A was silent",
         )?;
         let skipped_leader_rounds_recent = IntGauge::new(
             "budlum_skipped_leader_rounds_recent",
@@ -1096,6 +1103,7 @@ impl Metrics {
         registry.register(Box::new(lock_lag_blocks.clone()))?;
         registry.register(Box::new(checkpoints_without_quorum.clone()))?;
         registry.register(Box::new(provisional_blocks_recent.clone()))?;
+        registry.register(Box::new(fallback_blocks_recent.clone()))?;
         registry.register(Box::new(skipped_leader_rounds_recent.clone()))?;
         registry.register(Box::new(echo_domains_in_window.clone()))?;
         registry.register(Box::new(validator_suspended.clone()))?;
@@ -1264,6 +1272,7 @@ impl Metrics {
             lock_lag_blocks,
             checkpoints_without_quorum,
             provisional_blocks_recent,
+            fallback_blocks_recent,
             skipped_leader_rounds_recent,
             echo_domains_in_window,
             validator_suspended,

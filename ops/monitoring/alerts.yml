@@ -88,14 +88,26 @@ groups:
           summary: "{{ $value }} checkpoints in a row without an LDF certificate on {{ $labels.node }}"
 
       - alert: BudlumProvisionalBlocks
-        # Blocks accepted without a lane B lock among the last 100: lane B is
-        # under quorum or its lock leaders do not deliver.
+        # Blocks accepted without a lane B lock among the last 100: none of the
+        # three lock leaders of those heights delivered, so most of lane B is
+        # away. A lane that merely lost its quorum still locks blocks.
         expr: budlum_provisional_blocks_recent > 10
         for: 5m
         labels:
           severity: warning
         annotations:
           summary: "{{ $value }} of the last 100 blocks are provisional on {{ $labels.node }}"
+
+      - alert: BudlumFallbackBlocks
+        # Lane A proposes every block. A lane B lock leader takes its place once
+        # the last block is a minute old, so three such blocks are three minutes
+        # without a proposer, and the chain runs at one block a minute.
+        expr: budlum_fallback_blocks_recent >= 3
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "lane B proposed {{ $value }} of the last 100 blocks in lane A's place on {{ $labels.node }}"
 
       - alert: BudlumMissedSlotsHigh
         # Leader rounds that passed without a block, summed over the last 100

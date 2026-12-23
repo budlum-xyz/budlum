@@ -420,8 +420,10 @@ fn ldf_health_gauges_follow_the_chain_and_the_lane_b_key() {
             block
         })
         .collect();
-    // Two blocks went on without a lane B lock, and two blocks were made
-    // in a later leader round: 3 and 2 rounds passed without a block.
+    // Two blocks went on without a lane B lock, a lock leader proposed one in
+    // lane A's place, and two blocks were made in a later leader round: 3 and
+    // 2 rounds passed without a block.
+    bc.chain[2].lane_flags = LaneFlags(LaneFlags::FALLBACK | LaneFlags::LOCKED);
     bc.chain[3].lane_flags = LaneFlags(LaneFlags::PROVISIONAL);
     bc.chain[4].lane_flags = LaneFlags(LaneFlags::PROVISIONAL);
     bc.chain[4].nonce = 3;
@@ -451,6 +453,7 @@ fn ldf_health_gauges_follow_the_chain_and_the_lane_b_key() {
     assert_eq!(metrics.lock_lag_blocks.get(), 3, "head 5, last lock at 2");
     assert_eq!(metrics.checkpoints_without_quorum.get(), 2);
     assert_eq!(metrics.provisional_blocks_recent.get(), 2);
+    assert_eq!(metrics.fallback_blocks_recent.get(), 1);
     assert_eq!(metrics.skipped_leader_rounds_recent.get(), 5);
     assert_eq!(metrics.echo_domains_in_window.get(), 2);
     assert_eq!(metrics.lane_b_leaves_left.get(), 25);
@@ -478,6 +481,7 @@ fn ldf_health_gauges_follow_the_chain_and_the_lane_b_key() {
     assert_eq!(metrics.lock_lag_blocks.get(), 0);
     assert_eq!(metrics.checkpoints_without_quorum.get(), 0);
     assert_eq!(metrics.provisional_blocks_recent.get(), 0);
+    assert_eq!(metrics.fallback_blocks_recent.get(), 0);
     assert_eq!(metrics.skipped_leader_rounds_recent.get(), 0);
 }
 

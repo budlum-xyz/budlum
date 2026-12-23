@@ -129,11 +129,13 @@ her biri kendi adaptörüyle bağlanır.
 | derece | O kontrol noktasını kaç bağımsız konsensüsün yankıladığı: `dual` (LDF), `dual_family` (başka aileden bir yankıyla), `triple`, `triple_family` | BFT ve PoA yankısı yaklaşık 15 ile 30 sn daha; PoW onay derinliğinden sonra |
 
 Kesinlik her zaman iki sağlıklı bacak ister. Bir şerit nisabını
-kaybederse bloklar `provisional` (geçici) işaretlenir: işlemler sürer,
-kesinlik durur, kesinlik isteyen işlemler bekler. Şerit geri dönünce
-bir yetişme kilidi geçici bölümü kapatır. Uzak kalan bir şerit, üçte ikisi
-yeniden imzalayana kadar kesinliği bekletir. Tek şerit kipi (`succession`
-derecesi) kodda vardır ama açık ağlarda henüz başlamaz; nedeni ve tasarımı
+kaybederse işlemler sürer, kesinlik o şeridin üçte ikisi yeniden imzalayana
+kadar durur ve kesinlik isteyen işlemler bekler. B şeridindeki üç kilit
+liderinden hiçbirinin kilitlemediği blok `provisional` (geçici) işaretlenir;
+şerit geri dönünce bir yetişme kilidi bu bölümü kapatır. A şeridi bir dakika
+boyunca blok önermezse yerine kilit liderleri önerir. Tek şerit kipi
+(`succession` derecesi) ancak ayakta kalan şeridin çapaları varis zincirine
+yazılırsa ve o zincirin başlıkları taşınırsa başlar; tasarımı
 [BUDLUM.md](BUDLUM.md) dosyasındadır. Şeritlerin durumu `bud_getLaneStatus`
 ile okunur.
 

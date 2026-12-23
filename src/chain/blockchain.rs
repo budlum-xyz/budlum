@@ -443,9 +443,9 @@ impl Blockchain {
     }
 
     /// LDF health for the scrape: how far the head runs past the last lane
-    /// B lock, checkpoints without a certificate, provisional blocks and
-    /// skipped leader rounds over the last [`RECENT_BLOCKS`] blocks, the echo
-    /// domains still attesting, and this node's lane B leaf counter.
+    /// B lock, checkpoints without a certificate, provisional blocks, fallback
+    /// blocks and skipped leader rounds over the last [`RECENT_BLOCKS`] blocks,
+    /// the echo domains still attesting, and this node's lane B leaf counter.
     ///
     /// [`RECENT_BLOCKS`]: crate::core::metrics::RECENT_BLOCKS
     fn emit_ldf_metrics(&self, m: &crate::core::metrics::Metrics, head_height: u64) {
@@ -464,14 +464,16 @@ impl Blockchain {
             .iter()
             .rev()
             .take(crate::core::metrics::RECENT_BLOCKS);
-        let (provisional, skipped) = recent.fold((0u64, 0u64), |(p, r), block| {
-            let round = if rounds_in_nonce { block.nonce } else { 0 };
-            (
-                p + u64::from(block.lane_flags.has(LaneFlags::PROVISIONAL)),
-                r.saturating_add(round),
-            )
-        });
+        let (mut provisional, mut fallback, mut skipped) = (0u64, 0u64, 0u64);
+        for block in recent {
+            provisional += u64::from(block.lane_flags.has(LaneFlags::PROVISIONAL));
+            fallback += u64::from(block.is_fallback());
+            if rounds_in_nonce {
+                skipped = skipped.saturating_add(block.nonce);
+            }
+        }
         m.provisional_blocks_recent.set(to_gauge(provisional));
+        m.fallback_blocks_recent.set(to_gauge(fallback));
         m.skipped_leader_rounds_recent.set(to_gauge(skipped));
         // The record keeps an echo until newer ones push it out, and when no
         // domain echoes any more nothing does. An echo as old as the hub
