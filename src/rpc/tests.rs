@@ -87,55 +87,20 @@ mod rpc_tests {
         [u8; 32],
         crate::registry::CredentialCommitment,
     ) {
+        use crate::registry::test_support::{presentation, register, Holder};
         use crate::registry::{
-            build_presentation, credential_id, field_commitment, value_digest_of,
-            CredentialCommitment, FieldCommitment, IdentityOp, IdentityRecord, IdentityRegistry,
-            MethodKind, SlotDisclosure, VerificationMethod,
+            credential_id, field_commitment, value_digest_of, CredentialCommitment,
+            FieldCommitment, IdentityOp, IdentityRegistry, SlotDisclosure,
         };
         let poa = crate::domain::ConsensusKind::PoA;
-        // The receipt is signed by the subject's account key, and
-        // the V4 address IS that key, so the subject is derived from it.
-        let subject_keys = crate::crypto::primitives::KeyPair::generate().expect("keypair");
-        let subject = Address::from(subject_keys.public_key_bytes());
+        // The subject is a wallet account, as `bud wallet create` makes one.
+        let mut holder = Holder::new(1);
+        let subject = holder.address();
         let issuer = Address::from([2u8; 32]);
         let requester = Address::from([3u8; 32]);
         let mut registry = IdentityRegistry::new();
-        registry
-            .apply(
-                &poa,
-                IdentityOp::Register {
-                    record: IdentityRecord::new(
-                        subject,
-                        vec![VerificationMethod::new(
-                            [7u8; 32],
-                            MethodKind::AccountPolicy,
-                        )],
-                        vec![issuer],
-                        1,
-                    )
-                    .expect("one method, one guardian, threshold one"),
-                },
-                0,
-            )
-            .expect("subject registration");
-        registry
-            .apply(
-                &poa,
-                IdentityOp::Register {
-                    record: IdentityRecord::new(
-                        issuer,
-                        vec![VerificationMethod::new(
-                            [8u8; 32],
-                            MethodKind::AccountPolicy,
-                        )],
-                        vec![],
-                        0,
-                    )
-                    .expect("issuer record"),
-                },
-                0,
-            )
-            .expect("issuer registration");
+        register(&mut registry, subject, &[issuer], 0);
+        register(&mut registry, issuer, &[], 0);
         let salt = [0xA5u8; 32];
         let credential = CredentialCommitment {
             issuer,
@@ -158,7 +123,7 @@ mod rpc_tests {
                 0,
             )
             .expect("issue against the seeded records");
-        let (filled, mut receipt) = build_presentation(
+        let (filled, mut receipt) = presentation(
             &registry,
             &requester,
             &subject,
@@ -173,7 +138,7 @@ mod rpc_tests {
             0,
         )
         .expect("the fixture must fill");
-        receipt.sign(&subject_keys);
+        holder.say(&mut receipt, 45_262);
         (
             registry, subject, requester, receipt, filled, id, credential,
         )
@@ -333,19 +298,16 @@ mod rpc_tests {
         // A real subject signature does not make a zero-disclosure receipt
         // credential evidence. This traverses the public RPC -> chain actor ->
         // registry verifier path, not only the helper's unit test.
-        let empty_subject_key = crate::crypto::primitives::KeyPair::from_seed(&[41; 32])
-            .expect("deterministic empty-receipt subject key");
         let empty_document = "No identity fields";
         let mut empty_receipt = crate::registry::PresentationReceipt {
             requester,
-            subject: Address::from(empty_subject_key.public_key_bytes()),
-            document_digest: crate::registry::document_digest_of(empty_document),
+            subject: receipt.subject,
+            document_digest: crate::registry::test_support::digest_of(empty_document),
             epoch: 0,
             entries: Vec::new(),
-            subject_public_key: Vec::new(),
-            signature: Vec::new(),
+            said: None,
         };
-        empty_receipt.sign(&empty_subject_key);
+        crate::registry::test_support::Holder::new(1).say(&mut empty_receipt, 45_262);
         let empty = server
             .identity_verify_presentation(
                 empty_receipt,

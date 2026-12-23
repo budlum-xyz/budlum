@@ -4593,6 +4593,11 @@ impl ChainActor {
                 } => {
                     let _ = response.send(
                         crate::registry::check_receipt_at(
+                            crate::registry::StatementCheck {
+                                schemes: &self.blockchain.state.scheme_registry,
+                                policies: &self.blockchain.state.auth_policies,
+                                chain_id: self.blockchain.chain_id,
+                            },
                             &self.blockchain.state.identity,
                             &receipt,
                             &requester,

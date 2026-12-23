@@ -4225,8 +4225,13 @@ fn write_new_private_file<T: serde::Serialize>(
     path: &std::path::Path,
     file: &T,
 ) -> Result<(), String> {
-    use std::io::Write as _;
     let json = serde_json::to_string_pretty(file).map_err(|e| e.to_string())?;
+    write_new_private_text(path, &(json + "\n"))
+}
+
+/// Write a text file that did not exist, owner-only.
+fn write_new_private_text(path: &std::path::Path, text: &str) -> Result<(), String> {
+    use std::io::Write as _;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -4243,8 +4248,7 @@ fn write_new_private_file<T: serde::Serialize>(
     // Synced before the address and the words are shown: a crash after the
     // words scroll past must not leave an empty key file behind them.
     handle
-        .write_all(json.as_bytes())
-        .and_then(|()| handle.write_all(b"\n"))
+        .write_all(text.as_bytes())
         .and_then(|()| handle.sync_all())
         .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }

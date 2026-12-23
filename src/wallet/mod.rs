@@ -1669,6 +1669,19 @@ mod tests {
         policies
             .commit_tx(&first.account, &opened)
             .expect("the policy opens");
+        // What a door takes once is spent now; what stands is still said.
+        assert!(verify(&policies, &first, CHAIN, b"yes").is_err());
+        let stands = |payload: &[u8]| {
+            let said = crate::crypto::auth_policy::VerifyRequest::full(
+                ctx,
+                CHAIN,
+                first.account.as_bytes(),
+                payload,
+            );
+            policies.verify_standing_statement(&schemes, &said, &first.public_key, &first.signature)
+        };
+        stands(b"yes").expect("stands");
+        assert!(stands(b"no").is_err());
         let second = key
             .sign_statement(ctx, CHAIN, b"yes", false)
             .expect("an open account speaks with its witness alone");

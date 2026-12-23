@@ -765,8 +765,7 @@ async fn identity_fault_slashing_and_chain_query_endpoints_refuse_malformed_requ
         document_digest: [0x33; 32],
         epoch: 0,
         entries: Vec::new(),
-        subject_public_key: Vec::new(),
-        signature: Vec::new(),
+        said: None,
     };
     let pres_err = server
         .identity_verify_presentation(receipt, "bad-requester-hex".to_string(), "0x00".to_string())

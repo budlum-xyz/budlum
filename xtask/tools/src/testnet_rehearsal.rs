@@ -50,6 +50,8 @@ mod ballots;
 mod bank;
 #[path = "testnet_rehearsal_doors.rs"]
 mod doors;
+#[path = "testnet_rehearsal_identity.rs"]
+mod identity;
 #[path = "testnet_rehearsal_keys.rs"]
 mod keys;
 #[path = "testnet_rehearsal_life.rs"]
@@ -2701,7 +2703,7 @@ fn run_scenarios(backend: &mut Backend<'_>, scope: Scope, steps: &[usize]) -> Ve
             return verdicts;
         }
         Scope::Doors => {
-            doors::run(backend, steps, &mut verdicts);
+            doors::run(backend, &wallets, steps, &mut verdicts);
             return verdicts;
         }
         Scope::Soak => {

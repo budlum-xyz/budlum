@@ -21,9 +21,10 @@ use budlum_core::registry::account_binding::{
 };
 use budlum_core::registry::identity::issue_consent_digest;
 use budlum_core::registry::{
-    address_of_did, credential_id, did_of, field_commitment, recovery_digest, value_digest_of,
-    CredentialCommitment, FieldCommitment, GuardianApproval, IdentityRecord, IdentityTx,
-    MethodKind, SlotDisclosure, SubjectConsent, VerificationMethod,
+    address_of_did, build_presentation, credential_id, did_of, field_commitment, recovery_digest,
+    template_slots, value_digest_of, CredentialCommitment, FieldCommitment, GuardianApproval,
+    IdentityRecord, IdentityTx, MethodKind, PresentationReceipt, SlotDisclosure, SubjectConsent,
+    VerificationMethod,
 };
 use budlum_core::unification::interop::AccountId;
 use budlum_core::wallet::SignedStatement;
@@ -32,7 +33,7 @@ use serde_json::{json, Value};
 use super::door_signer::{DoorSigner, OpenDoor};
 use super::{
     hex_bytes, node_chain_id, parse_address, print_rpc_read, read_public_json, rpc_call,
-    write_new_private_file, write_public_json,
+    write_new_private_file, write_new_private_text, write_public_json,
 };
 
 #[derive(clap::Subcommand, Debug, Clone)]
@@ -79,7 +80,8 @@ pub(super) enum IdentityAction {
         openings_out: PathBuf,
     },
     /// Agree to a credential about you: signs the prepared commitment with
-    /// your wallet and writes the consent its issuer sends along.
+    /// your wallet and writes the consent its issuer sends along. It counts
+    /// until your account sends its next transaction.
     Consent {
         #[command(flatten)]
         signer: DoorSigner,
@@ -109,8 +111,49 @@ pub(super) enum IdentityAction {
         #[arg(long, required = true)]
         credential: PathBuf,
     },
+    /// Fill a document with fields of your credentials for one reader: writes
+    /// the document and the receipt that proves it. Only the fields the
+    /// template names are opened, and nothing is sent.
+    Present {
+        #[command(flatten)]
+        signer: DoorSigner,
+        /// The document's text, with `{{field}}` where a value belongs.
+        #[arg(long, required = true)]
+        template: PathBuf,
+        /// The values `prepare` wrote (`--openings-out`); repeatable.
+        #[arg(long, required = true)]
+        openings: Vec<PathBuf>,
+        /// Who receives it (0x hex or `did:bud:`): it proves nothing to
+        /// anybody else.
+        #[arg(long, required = true)]
+        requester: String,
+        /// The DID the credentials are about (0x hex or `did:bud:`), when
+        /// another account of yours speaks for it; else the signing account.
+        #[arg(long)]
+        subject: Option<String>,
+        /// Where the filled document is written.
+        #[arg(long, required = true)]
+        document_out: PathBuf,
+        /// Where the receipt is written.
+        #[arg(long, required = true)]
+        receipt_out: PathBuf,
+    },
+    /// Check a document that was presented to you, against the chain as it
+    /// stands now (`bud_identityVerifyPresentation`).
+    CheckPresentation {
+        /// The document `present` wrote.
+        #[arg(long, required = true)]
+        document: PathBuf,
+        /// The receipt `present` wrote.
+        #[arg(long, required = true)]
+        receipt: PathBuf,
+        /// Whom it was made for: you (0x hex or `did:bud:`).
+        #[arg(long, required = true)]
+        requester: String,
+    },
     /// Approve a recovery as a guardian: signs it with your wallet and writes
-    /// the approval. It counts in one epoch only.
+    /// the approval. It counts in one epoch only, and until your account
+    /// sends its next transaction.
     ApproveRecovery {
         #[command(flatten)]
         signer: DoorSigner,
@@ -124,14 +167,16 @@ pub(super) enum IdentityAction {
         out: PathBuf,
     },
     /// Hand a DID over to a new key with its guardians' approvals (`Recover`).
-    /// Sent by a guardian or by the DID's own account.
+    /// Sent by a guardian, who approves it by sending it, or by the DID's own
+    /// account.
     Recover {
         #[command(flatten)]
         signer: DoorSigner,
         #[command(flatten)]
         recovery: RecoveryArgs,
-        /// An approval `approve-recovery` wrote; repeatable.
-        #[arg(long, required = true)]
+        /// An approval `approve-recovery` wrote, of every guardian but the
+        /// sender; repeatable.
+        #[arg(long)]
         approval: Vec<PathBuf>,
     },
     /// Print the statement an account on another chain signs to be bound to
@@ -292,6 +337,87 @@ pub(super) fn run(rpc_url: &str, action: &IdentityAction) -> Result<(), String> 
             let door = signer.open()?;
             print_credential(&credential);
             send(rpc_url, &door, IdentityTx::Revoke { credential })
+        }
+        IdentityAction::Present {
+            signer,
+            template,
+            openings,
+            requester,
+            subject,
+            document_out,
+            receipt_out,
+        } => {
+            let requester = account_or_did(requester)?;
+            let template = read_document(template)?;
+            let files = openings
+                .iter()
+                .map(|path| read_public_json(path, "the openings `prepare` wrote"))
+                .collect::<Result<Vec<Vec<SlotDisclosure>>, _>>()?;
+            let chosen = openings_for(&template, files.into_iter().flatten())?;
+            let door = signer.open()?;
+            let subject = subject
+                .as_deref()
+                .map_or_else(|| Ok(door.address()), account_or_did)?;
+            let epoch = Subject::read(rpc_url, &subject)?.epoch;
+            let (document, mut receipt) = build_presentation(
+                |id| credential_on_chain(rpc_url, id),
+                &requester,
+                &subject,
+                &template,
+                &chosen,
+                epoch,
+            )
+            .map_err(|e| e.to_string())?;
+            println!("for {}: {document}", did_of(&requester));
+            let said = statement(rpc_url, &door, &receipt.digest())?;
+            receipt.said = Some(SubjectConsent {
+                account: said.account,
+                public_key: said.public_key,
+                signature: said.signature,
+            });
+            write_new_private_text(document_out, &document)?;
+            write_new_private_file(receipt_out, &receipt)?;
+            println!(
+                "written: {} and {}; they are worth something to {} alone",
+                document_out.display(),
+                receipt_out.display(),
+                did_of(&requester)
+            );
+            Ok(())
+        }
+        IdentityAction::CheckPresentation {
+            document,
+            receipt,
+            requester,
+        } => {
+            let document = read_document(document)?;
+            let receipt: PresentationReceipt = read_public_json(receipt, "a receipt")?;
+            let requester = account_or_did(requester)?;
+            let answer = rpc_call(
+                rpc_url,
+                "bud_identityVerifyPresentation",
+                json!([receipt, requester.to_hex(), document]),
+            )?;
+            if answer.get("valid").and_then(Value::as_bool) == Some(true) {
+                println!(
+                    "valid: {} presents {}",
+                    did_of(&receipt.subject),
+                    receipt
+                        .entries
+                        .iter()
+                        .map(|entry| entry.field.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                return Ok(());
+            }
+            Err(format!(
+                "not valid: {}",
+                answer
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("the node gave no reason")
+            ))
         }
         IdentityAction::ApproveRecovery {
             signer,
@@ -492,6 +618,87 @@ fn commit(
     Ok((credential, openings))
 }
 
+/// The text of a document, byte for byte: its receipt covers all of it.
+fn read_document(path: &std::path::Path) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
+}
+
+/// The one opening of each field `template` names, in its order.
+fn openings_for(
+    template: &str,
+    openings: impl Iterator<Item = SlotDisclosure>,
+) -> Result<Vec<SlotDisclosure>, String> {
+    let openings: Vec<SlotDisclosure> = openings.collect();
+    template_slots(template)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|slot| {
+            let mut found = openings.iter().filter(|opening| opening.slot == slot);
+            match (found.next(), found.next()) {
+                (Some(one), None) => Ok(one.clone()),
+                (None, _) => Err(format!("no --openings file holds `{slot}`")),
+                (Some(_), Some(_)) => Err(format!("two credentials hold `{slot}`: name one")),
+            }
+        })
+        .collect()
+}
+
+/// The credential `id` as the chain holds it, when it is valid now.
+fn credential_on_chain(rpc_url: &str, id: &[u8; 32]) -> Result<CredentialCommitment, String> {
+    let answer = rpc_call(rpc_url, "bud_identityCredential", json!([hex::encode(id)]))?;
+    credential_from_json(&answer, id)
+}
+
+fn credential_from_json(answer: &Value, id: &[u8; 32]) -> Result<CredentialCommitment, String> {
+    if answer.is_null() {
+        return Err("the chain holds no such credential".into());
+    }
+    if answer.get("valid").and_then(Value::as_bool) != Some(true) {
+        return Err(answer
+            .get("refusal")
+            .and_then(Value::as_str)
+            .unwrap_or("the node calls it not valid")
+            .to_string());
+    }
+    let text = |value: &Value, field: &str| {
+        value
+            .get(field)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| format!("bud_identityCredential answered no {field}"))
+    };
+    let fields = answer
+        .get("fields")
+        .and_then(Value::as_array)
+        .ok_or("bud_identityCredential answered no fields")?
+        .iter()
+        .map(|field| {
+            let commitment = hex_bytes(&text(field, "commitment")?, "commitment")?;
+            Ok(FieldCommitment {
+                name: text(field, "name")?,
+                commitment: commitment
+                    .try_into()
+                    .map_err(|_| "a field commitment is not 32 bytes")?,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let credential = CredentialCommitment {
+        issuer: parse_address(&text(answer, "issuer")?)?,
+        subject: parse_address(&text(answer, "subject")?)?,
+        schema: text(answer, "schema")?,
+        fields,
+        issued_at: answer
+            .get("issuedAt")
+            .and_then(Value::as_u64)
+            .ok_or("bud_identityCredential answered no issuedAt")?,
+        expires_at: answer.get("expiresAt").and_then(Value::as_u64),
+    };
+    if credential_id(&credential) != *id {
+        return Err("the node answered with another credential".into());
+    }
+    Ok(credential)
+}
+
 fn read_credential(path: &std::path::Path) -> Result<CredentialCommitment, String> {
     let credential: CredentialCommitment = read_public_json(path, "a credential commitment")?;
     credential.validate().map_err(|e| e.to_string())?;
@@ -607,6 +814,42 @@ mod tests {
         assert_ne!(openings[0].salt, openings[1].salt);
         let public = serde_json::to_string(&credential).expect("json");
         assert!(!public.contains("Ada") && !public.contains("1990"));
+
+        // A document opens the fields it names, from one credential each.
+        let born = "Born {{birth_date}}";
+        let chosen = openings_for(born, openings.iter().cloned()).expect("one field");
+        assert_eq!(chosen, openings[..1]);
+        assert!(openings_for("{{age}}", openings.iter().cloned()).is_err());
+        let twice = openings.iter().chain(&openings).cloned();
+        assert!(openings_for(born, twice).is_err());
+
+        // What the chain answers is the credential, or it is refused.
+        let id = credential_id(&credential);
+        let mut answer = json!({
+            "issuer": issuer.to_hex(),
+            "subject": subject.to_hex(),
+            "schema": "kyc/v1",
+            "fields": credential.fields.iter().map(|field| json!({
+                "name": field.name,
+                "commitment": format!("0x{}", hex::encode(field.commitment)),
+            })).collect::<Vec<_>>(),
+            "issuedAt": 40,
+            "expiresAt": 50,
+            "valid": true,
+        });
+        let read = credential_from_json(&answer, &id).expect("reads");
+        assert_eq!(read, credential);
+        let find = |id: &[u8; 32]| credential_from_json(&answer, id);
+        let (document, receipt) =
+            build_presentation(find, &issuer, &subject, born, &chosen, 41).expect("fills");
+        assert_eq!(document, "Born 1990-01-02");
+        let sent = serde_json::to_string(&receipt).expect("json");
+        assert!(!sent.contains("1990") && !sent.contains("legal_name"));
+        answer["issuedAt"] = json!(41);
+        assert!(credential_from_json(&answer, &id).is_err());
+        answer["valid"] = json!(false);
+        answer["refusal"] = json!("revoked");
+        assert_eq!(credential_from_json(&answer, &id), Err("revoked".into()));
 
         assert!(commit(issuer, subject, "kyc/v1", &values, 40, Some(0)).is_err());
         assert!(commit(issuer, subject, "", &values, 40, None).is_err());

@@ -19,8 +19,8 @@ use std::time::Instant;
 
 use super::network::{self, field, local, tries, ECHO_DOMAINS};
 use super::{
-    balance, ballots, bank, line_value, nonce, signed_tx_hash, wait_for, wallet, Backend,
-    LocalStack, Verdict, BANK_RECORD, PARTNER_RECORD, TREASURY,
+    balance, ballots, bank, identity, line_value, nonce, signed_tx_hash, wait_for, wallet, Backend,
+    LocalStack, Verdict, Wallets, BANK_RECORD, PARTNER_RECORD, TREASURY,
 };
 use crate::json::{self, Value};
 
@@ -42,7 +42,7 @@ pub(super) struct DoorStep {
 const FIRST: usize = super::CHAIN_STEPS + 1;
 
 /// The door steps, in order.
-pub(super) const STEPS: [DoorStep; 11] = [
+pub(super) const STEPS: [DoorStep; 13] = [
     DoorStep {
         name: "6. the seats are funded, the echoes run",
         needs: &[],
@@ -98,11 +98,22 @@ pub(super) const STEPS: [DoorStep; 11] = [
         needs: &[14],
         run: bank::goes_on,
     },
+    DoorStep {
+        name: "17. an institution's own chain holds identities",
+        needs: &[],
+        run: identity::citizens,
+    },
+    DoorStep {
+        name: "18. an account of another chain and a name are bound",
+        needs: &[6],
+        run: identity::bindings,
+    },
 ];
 
 /// What the steps hand to each other.
 pub(super) struct World<'b, 'r> {
     pub(super) backend: &'b mut Backend<'r>,
+    pub(super) wallets: &'b Wallets,
     /// The proposals on the ballot, by what they ask.
     pub(super) ballots: BTreeMap<&'static str, u64>,
     /// The seat whose validator was slashed.
@@ -318,9 +329,15 @@ fn authority(path: &str, place: usize) -> Result<String, String> {
 }
 
 /// The steps a run leaves out, with the reason, and the ones it lands.
-pub(super) fn run(backend: &mut Backend<'_>, only: &[usize], verdicts: &mut Vec<Verdict>) {
+pub(super) fn run(
+    backend: &mut Backend<'_>,
+    wallets: &Wallets,
+    only: &[usize],
+    verdicts: &mut Vec<Verdict>,
+) {
     let mut world = World {
         backend,
+        wallets,
         ballots: BTreeMap::new(),
         slashed: None,
         asset: None,
