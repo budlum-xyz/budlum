@@ -7,7 +7,7 @@ use budlum_core::core::transaction::Transaction;
 use budlum_core::domain::{
     hash_finality_proof, ConsensusKind, DomainCommitment, FinalityProof, VerifiedDomainCommitment,
 };
-use jsonrpsee::{server::ServerHandle, RpcModule};
+use jsonrpsee::{server::ServerHandle, types::ErrorObjectOwned, RpcModule};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -74,6 +74,8 @@ impl Files {
 pub struct Calls {
     pub methods: Mutex<Vec<&'static str>>,
     pub transactions: Mutex<Vec<Transaction>>,
+    /// The refusals the next transactions get, in turn.
+    pub refusals: Mutex<std::collections::VecDeque<&'static str>>,
 }
 
 pub async fn rpc(chain_id: u64) -> (String, Arc<Calls>, ServerHandle) {
@@ -104,7 +106,10 @@ pub async fn rpc(chain_id: u64) -> (String, Arc<Calls>, ServerHandle) {
             state.methods.lock().unwrap().push("bud_sendRawTransaction");
             let tx: Transaction = params.one().unwrap();
             state.transactions.lock().unwrap().push(tx);
-            "0xaccepted"
+            match state.refusals.lock().unwrap().pop_front() {
+                Some(why) => Err(ErrorObjectOwned::owned(-32602, why, None::<()>)),
+                None => Ok("0xaccepted"),
+            }
         })
         .unwrap();
     (url, calls, server.start(module))
