@@ -14417,8 +14417,10 @@ mod tests {
     /// away in, and that alone used to suspend it again, every time.
     #[test]
     fn a_resumed_validator_keeps_its_seat_while_it_can_come_back() {
-        use crate::registry::liveness::RESUME_GRACE_EPOCHS;
         const EPOCH: u64 = 10;
+        // The grace of `registry::liveness`, stated here so that a change of it
+        // shows up as a failure of this test.
+        const RESUME_GRACE_EPOCHS: u64 = 4;
         for comes_back in [true, false] {
             let keys = crate::crypto::primitives::ValidatorKeys::generate().unwrap();
             let mut state = AccountState::new();

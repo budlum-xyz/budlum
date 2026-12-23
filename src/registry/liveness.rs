@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Epoch closes a resumed validator has before its absence suspends it again:
 /// the one that brings it back, the epoch it waits for its lane seat in, and
 /// two in which it can sign.
-pub(crate) const RESUME_GRACE_EPOCHS: u64 = 4;
+const RESUME_GRACE_EPOCHS: u64 = 4;
 
 /// Non-slashing suspension emitted when a validator exceeds its absence window.
 /// Convenience: exposed for epoch-close suspension handling.
