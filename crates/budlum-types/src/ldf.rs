@@ -151,7 +151,8 @@ pub struct LdfSubject {
     /// The state root after the checkpoint block.
     #[serde(with = "hex32")]
     pub state_root: [u8; 32],
-    /// The previous certificate's digest (zero for the first).
+    /// The digest of the last certificate the chain held at the end of the
+    /// checkpoint block (zero before the first).
     #[serde(with = "hex32")]
     pub prev_certificate: [u8; 32],
     /// Lane A's set root.
