@@ -44,7 +44,9 @@ struct Signed {
 
 fn main() {
     let leaves = DeviceRow::D3W8.leaves();
-    let signers_needed = TXS.div_ceil(usize::try_from(leaves).unwrap_or(1).max(1));
+    // The last leaf only hands the device key over; it signs no session.
+    let session_leaves = DeviceRow::D3W8.handover_leaf();
+    let signers_needed = TXS.div_ceil(usize::try_from(session_leaves).unwrap_or(1).max(1));
     let mut keygen = Vec::new();
     let mut signed: Vec<Signed> = Vec::with_capacity(TXS);
     for s in 0..signers_needed {
@@ -62,7 +64,7 @@ fn main() {
         let view = signer.keys().view();
         let address = signer.address();
         let mut leaf = 0u32;
-        while signed.len() < TXS && leaf < leaves {
+        while signed.len() < TXS && leaf < session_leaves {
             let mut payload = [0u8; 32];
             payload[..8].copy_from_slice(&(signed.len() as u64).to_le_bytes());
             let witness = signer
