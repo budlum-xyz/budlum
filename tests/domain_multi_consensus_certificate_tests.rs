@@ -589,29 +589,15 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
     let program = compile_ulp_program(HUB_DOMAIN_ID, snapshots.len()).unwrap();
     let settlement_epoch = ulp_expected_settlement_epoch(HUB_CHAIN_ID, CHECKPOINT_HEIGHT);
     let hub_checkpoint_root = state_cert.certificate_digest;
-    let aggregator = budlum_core::aggregation::backend::TickCtx::from_seed(
-        HUB_DOMAIN_ID,
-        &zeroize::Zeroizing::new([0x77; 32]),
-        budlum_budl::lms::LmsHeight::H5,
-    );
-    let registry = SchemeStatusRegistry::genesis();
 
-    let (bundle, sorted_snapshots, metrics) = prove_universal_light_proof(
-        &program,
-        settlement_epoch,
-        hub_checkpoint_root,
-        &snapshots,
-        &aggregator,
-        1,
-        &registry,
-    )
-    .unwrap();
+    let (bundle, sorted_snapshots, metrics) =
+        prove_universal_light_proof(&program, settlement_epoch, hub_checkpoint_root, &snapshots)
+            .unwrap();
 
     assert_eq!(bundle.domains_merkle_root, hub_ulp_root);
     assert_eq!(bundle.domain_count, 5);
     assert!(!bundle.all_pq_attested);
-    assert!(metrics.master_frame_bytes > 0);
-    assert!(metrics.verify_stark_tx_bytes > 0);
+    assert!(metrics.proof_bytes > 0);
 
     let verified_with_snapshots = open_universal_light_proof_with_snapshots(
         &bundle,
@@ -620,7 +606,6 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
         &hub_checkpoint_root,
         settlement_epoch,
         &snapshots,
-        &registry,
     )
     .unwrap();
     let verified_succinct = open_universal_light_proof(
@@ -629,7 +614,6 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
         HUB_DOMAIN_ID,
         &hub_checkpoint_root,
         settlement_epoch,
-        &registry,
     )
     .unwrap();
     assert_eq!(verified_with_snapshots, verified_succinct);
@@ -652,7 +636,6 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
         HUB_DOMAIN_ID,
         &wrong_anchor,
         settlement_epoch,
-        &registry,
     )
     .is_err());
 
@@ -664,7 +647,6 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
         HUB_DOMAIN_ID,
         &hub_checkpoint_root,
         settlement_epoch,
-        &registry,
     )
     .is_err());
 
@@ -703,11 +685,8 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
     let state_cert_bytes = bincode::serialize(&state_cert).unwrap().len();
     let proof_cert_bytes = bincode::serialize(&proof_cert).unwrap().len();
     eprintln!(
-        "MEASURED_MULTI_CONSENSUS: state_cert_bytes={state_cert_bytes} proof_cert_bytes={proof_cert_bytes} stark_object_bytes={} pcs_object_bytes={} verify_stark_tx_bytes={} master_frame_bytes={} vm_trace_steps={} prove_ms={}",
-        metrics.stark_object_bytes,
-        metrics.pcs_object_bytes,
-        metrics.verify_stark_tx_bytes,
-        metrics.master_frame_bytes,
+        "MEASURED_MULTI_CONSENSUS: state_cert_bytes={state_cert_bytes} proof_cert_bytes={proof_cert_bytes} proof_bytes={} vm_trace_steps={} prove_ms={}",
+        metrics.proof_bytes,
         metrics.vm_trace_steps,
         metrics.prove_ms,
     );

@@ -46,7 +46,7 @@ use crate::plonky3_prover::{
 pub const BACKEND_PQ: &str = "Plonky3-Keccak512-Goldilocks5";
 /// Name of the FRI parameters of the profile.
 pub const PQ_FRI_PARAMS_ID: &str = "fri-blowup16-q122-pow16-pq";
-/// Largest accepted proof. The one-step proof is about 2.4 MB; each doubling
+/// Largest accepted proof. The one-step proof is 1,523,630 bytes; each doubling
 /// of the trace adds one Merkle level per query and commitment.
 pub const MAX_PQ_PROOF_BYTES: usize = 8 << 20;
 

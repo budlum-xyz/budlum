@@ -994,9 +994,8 @@ impl LightClient {
     /// anchored at `checkpoint` + `global_header` through a single succinct
     /// `ULP-1` proof bundle.
     ///
-    /// Verification complexity is `O(1)` STARK verification plus `O(log C)`
-    /// claim-inclusion checks and `O(hops * log D)` domain-inclusion checks,
-    /// independent of the total claim set `C` and external domain count `D`.
+    /// The client verifies one STARK, FRI included, and `O(hops * log D)`
+    /// domain-inclusion hashes for `D` external domains.
     /// Under an active quantum canary alarm (`policy.crqc_alarm_active`),
     /// any route traversing a domain without verified post-quantum security is
     /// rejected fail-closed before acceptance.
@@ -1016,7 +1015,6 @@ impl LightClient {
         global_header: &crate::consensus::global_block::GlobalBlockHeader,
         packet: &UniversalLightPacket,
         policy: &UniversalRoutePolicy,
-        registry: &crate::crypto::scheme::SchemeStatusRegistry,
     ) -> Result<VerifiedUniversalRoute, LightClientError> {
         use crate::aggregation::universal_light_proof::{
             open_universal_light_proof, MAX_ULP_OUTFLOW_BPS,
@@ -1097,7 +1095,6 @@ impl LightClient {
             verified_hub_chain_id,
             &hub_root,
             expected_settlement_epoch,
-            registry,
         )
         .map_err(|e| LightClientError::VerificationFailed(e.to_string()))?;
         if ulp_header.domains_merkle_root != trusted_domains_root {
@@ -2286,16 +2283,8 @@ mod tests {
         };
         use crate::consensus::global_block::GlobalBlockHeader;
         use crate::core::account::AccountState;
-        use crate::crypto::scheme::SchemeStatusRegistry;
 
-        let registry = SchemeStatusRegistry::genesis();
         let hub_chain_id: u32 = 45_262;
-        let agg_ctx = crate::aggregation::backend::TickCtx::from_seed(
-            hub_chain_id,
-            &zeroize::Zeroizing::new([0x42u8; 32]),
-            budlum_budl::lms::LmsHeight::H5,
-        );
-
         // Anchor checkpoint + finalized GlobalBlockHeader on a real LightClient.
         let mut state = AccountState::new();
         let global_header = GlobalBlockHeader {
@@ -2459,16 +2448,9 @@ mod tests {
         for d in [1usize, 3, 6] {
             let subset = all_six.get(..d).unwrap();
             let compiled = compile_ulp_program(hub_chain_id, d).unwrap();
-            let (bundle, sorted, metrics) = prove_universal_light_proof(
-                &compiled,
-                expected_settlement_epoch,
-                hub_root,
-                subset,
-                &agg_ctx,
-                d as u64,
-                &registry,
-            )
-            .expect("ULP-1 prove succeeds");
+            let (bundle, sorted, metrics) =
+                prove_universal_light_proof(&compiled, expected_settlement_epoch, hub_root, subset)
+                    .expect("ULP-1 prove succeeds");
             let inc = prove_ulp_domain_inclusion(&sorted, 1).unwrap();
             let t_ver = Instant::now();
             let hdr = crate::aggregation::universal_light_proof::open_universal_light_proof(
@@ -2477,25 +2459,17 @@ mod tests {
                 hub_chain_id,
                 &hub_root,
                 expected_settlement_epoch,
-                &registry,
             )
             .expect("ULP-1 verify succeeds");
             inc.verify(sorted.first().unwrap(), &hdr.domains_merkle_root)
                 .expect("O(log D) leaf verify succeeds");
             let verify_us = t_ver.elapsed().as_micros();
             println!(
-                "ULP_METRIC domains={d} vm_steps={} prove_ms={} verify_us={verify_us} stark_obj_bytes={} pcs_obj_bytes={} verify_stark_tx_bytes={} master_frame_bytes={} domain_merkle_bytes={}",
+                "ULP_METRIC domains={d} vm_steps={} prove_ms={} verify_us={verify_us} proof_bytes={} domain_merkle_bytes={}",
                 metrics.vm_trace_steps,
                 metrics.prove_ms,
-                metrics.stark_object_bytes,
-                metrics.pcs_object_bytes,
-                metrics.verify_stark_tx_bytes,
-                metrics.master_frame_bytes,
+                metrics.proof_bytes,
                 inc.encoded_len(),
-            );
-            assert!(
-                metrics.verify_stark_tx_bytes < metrics.pcs_object_bytes,
-                "Phase 5 split-STARK statement must be strictly smaller than full FRI PCS object"
             );
             if d == 6 {
                 six_bundle_opt = Some((compiled.program_hash, bundle, sorted));
@@ -2516,7 +2490,6 @@ mod tests {
                 &hub_root,
                 expected_settlement_epoch,
                 &sorted6,
-                &registry,
             )
             .expect("the honest bundle's declarations are its statement");
             let mut lied_epoch = bundle6.clone();
@@ -2529,7 +2502,6 @@ mod tests {
                     &hub_root,
                     expected_settlement_epoch,
                     &sorted6,
-                    &registry,
                 )
                 .is_err(),
                 "a declared epoch the proof never witnessed must be refused"
@@ -2544,7 +2516,6 @@ mod tests {
                     &hub_root,
                     expected_settlement_epoch,
                     &sorted6,
-                    &registry,
                 )
                 .is_err(),
                 "a declared domain root that is not the leaves' fold must be refused"
@@ -2559,7 +2530,6 @@ mod tests {
                     &hub_root,
                     expected_settlement_epoch,
                     &sorted6,
-                    &registry,
                 )
                 .is_err(),
                 "a declared outflow ceiling off the witnessed one must be refused"
@@ -2602,7 +2572,6 @@ mod tests {
                 &global_header,
                 &pq_route,
                 &UniversalRoutePolicy::strict_value_pinned(pinned_root, true),
-                &registry,
             )
             .expect("PQ-clean multi-hop route passes under the canary alarm");
         println!(
@@ -2629,7 +2598,6 @@ mod tests {
             &global_header,
             &pq_route,
             &zk_only,
-            &registry,
         );
         assert!(
             matches!(&refused, Err(LightClientError::VerificationFailed(m)) if m.contains("hub-verified")),
@@ -2670,7 +2638,6 @@ mod tests {
                 &global_header,
                 &mixed_route,
                 &UniversalRoutePolicy::strict_value_pinned(pinned_root, false),
-                &registry,
             )
             .expect("mixed route passes when the canary alarm is inactive");
         assert!(!peacetime.post_quantum_clean);
@@ -2681,7 +2648,6 @@ mod tests {
                 &global_header,
                 &mixed_route,
                 &UniversalRoutePolicy::strict_value_pinned(pinned_root, true),
-                &registry,
             )
             .expect_err("the canary alarm must reject a non-PQ hop fail-closed");
         assert!(alarm_err.to_string().contains("canary alarm"));
@@ -2698,7 +2664,6 @@ mod tests {
                 &global_header,
                 &over_cap,
                 &UniversalRoutePolicy::strict_value_pinned(pinned_root, false),
-                &registry,
             )
             .is_err());
 
@@ -2714,7 +2679,6 @@ mod tests {
                 &global_header,
                 &forged_leaf,
                 &UniversalRoutePolicy::strict_value_pinned(pinned_root, false),
-                &registry,
             )
             .is_err());
 
@@ -2750,7 +2714,6 @@ mod tests {
                 &global_header,
                 &cycle_route,
                 &UniversalRoutePolicy::strict_value_pinned(pinned_root, false),
-                &registry,
             )
             .is_err());
 
@@ -2765,7 +2728,6 @@ mod tests {
                 &global_header,
                 &foreign_hub,
                 &UniversalRoutePolicy::strict_value_pinned(pinned_root, false),
-                &registry,
             )
             .expect_err("a foreign hub id must be refused against the verified header");
         assert!(foreign_err.to_string().contains("verified chain id"));
@@ -2781,7 +2743,6 @@ mod tests {
                 &global_header,
                 &forged_program,
                 &UniversalRoutePolicy::strict_value_pinned(pinned_root, false),
-                &registry,
             )
             .expect_err("a non-canonical program hash must be refused");
         assert!(program_err.to_string().contains("canonical circuit"));
@@ -2794,7 +2755,6 @@ mod tests {
                 &global_header,
                 &pq_route,
                 &UniversalRoutePolicy::strict_value(false),
-                &registry,
             )
             .expect_err("an unanchored header with unpinned policy must fail closed");
         assert!(unpinned_err.to_string().contains("no trusted domains root"));
@@ -2810,7 +2770,6 @@ mod tests {
                 &global_header,
                 &pq_route,
                 &UniversalRoutePolicy::strict_value_pinned(wrong_root, false),
-                &registry,
             )
             .expect_err("a mismatched pinned root must refuse the route");
         assert!(wrong_root_err.to_string().contains("pinned trusted root"));
@@ -2838,9 +2797,6 @@ mod tests {
             expected_settlement_epoch,
             anchored_hub_root,
             &all_six,
-            &agg_ctx,
-            99,
-            &registry,
         )
         .expect("anchored ULP-1 prove succeeds");
         let mut anchored_pq_route = pq_route;
@@ -2853,7 +2809,6 @@ mod tests {
                 &anchored_header,
                 &anchored_pq_route,
                 &UniversalRoutePolicy::strict_value(true),
-                &registry,
             )
             .expect("header-anchored strict_value route succeeds under the canary alarm");
         assert_eq!(verified_anchored.origin_domain, 1);
@@ -2868,7 +2823,6 @@ mod tests {
                 &anchored_header,
                 &anchored_pq_route,
                 &UniversalRoutePolicy::strict_value_pinned(wrong_root, false),
-                &registry,
             )
             .expect_err("conflicting policy pin must fail closed against header ulp_domains_root");
         assert!(matches!(
@@ -2887,7 +2841,6 @@ mod tests {
                 &anchored_header,
                 &bad_route,
                 &UniversalRoutePolicy::strict_value(false),
-                &registry,
             )
             .expect_err("a non-advancing snapshot height must fail closed");
         assert!(

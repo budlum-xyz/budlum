@@ -534,6 +534,9 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.bud-vm]
 opt-level = 3
+# The permutation under every Merkle node of a proof.
+[profile.dev.package.tiny-keccak]
+opt-level = 3
 [profile.dev.package.raptorq]
 opt-level = 3
 # Upstream rust-libp2p 0.54 uses `debug_assert!(false, ...)` on asynchronous
