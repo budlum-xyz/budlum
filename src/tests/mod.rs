@@ -86,6 +86,7 @@ pub mod ethereum_real_finality;
 pub mod evm_ldf_fixture;
 #[cfg(test)]
 pub mod execution_chaos;
+pub mod external_vectors;
 #[cfg(test)]
 pub mod finality_adversarial;
 #[cfg(test)]

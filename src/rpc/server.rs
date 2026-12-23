@@ -4386,7 +4386,6 @@ impl BudlumApiServer for RpcServer {
                                .to_string(),
                        },
                        "challenge": to_val("Challenge", serde_json::to_value(economics.challenge))?,
-                       "unbondingHeights": economics.unbonding_heights,
         // The registration-time inequality, re-evaluated live: lying must
         // cost more, net of the challenger's share, than honest fees earn, at
         // the ceiling and across the whole routed range.
