@@ -130,7 +130,7 @@ fn node_label(cmdline: &str) -> Option<String> {
 
 /// Resident and swapped KiB of each `budlum-core` process, by node, in name
 /// order. The sum says the nodes outgrew the machine; this says which one.
-fn node_memory() -> Vec<(String, u64, u64)> {
+pub(super) fn node_memory() -> Vec<(String, u64, u64)> {
     let Ok(entries) = fs::read_dir("/proc") else {
         return Vec::new();
     };

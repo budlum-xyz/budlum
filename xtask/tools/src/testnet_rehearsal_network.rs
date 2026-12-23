@@ -410,7 +410,7 @@ pub(super) fn quiet_again(backend: &mut Backend<'_>, secs: u64) -> Result<(), St
 /// Where the chain says a transaction stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Standing {
-    block: u64,
+    pub(super) block: u64,
     is_final: bool,
     provisional: bool,
     grade: Option<String>,

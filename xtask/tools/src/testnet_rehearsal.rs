@@ -60,6 +60,8 @@ mod keys;
 mod life;
 #[path = "testnet_rehearsal_links.rs"]
 mod links;
+#[path = "testnet_rehearsal_load.rs"]
+mod load;
 #[path = "testnet_rehearsal_machine.rs"]
 mod machine;
 #[path = "testnet_rehearsal_network.rs"]
@@ -1376,7 +1378,7 @@ impl LocalStack {
             .map_err(|e| format!("cannot create {}: {e}", rpc_dir.display()))?;
         let rpc_toml = rpc_dir.join("node.toml");
         let rpc_section = if self.eight_seat {
-            "\n[rpc]\nauth_required = false\noperator_auth_required = true\napi_key_env = \"BUDLUM_RPC_API_KEY\"\n"
+            "\n[rpc]\nauth_required = false\noperator_auth_required = true\napi_key_env = \"BUDLUM_RPC_API_KEY\"\ntrusted_proxies = [\"127.0.0.1\"]\n"
         } else {
             ""
         };
@@ -1847,7 +1849,6 @@ fn balance(address: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// Poll `check` every two seconds for up to `tries` rounds.
 /// The `VmHWM` line of a `/proc/<pid>/status` text, in KiB.
 fn high_water_kib(status: &str) -> Option<u64> {
     status
@@ -1856,6 +1857,7 @@ fn high_water_kib(status: &str) -> Option<u64> {
         .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse().ok())
 }
 
+/// Poll `check` every two seconds for up to `tries` rounds.
 fn wait_for<T>(tries: u32, mut check: impl FnMut() -> Option<T>) -> Option<T> {
     for _ in 0..tries {
         if let Some(found) = check() {
