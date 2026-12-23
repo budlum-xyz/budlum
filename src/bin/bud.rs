@@ -663,11 +663,16 @@ enum ValidatorAction {
         address: String,
     },
     /// Relay the heir's ledger (one-lane mode): read the `BudlumHeirLog`
-    /// entries and the storage proof of its `count` and `acc` at the heir
-    /// block whose state root the chain anchored, and send them as a
+    /// entries and the storage proof of its `count` and `acc` at a heir block
+    /// whose state root the chain's light client holds, and send them as a
     /// `LaneTx::HeirSync` signed with this key set. Anyone may relay; the
     /// chain checks everything it is sent.
     HeirSync(validator_cli::HeirSyncArgs),
+    /// Move the chain's light client of the heir's beacon chain: send a
+    /// finality update a beacon node served as a `LaneTx::HeirHeader` signed
+    /// with this key set. Anyone may relay; the chain verifies the sync
+    /// committee's signature itself.
+    HeirHeader(validator_cli::HeirHeaderArgs),
     /// Set the commission this validator takes from its delegators'
     /// rewards (`SetValidatorCommission`), in parts per million. The chain
     /// caps it and limits how fast it may change per epoch.
@@ -733,6 +738,15 @@ enum GenesisAction {
         /// (20 bytes, hex). A testnet or mainnet genesis needs one.
         #[arg(long)]
         heir_ledger: Option<String>,
+        /// The sync-committee period the light client of the heir's beacon
+        /// chain starts in. A testnet or mainnet genesis needs one.
+        #[arg(long, requires = "heir_committee")]
+        heir_period: Option<u64>,
+        /// The committee of that period: its SSZ root (0x-prefixed hex), or a
+        /// file a beacon node served (the committee's own SSZ bytes, or the
+        /// `LightClientUpdate` of the period before).
+        #[arg(long, requires = "heir_period")]
+        heir_committee: Option<String>,
         /// A B.U.D. parameter of the chain, `<governance key>=<value>`
         /// (for example `bud.audit.full_ppm=1000000`); repeatable, applied
         /// in order over the network's set and checked as governance checks
@@ -2447,6 +2461,10 @@ fn resolve_network_fee_with_cap(
         }
         return Ok(fee);
     }
+    // The chain asks no fee for relaying the heir: there is nothing to quote.
+    if draft.is_some_and(Transaction::relays_the_heir) {
+        return Ok(0);
+    }
     if max_auto_fee == 0 {
         return Err(String::from("--max-fee must be greater than zero"));
     }
@@ -4080,6 +4098,10 @@ fn run_genesis_assemble(
         work_members,
         echo_domains: read_quorum_records(lanes.echo_domain_records)?,
         heir_ledger_address: lanes.heir_ledger.map(str::to_string),
+        heir_checkpoint: lanes
+            .heir_checkpoint
+            .map(|(period, committee)| Ok::<_, String>((period, heir_committee_root(committee)?)))
+            .transpose()?,
     };
     let mut genesis = assemble(network, inputs)?;
     if !grants.bud_params.is_empty() {
@@ -4127,6 +4149,20 @@ struct GenesisLaneInputs<'a> {
     work_members: Option<&'a std::path::Path>,
     echo_domain_records: &'a [std::path::PathBuf],
     heir_ledger: Option<&'a str>,
+    /// The start period of the heir's light client and its committee.
+    heir_checkpoint: Option<(u64, &'a str)>,
+}
+
+/// The SSZ root `--heir-committee` names: the root itself, or that of the
+/// committee in a file a beacon node served.
+fn heir_committee_root(committee: &str) -> Result<String, String> {
+    if committee.starts_with("0x") {
+        return Ok(committee.to_string());
+    }
+    let bytes = std::fs::read(committee).map_err(|e| format!("cannot read {committee}: {e}"))?;
+    budlum_core::consensus::ldf::heir_client::committee_root_from_beacon(&bytes)
+        .map(|root| format!("0x{}", hex::encode(root)))
+        .map_err(|e| format!("{committee}: {e}"))
 }
 
 /// The members of every domain quorum record in `paths`, as one record.
@@ -6453,6 +6489,9 @@ fn main() {
                 validator_cli::status(&cli.rpc_url, address)
             }
             Some(ValidatorAction::HeirSync(args)) => validator_cli::heir_sync(&cli.rpc_url, args),
+            Some(ValidatorAction::HeirHeader(args)) => {
+                validator_cli::heir_header(&cli.rpc_url, args)
+            }
         },
         Command::Wallet { action } => match action {
             WalletAction::Create {
@@ -6846,6 +6885,8 @@ fn main() {
                 work_members,
                 echo_domain_record,
                 heir_ledger,
+                heir_period,
+                heir_committee,
                 bud_param,
                 out,
             } => run_genesis_assemble(
@@ -6862,6 +6903,7 @@ fn main() {
                     work_members: work_members.as_deref(),
                     echo_domain_records: echo_domain_record,
                     heir_ledger: heir_ledger.as_deref(),
+                    heir_checkpoint: heir_period.zip(heir_committee.as_deref()),
                 },
                 out,
             ),

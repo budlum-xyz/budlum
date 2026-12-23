@@ -8,10 +8,11 @@
 //! the genesis seeds it as an echo domain, it is an Ethereum ledger (a light
 //! client can prove that no earlier anchor exists; Bitcoin cannot) and it is
 //! listed in `heir_order`. Mainnet names `[1]` with a ledger on Ethereum
-//! (chain id 1), testnet `[1]` with one on Ethereum Sepolia. Domain 1 of both
-//! is still the hub's own `PoW` echo domain, which anchors no Ethereum state
-//! root: until a genesis seeds a verified Ethereum domain the heir is named but
-//! never read, and one-lane mode does not start (`succession`).
+//! (chain id 1), testnet `[1]` with one on Ethereum Sepolia. The id is the wire
+//! contract's id of Ethereum; the hub's own `PoW` echo domain sits under the
+//! same number and says nothing about the heir. The heir's state roots come
+//! from the light client that starts at the genesis's [`HeirCheckpoint`]
+//! (`super::heir_client`).
 //!
 //! The protocol cutoffs are the heights at which Ed25519 is deprecated and
 //! disabled by `TransitionSource::ProtocolCutoff`: on a public network no
@@ -26,10 +27,11 @@ use std::sync::{OnceLock, PoisonError, RwLock};
 
 use serde::{Deserialize, Serialize};
 
+use super::heir_client::HeirCheckpoint;
 use crate::core::chain_config::Network;
 
 /// Ethereum mainnet's chain id: the mainnet heir's ledger.
-const ETHEREUM_MAINNET_CHAIN_ID: u64 = 1;
+pub(super) const ETHEREUM_MAINNET_CHAIN_ID: u64 = 1;
 /// Ethereum Sepolia's chain id: the testnet heir's ledger.
 ///
 /// exposed for: the ceremony fixtures and `src/tests/heir_succession.rs`.
@@ -51,11 +53,15 @@ pub struct HeirConfig {
     pub ledger_address: String,
     /// The chain id of the heir's ledger (`1` on mainnet).
     pub heir_chain_id: u64,
+    /// Where the light client of the heir's beacon chain starts. A public
+    /// network names one; without it no heir root is ever read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<HeirCheckpoint>,
 }
 
 impl HeirConfig {
     /// The template of `network`: the order and the ledger's chain id, with
-    /// the contract address left for the ceremony.
+    /// the contract address and the light client's committee left for the ceremony.
     #[must_use]
     pub fn template(network: Network) -> Option<Self> {
         let heir_chain_id = match network {
@@ -67,6 +73,7 @@ impl HeirConfig {
             heir_order: vec![1],
             ledger_address: String::new(),
             heir_chain_id,
+            checkpoint: HeirCheckpoint::template(heir_chain_id),
         })
     }
 
@@ -129,7 +136,11 @@ impl HeirConfig {
                 self.heir_chain_id
             ));
         }
-        Ok(())
+        match &self.checkpoint {
+            Some(checkpoint) => checkpoint.pin().map(|_| ()),
+            None if network == Network::Devnet => Ok(()),
+            None => Err("the heir names no light client checkpoint".into()),
+        }
     }
 }
 
@@ -307,9 +318,20 @@ mod tests {
     use super::*;
     use crate::crypto::scheme::{SchemeId, SchemeStatus, SchemeStatusRegistry};
 
+    fn checkpoint(network: Network) -> HeirCheckpoint {
+        HeirCheckpoint {
+            period: 1_300,
+            sync_committee_root: format!("0x{}", "cd".repeat(32)),
+            ..HeirConfig::template(network)
+                .and_then(|heir| heir.checkpoint)
+                .unwrap()
+        }
+    }
+
     fn heir(network: Network) -> HeirConfig {
         HeirConfig {
             ledger_address: format!("0x{}", "ab".repeat(20)),
+            checkpoint: Some(checkpoint(network)),
             ..HeirConfig::template(network).unwrap()
         }
     }
@@ -355,6 +377,15 @@ mod tests {
             },
             HeirConfig {
                 ledger_address: "0x1234".into(),
+                ..base.clone()
+            },
+            // No light client, or one that starts from no committee.
+            HeirConfig {
+                checkpoint: None,
+                ..base.clone()
+            },
+            HeirConfig {
+                checkpoint: HeirCheckpoint::template(ETHEREUM_MAINNET_CHAIN_ID),
                 ..base.clone()
             },
             // Mainnet's heir is Ethereum mainnet.

@@ -90,10 +90,14 @@ pub enum LaneTx {
     /// member (lane B). A member registers a new one within the first epoch
     /// after a switch.
     SetStandby { key: LaneKey },
-    /// The next entries of the heir's ledger, proved against the heir's
-    /// anchored state root (`BUDLUM.md`, "Finality"). Anyone may relay it;
-    /// it pays the ordinary lane fee and carries no amount.
+    /// The next entries of the heir's ledger, proved against a finalized
+    /// state root the heir's light client holds (`BUDLUM.md`, "Finality").
+    /// Anyone may relay it; it needs no fee and carries no amount.
     HeirSync(Box<super::succession::HeirSync>),
+    /// The next finalized header of the heir's beacon chain, verified by the
+    /// chain's own light client ([`super::heir_client`]). Anyone may relay
+    /// it; it needs no fee and carries no amount.
+    HeirHeader(Box<super::heir_client::HeirHeader>),
 }
 
 /// A slashable offence of a work-lane member.
@@ -198,6 +202,8 @@ pub enum LaneTxError {
     Standby(&'static str),
     /// The heir sync was refused.
     Heir(super::succession::SuccessionError),
+    /// The heir header was refused.
+    HeirHeader(super::heir_client::HeirHeaderError),
 }
 
 impl std::fmt::Display for LaneTxError {
@@ -667,12 +673,30 @@ pub fn apply(
             Ok(())
         }
         LaneTx::HeirSync(sync) => {
-            let heir_root = eligible_heir_root(state, ctx.chain_id);
+            let heir_root = eligible_heir_root(state, ctx.chain_id, &sync.root_ref);
             let settlement = &mut state.settlement;
             settlement
                 .ldf
                 .apply_heir_sync(sync, ctx.chain_id, heir_root, &mut settlement.work_lane)
                 .map_err(LaneTxError::Heir)?;
+            Ok(())
+        }
+        LaneTx::HeirHeader(header) => {
+            use super::heir_client::HeirHeaderError;
+            if !heir_is_eligible(state, ctx.chain_id) {
+                return Err(LaneTxError::HeirHeader(HeirHeaderError::NoCheckpoint));
+            }
+            let checkpoint = super::heir::heir_for_chain(ctx.chain_id)
+                .and_then(|heir| heir.checkpoint)
+                .and_then(|checkpoint| checkpoint.pin().ok())
+                .ok_or(LaneTxError::HeirHeader(HeirHeaderError::NoCheckpoint))?;
+            state
+                .settlement
+                .ldf
+                .succession
+                .client
+                .apply(&checkpoint, header)
+                .map_err(LaneTxError::HeirHeader)?;
             Ok(())
         }
         LaneTx::SetStandby { key } => {
@@ -1371,18 +1395,32 @@ pub fn execute_matured_slashes(state: &mut AccountState, epoch: u64) {
     }
 }
 
-/// The anchored root of the chain's first heir, when the heir is eligible.
-/// An heir whose domain the quantum alarm froze (a classical finality the
-/// curve canaries broke, frozen at Isolate) is no longer eligible: its root
-/// proves nothing, and no succession reads it.
+/// Whether the chain's heir may be read. An heir whose domain the quantum
+/// alarm froze, or whose finality rests on a scheme that is no longer
+/// `Active` (Ethereum's sync committees sign with BLS12-381), proves nothing.
+fn heir_is_eligible(state: &AccountState, chain_id: u64) -> bool {
+    use crate::crypto::scheme::{SchemeId, SchemeStatus};
+    super::heir::heir_for_chain(chain_id)
+        .and_then(|heir| heir.heir_order.first().copied())
+        .is_some_and(|domain| !state.settlement.domain_frozen(domain))
+        && state
+            .scheme_registry
+            .scheme_status(SchemeId::BLS12381_MINSIG)
+            == Some(SchemeStatus::Active)
+}
+
+/// `root` when the heir is eligible and the light client holds it as one of
+/// the heir's finalized state roots.
 ///
 /// exposed for: the alarm tests in `src/security/alarm_effects.rs`.
 #[must_use]
-pub fn eligible_heir_root(state: &AccountState, chain_id: u64) -> Option<[u8; 32]> {
-    super::heir::heir_for_chain(chain_id)
-        .and_then(|heir| heir.heir_order.first().copied())
-        .filter(|domain| !state.settlement.domain_frozen(*domain))
-        .and_then(|domain| state.external_roots.get(&domain).copied())
+pub fn eligible_heir_root(
+    state: &AccountState,
+    chain_id: u64,
+    root: &[u8; 32],
+) -> Option<[u8; 32]> {
+    (heir_is_eligible(state, chain_id) && state.settlement.ldf.succession.client.holds(root))
+        .then_some(*root)
 }
 
 #[cfg(test)]

@@ -13,6 +13,8 @@
 //!     --work-members <dir of work-member records> \
 //!     --echo-domain-record <PoA record> --echo-domain-record <BFT record> \
 //!     --heir-ledger <the heir's anchor log address on Sepolia> \
+//!     --heir-period <sync-committee period> \
+//!     --heir-committee <that period's committee, from a trusted beacon node> \
 //!     --out config/testnet-genesis.json
 //! ```
 //!
@@ -34,13 +36,16 @@ fn check_args(args: &[&str]) -> Result<(), String> {
         || !args.contains(&"--work-members")
         || !args.contains(&"--echo-domain-record")
         || !args.contains(&"--heir-ledger")
+        || !args.contains(&"--heir-period")
+        || !args.contains(&"--heir-committee")
         || !args.contains(&"--out")
     {
         return Err(
             "usage: testnet-genesis --operators <dir> --work-members <dir> --community <faucet> \
              --liquidity <addr> --ecosystem <addr> --team <addr> --burn-reserve <addr> \
              --echo-domain-record <PoA record> --echo-domain-record <BFT record> \
-             --heir-ledger <anchor log address> --out <file>"
+             --heir-ledger <anchor log address> --heir-period <period> \
+             --heir-committee <root or file> --out <file>"
                 .into(),
         );
     }
@@ -124,7 +129,7 @@ pub fn self_test() -> Result<String, String> {
     {
         return Err("a list without --heir-ledger passed".into());
     }
-    check_args(&[
+    let named = [
         "--operators",
         "d",
         "--work-members",
@@ -135,7 +140,13 @@ pub fn self_test() -> Result<String, String> {
         "h",
         "--out",
         "f",
-    ])?;
+    ];
+    if check_args(&named).is_ok() {
+        return Err("a list without the heir's light client start passed".into());
+    }
+    let mut complete = named.to_vec();
+    complete.extend(["--heir-period", "1", "--heir-committee", "c"]);
+    check_args(&complete)?;
     Ok(String::from(
         "testnet-genesis canary OK: the network is fixed and the required flags are checked.",
     ))

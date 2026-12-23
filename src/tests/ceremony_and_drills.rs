@@ -62,6 +62,7 @@ fn rehearsal_ceremony_assembles_eight_full_validators_deterministically() {
                 Network::Testnet.chain_id().value(),
             ),
             heir_ledger_address: Some(crate::chain::genesis_ceremony::fixtures::HEIR_LEDGER.into()),
+            heir_checkpoint: Some(crate::chain::genesis_ceremony::fixtures::heir_checkpoint()),
         },
     )
     .expect("8-validator rehearsal ceremony must assemble");
@@ -79,6 +80,7 @@ fn rehearsal_ceremony_assembles_eight_full_validators_deterministically() {
                 Network::Testnet.chain_id().value(),
             ),
             heir_ledger_address: Some(crate::chain::genesis_ceremony::fixtures::HEIR_LEDGER.into()),
+            heir_checkpoint: Some(crate::chain::genesis_ceremony::fixtures::heir_checkpoint()),
         },
     )
     .expect("reversed operator order must assemble identically");
@@ -103,6 +105,7 @@ fn rehearsal_ceremony_assembles_eight_full_validators_deterministically() {
                 Network::Testnet.chain_id().value(),
             ),
             heir_ledger_address: Some(crate::chain::genesis_ceremony::fixtures::HEIR_LEDGER.into()),
+            heir_checkpoint: Some(crate::chain::genesis_ceremony::fixtures::heir_checkpoint()),
         },
     )
     .is_err());
@@ -140,6 +143,7 @@ fn a_client_reads_from_the_genesis_file_the_trust_its_nodes_serve() {
             work_members: crate::chain::genesis_ceremony::fixtures::work_members(),
             echo_domains: crate::chain::genesis_ceremony::fixtures::echo_domains(chain_id),
             heir_ledger_address: Some(crate::chain::genesis_ceremony::fixtures::HEIR_LEDGER.into()),
+            heir_checkpoint: Some(crate::chain::genesis_ceremony::fixtures::heir_checkpoint()),
         },
     )
     .expect("a testnet ceremony assembles");

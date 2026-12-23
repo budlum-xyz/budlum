@@ -82,6 +82,15 @@ pub struct LaneStatusView {
     pub heir_cursor_count: u64,
     /// The digest chain over them, hex.
     pub heir_cursor_acc: String,
+    /// The sync-committee period the heir's light client follows; `None`
+    /// before its first header.
+    pub heir_period: Option<u64>,
+    /// Whether the client already holds the next period's committee.
+    pub heir_next_committee: bool,
+    /// The finalized beacon slot of the newest heir root.
+    pub heir_slot: Option<u64>,
+    /// The heir state roots a sync may open against, newest last, hex.
+    pub heir_roots: Vec<String>,
     /// Succession certificates issued.
     pub successions: usize,
     /// Return certificates issued.
@@ -119,6 +128,15 @@ pub fn lane_status(state: &AccountState, chain_id: u64, height: u64) -> LaneStat
         lane_family_shared: ldf.lane_family_shared(height),
         heir_cursor_count: succession.cursor.count,
         heir_cursor_acc: hex::encode(succession.cursor.acc),
+        heir_period: succession.client.committee.map(|(period, _)| period),
+        heir_next_committee: succession.client.next.is_some(),
+        heir_slot: succession.client.newest().map(|root| root.slot),
+        heir_roots: succession
+            .client
+            .roots
+            .iter()
+            .map(|root| hex::encode(root.state_root))
+            .collect(),
         successions: succession.successions.len(),
         returns: succession.returns.len(),
         policy_format: "V5",

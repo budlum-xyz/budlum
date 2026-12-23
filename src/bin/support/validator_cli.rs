@@ -1,4 +1,4 @@
-//! `bud validator exit`, `resume`, `send`, `status` and `heir-sync`: what an
+//! `bud validator exit`, `resume`, `send`, `status`, `heir-header` and `heir-sync`: what an
 //! operator does with a seat it already holds.
 //!
 //! A validator's stake and rewards sit in the account of its own key set, not
@@ -155,7 +155,8 @@ pub(super) struct HeirSyncArgs {
     /// The `BudlumHeirLog` contract address.
     #[arg(long, required = true)]
     ledger: String,
-    /// The heir block whose state root the chain anchored.
+    /// A heir block whose state root the chain's light client holds
+    /// (`bud_getLaneStatus` lists them).
     #[arg(long, required = true)]
     heir_block: u64,
     /// The heir block to read the ledger's entries from: the one the
@@ -163,13 +164,8 @@ pub(super) struct HeirSyncArgs {
     /// endpoints refuse a log query over the whole chain.
     #[arg(long, default_value_t = 0)]
     from_block: u64,
-    /// The chain's ledger cursor: entries already replayed.
-    #[arg(long, default_value_t = 0)]
-    from_count: u64,
-    /// The chain's ledger cursor digest (hex; zero at the start).
-    #[arg(long)]
-    from_acc: Option<String>,
-    /// Fee (base units; defaults to the network base fee).
+    /// Fee (base units). The chain asks none; a fee takes the relay out of the
+    /// few seats the pool keeps for free ones.
     #[arg(long, value_parser = parse_positive_fee)]
     fee: Option<u64>,
 }
@@ -179,13 +175,19 @@ pub(super) fn heir_sync(rpc_url: &str, args: &HeirSyncArgs) -> Result<(), String
     use budlum_core::consensus::ldf::succession::{ACC_SLOT, COUNT_SLOT};
     let keys = load(&args.key_file)?;
     let (eth_rpc, ledger) = (args.eth_rpc.as_str(), args.ledger.as_str());
-    let cursor_acc: [u8; 32] = match args.from_acc.as_deref() {
-        None => [0; 32],
-        Some(h) => hex::decode(h.trim_start_matches("0x"))
-            .ok()
-            .and_then(|b| b.try_into().ok())
-            .ok_or("--from-acc is not 32 bytes of hex")?,
-    };
+    // Where the chain stands in the ledger. A node that lies about it only
+    // makes the sync one the chain refuses.
+    let status = rpc_call(rpc_url, "bud_getLaneStatus", json!([]))?;
+    let cursor_count = status
+        .get("heir_cursor_count")
+        .and_then(Value::as_u64)
+        .ok_or("the lane status names no heir cursor")?;
+    let cursor_acc: [u8; 32] = status
+        .get("heir_cursor_acc")
+        .and_then(Value::as_str)
+        .and_then(|h| hex::decode(h.trim_start_matches("0x")).ok())
+        .and_then(|b| b.try_into().ok())
+        .ok_or("the lane status names no heir cursor digest")?;
     let block_tag = format!("0x{:x}", args.heir_block);
     let block = rpc_call(eth_rpc, "eth_getBlockByNumber", json!([block_tag, false]))?;
     let root_hex = block
@@ -223,8 +225,7 @@ pub(super) fn heir_sync(rpc_url: &str, args: &HeirSyncArgs) -> Result<(), String
         }]),
     )?;
     let logs = logs.as_array().cloned().unwrap_or_default();
-    let sync =
-        budlum_core::relayer::heir::assemble(root, &proof, &logs, args.from_count, cursor_acc)?;
+    let sync = budlum_core::relayer::heir::assemble(root, &proof, &logs, cursor_count, cursor_acc)?;
     let (count, entries) = (sync.count, sync.entries.len());
     let sent = send_signed(
         rpc_url,
@@ -234,6 +235,49 @@ pub(super) fn heir_sync(rpc_url: &str, args: &HeirSyncArgs) -> Result<(), String
         TransactionType::Lane(LaneTx::HeirSync(Box::new(sync))),
     )?;
     println!("heir sync sent: {sent} ({entries} entries, ledger count {count})");
+    Ok(())
+}
+
+/// What `bud validator heir-header` is told. The files are the SSZ answers of
+/// a beacon node (`Accept: application/octet-stream`).
+#[derive(clap::Args)]
+pub(super) struct HeirHeaderArgs {
+    /// The key set that signs.
+    #[arg(long, required = true)]
+    key_file: std::path::PathBuf,
+    /// `/eth/v1/beacon/light_client/finality_update`, or `/updates` of the
+    /// current period, which also hands the next committee over.
+    #[arg(long, required = true)]
+    update: std::path::PathBuf,
+    /// The committee that signed: its own SSZ bytes, or `/updates` of the
+    /// period before.
+    #[arg(long, required = true)]
+    committee: std::path::PathBuf,
+    /// Fee (base units). The chain asks none; a fee takes the relay out of the
+    /// few seats the pool keeps for free ones.
+    #[arg(long, value_parser = parse_positive_fee)]
+    fee: Option<u64>,
+}
+
+/// `bud validator heir-header`: relay a finalized header of the heir.
+pub(super) fn heir_header(rpc_url: &str, args: &HeirHeaderArgs) -> Result<(), String> {
+    let keys = load(&args.key_file)?;
+    let read = |path: &Path| {
+        std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
+    };
+    let header = budlum_core::consensus::ldf::heir_client::header_from_beacon(
+        &read(&args.update)?,
+        &read(&args.committee)?,
+    )?;
+    let hands_over = header.next.is_some();
+    let sent = send_signed(
+        rpc_url,
+        &keys,
+        0,
+        args.fee,
+        TransactionType::Lane(LaneTx::HeirHeader(Box::new(header))),
+    )?;
+    println!("heir header sent: {sent} (next committee: {hands_over})");
     Ok(())
 }
 

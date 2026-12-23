@@ -286,6 +286,8 @@ pub fn charged_bytes(tx: &Transaction) -> usize {
     proto.encoded_len()
 }
 
+/// The most heir relays the pool holds that pay less than the minimum fee.
+const MAX_PENDING_FREE_HEIR_TXS: usize = 8;
 /// Maximum pending zero-fee `HomeStipendCall` transactions admitted in the
 /// mempool at once so freshly-generated classical keys cannot flood free slots.
 const MAX_PENDING_ZERO_FEE_STIPEND_TXS: usize = 64;
@@ -486,7 +488,21 @@ impl Mempool {
                 }
             }
         }
-        if duty.is_none() && !free_stipend && tx.fee < self.config.min_fee {
+        // A free heir relay: at most one per sender and a handful in all. A
+        // relayer that finds the seats taken pays the ordinary fee.
+        let free_heir = tx.fee < self.config.min_fee && tx.relays_the_heir();
+        if free_heir {
+            let mut pending = 0usize;
+            for existing in self.transactions.values() {
+                if existing.tx.fee < self.config.min_fee && existing.tx.relays_the_heir() {
+                    pending = pending.saturating_add(1);
+                    if existing.tx.from == tx.from || pending >= MAX_PENDING_FREE_HEIR_TXS {
+                        return Err(MempoolError::FeeTooLow);
+                    }
+                }
+            }
+        }
+        if duty.is_none() && !free_stipend && !free_heir && tx.fee < self.config.min_fee {
             return Err(MempoolError::FeeTooLow);
         }
 

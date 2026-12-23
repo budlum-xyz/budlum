@@ -34,6 +34,7 @@ fn heir() -> HeirConfig {
         heir_order: vec![1],
         ledger_address: "0x00000000000000000000000000000000000b0d1e".into(),
         heir_chain_id: crate::consensus::ldf::heir::ETHEREUM_SEPOLIA_CHAIN_ID,
+        checkpoint: None,
     }
 }
 

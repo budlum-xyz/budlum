@@ -105,6 +105,10 @@ pub struct CeremonyInputs {
     /// testnet or mainnet genesis needs one; the template names the heir's
     /// domain order and ledger chain.
     pub heir_ledger_address: Option<String>,
+    /// Where the heir's light client starts: a sync-committee period of the
+    /// heir's beacon chain and the SSZ root of its committee, hex. A testnet
+    /// or mainnet genesis needs it.
+    pub heir_checkpoint: Option<(u64, String)>,
 }
 
 /// A published testnet/mainnet ceremony needs eight full validators.
@@ -257,6 +261,13 @@ pub fn assemble(network: Network, inputs: CeremonyInputs) -> Result<GenesisConfi
     if let (Some(heir), Some(address)) = (genesis.heir.as_mut(), inputs.heir_ledger_address) {
         heir.ledger_address = address;
     }
+    if let (Some(checkpoint), Some((period, root))) = (
+        genesis.heir.as_mut().and_then(|h| h.checkpoint.as_mut()),
+        inputs.heir_checkpoint,
+    ) {
+        checkpoint.period = period;
+        checkpoint.sync_committee_root = root;
+    }
     let mut work = inputs.work_members;
     work.sort_by_key(|record| record.address);
     if work
@@ -326,6 +337,12 @@ pub mod fixtures {
 
     /// The heir's anchor log every test ceremony names.
     pub const HEIR_LEDGER: &str = "0x00000000000000000000000000000000000b0d1e";
+
+    /// The heir's light client start every test ceremony names.
+    #[must_use]
+    pub fn heir_checkpoint() -> (u64, String) {
+        (1_300, format!("0x{}", "cd".repeat(32)))
+    }
 
     /// A production-shaped LMS W8 H20 key (lane B's row, lane A's standby)
     /// whose root is a stand-in: nothing in a ceremony signs with it.
@@ -508,6 +525,7 @@ mod tests {
             work_members: fixtures::work_members(),
             echo_domains: fixtures::echo_domains(TESTNET),
             heir_ledger_address: Some(fixtures::HEIR_LEDGER.into()),
+            heir_checkpoint: Some(fixtures::heir_checkpoint()),
         }
     }
 
@@ -700,6 +718,10 @@ mod tests {
         no_ledger.heir_ledger_address = None;
         let refusal = assemble(Network::Testnet, no_ledger).unwrap_err();
         assert!(refusal.contains("heir"), "{refusal}");
+        let mut no_client = inputs(operators(8));
+        no_client.heir_checkpoint = None;
+        let refusal = assemble(Network::Testnet, no_client).unwrap_err();
+        assert!(refusal.contains("sync committee root"), "{refusal}");
         let mut unseeded = genesis.clone();
         unseeded.bootstrap_domains.retain(|d| d.id != 1);
         assert!(unseeded

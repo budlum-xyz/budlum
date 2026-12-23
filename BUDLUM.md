@@ -30,22 +30,27 @@ its seat, and its stake or bond, until another member takes it. When the keys of
 out, no certificate can count the lane, and the next epoch boundary seats the sets the chain has
 committed without one; a light client then takes a new trust.
 
-**When a lane goes silent today.** On testnet and mainnet finality pauses until two thirds of the lane
-sign again. No weight melts, and a lane that loses more than a third of its weight for good does not
-become final again. A silent lane B leaves the blocks provisional; without lane A no block is
-produced. The mode below is implemented and tested, and it does not start on a public network yet: no
-genesis domain anchors the state root of the heir's chain, no node writes to the ledger, and no lane B
-member proposes blocks.
+**When a lane goes silent.** Finality pauses until two thirds of the lane sign again, or until
+one-lane mode takes over. That mode needs two things from operators: somebody relays the heir's
+headers and entries, and the surviving lane's anchors are written to the heir's ledger by hand; no
+node pays Ethereum gas by itself. While nobody does either, no weight melts and finality waits.
 
-**One-lane mode, as designed.** When one lane loses its quorum, the other anchors two-thirds half certificates in the heir's
+**One-lane mode.** When one lane loses its quorum, the other anchors two-thirds half certificates in the heir's
 ledger: [contracts/BudlumHeirLog.sol](contracts/BudlumHeirLog.sol), ownerless and not upgradeable,
 on the chain the genesis names (Ethereum Sepolia for testnet). Every witnessed checkpoint melts the
 silent lane a little; a valid alive mark undoes it. After the full witnessed period the silent
 lane is dead and the chain runs in one-lane mode: a canonical anchor of the surviving lane is final
 at the `succession` grade, below `dual`. The heir orders; it never signs. The dead lane returns
 after sixteen joint checkpoints and an anchor over the last of them. Bridge exits and governance
-wait for the return. Relayers carry the ledger to the chain with `LaneTx::HeirSync`
-([tools/heir-relayer/README.md](tools/heir-relayer/README.md)); a skipped entry is refused.
+wait for the return. The chain reads the ledger through its own light client of the heir's beacon chain
+([src/consensus/ldf/heir_client.rs](src/consensus/ldf/heir_client.rs)): the genesis names one sync
+committee, and every `LaneTx::HeirHeader` is a finality update that committee, or its proved
+successor, signed. Relayers carry the ledger with `LaneTx::HeirSync`
+([tools/heir-relayer/README.md](tools/heir-relayer/README.md)); a skipped entry is refused. Both are
+free and refused when they move nothing. The client knows the heir's fork schedule at genesis: a
+later fork of the heir needs a protocol upgrade, and until then the heir proves nothing new. A
+client that misses a whole sync-committee period (about 27 hours) has to be handed every committee
+in between.
 
 A client that runs no node verifies a succession with the ledger proof and the digest chain of
 its entries, and a return over the joint run it verified itself

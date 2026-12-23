@@ -2670,6 +2670,9 @@ impl AccountState {
     /// the estimate and the admission rule are one function.
     #[must_use]
     pub fn required_fee(&self, tx: &Transaction) -> u64 {
+        if tx.relays_the_heir() {
+            return 0;
+        }
         let attachments =
             crate::settlement::binding_proof::attachment_fee(self.base_fee, &tx.proofs);
         let base = match tx.tx_type {

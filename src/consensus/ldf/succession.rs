@@ -2,12 +2,10 @@
 //! the alive mark, death, succession finality, the door and the return
 //! (`BUDLUM.md`, "Finality").
 //!
-//! Status: the rules below run on a development chain and in the tests. On a
-//! public network the mode does not start, and a silent lane pauses finality
-//! until it returns. Three parts are missing: no domain of a public genesis
-//! anchors the state root of the heir's ledger, so every [`HeirSync`] is
-//! refused; no node writes anchors, alive marks or door entries to the ledger;
-//! and no lane B member proposes a block in the place of a silent lane A.
+//! The chain reads the heir through its own light client
+//! ([`super::heir_client`]), which any relayer feeds. No node writes to the
+//! ledger: anchors, alive marks and door entries are paid for on the heir by
+//! whoever sends them.
 //!
 //! A section opens at the first checkpoint that passes without a
 //! certificate. From then on the chain reads the heir's ledger through
@@ -584,6 +582,8 @@ pub struct SuccessionState {
     /// Door entries the cursor passed, waiting for the block to execute
     /// them.
     pub door_queue: Vec<Vec<u8>>,
+    /// The heir's light client: the finalized roots a sync opens against.
+    pub client: super::heir_client::HeirClient,
 }
 
 impl SuccessionState {
@@ -607,6 +607,12 @@ impl SuccessionState {
             successions,
             returns,
             door_queue,
+            client:
+                super::heir_client::HeirClient {
+                    committee,
+                    next,
+                    roots,
+                },
         } = self;
         let mut out = StateBytes::default();
         out.number(*count);
@@ -662,6 +668,20 @@ impl SuccessionState {
         for entry in door_queue {
             out.length(entry.len());
             out.raw(entry);
+        }
+        out.flag(committee.is_some());
+        if let Some((period, root)) = committee {
+            out.number(*period);
+            out.raw(root);
+        }
+        out.flag(next.is_some());
+        if let Some(root) = next {
+            out.raw(root);
+        }
+        out.length(roots.len());
+        for super::heir_client::HeirRoot { slot, state_root } in roots {
+            out.number(*slot);
+            out.raw(state_root);
         }
         out.0
     }
@@ -884,7 +904,10 @@ pub fn verify_heir_log(
 pub fn door_admits(tx: &crate::core::transaction::Transaction) -> bool {
     use crate::core::transaction::TransactionType;
     match &tx.tx_type {
-        TransactionType::Lane(lane) => !matches!(lane, super::lane_tx::LaneTx::HeirSync(_)),
+        TransactionType::Lane(lane) => !matches!(
+            lane,
+            super::lane_tx::LaneTx::HeirSync(_) | super::lane_tx::LaneTx::HeirHeader(_)
+        ),
         TransactionType::Validator(_)
         | TransactionType::RegisterConsensusKeys(_)
         | TransactionType::Stake => true,
@@ -1371,6 +1394,14 @@ mod tests {
             sequence: 9,
         }];
         state.door_queue = vec![vec![1, 2], Vec::new()];
+        state.client = super::super::heir_client::HeirClient {
+            committee: Some((1_915, [9; 32])),
+            next: Some([10; 32]),
+            roots: vec![super::super::heir_client::HeirRoot {
+                slot: 11,
+                state_root: [12; 32],
+            }],
+        };
         assert_eq!(state.encoded(), stored(&state));
     }
 }

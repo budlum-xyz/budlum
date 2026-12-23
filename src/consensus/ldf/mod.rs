@@ -42,6 +42,7 @@ pub mod certificate;
 pub mod deep_lock;
 pub mod echo;
 pub mod heir;
+pub mod heir_client;
 pub mod lane_era;
 pub mod lane_tx;
 pub mod lanes;

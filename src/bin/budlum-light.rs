@@ -850,6 +850,7 @@ fn verify_successions(
             heir_order: vec![1],
             ledger_address: String::new(),
             heir_chain_id: 0,
+            checkpoint: None,
         },
     );
     args.ledger.clone_into(&mut heir.ledger_address);
