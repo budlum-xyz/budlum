@@ -863,10 +863,26 @@ impl OutputComposer {
                     binding.to_step, binding.target_input
                 )));
             }
+            // What the pipe delivered is what the bundle reports there.
+            let output = format!("{}.{}", binding.to_step, binding.target_input);
+            if bundle.unified_outputs.get(&output) != Some(&binding.value) {
+                return Err(CompositionError::BundleVerificationFailed(format!(
+                    "unified output `{output}` is not the value its binding delivered"
+                )));
+            }
         }
         for (key, value) in &bundle.unified_outputs {
             validate_safe_label("unified_output_key", key, 129)
                 .map_err(CompositionError::InvalidInput)?;
+            // A step id has no `.`, so the first one ends it.
+            if !key
+                .split_once('.')
+                .is_some_and(|(step_id, _)| step_positions.contains_key(step_id))
+            {
+                return Err(CompositionError::BundleVerificationFailed(format!(
+                    "unified output `{key}` belongs to no step"
+                )));
+            }
             total_bytes = total_bytes.saturating_add(key.len().saturating_add(value.byte_len()));
             if total_bytes > MAX_COMPOSITION_BUNDLE_BYTES {
                 return Err(CompositionError::BundleTooLarge);
@@ -1638,6 +1654,29 @@ mod tests {
             OutputComposer::verify_bundle(&bad_root),
             Err(CompositionError::BundleVerificationFailed(_))
         ));
+
+        // A bundle whose root is honestly computed over a lie: the output says
+        // another value than the binding delivered, or names no step.
+        let binding = bundle.resolved_bindings.first().expect("one binding");
+        let target = format!("{}.{}", binding.to_step, binding.target_input);
+        for (key, value) in [(target, 1u64), (String::from("ghost.out"), 1)] {
+            let mut lying = bundle.clone();
+            lying
+                .unified_outputs
+                .insert(key, CanonicalValue::U64(value));
+            lying.bundle_root = hash_domain_fields(
+                b"BDLM_UNIFIED_OUTPUT_V1",
+                &[
+                    lying.plan_id.as_bytes(),
+                    &compute_execution_order_root(&lying.execution_order),
+                    &lying.steps_merkle_root,
+                    &compute_bindings_root(&lying.resolved_bindings),
+                    &compute_unified_outputs_root(&lying.unified_outputs),
+                    &lying.total_gas_bgu.to_le_bytes(),
+                ],
+            );
+            assert!(OutputComposer::verify_bundle(&lying).is_err());
+        }
 
         let mut reversed_order = bundle;
         reversed_order.execution_order.reverse();

@@ -1055,6 +1055,10 @@ fn bns_v3_text_and_multichain_records_commit_to_root_and_reject_unsafe_schemes()
         "0x1111111111111111111111111111111111111111"
     );
 
+    // A browser drops the newline and runs the rest, so it hides no scheme.
+    assert!(!BnsRegistry::is_safe_record_value("java\nscript:alert(1)"));
+    assert!(!BnsRegistry::is_safe_record_value("\n data:text/html,x"));
+    assert!(BnsRegistry::is_safe_record_value("one line\nanother"));
     // Unsafe `javascript:` URI rejected without mutating existing records.
     let mut bad_updates = BTreeMap::new();
     bad_updates.insert("url".to_string(), Some("javascript:alert(1)".to_string()));

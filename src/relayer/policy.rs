@@ -1491,19 +1491,7 @@ mod tests {
     }
 
     fn intent(owner: Address, policy: &PolicyEnvelope) -> UserIntent {
-        UserIntent::new(
-            owner,
-            1,
-            2,
-            RelayerActionKind::DwebResolve {
-                name: "ayaz.bud".into(),
-            },
-            50,
-            50,
-            7,
-            policy.policy_hash(),
-            addr(9),
-        )
+        long_intent(owner, policy, 50)
     }
 
     fn long_intent(owner: Address, policy: &PolicyEnvelope, deadline: u64) -> UserIntent {

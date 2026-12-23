@@ -1284,7 +1284,9 @@ impl BnsRegistry {
         if value.chars().any(|c| c.is_control() && c != '\n') {
             return false;
         }
-        let lower = value.trim_start().to_ascii_lowercase();
+        // A browser drops the newlines of a URL before it reads the scheme, so
+        // they must not split one here either.
+        let lower = value.replace('\n', "").trim_start().to_ascii_lowercase();
         for forbidden in ["javascript:", "vbscript:", "data:", "file:"] {
             if lower.starts_with(forbidden) {
                 return false;
