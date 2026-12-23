@@ -28,7 +28,7 @@ use std::path::Path;
 use std::process::Command;
 
 /// The arguments the tool fixes itself and refuses from the caller.
-fn check_args(args: &[&str]) -> Result<(), String> {
+pub(crate) fn check_args(args: &[&str]) -> Result<(), String> {
     if args.contains(&"--network") {
         return Err("testnet-genesis fixes --network testnet; drop the flag".into());
     }

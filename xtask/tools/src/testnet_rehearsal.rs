@@ -72,6 +72,12 @@ const LOCAL_VAL_METRICS_BASE: u16 = 29100;
 /// registered after genesis, and the name of its authority record.
 const BANK_DOMAIN: &str = "4242";
 const BANK_RECORD: &str = "bank-poa";
+/// The ceremony wallet that holds the liquidity share of a `--local` genesis:
+/// it pays for what the faucet's grants do not cover.
+const TREASURY: &str = "treasury";
+/// The anchor log of the heir a rehearsal genesis names. No contract is behind
+/// it: no step of a rehearsal reads the heir's chain.
+const HEIR_LEDGER: &str = "0x00000000000000000000000000000000000b0d1e";
 /// A throwaway password for the rehearsal's throwaway wallets.
 const WALLET_PASSWORD: &str = "rehearsal-only-password";
 const PAUSE: Duration = Duration::from_secs(2);
@@ -609,6 +615,56 @@ fn chordal_bootnodes(seat_zero_idx: usize, all_bootnodes: &[String]) -> Vec<Stri
     out
 }
 
+/// The `bud genesis assemble` call of a `--local` ceremony whose public files
+/// are in `ceremony`, without the output file. `community` is the faucet's
+/// account, `treasury` holds the liquidity share, which nothing locks, and
+/// `seller` opens the `.bud` offers.
+fn genesis_args(
+    ceremony: &Path,
+    now_ms: u128,
+    community: &str,
+    treasury: &str,
+    seller: &str,
+) -> Vec<String> {
+    let file = |name: &str| ceremony.join(name).display().to_string();
+    let mut args: Vec<String> = [
+        "genesis",
+        "assemble",
+        "--network",
+        "testnet",
+        "--operators",
+        &file("operators"),
+        "--timestamp-ms",
+        &now_ms.to_string(),
+        "--community",
+        community,
+        "--liquidity",
+        treasury,
+        "--ecosystem",
+        "5252525252525252525252525252525252525252525252525252525252525252",
+        "--team",
+        "5353535353535353535353535353535353535353535353535353535353535353",
+        "--burn-reserve",
+        "5454545454545454545454545454545454545454545454545454545454545454",
+        "--bns-primary-seller",
+        seller,
+        "--work-members",
+        &file("work"),
+        "--echo-domain-record",
+        &file("echo-poa.json"),
+        "--echo-domain-record",
+        &file("echo-bft.json"),
+        "--heir-ledger",
+        HEIR_LEDGER,
+    ]
+    .map(str::to_string)
+    .to_vec();
+    for param in storage::GENESIS_BUD_PARAMS {
+        args.extend(["--bud-param".to_string(), param.to_string()]);
+    }
+    args
+}
+
 /// The programs a `--local` run starts.
 const BINARIES: [&str; 6] = [
     "budlum-core",
@@ -884,7 +940,6 @@ impl LocalStack {
     }
 
     fn assemble_ceremony(&mut self, root: &Path) -> Result<(), String> {
-        let operators_dir = self.ceremony_dir.join("operators");
         let mut wanted: Vec<keys::Key> = (1..=self.seats)
             .flat_map(|seat| [keys::validator(seat), keys::work(seat)])
             .collect();
@@ -909,50 +964,18 @@ impl LocalStack {
         // that list is a genesis field.
         let alice_addr = self.ceremony_wallet(root, "alice")?;
         self.ceremony_wallet(root, "bob")?;
-        let record = |name: &str| self.ceremony_dir.join(name).display().to_string();
-        let (echo_poa, echo_bft) = (record("echo-poa.json"), record("echo-bft.json"));
+        let treasury_addr = self.ceremony_wallet(root, TREASURY)?;
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis());
         let genesis_out = self.ceremony_dir.join("genesis.json").display().to_string();
-        let mut args: Vec<String> = [
-            "genesis",
-            "assemble",
-            "--network",
-            "testnet",
-            "--operators",
-            &operators_dir.to_string_lossy(),
-            "--timestamp-ms",
-            &now_ms.to_string(),
-            "--community",
+        let mut args = genesis_args(
+            &self.ceremony_dir,
+            now_ms,
             &faucet_addr,
-            "--liquidity",
-            "5151515151515151515151515151515151515151515151515151515151515151",
-            "--ecosystem",
-            "5252525252525252525252525252525252525252525252525252525252525252",
-            "--team",
-            "5353535353535353535353535353535353535353535353535353535353535353",
-            "--burn-reserve",
-            "5454545454545454545454545454545454545454545454545454545454545454",
-            "--bns-primary-seller",
+            &treasury_addr,
             &alice_addr,
-            "--work-members",
-            &self.ceremony_dir.join("work").to_string_lossy(),
-            "--echo-domain-record",
-            &echo_poa,
-            "--echo-domain-record",
-            &echo_bft,
-            "--bud-param",
-            storage::GENESIS_BUD_PARAMS[0],
-            "--bud-param",
-            storage::GENESIS_BUD_PARAMS[1],
-            "--bud-param",
-            storage::GENESIS_BUD_PARAMS[2],
-            "--bud-param",
-            storage::GENESIS_BUD_PARAMS[3],
-        ]
-        .map(str::to_string)
-        .to_vec();
+        );
         self.genesis_args.clone_from(&args);
         args.extend(["--out".to_string(), genesis_out]);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -3020,6 +3043,24 @@ mod tests {
         let status = "Name:\tbud\nVmPeak:\t  900 kB\nVmHWM:\t   12345 kB\nVmRSS:\t 100 kB\n";
         assert_eq!(high_water_kib(status), Some(12_345));
         assert_eq!(high_water_kib("Name:\tbud\n"), None);
+    }
+
+    /// The network refuses a testnet genesis that leaves one of these out, so
+    /// a `--local` run without it ends before its first node starts.
+    #[test]
+    fn the_native_ceremony_names_all_a_testnet_genesis_needs() {
+        let args = genesis_args(Path::new("/c"), 1, "11", "22", "33");
+        let mut ceremony: Vec<&str> = args.iter().map(String::as_str).skip(2).collect();
+        assert_eq!(ceremony.get(..2), Some(&["--network", "testnet"][..]));
+        ceremony.drain(..2);
+        ceremony.extend(["--out", "/c/genesis.json"]);
+        assert_eq!(crate::testnet_genesis::check_args(&ceremony), Ok(()));
+        for flag in ["--echo-domain-record", "--bud-param"] {
+            let named = ceremony.iter().filter(|arg| **arg == flag).count();
+            assert!(named >= 2, "{flag} is named {named} times");
+        }
+        let compose = include_str!("../../../ops/testnet-local.yml");
+        assert!(compose.contains(&format!("--heir-ledger {HEIR_LEDGER}")));
     }
 
     #[test]
