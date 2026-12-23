@@ -153,6 +153,10 @@ against these keys, so a genesis (`--echo-domain-record`) and a registration
 never a list of addresses. A PoA set has 3 to 16 authorities, a BFT set 4 to
 48 validators: the proof of a larger set does not fit a transaction.
 
+Signers of several operators each make their own keys (`--count 1`) and publish
+their record. Wherever a command takes a record, the option may be repeated:
+the members of all records add up, in the order of the files.
+
 ### Running an echo domain
 
 ```

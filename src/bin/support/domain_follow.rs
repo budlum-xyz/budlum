@@ -89,9 +89,10 @@ pub struct FollowArgs {
     #[arg(long, requires = "follow")]
     work_dir: Option<PathBuf>,
     /// With `--follow` on a `PoA` or BFT domain: the public records of its
-    /// signers (`bud domain quorum-init --record-out`).
+    /// signers (`bud domain quorum-init --record-out`); repeatable, one file
+    /// for each operator that made keys.
     #[arg(long, requires = "follow")]
-    quorum_record: Option<PathBuf>,
+    quorum_record: Vec<PathBuf>,
     /// Echo every n-th checkpoint. A BFT signer's lane key signs a fixed
     /// number of blocks, so a larger step makes it last longer.
     #[arg(long, requires = "follow", default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..=8))]
@@ -397,8 +398,8 @@ enum Members {
 }
 
 impl Members {
-    fn of(kind: &ConsensusKind, path: &Path) -> Result<Self, String> {
-        let record = DomainQuorumRecord::load(path)?;
+    fn of(kind: &ConsensusKind, paths: &[PathBuf]) -> Result<Self, String> {
+        let record = DomainQuorumRecord::load_all(paths)?;
         match kind {
             ConsensusKind::PoA => Ok(Self::Poa(poa_authority_keys(&record.poa_authority_keys)?)),
             ConsensusKind::Bft => record
@@ -1040,16 +1041,14 @@ pub(super) async fn run(cli: &Cli, id: u32) -> Result<(), String> {
             .work_dir
             .as_deref()
             .ok_or("--work-dir is required for a PoA or BFT domain")?;
-        let path = args
-            .quorum_record
-            .as_deref()
-            .ok_or("--quorum-record is required for a PoA or BFT domain")?;
-        let members = Members::of(&record.kind, path)?;
+        if args.quorum_record.is_empty() {
+            return Err("--quorum-record is required for a PoA or BFT domain".into());
+        }
+        let members = Members::of(&record.kind, &args.quorum_record)?;
         let set_hash = members.set_hash(&record)?;
         if set_hash != record.validator_set_hash {
             return Err(format!(
-                "{} does not hold the set domain {id} registered",
-                path.display()
+                "the --quorum-record files do not hold the set domain {id} registered"
             ));
         }
         let signer = key_file
