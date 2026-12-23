@@ -3050,10 +3050,15 @@ impl BudlumApiServer for RpcServer {
 
         let tx_hash = tx.hash.clone();
         let tx_clone = tx.clone();
-        self.chain.add_transaction(tx).await.map_err(|e| {
+        let taken = self.chain.add_transaction(tx).await;
+        // A sender that hands in what the pool holds has not seen it in a
+        // block: the network is offered it once more.
+        if taken.is_ok() || self.chain.mempool_contains(tx_hash.clone()).await {
+            self.node.broadcast_tx_sync(tx_clone);
+        }
+        taken.map_err(|e| {
             ErrorObjectOwned::owned(-32602, format!("Invalid params: {e}"), None::<()>)
         })?;
-        self.node.broadcast_tx_sync(tx_clone);
         Ok(Self::to_0x_hash(tx_hash))
     }
 

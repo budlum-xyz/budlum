@@ -8011,18 +8011,34 @@ impl Blockchain {
             .map_or_else(|e| DryRun::Refused(e.to_string()), |()| DryRun::Taken)
     }
 
-    fn adjust_base_fee(state: &mut AccountState, tx_count: usize, chain_id: u64) {
-        let tx_count = tx_count as u64;
+    /// Move the base fee after a block of `transactions`: up when the block
+    /// was more than half full, down when it was less.
+    ///
+    /// A block is full when it runs out of bytes or of transactions, whichever
+    /// comes first. Some 45 transactions with a hash-based witness fill one,
+    /// so by the count alone the price of a congested chain did not move.
+    fn adjust_base_fee(state: &mut AccountState, transactions: &[Transaction], chain_id: u64) {
+        const TARGET_COUNT: usize = 50;
+        // On the wire, the one form every node measures alike. The block's
+        // own limit is on its JSON, where a witness byte takes 3.6 characters:
+        // an eighth of that limit on the wire is about half of a full block.
+        const TARGET_BYTES: usize = crate::consensus::MAX_BLOCK_SIZE / 8;
+        let bytes = transactions.iter().fold(0usize, |sum, tx| {
+            sum.saturating_add(crate::mempool::pool::charged_bytes(tx))
+        });
+        let load = transactions
+            .len()
+            .cmp(&TARGET_COUNT)
+            .max(bytes.cmp(&TARGET_BYTES));
         // The fee decays back to the network's genesis value and no lower.
         let floor = crate::core::chain_config::Network::from_chain_id(chain_id)
             .map_or(crate::core::account::MIN_TX_FEE, |network| {
                 network.gas_schedule().base_fee
             })
             .max(crate::core::account::MIN_TX_FEE);
-        let target = 50u64;
         let max_base_fee = 10_000_000;
 
-        if tx_count > target {
+        if load.is_gt() {
             // The step is at least one unit. Below eight the eighth rounds to
             // zero, so a fee of 1 (the testnet and devnet genesis value) or 7
             // (where an idle mainnet decays to: 7 - 7/8 = 7) could never rise
@@ -8030,7 +8046,7 @@ impl Blockchain {
             // congestion price that cannot move is no spam defense.
             let step = (state.base_fee / 8).max(1);
             state.base_fee = state.base_fee.saturating_add(step).min(max_base_fee);
-        } else if tx_count < target && state.base_fee > floor {
+        } else if load.is_lt() && state.base_fee > floor {
             // The step down is at least one unit too. With the eighth alone a
             // fee below eight could rise but never fall, so one busy block on
             // a testnet left every later transaction paying more for good.
@@ -8079,7 +8095,7 @@ impl Blockchain {
         }
 
         if block.index > 0 {
-            Self::adjust_base_fee(state, block.transactions.len(), block.chain_id);
+            Self::adjust_base_fee(state, &block.transactions, block.chain_id);
         }
 
         // PoA admission is recomputed here, once, at a point every node
@@ -9451,6 +9467,14 @@ impl Blockchain {
     }
 
     pub fn add_transaction(&mut self, transaction: Transaction) -> Result<(), String> {
+        // Every peer sends what the pool already has; the answer does not need
+        // the signature checked once more.
+        if self.mempool.get(&transaction.hash).is_some() {
+            return Err(format!(
+                "Mempool error: {:?}",
+                crate::mempool::pool::MempoolError::DuplicateTransaction
+            ));
+        }
         self.validate_pool_transaction(&transaction)
             .map_err(|e| format!("Invalid transaction: {e}"))?;
 
@@ -14079,6 +14103,37 @@ mod tests {
     use super::*;
     use crate::consensus::poa::{PoAConfig, PoAEngine};
 
+    fn many(count: usize) -> Vec<Transaction> {
+        vec![Transaction::new(Address::zero(), Address::zero(), 1, Vec::new()); count]
+    }
+
+    /// Transactions with a hash-based witness fill a block before they reach
+    /// the target count, and a few of the largest size do too: the price moves
+    /// on the bytes as it does on the count.
+    #[test]
+    fn a_block_full_of_bytes_raises_the_base_fee_like_one_full_of_transactions() {
+        let testnet = crate::core::chain_config::Network::Testnet.chain_id().0;
+        let after = |count: usize, witness: usize| {
+            let mut transactions = many(count);
+            for tx in &mut transactions {
+                tx.signature = Some(vec![200; witness]);
+            }
+            let mut state = AccountState::new();
+            state.base_fee = 80;
+            Blockchain::adjust_base_fee(&mut state, &transactions, testnet);
+            // What the block holds, by its own measure.
+            let json = serde_json::to_vec(&transactions).unwrap().len();
+            (
+                state.base_fee,
+                json * 100 / crate::consensus::MAX_BLOCK_SIZE,
+            )
+        };
+        assert_eq!(after(20, 5_580), (70, 45), "less than half a block");
+        assert_eq!(after(23, 5_580), (90, 52), "more than half");
+        assert_eq!(after(1, 150_000), (90, 60), "one large transaction");
+        assert_eq!(after(51, 500), (90, 12), "many small ones");
+    }
+
     /// A full block raises the base fee from every value, including the
     /// testnet and devnet genesis value of 1 (the eighth of a value below
     /// eight is 0, so it used to stay put forever).
@@ -14088,16 +14143,16 @@ mod tests {
         let mainnet = crate::core::chain_config::Network::Mainnet.chain_id().0;
         let mut state = AccountState::new();
         state.base_fee = 1;
-        Blockchain::adjust_base_fee(&mut state, 51, testnet);
+        Blockchain::adjust_base_fee(&mut state, &many(51), testnet);
         assert_eq!(state.base_fee, 2, "a fee of 1 must rise under load");
 
         // Sustained load climbs to the ceiling and no further.
         for _ in 0..512 {
-            Blockchain::adjust_base_fee(&mut state, 51, mainnet);
+            Blockchain::adjust_base_fee(&mut state, &many(51), mainnet);
         }
         assert_eq!(state.base_fee, 10_000_000);
         // A block at the target leaves the fee alone.
-        Blockchain::adjust_base_fee(&mut state, 50, mainnet);
+        Blockchain::adjust_base_fee(&mut state, &many(50), mainnet);
         assert_eq!(state.base_fee, 10_000_000);
     }
 
@@ -14111,23 +14166,23 @@ mod tests {
         let mut state = AccountState::new();
         state.base_fee = 1;
         for _ in 0..4 {
-            Blockchain::adjust_base_fee(&mut state, 51, testnet);
+            Blockchain::adjust_base_fee(&mut state, &many(51), testnet);
         }
         assert_eq!(state.base_fee, 5);
         for _ in 0..64 {
-            Blockchain::adjust_base_fee(&mut state, 0, testnet);
+            Blockchain::adjust_base_fee(&mut state, &many(0), testnet);
         }
         assert_eq!(state.base_fee, 1, "testnet decays to its genesis fee");
 
         // Mainnet decays to its genesis fee of 10, not past it.
         state.base_fee = 1_000;
         for _ in 0..512 {
-            Blockchain::adjust_base_fee(&mut state, 0, mainnet);
+            Blockchain::adjust_base_fee(&mut state, &many(0), mainnet);
         }
         assert_eq!(state.base_fee, 10);
         // A fee already below the floor is not pushed up by an idle block.
         state.base_fee = 7;
-        Blockchain::adjust_base_fee(&mut state, 0, mainnet);
+        Blockchain::adjust_base_fee(&mut state, &many(0), mainnet);
         assert_eq!(state.base_fee, 7);
     }
 
