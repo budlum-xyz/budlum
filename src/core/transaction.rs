@@ -4145,6 +4145,22 @@ fn encode_bridge_tx(tx: &crate::cross_domain::bridge_tx::BridgeTx, out: &mut Vec
     }
 }
 
+/// What a zk submission says beside the proof its payload hash binds: the
+/// states it opens and publishes, and the posted parts its bytes come from.
+fn encode_zk_state_and_parts(submission: &crate::prover::ZkProofSubmission, out: &mut Vec<u8>) {
+    for state in [&submission.parent_state, &submission.state] {
+        put_u64(out, state.len() as u64);
+        for (slot, value) in state {
+            put_u64(out, *slot);
+            put_u64(out, *value);
+        }
+    }
+    put_u64(out, submission.proof_parts.len() as u64);
+    for part in &submission.proof_parts {
+        put_fixed(out, part);
+    }
+}
+
 /// Canonical preimage of a settlement transaction. Every pub field of every
 /// carried struct is written explicitly, or through the hash that commits all
 /// of it: a commitment's leaf hash, a finality proof's hash, a ZK proof's
@@ -4254,6 +4270,7 @@ fn encode_settlement_tx(tx: &crate::settlement::domains::SettlementTx, out: &mut
                     submission.message.source_height,
                 ),
             );
+            encode_zk_state_and_parts(submission, out);
         }
         SettlementTx::ProofMarket(market_tx) => {
             put_u8(out, 5);
@@ -4433,6 +4450,7 @@ fn encode_proof_market_tx(tx: &crate::settlement::proof_market::ProofMarketTx, o
             put_fixed(out, task_id);
             encode_message(&submission.message, out);
             put_fixed(out, &submission.expected_payload_hash());
+            encode_zk_state_and_parts(submission, out);
         }
         ProofMarketTx::SubmitReceipt { task_id, proof } => {
             put_u8(out, 6);
