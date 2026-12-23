@@ -126,7 +126,7 @@ const CALLS: &[(&str, Class)] = &[
     ("handle_ldf_attestation", NodeLocal),
     ("vote_is_from_registered_validator", Read),
     ("import_ldf_certificate", NodeLocal),
-    ("produce_block", BlockPath),
+    ("produce_block_at", BlockPath),
     ("produce_lane_b_attestation", NodeLocal),
     // Reduces blocks past the retention to their headers in this node's
     // store and chain copy, after a snapshot below them restored. Reads
