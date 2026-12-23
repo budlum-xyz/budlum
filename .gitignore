@@ -21,3 +21,6 @@ execution/*/Cargo.lock
 protoc-*.zip
 sbom.cdx.json
 target/
+
+# Chromium writes its compiled rules next to an unpacked extension.
+browser-extension/_metadata/
