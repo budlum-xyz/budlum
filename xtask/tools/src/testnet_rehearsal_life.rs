@@ -266,7 +266,7 @@ pub(super) fn joins(world: &mut World<'_, '_>) -> Result<String, String> {
             place: JOINER_PLACE,
             stake_key: key.clone().into(),
             work_key: work_key.clone().into(),
-            identity: stack.ceremony_dir.join(format!("{JOINER}.p2p")),
+            identity: stack.work_dir.join(JOINER).join("node-id.key"),
             lanes: Lanes::Both,
             peers: seat_bootnodes(0, &stack.bootnodes),
         },
@@ -288,6 +288,17 @@ pub(super) fn joins(world: &mut World<'_, '_>) -> Result<String, String> {
         BOND,
     ])?;
     note("the ninth validator bonded in both lanes");
+    world
+        .backend
+        .bud(&["validator", "standby", "--key-file", &key])?;
+    world.backend.bud(&[
+        "work",
+        "standby",
+        "--key-file",
+        &work_wallet,
+        "--work-key-file",
+        &work_key,
+    ])?;
     let proposed = wait_for(tries(1_800), || {
         profile_of(&validator)
             .map(|profile| last_block(&profile))
@@ -298,6 +309,11 @@ pub(super) fn joins(world: &mut World<'_, '_>) -> Result<String, String> {
     let signed = wait_for(tries(900), || {
         call("bud_workMemberProfile", &format!("[\"0x{member}\"]"))
             .filter(|profile| holds(profile, "onCommittee"))
+            .filter(|profile| {
+                profile
+                    .get("standby")
+                    .is_some_and(|key| *key != Value::Null)
+            })
             .and_then(|profile| profile.get("lastLeaf").and_then(Value::as_u64))
     })
     .ok_or("the ninth work-lane member signed nothing in 900 s")?;
