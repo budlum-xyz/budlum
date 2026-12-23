@@ -312,6 +312,7 @@ it.
      --team <address> --burn-reserve <address> \
      --work-members ./work-records \
      --echo-domain-record ./echo-poa.json --echo-domain-record ./echo-bft.json \
+     --heir-ledger <anchor log address on Sepolia> \
      --out config/testnet-genesis.json
    ```
 
