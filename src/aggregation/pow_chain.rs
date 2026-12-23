@@ -110,6 +110,8 @@ fn swap_bytes(asm: &mut Asm, out: Reg, x: Reg, [t0, t1, t2]: [Reg; 3]) {
 ///
 /// `bits` is not a target, the number of headers is zero or too large, or the
 /// program does not assemble.
+///
+/// exposed for: the relayer of a proof-of-work domain.
 pub fn compile_pow_chain(
     domain_id: DomainId,
     domain_chain_id: u64,
@@ -291,6 +293,8 @@ pub fn compile_pow_chain(
 /// # Errors
 ///
 /// There is no header or the height overflows.
+///
+/// exposed for: the relayer of a proof-of-work domain.
 pub fn describe_tip(
     commitment: &mut DomainCommitment,
     prev_height: u64,
@@ -336,6 +340,8 @@ fn witness(compiled: &PowChainProgram, prev_height: u64, headers: &[[u8; HEADER_
 /// The program is of another domain or length, the commitment is not the one
 /// the headers yield, or a header breaks a rule: the run then stops on an
 /// assertion and nothing is proven.
+///
+/// exposed for: the relayer of a proof-of-work domain.
 pub fn prove_pow_chain(
     compiled: &PowChainProgram,
     domain: &ConsensusDomain,
