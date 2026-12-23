@@ -442,7 +442,7 @@ pub(super) enum StorageAction {
         /// Symbols a picture carries in colour planes: 1 or 3.
         #[arg(long, default_value = "1", value_parser = qr::parse_planes)]
         planes: u8,
-        /// Symbols a picture carries in tiles: AxB, 1 to 4 each.
+        /// Symbols a picture carries in tiles: `AxB`, 1 to 4 each.
         #[arg(long, default_value = "1x1", value_parser = qr::parse_tiles)]
         tiles: (u8, u8),
         /// Render: frame under the record's profile (`p0`) or reframe for a
@@ -3810,7 +3810,7 @@ fn s3_call(
                 Ok(_) => return fail(400, "IncompleteBody", "the body ended early".into()),
                 Err(e) => return fail(500, "InternalError", e),
             }
-            let kind = request.content_type.clone();
+            let kind = request.content_type;
             // `--until` is read again at each upload: the time left shrinks.
             let lifetime = match lifetime.resolve(unix_now()) {
                 Ok(l) => l,
@@ -3975,7 +3975,7 @@ mod tests {
     fn a_refused_batch_is_offered_again_and_a_lasting_refusal_fails_the_delivery() {
         let refused = json!({ "relay_error": "RateLimited" });
         let taken = json!({ "relay_error": null, "relayed": 64 });
-        let mut answers = vec![taken.clone(), refused.clone(), refused.clone()];
+        let mut answers = vec![taken, refused.clone(), refused.clone()];
         let mut offers = 0;
         let far = Instant::now() + Duration::from_secs(60);
         push_batch(

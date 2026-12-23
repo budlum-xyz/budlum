@@ -486,7 +486,7 @@ mod tests {
             CosmWasmFamily.translate_event(&other, &raw),
             Err(FamilyError::WrongPrefix)
         );
-        let mut lying = raw.clone();
+        let mut lying = raw;
         lying.emitter = vec![3u8; 32];
         assert!(CosmWasmFamily.translate_event(&ctx(), &lying).is_err());
     }

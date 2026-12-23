@@ -99,7 +99,7 @@ impl Pkcs11Signer {
     }
 
     /// The slot holding the one token labelled `label` in the module at
-    /// `module_path`. A token's slot id is not stable (SoftHSM2 moves an
+    /// `module_path`. A token's slot id is not stable (`SoftHSM2` moves an
     /// initialised token to a new slot id), its label is. No token, or more
     /// than one, with that label is refused rather than guessed.
     ///
@@ -1397,7 +1397,7 @@ use std::sync::Arc;
 use crate::crypto::scheme::SchemeId;
 
 /// The post-quantum profile approved for a token key: SLH-DSA-SHAKE-256s
-/// for the AuthPolicy root key. ML-DSA-87 token keys are not a general signing
+/// for the `AuthPolicy` root key. ML-DSA-87 token keys are not a general signing
 /// capability and are deliberately absent from this surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HsmPqAlgorithm {
@@ -1686,7 +1686,7 @@ impl HsmPqKey for Pkcs11PqKey {
 mod softhsm_signer_tests {
     use super::*;
 
-    /// The environment of the SoftHSM2 CI job: the module the testnet
+    /// The environment of the `SoftHSM2` CI job: the module the testnet
     /// profile names (`config/testnet.toml`), with `SOFTHSM2_CONF` pointing
     /// at an empty token directory. Without it the test reports that it did
     /// not run; CI sets it and fails the job when it is missing.
@@ -1749,7 +1749,7 @@ mod softhsm_signer_tests {
         session.logout().expect("user logout");
     }
 
-    /// The validator signer the testnet profile selects opens a SoftHSM2
+    /// The validator signer the testnet profile selects opens a `SoftHSM2`
     /// token, announces the token's Ed25519 key and signs blocks with it.
     #[test]
     fn the_testnet_softhsm_signer_signs_blocks_with_the_tokens_key() {

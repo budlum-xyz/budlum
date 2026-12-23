@@ -9,7 +9,7 @@
 //!    `bud_getTransactionReceipt` receipt door.
 //! 3. Solana `sendTransaction`: with no production path, -32004 naming
 //!    `bud_sendRawTransaction`; a malformed wire gets -32602.
-//! 4. CosmWasm: `SmartContractState` queries read state; an unknown
+//! 4. `CosmWasm`: `SmartContractState` queries read state; an unknown
 //!    `abci_query` path is refused.
 //!
 //! The tests drive only the public gateway surface.
@@ -189,7 +189,7 @@ fn solana_send_transaction_names_the_bud_door() {
     }
 }
 
-/// CosmWasm: a smart query reads state; an unknown path is refused.
+/// `CosmWasm`: a smart query reads state; an unknown path is refused.
 #[test]
 fn cosmwasm_smart_query_and_fail_closed_path() {
     let mut state = AccountState::new();

@@ -120,7 +120,7 @@ struct Cli {
         conflicts_with_all = ["poh_spec", "pospace_spec"]
     )]
     dag_spec: Option<PathBuf>,
-    /// JSON `PohJob`: compute the sequential PoH hash ladder and sign with authorities' keys.
+    /// JSON `PohJob`: compute the sequential `PoH` hash ladder and sign with authorities' keys.
     #[arg(long, requires = "quorum_keys", conflicts_with = "pospace_spec")]
     poh_spec: Option<PathBuf>,
     /// JSON `PospaceJob`: prove plot quality and sign with prover and authorities' keys.

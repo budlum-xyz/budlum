@@ -2,7 +2,7 @@
 //!
 //! Budlum never presents a state finalized by one consensus as final. A
 //! checkpoint is final when both local lanes have certified it: lane A, the
-//! stake lane (PoS validators), and lane B, the work lane
+//! stake lane (`PoS` validators), and lane B, the work lane
 //! (`WORK_VALIDATOR`, [`crate::registry::RoleId`] 10). The certificate that
 //! carries both lanes' signatures is the LDF certificate; the highest
 //! checkpoint it covers is `final_height`.
@@ -1062,7 +1062,7 @@ impl LdfState {
                     hash_fields_bytes(&[&past.key.digest(), &past.until_epoch.to_le_bytes()])
                 })
                 .collect();
-            let fields: Vec<&[u8]> = rows.iter().map(|row| row.as_slice()).collect();
+            let fields: Vec<&[u8]> = rows.iter().map(<[u8; 32]>::as_slice).collect();
             tree.insert(member.to_vec(), hash_fields_bytes(&fields));
         }
         tree.root()
@@ -1911,7 +1911,7 @@ mod tests {
                 l.ldf.check_lock(&l.work, &pruned),
                 Err(E::Lock(LockError::BadSignature))
             );
-            let mut both = lock.clone();
+            let mut both = lock;
             both.pruned = pruned.pruned;
             assert_eq!(
                 l.ldf.check_lock(&l.work, &both),
@@ -2053,7 +2053,7 @@ mod tests {
             ldf.rotate_lanes(f.a.clone(), f.b.clone(), Vec::new());
             ldf.pending_sets = Some(PendingSets {
                 checkpoint: 8,
-                lane_a: f.a.clone(),
+                lane_a: f.a,
                 committee: l.ldf.committee.clone(),
                 seats: l.ldf.committee_seats.clone(),
             });

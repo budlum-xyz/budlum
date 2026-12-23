@@ -717,7 +717,7 @@ mod integration_tests {
 
         let mut validator = crate::core::account::Validator::new(pubkey, 1000);
         validator.active = true;
-        validator.hcle = Some(hcle.clone());
+        validator.hcle = Some(hcle);
 
         let mut sk_bytes = [0u8; 64];
         sk_bytes[0] = 42;
@@ -828,7 +828,7 @@ mod integration_tests {
 
         let mut validator = crate::core::account::Validator::new(pubkey, 2_000);
         validator.active = true;
-        validator.hcle = Some(hcle.clone());
+        validator.hcle = Some(hcle);
         validator.lane_key = lane_signer.key().to_bytes();
         // Block production needs a fully consensus-ready validator. Without the
         // VRF key PoS rejects the producer outright, and without a real BLS key
@@ -890,7 +890,7 @@ mod integration_tests {
 
         let mut validator = crate::core::account::Validator::new(pubkey, 2_000);
         validator.active = true;
-        validator.hcle = Some(hcle.clone());
+        validator.hcle = Some(hcle);
         validator.lane_key = lane_key;
         // Block production needs a fully consensus-ready validator. Without the
         // VRF key PoS rejects the producer outright, and without a real BLS key
@@ -1009,7 +1009,7 @@ mod integration_tests {
         assert!(bc.finality_aggregator.is_some());
 
         let epoch = bc.finality_aggregator.as_ref().unwrap().epoch;
-        let hash = block.hash.clone();
+        let hash = block.hash;
 
         let mut vote1 = Prevote {
             chain_id: crate::core::transaction::DEFAULT_CHAIN_ID,
@@ -1037,7 +1037,7 @@ mod integration_tests {
             chain_id: crate::core::transaction::DEFAULT_CHAIN_ID,
             epoch,
             checkpoint_height: cp_height,
-            checkpoint_hash: hash.clone(),
+            checkpoint_hash: hash,
             voter_id: validator_addr,
             sig_bls: vec![],
             auth_sig: Vec::new(),
@@ -1920,8 +1920,7 @@ mod integration_tests {
 
         let consensus = Arc::new(PoWEngine::new(0));
         let metrics = Arc::new(Metrics::new().expect("metric names are literals"));
-        let bc =
-            Blockchain::new(consensus.clone(), None, 45262, None).with_metrics(metrics.clone());
+        let bc = Blockchain::new(consensus, None, 45262, None).with_metrics(metrics.clone());
 
         bc.emit_chain_metrics();
         assert_eq!(metrics.chain_height.get(), 1); // genesis block
@@ -2069,8 +2068,7 @@ mod integration_tests {
 
         let consensus = Arc::new(PoWEngine::new(0));
         let metrics = Arc::new(Metrics::new().expect("metric names are literals"));
-        let bc =
-            Blockchain::new(consensus.clone(), None, 45262, None).with_metrics(metrics.clone());
+        let bc = Blockchain::new(consensus, None, 45262, None).with_metrics(metrics.clone());
 
         bc.emit_tx_processed(5);
         assert_eq!(metrics.transactions_processed.get(), 5);
@@ -2088,8 +2086,7 @@ mod integration_tests {
 
         let consensus = Arc::new(PoWEngine::new(0));
         let metrics = Arc::new(Metrics::new().expect("metric names are literals"));
-        let bc =
-            Blockchain::new(consensus.clone(), None, 45262, None).with_metrics(metrics.clone());
+        let bc = Blockchain::new(consensus, None, 45262, None).with_metrics(metrics.clone());
 
         assert_eq!(metrics.reorgs_total.get(), 0);
         bc.emit_reorg();
@@ -2105,8 +2102,7 @@ mod integration_tests {
 
         let consensus = Arc::new(PoWEngine::new(0));
         let metrics = Arc::new(Metrics::new().expect("metric names are literals"));
-        let bc =
-            Blockchain::new(consensus.clone(), None, 45262, None).with_metrics(metrics.clone());
+        let bc = Blockchain::new(consensus, None, 45262, None).with_metrics(metrics.clone());
 
         bc.emit_mempool_eviction();
         bc.emit_mempool_eviction();

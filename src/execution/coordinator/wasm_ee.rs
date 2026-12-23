@@ -1127,7 +1127,7 @@ fn execute_cosmwasm_json(
             .unwrap_or("CW");
         let decimals = init_cw20
             .get("decimals")
-            .and_then(|v| v.as_u64())
+            .and_then(serde_json::Value::as_u64)
             .unwrap_or(6);
         let mut total = 0u128;
         if let Some(arr) = init_cw20.get("initial_balances").and_then(|v| v.as_array()) {

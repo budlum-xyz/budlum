@@ -1680,7 +1680,7 @@ pub(crate) mod tests {
     #[test]
     fn a_payload_with_trailing_bytes_is_malformed() {
         let evidence = golden_evidence();
-        let mut extended = evidence.payload.clone();
+        let mut extended = evidence.payload;
         extended.push(0x00);
         assert!(matches!(
             MithrilEvidence::decode(&extended),

@@ -147,7 +147,7 @@ pub struct BlockLockView<'a> {
     /// The block height.
     pub height: u64,
     /// The leader round the block claims: how many round timeouts after its
-    /// parent it was produced. On the PoS chain this is the round the block
+    /// parent it was produced. On the `PoS` chain this is the round the block
     /// nonce carries, which validation already prices against the parent's
     /// timestamp; the block slot is the height there, so it cannot say how
     /// long a block waited.

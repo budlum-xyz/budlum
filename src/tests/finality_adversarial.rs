@@ -603,7 +603,7 @@ fn equivocation_generates_slashing_evidence() {
         chain_id: crate::core::transaction::DEFAULT_CHAIN_ID,
         epoch,
         checkpoint_height: cp,
-        checkpoint_hash: block.hash.clone(),
+        checkpoint_hash: block.hash,
         voter_id: equivocator,
         sig_bls: vec![],
         auth_sig: Vec::new(),
@@ -741,7 +741,7 @@ fn equivocation_slashing_record_survives_snapshot_roundtrip() {
     // Take a snapshot -> restore it.
     let params = StateSnapshotV2Params {
         height: cp,
-        block_hash: block.hash.clone(),
+        block_hash: block.hash,
         genesis_hash: "aa".repeat(32),
         chain_id: 45262,
         finalized_height: 0,
@@ -847,7 +847,7 @@ fn repeated_invalid_signatures_trigger_slash() {
         chain_id: crate::core::transaction::DEFAULT_CHAIN_ID,
         epoch,
         checkpoint_height: cp,
-        checkpoint_hash: block.hash.clone(),
+        checkpoint_hash: block.hash,
         voter_id: spammer,
         sig_bls: final_bad_sig,
         auth_sig: Vec::new(),
@@ -1017,7 +1017,7 @@ fn blockchain_rejects_invalid_vote_signature_at_ingest() {
         chain_id: crate::core::transaction::DEFAULT_CHAIN_ID,
         epoch,
         checkpoint_height: cp,
-        checkpoint_hash: block.hash.clone(),
+        checkpoint_hash: block.hash,
         voter_id: honest,
         sig_bls: vec![0u8; 48],
         auth_sig: Vec::new(),
@@ -1215,7 +1215,7 @@ fn forged_or_duplicated_invalid_signature_spam_reports_fail_block_validation() {
         one_bad.auth_signing_message(),
         one_bad.auth_sig.clone(),
         one_bad.signing_message(),
-        one_bad.sig_bls.clone(),
+        one_bad.sig_bls,
     );
     let mut dup_block = template.clone();
     dup_block.slashing_reports = Some(vec![
@@ -1520,7 +1520,7 @@ fn a_finality_cert_from_another_chain_is_refused() {
     let cert = crate::chain::finality::FinalityCert {
         epoch: 1,
         checkpoint_height: block.index,
-        checkpoint_hash: block.hash.clone(),
+        checkpoint_hash: block.hash,
         chain_id: OTHER_CHAIN_ID,
         agg_sig_bls: vec![0u8; 48],
         bitmap: vec![1],
@@ -1564,7 +1564,7 @@ fn stale_epoch_cert_is_refused_for_later_checkpoint() {
     let stale_cert = crate::chain::finality::FinalityCert {
         epoch: stale_epoch,
         checkpoint_height: block.index,
-        checkpoint_hash: block.hash.clone(),
+        checkpoint_hash: block.hash,
         chain_id: 45262,
         agg_sig_bls: vec![0u8; 48],
         bitmap: vec![1],

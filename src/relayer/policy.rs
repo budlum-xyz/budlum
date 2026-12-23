@@ -1710,7 +1710,7 @@ mod tests {
         let policy = make_policy(owner);
         let intent = intent(owner, &policy);
         let mut registry = RelayerPolicyRegistry::new();
-        let intent_id = registry.submit_intent(intent.clone(), &policy, 10).unwrap();
+        let intent_id = registry.submit_intent(intent, &policy, 10).unwrap();
         let first = SolverBid {
             intent_id,
             relayer: addr(9),

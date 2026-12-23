@@ -164,7 +164,7 @@ mod tests {
             modalities: crate::ai_inference::perception::ModalitySet::text_only(),
         };
 
-        assert!(registry.register_model(spec.clone()).is_ok());
+        assert!(registry.register_model(spec).is_ok());
         assert!(!registry.is_empty());
         assert_ne!(registry.state_root(), [0u8; 32]);
     }
@@ -4347,7 +4347,7 @@ mod tests {
         };
 
         // Attach proof successfully
-        let result = registry.attach_execution_proof(&req_id, &v1, proof.clone(), false);
+        let result = registry.attach_execution_proof(&req_id, &v1, proof, false);
         assert!(result.is_ok());
         assert!(registry.has_execution_proof(&req_id, &v1));
 

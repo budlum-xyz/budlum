@@ -1695,7 +1695,7 @@ pub(crate) mod tests {
             .into_iter()
             .find(|h| !merge.claimed_mergeset_blues.contains(h))
             .unwrap();
-        let mut forged = merge.clone();
+        let mut forged = merge;
         forged.claimed_mergeset_blues.push(red_hash);
         forged.claimed_blue_score += 1;
         let target = U256::from_compact_bits(TEST_BITS).unwrap();

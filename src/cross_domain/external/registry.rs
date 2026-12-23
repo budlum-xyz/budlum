@@ -325,7 +325,7 @@ impl ExternalDomainRegistry {
             bond_atoms,
             bond_posters: 1,
             evidence_forks: 0,
-            accepted_evidence_versions: descriptor.accepted_evidence_versions.clone(),
+            accepted_evidence_versions: descriptor.accepted_evidence_versions,
             attestations_accepted: 0,
             attestations_refused: 0,
             last_accepted_height: None,
@@ -2024,7 +2024,7 @@ mod tests {
                 .get_mut(&slot)
                 .expect("slot")
                 .attested_block_hash = Some([0xA1; 32]);
-            let mut next = att.clone();
+            let mut next = att;
             next.height += 1;
             next.attested_block_hash = Some([0xB2; 32]);
             reg.attestations.insert(next_slot, next);
@@ -2134,7 +2134,7 @@ mod tests {
             Some(50)
         );
 
-        let mut h10 = att.clone();
+        let mut h10 = att;
         h10.height = 10;
         h10.evidence_digest = [0x10; 32];
         registry

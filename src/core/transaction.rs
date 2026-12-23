@@ -21,7 +21,7 @@ pub const DEFAULT_CHAIN_ID: u64 = 45262;
 /// Version tags carried by transaction wire data. V4 (Ed25519) remains a
 /// dev/test compatibility format and V10 is the account-policy form. Legacy V5
 /// raw ML-DSA-87 and V6 standalone multisig tags remain identifiable but are
-/// rejected by admission: ML-DSA-87 is permitted only inside AuthPolicy.
+/// rejected by admission: ML-DSA-87 is permitted only inside `AuthPolicy`.
 ///
 /// There is no downgrade between active forms: a V4 signature verifies only
 /// against `from` read as an Ed25519 public key, while V10 is checked against
@@ -7013,7 +7013,7 @@ mod v29_signing_tests {
         let base = signed_variant(withdraw(10));
         let base_hash = base.signing_hash();
 
-        let mut changed = base.clone();
+        let mut changed = base;
         changed.tx_type = withdraw(11);
         assert_ne!(
             changed.signing_hash(),
@@ -7061,7 +7061,7 @@ mod v29_signing_tests {
             versions: VersionPolicy::single(AdapterId::from_name("eth"), 2, 0),
             bond_atoms: 5_000,
             poster: test_addr_from_byte(1u8),
-            golden: evidence.clone(),
+            golden: evidence,
         };
         let register = |r: RegistrationRequest| {
             TransactionType::ExternalDomain(ExternalDomainTx::Register(Box::new(r)))
@@ -7128,8 +7128,8 @@ mod v29_signing_tests {
         assert_honeybadger_preimages();
     }
 
-    /// The HoneyBadgerBFT registration carries its whole epoch committee under
-    /// family tag 18 (17 GHOSTDAG, 16 NIPoPoW, 15 Babylon, 10..14 spoken for),
+    /// The `HoneyBadgerBFT` registration carries its whole epoch committee under
+    /// family tag 18 (17 GHOSTDAG, 16 `NIPoPoW`, 15 Babylon, 10..14 spoken for),
     /// and each committee field reaches the signing preimage.
     fn assert_honeybadger_preimages() {
         use crate::cross_domain::external::honeybadger_bft::{
@@ -7190,7 +7190,7 @@ mod v29_signing_tests {
         let mut v = base.clone();
         v.validators[3].validator_id = [0x99; 32];
         variants.push(("validator id", v));
-        let mut v = base.clone();
+        let mut v = base;
         v.validators.truncate(3);
         variants.push(("validator count", v));
         for (field, changed) in variants {
@@ -7203,7 +7203,7 @@ mod v29_signing_tests {
     }
 
     /// The GHOSTDAG registration carries its checkpoint and `k`-cluster
-    /// parameters under family tag 17 (16 is NIPoPoW's, 15 Babylon's, 10..14
+    /// parameters under family tag 17 (16 is `NIPoPoW`'s, 15 Babylon's, 10..14
     /// are spoken for), and every pinned field reaches the signing preimage.
     fn assert_ghostdag_preimages() {
         use crate::cross_domain::external::ghostdag::PinnedGhostdagAnchor;
@@ -7288,7 +7288,7 @@ mod v29_signing_tests {
         }
     }
 
-    /// The NIPoPoW registration carries its pinned genesis and KMZ `(m, k)`
+    /// The `NIPoPoW` registration carries its pinned genesis and KMZ `(m, k)`
     /// parameters under family tag 16 (15 is Babylon's, 10..14 are spoken
     /// for), and every pinned field reaches the signing preimage: a relay that
     /// could move one of them would be choosing how much work its own evidence
@@ -7430,7 +7430,7 @@ mod v29_signing_tests {
                 }),
             },
             AdapterSpec::BabylonEots {
-                network: network.clone(),
+                network,
                 pinned: Some(PinnedBabylonEots {
                     epoch_pq_keys: vec![(test_support::EPOCH, vec![9, 9])],
                     ..pin.clone()
@@ -7751,7 +7751,7 @@ mod v29_signing_tests {
         let mut d = domain.clone();
         d.plugin_code_hash = Some([6u8; 32]);
         variants.push(d);
-        let mut d = domain.clone();
+        let mut d = domain;
         d.genesis_state_root = [7u8; 32];
         variants.push(d);
         for (i, changed) in variants.into_iter().enumerate() {
@@ -7797,7 +7797,7 @@ mod v29_signing_tests {
         let base = base_tx.signing_hash();
         let mut c = commitment.clone();
         c.state_updates.insert(test_addr_from_byte(3u8), 4);
-        assert_ne!(hash_with(&base_tx, submit(c, proof.clone())), base);
+        assert_ne!(hash_with(&base_tx, submit(c, proof)), base);
         let swapped = FinalityProof::PoA {
             authorities: vec![test_addr_from_byte(4u8)],
             signatures: vec![],
@@ -8016,7 +8016,7 @@ mod v29_signing_tests {
             height: 10,
             sequence: 0,
             expected_block_hash: [4u8; 32],
-            event: event.clone(),
+            event,
             proof: proof.clone(),
         };
         let mut provens = vec![proven.clone()];
@@ -8255,7 +8255,7 @@ mod v29_signing_tests {
             hash_of(register(r)),
             "issued_credentials must be in the signed preimage"
         );
-        let mut r = base_record.clone();
+        let mut r = base_record;
         r.recovery_nonce = 3;
         assert_ne!(
             base_register,
@@ -8292,7 +8292,7 @@ mod v29_signing_tests {
         assert_ne!(
             base_issue,
             hash_of(TransactionType::Identity(IdentityTx::Revoke {
-                credential: base_credential.clone()
+                credential: base_credential
             })),
             "issue vs revoke is only the operation tag"
         );
@@ -8410,7 +8410,7 @@ mod v29_signing_tests {
             hash_of(recover(
                 test_addr_from_byte(1u8),
                 [9u8; 32],
-                vec![base_approval.clone(), base_approval.clone()]
+                vec![base_approval.clone(), base_approval]
             )),
             "approval count two"
         );
@@ -9098,7 +9098,7 @@ mod v29_signing_tests {
         stake.validators[0].stake_lamports += 1;
         let mut ed25519 = pin.clone();
         ed25519.validators[0].ed25519_pubkey = [0x15; 32];
-        let mut dropped = pin.clone();
+        let mut dropped = pin;
         dropped.validators.clear();
 
         for (field, variant) in [

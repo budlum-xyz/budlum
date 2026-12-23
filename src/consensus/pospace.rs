@@ -19,7 +19,7 @@ use std::sync::RwLock;
 use subtle::ConstantTimeEq;
 
 /// Maximum registered storage plots retained by one `PoSpaceEngine`.
-/// Domain tag for the commitment-mode PoSpace challenge.
+/// Domain tag for the commitment-mode `PoSpace` challenge.
 const COMMITMENT_CHALLENGE_TAG: &[u8] = b"BDLM_POSPACE_COMMITMENT_CHALLENGE_V1";
 const MAX_POSPACE_PLOTS: usize = 4_096;
 /// Maximum Merkle tree depth accepted for a plot proof (`2^24` leaves).

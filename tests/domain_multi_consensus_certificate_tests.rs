@@ -639,7 +639,7 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
     )
     .is_err());
 
-    let mut tampered_bundle = bundle.clone();
+    let mut tampered_bundle = bundle;
     tampered_bundle.domains_merkle_root[0] ^= 0x01;
     assert!(open_universal_light_proof(
         &tampered_bundle,

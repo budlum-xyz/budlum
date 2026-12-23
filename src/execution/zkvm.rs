@@ -341,7 +341,7 @@ impl ZkVmExecutor {
         Ok(ZkVmReceipt {
             gas_used: receipt.gas_used,
             steps: receipt.trace_len as usize,
-            events: receipt.events.clone(),
+            events: receipt.events,
             proof_bytes,
         })
     }

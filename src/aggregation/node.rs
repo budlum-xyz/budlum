@@ -649,10 +649,7 @@ mod tests {
 
             node.max_pending_bytes = bytes_a + 10;
             assert_eq!(node.aggregator_address(), key().address());
-            assert_eq!(
-                node.admit_inline(env_a.clone(), tx_a.clone(), &registry),
-                Ok(true)
-            );
+            assert_eq!(node.admit_inline(env_a, tx_a.clone(), &registry), Ok(true));
             assert_eq!(node.pending_bytes, bytes_a);
             assert_eq!(
                 node.admit_inline(env_b.clone(), tx_b.clone(), &registry),

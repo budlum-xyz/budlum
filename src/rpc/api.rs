@@ -2478,7 +2478,7 @@ pub trait BudlumApi {
         config: Option<serde_json::Value>,
     ) -> jsonrpsee::core::SubscriptionResult;
 
-    /// The OpenRPC document of this node's JSON-RPC surface (OpenRPC service
+    /// The `OpenRPC` document of this node's JSON-RPC surface (`OpenRPC` service
     /// discovery): every method with its parameters, result, listener and
     /// effect class, read from this trait (`src/rpc/openrpc.rs`).
     #[method(name = "rpc.discover")]

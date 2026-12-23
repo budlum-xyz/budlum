@@ -530,7 +530,7 @@ mod tests {
             select_members(&keys, &[1; 32], &[9; 32]),
             "the rule is deterministic"
         );
-        let mut thin = keys.clone();
+        let mut thin = keys;
         thin.retain(|m, _| m[0] != 5 && m[0] != 6);
         assert!(matches!(
             select_members(&thin, &[1; 32], &[9; 32]),
@@ -585,7 +585,7 @@ mod tests {
             .collect();
         assert_eq!(
             open_released(&capsule, &ephemeral, &grant_tag, &released[..5]).unwrap(),
-            (object, key.clone())
+            (object, key)
         );
         // Every member of one lane together: below the threshold.
         for lane in [Lane::A, Lane::B] {

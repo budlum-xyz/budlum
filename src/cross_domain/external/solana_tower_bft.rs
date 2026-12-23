@@ -974,7 +974,7 @@ mod tests {
         // must fail, mark_faulted freezes, slash pays challenger.
         let prover = ev_a.submitter;
         let challenger = Address::from([0x94; 32]);
-        let mut bundle_b = bundle_a.clone();
+        let mut bundle_b = bundle_a;
         bundle_b.bank.bank_hash = [0x99; 32];
         bundle_b.bank.header_hash = bundle_b.bank.compute_hash(&net_hash);
         bundle_b.votes = nodes[0..3]
@@ -1056,7 +1056,7 @@ mod tests {
     fn tower_lockout_ordering_and_epoch_schedule_fail_closed() {
         let (pinned, nodes, mut bundle, mut ev) = build_tower_fixture(false);
         let net_hash = compute_solana_network_id_hash(NETWORK, GENESIS_HASH);
-        let adapter = SolanaTowerBftAdapter::new(NETWORK, Some(pinned.clone()));
+        let adapter = SolanaTowerBftAdapter::new(NETWORK, Some(pinned));
         let policy = VerificationPolicy {
             min_depth: 1,
             require_declared_match: true,
@@ -1286,7 +1286,7 @@ mod tests {
 
         let (pinned, nodes, ev_s_bundle, ev_s) = build_tower_fixture(false);
         let net_hash = compute_solana_network_id_hash(NETWORK, GENESIS_HASH);
-        let adapter = SolanaTowerBftAdapter::new(NETWORK, Some(pinned.clone()));
+        let adapter = SolanaTowerBftAdapter::new(NETWORK, Some(pinned));
         let policy = VerificationPolicy {
             min_depth: 1,
             require_declared_match: true,

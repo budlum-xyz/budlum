@@ -1090,7 +1090,7 @@ mod tests {
                 .map(|key| key.authority)
                 .collect::<Vec<_>>()
         );
-        let mut twice = record.poa_authority_keys.clone();
+        let mut twice = record.poa_authority_keys;
         twice.push(twice[0].clone());
         assert!(poa_authority_keys(&twice).is_err());
         #[cfg(unix)]

@@ -333,7 +333,7 @@ fn full_internal_relay_cycle_lock_mint() {
 
     // 5. Generate proof (as a relayer would)
     let mut tree = DomainEventTree::new();
-    tree.push(lock_event.clone());
+    tree.push(lock_event);
     let proof = tree.proof(0).unwrap();
 
     // 5b. The source domain anchors its event root on-chain via an applied
@@ -440,7 +440,7 @@ fn relayer_invalid_proof_is_rejected() {
     assert_eq!(bc.pending_relay_count(), 1);
 
     let mut tree = DomainEventTree::new();
-    tree.push(lock_event.clone());
+    tree.push(lock_event);
     let proof = tree.proof(0).unwrap();
 
     // Anchor the source domain event root on-chain via an applied 1..=10 chain.
@@ -467,7 +467,7 @@ fn relayer_invalid_proof_is_rejected() {
 
     // Tamper the proof leaf so it no longer verifies against the committed
     // Source-domain event root.
-    let mut bad_proof = proof.clone();
+    let mut bad_proof = proof;
     bad_proof.leaf = [0xAB; 32];
 
     let err = bc
@@ -537,7 +537,7 @@ fn full_internal_relay_cycle_burn_unlock() {
 
     // 4. Generate proof
     let mut tree = DomainEventTree::new();
-    tree.push(burn_event.clone());
+    tree.push(burn_event);
     let proof = tree.proof(0).unwrap();
 
     // 4b. The source domain anchors its event root on-chain (burn emitted at

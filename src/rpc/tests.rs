@@ -777,7 +777,7 @@ mod rpc_tests {
         assert_eq!(precheck3["accepted"], true);
     }
 
-    /// Any account registers a PoW domain with a work floor of its choice, up
+    /// Any account registers a `PoW` domain with a work floor of its choice, up
     /// to 128 bits. A floor above 64 bits made `json!` panic, and with it
     /// every read of the domain list.
     #[tokio::test]

@@ -1179,11 +1179,11 @@ mod tests {
         ));
 
         // 3. Omitting a consumed forced-inclusion tx breaks next_forced_queue_head.
-        let mut skipped = ev.clone();
+        let mut skipped = ev;
         skipped.forced_inclusions.clear();
         let raw_skipped = RawConsensusEvidence {
             payload: encode_stark_rollup_evidence(&skipped).expect("encodes"),
-            ..raw_censored.clone()
+            ..raw_censored
         };
         assert!(matches!(
             adapter.verify(&raw_skipped, &policy),

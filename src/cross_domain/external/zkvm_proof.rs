@@ -1031,7 +1031,7 @@ mod tests {
         let adapter = ZkVmFinalityAdapter::new("testnet", Some(pinned_hash), Some(1));
         // Wrong chain id.
         let wrong_chain = ZkVmFinalityAdapter::new("testnet", Some(pinned_hash), Some(2));
-        let evidence = honest_evidence(&adapter, canonical.clone());
+        let evidence = honest_evidence(&adapter, canonical);
         let err = wrong_chain
             .verify(&evidence, &VerificationPolicy::proven(0))
             .unwrap_err();
@@ -1216,7 +1216,7 @@ mod tests {
         // gas_used > gas_limit and trace_len == 0 are refused as ConsensusRule.
         let mut bad_gas = ev.clone();
         bad_gas.inputs.gas_used = bad_gas.inputs.gas_limit.saturating_add(1);
-        let mut raw_bad = raw.clone();
+        let mut raw_bad = raw;
         raw_bad.payload = bad_gas.encode().expect("encodes");
         assert!(matches!(
             base.verify(&raw_bad, &policy),
@@ -1284,7 +1284,7 @@ mod tests {
         ));
     }
 
-    /// Every production constructor leaves ZkVm admission closed: a valid
+    /// Every production constructor leaves `ZkVm` admission closed: a valid
     /// proof of the pinned canonical program, under the pinned chain id, with
     /// or without the continuity and data-availability pins, is refused. The
     /// canonical programs do not encode a domain state transition, so there

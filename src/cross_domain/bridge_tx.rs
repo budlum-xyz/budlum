@@ -2396,19 +2396,19 @@ mod tests {
         let base = lock_request(100);
         let over_window = LockRequest {
             expiry_height: base.source_height + MAX_BRIDGE_LOCK_EXPIRY_BLOCKS + 1,
-            ..base.clone()
+            ..base
         };
         assert!(lock(&mut state, owner, &over_window, FEE, 5).is_err());
 
         let max_uint = LockRequest {
             expiry_height: u64::MAX,
-            ..base.clone()
+            ..base
         };
         assert!(lock(&mut state, owner, &max_uint, FEE, 5).is_err());
 
         let at_limit = LockRequest {
             expiry_height: 5 + MAX_BRIDGE_LOCK_EXPIRY_BLOCKS,
-            ..base.clone()
+            ..base
         };
         assert!(lock(&mut state, owner, &at_limit, FEE, 5).is_ok());
 

@@ -529,7 +529,7 @@ fn avalanche_warp_intake_lifecycle_pins_rotates_and_faults_on_contradiction() {
         .is_err());
     assert_eq!(
         intake.pinned_anchor(AnchorFamily::AvalancheSubnet, NET),
-        Some(PinnedExternalAnchor::AvalancheSubnet(pinned.clone()))
+        Some(PinnedExternalAnchor::AvalancheSubnet(pinned))
     );
     // A table that is not the committed one is refused.
     let mut wrong = next_validators.clone();
@@ -546,7 +546,7 @@ fn avalanche_warp_intake_lifecycle_pins_rotates_and_faults_on_contradiction() {
         intake.entries.get(&key).expect("entry").spec,
         AdapterSpec::AvalancheWarp {
             network: NET.to_string(),
-            pinned: Some(rotated.clone()),
+            pinned: Some(rotated),
         }
     );
     // The same handoff cannot rotate twice: the P-Chain height has moved on.

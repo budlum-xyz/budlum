@@ -1319,7 +1319,7 @@ mod tests {
 
         // 2. A committee that pins a post-quantum key names the retired
         //    co-signature profile, so it attests nothing.
-        let mut retired = pinned.clone();
+        let mut retired = pinned;
         retired.members[0].pq_pubkey = vec![0x42; 2_592];
         ev.payload = encode_based_evidence(&bundle).unwrap();
         assert!(matches!(

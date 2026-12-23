@@ -1663,7 +1663,7 @@ mod tests {
         ));
 
         // 2. Forgery: sub-quorum voter vertices (2 of 4 = 50% <= 2/3 stake).
-        let mut sub_votes = bundle.clone();
+        let mut sub_votes = bundle;
         sub_votes.voter_vertices.truncate(2);
         let mut sub_ev = golden.clone();
         sub_ev.payload = encode_dag_evidence(&sub_votes).expect("encode");
@@ -1674,7 +1674,7 @@ mod tests {
 
         // 3. A committee that pins a member key in the retired post-quantum
         //    profile is refused before any vote is read.
-        let mut retired = pinned.clone();
+        let mut retired = pinned;
         retired.members[0].pq_pubkey = vec![0x42; 2_592];
         let refused =
             BullsharkDagAdapter::new("sui-bullshark-1", Some(retired)).verify(&golden, &policy);

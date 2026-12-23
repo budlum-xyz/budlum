@@ -207,8 +207,8 @@ fn a_poa_domain_follows_the_set_its_quorum_named() {
         .complete(shares[..1].to_vec())
         .expect_err("half of the set");
     assert!(half.contains("it takes 3"), "{half}");
-    let signed = plan.clone().complete(shares.clone()).expect("a quorum");
-    change(&mut state, testnet(), signed.clone()).expect("the hub takes it");
+    let signed = plan.complete(shares).expect("a quorum");
+    change(&mut state, testnet(), signed).expect("the hub takes it");
     let after = domain(&state, POA);
     assert_ne!(after.validator_set_hash, before.validator_set_hash);
     assert_eq!(state.settlement.domains.signer_set_changes(POA), 1);

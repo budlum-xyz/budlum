@@ -98,7 +98,7 @@ pub enum CanaryId {
     Budl2,
     /// A valid LMS-SHA256 (W8) signature under a key nobody holds.
     LmsSha256,
-    /// A verifying execution proof of a fixed BudISA program that always
+    /// A verifying execution proof of a fixed `BudISA` program that always
     /// fails: proof soundness is broken.
     Zk,
 }
@@ -963,7 +963,7 @@ impl CanaryBook {
         id: CanaryId,
         proof: &[u8],
     ) -> Result<Option<CanaryClaim>, CanaryError> {
-        self.reveal_with_verifier(height, claimer, id, proof, |id, proof| id.verify(proof))
+        self.reveal_with_verifier(height, claimer, id, proof, CanaryId::verify)
     }
 
     // Kept private: production always passes the actual puzzle verifier above.

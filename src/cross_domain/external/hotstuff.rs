@@ -973,7 +973,7 @@ mod tests {
         ));
 
         // 3. Forgery: sub-supermajority (2 of 4 = 50% <= 2/3) on precommit QC.
-        let mut sub_quorum = bundle.clone();
+        let mut sub_quorum = bundle;
         sub_quorum.precommit_qc.signatures.truncate(2);
         let mut sub_ev = golden.clone();
         sub_ev.payload = encode_hotstuff_evidence(&sub_quorum).expect("encode");

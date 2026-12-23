@@ -391,7 +391,7 @@ mod tests {
             // Mainnet's heir is Ethereum mainnet.
             HeirConfig {
                 heir_chain_id: ETHEREUM_SEPOLIA_CHAIN_ID,
-                ..base.clone()
+                ..base
             },
         ];
         for refused in refusals {

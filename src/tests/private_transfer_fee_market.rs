@@ -59,7 +59,7 @@ fn private_transfer_fee_market_gates_inclusion() {
 
     // A private-transfer fee bid below the base fee is rejected: the fee
     // Market gates private-transfer inclusion exactly as for any tx type.
-    let mut low = tx.clone();
+    let mut low = tx;
     low.fee = 10;
     low.hash = low.calculate_hash();
     assert!(effective_fee(low.fee_bid(), base_fee).is_err());

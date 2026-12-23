@@ -1456,7 +1456,7 @@ mod modern_domain_kind_tests {
         assert!(hub.validate().is_ok());
         let zk = UlpDomainSnapshot {
             verification_mode: UlpVerificationMode::ZkVerified,
-            ..hub.clone()
+            ..hub
         };
         assert!(zk.validate().is_err());
         assert_ne!(hub.leaf_hash(), zk.leaf_hash());
@@ -1540,7 +1540,7 @@ mod modern_domain_kind_tests {
         .expect("canonical epoch verifies");
 
         // A prover that declares a different epoch is refused.
-        let mut lied = bundle.clone();
+        let mut lied = bundle;
         lied.settlement_epoch = expected_epoch + 1;
         let result = open_universal_light_proof(
             &lied,
@@ -1918,7 +1918,7 @@ mod input_hash_binding_tests {
         open_universal_light_proof(&bundle, &program_hash, 45_262, &hub_root, epoch)
             .expect("the honest bundle verifies");
 
-        let mut lied = bundle.clone();
+        let mut lied = bundle;
         lied.input_hash = [0x77; 32];
         let refused = open_universal_light_proof(&lied, &program_hash, 45_262, &hub_root, epoch);
         assert!(
@@ -1933,7 +1933,7 @@ mod input_hash_binding_tests {
         open_universal_light_proof(&bundle, &program_hash, 45_262, &hub_root, epoch)
             .expect("the honest bundle verifies");
 
-        let mut lied = bundle.clone();
+        let mut lied = bundle;
         lied.output_hash = [0x99; 32];
         let refused = open_universal_light_proof(&lied, &program_hash, 45_262, &hub_root, epoch);
         assert!(

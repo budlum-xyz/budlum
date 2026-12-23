@@ -1363,7 +1363,7 @@ mod tests {
             voting_vertices: honest_causal_votes.clone(),
             decision_vertices: honest_decisions.clone(),
         };
-        let mut primary_raw = bad_raw.clone();
+        let mut primary_raw = bad_raw;
         primary_raw.declared_root = [0x21; 32];
         primary_raw.payload = encode_mysticeti_evidence(&primary_wave);
         assert!(

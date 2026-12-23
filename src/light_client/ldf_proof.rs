@@ -333,7 +333,7 @@ mod tests {
 
         // A signature on the leaf of the deep lock's own slot is the member's
         // attestation of something, never its bridge.
-        let mut early = second.clone();
+        let mut early = second;
         let mut again = lanes_with_window(3, 2);
         early.bridge[0].signature = again.sb[1].1.sign(8, &msg).unwrap();
         assert_eq!(

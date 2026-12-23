@@ -74,7 +74,7 @@ impl DoorSigner {
             check_key_file_mode(path)?;
             let keys = ValidatorKeys::load(path)
                 .map_err(|e| format!("cannot load {}: {e}", path.display()))?;
-            DoorKey::Pair(Box::new(keys.sig_key.clone()))
+            DoorKey::Pair(Box::new(keys.sig_key))
         } else if let Some(path) = &self.quorum_keys {
             DoorKey::Pair(Box::new(authority_key(path, self.authority)?))
         } else {

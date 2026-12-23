@@ -1,5 +1,5 @@
 //! Regression tests for AI inference request/result/transaction builders
-//! refusing pre-expired deadlines, zero identifiers, and zero chain_id.
+//! refusing pre-expired deadlines, zero identifiers, and zero `chain_id`.
 
 use budlum_core::ai::types::{AiModelId, AiRequestId};
 use budlum_core::ai_inference::executor::build_ai_transaction;

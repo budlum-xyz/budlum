@@ -815,7 +815,7 @@ mod tests {
         assert_eq!(present.len(), 500);
 
         // Forging an extra bitmap bit for an absent validator MUST fail single-pairing verification.
-        let mut forged = agg.clone();
+        let mut forged = agg;
         forged.bitmap[0] |= 0b0000_0010; // index 1 did not sign
         assert!(forged.verify_single_pairing(&roster, CHAIN_ID).is_err());
     }
@@ -1003,7 +1003,7 @@ mod tests {
             window: 0,
             class: PresenceClass::Full,
             bitmap: vec![0b0000_0001],
-            aggregate_sig: sig1.sig_bls.clone(),
+            aggregate_sig: sig1.sig_bls,
         };
         assert!(
             dup_agg

@@ -1,4 +1,4 @@
-//! Regression tests for SocialFi NFT folder BiDi/control-char/zero-caller
+//! Regression tests for `SocialFi` NFT folder BiDi/control-char/zero-caller
 //! refusals and duplicate folder-id overwrite protection.
 
 use budlum_core::core::address::Address;

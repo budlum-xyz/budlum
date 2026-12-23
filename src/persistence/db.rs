@@ -2906,7 +2906,7 @@ mod tests {
         let cert = certify(&mut l, s, 3, 3);
         assert!(storage.save_ldf_certificate(20, &cert).is_err());
         storage.save_ldf_certificate(10, &cert).unwrap();
-        assert_eq!(storage.get_ldf_certificate(10).unwrap(), Some(cert.clone()));
+        assert_eq!(storage.get_ldf_certificate(10).unwrap(), Some(cert));
         assert_eq!(storage.get_ldf_certificate(20).unwrap(), None);
         // A row moved under another height key is refused on read.
         let row = storage.db().get(b"LDF_CERT:10").unwrap().unwrap();
@@ -3185,11 +3185,11 @@ mod tests {
             })
             .unwrap();
 
-        let mut block2 = Block::new(2, block1.hash.clone(), vec![]);
+        let mut block2 = Block::new(2, block1.hash, vec![]);
         block2.hash = block2.calculate_hash();
         storage
             .commit_durable_batch(&DurableCommitBatch {
-                block: block2.clone(),
+                block: block2,
                 state_root: "s2".into(),
                 finality_cert: None,
                 global_headers: vec![],

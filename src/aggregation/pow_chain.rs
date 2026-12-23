@@ -632,7 +632,7 @@ mod tests {
             FinalityStatus::Rejected(_)
         ));
         // The domain decides which circuit speaks for it.
-        let mut unregistered = domain.clone();
+        let mut unregistered = domain;
         unregistered.zk_program_allowlist = vec![[9; 32]];
         assert!(matches!(
             verdict(&unregistered, &tip),

@@ -592,7 +592,7 @@ pub(crate) mod tests {
     fn one_lane_alone_never_certifies() {
         let mut l = lanes(3);
         let s = subject(&l, 10, 1);
-        let only_a = certify(&mut l, s.clone(), 3, 1);
+        let only_a = certify(&mut l, s, 3, 1);
         assert!(matches!(
             only_a.verify(&l.a, &l.b, P),
             Err(CertificateError::NoQuorum { lane: Lane::B, .. })
@@ -680,7 +680,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(v.digest, c.digest());
         // A forged signature still fails under the leak.
-        let mut forged = c.clone();
+        let mut forged = c;
         forged.lane_b[0].signature[12] ^= 1;
         assert!(forged
             .verify_leaked(
@@ -720,7 +720,7 @@ pub(crate) mod tests {
         ));
 
         let ma = s.message(Lane::A);
-        let mut standby = primary.clone();
+        let mut standby = primary;
         standby.lane_a = standbys
             .iter_mut()
             .map(|(id, signer)| LaneAttestation {

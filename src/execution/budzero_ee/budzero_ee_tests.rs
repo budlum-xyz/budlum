@@ -278,7 +278,7 @@ fn uel_execution_proof_verifies_inclusion_and_absence() {
     assert!(uel_proof_matches_root(&inc, &root));
 
     // Tampering with value must fail verification!
-    let mut forged = inc.clone();
+    let mut forged = inc;
     forged.value = Some(b"forged".to_vec());
     assert!(!uel_proof_matches_root(&forged, &root));
 

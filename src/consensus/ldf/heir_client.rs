@@ -448,12 +448,12 @@ fn committee_from_beacon(bytes: &[u8]) -> Result<Vec<u8>, String> {
     split_light_client_update(unframed(bytes)).map(|(_, committee, _)| committee)
 }
 
-/// The SSZ root of the committee [`committee_from_beacon`] reads: what the
+/// The SSZ root of the committee `committee_from_beacon` reads: what the
 /// ceremony writes into the genesis.
 ///
 /// # Errors
 ///
-/// As [`committee_from_beacon`].
+/// As `committee_from_beacon`.
 pub fn committee_root_from_beacon(bytes: &[u8]) -> Result<[u8; 32], String> {
     ssz::sync_committee_root(&committee_from_beacon(bytes)?).map_err(|e| e.to_string())
 }

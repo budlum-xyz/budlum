@@ -2007,7 +2007,7 @@ mod tests {
             "a consent for one schema must not authorize another"
         );
 
-        let mut renamed = credential.clone();
+        let mut renamed = credential;
         if let Some(field) = renamed.fields.first_mut() {
             field.name = "different-name".into();
         }
@@ -2199,7 +2199,7 @@ mod tests {
         let future = CredentialCommitment {
             issued_at: 5_000,
             expires_at: None,
-            ..credential.clone()
+            ..credential
         };
         let err = registry.apply(
             &ConsensusKind::PoA,

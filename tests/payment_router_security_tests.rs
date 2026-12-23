@@ -1,5 +1,5 @@
-//! End-to-end security tests for UniversalPaymentRouter, offline spend
-//! vouchers, AssetEquivalenceClass, PaymentStatusReport, and canonical
+//! End-to-end security tests for `UniversalPaymentRouter`, offline spend
+//! vouchers, `AssetEquivalenceClass`, `PaymentStatusReport`, and canonical
 //! payment request URIs.
 
 use std::collections::BTreeSet;

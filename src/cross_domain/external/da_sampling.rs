@@ -18,7 +18,7 @@
 //! 4. **Stake-Weighted `> 2/3` Committee Attestation**: verifies Ed25519 (plus
 //!    optional paired disabled signature profile PQ) signatures over the DA header.
 //!
-//! WIRING: library - verify_da_fraud_proof: the dispute entry point for a DA committee that signed a badly encoded square; no settlement door accepts a DA fraud proof yet, and the door that does calls this check.
+//! WIRING: library - `verify_da_fraud_proof`: the dispute entry point for a DA committee that signed a badly encoded square; no settlement door accepts a DA fraud proof yet, and the door that does calls this check.
 
 use crate::cross_domain::external::selftest::{
     BytePatch, ExpectedRefusal, FaultProbe, RefusalKind,
@@ -2131,7 +2131,7 @@ mod tests {
             row_roots_root: bad_rr,
             col_roots_root: bad_cr,
             data_root: compute_da_data_root(4, &nmt_root, &bad_rr, &bad_cr),
-            ..honest_hdr.clone()
+            ..honest_hdr
         };
         let bad_col_proof = DaFraudProof {
             header: bad_hdr.clone(),
@@ -2176,7 +2176,7 @@ mod tests {
             row_roots_root: bad_rr,
             col_roots_root: honest_cr,
             data_root: compute_da_data_root(4, &nmt_root, &bad_rr, &honest_cr),
-            ..honest_hdr.clone()
+            ..honest_hdr
         };
         let honest_col2: Vec<Hash32> = (0..4).map(|r| honest_digests[r][2]).collect();
         let mismatch_proof = DaFraudProof {

@@ -732,7 +732,7 @@ mod byzantine_settlement_tests {
         let commitments = make_non_conflicting_commitments(&nodes[0], &accounts, 30);
         let order_a = commitments.clone();
         let mut order_b = commitments.clone();
-        let mut order_c = commitments.clone();
+        let mut order_c = commitments;
         order_b.reverse();
         order_c.rotate_left(7);
         for com in order_a {

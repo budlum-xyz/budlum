@@ -8464,12 +8464,12 @@ impl Blockchain {
 
     /// The leader round a block claims, as the lock rule reads it.
     ///
-    /// The PoS block slot is its height, so the slot distance to the parent
+    /// The `PoS` block slot is its height, so the slot distance to the parent
     /// is always one and said nothing about how long the block waited: no
     /// unlocked block could ever reach `provisional_min_round`, and a chain
     /// whose lock leader had locked the losing sibling of a fork stopped for
     /// good (the compose rehearsal halted at height 55 that way). The block
-    /// nonce is the leader round, and PoS validation prices it against the
+    /// nonce is the leader round, and `PoS` validation prices it against the
     /// parent's timestamp and this node's clock before the lock rule runs.
     fn lock_round(block: &Block) -> u32 {
         u32::try_from(block.nonce).unwrap_or(u32::MAX)
@@ -10643,10 +10643,7 @@ impl Blockchain {
         let pooled = self.pending_block_locks.get(&rival.index).cloned();
         for first in [committed, carried, pooled].into_iter().flatten() {
             if first.leader == second.leader && first.proposal_commit != second.proposal_commit {
-                self.record_lock_equivocation(LockEquivocation {
-                    first,
-                    second: second.clone(),
-                });
+                self.record_lock_equivocation(LockEquivocation { first, second });
                 return;
             }
         }
@@ -14861,7 +14858,7 @@ mod tests {
         // A malformed hash at a checkpoint height is skipped
         // deterministically: every node holds the same string and derives
         // the same (shorter) window.
-        let mut malformed = entries.clone();
+        let mut malformed = entries;
         malformed[300].1 = String::from("not-hex");
         let window = crate::chain::finality::settlement_finality_window_from(
             malformed.iter().map(|(h, s)| (*h, s.as_str())),
@@ -16734,7 +16731,7 @@ mod tests {
                 chain_id: crate::core::transaction::DEFAULT_CHAIN_ID,
                 epoch,
                 checkpoint_height,
-                checkpoint_hash: checkpoint_hash.clone(),
+                checkpoint_hash,
                 voter_id,
                 sig_bls: vec![],
                 auth_sig: Vec::new(),
@@ -17031,7 +17028,7 @@ fn slashing_ratios_come_from_registry_params_not_hardcoded() {
     // (apply_system_effects -> state.apply_slashing with the
     // Configured DoubleSign ratio).
     let alice_keys = ValidatorKeys::generate().unwrap();
-    let alice_key = alice_keys.sig_key.clone();
+    let alice_key = alice_keys.sig_key;
     let alice_pub = Address::from(alice_key.public_key_bytes());
     blockchain.state.add_validator(alice_pub, 10_000);
 
@@ -18665,7 +18662,7 @@ mod bond_and_reorg_tests {
             chain_id: 45261,
             epoch: 1,
             checkpoint_height: 50,
-            checkpoint_hash: cp_hash.clone(),
+            checkpoint_hash: cp_hash,
             voter_id: voter,
             sig_bls: Vec::new(),
             auth_sig: Vec::new(),
@@ -19648,7 +19645,7 @@ mod bond_and_reorg_tests {
         };
         {
             let mut bc = open();
-            bc.add_transaction(taken.clone()).unwrap();
+            bc.add_transaction(taken).unwrap();
             bc.produce_block(Address::from([1u8; 32])).unwrap();
             assert_eq!(bc.get_nonce(&sender), 1);
             // The other signature was saved before the node went down, as

@@ -266,7 +266,7 @@ fn stark_backend_proves_merges_and_rejects_forgery() {
     );
 
     // Flipping a bit inside the STARK proof bytes must be refused.
-    let mut corrupted = master.clone();
+    let mut corrupted = master;
     let last_idx = corrupted.proof.len() - 1;
     corrupted.proof[last_idx] ^= 0x01;
     assert!(backend.verify(&corrupted, DOMAIN).is_err());

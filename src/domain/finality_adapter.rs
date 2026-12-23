@@ -776,7 +776,7 @@ pub struct PoAAuthoritySignature {
 /// WIRING: library for production as of the Garden application-layer
 /// removal. Its one non-test production caller reached this function only
 /// through the Garden RPC surface's commitment-submission path, which is
-/// gone; every remaining call site is a test. This is core PoA
+/// gone; every remaining call site is a test. This is core `PoA`
 /// commitment-signing infrastructure, not Garden-specific, so it stays for
 /// the next bridgeless `PoA` domain feature that submits commitments
 /// in production.
@@ -2222,8 +2222,8 @@ impl DomainFinalityAdapter for ZkFinalityAdapter {
 }
 
 /// The attester-quorum check shared by attestation domains: a registered
-/// authority set (PoA, Ed25519 retired by the registry) or a registered
-/// stake set (PoS or BFT certificate) signed this commitment.
+/// authority set (`PoA`, Ed25519 retired by the registry) or a registered
+/// stake set (`PoS` or BFT certificate) signed this commitment.
 #[derive(Debug, Clone, Default)]
 struct AttestationQuorumFinality;
 
@@ -3793,13 +3793,7 @@ mod tests {
         let adapter = BitcoinSpvFinalityAdapter;
 
         let status = adapter
-            .verify_finality(
-                &domain,
-                &commitment,
-                &FinalityProof::BitcoinSpv {
-                    headers: headers.clone(),
-                },
-            )
+            .verify_finality(&domain, &commitment, &FinalityProof::BitcoinSpv { headers })
             .expect("window verifies");
         assert!(
             matches!(status, FinalityStatus::Finalized),
@@ -4016,13 +4010,7 @@ mod tests {
         let headers = linked_window(1);
         let commitment = bitcoin_commitment(&headers);
         let status = adapter
-            .verify_finality(
-                &domain,
-                &commitment,
-                &FinalityProof::BitcoinSpv {
-                    headers: headers.clone(),
-                },
-            )
+            .verify_finality(&domain, &commitment, &FinalityProof::BitcoinSpv { headers })
             .expect("refusal is a status, not an error");
         assert!(
             matches!(
@@ -4318,7 +4306,7 @@ mod tests {
             FinalityStatus::Finalized
         );
 
-        let mut broken = proof.clone();
+        let mut broken = proof;
         let FinalityProof::PoWHeaderChain { headers } = &mut broken else {
             unreachable!()
         };
@@ -4450,7 +4438,7 @@ mod tests {
         );
 
         // Same domain id, height and block hash, different network.
-        let mut elsewhere = domain.clone();
+        let mut elsewhere = domain;
         elsewhere.domain_chain_id = 45260;
         assert!(matches!(
             adapter
@@ -4506,7 +4494,7 @@ mod tests {
         );
 
         // The same signed commitment with one nonce write added.
-        let mut grown = commitment.clone();
+        let mut grown = commitment;
         grown
             .state_updates
             .insert(crate::core::address::Address::from([0x5C; 32]), 1);
@@ -4605,7 +4593,7 @@ mod tests {
                 .unwrap(),
             FinalityStatus::Rejected(_)
         ));
-        let mut altered_writes = commitment.clone();
+        let mut altered_writes = commitment;
         altered_writes
             .state_updates
             .insert(crate::core::address::Address::from([0xCF; 32]), 1);
@@ -5946,7 +5934,7 @@ mod tests {
 
         // The same proof against a different commitment: the challenge changes,
         // the quality no longer reaches the floor, and the claim is refused.
-        let mut other = commitment.clone();
+        let mut other = commitment;
         domain_height_bump(&mut other);
         let verdict = PospaceFinalityAdapter
             .verify_finality(&fixture.domain, &other, &proof)
@@ -6005,7 +5993,7 @@ mod tests {
             poa_authority_set_hash(&fixture.domain, &fixture.authorities).expect("set hash");
 
         let real = pospace_proof(&fixture, &commitment, DAG_FAMILY_QUALITY_BITS);
-        let FinalityProof::Pospace { plot_id, .. } = real.clone() else {
+        let FinalityProof::Pospace { plot_id, .. } = real else {
             panic!("expected a PoSpace proof");
         };
         // The same plot id presented by a different prover: the id would have
@@ -6577,7 +6565,7 @@ mod tests {
 
     // --- PoH / PoSpace commitment binding (previously tautological) ----------
 
-    /// A PoH commitment that continues its parent over a full slot.
+    /// A `PoH` commitment that continues its parent over a full slot.
     fn poh_commitment(parent: [u8; 32], height: u64) -> DomainCommitment {
         // The digest the adapter accepts is derived through the same public
         // door the producers use; the slot budget comes from the default config.
@@ -6658,7 +6646,7 @@ mod tests {
         );
     }
 
-    /// A PoSpace commitment that answers its parent-derived challenge.
+    /// A `PoSpace` commitment that answers its parent-derived challenge.
     fn pospace_commitment(parent: [u8; 32], height: u64) -> DomainCommitment {
         let plot = [0x5Au8; 32];
         DomainCommitment {

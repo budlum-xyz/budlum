@@ -268,7 +268,7 @@ fn a_broken_parent_link_is_refused_by_the_bridge() {
 /// Work backing is not slashable: nothing on the Bitcoin side is bonded where
 /// Budlum could confiscate it. A caller that demands slashable backing must be
 /// refused by the adapter itself - the answer the other work-weighted adapters
-/// (NiPoPoW, GHOSTDAG, AuxPoW, PoSpace) already give - and by the bridge, so
+/// (`NiPoPoW`, GHOSTDAG, `AuxPoW`, `PoSpace`) already give - and by the bridge, so
 /// neither door promotes accumulated work to a slashable signature set.
 #[test]
 fn work_backing_does_not_clear_a_slashability_demand() {

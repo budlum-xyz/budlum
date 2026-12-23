@@ -733,7 +733,7 @@ mod tests {
             .validate_consensus_ceremony(Network::Testnet)
             .unwrap_err();
         assert!(refusal.contains("cutoff"), "{refusal}");
-        let mut late = genesis.clone();
+        let mut late = genesis;
         late.protocol_cutoffs = Some(crate::consensus::ldf::heir::ProtocolCutoffs {
             ed25519_deprecated_height: cutoffs.ed25519_deprecated_height + 1,
             ..cutoffs
@@ -807,7 +807,7 @@ mod tests {
             .validate_consensus_ceremony(Network::Testnet)
             .is_err());
         // A standby that is another member's key breaks the disjointness.
-        let mut shared = genesis.clone();
+        let mut shared = genesis;
         shared.validator_consensus_keys[0].lane_standby_key =
             Some(shared.work_lane[0].lane_key.clone());
         assert!(shared
@@ -876,7 +876,7 @@ mod tests {
         assert!(audit.validator_stake + audit.validation_pool < ecosystem);
         // An extra allocation is counted in the same `u128` total and
         // refused instead of silently minting past the fixed supply.
-        let mut inflated = genesis.clone();
+        let mut inflated = genesis;
         inflated.allocations.push((Address::from([0x77; 32]), 1));
         let err = supply_audit(&inflated).unwrap_err();
         assert!(err.contains("fixed supply"), "{err}");

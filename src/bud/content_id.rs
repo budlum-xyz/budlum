@@ -95,7 +95,7 @@ impl ContentId {
     }
 
     /// A public id known only by its digest and length: a reference produced
-    /// elsewhere (an app manifest, an AI data offer, a SocialFi post) whose
+    /// elsewhere (an app manifest, an AI data offer, a `SocialFi` post) whose
     /// bytes this node does not hold.
     #[must_use]
     pub const fn from_public_digest(digest: [u8; 32], len: u64) -> Self {

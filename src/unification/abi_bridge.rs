@@ -784,7 +784,7 @@ mod tests {
         CrossVmBridge::verify_envelope(&eth_to_cosmos).expect("CosmWasm envelope verifies");
 
         // Tampering with payload or hash must fail verification.
-        let mut tampered = svm_to_evm.clone();
+        let mut tampered = svm_to_evm;
         tampered.encoded_payload[4] ^= 0xFF;
         assert_eq!(
             CrossVmBridge::verify_envelope(&tampered),
@@ -940,7 +940,7 @@ mod tests {
         );
 
         // Zero source_domain must be rejected by verify_envelope.
-        let mut zero_dom = env.clone();
+        let mut zero_dom = env;
         zero_dom.source_domain = 0;
         assert_eq!(
             CrossVmBridge::verify_envelope(&zero_dom),

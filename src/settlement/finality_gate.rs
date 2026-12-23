@@ -1598,7 +1598,7 @@ mod tests {
             .expect("the demanded binding is present");
     }
 
-    /// Two value-admitting quorum rows with a 10_000 atom bond each, in the
+    /// Two value-admitting quorum rows with a `10_000` atom bond each, in the
     /// given independence groups.
     fn grouped_cert(source: Option<u32>, target: Option<u32>) -> GlobalFinalityCertificate {
         let row = |id: u32, group: Option<u32>| DomainFinalityEntry {

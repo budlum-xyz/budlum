@@ -149,7 +149,7 @@ mod tests {
     #[test]
     fn block_prevote_and_precommit_signatures_are_not_interchangeable() {
         let keypair = KeyPair::generate().expect("ed25519 key");
-        let signer = KeyPairSigner::new(keypair.clone());
+        let signer = KeyPairSigner::new(keypair);
         let msg = [9u8; 32];
         let block = signer.sign_block(&msg).expect("block signature");
         let prevote = signer.sign_prevote(&msg).expect("prevote");

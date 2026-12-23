@@ -470,7 +470,7 @@ const SESSION_CLASS_MASK: u32 = (1 << 6) - 1;
 /// The class of a transaction type under a session, `None` for a type no
 /// session may ever carry. The types that are never openable
 /// (policy, lanes, validators, consensus keys, HCLE, stake, role and AI
-/// operator bonds, vaults, bridges, identity, PoA onboarding, votes) are
+/// operator bonds, vaults, bridges, identity, `PoA` onboarding, votes) are
 /// listed first; every type not in a class falls with them.
 #[must_use]
 pub fn session_class(tx_type: &TransactionType) -> Option<SessionClass> {
@@ -2230,7 +2230,7 @@ mod tests {
             session: None,
         };
         let schemes = root_disabled();
-        let ok = reveal_tx(from, secret, new_policy.clone(), 1);
+        let ok = reveal_tx(from, secret, new_policy, 1);
         // No commitment at all.
         assert!(run(&mut reg, &schemes, &ok, &from, 5_000).is_err());
         let ctx = ChangeContext {

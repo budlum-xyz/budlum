@@ -4853,14 +4853,14 @@ impl AccountState {
         .is_ok()
     }
 
-    /// Whether governance may write the PoA admin set of `domain_id`.
+    /// Whether governance may write the `PoA` admin set of `domain_id`.
     ///
     /// A domain in the consensus domain registry answers with its recorded
-    /// kind: a PoA domain may take admins (its first one included, which is
-    /// how a PoA domain registered after genesis gets an admission filter on
+    /// kind: a `PoA` domain may take admins (its first one included, which is
+    /// how a `PoA` domain registered after genesis gets an admission filter on
     /// a hub that runs another engine), any other kind may not, and a retired
     /// domain takes no writes. A domain the registry does not hold falls back
-    /// to what the state can see: a PoA chain keeps governance as the trust
+    /// to what the state can see: a `PoA` chain keeps governance as the trust
     /// root of its own domain, and a domain that already carries admins keeps
     /// its set in governance's hands. Anything else is a permissionless
     /// domain, which the constitution's `PermissionlessCoreNoAdminWhitelist`
@@ -5533,7 +5533,7 @@ impl AccountState {
     /// Whether `admin` may act on `domain_id` under the `PoA` compliance rules.
     ///
     /// Two conditions, both required: the domain is registered and its kind is
-    /// `PoA` (a permissionless or unknown domain has no PoA compliance door at
+    /// `PoA` (a permissionless or unknown domain has no `PoA` compliance door at
     /// all, and a name in `poa_onboarding` must not conjure one), and `admin`
     /// holds authority there as a registered admin or as the domain operator.
     fn poa_admin_may_act(&self, domain_id: u32, admin: &Address) -> bool {
@@ -7554,7 +7554,7 @@ mod tests {
             Some(above),
         );
         assert!(true_pair.verify_self_consistent());
-        let wide_pair = absence_claim(root, gap, Some(below), true_pair.successor.clone());
+        let wide_pair = absence_claim(root, gap, Some(below), true_pair.successor);
         assert!(!wide_pair.verify_self_consistent());
     }
 
@@ -7614,7 +7614,7 @@ mod tests {
         b[0] = 3;
         b[31] = 1;
         let absent = state.get_account_proof(&Address::from(b));
-        let mut forged = absent.clone();
+        let mut forged = absent;
         forged.predecessor = forged.successor.clone();
         assert!(!forged.verify_self_consistent());
     }
@@ -8933,7 +8933,7 @@ mod tests {
             .is_admin(domain, &Address::zero()));
     }
 
-    /// A PoA domain registered after genesis on a hub that runs another
+    /// A `PoA` domain registered after genesis on a hub that runs another
     /// engine gets its first admin by governance: the gate reads the kind the
     /// domain registry recorded. A domain registered under another kind, or
     /// retired, takes no admin.

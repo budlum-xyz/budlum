@@ -818,7 +818,7 @@ pub fn handle_eth_jsonrpc(state: &AccountState, peer: &str, raw_json: &str) -> S
     let window = now_secs / QUOTA_WINDOW_SECS;
     let Ok(mut guard) = ETH_GATEWAY.lock() else {
         let resp = JsonRpcResponse::err(
-            req.id.clone(),
+            req.id,
             JSONRPC_LIMIT_EXCEEDED,
             "compatibility gateway unavailable",
         );

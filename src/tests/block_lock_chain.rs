@@ -206,7 +206,7 @@ fn a_lock_leader_locks_the_tip_and_a_follower_accepts_the_locked_chain() {
 /// second proposal at that height). The producer waits out the rounds the
 /// lock leaders get, then claims a later leader round and goes on with a
 /// provisional block that a follower accepts. Before, the round was read from
-/// the slot distance to the parent, which is always one on the PoS chain, so
+/// the slot distance to the parent, which is always one on the `PoS` chain, so
 /// no unlocked block ever qualified and the chain stopped.
 #[test]
 fn without_a_lock_over_the_parent_the_chain_goes_on_provisionally() {
@@ -376,7 +376,7 @@ fn a_conflicting_certificate_becomes_evidence_that_slashes_both_lanes() {
 
     // The same two members sign another block at the checkpoint height: a
     // restored lane A key and a lane B key whose leaf counter was reset.
-    let mut subject = ours.subject.clone();
+    let mut subject = ours.subject;
     subject.block_hash = [0xEE; 32];
     let mut lane_a = keys.lane_signer(DEV).unwrap();
     let mut lane_b = LaneSigner::lms(LmsHeight::H5, [0x51; 32], [1; 16]);
@@ -873,7 +873,7 @@ fn a_restored_work_key_signs_above_the_leaves_the_chain_took() {
     let lock = restored.produce_block_lock().expect("it leads the tip");
     assert_eq!(lock.height, 4);
     assert_eq!(budlum_budl::lms::signature_leaf(&lock.signature), Ok(8));
-    assert_eq!(leader.handle_block_lock(lock.clone()), Ok(true));
+    assert_eq!(leader.handle_block_lock(lock), Ok(true));
 }
 
 /// A member's own signature in a block is no other copy of its key. The

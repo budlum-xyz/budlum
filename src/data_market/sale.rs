@@ -1006,7 +1006,7 @@ mod tests {
                 receive_key: vec![0; 32],
             },
             bond_atoms: PRICE,
-            ..terms.clone()
+            ..terms
         };
         assert_eq!(book.list(SELLER, bad_key), Err(SaleError::BadReceiveKey));
         let good = ListingTerms {

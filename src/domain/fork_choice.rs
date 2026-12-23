@@ -672,7 +672,7 @@ mod tests {
             head_hash: [0x22; 32],
             justified_checkpoint: Some([0x22; 32]),
             finalized_checkpoint: Some([0x22; 32]),
-            ..branch_a.clone()
+            ..branch_a
         };
 
         // 1. Conflicting finalized commitments freeze the domain.
@@ -705,7 +705,7 @@ mod tests {
         let zero_proof = InBlockForkResolutionProof {
             verified_in_block: true,
             quorum_proof_digest: [0u8; 32],
-            ..off_chain_proof.clone()
+            ..off_chain_proof
         };
         assert_eq!(
             bft.unfreeze_with_in_block_proof(&frozen, &branch_a, &zero_proof),

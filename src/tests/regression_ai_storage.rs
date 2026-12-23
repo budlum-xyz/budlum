@@ -119,7 +119,7 @@ fn registry_leaves_commit_spec_fields_and_qos_is_overflow_safe() {
 
     let mut weights_a = base.clone();
     weights_a.execution_weights_digest = Some([1u8; 32]);
-    let mut weights_b = base.clone();
+    let mut weights_b = base;
     weights_b.execution_weights_digest = Some([2u8; 32]);
     assert_ne!(base_leaf, weights_a.calculate_leaf());
     assert_ne!(weights_a.calculate_leaf(), weights_b.calculate_leaf());

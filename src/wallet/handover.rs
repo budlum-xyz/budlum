@@ -856,7 +856,7 @@ mod tests {
             hub.1,
             Vec::new(),
             CHAIN,
-            change.clone(),
+            change,
         );
         key.sign(&mut handover).expect("signs");
         assert_eq!(

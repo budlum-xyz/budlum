@@ -1259,7 +1259,7 @@ pub enum AnchorFamily {
     BabylonEots,
     /// Sublinear `PoW` superblock (`NIPoPoW`) genesis and KMZ parameters.
     PoWSuccinct,
-    /// BlockDAG `PoW` (`PHANTOM-GHOSTDAG`) pruning-point checkpoint and
+    /// `BlockDAG` `PoW` (`PHANTOM-GHOSTDAG`) pruning-point checkpoint and
     /// `k`-cluster parameters.
     Ghostdag,
     /// Leaderless asynchronous BFT (`HoneyBadgerBFT`) epoch committee.
@@ -2516,7 +2516,7 @@ impl IntakeState {
         self.pinned_nipopow_genesis.insert(network.into(), genesis);
     }
 
-    /// Installs the NIPoPoW pin for `network` only if it is a real trust root.
+    /// Installs the `NIPoPoW` pin for `network` only if it is a real trust root.
     ///
     /// `pin_nipopow_genesis` is the raw setter a genesis/test initializer uses;
     /// this is the checked door for anything that reaches the pin from a value
@@ -2639,7 +2639,7 @@ impl IntakeState {
             .insert(network.into(), committee);
     }
 
-    /// Installs the HoneyBadgerBFT committee for `network` only if it is a
+    /// Installs the `HoneyBadgerBFT` committee for `network` only if it is a
     /// real trust root.
     ///
     /// # Errors
@@ -6934,7 +6934,7 @@ mod tests {
         );
     }
 
-    /// The committee, round-DAG, FFG, Mysticeti and BitVM anchor maps that
+    /// The committee, round-DAG, FFG, Mysticeti and `BitVM` anchor maps that
     /// `register_domain` reads each have a governance door: a vote's
     /// `PinnedExternalAnchor` installs into the map the registration checks,
     /// reads back under its own family, and a malformed pin is refused at
@@ -7889,7 +7889,7 @@ mod tests {
             height: 100,
             time_secs: 1_700_000_000,
             trusting_period_secs: 86_400,
-            validators: honest_vals.clone(),
+            validators: honest_vals,
             next_validators_hash: attacker_hash,
         };
         let bisection_params = TendermintLightParams {
@@ -8414,8 +8414,8 @@ mod tests {
         ));
     }
 
-    /// The NIPoPoW registration under the fixture genesis pin, with the policy
-    /// and economics the NIPoPoW tests in this module share. Probabilistic-work
+    /// The `NIPoPoW` registration under the fixture genesis pin, with the policy
+    /// and economics the `NIPoPoW` tests in this module share. Probabilistic-work
     /// finality is not slashable by Budlum, so `require_slashable` is off.
     fn nipopow_request(
         genesis: Option<crate::cross_domain::external::nipopow::PinnedNipopowGenesis>,
@@ -8440,7 +8440,7 @@ mod tests {
         }
     }
 
-    /// A pinned NIPoPoW domain takes a bonded prover's proof through the
+    /// A pinned `NIPoPoW` domain takes a bonded prover's proof through the
     /// intake door: the attestation lands in the registry at the proof's
     /// finalized height, and the intake state digest moves with it.
     #[test]
@@ -8652,7 +8652,7 @@ mod tests {
     }
 
     /// The GHOSTDAG registration under the fixture checkpoint pin. Same shape
-    /// as the NIPoPoW door: a blockDAG certificate proves finality inside *one*
+    /// as the `NIPoPoW` door: a blockDAG certificate proves finality inside *one*
     /// DAG, so the DAG's start point and its `k`-cluster parameters have to be
     /// governance values, echoed exactly.
     fn ghostdag_request(
@@ -8689,7 +8689,7 @@ mod tests {
         intake.on_block_committed(50);
         let (pinned, _, golden) =
             crate::cross_domain::external::ghostdag::tests::make_golden_fixture();
-        let network = golden.network.clone();
+        let network = golden.network;
         let econ = DomainEconomics {
             routing_ceiling_atoms: 1_000,
             fee: ProverFee {
@@ -9361,7 +9361,7 @@ mod tests {
 
     /// Every variant names the family its built adapter advertises, so the
     /// binding gate in `register_domain` passes the production adapters. The
-    /// disabled HoneyBadgerBFT profile advertises a kind no family resolves,
+    /// disabled `HoneyBadgerBFT` profile advertises a kind no family resolves,
     /// so the gate refuses it on top of its admission refusal.
     #[test]
     fn every_variant_is_bound_to_the_family_its_adapter_advertises() {
@@ -9557,7 +9557,7 @@ mod tests {
     /// `install_pinned_anchor` and registration reads the pin back by family.
     /// A family whose anchor lands in a map no reader looks at would leave its
     /// door closed on a chain that voted the pin through, while the vote still
-    /// looked accepted. The disabled HoneyBadgerBFT profile is the opposite
+    /// looked accepted. The disabled `HoneyBadgerBFT` profile is the opposite
     /// case: its vote installs nothing.
     #[test]
     fn a_governance_vote_installs_each_proof_of_work_anchor_under_its_own_key() {
@@ -9570,12 +9570,12 @@ mod tests {
         let cases = [
             (
                 AnchorFamily::PoWSuccinct,
-                nipopow_golden.network.clone(),
+                nipopow_golden.network,
                 PinnedExternalAnchor::Nipopow(nipopow),
             ),
             (
                 AnchorFamily::Ghostdag,
-                ghostdag_golden.network.clone(),
+                ghostdag_golden.network,
                 PinnedExternalAnchor::Ghostdag(ghostdag),
             ),
         ];

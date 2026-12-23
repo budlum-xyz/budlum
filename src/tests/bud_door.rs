@@ -57,7 +57,7 @@ fn place(state: &mut AccountState) {
     state.step_bud_epoch(epoch);
 }
 
-/// Mint a SocialFi NFT over the registered object `key`: sealed metadata over
+/// Mint a `SocialFi` NFT over the registered object `key`: sealed metadata over
 /// a sealed object, public metadata over a public one.
 fn mint_bud_nft(state: &mut AccountState, owner: Address, key: [u8; 32]) -> [u8; 32] {
     let content_id = state
@@ -2029,7 +2029,7 @@ fn renew_and_pay_fallback_view_follow_finalized_replacement_fees_accurately() {
             1,
             0,
             BudTx::RegisterObject {
-                record: old_up.record.clone(),
+                record: old_up.record,
                 lifetime_epochs: 20,
                 gateway: None,
             },

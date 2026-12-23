@@ -94,7 +94,7 @@ fn main() {
     if check(&signed[0], b"another payload") {
         fail("a changed payload verified");
     }
-    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
     let chunk = signed.len().div_ceil(cores);
     let start = Instant::now();
     let failures: usize = std::thread::scope(|scope| {

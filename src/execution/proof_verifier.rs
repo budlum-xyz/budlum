@@ -463,7 +463,7 @@ mod tests {
         let envelope = make_envelope(&inputs);
         assert!(ProofVerifier::validate_envelope_structure(&envelope).is_ok());
 
-        let mut bad = envelope.clone();
+        let mut bad = envelope;
         bad.backend = String::new();
         assert!(ProofVerifier::validate_envelope_structure(&bad).is_err());
     }
@@ -530,7 +530,7 @@ mod tests {
                 e
             }),
             ("no FRI parameter set named", {
-                let mut e = good.clone();
+                let mut e = good;
                 e.fri_params_id = String::new();
                 e
             }),

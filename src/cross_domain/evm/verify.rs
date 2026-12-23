@@ -463,7 +463,7 @@ pub(crate) mod fixtures {
         // Leaf node RLP.
         let leaf_node = Item::List(vec![
             Item::String(crate::cross_domain::evm::mpt::hp_encode(&nibbles, true)),
-            Item::String(receipt_bytes.clone()),
+            Item::String(receipt_bytes),
         ]);
         let leaf_bytes = encode(&leaf_node);
         let receipts_root = keccak256(&leaf_bytes);
@@ -594,8 +594,8 @@ mod tests {
         let second = verify_fixture(&under("0xbbbb")).unwrap();
         assert_ne!(first.tx_hash, second.tx_hash);
         assert_eq!(
-            (first.block_hash, first.receipt_key.clone()),
-            (second.block_hash, second.receipt_key.clone()),
+            (first.block_hash, first.receipt_key),
+            (second.block_hash, second.receipt_key),
             "the proven identity does not move with the reported hash"
         );
     }

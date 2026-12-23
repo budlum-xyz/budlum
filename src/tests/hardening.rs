@@ -134,7 +134,7 @@ mod hardening_tests {
         // Create a linked chain: the repair walk reaches genesis.
         let genesis = Block::genesis();
         storage.commit_block(&genesis, "state_root_0").unwrap();
-        let mut block = Block::new(1, genesis.hash.clone(), vec![]);
+        let mut block = Block::new(1, genesis.hash, vec![]);
         block.hash = block.calculate_hash();
         storage.commit_block(&block, "state_root_1").unwrap();
 

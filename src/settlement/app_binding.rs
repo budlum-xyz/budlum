@@ -1581,7 +1581,7 @@ pub fn execute_app_binding_tx(
     }
 }
 
-/// The shared finality and Sentry doors for every AppBinding arm that pays
+/// The shared finality and Sentry doors for every `AppBinding` arm that pays
 /// out: a domain refuted or pending in the derived certificate, or whose
 /// Sentry circuit is escalated, moves no value through `Claim`,
 /// `ClaimBySignature` or `Fulfill`.

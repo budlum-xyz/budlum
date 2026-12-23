@@ -995,7 +995,7 @@ pub(crate) mod tests {
         ));
 
         // 3. Higher KMZ `m` requirement refuses under-dense superchain.
-        let mut stricter = pinned.clone();
+        let mut stricter = pinned;
         stricter.min_superblocks_m = 20;
         let strict_adapter = NipopowAdapter::new(NET, Some(stricter));
         assert!(matches!(
@@ -1082,7 +1082,7 @@ pub(crate) mod tests {
 
     /// STRX consistency gate: a caller that demands slashable backing is
     /// refused with the same `UnslashableBacking` red meaning as every other
-    /// work-weighted adapter. NIPoPoW backing is accumulated PoW work with no
+    /// work-weighted adapter. `NIPoPoW` backing is accumulated `PoW` work with no
     /// bonded stake to confiscate, so `require_slashable = true` must fail
     /// closed here exactly as it does in the other Work producers.
     #[test]

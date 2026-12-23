@@ -187,7 +187,7 @@ fn private_transfer_double_spend_fails() {
         0,
         vec![],
         crate::core::transaction::DEFAULT_CHAIN_ID,
-        TransactionType::PrivateTransferSubmit(Box::new(sub.clone())),
+        TransactionType::PrivateTransferSubmit(Box::new(sub)),
     );
     tx.sign(&kp);
     // The first transfer is refused at the bundle door (YK1..YK4 cannot be

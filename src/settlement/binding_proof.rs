@@ -548,7 +548,7 @@ mod tests {
         }
     }
 
-    /// A hub state with a PoA domain whose commitment at height 3 commits
+    /// A hub state with a `PoA` domain whose commitment at height 3 commits
     /// the event root of two events.
     fn hub() -> (AccountState, DomainEventTree, DomainCommitment) {
         let mut state = AccountState::new();

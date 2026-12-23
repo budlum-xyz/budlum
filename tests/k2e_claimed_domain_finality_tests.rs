@@ -222,10 +222,8 @@ fn k2e_claimed_domain_finality_certifies_proven_row_only_with_verified_claim_pro
         fee: 0,
         bls: IntakeState::production_bls,
     };
-    let submit_tx = SettlementTx::SubmitCommitment(Box::new(VerifiedDomainCommitment {
-        commitment: commitment.clone(),
-        proof,
-    }));
+    let submit_tx =
+        SettlementTx::SubmitCommitment(Box::new(VerifiedDomainCommitment { commitment, proof }));
     assert!(
         execute_settlement_tx(&mut state, &ctx, &submit_tx).is_err(),
         "AggregatedProg without admitted MasterProof Claim::Prog must fail closed"

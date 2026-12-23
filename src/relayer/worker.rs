@@ -1400,7 +1400,7 @@ mod attempt_budget {
         let cursor = dir.path().join("relay-cursor");
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         let worker = RelayerWorker::new(ChainHandle::new(tx), Address::from([7u8; 32]))
-            .with_cursor_path(Some(cursor.clone()));
+            .with_cursor_path(Some(cursor));
         worker.record_dead_letter(DeadLetter {
             request: "0xdead".to_string(),
             chain: "Ethereum".to_string(),
@@ -1946,7 +1946,7 @@ mod pending_results {
         let path = dir.path().join("relayer-cursor");
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         let w = RelayerWorker::new(ChainHandle::new(tx), Address::from([7u8; 32]))
-            .with_cursor_path(Some(path.clone()));
+            .with_cursor_path(Some(path));
         let old = serde_json::json!({
             "req": {
                 "result": observation(4),

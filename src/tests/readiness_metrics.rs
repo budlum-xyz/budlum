@@ -507,7 +507,7 @@ fn lane_b_committee(member: [u8; 32]) -> crate::consensus::ldf::lanes::LaneSet {
     set
 }
 
-/// A node without a lane B key reads 0 leaves of 0, and a PoW nonce is not
+/// A node without a lane B key reads 0 leaves of 0, and a `PoW` nonce is not
 /// read as skipped leader rounds.
 #[test]
 fn ldf_health_gauges_read_zero_without_a_lane_b_key_or_a_round_nonce() {

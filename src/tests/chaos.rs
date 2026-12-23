@@ -1055,7 +1055,7 @@ mod chaos_tests {
     #[test]
     fn test_chaos_tx_validity_survives_reorg() {
         let consensus_a = Arc::new(PoWEngine::new(0));
-        let mut chain_a = Blockchain::new(consensus_a.clone(), None, 45262, None);
+        let mut chain_a = Blockchain::new(consensus_a, None, 45262, None);
 
         let consensus_b = Arc::new(PoWEngine::new(0));
         let mut chain_b = Blockchain::new(consensus_b, None, 45262, None);

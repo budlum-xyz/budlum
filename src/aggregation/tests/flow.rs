@@ -1034,7 +1034,7 @@ fn segment_attestations_bind_every_segment_to_its_aggregator() {
     );
     assert_ne!(stolen.hash(DOMAIN), block.frame.hash(DOMAIN));
 
-    let mut bad_sig = block.frame.clone();
+    let mut bad_sig = block.frame;
     bad_sig.segments[1].attestation.signature[0] ^= 0x01;
     assert_eq!(
         backend().verify(&bad_sig, DOMAIN),

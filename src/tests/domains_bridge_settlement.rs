@@ -1296,7 +1296,7 @@ fn uol_inbound_and_stipend_gates_refuse_sentry_halted_or_refuted_domains() {
         (
             fungible_class,
             AssetKind::Fungible,
-            fungible_contract.clone(),
+            fungible_contract,
             TemplateId::FungibleV1,
         ),
         (
@@ -1610,7 +1610,7 @@ fn uol_inbound_and_stipend_gates_refuse_sentry_halted_or_refuted_domains() {
     let err1 = execute_settlement_tx(
         &mut state,
         &ctx,
-        &SettlementTx::ObjectLayer(Box::new(ObjectLayerTx::HomeCall(home_call_proof.clone()))),
+        &SettlementTx::ObjectLayer(Box::new(ObjectLayerTx::HomeCall(home_call_proof))),
     )
     .expect_err("HomeCall from Sentry-halted domain must fail closed");
     assert!(
@@ -1623,9 +1623,7 @@ fn uol_inbound_and_stipend_gates_refuse_sentry_halted_or_refuted_domains() {
     let err2 = execute_settlement_tx(
         &mut state,
         &ctx,
-        &SettlementTx::ObjectLayer(Box::new(ObjectLayerTx::ConfirmDeparture(
-            confirm_dep_proof.clone(),
-        ))),
+        &SettlementTx::ObjectLayer(Box::new(ObjectLayerTx::ConfirmDeparture(confirm_dep_proof))),
     )
     .expect_err("ConfirmDeparture from Sentry-halted domain must fail closed");
     assert!(
@@ -1639,7 +1637,7 @@ fn uol_inbound_and_stipend_gates_refuse_sentry_halted_or_refuted_domains() {
         &ctx,
         &SettlementTx::ObjectLayer(Box::new(ObjectLayerTx::GuestPlace {
             class: unique_class,
-            native_id: native_place.clone(),
+            native_id: native_place,
             guest_domain,
             guest_holder,
         })),
@@ -1656,8 +1654,8 @@ fn uol_inbound_and_stipend_gates_refuse_sentry_halted_or_refuted_domains() {
         &ctx,
         &SettlementTx::ObjectLayer(Box::new(ObjectLayerTx::GuestReturn {
             class: unique_class,
-            native_id: native_return.clone(),
-            proof: guest_ret_proof.clone(),
+            native_id: native_return,
+            proof: guest_ret_proof,
             recipient: Holder::Account(addr(0x77)),
         })),
     )
@@ -1678,9 +1676,7 @@ fn uol_inbound_and_stipend_gates_refuse_sentry_halted_or_refuted_domains() {
     let err5 = execute_settlement_tx(
         &mut state,
         &ctx_adopter,
-        &SettlementTx::ObjectLayer(Box::new(ObjectLayerTx::Adopt {
-            home: adopt_bytes.clone(),
-        })),
+        &SettlementTx::ObjectLayer(Box::new(ObjectLayerTx::Adopt { home: adopt_bytes })),
     )
     .expect_err("Adopt with HomeEventProof from Sentry-halted domain must fail closed");
     assert!(
@@ -1692,7 +1688,7 @@ fn uol_inbound_and_stipend_gates_refuse_sentry_halted_or_refuted_domains() {
     let err6 = execute_settlement_tx(
         &mut state,
         &ctx,
-        &SettlementTx::ObjectLayer(Box::new(stipend_tx.clone())),
+        &SettlementTx::ObjectLayer(Box::new(stipend_tx)),
     )
     .expect_err("HomeStipendCall on Sentry-halted domain must fail closed");
     assert!(

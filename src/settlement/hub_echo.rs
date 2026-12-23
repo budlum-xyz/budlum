@@ -116,7 +116,7 @@ pub const fn is_genesis_echo_domain(id: u32) -> bool {
 }
 
 /// The echo domain record of `domain` as the eligibility rules read it. A
-/// domain of the hub's own kind runs the hub's engine (the in-tree PoS
+/// domain of the hub's own kind runs the hub's engine (the in-tree `PoS`
 /// domain shares it) and is never an echo domain.
 fn echo_domain(domain: &ConsensusDomain, proof: &FinalityProof) -> EchoDomain {
     EchoDomain {

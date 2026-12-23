@@ -937,7 +937,7 @@ mod tests {
         block.annex_root = Some(root);
         let bound = block.proposal_commitment();
         assert_ne!(bare, bound, "the lock's commitment binds the annex root");
-        let mut swapped = annex.clone();
+        let mut swapped = annex;
         swapped[1].raw_signature[0] ^= 1;
         block.annex_root = annex_root(&swapped);
         assert_ne!(
@@ -1044,7 +1044,7 @@ mod tests {
         assert_eq!(admit_stamped_block(&plain, false, false), Ok(()));
         assert_eq!(admit_stamped_block(&plain, true, true), Ok(()));
 
-        let mut annexed = plain.clone();
+        let mut annexed = plain;
         annexed.annex_root = Some([1; 32]);
         assert_eq!(
             admit_stamped_block(&annexed, false, true),

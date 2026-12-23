@@ -569,7 +569,7 @@ mod tests {
     fn quarantine_unavailable_commitment_drops_row_and_blocks_readmission() {
         let mut registry = DomainCommitmentRegistry::new();
         let com = commitment(0, [0x44; 32]);
-        registry.insert(com.clone()).unwrap();
+        registry.insert(com).unwrap();
         assert_eq!(registry.len(), 1);
 
         let removed = registry

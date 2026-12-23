@@ -2325,7 +2325,7 @@ mod tests {
             },
             UniversalPaymentIntent {
                 target_asset_id: [0u8; 32],
-                ..honest.clone()
+                ..honest
             },
         ] {
             assert!(matches!(
@@ -3004,7 +3004,7 @@ mod tests {
                 merchant_code: String::from("MCC5411"),
                 iso_currency_code: String::from("USD"),
             },
-            ..intent.clone()
+            ..intent
         };
         let pos_receipt = UniversalPaymentRouter::quote_payment(&pos_intent, &balances, &[], 1_500)
             .expect("honest POS receipt");

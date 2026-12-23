@@ -630,7 +630,7 @@ mod tests {
         let mut chunk = small.to_chunk();
         chunk[2] = 2;
         let at = png.windows(4).position(|w| w == b"buDl").unwrap();
-        let mut forged = png.clone();
+        let mut forged = png;
         forged[at + 4..at + 10].copy_from_slice(&chunk);
         let crc = super::super::png::crc32_png(&forged[at..at + 10]);
         forged[at + 10..at + 14].copy_from_slice(&crc.to_be_bytes());

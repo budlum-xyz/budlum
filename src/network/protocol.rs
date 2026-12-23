@@ -1125,7 +1125,7 @@ mod tests {
         };
         let bytes = msg.to_bytes();
         assert!(NetworkMessage::from_bytes_validated(&bytes).is_ok());
-        let mut padded = bytes.clone();
+        let mut padded = bytes;
         // field 99, varint 1: unknown to the schema, skipped by prost.
         // (Field 15, the old choice, became `prevote` - a known
         // length-delimited field - so it no longer decodes leniently.)
@@ -1251,7 +1251,7 @@ mod tests {
         // A batch that fits goes out as it is.
         let small: Vec<Block> = blocks.into_iter().take(2).collect();
         let message = NetworkMessage::Blocks(small);
-        assert_eq!(message.to_bytes(), message.clone().to_batch_bytes());
+        assert_eq!(message.to_bytes(), message.to_batch_bytes());
     }
 
     /// The transport bound must stay looser than the consensus bound.

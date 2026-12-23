@@ -111,10 +111,10 @@ fn a_fork_is_named_a_fork_and_not_a_clock_error() {
     let chain = vec![genesis.clone(), ours.clone()];
 
     // Another node's tip at the same height, and its child.
-    let mut sibling = Block::new(1, genesis.hash.clone(), vec![]);
+    let mut sibling = Block::new(1, genesis.hash, vec![]);
     sibling.timestamp = 4_000;
     sibling.hash = sibling.calculate_hash();
-    let mut on_sibling = Block::new(2, sibling.hash.clone(), vec![]);
+    let mut on_sibling = Block::new(2, sibling.hash, vec![]);
     on_sibling.timestamp = 4_500;
     on_sibling.hash = on_sibling.calculate_hash();
 
@@ -133,7 +133,7 @@ fn a_fork_is_named_a_fork_and_not_a_clock_error() {
     );
 
     // Canary: the same timestamp, parented on our tip, still hits the clock rule.
-    let mut on_ours = Block::new(2, ours.hash.clone(), vec![]);
+    let mut on_ours = Block::new(2, ours.hash, vec![]);
     on_ours.timestamp = 4_500;
     on_ours.hash = on_ours.calculate_hash();
     let clock = engine

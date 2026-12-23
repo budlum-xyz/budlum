@@ -211,8 +211,8 @@ fn every_in_tree_adapter_has_a_finality_seed() {
             FinalityProof::Bft {
                 round: 1,
                 commit_hash: [1u8; 32],
-                cert: cert.clone(),
-                validator_snapshot: snapshot.clone(),
+                cert,
+                validator_snapshot: snapshot,
             },
         ),
         (

@@ -949,7 +949,7 @@ fn blocks_testnet_refuses_unbonded_aggregators_and_slashes_unbacked_or_conflicti
 
     let ctx = agg_ctx(domain, 0x91);
     let frame = backend.prove_tick(&ctx, &[item]).expect("honest tick");
-    let block = build_block(devnet_id, vec![claimed.clone()], frame.clone());
+    let block = build_block(devnet_id, vec![claimed], frame.clone());
 
     // Missing AccountState -> rejected.
     assert!(check_block_with_backend_and_airs(
@@ -1802,7 +1802,7 @@ fn pcs_opening_refuses_inflated_quotient_chunk_declaration_and_inconsistent_carr
         "a declaration above the carried chunk openings must be refused at Stage 1"
     );
 
-    let mut under_carried = honest.clone();
+    let mut under_carried = honest;
     assert!(
         under_carried.opened_values.quotient_chunks.pop().is_some(),
         "the honest fixture must carry a chunk to drop"

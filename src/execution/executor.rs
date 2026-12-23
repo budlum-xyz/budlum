@@ -4986,7 +4986,7 @@ impl Executor {
                 // A change carried by a transaction of another form (or a
                 // claimed one) has no policy authority of its sender: only a
                 // root signature inside the change can then make it.
-                let authority = policy_authority.clone().unwrap_or(
+                let authority = policy_authority.unwrap_or(
                     crate::account_abstraction::auth_policy::Authority::Policy {
                         mode: crate::crypto::auth_policy::Mode::Session,
                         leaves: Vec::new(),
@@ -6233,7 +6233,7 @@ mod tests {
             crate::cross_domain::external::nipopow::tests::make_golden_fixture();
         let mut second = first.clone();
         second.min_suffix_k = second.min_suffix_k.saturating_add(1);
-        let network = golden.network.clone();
+        let network = golden.network;
         let proposer = Address::from([0x51; 32]);
         let ceiling = crate::cross_domain::economic_guard::DomainCeilingPolicy {
             backing: crate::cross_domain::external::spec::SecurityBacking::Work {

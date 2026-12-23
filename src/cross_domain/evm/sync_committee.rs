@@ -1,6 +1,6 @@
 //! WIRING: library - `verify_execution_block_finality` is reached through the
 //! receipt check the relayer binary runs.
-//! WIRING: library - verify_execution_field_branch, verify_rlp_header, verify_receipt_inclusion, verify_storage_inclusion: the proof checks a relayer or a wallet runs on an Ethereum header, receipt or storage slot it was handed; no chain door takes them yet.
+//! WIRING: library - `verify_execution_field_branch`, `verify_rlp_header`, `verify_receipt_inclusion`, `verify_storage_inclusion`: the proof checks a relayer or a wallet runs on an Ethereum header, receipt or storage slot it was handed; no chain door takes them yet.
 //! Ethereum `PoS` sync committee light client, Altair-and-later finality.
 //!
 //! **BLS variant.** This module follows the Altair *structure* - 512 keys,
@@ -2453,7 +2453,7 @@ mod tests {
 
         // A state for another period holds other keys; refused before any
         // curve arithmetic.
-        let mut later = state.clone();
+        let mut later = state;
         later.current_period = 9;
         assert_eq!(
             verify_execution_block_finality(
