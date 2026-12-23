@@ -19,6 +19,17 @@ pub(crate) const fn privacy_transfers_enabled(chain_id: u64) -> bool {
     chain_id == Network::Devnet.chain_id().value()
 }
 
+/// Whether a transaction may ask for an action on another chain
+/// (`UniversalRelay`). No relayer of this build carries such a request out, so
+/// on a public network it would cost its fee for nothing. Devnet and test
+/// chains keep the door for the relayer's own tests.
+pub(crate) const fn relay_requests_enabled(chain_id: u64) -> bool {
+    match Network::from_chain_id(chain_id) {
+        Some(network) => !network.is_public_network(),
+        None => true,
+    }
+}
+
 impl Network {
     /// EIP-155 chain id.
     ///

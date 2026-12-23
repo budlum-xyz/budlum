@@ -3,7 +3,7 @@
 use crate::aggregation::fees::ClaimSettlement;
 use crate::core::account::AccountState;
 use crate::core::address::Address;
-use crate::core::chain_config::privacy_transfers_enabled;
+use crate::core::chain_config::{privacy_transfers_enabled, relay_requests_enabled};
 use crate::core::transaction::{Transaction, TransactionType};
 use crate::error::{BudlumError, BudlumResult};
 use crate::execution::zkvm::{ZkVmExecutor, DEFAULT_CONTRACT_GAS_LIMIT};
@@ -213,6 +213,15 @@ pub(crate) fn check_transaction_features(
     }
     if is_ai_layer_transaction(tx_type) && !is_ai_layer_exit(tx_type) {
         check_ai_layer(chain_id)?;
+    }
+    // A relay request pays its fee when it is taken, names no deadline and is
+    // answered by a relayer or by nobody. No relayer of this build carries
+    // one: no adapter is bound and the EVM leg refuses at broadcast.
+    if matches!(tx_type, TransactionType::UniversalRelay(_)) && !relay_requests_enabled(chain_id) {
+        return Err(BudlumError::validation(
+            "relay_request_closed",
+            "relay requests to another chain are closed on this chain until a relayer carries them",
+        ));
     }
     Ok(())
 }

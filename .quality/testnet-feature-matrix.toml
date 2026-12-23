@@ -372,6 +372,15 @@ id = "private_transfer"
 state = "closed"
 evidence = "private_transfer_is_closed_on_testnet"
 
+# `UniversalRelay`: a request for an action on another chain. Opens when a
+# relayer binary holds a signing key and an adapter for the named chain, a
+# request has a deadline after which its fee returns, and the rehearsal
+# carries one out.
+[[feature]]
+id = "relay_request"
+state = "closed"
+evidence = "relay_request_is_closed_on_testnet"
+
 [[feature]]
 id = "shared_security"
 state = "closed"

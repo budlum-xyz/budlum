@@ -144,11 +144,12 @@ assignment and lineage proofs; embedded links; outbound data facts and
 external echoes; live content; shared dictionaries for public content.
 Private transfers and the note registry are closed on the testnet (open on a
 devnet only); there is no unmasked private transfer on any network.
-Closed at launch, among the 33 closed rows: the object layer and object
+Closed at launch, among the 34 closed rows: the object layer and object
 replacement, the parallel scheduler, the Cairo, Move on Sui, NEAR WASM,
 Plutus, PolkaVM, TVM and UTXO environments, AI execution proofs and
 `VerifyInference`, Ethereum sync committee finality, shared security and app
-binding, live streams, optical camera capture and the party relay.
+binding, relay requests to another chain (`UniversalRelay`, which would cost a
+fee nobody earns), live streams, optical camera capture and the party relay.
 Cross-owner deduplication of sealed content is off by design. Each verdict,
 open or closed, is proved by a test named in
 `.quality/testnet-feature-matrix.toml`.

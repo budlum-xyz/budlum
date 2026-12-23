@@ -2221,10 +2221,16 @@ const MAX_LIST_RESPONSE_ITEMS: usize = 1000;
 /// flat-fee mode requires. The templates used to carry hard-coded fees
 /// (500, 1000, 2000, `MIN_TX_FEE`) and a nonce of 0, so a wallet that
 /// signed one as given was refused, or overpaid.
+///
+/// A transaction kind this chain keeps closed gets no template: the wallet
+/// would sign what every node refuses.
 async fn finish_template(
     chain: &ChainHandle,
     mut tx: crate::core::transaction::Transaction,
 ) -> Result<crate::core::transaction::Transaction, ErrorObjectOwned> {
+    crate::execution::executor::check_transaction_features(tx.chain_id, &tx.tx_type).map_err(
+        |closed| ErrorObjectOwned::owned(-32004, closed.to_string(), Some(closed.code())),
+    )?;
     tx.nonce = chain.get_nonce(&tx.from).await;
     let fee = chain
         .get_required_fee(tx.clone())
