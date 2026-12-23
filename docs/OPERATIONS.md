@@ -133,6 +133,19 @@ alone cannot connect. On mainnet a public RPC listener off loopback needs TLS;
 a loopback listener behind a TLS front stays valid. A certificate without its
 key stops the node at start.
 
+### What one RPC client may hold
+
+`max_connections` counts sockets, and behind a TLS proxy every client arrives
+on the proxy's. The node therefore also counts by client address, the same one
+the rate limit uses (`trusted_proxies` decides whose `X-Forwarded-For` it
+believes): at most 32 unfinished requests and WebSockets for each address or
+IPv6 `/64`; the next one is answered `429`. A request has 30 seconds for its
+headers and 60 for its body and the call (`408`), its answer 60 seconds to be
+read, and a connection without a request 150 seconds. A WebSocket that leaves
+a ping unanswered is closed after 40 seconds; every browser and WebSocket
+library answers by itself. A caller on loopback that names no client, such as
+an indexer on the same machine, has no share of its own to use up.
+
 ## 6. Incidents
 
 | Alert | First checks | Actions |

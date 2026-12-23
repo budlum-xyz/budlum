@@ -1,6 +1,7 @@
 pub mod api;
 pub mod client_auth;
 pub mod compat;
+mod connection;
 pub mod event_hooks;
 pub mod method_class;
 pub mod openrpc;
