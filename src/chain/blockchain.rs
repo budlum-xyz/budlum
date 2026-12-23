@@ -6553,6 +6553,13 @@ impl Blockchain {
         {
             return Ok(false);
         }
+        crate::settlement::domains::refuse_weak_quorum_on_public_networks(
+            &self.state,
+            self.chain_id,
+            commitment.domain_id,
+            &payload.proof,
+        )
+        .map_err(|e| e.to_string())?;
         crate::settlement::domains::verify_commitment_finality(
             &self.state,
             commitment,

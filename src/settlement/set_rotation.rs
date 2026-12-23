@@ -387,6 +387,12 @@ fn check_next_validators(
             VALIDATOR_SET_SIZES.end()
         ));
     }
+    if let Some(why) = crate::domain::finality_adapter::lone_validator(&ValidatorSetSnapshot::new(
+        0,
+        next.to_vec(),
+    )) {
+        return Err(format!("the next set of domain {}: {why}", domain.id));
+    }
     let next_height = domain.last_committed_height.saturating_add(1);
     let mut trees: Vec<LaneKey> = Vec::with_capacity(next.len());
     let mut bls_keys = BTreeSet::new();
@@ -641,7 +647,7 @@ impl SetChangePlan {
 }
 
 /// Whether the hub with `chain_id` refuses test keys.
-fn takes_production_keys_only(chain_id: u64) -> bool {
+pub(super) fn takes_production_keys_only(chain_id: u64) -> bool {
     crate::core::chain_config::Network::from_chain_id(chain_id)
         .is_some_and(|network| network.is_public_network())
 }
@@ -741,6 +747,17 @@ fn verified_next_hash(
         &change_digest(hub_chain_id, domain, index, &next),
         &change.approval,
     )?;
+    if let (true, SignerSet::Authorities(keys)) =
+        (takes_production_keys_only(hub_chain_id), &change.current)
+    {
+        // The last admitted authority names no set of its own.
+        let authorities = keys.iter().map(|key| key.authority).collect();
+        if let Some(why) =
+            crate::domain::finality_adapter::lone_authority(&authorities, admitted.as_ref())
+        {
+            return Err(format!("domain {id} has no quorum: {why}"));
+        }
+    }
     check_next_set(
         domain,
         &change.current,

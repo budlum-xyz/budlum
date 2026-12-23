@@ -184,6 +184,33 @@ fn refuse_classical_only_quorum_on_public_networks(
     Ok(())
 }
 
+/// The public networks refuse finality one party can make alone, and
+/// finality that rests on classical signatures alone.
+///
+/// The registration of a domain carries the hash of its signer set, not the
+/// set, so a domain of one key registers like any other and its key would
+/// finalize as "two thirds of the authorities". A permissioned domain shrinks
+/// to the same thing when the memberships of all but one authority lapse: it
+/// then waits for its admin instead of resting on the last one. Devnet keeps
+/// small sets for local work.
+pub(crate) fn refuse_weak_quorum_on_public_networks(
+    state: &AccountState,
+    chain_id: u64,
+    domain_id: crate::domain::types::DomainId,
+    proof: &FinalityProof,
+) -> Result<(), SettlementTxError> {
+    refuse_classical_only_quorum_on_public_networks(chain_id, proof)?;
+    if !crate::settlement::set_rotation::takes_production_keys_only(chain_id) {
+        return Ok(());
+    }
+    match proof.lone_signer(state.poa_admission(domain_id).as_ref()) {
+        Some(why) => Err(SettlementTxError::Refused(format!(
+            "domain {domain_id} has no quorum: {why}"
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// A message proven by an event of an accepted domain commitment.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeliverMessage {
@@ -2388,7 +2415,12 @@ pub fn execute_settlement_tx(
             Ok(())
         }
         SettlementTx::SubmitCommitment(payload) => {
-            refuse_classical_only_quorum_on_public_networks(ctx.chain_id, &payload.proof)?;
+            refuse_weak_quorum_on_public_networks(
+                state,
+                ctx.chain_id,
+                payload.commitment.domain_id,
+                &payload.proof,
+            )?;
             // Mandatory inclusion: a block of an in-tree domain that leaves
             // out a due hub message is invalid.
             crate::settlement::delivery::check_domain_block_delivery(
@@ -3659,13 +3691,16 @@ fn execute_proof_market_tx(
             // a failed task, not a successful receipt with a self-reported
             // hash: return the reserved reward to its creator and leave the
             // assigned prover's bond available to the slashing path.
-            if let Err(reason) =
-                refuse_classical_only_quorum_on_public_networks(ctx.chain_id, &proof.proof)
-                    .map_err(|e| e.to_string())
-                    .and_then(|()| {
-                        verify_commitment_finality(state, &proof.commitment, &proof.proof, ctx.bls)
-                    })
-            {
+            if let Err(reason) = refuse_weak_quorum_on_public_networks(
+                state,
+                ctx.chain_id,
+                proof.commitment.domain_id,
+                &proof.proof,
+            )
+            .map_err(|e| e.to_string())
+            .and_then(|()| {
+                verify_commitment_finality(state, &proof.commitment, &proof.proof, ctx.bls)
+            }) {
                 let creator = task.creator;
                 let reward = task.reward;
                 let balance = state.get_balance(&creator);

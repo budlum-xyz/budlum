@@ -355,7 +355,100 @@ pub enum FinalityProof {
     },
 }
 
+/// Why the authorities a domain names are no quorum of several parties, or
+/// `None` when they are one. `admitted` is the live admission set of a
+/// permissioned `PoA` domain: a member that was revoked or whose dossier
+/// lapsed is no party.
+pub(crate) fn lone_authority(
+    authorities: &std::collections::BTreeSet<crate::core::address::Address>,
+    admitted: Option<&std::collections::BTreeSet<crate::core::address::Address>>,
+) -> Option<String> {
+    let least = *crate::domain::quorum_keys::AUTHORITY_SET_SIZES.start();
+    if authorities.len() < least {
+        return Some(format!(
+            "the domain names {} authorities, and a quorum of authorities takes {least} at least",
+            authorities.len()
+        ));
+    }
+    let live = admitted.map_or(authorities.len(), |set| {
+        authorities.intersection(set).count()
+    });
+    (live < 2).then(|| {
+        format!(
+            "{live} of the domain's {} authorities is admitted now, and one alone is no quorum",
+            authorities.len()
+        )
+    })
+}
+
+/// [`lone_authority`] for a set that votes with stake: too few validators, or
+/// one that holds the quorum by itself.
+pub(crate) fn lone_validator(set: &ValidatorSetSnapshot) -> Option<String> {
+    let least = *crate::domain::quorum_keys::VALIDATOR_SET_SIZES.start();
+    let validators: std::collections::BTreeSet<_> =
+        set.validators.iter().map(|entry| entry.address).collect();
+    if validators.len() < least {
+        return Some(format!(
+            "the domain names {} validators, and a quorum of validators takes {least} at least",
+            validators.len()
+        ));
+    }
+    let quorum = set.quorum_stake();
+    set.validators
+        .iter()
+        .find(|entry| u128::from(entry.stake) >= quorum)
+        .map(|entry| {
+            format!(
+                "validator {} holds the quorum of the domain's stake alone",
+                entry.address
+            )
+        })
+}
+
 impl FinalityProof {
+    /// Why the set behind this proof is no quorum of several parties, or
+    /// `None`: the proof has one, or its finality rests on no signer set.
+    ///
+    /// A registered domain names its set by a hash, so the hub learns how
+    /// many keys stand behind it with the first proof and not before.
+    pub(crate) fn lone_signer(
+        &self,
+        admitted: Option<&std::collections::BTreeSet<crate::core::address::Address>>,
+    ) -> Option<String> {
+        match self {
+            Self::PoA { authorities, .. }
+            | Self::Dag { authorities, .. }
+            | Self::Poh { authorities, .. }
+            | Self::Pospace { authorities, .. } => {
+                lone_authority(&authorities.iter().copied().collect(), admitted)
+            }
+            Self::PoAPq { authorities, .. }
+            | Self::DagPq { authorities, .. }
+            | Self::PohPq { authorities, .. }
+            | Self::PospacePq { authorities, .. } => lone_authority(
+                &authorities.iter().map(|key| key.authority).collect(),
+                admitted,
+            ),
+            Self::PoS {
+                validator_snapshot, ..
+            }
+            | Self::Bft {
+                validator_snapshot, ..
+            }
+            | Self::PoSPq {
+                validator_snapshot, ..
+            }
+            | Self::BftPq {
+                validator_snapshot, ..
+            } => lone_validator(validator_snapshot),
+            Self::Zk { .. }
+            | Self::Raw(_)
+            | Self::PoWHeaderChain { .. }
+            | Self::BitcoinSpv { .. }
+            | Self::AggregatedProg { .. } => None,
+        }
+    }
+
     /// A quorum proof that carries only classical signatures: the BLS-only
     /// `PoS` and BFT certificates, the Ed25519-only `PoA` signatures, and the
     /// classical Ed25519 `Dag` / `Poh` / `Pospace` proofs. Mainnet refuses

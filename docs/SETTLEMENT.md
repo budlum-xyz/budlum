@@ -23,6 +23,17 @@ the epoch in which they were used: every admitted ID commits to the chain's
 current `created_epoch`, so an older ID cannot be re-derived after the boundary
 and lifetime market use cannot fill a permanent global denylist.
 
+## One signer is no quorum
+
+A registration carries the hash of a signer set, so the hub learns how many
+keys a domain has with its first commitment. On the testnet and on mainnet it
+refuses the commitment when one party could have made it alone: a set of
+fewer than three authorities or fewer than four validators, one validator
+that holds the quorum of the stake, or a permissioned domain with one
+admitted authority left. Such a domain does not freeze. It waits until its
+admin admits a second authority, and until then the last one can neither
+commit nor name another set.
+
 ## Changing a domain's signers
 
 A PoA, BFT, PoS, DAG, PoH or PoSpace domain registers the hash of its signer

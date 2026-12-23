@@ -781,3 +781,142 @@ fn the_largest_sets_fit_one_transaction() {
     let size = bincode::serialized_size(&bft).expect("sizes");
     assert!(size < budget, "{most} validators take {size} bytes");
 }
+
+/// The signatures of `counted` authorities over the domain's next block.
+fn signed_by(
+    set: &PoaSet,
+    domain: &ConsensusDomain,
+    keys: &[PoAAuthorityKey],
+    counted: &[Address],
+) -> VerifiedDomainCommitment {
+    let schemes = SchemeStatusRegistry::genesis();
+    let spec = block(domain, 7);
+    let mut signatures = Vec::new();
+    for file in &set.files {
+        let pairs: Vec<_> = QuorumKeys::load(file)
+            .expect("loads")
+            .authority_keypairs()
+            .expect("seeds")
+            .into_iter()
+            .filter(|pair| counted.contains(&Address::from(pair.public_key().ed)))
+            .collect();
+        if !pairs.is_empty() {
+            signatures.extend(sign_poa_shares(&schemes, &spec, keys, &pairs).expect("signs"));
+        }
+    }
+    combine_poa_commitment(&schemes, &spec, keys, &signatures).expect("combines")
+}
+
+/// The registration of a domain shows the hub a hash, so a domain of one key
+/// registers like any other. Its key finalized alone, as two thirds of the
+/// authorities.
+#[test]
+fn one_key_finalizes_no_domain_on_a_public_network() {
+    let set = PoaSet::new();
+    for (names, chain_id, stands) in [
+        (1, testnet(), false),
+        (2, testnet(), false),
+        (3, testnet(), true),
+        (1, Network::Mainnet.chain_id().value(), false),
+        (1, devnet(), true),
+    ] {
+        let keys = &set.authorities()[..names];
+        let mut own = default_domain(41, ConsensusKind::PoA, 9_041, "poa-authority-quorum", 1);
+        own.validator_set_hash =
+            crate::domain::finality_adapter::poa_pq_authority_set_hash(&own, keys).expect("a hash");
+        let mut state = AccountState::new();
+        register_domain(&mut state, own).expect("registers");
+        let signers: Vec<Address> = keys.iter().map(|key| key.authority).collect();
+        let built = signed_by(&set, &domain(&state, 41), keys, &signers);
+        let answer = send(
+            &mut state,
+            chain_id,
+            SettlementTx::SubmitCommitment(Box::new(built)),
+        );
+        let height = domain(&state, 41).last_committed_height;
+        if stands {
+            answer.unwrap_or_else(|e| panic!("{names} on {chain_id}: {e}"));
+            assert_eq!(height, 1);
+        } else {
+            let refusal = answer.expect_err("no quorum");
+            assert!(refusal.contains("domain 41 has no quorum"), "{refusal}");
+            assert_eq!(height, 0);
+        }
+    }
+}
+
+/// A permissioned domain whose memberships lapse rests on whoever is left.
+/// Two still agree with each other; the last one waits for the admin, and
+/// cannot name a set of its own either.
+#[test]
+fn the_last_admitted_authority_is_no_quorum() {
+    let (old, new) = (PoaSet::new(), PoaSet::new());
+    let mut state = poa_hub(&old);
+    admit(&mut state, &new);
+    let keys = old.authorities();
+    let everyone: Vec<Address> = keys.iter().map(|key| key.authority).collect();
+    let admin = Address::from([0xAD; 32]);
+    let revoke = |state: &mut AccountState, member: Address| {
+        state
+            .poa_onboarding
+            .revoke(POA, admin, member, 1, "left")
+            .expect("revokes");
+    };
+    revoke(&mut state, everyone[0]);
+    revoke(&mut state, everyone[1]);
+    let two = signed_by(&old, &domain(&state, POA), &keys, &everyone[2..]);
+    send(
+        &mut state,
+        testnet(),
+        SettlementTx::SubmitCommitment(Box::new(two)),
+    )
+    .expect("two of two agree");
+
+    revoke(&mut state, everyone[2]);
+    let last = signed_by(&old, &domain(&state, POA), &keys, &everyone[3..]);
+    let refusal = send(
+        &mut state,
+        testnet(),
+        SettlementTx::SubmitCommitment(Box::new(last)),
+    )
+    .expect_err("one alone");
+    assert!(refusal.contains("one alone is no quorum"), "{refusal}");
+    assert_eq!(domain(&state, POA).last_committed_height, 1);
+
+    let plan = poa_plan(&state, &old, &new);
+    // The other machine holds no key that counts.
+    let shares = old
+        .files
+        .iter()
+        .filter_map(|file| plan.sign(file).ok())
+        .collect();
+    let signed = plan.complete(shares).expect("its own signature counts");
+    assert_eq!(signed.approval.len(), 1);
+    let refusal = change(&mut state, testnet(), signed).expect_err("one alone");
+    assert!(refusal.contains("one alone is no quorum"), "{refusal}");
+}
+
+/// Votes of a validator set weigh their stake, so one of many validators can
+/// be the whole quorum.
+#[test]
+fn a_validator_with_the_whole_quorum_is_none() {
+    use crate::domain::finality_adapter::lone_validator;
+    let set = |stakes: &[u64]| {
+        let entries = (1u8..)
+            .zip(stakes)
+            .map(|(address, stake)| ValidatorEntry {
+                address: Address::from([address; 32]),
+                stake: *stake,
+                bls_public_key: Vec::new(),
+                pop_signature: Vec::new(),
+                lane_key: Vec::new(),
+            })
+            .collect();
+        crate::chain::finality::ValidatorSetSnapshot::new(0, entries)
+    };
+    assert_eq!(lone_validator(&set(&[1, 1, 1, 1])), None);
+    assert_eq!(lone_validator(&set(&[199, 34, 33, 34])), None);
+    assert!(lone_validator(&set(&[1, 1, 1])).is_some_and(|why| why.contains("names 3 validators")));
+    let whole = lone_validator(&set(&[201, 33, 33, 33])).expect("67 per cent");
+    assert!(whole.contains("alone"), "{whole}");
+}
