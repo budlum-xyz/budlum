@@ -12522,7 +12522,10 @@ impl Blockchain {
     /// different checkpoints (one at 60, the rest at 82), every aggregator
     /// saw a handful of votes and none reached quorum, so the mesh produced
     /// blocks and finalized nothing. The lowest unfinalized checkpoint is
-    /// that agreed number, and it only moves when a round really finalizes.
+    /// that agreed number, and it moves when a round really finalizes or has
+    /// stood for a whole stall window ([`Self::voted_checkpoint`]).
+    ///
+    /// This function is exposed for the tests in `src/tests/block_lock_chain.rs`.
     pub(crate) fn next_finality_checkpoint(&self) -> u64 {
         let interval =
             crate::core::chain_config::finality_checkpoint_interval_for_chain_id(self.chain_id);

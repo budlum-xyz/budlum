@@ -22,6 +22,16 @@
 //! own producers, a lane below its quorum, crashes, a restored database, a
 //! split network and load on the public listener.
 //!
+//! `--local --doors` runs the chain steps and then the door steps of
+//! `testnet_rehearsal_doors.rs`: ballots of both lanes, a bank domain from its
+//! registration to a bridge round and a frozen signer set, identities,
+//! external domains, zk domains and the life of a validator. Two ballots of
+//! 75 minutes each set its length: about three hours. `--local --soak` lets
+//! the chain run for a thousand checkpoints (`testnet_rehearsal_soak.rs`).
+//!
+//! The network, door and long runs are watched by a real Prometheus with the
+//! rules of `ops/monitoring/alerts.yml` (`testnet_rehearsal_alarms.rs`).
+//!
 //! `--prepare <dir>` makes the keys of a ceremony, which takes an hour or two
 //! of a four-core machine, and `--local --ceremony <dir>` starts from a copy
 //! of them (`testnet_rehearsal_keys.rs`).
@@ -32,14 +42,22 @@
 
 use crate::{checked_repo_root, has_program, rpc, run_checked};
 
+#[path = "testnet_rehearsal_alarms.rs"]
+mod alarms;
+#[path = "testnet_rehearsal_doors.rs"]
+mod doors;
 #[path = "testnet_rehearsal_keys.rs"]
 mod keys;
+#[path = "testnet_rehearsal_life.rs"]
+mod life;
 #[path = "testnet_rehearsal_links.rs"]
 mod links;
 #[path = "testnet_rehearsal_machine.rs"]
 mod machine;
 #[path = "testnet_rehearsal_network.rs"]
 mod network;
+#[path = "testnet_rehearsal_soak.rs"]
+mod soak;
 #[path = "testnet_rehearsal_storage.rs"]
 mod storage;
 use std::collections::{BTreeMap, BTreeSet};
@@ -72,6 +90,9 @@ const LOCAL_VAL_METRICS_BASE: u16 = 29100;
 /// registered after genesis, and the name of its authority record.
 const BANK_DOMAIN: &str = "4242";
 const BANK_RECORD: &str = "bank-poa";
+/// The domain the bank trades with (`--doors`), and its signer record.
+const PARTNER_DOMAIN: &str = "4243";
+const PARTNER_RECORD: &str = "partner-poa";
 /// The ceremony wallet that holds the liquidity share of a `--local` genesis:
 /// it pays for what the faucet's grants do not cover.
 const TREASURY: &str = "treasury";
@@ -99,16 +120,63 @@ enum Mode {
     Prepare,
 }
 
+/// Which steps a `--local` run goes through after the chain steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    /// The module and storage steps.
+    Modules,
+    /// Those and the large round trips (`--large`).
+    Large,
+    /// The network steps (`--network`).
+    Network,
+    /// The door steps (`--doors`).
+    Doors,
+    /// The long run (`--soak`).
+    Soak,
+}
+
+impl Scope {
+    /// The scope `flag` names.
+    fn of(flag: &str) -> Option<Self> {
+        match flag {
+            "--large" => Some(Self::Large),
+            "--network" => Some(Self::Network),
+            "--doors" => Some(Self::Doors),
+            "--soak" => Some(Self::Soak),
+            _ => None,
+        }
+    }
+
+    /// Whether the run has echo domains with their own producers, and a
+    /// Prometheus that watches the nodes.
+    const fn has_echoes(self) -> bool {
+        matches!(self, Self::Network | Self::Doors | Self::Soak)
+    }
+
+    /// How many steps a run of this scope lands.
+    fn steps(self) -> usize {
+        match self {
+            Self::Modules => SCENARIOS + storage::STORAGE_SCENARIOS,
+            Self::Large => SCENARIOS + storage::STORAGE_SCENARIOS + storage::LARGE_STEPS.len(),
+            Self::Network => CHAIN_STEPS + network::STEPS.len(),
+            Self::Doors => CHAIN_STEPS + doors::STEPS.len(),
+            Self::Soak => CHAIN_STEPS + soak::STEPS.len(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Options {
     mode: Mode,
     keep_running: bool,
-    /// Add the large round trips after the storage steps (`--large`).
-    large: bool,
-    /// Run the network steps instead of the module and storage steps
-    /// (`--network`).
-    network: bool,
+    scope: Scope,
     bin_dir: Option<PathBuf>,
+    /// The `prometheus` program that watches the nodes (`--prometheus`);
+    /// else the one in the binary folder.
+    prometheus: Option<PathBuf>,
+    /// The network or door steps to run alone, by number (`--steps`); all
+    /// when empty.
+    steps: Vec<usize>,
     /// The prepared keys to make (`--prepare`) or to start from
     /// (`--ceremony`).
     keys: Option<PathBuf>,
@@ -120,9 +188,10 @@ impl Options {
         let mut options = Self {
             mode: Mode::Preflight,
             keep_running: false,
-            large: false,
-            network: false,
+            scope: Scope::Modules,
             bin_dir: None,
+            prometheus: None,
+            steps: Vec::new(),
             keys: None,
             report: None,
         };
@@ -150,8 +219,19 @@ impl Options {
                     options.keys = Some(PathBuf::from(path));
                 }
                 "--keep" => options.keep_running = true,
-                "--large" => options.large = true,
-                "--network" => options.network = true,
+                "--prometheus" => {
+                    index += 1;
+                    let path = args.get(index).ok_or("--prometheus needs a path")?;
+                    options.prometheus = Some(PathBuf::from(path));
+                }
+                "--steps" => {
+                    index += 1;
+                    let list = args.get(index).ok_or("--steps needs step numbers")?;
+                    options.steps = list
+                        .split(',')
+                        .map(|number| number.parse().map_err(|_| format!("no step `{number}`")))
+                        .collect::<Result<_, String>>()?;
+                }
                 "--bin-dir" => {
                     index += 1;
                     let path = args.get(index).ok_or("--bin-dir needs a path")?;
@@ -164,11 +244,20 @@ impl Options {
                 }
                 "--help" | "-h" => {
                     return Err(
-                        "usage: testnet-rehearsal [--prepare <dir> [--bin-dir <dir>] | --compose | --local [--bin-dir <dir>] [--ceremony <dir>] [--large | --network]] [--keep] [--report <path>]"
+                        "usage: testnet-rehearsal [--prepare <dir> [--bin-dir <dir>] | --compose | --local [--bin-dir <dir>] [--ceremony <dir>] [--large | [[--network | --doors] [--steps <numbers>] | --soak] [--prometheus <program>]]] [--keep] [--report <path>]"
                             .into(),
                     )
                 }
-                unknown => return Err(format!("unknown testnet-rehearsal option `{unknown}`")),
+                flag => {
+                    let scope = Scope::of(flag)
+                        .ok_or_else(|| format!("unknown testnet-rehearsal option `{flag}`"))?;
+                    if options.scope != Scope::Modules {
+                        return Err(
+                            "--large, --network, --doors and --soak are runs of their own".into(),
+                        );
+                    }
+                    options.scope = scope;
+                }
             }
             index += 1;
         }
@@ -183,11 +272,20 @@ impl Options {
         if options.keys.is_some() && !native {
             return Err("--ceremony is only valid with --local".into());
         }
-        if (options.large || options.network) && options.mode != Mode::Local {
-            return Err("--large and --network are only valid with --local".into());
+        if options.scope != Scope::Modules && options.mode != Mode::Local {
+            return Err(
+                "--large, --network, --doors and --soak are only valid with --local".into(),
+            );
         }
-        if options.large && options.network {
-            return Err("--large and --network are two runs".into());
+        if !options.steps.is_empty() && !matches!(options.scope, Scope::Network | Scope::Doors) {
+            return Err("--steps is only valid with --network and --doors".into());
+        }
+        if options.prometheus.is_some() && !options.scope.has_echoes() {
+            return Err(
+                "--prometheus is only valid with --network, --doors and --soak: no other run \
+                 reads the alarms"
+                    .into(),
+            );
         }
         Ok(options)
     }
@@ -487,16 +585,19 @@ struct LocalStack {
     eight_seat: bool,
     keep_running: bool,
     bootnodes: Vec<String>,
-    /// The RPC node's peer id, made before the seats start so each seat
-    /// names it as an unconditional peer.
-    storage_door: String,
+    /// The peer ids of the full nodes, made before the seats start so each
+    /// seat names them as unconditional peers.
+    doors: Vec<String>,
     validators: Vec<Option<Child>>,
     services: Vec<Child>,
     /// The `bud genesis assemble` call that made the genesis, without its
     /// output file.
     genesis_args: Vec<String>,
-    /// The producers of the echo domains, by domain id (`--network`).
-    producers: BTreeMap<u32, Child>,
+    /// The producers of the domains, by domain id: the carrier first, then
+    /// the signers with a process of their own.
+    producers: BTreeMap<u32, Vec<Child>>,
+    /// The processes a step started beside the seats, by name.
+    guests: BTreeMap<String, Child>,
     /// The second full node (`--network`): it starts from an empty database
     /// while the chain runs.
     follower: Option<Child>,
@@ -515,6 +616,8 @@ impl Drop for LocalStack {
         for child in self
             .producers
             .values_mut()
+            .flatten()
+            .chain(self.guests.values_mut())
             .chain(self.follower.as_mut())
             .chain(self.services.iter_mut())
         {
@@ -569,12 +672,12 @@ fn seat_bootnodes(seat_zero_idx: usize, all_bootnodes: &[String]) -> Vec<String>
 }
 
 /// A seat's `[p2p]` table: `peers` (from [`seat_bootnodes`]) as bootnodes,
-/// and as unconditional peers together with the RPC node `door`. Every seat
-/// it is given counts in the one loopback bucket of four, so without the
-/// door on the list a seat refuses the RPC node, and uploads entering there
+/// and as unconditional peers together with the full nodes `doors`. Every
+/// seat it is given counts in the one loopback bucket of four, so without the
+/// doors on the list a seat refuses the RPC node, and uploads entering there
 /// never reach its shares.
 #[must_use]
-fn seat_p2p(peers: &[String], door: &str, vote_history: &str, banned: &str) -> String {
+fn seat_p2p(peers: &[String], doors: &[String], vote_history: &str, banned: &str) -> String {
     let quote = |items: &mut dyn Iterator<Item = &str>| {
         items
             .map(|b| format!("\"{b}\""))
@@ -582,12 +685,7 @@ fn seat_p2p(peers: &[String], door: &str, vote_history: &str, banned: &str) -> S
             .join(", ")
     };
     let boots = quote(&mut peers.iter().map(String::as_str));
-    let exempt = quote(
-        &mut peers
-            .iter()
-            .map(String::as_str)
-            .chain(Some(door).filter(|d| !d.is_empty())),
-    );
+    let exempt = quote(&mut peers.iter().chain(doors).map(String::as_str));
     format!(
         "[p2p]\nbootnodes = [{boots}]\nunconditional_peers = [{exempt}]\n\
          vote_history_db = \"{vote_history}\"\nbanned_peer_db = \"{banned}\"\n"
@@ -656,8 +754,6 @@ fn genesis_args(
         &file("work"),
         "--echo-domain-record",
         &file("echo-poa.json"),
-        "--echo-domain-record",
-        &file("echo-bft.json"),
         "--heir-ledger",
         HEIR_LEDGER,
         "--heir-period",
@@ -667,13 +763,20 @@ fn genesis_args(
     ]
     .map(str::to_string)
     .to_vec();
+    for signer in keys::ECHO_BFT {
+        args.extend([
+            "--echo-domain-record".to_string(),
+            file(&format!("{signer}.json")),
+        ]);
+    }
     for param in storage::GENESIS_BUD_PARAMS {
         args.extend(["--bud-param".to_string(), param.to_string()]);
     }
     args
 }
 
-/// The programs a `--local` run starts.
+/// The programs a `--local` run starts. A run with echo domains starts
+/// `budlum-domain-producer` too.
 const BINARIES: [&str; 6] = [
     "budlum-core",
     "bud",
@@ -749,9 +852,10 @@ impl LocalStack {
         bin_dir: PathBuf,
         prepared: Option<PathBuf>,
         keep_running: bool,
-        network: bool,
+        scope: Scope,
+        prometheus: Option<PathBuf>,
     ) -> Result<Self, String> {
-        let more: &[&str] = if network {
+        let more: &[&str] = if scope.has_echoes() {
             &["budlum-domain-producer"]
         } else {
             &[]
@@ -764,6 +868,14 @@ impl LocalStack {
                     path.display()
                 ));
             }
+        }
+        let prometheus = prometheus.unwrap_or_else(|| bin_dir.join("prometheus"));
+        if scope.has_echoes() && !prometheus.is_file() {
+            return Err(format!(
+                "missing program {}: name the Prometheus that watches the nodes with --prometheus \
+                 (ops/testnet-local.yml pins the version)",
+                prometheus.display()
+            ));
         }
 
         let eight_seat = is_eight_seat_repo(root);
@@ -802,23 +914,29 @@ impl LocalStack {
             eight_seat,
             keep_running,
             bootnodes: Vec::with_capacity(seats),
-            storage_door: String::new(),
+            doors: Vec::new(),
             validators: (0..seats).map(|_| None).collect(),
             services: Vec::new(),
             genesis_args: Vec::new(),
             producers: BTreeMap::new(),
+            guests: BTreeMap::new(),
             follower: None,
             links: None,
             _machine: watch,
         };
         stack.assemble_ceremony(root)?;
-        if network {
+        if scope == Scope::Network {
             stack.links = Some(links::Links::open(
                 usize::from(network::FOLLOWER.index),
                 seats,
             )?);
         }
-        stack.storage_door = stack.storage_door_identity(root)?;
+        stack.doors = vec![stack.full_node_identity(root, &RPC_NODE)?];
+        if scope == Scope::Network {
+            stack
+                .doors
+                .push(stack.full_node_identity(root, &network::FOLLOWER)?);
+        }
         for seat in 1..=seats {
             stack.spawn_validator(root, seat)?;
         }
@@ -826,11 +944,25 @@ impl LocalStack {
         // clock starts once every seat serves its metrics.
         let all: Vec<usize> = (1..=seats).collect();
         stack.wait_until_ready(&all)?;
-        let rpc_node = stack.spawn_full_node(root, &RPC_NODE)?;
+        // The door steps have dozens of clients at once behind one address,
+        // and measure no limiter: the network steps do that.
+        let rpc_node = FullNode {
+            budget: if scope == Scope::Doors {
+                10 * RPC_NODE.budget
+            } else {
+                RPC_NODE.budget
+            },
+            ..RPC_NODE
+        };
+        let rpc_node = stack.spawn_full_node(root, &rpc_node)?;
         stack.services.push(rpc_node);
         stack.spawn_faucet_and_indexer(root)?;
         stack.spawn_light_client(root)?;
         stack.spawn_gateway(root)?;
+        if scope.has_echoes() {
+            let watch = alarms::spawn(root, &stack, &prometheus)?;
+            stack.services.push(watch);
+        }
         Ok(stack)
     }
 
@@ -1019,7 +1151,7 @@ impl LocalStack {
             "{}\n[custody]\nenabled = true\n",
             seat_p2p(
                 &peers,
-                &self.storage_door,
+                &self.doors,
                 &seat_dir.join("vote-history.json").display().to_string(),
                 &seat_dir.join("banned-peers.json").display().to_string(),
             )
@@ -1159,11 +1291,10 @@ impl LocalStack {
         }
     }
 
-    /// Make (or read) the RPC node's P2P identity and return its peer id.
-    fn storage_door_identity(&self, root: &Path) -> Result<String, String> {
-        let rpc_dir = self.work_dir.join("rpc");
-        fs::create_dir_all(&rpc_dir)
-            .map_err(|e| format!("cannot create {}: {e}", rpc_dir.display()))?;
+    /// Make (or read) the P2P identity of `node` and return its peer id.
+    fn full_node_identity(&self, root: &Path, node: &FullNode) -> Result<String, String> {
+        let dir = self.work_dir.join(node.name);
+        fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         let out = self.run_bin(
             root,
             "bud",
@@ -1171,15 +1302,19 @@ impl LocalStack {
                 "node",
                 "identity",
                 "--identity-file",
-                &rpc_dir.join("node-id.key").to_string_lossy(),
+                &dir.join("node-id.key").to_string_lossy(),
                 "--host",
                 "127.0.0.1",
                 "--port",
-                &(LOCAL_P2P_BASE + 9).to_string(),
+                &(LOCAL_P2P_BASE + node.index).to_string(),
             ],
         )?;
-        line_value(&out, "peer id: ")
-            .ok_or_else(|| "node identity printed no peer id for the RPC node".into())
+        line_value(&out, "peer id: ").ok_or_else(|| {
+            format!(
+                "node identity printed no peer id for the {} node",
+                node.name
+            )
+        })
     }
 
     /// Start `node` and wait until it answers.
@@ -1245,6 +1380,10 @@ impl LocalStack {
             .env("BUDLUM_RPC_AUTH_REQUIRED", "0")
             .env("BUDLUM_RPC_ALLOWED_IPS", "")
             .env("BUDLUM_RPC_RATE_LIMIT_PER_MINUTE", node.budget.to_string())
+            // The compatibility listeners have one address a machine, and a
+            // rehearsal runs more than one full node here.
+            .env("BUDLUM_APTOS_LISTENER", "none")
+            .env("BUDLUM_SOLANA_LISTENER", "none")
             .env(
                 "BUDLUM_RPC_API_KEY",
                 "rehearsal-operator-key-0123456789abcdef",
@@ -2467,7 +2606,7 @@ fn scenario_chaos(backend: &mut Backend<'_>) -> Result<String, String> {
     }
 }
 
-fn run_scenarios(backend: &mut Backend<'_>, large: bool, network: bool) -> Vec<Verdict> {
+fn run_scenarios(backend: &mut Backend<'_>, scope: Scope, steps: &[usize]) -> Vec<Verdict> {
     let mut verdicts = Vec::new();
     let mut push = |name: &'static str, result: Result<String, String>| -> bool {
         let ok = result.is_ok();
@@ -2491,9 +2630,20 @@ fn run_scenarios(backend: &mut Backend<'_>, large: bool, network: bool) -> Vec<V
             return verdicts;
         }
     };
-    if network {
-        network::run(backend, &wallets, &mut verdicts);
-        return verdicts;
+    match scope {
+        Scope::Modules | Scope::Large => {}
+        Scope::Network => {
+            network::run(backend, &wallets, steps, &mut verdicts);
+            return verdicts;
+        }
+        Scope::Doors => {
+            doors::run(backend, &wallets, steps, &mut verdicts);
+            return verdicts;
+        }
+        Scope::Soak => {
+            soak::run(backend, &wallets, &mut verdicts);
+            return verdicts;
+        }
     }
     let _ = push(
         "6. transfer and explorer",
@@ -2508,7 +2658,7 @@ fn run_scenarios(backend: &mut Backend<'_>, large: bool, network: bool) -> Vec<V
         && push("11. validator loss and rejoin", scenario_chaos(backend));
     if matches!(backend, Backend::Local { .. }) && verdicts.iter().all(|v| v.result.is_ok()) {
         run_storage(backend, &wallets, &mut verdicts);
-        if large && verdicts.iter().all(|v| v.result.is_ok()) {
+        if scope == Scope::Large && verdicts.iter().all(|v| v.result.is_ok()) {
             run_large(backend, &wallets, &mut verdicts);
         }
     }
@@ -2652,7 +2802,7 @@ fn run_compose(root: &Path, options: &Options) -> Result<Vec<Verdict>, String> {
         root,
         eight_seat: is_eight_seat_repo(root),
     };
-    let out = run_scenarios(&mut backend, false, false);
+    let out = run_scenarios(&mut backend, Scope::Modules, &[]);
     if !options.keep_running {
         let _ = run_checked(
             "docker",
@@ -2691,11 +2841,8 @@ pub fn run(root: &Path, args: &[&str]) -> Result<String, String> {
     }
 
     let expected = match options.mode {
-        Mode::Local if options.network => CHAIN_STEPS + network::STEPS.len(),
-        Mode::Local if options.large => {
-            SCENARIOS + storage::STORAGE_SCENARIOS + storage::LARGE_STEPS.len()
-        }
-        Mode::Local => SCENARIOS + storage::STORAGE_SCENARIOS,
+        Mode::Local if !options.steps.is_empty() => CHAIN_STEPS + options.steps.len(),
+        Mode::Local => options.scope.steps(),
         Mode::Preflight | Mode::Prepare | Mode::Compose => SCENARIOS,
     };
     let verdicts = match options.mode {
@@ -2707,10 +2854,11 @@ pub fn run(root: &Path, args: &[&str]) -> Result<String, String> {
                 bin_dir,
                 options.keys.clone(),
                 options.keep_running,
-                options.network,
+                options.scope,
+                options.prometheus.clone(),
             )?;
             let mut backend = Backend::Local { root, stack };
-            let verdicts = run_scenarios(&mut backend, options.large, options.network);
+            let verdicts = run_scenarios(&mut backend, options.scope, &options.steps);
             if verdicts.iter().any(|verdict| verdict.result.is_err()) {
                 if let Backend::Local { stack, .. } = &backend {
                     let dest = root.join(KEPT_LOGS_DIR);
@@ -2724,7 +2872,14 @@ pub fn run(root: &Path, args: &[&str]) -> Result<String, String> {
         }
     };
 
-    let report = report_text(&verdicts);
+    let mut report = report_text(&verdicts);
+    if !options.steps.is_empty() {
+        let _ = writeln!(
+            report,
+            "\nA partial run of steps {:?}: no evidence for the whole rehearsal.",
+            options.steps
+        );
+    }
     let path = options
         .report
         .unwrap_or_else(|| root.join("target/testnet-rehearsal.md"));
@@ -3074,9 +3229,26 @@ mod tests {
 
     #[test]
     fn large_runs_only_on_the_local_stack() {
-        assert!(Options::parse(&["--local", "--large"]).unwrap().large);
-        assert!(Options::parse(&["--compose", "--large"]).is_err());
-        assert!(Options::parse(&["--large"]).is_err());
+        for (flag, scope) in [
+            ("--large", Scope::Large),
+            ("--network", Scope::Network),
+            ("--doors", Scope::Doors),
+            ("--soak", Scope::Soak),
+        ] {
+            assert_eq!(Options::parse(&["--local", flag]).unwrap().scope, scope);
+            assert!(Options::parse(&["--compose", flag]).is_err());
+            assert!(Options::parse(&[flag]).is_err());
+            assert!(Options::parse(&["--local", flag, "--large"]).is_err());
+        }
+        let parse = |args: &str| Options::parse(&args.split(' ').collect::<Vec<_>>());
+        assert!(parse("--local --prometheus p").is_err());
+        assert!(parse("--local --large --prometheus p").is_err());
+        assert!(parse("--local --soak --prometheus p").is_ok());
+        assert_eq!(parse("--local --doors --steps 6,9").unwrap().steps, [6, 9]);
+        assert!(parse("--local --doors --steps six").is_err());
+        assert_eq!(parse("--local --network --steps 12").unwrap().steps, [12]);
+        assert!(parse("--local --soak --steps 6").is_err());
+        assert!(parse("--local --steps 6").is_err());
     }
 
     #[test]
@@ -3215,7 +3387,8 @@ mod tests {
     #[test]
     fn a_seat_admits_the_storage_door_past_the_loopback_bound() {
         let peers: Vec<String> = (2..=8).map(|i| format!("b{i}")).collect();
-        let table = seat_p2p(&peers, "door", "v.json", "b.json");
+        let doors = ["rpc".to_string(), "follower".to_string()];
+        let table = seat_p2p(&peers, &doors, "v.json", "b.json");
         let lines: Vec<&str> = table.lines().collect();
         let listed = peers
             .iter()
@@ -3224,10 +3397,12 @@ mod tests {
             .join(", ");
         assert!(lines.contains(&format!("bootnodes = [{listed}]").as_str()));
         assert!(
-            lines.contains(&format!("unconditional_peers = [{listed}, \"door\"]").as_str()),
+            lines.contains(
+                &format!("unconditional_peers = [{listed}, \"rpc\", \"follower\"]").as_str()
+            ),
             "a seat whose bucket is full of seats refuses the RPC node"
         );
-        let without = seat_p2p(&peers, "", "v.json", "b.json");
+        let without = seat_p2p(&peers, &[], "v.json", "b.json");
         assert!(without.contains(&format!("unconditional_peers = [{listed}]")));
     }
 

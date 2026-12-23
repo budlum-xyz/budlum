@@ -1,0 +1,266 @@
+//! The door steps of the local rehearsal (`--local --doors`).
+//!
+//! Everything an institution, an operator or a user does on the chain goes
+//! through a transaction door. These steps go through them with the real
+//! programs, on the form of the testnet, and read each outcome back from the
+//! chain: ballots of both lanes, a bank domain, identities, external domains,
+//! zk domains, and the life of a validator.
+//!
+//! A vote takes 25 minutes and a decision another 50 before it counts, so the
+//! steps are ordered around two ballots: what needs no decision runs while
+//! the first one waits. A step that fails takes the steps down that build on
+//! it (`needs`); the others still run, so one night shows every fault.
+//! `--steps 6,10` runs some of them alone.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::time::Instant;
+
+use super::network::{self, field, local, tries};
+use super::{
+    balance, call, line_value, nonce, quantity, wait_for, wallet, Backend, LocalStack, Verdict,
+    Wallets, TREASURY,
+};
+use crate::json::{self, Value};
+
+/// Base units of one BUD.
+pub(super) const BUD: u64 = 1_000_000;
+/// Votes a proposal takes, in epochs: the least the chain accepts.
+const BALLOT_EPOCHS: &str = "10";
+
+type Step = for<'w, 'b, 'r> fn(&'w mut World<'b, 'r>) -> Result<String, String>;
+
+/// One step and the steps it builds on, by number.
+pub(super) struct DoorStep {
+    pub(super) name: &'static str,
+    pub(super) needs: &'static [usize],
+    pub(super) run: Step,
+}
+
+/// The number the first door step carries.
+const FIRST: usize = super::CHAIN_STEPS + 1;
+
+/// The door steps, in order.
+pub(super) const STEPS: [DoorStep; 1] = [DoorStep {
+    name: "6. the seats are funded, the echoes run",
+    needs: &[],
+    run: funds,
+}];
+
+/// What the steps hand to each other.
+pub(super) struct World<'b, 'r> {
+    pub(super) backend: &'b mut Backend<'r>,
+    pub(super) wallets: &'b Wallets,
+    /// The proposals on the ballot, by what they ask.
+    pub(super) ballots: BTreeMap<&'static str, u64>,
+}
+
+/// Who signs a transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Signer {
+    /// The validator of a seat.
+    Seat(usize),
+    /// The wallet of a seat's work-lane member.
+    Work(usize),
+    /// The ceremony wallet `<name>.key`.
+    Wallet(&'static str),
+    /// An authority of the quorum key file `<name>.keys`, counted from 0.
+    Authority(&'static str, usize),
+}
+
+impl World<'_, '_> {
+    pub(super) fn stack(&mut self) -> Result<(&Path, &mut LocalStack), String> {
+        local(self.backend)
+    }
+
+    /// The path of the ceremony file `name`.
+    pub(super) fn file(&self, name: &str) -> String {
+        self.backend.ceremony_file(name)
+    }
+
+    /// The path of a file the steps write, by name.
+    pub(super) fn paper(&mut self, name: &str) -> Result<String, String> {
+        let (_, stack) = self.stack()?;
+        let dir = stack.work_dir.join("papers");
+        fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        Ok(dir.join(name).display().to_string())
+    }
+
+    fn signs(&self, signer: Signer) -> Vec<String> {
+        match signer {
+            Signer::Seat(seat) => vec![
+                "--validator-key-file".into(),
+                self.file(&format!("validator{seat}.key")),
+            ],
+            Signer::Work(seat) => {
+                vec![
+                    "--key-file".into(),
+                    self.file(&format!("work{seat}.wallet")),
+                ]
+            }
+            Signer::Wallet(name) => vec!["--key-file".into(), self.backend.wallet_path(name)],
+            Signer::Authority(set, place) => vec![
+                "--quorum-keys".into(),
+                self.file(&format!("{set}.keys")),
+                "--authority".into(),
+                place.to_string(),
+            ],
+        }
+    }
+
+    /// Send the transaction `args` name, signed by `signer`, and return once
+    /// it is in a block.
+    pub(super) fn door(&self, signer: Signer, args: &[&str]) -> Result<String, String> {
+        let signs = self.signs(signer);
+        let mut full = args.to_vec();
+        full.extend(signs.iter().map(String::as_str));
+        full.push("--wait");
+        self.backend.bud(&full)
+    }
+
+    /// [`Self::door`] for a transaction the chain has to refuse with a reason
+    /// that contains `why`.
+    pub(super) fn refused(&self, signer: Signer, args: &[&str], why: &str) -> Result<(), String> {
+        match self.door(signer, args) {
+            Ok(said) => Err(format!("`bud {}` went through: {said}", args.join(" "))),
+            Err(said) if said.contains(why) => Ok(()),
+            Err(said) => Err(format!(
+                "`bud {}` was refused, but not because of `{why}`: {said}",
+                args.join(" ")
+            )),
+        }
+    }
+
+    /// The account `signer` signs for, without `0x`.
+    pub(super) fn address(&self, signer: Signer) -> Result<String, String> {
+        match signer {
+            Signer::Seat(seat) => self
+                .backend
+                .validator_address(seat)
+                .map(|address| address.trim_start_matches("0x").to_string()),
+            Signer::Work(seat) => work_member(&self.file(&format!("work/work{seat}.json"))),
+            Signer::Wallet(name) => {
+                let said = self.backend.bud(&[
+                    "wallet",
+                    "address",
+                    "--key-file",
+                    &self.backend.wallet_path(name),
+                ])?;
+                line_value(&said, "address: 0x")
+                    .ok_or_else(|| format!("bud wallet address named none for {name}"))
+            }
+            Signer::Authority(set, place) => authority(&self.file(&format!("{set}.json")), place),
+        }
+    }
+
+    /// Pay out of the treasury, in whole BUD, and return once all of it
+    /// landed.
+    pub(super) fn pay(&self, to: &[(String, u64)]) -> Result<(), String> {
+        let treasury = self.address(Signer::Wallet(TREASURY))?;
+        let file = self.backend.wallet_path(TREASURY);
+        // A sender keeps a short queue in the pool.
+        for part in to.chunks(16) {
+            let first = nonce(&treasury);
+            for ((address, bud), place) in part.iter().zip(0u64..) {
+                self.backend.bud(&[
+                    "tx",
+                    "send",
+                    "--key-file",
+                    &file,
+                    "--to",
+                    address,
+                    "--amount",
+                    &bud.saturating_mul(BUD).to_string(),
+                    "--fee",
+                    &network::fee_for(bud.saturating_mul(BUD)).to_string(),
+                    "--nonce",
+                    &(first + place).to_string(),
+                ])?;
+            }
+            let last = first + u64::try_from(part.len()).unwrap_or(0);
+            wait_for(tries(180), || (nonce(&treasury) >= last).then_some(())).ok_or_else(|| {
+                format!(
+                    "the treasury's payments stood at nonce {} of {last} after 180 s",
+                    nonce(&treasury)
+                )
+            })?;
+        }
+        Ok(())
+    }
+}
+
+fn read_json(path: &str) -> Result<Value, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    json::parse(&text).map_err(|e| format!("{path} is no JSON: {e}"))
+}
+
+/// The account in the ceremony record of a work-lane member.
+fn work_member(path: &str) -> Result<String, String> {
+    field(&read_json(path)?, "address")
+        .map(|address| address.trim_start_matches("0x").to_string())
+        .ok_or_else(|| format!("{path} names no address"))
+}
+
+/// The account of authority `place` of a public quorum record: the first 32
+/// bytes of its key.
+fn authority(path: &str, place: usize) -> Result<String, String> {
+    read_json(path)?
+        .get("poa_authority_keys")
+        .and_then(Value::as_array)
+        .and_then(|keys| keys.get(place)?.as_str()?.get(..64).map(str::to_string))
+        .ok_or_else(|| format!("{path} holds no authority {place}"))
+}
+
+/// The steps a run leaves out, with the reason, and the ones it lands.
+pub(super) fn run(
+    backend: &mut Backend<'_>,
+    wallets: &Wallets,
+    only: &[usize],
+    verdicts: &mut Vec<Verdict>,
+) {
+    let mut world = World {
+        backend,
+        wallets,
+        ballots: BTreeMap::new(),
+    };
+    let mut fallen: Vec<usize> = Vec::new();
+    for (step, number) in STEPS.iter().zip(FIRST..) {
+        if !only.is_empty() && !only.contains(&number) {
+            continue;
+        }
+        if let Some(cause) = step.needs.iter().find(|need| fallen.contains(need)) {
+            fallen.push(number);
+            verdicts.push(Verdict::landed(
+                step.name,
+                Err(format!("not run: it builds on step {cause}, which failed")),
+            ));
+            continue;
+        }
+        println!(
+            "rehearsal: {}: started after {}s",
+            step.name,
+            super::elapsed_secs()
+        );
+        let started = Instant::now();
+        let result = (step.run)(&mut world)
+            .and_then(|detail| {
+                network::one_history(world.backend).map(|seen| format!("{detail}; {seen}"))
+            })
+            .map(|detail| format!("{detail} ({} s)", started.elapsed().as_secs()));
+        if result.is_err() {
+            fallen.push(number);
+        }
+        verdicts.push(Verdict::landed(step.name, result));
+    }
+}
+
+fn funds(world: &mut World<'_, '_>) -> Result<String, String> {
+    let _ = (
+        balance(""),
+        quantity(&Value::Null),
+        call("", ""),
+        wallet(world.backend, ""),
+    );
+    Err("not written".into())
+}

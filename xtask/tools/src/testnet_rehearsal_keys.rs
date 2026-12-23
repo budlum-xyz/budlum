@@ -1,7 +1,8 @@
 //! The throwaway keys of a rehearsal ceremony.
 //!
 //! A production lane key is a tree of 2^20 one-time keys, and a testnet
-//! ceremony names twenty of them: minutes of every core for each.
+//! ceremony names dozens of them: with its standby a seat's key took six to
+//! seven minutes of four cores.
 //! `testnet-rehearsal --prepare <dir>` makes the keys once, one after
 //! another, and goes on where an interrupted run stopped;
 //! `--ceremony <dir>` starts the stack from a copy of them. A key signs from
@@ -12,7 +13,9 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
-use super::{line_value, run_bin, BANK_DOMAIN, BANK_RECORD, CHAIN_ID};
+use super::{
+    line_value, run_bin, BANK_DOMAIN, BANK_RECORD, CHAIN_ID, PARTNER_DOMAIN, PARTNER_RECORD,
+};
 
 /// The validator and the work-lane member that join the running network.
 pub(super) const JOINER: &str = "joiner";
@@ -214,9 +217,13 @@ pub(super) fn work(seat: usize) -> Key {
     }
 }
 
-/// The signers of the quorum domains: the two echo domains of the genesis
-/// and the bank domain a scenario registers.
-pub(super) fn quorums() -> [Key; 3] {
+/// The signers of the BFT echo domain, each with a key file of its own, as
+/// four operators hold them.
+pub(super) const ECHO_BFT: [&str; 4] = ["echo-bft1", "echo-bft2", "echo-bft3", "echo-bft4"];
+
+/// The signers of the quorum domains: the two echo domains of the genesis,
+/// the bank domain a scenario registers and the domain it trades with.
+pub(super) fn quorums() -> Vec<Key> {
     let key = |name: &str, kind, count, chain_id| Key {
         name: name.to_string(),
         kind: Kind::Quorum {
@@ -226,11 +233,13 @@ pub(super) fn quorums() -> [Key; 3] {
         },
         folder: "",
     };
-    [
+    let mut keys = vec![
         key("echo-poa", "poa", "4", "45261"),
-        key("echo-bft", "bft", "4", "45261"),
         key(BANK_RECORD, "poa", "3", BANK_DOMAIN),
-    ]
+        key(PARTNER_RECORD, "poa", "3", PARTNER_DOMAIN),
+    ];
+    keys.extend(ECHO_BFT.map(|name| key(name, "bft", "1", "45261")));
+    keys
 }
 
 /// The two that join later. Their records stay out of the folders the
@@ -319,7 +328,7 @@ mod tests {
     #[test]
     fn a_ceremony_reads_no_record_of_a_later_joiner() {
         let keys = all(8);
-        assert_eq!(keys.len(), 21);
+        assert_eq!(keys.len(), 25);
         for key in joiners() {
             assert!(!key.record().contains('/'));
         }

@@ -13,15 +13,18 @@
 //! 10. two seats are cut off: the others finalize, the two catch up later;
 //! 11. the network splits evenly: neither side finalizes, and finality
 //!     returns once the link does;
-//! 12. three seats lose their work-lane key: blocks go on as provisional
-//!     ones and nothing is final until the keys are back;
-//! 13. three seats lose their validator key: blocks stay locked and nothing
-//!     is final until the keys are back;
-//! 14. the public listener is asked for more than its budget: it answers 429,
+//! 12. three seats lose their work-lane key: blocks stay locked, nothing is
+//!     final until the keys are back, and the alarms for it ring;
+//! 13. three seats lose their validator key: the same;
+//! 14. every seat loses its work-lane key: blocks are provisional until the
+//!     lane is back;
+//! 15. every seat loses its validator key: the lock leaders propose, a minute
+//!     after the last block;
+//! 16. the public listener is asked for more than its budget: it answers 429,
 //!     never a server error, and the chain does not notice;
-//! 15. a proof exported from the node is verified without one, and a file
+//! 17. a proof exported from the node is verified without one, and a file
 //!     with one changed byte is refused;
-//! 16. the genesis assembles again to the same bytes, and its hash is that
+//! 18. the genesis assembles again to the same bytes, and its hash is that
 //!     of block 0.
 //!
 //! After every step each running node has to hold one history: the same
@@ -36,10 +39,11 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use super::{
-    balance, call, call_at, finalized, line_value, local_metrics_snapshot, log_tail, metric_u64,
-    nonce, quantity, rpc, signed_tx_hash, tip, wait_for, wallet, Backend, FullNode, Lanes,
-    LocalStack, Verdict, Wallets, CHAIN_ID, FAUCET_PORT, INDEXER_PORT, LOCAL_VAL_METRICS_BASE,
-    PAUSE, RPC_NODE, RPC_PORT, TESTNET_RPC_RATE_LIMIT_PER_MINUTE, WALLET_PASSWORD,
+    alarms, balance, call, call_at, finalized, line_value, local_metrics_snapshot, log_tail,
+    metric_u64, nonce, quantity, rpc, signed_tx_hash, tip, wait_for, wallet, Backend, FullNode,
+    Lanes, LocalStack, Verdict, Wallets, CHAIN_ID, FAUCET_PORT, INDEXER_PORT,
+    LOCAL_VAL_METRICS_BASE, PAUSE, RPC_NODE, RPC_PORT, TESTNET_RPC_RATE_LIMIT_PER_MINUTE,
+    WALLET_PASSWORD,
 };
 use crate::backup_drill;
 use crate::json::Value;
@@ -59,7 +63,7 @@ pub(super) const FOLLOWER: FullNode = FullNode {
 type Step = fn(&mut Backend<'_>, &Wallets) -> Result<String, String>;
 
 /// The network steps, in order.
-pub(super) const STEPS: [(&str, Step); 11] = [
+pub(super) const STEPS: [(&str, Step); 13] = [
     ("6. a node syncs from nothing", fresh_sync),
     ("7. echo domains raise the grade", echoes),
     ("8. an echo domain stops and returns", echo_loss),
@@ -68,40 +72,79 @@ pub(super) const STEPS: [(&str, Step); 11] = [
     ("11. an even split", even_split),
     ("12. lane B below its quorum", lane_b_loss),
     ("13. lane A below its quorum", lane_a_loss),
-    ("14. load on the public listener", listener_load),
-    ("15. a proof checked without a node", exported_proof),
-    ("16. the genesis assembles again", same_genesis),
+    ("14. lane B away as a whole", lane_b_gone),
+    ("15. lane A away as a whole", lane_a_gone),
+    ("16. load on the public listener", listener_load),
+    ("17. a proof checked without a node", exported_proof),
+    ("18. the genesis assembles again", same_genesis),
 ];
 
 /// Blocks between two checkpoints of the testnet profile.
 const CHECKPOINT_BLOCKS: u64 = 5;
 /// The full grade: stake, work and authority all stand behind a checkpoint.
 const FULL_GRADE: &str = "triple_family";
-/// The echo domains the rehearsal genesis seeds and the signer record of
-/// each: work, BFT and authority.
-const ECHO_DOMAINS: [(u32, Option<&str>); 3] = [(1, None), (3, Some("echo-bft")), (4, Some(POA))];
-const POA: &str = "echo-poa";
-const POA_DOMAIN: u32 = 4;
+/// A settlement domain and the signer records of its set, one for each
+/// process that signs. A work domain has none.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Produced {
+    pub(super) id: u32,
+    pub(super) records: &'static [&'static str],
+}
+
+/// The echo domains the rehearsal genesis seeds: work, BFT and authority.
+pub(super) const ECHO_DOMAINS: [Produced; 3] = [
+    Produced {
+        id: 1,
+        records: &[],
+    },
+    Produced {
+        id: 3,
+        records: &super::keys::ECHO_BFT,
+    },
+    ECHO_POA,
+];
+const ECHO_POA: Produced = Produced {
+    id: 4,
+    records: &["echo-poa"],
+};
 /// The seats a drill takes away: more than a third of the eight, so the rest
 /// is no quorum.
 const LOST_SEATS: [usize; 3] = [6, 7, 8];
+const ALL_SEATS: [usize; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 
 /// Alert conditions that hold on one node at one moment
 /// (`ops/monitoring/alerts.yml`): the metric and the value it stays below on
 /// a network that is well.
-const QUIET: [(&str, u64); 6] = [
+const QUIET: [(&str, u64); 7] = [
     ("budlum_finality_stalled", 1),
     ("budlum_finality_lag_checkpoints", 4),
     ("budlum_lock_lag_blocks", 21),
     ("budlum_checkpoints_without_quorum", 3),
     ("budlum_provisional_blocks_recent", 11),
+    ("budlum_fallback_blocks_recent", 3),
     ("budlum_state_root_mismatch_total", 1),
 ];
 
-/// Run the steps, each followed by the check that every node holds one
-/// history. The first failure ends the run.
-pub(super) fn run(backend: &mut Backend<'_>, wallets: &Wallets, verdicts: &mut Vec<Verdict>) {
-    for (name, step) in STEPS {
+/// The alarms these steps cause.
+pub(super) const ALARMS: &[&str] = &[STALLED, NO_QUORUM, PROVISIONAL, FALLBACK];
+const STALLED: &str = "BudlumFinalityRecoveryThreshold";
+const NO_QUORUM: &str = "BudlumCheckpointsWithoutQuorum";
+const PROVISIONAL: &str = "BudlumProvisionalBlocks";
+const FALLBACK: &str = "BudlumFallbackBlocks";
+
+/// Run the steps `only` names, or all of them, each followed by the check
+/// that every node holds one history. The first failure ends the run. Alone,
+/// step 7 needs no other, step 8 needs step 7 and step 9 step 6.
+pub(super) fn run(
+    backend: &mut Backend<'_>,
+    wallets: &Wallets,
+    only: &[usize],
+    verdicts: &mut Vec<Verdict>,
+) {
+    for ((name, step), number) in STEPS.into_iter().zip(super::CHAIN_STEPS + 1..) {
+        if !only.is_empty() && !only.contains(&number) {
+            continue;
+        }
         println!(
             "rehearsal: {name}: started after {}s",
             super::elapsed_secs()
@@ -120,7 +163,9 @@ pub(super) fn run(backend: &mut Backend<'_>, wallets: &Wallets, verdicts: &mut V
     }
 }
 
-fn local<'b>(backend: &'b mut Backend<'_>) -> Result<(&'b Path, &'b mut LocalStack), String> {
+pub(super) fn local<'b>(
+    backend: &'b mut Backend<'_>,
+) -> Result<(&'b Path, &'b mut LocalStack), String> {
     match backend {
         Backend::Local { root, stack } => Ok((root, stack)),
         Backend::Compose { .. } => Err("the network steps run on the --local stack".into()),
@@ -128,24 +173,24 @@ fn local<'b>(backend: &'b mut Backend<'_>) -> Result<(&'b Path, &'b mut LocalSta
 }
 
 /// `count` in the type the poll helper takes, for a wait of `secs` seconds.
-fn tries(secs: u64) -> u32 {
+pub(super) fn tries(secs: u64) -> u32 {
     u32::try_from(secs / PAUSE.as_secs()).unwrap_or(u32::MAX)
 }
 
 /// The metrics page of the node behind `port`.
-fn metrics(port: u16) -> Option<String> {
+pub(super) fn metrics(port: u16) -> Option<String> {
     rpc::request("GET", port, "/metrics", None, Duration::from_secs(5))
         .ok()
         .filter(rpc::Reply::is_success)
         .map(|reply| reply.body)
 }
 
-fn gauge(port: u16, name: &str) -> Option<u64> {
+pub(super) fn gauge(port: u16, name: &str) -> Option<u64> {
     metric_u64(&metrics(port)?, name)
 }
 
 /// The metrics port of `seat`.
-fn seat_port(seat: usize) -> Result<u16, String> {
+pub(super) fn seat_port(seat: usize) -> Result<u16, String> {
     u16::try_from(seat)
         .map(|seat| LOCAL_VAL_METRICS_BASE + seat)
         .map_err(|_| "seat overflow".into())
@@ -167,7 +212,7 @@ fn running(stack: &LocalStack) -> Result<Vec<(String, u16)>, String> {
 
 /// The finalized height a node exports and the leading bits of that block's
 /// hash.
-fn finalized_mark(port: u16) -> Option<(u64, u64)> {
+pub(super) fn finalized_mark(port: u16) -> Option<(u64, u64)> {
     let page = metrics(port)?;
     Some((
         metric_u64(&page, "budlum_finalized_height")?,
@@ -176,23 +221,23 @@ fn finalized_mark(port: u16) -> Option<(u64, u64)> {
 }
 
 /// The text of one field of a block or header.
-fn field(value: &Value, name: &str) -> Option<String> {
+pub(super) fn field(value: &Value, name: &str) -> Option<String> {
     value.get(name).and_then(Value::as_str).map(str::to_string)
 }
 
 /// Block `height` as the node on `port` holds it: its hash and state root.
-fn block_at(port: u16, height: u64) -> Option<(String, String)> {
+pub(super) fn block_at(port: u16, height: u64) -> Option<(String, String)> {
     let block = call_at(port, "bud_getBlockByNumber", &format!("[{height}]"))?;
     Some((field(&block, "hash")?, field(&block, "stateRoot")?))
 }
 
-fn finalized_at(port: u16) -> Option<u64> {
+pub(super) fn finalized_at(port: u16) -> Option<u64> {
     call_at(port, "bud_getStatus", "[]")?
         .get("finalizedHeight")
         .and_then(quantity)
 }
 
-fn tip_at(port: u16) -> Option<u64> {
+pub(super) fn tip_at(port: u16) -> Option<u64> {
     call_at(port, "bud_blockNumber", "[]")
         .as_ref()
         .and_then(quantity)
@@ -207,7 +252,7 @@ fn intake_digest(port: u16) -> Option<String> {
 
 /// Every running node finalized the same block, and the two full nodes agree
 /// on the state behind it.
-fn one_history(backend: &mut Backend<'_>) -> Result<String, String> {
+pub(super) fn one_history(backend: &mut Backend<'_>) -> Result<String, String> {
     let (_, stack) = local(backend)?;
     let nodes = running(stack)?;
     let mut marks = Vec::new();
@@ -321,7 +366,7 @@ fn newest_global_header(port: u16, height: u64) -> Option<u64> {
 }
 
 /// Wait until no single-node alert condition of [`QUIET`] holds on any node.
-fn quiet_again(backend: &mut Backend<'_>, secs: u64) -> Result<(), String> {
+pub(super) fn quiet_again(backend: &mut Backend<'_>, secs: u64) -> Result<(), String> {
     let (_, stack) = local(backend)?;
     let nodes = running(stack)?;
     let mut loud = Vec::new();
@@ -348,14 +393,14 @@ fn quiet_again(backend: &mut Backend<'_>, secs: u64) -> Result<(), String> {
 
 /// Where the chain says a transaction stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Standing {
+pub(super) struct Standing {
     block: u64,
     is_final: bool,
     provisional: bool,
     grade: Option<String>,
 }
 
-fn standing(hash: &str) -> Option<Standing> {
+pub(super) fn standing(hash: &str) -> Option<Standing> {
     let receipt = call("bud_getTransactionReceipt", &format!("[\"{hash}\"]"))?;
     Some(Standing {
         block: receipt.get("blockNumber").and_then(quantity)?,
@@ -379,7 +424,12 @@ fn rank(grade: Option<&str>) -> Option<u8> {
 
 /// Send `amount` from alice to `to`, one transaction after the last one
 /// landed, and return its hash.
-fn send(backend: &Backend<'_>, wallets: &Wallets, to: &str, amount: u64) -> Result<String, String> {
+pub(super) fn send(
+    backend: &Backend<'_>,
+    wallets: &Wallets,
+    to: &str,
+    amount: u64,
+) -> Result<String, String> {
     let next = nonce(&wallets.alice);
     let output = backend.bud(&[
         "tx",
@@ -391,7 +441,7 @@ fn send(backend: &Backend<'_>, wallets: &Wallets, to: &str, amount: u64) -> Resu
         "--amount",
         &amount.to_string(),
         "--fee",
-        "1000",
+        &fee_for(amount).to_string(),
         "--nonce",
         &next.to_string(),
     ])?;
@@ -401,34 +451,48 @@ fn send(backend: &Backend<'_>, wallets: &Wallets, to: &str, amount: u64) -> Resu
     Ok(hash)
 }
 
+/// A fee every transfer of `amount` pays with: the chain asks for a share of
+/// the amount (`transfer_fee_ppm`, 200 at genesis) and one base fee.
+pub(super) const fn fee_for(amount: u64) -> u64 {
+    amount / 1_000 + 1_000
+}
+
 /// A transfer whose finality a step watches.
-fn probe(backend: &Backend<'_>, wallets: &Wallets) -> Result<String, String> {
+pub(super) fn probe(backend: &Backend<'_>, wallets: &Wallets) -> Result<String, String> {
     send(backend, wallets, &wallets.bob, 1_000)
 }
 
 impl LocalStack {
-    fn start_follower(&mut self, root: &Path) -> Result<(), String> {
+    pub(super) fn start_follower(&mut self, root: &Path) -> Result<(), String> {
         let child = self.spawn_full_node(root, &FOLLOWER)?;
         self.follower = Some(child);
         Ok(())
     }
 
     /// Kill the second full node, as a power cut would.
-    fn kill_follower(&mut self) {
+    pub(super) fn kill_follower(&mut self) {
         if let Some(mut child) = self.follower.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
     }
 
-    /// Start the producer of echo domain `domain`.
-    fn start_producer(
-        &mut self,
-        root: &Path,
-        domain: u32,
-        record: Option<&str>,
-    ) -> Result<(), String> {
-        let path = self.work_dir.join(format!("logs/producer{domain}.log"));
+    /// Start what runs `domain`: one process carries its blocks and signs
+    /// with the first key file, and every other key file has a process of its
+    /// own.
+    pub(super) fn start_producer(&mut self, root: &Path, domain: Produced) -> Result<(), String> {
+        let mut children = Vec::new();
+        for place in 0..domain.records.len().max(1) {
+            children.push(self.spawn_producer(root, domain, place)?);
+        }
+        self.producers.insert(domain.id, children);
+        Ok(())
+    }
+
+    /// Process `place` of `domain`; the first one carries.
+    fn spawn_producer(&self, root: &Path, domain: Produced, place: usize) -> Result<Child, String> {
+        let id = domain.id;
+        let path = self.work_dir.join(format!("logs/producer{id}.log"));
         let log = fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -437,63 +501,72 @@ impl LocalStack {
         let err = log
             .try_clone()
             .map_err(|e| format!("cannot clone {}: {e}", path.display()))?;
+        let hub = if self.follower.is_some() {
+            FOLLOWER.public
+        } else {
+            RPC_PORT
+        };
         let mut command = Command::new(self.bin_dir.join("budlum-domain-producer"));
         command
-            .arg(format!("--follow={domain}"))
+            .arg(format!("--follow={id}"))
             .arg(format!("--signing-chain-id={CHAIN_ID}"))
-            .arg(format!("--rpc-url=http://127.0.0.1:{}", FOLLOWER.public))
-            .arg("--key-file")
-            .arg(self.ceremony_dir.join(format!("{}.key", carrier(domain))));
-        if let Some(record) = record {
-            let shares = self.work_dir.join(format!("domain{domain}"));
+            .arg(format!("--rpc-url=http://127.0.0.1:{hub}"));
+        if place == 0 {
+            command
+                .arg("--key-file")
+                .arg(self.ceremony_dir.join(format!("{}.key", carrier(id))));
+        }
+        if let Some(record) = domain.records.get(place) {
+            let shares = self.work_dir.join(format!("domain{id}"));
             fs::create_dir_all(&shares)
                 .map_err(|e| format!("cannot create {}: {e}", shares.display()))?;
+            for record in domain.records {
+                command
+                    .arg("--quorum-record")
+                    .arg(self.ceremony_dir.join(format!("{record}.json")));
+            }
             command
-                .arg("--quorum-record")
-                .arg(self.ceremony_dir.join(format!("{record}.json")))
                 .arg("--quorum-keys")
                 .arg(self.ceremony_dir.join(format!("{record}.keys")))
                 .arg("--work-dir")
                 .arg(shares);
         }
-        let child: Child = command
+        command
             .env("BUD_WALLET_PASSWORD", WALLET_PASSWORD)
             .env("BUDLUM_KEY_PASSWORD", WALLET_PASSWORD)
             .current_dir(root)
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(err))
             .spawn()
-            .map_err(|e| format!("cannot spawn the producer of domain {domain}: {e}"))?;
-        self.producers.insert(domain, child);
-        Ok(())
+            .map_err(|e| format!("cannot spawn the producer of domain {id}: {e}"))
     }
 
-    fn stop_producer(&mut self, domain: u32) {
-        if let Some(mut child) = self.producers.remove(&domain) {
+    pub(super) fn stop_producer(&mut self, domain: u32) {
+        for mut child in self.producers.remove(&domain).unwrap_or_default() {
             let _ = child.kill();
             let _ = child.wait();
         }
     }
 
-    /// Restart the seats of [`LOST_SEATS`] with the keys of `lanes`.
-    fn relane(&mut self, root: &Path, lanes: Lanes) -> Result<(), String> {
-        for seat in LOST_SEATS {
-            self.stop_seat(seat)?;
+    /// Restart `seats` with the keys of `lanes`.
+    fn relane(&mut self, root: &Path, seats: &[usize], lanes: Lanes) -> Result<(), String> {
+        for seat in seats {
+            self.stop_seat(*seat)?;
         }
-        for seat in LOST_SEATS {
-            self.spawn_seat(root, seat, lanes)?;
+        for seat in seats {
+            self.spawn_seat(root, *seat, lanes)?;
         }
-        self.wait_until_ready(&LOST_SEATS)
+        self.wait_until_ready(seats)
     }
 }
 
 /// The wallet that carries the blocks of `domain`.
-fn carrier(domain: u32) -> String {
+pub(super) fn carrier(domain: u32) -> String {
     format!("echo{domain}")
 }
 
 /// The follower reached the tip the RPC node had when this was called.
-fn follower_caught_up(secs: u64) -> Result<u64, String> {
+pub(super) fn follower_caught_up(secs: u64) -> Result<u64, String> {
     let target = tip();
     let mut seen = 0;
     wait_for(tries(secs), || {
@@ -529,14 +602,14 @@ fn fresh_sync(backend: &mut Backend<'_>, _: &Wallets) -> Result<String, String> 
 fn echoes(backend: &mut Backend<'_>, wallets: &Wallets) -> Result<String, String> {
     // Each domain's carrier pays for its blocks out of its own account.
     let share = balance(&wallets.alice) / 10;
-    for (domain, _) in ECHO_DOMAINS {
-        let file = backend.wallet_path(&carrier(domain));
+    for domain in ECHO_DOMAINS {
+        let file = backend.wallet_path(&carrier(domain.id));
         let address = wallet(backend, &file)?;
         send(backend, wallets, &address, share)?;
     }
     let (root, stack) = local(backend)?;
-    for (domain, record) in ECHO_DOMAINS {
-        stack.start_producer(root, domain, record)?;
+    for domain in ECHO_DOMAINS {
+        stack.start_producer(root, domain)?;
     }
     let hash = probe(backend, wallets)?;
     let started = Instant::now();
@@ -574,7 +647,7 @@ fn echoes(backend: &mut Backend<'_>, wallets: &Wallets) -> Result<String, String
     })?;
     let mut heights = BTreeMap::new();
     let grown = wait_for(tries(300), || {
-        for (domain, _) in ECHO_DOMAINS {
+        for Produced { id: domain, .. } in ECHO_DOMAINS {
             let height = call("bud_getDomainInfo", &format!("[{domain}]"))
                 .as_ref()
                 .and_then(|info| info.get("lastCommittedHeight"))
@@ -595,8 +668,13 @@ fn echoes(backend: &mut Backend<'_>, wallets: &Wallets) -> Result<String, String
             "three domains echo and the gauge counts {counted:?}"
         ));
     }
+    // Nothing went wrong up to here, so no operator was called.
+    let heard = alarms::heard()?;
+    if !heard.is_empty() {
+        return Err(format!("a network that is well rang {heard:?}"));
+    }
     Ok(format!(
-        "a transfer went {}; domain heights {heights:?}",
+        "a transfer went {}; domain heights {heights:?}; no alarm rang",
         path.join(", ")
     ))
 }
@@ -608,7 +686,7 @@ fn producer_words(backend: &mut Backend<'_>) -> String {
     };
     ECHO_DOMAINS
         .iter()
-        .map(|(domain, _)| {
+        .map(|Produced { id: domain, .. }| {
             let path = stack.work_dir.join(format!("logs/producer{domain}.log"));
             format!("producer {domain} ends:\n{}", log_tail(&path, 5))
         })
@@ -618,7 +696,7 @@ fn producer_words(backend: &mut Backend<'_>) -> String {
 
 /// Wait for a probe transfer to reach a checkpoint and read its grade once
 /// `settled` accepts it.
-fn graded(
+pub(super) fn graded(
     backend: &Backend<'_>,
     wallets: &Wallets,
     secs: u64,
@@ -635,7 +713,7 @@ fn graded(
 
 fn echo_loss(backend: &mut Backend<'_>, wallets: &Wallets) -> Result<String, String> {
     let (_, stack) = local(backend)?;
-    stack.stop_producer(POA_DOMAIN);
+    stack.stop_producer(ECHO_POA.id);
     let before = finalized();
     // Eight checkpoints after its last echo the domain no longer counts.
     let started = Instant::now();
@@ -652,15 +730,16 @@ fn echo_loss(backend: &mut Backend<'_>, wallets: &Wallets) -> Result<String, Str
     }
     let lower = graded(backend, wallets, 300, |grade| grade == "triple")?;
     let (root, stack) = local(backend)?;
-    stack.start_producer(root, POA_DOMAIN, Some(POA))?;
+    stack.start_producer(root, ECHO_POA)?;
     let full = graded(backend, wallets, 600, |grade| grade == FULL_GRADE)?;
     wait_for(tries(120), || {
         gauge(RPC_NODE.metrics, "budlum_echo_domains_in_window").filter(|domains| *domains == 3)
     })
     .ok_or("the returned domain does not count as echoing")?;
     Ok(format!(
-        "finalized {before} -> {after} without domain {POA_DOMAIN}, which left the gauge after \
-         {left_after} s; new blocks reached {lower}, and {full} once it was back"
+        "finalized {before} -> {after} without domain {}, which left the gauge after \
+         {left_after} s; new blocks reached {lower}, and {full} once it was back",
+        ECHO_POA.id
     ))
 }
 
@@ -827,34 +906,50 @@ fn even_split(backend: &mut Backend<'_>, _: &Wallets) -> Result<String, String> 
     ))
 }
 
-/// Take a lane's keys from [`LOST_SEATS`], watch the chain without that
-/// lane's quorum, and give them back. `watch` checks what the blocks of that
-/// time look like.
+/// A lane that loses signers in a drill.
+struct LaneLoss {
+    /// The seats that lose their key of the lane.
+    seats: &'static [usize],
+    /// What those seats still sign for.
+    left: Lanes,
+    /// What an operator has to hear before the keys come back.
+    alarms: &'static [&'static str],
+}
+
+/// Take a lane's keys from the seats of `loss`, watch the chain, and give
+/// them back. `lost` says once the chain shows what the drill waits for, and
+/// `watch` what the blocks of that time look like.
 fn lane_loss(
     backend: &mut Backend<'_>,
     wallets: &Wallets,
-    left: Lanes,
+    loss: &LaneLoss,
+    lost: impl Fn(u64) -> Option<String>,
     watch: impl Fn(&Standing) -> Result<String, String>,
 ) -> Result<String, String> {
+    // What an earlier drill rang has to be over, or this one proves nothing.
+    alarms::silent(&[], 900)?;
     let (root, stack) = local(backend)?;
-    stack.relane(root, left)?;
-    let hash = probe(backend, wallets)?;
+    stack.relane(root, loss.seats, loss.left)?;
+    let sent = probe(backend, wallets);
     let before = finalized();
     let from = tip();
     let started = Instant::now();
-    // Long enough for the alert on checkpoints without a quorum.
-    let lost = wait_for(tries(400), || {
-        gauge(RPC_NODE.metrics, "budlum_checkpoints_without_quorum").filter(|missed| *missed >= 3)
-    });
+    let shown = wait_for(tries(900), || lost(from));
+    let heard = alarms::ringing_all(loss.alarms, 900);
     let after = finalized();
     let to = tip();
-    let seen = standing(&hash);
+    let seen = sent.as_ref().ok().and_then(|hash| standing(hash));
     let secs = started.elapsed().as_secs();
+    let looked = seen.as_ref().map(&watch);
+    // The keys come back whatever was seen: a later step needs the lane.
+    let back = Instant::now();
     let (root, stack) = local(backend)?;
-    stack.relane(root, Lanes::Both)?;
-    lost.ok_or_else(|| {
-        format!("without the quorum the chain counts no missed checkpoint after {secs} s")
+    stack.relane(root, loss.seats, Lanes::Both)?;
+    let hash = sent?;
+    let shown = shown.ok_or_else(|| {
+        format!("the chain does not show the loss after {secs} s; tip {from} -> {to}")
     })?;
+    let heard = heard?;
     if after != before {
         return Err(format!(
             "without the quorum the chain finalized {before} -> {after}"
@@ -869,40 +964,102 @@ fn lane_loss(
             "a transfer without the quorum reads final: {seen:?}"
         ));
     }
-    let blocks = watch(&seen)?;
-    let back = Instant::now();
+    let blocks = looked.ok_or("nothing was looked at")??;
     wait_for(tries(600), || {
         standing(&hash).filter(|now| now.is_final && now.block == seen.block)
     })
     .ok_or("the transfer is not final 600 s after the keys were back")?;
+    // The restart of the seats is part of it: finality may return with the
+    // last but one of them.
     let back = back.elapsed().as_secs();
     quiet_again(backend, 900)?;
     Ok(format!(
-        "tip {from} -> {to} in {secs} s with finality at {before}; {blocks}; the same transfer was \
-         final {back} s after the keys were back"
+        "tip {from} -> {to} in {secs} s with finality at {before}; {shown}; {blocks}; {heard}; the \
+         same transfer was final {back} s after the seats were restarted with their keys"
     ))
 }
 
+/// Three checkpoints in a row closed without a certificate.
+fn no_quorum(_: u64) -> Option<String> {
+    gauge(RPC_NODE.metrics, "budlum_checkpoints_without_quorum")
+        .filter(|missed| *missed >= 3)
+        .map(|missed| format!("{missed} checkpoints without a certificate"))
+}
+
+/// The members left of either lane still lock the blocks. A block goes
+/// without a lock when its three lock leaders are all among the lost seats:
+/// one in 56 of them.
+fn blocks_are_locked(_: &Standing) -> Result<String, String> {
+    let recent = gauge(RPC_NODE.metrics, "budlum_provisional_blocks_recent")
+        .ok_or("the RPC node exports no provisional blocks")?;
+    if recent > 10 {
+        return Err(format!(
+            "{recent} of the last 100 blocks have no lane B lock, with five of eight members there"
+        ));
+    }
+    Ok(format!("{recent} of the last 100 blocks without a lock"))
+}
+
 fn lane_b_loss(backend: &mut Backend<'_>, wallets: &Wallets) -> Result<String, String> {
-    lane_loss(backend, wallets, Lanes::Stake, |seen| {
-        let recent = gauge(RPC_NODE.metrics, "budlum_provisional_blocks_recent").unwrap_or(0);
-        if !seen.provisional || recent == 0 {
-            return Err(format!(
-                "blocks without a lane B lock are not marked: {seen:?}, {recent} of the last 100"
-            ));
-        }
-        Ok(format!("{recent} of the last 100 blocks provisional"))
-    })
+    let loss = LaneLoss {
+        seats: &LOST_SEATS,
+        left: Lanes::Stake,
+        alarms: &[NO_QUORUM, STALLED],
+    };
+    lane_loss(backend, wallets, &loss, no_quorum, blocks_are_locked)
 }
 
 fn lane_a_loss(backend: &mut Backend<'_>, wallets: &Wallets) -> Result<String, String> {
-    lane_loss(backend, wallets, Lanes::Work, |seen| {
+    let loss = LaneLoss {
+        seats: &LOST_SEATS,
+        left: Lanes::Work,
+        alarms: &[NO_QUORUM, STALLED],
+    };
+    lane_loss(backend, wallets, &loss, no_quorum, blocks_are_locked)
+}
+
+/// Nobody is left to lock a block: every block is provisional.
+fn lane_b_gone(backend: &mut Backend<'_>, wallets: &Wallets) -> Result<String, String> {
+    let loss = LaneLoss {
+        seats: &ALL_SEATS,
+        left: Lanes::Stake,
+        alarms: &[PROVISIONAL],
+    };
+    let lost = |_| {
+        gauge(RPC_NODE.metrics, "budlum_provisional_blocks_recent")
+            .filter(|recent| *recent > 10)
+            .map(|recent| format!("{recent} of the last 100 blocks provisional"))
+    };
+    lane_loss(backend, wallets, &loss, lost, |seen| {
         if seen.provisional {
-            return Err(format!(
-                "lane B had its quorum and the block is provisional: {seen:?}"
-            ));
+            Ok("the transfer reads provisional".into())
+        } else {
+            Err(format!("a block nobody could lock is not marked: {seen:?}"))
         }
-        Ok("blocks kept their lane B lock".into())
+    })
+}
+
+/// Nobody is left to propose: the lock leaders do, a minute after the last
+/// block.
+fn lane_a_gone(backend: &mut Backend<'_>, wallets: &Wallets) -> Result<String, String> {
+    let loss = LaneLoss {
+        seats: &ALL_SEATS,
+        left: Lanes::Work,
+        alarms: &[FALLBACK],
+    };
+    let lost = |_| {
+        gauge(RPC_NODE.metrics, "budlum_fallback_blocks_recent")
+            .filter(|recent| *recent >= 3)
+            .map(|recent| format!("{recent} blocks proposed by lock leaders"))
+    };
+    lane_loss(backend, wallets, &loss, lost, |seen| {
+        if seen.provisional {
+            Err(format!(
+                "lane B is whole and the block of a lock leader is provisional: {seen:?}"
+            ))
+        } else {
+            Ok("the transfer went into a block of a lock leader".into())
+        }
     })
 }
 
