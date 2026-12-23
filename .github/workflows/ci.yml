@@ -1071,6 +1071,8 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --lib crypto:: 2>&1 | tee /tmp/pq-core-gate.txt
+          # The gate also names the root-witness tests of the account policy.
+          cargo test --lib account_abstraction::auth_policy:: 2>&1 | tee -a /tmp/pq-core-gate.txt
           cargo test --lib pq_verifier_disagreement_is_exported 2>&1 | tee -a /tmp/pq-core-gate.txt
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- pq-core-gate /tmp/pq-core-gate.txt
       - name: Differential test, one million inputs through both ML-DSA libraries
