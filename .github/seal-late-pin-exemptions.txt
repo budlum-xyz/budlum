@@ -24,3 +24,4 @@ ae3b01200bae4ee27fce42b90a4a4db41024e63d9237bd5885a991743df66d9a xtask/gates/pin
 a0f4400d8f79f78365cffd9f83d10cd9eb28200129311e5edc3f435c36dd23e8 xtask/gates/pins/budzero-tree.pins budzero/ budzero pins regenerated one commit after the proof system sources they digest, in a pushed history
 ff255639a68b0d320d625b48d310491236384b32c11148aff99780429724c3f5 .github/gate-source-provenance-baseline.txt xtask/gates/ provenance re-measured after the consensus-write gate source changed in earlier pushed commits
 de8f1ec2074adc963f9a2fab7a64e1eb20977eebb06ac2690d98d9b84e918d89 .github/gate-source-provenance-baseline.txt xtask/gates/ provenance re-measured one commit after a merge that brought a gate source change in
+9664d327105e7449c3169c2021bb0e57e023998b8df54dd4273d6d4299c13281 .github/gate-source-provenance-baseline.txt xtask/gates/ a trailing blank line reached the provenance file one commit after the merge; no digest changed
