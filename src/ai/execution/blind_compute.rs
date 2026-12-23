@@ -280,7 +280,7 @@ mod tests {
             .public_inputs
             .as_ref()
             .expect("public inputs")
-            .to_execution_inputs();
+            .to_execution_inputs([0; 4]);
         let mut deletions = DeletionSet::default();
         assert_eq!(bundle.request.input_commitment, proof.input_commitment);
         assert_eq!(bundle.result.output_commitment, proof.output_commitment);

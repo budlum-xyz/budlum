@@ -1,3 +1,4 @@
+pub mod block_proof;
 pub mod budzero_ee;
 pub mod coordinator;
 pub mod ee;

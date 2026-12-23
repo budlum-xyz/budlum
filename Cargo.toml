@@ -524,6 +524,16 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.p3-symmetric]
 opt-level = 3
+[profile.dev.package.p3-util]
+opt-level = 3
+[profile.dev.package.p3-keccak-air]
+opt-level = 3
+# The prover and the VM: Plonky3's generic code is compiled inside `bud-proof`,
+# and a recursive proof takes tens of minutes without optimisation.
+[profile.dev.package.bud-proof]
+opt-level = 3
+[profile.dev.package.bud-vm]
+opt-level = 3
 [profile.dev.package.raptorq]
 opt-level = 3
 # Upstream rust-libp2p 0.54 uses `debug_assert!(false, ...)` on asynchronous

@@ -777,8 +777,15 @@ impl AiExecutionPublicInputs {
         }
     }
 
+    /// The statement the proof is checked against. `sender_words` are the four
+    /// words of the sender the proof has to be for; they are not carried here,
+    /// so the caller names them: the chain passes the attaching transaction's
+    /// sender, never a value from the prover.
     #[must_use]
-    pub const fn to_execution_inputs(&self) -> bud_proof::ExecutionPublicInputs {
+    pub const fn to_execution_inputs(
+        &self,
+        sender_words: [u64; 4],
+    ) -> bud_proof::ExecutionPublicInputs {
         bud_proof::ExecutionPublicInputs {
             chain_id: self.chain_id,
             program_hash: self.program_hash,
@@ -787,7 +794,7 @@ impl AiExecutionPublicInputs {
             sender: self.sender,
             nonce: self.nonce,
             block_height: self.block_height,
-            sender_words: [0; 4],
+            sender_words,
             memory_words: self.memory_words,
             gas_limit: self.gas_limit,
             gas_used: self.gas_used,
@@ -818,7 +825,7 @@ impl AiExecutionProof {
     #[must_use]
     pub fn calculate_leaf(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
-        hasher.update(b"BDLM_AI_EXEC_PROOF_V2");
+        hasher.update(b"BDLM_AI_EXEC_PROOF_V3");
         hasher.update(self.model_id.0);
         hasher.update(self.input_commitment);
         hasher.update(self.output_commitment);
@@ -848,6 +855,7 @@ impl AiExecutionProof {
                 hasher.update(pi.trace_len.to_le_bytes());
                 hasher.update(pi.event_digest);
                 hasher.update(pi.state_writes_digest);
+                hasher.update(pi.memory_words.to_le_bytes());
             }
             None => hasher.update([0u8]),
         }

@@ -244,23 +244,20 @@ pub(crate) fn emit_swrite_digest_cells(a: &mut Asm, base_cell: u64, start_slot: 
     }
 }
 
-/// Executes and proves a `BudVM` guest program into a [`StarkProofObject`].
-///
-/// Checks that the guest halts with `exit_code == 0` and commits
-/// `(input_hash, output_hash)` via `SWrite[0..16]`, then generates a real
-/// 128-bit `BudAir` proof bound to `domain`.
+/// Executes a `BudVM` guest program and derives the public inputs its proof
+/// states. The trace stays in `vm`.
 ///
 /// # Errors
 ///
-/// Returns [`ProgClaimError`] if execution asserts, fails, mismatches the
-/// canonical I/O commitment, or STARK proving fails.
-pub fn prove_vm_program(
+/// Returns [`ProgClaimError`] if execution asserts, fails, or mismatches the
+/// canonical I/O commitment.
+pub(crate) fn execute_vm_program(
     program: &[u64],
     vm: &mut Vm,
     input_hash: Hash32,
     output_hash: Hash32,
     domain: DomainId,
-) -> Result<StarkProofObject, ProgClaimError> {
+) -> Result<ExecutionPublicInputs, ProgClaimError> {
     if program.is_empty() || program.len() > MAX_PROG_WORDS {
         return Err(ProgClaimError::InvalidInput("program length out of bounds"));
     }
@@ -290,7 +287,7 @@ pub fn prove_vm_program(
         &initial_register_reads(&vm.trace),
     );
 
-    let public_inputs = ExecutionPublicInputs {
+    Ok(ExecutionPublicInputs {
         chain_id: u64::from(domain),
         program_hash: program_hash_of(program),
         initial_state_root,
@@ -306,8 +303,27 @@ pub fn prove_vm_program(
         trace_len: steps as u64,
         event_digest: [0u8; 32],
         state_writes_digest: receipt.state_writes_digest,
-    };
+    })
+}
 
+/// Executes and proves a `BudVM` guest program into a [`StarkProofObject`].
+///
+/// Checks that the guest halts with `exit_code == 0` and commits
+/// `(input_hash, output_hash)` via `SWrite[0..16]`, then generates a real
+/// 128-bit `BudAir` proof bound to `domain`.
+///
+/// # Errors
+///
+/// Returns [`ProgClaimError`] if execution asserts, fails, mismatches the
+/// canonical I/O commitment, or STARK proving fails.
+pub fn prove_vm_program(
+    program: &[u64],
+    vm: &mut Vm,
+    input_hash: Hash32,
+    output_hash: Hash32,
+    domain: DomainId,
+) -> Result<StarkProofObject, ProgClaimError> {
+    let public_inputs = execute_vm_program(program, vm, input_hash, output_hash, domain)?;
     let proof_envelope = Plonky3Adapter::prove(&vm.trace, &public_inputs, program)
         .map_err(|e| ProgClaimError::ProveFailed(format!("{e:?}")))?;
 
@@ -317,6 +333,48 @@ pub fn prove_vm_program(
         output_hash,
         public_inputs,
         proof_envelope,
+    })
+}
+
+/// The claim an execution stands for, with every check but the proof: the
+/// program and its hash, the domain, the exit code and the published digests.
+///
+/// # Errors
+///
+/// Returns [`ObjectError::Invalid`] if any check fails.
+pub(crate) fn claim_of_execution(
+    domain: DomainId,
+    program: &[u64],
+    input_hash: &Hash32,
+    output_hash: &Hash32,
+    public_inputs: &ExecutionPublicInputs,
+) -> Result<Claim, ObjectError> {
+    if program.is_empty() || program.len() > MAX_PROG_WORDS {
+        return Err(ObjectError::Invalid);
+    }
+    let program_hash = program_hash_of(program);
+    if public_inputs.program_hash != program_hash {
+        return Err(ObjectError::Invalid);
+    }
+    if public_inputs.chain_id != u64::from(domain) {
+        return Err(ObjectError::Invalid);
+    }
+    if public_inputs.exit_code != 0 {
+        return Err(ObjectError::Invalid);
+    }
+    let expected_writes = published_writes_digest_many(&[input_hash, output_hash]);
+    if public_inputs.state_writes_digest != expected_writes
+        || public_inputs.final_state_root != expected_writes
+    {
+        return Err(ObjectError::Invalid);
+    }
+    public_inputs
+        .validate_shape()
+        .map_err(|_| ObjectError::Invalid)?;
+    Ok(Claim::Prog {
+        program_hash,
+        input_hash: *input_hash,
+        output_hash: *output_hash,
     })
 }
 
@@ -336,28 +394,13 @@ pub fn prove_vm_program(
 ///
 /// Returns [`ObjectError::Invalid`] if any check or STARK verification fails.
 pub fn verify_vm_proof(domain: DomainId, obj: &StarkProofObject) -> Result<Claim, ObjectError> {
-    if obj.program.is_empty() || obj.program.len() > MAX_PROG_WORDS {
-        return Err(ObjectError::Invalid);
-    }
-    let program_hash = program_hash_of(&obj.program);
-    if obj.public_inputs.program_hash != program_hash {
-        return Err(ObjectError::Invalid);
-    }
-    if obj.public_inputs.chain_id != u64::from(domain) {
-        return Err(ObjectError::Invalid);
-    }
-    if obj.public_inputs.exit_code != 0 {
-        return Err(ObjectError::Invalid);
-    }
-    let expected_writes = published_writes_digest_many(&[&obj.input_hash, &obj.output_hash]);
-    if obj.public_inputs.state_writes_digest != expected_writes
-        || obj.public_inputs.final_state_root != expected_writes
-    {
-        return Err(ObjectError::Invalid);
-    }
-    obj.public_inputs
-        .validate_shape()
-        .map_err(|_| ObjectError::Invalid)?;
+    let claim = claim_of_execution(
+        domain,
+        &obj.program,
+        &obj.input_hash,
+        &obj.output_hash,
+        &obj.public_inputs,
+    )?;
     obj.proof_envelope
         .validate_shape()
         .map_err(|_| ObjectError::Invalid)?;
@@ -365,9 +408,5 @@ pub fn verify_vm_proof(domain: DomainId, obj: &StarkProofObject) -> Result<Claim
     Plonky3Adapter::verify(&obj.proof_envelope, &obj.public_inputs, &obj.program)
         .map_err(|_| ObjectError::Invalid)?;
 
-    Ok(Claim::Prog {
-        program_hash,
-        input_hash: obj.input_hash,
-        output_hash: obj.output_hash,
-    })
+    Ok(claim)
 }

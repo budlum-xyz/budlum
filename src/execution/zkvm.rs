@@ -24,6 +24,8 @@ pub const DEFAULT_CONTRACT_GAS_LIMIT: u64 = 1_000_000;
 
 /// Memory size in bytes of the VM that runs and proves contract bytecode.
 const CONTRACT_VM_MEMORY_BYTES: usize = 8192;
+/// The `memory_words` a proof of a run on that memory states.
+pub const CONTRACT_MEMORY_WORDS: u64 = CONTRACT_VM_MEMORY_BYTES as u64 / 8;
 
 const _: () = assert!(
     CONTRACT_VM_MEMORY_BYTES as u64 <= bud_vm::MAX_MEMORY_BYTES,
@@ -147,6 +149,73 @@ impl TxContext {
     }
 }
 
+/// A finished contract call with everything a prover needs.
+pub struct CallTrace {
+    /// The decoded program.
+    pub program: Vec<u64>,
+    /// The machine after the run, trace included.
+    pub vm: Vm,
+    /// What the execution states.
+    pub public_inputs: ExecutionPublicInputs,
+}
+
+/// Run a contract call exactly as [`ZkVmExecutor::execute_for_block`] does and
+/// keep its trace.
+///
+/// # Errors
+///
+/// The call fails on the block path as well.
+pub fn trace_for_block(
+    bytecode: &[u8],
+    gas_limit: u64,
+    ctx: TxContext,
+    chain_id: u64,
+) -> Result<CallTrace, String> {
+    let (program, vm, receipt) = run_contract(bytecode, gas_limit, true, ctx)?;
+    let public_inputs = build_public_inputs_for_chain(&program, &vm, &receipt, chain_id);
+    Ok(CallTrace {
+        program,
+        vm,
+        public_inputs,
+    })
+}
+
+/// What a proof of a finished contract call has to state: everything a call is
+/// a function of comes from the arguments, only the outcome comes from
+/// `outcome`. Also returns the decoded program.
+///
+/// # Errors
+///
+/// The bytecode is not a program the block path would run.
+pub fn contract_statement(
+    bytecode: &[u8],
+    gas_limit: u64,
+    ctx: TxContext,
+    chain_id: u64,
+    outcome: &ExecutionPublicInputs,
+) -> Result<(Vec<u64>, ExecutionPublicInputs), String> {
+    let (program, vm) = contract_machine(bytecode, gas_limit, true, ctx)?;
+    let statement = ExecutionPublicInputs {
+        chain_id,
+        program_hash: hash_u64_words(&program),
+        // The block path seeds neither memory nor registers.
+        initial_state_root: bud_proof::initial_state_root_of(&[], &[]),
+        final_state_root: outcome.state_writes_digest,
+        sender: vm.context.sender,
+        nonce: vm.context.nonce,
+        block_height: vm.context.block_height,
+        sender_words: vm.syscall_sender_words(),
+        memory_words: vm.memory_words(),
+        gas_limit: vm.gas_limit,
+        gas_used: outcome.gas_used,
+        exit_code: 0,
+        trace_len: outcome.trace_len,
+        event_digest: outcome.event_digest,
+        state_writes_digest: outcome.state_writes_digest,
+    };
+    Ok((program, statement))
+}
+
 pub struct ZkVmExecutor;
 
 impl ZkVmExecutor {
@@ -256,52 +325,7 @@ impl ZkVmExecutor {
         ctx: TxContext,
         prove_execution: bool,
     ) -> Result<ZkVmReceipt, String> {
-        if bytecode.is_empty() {
-            return Err("Empty BudZKVM bytecode".into());
-        }
-        if !bytecode.len().is_multiple_of(8) {
-            return Err("BudZKVM bytecode length must be a multiple of 8 bytes".into());
-        }
-
-        let program = decode_program(bytecode)?;
-        let mut vm = Vm::with_mainnet_mode(CONTRACT_VM_MEMORY_BYTES, gas_limit, mainnet)
-            .with_step_limit(bud_vm::MAX_CONTRACT_TRACE_STEPS);
-        // The full 32-byte caller, so `Syscall` 10 to 13 return its four
-        // words. Setting only `sender` left them returning the first eight
-        // bytes and three zeros in mainnet mode.
-        if ctx.sender_words == [0u64; 4] {
-            vm.context.sender = ctx.sender;
-        } else {
-            vm.context.set_sender_words(ctx.sender_words);
-        }
-        vm.context.nonce = ctx.nonce;
-        vm.context.block_height = ctx.block_height;
-
-        // Use run_receipt so the trace matches prover/AIR assumptions
-        // (including terminal Halt row semantics).
-        //
-        // `catch_unwind` is not the safety net here. The release profile
-        // builds with `panic = "abort"`, so a panic inside `run_receipt`
-        // would take the validating node down before this frame saw it. The
-        // property the node relies on is that `run_receipt` returns for every
-        // program, which the `vm_execute` fuzz target asserts directly on
-        // bytecode the compiler never wrote; this wrapper only turns a panic
-        // into an error in the dev and test profiles, where unwinding exists.
-        let receipt =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| vm.run_receipt(&program)))
-                .map_err(|_| "BudZKVM execution failed".to_string())?;
-        if !receipt.success {
-            // Carry the VM's own error out instead of flattening every failure
-            // into one string. A gated opcode, an out-of-gas, and a bad memory
-            // access were all reported as "BudZKVM execution failed", which is
-            // useless to an operator reading a rejected transaction and was
-            // actively misleading in tests asserting *why* something was
-            // refused.
-            return Err(match receipt.error {
-                Some(e) => format!("BudZKVM execution failed: {e:?}"),
-                None => "BudZKVM execution failed".to_string(),
-            });
-        }
+        let (program, vm, receipt) = run_contract(bytecode, gas_limit, mainnet, ctx)?;
 
         let proof_bytes = if prove_execution {
             let public_inputs = build_public_inputs(&program, &vm, &receipt);
@@ -337,6 +361,74 @@ impl ZkVmExecutor {
         bud_proof::predicates::verify_predicate(&proof)?;
         Ok(proof)
     }
+}
+
+/// The machine a contract call starts on, before its first step.
+fn contract_machine(
+    bytecode: &[u8],
+    gas_limit: u64,
+    mainnet: bool,
+    ctx: TxContext,
+) -> Result<(Vec<u64>, Vm), String> {
+    if bytecode.is_empty() {
+        return Err("Empty BudZKVM bytecode".into());
+    }
+    if !bytecode.len().is_multiple_of(8) {
+        return Err("BudZKVM bytecode length must be a multiple of 8 bytes".into());
+    }
+
+    let program = decode_program(bytecode)?;
+    let mut vm = Vm::with_mainnet_mode(CONTRACT_VM_MEMORY_BYTES, gas_limit, mainnet)
+        .with_step_limit(bud_vm::MAX_CONTRACT_TRACE_STEPS);
+    // The full 32-byte caller, so `Syscall` 10 to 13 return its four
+    // words. Setting only `sender` left them returning the first eight
+    // bytes and three zeros in mainnet mode.
+    if ctx.sender_words == [0u64; 4] {
+        vm.context.sender = ctx.sender;
+    } else {
+        vm.context.set_sender_words(ctx.sender_words);
+    }
+    vm.context.nonce = ctx.nonce;
+    vm.context.block_height = ctx.block_height;
+    Ok((program, vm))
+}
+
+/// The one contract run behind execution, proving on request and
+/// [`trace_for_block`].
+fn run_contract(
+    bytecode: &[u8],
+    gas_limit: u64,
+    mainnet: bool,
+    ctx: TxContext,
+) -> Result<(Vec<u64>, Vm, bud_vm::ExecutionReceipt), String> {
+    let (program, mut vm) = contract_machine(bytecode, gas_limit, mainnet, ctx)?;
+
+    // Use run_receipt so the trace matches prover/AIR assumptions
+    // (including terminal Halt row semantics).
+    //
+    // `catch_unwind` is not the safety net here. The release profile
+    // builds with `panic = "abort"`, so a panic inside `run_receipt`
+    // would take the validating node down before this frame saw it. The
+    // property the node relies on is that `run_receipt` returns for every
+    // program, which the `vm_execute` fuzz target asserts directly on
+    // bytecode the compiler never wrote; this wrapper only turns a panic
+    // into an error in the dev and test profiles, where unwinding exists.
+    let receipt =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| vm.run_receipt(&program)))
+            .map_err(|_| "BudZKVM execution failed".to_string())?;
+    if !receipt.success {
+        // Carry the VM's own error out instead of flattening every failure
+        // into one string. A gated opcode, an out-of-gas, and a bad memory
+        // access were all reported as "BudZKVM execution failed", which is
+        // useless to an operator reading a rejected transaction and was
+        // actively misleading in tests asserting *why* something was
+        // refused.
+        return Err(match receipt.error {
+            Some(e) => format!("BudZKVM execution failed: {e:?}"),
+            None => "BudZKVM execution failed".to_string(),
+        });
+    }
+    Ok((program, vm, receipt))
 }
 
 /// Produce a real STARK proof for a `BudZKVM` bytecode program, returning the

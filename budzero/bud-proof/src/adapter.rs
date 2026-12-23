@@ -184,22 +184,44 @@ pub fn decode_sender_words(words: &[u64; SENDER_WORDS]) -> [u8; 32] {
 }
 
 impl ExecutionPublicInputs {
+    /// Every field in a fixed order. The destructuring makes a new field that
+    /// is left out here a compile error.
     pub fn to_canonical_bytes(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(216);
-        bytes.extend_from_slice(&self.chain_id.to_le_bytes());
-        bytes.extend_from_slice(&self.program_hash);
-        bytes.extend_from_slice(&self.initial_state_root);
-        bytes.extend_from_slice(&self.final_state_root);
-        bytes.extend_from_slice(&self.sender.to_le_bytes());
-        bytes.extend_from_slice(&self.nonce.to_le_bytes());
-        bytes.extend_from_slice(&self.block_height.to_le_bytes());
-        bytes.extend_from_slice(&self.gas_limit.to_le_bytes());
-        bytes.extend_from_slice(&self.gas_used.to_le_bytes());
-        bytes.extend_from_slice(&self.exit_code.to_le_bytes());
-        bytes.extend_from_slice(&self.trace_len.to_le_bytes());
-        bytes.extend_from_slice(&self.event_digest);
-        bytes.extend_from_slice(&self.state_writes_digest);
-        bytes.extend_from_slice(&self.memory_words.to_le_bytes());
+        let Self {
+            chain_id,
+            program_hash,
+            initial_state_root,
+            final_state_root,
+            sender,
+            nonce,
+            block_height,
+            gas_limit,
+            gas_used,
+            exit_code,
+            trace_len,
+            event_digest,
+            state_writes_digest,
+            memory_words,
+            sender_words,
+        } = self;
+        let mut bytes = Vec::with_capacity(264);
+        bytes.extend_from_slice(&chain_id.to_le_bytes());
+        bytes.extend_from_slice(program_hash);
+        bytes.extend_from_slice(initial_state_root);
+        bytes.extend_from_slice(final_state_root);
+        bytes.extend_from_slice(&sender.to_le_bytes());
+        bytes.extend_from_slice(&nonce.to_le_bytes());
+        bytes.extend_from_slice(&block_height.to_le_bytes());
+        bytes.extend_from_slice(&gas_limit.to_le_bytes());
+        bytes.extend_from_slice(&gas_used.to_le_bytes());
+        bytes.extend_from_slice(&exit_code.to_le_bytes());
+        bytes.extend_from_slice(&trace_len.to_le_bytes());
+        bytes.extend_from_slice(event_digest);
+        bytes.extend_from_slice(state_writes_digest);
+        bytes.extend_from_slice(&memory_words.to_le_bytes());
+        for word in sender_words {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
         bytes
     }
 
@@ -541,6 +563,55 @@ mod envelope_bounds_tests {
 #[cfg(test)]
 mod event_digest_tests {
     use super::*;
+
+    /// Every field reaches the hash. `sender_words` did not, so two
+    /// submissions that differ only there had one identity.
+    #[test]
+    fn the_hash_covers_every_field() {
+        let base = ExecutionPublicInputs {
+            chain_id: 1,
+            program_hash: [0; 32],
+            initial_state_root: [0; 32],
+            final_state_root: [0; 32],
+            sender: 0,
+            nonce: 0,
+            block_height: 0,
+            gas_limit: 0,
+            gas_used: 0,
+            exit_code: 0,
+            trace_len: 0,
+            event_digest: [0; 32],
+            state_writes_digest: [0; 32],
+            memory_words: 0,
+            sender_words: [0; 4],
+        };
+        let changes: [fn(&mut ExecutionPublicInputs); 18] = [
+            |i| i.chain_id = 9,
+            |i| i.program_hash[31] = 9,
+            |i| i.initial_state_root[31] = 9,
+            |i| i.final_state_root[31] = 9,
+            |i| i.sender = 9,
+            |i| i.nonce = 9,
+            |i| i.block_height = 9,
+            |i| i.gas_limit = 9,
+            |i| i.gas_used = 9,
+            |i| i.exit_code = 9,
+            |i| i.trace_len = 9,
+            |i| i.event_digest[31] = 9,
+            |i| i.state_writes_digest[31] = 9,
+            |i| i.memory_words = 9,
+            |i| i.sender_words[0] = 9,
+            |i| i.sender_words[1] = 9,
+            |i| i.sender_words[2] = 9,
+            |i| i.sender_words[3] = 9,
+        ];
+        let mut hashes = std::collections::BTreeSet::from([base.hash()]);
+        for change in changes {
+            let mut inputs = base.clone();
+            change(&mut inputs);
+            assert!(hashes.insert(inputs.hash()));
+        }
+    }
 
     #[test]
     fn empty_event_list_is_the_zero_chain() {
