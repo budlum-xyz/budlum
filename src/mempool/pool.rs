@@ -279,6 +279,14 @@ pub struct Mempool {
 
     /// Per-envelope UEL and duty lanes with isolated entry/byte budgets.
     lanes: crate::mempool::lanes::MultiLaneMempool,
+
+    /// Transactions that had to make room for another sender's since the
+    /// start.
+    evicted: u64,
+
+    /// Transactions dropped since the start because they waited past the time
+    /// to live.
+    expired: u64,
 }
 
 /// How many bytes one transaction occupies, by the transport's own measure.
@@ -381,7 +389,16 @@ impl Mempool {
             duty_validators: std::collections::HashSet::new(),
             journal: None,
             lanes: crate::mempool::lanes::MultiLaneMempool::new(1024, 16 * 1024 * 1024),
+            evicted: 0,
+            expired: 0,
         }
+    }
+
+    /// Transactions that had to make room for another sender's, and
+    /// transactions that waited past the time to live, since the start.
+    #[must_use]
+    pub(crate) const fn dropped(&self) -> (u64, u64) {
+        (self.evicted, self.expired)
     }
 
     /// Enqueues a typed UEL or duty envelope into its isolated lane.
@@ -638,6 +655,7 @@ impl Mempool {
         // by the entry cap and runs only for a duty transaction, which the
         // window limit already makes rare.
         let incoming = charged_bytes(&tx);
+        let held = self.transactions.len();
         let mut duty_victims: Vec<PendingTx> = Vec::new();
         if let Some(batch) = duty.as_ref() {
             if let Some((open_nonce, _)) = self.open_duty_batch(&tx.from, batch.window) {
@@ -780,6 +798,11 @@ impl Mempool {
             }
         }
 
+        let made_room = held.saturating_sub(self.transactions.len());
+        self.evicted = self
+            .evicted
+            .saturating_add(u64::try_from(made_room).unwrap_or(u64::MAX));
+
         if let Some(existing_hash) = existing_hash {
             self.remove_transaction(&existing_hash);
         }
@@ -892,6 +915,7 @@ impl Mempool {
             });
         }
         self.journal = Some(BundleJournal::default());
+        let evicted = self.evicted;
         let mut admitted: Vec<String> = Vec::new();
         for (index, tx) in txs.into_iter().enumerate() {
             let hash = tx.hash.clone();
@@ -910,6 +934,7 @@ impl Mempool {
                 for pending in journal.removed.into_iter().rev() {
                     self.restore_entry(pending);
                 }
+                self.evicted = evicted;
                 return Err(BundleRefusal { index, cause });
             }
             if let Some(journal) = self.journal.as_mut() {
@@ -1112,6 +1137,9 @@ impl Mempool {
         for hash in expired {
             self.remove_transaction(&hash);
         }
+        self.expired = self
+            .expired
+            .saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
         count
     }
 
@@ -1676,6 +1704,7 @@ mod tests {
             pool.resident_bytes, victim_bytes,
             "the byte counter matches"
         );
+        assert_eq!(pool.dropped(), (0, 0), "nobody left in the end");
     }
 
     /// A replacement made by an earlier member is undone with the rest.
@@ -2070,6 +2099,14 @@ mod tests {
                 .any(|t| t.fee == 500),
             "the rich transaction was not admitted"
         );
+        // Three made room. A replacement of its own is no eviction, and a
+        // refusal has none.
+        assert_eq!(pool.dropped(), (3, 0));
+        pool.add_transaction(create_test_tx_sized(9, 0, 900, 48 * 1024))
+            .unwrap();
+        pool.add_transaction(create_test_tx_sized(8, 0, 1, 48 * 1024))
+            .unwrap_err();
+        assert_eq!(pool.dropped(), (3, 0));
     }
 
     #[test]
@@ -2326,6 +2363,7 @@ mod tests {
 
         let removed = pool.cleanup_expired();
         assert_eq!(removed, 1);
+        assert_eq!(pool.dropped(), (0, 1));
         assert_eq!(pool.len(), 0);
         assert!(pool.is_empty());
     }

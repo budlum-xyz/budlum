@@ -38,13 +38,15 @@ groups:
           summary: "No new block on {{ $labels.node }} for 5 minutes"
 
       - alert: BudlumForkSuspected
-        # Reorgs are expected to be rare and shallow; a burst means the nodes
-        # disagree on the chain.
-        expr: increase(budlum_reorgs_total[15m]) > 3
+        # Two leaders of neighbouring rounds can both make a block, so a node
+        # trades its last block for the other one about once a minute. Blocks
+        # replaced beyond the first of a reorg mean that a part of the network
+        # built on another chain for a while.
+        expr: increase(budlum_reorged_blocks_total[15m]) - increase(budlum_reorgs_total[15m]) > 5
         labels:
           severity: warning
         annotations:
-          summary: "{{ $value }} reorgs in 15 minutes on {{ $labels.node }}"
+          summary: "Reorgs on {{ $labels.node }} replaced {{ $value }} blocks beyond the last one in 15 minutes"
 
       - alert: BudlumNodesDisagreeOnHeight
         # Followers more than 20 blocks behind the highest node.
@@ -132,6 +134,16 @@ groups:
           severity: warning
         annotations:
           summary: "Only {{ $value }} echo domains attest in the window on {{ $labels.node }}"
+
+      - alert: BudlumDomainFrozen
+        # A domain whose signers contradicted themselves takes no commitment
+        # and moves no value until governance decides.
+        expr: budlum_settlement_frozen_domains > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $value }} frozen domains as seen by {{ $labels.node }}"
 
       - alert: BudlumValidatorSuspended
         # A suspended validator has no duties and earns nothing, and stays out

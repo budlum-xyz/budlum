@@ -1739,9 +1739,7 @@ fn mem_write(
 #[derive(Clone, Copy)]
 struct EvmHostMark {
     writes: usize,
-    deltas: usize,
     logs: usize,
-    transfers: usize,
 }
 
 struct EvmFrameOverlay {
@@ -1766,7 +1764,6 @@ struct EvmHostCheckpoint {
 }
 
 type EvmWriteKey = (String, Vec<u8>);
-type EvmBalanceKey = (u8, Vec<u8>);
 
 /// Heap-backed stack of EVM frame overlays providing bounded nested gas
 /// accounting, static-context propagation, and atomic rollback on revert or OOG.
@@ -1775,15 +1772,18 @@ type EvmBalanceKey = (u8, Vec<u8>);
 /// frame reaches its parent when the frame closes. An opcode, a read and a
 /// `CALL` therefore cost the same at depth 1 and at depth 1000: the price in
 /// BGU does not grow with depth, so the work must not either.
+///
+/// BUD is not staged. A transfer goes to the root host when it is made, under
+/// the root checkpoint its frame opened. Staged to the end, a transfer the root
+/// refuses failed the whole transaction: a recipient could undo its caller by
+/// trying to pay out of its own balance. A cross-environment call also ran
+/// against balances the EVM had already spent.
 struct EvmStackHost<'a> {
     root: &'a mut dyn HostApi,
     overlays: Vec<EvmFrameOverlay>,
     staged_writes: BTreeMap<EvmWriteKey, Option<Vec<u8>>>,
     write_journal: Vec<(EvmWriteKey, Option<Option<Vec<u8>>>)>,
-    balance_deltas: BTreeMap<EvmBalanceKey, i128>,
-    delta_journal: Vec<(EvmBalanceKey, Option<i128>)>,
     staged_logs: Vec<EeLog>,
-    staged_transfers: Vec<(EeIdentity, EeIdentity, u128)>,
     next_checkpoint_id: u64,
     checkpoints: Vec<EvmHostCheckpoint>,
 }
@@ -1795,10 +1795,7 @@ impl<'a> EvmStackHost<'a> {
             overlays: Vec::new(),
             staged_writes: BTreeMap::new(),
             write_journal: Vec::new(),
-            balance_deltas: BTreeMap::new(),
-            delta_journal: Vec::new(),
             staged_logs: Vec::new(),
-            staged_transfers: Vec::new(),
             next_checkpoint_id: 1,
             checkpoints: Vec::new(),
         }
@@ -1807,9 +1804,7 @@ impl<'a> EvmStackHost<'a> {
     const fn mark(&self) -> EvmHostMark {
         EvmHostMark {
             writes: self.write_journal.len(),
-            deltas: self.delta_journal.len(),
             logs: self.staged_logs.len(),
-            transfers: self.staged_transfers.len(),
         }
     }
 
@@ -1828,21 +1823,7 @@ impl<'a> EvmStackHost<'a> {
                 }
             }
         }
-        while self.delta_journal.len() > mark.deltas {
-            let Some((key, before)) = self.delta_journal.pop() else {
-                break;
-            };
-            match before {
-                Some(delta) => {
-                    self.balance_deltas.insert(key, delta);
-                }
-                None => {
-                    self.balance_deltas.remove(&key);
-                }
-            }
-        }
         self.staged_logs.truncate(mark.logs);
-        self.staged_transfers.truncate(mark.transfers);
     }
 
     /// Opens a frame. The caller keeps `gas_limit` within [`Self::remaining`],
@@ -1933,9 +1914,6 @@ impl<'a> EvmStackHost<'a> {
     }
 
     fn flush_to_root(&mut self) -> Result<(), HostError> {
-        for (from, to, attos) in std::mem::take(&mut self.staged_transfers) {
-            self.root.bud_transfer(&from, &to, attos)?;
-        }
         for ((ns_str, key), val) in std::mem::take(&mut self.staged_writes) {
             let ns = Namespace::new(&ns_str)
                 .map_err(|e| HostError::Invalid(format!("bad staged namespace: {e}")))?;
@@ -1950,20 +1928,6 @@ impl<'a> EvmStackHost<'a> {
     fn active_is_static(&self) -> bool {
         self.overlays.last().is_some_and(|o| o.is_static)
     }
-
-    fn stage_delta(&mut self, who: &EeIdentity, change: i128) -> Result<(), HostError> {
-        let key = (who.ee.0, who.id.clone());
-        let next = self
-            .balance_deltas
-            .get(&key)
-            .copied()
-            .unwrap_or(0)
-            .checked_add(change)
-            .ok_or_else(|| HostError::Invalid(String::from("balance delta overflow")))?;
-        let before = self.balance_deltas.insert(key.clone(), next);
-        self.delta_journal.push((key, before));
-        Ok(())
-    }
 }
 
 impl HostRead for EvmStackHost<'_> {
@@ -1976,18 +1940,7 @@ impl HostRead for EvmStackHost<'_> {
     }
 
     fn bud_balance(&self, who: &EeIdentity) -> Result<BudAmount, HostError> {
-        let base = self.root.bud_balance(who)?.0;
-        let delta = self
-            .balance_deltas
-            .get(&(who.ee.0, who.id.clone()))
-            .copied()
-            .unwrap_or(0);
-        let adjusted = if delta >= 0 {
-            base.saturating_add(delta.unsigned_abs())
-        } else {
-            base.saturating_sub(delta.unsigned_abs())
-        };
-        Ok(BudAmount(adjusted))
+        self.root.bud_balance(who)
     }
 }
 
@@ -2087,25 +2040,16 @@ impl HostApi for EvmStackHost<'_> {
                 "value transfer forbidden in static EVM sub-call",
             )));
         }
-        let delta = i128::try_from(attos)
-            .map_err(|_| HostError::Invalid(String::from("transfer amount exceeds i128")))?;
-        if self.bud_balance(from)?.0 < attos {
+        // Without its root checkpoint a frame could not take the transfer back.
+        if self.overlays.iter().any(|o| o.root_cp_id.is_none()) {
+            return Err(HostError::Denied(String::from(
+                "value transfer needs a checkpoint in every open frame",
+            )));
+        }
+        if self.root.bud_balance(from)?.0 < attos {
             return Err(HostError::Denied(String::from("insufficient EVM balance")));
         }
-        if self.overlays.is_empty() {
-            return self.root.bud_transfer(from, to, attos);
-        }
-        if from != to {
-            let mark = self.mark();
-            self.stage_delta(from, -delta)?;
-            if let Err(e) = self.stage_delta(to, delta) {
-                self.undo_to(mark);
-                return Err(e);
-            }
-        }
-        self.staged_transfers
-            .push((from.clone(), to.clone(), attos));
-        Ok(())
+        self.root.bud_transfer(from, to, attos)
     }
 
     fn checkpoint_begin(&mut self) -> Result<u64, HostError> {
@@ -2925,6 +2869,16 @@ fn prepare_evm_target(
     }
     let storage_addr = exec_addr.unwrap_or(code_addr);
     let is_delegated = exec_addr.is_some();
+    // Neither precompile can pay value back out, so value sent to one is lost.
+    // `CALL` refuses it before it gets here; a transaction or a call from
+    // another environment arrives here directly.
+    if value_wei > 0 && (code_addr == &EVM_UNIVERSAL_PRECOMPILE || code_addr == &EVM_UOL_PRECOMPILE)
+    {
+        return Ok(PreparedTarget::Finished(
+            OutcomeStatus::Revert,
+            b"universal precompile rejects msg.value".to_vec(),
+        ));
+    }
     if code_addr == &EVM_UNIVERSAL_PRECOMPILE {
         if is_delegated {
             return Ok(PreparedTarget::Finished(

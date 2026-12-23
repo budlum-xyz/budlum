@@ -190,6 +190,54 @@ pub fn derive_uel_asset_id(home_ee: EeId, home_ref: &[u8]) -> [u8; 32] {
     h.finalize().into()
 }
 
+/// `uel/alias` read backwards: which account an alias belongs to.
+///
+/// `BALANCE` and every BUD transfer ask this question at a flat gas price, so
+/// the answer must not cost a walk over every alias on the chain. The index is
+/// derived from the rows and never stored: a state that was just decoded has
+/// none, is read by walking, and is indexed by the next alias it registers.
+#[derive(Debug, Clone, Default)]
+struct AliasOwners {
+    entries: BTreeSet<(u8, Vec<u8>, [u8; 32])>,
+    /// How many `uel/alias` rows `entries` was built from.
+    rows: usize,
+}
+
+impl PartialEq for AliasOwners {
+    /// Two states with the same rows are the same state, indexed or not.
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for AliasOwners {}
+
+impl AliasOwners {
+    fn entry(hex_key: &str, alias: &[u8]) -> Option<(u8, Vec<u8>, [u8; 32])> {
+        let raw = <[u8; 33]>::try_from(hex::decode(hex_key).ok()?).ok()?;
+        let (ee, owner) = raw.split_last()?;
+        Some((*ee, alias.to_vec(), <[u8; 32]>::try_from(owner).ok()?))
+    }
+
+    fn build(bucket: Option<&BTreeMap<String, Vec<u8>>>) -> Self {
+        bucket.map_or_else(Self::default, |bucket| Self {
+            entries: bucket
+                .iter()
+                .filter_map(|(key, alias)| Self::entry(key, alias))
+                .collect(),
+            rows: bucket.len(),
+        })
+    }
+
+    fn owner(&self, ee: EeId, alias: &[u8]) -> Option<Address> {
+        self.entries
+            .range((ee.0, alias.to_vec(), [0u8; 32])..)
+            .next()
+            .filter(|(found_ee, found, _)| *found_ee == ee.0 && found.as_slice() == alias)
+            .map(|(_, _, owner)| Address::from(*owner))
+    }
+}
+
 /// Committed UEL state held on `AccountState` and persisted in snapshots.
 ///
 /// Map keys use `String` (namespace name -> hex-encoded raw key) so JSON
@@ -218,6 +266,9 @@ pub struct ExecutionState {
     /// Chain parameter: genesis sets it via [`Self::set_storage_deposit_rate`].
     #[serde(default)]
     pub storage_deposit_attos_per_byte: u128,
+    /// Derived from the `uel/alias` rows; see [`AliasOwners`].
+    #[serde(skip)]
+    alias_owners: AliasOwners,
 }
 
 impl ExecutionState {
@@ -292,6 +343,9 @@ impl ExecutionState {
             return Err(format!("unknown UEL namespace `{ns}`"));
         }
         let hex_key = hex::encode(key);
+        if ns == ALIAS_NAMESPACE {
+            self.index_alias_write(&hex_key, value);
+        }
         match value {
             Some(bytes) => {
                 self.namespaces
@@ -309,6 +363,26 @@ impl ExecutionState {
             }
         }
         Ok(())
+    }
+
+    /// Carries one `uel/alias` write into the index, before the row changes.
+    fn index_alias_write(&mut self, hex_key: &str, value: Option<&[u8]>) {
+        let bucket = self.namespaces.get(ALIAS_NAMESPACE);
+        if self.alias_owners.rows != bucket.map_or(0, BTreeMap::len) {
+            self.alias_owners = AliasOwners::build(bucket);
+        }
+        if let Some(old) = bucket.and_then(|rows| rows.get(hex_key)) {
+            if let Some(entry) = AliasOwners::entry(hex_key, old) {
+                self.alias_owners.entries.remove(&entry);
+            }
+            self.alias_owners.rows = self.alias_owners.rows.saturating_sub(1);
+        }
+        if let Some(new) = value {
+            if let Some(entry) = AliasOwners::entry(hex_key, new) {
+                self.alias_owners.entries.insert(entry);
+            }
+            self.alias_owners.rows = self.alias_owners.rows.saturating_add(1);
+        }
     }
 
     /// Sets whether `ee` accepts new contract deployments without halting the chain.
@@ -358,22 +432,16 @@ impl ExecutionState {
     #[must_use]
     pub fn resolve_alias_owner(&self, ee: EeId, candidate: &[u8]) -> Option<Address> {
         let bucket = self.namespaces.get(ALIAS_NAMESPACE)?;
-        for (hex_key, val) in bucket {
-            if val.as_slice() != candidate {
-                continue;
-            }
-            let Ok(raw_key) = hex::decode(hex_key) else {
-                continue;
-            };
-            if let Some(prefix) = raw_key.get(..32) {
-                if raw_key.len() == 33 && raw_key.get(32).copied() == Some(ee.0) {
-                    let mut addr = [0u8; 32];
-                    addr.copy_from_slice(prefix);
-                    return Some(Address::from(addr));
-                }
-            }
+        if self.alias_owners.rows == bucket.len() {
+            return self.alias_owners.owner(ee, candidate);
         }
-        None
+        // Decoded from a snapshot and not written since.
+        bucket
+            .iter()
+            .filter(|(_, alias)| alias.as_slice() == candidate)
+            .filter_map(|(key, alias)| AliasOwners::entry(key, alias))
+            .find(|(row_ee, _, _)| *row_ee == ee.0)
+            .map(|(_, _, owner)| Address::from(owner))
     }
 
     /// Returns `true` when `candidate` matches a registered native alias in `uel/alias` for `ee`.
@@ -381,18 +449,7 @@ impl ExecutionState {
     /// Closes  across EVM, WASM, SVM, and Move foreign envelope admission.
     #[must_use]
     pub fn has_registered_alias_collision(&self, ee: EeId, candidate: &[u8]) -> bool {
-        let Some(bucket) = self.namespaces.get(ALIAS_NAMESPACE) else {
-            return false;
-        };
-        for (hex_key, val) in bucket {
-            let Ok(raw_key) = hex::decode(hex_key) else {
-                continue;
-            };
-            if raw_key.get(32).copied() == Some(ee.0) && val.as_slice() == candidate {
-                return true;
-            }
-        }
-        false
+        self.resolve_alias_owner(ee, candidate).is_some()
     }
 
     /// Total stored payload bytes in `ns` (for `budlum_state_bytes{ns}` metering).
@@ -784,6 +841,45 @@ pub fn uel_proof_matches_root(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The index answers what a walk over the rows answers, also after a
+    /// snapshot dropped it and after rows went away.
+    #[test]
+    fn the_alias_index_agrees_with_the_rows() {
+        let owner = |tag: u8| Address::from([tag; 32]);
+        let mut state = ExecutionState::new();
+        for tag in 1..=20u8 {
+            for ee in [EeId::EVM, EeId::SVM] {
+                state.ensure_alias_registered(&owner(tag), ee).unwrap();
+            }
+        }
+        let check = |state: &ExecutionState, gone: &[u8]| {
+            for tag in 1..=20u8 {
+                for ee in [EeId::EVM, EeId::SVM] {
+                    let alias = derive_alias_bytes(&owner(tag), ee).unwrap();
+                    let expected = (!gone.contains(&tag)).then(|| owner(tag));
+                    assert_eq!(state.resolve_alias_owner(ee, &alias), expected);
+                    assert_eq!(state.resolve_alias_owner(EeId::MOVE, &alias), None);
+                }
+            }
+        };
+        check(&state, &[]);
+        assert_eq!(state.alias_owners.entries.len(), 40);
+
+        let mut restored: ExecutionState =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        assert_eq!(restored, state);
+        assert!(restored.alias_owners.entries.is_empty());
+        check(&restored, &[]);
+
+        for ee in [EeId::EVM, EeId::SVM] {
+            let key = alias_storage_key(&owner(7), ee);
+            restored.write(ALIAS_NAMESPACE, &key, None).unwrap();
+        }
+        check(&restored, &[7]);
+        assert_eq!(restored.alias_owners.entries.len(), 38);
+        assert_eq!(restored.alias_owners.rows, 38);
+    }
 
     /// Each step changes one field of the lane, and each moves the bytes the
     /// root commits to.

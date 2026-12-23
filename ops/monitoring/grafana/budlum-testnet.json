@@ -250,7 +250,7 @@
     {
       "id": 7,
       "type": "timeseries",
-      "title": "Reorgs per hour",
+      "title": "Blocks replaced by reorgs per hour",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -279,7 +279,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "increase(budlum_reorgs_total[1h])",
+          "expr": "increase(budlum_reorged_blocks_total[1h])",
           "legendFormat": "{{node}}"
         }
       ]

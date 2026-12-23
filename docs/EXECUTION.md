@@ -59,11 +59,25 @@ All environments share the single Budlum BUD supply:
 - Local post-quantum accounts (`Address` V3) derive deterministic key-free <!-- claim:L-WALLET-01 -->
  aliases in every environment (`uel/alias`), including off-curve PDA-style
  `SVM` aliases (`CompressedEdwardsY::decompress.is_none`).
+- BUD sent to a registered alias reaches its owner at once. BUD sent to an alias
+ its owner has not registered yet waits on a keyless account and is paid out by
+ the transaction that registers the alias
+ (`an_alias_spends_and_receives_for_its_owner`).
+- A frame pays only from the contract it runs, or, in the root frame, from the
+ transaction sender. A target that signs, or the alias of one, is never the
+ payer (`a_frame_never_pays_from_an_account_that_signs`). An EVM contract that is
+ itself called by another contract therefore cannot send BUD: its `CALL`
+ returns `0` and its caller goes on
+ (`a_recipient_the_host_refuses_does_not_undo_its_caller`).
+- A value-bearing call into the EVM names a 20-byte target, from a transaction
+ and from another environment alike.
 
 ## 4. Universal Gas (`BGU`) and Fee Split
 
 - Block limit: `60,000,000 BGU`; EIP-1559 target: `30,000,000 BGU` (`12.5%` max
  per-block base-fee step).
+- State growth: `EVM` and `WASM` price the bytes they store in their own schedules. For
+ `SVM`, `Move` and `BudZero` the host charges `16 BGU` per byte of key and value written.
 - Environment soft caps: `EVM = 30M BGU`, `WASM = 24M BGU`, `SVM = 24M BGU`,
  `Move = 24M BGU`, `BudZero = MAX_BLOCK_CONTRACT_GAS`.
 - Fee distribution (`settle_uel_fee_attos` in `src/execution/coordinator/gas.rs`): `10%` of base fee burned, `90%` of
