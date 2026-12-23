@@ -609,6 +609,10 @@ struct Wallet {
     key: tokio::sync::Mutex<ServiceKey>,
     chain_id: u64,
     fee: u64,
+    /// The transaction signed last. The same block goes out in it again: a
+    /// second one of the same nonce would be an underpriced rival of it, and
+    /// each signature spends a one-time leaf of the key.
+    last: tokio::sync::Mutex<Option<Transaction>>,
 }
 
 /// The chain id of the node at `url`, which has to be the one the operator
@@ -636,6 +640,7 @@ impl Wallet {
             key: tokio::sync::Mutex::new(ServiceKey::open(key_file, cli.password_file.as_deref())?),
             chain_id,
             fee: cli.fee,
+            last: tokio::sync::Mutex::default(),
         }))
     }
 
@@ -724,26 +729,45 @@ impl Wallet {
         nonce: u64,
         tx_type: TransactionType,
     ) -> Result<String, String> {
-        let mut transaction = Transaction::new_with_chain_id(
-            key.address(),
-            Address::zero(),
-            0,
-            self.fee,
-            nonce,
-            Vec::new(),
-            self.chain_id,
-            tx_type,
-        );
-        key.sign(&mut transaction)?;
+        let mut last = self.last.lock().await;
+        let transaction = match last.take() {
+            Some(sent) if sent.nonce == nonce && sent.tx_type == tx_type => sent,
+            _ => {
+                let mut transaction = Transaction::new_with_chain_id(
+                    key.address(),
+                    Address::zero(),
+                    0,
+                    self.fee,
+                    nonce,
+                    Vec::new(),
+                    self.chain_id,
+                    tx_type,
+                );
+                key.sign(&mut transaction)?;
+                transaction
+            }
+        };
+        let transaction = last.insert(transaction);
+        let raw = serde_json::to_value(&*transaction).map_err(|e| format!("transaction: {e}"))?;
         let hash = transaction.hash.clone();
-        rpc_call(
+        match rpc_call(
             client,
             url,
             "bud_sendRawTransaction",
-            serde_json::json!([transaction]),
+            serde_json::json!([raw]),
         )
-        .await?;
-        Ok(hash)
+        .await
+        {
+            // The node's pool holds it already and keeps offering it.
+            Err(why) if why.contains("DuplicateTransaction") => Ok(hash),
+            Err(why) => {
+                if why.contains("TransactionExpired") {
+                    *last = None;
+                }
+                Err(why)
+            }
+            Ok(_) => Ok(hash),
+        }
     }
 }
 
@@ -1384,6 +1408,58 @@ mod tests {
 
     /// The follow mode against a hub that verifies what it is given.
     #[cfg(unix)]
+    /// A block the hub was slow to commit goes out in the transaction already
+    /// signed. A new one of the same nonce is an underpriced rival the pool
+    /// refuses, and each try spent a one-time leaf of the wallet's key.
+    #[tokio::test]
+    async fn a_block_carried_again_spends_no_second_signature() {
+        use super::domain_client_test_support::{rpc, Files};
+        let files = Files::new();
+        let args = [
+            "budlum-domain-producer",
+            "--signing-chain-id",
+            "45262",
+            "--key-file",
+            files.key.to_str().unwrap(),
+            "--password-file",
+            files.password.to_str().unwrap(),
+            "--payload",
+            files.payload.to_str().unwrap(),
+        ];
+        let cli = Cli::parse_from(args);
+        let wallet = Wallet::open(&cli).unwrap().unwrap();
+        let payload = load_payload(&cli).unwrap();
+        let (url, calls, server) = rpc(45262).await;
+        let client = http_client().unwrap();
+        let hashes = || {
+            let sent = calls.transactions.lock().unwrap();
+            sent.iter().map(|tx| tx.hash.clone()).collect::<Vec<_>>()
+        };
+        let refuse = |why| calls.refusals.lock().unwrap().push_back(why);
+
+        wallet.submit(&client, &url, payload.clone()).await.unwrap();
+        refuse("Mempool error: DuplicateTransaction");
+        wallet.submit(&client, &url, payload.clone()).await.unwrap();
+        refuse("Mempool error: RbfFeeTooLow");
+        let why = wallet.submit(&client, &url, payload.clone()).await;
+        assert!(why.unwrap_err().contains("RbfFeeTooLow"));
+        refuse("Mempool error: TransactionExpired");
+        let why = wallet.submit(&client, &url, payload.clone()).await;
+        assert!(why.unwrap_err().contains("TransactionExpired"));
+        let sent = hashes();
+        assert!(sent.iter().all(|hash| *hash == sent[0]), "{sent:?}");
+
+        // An expired one is signed anew, and so is another block.
+        wallet.submit(&client, &url, payload.clone()).await.unwrap();
+        let mut other = payload;
+        other.commitment.domain_height = 2;
+        wallet.submit(&client, &url, other).await.unwrap();
+        let sent = hashes();
+        assert_eq!(sent.len(), 6);
+        assert!(sent[4] != sent[0] && sent[5] != sent[4]);
+        server.stop().unwrap();
+    }
+
     mod follow {
         use super::super::domain_client_test_support::Files;
         use super::super::echo_hub_test_support::{EchoHub, CHAIN};

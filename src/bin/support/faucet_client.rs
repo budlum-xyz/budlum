@@ -164,7 +164,8 @@ pub async fn request_funds(url: &str, address: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The faucet's answer names the transfer that was asked for.
+/// The faucet's answer names the transfer that was asked for; exposed for the
+/// faucet's own tests.
 pub fn check_receipt(receipt: &serde_json::Value, to: &Address) -> Result<(), String> {
     let returned_to = receipt
         .get("to")

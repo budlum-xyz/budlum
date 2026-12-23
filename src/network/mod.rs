@@ -5,6 +5,7 @@ pub mod deferred_votes;
 pub mod fork_rewalk;
 pub mod gateway_delivery;
 pub mod gossip_dedup;
+mod local_txs;
 pub mod mobile;
 pub mod node;
 pub mod party;

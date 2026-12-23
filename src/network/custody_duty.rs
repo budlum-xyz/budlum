@@ -27,7 +27,6 @@ use crate::core::transaction::{Transaction, TransactionType};
 use crate::crypto::primitives::KeyPair;
 use crate::network::bud_protocol::{ed25519_key_to_peer_id, BudCustodyRequest, BudSymbolsRequest};
 use crate::network::node::NodeClient;
-use crate::network::protocol::NetworkMessage;
 use crate::wallet::handover::{ListedDevices, ServiceKey};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -436,12 +435,7 @@ pub async fn run(
                 worker.sent(nonce, view.height);
                 metrics.bud_duty_acks_total.inc_by(first.0);
                 metrics.bud_duty_proofs_total.inc_by(first.1);
-                client
-                    .broadcast(
-                        "transactions".to_string(),
-                        NetworkMessage::Transaction(signed),
-                    )
-                    .await;
+                client.broadcast_tx_sync(signed);
             }
             Err(e) => {
                 metrics.bud_duty_last_error.set(unix_now());
