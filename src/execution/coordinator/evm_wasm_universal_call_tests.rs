@@ -2077,3 +2077,113 @@ fn a_frame_never_pays_from_an_account_that_signs() {
         );
     }
 }
+
+/// What a CW pointer does to an ERC-20 or ERC-721 home contract is what the
+/// same message does to a CW20 or CW721.
+#[test]
+fn a_cw_pointer_adds_allowances_and_moves_approved_tokens() {
+    let (owner_seed, owner) = super::test_uel_signer(0x91);
+    let (spender_seed, spender) = super::test_uel_signer(0x92);
+    let proposer = Address::from([0x93; 32]);
+    let mut state = funded(&[owner, spender, proposer]);
+    let mut coord = ExecutionCoordinator::new();
+    let mut nonces = [0u64; 2];
+    let mut run = |state: &mut AccountState, by_spender: bool, ee: EeId, action: UelAction| {
+        let (seed, who) = if by_spender {
+            (&spender_seed, spender)
+        } else {
+            (&owner_seed, owner)
+        };
+        let nonce = &mut nonces[usize::from(by_spender)];
+        let tx = plain_tx((seed, who), *nonce, ee, action, 0);
+        *nonce += 1;
+        let receipt = state
+            .execute_uel_block(&mut coord, sample_ctx(), proposer, &[tx])
+            .expect("block")
+            .remove(0);
+        assert_eq!(
+            receipt.status,
+            UelReceiptStatus::Success,
+            "{}",
+            String::from_utf8_lossy(&receipt.output)
+        );
+        receipt.output
+    };
+
+    let mut pointers = Vec::new();
+    for (tag, standard) in [
+        (1u8, AssetStandard::Fungible),
+        (2, AssetStandard::NonFungible),
+    ] {
+        let code = encode_std_evm_token_code(&StdEvmTokenSpec {
+            standard,
+            name: String::from("Home"),
+            symbol: String::from("HM"),
+            decimals: 0,
+            initial_holder: derive_evm_alias(&owner),
+            initial_supply_or_token_id: 1_000,
+            base_uri: String::new(),
+        })
+        .expect("code");
+        let home = run(
+            &mut state,
+            false,
+            EeId::EVM,
+            UelAction::Deploy {
+                code,
+                salt: [tag; 32],
+            },
+        );
+        let asset = register_asset_entry(
+            &mut state,
+            EeId::EVM,
+            &home,
+            standard,
+            0,
+            String::from("HM"),
+            String::from("Home"),
+        )
+        .expect("asset");
+        pointers.push(
+            deploy_asset_pointer(
+                &mut state,
+                sample_ctx().chain_id,
+                &asset.asset_id,
+                EeId::WASM,
+            )
+            .expect("pointer"),
+        );
+    }
+    let message = |pointer: usize, body: serde_json::Value| UelAction::Call {
+        target: pointers[pointer].clone(),
+        input: serde_json::to_vec(&body).expect("json"),
+    };
+    let (owner_name, spender_name) = (derive_wasm_alias(&owner), derive_wasm_alias(&spender));
+
+    for expected in ["40", "80"] {
+        let more = serde_json::json!({ "execute": { "increase_allowance": {
+            "spender": spender_name, "amount": "40",
+        } } });
+        run(&mut state, false, EeId::WASM, message(0, more));
+        let ask = serde_json::json!({ "query": { "allowance": {
+            "owner": owner_name, "spender": spender_name,
+        } } });
+        let answer = run(&mut state, false, EeId::WASM, message(0, ask));
+        let answer: serde_json::Value = serde_json::from_slice(&answer).expect("json");
+        assert_eq!(answer["allowance"], expected);
+    }
+
+    let approve = serde_json::json!({ "execute": { "approve": {
+        "spender": spender_name, "token_id": "1000",
+    } } });
+    run(&mut state, false, EeId::WASM, message(1, approve));
+    let take = serde_json::json!({ "execute": { "transfer_nft": {
+        "recipient": spender_name, "token_id": "1000",
+    } } });
+    run(&mut state, true, EeId::WASM, message(1, take));
+    let ask = serde_json::json!({ "query": { "owner_of": { "token_id": "1000" } } });
+    assert_eq!(
+        run(&mut state, true, EeId::WASM, message(1, ask)),
+        derive_foreign_cosmos_bech32(&derive_evm_alias(&spender)).into_bytes()
+    );
+}

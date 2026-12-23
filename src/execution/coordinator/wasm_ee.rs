@@ -13,6 +13,7 @@
 //! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use crate::core::address::Address;
+use crate::execution::coordinator::alias::derive_foreign_cosmos_bech32;
 use crate::execution::coordinator::assets::{
     is_pointer_bytecode_prefixed, resolve_pointer_party_for_home,
     verify_canonical_pointer_bytecode, AssetStandard, MovePointerFlavor, MovePointerOp,
@@ -106,6 +107,22 @@ fn is_float_opcode(op: u8) -> bool {
     )
 }
 
+fn skip_bytes(buf: &[u8], cur: &mut usize, n: usize) -> Result<(), String> {
+    let end = cur.saturating_add(n);
+    if end > buf.len() {
+        return Err(String::from("truncated WASM immediate"));
+    }
+    *cur = end;
+    Ok(())
+}
+
+fn skip_leb_u32s(buf: &[u8], cur: &mut usize, n: usize) -> Result<(), String> {
+    for _ in 0..n {
+        let _ = read_leb_u32(buf, cur)?;
+    }
+    Ok(())
+}
+
 fn scan_code_body_no_floats(body: &[u8]) -> Result<(), String> {
     let mut cur = 0usize;
     let local_decl_count = read_leb_u32(body, &mut cur)?;
@@ -117,57 +134,150 @@ fn scan_code_body_no_floats(body: &[u8]) -> Result<(), String> {
         cur += 1;
         check_valtype_no_float(vt)?;
     }
-
-    while let Some(&op) = body.get(cur) {
-        cur += 1;
-        if is_float_opcode(op) {
-            return Err(format!(
-                "floating-point WASM opcode 0x{op:02x} is forbidden"
-            ));
-        }
-        match op {
-            0x02..=0x04 => {
-                let bt = *body
-                    .get(cur)
-                    .ok_or_else(|| String::from("truncated blocktype"))?;
-                cur += 1;
-                check_valtype_no_float(bt)?;
-            }
-            0x0c | 0x0d | 0x10 | 0x20..=0x24 => {
-                let _ = read_leb_u32(body, &mut cur)?;
-            }
-            0x0e => {
-                let n = read_leb_u32(body, &mut cur)?;
-                for _ in 0..=n {
-                    let _ = read_leb_u32(body, &mut cur)?;
-                }
-            }
-            0x11 => {
-                let _ = read_leb_u32(body, &mut cur)?;
-                let _ = read_leb_u32(body, &mut cur)?;
-            }
-            0x28 | 0x29 | 0x2c..=0x37 | 0x3a..=0x3e => {
-                let _align = read_leb_u32(body, &mut cur)?;
-                let _offset = read_leb_u32(body, &mut cur)?;
-            }
-            0x3f | 0x40 => {
-                cur = cur.saturating_add(1);
-            }
-            0x41 | 0x42 => {
-                skip_leb_s64(body, &mut cur)?;
-            }
-            0xfc => {
-                let sub_op = read_leb_u32(body, &mut cur)?;
-                if sub_op <= 7 {
-                    return Err(format!(
-                        "saturating float-to-int opcode 0xfc:{sub_op} is forbidden"
-                    ));
-                }
-            }
-            _ => {}
-        }
+    while cur < body.len() {
+        let _ = scan_instruction(body, &mut cur)?;
     }
     Ok(())
+}
+
+/// Steps over one instruction with its immediates and returns its opcode.
+///
+/// The scan reads the code as an engine does only while it knows the length of
+/// every instruction: past one it does not know, it takes immediates for
+/// opcodes and opcodes for immediates. Such an instruction is refused.
+fn scan_instruction(body: &[u8], cur: &mut usize) -> Result<u8, String> {
+    let op = *body
+        .get(*cur)
+        .ok_or_else(|| String::from("truncated WASM instruction"))?;
+    *cur += 1;
+    if is_float_opcode(op) {
+        return Err(format!(
+            "floating-point WASM opcode 0x{op:02x} is forbidden"
+        ));
+    }
+    match op {
+        // unreachable, nop, else, end, return, drop, select, integer
+        // arithmetic and conversions, ref.is_null
+        0x00
+        | 0x01
+        | 0x05
+        | 0x0b
+        | 0x0f
+        | 0x1a
+        | 0x1b
+        | 0x45..=0x5a
+        | 0x67..=0x8a
+        | 0xa7
+        | 0xac
+        | 0xad
+        | 0xc0..=0xc4
+        | 0xd1 => {}
+        // block, loop, if: a value type, or a type index as a signed LEB
+        0x02..=0x04 => {
+            let bt = *body
+                .get(*cur)
+                .ok_or_else(|| String::from("truncated blocktype"))?;
+            check_valtype_no_float(bt)?;
+            skip_leb_s64(body, cur)?;
+        }
+        // br, br_if, call, local and global access, table access, ref.func
+        0x0c | 0x0d | 0x10 | 0x20..=0x26 | 0xd2 => skip_leb_u32s(body, cur, 1)?,
+        0x0e => {
+            let n = read_leb_u32(body, cur)?;
+            for _ in 0..=n {
+                let _ = read_leb_u32(body, cur)?;
+            }
+        }
+        // call_indirect, integer loads and stores
+        0x11 | 0x28 | 0x29 | 0x2c..=0x37 | 0x3a..=0x3e => skip_leb_u32s(body, cur, 2)?,
+        0x1c => {
+            let n = read_leb_u32(body, cur)?;
+            for _ in 0..n {
+                let vt = *body
+                    .get(*cur)
+                    .ok_or_else(|| String::from("truncated select type"))?;
+                check_valtype_no_float(vt)?;
+                *cur += 1;
+            }
+        }
+        // memory.size, memory.grow, ref.null
+        0x3f | 0x40 | 0xd0 => skip_bytes(body, cur, 1)?,
+        0x41 | 0x42 => skip_leb_s64(body, cur)?,
+        0xfc => match read_leb_u32(body, cur)? {
+            sub_op @ 0..=7 => {
+                return Err(format!(
+                    "saturating float-to-int opcode 0xfc:{sub_op} is forbidden"
+                ));
+            }
+            // memory.init, memory.copy, table.init, table.copy
+            8 | 10 | 12 | 14 => skip_leb_u32s(body, cur, 2)?,
+            // data.drop, memory.fill, elem.drop, table.grow, size and fill
+            9 | 11 | 13 | 15..=17 => skip_leb_u32s(body, cur, 1)?,
+            sub_op => return Err(format!("unknown WASM opcode 0xfc:{sub_op}")),
+        },
+        _ => return Err(format!("unsupported WASM opcode 0x{op:02x}")),
+    }
+    Ok(op)
+}
+
+/// Reads the limits of a memory and holds them to the 64 MiB ceiling.
+fn check_memory_limits(sec: &[u8], sc: &mut usize) -> Result<(), String> {
+    let (initial, max) = read_limits(sec, sc)?;
+    if initial > MAX_WASM_MEMORY_PAGES {
+        return Err(String::from("WASM initial memory exceeds 64 MiB"));
+    }
+    if max.is_some_and(|max| max > MAX_WASM_MEMORY_PAGES) {
+        return Err(String::from("WASM max memory exceeds 64 MiB"));
+    }
+    Ok(())
+}
+
+fn read_limits(sec: &[u8], sc: &mut usize) -> Result<(u32, Option<u32>), String> {
+    let flags = *sec
+        .get(*sc)
+        .ok_or_else(|| String::from("truncated WASM limits"))?;
+    *sc += 1;
+    // Any other flag is a shared or 64-bit memory, whose limits read otherwise.
+    if flags > 1 {
+        return Err(format!("unsupported WASM limits flag 0x{flags:02x}"));
+    }
+    let initial = read_leb_u32(sec, sc)?;
+    let max = if flags == 1 {
+        Some(read_leb_u32(sec, sc)?)
+    } else {
+        None
+    };
+    Ok((initial, max))
+}
+
+/// Reads a global's type (value type, then mutability).
+fn check_global_type(sec: &[u8], sc: &mut usize) -> Result<(), String> {
+    let vt = *sec
+        .get(*sc)
+        .ok_or_else(|| String::from("truncated WASM global type"))?;
+    check_valtype_no_float(vt)?;
+    skip_bytes(sec, sc, 2)
+}
+
+fn check_import(sec: &[u8], sc: &mut usize) -> Result<(), String> {
+    for _ in 0..2 {
+        let name_len = read_leb_u32(sec, sc)? as usize;
+        skip_bytes(sec, sc, name_len)?;
+    }
+    let kind = *sec
+        .get(*sc)
+        .ok_or_else(|| String::from("truncated WASM import"))?;
+    *sc += 1;
+    match kind {
+        0 => skip_leb_u32s(sec, sc, 1),
+        1 => {
+            skip_bytes(sec, sc, 1)?;
+            read_limits(sec, sc).map(|_| ())
+        }
+        2 => check_memory_limits(sec, sc),
+        3 => check_global_type(sec, sc),
+        other => Err(format!("unsupported WASM import kind 0x{other:02x}")),
+    }
 }
 
 /// Validates a WebAssembly binary for UEL determinism, page limits, and `CosmWasm` rules.
@@ -234,24 +344,27 @@ pub fn validate_cosmwasm_bytecode(code: &[u8]) -> Result<(), String> {
                     sc += rlen;
                 }
             }
+            2 => {
+                let mut sc = 0usize;
+                let count = read_leb_u32(sec, &mut sc)?;
+                for _ in 0..count {
+                    check_import(sec, &mut sc)?;
+                }
+            }
             5 => {
                 let mut sc = 0usize;
                 let count = read_leb_u32(sec, &mut sc)?;
                 for _ in 0..count {
-                    let flags = *sec
-                        .get(sc)
-                        .ok_or_else(|| String::from("truncated memory limits"))?;
-                    sc += 1;
-                    let initial = read_leb_u32(sec, &mut sc)?;
-                    if initial > MAX_WASM_MEMORY_PAGES {
-                        return Err(String::from("WASM initial memory exceeds 64 MiB"));
-                    }
-                    if flags & 0x01 != 0 {
-                        let max_p = read_leb_u32(sec, &mut sc)?;
-                        if max_p > MAX_WASM_MEMORY_PAGES {
-                            return Err(String::from("WASM max memory exceeds 64 MiB"));
-                        }
-                    }
+                    check_memory_limits(sec, &mut sc)?;
+                }
+            }
+            6 => {
+                let mut sc = 0usize;
+                let count = read_leb_u32(sec, &mut sc)?;
+                for _ in 0..count {
+                    check_global_type(sec, &mut sc)?;
+                    // The initial value is an expression of its own.
+                    while scan_instruction(sec, &mut sc)? != 0x0b {}
                 }
             }
             7 => {
@@ -423,8 +536,7 @@ fn require_creator_or_self(
     contract: &[u8],
     sender_str: &str,
 ) -> Result<(), String> {
-    let contract_str = String::from_utf8_lossy(contract);
-    if sender_str == contract_str.as_ref() {
+    if sender_str == wasm_principal(contract) {
         return Ok(());
     }
     let Some(meta) = load_contract_meta(host, contract)? else {
@@ -470,6 +582,16 @@ fn load_wasm_code(host: &dyn HostRead, contract: &[u8]) -> Result<Vec<u8>, Strin
         .unwrap_or_default())
 }
 
+/// The name a caller goes by in contract storage: the id itself when it is
+/// text, as every `bud1...` alias is, and `0x` with its hex otherwise.
+///
+/// Decoding raw bytes as text replaced each byte that is not text by the same
+/// character, so two callers could share one name, and with it one balance and
+/// one set of permissions.
+pub(crate) fn wasm_principal(id: &[u8]) -> String {
+    std::str::from_utf8(id).map_or_else(|_| format!("0x{}", hex::encode(id)), str::to_owned)
+}
+
 /// The EVM address a WASM principal is, as seen by an EVM home contract.
 ///
 /// A `bud1...` name already carries an address: 20 bytes are an EVM address,
@@ -512,6 +634,12 @@ fn abi_word_u128(v: u128) -> [u8; 32] {
         lo.copy_from_slice(&v.to_be_bytes());
     }
     w
+}
+
+fn decode_word_addr(raw: &[u8]) -> Result<[u8; 20], String> {
+    raw.get(12..32)
+        .and_then(|tail| tail.try_into().ok())
+        .ok_or_else(|| String::from("home contract returned no address"))
 }
 
 fn decode_word_u128(raw: &[u8]) -> u128 {
@@ -623,14 +751,13 @@ fn execute_wasm_pointer_to_evm(
             let mut cd = solidity_selector("ownerOf(uint256)").to_vec();
             cd.extend_from_slice(&abi_word_u128(tid));
             let ures = call_evm(host, cd, true)?;
-            return Ok((
-                if ures.success {
-                    OutcomeStatus::Success
-                } else {
-                    OutcomeStatus::Revert
-                },
-                ures.output,
-            ));
+            if !ures.success {
+                return Ok((OutcomeStatus::Revert, ures.output));
+            }
+            // `owner_of` answers with a name here, as a CW721 contract does,
+            // not with the ABI word of the home contract.
+            let owner = derive_foreign_cosmos_bech32(&decode_word_addr(&ures.output)?);
+            return Ok((OutcomeStatus::Success, owner.into_bytes()));
         }
     }
 
@@ -660,7 +787,18 @@ fn execute_wasm_pointer_to_evm(
     {
         if ptr.standard == AssetStandard::Fungible {
             let spender = msg_text(inc, "spender")?;
-            let amt: u128 = msg_uint(inc, "amount")?;
+            let mut amt: u128 = msg_uint(inc, "amount")?;
+            // ERC-20 can only set an allowance, and this message adds to one.
+            if exec_obj.get("increase_allowance").is_some() {
+                let mut cd = solidity_selector("allowance(address,address)").to_vec();
+                cd.extend_from_slice(&abi_word_addr(&caller20));
+                cd.extend_from_slice(&abi_word_addr(&wasm_principal_to_evm20(spender)));
+                let current = call_evm(host, cd, true)?;
+                if !current.success {
+                    return Ok((OutcomeStatus::Revert, current.output));
+                }
+                amt = decode_word_u128(&current.output).saturating_add(amt);
+            }
             let mut cd = solidity_selector("approve(address,uint256)").to_vec();
             cd.extend_from_slice(&abi_word_addr(&wasm_principal_to_evm20(spender)));
             cd.extend_from_slice(&abi_word_u128(amt));
@@ -710,8 +848,16 @@ fn execute_wasm_pointer_to_evm(
     if let Some(tn) = exec_obj.get("transfer_nft") {
         let rcpt = msg_text(tn, "recipient")?;
         let tid: u128 = msg_uint(tn, "token_id")?;
+        // An approved spender moves the token out of its owner's account. The
+        // home contract decides whether this caller may.
+        let mut cd = solidity_selector("ownerOf(uint256)").to_vec();
+        cd.extend_from_slice(&abi_word_u128(tid));
+        let owner = call_evm(host, cd, true)?;
+        if !owner.success {
+            return Ok((OutcomeStatus::Revert, owner.output));
+        }
         let mut cd = solidity_selector("safeTransferFrom(address,address,uint256)").to_vec();
-        cd.extend_from_slice(&abi_word_addr(&caller20));
+        cd.extend_from_slice(&abi_word_addr(&decode_word_addr(&owner.output)?));
         cd.extend_from_slice(&abi_word_addr(&wasm_principal_to_evm20(rcpt)));
         cd.extend_from_slice(&abi_word_u128(tid));
         let ures = call_evm(host, cd, false)?;
@@ -859,7 +1005,23 @@ fn execute_wasm_pointer_to_svm_or_move(
         .or_else(|| exec_obj.get("approve"))
     {
         let party = parse_wasm_party32(host, home_ee, msg_text(inc, "spender")?);
-        let amount: u128 = msg_uint(inc, "amount")?;
+        let mut amount: u128 = msg_uint(inc, "amount")?;
+        // The home program can only set an allowance, and this message adds to one.
+        if exec_obj.get("increase_allowance").is_some() {
+            let query = serde_json::json!({ "query": { "allowance": {
+                "owner": sender_str,
+                "spender": msg_text(inc, "spender")?,
+            } } });
+            let (status, out) = execute_wasm_pointer_to_svm_or_move(
+                ptr, sender_str, &query, true, gas_budget, host,
+            )?;
+            if status != OutcomeStatus::Success {
+                return Ok((status, out));
+            }
+            let current: serde_json::Value =
+                serde_json::from_slice(&out).map_err(|e| e.to_string())?;
+            amount = msg_uint(&current, "allowance")?.saturating_add(amount);
+        }
         if home_ee == EeId::SVM {
             serde_json::to_vec(&SplPointerOp::Approve {
                 delegate: party,
@@ -1436,7 +1598,7 @@ impl ExecutionEnvironment for WasmEe {
                 gas_used: call.gas_limit,
             });
         }
-        let sender_str = String::from_utf8_lossy(&call.caller.id).into_owned();
+        let sender_str = wasm_principal(&call.caller.id);
 
         match call.kind {
             EeCallKind::Deploy => {
@@ -2056,5 +2218,67 @@ mod creator_gate_tests {
             execute_cosmwasm_json(contract, "creator", &put_huge, false, 50_000_000, &mut host)
                 .unwrap();
         assert_eq!(st, OutcomeStatus::Revert);
+    }
+
+    /// Two ids that are not text must stay two callers.
+    #[test]
+    fn callers_whose_ids_are_not_text_keep_names_of_their_own() {
+        let (a, b) = ([0xFEu8; 20], [0xFFu8; 20]);
+        assert_eq!(String::from_utf8_lossy(&a), String::from_utf8_lossy(&b));
+        assert_ne!(wasm_principal(&a), wasm_principal(&b));
+        assert_eq!(wasm_principal(b"bud1holder"), "bud1holder");
+    }
+
+    /// A float must not pass because the scan lost its place, or because it
+    /// sits outside a function body.
+    #[test]
+    fn floats_are_found_wherever_they_stand() {
+        let with_body = |ops: &[u8]| {
+            validate_cosmwasm_bytecode(&build_valid_cosmwasm_module(&["execute"], ops))
+        };
+        // memory.copy, table.get, select (t), a block typed by a two-byte
+        // index: each is integer code, and each has immediates of its own.
+        for integer in [
+            &[0xfc, 0x0a, 0x00, 0x00][..],
+            &[0x25, 0x00],
+            &[0x1c, 0x01, 0x7f],
+            &[0x02, 0xc3, 0x00, 0x0b],
+        ] {
+            assert_eq!(with_body(integer), Ok(()), "{integer:02x?}");
+            // f32.add behind it is still an opcode.
+            let mut float = integer.to_vec();
+            float.push(0x92);
+            assert!(with_body(&float).unwrap_err().contains("0x92"));
+        }
+        for refused in [
+            &[0x1c, 0x01, 0x7d][..],
+            &[0xfd, 0x0c],
+            &[0xfe, 0x00],
+            &[0x12, 0x00],
+            &[0xfc, 0x12, 0x00],
+        ] {
+            assert!(with_body(refused).is_err(), "{refused:02x?}");
+        }
+
+        let with_section = |id: u8, payload: &[u8]| {
+            let mut module = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, id];
+            module.push(payload.len() as u8);
+            module.extend_from_slice(payload);
+            validate_cosmwasm_bytecode(&module)
+        };
+        // A global: i32 = 0, then f32 = 0, then i32 set by a float expression.
+        assert_eq!(with_section(6, &[1, 0x7f, 0, 0x41, 0, 0x0b]), Ok(()));
+        assert!(with_section(6, &[1, 0x7d, 0, 0x43, 0, 0, 0, 0, 0x0b]).is_err());
+        assert!(with_section(6, &[1, 0x7f, 0, 0x43, 0, 0, 0, 0, 0x0b]).is_err());
+        // Imports: a function, a float global, a memory over the ceiling.
+        assert_eq!(with_section(2, &[1, 1, b'e', 1, b'f', 0, 0]), Ok(()));
+        assert!(with_section(2, &[1, 1, b'e', 1, b'g', 3, 0x7c, 0]).is_err());
+        assert!(with_section(2, &[1, 1, b'e', 1, b'm', 2, 0, 0x81, 0x08]).is_err());
+        assert_eq!(
+            with_section(2, &[1, 1, b'e', 1, b'm', 2, 0, 0x80, 0x08]),
+            Ok(())
+        );
+        // A 64-bit memory writes its limits another way.
+        assert!(with_section(5, &[1, 4, 1]).is_err());
     }
 }
