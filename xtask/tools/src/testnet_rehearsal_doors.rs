@@ -42,7 +42,7 @@ pub(super) struct DoorStep {
 const FIRST: usize = super::CHAIN_STEPS + 1;
 
 /// The door steps, in order.
-pub(super) const STEPS: [DoorStep; 7] = [
+pub(super) const STEPS: [DoorStep; 8] = [
     DoorStep {
         name: "6. the seats are funded, the echoes run",
         needs: &[],
@@ -78,6 +78,11 @@ pub(super) const STEPS: [DoorStep; 7] = [
         needs: &[11],
         run: bank::round,
     },
+    DoorStep {
+        name: "13. a revoked authority does not count, a double signature freezes",
+        needs: &[12],
+        run: bank::freezes,
+    },
 ];
 
 /// What the steps hand to each other.
@@ -88,6 +93,8 @@ pub(super) struct World<'b, 'r> {
     pub(super) ballots: BTreeMap<&'static str, u64>,
     /// The seat whose validator was slashed.
     pub(super) slashed: Option<usize>,
+    /// The bridge id of the bank's asset.
+    pub(super) asset: Option<String>,
 }
 
 /// Who signs a transaction.
@@ -308,6 +315,7 @@ pub(super) fn run(
         wallets,
         ballots: BTreeMap::new(),
         slashed: None,
+        asset: None,
     };
     let mut fallen: Vec<usize> = Vec::new();
     for (step, number) in STEPS.iter().zip(FIRST..) {

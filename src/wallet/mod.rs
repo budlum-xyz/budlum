@@ -41,6 +41,19 @@ use serde::{Deserialize, Serialize};
 pub mod handover;
 pub mod identity_profile;
 
+/// The reason a block would refuse to execute a transaction, from the answer
+/// of `bud_txPrecheck`. A client asks before it sends: the pool takes such a
+/// transaction, no block ever does, and nothing else says why.
+#[must_use]
+pub fn execution_refusal(verdict: &serde_json::Value) -> Option<&str> {
+    verdict
+        .get("reasons")?
+        .as_array()?
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .find_map(|reason| reason.strip_prefix("refused: "))
+}
+
 #[path = "../../crates/wallet-core/src/bip39_wordlist.rs"]
 mod bip39_wordlist;
 

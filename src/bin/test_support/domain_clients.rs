@@ -76,6 +76,8 @@ pub struct Calls {
     pub transactions: Mutex<Vec<Transaction>>,
     /// The refusals the next transactions get, in turn.
     pub refusals: Mutex<std::collections::VecDeque<&'static str>>,
+    /// Why a block would refuse every transaction, as `bud_txPrecheck` says.
+    pub verdict: Mutex<Option<&'static str>>,
 }
 
 pub async fn rpc(chain_id: u64) -> (String, Arc<Calls>, ServerHandle) {
@@ -100,6 +102,19 @@ pub async fn rpc(chain_id: u64) -> (String, Arc<Calls>, ServerHandle) {
         .unwrap();
     module
         .register_method("bud_getAuthPolicy", |_, _, _| serde_json::Value::Null)
+        .unwrap();
+    module
+        .register_method("bud_txPrecheck", |_, state, _| {
+            let refused = state
+                .verdict
+                .lock()
+                .unwrap()
+                .map(|why| format!("refused: {why}"));
+            serde_json::json!({
+                "accepted": refused.is_none(),
+                "reasons": refused.into_iter().collect::<Vec<_>>(),
+            })
+        })
         .unwrap();
     module
         .register_method("bud_sendRawTransaction", |params, state, _| {
