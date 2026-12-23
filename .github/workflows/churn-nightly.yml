@@ -103,6 +103,18 @@ jobs:
           set -euo pipefail
           cargo build --release --locked --bin budlum-core --bin bud --bin budlum-faucet --bin budlum-indexer --bin budlum-gateway --bin budlum-light --bin budlum-domain-producer
           cargo build --release --locked --manifest-path xtask/tools/Cargo.toml
+      # The network steps are watched by a real Prometheus. It is taken out of
+      # the image the local testnet pins, so there is one version and one digest
+      # to maintain, and before the ceremony keys, which can take hours.
+      - name: Prometheus from the pinned image
+        run: |
+          set -euo pipefail
+          image="$(awk '$1 == "image:" && $2 ~ /^prom\/prometheus:[^@]+@sha256:[0-9a-f]{64}$/ {print $2}' ops/testnet-local.yml)"
+          [ -n "$image" ] || { echo "::error::ops/testnet-local.yml pins no Prometheus image"; exit 1; }
+          container="$(docker create "$image")"
+          docker cp "$container:/bin/prometheus" target/release/prometheus
+          docker rm "$container" > /dev/null
+          target/release/prometheus --version
       - name: Prepared ceremony keys
         id: keys
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
