@@ -117,7 +117,8 @@ STARK proving on every call.
  account holdings; they cannot debit any `QuantumClass::PostQuantum` native
  account. A dual-signed `Adopt` operation (`BDLM_FOREIGN_ADOPT_V1`) sweeps
  foreign holdings into a post-quantum `Address` V3 once and remains open even <!-- claim:L-WALLET-01 -->
- under `QuantumAlertLevel::Isolated`.
+ under `QuantumAlertLevel::Isolated`. What is paid to the adopted account later can be
+ swept again, to the same `Address` only.
 - Universal Call precompile skeleton: `0x000000000000000000000000000000000000B001`
  (`contracts/uel/BudlumUniversal.sol`).
 

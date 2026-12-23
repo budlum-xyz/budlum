@@ -458,6 +458,39 @@ fn foreign_account_cannot_touch_pq_holdings() {
         .is_ok());
 }
 
+/// An `Adopt` of the Ethereum account of `eth_sk` into `pq_target`, signed by both.
+fn signed_adopt(eth_sk: &[u8; 32], pq_seed: &[u8; 32], pq_target: Address) -> ForeignTx {
+    let eth_addr = evm_address_from_secret_key(eth_sk).expect("evm addr");
+    let digest = adopt_signing_digest(
+        ForeignScheme::EthereumSecp256k1,
+        &eth_addr,
+        &pq_target,
+        BUDLUM_EVM_CHAIN_ID,
+    );
+    let (policy_keys, policy_signature) = crate::execution::coordinator::test_policy_statement(
+        pq_seed,
+        crate::crypto::ctx::ADOPT_FOREIGN_V1,
+        BUDLUM_EVM_CHAIN_ID,
+        &digest,
+    );
+
+    let secp_key = SecpSigningKey::from_bytes((eth_sk).into()).expect("secp key");
+    let (sig, rec_id) = secp_key.sign_prehash_recoverable(&digest);
+    let mut sig65 = Vec::with_capacity(65);
+    sig65.extend_from_slice(&sig.to_bytes());
+    sig65.push(rec_id.to_byte());
+
+    ForeignTx::Adopt(AdoptForeignAccountTx {
+        scheme: ForeignScheme::EthereumSecp256k1,
+        local_id: eth_addr.to_vec(),
+        native_pq_target: pq_target,
+        policy_keys,
+        policy_signature,
+        classical_proof: ClassicalAdoptProof::EthereumSecp256k1 { signature65: sig65 },
+        chain_id: BUDLUM_EVM_CHAIN_ID,
+    })
+}
+
 #[test]
 fn adopt_moves_holdings_once() {
     let mut state = AccountState::new();
@@ -482,36 +515,12 @@ fn adopt_moves_holdings_once() {
         .expect("fund foreign account with sub-atom precision");
     let supply_before = state.total_bud_committed_attos();
 
-    let (pq_seed, pq_target) = crate::execution::coordinator::test_uel_signer(0x33);
-
-    let digest = adopt_signing_digest(
-        ForeignScheme::EthereumSecp256k1,
-        &eth_addr,
-        &pq_target,
-        BUDLUM_EVM_CHAIN_ID,
-    );
-    let (policy_keys, policy_signature) = crate::execution::coordinator::test_policy_statement(
-        &pq_seed,
-        crate::crypto::ctx::ADOPT_FOREIGN_V1,
-        BUDLUM_EVM_CHAIN_ID,
-        &digest,
-    );
-
-    let secp_key = SecpSigningKey::from_bytes((&eth_sk).into()).expect("secp key");
-    let (sig, rec_id) = secp_key.sign_prehash_recoverable(&digest);
-    let mut sig65 = Vec::with_capacity(65);
-    sig65.extend_from_slice(&sig.to_bytes());
-    sig65.push(rec_id.to_byte());
-
-    let adopt_tx = ForeignTx::Adopt(AdoptForeignAccountTx {
-        scheme: ForeignScheme::EthereumSecp256k1,
-        local_id: eth_addr.to_vec(),
-        native_pq_target: pq_target,
-        policy_keys,
-        policy_signature,
-        classical_proof: ClassicalAdoptProof::EthereumSecp256k1 { signature65: sig65 },
-        chain_id: BUDLUM_EVM_CHAIN_ID,
-    });
+    let adopt = |seed: u8| {
+        let (pq_seed, pq_target) = crate::execution::coordinator::test_uel_signer(seed);
+        signed_adopt(&eth_sk, &pq_seed, pq_target)
+    };
+    let (_, pq_target) = crate::execution::coordinator::test_uel_signer(0x33);
+    let adopt_tx = adopt(0x33);
 
     let outcome = coord
         .process_foreign_envelope(&mut state, &adopt_tx, 1_700_000_000)
@@ -529,7 +538,7 @@ fn adopt_moves_holdings_once() {
     assert_eq!(state.get_attos_balance(&pq_target), exact_attos);
     assert_eq!(state.total_bud_committed_attos(), supply_before);
 
-    // Second Adopt is refused: holdings move at most once.
+    // A second Adopt has nothing to move.
     let second = coord
         .process_foreign_envelope(&mut state, &adopt_tx, 1_700_000_000)
         .expect_err("second Adopt must be refused");
@@ -537,6 +546,29 @@ fn adopt_moves_holdings_once() {
         second,
         ForeignAdmissionError::AccountAlreadyAdopted(pq_target)
     );
+
+    // Paid later, the account cannot spend it. Its heir can fetch it, and
+    // nobody else, even with the classical key.
+    let late = 3 * u128::from(ATTOS_PER_ATOM) + 7;
+    state
+        .transfer_attos_in_unit(
+            &faucet,
+            &foreign_bud_addr,
+            late,
+            crate::core::account::BudEnvUnit::EvmWei,
+        )
+        .expect("a payment to the adopted account");
+    assert_eq!(
+        coord.process_foreign_envelope(&mut state, &adopt(0x34), 1_700_000_000),
+        Err(ForeignAdmissionError::AccountAlreadyAdopted(pq_target))
+    );
+    assert_eq!(state.get_attos_balance(&foreign_bud_addr), late);
+    coord
+        .process_foreign_envelope(&mut state, &adopt_tx, 1_700_000_000)
+        .expect("the heir sweeps again");
+    assert_eq!(state.get_attos_balance(&foreign_bud_addr), 0);
+    assert_eq!(state.get_attos_balance(&pq_target), exact_attos + late);
+    assert_eq!(state.total_bud_committed_attos(), supply_before);
 }
 
 #[test]

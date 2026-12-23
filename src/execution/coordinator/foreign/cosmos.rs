@@ -192,6 +192,7 @@ pub enum CosmosEnvelopeError {
     UnsupportedPubKeyType(String),
     DisallowedMessageType(String),
     EmptyMessages,
+    UnsupportedTimeoutHeight(u64),
     InvalidSignature(String),
     InvalidFee(String),
 }
@@ -207,6 +208,9 @@ impl std::fmt::Display for CosmosEnvelopeError {
             Self::UnsupportedPubKeyType(t) => write!(f, "unsupported Cosmos pubkey type {t}"),
             Self::DisallowedMessageType(t) => write!(f, "disallowed Cosmos message type {t}"),
             Self::EmptyMessages => write!(f, "Cosmos TxBody carries no messages"),
+            Self::UnsupportedTimeoutHeight(h) => {
+                write!(f, "Cosmos timeout_height {h} is not supported, sign with 0")
+            }
             Self::InvalidSignature(m) => write!(f, "invalid Cosmos secp256k1 signature: {m}"),
             Self::InvalidFee(m) => write!(f, "invalid Cosmos fee: {m}"),
         }
@@ -373,6 +377,14 @@ pub fn decode_cosmos_tx(
         return Err(CosmosEnvelopeError::MalformedProto(String::from(
             "non-canonical Cosmos TxBody encoding",
         )));
+    }
+    // The lane does not know the height an envelope lands at. Dropping the bound
+    // would let whoever holds the envelope run it long after its signer had
+    // every reason to think it dead.
+    if body.timeout_height != 0 {
+        return Err(CosmosEnvelopeError::UnsupportedTimeoutHeight(
+            body.timeout_height,
+        ));
     }
     if body.messages.is_empty() {
         return Err(CosmosEnvelopeError::EmptyMessages);
@@ -787,6 +799,31 @@ mod hardening_tests {
         assert!(
             decode_cosmos_tx(&t3, "budlum-45261", 0, "budlum-45261").is_err(),
             "leading-zero amount must be refused"
+        );
+    }
+
+    #[test]
+    fn a_cosmos_tx_that_expires_at_a_height_is_refused() {
+        let sk = SigningKey::from_slice(&[0x55u8; 32]).unwrap();
+        let pk33: [u8; 33] = sk
+            .verifying_key()
+            .to_sec1_point(true)
+            .as_bytes()
+            .try_into()
+            .unwrap();
+        let sender = derive_foreign_cosmos_bech32(&cosmos_addr20_from_compressed_pubkey(&pk33));
+        let decode = |timeout_height: u64| {
+            let (body, auth) = build_valid_parts(&sk, &sender, &sender, "10", "5", &[]);
+            let mut body = ProtoTxBody::decode(body.as_slice()).unwrap();
+            body.timeout_height = timeout_height;
+            let body = body.encode_to_vec();
+            let raw = signed_raw_with_custom_parts(&sk, body, auth, "budlum-45261", 0, &[]);
+            decode_cosmos_tx(&raw, "budlum-45261", 0, "budlum-45261").map(|tx| tx.sequence)
+        };
+        assert_eq!(decode(0), Ok(0));
+        assert_eq!(
+            decode(9),
+            Err(CosmosEnvelopeError::UnsupportedTimeoutHeight(9))
         );
     }
 }

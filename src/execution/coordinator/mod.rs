@@ -990,9 +990,8 @@ impl ExecutionCoordinator {
         tx: &ForeignTx,
         now_timestamp_secs: u64,
     ) -> Result<VerifiedForeignOutcome, ForeignAdmissionError> {
-        let exec_snapshot = state.execution_state.clone();
         let mut lane = state.execution_state.foreign_lane.clone();
-        let outcome = lane.process_foreign_tx(tx, &exec_snapshot, state, now_timestamp_secs)?;
+        let outcome = lane.process_foreign_tx(tx, state, now_timestamp_secs)?;
         state.execution_state.foreign_lane = lane;
         Ok(outcome)
     }
