@@ -287,6 +287,15 @@ impl NetworkMessage {
         saw_handshake
     }
 
+    /// Whether the frame carries a transaction, by the key of its one payload
+    /// field (tag 4). Read before the decode, to choose the budget the frame
+    /// is counted in; a frame that only claims to be one is refused by
+    /// [`Self::from_bytes_validated`] and charged there.
+    #[must_use]
+    pub(crate) fn wire_is_transaction(mut bytes: &[u8]) -> bool {
+        matches!(prost::encoding::decode_key(&mut bytes), Ok((4, _)))
+    }
+
     /// Count the pre-dispatch native verification units inside a raw
     /// `AggFrame` header: `claim_count + segment_count`. Each claim and each
     /// segment attestation triggers signature verification on the aggregation

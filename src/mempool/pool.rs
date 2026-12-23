@@ -299,7 +299,7 @@ pub fn charged_bytes(tx: &Transaction) -> usize {
 /// bytes are what a bid is for: by the fee alone, a few transactions of the
 /// largest size would outbid a whole block of ordinary ones at the price of
 /// one.
-fn fee_rate(fee: u64, bytes: usize) -> u128 {
+pub(crate) fn fee_rate(fee: u64, bytes: usize) -> u128 {
     (u128::from(fee) << 32) / (bytes.max(1) as u128)
 }
 

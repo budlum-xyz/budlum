@@ -208,7 +208,23 @@ pub enum LaneTxError {
 
 impl std::fmt::Display for LaneTxError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "lane transaction refused: {self:?}")
+        f.write_str("lane transaction refused: ")?;
+        match self {
+            Self::BondTooLow => f.write_str("the bond is below the lane's floor"),
+            Self::AlreadyMember => {
+                f.write_str("the account is a work-lane member or its exit is pending")
+            }
+            Self::NotMember => f.write_str("the account is no work-lane member"),
+            Self::ExitNotMatured => f.write_str(
+                "the account has no exit whose waiting time is over (`bud work status` names \
+                 the epoch)",
+            ),
+            Self::StillSeated => f.write_str(
+                "the member still holds a committee seat: the lane cannot spare it until \
+                 another member joins",
+            ),
+            other => write!(f, "{other:?}"),
+        }
     }
 }
 

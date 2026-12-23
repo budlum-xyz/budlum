@@ -146,6 +146,25 @@ a ping unanswered is closed after 40 seconds; every browser and WebSocket
 library answers by itself. A caller on loopback that names no client, such as
 an indexer on the same machine, has no share of its own to use up.
 
+### How fast a node passes its users' transactions on
+
+Every node counts what each peer sends it, and bans a peer whose own messages
+keep outrunning the budget. Transactions have a budget of their own: 20 units
+a second and 100 at once, one unit for every started 8 KiB, so a wallet's
+transaction is one unit. The node that took the transactions offers them below
+that, 15 units a second and 25 at once, the best fee for each byte first and
+one account's transactions in the order of their nonces. That fills the
+blocks: about 50 wallet transactions fit into one. A service that hands in
+more than one node passes on spreads its transactions over several nodes. The
+node waits with 1,024 transactions at most; one that falls out of that list
+stays in the node's own pool and is offered again when its sender hands it in
+once more.
+
+A peer is blamed for a transaction only when no node could have taken it: a
+bad signature, another chain's id, a closed type. What a node refuses because
+of the blocks and the rival transactions it holds itself is dropped without a
+charge.
+
 ## 6. Incidents
 
 | Alert | First checks | Actions |

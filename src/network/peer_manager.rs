@@ -74,7 +74,26 @@ fn charge_rate_overrun(score: &mut PeerScore, penalty: i32, authored_by_peer: bo
 pub const MAX_MSG_BURST: f64 = 20.0;
 pub const MSG_REFILL_RATE: f64 = 5.0;
 
-/// One set of a peer's rate budgets: the general, vote, blob and
+/// The wire bytes one unit of a peer's transaction budget pays for: a wallet's
+/// transaction with its witness is one unit, the largest transaction 21.
+const TX_UNIT_BYTES: usize = 8 * 1024;
+/// The transaction units a peer may send in one second, and at once.
+///
+/// Transactions have a budget of their own. In the general one, of a few
+/// messages a second, a node that offered a burst of its users' payments was
+/// banned for an hour by every peer it had, and anyone who can send payments
+/// can cause the burst. One node must also be able to fill the chain's blocks,
+/// which take about 50 wallet transactions in three seconds. The node that
+/// offers keeps below both numbers (`local_txs`).
+pub(crate) const TX_UNITS_PER_SEC: f64 = 20.0;
+pub(crate) const TX_UNITS_BURST: f64 = 100.0;
+
+/// What a transaction frame of `bytes` costs of the transaction budget.
+pub(crate) fn transaction_units(bytes: usize) -> f64 {
+    f64::from(u32::try_from(bytes.div_ceil(TX_UNIT_BYTES).max(1)).unwrap_or(u32::MAX))
+}
+
+/// One set of a peer's rate budgets: the general, transaction, vote, blob and
 /// aggregation-frame buckets.
 ///
 /// A peer holds two sets. Messages it authored, and its own `/sync`
@@ -88,9 +107,10 @@ pub const MSG_REFILL_RATE: f64 = 5.0;
 struct TokenBuckets {
     rate_tokens: f64,
     rate_last_refill: Instant,
-    /// Last refill of the vote, blob and frame buckets. Separate from
-    /// `rate_last_refill`, which every general message resets.
+    /// Last refill of the other buckets. Separate from `rate_last_refill`,
+    /// which every general message resets.
     aux_last_refill: Instant,
+    tx_tokens: f64,
     vote_tokens: f64,
     blob_tokens: f64,
     agg_frame_tokens: f64,
@@ -101,6 +121,7 @@ impl Default for TokenBuckets {
             rate_tokens: MAX_MSG_BURST,
             rate_last_refill: Instant::now(),
             aux_last_refill: Instant::now(),
+            tx_tokens: TX_UNITS_BURST,
             vote_tokens: 10.0,
             blob_tokens: 5.0,
             agg_frame_tokens: 10.0,
@@ -108,11 +129,14 @@ impl Default for TokenBuckets {
     }
 }
 impl TokenBuckets {
-    /// Refill the vote, blob and frame buckets. The general bucket is
-    /// refilled by `consume_rate`, so its clock is not shared with these.
+    /// Refill the transaction, vote, blob and frame buckets. The general
+    /// bucket is refilled by `consume_rate`, so its clock is not shared with
+    /// these.
     fn refill(&mut self) {
         let now = Instant::now();
         let elapsed = now.duration_since(self.aux_last_refill).as_secs_f64();
+
+        self.tx_tokens = (self.tx_tokens + elapsed * TX_UNITS_PER_SEC).min(TX_UNITS_BURST);
 
         self.vote_tokens = (self.vote_tokens + elapsed * 2.0).min(20.0);
 
@@ -696,6 +720,37 @@ impl PeerManager {
             return false;
         }
         true
+    }
+
+    /// Charge a transaction frame of `bytes` to the peer's transaction
+    /// budget. An overrun costs what one of the general budget costs
+    /// ([`Self::check_rate_limit_from`]).
+    pub(crate) fn check_transaction_rate_from(
+        &mut self,
+        peer_id: &PeerId,
+        authored_by_peer: bool,
+        bytes: usize,
+    ) -> bool {
+        if self.protected_peers.contains(peer_id) {
+            if let Some(score) = self.get_or_create(peer_id) {
+                score.last_seen = Some(Instant::now());
+            }
+            return true;
+        }
+        let Some(score) = self.get_or_create(peer_id) else {
+            return false;
+        };
+        let buckets = score.buckets(authored_by_peer);
+        buckets.refill();
+        let units = transaction_units(bytes);
+        if buckets.tx_tokens >= units {
+            buckets.tx_tokens -= units;
+            return true;
+        }
+        if charge_rate_overrun(score, RATE_LIMIT_PENALTY, authored_by_peer) {
+            self.ban_peer(peer_id);
+        }
+        false
     }
 
     pub fn check_vote_rate_limit(&mut self, peer_id: &PeerId) -> bool {
@@ -1506,6 +1561,32 @@ mod tests {
             "honest gossipsub relayer must be throttled, never auto-banned, on third-party bursts"
         );
         assert_eq!(manager.get_score(&relayer), DEMOTION_FLOOR);
+    }
+
+    /// A burst of payments spends the transaction budget alone, by the byte.
+    /// What outruns it is dropped, and only the author pays for it.
+    #[test]
+    fn transactions_have_a_budget_of_their_own() {
+        let mut manager = PeerManager::new();
+        let (author, relayer) = (test_peer_id(), test_peer_id());
+        for authored in [true, false] {
+            let peer = if authored { &author } else { &relayer };
+            for _ in 0..TX_UNITS_BURST as u32 {
+                assert!(manager.check_transaction_rate_from(peer, authored, 6_000));
+            }
+            assert_eq!(manager.get_score(peer), 0);
+            assert!(manager.check_rate_limit_from(peer, authored));
+        }
+        for _ in 0..200 {
+            let _ = manager.check_transaction_rate_from(&author, true, 160 * 1024);
+            let _ = manager.check_transaction_rate_from(&relayer, false, 160 * 1024);
+        }
+        assert!(manager.is_banned(&author));
+        assert!(!manager.is_banned(&relayer));
+
+        let largest = crate::network::protocol::MAX_TX_SIZE + 16;
+        assert!(transaction_units(largest) <= TX_UNITS_BURST * 0.25);
+        assert_eq!(transaction_units(0), 1.0);
     }
 
     /// Eclipse protection - /24 subnet connection bound.

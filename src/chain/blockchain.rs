@@ -9467,6 +9467,14 @@ impl Blockchain {
     }
 
     pub fn add_transaction(&mut self, transaction: Transaction) -> Result<(), String> {
+        // Every peer sends what the pool already has; the answer does not need
+        // the signature checked once more.
+        if self.mempool.get(&transaction.hash).is_some() {
+            return Err(format!(
+                "Mempool error: {:?}",
+                crate::mempool::pool::MempoolError::DuplicateTransaction
+            ));
+        }
         self.validate_pool_transaction(&transaction)
             .map_err(|e| format!("Invalid transaction: {e}"))?;
 

@@ -10,7 +10,6 @@ use budlum_core::consensus::pospace::{PoSpaceConfig, PoSpaceEngine};
 use budlum_core::consensus::pow::PoWEngine;
 use budlum_core::consensus::ConsensusEngine;
 use budlum_core::core::address::Address;
-use budlum_core::core::transaction::Transaction;
 use budlum_core::crypto::primitives::{KeyPair, ValidatorKeys};
 use budlum_core::crypto::signer::ConsensusSigner;
 use budlum_core::domain::{
@@ -2500,18 +2499,6 @@ async fn async_main() {
                    {
                        let cmd = line.trim();
                        match cmd {
-                           "tx" => {
-    // Fixed literals for the interactive devnet `tx` command.
-                               let alice = Address::from([0x01u8; 32]);
-                               let bob = Address::from([0x02u8; 32]);
-                               let tx = Transaction::new(
-                                   alice,
-                                   bob,
-                                   10,
-                                   b"demo tx".to_vec(),
-                               );
-                               client.broadcast("transactions".to_string(), NetworkMessage::Transaction(tx)).await;
-                           }
                            "block" | "mine" => {
                                let producer = match console_producer(cli_producer_address) {
                                    Ok(producer) => producer,
@@ -2537,7 +2524,6 @@ async fn async_main() {
                            "help" => {
                                println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
                                println!("Commands:");
-                               println!("tx    - Send demo transaction");
                                println!("mine  - Produce new block");
                                println!("chain - Show blockchain info");
                                println!("peers - List connected peers");
