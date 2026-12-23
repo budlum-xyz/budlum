@@ -645,12 +645,10 @@ impl Blockchain {
                 .set(i64::try_from(self.mempool.sender_count()).unwrap_or(i64::MAX));
             // The pool counts from its own start; the series catch up with it.
             let (evicted, expired) = self.mempool.dropped();
-            for (series, seen) in [
-                (&m.mempool_evictions, evicted),
-                (&m.mempool_expired, expired),
-            ] {
-                series.inc_by(seen.saturating_sub(series.get()));
-            }
+            m.mempool_evictions
+                .inc_by(evicted.saturating_sub(m.mempool_evictions.get()));
+            m.mempool_expired
+                .inc_by(expired.saturating_sub(m.mempool_expired.get()));
             // Locked bridge inventory: sum of transfer amounts still in
             // `BridgeStatus::Locked`. Minted/unlocked transfers drop out.
             m.bridge_amount_locked.set(
