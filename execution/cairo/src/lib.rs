@@ -147,15 +147,15 @@ pub fn decode_sierra_class(raw: &[u8]) -> Result<SierraContractClass, EeRefusal>
             "Sierra class version or entrypoints invalid".into(),
         ));
     }
-    for (idx, ep) in cls.entrypoints.iter().enumerate() {
+    // One hash per entry. Comparing the entries pair by pair hashed each name up to 511 times,
+    // half a gigabyte of input for a full class, before the caller had paid for its bytes.
+    let mut selectors = std::collections::BTreeSet::new();
+    for ep in &cls.entrypoints {
         if ep.name.is_empty() || ep.ops.len() > 16_384 {
             return Err(ee_bad_code("invalid Cairo entrypoint definition".into()));
         }
-        let sel = sn_keccak_selector(&ep.name);
-        if cls.entrypoints[(idx + 1)..]
-            .iter()
-            .any(|other| other.name == ep.name || sn_keccak_selector(&other.name) == sel)
-        {
+        // Equal names have equal selectors.
+        if !selectors.insert(sn_keccak_selector(&ep.name)) {
             return Err(ee_bad_code(
                 "duplicate Cairo entrypoint name or selector".into(),
             ));
@@ -1599,6 +1599,28 @@ mod tests {
         };
         assert_eq!(br_out.status, OutcomeStatus::Revert);
         assert_eq!(br_out.output, b"INVALID_UNIVERSAL_TARGET");
+    }
+
+    /// The widest class the bounds admit, with names that fill it. A repeat at its far end is
+    /// still found.
+    #[test]
+    fn a_full_class_of_long_names_decodes_and_its_repeat_is_found() {
+        let mut cls = SierraContractClass {
+            sierra_version: String::from("1.6.0"),
+            entrypoints: (0..512)
+                .map(|i| CairoEntrypoint {
+                    name: format!("{i:0>7000}"),
+                    ops: Vec::new(),
+                })
+                .collect(),
+        };
+        let raw = encode_sierra_class(&cls).expect("encode");
+        assert!(raw.len() <= MAX_SIERRA_CLASS_BYTES);
+        assert_eq!(decode_sierra_class(&raw).expect("decode"), cls);
+
+        cls.entrypoints[511].name = cls.entrypoints[0].name.clone();
+        let raw = encode_sierra_class(&cls).expect("encode");
+        assert!(decode_sierra_class(&raw).is_err());
     }
 
     #[test]
