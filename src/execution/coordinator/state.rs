@@ -495,15 +495,11 @@ impl ExecutionState {
             return None;
         }
         let frozen: Vec<u8> = self.deploy_frozen_ees.iter().copied().collect();
-        // Serializing owned maps into memory has no failing path; the marker
-        // only keeps a failure from reading as an empty lane.
-        let lane = bincode::serialize(&self.foreign_lane)
-            .unwrap_or_else(|_| crate::core::account::STATE_SERIALIZE_FAILED.to_vec());
         Some(hash_fields_bytes(&[
             b"BDLM_UEL_CONTEXT_V1",
             &frozen,
             &base_fee.to_le_bytes(),
-            &lane,
+            &self.foreign_lane.root_bytes(),
         ]))
     }
 }
@@ -788,6 +784,65 @@ pub fn uel_proof_matches_root(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each step changes one field of the lane, and each moves the bytes the
+    /// root commits to.
+    #[test]
+    fn every_field_of_the_foreign_lane_is_in_its_root_bytes() {
+        use crate::execution::coordinator::alias::{AccountQuantumClass, ForeignScheme};
+        use crate::execution::coordinator::foreign::{
+            ForeignAccountRecord, ForeignLaneState, QuantumAlertLevel,
+        };
+        fn record(lane: &mut ForeignLaneState) -> &mut ForeignAccountRecord {
+            lane.accounts
+                .entry(Address::from([1; 32]))
+                .or_insert_with(|| ForeignAccountRecord {
+                    budlum_address: Address::from([1; 32]),
+                    scheme: ForeignScheme::EthereumSecp256k1,
+                    local_id: vec![1, 2],
+                    quantum_class: AccountQuantumClass::Classical,
+                    account_number: 0,
+                    next_nonce: 0,
+                    adopted_into: None,
+                })
+        }
+        let steps: [fn(&mut ForeignLaneState); 15] = [
+            |l| l.quantum_alert_level = QuantumAlertLevel::Level1Advisory,
+            |l| l.next_cosmos_account_number = 9,
+            |l| {
+                record(l);
+            },
+            |l| record(l).budlum_address = Address::from([2; 32]),
+            |l| record(l).scheme = ForeignScheme::Aptos,
+            |l| record(l).local_id.push(3),
+            |l| record(l).quantum_class = AccountQuantumClass::Contract,
+            |l| record(l).account_number = 4,
+            |l| record(l).next_nonce = 5,
+            |l| record(l).adopted_into = Some(Address::from([6; 32])),
+            |l| l.recent_blockhashes.push_back([7; 32]),
+            |l| {
+                l.seen_solana_signatures.insert([8; 64]);
+            },
+            |l| {
+                l.solana_sigs_by_blockhash.insert([7; 32], Vec::new());
+            },
+            |l| {
+                l.solana_sigs_by_blockhash.insert([7; 32], vec![[8; 64]]);
+            },
+            |l| {
+                l.native_pq_accounts.insert(Address::from([9; 32]));
+            },
+        ];
+        let mut lane = ForeignLaneState::new();
+        let mut seen = std::collections::BTreeSet::from([lane.root_bytes()]);
+        for (step, change) in steps.iter().enumerate() {
+            change(&mut lane);
+            assert!(
+                seen.insert(lane.root_bytes()),
+                "step {step} left the bytes as they were"
+            );
+        }
+    }
 
     /// Whatever decides a later call moves the root, and a proof still opens
     /// the root it moved to.
