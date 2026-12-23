@@ -83,7 +83,7 @@ The target is 128 bits provable for one proof: met.
 
 ### Post-quantum profile
 
-The `PQ_PROFILE_*` constants of `plonky3_prover.rs`, over the same trace shape. The profile is a specification: no prover in the tree builds proofs with it yet, so its numbers describe the parameters a post-quantum proof must use, not a proof that exists.
+The `PQ_PROFILE_*` constants of `plonky3_prover.rs`, over the same trace shape. `bud_proof::pq` builds proofs with it and the universal light proof uses them; the open and hiding classes and the recursion trees do not.
 
 | Parameter | Value |
 |---|---|

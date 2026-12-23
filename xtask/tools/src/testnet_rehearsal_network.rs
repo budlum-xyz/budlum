@@ -141,6 +141,7 @@ const QUIET: [(&str, u64); 7] = [
 ];
 
 /// The alarms these steps cause.
+#[cfg(test)]
 pub(super) const ALARMS: &[&str] = &[STALLED, NO_QUORUM, PROVISIONAL, FALLBACK];
 const STALLED: &str = "BudlumFinalityRecoveryThreshold";
 const NO_QUORUM: &str = "BudlumCheckpointsWithoutQuorum";
