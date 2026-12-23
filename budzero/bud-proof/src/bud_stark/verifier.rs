@@ -358,13 +358,13 @@ where
 /// The answer comes from the AIR itself, never from the proof. The proof
 /// decides only whether it carries an aux commitment, and a prover that drops
 /// it would switch every constraint behind the aux guard off.
-fn air_requires_aux<F, A>(air: &A, layout: AirLayout) -> bool
+fn air_requires_aux<F, A>(air: &A, layout: AirLayout, aux_width: usize) -> bool
 where
     F: Field,
     A: Air<SymbolicAirBuilder<F>>,
 {
     let with_aux = AirLayout {
-        permutation_width: crate::plonky3_air::AUX_WIDTH,
+        permutation_width: aux_width,
         num_permutation_challenges: 3,
         ..layout
     };
@@ -544,15 +544,11 @@ where
             num_public_values: air.num_public_values(),
             ..Default::default()
         };
-        if air_requires_aux::<Val<SC>, A>(air, base_layout) {
+        if air_requires_aux::<Val<SC>, A>(air, base_layout, config.aux_width()) {
             return Err(VerificationError::InvalidProofShape);
         }
     }
-    let permutation_width = if has_aux_trace {
-        crate::plonky3_air::AUX_WIDTH
-    } else {
-        0
-    };
+    let permutation_width = if has_aux_trace { config.aux_width() } else { 0 };
     let layout = AirLayout {
         preprocessed_width,
         main_width: air.width(),
@@ -656,7 +652,7 @@ where
         opened_values.trace_next.is_none()
     };
     let permutation_width = if shape.has_aux_trace {
-        crate::plonky3_air::AUX_WIDTH
+        config.aux_width()
     } else {
         0
     };
@@ -1155,7 +1151,11 @@ mod tests {
             num_public_values: <BudAir as p3_air::BaseAir<Goldilocks>>::num_public_values(&air),
             ..Default::default()
         };
-        assert!(air_requires_aux::<Goldilocks, BudAir>(&air, layout));
+        assert!(air_requires_aux::<Goldilocks, BudAir>(
+            &air,
+            layout,
+            crate::plonky3_air::AUX_WIDTH
+        ));
     }
 
     #[test]

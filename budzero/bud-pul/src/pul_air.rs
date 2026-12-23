@@ -29,10 +29,14 @@ use bud_proof::chips::p3_air::{Air, AirBuilder, BaseAir, WindowAccess};
 use bud_proof::plonky3_prover::{
     prove_chip_with_preprocessed, verify_chip_with_preprocessed, ChipProof,
 };
+use bud_proof::recursion::{
+    open_commitment, prove_open_child, Child, ChildShape, ChildStatement, RecursionError,
+};
 use p3_field::PrimeCharacteristicRing;
 use p3_goldilocks::Goldilocks;
 use p3_keccak_air::{KeccakAir, NUM_KECCAK_COLS, NUM_ROUNDS, U64_LIMBS};
 use p3_matrix::dense::RowMajorMatrix;
+use p3_matrix::Matrix;
 
 /// The Keccak-256 rate in bytes.
 /// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
@@ -543,14 +547,7 @@ pub struct PulBatchProof {
 /// An empty batch, an oversized batch, or a chip refusal.
 /// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub fn prove_batch(statements: Vec<PulStatement>) -> Result<PulBatchProof, KeccakChipError> {
-    check_batch_bounds(&statements)?;
-    let inputs = absorb_states(&encode_batch(&statements));
-    let trace = keccak_f_trace(&inputs)?;
-    let outputs: Vec<[u64; 25]> = (0..inputs.len()).map(|i| output_state(&trace, i)).collect();
-    let final_state = outputs.last().ok_or(KeccakChipError::Empty)?;
-    let digest = squeeze_digest_from_state(final_state);
-    let pv = build_batch_public_values(statements.len(), inputs.len(), &digest);
-    let air = StampSpongeAir::new(inputs, outputs)?;
+    let (air, trace, pv) = batch_instance(&statements)?;
     let keccak =
         prove_chip_with_preprocessed(&air, trace, &pv).map_err(KeccakChipError::Rejected)?;
     Ok(PulBatchProof { statements, keccak })
@@ -578,6 +575,75 @@ pub fn verify_batch(proof: &PulBatchProof) -> Result<(), KeccakChipError> {
     let air = StampSpongeAir::new(inputs, outputs)?;
     verify_chip_with_preprocessed(&air, &proof.keccak, expected_degree_bits, &pv)
         .map_err(KeccakChipError::Rejected)
+}
+
+/// The AIR, trace and public values of one batch: what
+/// [`prove_batch`] proves and a recursive leaf verifies.
+fn batch_instance(
+    statements: &[PulStatement],
+) -> Result<(StampSpongeAir, RowMajorMatrix<Goldilocks>, Vec<Goldilocks>), KeccakChipError> {
+    check_batch_bounds(statements)?;
+    let inputs = absorb_states(&encode_batch(statements));
+    let trace = keccak_f_trace(&inputs)?;
+    let outputs: Vec<[u64; 25]> = (0..inputs.len()).map(|i| output_state(&trace, i)).collect();
+    let final_state = outputs.last().ok_or(KeccakChipError::Empty)?;
+    let digest = squeeze_digest_from_state(final_state);
+    let public_values = build_batch_public_values(statements.len(), inputs.len(), &digest);
+    let air = StampSpongeAir::new(inputs, outputs)?;
+    Ok((air, trace, public_values))
+}
+
+fn refused(error: &RecursionError) -> KeccakChipError {
+    KeccakChipError::Rejected(error.to_string())
+}
+
+/// The shape of a batch proof as a child of a recursive proof. Batches whose
+/// sponge has the same number of rows share it.
+///
+/// # Errors
+///
+/// An empty or oversized batch.
+/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
+pub fn batch_child_shape(statements: &[PulStatement]) -> Result<ChildShape, KeccakChipError> {
+    let (air, trace, _) = batch_instance(statements)?;
+    let log_rows = trace.height().trailing_zeros() as usize;
+    Ok(ChildShape::new(
+        &air,
+        log_rows,
+        SPONGE_PREPROCESSED_WIDTH,
+        0,
+        false,
+    ))
+}
+
+/// What a verifier expects a batch child to state. The statement list enters
+/// through the preprocessed commitment and the digest in the public values.
+///
+/// # Errors
+///
+/// An empty or oversized batch.
+/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
+pub fn batch_child_statement(
+    statements: &[PulStatement],
+) -> Result<ChildStatement, KeccakChipError> {
+    let (air, trace, public_values) = batch_instance(statements)?;
+    let log_rows = trace.height().trailing_zeros() as usize;
+    let preprocessed = open_commitment(&air, log_rows, 0).map_err(|e| refused(&e))?;
+    Ok(ChildStatement {
+        preprocessed,
+        public_values,
+    })
+}
+
+/// Prove a batch as a child of a recursive proof.
+///
+/// # Errors
+///
+/// As [`prove_batch`].
+/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
+pub fn prove_batch_child(statements: &[PulStatement]) -> Result<Child, KeccakChipError> {
+    let (air, trace, public_values) = batch_instance(statements)?;
+    prove_open_child(&air, trace, None, public_values).map_err(|e| refused(&e))
 }
 
 #[cfg(test)]
@@ -730,6 +796,57 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A window proof is a child of a recursive proof, and the leaf circuit
+    /// accepts it only for its own statement list.
+    #[test]
+    fn a_window_is_a_child_of_a_recursive_proof() {
+        use crate::archive::{self, KeepRaw};
+        use bud_proof::recursion::Tree;
+        let window = [statement(1), statement(2)];
+        let other = [statement(1), statement(3)];
+        let tree = Tree::new(batch_child_shape(&window).expect("shape"), 1, 1).expect("tree");
+        let child = prove_batch_child(&window).expect("child");
+        let expected = batch_child_statement(&window).expect("statement");
+        assert_eq!(child.statement, expected);
+
+        let relabelled = Child {
+            statement: batch_child_statement(&other).expect("statement"),
+            proof: child.proof.clone(),
+        };
+        assert!(matches!(
+            tree.prove(std::slice::from_ref(&relabelled)),
+            Err(RecursionError::Child(_))
+        ));
+
+        let envelope = tree.prove(&[child]).expect("parent");
+        let verifier = tree.verifier();
+        assert_eq!(verifier.verify(&envelope, &[expected]), Ok(()));
+        assert!(verifier.verify(&envelope, &[relabelled.statement]).is_err());
+
+        // R-9: the archive may drop the raw proof only when the aggregate
+        // saves half of the bytes and verifies for this very window.
+        let bytes = envelope.proof.len();
+        let decide = |window: &[PulStatement], witness_bytes: usize, proof: &_| {
+            archive::confirm(&verifier, &[window.to_vec()], witness_bytes, proof)
+        };
+        let span = decide(&window, 2 * bytes + 1, &envelope).expect("replaceable");
+        assert_eq!((span.windows(), span.saved_bytes()), (1, bytes + 1));
+        assert_eq!(
+            decide(&window, 2 * bytes, &envelope).err(),
+            Some(KeepRaw::TooLarge)
+        );
+        assert!(matches!(
+            decide(&other, 4 * bytes, &envelope),
+            Err(KeepRaw::Unverified(_))
+        ));
+        let mut damaged = envelope.clone();
+        damaged.proof[bytes / 2] ^= 1;
+        assert!(matches!(
+            decide(&window, 4 * bytes, &damaged),
+            Err(KeepRaw::Unverified(_))
+        ));
     }
 
     #[test]

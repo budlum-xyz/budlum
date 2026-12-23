@@ -45,7 +45,7 @@ type MyConfig = StarkConfig<MyPcs, MyExtensionField, MyChallenger>;
 pub type HidingRng = rand::rngs::StdRng;
 /// Salt elements per Merkle leaf of the hiding class: four Goldilocks
 /// elements, 256 bits.
-const HIDING_SALT_ELEMS: usize = 4;
+pub(crate) const HIDING_SALT_ELEMS: usize = 4;
 type HidingMmcs = p3_merkle_tree::MerkleTreeHidingMmcs<
     Goldilocks,
     u8,
@@ -76,6 +76,11 @@ pub const HIDING_RANDOM_CODEWORDS: usize = 4;
 /// proof of one class derives the challenges of that class only.
 pub const PROOF_CLASS_TAG_OPEN: u64 = 0;
 pub const PROOF_CLASS_TAG_HIDING: u64 = 1;
+/// The two classes again under the recursion configuration
+/// ([`crate::recursion`]), whose commitments are Poseidon trees.
+pub const PROOF_CLASS_TAG_RECURSION_OPEN: u64 = 2;
+/// See [`PROOF_CLASS_TAG_RECURSION_OPEN`].
+pub const PROOF_CLASS_TAG_RECURSION_HIDING: u64 = 3;
 
 /// The post-quantum proof profile. `stark-soundness` reads these constants and
 /// requires its quantum reading (Grover halves every search term, the Merkle
@@ -671,7 +676,7 @@ where
 /// absorb into the transcript, read back out of the same struct handed to the
 /// PCS rather than written a second time. A hand-written copy is a second
 /// source of truth that can drift from the one that governs the proof.
-fn fri_parameters<M>(mmcs: M, class_tag: u64) -> (p3_fri::FriParameters<M>, Vec<u64>) {
+pub(crate) fn fri_parameters<M>(mmcs: M, class_tag: u64) -> (p3_fri::FriParameters<M>, Vec<u64>) {
     let fri_params = p3_fri::FriParameters {
         log_blowup: 3,
         max_log_arity: 2,
@@ -1087,7 +1092,7 @@ pub const MAX_PROVER_WITNESS_ROWS: usize = 1 << 17;
 
 pub use crate::plonky3_air::bud_air_rows;
 
-fn checked_trace_rows(steps: usize) -> Result<usize, ProverError> {
+pub(crate) fn checked_trace_rows(steps: usize) -> Result<usize, ProverError> {
     let rows = bud_air_rows(steps)
         .ok_or_else(|| ProverError::TraceGenerationError("trace length overflow".to_string()))?;
     if rows > MAX_PROVER_WITNESS_ROWS {
@@ -2329,7 +2334,7 @@ fn register_term(
 }
 
 #[allow(clippy::type_complexity)]
-fn aux_trace_generator(
+pub(crate) fn aux_trace_generator(
     main_trace: RowMajorMatrix<Goldilocks>,
     trace_len: usize,
     program: Vec<u64>,
@@ -2853,7 +2858,7 @@ impl Plonky3Adapter {
         prove_matrix_envelope_hiding(matrix, trace_len, public_inputs, program, extra_entropy)
     }
 
-    fn check_terminal_step(
+    pub(crate) fn check_terminal_step(
         trace: &[Step],
         public_inputs: &ExecutionPublicInputs,
     ) -> Result<(), ProverError> {
@@ -3114,23 +3119,15 @@ impl Plonky3Adapter {
         )
     }
 
-    fn verify_class_with_activation(
-        envelope: &ProofEnvelope,
+    /// The rules a statement must meet before any proof of it is read, the
+    /// same for a proof on its own and for a child of a recursive proof.
+    /// Returns the trace rows the statement fixes.
+    pub(crate) fn statement_rows(
         expected_inputs: &ExecutionPublicInputs,
         program: &[u64],
         activation: bud_isa::MainnetActivation,
         hiding: bool,
-    ) -> Result<(), VerifyError> {
-        debug!(
-            version = envelope.proof_format_version,
-            proof_len = envelope.proof_bytes.len(),
-            "Verifying proof"
-        );
-        // Shape bounds first: nothing below may allocate or compute off an
-        // unbounded field. A trace_len above the cap would overflow the
-        // `3 * trace_len + 1` degree derivation; a program above the cap
-        // cannot be a canonical program and is refused before it is hashed.
-        envelope.validate_shape()?;
+    ) -> Result<usize, VerifyError> {
         expected_inputs.validate_shape()?;
         // Each 64 bit public field enters the AIR as `lo + hi * 2^32`, a
         // Goldilocks element. A value at or above the modulus has the same
@@ -3145,30 +3142,6 @@ impl Plonky3Adapter {
                 crate::adapter::MAX_TRACE_LEN
             )));
         }
-        if envelope.proof_format_version != PROOF_FORMAT_VERSION {
-            return Err(VerifyError::InvalidEnvelope(
-                "Unsupported proof format version".to_string(),
-            ));
-        }
-        if envelope.backend != (if hiding { BACKEND_HIDING } else { BACKEND_OPEN }) {
-            return Err(VerifyError::InvalidEnvelope(
-                "Unsupported backend".to_string(),
-            ));
-        }
-        if envelope.p3_version != crate::adapter::P3_VERSION {
-            return Err(VerifyError::InvalidEnvelope(
-                "Unsupported Plonky3 version".to_string(),
-            ));
-        }
-        if envelope.fri_params_id != crate::adapter::FRI_PARAMS_ID {
-            return Err(VerifyError::InvalidEnvelope(
-                "Unsupported FRI parameters".to_string(),
-            ));
-        }
-        if envelope.public_inputs_hash != expected_inputs.hash() {
-            return Err(VerifyError::PublicInputsMismatch);
-        }
-
         // Program hash verification
         let program_bytes: Vec<u8> = program
             .iter()
@@ -3211,7 +3184,52 @@ impl Plonky3Adapter {
                 }
             }
         }
+        Ok(num_rows)
+    }
 
+    fn verify_class_with_activation(
+        envelope: &ProofEnvelope,
+        expected_inputs: &ExecutionPublicInputs,
+        program: &[u64],
+        activation: bud_isa::MainnetActivation,
+        hiding: bool,
+    ) -> Result<(), VerifyError> {
+        debug!(
+            version = envelope.proof_format_version,
+            proof_len = envelope.proof_bytes.len(),
+            "Verifying proof"
+        );
+        // Shape bounds first: nothing below may allocate or compute off an
+        // unbounded field. A trace_len above the cap would overflow the
+        // `3 * trace_len + 1` degree derivation; a program above the cap
+        // cannot be a canonical program and is refused before it is hashed.
+        envelope.validate_shape()?;
+        expected_inputs.validate_shape()?;
+        if envelope.proof_format_version != PROOF_FORMAT_VERSION {
+            return Err(VerifyError::InvalidEnvelope(
+                "Unsupported proof format version".to_string(),
+            ));
+        }
+        if envelope.backend != (if hiding { BACKEND_HIDING } else { BACKEND_OPEN }) {
+            return Err(VerifyError::InvalidEnvelope(
+                "Unsupported backend".to_string(),
+            ));
+        }
+        if envelope.p3_version != crate::adapter::P3_VERSION {
+            return Err(VerifyError::InvalidEnvelope(
+                "Unsupported Plonky3 version".to_string(),
+            ));
+        }
+        if envelope.fri_params_id != crate::adapter::FRI_PARAMS_ID {
+            return Err(VerifyError::InvalidEnvelope(
+                "Unsupported FRI parameters".to_string(),
+            ));
+        }
+        if envelope.public_inputs_hash != expected_inputs.hash() {
+            return Err(VerifyError::PublicInputsMismatch);
+        }
+
+        let num_rows = Self::statement_rows(expected_inputs, program, activation, hiding)?;
         let degree_bits = log2_strict_usize(num_rows);
         if envelope.degree_bits != degree_bits as u32 {
             return Err(VerifyError::InvalidEnvelope(format!(
