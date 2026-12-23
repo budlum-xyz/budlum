@@ -1,0 +1,13 @@
+# The coverage job runs the library suite under nextest, one process per test.
+# `HIDING_PROOF_MEMORY` in `src/privacy/private_transfer_v1.rs` keeps the two
+# hiding proofs apart inside one `cargo test` process and cannot do so across
+# processes: each was measured at 8.3 GiB, and with two more proofs beside them
+# the 16 GiB runner killed the job. The tests that build full-size proofs
+# take turns here; everything else still runs beside them, and none is skipped.
+
+[test-groups]
+full-size-proofs = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'test(/^privacy::private_transfer_v1::/) + test(/^execution::block_proof::/) + test(/^aggregation::leaf_proof::/) + test(/^light_client::tests::ulp_/)'
+test-group = "full-size-proofs"
