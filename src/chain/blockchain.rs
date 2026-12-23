@@ -6030,6 +6030,48 @@ impl Blockchain {
         self.pending_lock_equivocations.push(evidence);
     }
 
+    /// The newest half certificate this node can assemble that extends the
+    /// anchor chain's tip, as calls to the heir's ledger. `None` while no lane
+    /// has two thirds alone, or when both do and a certificate comes instead.
+    #[must_use]
+    pub fn heir_anchor(&self) -> Option<crate::consensus::ldf::succession::HeirAnchor> {
+        use crate::consensus::ldf::sig::Lane;
+        use crate::consensus::ldf::succession::{ledger_calldata, HeirAnchor};
+        /// Bytes per anchor part: well under the contract's entry limit and
+        /// an Ethereum transaction's size.
+        const PART_BYTES: usize = 100_000;
+        let heir = crate::consensus::ldf::heir::heir_for_chain(self.chain_id)?;
+        let ldf = &self.state.settlement.ldf;
+        let tip = ldf.chain_prev();
+        let half = self
+            .ldf_rounds
+            .values()
+            .rev()
+            .filter(|round| round.subject().prev_certificate == tip)
+            .find_map(|round| {
+                let half = |lane, set| round.half(lane, set, &ldf.dead_lane_schemes);
+                match (half(Lane::A, &ldf.lane_a), half(Lane::B, &ldf.committee)) {
+                    (Some(one), None) | (None, Some(one)) => Some(one),
+                    _ => None,
+                }
+            })?;
+        let calldata = half
+            .entries(self.chain_id, PART_BYTES)
+            .ok()?
+            .iter()
+            .map(|entry| format!("0x{}", hex::encode(ledger_calldata(entry))))
+            .collect();
+        Some(HeirAnchor {
+            height: half.subject.height,
+            lane: match half.lane {
+                Lane::A => "a",
+                Lane::B => "b",
+            },
+            ledger: heir.ledger_address,
+            calldata,
+        })
+    }
+
     /// This node's lane B lock over the tip, when it holds a work-lane key,
     /// sits among the ranked lock leaders of the tip's height, and can open
     /// its HCLE head. The lock enters the pool as well. A node signs at most

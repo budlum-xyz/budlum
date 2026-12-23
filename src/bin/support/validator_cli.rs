@@ -281,6 +281,42 @@ pub(super) fn heir_header(rpc_url: &str, args: &HeirHeaderArgs) -> Result<(), St
     Ok(())
 }
 
+/// `bud validator heir-write`: the calldata for the heir's ledger.
+pub(super) fn heir_write(rpc_url: &str, door: Option<&Path>) -> Result<(), String> {
+    use budlum_core::consensus::ldf::succession::{door_admits, door_entry, ledger_calldata};
+    if let Some(path) = door {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let tx: budlum_core::core::transaction::Transaction =
+            serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        if !door_admits(&tx) {
+            return Err(
+                "the ledger's door carries lane, validator, key registration and \
+                        stake transactions only"
+                    .into(),
+            );
+        }
+        println!("0x{}", hex::encode(ledger_calldata(&door_entry(&tx)?)));
+        return Ok(());
+    }
+    let anchor = rpc_call(rpc_url, "bud_getHeirAnchor", json!([]))?;
+    let calls = anchor
+        .get("calldata")
+        .and_then(Value::as_array)
+        .ok_or("no anchor to write: both lanes certify, or no lane has two thirds")?;
+    eprintln!(
+        "anchor of lane {} at height {}: send each call, in order, to {} with at least \
+         2,000,000 x the block's base fee",
+        anchor["lane"].as_str().unwrap_or("?"),
+        anchor["height"],
+        anchor["ledger"].as_str().unwrap_or("?"),
+    );
+    for call in calls.iter().filter_map(Value::as_str) {
+        println!("{call}");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -64,7 +64,20 @@ bud --rpc-url http://127.0.0.1:8545 validator heir-sync \
 The command reads the cursor from the node. The code is `src/relayer/heir.rs`
 (decoding and assembly, with tests) and `src/bin/support/validator_cli.rs`.
 
-Writers of the ledger (anchor, alive and door entries) call
-`BudlumHeirLog.write(bytes)` with at least `2_000_000 * block.basefee` wei;
-the entry bytes come from `HalfCertificate::entries`, `LaneAlive::entry` and
-`succession::door_entry`.
+## Writing to the ledger
+
+`BudlumHeirLog.write(bytes)` takes at least `2_000_000 * block.basefee` wei. The
+CLI prints the calldata; any Ethereum wallet sends it, for example:
+
+```bash
+# The live lane's next anchor, one call per part, in order.
+bud --rpc-url http://127.0.0.1:8545 validator heir-write | while read -r data; do
+    cast send --value 0.05ether "$LEDGER" "$data"
+done
+# A lane, validator, key registration or stake transaction the live lane
+# keeps out of blocks.
+bud validator heir-write --door signed-tx.json
+```
+
+An alive mark needs the signatures of more than a third of the silent lane; the
+entry format is `LaneAlive::entry`, and no command gathers them yet.

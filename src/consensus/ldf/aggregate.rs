@@ -189,6 +189,39 @@ impl LdfRound {
         })
     }
 
+    /// The half certificate of `lane` once its gathered signatures carry two
+    /// thirds of the live weight of `set` alone: what one-lane mode anchors in
+    /// the heir's ledger.
+    #[must_use]
+    pub fn half(
+        &self,
+        lane: Lane,
+        set: &LaneSet,
+        dead_schemes: &std::collections::BTreeSet<u16>,
+    ) -> Option<super::succession::HalfCertificate> {
+        let signed = match lane {
+            Lane::A => &self.lane_a,
+            Lane::B => &self.lane_b,
+        };
+        let live = set.live_view(self.subject.height, dead_schemes);
+        let signatures: Vec<LaneAttestation> = signed
+            .iter()
+            .filter(|(member, _)| live.get(*member).is_some())
+            .map(|(member, signature)| LaneAttestation {
+                member: *member,
+                signature: signature.clone(),
+            })
+            .collect();
+        let weight = live.weight_of(signatures.iter().map(|a| &a.member));
+        (!live.is_empty() && live.reaches_two_thirds(weight)).then(|| {
+            super::succession::HalfCertificate {
+                subject: self.subject.clone(),
+                lane,
+                signatures,
+            }
+        })
+    }
+
     /// Signers gathered per lane.
     #[must_use]
     pub fn counts(&self) -> (usize, usize) {

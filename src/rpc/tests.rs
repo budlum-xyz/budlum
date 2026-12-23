@@ -5431,6 +5431,11 @@ mod rpc_tests {
         assert_eq!(lanes["lane_a"], "healthy");
         assert_eq!(lanes["lane_b"], "healthy");
         assert_eq!(lanes["one_lane_mode"], false);
+        assert!(server
+            .get_heir_anchor()
+            .await
+            .expect("bud_getHeirAnchor answers")
+            .is_null());
 
         let proof = server
             .get_ldf_checkpoint_proof(Some(10))

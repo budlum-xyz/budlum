@@ -673,6 +673,14 @@ enum ValidatorAction {
     /// with this key set. Anyone may relay; the chain verifies the sync
     /// committee's signature itself.
     HeirHeader(validator_cli::HeirHeaderArgs),
+    /// Print the calls that write to the heir's ledger, for any Ethereum
+    /// wallet to send: the live lane's next anchor, or with `--door` a
+    /// transaction the live lane keeps out of blocks.
+    HeirWrite {
+        /// The signed transaction the ledger carries to the chain, as JSON.
+        #[arg(long)]
+        door: Option<std::path::PathBuf>,
+    },
     /// Set the commission this validator takes from its delegators'
     /// rewards (`SetValidatorCommission`), in parts per million. The chain
     /// caps it and limits how fast it may change per epoch.
@@ -6489,6 +6497,9 @@ fn main() {
                 validator_cli::status(&cli.rpc_url, address)
             }
             Some(ValidatorAction::HeirSync(args)) => validator_cli::heir_sync(&cli.rpc_url, args),
+            Some(ValidatorAction::HeirWrite { door }) => {
+                validator_cli::heir_write(&cli.rpc_url, door.as_deref())
+            }
             Some(ValidatorAction::HeirHeader(args)) => {
                 validator_cli::heir_header(&cli.rpc_url, args)
             }

@@ -1231,7 +1231,8 @@ impl LdfState {
     /// The rule, for every block above genesis:
     ///
     /// * the checkpoint and epoch-last flags match the height; no unknown
-    ///   flag is set; a hub block carries no hub echo;
+    ///   flag is set; the one-lane flag says whether a lane is dead; a hub
+    ///   block carries no hub echo;
     /// * the last checkpoint block of an epoch carries the next set
     ///   commitments whenever the chain has lanes, and no other block does;
     /// * a block that carries a lock: the committee holds a seat, the lock
@@ -1269,6 +1270,9 @@ impl LdfState {
         }
         if flags.0 & !F::KNOWN != 0 {
             return Err(E::UnknownFlags(flags.0 & !F::KNOWN));
+        }
+        if flags.has(F::ONE_LANE) != self.succession.one_lane_mode() {
+            return Err(E::StatusFlags("one-lane flag"));
         }
         if block.hub_echo.is_some() {
             return Err(E::HubEchoOnHub);
@@ -1500,6 +1504,9 @@ impl LdfState {
             Some(_) => F::positional(height, chain_id).0,
             None => F::unlocked(height, chain_id).0,
         };
+        if self.succession.one_lane_mode() {
+            flags |= F::ONE_LANE;
+        }
         let (next_validator_set_hash, next_lane_set_root) = match next_sets {
             Some(sets) if height > 0 && flags & F::EPOCH_LAST != 0 => {
                 let (v, l) = sets.commitments();

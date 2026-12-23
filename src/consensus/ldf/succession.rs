@@ -273,10 +273,6 @@ impl LaneAlive {
 
 /// The door entry carrying `tx`.
 ///
-/// WIRING: the relayer that posts a refused transaction to the heir's
-/// ledger builds its entry with this; the chain side replays such entries
-/// through `HeirSync`. No CLI posts door entries yet.
-///
 /// # Errors
 ///
 /// The transaction does not encode.
@@ -284,6 +280,46 @@ pub fn door_entry(tx: &crate::core::transaction::Transaction) -> Result<Vec<u8>,
     let mut entry = vec![ENTRY_DOOR];
     entry.extend(bincode::serialize(tx).map_err(|e| e.to_string())?);
     Ok(entry)
+}
+
+/// The calldata of `write(bytes)`, the ledger contract's one function, for
+/// one entry.
+#[must_use]
+pub fn ledger_calldata(entry: &[u8]) -> Vec<u8> {
+    const WORD: usize = 32;
+    let word = |value: usize| {
+        let mut word = [0u8; WORD];
+        if let Some(low) = word.last_chunk_mut::<8>() {
+            *low = u64::try_from(value).unwrap_or(u64::MAX).to_be_bytes();
+        }
+        word
+    };
+    let mut out = keccak(b"write(bytes)")
+        .get(..4)
+        .unwrap_or_default()
+        .to_vec();
+    out.extend_from_slice(&word(WORD));
+    out.extend_from_slice(&word(entry.len()));
+    out.extend_from_slice(entry);
+    out.resize(
+        4 + 2 * WORD + entry.len().div_ceil(WORD).saturating_mul(WORD),
+        0,
+    );
+    out
+}
+
+/// An anchor ready to be written to the heir's ledger, as
+/// `bud_getHeirAnchor` answers it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HeirAnchor {
+    /// The checkpoint height the anchor certifies.
+    pub height: u64,
+    /// The lane that signed (`a` or `b`).
+    pub lane: &'static str,
+    /// The ledger contract, hex.
+    pub ledger: String,
+    /// One `write(bytes)` call per part, in order, hex.
+    pub calldata: Vec<String>,
 }
 
 /// How the chain checks the ledger's `count` and `acc`.
@@ -1340,6 +1376,19 @@ impl super::LdfState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `write(bytes)` of one entry, against the ABI by hand.
+    #[test]
+    fn ledger_calldata_is_the_abi_encoding() {
+        let call = ledger_calldata(&[0xAA; 33]);
+        assert_eq!(call.len(), 4 + 32 + 32 + 64);
+        assert_eq!(call[..4], keccak(b"write(bytes)")[..4]);
+        assert_eq!(call[4 + 31], 0x20);
+        assert_eq!(call[4 + 63], 33);
+        assert_eq!(call[68..101], [0xAA; 33]);
+        assert!(call[101..].iter().all(|byte| *byte == 0));
+        assert_eq!(ledger_calldata(&[]).len(), 68);
+    }
 
     /// The digest covers the stored encoding, whatever the state holds.
     #[test]

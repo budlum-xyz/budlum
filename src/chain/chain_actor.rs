@@ -331,6 +331,8 @@ pub enum ChainCommand {
     GetLaneFamilyShared(oneshot::Sender<bool>),
     /// The lane status: grade, lane states, one-lane mode, heir cursor.
     GetLaneStatus(oneshot::Sender<crate::settlement::hub_gate::LaneStatusView>),
+    /// The anchor of the live lane, ready for the heir's ledger.
+    GetHeirAnchor(oneshot::Sender<Option<crate::consensus::ldf::succession::HeirAnchor>>),
     /// The account policy of one address, if it has opened one.
     GetAuthPolicy(
         Address,
@@ -1900,6 +1902,13 @@ impl ChainHandle {
         let (tx, rx) = oneshot::channel();
         let _ = self.tx.send(ChainCommand::GetLaneStatus(tx)).await;
         rx.await.ok()
+    }
+
+    /// The anchor of the live lane, ready for the heir's ledger.
+    pub async fn get_heir_anchor(&self) -> Option<crate::consensus::ldf::succession::HeirAnchor> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.tx.send(ChainCommand::GetHeirAnchor(tx)).await;
+        rx.await.ok().flatten()
     }
 
     /// The LDF trust a client without a node starts from.
@@ -3903,6 +3912,9 @@ impl ChainActor {
                         self.blockchain.chain_id,
                         height,
                     ));
+                }
+                ChainCommand::GetHeirAnchor(tx) => {
+                    let _ = tx.send(self.blockchain.heir_anchor());
                 }
                 ChainCommand::GetLaneFamilyShared(tx) => {
                     let height = self.blockchain.chain.len() as u64;

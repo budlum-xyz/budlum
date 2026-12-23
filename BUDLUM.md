@@ -32,8 +32,8 @@ committed without one; a light client then takes a new trust.
 
 **When a lane goes silent.** Finality pauses until two thirds of the lane sign again, or until
 one-lane mode takes over. That mode needs two things from operators: somebody relays the heir's
-headers and entries, and the surviving lane's anchors are written to the heir's ledger by hand; no
-node pays Ethereum gas by itself. While nobody does either, no weight melts and finality waits.
+headers and entries, and the surviving lane's anchors are sent to the heir's ledger from an Ethereum
+wallet (`bud validator heir-write` prints the calls); no node pays Ethereum gas by itself. While nobody does either, no weight melts and finality waits.
 
 **When lane A stops proposing.** Lane A elects the producer of every block. Once its last block is
 `fallback_gap_slots` slots old (20 on both public networks), or as soon as it is dead, the lane B

@@ -476,6 +476,7 @@ fn a_silent_lane_a_leaves_the_block_to_the_lock_leader() {
             std::thread::sleep(std::time::Duration::from_millis(200));
         };
         assert!(block.is_fallback());
+        assert!(block.lane_flags.has(LaneFlags::ONE_LANE));
         assert_eq!(block.producer, Some(Address(MEMBER)));
         assert!(block.signature.as_ref().is_none_or(Vec::is_empty));
         // The seal of the parent is the lock this block carries.

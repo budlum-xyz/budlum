@@ -3648,6 +3648,11 @@ impl BudlumApiServer for RpcServer {
             .map_err(|e| ErrorObjectOwned::owned(-32603, e.to_string(), None::<()>))
     }
 
+    async fn get_heir_anchor(&self) -> Result<serde_json::Value, ErrorObjectOwned> {
+        serde_json::to_value(self.chain.get_heir_anchor().await)
+            .map_err(|e| ErrorObjectOwned::owned(-32603, e.to_string(), None::<()>))
+    }
+
     async fn get_ldf_trust(&self) -> Result<serde_json::Value, ErrorObjectOwned> {
         let trust =
             self.chain.get_ldf_trust().await.ok_or_else(|| {
