@@ -195,6 +195,17 @@ struct SelectedTransactions {
     refused: BTreeMap<String, String>,
 }
 
+/// What the validation of a candidate chain ended in.
+struct ReplayedFork {
+    /// The state its last block committed.
+    state: AccountState,
+    /// The checkpoint subject of every checkpoint block that was replayed,
+    /// each derived from the state that block committed.
+    subjects: Vec<crate::consensus::ldf::certificate::CheckpointSubject>,
+    /// The validator set of every epoch the replay went through.
+    sets: BTreeMap<u64, ValidatorSetSnapshot>,
+}
+
 pub struct Blockchain {
     pub chain: Vec<Block>,
     pub consensus: Arc<dyn ConsensusEngine>,
@@ -346,6 +357,9 @@ pub struct Blockchain {
     /// Rolling post-end-of-block state checkpoints so candidate-chain validation
     /// replays from the nearest ancestor anchor rather than genesis (CWE-400).
     reorg_anchors: Vec<(usize, String, AccountState)>,
+    /// The states the last blocks below the tip committed, oldest first
+    /// ([`Self::keep_parent_state`]).
+    parent_states: std::collections::VecDeque<(usize, String, AccountState)>,
     /// Bounded node-local cache of Merkle-verified B.U.D. symbol items,
     /// kept outside consensus `AccountState` and mirrored to `storage` when
     /// persistent.
@@ -1470,10 +1484,10 @@ impl Blockchain {
                 }
             }
             if block.index > 0
-                && block.index.is_multiple_of(50)
+                && block.index.is_multiple_of(Self::REORG_ANCHOR_SPACING)
                 && state.calculate_state_root() == block.state_root
             {
-                if init_reorg_anchors.len() >= 6 {
+                if init_reorg_anchors.len() >= Self::REORG_ANCHORS {
                     init_reorg_anchors.remove(0);
                 }
                 init_reorg_anchors.push((block.index as usize, block.hash.clone(), state.clone()));
@@ -1680,6 +1694,7 @@ impl Blockchain {
             scheme_registry: crate::crypto::scheme::SchemeStatusRegistry::genesis(),
             recovery_tracker: crate::validators::handover::RecoveryTracker::new(),
             reorg_anchors: init_reorg_anchors,
+            parent_states: std::collections::VecDeque::new(),
             bud_symbols: crate::bud::symbol_protocol::BudSymbolStore::default(),
             last_bud_disk_prune_epoch: 0,
             bodies_pruned_through,
@@ -3603,37 +3618,18 @@ impl Blockchain {
             .metrics
             .as_ref()
             .map(|metrics| metrics.storage_read_seconds.start_timer());
-        if let Some(ref store) = self.storage {
-            if let Ok(Some(height)) = store.get_tx_block_height(hash) {
-                if let Some(block) = self.chain.get(height as usize) {
-                    if let Some(tx) = block.transactions.iter().find(|t| t.hash == hash) {
-                        return Some(tx.clone());
-                    }
-                }
-            }
-        }
-        for block in &self.chain {
-            if let Some(tx) = block.transactions.iter().find(|t| t.hash == hash) {
-                return Some(tx.clone());
-            }
-        }
-        self.mempool.get(hash).cloned()
+        self.block_of_transaction(hash)
+            .and_then(|height| self.chain.get(usize::try_from(height).ok()?))
+            .and_then(|block| block.transactions.iter().find(|tx| tx.hash == hash))
+            .or_else(|| self.mempool.get(hash))
+            .cloned()
     }
     pub fn get_transaction_receipt(&self, hash: &str) -> Option<serde_json::Value> {
         let _storage_timer = self
             .metrics
             .as_ref()
             .map(|metrics| metrics.storage_read_seconds.start_timer());
-        let stored = self
-            .storage
-            .as_ref()
-            .and_then(|store| store.get_tx_block_height(hash).ok().flatten());
-        let height = stored.or_else(|| {
-            self.chain
-                .iter()
-                .find(|block| block.transactions.iter().any(|tx| tx.hash == hash))
-                .map(|block| block.index)
-        })?;
+        let height = self.block_of_transaction(hash)?;
         let mut receipt = serde_json::json!({
             "transactionHash": hash,
             "blockNumber": format!("0x{:x}", height),
@@ -8340,8 +8336,8 @@ impl Blockchain {
     /// the reorg is refused, and the store and the memory still agree.
     fn commit_reorg_durable(
         &mut self,
-        new_chain: &[Block],
-        fork_point: usize,
+        orphaned: &[Block],
+        adopted: &[Block],
         committed_state: &AccountState,
     ) -> Result<(), String> {
         let _storage_timer = self
@@ -8351,10 +8347,8 @@ impl Blockchain {
         let Some(ref store) = self.storage else {
             return Ok(());
         };
-        let orphaned = self.chain.get(fork_point..).unwrap_or_default();
-        let (tip, adopted) = new_chain
-            .get(fork_point..)
-            .and_then(<[Block]>::split_last)
+        let (tip, adopted) = adopted
+            .split_last()
             .ok_or_else(|| "Reorg candidate ends at the fork point".to_string())?;
         let (accounts, removed_accounts) = self.account_row_changes(committed_state);
         // No certificate rides along: the pending ones were collected for the
@@ -8371,7 +8365,7 @@ impl Blockchain {
         };
         store
             .commit_reorg(orphaned, adopted, &batch)
-            .map_err(|e| format!("Failed to store the reorg from height {fork_point}: {e}"))?;
+            .map_err(|e| format!("Failed to store the reorg to height {}: {e}", tip.index))?;
         self.stored_accounts_match = true;
         Ok(())
     }
@@ -9380,7 +9374,7 @@ impl Blockchain {
         // committed epoch close suspends absence and never cuts stake.
 
         let frozen_before = Self::frozen_domain_ids(&self.state);
-        self.state = committed_state;
+        self.commit_state(committed_state);
         self.prune_unregistered_bud_symbols();
         // Governance-controlled domain unfreeze (5.C) is applied inside
         // `apply_block_effects_with_unfreezes` BEFORE `calculate_state_root`;
@@ -10032,7 +10026,7 @@ impl Blockchain {
         // Would skip liveness accounting on a sync path.
 
         let frozen_before = Self::frozen_domain_ids(&self.state);
-        self.state = commit_state;
+        self.commit_state(commit_state);
         self.prune_unregistered_bud_symbols();
         // Governance-controlled domain unfreeze (5.C) is applied inside
         // `apply_block_effects_with_unfreezes` BEFORE `calculate_state_root`;
@@ -10289,13 +10283,44 @@ impl Blockchain {
         self.validate_candidate_chain(chain).is_ok()
     }
 
+    /// Blocks between two states a long replay can start from.
+    const REORG_ANCHOR_SPACING: u64 = 50;
+
+    /// How many of those states a node holds: the deepest reorg still finds
+    /// one below its fork point.
+    const REORG_ANCHORS: usize = {
+        let held = 4;
+        assert!((held - 1) * Self::REORG_ANCHOR_SPACING as usize >= MAX_REORG_DEPTH);
+        held
+    };
+
+    /// How many states of the blocks right below the tip a node holds. Nearly
+    /// every fork is one block deep: two leaders of one height.
+    const PARENT_STATES: usize = 2;
+
+    /// Commit `next`, the state after a block that comes on the tip, and keep
+    /// the one it replaces: a rival of that block starts from it. A replay
+    /// from the last anchor takes a node seconds in which it casts no vote.
+    fn commit_state(&mut self, next: AccountState) {
+        let parent = std::mem::replace(&mut self.state, next);
+        let Some(tip) = self.chain.last().filter(|tip| tip.index > 0) else {
+            return;
+        };
+        if self.parent_states.len() >= Self::PARENT_STATES {
+            self.parent_states.pop_front();
+        }
+        let height = self.chain.len().saturating_sub(1);
+        self.parent_states
+            .push_back((height, tip.hash.clone(), parent));
+    }
+
     fn maybe_record_reorg_anchor(
         &mut self,
         index: usize,
         block_hash: &str,
         committed_state_root: &str,
     ) {
-        if index == 0 || !index.is_multiple_of(50) {
+        if index == 0 || !(index as u64).is_multiple_of(Self::REORG_ANCHOR_SPACING) {
             return;
         }
         if self.state.calculate_state_root() != committed_state_root {
@@ -10303,7 +10328,7 @@ impl Blockchain {
         }
         let anchor_state = self.state.clone();
         self.reorg_anchors.retain(|(idx, _, _)| *idx < index);
-        if self.reorg_anchors.len() >= 6 {
+        if self.reorg_anchors.len() >= Self::REORG_ANCHORS {
             self.reorg_anchors.remove(0);
         }
         self.reorg_anchors
@@ -10311,24 +10336,6 @@ impl Blockchain {
     }
 
     fn validate_candidate_chain(&self, chain: &[Block]) -> Result<AccountState, String> {
-        self.replay_candidate_chain(chain).map(|(state, _)| state)
-    }
-
-    /// [`Self::validate_candidate_chain`], also returning the checkpoint
-    /// subject of every checkpoint block it replayed, each derived from the
-    /// state that block committed.
-    fn replay_candidate_chain(
-        &self,
-        chain: &[Block],
-    ) -> Result<
-        (
-            AccountState,
-            Vec<crate::consensus::ldf::certificate::CheckpointSubject>,
-        ),
-        String,
-    > {
-        let mut subjects = Vec::new();
-        let aggregation = self.aggregation_params();
         let genesis = chain
             .first()
             .ok_or_else(|| "Candidate chain is empty".to_string())?;
@@ -10351,7 +10358,7 @@ impl Blockchain {
                 && chain.get(*idx).is_some_and(|b| &b.hash == hash)
         });
 
-        let (mut state, replay_from) = if let Some((idx, _, anchored_state)) = anchor {
+        let (state, replay_from) = if let Some((idx, _, anchored_state)) = anchor {
             let mut cloned = anchored_state.clone();
             cloned.execution_domain = self.consensus.domain_kind();
             (cloned, idx + 1)
@@ -10360,6 +10367,26 @@ impl Blockchain {
             fresh.execution_domain = self.consensus.domain_kind();
             (fresh, 1usize)
         };
+        self.replay_candidate_chain(chain, replay_from, state)
+            .map(|replayed| replayed.state)
+    }
+
+    /// Validate every block of `chain` from `replay_from` on, as on the tip,
+    /// starting with `state`, the one the block before it committed.
+    fn replay_candidate_chain(
+        &self,
+        chain: &[Block],
+        replay_from: usize,
+        mut state: AccountState,
+    ) -> Result<ReplayedFork, String> {
+        let mut subjects = Vec::new();
+        let mut sets = BTreeMap::new();
+        let set_of = |state: &AccountState| {
+            let epoch = state.epoch_index;
+            let set = Self::build_validator_snapshot_from_state(epoch, state, self.chain_id);
+            (epoch, set)
+        };
+        let aggregation = self.aggregation_params();
 
         for (index, block) in chain.iter().enumerate().skip(replay_from) {
             let expected_height = index as u64;
@@ -10498,9 +10525,17 @@ impl Blockchain {
                 block,
                 &next_state.settlement.ldf,
             ));
+            if next_state.epoch_index != state.epoch_index {
+                sets.extend([set_of(&state)]);
+            }
             state = next_state;
         }
-        Ok((state, subjects))
+        sets.extend([set_of(&state)]);
+        Ok(ReplayedFork {
+            state,
+            subjects,
+            sets,
+        })
     }
 
     /// The shards commitment rule, the same on the tip and on a reorg
@@ -10571,12 +10606,61 @@ impl Blockchain {
     /// The locator arrives newest-first, so the first entry that this chain
     /// holds is the best common ancestor it names.
     pub fn find_common_height(&self, locator: &[String]) -> Option<u64> {
-        locator.iter().find_map(|hash| {
-            self.chain
-                .iter()
-                .position(|block| &block.hash == hash)
-                .map(|position| position as u64)
-        })
+        locator
+            .iter()
+            .find_map(|hash| self.position_of(hash))
+            .map(|position| position as u64)
+    }
+
+    /// Where this chain holds the block `hash`.
+    ///
+    /// Every peer and every RPC client can ask for a hash nobody knows, so
+    /// the answer may not cost a walk over the whole chain: past the newest
+    /// blocks the store finds the block by its hash.
+    pub(crate) fn position_of(&self, hash: &str) -> Option<usize> {
+        let recent = self.chain.len().saturating_sub(MAX_REORG_DEPTH);
+        let newest = self.chain.get(recent..).unwrap_or_default();
+        if let Some(at) = newest.iter().rposition(|block| block.hash == hash) {
+            return Some(recent.saturating_add(at));
+        }
+        let Some(store) = &self.storage else {
+            return self.chain.iter().position(|block| block.hash == hash);
+        };
+        // Rows of other kinds share the key space with the blocks.
+        if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        let stored = match store.get_block(hash) {
+            Ok(stored) => stored?,
+            Err(error) => {
+                warn!("The stored block {hash} does not read: {error}");
+                return None;
+            }
+        };
+        let at = usize::try_from(stored.index).ok()?;
+        self.chain
+            .get(at)
+            .is_some_and(|block| block.hash == hash)
+            .then_some(at)
+    }
+
+    /// The height the transaction `hash` is in, if a block of this chain
+    /// carries it. With a store its index is the whole answer: a wallet that
+    /// waits asks twice a second for a transaction that is in no block yet.
+    fn block_of_transaction(&self, hash: &str) -> Option<u64> {
+        if let Some(store) = &self.storage {
+            return match store.get_tx_block_height(hash) {
+                Ok(height) => height,
+                Err(error) => {
+                    warn!("The transaction index does not answer for {hash}: {error}");
+                    None
+                }
+            };
+        }
+        self.chain
+            .iter()
+            .find(|block| block.transactions.iter().any(|tx| tx.hash == hash))
+            .map(|block| block.index)
     }
 
     pub fn find_fork_point(&self, other_chain: &[Block]) -> Option<usize> {
@@ -10697,25 +10781,14 @@ impl Blockchain {
             expected_prev_hash = blk.hash.as_str();
         }
 
-        let mut candidate = Vec::with_capacity(candidate_len);
-        candidate.extend_from_slice(&self.chain[..start_index]);
-        candidate.extend(suffix);
-        self.try_reorg(candidate)
-    }
-
-    /// Show the engine the block a candidate chain has where this chain has
-    /// another one. A producer that signed both is slashable, whichever chain
-    /// wins, and a rival block that comes by sync passes no other door that
-    /// would notice.
-    fn observe_fork(&mut self, candidate: &[Block]) {
-        let rival = self
-            .find_fork_point(candidate)
-            .filter(|at| *at > 0 && *at < self.chain.len())
-            .and_then(|at| candidate.get(at))
-            .cloned();
-        if let Some(rival) = rival {
-            self.observe_rival(&rival);
-        }
+        let shared = suffix
+            .iter()
+            .zip(self.chain.get(start_index..).unwrap_or_default())
+            .take_while(|(offered, held)| offered.hash == held.hash)
+            .count();
+        let mut suffix = suffix;
+        let adopted = suffix.split_off(shared);
+        self.reorg_at(start_index.saturating_add(shared), adopted)
     }
 
     /// A lock leader whose fallback block rivals a block it locked, or its own
@@ -10781,45 +10854,44 @@ impl Blockchain {
     }
 
     /// WIRING: chain surface - the block/snapshot paths that read it land with their wiring.
-    /// The fork choice. Once lane B locks blocks (either tip carries a
-    /// ladder index), the LDF rule decides: a fork that would revert an
-    /// LDF-final checkpoint never wins; otherwise the higher ladder index
+    /// The fork choice between this chain and the one that has the blocks
+    /// `adopted` from `fork_point` on. Once lane B locks blocks (either tip
+    /// carries a ladder index), the LDF rule decides: a fork that would revert
+    /// an LDF-final checkpoint never wins; otherwise the higher ladder index
     /// wins, then the lower tip hash. Before the lock era the engine's own
-    /// fork choice decides.
-    pub(crate) fn prefers_candidate(&self, candidate: &[Block]) -> bool {
+    /// fork choice decides, over a copy of the chain.
+    pub(crate) fn prefers_fork(&self, fork_point: usize, adopted: &[Block]) -> bool {
         use crate::consensus::ldf::lock::{fork_choice, ForkTip};
         let ladder = |chain: &[Block]| chain.last().map_or(0, |b| b.ladder_index);
-        if ladder(&self.chain) == 0 && ladder(candidate) == 0 {
+        if ladder(&self.chain) == 0 && ladder(adopted) == 0 {
+            let shared = self.chain.get(..fork_point).unwrap_or_default();
+            let candidate = [shared, adopted].concat();
             return self.consensus.is_better_chain_under(
                 &self.state.scheme_registry,
                 &self.chain,
-                candidate,
+                &candidate,
             );
         }
         let ldf = &self.state.settlement.ldf;
-        if let Some(fork_point) = self.find_fork_point(candidate) {
-            if ldf.reverts_final(fork_point as u64) {
-                return false;
-            }
-            // On one parent and at one ladder step, lane A's own block goes
-            // before the block lane B made in its place.
-            if ladder(&self.chain) == ladder(candidate) {
-                if let (Some(held), Some(offered)) =
-                    (self.chain.get(fork_point), candidate.get(fork_point))
-                {
-                    let params = crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id);
-                    let wins = |a: &Block, b: &Block| {
-                        !a.is_fallback()
-                            && b.is_fallback()
-                            && crate::consensus::ldf::succession::lane_a_block_wins(
-                                a.timestamp,
-                                b.timestamp,
-                                &params,
-                            )
-                    };
-                    if wins(offered, held) || wins(held, offered) {
-                        return wins(offered, held);
-                    }
+        if ldf.reverts_final(fork_point as u64) {
+            return false;
+        }
+        // On one parent and at one ladder step, lane A's own block goes
+        // before the block lane B made in its place.
+        if ladder(&self.chain) == ladder(adopted) {
+            if let (Some(held), Some(offered)) = (self.chain.get(fork_point), adopted.first()) {
+                let params = crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id);
+                let wins = |a: &Block, b: &Block| {
+                    !a.is_fallback()
+                        && b.is_fallback()
+                        && crate::consensus::ldf::succession::lane_a_block_wins(
+                            a.timestamp,
+                            b.timestamp,
+                            &params,
+                        )
+                };
+                if wins(offered, held) || wins(held, offered) {
+                    return wins(offered, held);
                 }
             }
         }
@@ -10832,21 +10904,38 @@ impl Blockchain {
                 .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
                 .unwrap_or([0xFF; 32]),
         };
-        fork_choice(&tip(candidate), &tip(&self.chain)) == std::cmp::Ordering::Greater
+        fork_choice(&tip(adopted), &tip(&self.chain)) == std::cmp::Ordering::Greater
     }
 
     /// This function is exposed for the actor's `try_reorg` in `src/chain/chain_actor.rs`
     /// (both files define the name, so the idle scan cannot attribute the call)
     /// and for the tests in `src/aggregation/tests/chain.rs`, `src/tests/chaos.rs`.
     ///
-    pub fn try_reorg(&mut self, new_chain: Vec<Block>) -> Result<bool, String> {
-        self.observe_fork(&new_chain);
-        if !self.prefers_candidate(&new_chain) {
-            return Ok(false);
-        }
+    pub fn try_reorg(&mut self, mut new_chain: Vec<Block>) -> Result<bool, String> {
         let Some(fork_point) = self.find_fork_point(&new_chain) else {
             return Ok(false);
         };
+        let adopted = new_chain.split_off(fork_point);
+        self.reorg_at(fork_point, adopted)
+    }
+
+    /// Reorganise onto the chain that has the blocks `adopted` where this one
+    /// has others from `fork_point` on. The prefix both share is neither
+    /// copied nor validated again: a chain has one-block forks all its life,
+    /// and each used to cost two copies of all of it.
+    fn reorg_at(&mut self, fork_point: usize, adopted: Vec<Block>) -> Result<bool, String> {
+        let Some(first) = adopted.first() else {
+            return Ok(false);
+        };
+        // A producer that signed two blocks of one height is slashable,
+        // whichever chain wins, and a rival block that comes by sync passes
+        // no other door that would notice.
+        if fork_point > 0 && fork_point < self.chain.len() {
+            self.observe_rival(first);
+        }
+        if !self.prefers_fork(fork_point, &adopted) {
+            return Ok(false);
+        }
         if fork_point == 0 {
             return Err("Candidate chain attempts to replace configured genesis".into());
         }
@@ -10864,35 +10953,48 @@ impl Blockchain {
                 fork_point, self.finalized_height
             ));
         }
-        let candidate_finalized = new_chain
+        // The shared prefix holds the finalized block.
+        let finalized = self
+            .chain
             .get(self.finalized_height as usize)
             .ok_or_else(|| "Candidate chain omits finalized checkpoint".to_string())?;
-        if candidate_finalized.hash != self.finalized_hash {
+        if finalized.hash != self.finalized_hash {
             return Err("Candidate chain conflicts with finalized checkpoint hash".into());
         }
 
-        let (new_state, new_subjects) = self.replay_candidate_chain(&new_chain)?;
-
-        // Replay the new fork the way it is persisted and write it, BEFORE
-        // anything changes in memory. A state root mismatch (for example the
-        // PoA stamp mismatch) or a disk error refuses the reorg while memory
-        // and disk still agree, instead of leaving memory on the new chain and
-        // disk on neither fork.
-        let replayed_snapshots = if self.storage.is_some() {
-            let (snapshots, committed) = self.replay_reorg_blocks(&new_chain, fork_point)?;
-            self.commit_reorg_durable(&new_chain, fork_point, &committed)?;
-            Some(snapshots)
-        } else {
-            None
+        let (_, base) = self.replay_base(&self.chain, fork_point)?;
+        // The candidate stands apart while it is replayed: no check may take
+        // one of its blocks for one this node holds.
+        let mut candidate = std::mem::take(&mut self.chain);
+        let orphaned = candidate.split_off(fork_point);
+        candidate.extend(adopted);
+        // Replay the new fork and write it, BEFORE anything else changes in
+        // memory. A state root mismatch (for example the PoA stamp mismatch)
+        // or a disk error refuses the reorg while memory and disk still agree,
+        // instead of leaving memory on the new chain and disk on neither fork.
+        let replayed = self
+            .replay_candidate_chain(&candidate, fork_point, base)
+            .and_then(|replayed| {
+                let adopted = candidate.get(fork_point..).unwrap_or_default();
+                self.commit_reorg_durable(&orphaned, adopted, &replayed.state)?;
+                Ok(replayed)
+            });
+        let replayed = match replayed {
+            Ok(replayed) => replayed,
+            Err(error) => {
+                candidate.truncate(fork_point);
+                candidate.extend(orphaned);
+                self.chain = candidate;
+                return Err(error);
+            }
         };
 
         info!("Reorg: replacing {reorg_depth} blocks from height {fork_point}");
 
-        let old_chain = self.chain.clone();
         let previous_finalized_height = self.finalized_height;
         let previous_finalized_hash = self.finalized_hash.clone();
 
-        for block in &old_chain[fork_point..] {
+        for block in &orphaned {
             self.verified_ldf_certificates.remove(&block.index);
         }
         if let Some(pruning_manager) = &self.pruning_manager {
@@ -10909,9 +11011,10 @@ impl Blockchain {
         }
 
         self.reorg_anchors.retain(|(idx, _, _)| *idx < fork_point);
-        self.chain = new_chain;
-        self.state = new_state;
-        self.replace_ldf_subjects_from(fork_point as u64, new_subjects);
+        self.parent_states.retain(|(idx, _, _)| *idx < fork_point);
+        self.chain = candidate;
+        self.state = replayed.state;
+        self.replace_ldf_subjects_from(fork_point as u64, replayed.subjects);
         self.aggregation_after_commit(fork_point);
         if let Some(tip) = self.chain.last().cloned() {
             self.maybe_record_reorg_anchor(tip.index as usize, &tip.hash, &tip.state_root);
@@ -10926,7 +11029,8 @@ impl Blockchain {
         // and blobs at the orphaned heights and rescans finality against the
         // NEW chain (its adoption now hash-checks the cert against the
         // block).
-        let max_upper_bound = old_chain.len().max(self.chain.len()).saturating_sub(1) as u64;
+        let old_tip = fork_point.saturating_add(orphaned.len());
+        let max_upper_bound = old_tip.max(self.chain.len()).saturating_sub(1) as u64;
         self.invalidate_finality_range(fork_point as u64, max_upper_bound);
 
         // After a reorg, reload the node-side structures from storage. The
@@ -10935,7 +11039,7 @@ impl Blockchain {
         // the replay of the new chain just produced.
         self.global_headers = Vec::new();
         self.local_invalid_votes = crate::registry::InvalidVoteTracker::new();
-        self.requeue_offences(&old_chain[fork_point..]);
+        self.requeue_offences(&orphaned);
 
         // Reload the node-local structures from storage if available. The
         // bridge state, the message registry and the relayer are account
@@ -10972,26 +11076,14 @@ impl Blockchain {
 
         // Keep the sets of epochs the fork did not touch and add the sets the
         // new fork went through, so past-epoch certificates and fault proofs
-        // stay verifiable after a reorg. Without storage there is no
-        // replay, so only the current epoch is known.
-        let kept_snapshots: BTreeMap<u64, ValidatorSetSnapshot> = match &replayed_snapshots {
-            Some(replayed) => {
-                let first_replayed = replayed.keys().next().copied().unwrap_or(u64::MAX);
-                let mut merged: BTreeMap<u64, ValidatorSetSnapshot> = self
-                    .validator_snapshots
-                    .iter()
-                    .filter(|(epoch, _)| **epoch < first_replayed)
-                    .map(|(epoch, snapshot)| (*epoch, snapshot.clone()))
-                    .collect();
-                merged.extend(replayed.iter().map(|(e, s)| (*e, s.clone())));
-                merged
-            }
-            None => BTreeMap::new(),
-        };
-        self.validator_snapshots = kept_snapshots;
+        // stay verifiable after a reorg.
+        let first_replayed = replayed.sets.keys().next().copied().unwrap_or(u64::MAX);
+        self.validator_snapshots
+            .retain(|epoch, _| *epoch < first_replayed);
+        self.validator_snapshots.extend(replayed.sets.clone());
         self.record_validator_snapshot(self.state.epoch_index);
-        if let (Some(store), Some(replayed)) = (&self.storage, &replayed_snapshots) {
-            for (epoch, snapshot) in replayed {
+        if let Some(store) = &self.storage {
+            for (epoch, snapshot) in &replayed.sets {
                 if !self.validator_snapshots.contains_key(epoch) {
                     continue;
                 }
@@ -11028,7 +11120,7 @@ impl Blockchain {
 
         // Transactions of the orphaned blocks go back to the pool unless the
         // new fork already holds them.
-        for block in &old_chain[fork_point..] {
+        for block in &orphaned {
             for tx in &block.transactions {
                 if !chain_txs.contains(&tx.hash) {
                     new_pending.push(tx.clone());
@@ -11119,73 +11211,6 @@ impl Blockchain {
         }
     }
 
-    /// Replays `chain[fork_point..]` on the state at the fork point and checks
-    /// every state root. Returns the validator set of every epoch the replay
-    /// went through and the state after the last block. It reads `self` only,
-    /// so it can run before a reorg changes anything.
-    fn replay_reorg_blocks(
-        &self,
-        chain: &[Block],
-        fork_point: usize,
-    ) -> Result<(BTreeMap<u64, ValidatorSetSnapshot>, AccountState), String> {
-        // A replay never starts at the configured genesis: `try_reorg` refuses
-        // a candidate that would replace it before it gets here, and a fresh
-        // `AccountState::new()` is not the genesis state (`build_state` seeds
-        // the chain-keyed parameters, allocations and validators), so a
-        // replay from it could only disagree with every committed root.
-        if fork_point == 0 {
-            return Err("Reorg replay cannot start at the configured genesis".into());
-        }
-        let (_, mut current_state) = self.replay_base(chain, fork_point)?;
-        // The rebuild starts from a fresh state; carry the engine's
-        // domain over before re-executing blocks, or a reorg after an
-        // identity write would replay it as a refusal and fork the node
-        // off its own chain.
-        current_state.execution_domain = self.consensus.domain_kind();
-        let mut snapshots = BTreeMap::new();
-        snapshots.insert(
-            current_state.epoch_index,
-            Self::build_validator_snapshot_from_state(
-                current_state.epoch_index,
-                &current_state,
-                self.chain_id,
-            ),
-        );
-        for block in &chain[fork_point..] {
-            current_state = Self::apply_block_effects(
-                &current_state,
-                block,
-                &chain[..block.index as usize],
-                &self.aggregation_params(),
-            )?;
-            Self::apply_block_end_roots(
-                &mut current_state,
-                block,
-                &chain[..block.index as usize],
-                self.chain_id,
-            );
-            if current_state.calculate_state_root() != block.state_root {
-                // Same class as the candidate refusal above: a root this node
-                // cannot reproduce. Counted here too, or a node whose reorgs
-                // all fail on the root would report a healthy scrape.
-                self.record_state_root_mismatch();
-                return Err(format!(
-                    "Reorg persistence state root mismatch at block {}",
-                    block.index
-                ));
-            }
-            snapshots.insert(
-                current_state.epoch_index,
-                Self::build_validator_snapshot_from_state(
-                    current_state.epoch_index,
-                    &current_state,
-                    self.chain_id,
-                ),
-            );
-        }
-        Ok((snapshots, current_state))
-    }
-
     /// Whether a replay ended in the state the block it stopped at committed.
     fn check_replayed_tip(state: &mut AccountState, tip: &Block) -> Result<(), String> {
         let replayed = state.calculate_state_root();
@@ -11219,20 +11244,30 @@ impl Blockchain {
     /// and held the single-threaded chain actor for as long: on the rehearsal
     /// network a one-block fork at height 1470 replayed 1470 blocks twice and
     /// every RPC read queued behind it ran past the client's timeout. The
-    /// rolling reorg anchors `validate_candidate_chain` already starts from
-    /// bound the replay by the anchor spacing. An anchor is used only when the
-    /// block it was taken after is the block `chain` holds at that height, and
-    /// every replayed block's state root is checked as before; a prefix with
-    /// no such anchor still replays from genesis.
+    /// states of the blocks right below the tip leave nothing to replay under
+    /// such a fork, and the rolling reorg anchors `validate_candidate_chain`
+    /// starts from bound the replay under a deeper one by the anchor spacing.
+    /// A held state is used only when the block it was taken after is the
+    /// block `chain` holds at that height and committed that state, and every
+    /// replayed block's state root is checked as before; a prefix with no such
+    /// state still replays from genesis.
     fn replay_base(
         &self,
         chain: &[Block],
         fork_point: usize,
     ) -> Result<(usize, AccountState), String> {
-        let anchor = self.reorg_anchors.iter().rev().find(|(idx, hash, _)| {
-            *idx > 0 && *idx < fork_point && chain.get(*idx).is_some_and(|b| &b.hash == hash)
-        });
-        let Some((anchor_index, _, anchored_state)) = anchor else {
+        let anchor = self
+            .parent_states
+            .iter()
+            .rev()
+            .chain(self.reorg_anchors.iter().rev())
+            .filter(|(idx, _, _)| *idx > 0 && *idx < fork_point)
+            .find_map(|(idx, hash, state)| {
+                let block = chain.get(*idx).filter(|block| &block.hash == hash)?;
+                let mut state = state.clone();
+                (state.calculate_state_root() == block.state_root).then_some((idx, state))
+            });
+        let Some((anchor_index, mut state)) = anchor else {
             let state = Self::rebuild_state(
                 &chain[..fork_point],
                 &self.genesis_config,
@@ -11240,7 +11275,6 @@ impl Blockchain {
             )?;
             return Ok((0, state));
         };
-        let mut state = anchored_state.clone();
         state.execution_domain = self.consensus.domain_kind();
         let aggregation = self.aggregation_params();
         for index in anchor_index.saturating_add(1)..fork_point {
@@ -14098,6 +14132,7 @@ impl Clone for Blockchain {
             scheme_registry: self.scheme_registry.clone(),
             recovery_tracker: self.recovery_tracker.clone(),
             reorg_anchors: Vec::new(),
+            parent_states: std::collections::VecDeque::new(),
             bodies_pruned_through: self.bodies_pruned_through,
             bud_symbols: self.bud_symbols.clone(),
             last_bud_disk_prune_epoch: self.last_bud_disk_prune_epoch,
@@ -17466,17 +17501,14 @@ mod bond_and_reorg_tests {
         (left, right)
     }
 
-    /// A replay asked to start at the configured genesis is refused before it
-    /// touches a block: `try_reorg` never asks for it, and a fresh state is
-    /// not the genesis state, so the only honest answer is no.
+    /// A candidate that starts at the genesis is refused before a block of it
+    /// is touched, better or not.
     #[test]
-    fn reorg_replay_refuses_to_start_at_the_configured_genesis() {
-        let (left, right) = build_divergent_pow_chains();
+    fn a_reorg_refuses_to_start_at_the_configured_genesis() {
+        let (mut left, right) = build_divergent_pow_chains();
         let chain_before = left.chain.clone();
-        let error = left
-            .replay_reorg_blocks(&right.chain, 0)
-            .map(drop)
-            .unwrap_err();
+        assert!(left.prefers_fork(0, &right.chain));
+        let error = left.reorg_at(0, right.chain).unwrap_err();
         assert!(error.contains("configured genesis"), "unexpected: {error}");
         assert_eq!(left.chain, chain_before);
     }
@@ -17563,20 +17595,22 @@ mod bond_and_reorg_tests {
     fn reorg_replay_refuses_a_wrong_state_root_without_touching_the_chain() {
         let (left, right) = build_divergent_pow_chains();
         let fork_point = left.find_fork_point(&right.chain).unwrap();
-        let (_, mut committed) = left.replay_reorg_blocks(&right.chain, fork_point).unwrap();
+        let replay = |chain: &[Block]| {
+            let (_, base) = left.replay_base(chain, fork_point)?;
+            left.replay_candidate_chain(chain, fork_point, base)
+        };
+        let mut committed = replay(&right.chain).unwrap();
         assert_eq!(
-            committed.calculate_state_root(),
+            committed.state.calculate_state_root(),
             right.chain.last().unwrap().state_root
         );
 
         let mut tampered = right.chain;
         let last = tampered.len() - 1;
         tampered[last].state_root = "00".repeat(32);
+        tampered[last].hash = tampered[last].calculate_hash();
         let chain_before = left.chain.clone();
-        let error = left
-            .replay_reorg_blocks(&tampered, fork_point)
-            .map(drop)
-            .unwrap_err();
+        let error = replay(&tampered).map(drop).unwrap_err();
         assert!(error.contains("state root mismatch"), "unexpected: {error}");
         assert_eq!(left.chain, chain_before);
     }
@@ -18542,16 +18576,46 @@ mod bond_and_reorg_tests {
         for _ in 1..=120 {
             node.produce_block(miner).unwrap();
         }
-        // A one-block fork at the tip: the state under it is the state after
-        // block 119. The replay must start from the anchor at 100, so its
+        let starts = |node: &Blockchain, fork_point: usize| {
+            let (start, mut state) = node.replay_base(&node.chain, fork_point).unwrap();
+            let under = &node.chain[fork_point - 1];
+            assert_eq!(state.calculate_state_root(), under.state_root);
+            start
+        };
+        // The state under a fork of one or two blocks is held.
+        assert_eq!(starts(&node, 120), 119);
+        assert_eq!(starts(&node, 119), 118);
+        // Under a deeper one the replay starts from the anchor at 100, so its
         // cost is bounded by the anchor spacing and not by the chain length.
-        let (start, mut state) = node.replay_base(&node.chain, 120).unwrap();
-        assert_eq!(start, 100);
-        assert_eq!(state.calculate_state_root(), node.chain[119].state_root);
+        assert_eq!(starts(&node, 118), 100);
         // A fork point below every anchor still has the genesis replay.
-        let (start, mut state) = node.replay_base(&node.chain, 40).unwrap();
-        assert_eq!(start, 0);
-        assert_eq!(state.calculate_state_root(), node.chain[39].state_root);
+        assert_eq!(starts(&node, 40), 0);
+        // A held state its block did not commit is no base.
+        node.parent_states[1].2.add_balance(&miner, 1);
+        assert_eq!(starts(&node, 120), 118);
+    }
+
+    /// Any peer may name a hash in a locator and any client one in a query:
+    /// one that is not in the chain cost a walk over all of it.
+    #[test]
+    fn a_block_is_found_by_its_hash_through_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let (mut left, right) = stored_divergent_chains(path.to_str().unwrap());
+        for _ in 0..MAX_REORG_DEPTH {
+            left.produce_block(Address::from([2u8; 32])).unwrap();
+        }
+        for at in [0, 1, 3, 40, left.chain.len() - 1] {
+            assert_eq!(left.position_of(&left.chain[at].hash), Some(at));
+        }
+        let rival = right.chain.last().unwrap();
+        let store = left.storage.as_ref().unwrap();
+        // A stored block that is not the chain's own at its height, a row of
+        // another kind, and nothing at all.
+        store.insert_block(rival).unwrap();
+        assert_eq!(left.position_of(&rival.hash), None);
+        assert_eq!(left.position_of("CANONICAL_HEIGHT"), None);
+        assert_eq!(left.position_of(&"ab".repeat(32)), None);
     }
 
     #[test]

@@ -3368,13 +3368,9 @@ impl ChainActor {
                     let _ = tx.send(headers);
                 }
                 ChainCommand::GetBlockByHash(hash, tx) => {
-                    let block = self
-                        .blockchain
-                        .chain
-                        .iter()
-                        .find(|b| b.hash == hash)
-                        .cloned();
-                    let _ = tx.send(block);
+                    let chain = &self.blockchain.chain;
+                    let position = self.blockchain.position_of(&hash);
+                    let _ = tx.send(position.and_then(|at| chain.get(at)).cloned());
                 }
                 ChainCommand::GetBalance(addr, tx) => {
                     let balance = self.blockchain.state.get_balance(&addr);

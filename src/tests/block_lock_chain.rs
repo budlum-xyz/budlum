@@ -589,8 +589,8 @@ fn a_fallback_block_waits_for_the_gap_and_yields_to_lane_a() {
     assert!(worker.produce_fallback_block().is_none());
 
     // Whichever came first, both nodes end on lane A's block.
-    assert!(worker.prefers_candidate(&[worker.chain[0].clone(), own]));
-    assert!(!leader.prefers_candidate(&[leader.chain[0].clone(), fallback]));
+    assert!(worker.prefers_fork(1, &[own]));
+    assert!(!leader.prefers_fork(1, &[fallback]));
 }
 
 #[test]
