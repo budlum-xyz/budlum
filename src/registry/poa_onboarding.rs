@@ -195,6 +195,38 @@ pub struct PoaDomainRecord {
     pub audit: Vec<OnboardingEvent>,
 }
 
+/// Append `event` to a trail of at most `capacity` events that every domain
+/// shares. A full trail drops the oldest event of the domain that holds the
+/// most (on a tie the arriving event's own domain, else the lowest id).
+pub(crate) fn push_bounded_by_domain<T>(
+    trail: &mut Vec<T>,
+    capacity: usize,
+    event: T,
+    domain_of: impl Fn(&T) -> DomainId,
+) {
+    if trail.len() >= capacity {
+        let mut held: BTreeMap<DomainId, usize> = BTreeMap::new();
+        for retained in trail.iter() {
+            *held.entry(domain_of(retained)).or_default() += 1;
+        }
+        let most = held.values().copied().max().unwrap_or(0);
+        let arriving = domain_of(&event);
+        let evicted = if held.get(&arriving).copied() == Some(most) {
+            Some(arriving)
+        } else {
+            held.iter()
+                .find(|(_, count)| **count == most)
+                .map(|(domain, _)| *domain)
+        };
+        if let Some(position) =
+            evicted.and_then(|domain| trail.iter().position(|e| domain_of(e) == domain))
+        {
+            trail.remove(position);
+        }
+    }
+    trail.push(event);
+}
+
 /// The onboarding lifecycle manager for a set of `PoA` domains. Owns the
 /// Underlying [`PoaMembershipRegistry`] plus the compliance layer
 /// (audit trail + KYC expiry tracking).
@@ -346,26 +378,12 @@ impl PoAOnboarding {
     /// only ever costs that domain's own history, and a domain's trail is
     /// never shortened while another holds more.
     fn push_audit(&mut self, event: OnboardingEvent) {
-        if self.audit.len() >= MAX_POA_ONBOARDING_AUDIT_EVENTS {
-            let mut held: BTreeMap<DomainId, usize> = BTreeMap::new();
-            for retained in &self.audit {
-                *held.entry(retained.domain).or_default() += 1;
-            }
-            let most = held.values().copied().max().unwrap_or(0);
-            let evicted = if held.get(&event.domain).copied() == Some(most) {
-                Some(event.domain)
-            } else {
-                held.iter()
-                    .find(|(_, count)| **count == most)
-                    .map(|(domain, _)| *domain)
-            };
-            if let Some(position) =
-                evicted.and_then(|domain| self.audit.iter().position(|e| e.domain == domain))
-            {
-                self.audit.remove(position);
-            }
-        }
-        self.audit.push(event);
+        push_bounded_by_domain(
+            &mut self.audit,
+            MAX_POA_ONBOARDING_AUDIT_EVENTS,
+            event,
+            |retained| retained.domain,
+        );
     }
 
     fn compute_expiry(at_block: u64, validity_horizon: u64) -> Result<u64, PoaMembershipError> {

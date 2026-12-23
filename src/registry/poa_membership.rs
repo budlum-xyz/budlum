@@ -386,6 +386,23 @@ impl PoaMembershipRegistry {
         hasher.finalize().into()
     }
 
+    /// Remove the first rejected record, of `domain` alone when one is named.
+    fn drop_one_rejected(&mut self, domain: Option<DomainId>) -> Result<(), PoaMembershipError> {
+        let rejected = self
+            .members
+            .iter()
+            .find(|((held, _), member)| {
+                domain.is_none_or(|wanted| *held == wanted)
+                    && member.status == MembershipStatus::Rejected
+            })
+            .map(|(key, _)| *key)
+            .ok_or(PoaMembershipError::InvalidTransition {
+                from: MembershipStatus::Pending,
+            })?;
+        self.members.remove(&rejected);
+        Ok(())
+    }
+
     /// Step 1 of admission: a candidate submits a KYC commitment. This does NOT
     /// Grant any authority - it only creates a `Pending` record.
     ///
@@ -409,15 +426,13 @@ impl PoaMembershipRegistry {
                 return Err(PoaMembershipError::AlreadyApplied { account, domain });
             }
         } else {
-            if self.members.len() >= MAX_POA_MEMBERS_TOTAL {
-                return Err(PoaMembershipError::InvalidTransition {
-                    from: MembershipStatus::Pending,
-                });
-            }
+            // A rejected record holds nothing the audit trail does not, and
+            // its account may apply again. It makes room, else applications
+            // nobody wants would close a full domain for good.
             if self.domain_member_count(domain) >= MAX_POA_MEMBERS_PER_DOMAIN {
-                return Err(PoaMembershipError::InvalidTransition {
-                    from: MembershipStatus::Pending,
-                });
+                self.drop_one_rejected(Some(domain))?;
+            } else if self.members.len() >= MAX_POA_MEMBERS_TOTAL {
+                self.drop_one_rejected(None)?;
             }
         }
         self.members.insert(
@@ -709,5 +724,33 @@ mod tests {
             serde_json::from_value::<PoaMembershipRegistry>(zero_admin_val).is_err(),
             "deserialization must refuse zero-address PoA admins"
         );
+    }
+
+    /// A domain full of applications takes a new one again as soon as its
+    /// admin rejected one of them, and never at another member's cost.
+    #[test]
+    fn a_rejected_application_makes_room_in_a_full_domain() {
+        let mut registry = PoaMembershipRegistry::new();
+        let admin = Address::from([0xAD; 32]);
+        registry.add_admin(3, admin);
+        let applicant = |n: usize| {
+            let mut bytes = [1u8; 32];
+            bytes[..8].copy_from_slice(&(n as u64).to_be_bytes());
+            Address::from(bytes)
+        };
+        for n in 0..MAX_POA_MEMBERS_PER_DOMAIN {
+            registry
+                .submit_application(3, applicant(n), [7u8; 32])
+                .unwrap();
+        }
+        let late = applicant(MAX_POA_MEMBERS_PER_DOMAIN);
+        assert!(registry.submit_application(3, late, [7u8; 32]).is_err());
+        registry.approve(3, admin, applicant(0)).unwrap();
+        registry.reject(3, admin, applicant(9)).unwrap();
+        registry.submit_application(3, late, [7u8; 32]).unwrap();
+        assert!(registry.get(3, &applicant(9)).is_none());
+        assert!(registry.is_authorized(3, &applicant(0)));
+        assert_eq!(registry.member_count(), MAX_POA_MEMBERS_PER_DOMAIN);
+        assert!(registry.validate().is_ok());
     }
 }
