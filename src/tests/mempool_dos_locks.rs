@@ -178,8 +178,7 @@ fn the_pool_admission_path_still_validates_before_inserting() {
         "Blockchain::add_transaction no longer validates before insertion - \
                  the mempool cannot see account state, so nothing else checks the nonce",
     );
-    // The insertion itself: asking the pool whether it already holds the hash
-    // takes no slot, so that read may come first.
+    // The insertion itself: a look at what the pool already holds may come first.
     let insert = body
         .find(".add_transaction(")
         .expect("Blockchain::add_transaction no longer reaches the mempool");

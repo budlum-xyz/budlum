@@ -54,7 +54,8 @@ pub struct CheckpointSubject {
     pub lock_hash: [u8; 32],
     /// The state root after the checkpoint block.
     pub state_root: [u8; 32],
-    /// The digest of the previous LDF certificate (zero for the first).
+    /// The digest of the last LDF certificate the chain held at the end of
+    /// the checkpoint block (zero before the first).
     pub prev_certificate: [u8; 32],
     /// The set roots of lane A and of the work-lane committee.
     pub lane_set_roots: LaneSetRoots,

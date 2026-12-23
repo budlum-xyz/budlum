@@ -800,6 +800,8 @@ async fn serve(cli: Cli) -> Result<(), String> {
             Ok(accepted) => accepted,
             Err(e) => {
                 eprintln!("budlum-indexer: accept failed: {e}");
+                // Out of descriptors, accept fails at once: wait for one.
+                tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             }
         };

@@ -3999,11 +3999,16 @@ impl AccountState {
         let balances = &self.accounts;
         // A validator that left whole keeps its seat in lane A while the lane
         // cannot spare it (`lanes::hold_floor`). Its signature counts as long
-        // as it sits there, so what it can lose for it stays with it.
-        let seats = &self.settlement.ldf.lane_a.members;
+        // as it sits there, and while a checkpoint of the set it sat in is
+        // open, so what it can lose for it stays with it.
+        let ldf = &self.settlement.ldf;
+        let retired = ldf.retired_sets.as_ref().map(|sets| &sets.lane_a);
         let validators = &self.validators;
         let still_seated = |address: &Address| {
-            seats.contains_key(&address.0) && validators.get(address).is_none_or(|v| v.stake == 0)
+            std::iter::once(&ldf.lane_a)
+                .chain(retired)
+                .any(|lane| lane.get(&address.0).is_some())
+                && validators.get(address).is_none_or(|v| v.stake == 0)
         };
         self.unbonding_queue.retain(|entry| {
             if entry.release_epoch <= current_epoch && !still_seated(&entry.address) {
