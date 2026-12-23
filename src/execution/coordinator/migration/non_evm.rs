@@ -513,6 +513,16 @@ fn charge_migration_fee(
     Ok(())
 }
 
+/// How many 64-byte slots, the unit of the fee schedule, a WASM storage row fills.
+///
+/// A row holds up to 64 KiB, so counting rows alone would sell it at the price
+/// of one EVM slot.
+fn wasm_entry_slots(key: &[u8], value: &[u8]) -> u64 {
+    (key.len().saturating_add(value.len()) as u64)
+        .div_ceil(64)
+        .max(1)
+}
+
 pub(crate) fn apply_wasm_migration(
     state: &mut AccountState,
     migrator: &Address,
@@ -614,8 +624,10 @@ pub(crate) fn apply_wasm_migration(
     let usage = MigrationUsage {
         proof_nodes: total_nodes,
         code_bytes: u64::try_from(req.wasm_code.len()).map_err(|_| super::MigrationFeeOverflow)?,
-        storage_slots: u64::try_from(req.storage_entries.len())
-            .map_err(|_| super::MigrationFeeOverflow)?,
+        storage_slots: local_entries
+            .iter()
+            .map(|(key, value)| wasm_entry_slots(key, value))
+            .sum(),
     };
     let fee = quote_migration_fee(usage, fee_schedule)?;
     let meta = serde_json::json!({
@@ -989,4 +1001,20 @@ pub(crate) fn apply_move_migration(
         )
         .map_err(ImportError::StateError)?;
     Ok((req.account, writes.len(), fee))
+}
+
+#[cfg(test)]
+mod fee_tests {
+    use super::*;
+
+    #[test]
+    fn a_large_wasm_row_pays_for_its_bytes() {
+        assert_eq!(wasm_entry_slots(b"k", b""), 1);
+        assert_eq!(wasm_entry_slots(&[0; 32], &[0; 32]), 1);
+        assert_eq!(wasm_entry_slots(&[0; 32], &[0; 33]), 2);
+        assert_eq!(
+            wasm_entry_slots(&[0; 64], &[0; MAX_ICS23_VALUE_BYTES]),
+            1025
+        );
+    }
 }

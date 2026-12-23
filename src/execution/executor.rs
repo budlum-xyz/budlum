@@ -6012,27 +6012,20 @@ impl Executor {
                 // here because `family` came off the value that was
                 // installed; a disagreement would mean the name is holding
                 // one family's anchor where another family reads.
-                let installed = state
+                // The installer keeps the old anchor when it refuses the new one:
+                // an Ouroboros epoch older than the newest pinned is an ordinary
+                // mistake of a vote. The decision is refused, never the block,
+                // or it would stop every later block too.
+                if state
                     .settlement
                     .external_intake
                     .pinned_anchor(family, &network)
-                    .ok_or_else(|| {
-                        BudlumError::validation(
-                            "external_anchor_install_readback",
-                            format!(
-                                "the {} anchor for network {network} did not install",
-                                family.as_str()
-                            ),
-                        )
-                    })?;
-                if installed != anchor {
-                    return Err(BudlumError::validation(
-                        "external_anchor_install_mismatch",
-                        format!(
-                            "the {} anchor installed for network {network} is not the one the vote named",
-                            family.as_str()
-                        ),
-                    ));
+                    != Some(anchor)
+                {
+                    return Ok(Err(format!(
+                        "the {} anchor for network {network} did not install",
+                        family.as_str()
+                    )));
                 }
                 tracing::info!(
                     "Installed external anchor: family={} network={} justification={}",
@@ -6308,6 +6301,55 @@ mod tests {
                 .pinned_anchor(AnchorFamily::PoWSuccinct, &network),
             Some(PinnedExternalAnchor::Nipopow(first)),
             "the vote that applied keeps its anchor"
+        );
+    }
+
+    /// The installer refuses a stake distribution older than the newest pinned
+    /// one. Such a vote names the anchor it saw correctly, so it reached the
+    /// install and its refusal there stopped this block and all later ones.
+    #[test]
+    fn a_vote_for_an_older_ouroboros_epoch_is_refused_and_the_chain_goes_on() {
+        use crate::core::governance::{Proposal, ProposalStatus, ProposalType};
+        use crate::cross_domain::external::intake::{AnchorFamily, PinnedExternalAnchor};
+        use crate::cross_domain::external::ouroboros_mithril::tests::stake_distribution;
+
+        let network = "cardano-test".to_string();
+        let newest = PinnedExternalAnchor::OuroborosEpoch(stake_distribution(7));
+        let mut state = AccountState::new();
+        state
+            .settlement
+            .external_intake
+            .install_pinned_anchor(&network, newest.clone());
+        let mut proposal = Proposal::new(
+            1,
+            Address::from([0x51; 32]),
+            ProposalType::PinExternalAnchor {
+                network: network.clone(),
+                anchor: PinnedExternalAnchor::OuroborosEpoch(stake_distribution(5)),
+                expected_previous: Some(newest.digest().expect("digest")),
+                justification_hash: [1; 32],
+            },
+            0,
+            10,
+        );
+        proposal.status = ProposalStatus::Passed;
+        state.governance.proposals.push(proposal);
+        state.epoch_index = 50;
+
+        assert_eq!(
+            Executor::finalize_block_checked(&mut state, &[], None).map_err(|e| e.to_string()),
+            Ok(())
+        );
+        assert_eq!(
+            state.governance.proposals[0].status,
+            ProposalStatus::Refused
+        );
+        assert_eq!(
+            state
+                .settlement
+                .external_intake
+                .pinned_anchor(AnchorFamily::OuroborosEpoch, &network),
+            Some(newest)
         );
     }
 
