@@ -3169,9 +3169,10 @@ impl Executor {
                         "SaleAuthorization seller must equal tx.from",
                     ));
                 }
+                let height = state.current_block_height;
                 state
                     .marketplace
-                    .create_sale_authorization_by_seller(authorization)
+                    .create_sale_authorization_by_seller(authorization, height)
                     .map_err(|e| BudlumError::validation("pollen_sale_authorization_failed", e))?;
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {

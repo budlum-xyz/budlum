@@ -19,8 +19,9 @@ use std::time::Instant;
 
 use super::network::{self, field, local, tries, ECHO_DOMAINS};
 use super::{
-    balance, ballots, bank, external, identity, life, line_value, nonce, signed_tx_hash, wait_for,
-    wallet, zk, Backend, LocalStack, Verdict, Wallets, BANK_RECORD, PARTNER_RECORD, TREASURY,
+    balance, ballots, bank, external, identity, life, line_value, load, nonce, signed_tx_hash,
+    wait_for, wallet, zk, Backend, LocalStack, Verdict, Wallets, BANK_RECORD, PARTNER_RECORD,
+    TREASURY,
 };
 use crate::json::{self, Value};
 
@@ -42,7 +43,7 @@ pub(super) struct DoorStep {
 const FIRST: usize = super::CHAIN_STEPS + 1;
 
 /// The door steps, in order.
-pub(super) const STEPS: [DoorStep; 22] = [
+pub(super) const STEPS: [DoorStep; 24] = [
     DoorStep {
         name: "6. the seats are funded, the echoes run",
         needs: &[],
@@ -152,6 +153,16 @@ pub(super) const STEPS: [DoorStep; 22] = [
         name: "27. the refuted domain comes back, and retires",
         needs: &[26],
         run: external::retired,
+    },
+    DoorStep {
+        name: "28. rubbish, unfinished requests and a flood of payments",
+        needs: &[6],
+        run: load::withstood,
+    },
+    DoorStep {
+        name: "29. the ninth validator leaves both lanes",
+        needs: &[13],
+        run: life::leaves,
     },
 ];
 

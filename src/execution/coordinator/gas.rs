@@ -217,6 +217,31 @@ pub struct UelFeeSettlement {
     pub proposer_tip_attos: u128,
 }
 
+/// The `(base, tip)` attoBUD that `gas_used_bgu` costs at `base_fee_attos` under the
+/// transaction's caps. The payer owes their sum.
+///
+/// # Errors
+///
+/// Returns an error when the fee cap is below the base fee or a product overflows.
+pub(crate) fn uel_fee_charge_attos(
+    gas_used_bgu: u64,
+    base_fee_attos: u128,
+    max_fee_per_bgu_attos: u128,
+    max_priority_fee_per_bgu_attos: u128,
+) -> Result<(u128, u128), String> {
+    let base = base_fee_attos.max(MIN_UEL_BASE_FEE_ATTOS);
+    let tip =
+        effective_priority_fee_attos(base, max_fee_per_bgu_attos, max_priority_fee_per_bgu_attos)?;
+    let gas = u128::from(gas_used_bgu);
+    let base_total = gas
+        .checked_mul(base)
+        .ok_or_else(|| String::from("UEL base fee overflow"))?;
+    let tip_total = gas
+        .checked_mul(tip)
+        .ok_or_else(|| String::from("UEL priority fee overflow"))?;
+    Ok((base_total, tip_total))
+}
+
 /// Settles `gas_used_bgu` for `payer` against `state`:
 /// - Base fee (`gas_used * base_fee`): 10% burned, 90% to `reward_pool_account()`.
 /// - Priority fee (`gas_used * effective_tip`): 100% to `proposer`.
@@ -237,16 +262,12 @@ pub fn settle_uel_fee_attos(
     max_fee_per_bgu_attos: u128,
     max_priority_fee_per_bgu_attos: u128,
 ) -> Result<UelFeeSettlement, String> {
-    let base = base_fee_attos.max(MIN_UEL_BASE_FEE_ATTOS);
-    let tip =
-        effective_priority_fee_attos(base, max_fee_per_bgu_attos, max_priority_fee_per_bgu_attos)?;
-    let gas = u128::from(gas_used_bgu);
-    let base_total = gas
-        .checked_mul(base)
-        .ok_or_else(|| String::from("UEL base fee overflow"))?;
-    let tip_total = gas
-        .checked_mul(tip)
-        .ok_or_else(|| String::from("UEL priority fee overflow"))?;
+    let (base_total, tip_total) = uel_fee_charge_attos(
+        gas_used_bgu,
+        base_fee_attos,
+        max_fee_per_bgu_attos,
+        max_priority_fee_per_bgu_attos,
+    )?;
     let total_charge = base_total
         .checked_add(tip_total)
         .ok_or_else(|| String::from("UEL total fee overflow"))?;

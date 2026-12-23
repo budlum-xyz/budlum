@@ -938,3 +938,72 @@ fn an_svm_self_transfer_mints_nothing_and_still_spends_the_allowance() {
     );
     assert_eq!(as_u128(allowance), 180, "the allowance was not spent");
 }
+
+/// The storage deposit is charged after the work, and the gas fee after that. A
+/// deploy whose deposit leaves too little for the fee reverts and pays its gas.
+/// It used to commit, take the deposit and then fail fee settlement, which
+/// refused the whole block after the work was done and charged nobody.
+#[test]
+fn a_deposit_that_eats_the_gas_fee_reverts_and_still_pays() {
+    let (alice_seed, alice) = super::test_uel_signer(0x74);
+    let proposer = Address::from([0x76; 32]);
+    let code = crate::execution::coordinator::wasm_ee::build_valid_cosmwasm_module(
+        &["instantiate", "execute", "query"],
+        &[0x01],
+    );
+    let run = |rate: u128| {
+        let mut state = funded(&[alice, proposer]);
+        state.execution_state.set_storage_deposit_rate(rate);
+        let before = state.spendable_attos(&alice);
+        let recs = state
+            .execute_uel_block(
+                &mut ExecutionCoordinator::new(),
+                sample_ctx(),
+                proposer,
+                &[UelTx {
+                    tx_hash: [0x64; 32],
+                    sender: alice,
+                    nonce: 0,
+                    ee: EeId::WASM,
+                    action: UelAction::Deploy {
+                        code: code.clone(),
+                        salt: [0x09; 32],
+                    },
+                    value_attos: 0,
+                    gas_limit_bgu: 300_000,
+                    max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
+                    max_priority_fee_per_bgu_attos: 100,
+                    auth: super::UelTxAuth::default(),
+                }
+                .signed(sample_ctx().chain_id, &alice_seed)],
+            )
+            .expect("an unpayable fee does not refuse the block");
+        let paid = before - state.spendable_attos(&alice);
+        (recs[0].status.clone(), paid, before, state)
+    };
+
+    // One atto per byte tells how many bytes the deploy stores.
+    let (status, fee, balance, _) = run(0);
+    assert_eq!(status, UelReceiptStatus::Success);
+    let (status, with_deposit, _, _) = run(1);
+    assert_eq!(status, UelReceiptStatus::Success);
+    let bytes = with_deposit - fee;
+    assert!(bytes > 0 && fee > bytes);
+
+    // The dearest rate whose deposit alone the balance still covers.
+    let rate = balance / bytes;
+    assert!(balance - rate * bytes < fee);
+    let (status, paid, _, state) = run(rate);
+    assert_eq!(status, UelReceiptStatus::Revert);
+    assert_eq!(
+        paid, fee,
+        "the reverted deploy pays for its gas and no more"
+    );
+    assert_eq!(state.get_nonce(&alice), 1);
+    assert_eq!(
+        state
+            .execution_state
+            .namespace_bytes(crate::execution::coordinator::state::NS_WASM_CODE),
+        0
+    );
+}

@@ -472,24 +472,29 @@ impl RelayerWorker {
     /// request, so a crash between the two leaves either the request under
     /// the cursor (relayed again from the stored observation) or the stored
     /// observation itself; never a request nothing knows about.
-    fn save_pending(&self) {
+    ///
+    /// Returns whether the state on disk now matches the state in memory. A
+    /// worker with no store configured answers `true`: it has nothing to fall
+    /// behind. The caller that is about to act on another chain must not act
+    /// on `false`, because the reservation would not survive a restart.
+    fn save_pending(&self) -> bool {
         // The in-memory reservation is live even when persistence is disabled
         // or fails, so every early return below still leaves honest gauges.
         self.emit_reservation_metrics();
         let Some(path) = self.pending_path() else {
-            return;
+            return true;
         };
         if let Some(parent) = path.parent() {
             if let Err(e) = std::fs::create_dir_all(parent) {
                 warn!(error = %e, path = %path.display(), "Relayer: cannot create pending directory");
-                return;
+                return false;
             }
         }
         let body = match serde_json::to_string(&self.observed) {
             Ok(body) => body,
             Err(e) => {
                 warn!(error = %e, "Relayer: cannot encode pending results");
-                return;
+                return false;
             }
         };
         // `load_pending` reads at most `MAX_RELAY_PENDING_BYTES` and treats a
@@ -510,12 +515,14 @@ impl RelayerWorker {
                  chain has not finalized are at risk of a repeated external action \
                  after a restart until the set shrinks"
             );
-            return;
+            return false;
         }
         if let Err(e) = write_atomically(&path, body.as_bytes()) {
             warn!(error = %e, path = %path.display(),
                   "Relayer: failed to persist pending results; a restart may repeat an external action");
+            return false;
         }
+        true
     }
 
     /// Drop every pending result whose transaction sits in a finalized block,
@@ -1167,7 +1174,19 @@ impl RelayerWorker {
                     done: false,
                 },
             );
-            self.save_pending();
+            if !self.save_pending() {
+                // The reservation is what stops a restart from broadcasting
+                // this request again. Without it on disk the external action
+                // does not start; the request is held for the next pass.
+                self.observed.remove(request);
+                self.emit_reservation_metrics();
+                error!(
+                    request,
+                    "Relayer: the reservation could not be written to disk; the external \
+                     action is not started until it can be"
+                );
+                return RelayOutcome::Retry;
+            }
             match Self::build_verified_result(&self.adapters, &ext_tx).await {
                 Ok(result) => {
                     if let Some(pending) = self.observed.get_mut(request) {
@@ -2043,6 +2062,49 @@ mod pending_results {
             "nothing was signed either"
         );
         assert!(second.observed.contains_key("req-restart"));
+    }
+
+    /// A reservation that cannot reach the disk stops the external action:
+    /// a restart would not know about it and would broadcast again. Once the
+    /// store can be written the same request goes out exactly once.
+    #[tokio::test]
+    async fn an_unwritable_reservation_store_stops_the_broadcast() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // A directory where the store file belongs: the rename over it fails.
+        let store = dir.path().join(PENDING_FILE_NAME);
+        std::fs::create_dir(&store).expect("block the store path");
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let submissions = Arc::new(AtomicUsize::new(0));
+        let mut registry = AdapterRegistry::new();
+        registry
+            .register(Box::new(super::relay_outcomes::CountingAdapter(
+                submissions.clone(),
+            )))
+            .expect("a counting adapter registers");
+        let mut w = RelayerWorker::new(
+            actor(Default::default(), Default::default(), accepted.clone()),
+            Address::from([7u8; 32]),
+        )
+        .with_cursor_path(Some(dir.path().join("relayer-cursor")))
+        .with_adapters(Arc::new(registry))
+        .with_signing_key(Arc::new(KeyPair::generate().expect("keypair")));
+        let request = crate::core::transaction::ExternalTransaction {
+            chain: ExternalChain::Ethereum,
+            target_address: "0x00000000000000000000000000000000000000aa".to_string(),
+            payload: vec![1, 2, 3],
+            external_nonce: 7,
+        };
+        let user = Address::from([8u8; 32]);
+
+        let held = w.process_relay("req-disk", user, request.clone()).await;
+        assert_eq!(held, RelayOutcome::Retry);
+        assert_eq!(submissions.load(Ordering::SeqCst), 0, "nothing went out");
+        assert!(w.observed.is_empty(), "no reservation is left behind");
+
+        std::fs::remove_dir(&store).expect("unblock the store path");
+        w.process_relay("req-disk", user, request).await;
+        assert_eq!(submissions.load(Ordering::SeqCst), 1);
+        assert!(w.load_pending().expect("load").contains_key("req-disk"));
     }
 
     /// Two results in one pass take consecutive nonces: the chain nonce

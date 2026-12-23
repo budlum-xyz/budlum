@@ -1165,6 +1165,7 @@ impl UniversalLiquidationCoordinator {
         if remaining_seize_usd == 0 {
             return Err(LiquidationError::InvalidRepayAmount { max_repay });
         }
+        let seize_target_usd = remaining_seize_usd;
 
         // Compute provisional seizures in canonical `(domain_id, asset_id)` order
         // so seizure legs and receipt hashes are caller-order-invariant, and failure
@@ -1221,8 +1222,24 @@ impl UniversalLiquidationCoordinator {
             remaining_seize_usd = remaining_seize_usd.saturating_sub(actual_seized_usd);
         }
 
+        // A collateral unit is worth many value units, so whole units almost
+        // never add up to the exact target. A remainder of at most one basis
+        // point is that rounding, and it is the liquidator's: refusing it
+        // would leave a well-collateralized position impossible to liquidate.
+        // It is only rounding while collateral is left; a basket that ran out
+        // is short.
         if remaining_seize_usd > 0 {
-            return Err(LiquidationError::InsufficientCollateral);
+            let rounding_limit = seize_target_usd / BPS_DENOM;
+            let basket_has_units_left = position.collateral.iter().enumerate().any(|(idx, col)| {
+                let taken = plan
+                    .iter()
+                    .find(|(planned, _)| *planned == idx)
+                    .map_or(0, |(_, leg)| leg.amount_seized);
+                col.amount > taken
+            });
+            if plan.is_empty() || remaining_seize_usd > rounding_limit || !basket_has_units_left {
+                return Err(LiquidationError::InsufficientCollateral);
+            }
         }
 
         // Atomic commit: apply debt reduction and cross-domain seizures together.
@@ -2542,6 +2559,53 @@ mod tests {
             UniversalLiquidationCoordinator::execute_liquidation(&mut pos, 100, 500, 1_050),
             Err(LiquidationError::PositionHealthy { .. })
         ));
+    }
+
+    /// Whole collateral units rarely add up to the exact seize target. That
+    /// remainder is rounding while collateral is left, and a shortage when it
+    /// is not.
+    #[test]
+    fn a_rounding_remainder_does_not_block_a_liquidation() {
+        let position = |amount: u128, price: u128| CrossDomainPosition {
+            position_id: [0xD1; 32],
+            debt_domain: 3,
+            debt_asset_id: [0x01; 32],
+            debt_amount: 1_000_000,
+            debt_price_usd_scaled: RATE_SCALE,
+            debt_oracle_updated_unix_secs: 1_000,
+            collateral: vec![CollateralAsset {
+                domain_id: 4,
+                asset_id: [0x04; 32],
+                amount,
+                price_usd_scaled: price,
+                oracle_updated_unix_secs: 1_000,
+                liquidation_threshold_bps: 8_000,
+            }],
+        };
+        // One unit is worth 7: 200_000 is not a multiple of it.
+        let mut pos = position(150_000, 7 * RATE_SCALE);
+        let receipt =
+            UniversalLiquidationCoordinator::execute_liquidation(&mut pos, 200_000, 0, 1_010)
+                .expect("a remainder of 3 in 200_000 is rounding");
+        assert_eq!(receipt.seized_legs[0].amount_seized, 28_571);
+        assert_eq!(receipt.seized_legs[0].value_usd_scaled, 199_997);
+        assert_eq!(pos.debt_amount, 800_000);
+
+        // The same remainder with nothing left to seize is a shortage.
+        let mut pos = position(28_571, 7 * RATE_SCALE);
+        let before = pos.clone();
+        assert_eq!(
+            UniversalLiquidationCoordinator::execute_liquidation(&mut pos, 200_000, 0, 1_010),
+            Err(LiquidationError::InsufficientCollateral)
+        );
+        assert_eq!(pos, before);
+
+        // A coarse unit would cost the liquidator more than a rounding.
+        let mut pos = position(10, 90_000 * RATE_SCALE);
+        assert_eq!(
+            UniversalLiquidationCoordinator::execute_liquidation(&mut pos, 200_000, 0, 1_010),
+            Err(LiquidationError::InsufficientCollateral)
+        );
     }
 
     #[test]

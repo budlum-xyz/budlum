@@ -12,6 +12,7 @@
 //!
 //! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
+use crate::core::address::Address;
 use crate::execution::coordinator::assets::{
     is_pointer_bytecode_prefixed, resolve_pointer_party_for_home,
     verify_canonical_pointer_bytecode, AssetStandard, MovePointerFlavor, MovePointerOp,
@@ -469,7 +470,26 @@ fn load_wasm_code(host: &dyn HostRead, contract: &[u8]) -> Result<Vec<u8>, Strin
         .unwrap_or_default())
 }
 
-fn wasm_principal_to_evm20(principal: &str) -> [u8; 20] {
+/// The EVM address a WASM principal is, as seen by an EVM home contract.
+///
+/// A `bud1...` name already carries an address: 20 bytes are an EVM address,
+/// 32 bytes a native account whose EVM alias the chain derives. Hashing the
+/// text instead gave both an address nobody signs for on the EVM side, so
+/// tokens sent to them through a pointer could not be moved there again. Any
+/// other principal (a contract id) keeps an address of its own by hash.
+pub(crate) fn wasm_principal_to_evm20(principal: &str) -> [u8; 20] {
+    if let Ok((hrp, bytes)) = bech32_decode(principal) {
+        if hrp == "bud" {
+            if let Ok(addr20) = <[u8; 20]>::try_from(bytes.as_slice()) {
+                return addr20;
+            }
+            if let Ok(addr32) = <[u8; 32]>::try_from(bytes.as_slice()) {
+                return crate::execution::coordinator::alias::derive_evm_alias(&Address::from(
+                    addr32,
+                ));
+            }
+        }
+    }
     let mut h = Keccak256::new();
     h.update(b"BDLM_EVM_ALIAS_V1");
     h.update(principal.as_bytes());
@@ -502,6 +522,27 @@ fn decode_word_u128(raw: &[u8]) -> u128 {
         return 0;
     };
     u128::from_be_bytes(arr)
+}
+
+/// Reads a required non-empty text field of a message.
+///
+/// A missing field used to read as `""`: the tokens then went to the empty
+/// principal, which nobody holds, and the call reported success.
+fn msg_text<'a>(msg: &'a serde_json::Value, field: &str) -> Result<&'a str, String> {
+    msg.get(field)
+        .and_then(serde_json::Value::as_str)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| format!("message field `{field}` must be a non-empty string"))
+}
+
+/// Reads a required unsigned integer field written as a decimal string.
+///
+/// A missing or malformed one used to read as `0`, so a transfer of nothing
+/// reported success and a malformed token id acted on token 0.
+fn msg_uint(msg: &serde_json::Value, field: &str) -> Result<u128, String> {
+    msg_text(msg, field)?
+        .parse()
+        .map_err(|_| format!("message field `{field}` must be an unsigned integer string"))
 }
 
 fn execute_wasm_pointer_to_evm(
@@ -541,10 +582,7 @@ fn execute_wasm_pointer_to_evm(
 
     if let Some(q_obj) = msg_json.get("query") {
         if let Some(bal_q) = q_obj.get("balance") {
-            let addr_s = bal_q
-                .get("address")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
+            let addr_s = msg_text(bal_q, "address")?;
             let mut cd = solidity_selector("balanceOf(address)").to_vec();
             cd.extend_from_slice(&abi_word_addr(&wasm_principal_to_evm20(addr_s)));
             let ures = call_evm(host, cd, true)?;
@@ -557,14 +595,8 @@ fn execute_wasm_pointer_to_evm(
             return Ok((OutcomeStatus::Success, out));
         }
         if let Some(alw_q) = q_obj.get("allowance") {
-            let owner_s = alw_q
-                .get("owner")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            let spender_s = alw_q
-                .get("spender")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
+            let owner_s = msg_text(alw_q, "owner")?;
+            let spender_s = msg_text(alw_q, "spender")?;
             let mut cd = solidity_selector("allowance(address,address)").to_vec();
             cd.extend_from_slice(&abi_word_addr(&wasm_principal_to_evm20(owner_s)));
             cd.extend_from_slice(&abi_word_addr(&wasm_principal_to_evm20(spender_s)));
@@ -587,11 +619,7 @@ fn execute_wasm_pointer_to_evm(
             return Ok((OutcomeStatus::Success, out));
         }
         if let Some(owner_q) = q_obj.get("owner_of") {
-            let tid: u128 = owner_q
-                .get("token_id")
-                .and_then(|v| v.as_str())
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
+            let tid: u128 = msg_uint(owner_q, "token_id")?;
             let mut cd = solidity_selector("ownerOf(uint256)").to_vec();
             cd.extend_from_slice(&abi_word_u128(tid));
             let ures = call_evm(host, cd, true)?;
@@ -611,15 +639,8 @@ fn execute_wasm_pointer_to_evm(
     }
     let exec_obj = msg_json.get("execute").unwrap_or(msg_json);
     if let Some(tr) = exec_obj.get("transfer") {
-        let rcpt = tr
-            .get("recipient")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        let amt: u128 = tr
-            .get("amount")
-            .and_then(|v| v.as_str())
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
+        let rcpt = msg_text(tr, "recipient")?;
+        let amt: u128 = msg_uint(tr, "amount")?;
         let mut cd = solidity_selector("transfer(address,uint256)").to_vec();
         cd.extend_from_slice(&abi_word_addr(&wasm_principal_to_evm20(rcpt)));
         cd.extend_from_slice(&abi_word_u128(amt));
@@ -638,15 +659,8 @@ fn execute_wasm_pointer_to_evm(
         .or_else(|| exec_obj.get("approve"))
     {
         if ptr.standard == AssetStandard::Fungible {
-            let spender = inc
-                .get("spender")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            let amt: u128 = inc
-                .get("amount")
-                .and_then(|v| v.as_str())
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
+            let spender = msg_text(inc, "spender")?;
+            let amt: u128 = msg_uint(inc, "amount")?;
             let mut cd = solidity_selector("approve(address,uint256)").to_vec();
             cd.extend_from_slice(&abi_word_addr(&wasm_principal_to_evm20(spender)));
             cd.extend_from_slice(&abi_word_u128(amt));
@@ -660,15 +674,8 @@ fn execute_wasm_pointer_to_evm(
                 ures.output,
             ));
         }
-        let spender = inc
-            .get("spender")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        let tid: u128 = inc
-            .get("token_id")
-            .and_then(|v| v.as_str())
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
+        let spender = msg_text(inc, "spender")?;
+        let tid: u128 = msg_uint(inc, "token_id")?;
         let mut cd = solidity_selector("approve(address,uint256)").to_vec();
         cd.extend_from_slice(&abi_word_addr(&wasm_principal_to_evm20(spender)));
         cd.extend_from_slice(&abi_word_u128(tid));
@@ -683,16 +690,9 @@ fn execute_wasm_pointer_to_evm(
         ));
     }
     if let Some(tf) = exec_obj.get("transfer_from") {
-        let owner = tf.get("owner").and_then(|v| v.as_str()).unwrap_or_default();
-        let rcpt = tf
-            .get("recipient")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        let amt: u128 = tf
-            .get("amount")
-            .and_then(|v| v.as_str())
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
+        let owner = msg_text(tf, "owner")?;
+        let rcpt = msg_text(tf, "recipient")?;
+        let amt: u128 = msg_uint(tf, "amount")?;
         let mut cd = solidity_selector("transferFrom(address,address,uint256)").to_vec();
         cd.extend_from_slice(&abi_word_addr(&wasm_principal_to_evm20(owner)));
         cd.extend_from_slice(&abi_word_addr(&wasm_principal_to_evm20(rcpt)));
@@ -708,15 +708,8 @@ fn execute_wasm_pointer_to_evm(
         ));
     }
     if let Some(tn) = exec_obj.get("transfer_nft") {
-        let rcpt = tn
-            .get("recipient")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        let tid: u128 = tn
-            .get("token_id")
-            .and_then(|v| v.as_str())
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
+        let rcpt = msg_text(tn, "recipient")?;
+        let tid: u128 = msg_uint(tn, "token_id")?;
         let mut cd = solidity_selector("safeTransferFrom(address,address,uint256)").to_vec();
         cd.extend_from_slice(&abi_word_addr(&caller20));
         cd.extend_from_slice(&abi_word_addr(&wasm_principal_to_evm20(rcpt)));
@@ -783,14 +776,7 @@ fn execute_wasm_pointer_to_svm_or_move(
             return Ok((OutcomeStatus::Success, out));
         }
         let (key_name, raw_payload) = if let Some(bal_q) = q_obj.get("balance") {
-            let owner = parse_wasm_party32(
-                host,
-                home_ee,
-                bal_q
-                    .get("address")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default(),
-            );
+            let owner = parse_wasm_party32(host, home_ee, msg_text(bal_q, "address")?);
             let bytes = if home_ee == EeId::SVM {
                 serde_json::to_vec(&SplPointerOp::BalanceOf { owner }).map_err(|e| e.to_string())?
             } else {
@@ -802,22 +788,8 @@ fn execute_wasm_pointer_to_svm_or_move(
             };
             ("balance", bytes)
         } else if let Some(alw_q) = q_obj.get("allowance") {
-            let owner = parse_wasm_party32(
-                host,
-                home_ee,
-                alw_q
-                    .get("owner")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default(),
-            );
-            let party = parse_wasm_party32(
-                host,
-                home_ee,
-                alw_q
-                    .get("spender")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default(),
-            );
+            let owner = parse_wasm_party32(host, home_ee, msg_text(alw_q, "owner")?);
+            let party = parse_wasm_party32(host, home_ee, msg_text(alw_q, "spender")?);
             let bytes = if home_ee == EeId::SVM {
                 serde_json::to_vec(&SplPointerOp::Allowance {
                     owner,
@@ -870,18 +842,8 @@ fn execute_wasm_pointer_to_svm_or_move(
     }
     let exec_obj = msg_json.get("execute").unwrap_or(msg_json);
     let raw_payload = if let Some(tr) = exec_obj.get("transfer") {
-        let to = parse_wasm_party32(
-            host,
-            home_ee,
-            tr.get("recipient")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default(),
-        );
-        let amount: u128 = tr
-            .get("amount")
-            .and_then(|v| v.as_str())
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
+        let to = parse_wasm_party32(host, home_ee, msg_text(tr, "recipient")?);
+        let amount: u128 = msg_uint(tr, "amount")?;
         if home_ee == EeId::SVM {
             serde_json::to_vec(&SplPointerOp::Transfer { to, amount }).map_err(|e| e.to_string())?
         } else {
@@ -896,18 +858,8 @@ fn execute_wasm_pointer_to_svm_or_move(
         .get("increase_allowance")
         .or_else(|| exec_obj.get("approve"))
     {
-        let party = parse_wasm_party32(
-            host,
-            home_ee,
-            inc.get("spender")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default(),
-        );
-        let amount: u128 = inc
-            .get("amount")
-            .and_then(|v| v.as_str())
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
+        let party = parse_wasm_party32(host, home_ee, msg_text(inc, "spender")?);
+        let amount: u128 = msg_uint(inc, "amount")?;
         if home_ee == EeId::SVM {
             serde_json::to_vec(&SplPointerOp::Approve {
                 delegate: party,
@@ -923,23 +875,9 @@ fn execute_wasm_pointer_to_svm_or_move(
             .map_err(|e| e.to_string())?
         }
     } else if let Some(tf) = exec_obj.get("transfer_from") {
-        let owner = parse_wasm_party32(
-            host,
-            home_ee,
-            tf.get("owner").and_then(|v| v.as_str()).unwrap_or_default(),
-        );
-        let to = parse_wasm_party32(
-            host,
-            home_ee,
-            tf.get("recipient")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default(),
-        );
-        let amount: u128 = tf
-            .get("amount")
-            .and_then(|v| v.as_str())
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
+        let owner = parse_wasm_party32(host, home_ee, msg_text(tf, "owner")?);
+        let to = parse_wasm_party32(host, home_ee, msg_text(tf, "recipient")?);
+        let amount: u128 = msg_uint(tf, "amount")?;
         if home_ee == EeId::SVM {
             serde_json::to_vec(&SplPointerOp::TransferFrom { owner, to, amount })
                 .map_err(|e| e.to_string())?
@@ -1130,16 +1068,22 @@ fn execute_cosmwasm_json(
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(6);
         let mut total = 0u128;
+        let mut seen = std::collections::BTreeSet::new();
         if let Some(arr) = init_cw20.get("initial_balances").and_then(|v| v.as_array()) {
             for item in arr {
-                let addr = item
-                    .get("address")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
+                let addr = msg_text(item, "address")?;
                 if addr.is_empty() {
                     return Ok((
                         OutcomeStatus::Revert,
                         b"empty cw20 initial balance address".to_vec(),
+                    ));
+                }
+                // A second entry would replace the first balance while both
+                // count towards the supply.
+                if !seen.insert(addr) {
+                    return Ok((
+                        OutcomeStatus::Revert,
+                        b"duplicate cw20 initial balance address".to_vec(),
                     ));
                 }
                 let Some(amt_str) = item.get("amount").and_then(|v| v.as_str()) else {
@@ -1178,15 +1122,8 @@ fn execute_cosmwasm_json(
     }
 
     if let Some(tr) = exec_obj.get("transfer") {
-        let rcpt = tr
-            .get("recipient")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        let amt: u128 = tr
-            .get("amount")
-            .and_then(|v| v.as_str())
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
+        let rcpt = msg_text(tr, "recipient")?;
+        let amt: u128 = msg_uint(tr, "amount")?;
         let fk = format!("cw20:bal:{sender_str}");
         let cur_from: u128 = read_store(host, contract, fk.as_bytes())?
             .and_then(|b| String::from_utf8(b).ok())
@@ -1226,15 +1163,8 @@ fn execute_cosmwasm_json(
     }
 
     if let Some(sa) = exec_obj.get("set_allowance") {
-        let spender = sa
-            .get("spender")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        let amt: u128 = sa
-            .get("amount")
-            .and_then(|v| v.as_str())
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
+        let spender = msg_text(sa, "spender")?;
+        let amt: u128 = msg_uint(sa, "amount")?;
         let ak = format!("cw20:alw:{sender_str}:{spender}");
         write_store(
             host,
@@ -1246,15 +1176,8 @@ fn execute_cosmwasm_json(
     }
 
     if let Some(inc) = exec_obj.get("increase_allowance") {
-        let spender = inc
-            .get("spender")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        let amt: u128 = inc
-            .get("amount")
-            .and_then(|v| v.as_str())
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
+        let spender = msg_text(inc, "spender")?;
+        let amt: u128 = msg_uint(inc, "amount")?;
         let ak = format!("cw20:alw:{sender_str}:{spender}");
         let cur: u128 = read_store(host, contract, ak.as_bytes())?
             .and_then(|b| String::from_utf8(b).ok())
@@ -1270,16 +1193,9 @@ fn execute_cosmwasm_json(
     }
 
     if let Some(tf) = exec_obj.get("transfer_from") {
-        let owner = tf.get("owner").and_then(|v| v.as_str()).unwrap_or_default();
-        let rcpt = tf
-            .get("recipient")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        let amt: u128 = tf
-            .get("amount")
-            .and_then(|v| v.as_str())
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
+        let owner = msg_text(tf, "owner")?;
+        let rcpt = msg_text(tf, "recipient")?;
+        let amt: u128 = msg_uint(tf, "amount")?;
         let ak = format!("cw20:alw:{owner}:{sender_str}");
         let alw: u128 = read_store(host, contract, ak.as_bytes())?
             .and_then(|b| String::from_utf8(b).ok())
@@ -1360,14 +1276,8 @@ fn execute_cosmwasm_json(
     }
 
     if let Some(appr_nft) = exec_obj.get("approve") {
-        let spender = appr_nft
-            .get("spender")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        let tid = appr_nft
-            .get("token_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
+        let spender = msg_text(appr_nft, "spender")?;
+        let tid = msg_text(appr_nft, "token_id")?;
         let owner_k = format!("cw721:owner:{tid}");
         let owner = read_store(host, contract, owner_k.as_bytes())?
             .and_then(|b| String::from_utf8(b).ok())
@@ -1385,14 +1295,8 @@ fn execute_cosmwasm_json(
     }
 
     if let Some(tn) = exec_obj.get("transfer_nft") {
-        let rcpt = tn
-            .get("recipient")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        let tid = tn
-            .get("token_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
+        let rcpt = msg_text(tn, "recipient")?;
+        let tid = msg_text(tn, "token_id")?;
         let owner_k = format!("cw721:owner:{tid}");
         let appr_k = format!("cw721:appr:{tid}");
         let owner = read_store(host, contract, owner_k.as_bytes())?
@@ -1938,6 +1842,86 @@ mod creator_gate_tests {
                 "the oversized key is not staged"
             );
         }
+    }
+
+    /// A message that leaves out who gets the tokens, how many, or which token
+    /// is refused, and writes nothing. Each used to act on `""`, `0` or token
+    /// 0 and report success.
+    #[test]
+    fn a_message_with_a_missing_or_malformed_field_is_refused() {
+        let contract = b"contract-1";
+        for msg in [
+            serde_json::json!({"execute": {"transfer": {"amount": "5"}}}),
+            serde_json::json!({"execute": {"transfer": {"recipient": "", "amount": "5"}}}),
+            serde_json::json!({"execute": {"transfer": {"recipient": "bob"}}}),
+            serde_json::json!({"execute": {"transfer": {"recipient": "bob", "amount": 5}}}),
+            serde_json::json!({"execute": {"transfer": {"recipient": "bob", "amount": "-5"}}}),
+            serde_json::json!({"execute": {"set_allowance": {"amount": "5"}}}),
+            serde_json::json!({"execute": {"increase_allowance": {"spender": "bob"}}}),
+            serde_json::json!({"execute": {"transfer_from": {"owner": "x", "amount": "0"}}}),
+            serde_json::json!({"execute": {"transfer_nft": {"token_id": "1"}}}),
+            serde_json::json!({"execute": {"approve": {"token_id": "1"}}}),
+        ] {
+            let mut host = MockHost::with_creator(contract, "creator");
+            host.store.insert(
+                (
+                    String::from(NS_WASM_STORE),
+                    wasm_store_key(contract, b"cw20:bal:creator"),
+                ),
+                b"100".to_vec(),
+            );
+            host.store.insert(
+                (
+                    String::from(NS_WASM_STORE),
+                    wasm_store_key(contract, b"cw721:owner:1"),
+                ),
+                b"creator".to_vec(),
+            );
+            let before = host.store.clone();
+            let refusal =
+                execute_cosmwasm_json(contract, "creator", &msg, false, u64::MAX, &mut host)
+                    .unwrap_err();
+            assert!(refusal.starts_with("message field"), "{msg}: {refusal}");
+            assert_eq!(host.store, before, "{msg}");
+        }
+    }
+
+    #[test]
+    fn a_repeated_initial_balance_address_is_refused() {
+        let contract = b"contract-1";
+        let mut host = MockHost::with_creator(contract, "creator");
+        let msg = serde_json::json!({"execute": {"instantiate_cw20": {"initial_balances": [
+            {"address": "bob", "amount": "7"},
+            {"address": "bob", "amount": "5"},
+        ]}}});
+        let (status, out) =
+            execute_cosmwasm_json(contract, "creator", &msg, false, u64::MAX, &mut host).unwrap();
+        assert_eq!(status, OutcomeStatus::Revert);
+        assert_eq!(out, b"duplicate cw20 initial balance address");
+        assert!(read_store(&host, contract, b"cw20:info").unwrap().is_none());
+    }
+
+    /// Tokens sent through a pointer to a `bud1...` name land on the address
+    /// its holder controls on the EVM side.
+    #[test]
+    fn a_wasm_name_maps_to_the_evm_address_its_holder_controls() {
+        use crate::execution::coordinator::alias::{
+            derive_evm_alias, derive_foreign_cosmos_bech32, derive_wasm_alias,
+        };
+        let evm = [0x5A; 20];
+        assert_eq!(
+            wasm_principal_to_evm20(&derive_foreign_cosmos_bech32(&evm)),
+            evm
+        );
+        let native = Address::from([0x77; 32]);
+        assert_eq!(
+            wasm_principal_to_evm20(&derive_wasm_alias(&native)),
+            derive_evm_alias(&native)
+        );
+        assert_ne!(
+            wasm_principal_to_evm20("contract-1"),
+            wasm_principal_to_evm20("contract-2")
+        );
     }
 
     #[test]
