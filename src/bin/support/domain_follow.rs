@@ -707,13 +707,24 @@ impl WorkDir<'_> {
     }
 }
 
+/// What a process signed last, and what it signed under. It signs the same
+/// block again when either changed.
+#[derive(PartialEq, Eq)]
+struct Signed {
+    block: [u8; 32],
+    /// The schemes the hub had disabled: a signature made before a scheme
+    /// died is none the hub takes after it.
+    disabled: Vec<u16>,
+    /// The members whose signatures counted: the admin of a domain may admit
+    /// another key of this process before the block is finalized.
+    counted: Vec<Address>,
+}
+
 /// The signing keys this process holds.
 struct Signer<'a> {
     key_file: &'a Path,
     members: Vec<Address>,
-    /// The block signed last and the schemes the hub had disabled then: a
-    /// signature made before a scheme died is none the hub takes after it.
-    signed: Option<([u8; 32], Vec<u16>)>,
+    signed: Option<Signed>,
     /// When the signer last said it was ready, and for which block.
     ready_at: Option<([u8; 32], u128)>,
 }
@@ -871,12 +882,21 @@ impl Quorum<'_> {
         schemes: &SchemeStatusRegistry,
         block: &QuorumBlockSpec,
     ) -> Result<Pass, String> {
-        let signs = Some((block.block_hash, schemes.disabled()));
-        if self
-            .signer
-            .as_ref()
-            .is_none_or(|signer| signer.signed == signs)
-        {
+        let counts = |member: &Address| admitted.is_none_or(|set| set.contains(member));
+        let Some(signer) = &self.signer else {
+            return Ok(Pass::Idle(None));
+        };
+        let signs = Some(Signed {
+            block: block.block_hash,
+            disabled: schemes.disabled(),
+            counted: signer
+                .members
+                .iter()
+                .filter(|member| counts(member))
+                .copied()
+                .collect(),
+        });
+        if signer.signed == signs {
             return Ok(Pass::Idle(None));
         }
         let height = block.height;
@@ -895,9 +915,10 @@ impl Quorum<'_> {
             signer.ready_at = Some((block.block_hash, now));
         }
         let mut set = self.members.addresses();
-        set.retain(|member| admitted.is_none_or(|admitted| admitted.contains(member)));
+        set.retain(counts);
         let ready = self.dir.ready(block, &set, now)?;
-        let needed = (set.len() * 2).div_ceil(3);
+        // One signer alone is no quorum on a public network.
+        let needed = (set.len() * 2).div_ceil(3).max(2);
         if ready < needed {
             return Ok(Pass::Idle(Some(format!(
                 "block {height} waits for its signers: {needed} are needed, not enough are ready"
@@ -912,6 +933,10 @@ impl Quorum<'_> {
         let owner = share_owner(&share).ok_or("the key file signed nothing")?;
         let name = format!("{}{owner}.json", WorkDir::prefix("share", block));
         self.dir.write(&self.dir.0.join(name), &share)?;
+        let again = signer
+            .signed
+            .as_ref()
+            .is_some_and(|last| last.block == block.block_hash);
         signer.signed = signs;
         println!(
             "domain {}: signed block {height} ({})",
@@ -928,7 +953,7 @@ impl Quorum<'_> {
                 );
             }
         }
-        Ok(Pass::Block)
+        Ok(if again { Pass::Idle(None) } else { Pass::Block })
     }
 
     /// Why this process would not build `block` on its own hub, or `None`.

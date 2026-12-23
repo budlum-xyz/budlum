@@ -750,6 +750,16 @@ impl Wallet {
         let transaction = last.insert(transaction);
         let raw = serde_json::to_value(&*transaction).map_err(|e| format!("transaction: {e}"))?;
         let hash = transaction.hash.clone();
+        // The pool takes a block the chain will refuse and says nothing. A
+        // node that gives no verdict does not stop the send.
+        let verdict = rpc_call(client, url, "bud_txPrecheck", serde_json::json!([raw])).await;
+        if let Some(why) = verdict
+            .as_ref()
+            .ok()
+            .and_then(budlum_core::wallet::execution_refusal)
+        {
+            return Err(format!("the hub refuses this transaction: {why}"));
+        }
         match rpc_call(
             client,
             url,
@@ -923,6 +933,34 @@ mod tests {
             tx.verify_in(&budlum_core::crypto::scheme::SchemeStatusRegistry::genesis()),
             "the submitted transaction is signed"
         );
+        server.stop().unwrap();
+    }
+
+    /// The pool takes a block the chain will refuse, so the producer used to
+    /// print `submitted` for it and nobody learned the reason.
+    #[tokio::test]
+    async fn a_block_the_hub_refuses_is_not_sent() {
+        use super::domain_client_test_support::{rpc, Files};
+        let files = Files::new();
+        let path = |path: &std::path::Path| path.display().to_string();
+        let (url, calls, server) = rpc(45262).await;
+        *calls.verdict.lock().unwrap() = Some("Commitment not finalized: no quorum");
+        let cli = Cli::parse_from([
+            "budlum-domain-producer",
+            "--rpc-url",
+            &url,
+            "--payload",
+            &path(&files.payload),
+            "--key-file",
+            &path(&files.key),
+            "--password-file",
+            &path(&files.password),
+            "--signing-chain-id",
+            "45262",
+        ]);
+        let error = super::run(cli).await.expect_err("the hub refuses it");
+        assert!(error.contains("no quorum"), "{error}");
+        assert!(calls.transactions.lock().unwrap().is_empty());
         server.stop().unwrap();
     }
 
@@ -1958,6 +1996,104 @@ mod tests {
             two.unwrap();
             assert_eq!(hub.refused(), Vec::<String>::new());
             assert_eq!(hub.domain().last_committed_height, 2);
+            server.stop().unwrap();
+        }
+
+        /// A bank admits its authorities one after the other while their
+        /// machines run. Each machine signed the block with the key that
+        /// counted then, and never again with the one admitted next: the
+        /// quorum of the larger set was never met and the domain stood still.
+        #[tokio::test]
+        async fn a_block_is_signed_again_with_a_key_admitted_later() {
+            use budlum_core::core::address::Address;
+            let set = quorum(ConsensusKind::PoA);
+            let of_file = |file: usize| -> Vec<Address> {
+                let keys = QuorumKeys::load(&set.key_files[file]).unwrap();
+                let pairs = keys.authority_keypairs().unwrap();
+                pairs
+                    .iter()
+                    .map(|pair| Address::from(pair.public_key().ed))
+                    .collect()
+            };
+            let held = [of_file(0), of_file(1)];
+            let admin = Address::from([7; 32]);
+            let hub = EchoHub::new(set.domain.clone());
+            hub.with_state(|state| state.poa_onboarding.add_admin(4, admin));
+            let admit = |place: usize| {
+                hub.with_state(|state| {
+                    for authority in held.iter().map(|keys| keys[place]) {
+                        let onboarding = &mut state.poa_onboarding;
+                        onboarding
+                            .submit_application(4, authority, [1; 32], 1)
+                            .unwrap();
+                        onboarding.approve(4, admin, authority, 1, 1_000).unwrap();
+                    }
+                });
+            };
+            let (url, server) = hub.serve().await;
+            let files = Files::new();
+            let (record, work) = (set.record(), set.work_dir());
+            let run = |more: Vec<&str>| {
+                let fixed = [
+                    "--follow",
+                    "4",
+                    "--quorum-record",
+                    text(&record),
+                    "--work-dir",
+                    text(&work),
+                ];
+                let args: Vec<String> = fixed.into_iter().chain(more).map(str::to_owned).collect();
+                let url = url.clone();
+                async move { follow(&url, &args.iter().map(String::as_str).collect::<Vec<_>>()).await }
+            };
+            let carrier = || {
+                vec![
+                    "--blocks",
+                    "1",
+                    "--key-file",
+                    text(&files.key),
+                    "--password-file",
+                    text(&files.password),
+                ]
+            };
+            let files_of = |what: &'static str, many: usize| {
+                let work = &work;
+                async move {
+                    let named = |entry: std::io::Result<std::fs::DirEntry>| {
+                        let name = entry.unwrap().file_name();
+                        name.to_str().unwrap().starts_with(what)
+                    };
+                    while std::fs::read_dir(work)
+                        .unwrap()
+                        .filter_map(|e| named(e).then_some(()))
+                        .count()
+                        < many
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    }
+                }
+            };
+            // The carrier proposes a block and is away until both signed it.
+            tokio::select! {
+                ended = run(carrier()) => panic!("nobody signs yet: {ended:?}"),
+                () = files_of("block-", 1) => {}
+            }
+            admit(0);
+            let late = async {
+                files_of("share-", 2).await;
+                admit(1);
+                run(carrier()).await
+            };
+            while_the_hub_runs(&hub, async {
+                tokio::select! {
+                    carried = late => carried.unwrap(),
+                    ended = run(vec!["--quorum-keys", text(&set.key_files[0])]) => ended.unwrap(),
+                    ended = run(vec!["--quorum-keys", text(&set.key_files[1])]) => ended.unwrap(),
+                }
+            })
+            .await;
+            assert_eq!(hub.refused(), Vec::<String>::new());
+            assert_eq!(hub.domain().last_committed_height, 1);
             server.stop().unwrap();
         }
 

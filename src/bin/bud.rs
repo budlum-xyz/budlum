@@ -2912,21 +2912,11 @@ fn send_signed_with(
 /// send.
 fn check_executes(rpc_url: &str, tx: &Transaction) -> Result<(), String> {
     match rpc_call_tx(rpc_url, "bud_txPrecheck", tx) {
-        Ok(verdict) => precheck_refusal(&verdict).map_or(Ok(()), |reason| {
+        Ok(verdict) => budlum_core::wallet::execution_refusal(&verdict).map_or(Ok(()), |reason| {
             Err(format!("the chain refuses this transaction: {reason}"))
         }),
         Err(_) => Ok(()),
     }
-}
-
-/// The reason execution refuses a transaction, from a `bud_txPrecheck` answer.
-fn precheck_refusal(verdict: &serde_json::Value) -> Option<&str> {
-    verdict
-        .get("reasons")?
-        .as_array()?
-        .iter()
-        .filter_map(serde_json::Value::as_str)
-        .find_map(|reason| reason.strip_prefix("refused: "))
 }
 
 /// Read a `TransactionType` from a JSON file for `bud tx submit`.
@@ -7269,17 +7259,18 @@ mod tests {
     /// transaction it says at the send itself.
     #[test]
     fn a_refusal_by_execution_is_told_from_the_pools_reasons() {
+        use budlum_core::wallet::execution_refusal;
         let refused = serde_json::json!({
             "accepted": false,
             "reasons": ["refused: only the transfer's recipient may burn it"],
         });
         assert_eq!(
-            precheck_refusal(&refused),
+            execution_refusal(&refused),
             Some("only the transfer's recipient may burn it")
         );
         let pool = serde_json::json!({ "accepted": false, "reasons": ["fee too low"] });
-        assert_eq!(precheck_refusal(&pool), None);
-        assert_eq!(precheck_refusal(&serde_json::json!(null)), None);
+        assert_eq!(execution_refusal(&pool), None);
+        assert_eq!(execution_refusal(&serde_json::json!(null)), None);
     }
 
     /// The recipient of a `.bud` payment is read from the extras the proved
