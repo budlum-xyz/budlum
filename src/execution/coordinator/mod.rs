@@ -1618,6 +1618,16 @@ impl HostApi for HostBridge<'_> {
                 "state write forbidden in static call",
             )));
         }
+        // The other environments price the bytes they store themselves. These
+        // three charge by the step, so without this a row of any size cost the
+        // same.
+        if let (EeId::SVM | EeId::MOVE | EeId::BUDZERO, Some(value)) = (self.frame_actor.ee, value)
+        {
+            let bytes = u64::try_from(key.len().saturating_add(value.len())).unwrap_or(u64::MAX);
+            self.overlay
+                .charge_bgu(bytes.saturating_mul(evm_ee::STATE_GROWTH_GAS_PER_BYTE))
+                .map_err(|_| HostError::OutOfGas)?;
+        }
         self.overlay.write(ns.as_str(), key, value)
     }
 

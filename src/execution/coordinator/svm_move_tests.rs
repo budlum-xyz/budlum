@@ -5,7 +5,7 @@ use crate::execution::coordinator::gas::MIN_UEL_BASE_FEE_ATTOS;
 use crate::execution::coordinator::move_ee::{
     MoveCallEnvelope, MoveEe, MoveRuntimeConfig, MOVE_BINARY_MAGIC,
 };
-use crate::execution::coordinator::state::NS_WASM_STORE;
+use crate::execution::coordinator::state::{NS_MOVE_STATE, NS_SVM_ACCOUNT, NS_WASM_STORE};
 use crate::execution::coordinator::svm_ee::{
     derive_associated_token_address, derive_spl_mint_address, svm_universal_program_id, SvmEe,
     SvmInstructionEnvelope, SvmRuntimeConfig, FORBIDDEN_SVM_STAKE_PROGRAM_ID,
@@ -1006,4 +1006,62 @@ fn a_deposit_that_eats_the_gas_fee_reverts_and_still_pays() {
             .namespace_bytes(crate::execution::coordinator::state::NS_WASM_CODE),
         0
     );
+}
+
+/// Consensus state grows by the bytes a call stores, so a larger row costs
+/// more, and a row the limit cannot pay for is not stored.
+#[test]
+fn stored_bytes_are_priced_in_every_environment() {
+    let (alice_seed, alice) = super::test_uel_signer(0x78);
+    let proposer = Address::from([0x79; 32]);
+    let run = |ee: EeId, code: Vec<u8>, gas_limit_bgu: u64| {
+        let mut state = funded(&[alice, proposer]);
+        let mut coord = ExecutionCoordinator::new();
+        let tx = UelTx {
+            tx_hash: [0x65; 32],
+            sender: alice,
+            nonce: 0,
+            ee,
+            action: UelAction::Deploy {
+                code,
+                salt: [0x0a; 32],
+            },
+            value_attos: 0,
+            gas_limit_bgu,
+            max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
+            max_priority_fee_per_bgu_attos: 100,
+            auth: super::UelTxAuth::default(),
+        }
+        .signed(sample_ctx().chain_id, &alice_seed);
+        let receipt = state
+            .execute_uel_block(&mut coord, sample_ctx(), proposer, &[tx])
+            .expect("block")
+            .remove(0);
+        // Running out of gas is the caller's doing and not a broken engine.
+        assert_eq!(coord.supervisor.fault_count(ee), 0);
+        let stored = [NS_MOVE_STATE, NS_SVM_ACCOUNT]
+            .iter()
+            .map(|ns| state.execution_state.namespace_bytes(ns))
+            .sum::<u64>();
+        (receipt.status, receipt.gas_used_bgu, stored)
+    };
+    for (ee, magic) in [
+        (EeId::MOVE, [0xa1, 0x1c, 0xeb, 0x0b]),
+        (EeId::SVM, [0x7f, b'E', b'L', b'F']),
+    ] {
+        let code = |len: usize| {
+            let mut code = magic.to_vec();
+            code.resize(len, 0);
+            code
+        };
+        let (status, small, _) = run(ee, code(64), 20_000_000);
+        assert_eq!(status, UelReceiptStatus::Success);
+        let (status, large, _) = run(ee, code(64 + 50_000), 20_000_000);
+        assert_eq!(status, UelReceiptStatus::Success);
+        assert!(large - small >= 50_000 * 16, "{ee:?}: {small} -> {large}");
+
+        let (status, spent, stored) = run(ee, code(64 + 50_000), 300_000);
+        assert_ne!(status, UelReceiptStatus::Success);
+        assert_eq!((spent, stored), (300_000, 0), "{ee:?}");
+    }
 }
