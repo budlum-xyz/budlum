@@ -3307,6 +3307,7 @@ pub(crate) fn execute_relayer_intent_tx(
                     intent_source_domain,
                     intent_target_domain,
                     u128::from(*paid_fee),
+                    state.current_block_height,
                 );
             state
                 .settlement

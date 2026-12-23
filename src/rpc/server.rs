@@ -1402,6 +1402,8 @@ impl RpcServer {
                             Ok(value) => value,
                             Err(error) => {
                                 tracing::error!("RPC accept failed: {error}");
+                                // Out of descriptors, accept fails at once.
+                                tokio::time::sleep(Duration::from_millis(100)).await;
                                 continue;
                             }
                         }

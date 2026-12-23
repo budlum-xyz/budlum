@@ -1250,6 +1250,8 @@ async fn serve(
             Ok(accepted) => accepted,
             Err(e) => {
                 eprintln!("budlum-faucet: accept failed: {e}");
+                // Out of descriptors, accept fails at once: wait for one.
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 continue;
             }
         };
