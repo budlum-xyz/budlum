@@ -300,7 +300,7 @@ class GenesisRehearsalTests(unittest.TestCase):
         def one_member_key_twice():
             self.work[1]["lane_key"] = "0x" + self.work[0]["lane_key"].upper()
 
-        def three_authorities():
+        def too_few_authorities():
             self.echoes[0]["poa_authority_keys"].pop()
 
         def one_authority_twice():
@@ -315,7 +315,7 @@ class GenesisRehearsalTests(unittest.TestCase):
         for change, said in (
             (seven_members, "at least 8 work member"),
             (one_member_key_twice, "duplicate lane_key"),
-            (three_authorities, "at least 4 poa_authority_keys"),
+            (too_few_authorities, "at least 4 poa_authority_keys"),
             (one_authority_twice, "duplicate authority key"),
             (another_chain, "chain id 45261"),
             (short_ledger, "20-byte"),

@@ -467,6 +467,8 @@ jobs:
       - name: "Feature canary - --all-features MUST BUILD"
         if: always() && steps.rust.outcome == 'success'
         run: |
+          # `set +e`: the runner's -e would end the step before the log is shown.
+          set +e
           set -uo pipefail
           cargo check --all-features > /tmp/all-features.log 2>&1
           status=$?
@@ -787,6 +789,10 @@ jobs:
         #     what the comment above says must not happen.
         if: always() && steps.build.outcome == 'success'
         run: |
+          # The runner starts bash with -e: without `set +e` a red suite ended the
+          # step at the pipe, before its status was read, and turned the producer
+          # red for a verdict that belongs to the `budlum` job.
+          set +e
           set -uo pipefail
           cargo test --lib --verbose 2>&1 | tee /tmp/libtests.log
           status="${PIPESTATUS[0]}"
