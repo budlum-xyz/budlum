@@ -349,10 +349,12 @@ Locking tests: `bud-proof/tests/compiled_branching.rs` proves the compiler's
 
 ## 10. The public input contract: `event_digest`
 
-`ExecutionPublicInputs::event_digest` is **not a hash.** The AIR binds an
-additive accumulator carrying eight little-endian `u32` limbs
-(`COL_EVENT_DIGEST_0..8`): every `Log` row adds the low 32 bits of its `rs1`
-operand to limb 0, and limbs 1..8 stay zero.
+`ExecutionPublicInputs::event_digest` is a Poseidon chain over the events in
+the order they were emitted, four field elements wide (`COL_EVENT_DIGEST_0`
+holds them as eight 32-bit limbs). One permutation takes the events of one
+instruction: a `Log`, which is one `emit` argument, gives one value, and a
+request `Syscall` gives its marker and its operand together. So the digest
+binds every event, its full 64 bits and its place.
 
 Produce this field with `bud_proof::event_digest_from_events()`. Writing
 `keccak256(events)` produces a proof whose verification always fails with

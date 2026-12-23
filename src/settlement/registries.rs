@@ -158,6 +158,13 @@ pub struct SettlementRegistries {
         skip_serializing_if = "crate::settlement::content_facts::DomainDataRegistry::is_empty"
     )]
     pub domain_data: crate::settlement::content_facts::DomainDataRegistry,
+    /// Parts of proofs posted ahead of the submissions that name them. Empty:
+    /// absent from the serialization and from the root.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::settlement::proof_parts::ProofParts::is_empty"
+    )]
+    pub proof_parts: crate::settlement::proof_parts::ProofParts,
 }
 
 impl SettlementRegistries {
@@ -187,6 +194,7 @@ impl SettlementRegistries {
             && self.object_layer.is_empty()
             && self.event_bus.is_empty()
             && self.claimed_domain_finality.is_empty()
+            && self.proof_parts.is_empty()
     }
 
     /// True when the external intake holds any record - including governance-
@@ -221,6 +229,7 @@ impl SettlementRegistries {
         // proves them again.
         self.facts.expire(height);
         self.bundles.prune(height);
+        self.proof_parts.sweep(height);
     }
 
     /// Whether `domain` is quarantined: frozen. The hub is never.
@@ -466,6 +475,11 @@ impl SettlementRegistries {
         if !self.domain_data.is_empty() {
             fields.push(b"BDLM_DOMAIN_DATA_V1");
             fields.push(&domain_data);
+        }
+        let proof_parts = self.proof_parts.root();
+        if !self.proof_parts.is_empty() {
+            fields.push(b"BDLM_PROOF_PARTS_V1");
+            fields.push(&proof_parts);
         }
         hash_fields_bytes(&fields)
     }

@@ -11,6 +11,7 @@ pub mod hub_gate;
 pub mod liquidation_proof;
 pub mod outbox;
 pub mod proof_market;
+pub mod proof_parts;
 pub mod proof_verifier;
 pub mod registries;
 pub mod set_rotation;

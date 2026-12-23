@@ -201,6 +201,8 @@ pub mod vault_tx_door;
 #[cfg(test)]
 pub mod wall_clock_locks;
 #[cfg(test)]
+pub mod zk_work_chain;
+#[cfg(test)]
 pub mod zkvm;
 // Effect-asserting locks for the slashing matrix and the overflow rule.
 #[cfg(test)]

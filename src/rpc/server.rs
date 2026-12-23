@@ -9858,6 +9858,7 @@ impl BudlumApiServer for RpcServer {
                 domain,
                 signer_set_changes,
                 admitted,
+                zk_state,
             }) => {
                 let hub = crate::consensus::universal_finality::FinalityGuarantee::settlement_hub();
                 let guarantee =
@@ -9893,6 +9894,15 @@ impl BudlumApiServer for RpcServer {
                         members
                             .into_iter()
                             .map(|member| Self::to_0x_hash(member.to_hex()))
+                            .collect::<Vec<_>>()
+                    }),
+                    // The writes behind the root of a zk domain, slot and
+                    // value: what a program that opens its old state reads.
+                    // Null: not a zk domain, or its last proof published none.
+                    "zkState": zk_state.map(|writes| {
+                        writes
+                            .into_iter()
+                            .map(|(slot, value)| [Self::to_hex(slot), Self::to_hex(value)])
                             .collect::<Vec<_>>()
                     }),
                     // The record as JSON text, as a producer's job and a set

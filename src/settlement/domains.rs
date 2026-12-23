@@ -139,6 +139,9 @@ pub enum SettlementTx {
     /// Hand a quorum domain over to its next signer set. Any account may
     /// carry it: more than two thirds of the current set signed the change.
     ChangeSignerSet(Box<crate::settlement::set_rotation::DomainSetChange>),
+    /// Post one part of a proof that is larger than a transaction, ahead of
+    /// the `SubmitZkProof` that names it.
+    PostProofPart(crate::settlement::proof_parts::ProofPart),
 }
 
 /// Equality by wire encoding: the payloads carry proof types that define no
@@ -1792,6 +1795,20 @@ pub fn register_sovereign_template(
         .register_template_for_domain(template, &registries.domains)
 }
 
+/// `submission` with the proof its posted parts make.
+fn with_posted_proof(
+    state: &AccountState,
+    submission: &ZkProofSubmission,
+) -> Result<ZkProofSubmission, String> {
+    if !submission.proof.proof_bytes.is_empty() {
+        return Err("a submission carries its proof or names the parts of it, not both".into());
+    }
+    let mut whole = submission.clone();
+    let parts = std::mem::take(&mut whole.proof_parts);
+    whole.proof.proof_bytes = state.settlement.proof_parts.assemble(&parts)?;
+    Ok(whole)
+}
+
 /// Verify and record a ZK proof claim that advances a ZK domain.
 ///
 /// Every shape rule is decided before anything moves. A proof whose STARK
@@ -1812,6 +1829,13 @@ pub fn submit_zk_proof(
 ) -> Result<ProofAcceptance, String> {
     use bud_proof::ProverAdapter;
 
+    let whole;
+    let submission = if submission.proof_parts.is_empty() {
+        submission
+    } else {
+        whole = with_posted_proof(state, submission)?;
+        &whole
+    };
     if !matches!(
         submission.message.kind,
         crate::cross_domain::MessageKind::Custom(_)
@@ -1920,15 +1944,12 @@ pub fn submit_zk_proof(
                 .to_string(),
         );
     }
-    /// The event digest of a chained transition from `prev_root`: one `Log`
-    /// per 32-bit limb of the root, in order, exactly as the VM chains a
-    /// plain `Log` (`event_chain_step(acc, value, 0, 1)`).
-    fn chained_zk_event_digest(prev_root: &Hash32) -> Hash32 {
-        let mut acc = [0u64; 4];
-        for chunk in prev_root.as_chunks::<4>().0 {
-            acc = bud_vm::event_chain_step(acc, u64::from(u32::from_le_bytes(*chunk)), 0, 1);
-        }
-        bud_vm::chain_lanes_to_bytes(acc)
+    // What the submission says of the states is checked before anything is
+    // concluded from it.
+    let opened_root = crate::prover::zk_state_root(&submission.parent_state)?;
+    let published = !submission.state.is_empty();
+    if published && crate::prover::zk_state_root(&submission.state)? != pi.final_state_root {
+        return Err("the published state is not the one behind the proven root".into());
     }
     let parent_state_root = if claim_height > domain.last_committed_height {
         if domain.last_committed_height == 0 && domain.last_committed_hash == [0u8; 32] {
@@ -1946,13 +1967,23 @@ pub fn submit_zk_proof(
     } else {
         domain.genesis_state_root
     };
-    // A chained transition logs the eight 32-bit limbs of the root it starts
-    // from, and nothing else, so its 256-bit event digest is a function of
-    // the parent root alone. The digest used to carry one raw 64-bit value
-    // that the writes digest was recomputed from; under the event chain that
-    // value is hashed, so the parent root is bound through the events.
-    let is_chained_transition = pi.final_state_root != [0u8; 32]
-        && pi.event_digest == chained_zk_event_digest(&parent_state_root);
+    // A transition says through its events what it continues, and the event
+    // digest is bound by the proof. There are two forms.
+    //
+    // A linked one logs the root itself. Such a program knows the root and not
+    // what is behind it: it cannot compute a writes digest, so whatever it
+    // takes for the old state is the prover's word.
+    //
+    // An opened one logs the old state, write by write. The submission names
+    // the same writes, and their digest has to be the root the domain stands
+    // on. This is the form for a program whose rule needs the old state.
+    let linked = pi.event_digest == crate::prover::linked_event_digest(&parent_state_root);
+    let opened = opened_root == parent_state_root
+        && pi.event_digest == crate::prover::opened_event_digest(&submission.parent_state);
+    if opened && !published {
+        return Err("a proof that opens the old state publishes the new one".into());
+    }
+    let is_chained_transition = pi.final_state_root != [0u8; 32] && (linked || opened);
 
     if !is_chained_transition {
         // Unchained legacy genesis proofs only carry the 16-byte Horner fold in
@@ -2061,6 +2092,7 @@ pub fn submit_zk_proof(
                     final_state_root,
                     prover: submitter,
                     rewarded: false,
+                    state: submission.state.clone(),
                 })
                 .map_err(|e| format!("proof claim refused: {e}"))?;
             // Bind the domain's progress to this proof's final root: the next
@@ -2267,6 +2299,21 @@ pub fn check_domain_tip_reset(
             return Err(format!(
                 "domain {domain_id} committed block {} at height {}, not {}",
                 hex::encode(stored.domain_block_hash),
+                req.target_height,
+                hex::encode(req.target_hash)
+            ));
+        }
+    }
+    // The same for a zk domain, whose tip is a proven root.
+    let key = ProofClaimKey {
+        domain_id,
+        target_height: req.target_height,
+    };
+    if let Some(claim) = state.settlement.proof_claims.get(&key) {
+        if claim.final_state_root != req.target_hash {
+            return Err(format!(
+                "domain {domain_id} proved root {} at height {}, not {}",
+                hex::encode(claim.final_state_root),
                 req.target_height,
                 hex::encode(req.target_hash)
             ));
@@ -2583,6 +2630,11 @@ pub fn execute_settlement_tx(
         }
         SettlementTx::ChangeSignerSet(change) => {
             crate::settlement::set_rotation::execute_set_change(state, ctx, change)
+        }
+        SettlementTx::PostProofPart(part) => {
+            let height = state.current_block_height;
+            let parts = &mut state.settlement.proof_parts;
+            parts.post(part, height).map_err(SettlementTxError::Refused)
         }
     }
 }
@@ -6980,6 +7032,9 @@ mod tests {
                 proof: proof.clone(),
                 public_inputs: pi.clone(),
                 program: program.clone(),
+                parent_state: Vec::new(),
+                state: Vec::new(),
+                proof_parts: Vec::new(),
             }
         };
 

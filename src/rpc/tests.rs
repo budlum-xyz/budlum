@@ -794,6 +794,7 @@ mod rpc_tests {
             "disabledSchemes",
             "admittedAuthorities",
             "signerSetChanges",
+            "zkState",
         ] {
             let mut partial = info.clone();
             partial.as_object_mut().expect("an object").remove(field);

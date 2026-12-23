@@ -1892,6 +1892,34 @@ inconsistency is refused at its source.
 an allowlist; if it comes from the registry you need the registry's own internal
 consistency.
 
+### What a proof continues
+
+The gates above say who may advance a domain and that the run was real. They
+do not say from where the run started: a program learns the old state from its
+witness, and the witness is the prover's. A domain's root is
+`state_writes_digest`, and a program cannot compute that hash itself, because
+`hash4` carries a tag the write chain does not have. A program that only logged
+the parent root knew the root and nothing behind it, so an allowed program with
+a sound rule could be run on an invented old state.
+
+The program therefore opens the old state through its events, which the proof
+binds: a marker, then the slot and the value of every write
+(`prover::opened_event_digest`). `submit_zk_proof` recomputes that digest from
+the writes the submission names, and requires the root of the same writes to be
+the root the domain stands on. The marker is no 32-bit number, so such an event
+list is never the eight limbs of a root. The new state is published with the
+proof and kept for the newest claim: whoever proves the next step needs it, and
+a prover who could withhold it would hold the domain.
+
+### How a proof reaches a block
+
+The smallest proof is about 930,000 bytes; a transaction holds 160 KiB and a
+block 1,000,000 bytes of JSON. The proof travels in parts of at most 128 KiB
+(`settlement::proof_parts`), each a transaction of its own, and the submission
+names them by the hash of their bytes. A part lives 60 blocks, so the table is
+bounded by what 60 blocks can carry, and no part can be put in the place of
+another.
+
 ### What this gate does not prevent
 
 If a program **on** the allowlist is itself defective, this gate does not help; it

@@ -405,3 +405,19 @@ fn the_cli_binary_runs_a_program_and_refuses_a_broken_one() {
 
     std::fs::remove_dir_all(&dir).expect("remove temp dir");
 }
+
+/// `work_chain/work_chain.budc` is what the compiler makes of the source next
+/// to it. A domain allows the program by its hash, so a stale file would put
+/// another rule on the chain than the one people read.
+#[test]
+fn the_checked_in_work_chain_is_its_source_compiled() {
+    let dir = workspace_root().join("work_chain");
+    let source = std::fs::read_to_string(dir.join("work_chain.bud")).unwrap();
+    let words = bud_compiler::compile(&source, IsaProfile::Production).unwrap();
+    let compiled: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let checked_in = std::fs::read(dir.join("work_chain.budc")).unwrap();
+    assert_eq!(
+        compiled, checked_in,
+        "run `bud-cli deploy --program work_chain/work_chain.bud --output work_chain/work_chain.budc`"
+    );
+}

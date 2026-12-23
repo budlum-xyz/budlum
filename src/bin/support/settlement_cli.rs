@@ -9,16 +9,21 @@ use budlum_core::core::address::Address;
 use budlum_core::core::transaction::TransactionType;
 use budlum_core::cross_domain::message::{CrossDomainMessage, CrossDomainMessageParams};
 use budlum_core::cross_domain::MessageKind;
+use budlum_core::domain::follow::HubDomain;
 use budlum_core::domain::sovereign::{
     AuditExportBundle, ComplianceEvidence, DomainLifecycleState, SovereignDomainClass,
     SovereignDomainTemplate,
 };
 use budlum_core::domain::{default_domain, ConsensusDomain, ConsensusKind};
 use budlum_core::execution::zkvm::{
-    prove_bytecode_with_memory_context, TxContext, DEFAULT_CONTRACT_GAS_LIMIT,
+    prove_transition, ProvenTransition, DEFAULT_CONTRACT_GAS_LIMIT,
 };
-use budlum_core::prover::{zk_program_hash, ZkProofSubmission, MAX_ZK_CLAIM_ADVANCE};
+use budlum_core::prover::{
+    opened_event_digest, zk_program_hash, zk_state_root, ZkProofSubmission, ZkState,
+    MAX_ZK_CLAIM_ADVANCE,
+};
 use budlum_core::settlement::domains::{DeliverMessage, SettlementTx};
+use budlum_core::settlement::proof_parts::ProofPart;
 use serde_json::json;
 
 use super::door_signer::DoorSigner;
@@ -151,11 +156,20 @@ pub(super) struct ZkProofArgs {
     /// The domain height the proof reaches; else the one after the tip.
     #[arg(long)]
     height: Option<u64>,
-    /// Values for the program's `witness` fields, as a JSON list of numbers.
-    /// The first eight fields are always the root the domain stands on, as
-    /// 32-bit numbers, lowest bytes first; the file holds the ones after them.
-    /// Only a program that reads that root takes the domain past its first
-    /// proof. The proof does not hide these values.
+    /// The program opens the state it continues: its first `witness` fields
+    /// are the values its last run stored, in that order, and its first events
+    /// name them. Without this its first eight fields are the root the domain
+    /// stands on, as 32-bit numbers, lowest bytes first.
+    #[arg(long)]
+    opens_state: bool,
+    /// The writes behind the root the domain stands on, as a JSON list of
+    /// `[slot, value]`. The first proof needs the file `register-zk
+    /// --genesis-state-file` read; later the hub holds what the last proof
+    /// published.
+    #[arg(long, requires = "opens_state")]
+    state_file: Option<PathBuf>,
+    /// Values for the `witness` fields after those, as a JSON list of numbers.
+    /// The proof does not hide them.
     #[arg(long)]
     witness_file: Option<PathBuf>,
     /// The gas the run may use.
@@ -183,9 +197,13 @@ pub(super) struct RegisterZkArgs {
 #[group(required = true, multiple = false)]
 struct ZkStart {
     /// The root the domain starts from (32 bytes, hex), for a program that
-    /// reads the root it continues.
+    /// logs the root it continues.
     #[arg(long)]
     genesis_root: Option<String>,
+    /// The writes behind the first root, as a JSON list of `[slot, value]`,
+    /// for a program that opens the state it continues.
+    #[arg(long)]
+    genesis_state_file: Option<PathBuf>,
     /// The compiled program (`.budc`) whose own start the domain takes, for a
     /// program that reads no root. It is run and proven here once.
     #[arg(long)]
@@ -341,21 +359,22 @@ fn program_words(bytecode: &[u8]) -> Vec<u64> {
 /// The memory a program starts with: nothing, or its witness fields.
 type Witness = Option<Vec<u64>>;
 
-/// The witness of a program that continues `root`: the root as eight 32-bit
-/// numbers, then `rest`.
-fn witness_of(root: &[u8; 32], rest: &[u64]) -> Result<Vec<u64>, String> {
-    let mut words: Vec<u64> = root
-        .as_chunks::<4>()
-        .0
-        .iter()
+/// `root` as eight 32-bit numbers, lowest bytes first.
+fn root_limbs(root: &[u8; 32]) -> Vec<u64> {
+    let limbs = root.as_chunks::<4>().0.iter();
+    limbs
         .map(|limb| u64::from(u32::from_le_bytes(*limb)))
-        .collect();
-    words.extend(rest);
+        .collect()
+}
+
+/// The witness of a program: `first`, what it continues, then `rest`, its own.
+fn witness_of(first: &[u64], rest: &[u64]) -> Result<Vec<u64>, String> {
+    let words = [first, rest].concat();
     if words.len() > bud_vm::MAX_WITNESS_WORDS {
         return Err(format!(
             "a program reads at most {} witness values, {} of them its own",
             bud_vm::MAX_WITNESS_WORDS,
-            bud_vm::MAX_WITNESS_WORDS - 8
+            bud_vm::MAX_WITNESS_WORDS - first.len()
         ));
     }
     match words.iter().find(|word| **word >= bud_vm::GOLDILOCKS_P) {
@@ -380,17 +399,20 @@ fn standing_root(record: &ConsensusDomain) -> [u8; 32] {
 /// programs its operator allows.
 pub(super) fn run_register_zk(rpc_url: &str, args: &RegisterZkArgs) -> Result<(), String> {
     let door = args.signer.open()?;
-    let genesis_state_root = match (&args.start.genesis_root, &args.start.bytecode) {
-        (Some(root), _) => hex32(root, "--genesis-root")?,
-        (None, Some(path)) => {
-            let bytecode = read_bytecode(path)?;
-            let limit = DEFAULT_CONTRACT_GAS_LIMIT;
-            let hub = node_chain_id(rpc_url)?;
-            prove(&bytecode, limit, hub, args.id, 1, door.address(), None)?
-                .public_inputs
-                .initial_state_root
-        }
-        (None, None) => return Err("name the start: --genesis-root or --bytecode".into()),
+    let start = &args.start;
+    let genesis_state_root = if let Some(root) = &start.genesis_root {
+        hex32(root, "--genesis-root")?
+    } else if let Some(path) = &start.genesis_state_file {
+        zk_state_root(&read_state(path)?)?
+    } else if let Some(path) = &start.bytecode {
+        let bytecode = read_bytecode(path)?;
+        let limit = DEFAULT_CONTRACT_GAS_LIMIT;
+        let hub = node_chain_id(rpc_url)?;
+        prove(&bytecode, limit, hub, args.id, 1, door.address(), None)?
+            .public_inputs
+            .initial_state_root
+    } else {
+        return Err("name the start: --genesis-root, --genesis-state-file or --bytecode".into());
     };
     println!(
         "domain {} starts from 0x{}",
@@ -401,6 +423,31 @@ pub(super) fn run_register_zk(rpc_url: &str, args: &RegisterZkArgs) -> Result<()
     let write = SettlementTx::RegisterDomain(Box::new(domain));
     door.send(rpc_url, TransactionType::Settlement(write))
         .map(|_| ())
+}
+
+fn read_state(path: &std::path::Path) -> Result<ZkState, String> {
+    read_public_json(path, "a list of [slot, value] writes")
+}
+
+/// The writes behind the root `domain` stands on: those in `file`, or those
+/// the hub holds. Neither is believed; their root has to be the standing one.
+fn standing_state(domain: &HubDomain, file: Option<&std::path::Path>) -> Result<ZkState, String> {
+    let state = match file {
+        Some(path) => read_state(path)?,
+        None => domain
+            .zk_state
+            .clone()
+            .ok_or("the hub holds no published state for this domain: name it with --state-file")?,
+    };
+    let (root, standing) = (zk_state_root(&state)?, standing_root(&domain.record));
+    if root == standing {
+        return Ok(state);
+    }
+    Err(format!(
+        "the state has the root 0x{}, but the domain stands on 0x{}",
+        hex::encode(root),
+        hex::encode(standing)
+    ))
 }
 
 fn zk_domain(
@@ -440,7 +487,8 @@ pub(super) fn run_zk_program(rpc_url: &str, args: &ZkProgramArgs) -> Result<(), 
 pub(super) fn run_zk_proof(rpc_url: &str, args: &ZkProofArgs) -> Result<(), String> {
     let bytecode = read_bytecode(&args.bytecode)?;
     let door = args.signer.open()?;
-    let record = fetch_domain(rpc_url, args.domain)?.record;
+    let domain = fetch_domain(rpc_url, args.domain)?;
+    let record = &domain.record;
     let program = zk_program_hash(&program_words(&bytecode));
     if !record.zk_program_allowlist.contains(&program) {
         return Err(format!(
@@ -449,15 +497,25 @@ pub(super) fn run_zk_proof(rpc_url: &str, args: &ZkProofArgs) -> Result<(), Stri
             hex::encode(program)
         ));
     }
-    let height = proof_height(&record, args.height)?;
-    let witness = match &args.witness_file {
-        Some(path) => {
-            let own: Vec<u64> = read_public_json(path, "a list of witness values")?;
-            Some(witness_of(&standing_root(&record), &own)?)
+    let height = proof_height(record, args.height)?;
+    let own: Option<Vec<u64>> = args
+        .witness_file
+        .as_ref()
+        .map(|path| read_public_json(path, "a list of witness values"))
+        .transpose()?;
+    let parent = args
+        .opens_state
+        .then(|| standing_state(&domain, args.state_file.as_deref()))
+        .transpose()?;
+    let witness = match (&parent, own) {
+        (Some(parent), own) => {
+            let values: Vec<u64> = parent.iter().map(|(_, value)| *value).collect();
+            Some(witness_of(&values, &own.unwrap_or_default())?)
         }
-        None => None,
+        (None, Some(own)) => Some(witness_of(&root_limbs(&standing_root(record)), &own)?),
+        (None, None) => None,
     };
-    let submission = prove(
+    let mut submission = prove(
         &bytecode,
         args.gas_limit,
         node_chain_id(rpc_url)?,
@@ -466,11 +524,33 @@ pub(super) fn run_zk_proof(rpc_url: &str, args: &ZkProofArgs) -> Result<(), Stri
         door.address(),
         witness,
     )?;
+    if let Some(parent) = parent {
+        if submission.public_inputs.event_digest != opened_event_digest(&parent) {
+            return Err(
+                "the program's events do not open the state it continues: leave out --opens-state"
+                    .into(),
+            );
+        }
+        submission.parent_state = parent;
+    } else {
+        // A program that opens nothing does not have to publish either, and
+        // may write more than a claim holds.
+        submission.state.clear();
+    }
     println!(
         "domain {} height {height}: root 0x{}",
         args.domain,
         hex::encode(submission.public_inputs.final_state_root)
     );
+    // The proof is larger than one transaction: its parts go first.
+    let parts: Vec<ProofPart> = ProofPart::cut(&submission.proof.proof_bytes).collect();
+    println!("proof: {} parts", parts.len());
+    submission.proof.proof_bytes.clear();
+    for part in parts {
+        submission.proof_parts.push(part.id());
+        let write = SettlementTx::PostProofPart(part);
+        door.send_landed(rpc_url, TransactionType::Settlement(write))?;
+    }
     let write = SettlementTx::SubmitZkProof(Box::new(submission));
     door.send(rpc_url, TransactionType::Settlement(write))
         .map(|_| ())
@@ -509,13 +589,12 @@ fn prove(
         }
         Ok(())
     };
-    let (proof, public_inputs, program) = prove_bytecode_with_memory_context(
-        bytecode,
-        gas_limit,
-        chain_id,
-        TxContext::default(),
-        stage,
-    )?;
+    let ProvenTransition {
+        proof,
+        public_inputs,
+        program,
+        state,
+    } = prove_transition(bytecode, gas_limit, chain_id, stage)?;
     let payload_hash =
         ZkProofSubmission::payload_binding_hash(&proof, &public_inputs, &program, domain, height);
     Ok(ZkProofSubmission {
@@ -534,6 +613,9 @@ fn prove(
         proof,
         public_inputs,
         program,
+        parent_state: ZkState::new(),
+        state,
+        proof_parts: Vec::new(),
     })
 }
 
@@ -661,10 +743,11 @@ mod tests {
         use bud_isa::{Instruction, Opcode};
         let mut root = [0u8; 32];
         root[28] = 7;
-        let words = witness_of(&root, &[41]).expect("a witness");
+        let limbs = root_limbs(&root);
+        let words = witness_of(&limbs, &[41]).expect("a witness");
         assert_eq!(words, [0, 0, 0, 0, 0, 0, 0, 7, 41]);
-        assert!(witness_of(&root, &[bud_vm::GOLDILOCKS_P]).is_err());
-        assert!(witness_of(&root, &[0; bud_vm::MAX_WITNESS_WORDS]).is_err());
+        assert!(witness_of(&limbs, &[bud_vm::GOLDILOCKS_P]).is_err());
+        assert!(witness_of(&limbs, &[0; bud_vm::MAX_WITNESS_WORDS]).is_err());
 
         let line = |opcode, rd, rs1, imm| {
             Instruction {

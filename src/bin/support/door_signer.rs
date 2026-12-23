@@ -141,23 +141,45 @@ impl OpenDoor {
         amount: u64,
         data: Vec<u8>,
     ) -> Result<String, String> {
-        let hash = match &self.key {
+        let hash = self.hand_in(rpc_url, tx_type, to, amount, data)?;
+        if self.wait {
+            wait_for_receipt(rpc_url, &hash)?;
+        }
+        Ok(hash)
+    }
+
+    /// As [`Self::send`], and wait for the block with or without `--wait`:
+    /// what comes next needs this write on the chain.
+    pub(super) fn send_landed(
+        &self,
+        rpc_url: &str,
+        tx_type: TransactionType,
+    ) -> Result<(), String> {
+        let hash = self.hand_in(rpc_url, tx_type, Address::zero(), 0, Vec::new())?;
+        wait_for_receipt(rpc_url, &hash)
+    }
+
+    fn hand_in(
+        &self,
+        rpc_url: &str,
+        tx_type: TransactionType,
+        to: Address,
+        amount: u64,
+        data: Vec<u8>,
+    ) -> Result<String, String> {
+        match &self.key {
             DoorKey::Pair(pair) => {
                 let sent = send_signed_with(rpc_url, pair, to, amount, self.fee, data, tx_type)?;
                 println!("sent: {sent}");
-                sent
+                Ok(sent)
             }
             DoorKey::Wallet(key) => {
                 let mut tx = v5_template(tx_type, amount, self.fee);
                 tx.to = to;
                 tx.data = data;
-                send_v5_hash(rpc_url, key, tx, None)?
+                send_v5_hash(rpc_url, key, tx, None)
             }
-        };
-        if self.wait {
-            wait_for_receipt(rpc_url, &hash)?;
         }
-        Ok(hash)
     }
 
     /// Whether the chain holds no account policy of this wallet yet. Brings

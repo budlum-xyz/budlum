@@ -85,12 +85,27 @@ pub struct ZkProofSubmission {
     /// carried in the public inputs today. The gate is not built until that
     /// information is carried - a wrong gate is worse than no gate.
     pub message: CrossDomainMessage,
-    /// The STARK proof.
+    /// The STARK proof. Its bytes are empty when [`Self::proof_parts`] names
+    /// them.
     pub proof: ProofEnvelope,
     /// Public inputs the proof is checked against.
     pub public_inputs: ExecutionPublicInputs,
     /// The program (bytecode words) the proof is over.
     pub program: Vec<u64>,
+    /// The writes behind the root the proof continues, for a program that
+    /// opens its old state ([`opened_event_digest`]). Empty for one that does
+    /// not.
+    #[serde(default)]
+    pub parent_state: ZkState,
+    /// The writes behind the root the proof reaches. A program that opens its
+    /// old state has to publish the new one: whoever proves the next step
+    /// needs it, and a prover who kept it would hold the domain.
+    #[serde(default)]
+    pub state: ZkState,
+    /// The posted parts that make up the proof bytes, in order: a proof is
+    /// larger than a transaction may be ([`crate::settlement::proof_parts`]).
+    #[serde(default)]
+    pub proof_parts: Vec<Hash32>,
 }
 
 /// The allow-list identity of a zk program.
@@ -240,6 +255,71 @@ impl ZkProofSubmission {
     }
 }
 
+/// The writes behind a state root of a zk domain: `(slot, value)` pairs in the
+/// order the program made them.
+pub type ZkState = Vec<(u64, u64)>;
+
+/// The most writes a proof may open or publish.
+///
+/// It is exposed for `tests::zk_work_chain`, which goes one past it.
+pub(crate) const MAX_ZK_STATE_WRITES: usize = 64;
+
+/// The first event of a program that opens the state it continues
+/// ("`STATE_IN`"). It is no 32-bit number, so the events of such a program are
+/// never the eight limbs of a root ([`linked_event_digest`]).
+///
+/// It is exposed for `tests::zk_work_chain`, which holds it above every limb.
+pub(crate) const ZK_STATE_MARKER: u64 = 0x5354_4154_455F_494E;
+
+/// The root of `state`, or why it is not one.
+///
+/// # Errors
+///
+/// More than `MAX_ZK_STATE_WRITES` writes, or a number that is no field
+/// element: it would be hashed as another one.
+pub fn zk_state_root(state: &[(u64, u64)]) -> Result<Hash32, String> {
+    if state.len() > MAX_ZK_STATE_WRITES {
+        return Err(format!(
+            "a zk domain's state is at most {MAX_ZK_STATE_WRITES} writes, not {}",
+            state.len()
+        ));
+    }
+    let field = |word: u64| word < bud_vm::GOLDILOCKS_P;
+    if !state
+        .iter()
+        .all(|&(slot, value)| field(slot) && field(value))
+    {
+        return Err("a zk domain's state holds a number that is no field element".into());
+    }
+    Ok(bud_vm::state_writes_digest(state))
+}
+
+/// The event digest of a program that opens `state`: the marker, then the slot
+/// and the value of every write, each one `Log`.
+#[must_use]
+pub fn opened_event_digest(state: &[(u64, u64)]) -> Hash32 {
+    event_digest(
+        std::iter::once(ZK_STATE_MARKER)
+            .chain(state.iter().flat_map(|&(slot, value)| [slot, value])),
+    )
+}
+
+/// The event digest of a program that logs the root it continues and nothing
+/// else: its eight 32-bit limbs in order.
+#[must_use]
+pub fn linked_event_digest(root: &Hash32) -> Hash32 {
+    let limbs = root.as_chunks::<4>().0.iter();
+    event_digest(limbs.map(|limb| u64::from(u32::from_le_bytes(*limb))))
+}
+
+/// The digest the VM gives a run that emits `events`, one `Log` each.
+fn event_digest(events: impl Iterator<Item = u64>) -> Hash32 {
+    let acc = events.fold([0u64; 4], |acc, event| {
+        bud_vm::event_chain_step(acc, event, 0, 1)
+    });
+    bud_vm::chain_lanes_to_bytes(acc)
+}
+
 /// Identifies "what is being proven": a domain advanced to a specific height.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ProofClaimKey {
@@ -268,6 +348,10 @@ pub struct AcceptedProofClaim {
     pub final_state_root: Hash32,
     pub prover: Address,
     pub rewarded: bool,
+    /// The writes behind `final_state_root`, for the next prover: kept for the
+    /// newest claim of the domain, when the proof published them.
+    #[serde(default)]
+    pub state: ZkState,
 }
 
 /// Outcome of accepting a proof.
@@ -333,19 +417,20 @@ impl std::fmt::Display for ProofError {
 
 impl std::error::Error for ProofError {}
 
-/// Hard capacity of [`ProofClaimRegistry`].
+/// The claims kept for one domain, the newest ones.
 ///
-/// The registry had no bound and no pruning, and it is consensus-critical,
-/// which rules the two options apart from how they look elsewhere: pruning
-/// old claims would erase the record that makes "first valid wins" a finality
-/// statement - a claim dropped for domain height H lets a *new* proof assert a
-/// different root for H today. So no horizon is safe here while proofs are
-/// accepted for any past height, and the bound is enforced by refusal
-/// instead: entries cost a burned fee (post operator gate), reaching
-/// 100k means paying it 100k times, and past the cap every node refuses the
-/// same way, so the boundary is deterministic. Write-per-save stays too - the
-/// submission path runs outside block execution, and a crash that lost a
-/// save would reopen the exact conflict the record exists to close.
+/// Nothing was ever dropped here, because a dropped claim could once be made
+/// again with another root. A proof below the domain's tip is refused as stale
+/// since, so an old claim decides nothing any more. Without this bound one
+/// domain could fill [`MAX_PROOF_CLAIMS`] with proofs of its own and stop
+/// every other zk domain for good.
+///
+/// Convenience: pub so a reader of the claim book knows how far back it goes.
+pub const MAX_PROOF_CLAIMS_PER_DOMAIN: usize = 256;
+
+/// Hard capacity of [`ProofClaimRegistry`], over all domains. At the cap a
+/// domain that holds a claim gives up its oldest one for the next, so none
+/// that runs can be stopped by the others; a domain's first claim is refused.
 ///
 /// Convenience: pub so a claim submitter can refuse past the same
 /// bound the claim registry enforces in this module.
@@ -383,12 +468,15 @@ impl ProofClaimRegistry {
             .values()
             .map(|claim| {
                 crate::core::hash::hash_fields_bytes(&[
-                    b"BDLM_PROOF_CLAIM_LEAF_V1",
+                    b"BDLM_PROOF_CLAIM_LEAF_V2",
                     &claim.key.domain_id.to_le_bytes(),
                     &claim.key.target_height.to_le_bytes(),
                     &claim.final_state_root,
                     claim.prover.as_bytes(),
                     &[u8::from(claim.rewarded)],
+                    // The state's own root: `final_state_root` again when the
+                    // claim holds it, zero when it does not.
+                    &bud_vm::state_writes_digest(&claim.state),
                 ])
             })
             .collect();
@@ -398,6 +486,20 @@ impl ProofClaimRegistry {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.claims.is_empty()
+    }
+
+    /// The writes behind the root `domain` stands on, when the proof that
+    /// took it there published them.
+    #[must_use]
+    pub fn standing_state(&self, domain: &crate::domain::ConsensusDomain) -> Option<ZkState> {
+        self.get(&ProofClaimKey {
+            domain_id: domain.id,
+            target_height: domain.last_committed_height,
+        })
+        .filter(|claim| {
+            !claim.state.is_empty() && claim.final_state_root == domain.last_committed_hash
+        })
+        .map(|claim| claim.state.clone())
     }
 
     /// Decide how a verified proof claim should be handled under the
@@ -426,17 +528,39 @@ impl ProofClaimRegistry {
 
     /// Persist a newly accepted claim.
     ///
-    /// Refuses at [`MAX_PROOF_CLAIMS`] rather than growing without
-    /// bound; the caller maps the refusal onto the submission path.
+    /// The domain's older claims give up their published state, and the
+    /// oldest go once it has more than [`MAX_PROOF_CLAIMS_PER_DOMAIN`] or the
+    /// book is at [`MAX_PROOF_CLAIMS`].
     ///
     /// # Errors
     ///
-    /// Returns an error if the operation fails.
+    /// The book is full and the domain has no claim to give up.
     pub fn record(&mut self, claim: AcceptedProofClaim) -> Result<(), ProofError> {
-        if self.claims.len() >= MAX_PROOF_CLAIMS {
+        let domain = |target_height| ProofClaimKey {
+            domain_id: claim.key.domain_id,
+            target_height,
+        };
+        let of_domain = domain(0)..=domain(u64::MAX);
+        let held = self.claims.range(of_domain.clone()).count();
+        let surplus = (held + 1)
+            .saturating_sub(MAX_PROOF_CLAIMS_PER_DOMAIN)
+            .max((self.claims.len() + 1).saturating_sub(MAX_PROOF_CLAIMS));
+        if surplus > held {
             return Err(ProofError::RegistryFull {
                 cap: MAX_PROOF_CLAIMS,
             });
+        }
+        let dropped: Vec<ProofClaimKey> = self
+            .claims
+            .range(of_domain.clone())
+            .take(surplus)
+            .map(|(key, _)| *key)
+            .collect();
+        for key in dropped {
+            self.claims.remove(&key);
+        }
+        for (_, older) in self.claims.range_mut(of_domain) {
+            older.state = ZkState::new();
         }
         self.claims.insert(claim.key, claim);
         Ok(())
@@ -588,45 +712,55 @@ mod tests {
         }
     }
 
-    /// The cap refuses at the boundary and the refusal is total -
-    /// the registry state is untouched, so a full registry still answers
-    /// its recorded claims and still classifies duplicates correctly.
-    /// Filling 100k keys is a loop of `BTreeMap` inserts; keep it cheap by
-    /// testing the boundary: fill exactly to capacity with distinct keys.
-    #[test]
-    fn registry_refuses_past_the_cap() {
-        let mut reg = ProofClaimRegistry::new();
-        for h in 0..MAX_PROOF_CLAIMS as u64 {
-            reg.record(AcceptedProofClaim {
-                key: key(h),
-                final_state_root: [1u8; 32],
-                prover: Address::from([9u8; 32]),
-                rewarded: false,
-            })
-            .expect("every insertion through the capacity boundary must succeed");
+    fn claim(domain_id: DomainId, target_height: u64) -> AcceptedProofClaim {
+        AcceptedProofClaim {
+            key: ProofClaimKey {
+                domain_id,
+                target_height,
+            },
+            final_state_root: [1u8; 32],
+            prover: Address::from([9u8; 32]),
+            rewarded: false,
+            state: vec![(0, target_height)],
         }
-        assert_eq!(reg.len(), MAX_PROOF_CLAIMS);
-        let err = reg
-            .record(AcceptedProofClaim {
-                key: key(MAX_PROOF_CLAIMS as u64),
-                final_state_root: [2u8; 32],
-                prover: Address::from([9u8; 32]),
-                rewarded: false,
-            })
-            .expect_err("one past the cap must be refused");
+    }
+
+    /// At the cap a new domain is refused with the book untouched, and a
+    /// domain that already runs goes on: no other domain can stop it.
+    #[test]
+    fn registry_refuses_a_new_domain_past_the_cap() {
+        let mut reg = ProofClaimRegistry::new();
+        let cap = u32::try_from(MAX_PROOF_CLAIMS).unwrap();
+        for domain in 0..cap {
+            reg.record(claim(domain, 1)).expect("room up to the cap");
+        }
+        let err = reg.record(claim(cap, 1)).expect_err("past the cap");
         assert!(matches!(err, ProofError::RegistryFull { cap } if cap == MAX_PROOF_CLAIMS));
         assert_eq!(reg.len(), MAX_PROOF_CLAIMS, "refusal must not mutate");
+        reg.record(claim(7, 2)).expect("domain 7 runs already");
+        assert_eq!(reg.len(), MAX_PROOF_CLAIMS);
+        assert!(reg.get(&claim(7, 1).key).is_none(), "its own oldest went");
         assert_eq!(
-            reg.classify(key(0), [1u8; 32]).unwrap(),
-            ClaimDecision::Duplicate,
-            "recorded claims stay live at the cap"
-        );
-        // A duplicate of a recorded claim is classified, not recorded: the
-        // cap must not turn idempotent resubmissions into refusals.
-        assert_eq!(
-            reg.classify(key(5), [1u8; 32]).unwrap(),
+            reg.classify(claim(7, 2).key, [1u8; 32]).unwrap(),
             ClaimDecision::Duplicate
         );
+    }
+
+    /// One domain keeps its newest claims, and the state of the last one.
+    #[test]
+    fn a_domain_keeps_its_newest_claims_and_one_state() {
+        let mut reg = ProofClaimRegistry::new();
+        reg.record(claim(2, 5)).expect("another domain");
+        let kept = MAX_PROOF_CLAIMS_PER_DOMAIN as u64;
+        for height in 1..=kept + 3 {
+            reg.record(claim(1, height)).expect("room");
+        }
+        assert_eq!(reg.len(), MAX_PROOF_CLAIMS_PER_DOMAIN + 1);
+        assert!(reg.get(&claim(1, 3).key).is_none());
+        assert_eq!(reg.get(&claim(1, 4).key).unwrap().state, vec![]);
+        let newest = claim(1, kept + 3);
+        assert_eq!(reg.get(&newest.key), Some(&newest));
+        assert_eq!(reg.get(&claim(2, 5).key), Some(&claim(2, 5)));
     }
 
     #[test]
@@ -639,6 +773,7 @@ mod tests {
             final_state_root: [1u8; 32],
             prover: Address::from([9u8; 32]),
             rewarded: true,
+            state: Vec::new(),
         })
         .expect("first record is under the cap");
         // Same result again -> idempotent.
@@ -657,6 +792,7 @@ mod tests {
             final_state_root: [1u8; 32],
             prover: Address::from([9u8; 32]),
             rewarded: false,
+            state: Vec::new(),
         })
         .expect("first record is under the cap");
         assert_eq!(
