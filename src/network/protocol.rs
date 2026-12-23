@@ -296,6 +296,18 @@ impl NetworkMessage {
         matches!(prost::encoding::decode_key(&mut bytes), Ok((4, _)))
     }
 
+    /// Whether the frame carries a finality vote or certificate, an LDF
+    /// attestation or a block lock, by the key of its one payload field.
+    /// Every seat sends some of them at every checkpoint, so they have a
+    /// budget of their own ([`Self::wire_is_transaction`]).
+    #[must_use]
+    pub(crate) fn wire_is_ballot(mut bytes: &[u8]) -> bool {
+        matches!(
+            prost::encoding::decode_key(&mut bytes),
+            Ok((15 | 16 | 17 | 20 | 30, _))
+        )
+    }
+
     /// Count the pre-dispatch native verification units inside a raw
     /// `AggFrame` header: `claim_count + segment_count`. Each claim and each
     /// segment attestation triggers signature verification on the aggregation
@@ -1449,6 +1461,49 @@ mod tests {
             NetworkMessage::from_bytes_validated(&batch_frame),
             Err(MessageError::ParseError(msg)) if msg.contains("block batch exceeds")
         ));
+    }
+
+    /// The budget of a frame is chosen by its tag, so the tags must be those
+    /// of the ballots and of nothing else.
+    #[test]
+    fn ballots_are_told_from_other_frames_by_their_tag() {
+        let attestation = crate::consensus::ldf::aggregate::LdfAttestation {
+            lane: crate::consensus::ldf::sig::Lane::B,
+            checkpoint_height: 10,
+            subject_digest: [1; 32],
+            member: [2; 32],
+            signature: vec![3; 16],
+        };
+        let prevote = NetworkMessage::Prevote {
+            epoch: 0,
+            checkpoint_height: 10,
+            checkpoint_hash: "aa".repeat(32),
+            voter_id: "bb".repeat(32),
+            sig_bls: vec![1; 48],
+            auth_sig: vec![2; 48],
+        };
+        for ballot in [prevote, NetworkMessage::LdfAttestation(attestation)] {
+            assert!(NetworkMessage::wire_is_ballot(&ballot.to_bytes()));
+            assert!(!NetworkMessage::wire_is_transaction(&ballot.to_bytes()));
+        }
+        // The tags of the other three, as `protocol.proto` numbers them.
+        for (tag, ballot) in [
+            (16u32, true),
+            (17, true),
+            (30, true),
+            (18, false),
+            (3, false),
+        ] {
+            let mut frame = Vec::new();
+            prost::encoding::encode_key(
+                tag,
+                prost::encoding::WireType::LengthDelimited,
+                &mut frame,
+            );
+            frame.push(0);
+            assert_eq!(NetworkMessage::wire_is_ballot(&frame), ballot, "tag {tag}");
+        }
+        assert!(!NetworkMessage::wire_is_ballot(&[]));
     }
 
     #[test]
