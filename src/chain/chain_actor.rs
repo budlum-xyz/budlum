@@ -4612,6 +4612,7 @@ impl ChainActor {
                         // reads the chain: a caller that repeats a good
                         // receipt must not hold the block path with them.
                         Ok(unread) => {
+                            let unread: crate::registry::identity_fill::UnreadDocument = unread;
                             tokio::task::spawn_blocking(move || {
                                 let _ = response.send(unread.read().map_err(|e| e.to_string()));
                             });
