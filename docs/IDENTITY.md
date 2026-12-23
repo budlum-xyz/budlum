@@ -24,9 +24,9 @@ budlum-core --network=devnet --consensus=poa --role=rpc \
   --validator-key-file=authority.key
 ```
 
-`genesis.json` is `config/devnet-genesis.json` with the authority in
+`./genesis.json` is `config/devnet-genesis.json` with the authority in
 `poa_authorities` and an allocation for every account that pays fees;
-`validators.json` is `{"validators": ["<authority>"]}`. Each command below
+`./validators.json` is `{"validators": ["<authority>"]}`. Each command below
 takes `--rpc-url` and `--signing-chain-id 45262`.
 
 ## A DID
@@ -51,7 +51,7 @@ bud identity consent --key-file citizen.key --credential birth.json --out consen
 bud identity issue --key-file registrar.key --credential birth.json --consent consent.json --wait
 ```
 
-`fields.json` is an object of texts. `birth-openings.json` holds the values
+`./fields.json` is an object of texts. `./birth-openings.json` holds the values
 and their salts: it goes to the subject alone. A consent counts until the
 subject's account sends its next transaction. `bud identity revoke` ends a
 credential for good.
