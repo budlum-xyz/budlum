@@ -1,7 +1,7 @@
 //! The two local lanes: membership, weights, the work-lane committee and the
 //! disjointness rule.
 //!
-//! * **Lane A** is the stake lane: the PoS validator set, weighted by stake.
+//! * **Lane A** is the stake lane: the `PoS` validator set, weighted by stake.
 //! * **Lane B** is the work lane: accounts registered under
 //!   [`crate::registry::roles::WORK_VALIDATOR`] (`RoleId` 10), each with its
 //!   own bond, an LMS (SHA-256) key and a SHA-256 HCLE chain commitment. Each
@@ -36,7 +36,7 @@ pub struct LaneMember {
     /// Its lane key.
     pub key: LaneKey,
     /// The key the export profiles verify a lane A member by: its BLS12-381
-    /// public key (96-byte compressed G2), the one an EVM or a CosmWasm
+    /// public key (96-byte compressed G2), the one an EVM or a `CosmWasm`
     /// target can check with a pairing. Empty for lane B and for a member
     /// without one; the leaf commits it only when present.
     #[serde(default)]
@@ -1053,7 +1053,7 @@ impl WorkLaneState {
                     [era.key.digest(), standby]
                 })
                 .collect();
-            let fields: Vec<&[u8]> = digests.iter().map(|d| d.as_slice()).collect();
+            let fields: Vec<&[u8]> = digests.iter().map(<[u8; 32]>::as_slice).collect();
             tree.insert(key, hash_fields_bytes(&fields));
         }
         for (id, e) in &self.exits {

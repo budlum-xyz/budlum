@@ -1639,7 +1639,7 @@ mod tests {
             Err(CompositionError::BundleVerificationFailed(_))
         ));
 
-        let mut reversed_order = bundle.clone();
+        let mut reversed_order = bundle;
         reversed_order.execution_order.reverse();
         assert_eq!(
             OutputComposer::verify_bundle(&reversed_order),

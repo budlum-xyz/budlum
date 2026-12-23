@@ -1681,7 +1681,7 @@ mod tests {
         let mut padded = cert.clone();
         padded.bitmap.push(0);
         assert!(padded.verify(&snap).unwrap_err().contains("bitmap length"));
-        let mut stray = cert.clone();
+        let mut stray = cert;
         stray.bitmap[0] |= 1 << 4; // validator index 4 does not exist in a set of 4
         assert!(stray.verify(&snap).unwrap_err().contains("out-of-range"));
     }

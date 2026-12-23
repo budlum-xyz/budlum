@@ -35,7 +35,7 @@ mod migration_tests {
         );
 
         // Drop it down to schema-2.
-        let mut old = snapshot.clone();
+        let mut old = snapshot;
         old.schema_version = 2;
         old.reseal_after_manual_edit();
 

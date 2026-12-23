@@ -153,7 +153,7 @@ fn bridge_lock_mint_burn_unlock_lifecycle() {
         20,
         0,
         Some([0xAAu8; 32]),
-        lock_event.clone(),
+        lock_event,
         &crate::cross_domain::MerkleProof {
             leaf: [0u8; 32],
             index: 0,
@@ -213,7 +213,7 @@ fn bridge_lock_mint_burn_unlock_conserves_supply() {
     let (_transfer, lock_event) = bc
         .lock_bridge_transfer(1, 2, 20, 0, asset_id(), owner, recipient, 400, 1_000)
         .expect("lock");
-    let lock_message = lock_event.message.clone().expect("lock carries a message");
+    let lock_message = lock_event.message.expect("lock carries a message");
     // The lock debits the owner into escrow: the units leave the
     // live balances and sit in the transfer row until the mint credits them,
     // so conservation counts the escrow.
@@ -249,7 +249,7 @@ fn bridge_lock_mint_burn_unlock_conserves_supply() {
     assert_eq!(sum(&bc), start - held, "burn must debit the minted units");
 
     // Unlock on the source side: the owner is credited back what was burned.
-    let burn_message = burn_event.message.clone().expect("burn carries a message");
+    let burn_message = burn_event.message.expect("burn carries a message");
     bc.state
         .bridge_state
         .unlock(message_id, 2, 40)
@@ -592,11 +592,8 @@ fn a_bridge_burn_moves_balance_in_block_and_defers_the_relay_enqueue() {
     refused.get_or_create(&recipient).balance += bc.state.base_fee;
     let err = Executor::apply_transaction(&mut refused, &late_tx).unwrap_err();
     assert!(
-        err.clone()
-            .contains("bridge burn domain height is ahead of the executing block")
-            && err
-                .clone()
-                .contains("refund window must be measured from a height the chain has reached"),
+        err.contains("bridge burn domain height is ahead of the executing block")
+            && err.contains("refund window must be measured from a height the chain has reached"),
         "an expiry base ahead of the chain must be refused: {err}"
     );
     assert_eq!(
@@ -726,8 +723,7 @@ fn a_bridge_burn_needs_the_holders_own_authorization() {
     let mut state = bc.state.clone();
     let err = Executor::apply_transaction(&mut state, &theft).unwrap_err();
     assert!(
-        err.clone().contains("not from the transfer's holder")
-            || err.clone().contains("does not verify"),
+        err.contains("not from the transfer's holder") || err.contains("does not verify"),
         "a third party's burn must be refused: {err}"
     );
     assert_eq!(
@@ -749,7 +745,7 @@ fn a_bridge_burn_needs_the_holders_own_authorization() {
     let mut state = bc.state.clone();
     let err = Executor::apply_transaction(&mut state, &paying(holder, repointed)).unwrap_err();
     assert!(
-        err.clone().contains("does not verify"),
+        err.contains("does not verify"),
         "a rewritten payout address must not ride the holder's signature: {err}"
     );
 

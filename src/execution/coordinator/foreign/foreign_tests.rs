@@ -1116,7 +1116,7 @@ fn non_evm_migration_kit_8_12_3_wasm_svm_and_move() {
         source_block: 500,
         state_root: wasm_root,
         contract_address: contract_bech32.clone(),
-        creator: creator_bech32.clone(),
+        creator: creator_bech32,
         creator_pubkey33: cos_pk,
         creator_signature64: wasm_sig.normalize_s().to_bytes().to_vec(),
         label: wasm_label,
@@ -1675,7 +1675,7 @@ fn foreign_rejects_weak_ed25519_multied_overflow_and_spoofed_pq_rescue() {
     let pq_wasm = derive_wasm_alias(&pq_dst);
     let spoofed_msg = ProtoMsgSend {
         from_address: derive_foreign_cosmos_bech32(&[0xEE; 20]),
-        to_address: pq_wasm.clone(),
+        to_address: pq_wasm,
         amount: vec![ProtoCoin {
             denom: String::from("ubud"),
             amount: String::from("100"),

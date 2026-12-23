@@ -760,9 +760,7 @@ mod tests {
         };
         assert!(resolve_verified(&[one, silent_again], &roots, &target(None)).is_ok());
         // Disagreement is a refusal.
-        let one = FakeProver {
-            answer: Ok(honest.clone()),
-        };
+        let one = FakeProver { answer: Ok(honest) };
         assert_eq!(
             resolve_verified(&[one, differing], &roots, &target(None)),
             Err(GatewayError::ProversDisagree)

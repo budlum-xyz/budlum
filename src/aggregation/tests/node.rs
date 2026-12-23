@@ -161,7 +161,7 @@ fn an_object_from_a_peer_is_taken_once_and_a_bad_one_blames_the_peer() {
 
     // A transaction that refers to no claim has no object to come with.
     let plain = signed(&mut sender, 0, FEE, Vec::new());
-    let mut plain_envelope = envelope.clone();
+    let mut plain_envelope = envelope;
     plain_envelope.tx_hash = plain.signing_hash();
     let refusal = node
         .receive_object(&plain_envelope.encode(), plain)

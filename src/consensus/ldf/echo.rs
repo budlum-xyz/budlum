@@ -11,7 +11,7 @@
 //! 2. a `Work` family echo counts only after
 //!    [`super::params::LdfParams::work_echo_min_conf`] confirmations; its
 //!    reversibility class stays visible in the `CoFinality` record;
-//! 3. a domain that shares the hub's own engine (the in-tree PoS domain) is
+//! 3. a domain that shares the hub's own engine (the in-tree `PoS` domain) is
 //!    not an echo domain;
 //! 4. a domain whose signer set intersects lane A, lane B or an already
 //!    counted domain of **any** family above

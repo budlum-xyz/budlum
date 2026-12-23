@@ -1560,7 +1560,7 @@ mod tests {
             }
         );
         // Authority backing contradicts a proof-of-work family.
-        let mut wrong_backing = attestation.clone();
+        let mut wrong_backing = attestation;
         wrong_backing.security = SecurityBacking::Authority { count: 1 };
         assert!(matches!(
             FinalityProofShape::from_external_attestation(&adapter.descriptor(), &wrong_backing),

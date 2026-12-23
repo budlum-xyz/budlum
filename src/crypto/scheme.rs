@@ -1246,7 +1246,7 @@ mod tests {
         let mut extra = schemes.clone();
         extra.push((0x7777, 1));
         assert!(SchemeStatusRegistry::from_entries(&extra).is_err());
-        let mut bad_byte = schemes.clone();
+        let mut bad_byte = schemes;
         if let Some(first) = bad_byte.first_mut() {
             first.1 = 9;
         }

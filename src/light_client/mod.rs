@@ -26,7 +26,7 @@
 //! whose `set_hash` differs from the trusted one is rejected, not silently
 //! followed. A set change needs a new trust anchor out-of-band.
 //!
-//! WIRING: library - check_value_gate_liveness, verify_for_chain, verify_multi_hop_light_route: the client side of the light client, called by a wallet or a relayer that follows a remote chain; the node itself serves the proofs and does not verify them.
+//! WIRING: library - `check_value_gate_liveness`, `verify_for_chain`, `verify_multi_hop_light_route`: the client side of the light client, called by a wallet or a relayer that follows a remote chain; the node itself serves the proofs and does not verify them.
 
 /// Export proof profiles (`evm-ldf`, `wasm-ldf`): the hub verified by another chain.
 pub mod export_profile;
@@ -2192,7 +2192,7 @@ mod tests {
         })
         .unwrap();
 
-        let b1_a = Block::new_with_chain_id(1, h0.hash.clone(), Vec::new(), TEST_CHAIN_ID);
+        let b1_a = Block::new_with_chain_id(1, h0.hash, Vec::new(), TEST_CHAIN_ID);
         let h1_a = BlockHeader::from_block(&b1_a);
         client
             .verify_header_chain(std::slice::from_ref(&h1_a))
@@ -2237,7 +2237,7 @@ mod tests {
         let good_cp = VerifiedCheckpoint {
             height: 1,
             block_hash: h1_a.hash.clone(),
-            set_hash: trusted_set.clone(),
+            set_hash: trusted_set,
             epoch: 0,
             state_root: h1_a.state_root.clone(),
         };

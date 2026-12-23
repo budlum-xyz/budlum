@@ -3237,7 +3237,7 @@ mod tests {
             reason: FinalityPendingReason::EvidenceMissing,
         };
         cases.push(("verdict.pending_missing", c));
-        let mut c = base.clone();
+        let mut c = base;
         c.verdict = FinalityVerdict::Pending {
             reason: FinalityPendingReason::BondUnverified,
         };
@@ -4590,8 +4590,8 @@ mod external_backing_tests {
     /// Which families may bind an event root, and therefore may reach
     /// `admits_cross_domain_value`, is a value-authority boundary. Five
     /// families sign a commitment that covers events: a chained-HotStuff QC,
-    /// a Bullshark certificate, a Mysticeti commitment, a BitVM2 disproof of
-    /// the executed program's outputs and a HoneyBadger ACS output. Every
+    /// a Bullshark certificate, a Mysticeti commitment, a `BitVM2` disproof of
+    /// the executed program's outputs and a `HoneyBadger` ACS output. Every
     /// other family commits to a block or a state, never to an event.
     #[test]
     fn only_named_families_bind_an_event_root() {

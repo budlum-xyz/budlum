@@ -47,11 +47,11 @@ pub const HUB_DOMAIN: u32 = 0;
 /// The family of assumptions a consensus rests on, derived from its kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum FinalityFamily {
-    /// A bonded stake quorum (PoS, BFT, both LDF lanes).
+    /// A bonded stake quorum (`PoS`, BFT, both LDF lanes).
     StakeQuorum,
     /// Proof of work or space: probabilistic, counted after confirmations.
     Work,
-    /// A permissioned authority set (PoA, DAG/PoH authority sets).
+    /// A permissioned authority set (`PoA`, DAG/PoH authority sets).
     Authority,
     /// A validity proof. Listed as a leg, never counted as a family.
     Validity,

@@ -266,7 +266,7 @@ pub struct NodeConfig {
     #[arg(long)]
     pub backup_now: bool,
 
-    /// Print the OpenRPC document of this node's JSON-RPC surface and exit
+    /// Print the `OpenRPC` document of this node's JSON-RPC surface and exit
     /// (the same document `rpc.discover` answers; `docs/openrpc.json` is a
     /// copy of it).
     #[arg(long)]
@@ -389,7 +389,7 @@ pub struct NodeConfig {
     pub pkcs11_slot_id: Option<u64>,
 
     /// Label of the token to sign with. The slot is looked up by this label
-    /// at start, because a token's slot id is not stable: SoftHSM2 moves an
+    /// at start, because a token's slot id is not stable: `SoftHSM2` moves an
     /// initialised token to a new slot id. With a slot id set as well, the
     /// two must name the same slot.
     #[arg(long)]
@@ -1914,7 +1914,7 @@ mod tests {
 
     /// Every shipped profile that names an engine names one its network runs,
     /// so none of them starts a node the start-up check then refuses.
-    /// The testnet profile names its SoftHSM2 token by label: SoftHSM2
+    /// The testnet profile names its `SoftHSM2` token by label: `SoftHSM2`
     /// moves an initialised token to a new slot id, so the `slot_id = 0` the
     /// profile used to carry named the uninitialised slot and the signer
     /// could never open.
@@ -2309,7 +2309,7 @@ mod tests {
             &format!("{s1},{s2}"),
         ])
         .expect("CLI sentry-peers must parse");
-        assert_eq!(cli.sentry_peers, vec![s1.clone(), s2.clone()]);
+        assert_eq!(cli.sentry_peers, vec![s1, s2]);
         assert_eq!(cli.mainnet_archive_bootnode_violation(), None);
 
         let v1 = libp2p::PeerId::random().to_string();

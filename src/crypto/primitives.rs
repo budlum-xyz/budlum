@@ -984,7 +984,7 @@ pub fn wallet_address_from_ml_dsa_87_public_key(
     ))
 }
 
-/// Refuse raw ML-DSA-87 verification outside the AuthPolicy capability.
+/// Refuse raw ML-DSA-87 verification outside the `AuthPolicy` capability.
 #[cfg(test)]
 pub fn verify_ml_dsa_87_signature(
     ctx: &[u8],
@@ -1498,7 +1498,7 @@ fn bls_from_bytes_roundtrip_and_integrity() {
     assert_eq!(loaded.public_key, kp.public_key);
 
     // Corrupt the public key half - must reject.
-    let mut bad = bytes.clone();
+    let mut bad = bytes;
     bad[32] ^= 0xFF;
     assert!(
         BlsKeypair::from_bytes(&bad).is_err(),

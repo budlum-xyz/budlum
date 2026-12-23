@@ -1,7 +1,7 @@
 //! The fixtures the target verifiers replay: `contracts/test/LdfFixture.sol`
 //! for the Foundry tests of the `evm-ldf` verifier and
 //! `contracts/object-layer/cosmwasm/src/testdata/wasm_ldf_fixture.json` for
-//! the `wasm-ldf` CosmWasm verifier. Both are built from the node's own lane
+//! the `wasm-ldf` `CosmWasm` verifier. Both are built from the node's own lane
 //! keys, certificate subjects, BLS signatures and block hash preimage, and
 //! checked against the Rust reference verifier before they are written.
 //!

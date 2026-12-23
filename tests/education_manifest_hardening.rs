@@ -1,5 +1,5 @@
-//! Regression tests for EducationArtifact zero-commitment / kind-collision
-//! guards and ProjectManifest duplicate/unbounded fixture refusals.
+//! Regression tests for `EducationArtifact` zero-commitment / kind-collision
+//! guards and `ProjectManifest` duplicate/unbounded fixture refusals.
 
 use budlum_core::bud::content_id::{ContentId, ContentIdKind};
 use budlum_core::bud::content_ref::ContentRef;
@@ -54,7 +54,7 @@ fn education_artifact_refuses_zero_commitment_and_binds_content_kind_in_id() {
     };
     let art_sealed = EducationArtifact {
         content_ref: cref_sealed,
-        ..art_pub.clone()
+        ..art_pub
     };
     assert_ne!(
         art_pub.artifact_id(),

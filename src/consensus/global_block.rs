@@ -583,7 +583,7 @@ mod tests {
             Err(HeaderChainError::Height { .. })
         ));
 
-        let mut bad = next.clone();
+        let mut bad = next;
         bad.version = 11;
         assert_eq!(
             bad.check_successor(Some(&first)),

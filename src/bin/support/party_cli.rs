@@ -790,7 +790,7 @@ mod tests {
             ]
         });
         check_heads(&record, &status).unwrap();
-        let mut behind = record.clone();
+        let mut behind = record;
         behind["heads"][1]["objects"] = serde_json::json!(4);
         assert!(check_heads(&behind, &status).is_err());
 

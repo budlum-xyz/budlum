@@ -188,7 +188,7 @@ fn a_listed_token_cannot_be_transferred_or_burned_until_it_is_extracted() {
     let burn = bincode::serialize(&token).unwrap();
     let err = apply(
         &mut state,
-        nft_data_tx(alice, burn.clone(), TransactionType::NftBurn, 3),
+        nft_data_tx(alice, burn, TransactionType::NftBurn, 3),
     )
     .expect_err("a listed token must not be burned under its folder");
     assert!(err.contains("vault_member_locked"), "{err}");

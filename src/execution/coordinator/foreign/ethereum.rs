@@ -867,7 +867,7 @@ mod tests {
         assert!(decode_ethereum_tx(&zero_raw, BUDLUM_EVM_CHAIN_ID).is_err());
 
         // 3. High-s auth tuple must be rejected.
-        let mut high_s = valid_auth.clone();
+        let mut high_s = valid_auth;
         high_s.s[0] = 0xff;
         let high_s_raw = build_signed_eip7702_tx(&tx_sk, vec![high_s]);
         assert!(decode_ethereum_tx(&high_s_raw, BUDLUM_EVM_CHAIN_ID).is_err());

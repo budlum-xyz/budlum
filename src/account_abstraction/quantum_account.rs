@@ -470,7 +470,7 @@ mod tests {
         );
         let clean = account(vec![a, b]);
         assert!(clean.validate_all().is_ok());
-        let mut corrupt_root = clean.clone();
+        let mut corrupt_root = clean;
         corrupt_root.guardian_root[0] ^= 1;
         assert_eq!(
             corrupt_root.validate_all(),

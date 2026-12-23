@@ -284,7 +284,7 @@ impl Asm {
     /// Start the machine's 256-bit hash of `len` words under `tag`: clear the
     /// accumulator and absorb `(tag, len)`. `a` and `b` are clobbered. Follow
     /// with one [`Asm::hash_absorb`] per pair of words (an odd tail padded
-    /// with zero) and four [`Asm::hash_squeeze`]; the result is
+    /// with zero) and four `Asm::hash_squeeze`; the result is
     /// `bud_vm::hash4(tag, words)`.
     pub fn hash_begin(&mut self, tag: u64, len: u64, a: Reg, b: Reg) {
         self.li(a, tag);

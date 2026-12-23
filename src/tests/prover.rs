@@ -716,7 +716,7 @@ fn gas_used_above_the_declared_limit_is_refused() {
     bc.state.add_balance(&sender, fee * 4);
     let before = bc.state.get_balance(&sender);
 
-    let mut overspent = pi.clone();
+    let mut overspent = pi;
     overspent.gas_limit = 1_000;
     overspent.gas_used = 1_001;
 
@@ -751,7 +751,7 @@ fn a_final_root_that_is_not_the_proven_write_digest_is_refused() {
         "the producer must set the two equal, or this test measures the producer"
     );
 
-    let mut forged = pi.clone();
+    let mut forged = pi;
     forged.final_state_root[0] ^= 0xFF;
 
     let err = bc
@@ -819,7 +819,7 @@ fn spending_exactly_the_declared_limit_is_allowed() {
     }
 
     // One unit over the ceiling trips the same gate, so the boundary is `>`.
-    let mut over = pi.clone();
+    let mut over = pi;
     over.gas_limit = 5_000;
     over.gas_used = 5_001;
     let err = bc

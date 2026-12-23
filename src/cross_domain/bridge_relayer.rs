@@ -737,7 +737,7 @@ mod tests {
                 .message
                 .unwrap()
         };
-        p.messages.insert(dry_burn.clone()).unwrap();
+        p.messages.insert(dry_burn).unwrap();
         let root_before = p.bridge_state().root();
 
         let err = p.burn(lock_msg_id, 2, 200, 1000, [7u8; 20]).unwrap_err();
@@ -843,7 +843,7 @@ mod tests {
         let lock_event = p
             .lock(1, 2, 100, a, owner(), recipient(), 500, 1000)
             .unwrap();
-        let lock_msg = lock_event.message.clone().unwrap();
+        let lock_msg = lock_event.message.unwrap();
         // Minting before `relay` proves the event is refused.
         assert!(p.mint(&lock_msg, 0).is_err());
 
@@ -856,7 +856,7 @@ mod tests {
         let burn_event = p
             .burn(lock_msg.message_id, 2, 200, 1000, [7u8; 20])
             .unwrap();
-        let burn_msg = burn_event.message.clone().unwrap();
+        let burn_msg = burn_event.message.unwrap();
         // Unlocking before `relay` proves the burn event is refused.
         assert!(p.unlock(&burn_msg, 2, 250).is_err());
     }
@@ -874,7 +874,7 @@ mod tests {
         let lock_event = p
             .lock(1, 2, 100, a, owner(), recipient(), 500, 900)
             .unwrap();
-        let lock_msg = lock_event.message.clone().unwrap();
+        let lock_msg = lock_event.message.unwrap();
         let lock_proof = p.event_proof(1, 0).unwrap();
         let relayed_lock = p
             .relay(lock_msg.message_id, relayer_addr(), &lock_proof, 1, 120)

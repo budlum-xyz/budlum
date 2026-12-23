@@ -24,7 +24,7 @@ use crate::crypto::scheme::SchemeId;
 /// One of the two local lanes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Lane {
-    /// The stake lane: the PoS validators that propose and vote.
+    /// The stake lane: the `PoS` validators that propose and vote.
     A,
     /// The work lane: `WORK_VALIDATOR` members that lock and attest.
     B,

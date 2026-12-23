@@ -216,7 +216,7 @@ fn the_root_alone_recovers_an_account_whose_devices_are_lost() {
         0,
         vec![],
         DEFAULT_CHAIN_ID,
-        TransactionType::AuthPolicy(Box::new(change.clone())),
+        TransactionType::AuthPolicy(Box::new(change)),
     );
     door.sign(&carrier_key);
     admit_and_apply(&mut state, &door).unwrap();
@@ -315,7 +315,7 @@ fn a_restored_wallet_lists_a_new_device_with_the_root_key_alone() {
         1,
         vec![],
         DEFAULT_CHAIN_ID,
-        TransactionType::AuthPolicy(Box::new(listing.clone())),
+        TransactionType::AuthPolicy(Box::new(listing)),
     );
     tx.sign_v10_root(restored.root_seed.as_slice()).unwrap();
     // The root witness signs the whole transaction: a raised fee breaks it.

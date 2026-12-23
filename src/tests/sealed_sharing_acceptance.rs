@@ -208,8 +208,7 @@ fn a_published_object_joins_the_public_copy_of_the_same_content() {
     let poem = b"Under the plane tree the light is slow. ".repeat(24);
     let sealed = sealed_upload(&root, 0, &poem);
     let sealed_key = sealed.record.commitment;
-    r.register_placed(ALICE, sealed.record.clone(), 0, 100)
-        .unwrap();
+    r.register_placed(ALICE, sealed.record, 0, 100).unwrap();
     let nft = [0x50u8; 32];
     r.bind_nft(nft, ALICE, Some(ALICE), &sealed_key).unwrap();
 
@@ -222,7 +221,7 @@ fn a_published_object_joins_the_public_copy_of_the_same_content() {
     let public = prepare_public_upload(&poem, &P, &BudLimits::default(), space()).unwrap();
     let public_key = public.record.commitment;
     assert_eq!(
-        r.register_placed(ALICE, public.record.clone(), 1, 100),
+        r.register_placed(ALICE, public.record, 1, 100),
         Ok(Registered::New(public_key))
     );
     assert_eq!(

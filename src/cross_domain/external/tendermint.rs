@@ -1,4 +1,4 @@
-//! Tendermint and CometBFT commit finality: the adapter for the family whose
+//! Tendermint and `CometBFT` commit finality: the adapter for the family whose
 //! finality is a signed commit.
 //!
 //! WIRING: standalone ICS-07 bisection header-skip verifier lands
@@ -21,7 +21,7 @@
 //!    set* binds to the signing address, and it checks that binding itself
 //!    (`address = SHA256(public_key)[..20]`).
 //! 3. It sums the voting power of the distinct signers and requires at least
-//!    `2 * total / 3 + 1`, the threshold CometBFT itself uses.
+//!    `2 * total / 3 + 1`, the threshold `CometBFT` itself uses.
 //! 4. It refuses duplicate signers, signers outside the set, a zero or
 //!    mismatched chain id, a mismatched declared height or state root, and
 //!    anything it cannot decode in full.
@@ -35,7 +35,7 @@
 //! Sign bytes are `protoio.MarshalDelimited(CanonicalVote)`: the length of the
 //! message as a varint, then the message itself. Two details decide whether a
 //! real mainnet commit verifies at all, and both were confirmed against
-//! CometBFT's `proto/tendermint/types/canonical.proto` and against live
+//! `CometBFT`'s `proto/tendermint/types/canonical.proto` and against live
 //! `noble-1` and `cosmoshub-4` commits:
 //!
 //! - `CanonicalBlockID.part_set_header` carries the **part-set hash**, not only
@@ -55,7 +55,7 @@
 //! reporting an unauthenticated number with a signature's authority.
 //!
 //! So the header travels with the evidence and is rehashed here, with
-//! CometBFT's own rule (`types/block.go`, `Header.Hash()`): a Merkle tree over
+//! `CometBFT`'s own rule (`types/block.go`, `Header.Hash()`): a Merkle tree over
 //! fourteen leaves, each leaf being the protobuf encoding of a wrapper -
 //! `StringValue` for the chain id, `Int64Value` for the height, `BytesValue`
 //! for each hash and the proposer address - with the version, the timestamp and
@@ -162,7 +162,7 @@ pub struct PinnedTendermintAnchor {
     pub validator_set_hash: [u8; 32],
 }
 
-/// CometBFT's `ValidatorSet.Hash()`, recomputed from the set.
+/// `CometBFT`'s `ValidatorSet.Hash()`, recomputed from the set.
 ///
 /// The rule, from `types/validator_set.go`, `types/validator.go` and
 /// `crypto/merkle`: each validator is a `SimpleValidator{pub_key,
@@ -628,7 +628,7 @@ impl TendermintCommitEvidence {
     }
 
     /// The quorum this commit must reach: `2 * total / 3 + 1`, the same
-    /// threshold CometBFT uses. Integer arithmetic, no float, no rounding
+    /// threshold `CometBFT` uses. Integer arithmetic, no float, no rounding
     /// direction to get wrong.
     #[must_use]
     pub fn quorum_threshold(&self) -> u128 {
@@ -637,7 +637,7 @@ impl TendermintCommitEvidence {
 
     /// The block hash implied by the header fields, `Header.Hash()`.
     ///
-    /// Fourteen leaves, RFC-6962, exactly as CometBFT builds it. Equal to the
+    /// Fourteen leaves, RFC-6962, exactly as `CometBFT` builds it. Equal to the
     /// commit's `block_hash` means the header in this payload is the header the
     /// validators signed - which is what makes `app_hash` and `validators_hash`
     /// attestable at all.
@@ -756,7 +756,7 @@ fn rfc6962_inner_hash(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
 }
 
 /// Largest power of two strictly less than `n` (for `n >= 2`), matching
-/// CometBFT `crypto/merkle::getSplitPoint`.
+/// `CometBFT` `crypto/merkle::getSplitPoint`.
 const fn rfc6962_split_point(n: usize) -> usize {
     let bitlen = (usize::BITS - n.leading_zeros()) as usize;
     let k = 1usize << (bitlen - 1);
@@ -1852,7 +1852,7 @@ fn put_bytes(out: &mut Vec<u8>, field: u8, body: &[u8]) {
 
 /// The sign bytes of one precommit: `MarshalDelimited(CanonicalVote)`.
 ///
-/// Field numbers and types follow CometBFT's
+/// Field numbers and types follow `CometBFT`'s
 /// `proto/tendermint/types/canonical.proto`:
 ///
 /// ```text
@@ -2531,7 +2531,7 @@ mod tests {
     use crate::crypto::primitives::KeyPair;
 
     /// A real `noble-1` commit at height 64239414, captured from a public
-    /// CometBFT RPC (`/commit` and `/validators?height=64239414`) and reduced
+    /// `CometBFT` RPC (`/commit` and `/validators?height=64239414`) and reduced
     /// to the fields this adapter reads. The validator addresses are the
     /// `SHA256(public_key)[..20]` of the keys in the same capture, and all
     /// five signatures in it verify against those keys under the canonical
@@ -2836,7 +2836,7 @@ mod tests {
     /// adversarial ones: a hundred validators rather than seven, a chain id of a
     /// different length, and sub-second timestamps that are not the noble one.
     /// An encoder that happened to fit the first chain would not fit these, and
-    /// an encoder that fits all three is the encoder CometBFT has.
+    /// an encoder that fits all three is the encoder `CometBFT` has.
     const KNOWN_HEADERS: &[KnownHeader] = &[
         KnownHeader {
             chain_id: "cosmoshub-4",
@@ -3130,11 +3130,11 @@ mod tests {
 
         let commit = noble_commit();
         let golden = evidence_for(&adapter(), &commit);
-        let admitted = adapter().with_golden(golden.clone());
+        let admitted = adapter().with_golden(golden);
         assert_eq!(unpinned_size(&admitted), Some(7));
 
         // A sample from another chain does not get to describe this one.
-        let mut other_chain = commit.clone();
+        let mut other_chain = commit;
         other_chain.chain_id = "osmosis-1".to_string();
         other_chain.block_hash = other_chain.header_hash();
         let foreign = adapter().with_golden(evidence_for(&adapter(), &other_chain));
@@ -3577,7 +3577,7 @@ mod tests {
         let adapter = adapter();
         let commit = noble_commit();
         let golden = evidence_for(&adapter, &commit);
-        let adapter = adapter.with_golden(golden.clone());
+        let adapter = adapter.with_golden(golden);
         let report = admit(&adapter, &policy());
         assert!(report.golden_verified, "golden refused: {report:?}");
         assert_eq!(report.evidence_version, EVIDENCE_VERSION);
@@ -3714,7 +3714,7 @@ mod tests {
         let sig_len = commit.signatures[0].signature.len();
         let end = len_at + 8 + sig_len;
         let second = first_at + (ADDRESS_LEN + 8 + 4 + 8 + sig_len);
-        let mut corrupted = untouched.clone();
+        let mut corrupted = untouched;
         corrupted.payload[second..second + (end - first_at)]
             .copy_from_slice(&payload[first_at..end]);
         let error = adapter
@@ -4039,7 +4039,7 @@ mod tests {
         let decoded = decode_external_evidence(&proof).expect("carrier round trips");
         assert_eq!(decoded, evidence);
         let bridge = crate::cross_domain::external::ExternalDomainFinalityBridge::new(
-            Box::new(adapter.clone()),
+            Box::new(adapter),
             policy(),
         );
         assert_eq!(
@@ -4052,7 +4052,7 @@ mod tests {
         // A forged signature must not finalize: the bridge reads the same
         // adapter, so the crypto refusal surfaces as an error rather than a
         // commitment anchored on a signature nobody made.
-        let mut forged = evidence.clone();
+        let mut forged = evidence;
         let offsets = commit.field_offsets();
         if let Some(at) = offsets.first_signature_len_at {
             let start = at + 8;

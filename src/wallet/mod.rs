@@ -21,7 +21,7 @@
 //! two counters.
 //!
 //! Legacy version 1 files named a raw ML-DSA-87 V5 address and are refused;
-//! that profile is outside AuthPolicy. Version 2 named an Address V3 and
+//! that profile is outside `AuthPolicy`. Version 2 named an Address V3 and
 //! version 3 an Address V4; neither exists any more. Only version 4 policy
 //! files can be opened for signing.
 //!
@@ -76,7 +76,7 @@ const LEGACY_KEY_FILE_VERSION: u32 = 1;
 const RETIRED_ADDRESS_V3_KEY_FILE_VERSION: u32 = 2;
 const KDF_NAME: &str = "pbkdf2-hmac-sha256";
 /// A key file a device passkey unlocks: the key is the HMAC-SHA256 of the
-/// file's salt under the passkey's WebAuthn PRF output. The passkey only
+/// file's salt under the passkey's `WebAuthn` PRF output. The passkey only
 /// unlocks the entropy; every chain signature is still the account policy's.
 const PASSKEY_KDF_NAME: &str = "webauthn-prf-hmac-sha256";
 /// The domain tag of the passkey key derivation.
@@ -890,7 +890,7 @@ pub fn open_key_file_with_entropy(
 }
 
 /// The environment variable naming an owner-only file that holds a device
-/// passkey's WebAuthn PRF output (64 hex characters): what the platform
+/// passkey's `WebAuthn` PRF output (64 hex characters): what the platform
 /// authenticator hands the wallet app after the user's gesture.
 pub const PASSKEY_PRF_FILE_ENV: &str = "BUD_WALLET_PASSKEY_PRF_FILE";
 
@@ -1408,7 +1408,7 @@ impl KeyFile {
         self.decrypt_entropy(&key)
     }
 
-    /// Seal `entropy` so the device passkey whose WebAuthn PRF output is
+    /// Seal `entropy` so the device passkey whose `WebAuthn` PRF output is
     /// `prf_output` unlocks it ("Sign in with Budlum"). The passkey is a
     /// classical key held by the device authenticator; it signs nothing on
     /// the chain and only opens the file, whose entropy derives the account
@@ -1738,7 +1738,7 @@ mod tests {
         let phone = KeyFile::seal_device(&[0x37u8; 32], "password1234", 2, 1, None).expect("seals");
         phone.replace(&path).expect("writes");
         let address = Address::from_hex(&phone.address).expect("address");
-        let nonce = phone.device_nonce.clone();
+        let nonce = phone.device_nonce;
         assert!(reserve_leaf(&path, &address, 0, &nonce, 0, 1024).is_err());
         assert!(reserve_leaf(&path, &Address::from([0x01u8; 32]), 1, &nonce, 0, 1024).is_err());
         // A restored device has a new nonce: it never inherits the counter.

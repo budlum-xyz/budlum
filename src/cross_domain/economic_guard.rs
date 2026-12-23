@@ -3173,7 +3173,7 @@ mod tests {
                 DomainCeilingPolicy {
                     pinned_adapter: Some(GuardedExternalAdapter::RestakingAvs {
                         network: net.into(),
-                        pinned: honest_pinned.clone(),
+                        pinned: honest_pinned,
                     }),
                     ..DomainCeilingPolicy::default()
                 },
@@ -4153,7 +4153,7 @@ mod tests {
         assert_eq!(breaches[0].1.ceiling_atoms, 999);
     }
 
-    /// A bond whose 90% haircut (1_800) clears the 999-atom stake cap these
+    /// A bond whose 90% haircut (`1_800`) clears the 999-atom stake cap these
     /// tests use, so the stake cap stays the window they measure.
     fn stake_bond() -> ProverBond {
         make_bond(Address::from([0xB3; 32]), 2_000)

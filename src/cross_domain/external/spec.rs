@@ -713,7 +713,7 @@ pub trait ExternalFinalityAdapter: Send + Sync {
     }
 
     /// Returns `true` when this adapter instance holds a pinned trust anchor
-    /// (validator committee, PoW checkpoint header, or ZK program/chain pin).
+    /// (validator committee, `PoW` checkpoint header, or ZK program/chain pin).
     ///
     /// The default is deliberately closed: a new or third-party adapter cannot
     /// claim an anchor merely by omitting this method. An implementation must

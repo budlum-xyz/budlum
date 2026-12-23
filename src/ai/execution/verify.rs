@@ -503,7 +503,7 @@ mod tests {
         let honest_proof = AiExecutionProof {
             weights_digest: Some(weights_digest(&honest)),
             public_inputs: None,
-            ..attacker.clone()
+            ..attacker
         };
         let rep =
             verify_execution_proof_structural_with_model(&honest_proof, &req, &res, Some(&spec));
@@ -636,7 +636,7 @@ mod tests {
         let mut tx = Transaction::new(req.requester, req.requester, 0, Vec::new());
         tx.tx_type = TransactionType::AiAttachExecutionProof {
             request_id: res.request_id,
-            proof: proof.clone(),
+            proof,
         };
         let proto = pb::ProtoTransaction::from(&tx);
         let back = Transaction::try_from(proto).expect("round trip");
@@ -977,10 +977,10 @@ mod stark_path_e2e {
         assert!(err.contains("registered weights digest"), "{err}");
 
         // The same run with the registered weights attached instead.
-        let mut relabelled = forged.clone();
+        let mut relabelled = forged;
         relabelled.model_weights = Some(AiExecutionWeights {
             weights: registered.weights.clone(),
-            biases: registered.biases.clone(),
+            biases: registered.biases,
         });
         let derived = expected_initial_state_root_for_proof(&model, &relabelled, &request).unwrap();
         assert_ne!(
@@ -1299,7 +1299,7 @@ mod stark_path_e2e {
         );
 
         // Appending trailing malleable bytes to the postcard envelope is refused.
-        let mut malleable = proof.clone();
+        let mut malleable = proof;
         malleable.proof_bytes.push(0xAA);
         let mal_rep = verify_execution_proof_full(
             &malleable,

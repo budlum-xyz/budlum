@@ -540,8 +540,8 @@ fn captured_lane_cannot_skip_door_entry() {
     let anchor = anchor_entries(&half_a(subject(&w, cp(), [0; 32]), 3));
     // The ledger holds the door, then the anchor. A sync that leaves the
     // door out does not chain to the ledger's digest.
-    let mut full = vec![door.clone()];
-    full.extend(anchor.clone());
+    let mut full = vec![door];
+    full.extend(anchor);
     let real = sync_of(&w.ldf, full);
     let mut skipped = real.clone();
     skipped.entries.remove(0);
@@ -615,7 +615,7 @@ fn return_needs_sixteen_joint_checkpoints_and_anchor() {
 fn no_heir_means_no_leak_and_no_succession() {
     let lanes = lanes_with_window(3, WINDOW);
     let mut ldf = LdfState::default();
-    ldf.rotate_lanes(lanes.a.clone(), lanes.b.clone(), Vec::new());
+    ldf.rotate_lanes(lanes.a.clone(), lanes.b, Vec::new());
     let mut work = WorkLaneState::default();
     let sync = sync_of(&ldf, vec![vec![0x01]]);
     assert_eq!(
@@ -775,7 +775,7 @@ fn light_client_accepts_succession_only_with_canonical_proof() {
     assert!(err.contains("heir ledger proof"), "{err}");
 
     // A real proof form against no trusted heir root.
-    let mut evm = proof.clone();
+    let mut evm = proof;
     evm.sync.proof = HeirProof::Evm {
         account_proof: Vec::new(),
         count_proof: Vec::new(),
@@ -941,7 +941,7 @@ fn light_client_verifies_return_over_joint_run() {
     let err = verify_return(&trust, &gapped, &proof).expect_err("a gap");
     assert!(err.contains("skips"), "{err}");
     // An anchor that is not on the last joint certificate.
-    let mut other = joint.clone();
+    let mut other = joint;
     other.last_mut().unwrap().1 = [0x99; 32];
     let err = verify_return(&trust, &other, &proof).expect_err("another parent");
     assert!(err.contains("does not extend"), "{err}");

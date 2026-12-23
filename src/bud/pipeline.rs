@@ -1911,7 +1911,7 @@ mod tests {
             Err(PipelineError::Volume(VolumeError::DuplicateMember))
         );
 
-        let mut phantom = prepared.record.clone();
+        let mut phantom = prepared.record;
         phantom.members.insert(
             0,
             VolumeMember {

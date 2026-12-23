@@ -963,7 +963,7 @@ enum WalletAction {
         key_file: std::path::PathBuf,
         #[arg(long)]
         password_file: Option<std::path::PathBuf>,
-        /// An owner-only file holding the passkey's WebAuthn PRF output (64
+        /// An owner-only file holding the passkey's `WebAuthn` PRF output (64
         /// hex characters), as the platform authenticator returns it.
         #[arg(long, required = true)]
         prf_file: std::path::PathBuf,
@@ -1149,7 +1149,7 @@ enum DomainAction {
         #[arg(long, required = true)]
         out: std::path::PathBuf,
     },
-    /// Propose the next signer set of a PoA or BFT domain. The plan is public:
+    /// Propose the next signer set of a `PoA` or BFT domain. The plan is public:
     /// every current signer checks and signs it with `set-change-sign`.
     SetChangePlan {
         /// The domain id.
@@ -3024,7 +3024,7 @@ fn run_validator_join(
     // can tell "included" from "still pending" without trusting a receipt
     // shape.
     let staking_nonce = parse_rpc_u64(
-        &rpc_call(rpc_url, "bud_getNonce", serde_json::json!([from.clone()]))?,
+        &rpc_call(rpc_url, "bud_getNonce", serde_json::json!([from]))?,
         "bud_getNonce",
     )?;
     let staked = send_signed(rpc_url, &keys, stake, fee, TransactionType::Stake)?;
@@ -8577,7 +8577,7 @@ mod rpc_auth_tests {
         });
         assert!(verify_certificate_rpc_response(&cert_resp).is_ok());
 
-        let mut forged_cert = cert_resp.clone();
+        let mut forged_cert = cert_resp;
         forged_cert["certificateDigest"] = serde_json::json!(format!("0x{}", "ff".repeat(32)));
         assert!(verify_certificate_rpc_response(&forged_cert).is_err());
 

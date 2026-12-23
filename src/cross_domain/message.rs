@@ -494,7 +494,7 @@ mod tests {
         assert_eq!(message_a.message_id, message_b.message_id);
         assert!(message_a.verify_id());
 
-        let mut tampered = message_a.clone();
+        let mut tampered = message_a;
         tampered.nonce += 1;
         assert!(!tampered.verify_id());
     }

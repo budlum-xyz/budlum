@@ -715,7 +715,7 @@ mod repair_duty {
             Err(RepairError::SegmentUnrecoverable)
         );
         // Altered symbols fail their check and count for nothing.
-        let mut forged = all.clone();
+        let mut forged = all;
         for item in &mut forged {
             item.symbol.data[0] ^= 1;
         }

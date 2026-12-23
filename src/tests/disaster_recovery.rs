@@ -150,7 +150,7 @@ mod tests {
                 Vec::new(),
                 bc.chain_id,
                 TransactionType::Bud(Box::new(crate::bud::tx::BudTx::RegisterObject {
-                    record: upload.record.clone(),
+                    record: upload.record,
                     lifetime_epochs: 100,
                     gateway: None,
                 })),

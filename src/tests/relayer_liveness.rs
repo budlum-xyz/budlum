@@ -905,7 +905,7 @@ fn a_relayed_message_is_registered_by_the_executor_inside_a_block() {
         0,
         Vec::new(),
         45262,
-        TransactionType::CrossDomainMessage(message.clone()),
+        TransactionType::CrossDomainMessage(message),
     );
     Executor::apply_transaction(&mut state, &tx).expect("the message registers in block");
     assert_eq!(

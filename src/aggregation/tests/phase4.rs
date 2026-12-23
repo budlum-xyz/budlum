@@ -299,7 +299,7 @@ fn phase4_domain_transition_finalizes_through_master_proof() {
     ));
 
     // 6. Trailing bytes after deflate EOF on StarkProofObject must be rejected.
-    let mut trailing = encoded.clone();
+    let mut trailing = encoded;
     trailing.push(0x00);
     assert!(StarkProofObject::decode(&trailing).is_err());
 }
@@ -324,7 +324,7 @@ fn phase4_program_account_refuses_inline_signature_and_binds_merkle_proof() {
     assert!(proof.present);
     assert_eq!(proof.auth_program_hash, Some(prog_hash));
     assert!(proof.verify_self_consistent());
-    let mut stripped = proof.clone();
+    let mut stripped = proof;
     stripped.auth_program_hash = None;
     assert!(!stripped.verify_self_consistent());
 

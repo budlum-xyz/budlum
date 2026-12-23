@@ -1371,7 +1371,7 @@ fn home_stipend_call_requires_verifier_and_enforces_nonce_and_cap() {
     };
     let auth = HomeKeyStipendAuth {
         scheme: HomeKeyScheme::EthereumSecp256k1,
-        home_address: home_addr.clone(),
+        home_address: home_addr,
         signer_pubkey: Vec::new(),
         signature: vec![0xAA; 65],
         nonce: 0,

@@ -403,7 +403,7 @@ fn uel_evm_calls_wasm_atomically() {
         "must revert via clean REVERT(0,0) after 0x...B001 succeeded"
     );
 
-    let mut rcpt_key = cw20_id.clone();
+    let mut rcpt_key = cw20_id;
     rcpt_key.extend_from_slice(format!(":cw20:bal:{recipient_wasm}").as_bytes());
     assert_eq!(
         state

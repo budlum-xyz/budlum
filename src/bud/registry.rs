@@ -7296,7 +7296,7 @@ mod tests {
         // Reader-verified selection: a later copy of the same bytes binds to
         // the true candidate by commitment, whatever the squatter holds.
         assert_eq!(
-            placed(&mut r, addr(2), up.record.clone(), 1, 10),
+            placed(&mut r, addr(2), up.record, 1, 10),
             Ok(Registered::Deduplicated(true_key))
         );
         // The takedown of this digest clears every candidate.
@@ -7344,7 +7344,7 @@ mod tests {
             "the lost-share candidate leaves; canonical order holds"
         );
         // ...and with all three fully standing, the next newcomer waits.
-        let mut rec = up.record.clone();
+        let mut rec = up.record;
         rec.commitment = [5u8; 32];
         placed(&mut r, addr(5), rec, 0, 10).unwrap();
         for h in [10u8, 11, 12, 13] {
@@ -8358,7 +8358,7 @@ mod tests {
         let owner = addr(1);
         let base_up = upload(b"base object for dep cleanup test");
         let base_key = base_up.record.commitment;
-        placed(&mut r, owner, base_up.record.clone(), 0, 50).unwrap();
+        placed(&mut r, owner, base_up.record, 0, 50).unwrap();
         r.ack_all(&base_key);
         let base_nft = [0xD1; 32];
         r.bind_nft(base_nft, owner, Some(owner), &base_key).unwrap();
@@ -8406,7 +8406,7 @@ mod tests {
                 )
             })
             .collect();
-        let mut r2 = k1_up.record.clone();
+        let mut r2 = k1_up.record;
         r2.codec = if r2.codec == 0 { 1 } else { 0 };
         r2.object_len = r2.object_len.saturating_add(1);
         r2.commitment = [0xC2; 32];
@@ -8985,7 +8985,7 @@ mod tests {
             .collect();
 
         // Propose pending replacement old -> mid (unfinalized).
-        let mut mid_rec = up.record.clone();
+        let mut mid_rec = up.record;
         mid_rec.codec = if mid_rec.codec == 0 { 1 } else { 0 };
         mid_rec.object_len = mid_rec.object_len.saturating_add(1);
         mid_rec.commitment = [0xE1; 32];
@@ -9169,8 +9169,7 @@ mod tests {
         let mut r = BudRegistry::with_full_custodians(4);
         let content: Vec<u8> = (0u16..1500).map(|i| (i.wrapping_mul(31)) as u8).collect();
         let up = upload(&content);
-        let Registered::New(key) = placed(&mut r, addr(1), up.record.clone(), 0, 100_000).unwrap()
-        else {
+        let Registered::New(key) = placed(&mut r, addr(1), up.record, 0, 100_000).unwrap() else {
             panic!("a new object");
         };
         r.ack_all(&key);
@@ -9295,7 +9294,7 @@ mod tests {
             .count();
         assert!(segments > 1_000, "{segments} segments");
         let tx = super::super::tx::BudTx::RegisterObject {
-            record: record.clone(),
+            record,
             lifetime_epochs: 1 << 20,
             gateway: Some([3; 32]),
         };
@@ -9478,7 +9477,7 @@ mod tests {
         let base = base_up.record.commitment;
         let dep = dep_up.record.commitment;
         placed(&mut r, owner, base_up.record.clone(), 0, 100).unwrap();
-        placed(&mut r, owner, dep_up.record.clone(), 0, 100).unwrap();
+        placed(&mut r, owner, dep_up.record, 0, 100).unwrap();
         r.ack_all(&base);
         r.ack_all(&dep);
         r.register_dependency(dep, base).unwrap();
@@ -9517,7 +9516,7 @@ mod tests {
         let owner = addr(1);
         let up = upload(b"an object many grants name");
         let obj = up.record.commitment;
-        placed(&mut r, owner, up.record.clone(), 0, 1_000).unwrap();
+        placed(&mut r, owner, up.record, 0, 1_000).unwrap();
         r.ack_all(&obj);
         let nft = [0x91u8; 32];
         r.bind_nft(nft, owner, Some(owner), &obj).unwrap();
@@ -9902,7 +9901,7 @@ mod tests {
     #[test]
     fn a_tampered_lineage_does_not_complete_a_retirement() {
         let Retired {
-            r,
+            mut r,
             x,
             evidence,
             settled,
@@ -9955,7 +9954,7 @@ mod tests {
             Err(RegistryError::Retire("the lineage proof is not recorded"))
         );
         // The honest chain completes.
-        assert!(r.clone().complete_retire(&x, &[evidence], at).is_ok());
+        assert!(r.complete_retire(&x, &[evidence], at).is_ok());
     }
 
     #[test]
@@ -10330,7 +10329,7 @@ mod tests {
                 "object length exceeds the chain ceiling"
             ))
         );
-        let mut largest = up.record.clone();
+        let mut largest = up.record;
         largest.object_len = r.params().limits.max_object_bytes;
         assert_eq!(
             r.register_object(addr(1), largest, 0, u64::MAX / 2),
@@ -10408,7 +10407,7 @@ mod tests {
             r.check_public_registration(&up.record, 100),
             Err(RegistryError::ForeignProfile)
         );
-        let mut forged = up.record.clone();
+        let mut forged = up.record;
         forged.profile.id = 0;
         forged.profile.symbol_size = 2910;
         assert_eq!(
@@ -10422,7 +10421,7 @@ mod tests {
     fn a_petabyte_record_registers_in_constant_work() {
         let mut r = BudRegistry::with_full_custodians(4);
         let up = upload(b"one petabyte");
-        let mut record = up.record.clone();
+        let mut record = up.record;
         record.object_len = 1 << 50;
         record.content_id.len = 1 << 50;
         // 2^50 bytes of the test profile is 2^39 segments: any loop over
@@ -10501,7 +10500,7 @@ mod tests {
             super::super::pipeline::committed_symbols(&Profile::P0, &params).unwrap(),
         )
         .unwrap();
-        let mut big = up.record.clone();
+        let mut big = up.record;
         big.object_len = u64::try_from(fillable).unwrap() + 1;
         assert_eq!(
             r.check_public_registration(&big, 100),

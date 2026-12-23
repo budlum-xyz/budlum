@@ -3071,7 +3071,7 @@ mod tests {
             state_root: [0xA1; 32],
             tx_root: [0xA2; 32],
             event_root: [0xA3; 32],
-            parent_digests: parent_digests.clone(),
+            parent_digests,
             digest: [0u8; 32],
         };
         anchor.digest = anchor.compute_digest(dag_net);

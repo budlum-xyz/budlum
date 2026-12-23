@@ -256,7 +256,7 @@ pub fn backing_envelopes_digest(envelopes: &[Envelope]) -> Hash32 {
 }
 
 /// Rejects oversized witness envelope slices before hashing or leaf
-/// verification so an unauthenticated caller cannot trigger CPU/memory DoS.
+/// verification so an unauthenticated caller cannot trigger CPU/memory `DoS`.
 fn validate_backing_envelopes_bounds(backing_envelopes: &[Envelope]) -> Result<(), String> {
     if backing_envelopes.len() > MAX_BACKING_ENVELOPES_PER_RESPONSE {
         return Err(format!(

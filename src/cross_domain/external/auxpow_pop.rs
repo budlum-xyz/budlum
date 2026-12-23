@@ -1796,7 +1796,7 @@ mod tests {
         assert!(adapter.verify(&r, &policy).is_err());
 
         // 3. CVE-2012-2459 duplicate self-sibling in coinbase branch fails closed.
-        let mut dup_sib = bundle.clone();
+        let mut dup_sib = bundle;
         let cb_hash = sha256d(&dup_sib.coinbase_tx);
         dup_sib.coinbase_branch = vec![cb_hash];
         let dup_root = dsha_pair(&cb_hash, &cb_hash);
@@ -1868,11 +1868,11 @@ mod tests {
         assert!(verify_pop_equivocation(NET, &pinned, &same).is_err());
     }
 
-    /// STRX consistency gate: on the **non-PoP Work** path (no pinned PoP
+    /// STRX consistency gate: on the **non-PoP Work** path (no pinned `PoP`
     /// committee, no bonded signature set) a caller that demands slashable
     /// backing is refused with the same `UnslashableBacking` red meaning as
     /// every other work-weighted adapter. AuxPoW+PoP without a local Budlum
-    /// confiscation arm is accumulated PoW work, so `require_slashable = true`
+    /// confiscation arm is accumulated `PoW` work, so `require_slashable = true`
     /// must fail closed here, locking the STRX-194-01 red meaning across the
     /// Work adapter family so a direct caller cannot read `Work` as if it were
     /// a bonded signature set.

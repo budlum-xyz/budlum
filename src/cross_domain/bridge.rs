@@ -2491,12 +2491,12 @@ mod bridge_fee_split {
             .lock(1, 2, 10, 0, a, owner, recipient, 100, 500)
             .unwrap();
         let id = transfer.message_id;
-        let message = event.message.clone().unwrap();
+        let message = event.message.unwrap();
         bridge.mint(&message, 12).unwrap();
         let burn_event = bridge
             .burn_with_event(id, 2, 20, 0, 500, [9u8; 20])
             .unwrap();
-        let burn_msg = burn_event.message.clone().unwrap();
+        let burn_msg = burn_event.message.unwrap();
         // The unlock originates from the burn domain (2), not the lock source.
         bridge
             .unlock(id, 2, 30)
@@ -2524,7 +2524,7 @@ mod bridge_fee_split {
             .lock(1, 2, 10, 0, a, owner, recipient, 100, 500)
             .unwrap();
         let id = transfer.message_id;
-        let message = event.message.clone().unwrap();
+        let message = event.message.unwrap();
         bridge_a.mint(&message, 12).unwrap();
         let mut bridge_b = bridge_a.clone();
         bridge_a

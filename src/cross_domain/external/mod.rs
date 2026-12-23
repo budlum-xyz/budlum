@@ -86,7 +86,7 @@
 //! successor that descends from a different parent refutes its predecessor
 //! (`IntakeState::adjudicate_ancestry`, `ExternalDomainTx::ChallengeAncestry`)
 //! only where the adapter binds a parent hash (`attested_parent`: Bitcoin SPV,
-//! BitVM, Casper FFG, Ethereum, Mysticeti, HotStuff, Aptos Jolteon, Simplex,
+//! `BitVM`, Casper FFG, Ethereum, Mysticeti, `HotStuff`, Aptos Jolteon, Simplex,
 //! NEAR Doomslug, Stellar SCP, Tendermint and the Mina recursive chain, each read back only from
 //! evidence the adapter re-verifies) and the predecessor is not work backed. A proof-of-work
 //! predecessor is refused on purpose: the successor is one block longer than
@@ -428,7 +428,7 @@ mod tests {
         v.submitter = addr(2);
         assert_ne!(v.digest(), digest, "submitter is not covered");
 
-        let mut v = base.clone();
+        let mut v = base;
         v.payload = vec![1, 2, 4];
         assert_ne!(v.digest(), digest, "payload is not covered");
     }
@@ -1429,7 +1429,7 @@ mod tests {
             // The ethereum-sync evidence format is v2.
             evidence_version: 2,
             network: "testnet".to_string(),
-            payload: payload.clone(),
+            payload,
             declared_height: finalized_slot,
             declared_root: [0xcc; 32],
             submitter: addr(1),

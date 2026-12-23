@@ -872,7 +872,7 @@ mod tests {
         let leaf_a = derive_receipt_leaf(tx_hash, &bridge_a);
         let leaf_b = derive_receipt_leaf(tx_hash, &bridge_b);
         assert_ne!(leaf_a, leaf_b);
-        let adapter_a = EvmChainAdapter::new(bridge_a.clone(), TEST_DEPOSIT_TOPIC0);
+        let adapter_a = EvmChainAdapter::new(bridge_a, TEST_DEPOSIT_TOPIC0);
         let (proof, root) = proof_with_sibling(leaf_a);
         // Bridge A -> the leaf_a context is correct; it passes with adapter_a.
         assert!(adapter_a

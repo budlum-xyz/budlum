@@ -1,9 +1,9 @@
-//! End-to-end security tests for PermissionlessRegistry and ReplayNonceStore:
-//! - PermissionlessRegistry::upsert_stake enforces min_stake before activating/retaining Active
-//! - PermissionlessRegistry::move_delegation and begin_delegation_unbonding block dust remainders
-//!   below min_delegation_amount
-//! - PermissionlessRegistry::register and delegate refuse Address::zero()
-//! - ReplayNonceStore::mark_processed_at refuses same-domain channels and backwards heights
+//! End-to-end security tests for `PermissionlessRegistry` and `ReplayNonceStore`:
+//! - `PermissionlessRegistry::upsert_stake` enforces `min_stake` before activating/retaining Active
+//! - `PermissionlessRegistry::move_delegation` and `begin_delegation_unbonding` block dust remainders
+//!   below `min_delegation_amount`
+//! - `PermissionlessRegistry::register` and delegate refuse `Address::zero()`
+//! - `ReplayNonceStore::mark_processed_at` refuses same-domain channels and backwards heights
 
 use budlum_core::core::address::Address;
 use budlum_core::cross_domain::nonce::ReplayNonceStore;

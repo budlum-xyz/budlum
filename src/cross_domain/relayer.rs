@@ -359,7 +359,7 @@ impl UniversalRelayer {
         // 5. Message integrity. Both checks run before anything is written,
         //    so a refusal leaves the ledger and the pending entry untouched
         //    and the relay can be tried again.
-        let message = pending.source_event.message.clone().ok_or_else(|| {
+        let message = pending.source_event.message.ok_or_else(|| {
             RelayerError::Other("source event has no cross-domain message".into())
         })?;
         if !message.verify_id() {
@@ -541,7 +541,7 @@ mod tests {
 
         // Build event tree and proof
         let mut tree = DomainEventTree::new();
-        tree.push(event.clone());
+        tree.push(event);
         let root = tree.root();
         let proof = tree.proof(0).unwrap();
 
@@ -570,7 +570,7 @@ mod tests {
         relayer.enqueue_relay(event.clone(), &message, 10).unwrap();
 
         let mut tree = DomainEventTree::new();
-        tree.push(event.clone());
+        tree.push(event);
         let root = tree.root();
         let proof = tree.proof(0).unwrap();
         let relayer_addr = Address::from([0xAA; 32]);
@@ -609,7 +609,7 @@ mod tests {
         relayer.enqueue_relay(event.clone(), &message, 10).unwrap();
 
         let mut tree = DomainEventTree::new();
-        tree.push(event.clone());
+        tree.push(event);
         let root = tree.root();
         let proof = tree.proof(0).unwrap();
         let relayer_addr = Address::from([0xAA; 32]);
@@ -633,7 +633,7 @@ mod tests {
         let mut relayer = UniversalRelayer::new(RelayerConfig::default());
         let (event, message) = make_event_and_message(1, 2, 10);
 
-        relayer.enqueue_relay(event.clone(), &message, 10).unwrap();
+        relayer.enqueue_relay(event, &message, 10).unwrap();
 
         let relayer_addr = Address::from([0xAA; 32]);
         let bad_proof = MerkleProof {
@@ -926,7 +926,7 @@ mod tests {
         let (event, message) = make_event_and_message(1, 2, 10);
         relayer.enqueue_relay(event.clone(), &message, 10).unwrap();
         let mut tree = DomainEventTree::new();
-        tree.push(event.clone());
+        tree.push(event);
         let proof = tree.proof(0).unwrap();
 
         // Wrong root: the proof does not verify against it.

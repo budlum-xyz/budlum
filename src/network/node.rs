@@ -811,7 +811,7 @@ pub enum NodeCommand {
     /// `Node::request_headers_from_peer`). Used by the operator `sync`
     /// command; a `GetHeaders` must not travel over gossip.
     RequestSync,
-    /// Offer the transactions kept in [`LocalTxs`] that are due.
+    /// Offer the transactions kept in `LocalTxs` that are due.
     OfferLocalTxs,
     /// The chain runs the aggregation layer and this node its aggregator:
     /// join `agg/object` and `agg/frame`, and send a signed quantum-safe

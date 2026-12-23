@@ -1172,7 +1172,7 @@ mod tests {
         let profile = build_passport_profile("missing.bud".into(), None, None, &[], &[], &[]);
         let bundle = try_build_passport_proof_bundle(&profile, 77).unwrap();
         assert!(bundle.validate_against_profile(&profile).is_ok());
-        let mut tampered = bundle.clone();
+        let mut tampered = bundle;
         tampered.generated_at_block = 78;
         assert!(tampered.validate_against_profile(&profile).is_err());
     }

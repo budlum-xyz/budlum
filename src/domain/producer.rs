@@ -757,7 +757,7 @@ fn lane_attestations(
 }
 
 /// The block hash a `poh-hash-chain-v1` commitment must carry on its quorum
-/// arm: the PoH digest `parent_hash` advances to over one slot's step budget, at
+/// arm: the `PoH` digest `parent_hash` advances to over one slot's step budget, at
 /// the step index `spec.height` selects. See
 /// [`crate::consensus::poh::verify_commitment_poh_sequence`], which re-derives
 /// exactly this in the settlement door.
@@ -777,14 +777,14 @@ fn pospace_commitment_block_hash(spec: &QuorumBlockSpec) -> Hash32 {
     )
 }
 
-/// Build a PoH commitment whose quorum certificate seals the domain's PoH digest
+/// Build a `PoH` commitment whose quorum certificate seals the domain's `PoH` digest
 /// for this slot.
 ///
 /// A `poh-hash-chain-v1` domain also has a structural `FinalityProof::Poh`
 /// ladder (authority-quorum agreement over a full hash chain), which a producer
 /// assembles itself. This builder covers the certificate arm: it derives the
-/// PoH digest from `spec` before signing, so a producer cannot submit a PoH
-/// commitment whose block hash is not a PoH step (the adapter refuses those).
+/// `PoH` digest from `spec` before signing, so a producer cannot submit a `PoH`
+/// commitment whose block hash is not a `PoH` step (the adapter refuses those).
 ///
 /// # Errors
 ///
@@ -811,7 +811,7 @@ pub fn build_poh_certificate_commitment(
     build_quorum_certificate_commitment(&sealed, chain_id, epoch, round, members, signers)
 }
 
-/// Build a PoSpace commitment whose quorum certificate seals the plot response
+/// Build a `PoSpace` commitment whose quorum certificate seals the plot response
 /// for this slot.
 ///
 /// The plot commitment travels in `spec.state_root`, so the response binds the
@@ -1612,7 +1612,7 @@ mod tests {
 
         // A block hash that is not the plot response to the commitment's own
         // parent-derived challenge is rejected by the adapter.
-        let mut forged = built.clone();
+        let mut forged = built;
         forged.commitment.domain_block_hash = [0x5a; 32];
         let status = crate::domain::finality_adapter::PospaceFinalityAdapter
             .verify_finality(&spec.domain, &forged.commitment, &forged.proof)

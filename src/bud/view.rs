@@ -834,8 +834,7 @@ mod tests {
         };
 
         let mut reg = BudRegistry::with_full_custodians(4);
-        reg.register_placed([1; 32], up_old.record.clone(), 0, 40)
-            .unwrap();
+        reg.register_placed([1; 32], up_old.record, 0, 40).unwrap();
         let receipt_id = [0xE4; 32];
         reg.record_paid_view([9; 32], old_key, receipt_id, MIN_PAID_VIEW_FEE_ATOMS, 1)
             .unwrap();

@@ -48,7 +48,7 @@ mod settlement_prod_tests {
         default_domain(id, kind, 45262 + u64::from(id), adapter, 0)
     }
 
-    /// A PoW source domain lock-and-mint is open for: deep enough that its
+    /// A `PoW` source domain lock-and-mint is open for: deep enough that its
     /// finality admits cross-domain value, with its ceiling installed (the
     /// state an `InstallBridgeCeiling` decision leaves).
     fn open_mint_source(bc: &mut Blockchain, id: u32) -> crate::domain::ConsensusDomain {
@@ -161,7 +161,7 @@ mod settlement_prod_tests {
             chain_id: domain_chain_id,
             epoch: 1,
             checkpoint_height: commitment.domain_height,
-            checkpoint_hash: checkpoint_hash.clone(),
+            checkpoint_hash,
             agg_sig_bls: vec![],
             bitmap: vec![0u8],
             set_hash: snapshot.set_hash.clone(),
@@ -452,7 +452,7 @@ mod settlement_prod_tests {
         let pow = domain(1, ConsensusKind::PoW);
         let pos = domain(2, ConsensusKind::PoS);
         blockchain.register_consensus_domain(pow.clone()).unwrap();
-        blockchain.register_consensus_domain(pos.clone()).unwrap();
+        blockchain.register_consensus_domain(pos).unwrap();
         blockchain
             .submit_domain_commitment(commitment_for(&pow, 1, 0, 1))
             .unwrap();
@@ -819,9 +819,7 @@ mod settlement_prod_tests {
         let mut blockchain = test_chain();
         let mut pow = domain(1, ConsensusKind::PoW);
         pow.finality_adapter = "poa-authority-quorum".into();
-        let err = blockchain
-            .register_consensus_domain(pow.clone())
-            .unwrap_err();
+        let err = blockchain.register_consensus_domain(pow).unwrap_err();
         assert!(err.contains("incompatible finality adapter"));
     }
 
@@ -860,7 +858,7 @@ mod settlement_prod_tests {
         let pow = domain(1, ConsensusKind::PoW);
         let pos = domain(2, ConsensusKind::PoS);
         blockchain.register_consensus_domain(pow.clone()).unwrap();
-        blockchain.register_consensus_domain(pos.clone()).unwrap();
+        blockchain.register_consensus_domain(pos).unwrap();
 
         let mut event_tree = DomainEventTree::new();
         for index in 0..3u32 {
@@ -891,9 +889,7 @@ mod settlement_prod_tests {
         let mut commitment = commitment_for(&pow, 44, 0, 9);
         commitment.event_root = event_tree.root();
         let expected_block_hash = commitment.domain_block_hash;
-        blockchain
-            .submit_domain_commitment(commitment.clone())
-            .unwrap();
+        blockchain.submit_domain_commitment(commitment).unwrap();
 
         let event = event_tree.events()[1].clone();
         let proof = event_tree.proof(1).unwrap();
@@ -906,7 +902,7 @@ mod settlement_prod_tests {
             .verify_domain_event_proof(pow.id, 44, 0, [0u8; 32], event.clone(), &proof)
             .is_err());
 
-        let mut wrong_index = proof.clone();
+        let mut wrong_index = proof;
         wrong_index.index = 2;
         assert!(blockchain
             .verify_domain_event_proof(pow.id, 44, 0, expected_block_hash, event, &wrong_index)
@@ -1078,7 +1074,7 @@ mod settlement_prod_tests {
             .lock_bridge_transfer(pow.id, 2, 77, 0, asset_id, owner, recipient, 500, 2_000)
             .unwrap();
 
-        let mut mutated_event = lock_event.clone();
+        let mut mutated_event = lock_event;
         mutated_event.payload_hash = hash_fields_bytes(&[b"mutated-payload"]);
 
         let mut tree = DomainEventTree::new();
@@ -1471,7 +1467,7 @@ mod settlement_prod_tests {
         let c1 = commitment_for(&pow, 10, 0, 1);
         bc.submit_domain_commitment(c1.clone()).unwrap();
 
-        let mut c2 = c1.clone();
+        let mut c2 = c1;
         c2.sequence = 1;
         bc.submit_domain_commitment(c2).unwrap();
     }
@@ -1499,7 +1495,7 @@ mod settlement_prod_tests {
     fn attack_bridge_lock_of_one_unit_cannot_close_an_asset() {
         let mut bc = test_chain();
         let pow = domain(1, ConsensusKind::PoW);
-        bc.register_consensus_domain(pow.clone()).unwrap();
+        bc.register_consensus_domain(pow).unwrap();
 
         let asset = AssetId(hash_fields_bytes(&[b"double-lock-asset"]));
         let owner = test_addr_from_byte(10u8);

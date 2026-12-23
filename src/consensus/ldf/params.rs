@@ -410,9 +410,9 @@ impl LdfParams {
     }
 
     /// Blocks past a checkpoint within which its certificate may stand in a
-    /// header: [`CERTIFICATE_WINDOW_CHECKPOINTS`] checkpoints on testnet and
+    /// header: `CERTIFICATE_WINDOW_CHECKPOINTS` checkpoints on testnet and
     /// mainnet. Where checkpoints come faster, as on a devnet, the votes only
-    /// start [`FINALITY_VOTE_DEPTH`] blocks above one, and the block that can
+    /// start `FINALITY_VOTE_DEPTH` blocks above one, and the block that can
     /// carry their certificate would be the first past two checkpoints: there
     /// it is one checkpoint more than the votes need.
     #[must_use]

@@ -971,7 +971,7 @@ impl super::LdfState {
     /// The rank `member` may propose the fallback block of `height` with, on
     /// a parent stamped `parent_ms` and at `block_ms`: its place in the
     /// height's lock order, once that place's turn has come
-    /// ([`fallback_opens`], then one slot per rank). `None`: the block belongs
+    /// (`fallback_opens`, then one slot per rank). `None`: the block belongs
     /// to lane A or to an earlier rank.
     #[must_use]
     pub fn fallback_rank(

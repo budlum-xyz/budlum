@@ -1088,13 +1088,13 @@ pub(crate) mod tests {
         // Another code hash pinned: the contract is not the registered one.
         let mut other_code = spec.clone();
         other_code.expected_code_hash = Some([0x5A; 32]);
-        let other_sub = submission(&other_code, account.clone(), &storage, true);
+        let other_sub = submission(&other_code, account, &storage, true);
         assert_eq!(
             verify_rollup_state_proof(&other_code, 1, &at(l1_root), &other_sub, Ok(None)),
             Err(RollupVerifyError::CodeHashMismatch)
         );
         // A forged storage node: the root slot no longer opens.
-        let mut forged = storage.clone();
+        let mut forged = storage;
         if let Some(node) = forged.last_mut() {
             if let Some(byte) = node.last_mut() {
                 *byte ^= 1;
@@ -1208,7 +1208,7 @@ pub(crate) mod tests {
         );
 
         // A contract running another verifier program is refused.
-        let mut other_program = spec.clone();
+        let mut other_program = spec;
         other_program.proof_model = RollupProofModel::ValidityProof {
             verifier_program_commitment: [0x98; 32],
             program_commitment_slot: Some(MODEL_SLOT),

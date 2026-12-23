@@ -41,10 +41,10 @@ pub struct BlockHeader {
     pub nonce: u64,
     pub epoch: u64,
     pub slot: u64,
-    /// The digest a domain engine binds its block to (a PoH segment end, a
+    /// The digest a domain engine binds its block to (a `PoH` segment end, a
     /// space-time response). Empty on a hub block.
     pub domain_digest: Vec<u8>,
-    /// The witness a domain engine checks (a PoH segment, a plot opening).
+    /// The witness a domain engine checks (a `PoH` segment, a plot opening).
     /// Empty on a hub block.
     pub domain_witness: Vec<u8>,
     /// The producer's next HCLE link, which elects it for the slot and feeds
@@ -466,10 +466,10 @@ pub struct Block {
     pub tx_root: String,
     pub epoch: u64,
     pub slot: u64,
-    /// The digest a domain engine binds its block to (a PoH segment end, a
+    /// The digest a domain engine binds its block to (a `PoH` segment end, a
     /// space-time response). Empty on a hub block.
     pub domain_digest: Vec<u8>,
-    /// The witness a domain engine checks (a PoH segment, a plot opening).
+    /// The witness a domain engine checks (a `PoH` segment, a plot opening).
     /// Empty on a hub block.
     pub domain_witness: Vec<u8>,
     /// The producer's next HCLE link, which elects it for the slot and feeds
@@ -1301,7 +1301,7 @@ mod tests {
             Box::new(|b| b.next_validator_set_hash = Some([0; 32])),
             Box::new(|b| b.next_lane_set_root = Some([0; 32])),
         ];
-        let mut seen = std::collections::BTreeSet::from([h0.clone()]);
+        let mut seen = std::collections::BTreeSet::from([h0]);
         for change in &changes {
             let mut block = base.clone();
             change(&mut block);

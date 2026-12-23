@@ -2735,7 +2735,7 @@ mod tests {
 
         // The two transcripts below have the same byte-wise XOR (1^2 == 4^7),
         // but their ordered HCLE reveals must produce different randomness.
-        let mut same_xor_variant = chain.clone();
+        let mut same_xor_variant = chain;
         same_xor_variant[1].hcle_reveal = [4; 32];
         same_xor_variant[2].hcle_reveal = [7; 32];
         assert_ne!(
@@ -2762,7 +2762,7 @@ mod tests {
             .unwrap();
         assert_eq!(before_restart, after_restart);
 
-        let mut recent_epoch_variant = chain.clone();
+        let mut recent_epoch_variant = chain;
         for block in &mut recent_epoch_variant[4..8] {
             block.hcle_reveal = [0xEE; 32];
             block.hash = format!("alternate-recent-epoch-{}", block.index);

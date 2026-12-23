@@ -778,10 +778,7 @@ mod tests {
         let mut forged = make_block(999_999, &zero);
         forged.hash = forged.calculate_hash();
         assert_eq!(engine.fork_choice_score(&[forged.clone()]), 0);
-        assert_eq!(
-            engine.fork_choice_score(&[genesis.clone(), b1.clone(), forged]),
-            1
-        );
+        assert_eq!(engine.fork_choice_score(&[genesis, b1.clone(), forged]), 1);
     }
 
     #[test]

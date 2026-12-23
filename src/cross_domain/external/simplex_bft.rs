@@ -1414,7 +1414,7 @@ mod tests {
     #[test]
     fn simplex_bft_admits_fault_probes_and_verifies_nec_and_epoch_rotation() {
         let (vals, pinned, _, raw) = build_gap_fixture();
-        let adapter = SimplexBftAdapter::new(NET, Some(pinned.clone())).with_golden(raw.clone());
+        let adapter = SimplexBftAdapter::new(NET, Some(pinned)).with_golden(raw.clone());
         let policy = VerificationPolicy {
             min_depth: 1,
             max_age: 500,
@@ -1546,7 +1546,7 @@ mod tests {
         // 1. Missing intermediate skip certificate -> ConsensusRule.
         let mut missing_skip = bundle.clone();
         missing_skip.skip_certs.pop();
-        let mut r = raw.clone();
+        let mut r = raw;
         r.payload = encode_simplex_evidence(&missing_skip).unwrap();
         let err = adapter
             .verify(&r, &policy)

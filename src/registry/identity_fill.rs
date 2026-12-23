@@ -1106,7 +1106,7 @@ mod tests {
             Err(FillError::WrongDocument)
         );
         // A wrong preimage never reaches the fill at all.
-        let mut lying = disclosure.clone();
+        let mut lying = disclosure;
         lying.value = "Impostor".to_string();
         assert!(matches!(
             build_presentation(&registry, &requester, &subject, template, &[lying], 200),
@@ -1328,13 +1328,7 @@ mod tests {
         };
         let cid = credential_id(&credential);
         registry
-            .apply(
-                &poa,
-                IdentityOp::Issue {
-                    credential: credential.clone(),
-                },
-                0,
-            )
+            .apply(&poa, IdentityOp::Issue { credential }, 0)
             .unwrap();
         let (honest_doc, mut honest_receipt) = build_presentation(
             &registry,
@@ -1432,13 +1426,7 @@ mod tests {
         };
         let cid = credential_id(&credential);
         registry
-            .apply(
-                &poa,
-                IdentityOp::Issue {
-                    credential: credential.clone(),
-                },
-                0,
-            )
+            .apply(&poa, IdentityOp::Issue { credential }, 0)
             .unwrap();
         let (two_doc, mut valid_receipt) = build_presentation(
             &registry,

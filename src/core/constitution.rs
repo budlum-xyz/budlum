@@ -17,7 +17,7 @@
 //! `crypto::auth_policy::verify_v5`, which the wallet core builds without
 //! this module.
 //!
-//! WIRING: library - check_quorum, check_policy_minimum, check_long_lived_hash, check_finality_authority, check_stamped_block, check_dead_leg, check_lane_removal: the rules stand ready for paths the tree does not have yet. The coded quorums are const-asserted with `quorum_holds`, and no quorum is read from configuration; no network minimum policy, no algebraic long-lived hash, no fixed-key or heir finality claim, no stamped block and no lane removal exists. The path that introduces one calls its check.
+//! WIRING: library - `check_quorum`, `check_policy_minimum`, `check_long_lived_hash`, `check_finality_authority`, `check_stamped_block`, `check_dead_leg`, `check_lane_removal`: the rules stand ready for paths the tree does not have yet. The coded quorums are const-asserted with `quorum_holds`, and no quorum is read from configuration; no network minimum policy, no algebraic long-lived hash, no fixed-key or heir finality claim, no stamped block and no lane removal exists. The path that introduces one calls its check.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

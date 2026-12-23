@@ -562,7 +562,7 @@ mod tests {
     fn placement_is_the_same_everywhere_and_depends_on_the_seed() {
         let dir = Directory::new((1..=200).map(|b| holder(b, Class::Full, 0)).collect());
         let a = place_segment(&[5; 32], &[6; 32], 3, 4096, &dir, &RULE).unwrap();
-        let b = place_segment(&[5; 32], &[6; 32], 3, 4096, &dir.clone(), &RULE).unwrap();
+        let b = place_segment(&[5; 32], &[6; 32], 3, 4096, &dir, &RULE).unwrap();
         assert_eq!(a, b);
         assert_eq!(a.full, 128);
         let c = place_segment(&[7; 32], &[6; 32], 3, 4096, &dir, &RULE).unwrap();
@@ -628,7 +628,7 @@ mod tests {
         assert_eq!(h.address, [5; 32]);
         let m = renewal_holder(&[1; 32], &[2; 32], 0, &dir, Class::Mobile, &exclude).unwrap();
         assert_eq!(m.address, [9; 32]);
-        let mut all = exclude.clone();
+        let mut all = exclude;
         all.push([5; 32]);
         all.push([9; 32]);
         assert!(renewal_holder(&[1; 32], &[2; 32], 0, &dir, Class::Mobile, &all).is_none());

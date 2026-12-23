@@ -558,7 +558,7 @@ fn output_composer_attested_verifies_uer_batch_synchronous_steps_and_rejects_for
 
     let plan = OutputCompositionPlan {
         plan_id: String::from("sync-evm-wasm-v1"),
-        steps: vec![evm_step.clone(), wasm_step.clone()],
+        steps: vec![evm_step, wasm_step],
         bindings: vec![OutputBinding {
             from_step: String::from("evm_leg"),
             selector: OutputSelector::TypedField {
@@ -581,7 +581,7 @@ fn output_composer_attested_verifies_uer_batch_synchronous_steps_and_rejects_for
     attestations.insert(
         String::from("wasm_leg"),
         StepReceiptAttestation::UerBatch {
-            inclusion: Box::new(p1.clone()),
+            inclusion: Box::new(p1),
             batch_root,
         },
     );
@@ -969,7 +969,7 @@ fn an_honest_voucher_settles_offline_and_an_expired_or_zero_identity_one_is_refu
         },
         PreauthorizedSpendAccount {
             asset_id: [0u8; 32],
-            ..account.clone()
+            ..account
         },
     ] {
         assert!(matches!(
@@ -1467,7 +1467,7 @@ fn identity_profile_linked_account_requires_ownership_signature_or_external_doma
     assert_eq!(other_chain_card.status, EvidenceStatus::Unverified);
 
     // Wrong subject_name invalidates the ownership proof fail-closed.
-    let mut stolen_claim = claim.clone();
+    let mut stolen_claim = claim;
     stolen_claim.subject_name = String::from("mallory.bud");
     let rejected_card = evaluate_linked_account_evidence(
         &stolen_claim,

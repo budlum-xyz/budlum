@@ -364,7 +364,7 @@ fn grandpa_observes_only_ed25519_and_refuses_a_forged_precommit_signature() {
         .sign_precommit(NET, 3, 6, b10.block_hash, 10)
         .ed25519_sig;
     let bad_payload =
-        encode_grandpa_justification_evidence(3, 5, b10.clone(), Vec::new(), vec![p0, forged])
+        encode_grandpa_justification_evidence(3, 5, b10, Vec::new(), vec![p0, forged])
             .expect("encodes");
     let ev_forged = RawConsensusEvidence {
         payload: bad_payload,
@@ -518,7 +518,7 @@ fn grandpa_rotates_authority_set_via_scheduled_change_and_slashes_equivocation()
         set_id: 8,
         round: 1,
         first: eq_valid.first.clone(),
-        second: eq_valid.first.clone(),
+        second: eq_valid.first,
     };
     let err = adjudicate_grandpa_equivocation(NET, &pinned8, &eq_same)
         .expect_err("identical precommits are not an equivocation");
@@ -653,7 +653,7 @@ fn grandpa_intake_lifecycle_pins_rotates_and_faults_on_equivocation() {
             budlum_core::cross_domain::external::intake::AnchorFamily::Grandpa,
             NET
         ),
-        Some(PinnedExternalAnchor::Grandpa(pinned.clone()))
+        Some(PinnedExternalAnchor::Grandpa(pinned))
     );
     let rotated = intake
         .rotate_grandpa_authority_set(NET, &handoff, next_authorities, &next_golden)
@@ -667,7 +667,7 @@ fn grandpa_intake_lifecycle_pins_rotates_and_faults_on_equivocation() {
         intake.entries.get(&key).expect("entry").spec,
         AdapterSpec::PolkadotGrandpa {
             network: NET.to_string(),
-            pinned: Some(rotated.clone()),
+            pinned: Some(rotated),
         }
     );
     // The same handoff cannot rotate twice: the set id has moved on.

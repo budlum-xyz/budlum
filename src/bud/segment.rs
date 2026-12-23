@@ -400,7 +400,7 @@ mod tests {
         assert_ne!(object_commitment(&[[9u8; 32]]), [9u8; 32]);
         let obj: Vec<u8> = (0..200u8).collect();
         let c1 = commit_object(&obj, &SMALL).unwrap();
-        let mut tampered = obj.clone();
+        let mut tampered = obj;
         tampered[150] ^= 1;
         assert_ne!(c1, commit_object(&tampered, &SMALL).unwrap());
     }
