@@ -183,6 +183,12 @@ struct PendingTx {
     offered_from: u64,
 }
 
+impl PendingTx {
+    fn rate(&self) -> u128 {
+        fee_rate(self.tx.fee, self.charged)
+    }
+}
+
 /// How often a block built here refuses to execute a transaction before the
 /// pool gives it up. The wait doubles after each refusal, so the last one is
 /// 127 blocks after the first.
@@ -231,7 +237,8 @@ pub struct Mempool {
 
     by_sender: HashMap<Address, BTreeMap<u64, String>>,
 
-    by_fee: BTreeMap<u64, BTreeSet<String>>,
+    /// The hashes by what they pay for each byte ([`fee_rate`]).
+    by_fee: BTreeMap<u128, BTreeSet<String>>,
 
     /// The running total of admitted transaction bytes.
     ///
@@ -284,6 +291,16 @@ pub fn charged_bytes(tx: &Transaction) -> usize {
     use prost::Message;
     let proto = crate::network::proto_conversions::pb::ProtoTransaction::from(tx);
     proto.encoded_len()
+}
+
+/// What `fee` pays for each of `bytes`, in 2^-32 atoms.
+///
+/// A block runs out of bytes long before it runs out of transactions, so the
+/// bytes are what a bid is for: by the fee alone, a few transactions of the
+/// largest size would outbid a whole block of ordinary ones at the price of
+/// one.
+fn fee_rate(fee: u64, bytes: usize) -> u128 {
+    (u128::from(fee) << 32) / (bytes.max(1) as u128)
 }
 
 /// The most heir relays the pool holds that pay less than the minimum fee.
@@ -707,7 +724,7 @@ impl Mempool {
                         self.evict_one_excess_duty_slot(&tx.from, newcomer_batches)
                     })
                 } else {
-                    self.evict_lowest_fee_silent(&tx)
+                    self.evict_lowest_fee_silent(&tx, fee_rate(tx.fee, incoming))
                 };
                 let Some(victim) = victim else {
                     for victim in duty_victims {
@@ -743,6 +760,7 @@ impl Mempool {
         if projected > self.config.max_pool_bytes
             && !self.evict_until_bytes_fit(
                 &tx,
+                fee_rate(tx.fee, incoming),
                 projected - self.config.max_pool_bytes,
                 duty.is_some(),
             )
@@ -771,7 +789,7 @@ impl Mempool {
             .or_default()
             .insert(tx.nonce, tx.hash.clone());
         self.by_fee
-            .entry(tx.fee)
+            .entry(fee_rate(tx.fee, incoming))
             .or_default()
             .insert(tx.hash.clone());
 
@@ -816,10 +834,11 @@ impl Mempool {
                 }
             }
 
-            if let Some(fee_txs) = self.by_fee.get_mut(&pending.tx.fee) {
+            let rate = pending.rate();
+            if let Some(fee_txs) = self.by_fee.get_mut(&rate) {
                 fee_txs.remove(hash);
                 if fee_txs.is_empty() {
-                    self.by_fee.remove(&pending.tx.fee);
+                    self.by_fee.remove(&rate);
                 }
             }
             if let Some(journal) = self.journal.as_mut() {
@@ -912,14 +931,14 @@ impl Mempool {
             .or_default()
             .insert(pending.tx.nonce, pending.tx.hash.clone());
         self.by_fee
-            .entry(pending.tx.fee)
+            .entry(pending.rate())
             .or_default()
             .insert(pending.tx.hash.clone());
         self.resident_bytes = self.resident_bytes.saturating_add(pending.charged);
         self.transactions.insert(pending.tx.hash.clone(), pending);
     }
 
-    /// The transactions a block should carry, by fee, honouring the duty lane's
+    /// The transactions a block should carry, by fee for each byte, honouring the duty lane's
     /// share of the block.
     ///
     /// The duty lane may fill at most `duty_block_bytes` of the block.
@@ -1360,18 +1379,23 @@ impl Mempool {
                 self.by_sender.remove(&pending.tx.from);
             }
         }
-        if let Some(fee_txs) = self.by_fee.get_mut(&pending.tx.fee) {
+        let rate = pending.rate();
+        if let Some(fee_txs) = self.by_fee.get_mut(&rate) {
             fee_txs.remove(hash);
             if fee_txs.is_empty() {
-                self.by_fee.remove(&pending.tx.fee);
+                self.by_fee.remove(&rate);
             }
         }
         Some(pending)
     }
 
-    fn evict_lowest_fee_silent(&mut self, new_tx: &Transaction) -> Option<PendingTx> {
-        for (&fee, hashes) in &self.by_fee {
-            if new_tx.fee <= fee {
+    fn evict_lowest_fee_silent(
+        &mut self,
+        new_tx: &Transaction,
+        new_rate: u128,
+    ) -> Option<PendingTx> {
+        for (&rate, hashes) in &self.by_fee {
+            if new_rate <= rate {
                 // `by_fee` is ordered, so nothing further down can be cheaper.
                 break;
             }
@@ -1450,13 +1474,14 @@ impl Mempool {
     fn evict_until_bytes_fit(
         &mut self,
         new_tx: &Transaction,
+        new_rate: u128,
         needed: usize,
         is_duty: bool,
     ) -> bool {
         let mut victims: Vec<String> = Vec::new();
         let mut freed = 0usize;
-        'outer: for (&fee, hashes) in &self.by_fee {
-            if !is_duty && new_tx.fee <= fee {
+        'outer: for (&rate, hashes) in &self.by_fee {
+            if !is_duty && new_rate <= rate {
                 // `by_fee` is ordered, so nothing further down can be cheaper.
                 break;
             }
@@ -1734,8 +1759,8 @@ mod tests {
     #[test]
     fn a_refused_bundle_keeps_an_entry_a_member_resubmitted() {
         let small = create_test_tx_sized(1, 0, 5, 0);
-        let large = create_test_tx_sized(2, 0, 6, 1_000);
-        let evictor = create_test_tx_sized(3, 0, 20, 5_000);
+        let large = create_test_tx_sized(2, 0, 60, 1_000);
+        let evictor = create_test_tx_sized(3, 0, 600, 5_000);
         let refused = create_test_tx_from_seed(4, 0, 0);
         // Room for `evictor` beside `small`, not beside `large`: admitting
         // `evictor` evicts both, cheapest first, and `small` then fits again.
@@ -1978,6 +2003,34 @@ mod tests {
         );
         assert_eq!(pool.len(), before_len, "a refusal evicted a resident");
         assert_eq!(pool.resident_bytes(), before_bytes);
+    }
+
+    /// A block holds few transactions of the largest size. Bidding with them
+    /// takes what the bytes cost, not what one ordinary transaction pays.
+    #[test]
+    fn a_large_transaction_outbids_by_the_byte() {
+        let mut pool = Mempool::default();
+        let giant = create_test_tx_sized(1, 0, 1_000, 100_000);
+        let small = create_test_tx_sized(2, 0, 200, 0);
+        let rich = create_test_tx_sized(3, 0, 1_000_000, 100_000);
+        for tx in [&giant, &small, &rich] {
+            pool.add_transaction(tx.clone()).unwrap();
+        }
+        let order: Vec<_> = pool
+            .get_sorted_transactions(3)
+            .into_iter()
+            .map(|tx| tx.hash)
+            .collect();
+        assert_eq!(order, [rich.hash, small.hash.clone(), giant.hash.clone()]);
+
+        // A pool out of slots gives up the cheapest by the byte too.
+        let mut full = Mempool::new(MempoolConfig {
+            max_size: 1,
+            ..MempoolConfig::default()
+        });
+        full.add_transaction(giant).unwrap();
+        full.add_transaction(small.clone()).unwrap();
+        assert_eq!(full.get_sorted_transactions(2)[0].hash, small.hash);
     }
 
     /// A richer transaction evicts cheaper ones until its bytes fit.

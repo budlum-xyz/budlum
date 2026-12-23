@@ -42,7 +42,7 @@
 - [33. Validator lifecycle: multi-role architecture](#33-validator-lifecycle-multi-role-architecture)
 - [34. Pollen data rights lifecycle](#34-pollen-data-rights-lifecycle)
 - [35. Relayer policy layer](#35-relayer-policy-layer)
-- [36. Fee market (EIP-1559)](#36-fee-market-eip-1559)
+- [36. Fee market](#36-fee-market)
 - [37. AI execution proof pipeline](#37-ai-execution-proof-pipeline)
 - [39. BNS (Budlum Name Service) lifecycle](#39-bns-budlum-name-service-lifecycle)
 - [40. SocialFi NFT lifecycle](#40-socialfi-nft-lifecycle)
@@ -871,13 +871,12 @@ flowchart TD
     TotalBud --> CapCheck
   end
 
-  subgraph sg46[Fee market -EIP-1559]
+  subgraph sg46[Fee market]
 
-    BaseFee[block base_fee] --> Adjust[±12.5% based on gas usage]
-    Adjust --> NewBase[block N base_fee]
-    Tx2[Transaction] --> Effective["effective_fee = min max_fee base_fee+priority"]
-    Effective --> Burn2[base_fee portion burned]
-    Effective --> Tip[priority_fee -> proposer]
+    BaseFee[block base_fee] --> Adjust[+-12.5% by how full the block is]
+    Adjust --> NewBase[next block base_fee]
+    Tx2[Transaction with one flat fee] --> Floor["fee >= base_fee + share of the amount"]
+    Floor --> Producer[fee less the metabolic burn -> producer]
   end
 ```
 
@@ -1269,21 +1268,24 @@ flowchart LR
   Slashing --> WrongRelay[Wrong-relay -> 100%]
 ```
 
-## 36. Fee market (EIP-1559)
+## 36. Fee market
 
 ```mermaid
 flowchart LR
-  Block[Block base_fee] --> Calc[next_base_fee calculation]
-  Calc --> Adjustment[±12.5% adjustment based on gas usage]
-  Adjustment --> BaseFee[Block N base_fee]
-  Tx[Transaction] --> Bid["FeeBid: max_fee + max_priority_fee"]
-  Bid --> Effective["effective_fee = min(max_fee, base_fee + priority)"]
-  Effective --> Check["effective_fee >= base_fee?"]
+  Block[Block] --> Full{"more than 50 transactions, or more than half of its bytes?"}
+  Full -->|yes| Up[base_fee + 1/8, at least 1, at most 10 BUD]
+  Full -->|no| Down[base_fee - 1/8, at least 1, not below the genesis value]
+  Tx[Transaction with one flat fee] --> Check["fee >= base_fee + share of the amount?"]
   Check -->|yes| Accept[Accepted]
   Check -->|no| Reject["Rejected, underpriced"]
-  Accept --> Burn[base_fee burned]
-  Accept --> Tip[priority_fee -> proposer]
+  Accept --> Order[Producers take the highest fee per byte first]
+  Order --> Split[fee less the metabolic burn -> producer]
 ```
+
+A transaction pays its whole fee; there is no priority fee and no refund. The
+bytes of a block are measured on the wire against 125,000, half of what a
+block of transactions with a hash-based witness holds
+(`Blockchain::adjust_base_fee`).
 
 ## 37. AI execution proof pipeline
 
@@ -1358,10 +1360,10 @@ flowchart TD
   Decode --> Admit["Admission: nonce + balance + type rules"]
   Admit --> Pool[Mempool pool max_size=20000]
   Pool --> PerSender[max_per_sender=100]
-  Pool --> Evict[evict_lowest_fee when full]
+  Pool --> Evict[the lowest fee per byte leaves when full]
   Pool --> RBF[Replace-By-Fee: higher fee replaces]
   Pool --> Dedup[Duplicate tx rejection]
-  Pool --> Select[Block producer selects by fee priority]
+  Pool --> Select[Block producer selects by fee per byte, overdue transactions first]
   Select --> Block[Included in next block]
   Select --> Expire[Stale tx removed after N blocks]
 ```
