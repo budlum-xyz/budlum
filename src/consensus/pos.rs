@@ -118,6 +118,9 @@ type LaneBStore = (
 /// The answer a derivation gives while its thread still runs.
 const STILL_DERIVING: &str = "the lane signer is still being derived off the event loop";
 
+/// The refusal of a block preview by a validator that does not lead the slot.
+pub(crate) const NOT_ELECTED: &str = "Not elected to lead this slot";
+
 /// What a lane A signer is derived for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LaneAWant {
@@ -1170,7 +1173,7 @@ impl PoSEngine {
                             }
                         }
                         if !elected {
-                            return Err(ConsensusError("Not elected to lead this slot".into()));
+                            return Err(ConsensusError(NOT_ELECTED.into()));
                         }
                     }
 
@@ -1234,7 +1237,7 @@ impl PoSEngine {
             }
         }
 
-        Err(ConsensusError("Not elected to lead this slot".into()))
+        Err(ConsensusError(NOT_ELECTED.into()))
     }
 }
 /// The price of the leader round `block` claims in its nonce. Every producer's

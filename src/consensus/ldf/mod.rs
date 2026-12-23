@@ -118,7 +118,9 @@ pub struct LdfState {
     pub committee_seats: Vec<CommitteeSeat>,
     /// Lock hashes of the window, by height.
     pub locks: BTreeMap<u64, [u8; 32]>,
-    /// The ladder head: `(index, value)` of the last locked block.
+    /// The ladder head: `(index, value)` of the last locked block. The index
+    /// counts locked blocks. It is no height: each provisional block leaves
+    /// it one further behind ([`Self::last_locked_height`]).
     pub ladder: (u64, [u8; 32]),
     /// The sidecar commitment of the latest checkpoint.
     pub sidecar: Option<[u8; 32]>,
@@ -1218,7 +1220,7 @@ impl LdfState {
 
     /// The height of the latest locked block, if any.
     #[must_use]
-    fn last_locked_height(&self) -> Option<u64> {
+    pub fn last_locked_height(&self) -> Option<u64> {
         self.locks.keys().next_back().copied()
     }
 

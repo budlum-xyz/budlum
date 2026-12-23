@@ -452,8 +452,14 @@ impl Blockchain {
         use crate::consensus::ldf::lock::LaneFlags;
         let ldf = &self.state.settlement.ldf;
         let to_gauge = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+        // A chain without a lane B has no locks to fall behind.
+        let locked = if ldf.committee.is_empty() {
+            head_height
+        } else {
+            ldf.last_locked_height().unwrap_or(0)
+        };
         m.lock_lag_blocks
-            .set(to_gauge(head_height.saturating_sub(ldf.ladder.0)));
+            .set(to_gauge(head_height.saturating_sub(locked)));
         m.checkpoints_without_quorum
             .set(to_gauge(ldf.checkpoints_without_quorum));
         // The block nonce is the leader round only under PoS; another
@@ -9005,7 +9011,13 @@ impl Blockchain {
             self.consensus
                 .preview_block_with_chain(&mut block, &self.state, &self.chain)
         {
-            tracing::warn!("Local block preview failed: {error}");
+            // Not to lead a round is the normal case, once a second on every
+            // validator; the rest is worth a warning.
+            if error.0 == crate::consensus::pos::NOT_ELECTED {
+                tracing::debug!("no block from this node: {error}");
+            } else {
+                warn!("Local block preview failed: {error}");
+            }
             return None;
         }
 

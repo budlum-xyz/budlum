@@ -7334,7 +7334,8 @@ impl Node {
                                 // private address is only believable on a
                                 // private network.
                                 if !advertised_address_is_allowed(&addr, allow_private_in_dht) {
-                                    warn!("Refusing private address {addr} from {identified}");
+                                    // Any node behind NAT names some.
+                                    tracing::debug!("Refusing private address {addr} from {identified}");
                                     continue;
                                 }
                                 self.swarm.behaviour_mut().kad.add_address(&identified, addr);

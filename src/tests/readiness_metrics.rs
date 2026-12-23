@@ -442,7 +442,11 @@ fn ldf_health_gauges_follow_the_chain_and_the_lane_b_key() {
     };
     {
         let ldf = &mut bc.state.settlement.ldf;
-        ldf.ladder = (2, [9; 32]);
+        ldf.committee = lane_b_committee(MEMBER);
+        // The ladder counts locked blocks, and earlier provisional blocks
+        // left it behind the height for good.
+        ldf.ladder = (1, [9; 32]);
+        ldf.locks = [(2, [9; 32])].into();
         ldf.checkpoints_without_quorum = 2;
         // Domain 7 echoed two checkpoints, domain 8 one: two domains.
         ldf.echoes.insert((2, 7), echo(2, 7));
@@ -470,7 +474,8 @@ fn ldf_health_gauges_follow_the_chain_and_the_lane_b_key() {
     bc.state.settlement.ldf.final_height = 4 + stale_after;
     // The lock catches up and the network recovers: the gauges describe the
     // gap, not a latch.
-    bc.state.settlement.ldf.ladder = (5, [9; 32]);
+    bc.state.settlement.ldf.ladder = (2, [9; 32]);
+    bc.state.settlement.ldf.locks.insert(5, [9; 32]);
     bc.state.settlement.ldf.checkpoints_without_quorum = 0;
     for block in &mut bc.chain {
         block.lane_flags = LaneFlags::default();
@@ -485,6 +490,23 @@ fn ldf_health_gauges_follow_the_chain_and_the_lane_b_key() {
     assert_eq!(metrics.skipped_leader_rounds_recent.get(), 0);
 }
 
+/// A committee of one lane B member.
+fn lane_b_committee(member: [u8; 32]) -> crate::consensus::ldf::lanes::LaneSet {
+    use crate::consensus::ldf::{lanes, sig::Lane, sig::LaneSigner};
+    use budlum_budl::lms::LmsHeight;
+    let mut set = lanes::LaneSet::new(Lane::B);
+    set.insert(lanes::LaneMember {
+        id: member,
+        weight: 1,
+        key: LaneSigner::lms(LmsHeight::H5, [0x11; 32], [0x22; 16]).key(),
+        export_key: Vec::new(),
+        next: None,
+        standby: None,
+    })
+    .unwrap();
+    set
+}
+
 /// A node without a lane B key reads 0 leaves of 0, and a PoW nonce is not
 /// read as skipped leader rounds.
 #[test]
@@ -496,6 +518,7 @@ fn ldf_health_gauges_read_zero_without_a_lane_b_key_or_a_round_nonce() {
     bc.chain.push(block);
     bc.emit_chain_metrics();
     assert_eq!(metrics.skipped_leader_rounds_recent.get(), 0);
+    assert_eq!(metrics.lock_lag_blocks.get(), 0, "no lane B, no lock due");
     assert_eq!(metrics.lane_b_leaves_left.get(), 0);
     assert_eq!(metrics.lane_b_leaves_total.get(), 0);
 }

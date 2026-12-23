@@ -2222,12 +2222,14 @@ async fn async_main() {
     // Start Relayer Worker if configured. Without a producer address there is
     // no identity to attribute relay actions to; the worker is not started
     // with the zero address in that slot, the same way the block producer
-    // below declines without one.
-    let relayer_identity = if config.role == "relayer" || config.role == "validator" {
+    // below declines without one. Only the relayer role asks for the worker:
+    // a validator used to start one as well, which had no signing key, stopped
+    // at once and left an error in the log of every validator.
+    let relayer_identity = if config.role == "relayer" {
         let identity = cli_producer_address;
         if identity.is_none() {
             tracing::warn!(
-                "Relayer: no relayer address configured (--validator-address / validator key); the relayer worker is not started."
+                "Relayer: no relayer address configured (--validator-address); the relayer worker is not started."
             );
         }
         identity
