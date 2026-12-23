@@ -42,11 +42,13 @@ type Perm = Poseidon1Goldilocks<WIDTH>;
 type Hash = PaddingFreeSponge<Perm, WIDTH, RATE, DIGEST>;
 type Compress = TruncatedPermutation<Perm, 2, DIGEST, WIDTH>;
 type Packed = <F as Field>::Packing;
+/// WIRING: `ChildConfig` of the open class opens its rows through it.
 pub(super) type ValMmcs = MerkleTreeMmcs<Packed, Packed, Hash, Compress, 2, DIGEST>;
 pub(super) type FriMmcs = ExtensionMmcs<F, EF, ValMmcs>;
 type Challenger = DuplexChallenger<F, Perm, WIDTH, RATE>;
 type Pcs = TwoAdicFriPcs<F, Radix2DitParallel<F>, ValMmcs, FriMmcs>;
 
+/// WIRING: the hiding class commits through it.
 pub(super) type HidingValMmcs = p3_merkle_tree::MerkleTreeHidingMmcs<
     Packed,
     Packed,
@@ -57,6 +59,7 @@ pub(super) type HidingValMmcs = p3_merkle_tree::MerkleTreeHidingMmcs<
     DIGEST,
     HIDING_SALT_ELEMS,
 >;
+/// WIRING: the hiding class folds through it.
 pub(super) type HidingFriMmcs = ExtensionMmcs<F, EF, HidingValMmcs>;
 type HidingPcs =
     p3_fri::HidingFriPcs<F, Radix2DitParallel<F>, HidingValMmcs, HidingFriMmcs, HidingRng>;

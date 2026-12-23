@@ -43,11 +43,14 @@ use crate::plonky3_prover::{
 };
 
 /// Backend label of a proof under the profile.
+/// exposed for: a reader that tells a profile proof from the other classes.
 pub const BACKEND_PQ: &str = "Plonky3-Keccak512-Goldilocks5";
 /// Name of the FRI parameters of the profile.
+/// exposed for: a reader that tells a profile proof from the other classes.
 pub const PQ_FRI_PARAMS_ID: &str = "fri-blowup16-q122-pow16-pq";
 /// Largest accepted proof. The one-step proof is 1,523,630 bytes; each doubling
 /// of the trace adds one Merkle level per query and commitment.
+/// exposed for: a transport that bounds what it buffers.
 pub const MAX_PQ_PROOF_BYTES: usize = 8 << 20;
 
 /// 64-bit words of a digest.

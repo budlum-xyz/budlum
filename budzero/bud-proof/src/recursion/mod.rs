@@ -60,6 +60,7 @@ const TAG_LEAF: u64 = 0x4255_445A_4C45_4146;
 const TAG_NODE: u64 = 0x4255_445A_4E4F_4445;
 
 /// Largest supported number of proofs under one proof.
+/// exposed for: a prover that chooses the shape of its tree.
 pub const MAX_FAN_IN: usize = 16;
 /// Largest supported number of levels.
 pub const MAX_LEVELS: usize = 8;
@@ -130,6 +131,7 @@ where
 }
 
 /// The generator of an auxiliary trace from the drawn challenges.
+/// exposed for: the type of the trace builder's result.
 pub type AuxTrace = Box<dyn FnOnce(&[config::EF]) -> RowMajorMatrix<F>>;
 
 /// Prove any AIR as an open child. `aux` is the width of the auxiliary trace
@@ -192,6 +194,7 @@ pub fn hiding_commitment_digest(vk: &PreprocessedVerifierKey<RecursionHidingConf
 }
 
 /// The key of one level: all a verifier needs of its circuit.
+/// exposed for: the type of `Tree::keys` and `TreeVerifier`.
 #[derive(Clone)]
 pub struct LevelKey {
     vk: PreprocessedVerifierKey<RecursionConfig>,
@@ -211,6 +214,7 @@ impl LevelKey {
 }
 
 /// Size of a circuit, for the measurements.
+/// exposed for: the type of `Tree::sizes`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CircuitSize {
     /// Trace rows, as a power of two.
@@ -262,6 +266,7 @@ impl RecursionEnvelope {
 
 /// The proof of one subtree and what it states, so that the proofs of a
 /// large tree can be made in separate steps or on separate machines.
+/// exposed for: the prover of a large tree, as the `window_tree` example is.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Subtree {

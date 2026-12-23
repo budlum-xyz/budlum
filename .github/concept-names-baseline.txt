@@ -21,7 +21,7 @@ Liquid storage|0|0
 Living Threshold|0|0
 Mikoriza|0|0
 Mobile Self|1|2
-PUL|12|96
+PUL|12|66
 Pollen|44|524
 Regeneration|22|91
 Sera|0|0

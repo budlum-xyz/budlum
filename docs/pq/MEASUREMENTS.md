@@ -216,7 +216,7 @@ rows are reopened by a `ProtocolDecision`.
 
 Measured on 4 virtual cores of an Intel Xeon at 2.10 GHz with 15 GB of memory, all cores in use
 (`--features parallel`). The harness for the tree is
-`budzero/bud-pul/examples/window_tree.rs`; the single children are the tests
+the `window_tree` example of the stamp crate; the single children are the tests
 `a_parent_verifies_an_open_child` and `a_parent_verifies_a_hiding_child` of `bud-proof`. The build was
 a release build with `opt-level = 2` and without link-time optimisation. The timings are the machine's;
 rows, permutations and multiply-adds follow from the circuit.

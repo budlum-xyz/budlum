@@ -22,7 +22,6 @@ budzero/bud-proof/src/bud_stark/verifier.rs	enum	VerificationError
 budzero/bud-proof/src/bud_stark/verifier.rs	fn	recompose_quotient_from_chunks
 budzero/bud-proof/src/bud_stark/verifier.rs	fn	verify_constraints
 budzero/bud-proof/src/plonky3_air.rs	const	POSEIDON_HALF_FULL
-budzero/bud-proof/src/plonky3_prover.rs	fn	to_public_values
 budzero/bud-proof/src/plonky3_prover.rs	fn	trace_matrix
 budzero/bud-state/src/lib.rs	fn	get_empty_hash
 budzero/bud-state/src/lib.rs	fn	hash_account
@@ -143,7 +142,6 @@ crates/ai-inference/crates/ai-knowledge/src/memory.rs	enum	MemoryRecord
 crates/ai-inference/crates/ai-knowledge/src/memory.rs	fn	decisions_for
 crates/ai-inference/crates/ai-knowledge/src/memory.rs	fn	failures_for
 crates/ai-inference/crates/ai-knowledge/src/memory.rs	fn	relevant_runs
-crates/ai-inference/crates/ai-knowledge/src/memory.rs	fn	runs
 crates/ai-inference/crates/ai-knowledge/src/memory.rs	struct	TaskCommand
 crates/ai-inference/crates/ai-knowledge/src/memory.rs	struct	TaskDecision
 crates/ai-inference/crates/ai-knowledge/src/memory.rs	struct	TaskFailure
@@ -578,7 +576,6 @@ src/network/node.rs	fn	accepts_storage_work
 src/network/node.rs	fn	apply_power_mode
 src/network/node.rs	fn	broadcast_domain_commitment_sync
 src/network/node.rs	fn	broadcast_slashing_evidence_sync
-src/network/node.rs	fn	broadcast_tx
 src/network/node.rs	fn	new_with_bootstrap
 src/network/node.rs	fn	resolve_dns_seeds
 src/network/node.rs	struct	BudlumBehaviour

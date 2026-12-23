@@ -9,21 +9,17 @@
 //!
 //! Rule 2 is a type: the only value that names a deletable span is
 //! [`ReplaceableSpan`], and only [`confirm`] makes one.
+//!
+//! WIRING: closed - no archive keeps window proofs while the stamp is off on every network.
 
 use bud_proof::recursion::{ChildStatement, RecursionEnvelope, RecursionError, TreeVerifier};
 
 use crate::keccak_chip::KeccakChipError;
-use crate::pul_air::{batch_child_statement, PulStatement};
-
-/// Whether an aggregate of `aggregate_bytes` is worth replacing
-/// `witness_bytes` of raw proofs: strictly less than half.
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
-#[must_use]
-pub fn is_worth_replacing(aggregate_bytes: usize, witness_bytes: usize) -> bool {
-    aggregate_bytes < witness_bytes.div_ceil(2)
-}
+use crate::threshold::{decide, ArchiveDecision};
+use crate::window_air::{batch_child_statement, WindowStatement};
 
 /// Why a span stays raw.
+/// exposed for: the refusal of `confirm`.
 #[derive(Debug, PartialEq, Eq)]
 pub enum KeepRaw {
     /// The aggregate does not save half of the bytes.
@@ -34,6 +30,8 @@ pub enum KeepRaw {
     Unverified(RecursionError),
 }
 
+/// exposed for: the answer of `confirm`.
+///
 /// A span whose raw proofs may be deleted. Holding one means the aggregate
 /// verified for exactly these windows.
 #[derive(Debug)]
@@ -50,6 +48,7 @@ impl ReplaceableSpan {
     }
 
     /// Bytes the deletion frees.
+    /// exposed for: the archive's report of what it dropped.
     #[must_use]
     pub const fn saved_bytes(&self) -> usize {
         self.saved_bytes
@@ -65,11 +64,11 @@ impl ReplaceableSpan {
 /// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub fn confirm(
     verifier: &TreeVerifier,
-    windows: &[Vec<PulStatement>],
+    windows: &[Vec<WindowStatement>],
     witness_bytes: usize,
     aggregate: &RecursionEnvelope,
 ) -> Result<ReplaceableSpan, KeepRaw> {
-    if !is_worth_replacing(aggregate.proof.len(), witness_bytes) {
+    if decide(aggregate.proof.len() as u64, witness_bytes as u64) == ArchiveDecision::KeepLite {
         return Err(KeepRaw::TooLarge);
     }
     let statements = windows
@@ -92,11 +91,11 @@ mod tests {
 
     #[test]
     fn half_of_the_bytes_is_the_threshold() {
-        assert!(!is_worth_replacing(0, 0));
-        assert!(!is_worth_replacing(50, 100));
-        assert!(is_worth_replacing(49, 100));
+        assert!(decide(0, 0) == ArchiveDecision::KeepLite);
+        assert!(decide(50, 100) == ArchiveDecision::KeepLite);
+        assert!(decide(49, 100) == ArchiveDecision::ProduceFull);
         // An odd total rounds against nobody: 50 is less than 50.5.
-        assert!(is_worth_replacing(50, 101));
-        assert!(!is_worth_replacing(51, 101));
+        assert!(decide(50, 101) == ArchiveDecision::ProduceFull);
+        assert!(decide(51, 101) == ArchiveDecision::KeepLite);
     }
 }

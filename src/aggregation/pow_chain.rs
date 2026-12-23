@@ -24,8 +24,8 @@
 //!   of `bits`; a new period needs a new program on the allowlist, which is
 //!   the operator's registration, not the prover's choice.
 //!
-//! WIRING: `prove_pow_chain` is run by a relayer; its object enters a frame
-//! like every `Claim::Prog`, and
+//! WIRING: library - the relayer of a domain runs it. The node reads only what they produce:
+//! the object enters a frame like every `Claim::Prog`, and
 //! `SettlementRegistries::claimed_domain_finality` finalizes the commitment.
 
 use bud_vm::Vm;

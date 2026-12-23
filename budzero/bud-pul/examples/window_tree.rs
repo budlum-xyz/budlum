@@ -15,7 +15,9 @@ use std::path::Path;
 use std::time::Instant;
 
 use bud_proof::recursion::{Child, RecursionEnvelope, Subtree, Tree, TreeVerifier};
-use bud_pul::pul_air::{batch_child_shape, batch_child_statement, prove_batch_child, PulStatement};
+use bud_pul::window_air::{
+    batch_child_shape, batch_child_statement, prove_batch_child, WindowStatement,
+};
 
 const FAN_IN: usize = 8;
 const LEVELS: usize = 2;
@@ -23,13 +25,13 @@ const LEVELS: usize = 2;
 type Outcome<T> = Result<T, Box<dyn std::error::Error>>;
 
 /// Two statements per window.
-fn window(index: usize) -> Vec<PulStatement> {
+fn window(index: usize) -> Vec<WindowStatement> {
     (0..2u8)
         .map(|leg| {
             let mut txid = [0x57; 32];
             txid[0] = u8::try_from(index).unwrap_or(u8::MAX);
             txid[1] = leg;
-            PulStatement {
+            WindowStatement {
                 txid,
                 from_address: [0x41 + leg; 32],
                 suite_id: 3,

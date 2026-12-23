@@ -4,7 +4,7 @@
 //! from_address, suite_id)` carries a valid signature of its suite. This
 //! module proves one half of that claim and binds it to the statements:
 //!
-//! * [`PulStatement`] and [`encode_batch`]: the canonical length-prefixed
+//! * [`WindowStatement`] and [`encode_batch`]: the canonical length-prefixed
 //!   batch encoding;
 //! * [`absorb_states`]: the FIPS-202 `Keccak-f[1600]` absorptions of the
 //!   sponge over the encoded batch (rate 136 bytes, `pad10*1` with domain byte
@@ -20,7 +20,6 @@
 //! not part of the trace. A verified batch says "this proof is the sponge of
 //! exactly these statements", never "these signatures are valid", and no
 //! caller may read it as the latter until that verification is in the trace.
-//! WIRING: library - the AIR-shape helpers here are the proof-side surface the chip benches and tests drive; no node path calls them.
 
 use crate::keccak_chip::{
     keccak_f_trace, output_state, KeccakChipError, MAX_PERMUTATIONS, ROWS_PER_PERMUTATION,
@@ -108,13 +107,13 @@ mod air_cols {
 /// One proven transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 /// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
-pub struct PulStatement {
+pub struct WindowStatement {
     pub txid: [u8; 32],
     pub from_address: [u8; 32],
     pub suite_id: u16,
 }
 
-impl PulStatement {
+impl WindowStatement {
     /// The canonical encoding: each field preceded by its little-endian u64
     /// length.
     #[must_use]
@@ -138,14 +137,14 @@ impl PulStatement {
 
 /// A batch must hold at least one statement, no more than the chip can absorb,
 /// and no statement with an all-zero txid or sender.
-fn check_batch_bounds(statements: &[PulStatement]) -> Result<(), KeccakChipError> {
+fn check_batch_bounds(statements: &[WindowStatement]) -> Result<(), KeccakChipError> {
     if statements.is_empty() {
         return Err(KeccakChipError::Empty);
     }
     if statements.len() > MAX_BATCH_STATEMENTS {
         return Err(KeccakChipError::TooMany(statements.len()));
     }
-    if !statements.iter().all(PulStatement::is_non_zero) {
+    if !statements.iter().all(WindowStatement::is_non_zero) {
         return Err(KeccakChipError::Rejected(
             "stamp statement txid and sender address must be non-zero".into(),
         ));
@@ -156,7 +155,7 @@ fn check_batch_bounds(statements: &[PulStatement]) -> Result<(), KeccakChipError
 /// The encoded batch: the statement count, then every statement.
 #[must_use]
 /// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
-pub fn encode_batch(statements: &[PulStatement]) -> Vec<u8> {
+pub fn encode_batch(statements: &[WindowStatement]) -> Vec<u8> {
     let mut out = (statements.len() as u64).to_le_bytes().to_vec();
     for statement in statements {
         out.extend_from_slice(&statement.encode());
@@ -536,7 +535,7 @@ fn build_batch_public_values(
 #[derive(Clone)]
 /// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub struct PulBatchProof {
-    pub statements: Vec<PulStatement>,
+    pub statements: Vec<WindowStatement>,
     pub keccak: ChipProof,
 }
 
@@ -546,7 +545,7 @@ pub struct PulBatchProof {
 ///
 /// An empty batch, an oversized batch, or a chip refusal.
 /// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
-pub fn prove_batch(statements: Vec<PulStatement>) -> Result<PulBatchProof, KeccakChipError> {
+pub fn prove_batch(statements: Vec<WindowStatement>) -> Result<PulBatchProof, KeccakChipError> {
     let (air, trace, pv) = batch_instance(&statements)?;
     let keccak =
         prove_chip_with_preprocessed(&air, trace, &pv).map_err(KeccakChipError::Rejected)?;
@@ -580,7 +579,7 @@ pub fn verify_batch(proof: &PulBatchProof) -> Result<(), KeccakChipError> {
 /// The AIR, trace and public values of one batch: what
 /// [`prove_batch`] proves and a recursive leaf verifies.
 fn batch_instance(
-    statements: &[PulStatement],
+    statements: &[WindowStatement],
 ) -> Result<(StampSpongeAir, RowMajorMatrix<Goldilocks>, Vec<Goldilocks>), KeccakChipError> {
     check_batch_bounds(statements)?;
     let inputs = absorb_states(&encode_batch(statements));
@@ -604,7 +603,7 @@ fn refused(error: &RecursionError) -> KeccakChipError {
 ///
 /// An empty or oversized batch.
 /// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
-pub fn batch_child_shape(statements: &[PulStatement]) -> Result<ChildShape, KeccakChipError> {
+pub fn batch_child_shape(statements: &[WindowStatement]) -> Result<ChildShape, KeccakChipError> {
     let (air, trace, _) = batch_instance(statements)?;
     let log_rows = trace.height().trailing_zeros() as usize;
     Ok(ChildShape::new(
@@ -624,7 +623,7 @@ pub fn batch_child_shape(statements: &[PulStatement]) -> Result<ChildShape, Kecc
 /// An empty or oversized batch.
 /// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub fn batch_child_statement(
-    statements: &[PulStatement],
+    statements: &[WindowStatement],
 ) -> Result<ChildStatement, KeccakChipError> {
     let (air, trace, public_values) = batch_instance(statements)?;
     let log_rows = trace.height().trailing_zeros() as usize;
@@ -641,7 +640,7 @@ pub fn batch_child_statement(
 ///
 /// As [`prove_batch`].
 /// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
-pub fn prove_batch_child(statements: &[PulStatement]) -> Result<Child, KeccakChipError> {
+pub fn prove_batch_child(statements: &[WindowStatement]) -> Result<Child, KeccakChipError> {
     let (air, trace, public_values) = batch_instance(statements)?;
     prove_open_child(&air, trace, None, public_values).map_err(|e| refused(&e))
 }
@@ -659,8 +658,8 @@ mod tests {
         assert_eq!(ours, theirs);
     }
 
-    fn statement(seed: u8) -> PulStatement {
-        PulStatement {
+    fn statement(seed: u8) -> WindowStatement {
+        WindowStatement {
             txid: [seed; 32],
             from_address: [seed.wrapping_add(1); 32],
             suite_id: u16::from(seed),
@@ -678,7 +677,7 @@ mod tests {
         assert_eq!(verify_batch(&single_proof), Ok(()));
         assert_eq!(prove_batch(Vec::new()).err(), Some(KeccakChipError::Empty));
 
-        let multi: Vec<PulStatement> = (1..=5).map(statement).collect();
+        let multi: Vec<WindowStatement> = (1..=5).map(statement).collect();
         assert!(absorb_states(&encode_batch(&multi)).len() > 1);
         let multi_proof = prove_batch(multi).expect("multi-block batch proves");
         assert_eq!(verify_batch(&multi_proof), Ok(()));
@@ -828,7 +827,7 @@ mod tests {
         // R-9: the archive may drop the raw proof only when the aggregate
         // saves half of the bytes and verifies for this very window.
         let bytes = envelope.proof.len();
-        let decide = |window: &[PulStatement], witness_bytes: usize, proof: &_| {
+        let decide = |window: &[WindowStatement], witness_bytes: usize, proof: &_| {
             archive::confirm(&verifier, &[window.to_vec()], witness_bytes, proof)
         };
         let span = decide(&window, 2 * bytes + 1, &envelope).expect("replaceable");

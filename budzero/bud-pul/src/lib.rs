@@ -7,5 +7,5 @@
 pub mod archive;
 pub mod keccak_chip;
 pub mod mldsa_ntt;
-pub mod pul_air;
 pub mod threshold;
+pub mod window_air;
