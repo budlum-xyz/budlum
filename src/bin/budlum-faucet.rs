@@ -766,7 +766,7 @@ impl Faucet {
             "amount_atoms": self.policy.amount,
             "fee_atoms": fee,
             "nonce": nonce,
-            "tx_hash": hash,
+            "tx_hash": format!("0x{hash}"),
         }))
     }
 
@@ -1469,6 +1469,9 @@ mod tests {
         // The next recipient gets the next nonce, not the unanswered one.
         let receipt = faucet.grant(to(2), ip(2)).await.unwrap();
         assert_eq!(receipt["nonce"], 1);
+        super::faucet_client::check_receipt(&receipt, &to(2))
+            .expect("the client takes what the faucet answers");
+        assert!(super::faucet_client::check_receipt(&receipt, &to(1)).is_err());
 
         let now = super::unix_now();
         faucet.upkeep(now).await.unwrap();
