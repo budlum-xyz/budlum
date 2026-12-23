@@ -4592,21 +4592,31 @@ impl ChainActor {
                     document,
                     response,
                 } => {
-                    let _ = response.send(
-                        crate::registry::check_receipt_at(
-                            crate::registry::StatementCheck {
-                                schemes: &self.blockchain.state.scheme_registry,
-                                policies: &self.blockchain.state.auth_policies,
-                                chain_id: self.blockchain.chain_id,
-                            },
-                            &self.blockchain.state.identity,
-                            &receipt,
-                            &requester,
-                            &document,
-                            self.blockchain.state.epoch_index,
-                        )
-                        .map_err(|e| e.to_string()),
+                    let checked = crate::registry::check_receipt_at(
+                        crate::registry::StatementCheck {
+                            schemes: &self.blockchain.state.scheme_registry,
+                            policies: &self.blockchain.state.auth_policies,
+                            chain_id: self.blockchain.chain_id,
+                        },
+                        &self.blockchain.state.identity,
+                        &receipt,
+                        &requester,
+                        document,
+                        self.blockchain.state.epoch_index,
                     );
+                    match checked {
+                        Err(e) => {
+                            let _ = response.send(Err(e.to_string()));
+                        }
+                        // Up to about a million hashes, and none of them
+                        // reads the chain: a caller that repeats a good
+                        // receipt must not hold the block path with them.
+                        Ok(unread) => {
+                            tokio::task::spawn_blocking(move || {
+                                let _ = response.send(unread.read().map_err(|e| e.to_string()));
+                            });
+                        }
+                    }
                 }
                 ChainCommand::ObjectLayerCharter {
                     domain_id,

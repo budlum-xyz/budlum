@@ -2659,6 +2659,19 @@ fn execute_object_layer_tx(
     ctx: &SettlementTxContext,
     tx: &crate::object_layer::ObjectLayerTx,
 ) -> Result<(), SettlementTxError> {
+    let activation = if ctx.chain_id
+        == crate::core::chain_config::Network::Devnet
+            .chain_id()
+            .value()
+    {
+        crate::object_layer::ACTIVATION
+    } else {
+        crate::object_layer::ObjectLayerActivation { height: None }
+    };
+    // Before anything is looked up or copied: a closed door costs nothing.
+    if !activation.is_open_at(state.current_block_height) {
+        return Err(SettlementTxError::Refused("object_layer_closed".into()));
+    }
     let charter_caip2 = |charter: &crate::object_layer::DomainCharter| -> Option<String> {
         let trimmed = charter.chain_reference.trim();
         if trimmed.is_empty() {
@@ -2975,15 +2988,7 @@ fn execute_object_layer_tx(
     let uol_ctx = crate::object_layer::tx::TxContext {
         height,
         signer: ctx.sender,
-        activation: if ctx.chain_id
-            == crate::core::chain_config::Network::Devnet
-                .chain_id()
-                .value()
-        {
-            crate::object_layer::ACTIVATION
-        } else {
-            crate::object_layer::ObjectLayerActivation { height: None }
-        },
+        activation,
         finality: &finality,
         domain_active: &domain_active,
         home_state_root: Some(&home_state_root),
@@ -6772,7 +6777,7 @@ mod tests {
 
         let ctx = SettlementTxContext {
             sender: operator,
-            chain_id: crate::core::chain_config::Network::Testnet
+            chain_id: crate::core::chain_config::Network::Devnet
                 .chain_id()
                 .value(),
             fee: 0,
