@@ -105,6 +105,7 @@ pub enum ChainCommand {
         oneshot::Sender<Result<(), crate::mempool::pool::BundleRefusal>>,
     ),
     ProduceBlock(Address, oneshot::Sender<Option<Block>>),
+    ProduceFallbackBlock(oneshot::Sender<Option<Block>>),
     ValidateAndAddBlock(Box<Block>, oneshot::Sender<Result<(), String>>),
     GetTransactionByHash(String, oneshot::Sender<Option<Transaction>>),
     GetTxReceipt(String, oneshot::Sender<Option<serde_json::Value>>),
@@ -330,6 +331,8 @@ pub enum ChainCommand {
     GetLaneFamilyShared(oneshot::Sender<bool>),
     /// The lane status: grade, lane states, one-lane mode, heir cursor.
     GetLaneStatus(oneshot::Sender<crate::settlement::hub_gate::LaneStatusView>),
+    /// The anchor of the live lane, ready for the heir's ledger.
+    GetHeirAnchor(oneshot::Sender<Option<crate::consensus::ldf::succession::HeirAnchor>>),
     /// The account policy of one address, if it has opened one.
     GetAuthPolicy(
         Address,
@@ -925,6 +928,13 @@ impl ChainHandle {
             tracing::error!(error = %e, "Failed to send ProduceBlock command to chain actor");
             return None;
         }
+        rx.await.unwrap_or(None)
+    }
+
+    /// The fallback block of this node's lane B key, when its turn has come.
+    pub async fn produce_fallback_block(&self) -> Option<Block> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.tx.send(ChainCommand::ProduceFallbackBlock(tx)).await;
         rx.await.unwrap_or(None)
     }
 
@@ -1892,6 +1902,13 @@ impl ChainHandle {
         let (tx, rx) = oneshot::channel();
         let _ = self.tx.send(ChainCommand::GetLaneStatus(tx)).await;
         rx.await.ok()
+    }
+
+    /// The anchor of the live lane, ready for the heir's ledger.
+    pub async fn get_heir_anchor(&self) -> Option<crate::consensus::ldf::succession::HeirAnchor> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.tx.send(ChainCommand::GetHeirAnchor(tx)).await;
+        rx.await.ok().flatten()
     }
 
     /// The LDF trust a client without a node starts from.
@@ -3364,6 +3381,13 @@ impl ChainActor {
                     }
                     let _ = tx.send(result);
                 }
+                ChainCommand::ProduceFallbackBlock(tx) => {
+                    let result = self.blockchain.produce_fallback_block();
+                    if result.is_some() {
+                        self.blockchain.start_pending_finality_round();
+                    }
+                    let _ = tx.send(result);
+                }
                 ChainCommand::ValidateAndAddBlock(block, res_tx) => {
                     let res = self.blockchain.validate_and_add_block(*block);
                     if res.is_ok() {
@@ -3888,6 +3912,9 @@ impl ChainActor {
                         self.blockchain.chain_id,
                         height,
                     ));
+                }
+                ChainCommand::GetHeirAnchor(tx) => {
+                    let _ = tx.send(self.blockchain.heir_anchor());
                 }
                 ChainCommand::GetLaneFamilyShared(tx) => {
                     let height = self.blockchain.chain.len() as u64;

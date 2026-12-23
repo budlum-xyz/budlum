@@ -267,6 +267,13 @@ pub trait BudlumApi {
     #[method(name = "bud_getLaneStatus")]
     async fn get_lane_status(&self) -> Result<serde_json::Value, ErrorObjectOwned>;
 
+    /// The anchor a silent lane's section needs next: the newest half
+    /// certificate of the live lane this node gathered, as `write(bytes)`
+    /// calls to the heir's ledger, in order. `null` while no lane has two
+    /// thirds alone.
+    #[method(name = "bud_getHeirAnchor")]
+    async fn get_heir_anchor(&self) -> Result<serde_json::Value, ErrorObjectOwned>;
+
     /// The export proof of the LDF checkpoint at `height` for a target chain
     /// (`profile`: `evm-ldf` or `wasm-ldf`): the certified subject, lane A
     /// with its BLS keys, lane A's BLS quorum, the committee with its LMS

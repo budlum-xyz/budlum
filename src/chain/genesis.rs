@@ -2608,6 +2608,10 @@ mod tests {
         let ledger = |config: &mut GenesisConfig| {
             let heir = config.heir.as_mut().expect("the template names an heir");
             heir.ledger_address = crate::chain::genesis_ceremony::fixtures::HEIR_LEDGER.into();
+            let (period, root) = crate::chain::genesis_ceremony::fixtures::heir_checkpoint();
+            let checkpoint = heir.checkpoint.as_mut().expect("the template names one");
+            checkpoint.period = period;
+            checkpoint.sync_committee_root = root;
         };
         let mut empty = mainnet_genesis();
         empty.tokenomics_addresses = Some(ceremony_addresses);
@@ -2893,31 +2897,28 @@ mod tests {
         }
     }
 
-    /// One-lane mode reads the heir's ledger against the state root the chain
-    /// anchored for the heir domain. The domain the public genesis files name as
-    /// heir is the hub's own `PoW` echo domain, which may not write the root of
-    /// an external chain, so no sync is ever accepted and the mode does not
-    /// start. `BUDLUM.md`, `docs/TESTNET.md` and `docs/pq/THREAT_MODEL.md` say
-    /// so: whoever makes this test fail changes them with it.
+    /// One-lane mode reads the heir's ledger against roots the chain's own
+    /// light client verified. Every public genesis names where that client
+    /// starts, on the beacon chain of the ledger it names, and a template
+    /// without the ceremony's committee is refused.
     #[test]
-    fn no_public_genesis_anchors_the_root_of_its_heirs_ledger() {
-        use crate::consensus::ldf::heir::HeirConfig;
-        use crate::core::transaction::ExternalChain;
+    fn every_public_genesis_starts_a_light_client_of_its_heir() {
+        use crate::consensus::ldf::heir_client::HeirCheckpoint;
         for (network, config) in [
             (Network::Mainnet, mainnet_genesis()),
             (Network::Testnet, testnet_genesis()),
         ] {
-            let heir = HeirConfig::template(network).expect("a public network names an heir");
-            let domains = config
-                .bootstrap_consensus_domains()
-                .expect("bootstrap domains materialize");
+            let heir = config.heir.expect("a public network names an heir");
             assert!(!heir.heir_order.is_empty());
-            for id in heir.heir_order {
-                let domain = domains.iter().find(|d| d.id == id).expect("a seeded heir");
-                let named = ExternalChain::from_domain_id(id).expect("a reserved id");
-                assert_eq!(domain.domain_chain_id, config.chain_id);
-                assert_ne!(domain.domain_chain_id, named.canonical_chain_id());
-            }
+            let checkpoint = heir.checkpoint.expect("the template names a client");
+            assert_eq!(
+                Some(checkpoint.clone()),
+                HeirCheckpoint::template(heir.heir_chain_id)
+            );
+            assert!(
+                checkpoint.pin().is_err(),
+                "{network} waits for its ceremony"
+            );
         }
     }
 

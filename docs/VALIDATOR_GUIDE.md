@@ -317,6 +317,7 @@ it.
      --work-members ./work-records \
      --echo-domain-record ./echo-poa.json --echo-domain-record ./echo-bft.json \
      --heir-ledger <anchor log address on Sepolia> \
+     --heir-period <sync-committee period> --heir-committee ./committee.ssz \
      --out config/testnet-genesis.json
    ```
 

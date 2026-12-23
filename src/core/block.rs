@@ -667,6 +667,18 @@ impl Block {
             fields.push(b"BDLM_ANNEX_ROOT_V1");
             fields.push(annex_root.as_slice());
         }
+        // The lock leader's one signature over a fallback block is its lock,
+        // so the commitment the lock signs binds the whole header: nobody can
+        // make a second block out of one seal.
+        let header = self.is_fallback().then(|| {
+            let mut preimage = self.preimage();
+            preimage.lock.proposal_commit = [0; 32];
+            hash_block_preimage(&preimage)
+        });
+        if let Some(header) = &header {
+            fields.push(b"BDLM_FALLBACK_BLOCK_V1");
+            fields.push(header);
+        }
         hash_fields_bytes(&fields)
     }
 

@@ -537,16 +537,22 @@ mod tests {
     fn isolate_applies_dead_leg_and_standby() {
         let mut state = state_with_alarm(&[CanaryId::EccK1]);
         register_domain(&mut state, 1, true);
-        state.external_roots.insert(1, [7; 32]);
+        state.settlement.ldf.succession.client.roots.push(
+            crate::consensus::ldf::heir_client::HeirRoot {
+                slot: 1,
+                state_root: [7; 32],
+            },
+        );
         let chain_id = 0x00B0_A1A1;
         let heir = crate::consensus::ldf::heir::HeirConfig {
             heir_order: vec![1],
             ledger_address: "0x".to_string() + &"11".repeat(20),
             heir_chain_id: 11_155_111,
+            checkpoint: None,
         };
         crate::consensus::ldf::heir::declare_heir(chain_id, &heir).expect("heir declares");
         assert_eq!(
-            crate::consensus::ldf::lane_tx::eligible_heir_root(&state, chain_id),
+            crate::consensus::ldf::lane_tx::eligible_heir_root(&state, chain_id, &[7; 32]),
             Some([7; 32])
         );
 
@@ -555,7 +561,7 @@ mod tests {
         assert!(!state.scheme_registry.scheme_signs(SchemeId::ED25519));
         assert_eq!(report.domains_frozen, vec![1]);
         assert_eq!(
-            crate::consensus::ldf::lane_tx::eligible_heir_root(&state, chain_id),
+            crate::consensus::ldf::lane_tx::eligible_heir_root(&state, chain_id, &[7; 32]),
             None,
             "a frozen heir domain is no longer eligible"
         );

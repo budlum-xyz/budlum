@@ -2032,7 +2032,7 @@ impl Transaction {
                     );
                     return false;
                 }
-                if self.fee == 0 {
+                if self.fee == 0 && !self.relays_the_heir() {
                     debug!("Lane transaction fee cannot be 0 (cost-floor)");
                     return false;
                 }
@@ -2140,6 +2140,19 @@ impl Transaction {
     #[must_use]
     pub const fn fee_limit(&self) -> u64 {
         self.fee
+    }
+
+    /// Whether the transaction relays the heir's ledger or its light client:
+    /// a system transaction that may carry no fee. Every one that moves
+    /// nothing is refused, so what a block takes for free is bounded by the
+    /// heir's own progress.
+    #[must_use]
+    pub const fn relays_the_heir(&self) -> bool {
+        use crate::consensus::ldf::lane_tx::LaneTx;
+        matches!(
+            &self.tx_type,
+            TransactionType::Lane(LaneTx::HeirSync(_) | LaneTx::HeirHeader(_))
+        ) && self.proofs.is_empty()
     }
 
     /// The liquid debit this transaction actually charges.
@@ -4606,6 +4619,22 @@ fn encode_lane_tx(tx: &crate::consensus::ldf::lane_tx::LaneTx, out: &mut Vec<u8>
                 HeirProof::Fake => put_u8(out, 1),
             }
             put_list(out, &sync.entries);
+        }
+        LaneTx::HeirHeader(header) => {
+            put_u8(out, 9);
+            put_bytes(out, &header.committee);
+            put_bytes(out, &header.update);
+            match &header.next {
+                None => put_u8(out, 0),
+                Some(next) => {
+                    put_u8(out, 1);
+                    put_fixed(out, &next.root);
+                    put_u64(out, next.branch.len() as u64);
+                    for node in &next.branch {
+                        put_fixed(out, node);
+                    }
+                }
+            }
         }
         LaneTx::SubmitEvidence(evidence) => {
             put_u8(out, 4);

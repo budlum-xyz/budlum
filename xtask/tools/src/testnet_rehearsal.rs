@@ -78,6 +78,10 @@ const TREASURY: &str = "treasury";
 /// The anchor log of the heir a rehearsal genesis names. No contract is behind
 /// it: no step of a rehearsal reads the heir's chain.
 const HEIR_LEDGER: &str = "0x00000000000000000000000000000000000b0d1e";
+/// The start of the heir's light client a rehearsal genesis names: a period and
+/// the root of a committee nobody holds. No rehearsal step relays a header.
+const HEIR_PERIOD: &str = "1300";
+const HEIR_COMMITTEE: &str = "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
 /// A throwaway password for the rehearsal's throwaway wallets.
 const WALLET_PASSWORD: &str = "rehearsal-only-password";
 const PAUSE: Duration = Duration::from_secs(2);
@@ -656,6 +660,10 @@ fn genesis_args(
         &file("echo-bft.json"),
         "--heir-ledger",
         HEIR_LEDGER,
+        "--heir-period",
+        HEIR_PERIOD,
+        "--heir-committee",
+        HEIR_COMMITTEE,
     ]
     .map(str::to_string)
     .to_vec();
@@ -3061,6 +3069,7 @@ mod tests {
         }
         let compose = include_str!("../../../ops/testnet-local.yml");
         assert!(compose.contains(&format!("--heir-ledger {HEIR_LEDGER}")));
+        assert!(compose.contains(&format!("--heir-committee {HEIR_COMMITTEE}")));
     }
 
     #[test]

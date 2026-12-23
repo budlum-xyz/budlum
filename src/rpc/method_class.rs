@@ -113,6 +113,7 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     row("bud_getModuleProof", Public, Read),
     row("bud_getLdfTrust", Public, Read),
     row("bud_getLaneStatus", Public, Read),
+    row("bud_getHeirAnchor", Public, Read),
     row("bud_getLdfExportProof", Public, Read),
     row("bud_getPendingDeliveries", Public, Read),
     row("bud_getDomainEvents", Public, Read),

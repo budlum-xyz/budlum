@@ -2351,13 +2351,21 @@ async fn async_main() {
     }
 
     if daemon_producer_loop_runs(consensus_type) {
-        if let Some(producer) = cli_producer_address {
+        // A work-lane operator without a validator key runs the loop as well:
+        // its lane B key proposes when lane A goes silent.
+        let holds_lane_b = consensus_type == ConsensusType::PoS
+            && std::env::var(budlum_core::consensus::ldf::work_key::WORK_LANE_KEY_FILE_ENV)
+                .is_ok_and(|path| !path.is_empty());
+        if cli_producer_address.is_some() || holds_lane_b {
             let chain_p = chain.clone();
             let client_p = client.clone();
             let interval_ms = network_params
                 .slot_ms
                 .max(u64::try_from(budlum_core::consensus::MIN_BLOCK_INTERVAL_MS).unwrap_or(1_000));
-            tracing::info!("Daemon block producer active: {producer}");
+            tracing::info!(
+                "Daemon block producer active: validator {}, lane B fallback {holds_lane_b}",
+                cli_producer_address.map_or_else(|| "none".to_string(), |p| p.to_string())
+            );
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(std::time::Duration::from_millis(interval_ms));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2399,7 +2407,15 @@ async fn async_main() {
                         );
                     }
                     hold_deadline = None;
-                    if let Some(block) = chain_p.produce_block(producer).await {
+                    let own = match cli_producer_address {
+                        Some(producer) => chain_p.produce_block(producer).await,
+                        None => None,
+                    };
+                    let block = match own {
+                        None if holds_lane_b => chain_p.produce_fallback_block().await,
+                        own => own,
+                    };
+                    if let Some(block) = block {
                         tracing::info!("Produced block #{}", block.index);
                         client_p
                             .broadcast("blocks".to_string(), NetworkMessage::Block(Box::new(block)))

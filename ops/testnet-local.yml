@@ -149,6 +149,8 @@ services:
           --echo-domain-record "$$dir/echo-poa.json" \
           --echo-domain-record "$$dir/echo-bft.json" \
           --heir-ledger 0x00000000000000000000000000000000000b0d1e \
+          --heir-period 1300 \
+          --heir-committee 0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd \
           --out "$$dir/genesis.tmp"
         mv "$$dir/genesis.tmp" "$$dir/genesis.json"
     restart: "no"

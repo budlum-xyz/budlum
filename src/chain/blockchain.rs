@@ -240,6 +240,9 @@ pub struct Blockchain {
     /// When this node first tried to lock each height, in milliseconds: the
     /// lock leader of rank `k` waits `k × lock_rank_timeout_ms` from here.
     pub lock_wait_started: BTreeMap<u64, u128>,
+    /// The hash of the tip and when this node first saw it as its tip: the
+    /// local clock of the fallback proposer.
+    pub(crate) tip_first_seen: Option<(String, u128)>,
     /// Two locks by one leader for one height and round, seen on gossip and
     /// verified, waiting to go on chain as evidence.
     pub pending_lock_equivocations: Vec<crate::consensus::ldf::lock::LockEquivocation>,
@@ -361,6 +364,16 @@ pub struct Blockchain {
 /// Heights one finality event looks at for witness pruning: finality
 /// advances by one checkpoint interval at a time, which this covers.
 const WITNESS_PRUNE_WINDOW: u64 = 1024;
+
+/// This node's turn to propose a fallback block.
+struct FallbackDuty {
+    /// The work-lane member that proposes.
+    leader: [u8; 32],
+    /// Its place in the lock order of the height.
+    rank: u8,
+    /// The block's time: now.
+    timestamp: u128,
+}
 
 impl Blockchain {
     pub fn with_metrics(mut self, metrics: Arc<crate::core::metrics::Metrics>) -> Self {
@@ -1628,6 +1641,7 @@ impl Blockchain {
             pending_block_locks: BTreeMap::new(),
             block_locks_signed: BTreeMap::new(),
             lock_wait_started: BTreeMap::new(),
+            tip_first_seen: None,
             pending_lock_equivocations: Vec::new(),
             pending_certificate_conflicts: Vec::new(),
             pending_carriage: Vec::new(),
@@ -4765,6 +4779,66 @@ impl Blockchain {
         true
     }
 
+    /// Seal the fallback block this node made: its lane B lock over it, the
+    /// one block message of the slot. `false` when the key cannot sign.
+    fn seal_fallback_block(&mut self, block: &mut Block, rank: u8) -> bool {
+        use crate::consensus::ldf::sig::LaneRole;
+        // The finality leaves of open checkpoints sit below this block's.
+        self.attest_open_checkpoints();
+        let Some(lock) = crate::consensus::ldf::fallback::seal_lock(block, rank) else {
+            return false;
+        };
+        let Some(seat) = self
+            .state
+            .settlement
+            .ldf
+            .committee
+            .get(&lock.leader)
+            .cloned()
+        else {
+            return false;
+        };
+        // Marked first: whatever happens to this block, the node signs no
+        // other one at the height.
+        self.block_locks_signed
+            .insert(block.index, block.proposal_commit);
+        match self.lane_b_sign(&seat, LaneRole::Block, block.index, &lock.message()) {
+            Ok(signature) => {
+                block.seal = signature;
+                true
+            }
+            Err(e) => {
+                warn!(
+                    height = block.index,
+                    "no fallback block from this node: {e}"
+                );
+                false
+            }
+        }
+    }
+
+    /// Take the lock a fallback tip is sealed with into the pool, so the next
+    /// block carries it like any other lock over its parent.
+    fn pool_fallback_lock(&mut self) {
+        let Some(tip) = self.chain.last().filter(|tip| tip.is_fallback()) else {
+            return;
+        };
+        let lock = tip
+            .producer
+            .and_then(|leader| {
+                self.state
+                    .settlement
+                    .ldf
+                    .lock_rank(self.chain_id, tip.index, &leader.0)
+            })
+            .and_then(|rank| crate::consensus::ldf::fallback::seal_lock(tip, rank));
+        if let Some(lock) = lock.filter(|lock| !lock.signature.is_empty()) {
+            if let Err(e) = self.handle_block_lock(lock) {
+                tracing::debug!("the lock of the fallback tip is not taken: {e}");
+            }
+        }
+    }
+
     /// Seal the block this node made with its live lane A key when that key
     /// moves one slot per block ([`crate::consensus::ldf::seal::sealing_key`]),
     /// and leave the identity signature empty once Ed25519 is disabled.
@@ -5956,6 +6030,48 @@ impl Blockchain {
         self.pending_lock_equivocations.push(evidence);
     }
 
+    /// The newest half certificate this node can assemble that extends the
+    /// anchor chain's tip, as calls to the heir's ledger. `None` while no lane
+    /// has two thirds alone, or when both do and a certificate comes instead.
+    #[must_use]
+    pub fn heir_anchor(&self) -> Option<crate::consensus::ldf::succession::HeirAnchor> {
+        use crate::consensus::ldf::sig::Lane;
+        use crate::consensus::ldf::succession::{ledger_calldata, HeirAnchor};
+        /// Bytes per anchor part: well under the contract's entry limit and
+        /// an Ethereum transaction's size.
+        const PART_BYTES: usize = 100_000;
+        let heir = crate::consensus::ldf::heir::heir_for_chain(self.chain_id)?;
+        let ldf = &self.state.settlement.ldf;
+        let tip = ldf.chain_prev();
+        let half = self
+            .ldf_rounds
+            .values()
+            .rev()
+            .filter(|round| round.subject().prev_certificate == tip)
+            .find_map(|round| {
+                let half = |lane, set| round.half(lane, set, &ldf.dead_lane_schemes);
+                match (half(Lane::A, &ldf.lane_a), half(Lane::B, &ldf.committee)) {
+                    (Some(one), None) | (None, Some(one)) => Some(one),
+                    _ => None,
+                }
+            })?;
+        let calldata = half
+            .entries(self.chain_id, PART_BYTES)
+            .ok()?
+            .iter()
+            .map(|entry| format!("0x{}", hex::encode(ledger_calldata(entry))))
+            .collect();
+        Some(HeirAnchor {
+            height: half.subject.height,
+            lane: match half.lane {
+                Lane::A => "a",
+                Lane::B => "b",
+            },
+            ledger: heir.ledger_address,
+            calldata,
+        })
+    }
+
     /// This node's lane B lock over the tip, when it holds a work-lane key,
     /// sits among the ranked lock leaders of the tip's height, and can open
     /// its HCLE head. The lock enters the pool as well. A node signs at most
@@ -6048,6 +6164,7 @@ impl Blockchain {
         if !self.state.settlement.ldf.locks_active() {
             return None;
         }
+        self.pool_fallback_lock();
         let _ = self.produce_block_lock();
         let tip = self.chain.last()?;
         let lock = self.pending_block_locks.get(&parent_height)?;
@@ -8150,6 +8267,9 @@ impl Blockchain {
             .producer
             .as_ref()
             .filter(|_| block.hcle_reveal != [0u8; 32])
+            // A fallback block opens its lock leader's link, which the lock
+            // in the next block spends.
+            .filter(|_| !block.is_fallback())
         else {
             return Ok(());
         };
@@ -8511,6 +8631,73 @@ impl Blockchain {
     }
 
     pub fn produce_block(&mut self, producer_address: Address) -> Option<Block> {
+        self.build_block(producer_address, None)
+    }
+
+    /// Propose in lane A's place, when this node holds a lane B key whose turn
+    /// it is ([`crate::consensus::ldf::fallback`]).
+    pub fn produce_fallback_block(&mut self) -> Option<Block> {
+        let duty = self.fallback_duty()?;
+        let block = self.build_block(Address(duty.leader), Some(duty))?;
+        info!(
+            height = block.index,
+            "proposed a fallback block: lane A is silent"
+        );
+        Some(block)
+    }
+
+    /// This node's turn to propose a fallback block on the tip now, if it has
+    /// one. Stricter than the rule for other nodes' blocks: the gap also has
+    /// to have passed since this node first saw the tip, so a node that just
+    /// caught up does not take a slow chain for a silent one.
+    fn fallback_duty(&mut self) -> Option<FallbackDuty> {
+        use crate::consensus::ldf::fallback::round_of;
+        if self.consensus.consensus_type() != "PoS" || !self.state.settlement.ldf.locks_active() {
+            return None;
+        }
+        let leader = self.consensus.lane_b_member()?;
+        let tip = self.chain.last()?;
+        let (height, tip_hash, tip_ms) = (tip.index, tip.hash.clone(), tip.timestamp);
+        let index = height.saturating_add(1);
+        let now = crate::consensus::now_millis();
+        if self
+            .tip_first_seen
+            .as_ref()
+            .is_none_or(|(hash, _)| *hash != tip_hash)
+        {
+            self.tip_first_seen = Some((tip_hash, now));
+        }
+        let seen = self.tip_first_seen.as_ref().map_or(now, |(_, at)| *at);
+        let ldf = &self.state.settlement.ldf;
+        let rank = ldf.fallback_rank(self.chain_id, index, tip_ms.max(seen), now, &leader)?;
+        // The key signs one block message per height, so nothing is tried that
+        // the time rules refuse.
+        if self.block_locks_signed.contains_key(&index)
+            || now < tip_ms.saturating_add(crate::consensus::MIN_BLOCK_INTERVAL_MS)
+        {
+            return None;
+        }
+        // Without a lock over the parent the block is provisional, and its
+        // round has to be paid for.
+        let has_lock = self.take_parent_lock(index).is_some();
+        let round = round_of(self.chain_id, index, has_lock);
+        if round > crate::consensus::affordable_leader_round(tip_ms, now) {
+            return None;
+        }
+        Some(FallbackDuty {
+            leader,
+            rank,
+            timestamp: now,
+        })
+    }
+
+    /// Build, sign and commit the next block: lane A's own, or the fallback
+    /// block of `duty`.
+    fn build_block(
+        &mut self,
+        producer_address: Address,
+        duty: Option<FallbackDuty>,
+    ) -> Option<Block> {
         let _consensus_timer = self
             .metrics
             .as_ref()
@@ -8537,7 +8724,9 @@ impl Blockchain {
             .chain
             .last()
             .map_or_else(|| "0".repeat(64), |block| block.hash.clone());
-        let block_timestamp = self.planned_block_timestamp(index);
+        let block_timestamp = duty
+            .as_ref()
+            .map_or_else(|| self.planned_block_timestamp(index), |d| d.timestamp);
         self.stage_block_frame();
         // The frame waits for this block only: taken here, used or dropped.
         // A frame one of whose transactions cannot pay for its claims is
@@ -8792,6 +8981,24 @@ impl Blockchain {
             );
         }
 
+        if duty.is_some() {
+            use crate::consensus::ldf::lock::LaneFlags;
+            block.lane_flags.0 |= LaneFlags::FALLBACK;
+            // The leader's next link: after the one the parent's lock spends,
+            // when it is this leader's.
+            let head = match parent_lock.as_ref() {
+                Some(lock) if lock.leader == producer_address.0 => Some(lock.hcle_reveal),
+                _ => self
+                    .state
+                    .settlement
+                    .work_lane
+                    .members
+                    .get(&producer_address.0)
+                    .map(|member| member.hcle_commitment),
+            };
+            block.hcle_reveal = head.and_then(|head| self.consensus.lane_b_hcle_reveal(&head))?;
+        }
+
         if let Err(error) =
             self.consensus
                 .preview_block_with_chain(&mut block, &self.state, &self.chain)
@@ -8833,6 +9040,9 @@ impl Blockchain {
         block.parent_lock_hash = fields.parent_lock_hash;
         (block.ladder_index, block.ladder_value) = fields.ladder;
         block.lane_flags = fields.lane_flags;
+        if duty.is_some() {
+            block.lane_flags.0 |= crate::consensus::ldf::lock::LaneFlags::FALLBACK;
+        }
         block.next_validator_set_hash = fields.next_validator_set_hash;
         block.next_lane_set_root = fields.next_lane_set_root;
         block.hub_echo = None;
@@ -8898,7 +9108,11 @@ impl Blockchain {
             tracing::warn!("Local block preparation failed: {error}");
             return None;
         }
-        if !self.seal_produced_block(&mut block) {
+        let sealed = match &duty {
+            Some(duty) => self.seal_fallback_block(&mut block, duty.rank),
+            None => self.seal_produced_block(&mut block),
+        };
+        if !sealed {
             return None;
         }
         if let Err(error) = self
@@ -10240,13 +10454,49 @@ impl Blockchain {
     /// another one. A producer that signed both is slashable, whichever chain
     /// wins, and a rival block that comes by sync passes no other door that
     /// would notice.
-    fn observe_fork(&self, candidate: &[Block]) {
+    fn observe_fork(&mut self, candidate: &[Block]) {
         let rival = self
             .find_fork_point(candidate)
             .filter(|at| *at > 0 && *at < self.chain.len())
-            .and_then(|at| candidate.get(at));
+            .and_then(|at| candidate.get(at))
+            .cloned();
         if let Some(rival) = rival {
-            self.observe_rival(rival);
+            self.observe_rival(&rival);
+        }
+    }
+
+    /// A lock leader whose fallback block rivals a block it locked, or its own
+    /// other fallback block, has locked twice.
+    fn observe_rival_fallback(&mut self, rival: &Block) {
+        use crate::consensus::ldf::{fallback::seal_lock, lock::LockEquivocation};
+        // The rank is no part of the offence; the pooled lock knows its own.
+        let rank_of = |chain: &Self, block: &Block| {
+            let leader = block.producer?.0;
+            let ldf = &chain.state.settlement.ldf;
+            ldf.fallback_rank(chain.chain_id, block.index, 0, u128::MAX, &leader)
+        };
+        let Some(second) = rank_of(self, rival).and_then(|rank| seal_lock(rival, rank)) else {
+            return;
+        };
+        let committed = usize::try_from(rival.index)
+            .ok()
+            .and_then(|index| self.chain.get(index))
+            .filter(|block| !block.seal.is_empty())
+            .and_then(|block| seal_lock(block, rank_of(self, block)?));
+        let carried = usize::try_from(rival.index)
+            .ok()
+            .and_then(|index| self.chain.get(index.saturating_add(1)))
+            .and_then(|child| child.parent_lock.clone())
+            .filter(|lock| !lock.is_pruned());
+        let pooled = self.pending_block_locks.get(&rival.index).cloned();
+        for first in [committed, carried, pooled].into_iter().flatten() {
+            if first.leader == second.leader && first.proposal_commit != second.proposal_commit {
+                self.record_lock_equivocation(LockEquivocation {
+                    first,
+                    second: second.clone(),
+                });
+                return;
+            }
         }
     }
 
@@ -10254,7 +10504,11 @@ impl Blockchain {
     /// sealed it. The pool holds one proof per producer: a block somebody else
     /// made up, or the producer itself without a good seal, would take that
     /// place with a proof no block can carry.
-    fn observe_rival(&self, rival: &Block) {
+    fn observe_rival(&mut self, rival: &Block) {
+        if rival.is_fallback() {
+            self.observe_rival_fallback(rival);
+            return;
+        }
         let header = crate::core::block::BlockHeader::from_block(rival);
         if !crate::consensus::ldf::sealed_by_its_producer(&header, &self.state.settlement.ldf) {
             tracing::debug!(
@@ -10274,7 +10528,7 @@ impl Blockchain {
     /// LDF-final checkpoint never wins; otherwise the higher ladder index
     /// wins, then the lower tip hash. Before the lock era the engine's own
     /// fork choice decides.
-    fn prefers_candidate(&self, candidate: &[Block]) -> bool {
+    pub(crate) fn prefers_candidate(&self, candidate: &[Block]) -> bool {
         use crate::consensus::ldf::lock::{fork_choice, ForkTip};
         let ladder = |chain: &[Block]| chain.last().map_or(0, |b| b.ladder_index);
         if ladder(&self.chain) == 0 && ladder(candidate) == 0 {
@@ -10288,6 +10542,27 @@ impl Blockchain {
         if let Some(fork_point) = self.find_fork_point(candidate) {
             if ldf.reverts_final(fork_point as u64) {
                 return false;
+            }
+            // On one parent and at one ladder step, lane A's own block goes
+            // before the block lane B made in its place.
+            if ladder(&self.chain) == ladder(candidate) {
+                if let (Some(held), Some(offered)) =
+                    (self.chain.get(fork_point), candidate.get(fork_point))
+                {
+                    let params = crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id);
+                    let wins = |a: &Block, b: &Block| {
+                        !a.is_fallback()
+                            && b.is_fallback()
+                            && crate::consensus::ldf::succession::lane_a_block_wins(
+                                a.timestamp,
+                                b.timestamp,
+                                &params,
+                            )
+                    };
+                    if wins(offered, held) || wins(held, offered) {
+                        return wins(offered, held);
+                    }
+                }
             }
         }
         let tip = |chain: &[Block]| ForkTip {
@@ -13536,6 +13811,7 @@ impl Clone for Blockchain {
             pending_block_locks: self.pending_block_locks.clone(),
             block_locks_signed: self.block_locks_signed.clone(),
             lock_wait_started: self.lock_wait_started.clone(),
+            tip_first_seen: self.tip_first_seen.clone(),
             pending_lock_equivocations: self.pending_lock_equivocations.clone(),
             pending_certificate_conflicts: self.pending_certificate_conflicts.clone(),
             pending_carriage: self.pending_carriage.clone(),

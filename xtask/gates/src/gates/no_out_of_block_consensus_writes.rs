@@ -85,7 +85,9 @@ const CALLS: &[(&str, Class)] = &[
     ("ldf_checkpoint_proof", Read),
     ("ldf_export_proof", Read),
     ("ldf_rotation_proof", Read),
+    ("heir_anchor", Read),
     ("ldf_trust", Read),
+    ("produce_fallback_block", BlockPath),
     // State module roots and name proofs at a certified checkpoint: `&self`.
     ("module_proof", Read),
     ("prove_name_at", Read),

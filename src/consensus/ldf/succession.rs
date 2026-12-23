@@ -2,12 +2,10 @@
 //! the alive mark, death, succession finality, the door and the return
 //! (`BUDLUM.md`, "Finality").
 //!
-//! Status: the rules below run on a development chain and in the tests. On a
-//! public network the mode does not start, and a silent lane pauses finality
-//! until it returns. Three parts are missing: no domain of a public genesis
-//! anchors the state root of the heir's ledger, so every [`HeirSync`] is
-//! refused; no node writes anchors, alive marks or door entries to the ledger;
-//! and no lane B member proposes a block in the place of a silent lane A.
+//! The chain reads the heir through its own light client
+//! ([`super::heir_client`]), which any relayer feeds. No node writes to the
+//! ledger: anchors, alive marks and door entries are paid for on the heir by
+//! whoever sends them.
 //!
 //! A section opens at the first checkpoint that passes without a
 //! certificate. From then on the chain reads the heir's ledger through
@@ -275,10 +273,6 @@ impl LaneAlive {
 
 /// The door entry carrying `tx`.
 ///
-/// WIRING: the relayer that posts a refused transaction to the heir's
-/// ledger builds its entry with this; the chain side replays such entries
-/// through `HeirSync`. No CLI posts door entries yet.
-///
 /// # Errors
 ///
 /// The transaction does not encode.
@@ -286,6 +280,46 @@ pub fn door_entry(tx: &crate::core::transaction::Transaction) -> Result<Vec<u8>,
     let mut entry = vec![ENTRY_DOOR];
     entry.extend(bincode::serialize(tx).map_err(|e| e.to_string())?);
     Ok(entry)
+}
+
+/// The calldata of `write(bytes)`, the ledger contract's one function, for
+/// one entry.
+#[must_use]
+pub fn ledger_calldata(entry: &[u8]) -> Vec<u8> {
+    const WORD: usize = 32;
+    let word = |value: usize| {
+        let mut word = [0u8; WORD];
+        if let Some(low) = word.last_chunk_mut::<8>() {
+            *low = u64::try_from(value).unwrap_or(u64::MAX).to_be_bytes();
+        }
+        word
+    };
+    let mut out = keccak(b"write(bytes)")
+        .get(..4)
+        .unwrap_or_default()
+        .to_vec();
+    out.extend_from_slice(&word(WORD));
+    out.extend_from_slice(&word(entry.len()));
+    out.extend_from_slice(entry);
+    out.resize(
+        4 + 2 * WORD + entry.len().div_ceil(WORD).saturating_mul(WORD),
+        0,
+    );
+    out
+}
+
+/// An anchor ready to be written to the heir's ledger, as
+/// `bud_getHeirAnchor` answers it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HeirAnchor {
+    /// The checkpoint height the anchor certifies.
+    pub height: u64,
+    /// The lane that signed (`a` or `b`).
+    pub lane: &'static str,
+    /// The ledger contract, hex.
+    pub ledger: String,
+    /// One `write(bytes)` call per part, in order, hex.
+    pub calldata: Vec<String>,
 }
 
 /// How the chain checks the ledger's `count` and `acc`.
@@ -584,6 +618,8 @@ pub struct SuccessionState {
     /// Door entries the cursor passed, waiting for the block to execute
     /// them.
     pub door_queue: Vec<Vec<u8>>,
+    /// The heir's light client: the finalized roots a sync opens against.
+    pub client: super::heir_client::HeirClient,
 }
 
 impl SuccessionState {
@@ -607,6 +643,12 @@ impl SuccessionState {
             successions,
             returns,
             door_queue,
+            client:
+                super::heir_client::HeirClient {
+                    committee,
+                    next,
+                    roots,
+                },
         } = self;
         let mut out = StateBytes::default();
         out.number(*count);
@@ -662,6 +704,20 @@ impl SuccessionState {
         for entry in door_queue {
             out.length(entry.len());
             out.raw(entry);
+        }
+        out.flag(committee.is_some());
+        if let Some((period, root)) = committee {
+            out.number(*period);
+            out.raw(root);
+        }
+        out.flag(next.is_some());
+        if let Some(root) = next {
+            out.raw(root);
+        }
+        out.length(roots.len());
+        for super::heir_client::HeirRoot { slot, state_root } in roots {
+            out.number(*slot);
+            out.raw(state_root);
         }
         out.0
     }
@@ -782,40 +838,37 @@ impl SuccessionState {
     }
 }
 
-/// Whether a block that names `parent_ms` as its parent's time and
-/// `block_ms` as its own may be proposed by the lane B fallback proposer:
-/// once lane A is dead, always; while it is only silent, after
-/// `fallback_gap_slots` empty slots.
+/// When the first lane B lock leader may propose on a parent stamped
+/// `parent_ms`: in the next slot when lane A is dead, else after
+/// `fallback_gap_slots` slots.
 ///
-/// WIRING: block production does not call the fallback proposer yet; a
-/// node with lane A silent waits. The rule, its gap and the fork choice
-/// (`lane_a_block_wins`) are fixed here and tested in
-/// `src/tests/heir_succession.rs`, so the producer change is a call and
-/// not a new rule.
+/// WIRING: [`LdfState::fallback_rank`] opens the ranks with it.
 #[must_use]
-pub fn fallback_allowed(
-    parent_ms: u128,
-    block_ms: u128,
-    params: &LdfParams,
-    lane_a: LaneState,
-) -> bool {
-    if lane_a == LaneState::Dead {
-        return true;
-    }
-    let gap_ms = u128::from(params.fallback_gap_slots)
-        .saturating_mul(u128::from(params.slot_secs))
-        .saturating_mul(1_000);
-    block_ms.saturating_sub(parent_ms) >= gap_ms
+pub(crate) const fn fallback_opens(parent_ms: u128, params: &LdfParams, lane_a: LaneState) -> u128 {
+    let gap = match lane_a {
+        LaneState::Dead => 1,
+        _ => params.fallback_gap_slots,
+    };
+    parent_ms.saturating_add(slots_ms(gap, params))
+}
+
+/// `slots` slots in milliseconds.
+const fn slots_ms(slots: u64, params: &LdfParams) -> u128 {
+    (slots as u128)
+        .saturating_mul(params.slot_secs as u128)
+        .saturating_mul(1_000)
 }
 
 /// Fork choice between a lane A block and a fallback block on the same
-/// parent: the lane A block wins at the same or an earlier slot.
-///
-/// WIRING: called by fork choice once the fallback proposer produces blocks
-/// (see `fallback_allowed`).
+/// parent: the lane A block wins at the same or an earlier slot. The slots
+/// are those of the blocks' timestamps.
 #[must_use]
-pub const fn lane_a_block_wins(lane_a_slot: u64, fallback_slot: u64) -> bool {
-    lane_a_slot <= fallback_slot
+pub const fn lane_a_block_wins(lane_a_ms: u128, fallback_ms: u128, params: &LdfParams) -> bool {
+    let slot = slots_ms(1, params);
+    if slot == 0 {
+        return lane_a_ms <= fallback_ms;
+    }
+    lane_a_ms / slot <= fallback_ms / slot
 }
 
 /// Check `count` and `acc` against the heir.
@@ -884,7 +937,10 @@ pub fn verify_heir_log(
 pub fn door_admits(tx: &crate::core::transaction::Transaction) -> bool {
     use crate::core::transaction::TransactionType;
     match &tx.tx_type {
-        TransactionType::Lane(lane) => !matches!(lane, super::lane_tx::LaneTx::HeirSync(_)),
+        TransactionType::Lane(lane) => !matches!(
+            lane,
+            super::lane_tx::LaneTx::HeirSync(_) | super::lane_tx::LaneTx::HeirHeader(_)
+        ),
         TransactionType::Validator(_)
         | TransactionType::RegisterConsensusKeys(_)
         | TransactionType::Stake => true,
@@ -912,34 +968,38 @@ impl super::LdfState {
             .on_missed(self.final_height, self.last_certificate, live_a, live_b);
     }
 
-    /// The lane B fallback proposer of `height`: the rank-0 lock leader,
-    /// when lane A is silent and the block at `block_ms` comes at least
-    /// `fallback_gap_slots` slots after its parent at `parent_ms`, or lane A
-    /// is dead. `None` otherwise: the block belongs to lane A.
-    ///
-    /// WIRING: the producer's call once the fallback is wired (see
-    /// `fallback_allowed`).
+    /// The rank `member` may propose the fallback block of `height` with, on
+    /// a parent stamped `parent_ms` and at `block_ms`: its place in the
+    /// height's lock order, once that place's turn has come
+    /// ([`fallback_opens`], then one slot per rank). `None`: the block belongs
+    /// to lane A or to an earlier rank.
     #[must_use]
-    pub fn fallback_proposer(
+    pub fn fallback_rank(
         &self,
         chain_id: u64,
         height: u64,
         parent_ms: u128,
         block_ms: u128,
-    ) -> Option<[u8; 32]> {
+        member: &[u8; 32],
+    ) -> Option<u8> {
         let params = LdfParams::for_chain(chain_id);
-        let lane_a = self.succession.lane_state(Lane::A, &params);
-        if !fallback_allowed(parent_ms, block_ms, &params, lane_a) {
-            return None;
-        }
+        // The whole order, not the ranks a lock may have: in one-lane mode an
+        // absent leader must not stop the chain.
         let order = super::lock::lock_order(
             &self.committee_seats,
             &self.epoch_seed,
             height,
             super::lock::LOCK_ROUND,
-            &params,
+            &LdfParams {
+                max_lock_ranks: u32::MAX,
+                ..params
+            },
         );
-        order.first().copied()
+        let rank = u8::try_from(order.iter().position(|m| m == member)?).ok()?;
+        let lane_a = self.succession.lane_state(Lane::A, &params);
+        let turn = fallback_opens(parent_ms, &params, lane_a)
+            .saturating_add(slots_ms(u64::from(rank), &params));
+        (block_ms >= turn).then_some(rank)
     }
 
     /// The `prev_certificate` the next checkpoint subject names.
@@ -1319,6 +1379,19 @@ impl super::LdfState {
 mod tests {
     use super::*;
 
+    /// `write(bytes)` of one entry, against the ABI by hand.
+    #[test]
+    fn ledger_calldata_is_the_abi_encoding() {
+        let call = ledger_calldata(&[0xAA; 33]);
+        assert_eq!(call.len(), 4 + 32 + 32 + 64);
+        assert_eq!(call[..4], keccak(b"write(bytes)")[..4]);
+        assert_eq!(call[4 + 31], 0x20);
+        assert_eq!(call[4 + 63], 33);
+        assert_eq!(call[68..101], [0xAA; 33]);
+        assert!(call[101..].iter().all(|byte| *byte == 0));
+        assert_eq!(ledger_calldata(&[]).len(), 68);
+    }
+
     /// The digest covers the stored encoding, whatever the state holds.
     #[test]
     fn the_digest_covers_the_stored_encoding() {
@@ -1371,6 +1444,14 @@ mod tests {
             sequence: 9,
         }];
         state.door_queue = vec![vec![1, 2], Vec::new()];
+        state.client = super::super::heir_client::HeirClient {
+            committee: Some((1_915, [9; 32])),
+            next: Some([10; 32]),
+            roots: vec![super::super::heir_client::HeirRoot {
+                slot: 11,
+                state_root: [12; 32],
+            }],
+        };
         assert_eq!(state.encoded(), stored(&state));
     }
 }

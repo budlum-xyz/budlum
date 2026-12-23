@@ -83,9 +83,20 @@ impl LaneFlags {
     /// The block is the last checkpoint block of its epoch and carries the
     /// next epoch's set commitments.
     pub const EPOCH_LAST: u8 = 1 << 4;
+    /// A lane B lock leader proposed the block in lane A's place
+    /// ([`super::fallback`]).
+    pub const FALLBACK: u8 = 1 << 5;
+    /// The chain runs on one lane as of the parent block: one lane is dead and
+    /// finality is of the `succession` grade ([`super::succession`]).
+    pub const ONE_LANE: u8 = 1 << 6;
     /// Every bit that has a meaning.
-    pub const KNOWN: u8 =
-        Self::LOCKED | Self::PROVISIONAL | Self::CATCH_UP | Self::CHECKPOINT | Self::EPOCH_LAST;
+    pub const KNOWN: u8 = Self::LOCKED
+        | Self::PROVISIONAL
+        | Self::CATCH_UP
+        | Self::CHECKPOINT
+        | Self::EPOCH_LAST
+        | Self::FALLBACK
+        | Self::ONE_LANE;
 
     /// Whether `flag` is set.
     #[must_use]

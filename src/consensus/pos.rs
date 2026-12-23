@@ -949,6 +949,73 @@ impl PoSEngine {
             .is_some_and(|v| v.active && !v.slashed && v.stake >= self.config.min_stake)
     }
 
+    /// Check the double-sign evidence a block carries.
+    fn check_slashing_evidence(
+        &self,
+        block: &Block,
+        state: &AccountState,
+    ) -> Result<(), ConsensusError> {
+        if let Some(evidences) = &block.slashing_evidence {
+            for (i, evidence) in evidences.iter().enumerate() {
+                if !self.verify_evidence(evidence)
+                    || !crate::consensus::ldf::seals_prove_double_sign(
+                        evidence,
+                        &state.settlement.ldf,
+                    )
+                {
+                    return Err(ConsensusError(format!("Invalid slashing evidence #{i}")));
+                }
+
+                if let Some(producer) = &evidence.header1.producer {
+                    if state.get_validator(producer).is_none() {
+                        warn!("Slashing evidence for unknown validator {producer}");
+                    } else {
+                        info!("Valid slashing evidence found for validator {producer}");
+                    }
+                } else {
+                    return Err(ConsensusError("Evidence header missing producer".into()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Check a block a lane B lock leader proposed in lane A's place
+    /// ([`crate::consensus::ldf::fallback`]).
+    fn validate_fallback_block(
+        &self,
+        block: &Block,
+        chain: &[Block],
+        state: &AccountState,
+    ) -> Result<(), ConsensusError> {
+        let parent = chain
+            .last()
+            .ok_or_else(|| ConsensusError("A fallback block needs its parent".into()))?;
+        if block.hash != block.calculate_hash() {
+            return Err(ConsensusError("Invalid block hash".into()));
+        }
+        let expected = state
+            .consensus_validator_set_hash(block.chain_id)
+            .map_err(ConsensusError)?;
+        if block.validator_set_hash != expected {
+            return Err(ConsensusError(format!(
+                "Validator set hash mismatch: expected {expected}, got {}",
+                block.validator_set_hash
+            )));
+        }
+        if !block.domain_digest.is_empty() || !block.domain_witness.is_empty() {
+            return Err(ConsensusError(
+                "A hub block carries no domain digest or witness".into(),
+            ));
+        }
+        check_round_price(block, chain)?;
+        crate::consensus::ldf::fallback::check(block, parent, state)
+            .map_err(|e| ConsensusError(format!("Invalid fallback block: {e}")))?;
+        self.check_slashing_evidence(block, state)?;
+        info!("PoS: fallback block {} validated", block.index);
+        Ok(())
+    }
+
     /// Lock-order fixture: the `POS_STATE` writer is gone; this
     /// stays only so `consensus_lock_order_loom` can pin the checkpoints ->
     /// `slashing_evidence` lock order.
@@ -982,6 +1049,11 @@ impl PoSEngine {
         let epoch = slot / self.epoch_length_checked()?;
         block.epoch = epoch;
         block.slot = slot;
+        // A fallback block is nobody's elected slot: its leader, time, round
+        // and HCLE link come from the lane B lock order.
+        if block.is_fallback() {
+            return Ok(());
+        }
 
         let active_validators = state.get_active_validators();
         // Stake plus shared security restaked weight; equal to the stake on
@@ -1165,6 +1237,62 @@ impl PoSEngine {
         Err(ConsensusError("Not elected to lead this slot".into()))
     }
 }
+/// The price of the leader round `block` claims in its nonce. Every producer's
+/// round is capped and priced: a round that skipped the price would let a
+/// producer re-roll the seed until it wins.
+fn check_round_price(block: &Block, chain: &[Block]) -> Result<(), ConsensusError> {
+    let round = block.nonce;
+    // The round is capped and time-priced: a block claiming round
+    // `r` must sit at least `MIN_BLOCK_INTERVAL_MS + r *
+    // ROUND_TIMEOUT_MS` after its parent, so a later, wider round
+    // cannot be claimed on the cheap.
+    if round > MAX_LEADER_ROUNDS {
+        return Err(ConsensusError(format!(
+            "PoS leader round {round} exceeds the cap {MAX_LEADER_ROUNDS}"
+        )));
+    }
+    if round > 0 {
+        if let Some(prev) = chain.last() {
+            let floor = prev
+                .timestamp
+                .saturating_add(MIN_BLOCK_INTERVAL_MS)
+                .saturating_add(ROUND_TIMEOUT_MS.saturating_mul(u128::from(round)));
+            if block.timestamp < floor {
+                return Err(ConsensusError(format!(
+                    "PoS leader round {round} claimed too early: block timestamp {} < floor {}",
+                    block.timestamp, floor
+                )));
+            }
+            // The floor compares two values the producer writes,
+            // so it does not price the round on its own: a
+            // timestamp up to `MAX_FUTURE_BLOCK_TIME_MS` ahead makes
+            // rounds 0..=5 affordable at once, and every validator
+            // elected in one of those rounds could publish a valid
+            // competing block for the slot (CWE-807).
+            //
+            // The price is therefore the shared parent stamp against
+            // this node's clock, and *only* those two: a claim priced
+            // from when this node adopted the parent split an
+            // eight-validator network permanently (RT-001), because
+            // the same block cleared the gate on the node that
+            // committed the parent and was refused on the next one.
+            // `affordable_leader_round` has no local input at all;
+            // see its documentation for how the ladder is still
+            // priced, and how the future bound keeps one producer
+            // from running the ladder open.
+            let now_ms = now_millis();
+            let affordable = affordable_leader_round(prev.timestamp, now_ms);
+            if round > affordable {
+                return Err(ConsensusError(format!(
+                    "PoS leader round {round} claimed before it elapsed: only \
+                     round {affordable} has been reached since the parent"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The one structural check for double-sign evidence.
 ///
 /// `Blockchain::verify_slashing_evidence` and `PoSEngine::verify_evidence`
@@ -1242,6 +1370,12 @@ impl ConsensusEngine for PoSEngine {
         chain: &[Block],
     ) -> Result<(), ConsensusError> {
         self.preview_common(block, state, chain)?;
+        if block.is_fallback() {
+            // Its one signature is the leader's lock, which the node adds.
+            block.signature = None;
+            block.hash = block.calculate_hash();
+            return Ok(());
+        }
 
         // Producer-side double-sign guard: never sign a second distinct block
         // for an `(index, round, previous_hash)` position already signed or
@@ -1347,6 +1481,10 @@ impl ConsensusEngine for PoSEngine {
             )));
         }
 
+        if block.is_fallback() {
+            return self.validate_fallback_block(block, chain, state);
+        }
+
         let active_validators = state.get_active_validators();
         if !active_validators.is_empty() {
             let producer = block
@@ -1390,60 +1528,8 @@ impl ConsensusEngine for PoSEngine {
             {
                 return Err(ConsensusError("Producer is not an active validator".into()));
             }
-            // The block nonce carries the leader round. Every producer's
-            // round is capped and priced: a round that skipped the price
-            // would let a producer re-roll the seed until it wins.
+            check_round_price(block, chain)?;
             let round = block.nonce;
-            {
-                // The round is capped and time-priced: a block claiming round
-                // `r` must sit at least `MIN_BLOCK_INTERVAL_MS + r *
-                // ROUND_TIMEOUT_MS` after its parent, so a later, wider round
-                // cannot be claimed on the cheap.
-                if round > MAX_LEADER_ROUNDS {
-                    return Err(ConsensusError(format!(
-                        "PoS leader round {round} exceeds the cap {MAX_LEADER_ROUNDS}"
-                    )));
-                }
-                if round > 0 {
-                    if let Some(prev) = chain.last() {
-                        let floor = prev
-                            .timestamp
-                            .saturating_add(MIN_BLOCK_INTERVAL_MS)
-                            .saturating_add(ROUND_TIMEOUT_MS.saturating_mul(u128::from(round)));
-                        if block.timestamp < floor {
-                            return Err(ConsensusError(format!(
-                                "PoS leader round {round} claimed too early: block timestamp {} < floor {}",
-                                block.timestamp, floor
-                            )));
-                        }
-                        // The floor compares two values the producer writes,
-                        // so it does not price the round on its own: a
-                        // timestamp up to `MAX_FUTURE_BLOCK_TIME_MS` ahead makes
-                        // rounds 0..=5 affordable at once, and every validator
-                        // elected in one of those rounds could publish a valid
-                        // competing block for the slot (CWE-807).
-                        //
-                        // The price is therefore the shared parent stamp against
-                        // this node's clock, and *only* those two: a claim priced
-                        // from when this node adopted the parent split an
-                        // eight-validator network permanently (RT-001), because
-                        // the same block cleared the gate on the node that
-                        // committed the parent and was refused on the next one.
-                        // `affordable_leader_round` has no local input at all;
-                        // see its documentation for how the ladder is still
-                        // priced, and how the future bound keeps one producer
-                        // from running the ladder open.
-                        let now_ms = now_millis();
-                        let affordable = affordable_leader_round(prev.timestamp, now_ms);
-                        if round > affordable {
-                            return Err(ConsensusError(format!(
-                                "PoS leader round {round} claimed before it elapsed: only \
-                                 round {affordable} has been reached since the parent"
-                            )));
-                        }
-                    }
-                }
-            }
             let seed = self.calculate_seed_with_chain(
                 block.chain_id,
                 block.epoch,
@@ -1493,28 +1579,7 @@ impl ConsensusEngine for PoSEngine {
                 ));
             }
 
-            if let Some(evidences) = &block.slashing_evidence {
-                for (i, evidence) in evidences.iter().enumerate() {
-                    if !self.verify_evidence(evidence)
-                        || !crate::consensus::ldf::seals_prove_double_sign(
-                            evidence,
-                            &state.settlement.ldf,
-                        )
-                    {
-                        return Err(ConsensusError(format!("Invalid slashing evidence #{i}")));
-                    }
-
-                    if let Some(producer) = &evidence.header1.producer {
-                        if state.get_validator(producer).is_none() {
-                            warn!("Slashing evidence for unknown validator {producer}");
-                        } else {
-                            info!("Valid slashing evidence found for validator {producer}");
-                        }
-                    } else {
-                        return Err(ConsensusError("Evidence header missing producer".into()));
-                    }
-                }
-            }
+            self.check_slashing_evidence(block, state)?;
 
             info!(
                 "PoS: Block {} validated (producer: {}, stake: {})",
