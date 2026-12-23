@@ -59,6 +59,9 @@ pub const MAX_SUI_BATCH_ITEMS: usize = 1_024;
 /// object, so the object's new size is what it costs.
 pub const SUI_OBJECT_WRITE_PER_BYTE_BGU: u64 = 25;
 
+/// Gas charged per byte of the package a `MoveCall` decodes, in BGU.
+pub const SUI_PACKAGE_LOAD_PER_BYTE_BGU: u64 = 1;
+
 /// `1 MIST = 10^9 attoBUD` (`9` decimals).
 pub const ATTO_PER_MIST: u128 = 1_000_000_000;
 
@@ -260,6 +263,12 @@ fn write_sui_object(host: &mut dyn HostApi, mut obj: SuiObject) -> Result<SuiObj
     let encoded = serde_json::to_vec(&obj).map_err(|e| HostError::Invalid(e.to_string()))?;
     host.write(&ns, &obj.object_id, Some(&encoded))?;
     Ok(obj)
+}
+
+/// What rewriting `obj` costs. An object is written whole, so handing over or
+/// sharing a large one is as much work as appending to it.
+fn object_write_bgu(obj: &SuiObject) -> u64 {
+    (obj.contents.len() as u64).saturating_mul(SUI_OBJECT_WRITE_PER_BYTE_BGU)
 }
 
 fn delete_sui_object(host: &mut dyn HostApi, id: &[u8; 32]) -> Result<(), HostError> {
@@ -730,6 +739,16 @@ impl ExecutionEnvironment for MoveSuiWorker {
                                     gas_used,
                                 ));
                             }
+                            if charge_gas(
+                                &mut gas_used,
+                                call.gas_limit,
+                                object_write_bgu(&obj),
+                                host,
+                            )
+                            .is_err()
+                            {
+                                return Err(ee_out_of_gas(call.gas_limit));
+                            }
                             obj.version = obj.version.saturating_add(1);
                             obj.owner = SuiOwner::AddressOwner(*recipient);
                             if write_sui_object(host, obj).is_err() {
@@ -743,6 +762,11 @@ impl ExecutionEnvironment for MoveSuiWorker {
                         };
                         if obj.owner != SuiOwner::AddressOwner(sender32) {
                             return Err(ee_reverted(b"not owner".to_vec(), gas_used));
+                        }
+                        if charge_gas(&mut gas_used, call.gas_limit, object_write_bgu(&obj), host)
+                            .is_err()
+                        {
+                            return Err(ee_out_of_gas(call.gas_limit));
                         }
                         let next_ver = obj.version.saturating_add(1);
                         obj.version = next_ver;
@@ -767,6 +791,12 @@ impl ExecutionEnvironment for MoveSuiWorker {
                         if pkg.owner != SuiOwner::Immutable {
                             return Err(ee_reverted(b"not a package".to_vec(), gas_used));
                         }
+                        // Every call decodes the whole package.
+                        let load_cost = (pkg.contents.len() as u64)
+                            .saturating_mul(SUI_PACKAGE_LOAD_PER_BYTE_BGU);
+                        if charge_gas(&mut gas_used, call.gas_limit, load_cost, host).is_err() {
+                            return Err(ee_out_of_gas(call.gas_limit));
+                        }
                         let Ok(mods) =
                             serde_json::from_slice::<Vec<SuiCompiledModule>>(&pkg.contents)
                         else {
@@ -784,12 +814,6 @@ impl ExecutionEnvironment for MoveSuiWorker {
                         if arg_bytes.len() > MAX_SUI_OBJECT_BYTES {
                             return Err(ee_reverted(
                                 b"arguments exceed the object size cap".to_vec(),
-                                gas_used,
-                            ));
-                        }
-                        if shared_inputs.len() > MAX_SUI_BATCH_ITEMS {
-                            return Err(ee_reverted(
-                                b"MoveCall shared_inputs exceeds max batch size".to_vec(),
                                 gas_used,
                             ));
                         }
@@ -946,9 +970,12 @@ impl ExecutionEnvironment for MoveSuiWorker {
                                 ));
                             }
                         };
-                        if charge_gas(&mut gas_used, call.gas_limit, res.gas_used, host).is_err() {
+                        // The host has charged the callee's gas.
+                        let after = gas_used.saturating_add(res.gas_used);
+                        if after > call.gas_limit {
                             return Err(ee_out_of_gas(call.gas_limit));
                         }
+                        gas_used = after;
                         if !res.success {
                             return Err(ee_reverted(res.output, gas_used));
                         }

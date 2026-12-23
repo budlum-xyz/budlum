@@ -530,8 +530,9 @@ fn run_entrypoint(
                     Err(HostError::OutOfGas) => return Err(b"OUT_OF_GAS"),
                     Err(_) => return Err(b"UNIVERSAL_CALL_FAILED"),
                 };
+                // The host has charged the callee's gas.
                 let after = gas_used.saturating_add(res.gas_used);
-                if after > gas_limit || host.charge(res.gas_used).is_err() {
+                if after > gas_limit {
                     return Err(b"OUT_OF_GAS");
                 }
                 *gas_used = after;

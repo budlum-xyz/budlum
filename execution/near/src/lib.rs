@@ -429,9 +429,12 @@ fn run_near_ops(
                 };
                 match host.universal_call(call) {
                     Ok(res) => {
-                        if !charge_step(gas_used, scope.gas_limit, res.gas_used, host) {
+                        // The host has charged the callee's gas.
+                        let after = gas_used.saturating_add(res.gas_used);
+                        if after > scope.gas_limit {
                             return Err(b"OUT_OF_GAS".to_vec());
                         }
+                        *gas_used = after;
                         if res.success {
                             ret = res.output;
                         } else {

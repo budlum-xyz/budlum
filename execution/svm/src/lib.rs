@@ -846,13 +846,7 @@ impl SvmWorker {
             };
             return match host.universal_call(ucall) {
                 Ok(ures) => {
-                    if host.charge(ures.gas_used).is_err() {
-                        return EeOutcome {
-                            status: OutcomeStatus::OutOfGas,
-                            output: Vec::new(),
-                            gas_used: call.gas_limit,
-                        };
-                    }
+                    // The host has charged the callee's gas.
                     EeOutcome {
                         status: if ures.success {
                             OutcomeStatus::Success

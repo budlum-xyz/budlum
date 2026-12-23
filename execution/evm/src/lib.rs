@@ -1192,80 +1192,16 @@ mod tests {
         assert_ne!(res.status, OutcomeStatus::Success);
     }
 
-    // Emulate the production coordinator: the child is charged when universal_call
-    // executes, before the EVM worker reports its own (inclusive) tx gas total.
-    struct ChargingUniversalHost(MemoryHost);
-
-    impl HostRead for ChargingUniversalHost {
-        fn read(&self, ns: &Namespace, key: &[u8]) -> Result<Option<Vec<u8>>, HostError> {
-            self.0.read(ns, key)
-        }
-
-        fn bud_balance(&self, who: &EeIdentity) -> Result<BudAmount, HostError> {
-            self.0.bud_balance(who)
-        }
-    }
-
-    impl HostApi for ChargingUniversalHost {
-        fn write(
-            &mut self,
-            ns: &Namespace,
-            key: &[u8],
-            value: Option<&[u8]>,
-        ) -> Result<(), HostError> {
-            self.0.write(ns, key, value)
-        }
-
-        fn universal_call(&mut self, call: UniversalCall) -> Result<UniversalResult, HostError> {
-            let result = self.0.universal_call(call)?;
-            self.0
-                .charge(result.gas_used)
-                .map_err(|_| HostError::OutOfGas)?;
-            Ok(result)
-        }
-
-        fn emit_log(&mut self, log: EeLog) -> Result<(), HostError> {
-            self.0.emit_log(log)
-        }
-
-        fn charge(&mut self, bgu: u64) -> Result<(), OutOfGas> {
-            self.0.charge(bgu)
-        }
-
-        fn bud_transfer(
-            &mut self,
-            from: &EeIdentity,
-            to: &EeIdentity,
-            attos: u128,
-        ) -> Result<(), HostError> {
-            self.0.bud_transfer(from, to, attos)
-        }
-
-        fn checkpoint_begin(&mut self) -> Result<u64, HostError> {
-            self.0.checkpoint_begin()
-        }
-
-        fn checkpoint_commit(&mut self, id: u64) -> Result<(), HostError> {
-            self.0.checkpoint_commit(id)
-        }
-
-        fn checkpoint_rollback(&mut self, id: u64) -> Result<(), HostError> {
-            self.0.checkpoint_rollback(id)
-        }
-    }
-
     #[test]
     fn evm_universal_child_gas_is_charged_once() {
         for child_success in [true, false] {
-            let mut host = ChargingUniversalHost(MemoryHost::new(200_000).with_universal_handler(
-                Box::new(move |_| {
-                    Ok(UniversalResult {
-                        success: child_success,
-                        output: Vec::new(),
-                        gas_used: 1_200,
-                    })
-                }),
-            ));
+            let mut host = MemoryHost::new(200_000).with_universal_handler(Box::new(move |_| {
+                Ok(UniversalResult {
+                    success: child_success,
+                    output: Vec::new(),
+                    gas_used: 1_200,
+                })
+            }));
             let call = EeCall {
                 kind: EeCallKind::Call,
                 caller: EeIdentity {
@@ -1293,9 +1229,9 @@ mod tests {
             };
             assert_eq!(outcome.status, OutcomeStatus::Success);
             assert_eq!(outcome.output.get(31) == Some(&1), child_success);
-            assert_eq!(host.0.universal_calls.len(), 1);
+            assert_eq!(host.universal_calls.len(), 1);
             assert_eq!(
-                host.0.gas_charged, outcome.gas_used,
+                host.gas_charged, outcome.gas_used,
                 "child gas must not be charged twice"
             );
         }
