@@ -7,11 +7,12 @@
 //! WIRING: the block executor reaches this module through the
 //! `SettlementTx::ObjectLayer(Box<ObjectLayerTx>)` door, and RPC reads it
 //! through `bud_getCharter`, `bud_getAssetClass`, `bud_getAsset`, and the
-//! other object-layer read methods (all open from genesis on testnet `45261`
-//! and devnet `45262`).
+//! other object-layer read methods (open from genesis on devnet `45262`,
+//! closed on the public networks by `ACTIVATION`).
 
 use crate::core::address::Address;
 use crate::object_layer::ids::{AssetClassId, HomeIdentity};
+use crate::object_layer::MAX_COMPOSITE_CALLS;
 use bud_proof::{DefaultAdapter, ExecutionPublicInputs, ProofEnvelope, ProverAdapter};
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
@@ -289,6 +290,14 @@ pub fn apply_rule(
     before: &AssetSlice,
     verb: &Verb,
 ) -> Result<Transition, RuleRefusal> {
+    check_class_gate(rule, class_slice)?;
+    apply_verb(rule, before, verb)
+}
+
+/// What the class slice alone decides: the pause flags, and the rule's own
+/// program or replica evidence. A program runs, and its proof is verified,
+/// each time this is asked.
+fn check_class_gate(rule: &ClassRule, class_slice: &ClassSlice) -> Result<(), RuleRefusal> {
     let pause_field = match rule {
         ClassRule::Template { params, .. } => params.pause_field.clone(),
         ClassRule::Program => Some(String::from("paused")),
@@ -306,6 +315,15 @@ pub fn apply_rule(
         ClassRule::Replica => verify_replica_rule(class_slice)?,
         _ => {}
     }
+    Ok(())
+}
+
+/// The verb itself, on a class whose gate is open.
+fn apply_verb(
+    rule: &ClassRule,
+    before: &AssetSlice,
+    verb: &Verb,
+) -> Result<Transition, RuleRefusal> {
     let Verb::Transfer { from, to, amount } = verb;
     match (rule, before) {
         (
@@ -375,14 +393,24 @@ pub struct ReferenceSample {
 /// Run every sample under the rule. The output must equal the recorded
 /// after-slice byte for byte (compared in the canonical encoding).
 ///
+/// The class gate is asked once a sample: its verbs share one class slice,
+/// and a program rule would otherwise run once for each of them.
+///
 /// # Errors
 ///
-/// Returns an error if the operation fails.
+/// The index of the first sample that refuses, disagrees, or holds more than
+/// [`MAX_COMPOSITE_CALLS`] verbs.
 pub fn verify_samples(rule: &ClassRule, samples: &[ReferenceSample]) -> Result<(), usize> {
     for (index, sample) in samples.iter().enumerate() {
+        if sample.verbs.len() > usize::from(MAX_COMPOSITE_CALLS) {
+            return Err(index);
+        }
         let mut slice = sample.before.clone();
+        if !sample.verbs.is_empty() {
+            check_class_gate(rule, &sample.class_slice).map_err(|_| index)?;
+        }
         for verb in &sample.verbs {
-            slice = apply_rule(rule, &sample.class_slice, &slice, verb)
+            slice = apply_verb(rule, &slice, verb)
                 .map_err(|_| index)?
                 .asset_slice;
         }
@@ -456,7 +484,22 @@ mod tests {
             ],
             after,
         };
-        assert_eq!(verify_samples(&fungible(), &[sample]), Ok(()));
+        assert_eq!(
+            verify_samples(&fungible(), std::slice::from_ref(&sample)),
+            Ok(())
+        );
+        // The pause flag of the sample's own slice still stops its verbs.
+        let mut paused = sample.clone();
+        paused.class_slice.insert("paused".into(), vec![1]);
+        assert_eq!(
+            verify_samples(&fungible(), &[sample.clone(), paused]),
+            Err(1)
+        );
+        // A sample is one composite long at most.
+        let mut long = sample;
+        let verb = long.verbs[0].clone();
+        long.verbs = vec![verb; usize::from(MAX_COMPOSITE_CALLS) + 1];
+        assert_eq!(verify_samples(&fungible(), &[long]), Err(0));
     }
 
     #[test]

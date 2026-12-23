@@ -38,7 +38,7 @@ use crate::object_layer::tx::{
 };
 use crate::object_layer::{
     DEFAULT_CHALLENGE_WINDOW_BLOCKS, DEFAULT_MIN_REFERENCE_SAMPLES, MAX_COMPOSITE_CALLS,
-    MAX_ESCAPE_ADDRESS_BYTES,
+    MAX_ESCAPE_ADDRESS_BYTES, MAX_REFERENCE_SAMPLES,
 };
 
 /// Maximum single-call gasless stipend authorized via `UOL-K1` (`0.01 BUD`).
@@ -275,6 +275,7 @@ pub enum Refusal {
     ChallengeAlreadyOpen,
     NoChallengeOpen,
     Overflow,
+    TooManySamples,
 }
 
 impl From<FamilyError> for Refusal {
@@ -559,6 +560,9 @@ impl ObjectLayerRegistry {
         }
         if reg.samples.len() < self.params.min_reference_samples as usize {
             return Err(Refusal::TooFewSamples);
+        }
+        if reg.samples.len() > MAX_REFERENCE_SAMPLES {
+            return Err(Refusal::TooManySamples);
         }
         verify_samples(&reg.rule, &reg.samples).map_err(Refusal::SampleMismatch)?;
         if reg.bond < self.params.min_class_bond {
@@ -1094,6 +1098,11 @@ impl ObjectLayerRegistry {
                     1
                 }
                 AssetKind::Fungible => {
+                    // The endpoint releases by asset id, and a fungible
+                    // class has one: the id of its unit.
+                    if !native_id.is_empty() {
+                        return Err(Refusal::KindMismatch);
+                    }
                     if amount == 0 {
                         return Err(Refusal::Rule(RuleRefusal::ZeroAmount));
                     }
