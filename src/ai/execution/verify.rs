@@ -134,13 +134,72 @@ pub fn expected_initial_state_root(
     ))
 }
 
+/// Derive the initial-image public input a proof must carry, from what the
+/// chain holds and what the proof discloses.
+///
+/// The chain registers the model's architecture and a digest of its weights;
+/// the request carries the input. The proof carries the weights. This
+/// function refuses weights that do not hash to the registered digest, decodes
+/// the request input, rebuilds the guest memory image and returns the
+/// commitment the guest's reads fold to. The executor compares that value
+/// with the proof's public input before the STARK is checked, so an operator
+/// cannot run the registered program over other weights or another input.
+///
+/// # Errors
+///
+/// Returns an error when the model registers no architecture or no weights
+/// digest, when the proof carries no weights or weights of the wrong shape or
+/// digest, or when the request input is not the canonical limb encoding.
+pub fn expected_initial_state_root_for_proof(
+    model: &AiModelSpec,
+    proof: &AiExecutionProof,
+    request: &AiInferenceRequest,
+) -> Result<[u8; 32], String> {
+    let dims = model
+        .execution_dims
+        .as_ref()
+        .ok_or("model registers no execution_dims; its memory image cannot be rebuilt")?;
+    let registered = model
+        .execution_weights_digest
+        .ok_or("model registers no execution_weights_digest; its weights cannot be checked")?;
+    let carried = proof
+        .model_weights
+        .as_ref()
+        .ok_or("execution proof carries no model weights; the initial image cannot be derived")?;
+    let spec = crate::ai::execution::FixedPointMlpSpec {
+        dims: dims.clone(),
+        weights: carried.weights.clone(),
+        biases: carried.biases.clone(),
+    };
+    spec.validate()?;
+    if crate::ai::execution::weights_digest(&spec) != registered {
+        return Err("execution proof weights do not hash to the registered weights digest".into());
+    }
+    let input_bytes = request.input_ref.as_slice();
+    if crate::ai::types::canonical_input_commitment(input_bytes) != request.input_commitment {
+        return Err("request input_ref does not open the request input_commitment".into());
+    }
+    let (chunks, rest) = input_bytes.as_chunks::<4>();
+    if !rest.is_empty() || chunks.len() != spec.input_dim() {
+        return Err(format!(
+            "request input is {} bytes; the registered model takes {} four-byte limbs",
+            input_bytes.len(),
+            spec.input_dim()
+        ));
+    }
+    let input: Vec<i32> = chunks.iter().map(|c| i32::from_le_bytes(*c)).collect();
+    expected_initial_state_root(&spec, &input)
+}
+
 /// Recompute the exact AIR-bound `ExecutionPublicInputs::event_digest` that the
 /// canonical fixed-point MLP guest logs for `output_ref` when the model's final
 /// layer has dimension `output_dim`.
 ///
-/// The guest initializes `R_HASH = 0`, folds each final-layer neuron via
-/// `Opcode::Poseidon(R_HASH, R_HASH, R_ACC)`, and emits a single `Opcode::Log`
-/// over `R_HASH`. Comparing that derived digest against `pi.event_digest` stops
+/// The guest emits one `Opcode::Log` per final-layer neuron, in order, so the
+/// digest is the 256-bit event chain over the outputs. A rolling 64-bit
+/// register used to stand between the outputs and the log, and a second
+/// output vector with the same 64-bit value would have shared the digest.
+/// Comparing that derived digest against `pi.event_digest` stops
 /// a prover from running the genuine guest on one input, keeping the valid
 /// STARK, and substituting an arbitrary `AiInferenceResult::output_ref`.
 ///
@@ -167,15 +226,15 @@ pub fn expected_mlp_output_event_digest(
             output_dim
         ));
     }
-    let mut rolling = 0u64;
+    let mut chain = [0u64; 4];
     for chunk in output_ref.as_chunks::<4>().0 {
         let mut word = [0u8; 4];
         word.copy_from_slice(chunk);
         let limb = i32::from_le_bytes(word);
         let field_val = crate::ai::execution::guest::i32_to_field(limb);
-        rolling = bud_vm::poseidon4_hash(rolling, field_val);
+        chain = bud_vm::event_chain_step(chain, field_val, 0, 1);
     }
-    Ok(bud_proof::event_digest_from_events(&[rolling]))
+    Ok(bud_vm::chain_lanes_to_bytes(chain))
 }
 
 /// Full chain path: structural checks plus the STARK, one call, `program` and the
@@ -300,6 +359,7 @@ mod tests {
             gas_used: 0,
             weights_digest: None,
             public_inputs: None,
+            model_weights: None,
         };
         let rep = verify_execution_proof_structural(&proof, &req, &res);
         assert!(!rep.is_structurally_valid());
@@ -337,6 +397,7 @@ mod tests {
             gas_used: 1,
             weights_digest: None,
             public_inputs: None,
+            model_weights: None,
         };
         let rep = verify_execution_proof_structural_with_model(&proof, &req, &res, Some(&spec));
         assert!(!rep.program_hash_matches_model);
@@ -428,6 +489,7 @@ mod tests {
             gas_used: 1,
             weights_digest: Some(weights_digest(&swapped)),
             public_inputs: None,
+            model_weights: None,
         };
         let rep = verify_execution_proof_structural_with_model(&attacker, &req, &res, Some(&spec));
         assert!(
@@ -493,6 +555,7 @@ mod tests {
             gas_used: 1,
             weights_digest: None,
             public_inputs: None,
+            model_weights: None,
         };
         let rep = verify_execution_proof_structural_with_model(&proof, &req, &res, Some(&spec));
         assert!(!rep.weights_bound, "omitting the digest must not bypass it");
@@ -534,6 +597,7 @@ mod tests {
             gas_used: 1,
             weights_digest: None,
             public_inputs: None,
+            model_weights: None,
         };
         let rep = verify_execution_proof_structural_with_model(&proof, &req, &res, Some(&spec));
         assert!(rep.weights_bound);
@@ -567,6 +631,7 @@ mod tests {
             gas_used: 1,
             weights_digest: Some(digest),
             public_inputs: None,
+            model_weights: None,
         };
         let mut tx = Transaction::new(req.requester, req.requester, 0, Vec::new());
         tx.tx_type = TransactionType::AiAttachExecutionProof {
@@ -790,6 +855,120 @@ mod stark_path_e2e {
             .expect("the STARK must verify against the rebuilt program");
 
         assert_eq!(host_output, vec![5], "forward pass output");
+    }
+
+    /// The initial image is the verifier's value. An operator who runs the
+    /// registered program over other weights is refused whichever way it
+    /// presents the proof: with the weights it really used (they do not hash
+    /// to the registered digest), or with the registered weights attached to
+    /// a run that never read them (the rebuilt image does not fold to the
+    /// proof's public input). The honest proof passes the same check.
+    #[test]
+    fn ai_execution_proof_refuses_other_weights() {
+        use crate::ai::execution::{
+            encode_input_limbs, expected_initial_state_root_for_proof, matmul_program_hash,
+            prove_mlp_inference, weights_digest, FixedPointMlpSpec,
+        };
+        use crate::ai::types::{
+            canonical_input_commitment, AiExecutionWeights, AiInferenceRequest, AiModelId,
+            AiModelSpec, AiRequestId, BoundedBytes,
+        };
+
+        let registered = FixedPointMlpSpec {
+            dims: vec![2, 1],
+            weights: vec![2, 3],
+            biases: vec![1],
+        };
+        let other = FixedPointMlpSpec {
+            dims: vec![2, 1],
+            weights: vec![9, -4],
+            biases: vec![1],
+        };
+        let input = vec![4, 5];
+        let model_id = AiModelId([0x21u8; 32]);
+        let owner = crate::core::address::Address::zero();
+        let model = AiModelSpec {
+            model_id,
+            model_hash: [1u8; 32],
+            owner,
+            min_verifier_count: 1,
+            agreement_threshold: 1,
+            max_input_ref_bytes: 1024,
+            max_output_ref_bytes: 1024,
+            request_deadline_blocks: 10,
+            result_deadline_blocks: 10,
+            version: 1,
+            active: true,
+            require_execution_proof: true,
+            execution_program_hash: Some(matmul_program_hash(&registered).unwrap()),
+            execution_class: 1,
+            execution_weights_digest: Some(weights_digest(&registered)),
+            execution_dims: Some(registered.dims.clone()),
+            modalities: crate::ai_inference::perception::ModalitySet::text_only(),
+        };
+        let raw_in = encode_input_limbs(&input);
+        let request = AiInferenceRequest {
+            request_id: AiRequestId([0x22u8; 32]),
+            requester: owner,
+            model_id,
+            input_commitment: canonical_input_commitment(&raw_in),
+            input_ref: BoundedBytes::try_new(raw_in).unwrap(),
+            max_fee: 0,
+            callback: None,
+            submitted_at_block: 0,
+            deadline_block: 10,
+            effort: crate::ai_inference::effort::EffortTier::default(),
+            perception: None,
+        };
+
+        // Honest: the derived image is the one the proof was produced against.
+        let (honest, _) = prove_mlp_inference(&registered, model_id, &input, 5_000_000).unwrap();
+        let derived = expected_initial_state_root_for_proof(&model, &honest, &request).unwrap();
+        assert_eq!(
+            derived,
+            honest.public_inputs.as_ref().unwrap().initial_state_root
+        );
+
+        // The same program over other weights, presented as it was run.
+        let (forged, _) = prove_mlp_inference(&other, model_id, &input, 5_000_000).unwrap();
+        let err = expected_initial_state_root_for_proof(&model, &forged, &request).unwrap_err();
+        assert!(err.contains("registered weights digest"), "{err}");
+
+        // The same run with the registered weights attached instead.
+        let mut relabelled = forged.clone();
+        relabelled.model_weights = Some(AiExecutionWeights {
+            weights: registered.weights.clone(),
+            biases: registered.biases.clone(),
+        });
+        let derived = expected_initial_state_root_for_proof(&model, &relabelled, &request).unwrap();
+        assert_ne!(
+            derived,
+            relabelled
+                .public_inputs
+                .as_ref()
+                .unwrap()
+                .initial_state_root,
+            "a run over other weights must not fold to the registered image"
+        );
+
+        // A proof that discloses no weights cannot be checked at all.
+        let mut silent = honest.clone();
+        silent.model_weights = None;
+        assert!(expected_initial_state_root_for_proof(&model, &silent, &request).is_err());
+
+        // A different request input is a different image.
+        let raw_other = encode_input_limbs(&[6, 7]);
+        let other_request = AiInferenceRequest {
+            input_commitment: canonical_input_commitment(&raw_other),
+            input_ref: BoundedBytes::try_new(raw_other).unwrap(),
+            ..request
+        };
+        let derived =
+            expected_initial_state_root_for_proof(&model, &honest, &other_request).unwrap();
+        assert_ne!(
+            derived,
+            honest.public_inputs.as_ref().unwrap().initial_state_root
+        );
     }
 
     /// A proof whose public inputs were edited must not verify. The envelope

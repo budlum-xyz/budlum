@@ -33,7 +33,7 @@
 //!    pre_state_root, post_state_root, state_diff_root, l1_da_blob_commitment,
 //!    da_blob_count, prev_forced_queue_head, next_forced_queue_head,
 //!    withdrawal_root, batch_block_hash)` and enforces constant-time equality
-//!    with `inputs.sender` while requiring `inputs.final_state_root ==
+//!    of all 256 bits with `inputs.sender_words` while requiring `inputs.final_state_root ==
 //!    inputs.state_writes_digest == post_state_root` (in-circuit Poseidon
 //!    storage-write chain) before verifying the transparent Goldilocks FRI
 //!    STARK proof against the pinned program hash.
@@ -279,22 +279,28 @@ pub fn compute_forced_queue_head(prev_head: &Hash32, entries: &[ForcedInclusionE
 /// Goldilocks prime field modulus `2^64 - 2^32 + 1` used by Plonky3 `BudAir`.
 const GOLDILOCKS_MODULUS: u64 = 0xFFFF_FFFF_0000_0001;
 
-/// Projects a 32-byte [`compute_batch_da_binding`] digest onto two canonical
-/// Goldilocks field elements bound into `(ExecutionPublicInputs::sender,
-/// ExecutionPublicInputs::nonce)` and witnessable inside the STARK trace.
+/// Spreads a 32-byte [`compute_batch_da_binding`] digest over the four
+/// caller words of the statement (`ExecutionPublicInputs::sender_words`),
+/// eight little-endian bytes per word, each reduced into the Goldilocks field
+/// as the VM's `Syscall` 10 to 13 return it.
+///
+/// The binding used to be projected onto the `(sender, nonce)` pair, two
+/// field elements, so it kept about 128 of its 256 bits and a second batch
+/// with the same projection cost about 2^64 work. A word changes only when its
+/// eight bytes change or move by exactly the modulus, so this keeps the full
+/// digest up to a 2^-32 chance per word that a second byte string reduces to
+/// it, which a SHA-256 preimage search would have to hit.
 ///
 /// Convenience: exposed for rollup batch provers constructing public inputs.
 #[must_use]
-pub fn batch_binding_context_words(binding: &Hash32) -> (u64, u64) {
-    let mut lo = [0u8; 16];
-    let mut hi = [0u8; 16];
-    if let Some((first, second)) = binding.split_at_checked(16) {
-        lo.copy_from_slice(first);
-        hi.copy_from_slice(second);
+pub fn batch_binding_sender_words(binding: &Hash32) -> [u64; 4] {
+    let mut words = [0u64; 4];
+    for (word, chunk) in words.iter_mut().zip(binding.chunks_exact(8)) {
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(chunk);
+        *word = u64::from_le_bytes(bytes) % GOLDILOCKS_MODULUS;
     }
-    let w0 = u64::try_from(u128::from_le_bytes(lo) % u128::from(GOLDILOCKS_MODULUS)).unwrap_or(0);
-    let w1 = u64::try_from(u128::from_le_bytes(hi) % u128::from(GOLDILOCKS_MODULUS)).unwrap_or(0);
-    (w0, w1)
+    words
 }
 
 /// Computes the canonical `BDLM_STARK_ROLLUP_BATCH_V1` commitment over batch
@@ -551,26 +557,28 @@ fn verify_rollup_batch(
     }
 
     // Bind the full 256-bit batch + DA + forced-queue commitment into the
-    // canonical Goldilocks `(sender, nonce)` STARK public-input slots.
+    // four caller words of the STARK statement.
     let expected_binding = compute_batch_da_binding(hdr);
-    let (expected_sender, expected_nonce) = batch_binding_context_words(&expected_binding);
-    let sender_ok = bool::from(
-        ev.inputs
-            .sender
-            .to_le_bytes()
-            .ct_eq(&expected_sender.to_le_bytes()),
-    );
-    let nonce_ok = bool::from(
-        ev.inputs
-            .nonce
-            .to_le_bytes()
-            .ct_eq(&expected_nonce.to_le_bytes()),
-    );
-    if !sender_ok || !nonce_ok {
+    let expected_words = batch_binding_sender_words(&expected_binding);
+    let mut words_ok = subtle::Choice::from(1u8);
+    for (got, want) in ev.inputs.sender_words.iter().zip(expected_words.iter()) {
+        words_ok &= got.to_le_bytes().ct_eq(&want.to_le_bytes());
+    }
+    if !bool::from(words_ok) {
         return Err(AdapterError::ConsensusRule {
             rule:
                 "StarkRollup STARK public-input commitment does not bind batch DA and forced queue"
                     .into(),
+        });
+    }
+
+    // Continuity rests on the proof's initial-image public input. Until that
+    // input is a collision-resistant commitment, a verified STARK does not
+    // say which parent state it started from, so admission stays closed.
+    if !super::stark_admission::stark_continuity_admission_open() {
+        return Err(AdapterError::ConsensusRule {
+            rule: "StarkRollup initial image is not bound by a collision-resistant commitment; STARK admission is closed"
+                .into(),
         });
     }
 
@@ -938,12 +946,8 @@ mod tests {
         let dry_receipt = dry.run_receipt(&program);
         assert!(dry_receipt.success);
         let pre_root = bud_proof::initial_state_root_of(
-            bud_proof::memory_image_commitment_of_reads(&bud_proof::initial_memory_reads(
-                &dry.trace,
-            )),
-            bud_proof::register_image_commitment_of_reads(&bud_proof::initial_register_reads(
-                &dry.trace,
-            )),
+            &bud_proof::initial_memory_reads(&dry.trace),
+            &bud_proof::initial_register_reads(&dry.trace),
         );
         let post_root = dry_receipt.state_writes_digest;
         assert_ne!(pre_root, [0u8; 32]);
@@ -967,14 +971,13 @@ mod tests {
             batch_block_hash: [0xB7; 32],
         };
         let batch_binding = compute_batch_da_binding(&header);
-        let (sender_word, nonce_word) = batch_binding_context_words(&batch_binding);
+        let binding_words = batch_binding_sender_words(&batch_binding);
 
-        // Execute with `(sender, nonce) = batch_binding_context_words` so the
-        // AIR trace witnesses the exact batch DA + forced-inclusion commitment.
+        // Execute with the caller words set to the batch binding so the
+        // statement carries the exact batch DA + forced-inclusion commitment.
         let mut vm = bud_vm::Vm::new(4096);
         vm.registers[4] = PARENT_SEED_WORD;
-        vm.context.sender = sender_word;
-        vm.context.nonce = nonce_word;
+        vm.context.set_sender_words(binding_words);
         vm.context.block_height = batch_number;
         let receipt = vm.run_receipt(&program);
         assert!(receipt.success);
@@ -984,14 +987,16 @@ mod tests {
             program_hash,
             initial_state_root: pre_root,
             final_state_root: post_root,
-            sender: sender_word,
-            nonce: nonce_word,
+            sender: vm.context.sender,
+            nonce: 0,
             block_height: batch_number,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
             trace_len: u64::try_from(vm.trace.len()).expect("fits u64"),
-            event_digest: bud_proof::event_digest_from_events(&receipt.events),
+            event_digest: receipt.event_digest,
             state_writes_digest: post_root,
         };
         let envelope =
@@ -1025,12 +1030,8 @@ mod tests {
         vm.context.block_height = 42;
         let _ = vm.run_receipt(&program);
         let initial_state_root = bud_proof::initial_state_root_of(
-            bud_proof::memory_image_commitment_of_reads(&bud_proof::initial_memory_reads(
-                &vm.trace,
-            )),
-            bud_proof::register_image_commitment_of_reads(&bud_proof::initial_register_reads(
-                &vm.trace,
-            )),
+            &bud_proof::initial_memory_reads(&vm.trace),
+            &bud_proof::initial_register_reads(&vm.trace),
         );
         PinnedStarkRollupConfig {
             network_id: "stark-rollup-testnet".to_string(),
@@ -1046,6 +1047,7 @@ mod tests {
 
     #[test]
     fn stark_validity_rollup_passes_selftest_and_observes_pure_hash_post_quantum() {
+        let _open = super::super::stark_admission::OpenStarkContinuityForTest::new();
         let pinned = base_config();
         let diffs = vec![
             ContractStateDiff {
@@ -1102,6 +1104,7 @@ mod tests {
 
     #[test]
     fn stark_validity_rollup_rejects_censorship_lag_unsorted_diffs_and_forged_queue() {
+        let _open = super::super::stark_admission::OpenStarkContinuityForTest::new();
         let pinned = base_config();
         let good_diffs = vec![
             ContractStateDiff {
@@ -1216,5 +1219,40 @@ mod tests {
             ),
             "plaintext downgrade of oldest_pending_forced_lag without re-proving STARK must be refused"
         );
+    }
+
+    /// With the switch closed a fully valid batch is refused before the STARK
+    /// is read, by both entry points. The production position is open.
+    #[test]
+    fn stark_rollup_refuses_a_batch_while_admission_is_closed() {
+        assert!(
+            super::super::stark_admission::stark_continuity_admission_open(),
+            "the production position of the switch is open"
+        );
+        let _closed = super::super::stark_admission::ClosedStarkContinuityForTest::new();
+        let pinned = base_config();
+        let diffs = vec![ContractStateDiff {
+            contract_address: [0x03; 32],
+            storage_key: [0x01; 32],
+            previous_value: [0x00; 32],
+            new_value: [0x11; 32],
+        }];
+        let (ev, raw) = prove_rollup_batch(&pinned, diffs, Vec::new(), 0);
+        let adapter = StarkValidityRollupAdapter::new("stark-rollup-testnet", Some(pinned.clone()));
+        let policy = VerificationPolicy::proven(50);
+        let err = adapter.verify(&raw, &policy).unwrap_err();
+        assert!(
+            matches!(&err, AdapterError::ConsensusRule { rule } if rule.contains("STARK admission is closed")),
+            "a valid batch must be refused while the switch is closed: {err:?}"
+        );
+        let err = advance_stark_rollup_anchor(&pinned, &ev).unwrap_err();
+        assert!(
+            matches!(&err, AdapterError::ConsensusRule { rule } if rule.contains("STARK admission is closed")),
+            "the anchor must not advance while the switch is closed: {err:?}"
+        );
+        // The same batch is admitted once the switch is open, so the refusal
+        // above is the switch and nothing else.
+        let _open = super::super::stark_admission::OpenStarkContinuityForTest::new();
+        adapter.verify(&raw, &policy).expect("admitted when open");
     }
 }

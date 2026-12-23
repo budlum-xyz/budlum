@@ -567,7 +567,7 @@ impl PolicyKey {
 
     /// The policy change that hands this device over to the next tree of its
     /// seed chain, once the device has signed past
-    /// [`handover_from_leaf`] and its handover leaf is unspent. A wallet
+    /// `handover_from_leaf` and its handover leaf is unspent. A wallet
     /// sends it as the account's next transaction; the device signs it with
     /// its handover leaf and needs no root key.
     ///

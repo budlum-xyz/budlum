@@ -56,6 +56,25 @@ pub const MAX_WITNESS_SLOTS: usize = 256;
 /// `Vm` with at least [`MIN_VM_MEMORY_BYTES`].
 pub const HEAP_BASE: i32 = 4096;
 
+/// The struct `hash4(...)` returns: the four lanes of the machine's 256-bit
+/// hash, `l0` first. A contract cannot declare a struct of this name.
+pub const DIGEST4_STRUCT: &str = "Digest4";
+
+/// Field names of [`DIGEST4_STRUCT`], in lane order.
+pub const DIGEST4_FIELDS: [&str; 4] = ["l0", "l1", "l2", "l3"];
+
+/// The most words `hash4(tag, ..)` takes after its tag. Every word is held in
+/// a register while the hash runs, and the machine has 30 to spare.
+pub const HASH4_MAX_WORDS: usize = 8;
+
+/// Domain tag of a `Map` entry digest ("BUDL_MAP").
+pub const MAP_ENTRY_TAG: u64 = 0x4255_444C_5F4D_4150;
+
+/// Mask of the block index of a `Map` entry: 60 bits, so the first slot of
+/// the eight-slot block, `8 * index`, stays below the field modulus and no
+/// two blocks overlap.
+pub const MAP_BLOCK_INDEX_MASK: u64 = (1 << 60) - 1;
+
 /// Smallest `Vm` memory size that can run compiler output.
 ///
 /// The prologue sets the heap pointer to [`HEAP_BASE`]; anything at or below

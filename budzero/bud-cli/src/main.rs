@@ -432,7 +432,7 @@ fn run_pipeline(config: ExecutionConfig) -> Result<ExecutionOutput, Box<dyn std:
     // The AIR binds an additive u32-limb accumulator, not a hash of the event
     // list. Hashing here produced proofs that always failed verification with
     // OodEvaluationMismatch, which made `prove` and `run` unusable.
-    let event_digest = bud_proof::event_digest_from_events(&receipt.events);
+    let event_digest = receipt.event_digest;
 
     // `initial_state_root` is the AIR's commitment to the state the program
     // started from, not the state tree root. It carries the memory image in
@@ -442,10 +442,8 @@ fn run_pipeline(config: ExecutionConfig) -> Result<ExecutionOutput, Box<dyn std:
     // memory or registers was unprovable and any run that seeded neither
     // happened to work because both sides were zero.
     let initial_state_root = bud_proof::initial_state_root_of(
-        bud_proof::memory_image_commitment_of_reads(&bud_proof::initial_memory_reads(&vm.trace)),
-        bud_proof::register_image_commitment_of_reads(&bud_proof::initial_register_reads(
-            &vm.trace,
-        )),
+        &bud_proof::initial_memory_reads(&vm.trace),
+        &bud_proof::initial_register_reads(&vm.trace),
     );
 
     let pi = ExecutionPublicInputs {
@@ -462,6 +460,8 @@ fn run_pipeline(config: ExecutionConfig) -> Result<ExecutionOutput, Box<dyn std:
         sender: vm.context.sender,
         nonce: vm.context.nonce,
         block_height: vm.context.block_height,
+        sender_words: vm.syscall_sender_words(),
+        memory_words: vm.memory_words(),
         gas_limit: vm.gas_limit,
         gas_used: vm.gas_used,
         exit_code: 0,

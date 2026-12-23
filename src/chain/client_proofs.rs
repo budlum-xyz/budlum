@@ -4,7 +4,7 @@
 //! reads after that must be proven against that root, so the node has to
 //! prove a checkpoint's state, not the tip's: the tip is certified by nobody
 //! yet, and by the time it is the state has moved on. This module holds, for
-//! the last [`CHECKPOINT_VIEWS`] checkpoints, the opening of the state root,
+//! the last `CHECKPOINT_VIEWS` checkpoints, the opening of the state root,
 //! the module roots under it and a view of the `.bud` names, and for as long
 //! as the certificates are kept the lane sets that signed them and the set
 //! changes the epochs committed.

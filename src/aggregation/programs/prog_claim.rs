@@ -18,8 +18,7 @@ use std::io::Write;
 
 use bincode::Options;
 use bud_proof::adapter::{
-    initial_state_root_of, memory_image_commitment_of_reads, register_image_commitment_of_reads,
-    ExecutionPublicInputs, ProofEnvelope, ProverAdapter,
+    initial_state_root_of, ExecutionPublicInputs, ProofEnvelope, ProverAdapter,
 };
 use bud_proof::plonky3_prover::{initial_memory_reads, initial_register_reads, Plonky3Adapter};
 use bud_vm::{Vm, VmError};
@@ -28,7 +27,9 @@ use flate2::Compression;
 use serde::{Deserialize, Serialize};
 
 use super::agg_merge::{program_hash_of, published_writes_digest_many};
-use super::asm::{Asm, AsmError, R};
+use super::asm::AsmError;
+#[cfg(test)]
+use super::asm::{Asm, R};
 use crate::aggregation::claim::Claim;
 use crate::aggregation::envelope::{Envelope, ObjectKind};
 use crate::aggregation::object::{inflate_exact, ObjectError};
@@ -232,6 +233,10 @@ pub(crate) fn write_cell(vm: &mut Vm, cell: u64, value: u64) {
 
 /// Emits 8 `SWrite` instructions publishing the 8 limbs at `base_cell` into
 /// consecutive storage slots starting at `start_slot`.
+///
+/// Test support only: a program that publishes digests it merely read from
+/// memory proves nothing about them, so no production guest may use this.
+#[cfg(test)]
 pub(crate) fn emit_swrite_digest_cells(a: &mut Asm, base_cell: u64, start_slot: u32) {
     for i in 0..DIGEST_LIMBS_U32 {
         a.load_abs(R[1], base_cell + u64::from(i));
@@ -280,9 +285,10 @@ pub fn prove_vm_program(
     }
 
     let steps = vm.trace.len();
-    let init_mem = memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace));
-    let init_reg = register_image_commitment_of_reads(&initial_register_reads(&vm.trace));
-    let initial_state_root = initial_state_root_of(init_mem, init_reg);
+    let initial_state_root = initial_state_root_of(
+        &initial_memory_reads(&vm.trace),
+        &initial_register_reads(&vm.trace),
+    );
 
     let public_inputs = ExecutionPublicInputs {
         chain_id: u64::from(domain),
@@ -292,6 +298,8 @@ pub fn prove_vm_program(
         sender: 0,
         nonce: 0,
         block_height: 0,
+        sender_words: vm.syscall_sender_words(),
+        memory_words: vm.memory_words(),
         gas_limit: vm.gas_limit,
         gas_used: receipt.gas_used,
         exit_code: receipt.exit_code,

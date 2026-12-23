@@ -1066,6 +1066,16 @@ message ProtoAiAttachExecutionProof {
     // the gas counters. Absent for proofs written before this field existed;
     // those cannot reach STARK verification.
     ProtoAiExecutionPublicInputs public_inputs = 10;
+    // The weights and biases the guest ran on. The verifier checks them
+    // against the registered weights digest and rebuilds the starting memory
+    // image from them, so it derives the initial-image public input itself.
+    // Absent when the proof carries none.
+    ProtoAiExecutionWeights model_weights = 11;
+}
+
+message ProtoAiExecutionWeights {
+    repeated sint32 weights = 1;
+    repeated sint32 biases = 2;
 }
 
 message ProtoAiExecutionPublicInputs {
@@ -1082,4 +1092,5 @@ message ProtoAiExecutionPublicInputs {
     uint64 trace_len = 11;
     bytes event_digest = 12;
     bytes state_writes_digest = 13;
+    uint64 memory_words = 14;
 }

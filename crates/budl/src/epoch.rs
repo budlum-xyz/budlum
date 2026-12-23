@@ -172,10 +172,9 @@ impl LeafMap {
     /// The chain epochs one era covers: `leaves / roles`.
     #[must_use]
     pub const fn era_epochs(&self) -> u64 {
-        if self.roles == 0 {
-            0
-        } else {
-            self.leaves / self.roles
+        match self.leaves.checked_div(self.roles) {
+            Some(epochs) => epochs,
+            None => 0,
         }
     }
 

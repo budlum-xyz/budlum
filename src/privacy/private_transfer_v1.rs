@@ -7,9 +7,13 @@
 //! or account-level signature exists anywhere in the statement or proof; the
 //! transaction fee is paid directly out of spent note value.
 //!
-//! Every transfer proves, inside a single witness-hiding Plonky3 STARK
-//! (`ProofClass::Hiding`) over a verifier-reconstructed straight-line `BudZKVM`
-//! circuit:
+//! Every transfer proves, inside a single Plonky3 STARK of the hiding class
+//! (`ProofClass::Hiding`: the hiding PCS adds random codewords to every
+//! committed batch and salts every Merkle leaf, so the openings do not reveal
+//! the trace) over a verifier-reconstructed straight-line `BudZKVM` circuit.
+//! Every digest of the statement (owner key, note commitment, Merkle node,
+//! nullifier, output `rho`) is a four-limb 256-bit output of
+//! [`bud_vm::hash4`]; no 64-bit hash sits on the binding path:
 //!
 //! 1. **Arity bounds:** `1..=16` spent input notes and `1..=16` created output
 //!    notes ([`MAX_TRANSFER_V1_IO`]).
@@ -20,8 +24,9 @@
 //! 3. **Spend-key ownership:** `owner_pk == derive_owner_pk(spend_key)` over
 //!    full 256-bit four-limb Goldilocks digests ([`Digest4`]).
 //! 4. **Depth-32 Merkle membership:** every input note commitment folds across
-//!    32 boolean-directed, level-domain-separated wide-pipe Poseidon steps to
-//!    the public `anchor_root` ([`NOTE_TREE_DEPTH`]).
+//!    32 boolean-directed, level-domain-separated steps of the machine's
+//!    256-bit hash ([`bud_vm::hash4`]) to the public `anchor_root`
+//!    ([`NOTE_TREE_DEPTH`]).
 //! 5. **Nullifier uniqueness binding:** every public `nullifiers[i]` equals
 //!    `derive_note_nullifier(spend_key[i], rho[i], leaf_position[i])` where
 //!    `leaf_position[i]` is reconstructed from the verified Merkle path bits.
@@ -36,9 +41,9 @@
 //!    Keccak-256 enforced by Program CTL) and logged into `event_digest`.
 
 use bud_isa::{Instruction, Opcode};
-use bud_proof::hiding::{prove_hiding, verify_with_class, HidingProofPackage, ProofClass};
+use bud_proof::hiding::{prove_hiding_salted, verify_with_class, HidingProofPackage, ProofClass};
 use bud_proof::ExecutionPublicInputs;
-use bud_vm::{poseidon4_hash, Vm, GOLDILOCKS_P};
+use bud_vm::{Vm, GOLDILOCKS_P};
 use budlum_note_packing::{CommitmentHash, Digest4, HashTaggedCommitment};
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Keccak256};
@@ -91,7 +96,7 @@ const DOMAIN_NULLIFIER_A: u64 = 0x4244_4C4D_5056_3035;
 const DOMAIN_NULLIFIER_B: u64 = 0x4244_4C4D_5056_3036;
 /// Domain tag for deterministic output `rho` derivation `(nullifiers[0], out_idx)`.
 const DOMAIN_OUTPUT_RHO: u64 = 0x4244_4C4D_5056_3037;
-/// Domain tag for public transcript rolling accumulator.
+/// Domain tag opening the public transcript.
 const DOMAIN_TRANSCRIPT: u64 = 0x4244_4C4D_5056_3038;
 /// Base domain tag for internal Merkle tree nodes (`base + level`, `level in 0..32`).
 const DOMAIN_MERKLE_LEVEL_BASE: u64 = 0x4244_4C4D_5056_3100;
@@ -103,7 +108,6 @@ const R_POW32: u8 = 3;
 const R_T0: u8 = 4;
 const R_T1: u8 = 5;
 const R_T2: u8 = 6;
-const R_T3: u8 = 7;
 const R_A0: u8 = 8;
 const R_A1: u8 = 9;
 const R_A2: u8 = 10;
@@ -126,7 +130,8 @@ const R_VAL: u8 = 26;
 const R_POS: u8 = 27;
 const R_POW2: u8 = 28;
 const R_TAG: u8 = 29;
-const R_LOG: u8 = 30;
+/// Holds the constant 8, the length of every `hash4` preimage in this circuit.
+const R_EIGHT: u8 = 30;
 const R_SCRATCH: u8 = 31;
 
 /// Errors returned by `private_transfer_v1` construction, proving, verification,
@@ -176,22 +181,19 @@ pub enum PrivateTransferV1Error {
     ProofRejected(String),
 }
 
-/// Wide-pipe 256-bit (four Goldilocks limb) compression built exclusively from
-/// `poseidon4_hash`, matching the in-circuit `Opcode::Poseidon` gadget bit-for-bit
-/// without narrowing the internal state below 256 bits.
+/// 256-bit (four Goldilocks limb) compression of two four-limb values: the
+/// machine's wide hash, [`bud_vm::hash4`], over the eight limbs under `tag`.
+///
+/// Every link of that hash carries four field elements, so a collision here
+/// costs a collision of a 256-bit function. The construction this replaced
+/// chained the 64-bit `Opcode::Poseidon` output and could be collided limb by
+/// limb at the cost of one 64-bit collision.
 #[must_use]
 fn wide_compress4(tag: u64, left: [u64; 4], right: [u64; 4]) -> Digest4 {
     let [l0, l1, l2, l3] = left;
     let [r0, r1, r2, r3] = right;
-    let t0 = poseidon4_hash(poseidon4_hash(l0, r0), tag);
-    let t1 = poseidon4_hash(poseidon4_hash(l1, r1), t0);
-    let t2 = poseidon4_hash(poseidon4_hash(l2, r2), t1);
-    let t3 = poseidon4_hash(poseidon4_hash(l3, r3), t2);
-    let o0 = poseidon4_hash(t0, t3);
-    let o1 = poseidon4_hash(t1, o0);
-    let o2 = poseidon4_hash(t2, o1);
-    let o3 = poseidon4_hash(t3, o2);
-    Digest4::try_new([o0, o1, o2, o3]).unwrap_or_else(left_fallback)
+    let out = bud_vm::hash4(tag, &[l0, l1, l2, l3, r0, r1, r2, r3]);
+    Digest4::try_new(out).unwrap_or_else(left_fallback)
 }
 
 const fn left_fallback() -> Digest4 {
@@ -785,11 +787,11 @@ fn emit_assert_eq(prog: &mut Vec<u64>, lhs: u8, rhs: u8) {
     prog.push(enc(Opcode::Assert, 0, R_SCRATCH, 0, 0));
 }
 
-/// Emit `Assert(reg in {0, 1})` via `reg * (1 - reg) == 0`.
+/// Emit `Assert(reg in {0, 1})` via `reg * reg == reg`: in a field the only
+/// roots of `x^2 - x` are 0 and 1.
 fn emit_assert_bit(prog: &mut Vec<u64>, bit_reg: u8) {
-    prog.push(enc(Opcode::Sub, R_T2, R_ONE, bit_reg, 0));
-    prog.push(enc(Opcode::Mul, R_T2, bit_reg, R_T2, 0));
-    emit_assert_eq(prog, R_T2, R_ZERO);
+    prog.push(enc(Opcode::Mul, R_T2, bit_reg, bit_reg, 0));
+    emit_assert_eq(prog, R_T2, bit_reg);
 }
 
 /// Emit strict 59-bit range check verifying that `val_reg` equals the weighted
@@ -799,64 +801,91 @@ fn emit_range_check_59(
     val_reg: u8,
     word_cursor: &mut usize,
 ) -> Result<(), PrivateTransferV1Error> {
-    // R_T0 = reconstructed sum (0), R_POW2 = 2^0 (1).
+    // The witness holds the bits least significant first. They are read most
+    // significant first and folded by Horner's rule, `sum = 2 * sum + bit`,
+    // which needs no running power of two. Every partial sum is below 2^59,
+    // so no step wraps the field.
+    let base = *word_cursor;
     prog.push(enc(Opcode::Add, R_T0, R_ZERO, R_ZERO, 0));
-    prog.push(enc(Opcode::Add, R_POW2, R_ONE, R_ZERO, 0));
-    for bit in 0..NOTE_VALUE_BITS {
-        emit_read_word(prog, R_T1, word_cursor)?;
+    for bit in (0..NOTE_VALUE_BITS).rev() {
+        let mut at = base + bit;
+        emit_read_word(prog, R_T1, &mut at)?;
         emit_assert_bit(prog, R_T1);
-        prog.push(enc(Opcode::Mul, R_T3, R_T1, R_POW2, 0));
-        prog.push(enc(Opcode::Add, R_T0, R_T0, R_T3, 0));
-        if bit + 1 < NOTE_VALUE_BITS {
-            prog.push(enc(Opcode::Add, R_POW2, R_POW2, R_POW2, 0));
-        }
+        prog.push(enc(Opcode::Add, R_T0, R_T0, R_T0, 0));
+        prog.push(enc(Opcode::Add, R_T0, R_T0, R_T1, 0));
     }
+    *word_cursor = base + NOTE_VALUE_BITS;
     emit_assert_eq(prog, val_reg, R_T0);
     Ok(())
 }
 
-/// Emit the exact wide-pipe 4-limb compression `C = wide_compress4(tag, A, B)`.
+/// Emit the 4-limb compression `C = wide_compress4(tag, A, B)`.
 ///
 /// Reads `left` from `R_A0..R_A3` and `right` from `R_B0..R_B3`, writes output
-/// to `R_C0..R_C3` (`R_TAG`, `R_T0..R_T3`, `R_SCRATCH` are clobbered).
+/// to `R_C0..R_C3` (`R_TAG` and `R_SCRATCH` are clobbered). The instruction
+/// sequence is [`bud_vm::hash4`] over eight words.
 fn emit_wide_compress4(prog: &mut Vec<u64>, tag: u64) {
     emit_const_u64(prog, R_TAG, tag);
-    prog.push(enc(Opcode::Poseidon, R_T0, R_A0, R_B0, 0));
-    prog.push(enc(Opcode::Poseidon, R_T0, R_T0, R_TAG, 0));
-
-    prog.push(enc(Opcode::Poseidon, R_T1, R_A1, R_B1, 0));
-    prog.push(enc(Opcode::Poseidon, R_T1, R_T1, R_T0, 0));
-
-    prog.push(enc(Opcode::Poseidon, R_T2, R_A2, R_B2, 0));
-    prog.push(enc(Opcode::Poseidon, R_T2, R_T2, R_T1, 0));
-
-    prog.push(enc(Opcode::Poseidon, R_T3, R_A3, R_B3, 0));
-    prog.push(enc(Opcode::Poseidon, R_T3, R_T3, R_T2, 0));
-
-    prog.push(enc(Opcode::Poseidon, R_C0, R_T0, R_T3, 0));
-    prog.push(enc(Opcode::Poseidon, R_C1, R_T1, R_C0, 0));
-    prog.push(enc(Opcode::Poseidon, R_C2, R_T2, R_C1, 0));
-    prog.push(enc(Opcode::Poseidon, R_C3, R_T3, R_C2, 0));
+    emit_wide_compress4_tagged(prog);
 }
 
-/// Assert `R_C0..R_C3` equals a public 4-limb `Digest4` and fold each limb into
-/// the rolling `R_LOG` transcript register.
-fn emit_assert_and_log_digest4(prog: &mut Vec<u64>, expected: &Digest4, rolling_log: &mut u64) {
+/// [`emit_wide_compress4`] with the tag already in `R_TAG`, which is kept.
+fn emit_wide_compress4_tagged(prog: &mut Vec<u64>) {
+    prog.push(enc(Opcode::HashInit, 0, 0, 0, 0));
+    prog.push(enc(Opcode::HashAbsorb, 0, R_TAG, R_EIGHT, 0));
+    prog.push(enc(Opcode::HashAbsorb, 0, R_A0, R_A1, 0));
+    prog.push(enc(Opcode::HashAbsorb, 0, R_A2, R_A3, 0));
+    prog.push(enc(Opcode::HashAbsorb, 0, R_B0, R_B1, 0));
+    prog.push(enc(Opcode::HashAbsorb, 0, R_B2, R_B3, 0));
+    prog.push(enc(Opcode::HashSqueeze, R_C0, 0, 0, 0));
+    prog.push(enc(Opcode::HashSqueeze, R_C1, 0, 0, 0));
+    prog.push(enc(Opcode::HashSqueeze, R_C2, 0, 0, 0));
+    prog.push(enc(Opcode::HashSqueeze, R_C3, 0, 0, 0));
+}
+
+/// The public transcript of a transfer: every public word, in order, as one
+/// event each. The proof's `event_digest` is the 256-bit event chain over
+/// them, so the transcript is bound at the width of the chain and not at the
+/// width of one register.
+struct Transcript {
+    acc: [u64; 4],
+}
+
+impl Transcript {
+    const fn new() -> Self {
+        Self { acc: [0; 4] }
+    }
+
+    /// Emit the `Log` of `reg`, which holds `word`, and absorb it on the host.
+    fn log(&mut self, prog: &mut Vec<u64>, reg: u8, word: u64) {
+        prog.push(enc(Opcode::Log, 0, reg, 0, 0));
+        self.acc = bud_vm::event_chain_step(self.acc, word, 0, 1);
+    }
+
+    fn digest(&self) -> [u8; 32] {
+        bud_vm::chain_lanes_to_bytes(self.acc)
+    }
+}
+
+/// Assert `R_C0..R_C3` equals a public 4-limb `Digest4` and log each limb to
+/// the public transcript.
+fn emit_assert_and_log_digest4(
+    prog: &mut Vec<u64>,
+    expected: &Digest4,
+    transcript: &mut Transcript,
+) {
     let regs = [R_C0, R_C1, R_C2, R_C3];
     for (reg, limb) in regs.into_iter().zip(expected.limbs()) {
         emit_const_u64(prog, R_T0, limb);
         emit_assert_eq(prog, reg, R_T0);
-        prog.push(enc(Opcode::Poseidon, R_LOG, R_LOG, reg, 0));
-        *rolling_log = poseidon4_hash(*rolling_log, limb);
+        transcript.log(prog, reg, limb);
     }
 }
 
-/// Absorb a canonical public constant limb into both the guest's `R_LOG` and the
-/// host's `rolling_log`.
-fn emit_absorb_public_word(prog: &mut Vec<u64>, word: u64, rolling_log: &mut u64) {
+/// Log a canonical public constant limb to the public transcript.
+fn emit_absorb_public_word(prog: &mut Vec<u64>, word: u64, transcript: &mut Transcript) {
     emit_const_u64(prog, R_T0, word);
-    prog.push(enc(Opcode::Poseidon, R_LOG, R_LOG, R_T0, 0));
-    *rolling_log = poseidon4_hash(*rolling_log, word);
+    transcript.log(prog, R_T0, word);
 }
 
 /// Build the canonical straight-line `BudZKVM` circuit and expected `event_digest`
@@ -881,8 +910,9 @@ fn build_transfer_v1_circuit(
     prog.push(enc(Opcode::Add, R_POW32, R_POW32, R_POW32, 0));
     prog.push(enc(Opcode::Add, R_SUM_IN, R_ZERO, R_ZERO, 0));
     prog.push(enc(Opcode::Add, R_SUM_OUT, R_ZERO, R_ZERO, 0));
-    emit_const_u64(&mut prog, R_LOG, DOMAIN_TRANSCRIPT);
-    let mut rolling_log = DOMAIN_TRANSCRIPT;
+    prog.push(enc(Opcode::Load, R_EIGHT, 0, 0, 8));
+    let mut rolling_log = Transcript::new();
+    emit_absorb_public_word(&mut prog, DOMAIN_TRANSCRIPT, &mut rolling_log);
 
     // Bind chain_id, input/output counts, and all 256 bits of context_digest.
     emit_absorb_public_word(&mut prog, parsed.chain_id % GOLDILOCKS_P, &mut rolling_log);
@@ -935,11 +965,8 @@ fn build_transfer_v1_circuit(
         prog.push(enc(Opcode::Add, R_A2, R_ZERO, R_ZERO, 0));
         prog.push(enc(Opcode::Add, R_A3, R_ZERO, R_ZERO, 0));
         emit_wide_compress4(&mut prog, DOMAIN_NOTE_COMMIT_A);
-        // Temporarily stash phase_a in R_POS/R_POW2? No: compute phase_b after moving phase_a.
-        // We save phase_a into R_NF0_0..R_NF0_3 only for in_idx == 0 before nullifier is set,
-        // or reload phase_a via owner_pk offset. Easier: compute phase_b first, keep it in B,
-        // wait: wide_compress4 reads A and B and writes C! So read rho & rcm, compute phase_b -> C,
-        // save phase_b into memory? No memory writes needed: remember owner_pk offset!
+        // phase_a is in R_C0..R_C3. Read rho into A and rcm into B, park phase_a in
+        // the four scratch words after the witness, then compress phase_b into C.
         let rho_word_base = cursor;
         emit_read_word(&mut prog, R_A0, &mut cursor)?;
         emit_read_word(&mut prog, R_A1, &mut cursor)?;
@@ -949,15 +976,6 @@ fn build_transfer_v1_circuit(
         emit_read_word(&mut prog, R_B1, &mut cursor)?;
         emit_read_word(&mut prog, R_B2, &mut cursor)?;
         emit_read_word(&mut prog, R_B3, &mut cursor)?;
-        // Save phase_a limbs (currently in R_C0..R_C3): recompute phase_b into C,
-        // so first compute phase_a -> reload owner_pk? Instead, do phase_b now -> C,
-        // move C -> B won't survive phase_a. We have 4 spare words only if we reload!
-        // Let's keep guest state_writes_digest == 0 and reload phase_a? No, simply
-        // save phase_a into R_POS, R_POW2, R_VAL (val already added to R_SUM_IN!) and
-        // reload the 4th limb? Even cleaner: compute phase_a and save its 3 limbs in
-        // R_VAL, R_POS, R_POW2 - wait we need 4 limbs! Use `Opcode::Push` / `Opcode::Pop`!
-        // No: check if Push/Pop is simpler than Store to scratch memory at end of buffer.
-        // Scratch memory after all witness words is already allocated (4 guard words)!
         let scratch_base = total_witness_words(n_in, n_out) - 4;
         for (k, c_reg) in [R_C0, R_C1, R_C2, R_C3].into_iter().enumerate() {
             let off = i32::try_from((scratch_base + k) * WORD_BYTES)
@@ -982,6 +1000,9 @@ fn build_transfer_v1_circuit(
         // 5. Depth-32 branchless Merkle fold + exact leaf_position reconstruction.
         prog.push(enc(Opcode::Add, R_POS, R_ZERO, R_ZERO, 0));
         prog.push(enc(Opcode::Add, R_POW2, R_ONE, R_ZERO, 0));
+        // The level tag is DOMAIN_MERKLE_LEVEL_BASE + lvl: loaded once and
+        // stepped by one per level.
+        emit_const_u64(&mut prog, R_TAG, DOMAIN_MERKLE_LEVEL_BASE);
         for lvl in 0..NOTE_TREE_DEPTH {
             // Read direction bit `dir` into R_VAL and constrain dir in {0, 1}.
             emit_read_word(&mut prog, R_VAL, &mut cursor)?;
@@ -1010,8 +1031,10 @@ fn build_transfer_v1_circuit(
                 prog.push(enc(Opcode::Add, left_r, cur_r, R_T1, 0));
                 prog.push(enc(Opcode::Sub, right_r, R_T0, R_T1, 0));
             }
-            let level_tag = DOMAIN_MERKLE_LEVEL_BASE.saturating_add(lvl as u64);
-            emit_wide_compress4(&mut prog, level_tag);
+            emit_wide_compress4_tagged(&mut prog);
+            if lvl + 1 < NOTE_TREE_DEPTH {
+                prog.push(enc(Opcode::Add, R_TAG, R_TAG, R_ONE, 0));
+            }
         }
         // Assert computed root == public anchor_root and bind into transcript.
         emit_assert_and_log_digest4(&mut prog, &parsed.anchor, &mut rolling_log);
@@ -1114,18 +1137,14 @@ fn build_transfer_v1_circuit(
     // Fee range check (0 <= fee < 2^59) + balance conservation sum_in == sum_out + fee.
     emit_const_u64(&mut prog, R_VAL, parsed.fee);
     emit_range_check_59(&mut prog, R_VAL, &mut cursor)?;
-    prog.push(enc(Opcode::Poseidon, R_LOG, R_LOG, R_VAL, 0));
-    rolling_log = poseidon4_hash(rolling_log, parsed.fee);
+    rolling_log.log(&mut prog, R_VAL, parsed.fee);
 
     prog.push(enc(Opcode::Add, R_SUM_OUT, R_SUM_OUT, R_VAL, 0));
     emit_assert_eq(&mut prog, R_SUM_IN, R_SUM_OUT);
 
-    // Emit rolling public transcript commitment and halt cleanly.
-    prog.push(enc(Opcode::Log, 0, R_LOG, 0, 0));
     prog.push(enc(Opcode::Halt, 0, 0, 0, 0));
 
-    let expected_event = bud_proof::event_digest_from_events(&[rolling_log]);
-    Ok((prog, expected_event))
+    Ok((prog, rolling_log.digest()))
 }
 
 fn stark_program_hash(words: &[u64]) -> [u8; 32] {
@@ -1297,7 +1316,7 @@ pub fn prove_private_transfer_v1(
             receipt.error
         )));
     }
-    let event_digest = bud_proof::event_digest_from_events(&receipt.events);
+    let event_digest = receipt.event_digest;
     if event_digest != expected_event {
         return Err(PrivateTransferV1Error::ProofRejected(
             "circuit transcript event digest mismatch".into(),
@@ -1307,18 +1326,16 @@ pub fn prove_private_transfer_v1(
     let stark_inputs = ExecutionPublicInputs {
         chain_id,
         program_hash: stark_program_hash(&program),
-        initial_state_root: bud_proof::initial_state_root_of(
-            bud_proof::memory_image_commitment_of_reads(&bud_proof::initial_memory_reads(
-                &vm.trace,
-            )),
-            bud_proof::register_image_commitment_of_reads(&bud_proof::initial_register_reads(
-                &vm.trace,
-            )),
-        ),
+        // The witness image holds the spend keys, values and blindings. The
+        // root is salted so that it hides them; the plain root of a small
+        // image can be searched.
+        initial_state_root: bud_proof::hiding::salted_initial_state_root(&vm.trace, blinding_salt),
         final_state_root: receipt.state_writes_digest,
         sender: 0,
         nonce: 0,
         block_height: 0,
+        sender_words: vm.syscall_sender_words(),
+        memory_words: vm.memory_words(),
         gas_limit: vm.gas_limit,
         gas_used: receipt.gas_used,
         exit_code: receipt.exit_code,
@@ -1326,7 +1343,7 @@ pub fn prove_private_transfer_v1(
         event_digest,
         state_writes_digest: receipt.state_writes_digest,
     };
-    let hiding_package = prove_hiding(&vm.trace, &stark_inputs, &program, blinding_salt)
+    let hiding_package = prove_hiding_salted(&vm.trace, &stark_inputs, &program, blinding_salt)
         .map_err(|e| PrivateTransferV1Error::ProofRejected(format!("{e:?}")))?;
 
     Ok((
@@ -1621,6 +1638,17 @@ mod tests {
     use super::*;
     use crate::core::chain_config::Network;
 
+    /// The two tests below each prove hiding transfers of 16384 rows, about
+    /// 8.5 GB at the peak. Run side by side they exceed a 16 GB runner, so
+    /// they take this lock and run one after the other.
+    static HIDING_PROOF_MEMORY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn one_hiding_prover_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+        HIDING_PROOF_MEMORY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn sample_digest(seed: u64) -> Digest4 {
         Digest4::try_new([
             seed.wrapping_add(11),
@@ -1633,6 +1661,7 @@ mod tests {
 
     #[test]
     fn depth32_tree_and_two_hop_private_transfer_with_note_paid_fee() {
+        let _memory = one_hiding_prover_at_a_time();
         let devnet = Network::Devnet.chain_id().value();
         let testnet = Network::Testnet.chain_id().value();
         let mainnet = Network::Mainnet.chain_id().value();
@@ -1777,6 +1806,7 @@ mod tests {
 
     #[test]
     fn refuses_range_overflow_wrong_key_bad_path_unbalanced_and_open_proof() {
+        let _memory = one_hiding_prover_at_a_time();
         let devnet = Network::Devnet.chain_id().value();
         let mut pool = ShieldedPoolV1::new();
         let sk = sample_digest(1);

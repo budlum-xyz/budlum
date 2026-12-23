@@ -75,6 +75,12 @@ pub struct UniversalRoutePolicy {
     /// `Some` and differ, verification fails closed. If both are `None`, value
     /// routes remain fail-closed.
     pub trusted_domains_root: Option<crate::domain::types::Hash32>,
+    /// Refuse a route through any domain whose finality the proof does not
+    /// verify itself (`UlpVerificationMode::HubVerified`). Every domain is
+    /// hub-verified today, so a policy that sets this refuses every route:
+    /// it is how a client that will not trust the hub's own verification
+    /// says so.
+    pub require_zk_verified: bool,
 }
 
 impl UniversalRoutePolicy {
@@ -91,6 +97,7 @@ impl UniversalRoutePolicy {
             crqc_alarm_active,
             require_pq_on_crqc_alarm: true,
             trusted_domains_root: None,
+            require_zk_verified: false,
         }
     }
 
@@ -112,6 +119,7 @@ impl UniversalRoutePolicy {
             crqc_alarm_active,
             require_pq_on_crqc_alarm: true,
             trusted_domains_root: Some(trusted_domains_root),
+            require_zk_verified: false,
         }
     }
 }
@@ -1177,6 +1185,16 @@ impl LightClient {
                     return Err(LightClientError::VerificationFailed(format!(
                         "ULP-1 domain {} outflow {} bps exceeds ceiling {} bps",
                         endpoint.domain_id, endpoint.outflow_bps, effective_ceiling
+                    )));
+                }
+                if policy.require_zk_verified
+                    && endpoint.verification_mode
+                        != crate::aggregation::universal_light_proof::UlpVerificationMode::ZkVerified
+                {
+                    return Err(LightClientError::VerificationFailed(format!(
+                        "ULP-1 domain {} is hub-verified and the policy requires a proven \
+                         finality check",
+                        endpoint.domain_id
                     )));
                 }
                 let endpoint_pq = endpoint.kind.is_post_quantum_safe(endpoint.pq_attested);
@@ -2347,6 +2365,8 @@ mod tests {
                 security_weight: 500_000,
                 pq_attested: true,
                 outflow_bps: 800,
+                verification_mode:
+                    crate::aggregation::universal_light_proof::UlpVerificationMode::HubVerified,
             },
             UlpDomainSnapshot {
                 domain_id: 2,
@@ -2360,6 +2380,8 @@ mod tests {
                 security_weight: 300_000,
                 pq_attested: true,
                 outflow_bps: 700,
+                verification_mode:
+                    crate::aggregation::universal_light_proof::UlpVerificationMode::HubVerified,
             },
             UlpDomainSnapshot {
                 domain_id: 3,
@@ -2373,6 +2395,8 @@ mod tests {
                 security_weight: 450_000,
                 pq_attested: true,
                 outflow_bps: 600,
+                verification_mode:
+                    crate::aggregation::universal_light_proof::UlpVerificationMode::HubVerified,
             },
             UlpDomainSnapshot {
                 domain_id: 4,
@@ -2386,6 +2410,8 @@ mod tests {
                 security_weight: 900_000,
                 pq_attested: false, // classical BLS12-381 sync committee
                 outflow_bps: 900,
+                verification_mode:
+                    crate::aggregation::universal_light_proof::UlpVerificationMode::HubVerified,
             },
             UlpDomainSnapshot {
                 domain_id: 5,
@@ -2399,6 +2425,8 @@ mod tests {
                 security_weight: 250_000,
                 pq_attested: false, // classical Ed25519 committee
                 outflow_bps: 500,
+                verification_mode:
+                    crate::aggregation::universal_light_proof::UlpVerificationMode::HubVerified,
             },
             UlpDomainSnapshot {
                 domain_id: 6,
@@ -2412,6 +2440,8 @@ mod tests {
                 security_weight: 380_000,
                 pq_attested: true,
                 outflow_bps: 400,
+                verification_mode:
+                    crate::aggregation::universal_light_proof::UlpVerificationMode::HubVerified,
             },
         ];
 
@@ -2586,6 +2616,25 @@ mod tests {
         assert_eq!(verified.hop_count, 2);
         assert_eq!(verified.cumulative_outflow_bps, 2_500);
         assert!(verified.post_quantum_clean);
+
+        // 1b. Every domain is hub-verified: a policy that requires a proven
+        //     finality check refuses the same route (directive T11).
+        let zk_only = UniversalRoutePolicy {
+            require_zk_verified: true,
+            ..UniversalRoutePolicy::strict_value_pinned(pinned_root, true)
+        };
+        let refused = client.verify_multi_hop_light_route(
+            &checkpoint,
+            &state_body,
+            &global_header,
+            &pq_route,
+            &zk_only,
+            &registry,
+        );
+        assert!(
+            matches!(&refused, Err(LightClientError::VerificationFailed(m)) if m.contains("hub-verified")),
+            "a hub-verified domain passed a policy that requires ZkVerified: {refused:?}"
+        );
 
         // 2. Classical hop (EthereumSync domain 4, pq_attested = false) succeeds in
         //    peacetime (`strict_value(false)`) with `post_quantum_clean == false`,

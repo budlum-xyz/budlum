@@ -3718,6 +3718,23 @@ impl Executor {
                             "public inputs initial_state_root must commit to seeded model memory",
                         ));
                     }
+                    // The initial image is the verifier's value, not the
+                    // prover's. The proof discloses the weights; they must
+                    // hash to the registered digest, and the image rebuilt
+                    // from them and the request input must fold to the public
+                    // input the proof was produced against. Without this the
+                    // registered program proves a run over any weights.
+                    let expected_initial_root =
+                        crate::ai::execution::expected_initial_state_root_for_proof(
+                            spec, proof, &req,
+                        )
+                        .map_err(|e| BudlumError::validation("ai_exec_initial_image", e))?;
+                    if claimed_inputs.initial_state_root != expected_initial_root {
+                        return Err(BudlumError::validation(
+                            "ai_exec_initial_image_mismatch",
+                            "public inputs initial_state_root is not the image of the registered weights and the request input",
+                        ));
+                    }
                     if claimed_inputs.event_digest == [0u8; 32] {
                         return Err(BudlumError::validation(
                             "ai_exec_empty_event_digest",
@@ -7036,6 +7053,7 @@ mod tests {
                     gas_used: 1,
                     weights_digest: None,
                     public_inputs: None,
+                    model_weights: None,
                 },
             },
         ]
@@ -7196,6 +7214,7 @@ mod tests {
             gas_used: 1,
             weights_digest: None,
             public_inputs: None,
+            model_weights: None,
         };
         let tx_devnet = Transaction::new_with_chain_id(
             who,

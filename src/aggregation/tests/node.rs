@@ -633,7 +633,7 @@ fn a_block_whose_transactions_use_claims_passes_the_wire_scan_of_gossip() {
     let mut block = Block::new_with_chain_id(1, "00".repeat(32), vec![tx.clone()], CHAIN);
     block.frame_hash = Some([7; 32]);
     block.hash = block.calculate_hash();
-    match NetworkMessage::from_bytes_validated(&NetworkMessage::Block(block).to_bytes())
+    match NetworkMessage::from_bytes_validated(&NetworkMessage::Block(Box::new(block)).to_bytes())
         .expect("block")
     {
         NetworkMessage::Block(got) => {

@@ -3869,6 +3869,24 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
                     put_u64(out, pi.trace_len);
                     put_fixed(out, &pi.event_digest);
                     put_fixed(out, &pi.state_writes_digest);
+                    put_u64(out, pi.memory_words);
+                }
+                None => put_u8(out, 0),
+            }
+            // The weights the verifier rebuilds the initial image from. They
+            // are checked against the registered digest, and a relay that
+            // swapped them would turn a signed attachment into another claim.
+            match &proof.model_weights {
+                Some(w) => {
+                    put_u8(out, 1);
+                    put_u64(out, w.weights.len() as u64);
+                    for x in &w.weights {
+                        put_u64(out, u64::from(x.cast_unsigned()));
+                    }
+                    put_u64(out, w.biases.len() as u64);
+                    for x in &w.biases {
+                        put_u64(out, u64::from(x.cast_unsigned()));
+                    }
                 }
                 None => put_u8(out, 0),
             }
@@ -8551,6 +8569,7 @@ mod v29_signing_tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: 1 << 29,
             gas_limit: 1_000,
             gas_used: 500,
             exit_code: 0,
@@ -8568,6 +8587,7 @@ mod v29_signing_tests {
             gas_used: 500,
             weights_digest: Some([1u8; 32]),
             public_inputs: Some(public_inputs),
+            model_weights: None,
         };
 
         let mut tx = signed_variant(TransactionType::AiAttachExecutionProof {
@@ -8622,6 +8642,90 @@ mod v29_signing_tests {
         assert!(
             !tx.verify(),
             "the write-set digest is part of the claim; it is signed like the rest"
+        );
+    }
+
+    /// The weights a proof carries and the memory size of its statement are
+    /// signed: a relay that swaps either changes the claim the signature covers.
+    #[test]
+    fn execution_proof_weights_and_memory_size_are_signed() {
+        let public_inputs = crate::ai::types::AiExecutionPublicInputs {
+            chain_id: 1,
+            program_hash: [7u8; 32],
+            initial_state_root: [2u8; 32],
+            final_state_root: [3u8; 32],
+            sender: 0,
+            nonce: 0,
+            block_height: 0,
+            memory_words: 1 << 29,
+            gas_limit: 1_000,
+            gas_used: 500,
+            exit_code: 0,
+            trace_len: 16,
+            event_digest: [0u8; 32],
+            state_writes_digest: [0u8; 32],
+        };
+        let proof = crate::ai::types::AiExecutionProof {
+            model_id: crate::ai::types::AiModelId([5u8; 32]),
+            input_commitment: [6u8; 32],
+            output_commitment: [4u8; 32],
+            program_hash: [7u8; 32],
+            proof_bytes: vec![1, 2, 3],
+            steps: 16,
+            gas_used: 500,
+            weights_digest: Some([1u8; 32]),
+            public_inputs: Some(public_inputs),
+            model_weights: Some(crate::ai::types::AiExecutionWeights {
+                weights: vec![3, -4],
+                biases: vec![5],
+            }),
+        };
+        let attach = |p: crate::ai::types::AiExecutionProof| {
+            signed_variant(TransactionType::AiAttachExecutionProof {
+                request_id: crate::ai::types::AiRequestId([0u8; 32]),
+                proof: p,
+            })
+        };
+        assert!(
+            attach(proof.clone()).verify(),
+            "the fixture must start honest"
+        );
+
+        let mut tx = attach(proof.clone());
+        let TransactionType::AiAttachExecutionProof {
+            proof: attached, ..
+        } = &mut tx.tx_type
+        else {
+            unreachable!();
+        };
+        if let Some(w) = attached.model_weights.as_mut() {
+            w.weights[1] = 4;
+        }
+        assert!(!tx.verify(), "swapped weights must break the signature");
+
+        let mut tx = attach(proof.clone());
+        let TransactionType::AiAttachExecutionProof {
+            proof: attached, ..
+        } = &mut tx.tx_type
+        else {
+            unreachable!();
+        };
+        attached.model_weights = None;
+        assert!(!tx.verify(), "dropped weights must break the signature");
+
+        let mut tx = attach(proof);
+        let TransactionType::AiAttachExecutionProof {
+            proof: attached, ..
+        } = &mut tx.tx_type
+        else {
+            unreachable!();
+        };
+        if let Some(pi) = attached.public_inputs.as_mut() {
+            pi.memory_words = 1 << 20;
+        }
+        assert!(
+            !tx.verify(),
+            "a rewritten memory size must break the signature"
         );
     }
 

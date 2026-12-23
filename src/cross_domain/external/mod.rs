@@ -161,6 +161,7 @@ pub mod simplex_bft;
 pub mod slot_validity;
 pub mod solana_tower_bft;
 pub mod spec;
+pub mod stark_admission;
 pub mod stark_validity_rollup;
 pub mod stellar_fba;
 pub mod tendermint;
@@ -312,7 +313,7 @@ pub use spec::{
     TimeUnit, TrustModel, VerificationPolicy,
 };
 pub use stark_validity_rollup::{
-    advance_stark_rollup_anchor, batch_binding_context_words, compute_batch_da_binding,
+    advance_stark_rollup_anchor, batch_binding_sender_words, compute_batch_da_binding,
     compute_forced_queue_head, compute_state_diff_root, encode_stark_rollup_evidence,
     ContractStateDiff, ForcedInclusionEntry, PinnedStarkRollupConfig, StarkRollupBatchHeader,
     StarkRollupEvidence, StarkValidityRollupAdapter,

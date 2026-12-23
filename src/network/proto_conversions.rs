@@ -833,12 +833,19 @@ impl From<&Transaction> for pb::ProtoTransaction {
                                 sender: pi.sender,
                                 nonce: pi.nonce,
                                 block_height: pi.block_height,
+                                memory_words: pi.memory_words,
                                 gas_limit: pi.gas_limit,
                                 gas_used: pi.gas_used,
                                 exit_code: pi.exit_code,
                                 trace_len: pi.trace_len,
                                 event_digest: pi.event_digest.to_vec(),
                                 state_writes_digest: pi.state_writes_digest.to_vec(),
+                            }
+                        }),
+                        model_weights: proof.model_weights.as_ref().map(|w| {
+                            pb::ProtoAiExecutionWeights {
+                                weights: w.weights.clone(),
+                                biases: w.biases.clone(),
                             }
                         }),
                     },
@@ -2198,6 +2205,7 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                                 sender: pi.sender,
                                 nonce: pi.nonce,
                                 block_height: pi.block_height,
+                                memory_words: pi.memory_words,
                                 gas_limit: pi.gas_limit,
                                 gas_used: pi.gas_used,
                                 exit_code: pi.exit_code,
@@ -2209,6 +2217,12 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                                 )?,
                             }),
                         },
+                        model_weights: payload.model_weights.map(|w| {
+                            crate::ai::types::AiExecutionWeights {
+                                weights: w.weights,
+                                biases: w.biases,
+                            }
+                        }),
                     },
                 }
             }
@@ -2683,7 +2697,7 @@ impl From<&NetworkMessage> for pb::ProtoNetworkMessage {
                 supported_schemes: supported_schemes.clone(),
             }),
             NetworkMessage::Block(block) => {
-                pb::proto_network_message::Payload::Block(pb::ProtoBlock::from(block))
+                pb::proto_network_message::Payload::Block(pb::ProtoBlock::from(&**block))
             }
             NetworkMessage::Transaction(tx) => {
                 pb::proto_network_message::Payload::Transaction(pb::ProtoTransaction::from(tx))
@@ -2970,7 +2984,9 @@ impl TryFrom<pb::ProtoNetworkMessage> for NetworkMessage {
                     supported_schemes: h.supported_schemes,
                 })
             }
-            pb::proto_network_message::Payload::Block(b) => Ok(Self::Block(Block::try_from(b)?)),
+            pb::proto_network_message::Payload::Block(b) => {
+                Ok(Self::Block(Box::new(Block::try_from(b)?)))
+            }
             pb::proto_network_message::Payload::Transaction(t) => {
                 Ok(Self::Transaction(Transaction::try_from(t)?))
             }
@@ -3973,7 +3989,7 @@ mod tests {
     #[test]
     fn test_network_message_block_conversion() {
         let block = Block::new(1, "PREV".to_string(), vec![]);
-        let msg = NetworkMessage::Block(block);
+        let msg = NetworkMessage::Block(Box::new(block));
 
         let proto_msg = pb::ProtoNetworkMessage::from(&msg);
 

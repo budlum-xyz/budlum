@@ -46,7 +46,7 @@ enum Role {
     WorkerOnly,
     /// The validator keys and the work-lane member's key file, as a node
     /// loads it ([`work_key_file`]).
-    KeyFile(work_key::WorkLaneKey),
+    KeyFile(Box<work_key::WorkLaneKey>),
     /// No key at all.
     Follower,
 }
@@ -79,7 +79,7 @@ fn chain_with(
             PoSEngine::new(PoSConfig::default(), Some(keys.clone())).with_hcle_chain(slot_chain())
         }
         Role::KeyFile(key) => PoSEngine::new(PoSConfig::default(), Some(keys.clone()))
-            .with_work_lane_key(key)
+            .with_work_lane_key(*key)
             .with_hcle_chain(slot_chain()),
         Role::WorkerOnly => {
             PoSEngine::new(PoSConfig::default(), None).with_lane_b_signer(MEMBER, signer, hcle)
@@ -769,7 +769,8 @@ fn finality_goes_on_across_the_end_of_an_era() {
     let first = secret.signer(0, 0).unwrap().key();
     let head = key.hcle.commitment(0).unwrap();
     let keys = ValidatorKeys::generate().unwrap();
-    let (mut leader, producer) = chain_with(&keys, Role::KeyFile(key), first.clone(), head);
+    let (mut leader, producer) =
+        chain_with(&keys, Role::KeyFile(Box::new(key)), first.clone(), head);
     let (mut follower, _) = chain_with(&keys, Role::Follower, first.clone(), head);
     // What `bud work handover --eras 2` registers from the member's wallet.
     let mut eras = Vec::new();

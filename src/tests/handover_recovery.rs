@@ -275,7 +275,8 @@ fn recovery_threshold_uses_the_running_checkpoint_interval() {
 #[test]
 fn recovery_committee_and_round_helper_have_no_production_caller() {
     use super::wall_clock_locks::{production_sources, without_test_modules};
-    for name in ["proposer_round_for_timestamps("] {
+    {
+        let name = "proposer_round_for_timestamps(";
         let definition = format!("fn {name}");
         let callers: Vec<String> = production_sources()
             .into_iter()

@@ -294,7 +294,7 @@ mod tests {
         let mut reserved = LmsSigner::new(LmsHeight::H5, [8; 32], [8; 16]);
         let pk = reserved.public().to_bytes();
         let signature = reserved.sign(b"m").unwrap();
-        assert!(lms::verify(&reserved.public(), b"m", &signature).is_ok());
+        assert!(lms::verify(reserved.public(), b"m", &signature).is_ok());
         assert_eq!(aggregator_address(&pk), None);
         assert!(verify(&pk, b"m", &signature).is_err());
     }

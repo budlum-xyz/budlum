@@ -863,7 +863,8 @@ mod tests {
         moved.domain.operator_bond += 1;
         check(&moved).unwrap();
 
-        let refused: [(&str, fn(&mut QuorumBlockSpec)); 8] = [
+        type Refusal = (&'static str, fn(&mut QuorumBlockSpec));
+        let refused: [Refusal; 8] = [
             ("events", |b| b.event_root = [1; 32]),
             ("height", |b| b.height += 1),
             ("parent", |b| b.parent_hash = [1; 32]),

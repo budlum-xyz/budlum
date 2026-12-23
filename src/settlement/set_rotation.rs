@@ -95,6 +95,12 @@ impl SetApproval {
             Self::Validators(signatures) => signatures.len(),
         }
     }
+
+    /// Convenience: whether it holds no signature.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 /// A change of one domain's signing set. The hub keeps only the hash of a set,
@@ -148,6 +154,12 @@ impl SignerSet {
             Self::Authorities(keys) => keys.len(),
             Self::Validators(entries) => entries.len(),
         }
+    }
+
+    /// Convenience: whether the set names no member.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     /// The hash `domain` registers for this set.

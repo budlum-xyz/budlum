@@ -47,6 +47,7 @@ jobs:
           - consensus_state_transition
           - relayer_escrow
           - zk_verifier
+          - vm_air_differential
           # The heavy half of the pair. `budl_compile` runs in the PR gate, while
 # this one runs the bytecode produced by the compiler on the VM: an accepted
 # program can spin up to the gas limit, so it belongs to the four-hour

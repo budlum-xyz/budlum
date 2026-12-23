@@ -23,6 +23,10 @@ fuzz_target!(|data: &[u8]| {
         let mut again = Vec::new();
         write_text_stream(&mut bytes.as_slice(), bytes.len() as u64, &mut again)
             .expect("an accepted object has a text form");
-        assert_eq!(again, text.as_bytes(), "an accepted text is the canonical text");
+        assert_eq!(
+            again,
+            text.as_bytes(),
+            "an accepted text is the canonical text"
+        );
     }
 });

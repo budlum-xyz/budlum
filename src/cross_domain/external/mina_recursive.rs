@@ -57,6 +57,34 @@ use bud_proof::{ExecutionPublicInputs, ProofEnvelope, ProverAdapter};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
+/// Domain tag of the tip binding a recursive step proof carries.
+const TAG_RECURSIVE_TIP_BINDING: &[u8] = b"BDLM_MINA_RECURSIVE_TIP_BINDING_V1";
+
+/// The four caller words a recursive step proof must state for `tip`:
+/// SHA-256 over the protocol state hash and the snarked ledger root, eight
+/// little-endian bytes per word, reduced into the Goldilocks field.
+///
+/// The statement used to carry the first 63 bits of each hash in the
+/// `sender` and `nonce` slots, so a second tip sharing those prefixes
+/// carried the same proof. All 256 bits of the digest are bound now.
+#[must_use]
+fn recursive_tip_binding_words(tip: &SuccinctProtocolState) -> [u64; 4] {
+    use sha2::{Digest as _, Sha256};
+    const P: u64 = 0xFFFF_FFFF_0000_0001;
+    let mut h = Sha256::new();
+    h.update(TAG_RECURSIVE_TIP_BINDING);
+    h.update(tip.protocol_state_hash);
+    h.update(tip.snarked_ledger_root);
+    let digest: [u8; 32] = h.finalize().into();
+    let mut words = [0u64; 4];
+    for (word, chunk) in words.iter_mut().zip(digest.chunks_exact(8)) {
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(chunk);
+        *word = u64::from_le_bytes(bytes) % P;
+    }
+    words
+}
+
 use super::selftest::{BytePatch, ExpectedRefusal, FaultProbe, RefusalKind};
 use super::spec::{
     AdapterDescriptor, AdapterError, AdapterId, DomainKey, ExternalFinalityAdapter,
@@ -594,22 +622,19 @@ impl SuccinctRecursiveAdapter {
                 rule: "recursive STARK step program does not match pinned step_program_hash".into(),
             });
         }
-        let expected_state_tag = tip
-            .protocol_state_hash
-            .get(0..8)
-            .and_then(|s| <[u8; 8]>::try_from(s).ok())
-            .map_or(0, u64::from_le_bytes)
-            & 0x7FFF_FFFF_FFFF_FFFF;
-        let expected_root_tag = tip
-            .snarked_ledger_root
-            .get(0..8)
-            .and_then(|s| <[u8; 8]>::try_from(s).ok())
-            .map_or(0, u64::from_le_bytes)
-            & 0x7FFF_FFFF_FFFF_FFFF;
+        let expected_words = recursive_tip_binding_words(tip);
+        let mut words_ok = subtle::Choice::from(1u8);
+        for (got, want) in decoded
+            .inputs
+            .sender_words
+            .iter()
+            .zip(expected_words.iter())
+        {
+            words_ok &= got.to_le_bytes().ct_eq(&want.to_le_bytes());
+        }
         if decoded.inputs.exit_code != 0
             || decoded.inputs.block_height != tip.blockchain_length
-            || decoded.inputs.sender != expected_state_tag
-            || decoded.inputs.nonce != expected_root_tag
+            || !bool::from(words_ok)
         {
             return Err(AdapterError::ConsensusRule {
                 rule: "recursive STARK public inputs do not bind tip height, snarked_ledger_root, and protocol_state_hash".into(),
@@ -840,13 +865,9 @@ mod tests {
         };
         tip.protocol_state_hash = tip.compute_hash(net);
 
-        let state_tag = u64::from_le_bytes(tip.protocol_state_hash[0..8].try_into().unwrap())
-            & 0x7FFF_FFFF_FFFF_FFFF;
-        let root_tag = u64::from_le_bytes(tip.snarked_ledger_root[0..8].try_into().unwrap())
-            & 0x7FFF_FFFF_FFFF_FFFF;
         let mut vm = bud_vm::Vm::new(1024);
-        vm.context.sender = state_tag;
-        vm.context.nonce = root_tag;
+        vm.context
+            .set_sender_words(recursive_tip_binding_words(&tip));
         vm.context.block_height = tip.blockchain_length;
         let receipt = vm.run_receipt(&program);
         assert!(receipt.success);
@@ -854,22 +875,20 @@ mod tests {
             chain_id: 1,
             program_hash: prog_hash,
             initial_state_root: bud_proof::initial_state_root_of(
-                bud_proof::memory_image_commitment_of_reads(&bud_proof::initial_memory_reads(
-                    &vm.trace,
-                )),
-                bud_proof::register_image_commitment_of_reads(&bud_proof::initial_register_reads(
-                    &vm.trace,
-                )),
+                &bud_proof::initial_memory_reads(&vm.trace),
+                &bud_proof::initial_register_reads(&vm.trace),
             ),
             final_state_root: [0; 32],
             sender: vm.context.sender,
             nonce: vm.context.nonce,
             block_height: tip.blockchain_length,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
             trace_len: vm.trace.len() as u64,
-            event_digest: bud_proof::event_digest_from_events(&receipt.events),
+            event_digest: receipt.event_digest,
             state_writes_digest: [0; 32],
         };
         let envelope = bud_proof::DefaultAdapter::prove(&vm.trace, &inputs, &program).unwrap();

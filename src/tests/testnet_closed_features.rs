@@ -59,6 +59,7 @@ fn ai_execution_proof_is_closed_on_testnet() {
             gas_used: 1,
             weights_digest: None,
             public_inputs: None,
+            model_weights: None,
         },
     };
     let error = check_transaction_features(Network::Testnet.chain_id().value(), &tx)

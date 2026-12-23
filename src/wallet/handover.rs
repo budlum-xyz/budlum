@@ -6,7 +6,7 @@
 //! 15 seconds spends its device within five hours.
 //!
 //! A [`ServiceKey`] hands over by itself. While it still has
-//! [`HANDOVER_LEAVES`] leaves it
+//! `HANDOVER_LEAVES` leaves it
 //!
 //! 1. draws the number of its next device and a fresh device nonce and
 //!    writes both into the key file,

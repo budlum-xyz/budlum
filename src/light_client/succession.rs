@@ -18,7 +18,7 @@
 //! A half certificate without its ledger proof is never a succession: the
 //! same signatures, outside the ledger, are no finality at all.
 //!
-//! The return to two lanes ([`verify_return`]) is the same anchor proof over
+//! The return to two lanes (`verify_return`) is the same anchor proof over
 //! a run of full certificates the client verified itself: at least
 //! `return_checkpoints` in a row, the anchor on the last of them, and the
 //! dead lane counting its floor of live members again.

@@ -29,7 +29,7 @@ fn main() {
     let started = Instant::now();
     let mut signer = LmsSigner::new_with(LmotsType::W8, LmsHeight::H10, [0x4C; 32], [0x0B; 16]);
     let keygen = started.elapsed();
-    let public = signer.public().clone();
+    let public = *signer.public();
     let signed: Vec<(Vec<u8>, Vec<u8>)> = (0..SIGNATURES)
         .map(|i| {
             let message = format!("lane B checkpoint {i}").into_bytes();

@@ -143,6 +143,7 @@ mod gates {
     pub mod native_security_review;
     pub mod network_hardening_gate;
     pub mod nightly_workflows_are_required;
+    pub mod no_64_bit_binding;
     pub mod no_conflict_markers;
     pub mod no_constant_fallback;
     pub mod no_constant_security_verdicts;
@@ -172,6 +173,7 @@ mod gates {
     pub mod pq_scan;
     pub mod proof_deps_are_exactly_pinned;
     pub mod proof_hash_width;
+    pub mod public_inputs_are_bound;
     pub mod quantum_account;
     pub mod readme_claims_are_wired;
     pub mod readme_definition_block_is_verbatim;
@@ -255,6 +257,22 @@ struct Gate {
 }
 
 const GATES: &[Gate] = &[
+    Gate {
+        name: "no-64-bit-binding",
+        replaces: None,
+        run: gates::no_64_bit_binding::run,
+        run_log: None,
+        run_args: None,
+        self_test: gates::no_64_bit_binding::self_test,
+    },
+    Gate {
+        name: "public-inputs-are-bound",
+        replaces: None,
+        run: gates::public_inputs_are_bound::run,
+        run_log: None,
+        run_args: None,
+        self_test: gates::public_inputs_are_bound::self_test,
+    },
     Gate {
         name: "zkvm-refuses-untrusted-proofs",
         replaces: None,

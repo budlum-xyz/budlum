@@ -485,14 +485,17 @@ pub(crate) fn build_chained_zk_transition_program() -> (Vec<u64>, Hash32) {
         inst(Opcode::Assert, 0, 4, 0, 0),
         inst(Opcode::Add, 8, 5, 0, 0),
     ];
+    // Each limb of the parent root is range checked, logged and written, so
+    // the event digest is a function of the parent root alone and the
+    // settlement recomputes it from the domain's tip.
     for i in 0..8i32 {
         prog.push(inst(Opcode::Load, 1, 30, 0, i * 8));
         prog.push(inst(Opcode::Lt, 3, 1, 6, 0));
         prog.push(inst(Opcode::Assert, 0, 3, 0, 0));
         prog.push(inst(Opcode::Poseidon, 8, 8, 1, 0));
+        prog.push(inst(Opcode::Log, 0, 1, 0, 0));
         prog.push(inst(Opcode::SWrite, 0, 1, 0, i));
     }
-    prog.push(inst(Opcode::Log, 0, 8, 0, 0));
     prog.push(inst(Opcode::SWrite, 0, 8, 0, 8));
     prog.push(inst(Opcode::Halt, 0, 0, 0, 0));
 
@@ -507,10 +510,7 @@ pub(crate) fn prepare_chained_zk_trace(
     step_witness: u64,
     chain_id: u64,
 ) -> Result<(Vec<bud_vm::Step>, ExecutionPublicInputs), String> {
-    use bud_proof::adapter::{
-        initial_state_root_of, memory_image_commitment_of_reads, register_image_commitment_of_reads,
-    };
-    use bud_proof::event_digest_from_events;
+    use bud_proof::adapter::initial_state_root_of;
     use bud_proof::plonky3_prover::{initial_memory_reads, initial_register_reads};
     use bud_vm::Vm;
 
@@ -534,10 +534,11 @@ pub(crate) fn prepare_chained_zk_trace(
         ));
     }
 
-    let init_mem = memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace));
-    let init_reg = register_image_commitment_of_reads(&initial_register_reads(&vm.trace));
-    let initial_state_root = initial_state_root_of(init_mem, init_reg);
-    let event_digest = event_digest_from_events(&receipt.events);
+    let initial_state_root = initial_state_root_of(
+        &initial_memory_reads(&vm.trace),
+        &initial_register_reads(&vm.trace),
+    );
+    let event_digest = receipt.event_digest;
 
     let public_inputs = ExecutionPublicInputs {
         chain_id,
@@ -547,6 +548,8 @@ pub(crate) fn prepare_chained_zk_trace(
         sender: 0,
         nonce: 0,
         block_height: 0,
+        sender_words: vm.syscall_sender_words(),
+        memory_words: vm.memory_words(),
         gas_limit: vm.gas_limit,
         gas_used: receipt.gas_used,
         exit_code: receipt.exit_code,

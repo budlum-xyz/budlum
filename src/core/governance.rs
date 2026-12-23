@@ -1012,7 +1012,7 @@ impl GovernanceState {
     ///
     /// `stakes` holds the live eligible stake of the proposer and of everyone
     /// who has a proposal open. It decides who keeps a slot once
-    /// [`MAX_ACTIVE_PROPOSALS`] are open. The table used to refuse every
+    /// `MAX_ACTIVE_PROPOSALS` are open. The table used to refuse every
     /// newcomer then, and a slot costs one flat fee and stays taken for the
     /// whole voting window: a dozen validators at the bond floor could hold
     /// every slot for years and leave the chain with no way to vote on

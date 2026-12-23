@@ -7,7 +7,7 @@ Budlum, the Consensus of Consensuses.
 From SWIFT to mBridge, from Bitcoin to Ethereum, from PoW to PoA, every financial system, every blockchain and every consensus meets in a single provable ground.
 
 [![CI](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml/badge.svg?branch=consensus-of-consensuses&event=push)](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml?query=branch%3Aconsensus-of-consensuses+event%3Apush)
-[![Tests](https://img.shields.io/badge/tests-6505%20lib-blue)](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml?query=branch%3Aconsensus-of-consensuses+event%3Apush)
+[![Tests](https://img.shields.io/badge/tests-6756%20lib-blue)](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml?query=branch%3Aconsensus-of-consensuses+event%3Apush)
 [![Rust](https://img.shields.io/badge/rust-1.97.1-orange?logo=rust)](rust-toolchain.toml)
 [![License](https://img.shields.io/badge/license-PolyForm%20Shield%201.0.0-blue)](LICENSE.md)
 
@@ -187,6 +187,12 @@ flowchart TB
 
 Every block carries one `GlobalBlockHeader` (V12) whose module root commits
 to every module's state. Validator keys can live behind a PKCS#11 signer.
+
+BudZero proofs bind map entries, shielded notes and the 32-byte caller with
+the 256-bit `hash4` machine hash. Private witnesses are proven in the hiding
+class ([`budzero/bud-proof/src/hiding.rs`](budzero/bud-proof/src/hiding.rs)).
+A universal light proof records each domain's `UlpVerificationMode`; today
+every domain is hub-verified, and proof aggregation is not recursive.
 
 On-chain AI inference is not verified end to end: what the AI layer checks
 today, and what it refuses to claim, is in

@@ -1,7 +1,7 @@
 use p3_air::{Air, AirBuilder, BaseAir, ExtensionBuilder, PermutationAirBuilder, WindowAccess};
 use p3_field::PrimeCharacteristicRing;
 
-pub const TRACE_WIDTH: usize = 1073;
+pub const TRACE_WIDTH: usize = 1242;
 
 /// Columns in the preprocessed (program ROM) trace: pc, raw instruction word,
 /// active flag, then the four decoded fields (opcode, rd, rs1, rs2).
@@ -23,7 +23,7 @@ pub const TRACE_WIDTH: usize = 1073;
 /// preprocessed side therefore applies the same reinterpretation the VM does,
 /// through `bud_isa::decode_any`, rather than reproducing the arithmetic here.
 /// One decoder, one answer.
-pub const PREPROCESSED_WIDTH: usize = 8;
+pub const PREPROCESSED_WIDTH: usize = 9;
 
 pub const COL_CLK: usize = 0;
 pub const COL_PC: usize = 1;
@@ -102,28 +102,8 @@ pub const COL_MEM_SAME: usize = 54;
 /// address block: the row after a row of the same address cannot carry it.
 pub const COL_MEM_IS_INIT: usize = 914;
 
-/// Running fold of every initial-image row, checked against
-/// `public_inputs.initial_state_root` on the last row.
-///
-/// [`COL_MEM_IS_INIT`] is safe to exempt from the zero rule.
-/// Each flagged row folds `(addr, val)` into the accumulator, so a prover that
-/// flags a row it did not seed, or seeds a different value, lands on a
-/// different accumulator than the public input it is checked against.
-///
-/// The fold is `acc' = acc * BETA + addr * GAMMA + val`, with fixed constants
-/// rather than Fiat-Shamir challenges. That is weaker than a hash: it is a
-/// polynomial evaluation at a known point, so a prover who wants a specific
-/// accumulator can solve for a set of rows that reaches it. What it does bind
-/// is *accidental* divergence and any substitution that does not go to the
-/// trouble of solving the system - which is the difference between "the
-/// verifier holds a value nobody checks" and "the verifier holds a value the
-/// trace must reproduce". Replacing the constants with transcript challenges
-/// is the remaining step; see `docs/AI_VERIFICATION_STATUS.md`.
-pub const COL_MEM_INIT_ACC: usize = 915;
-
-/// Fold constants for [`COL_MEM_INIT_ACC`].
-pub const MEM_INIT_BETA: u64 = 0x9E37_79B9_7F4A_7C15;
-pub const MEM_INIT_GAMMA: u64 = 0xC2B2_AE3D_27D4_EB4F;
+/// Key of the image entry an image row absorbs. See [`COL_IMG_ACTIVE`].
+pub const COL_IMG_KEY: usize = 915;
 pub const COL_STACK_PTR: usize = 55;
 pub const COL_REG_SUB_CLK: usize = 56;
 
@@ -246,7 +226,7 @@ pub const COL_STORAGE_SLOT_INV: usize = COL_INFERENCE_MODEL_COMMIT;
 
 pub const COL_TRACE_LEN_CTR: usize = 878; // 1 column - running count of cpu_active=1 rows
 pub const COL_GAS_LIMIT: usize = 879; // 1 column - vm.gas_limit, first row
-pub const COL_EVENT_DIGEST_0: usize = 880; // 380..387 - event_digest accumulator (8 × u32 limbs, additive)
+pub const COL_EVENT_DIGEST_0: usize = 880; // 8 columns: the four event-chain lanes, two 32-bit limbs each
 pub const COL_EXIT_CODE: usize = 888; // 1 column - 0=normal Halt, 1=error (set on Halt row)
 pub const COL_CHAIN_ID: usize = 889; // 1 column - vm.gas_limit sibling; chain_id is bound via first-row public input
                                      // HIGH CWE-345 (2026-08-17): post-execution storage-write digest.
@@ -434,23 +414,8 @@ pub const COL_RD_IDX_INV: usize = 918;
 /// flag and add an entry to the folded image that no first read backs.
 pub const COL_REG_IS_INIT: usize = 919;
 
-/// Running fold of every initial register row, checked against limbs 2 and 3
-/// of `public_inputs.initial_state_root` on the last real row.
-///
-/// The memory image occupies limbs 0 and 1 of the same public input. Limbs 2
-/// and 3 were carried into the trace and compared against a column the prover
-/// filled from the public input itself, so nothing else touched them; the
-/// register image goes there. Widening the public input instead would mean
-/// changing `ExecutionPublicInputs`, which is declared twice and constructed
-/// in 62 places across the chain, the CLI, the benchmarks and the fuzz targets,
-/// for a commitment that fits in space already reserved and already carried.
-///
-/// Same fold as [`COL_MEM_INIT_ACC`], with the same caveat: fixed constants
-/// rather than transcript challenges, so it binds accidental divergence and
-/// any substitution that does not solve the system, not an adversary willing
-/// to do that work. Replacing both sets of constants with challenges is one
-/// change, not two, and is tracked with the memory one.
-pub const COL_REG_INIT_ACC: usize = 920;
+/// Value of the image entry an image row absorbs. See [`COL_IMG_ACTIVE`].
+pub const COL_IMG_VAL: usize = 920;
 
 /// Inverse witness deciding, in circuit, whether a `Load` or `Store` row
 /// addresses memory at all.
@@ -691,18 +656,354 @@ pub const COL_MEM_TOP_SAME_INV: usize = 1038;
 pub const COL_MEM_ORD_BITS_BASE: usize = 1039;
 pub const MEM_ORD_BITS: usize = 34;
 
-/// Fold constants for [`COL_REG_INIT_ACC`].
+// Fault block. An execution that stops with `exit_code = 1` ends on a row
+// that keeps the Halt selector, fetches the faulting instruction from the
+// program table and raises exactly one of the kind flags below. Each kind has
+// a condition on the fetched instruction and the machine state; a fault can
+// only be proven where the VM faults.
+//
+// Order of the flags (`bud_vm::FaultKind::column`): out of gas, failed
+// assert, stack overflow, stack underflow, misaligned word, address at or
+// above 2^32, word outside memory.
+pub const COL_FAULT_KIND_BASE: usize = 1073;
+pub const FAULT_KINDS: usize = 7;
+// Convenience: the kind indices are exposed for trace builders and tests that
+// name a fault kind; the AIR reads the flags by `COL_FAULT_KIND_BASE + k`.
+pub const FAULT_OUT_OF_GAS: usize = 0;
+pub const FAULT_ASSERT: usize = 1;
+pub const FAULT_STACK_OVER: usize = 2;
+pub const FAULT_STACK_UNDER: usize = 3;
+pub const FAULT_MEM_ALIGN: usize = 4;
+pub const FAULT_MEM_HIGH: usize = 5;
+pub const FAULT_MEM_BOUND: usize = 6;
+/// Gas cost of the row's instruction, bound to the program table.
+pub const COL_INST_COST: usize = 1080;
+/// Inverse witness of the misaligned and the high-address kinds.
+pub const COL_FAULT_INV: usize = 1081;
+/// Canonical 64-bit decomposition of the faulting address `rs1 + imm`.
+pub const COL_FAULT_ADDR_BITS_BASE: usize = 1082;
+pub const FAULT_ADDR_BITS: usize = 64;
+/// Inverse witness of the canonical-form check on the faulting address.
+pub const COL_FAULT_ADDR_HI_INV: usize = 1146;
+/// 32-bit range witness shared by the out-of-gas and out-of-bounds kinds.
+pub const COL_FAULT_RANGE_BITS_BASE: usize = 1147;
+pub const FAULT_RANGE_BITS: usize = 32;
+/// 32-bit range witness of `memory_bytes - 8 - addr` on byte-addressed
+/// memory rows: every access the proof accepts lies inside memory.
+pub const COL_MEM_BOUND_BITS_BASE: usize = 1179;
+pub const MEM_BOUND_BITS: usize = 32;
+/// Bits of the stack pointer on `Push` and `Call` rows: at most
+/// `STACK_LIMIT - 1` entries before the push.
+pub const COL_STACK_PTR_BITS_BASE: usize = 1211;
+pub const STACK_PTR_BITS: usize = 10;
+
+/// Inverse witnesses of `imm - n` for the syscall numbers 1, 2, 3 and 6, in
+/// that order. They force a syscall flag on when the immediate is its number;
+/// without them a prover could leave every flag off and prove that the
+/// syscall returned zero.
+pub const COL_SYSCALL_INV_BASE: usize = 1221;
+/// Convenience: exposed for tests that walk the pinned syscall numbers.
+pub const SYSCALL_NUMBERS: [u64; 4] = [1, 2, 3, 6];
+
+/// Index of the first public value of `memory_words` (two 32-bit limbs).
 ///
-/// Deliberately different from the memory constants. Sharing them would let a
-/// register row and a memory row with the same `(index, value)` produce the
-/// same contribution, so a prover could move a seeded value from one image to
-/// the other without changing either accumulator.
-pub const REG_INIT_BETA: u64 = 0xD1B5_4A32_D192_ED03;
-pub const REG_INIT_GAMMA: u64 = 0xA24B_AED4_963E_E407;
+/// Convenience: the public value layout is exposed for verifiers and tools that
+/// index the public values of a `BudAir` proof.
+pub const PV_MEMORY_WORDS: usize = 56;
+/// Index of the first public value of `sender_words`: four words, two 32-bit
+/// limbs each, the values `Syscall` 10 to 13 return.
+pub const PV_SENDER_WORDS: usize = 58;
+/// Number of public values of the AIR.
+pub const NUM_PUBLIC_VALUES: usize = 66;
+
+/// Flags of the four caller-word syscalls, `imm = 10 + k` for column `k`.
+///
+/// The 32-byte sender used to be refused by BudAir: the statement carried
+/// only the first eight bytes of the address, so a program that told callers
+/// apart by their full address could not be proven, and one that used
+/// `Syscall` 1 told them apart by 64 bits. Each caller word is now a public
+/// input and a `Syscall 10 + k` row is constrained to return it, pinned in both
+/// directions like [`COL_SYSCALL_IS_1`].
+pub const COL_SYSCALL_IS_SENDER_WORD_BASE: usize = 1234;
+/// Inverse witnesses of `imm - (10 + k)` for the caller-word flags.
+pub const COL_SYSCALL_SENDER_INV_BASE: usize = 1238;
+
+/// An image row: one link of the initial-image chain.
+///
+/// `initial_state_root` is a Poseidon chain over the entries of the starting
+/// image (`bud_vm::image_chain_step`). The chain runs on rows the CPU does not
+/// use, so it shares the Poseidon gadget: an image row absorbs
+/// `(COL_IMG_KIND, COL_IMG_KEY, COL_IMG_VAL)` into the four lanes held in
+/// `COL_INIT_ROOT_0..8`, and the last row of the trace must hold the public
+/// input.
+///
+/// A fourth LogUp column links the entries to the tables: every memory or
+/// register image row sends its entry, and every row flagged
+/// [`COL_MEM_IS_INIT`] or [`COL_REG_IS_INIT`] receives one. A first read that
+/// is not zero therefore has to be an entry of the chain, and the chain has
+/// no entry the execution does not read. The fold this replaces used fixed
+/// constants and a prover could solve for a second image with the same
+/// commitment.
+pub const COL_IMG_ACTIVE: usize = 1225;
+/// Kind of the entry: `bud_vm::IMAGE_KIND_MEMORY`, `_REGISTER` or `_SALT`. A
+/// salt is absorbed and sent to no table.
+pub const COL_IMG_KIND: usize = 1226;
+
+/// How a public value is tied to the execution it describes.
+///
+/// Convenience: exposed for the `public-inputs-are-bound` gate and for
+/// reviewers; the table is data, read by the gate from this source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublicInputBinding {
+    /// A constraint of this AIR relates the value to trace cells. A proof
+    /// that states another value does not verify.
+    TraceConstrained,
+    /// The verifier computes the value itself from data it holds (the
+    /// program) and refuses a statement that disagrees.
+    VerifierRecomputed,
+    /// The value is absorbed into the transcript and nothing else. The proof
+    /// is a proof about this statement, and it proves nothing about the
+    /// value: a consumer must not read it as a fact the execution
+    /// established.
+    TranscriptOnly,
+}
+
+/// One entry of [`PUBLIC_INPUT_BINDINGS`].
+///
+/// Convenience: exposed with the table for the gate and for reviewers.
+#[derive(Debug, Clone, Copy)]
+pub struct PublicInputRow {
+    pub name: &'static str,
+    /// First public value index of the field.
+    pub first: usize,
+    /// Number of public values the field takes.
+    pub len: usize,
+    pub binding: PublicInputBinding,
+    /// Source text that has to exist for the binding to be true: an
+    /// expression of this file for `TraceConstrained`, of the verifier in
+    /// `plonky3_prover.rs` for `VerifierRecomputed`. Empty for
+    /// `TranscriptOnly`.
+    pub anchor: &'static str,
+    pub note: &'static str,
+}
+
+/// The binding of every public value, by index.
+///
+/// Convenience: exposed for the `public-inputs-are-bound` gate and reviewers.
+///
+/// One table, read by the `public-inputs-are-bound` gate: it has to cover
+/// every index once, and every anchor has to be in the source. A public value
+/// added without a row here stops the build (`public_input_table_is_total`),
+/// and a row whose constraint was removed stops the gate.
+pub const PUBLIC_INPUT_BINDINGS: &[PublicInputRow] = &[
+    PublicInputRow {
+        name: "chain_id (low limb)",
+        first: 0,
+        len: 1,
+        binding: PublicInputBinding::TraceConstrained,
+        anchor: "cur[COL_CHAIN_ID].into() - public_inputs[0].into()",
+        note: "first row",
+    },
+    PublicInputRow {
+        name: "chain_id (high limb)",
+        first: 1,
+        len: 1,
+        binding: PublicInputBinding::TranscriptOnly,
+        anchor: "",
+        note: "no program reads the chain id; the statement names the chain and replay \
+               protection is the consumer comparing it",
+    },
+    PublicInputRow {
+        name: "program_hash",
+        first: 2,
+        len: 8,
+        binding: PublicInputBinding::VerifierRecomputed,
+        anchor: "computed_prog_hash != expected_inputs.program_hash",
+        note: "the verifier hashes the program it builds the preprocessed trace from",
+    },
+    PublicInputRow {
+        name: "initial_state_root",
+        first: 10,
+        len: 8,
+        binding: PublicInputBinding::TraceConstrained,
+        anchor: "cur[COL_INIT_ROOT_0 + j].into() - public_inputs[10 + j].into()",
+        note: "last row; the image chain",
+    },
+    PublicInputRow {
+        name: "final_state_root",
+        first: 18,
+        len: 8,
+        binding: PublicInputBinding::TraceConstrained,
+        anchor: "cur[COL_FINAL_ROOT_0 + j].into() - public_inputs[18 + j].into()",
+        note: "last CPU row",
+    },
+    PublicInputRow {
+        name: "sender",
+        first: 26,
+        len: 2,
+        binding: PublicInputBinding::TranscriptOnly,
+        anchor: "",
+        note: "a Syscall 1 row is constrained to return it, so it is proven for a program \
+               that reads it and for no other",
+    },
+    PublicInputRow {
+        name: "nonce",
+        first: 28,
+        len: 2,
+        binding: PublicInputBinding::TranscriptOnly,
+        anchor: "",
+        note: "a Syscall 3 row is constrained to return it; proven only for a program that \
+               reads it",
+    },
+    PublicInputRow {
+        name: "block_height",
+        first: 30,
+        len: 2,
+        binding: PublicInputBinding::TranscriptOnly,
+        anchor: "",
+        note: "a Syscall 2 row is constrained to return it; proven only for a program that \
+               reads it",
+    },
+    PublicInputRow {
+        name: "gas_limit",
+        first: 32,
+        len: 2,
+        binding: PublicInputBinding::TraceConstrained,
+        anchor: "public_inputs[32].into() + public_inputs[33].into()",
+        note: "the out-of-gas fault and the gas bound compare against it",
+    },
+    PublicInputRow {
+        name: "gas_used",
+        first: 34,
+        len: 2,
+        binding: PublicInputBinding::TraceConstrained,
+        anchor: "public_inputs[34].into()",
+        note: "last CPU row, against the running gas column",
+    },
+    PublicInputRow {
+        name: "exit_code",
+        first: 36,
+        len: 2,
+        binding: PublicInputBinding::TraceConstrained,
+        anchor: "public_inputs[36].into()",
+        note: "one exactly when the last CPU row is a proven fault row",
+    },
+    PublicInputRow {
+        name: "trace_len",
+        first: 38,
+        len: 2,
+        binding: PublicInputBinding::TraceConstrained,
+        anchor: "public_inputs[38].into()",
+        note: "counted from the first row",
+    },
+    PublicInputRow {
+        name: "event_digest",
+        first: 40,
+        len: 8,
+        binding: PublicInputBinding::TraceConstrained,
+        anchor: "cur[COL_EVENT_DIGEST_0 + j].into() - public_inputs[40 + j].into()",
+        note: "the event chain",
+    },
+    PublicInputRow {
+        name: "state_writes_digest",
+        first: 48,
+        len: 8,
+        binding: PublicInputBinding::TraceConstrained,
+        anchor: "cur[COL_STATE_WRITES_0 + j].into() - public_inputs[48 + j].into()",
+        note: "the storage write chain",
+    },
+    PublicInputRow {
+        name: "memory_words",
+        first: 56,
+        len: 2,
+        binding: PublicInputBinding::TraceConstrained,
+        anchor: "public_inputs[PV_MEMORY_WORDS].into()",
+        note: "every memory address is range checked below it",
+    },
+    PublicInputRow {
+        name: "sender_words",
+        first: 58,
+        len: 8,
+        binding: PublicInputBinding::TranscriptOnly,
+        anchor: "",
+        note: "a Syscall 10 + k row is constrained to return word k, so the 32-byte \
+               sender is proven for a program that reads it and for no other",
+    },
+];
+
+// The table covers every public value once, in order.
+const _: () = {
+    let mut next = 0;
+    let mut i = 0;
+    while i < PUBLIC_INPUT_BINDINGS.len() {
+        assert!(PUBLIC_INPUT_BINDINGS[i].first == next);
+        assert!(PUBLIC_INPUT_BINDINGS[i].len > 0);
+        next += PUBLIC_INPUT_BINDINGS[i].len;
+        i += 1;
+    }
+    assert!(next == NUM_PUBLIC_VALUES);
+};
+
+/// Selectors of the wide-hash opcodes: `HashInit` (0x23), `HashAbsorb` (0x24)
+/// and `HashSqueeze` (0x25).
+pub const COL_IS_HASH_INIT: usize = 1227;
+pub const COL_IS_HASH_ABSORB: usize = 1228;
+pub const COL_IS_HASH_SQUEEZE: usize = 1229;
+/// The four-lane hash accumulator entering the row. It is machine state like
+/// a register: zero on the first row, cleared by `HashInit`, replaced by the
+/// gadget output on a `HashAbsorb` row, rotated by one lane on a
+/// `HashSqueeze` row and carried by every other row.
+pub const COL_HASH_ACC_BASE: usize = 1230; // 4 columns
+/// Number of auxiliary (LogUp) columns: registers, memory, program, image.
+pub const AUX_WIDTH: usize = 4;
+/// Table id of the image bus inside the shared LogUp term.
+pub const IMAGE_BUS_ID: u64 = 9;
 
 pub struct BudAir {
+    /// The hiding class commits to a taller trace; see [`bud_air_rows_for`].
+    pub hiding: bool,
     pub num_steps: usize,
     pub program: Vec<u64>,
+}
+
+/// Smallest trace of the hiding class.
+///
+/// The hiding PCS masks every opened value with random rows, and it can only
+/// do so while the trace has more rows than the proof opens: two points per
+/// column over the cubic extension plus one per FRI query, doubled. With 76
+/// queries that is 164, so the hiding class starts at 256 rows.
+pub const HIDING_MIN_ROWS: usize = 256;
+
+/// Height of the trace for a proof class: [`bud_air_rows`], and at least
+/// [`HIDING_MIN_ROWS`] for the hiding class.
+pub const fn bud_air_rows_for(steps: usize, hiding: bool) -> Option<usize> {
+    match bud_air_rows(steps) {
+        Some(rows) if hiding && rows < HIDING_MIN_ROWS => Some(HIDING_MIN_ROWS),
+        other => other,
+    }
+}
+
+/// Rows the image chain may need beyond the three per step the register
+/// table needs: a salt, the registers, and one row that is not an image row.
+const IMAGE_ROW_RESERVE: usize = 35;
+
+/// Height of the `BudAir` trace of an execution of `steps` steps.
+///
+/// The register table needs up to three rows per step. The image chain runs
+/// on the rows after the last step and needs one per image entry: at most one
+/// memory word per step, plus [`IMAGE_ROW_RESERVE`]. Prover and verifier both
+/// derive the height from here, so the proof cannot choose it.
+pub const fn bud_air_rows(steps: usize) -> Option<usize> {
+    let Some(n) = steps.checked_mul(3) else {
+        return None;
+    };
+    let Some(n) = n.checked_add(1 + IMAGE_ROW_RESERVE) else {
+        return None;
+    };
+    let Some(n) = n.checked_next_power_of_two() else {
+        return None;
+    };
+    Some(if n < 64 { 64 } else { n })
 }
 
 impl<F: p3_field::Field> BaseAir<F> for BudAir {
@@ -711,12 +1012,7 @@ impl<F: p3_field::Field> BaseAir<F> for BudAir {
     }
 
     fn preprocessed_trace(&self) -> Option<p3_matrix::dense::RowMajorMatrix<F>> {
-        let degree = self
-            .num_steps
-            .checked_mul(3)
-            .and_then(|rows| rows.checked_add(1))
-            .and_then(usize::checked_next_power_of_two)
-            .map(|rows| rows.max(16))?;
+        let degree = bud_air_rows_for(self.num_steps, self.hiding)?;
         let total_cells = degree.checked_mul(PREPROCESSED_WIDTH)?;
         // PC, RAW_INST, IS_ACTIVE, then the decoded fields OPCODE, RD, RS1,
         // RS2, IMM.
@@ -754,17 +1050,6 @@ impl<F: p3_field::Field> BaseAir<F> for BudAir {
             let decoded = in_program
                 .then(|| bud_isa::Instruction::decode_any(inst).ok())
                 .flatten();
-            // Extended 256-bit caller-word syscalls (10..=13) are only valid in
-            // native UEL execution; ExecutionPublicInputs commits only the 64-bit
-            // `sender`, so BudAir must reject any program containing Syscall
-            // 10..=13 fail-closed rather than folding them into `unknown_syscall`.
-            if matches!(
-                decoded,
-                Some(d) if d.opcode == bud_isa::Opcode::Syscall
-                    && bud_isa::is_sender_word_syscall(d.imm)
-            ) {
-                return None;
-            }
             let imm = decoded.map(|d| d.imm).unwrap_or(0);
             let imm_field = match u64::try_from(imm) {
                 Ok(non_neg) => F::from_u64(non_neg),
@@ -778,6 +1063,8 @@ impl<F: p3_field::Field> BaseAir<F> for BudAir {
             values[i * PREPROCESSED_WIDTH + 5] = F::from_u64((inst >> 13) & 0x1F);
             values[i * PREPROCESSED_WIDTH + 6] = F::from_u64((inst >> 18) & 0x1F);
             values[i * PREPROCESSED_WIDTH + 7] = imm_field;
+            values[i * PREPROCESSED_WIDTH + 8] =
+                F::from_u64(decoded.map_or(0, |d| bud_vm::Vm::gas_cost(d.opcode)));
         }
         Some(p3_matrix::dense::RowMajorMatrix::new(
             values,
@@ -790,7 +1077,7 @@ impl<F: p3_field::Field> BaseAir<F> for BudAir {
     }
 
     fn num_public_values(&self) -> usize {
-        56
+        NUM_PUBLIC_VALUES
     }
 }
 
@@ -847,6 +1134,9 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
         let is_nullifier_check: AB::Expr = cur[COL_IS_NULLIFIER_CHECK].into();
         let is_sum_conservation: AB::Expr = cur[COL_IS_SUM_CONSERVATION].into();
         let is_verify_inference: AB::Expr = cur[COL_IS_VERIFY_INFERENCE].into();
+        let is_hash_init: AB::Expr = cur[COL_IS_HASH_INIT].into();
+        let is_hash_absorb: AB::Expr = cur[COL_IS_HASH_ABSORB].into();
+        let is_hash_squeeze: AB::Expr = cur[COL_IS_HASH_SQUEEZE].into();
         let is_halt: AB::Expr = cur[COL_IS_HALT].into();
         let nxt_is_halt: AB::Expr = nxt[COL_IS_HALT].into();
         let nxt_clk: AB::Expr = nxt[COL_CLK].into();
@@ -887,7 +1177,10 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
             + is_verify_inference.clone()
             + is_privacy_commit.clone()
             + is_nullifier_check.clone()
-            + is_sum_conservation.clone();
+            + is_sum_conservation.clone()
+            + is_hash_init.clone()
+            + is_hash_absorb.clone()
+            + is_hash_squeeze.clone();
 
         let is_cpu = is_real_op.clone() + is_halt.clone();
 
@@ -927,6 +1220,9 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
         builder.assert_bool(is_privacy_commit.clone());
         builder.assert_bool(is_nullifier_check.clone());
         builder.assert_bool(is_sum_conservation.clone());
+        builder.assert_bool(is_hash_init.clone());
+        builder.assert_bool(is_hash_absorb.clone());
+        builder.assert_bool(is_hash_squeeze.clone());
         builder.assert_bool(is_halt.clone());
 
         // 2. Selector Exclusivity
@@ -964,42 +1260,89 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
         // forces the opcode to match. A new selector added without a line here
         // makes `is_cpu` sum to one while contributing nothing to the sum, and
         // `check-air-selectors-are-opcode-bound.sh` fails the build for it.
+        // Fault flags: boolean, and their sum is one exactly on an active
+        // row whose exit code is one (bound below, next to the exit code).
+        let fault_kind = |k: usize| -> AB::Expr { cur[COL_FAULT_KIND_BASE + k].into() };
+        let mut fault_here: AB::Expr = AB::Expr::ZERO;
+        for k in 0..FAULT_KINDS {
+            builder.assert_bool(fault_kind(k));
+            fault_here += fault_kind(k);
+        }
+
         let opcode_here: AB::Expr = cur[COL_OPCODE].into();
         let op = |v: u64| AB::Expr::from(AB::F::from_u64(v));
-        let selector_opcode_binding = is_halt.clone() * (opcode_here.clone() - op(0x00))
-            + is_add.clone() * (opcode_here.clone() - op(0x01))
-            + is_sub.clone() * (opcode_here.clone() - op(0x02))
-            + is_mul.clone() * (opcode_here.clone() - op(0x03))
-            + is_div.clone() * (opcode_here.clone() - op(0x04))
-            + is_inv.clone() * (opcode_here.clone() - op(0x05))
-            + is_and.clone() * (opcode_here.clone() - op(0x06))
-            + is_not.clone() * (opcode_here.clone() - op(0x09))
-            + is_eq.clone() * (opcode_here.clone() - op(0x0A))
-            + is_neq.clone() * (opcode_here.clone() - op(0x0B))
-            + is_lt.clone() * (opcode_here.clone() - op(0x0C))
-            + is_gt.clone() * (opcode_here.clone() - op(0x0D))
-            + is_lte.clone() * (opcode_here.clone() - op(0x0E))
-            + is_gte.clone() * (opcode_here.clone() - op(0x0F))
-            + is_jmp.clone() * (opcode_here.clone() - op(0x10))
-            + is_jnz.clone() * (opcode_here.clone() - op(0x11))
-            + is_call.clone() * (opcode_here.clone() - op(0x12))
-            + is_ret.clone() * (opcode_here.clone() - op(0x13))
-            + is_load.clone() * (opcode_here.clone() - op(0x14))
-            + is_store.clone() * (opcode_here.clone() - op(0x15))
-            + is_push.clone() * (opcode_here.clone() - op(0x16))
-            + is_pop.clone() * (opcode_here.clone() - op(0x17))
-            + is_assert.clone() * (opcode_here.clone() - op(0x18))
-            + is_poseidon.clone() * (opcode_here.clone() - op(0x19))
-            + is_log.clone() * (opcode_here.clone() - op(0x1A))
-            + is_sread.clone() * (opcode_here.clone() - op(0x1B))
-            + is_swrite.clone() * (opcode_here.clone() - op(0x1C))
-            + is_syscall.clone() * (opcode_here.clone() - op(0x1D))
-            + is_verify_merkle.clone() * (opcode_here.clone() - op(0x1E))
-            + is_verify_inference.clone() * (opcode_here.clone() - op(0x1F))
-            + is_privacy_commit.clone() * (opcode_here.clone() - op(0x20))
-            + is_nullifier_check.clone() * (opcode_here.clone() - op(0x21))
-            + is_sum_conservation.clone() * (opcode_here.clone() - op(0x22));
+        // A fault row keeps the Halt selector (it ends the execution) while
+        // its opcode column holds the faulting instruction, bound by the
+        // program table like any fetched row. Every other Halt row is a real
+        // `Halt` instruction.
+        let selector_opcode_binding =
+            is_halt.clone() * (opcode_here.clone() - op(0x00)) * (one.clone() - fault_here.clone())
+                + is_add.clone() * (opcode_here.clone() - op(0x01))
+                + is_sub.clone() * (opcode_here.clone() - op(0x02))
+                + is_mul.clone() * (opcode_here.clone() - op(0x03))
+                + is_div.clone() * (opcode_here.clone() - op(0x04))
+                + is_inv.clone() * (opcode_here.clone() - op(0x05))
+                + is_and.clone() * (opcode_here.clone() - op(0x06))
+                + is_not.clone() * (opcode_here.clone() - op(0x09))
+                + is_eq.clone() * (opcode_here.clone() - op(0x0A))
+                + is_neq.clone() * (opcode_here.clone() - op(0x0B))
+                + is_lt.clone() * (opcode_here.clone() - op(0x0C))
+                + is_gt.clone() * (opcode_here.clone() - op(0x0D))
+                + is_lte.clone() * (opcode_here.clone() - op(0x0E))
+                + is_gte.clone() * (opcode_here.clone() - op(0x0F))
+                + is_jmp.clone() * (opcode_here.clone() - op(0x10))
+                + is_jnz.clone() * (opcode_here.clone() - op(0x11))
+                + is_call.clone() * (opcode_here.clone() - op(0x12))
+                + is_ret.clone() * (opcode_here.clone() - op(0x13))
+                + is_load.clone() * (opcode_here.clone() - op(0x14))
+                + is_store.clone() * (opcode_here.clone() - op(0x15))
+                + is_push.clone() * (opcode_here.clone() - op(0x16))
+                + is_pop.clone() * (opcode_here.clone() - op(0x17))
+                + is_assert.clone() * (opcode_here.clone() - op(0x18))
+                + is_poseidon.clone() * (opcode_here.clone() - op(0x19))
+                + is_log.clone() * (opcode_here.clone() - op(0x1A))
+                + is_sread.clone() * (opcode_here.clone() - op(0x1B))
+                + is_swrite.clone() * (opcode_here.clone() - op(0x1C))
+                + is_syscall.clone() * (opcode_here.clone() - op(0x1D))
+                + is_verify_merkle.clone() * (opcode_here.clone() - op(0x1E))
+                + is_verify_inference.clone() * (opcode_here.clone() - op(0x1F))
+                + is_privacy_commit.clone() * (opcode_here.clone() - op(0x20))
+                + is_nullifier_check.clone() * (opcode_here.clone() - op(0x21))
+                + is_sum_conservation.clone() * (opcode_here.clone() - op(0x22))
+                + is_hash_init.clone() * (opcode_here.clone() - op(0x23))
+                + is_hash_absorb.clone() * (opcode_here.clone() - op(0x24))
+                + is_hash_squeeze.clone() * (opcode_here.clone() - op(0x25));
         builder.assert_zero(selector_opcode_binding);
+
+        // The hash accumulator. `HashAbsorb` is constrained with the gadget
+        // below; every other row is constrained here.
+        {
+            let carries = one.clone()
+                - is_hash_init.clone()
+                - is_hash_absorb.clone()
+                - is_hash_squeeze.clone();
+            for k in 0..4 {
+                builder
+                    .when_first_row()
+                    .assert_zero(cur[COL_HASH_ACC_BASE + k]);
+                builder
+                    .when_transition()
+                    .assert_zero(is_hash_init.clone() * nxt[COL_HASH_ACC_BASE + k].into());
+                builder.when_transition().assert_zero(
+                    is_hash_squeeze.clone()
+                        * (nxt[COL_HASH_ACC_BASE + k].into()
+                            - cur[COL_HASH_ACC_BASE + (k + 1) % 4].into()),
+                );
+                builder.when_transition().assert_zero(
+                    carries.clone()
+                        * (nxt[COL_HASH_ACC_BASE + k].into() - cur[COL_HASH_ACC_BASE + k].into()),
+                );
+            }
+            // `HashSqueeze` writes lane 0 to `rd`.
+            builder.assert_zero(
+                is_hash_squeeze.clone() * (rd_val_new.clone() - cur[COL_HASH_ACC_BASE].into()),
+            );
+        }
 
         builder
             .when_transition()
@@ -1606,6 +1949,7 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
             + is_privacy_commit.clone() * ten.clone()
             + is_nullifier_check.clone() * ten.clone()
             + is_sum_conservation.clone() * ten.clone()
+            + is_hash_absorb.clone() * ten.clone()
             + is_call.clone() * two.clone()
             + is_ret.clone() * two.clone()
             + is_push.clone() * two.clone()
@@ -1625,6 +1969,7 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
                 - is_privacy_commit.clone()
                 - is_nullifier_check.clone()
                 - is_sum_conservation.clone()
+                - is_hash_absorb.clone()
                 - is_call.clone()
                 - is_ret.clone()
                 - is_push.clone()
@@ -1639,10 +1984,11 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
             .assert_zero(cur[COL_GAS_USED].into());
         let cur_gas: AB::Expr = cur[COL_GAS_USED].into();
         let nxt_gas: AB::Expr = nxt[COL_GAS_USED].into();
-        let is_active_synth_halt: AB::Expr = cpu_active.clone() * cur[COL_EXIT_CODE].into();
+        // No row is exempt. A fault row is a Halt row, so it costs nothing and
+        // the gas it reports is the gas the execution had used when the
+        // faulting instruction was reached.
         builder
             .when_transition()
-            .when(one.clone() - is_active_synth_halt)
             .assert_zero(nxt_gas - cur_gas.clone() - gas_cost);
 
         let expected_gas = public_inputs[34].into()
@@ -1672,90 +2018,39 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
         // A `public_inputs[i]` and a `cur[COL...]` - no `<< 32j`
         // Shifts that would overflow a u64 in Rust.
 
-        // (1b) initial memory image: last real row, the fold equals the low
-        // 64 bits of `initial_state_root`.
-        //
-        // `initial_state_root` was a public input nothing constrained, every
-        // caller passed zeroes and the AIR compared them against a column the
-        // prover also filled with zeroes. It now carries the commitment to the
-        // memory image the program started from, which is what lets a
-        // host-seeded guest be proven at all.
-        //
-        // Checked on the very last row rather than on the last CPU row, for
-        // the reason spelled out under the register image below. The memory
-        // table is not the CPU table: its length is the number of memory
-        // events, and nothing in the AIR says that number is at most the
-        // number of CPU rows.
-        //
-        // It happens to be, today. Measured: three opcodes set `memory_addr`
-        // on their step (`Load`, `Store`, `VerifyMerkle`; `SumConservation`
-        // reads no memory despite carrying a memory slot in older comments)
-        // and six push an extra event from the stack or storage buffers
-        // (`Push`, `Pop`, `Call`, `Ret`, `SRead`, `SWrite`); the two sets do
-        // not intersect, so one step contributes at most one memory event and
-        // `n_mem <= n_cpu` holds. That is a property of the current opcode
-        // table, not something this AIR states, and the register table taught
-        // us what the failure looks like: three register events per step made
-        // `n_reg > n_cpu`, the accumulator was still mid-fold when the CPU
-        // side reached its Halt, and four honest proofs stopped verifying.
-        // The opcode that pairs a `memory_addr` with a stack push would do
-        // the same here, silently, to a constraint nobody was editing.
-        //
-        // The prover holds the finished fold across the padding, so the last
-        // row carries the whole commitment whichever table is longer, and
-        // moving the check costs nothing while it stays true.
         {
-            let acc_last: AB::Expr = cur[COL_MEM_INIT_ACC].into();
-            let expected = public_inputs[10].into()
-                + public_inputs[11].into() * AB::Expr::from(AB::F::from_u64(1u64 << 32));
-            builder.when_last_row().assert_eq(acc_last, expected);
-        }
-
-        // (1c) initial register image: the fold equals limbs 2 and 3 of
-        // `initial_state_root`.
-        //
-        // Limbs 0 and 1 carry the memory image. Limbs 2 and 3 were carried
-        // into the trace and compared against a column the prover filled from
-        // the public input itself, so nothing else constrained them; the
-        // register image goes there rather than widening the public input,
-        // which is declared twice and constructed in 62 places.
-        //
-        // Checked on the very last row rather than on the last CPU row. The
-        // register table is not the same length as the CPU table: one step
-        // contributes three register events, so a two-instruction program has
-        // two CPU rows and three register rows, and the accumulator is still
-        // mid-fold when the CPU side reaches its Halt. Measured by CI, which
-        // failed `d2_proves_nullifier_check_invalid_secret` on exactly that
-        // shape. The prover holds the finished value across the padding, so
-        // the last row carries the whole commitment whichever table is longer.
-        {
-            let acc_last: AB::Expr = cur[COL_REG_INIT_ACC].into();
-            let expected = public_inputs[12].into()
-                + public_inputs[13].into() * AB::Expr::from(AB::F::from_u64(1u64 << 32));
-            builder.when_last_row().assert_eq(acc_last, expected);
-        }
-
-        // (1) initial_state_root: first row, COL_INIT_ROOT_0..7 == public[10..18]
-        //
-        // Limbs 0..3 are anchored to the memory and register folds by (1b) and
-        // (1c). Limbs 4..7 correspond to `initial_state_root[16..32]` and are
-        // left zero by `initial_state_root_of`; constrain them to zero on the
-        // first row so an attacker cannot vary the upper 16 bytes unchecked.
-        for j in 0..8 {
-            builder
-                .when_first_row()
-                .assert_zero(cur[COL_INIT_ROOT_0 + j].into() - public_inputs[10 + j].into());
-        }
-
-        // (1d) Limbs 4..7 of `initial_state_root` (bytes 16..32) carry no commitment:
-        // the memory image takes limbs 0 and 1, the register image limbs 2 and 3. They
-        // were compared with a column the prover fills from the public input itself, so
-        // any value verified as free data. Pinned to zero, which is what every honest
-        // caller (`initial_state_root_of`) already supplies.
-        for j in 4..8 {
-            builder
-                .when_first_row()
-                .assert_zero(cur[COL_INIT_ROOT_0 + j].into());
+            // (1) initial_state_root: the image chain. The eight columns hold
+            // the four chain lanes entering the row, two 32-bit limbs each.
+            // The chain starts at zero, an image row replaces the lanes with
+            // the gadget output (see the gadget block), every other row hands
+            // them on, and the last row holds the public input.
+            let img: AB::Expr = cur[COL_IMG_ACTIVE].into();
+            let kind: AB::Expr = cur[COL_IMG_KIND].into();
+            builder.assert_bool(img.clone());
+            builder.assert_zero(img.clone() * cur[COL_CPU_ACTIVE].into());
+            builder.assert_zero(
+                img.clone()
+                    * kind.clone()
+                    * (kind.clone() - AB::Expr::ONE)
+                    * (kind - AB::Expr::from(AB::F::from_u64(2))),
+            );
+            for j in 0..8 {
+                builder
+                    .when_first_row()
+                    .assert_zero(cur[COL_INIT_ROOT_0 + j]);
+                builder.when_transition().assert_zero(
+                    (AB::Expr::ONE - img.clone())
+                        * (nxt[COL_INIT_ROOT_0 + j].into() - cur[COL_INIT_ROOT_0 + j].into()),
+                );
+                builder
+                    .when_last_row()
+                    .assert_zero(cur[COL_INIT_ROOT_0 + j].into() - public_inputs[10 + j].into());
+            }
+            // The LogUp sums stop one row short of the end, so nothing on the
+            // last row may take part in the image link.
+            builder.when_last_row().assert_zero(img);
+            builder.when_last_row().assert_zero(cur[COL_MEM_IS_INIT]);
+            builder.when_last_row().assert_zero(cur[COL_REG_IS_INIT]);
         }
 
         // (2) final_state_root: last real row (cpu_active=1, is_halt=1),
@@ -1845,6 +2140,20 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
                 .when(is_halt.clone())
                 .when(cpu_active.clone())
                 .assert_zero(cur[COL_TRACE_LEN_CTR].into() - expected_trace_len);
+
+            // The counter is a real count of active rows: one on the first
+            // row, and it grows by exactly the next row's activity flag. Without
+            // this the Halt-row equality above compared the public value with
+            // a free witness cell, and `trace_len` was whatever the prover
+            // wrote there.
+            builder
+                .when_first_row()
+                .assert_one(cur[COL_TRACE_LEN_CTR].into());
+            builder.when_transition().assert_zero(
+                nxt[COL_TRACE_LEN_CTR].into()
+                    - cur[COL_TRACE_LEN_CTR].into()
+                    - nxt_cpu_active.clone(),
+            );
         }
 
         // (security audit) event_digest,
@@ -1858,104 +2167,22 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
                 .assert_zero(cur[COL_EVENT_DIGEST_0 + j].into() - public_inputs[40 + j].into());
         }
 
-        // (5b) event_digest transition:
-        // Prover writes the updated accumulator ON the Log row itself
-        // (copy prev, then += log val). Therefore the constraint must
-        // Use the *next* row's Log flag and rs1 value:
-        //   Digest[i+1] = digest[i] + is_log[i+1] * rs1[i+1]
-        // The previous formulation used cur is_log/rs1, which forced
-        // Digest to update one row late and rejected every Log program
-        // (InvalidProof) - that also broke budlum's CI pin rebind.
+        // (5b) event_digest chain. The eight columns hold the four chain
+        // lanes (two 32-bit limbs each) entering the row. A `Log` row and a
+        // `Syscall` 6 row run the Poseidon gadget on their events and the
+        // lanes (see the gadget block); the next row starts from the output.
+        // Every other row hands its lanes on unchanged. The chain starts at
+        // zero.
         {
-            let nxt_event_0: AB::Expr = nxt[COL_EVENT_DIGEST_0].into();
-            let cur_event_0: AB::Expr = cur[COL_EVENT_DIGEST_0].into();
-            let nxt_is_log: AB::Expr = nxt[COL_IS_LOG].into();
-            let nxt_rs1: AB::Expr = nxt[COL_RS1_VAL].into();
-            // Syscall 6 announces two events, `0x00A1_00A1` and its `rs1`, so
-            // it contributes both. Without this the digest counted only `Log`
-            // rows while the caller built the public input from
-            // `receipt.events`, and no program using the syscall could be
-            // proven. See `COL_SYSCALL_IS_6`.
-            let nxt_syscall6: AB::Expr = nxt[COL_SYSCALL_IS_6].into();
-            let ai_marker = AB::Expr::from(AB::F::from_u64(0x00A1_00A1));
-            builder
-                .when_transition()
-                .when(cpu_active.clone())
-                .assert_zero(
-                    nxt_event_0
-                        - cur_event_0.clone()
-                        - nxt_is_log * nxt_rs1.clone()
-                        - nxt_syscall6 * (ai_marker + nxt_rs1),
-                );
-
-            // The accumulator starts at zero.
-            //
-            // Without this the transition above only fixes the *differences*
-            // between consecutive rows, never the starting point, so the whole
-            // sequence slides: a prover writes `D` on the first row, every
-            // transition still holds because each one is relative, and the
-            // last row carries `D + sum(logged values)`. The proof then states
-            // an `event_digest` for events the program never emitted, with `D`
-            // chosen freely.
-            //
-            // That field is not decorative. `storage_deal.rs` puts its whole
-            // replay context in it, deal and challenge and responder and epoch
-            // and chain, precisely so one shard proof cannot answer a
-            // different challenge. An unconstrained starting value is a prover
-            // choosing that context.
-            //
-            // Every other accumulator in this AIR already had its first row
-            // pinned: the memory image fold, the register image fold, `clk`,
-            // `pc`, and all three LogUp running sums. This one was the
-            // exception, and the sequence it accumulates is the one the chain
-            // reads back as "what this execution announced".
-            // The first row folds its own contribution in the same way, for
-            // the same reason the Log term is here: the prover writes row
-            // zero's own events into the accumulator rather than starting at
-            // zero and catching up on the next row.
-            {
-                let cur_syscall6: AB::Expr = cur[COL_SYSCALL_IS_6].into();
-                let ai_marker_first = AB::Expr::from(AB::F::from_u64(0x00A1_00A1));
-                builder.when_first_row().assert_zero(
-                    cur_event_0
-                        - cur[COL_IS_LOG].into() * cur[COL_RS1_VAL].into()
-                        - cur_syscall6 * (ai_marker_first + cur[COL_RS1_VAL].into()),
-                );
-            }
-
-            // Limbs 1..7 are constant for the whole trace (the transition
-            // rule below) and bound to `public_inputs[41..48]` on the last
-            // row, but nothing pinned the value they start from: a prover
-            // that filled them with arbitrary constants satisfied every
-            // constraint, and the last row carried those constants into the
-            // bound public input. Only limb 0 tracks execution, so without
-            // this the 32 byte event digest is bound in its first 8 bytes and
-            // free in the remaining 24 - which is the value an attested event
-            // root is taken from. The honest witness writes zero into every
-            // limb on row zero (`event_digest_from_events`), so this is what
-            // the last-row binding already assumed.
-            for j in 1..8 {
+            let emits: AB::Expr = is_log.clone() + cur[COL_SYSCALL_IS_6].into();
+            for j in 0..8 {
                 builder
                     .when_first_row()
                     .assert_zero(cur[COL_EVENT_DIGEST_0 + j]);
-            }
-
-            // The old comment here claimed a bounds check was unnecessary
-            // because `public_inputs[40]` is a u32, so an out-of-range
-            // accumulator would surface at the last-row binding. That stopped
-            // being true when `to_public_values` was corrected to read limb 0
-            // as a full 64-bit element: a Poseidon output logged by a contract
-            // exceeds 2^32 and truncating it made honest proofs fail. Limb 0
-            // is now a field element on both sides and there is no width to
-            // disagree about, which is why no range check is needed rather
-            // than the argument that was written here.
-            for j in 1..8 {
-                let nxt_e: AB::Expr = nxt[COL_EVENT_DIGEST_0 + j].into();
-                let cur_e: AB::Expr = cur[COL_EVENT_DIGEST_0 + j].into();
-                builder
-                    .when_transition()
-                    .when(cpu_active.clone())
-                    .assert_zero(nxt_e - cur_e);
+                builder.when_transition().assert_zero(
+                    (one.clone() - emits.clone())
+                        * (nxt[COL_EVENT_DIGEST_0 + j].into() - cur[COL_EVENT_DIGEST_0 + j].into()),
+                );
             }
         }
 
@@ -1980,6 +2207,132 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
             .when(is_halt.clone())
             .when(cpu_active.clone())
             .assert_bool(cur[COL_EXIT_CODE]);
+
+        // (6c) A non-zero exit code is a proven fault. Exactly one kind flag
+        // is raised on the active row whose exit code is one and none
+        // anywhere else; each kind binds the instruction the row fetched from
+        // the program table and the machine state to the VM's fault rule.
+        {
+            builder
+                .assert_zero(fault_here.clone() - cpu_active.clone() * cur[COL_EXIT_CODE].into());
+            let k_gas = fault_kind(FAULT_OUT_OF_GAS);
+            let k_assert = fault_kind(FAULT_ASSERT);
+            let k_over = fault_kind(FAULT_STACK_OVER);
+            let k_under = fault_kind(FAULT_STACK_UNDER);
+            let k_align = fault_kind(FAULT_MEM_ALIGN);
+            let k_high = fault_kind(FAULT_MEM_HIGH);
+            let k_bound = fault_kind(FAULT_MEM_BOUND);
+            let k_mem = k_align.clone() + k_high.clone() + k_bound.clone();
+            let two_pow_32 = AB::Expr::from(AB::F::from_u64(1u64 << 32));
+
+            // Shared 32-bit range witness.
+            let mut range = AB::Expr::ZERO;
+            for i in 0..FAULT_RANGE_BITS {
+                let bit: AB::Expr = cur[COL_FAULT_RANGE_BITS_BASE + i].into();
+                builder.assert_bool(bit.clone());
+                range += bit * AB::Expr::from(AB::F::from_u64(1u64 << i));
+            }
+
+            // Out of gas: gas_used + cost > gas_limit, with the cost taken
+            // from the program table. The verifier checks `gas_used <=
+            // gas_limit` on the public inputs, so the difference is small and
+            // a 32-bit witness cannot hide a wrap.
+            let gas_limit =
+                public_inputs[32].into() + public_inputs[33].into() * two_pow_32.clone();
+            builder.assert_zero(
+                k_gas
+                    * (cur[COL_GAS_USED].into() + cur[COL_INST_COST].into()
+                        - gas_limit
+                        - one.clone()
+                        - range.clone()),
+            );
+
+            // Failed assert: an `Assert` whose operand is zero.
+            builder.assert_zero(k_assert.clone() * (opcode_here.clone() - op(0x18)));
+            builder.assert_zero(k_assert * rs1_val.clone());
+
+            // Stack overflow: `Push` or `Call` on a full stack.
+            builder.assert_zero(
+                k_over.clone()
+                    * (opcode_here.clone() - op(0x16))
+                    * (opcode_here.clone() - op(0x12)),
+            );
+            builder.assert_zero(k_over * (cur_stack_ptr.clone() - op(bud_vm::STACK_LIMIT as u64)));
+
+            // Stack underflow: `Pop` or `Ret` on an empty stack.
+            builder.assert_zero(
+                k_under.clone()
+                    * (opcode_here.clone() - op(0x17))
+                    * (opcode_here.clone() - op(0x13)),
+            );
+            builder.assert_zero(k_under * cur_stack_ptr.clone());
+
+            // Memory kinds: a `Store`, or a `Load` through a register (a
+            // `Load` with `rs1 = r0` is the immediate form and reads nothing).
+            builder.assert_zero(
+                k_mem.clone() * (opcode_here.clone() - op(0x14)) * (opcode_here.clone() - op(0x15)),
+            );
+            let rs1_is_reg: AB::Expr = cur[COL_RS1_IDX].into() * cur[COL_RS1_IDX_INV].into();
+            builder.assert_zero(
+                k_mem.clone() * (opcode_here.clone() - op(0x15)) * (one.clone() - rs1_is_reg),
+            );
+            // Canonical decomposition of the address `rs1 + imm`.
+            let mut addr_lo = AB::Expr::ZERO;
+            let mut addr_hi = AB::Expr::ZERO;
+            for i in 0..32 {
+                let coeff = AB::Expr::from(AB::F::from_u64(1u64 << i));
+                let lo: AB::Expr = cur[COL_FAULT_ADDR_BITS_BASE + i].into();
+                let hi: AB::Expr = cur[COL_FAULT_ADDR_BITS_BASE + 32 + i].into();
+                builder.assert_bool(lo.clone());
+                builder.assert_bool(hi.clone());
+                addr_lo += lo * coeff.clone();
+                addr_hi += hi * coeff;
+            }
+            builder.assert_zero(
+                k_mem.clone()
+                    * (rs1_val.clone() + imm.clone()
+                        - addr_lo.clone()
+                        - addr_hi.clone() * two_pow_32),
+            );
+            {
+                let hi_gap = AB::Expr::from(AB::F::from_u64(0xFFFF_FFFF)) - addr_hi.clone();
+                let is_hi_max = one.clone() - hi_gap.clone() * cur[COL_FAULT_ADDR_HI_INV].into();
+                builder.assert_zero(k_mem.clone() * hi_gap * is_hi_max.clone());
+                builder.assert_zero(k_mem * is_hi_max * addr_lo.clone());
+            }
+            let fault_inv: AB::Expr = cur[COL_FAULT_INV].into();
+            // Misaligned: the low three address bits are not all zero.
+            let low3: AB::Expr = cur[COL_FAULT_ADDR_BITS_BASE].into()
+                + cur[COL_FAULT_ADDR_BITS_BASE + 1].into() * op(2)
+                + cur[COL_FAULT_ADDR_BITS_BASE + 2].into() * op(4);
+            builder.assert_zero(k_align * (low3 * fault_inv.clone() - one.clone()));
+            // High: the address is 2^32 or more.
+            builder.assert_zero(k_high * (addr_hi.clone() * fault_inv - one.clone()));
+            // Out of bounds: below 2^32 and the word ends past memory,
+            // addr >= memory_bytes - 7.
+            let memory_bytes = (public_inputs[PV_MEMORY_WORDS].into()
+                + public_inputs[PV_MEMORY_WORDS + 1].into()
+                    * AB::Expr::from(AB::F::from_u64(1u64 << 32)))
+                * op(8);
+            builder.assert_zero(k_bound.clone() * addr_hi);
+            builder.assert_zero(k_bound * (addr_lo - memory_bytes + op(7) - range));
+        }
+
+        // (6d) The stack never holds more than `STACK_LIMIT` entries: a
+        // `Push` or `Call` the proof accepts starts below the limit. (A `Pop`
+        // or `Ret` on an empty stack addresses slot -1, which the stack table
+        // refuses.)
+        {
+            let mut sp_bits = AB::Expr::ZERO;
+            for i in 0..STACK_PTR_BITS {
+                let bit: AB::Expr = cur[COL_STACK_PTR_BITS_BASE + i].into();
+                builder.assert_bool(bit.clone());
+                sp_bits += bit * AB::Expr::from(AB::F::from_u64(1u64 << i));
+            }
+            builder.assert_zero(
+                (is_push.clone() + is_call.clone()) * (cur_stack_ptr.clone() - sp_bits),
+            );
+        }
 
         // (7) chain_id: first row, COL_CHAIN_ID == public[0] (low 32 bits)
         {
@@ -2014,22 +2367,6 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
         // The second is what stops a prover declining to count the events its
         // syscall emitted.
         let syscall6_flag: AB::Expr = cur[COL_SYSCALL_IS_6].into();
-        {
-            let six_for_flag = AB::Expr::from(AB::F::from_u64(6));
-            let d = imm.clone() - six_for_flag;
-            let z = one.clone() - syscall6_flag.clone();
-            builder.when(is_syscall.clone()).assert_bool(z.clone());
-            builder
-                .when(is_syscall.clone())
-                .assert_zero(d.clone() * (one.clone() - z));
-            builder
-                .when(is_syscall.clone())
-                .assert_zero(syscall6_flag.clone() * d);
-            // Off on every row that is not a syscall at all.
-            builder
-                .when(one.clone() - is_syscall.clone())
-                .assert_zero(syscall6_flag.clone());
-        }
 
         // One boolean per known syscall number, each pinned in both
         // directions, then the unknown case as one minus their sum.
@@ -2053,16 +2390,25 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
             (cur[COL_SYSCALL_IS_2].into(), 2),
             (cur[COL_SYSCALL_IS_3].into(), 3),
         ];
-        for (flag, number) in &syscall_flags {
+        // Both directions, for the four numbers the machine knows. With
+        // `d = imm - n` and the inverse witness `inv`:
+        //   flag == 1 - d * inv     (d == 0 forces the flag on)
+        //   flag * d == 0           (d != 0 forces the flag off)
+        // The first line is the one that was missing: `d * flag == 0` alone
+        // is satisfied by a zero flag whatever the immediate is.
+        let all_syscall_flags: [(AB::Expr, u64); 4] = [
+            (syscall_flags[0].0.clone(), 1),
+            (syscall_flags[1].0.clone(), 2),
+            (syscall_flags[2].0.clone(), 3),
+            (syscall6_flag.clone(), 6),
+        ];
+        for (k, (flag, number)) in all_syscall_flags.iter().enumerate() {
+            debug_assert_eq!(SYSCALL_NUMBERS[k], *number);
             let d = imm.clone() - AB::Expr::from(AB::F::from_u64(*number));
-            let z = one.clone() - flag.clone();
-            builder.when(is_syscall.clone()).assert_bool(z.clone());
-            // A different immediate forces the flag off.
+            let inv: AB::Expr = cur[COL_SYSCALL_INV_BASE + k].into();
             builder
                 .when(is_syscall.clone())
-                .assert_zero(d.clone() * (one.clone() - z));
-            // This immediate forces the flag on, so a prover cannot decline a
-            // rule by declining to admit which syscall it ran.
+                .assert_zero(flag.clone() - one.clone() + d.clone() * inv);
             builder
                 .when(is_syscall.clone())
                 .assert_zero(flag.clone() * d);
@@ -2070,6 +2416,32 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
             builder
                 .when(one.clone() - is_syscall.clone())
                 .assert_zero(flag.clone());
+        }
+
+        // The caller-word syscalls, `Syscall 10 + k` returns sender word `k`
+        // (`public_inputs[PV_SENDER_WORDS + 2k ..]`), pinned the same way.
+        let mut sender_word_flags: AB::Expr = AB::Expr::ZERO;
+        for k in 0..4 {
+            let flag: AB::Expr = cur[COL_SYSCALL_IS_SENDER_WORD_BASE + k].into();
+            let inv: AB::Expr = cur[COL_SYSCALL_SENDER_INV_BASE + k].into();
+            let number = bud_isa::SYSCALL_SENDER_WORD_FIRST as u64 + k as u64;
+            let d = imm.clone() - AB::Expr::from(AB::F::from_u64(number));
+            builder
+                .when(is_syscall.clone())
+                .assert_zero(flag.clone() - one.clone() + d.clone() * inv);
+            builder
+                .when(is_syscall.clone())
+                .assert_zero(flag.clone() * d);
+            builder
+                .when(one.clone() - is_syscall.clone())
+                .assert_zero(flag.clone());
+            let expected_word = public_inputs[PV_SENDER_WORDS + 2 * k].into()
+                + public_inputs[PV_SENDER_WORDS + 2 * k + 1].into()
+                    * AB::Expr::from(AB::F::from_u64(1 << 32));
+            builder
+                .when(is_syscall.clone())
+                .assert_zero(flag.clone() * (rd_val_new.clone() - expected_word));
+            sender_word_flags += flag;
         }
 
         let is_sc1 = syscall_flags[0].0.clone();
@@ -2094,7 +2466,8 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
         let known_syscall = syscall_flags[0].0.clone()
             + syscall_flags[1].0.clone()
             + syscall_flags[2].0.clone()
-            + syscall6_flag.clone();
+            + syscall6_flag.clone()
+            + sender_word_flags;
         builder
             .when(is_syscall.clone())
             .assert_zero((one.clone() - known_syscall) * rd_val_new.clone());
@@ -2241,8 +2614,8 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
         // ran, so it is a read by definition.
         builder.assert_zero(r_is_init.clone() * r_is_write.clone());
         // The flag lives on active rows, and only on the first row of a
-        // register block. The fold below is still the weak one described at
-        // `COL_REG_INIT_ACC`; the step that replaces its constants closes that.
+        // register block. A flagged row receives its entry from the image
+        // chain; see `COL_IMG_ACTIVE`.
         builder.assert_zero(r_is_init.clone() * (one.clone() - r_active.clone()));
         builder.when_transition().assert_zero(
             r_active.clone() * nr_active.clone() * r_same.clone() * nr_is_init.clone(),
@@ -2262,34 +2635,6 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
                 * (one.clone() - nr_is_init.clone())
                 * nr_val.clone(),
         );
-
-        // Fold every initial register row into the accumulator, the same shape
-        // the memory image uses:
-        //
-        //   acc' = acc                            when the next row is not seeded
-        //   acc' = acc*BETA + idx*GAMMA + val     when it is
-        //
-        // Different constants from the memory fold on purpose: shared ones
-        // would let a seeded value move between the two images without either
-        // accumulator changing.
-        {
-            let beta = AB::Expr::from(AB::F::from_u64(REG_INIT_BETA));
-            let gamma = AB::Expr::from(AB::F::from_u64(REG_INIT_GAMMA));
-            let acc: AB::Expr = cur[COL_REG_INIT_ACC].into();
-            let nacc: AB::Expr = nxt[COL_REG_INIT_ACC].into();
-            let nr_val_e: AB::Expr = nxt[COL_REG_VAL].into();
-            let nr_idx_e: AB::Expr = nxt[COL_REG_IDX].into();
-
-            builder.when_first_row().assert_eq(
-                acc.clone(),
-                r_is_init.clone() * (r_idx.clone() * gamma.clone() + r_val.clone()),
-            );
-
-            let folded = acc.clone() * beta + nr_idx_e * gamma + nr_val_e;
-            builder
-                .when_transition()
-                .assert_eq(nacc, acc.clone() + nr_is_init.clone() * (folded - acc));
-        }
 
         let m_val: AB::Expr = cur[COL_MEM_VAL].into();
         let m_active: AB::Expr = cur[COL_MEM_ACTIVE].into();
@@ -2328,7 +2673,6 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
         let m_tid: AB::Expr = cur[COL_MEM_TID].into();
         let nm_tid: AB::Expr = nxt[COL_MEM_TID].into();
         let m_key = m_tid.clone() * two_pow_32.clone() + m_addr.clone();
-        let nm_key = nm_tid.clone() * two_pow_32.clone() + nm_addr.clone();
 
         // The table is a prefix: active rows first, padding after. Every rule
         // of the table is gated by `m_active * nm_active`, so an inactive row
@@ -2375,6 +2719,44 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
         );
         builder
             .assert_zero((m_tid.clone() - AB::Expr::from(AB::F::from_u64(3))) * m_addr_hi.clone());
+        // Word alignment. Table 1 is byte-addressed memory holding 8-byte
+        // words, and the argument below treats every address as its own cell.
+        // The VM refuses any access that is not a multiple of eight
+        // (`VmError::MisalignedAccess`), so the cells never overlap; here the
+        // low three address bits of every table 1 row are forced to zero, which
+        // refuses a trace that reads or writes between two words. Tables 2
+        // (stack) and 3 (storage) are indexed by slot, not by byte.
+        for i in 0..3 {
+            let bit: AB::Expr = cur[COL_MEM_ADDR_BITS_BASE + i].into();
+            builder.assert_zero(
+                m_active.clone()
+                    * (m_tid.clone() - AB::Expr::from(AB::F::from_u64(2)))
+                    * (m_tid.clone() - AB::Expr::from(AB::F::from_u64(3)))
+                    * bit,
+            );
+        }
+        // Bounds. Every byte-addressed row lies inside the memory the
+        // statement names: `memory_bytes - 8 - addr` fits 32 bits. The VM
+        // faults on an access outside its memory, and the fault block is the
+        // only way to prove that outcome.
+        {
+            let memory_bytes = (public_inputs[PV_MEMORY_WORDS].into()
+                + public_inputs[PV_MEMORY_WORDS + 1].into()
+                    * AB::Expr::from(AB::F::from_u64(1u64 << 32)))
+                * AB::Expr::from(AB::F::from_u64(8));
+            let mut room = AB::Expr::ZERO;
+            for i in 0..MEM_BOUND_BITS {
+                let bit: AB::Expr = cur[COL_MEM_BOUND_BITS_BASE + i].into();
+                builder.assert_bool(bit.clone());
+                room += bit * AB::Expr::from(AB::F::from_u64(1u64 << i));
+            }
+            builder.assert_zero(
+                m_active.clone()
+                    * (m_tid.clone() - AB::Expr::from(AB::F::from_u64(2)))
+                    * (m_tid.clone() - AB::Expr::from(AB::F::from_u64(3)))
+                    * (memory_bytes - AB::Expr::from(AB::F::from_u64(8)) - m_addr.clone() - room),
+            );
+        }
         {
             let hi_gap = AB::Expr::from(AB::F::from_u64(0xFFFF_FFFF)) - m_addr_hi.clone();
             let hi_inv: AB::Expr = cur[COL_MEM_HI_MAX_INV].into();
@@ -2483,8 +2865,8 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
         builder
             .assert_zero(m_is_init.clone() * (m_tid.clone() - AB::Expr::from(AB::F::from_u64(1))));
         // The flag lives on active rows, and only on the first row of an
-        // address block. The fold below is still the weak one described at
-        // `COL_MEM_INIT_ACC`; the step that replaces its constants closes that.
+        // address block. A flagged row receives its entry from the image
+        // chain; see `COL_IMG_ACTIVE`.
         builder.assert_zero(m_is_init.clone() * (one.clone() - m_active.clone()));
         builder.when_transition().assert_zero(
             m_active.clone() * nm_active.clone() * m_same.clone() * nm_is_init.clone(),
@@ -2505,36 +2887,6 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
                 * nm_val.clone(),
         );
 
-        // Fold every initial-image row into the accumulator.
-        //
-        //   acc' = acc                       when the next row is not seeded
-        //   acc' = acc*BETA + key*GAMMA + val    when it is
-        //
-        // The key is the sort key `tid * 2^32 + addr`, not the bare address.
-        // Memory cell 5 and storage slot 5 share an address, and a bare
-        // address would give them one term, so one root would stand for both.
-        // The first row starts the fold from zero, so an empty image gives a
-        // zero accumulator and matches an all-zero `initial_state_root` - the
-        // behaviour every existing program relies on.
-        {
-            let beta = AB::Expr::from(AB::F::from_u64(MEM_INIT_BETA));
-            let gamma = AB::Expr::from(AB::F::from_u64(MEM_INIT_GAMMA));
-            let acc: AB::Expr = cur[COL_MEM_INIT_ACC].into();
-            let nacc: AB::Expr = nxt[COL_MEM_INIT_ACC].into();
-            let nm_val_e: AB::Expr = nxt[COL_MEM_VAL].into();
-
-            // First row: acc is the fold of that row alone, or zero.
-            builder.when_first_row().assert_eq(
-                acc.clone(),
-                m_is_init.clone() * (m_key * gamma.clone() + m_val.clone()),
-            );
-
-            let folded = acc.clone() * beta + nm_key * gamma + nm_val_e;
-            builder
-                .when_transition()
-                .assert_eq(nacc, acc.clone() + nm_is_init.clone() * (folded - acc));
-        }
-
         let cur_clk: AB::Expr = cur[COL_CLK].into();
         let cur_pc: AB::Expr = cur[COL_PC].into();
         builder.when_first_row().assert_zero(cur_clk);
@@ -2544,7 +2896,7 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
         let perm_cur = perm.current_slice();
         let perm_nxt = perm.next_slice();
         let rand = builder.permutation_randomness();
-        if rand.len() >= 3 && perm_cur.len() >= 3 && perm_nxt.len() >= 3 {
+        if rand.len() >= 3 && perm_cur.len() >= AUX_WIDTH && perm_nxt.len() >= AUX_WIDTH {
             let alpha = rand[0];
             let beta = rand[1];
             let gamma = rand[2];
@@ -2568,6 +2920,7 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
             let b5 = b4.clone() * beta_expr.clone();
             let b6 = b5.clone() * beta_expr.clone();
             let b7 = b6.clone() * beta_expr.clone();
+            let b8 = b7.clone() * beta_expr.clone();
 
             let term = |table_id: AB::Expr,
                         clk: AB::Expr,
@@ -2659,7 +3012,8 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
                 + sel(COL_IS_VERIFY_INFERENCE)
                 + sel(COL_IS_PRIVACY_COMMIT)
                 + sel(COL_IS_NULLIFIER_CHECK)
-                + sel(COL_IS_SUM_CONSERVATION);
+                + sel(COL_IS_SUM_CONSERVATION)
+                + sel(COL_IS_HASH_SQUEEZE);
 
             let c_rd = term(
                 table_reg.clone(),
@@ -2701,8 +3055,11 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
             // were never supplied.)
             let is_expand_ext_reg: AB::ExprEF =
                 (cur[COL_VM_MERKLE_IS_EXPAND].into() + cur[COL_INFERENCE_IS_EXPAND].into()).into();
+            // A fault row reads its operands like any instruction: the fault
+            // conditions are statements about real register values.
+            let fault_ext: AB::ExprEF = fault_here.clone().into();
             let is_reg_active: AB::ExprEF =
-                is_real_op_ext.clone() * (AB::ExprEF::ONE - is_expand_ext_reg);
+                (is_real_op_ext.clone() + fault_ext) * (AB::ExprEF::ONE - is_expand_ext_reg);
             builder.when_transition().assert_zero_ext(
                 (s_reg_nxt.clone() - s_reg_cur.clone()) * d_total
                     - (is_reg_active * (d_rs1 + d_rs2 + d_rd) - r_active_ext * d_reg),
@@ -2827,6 +3184,58 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
             builder.when_first_row().assert_zero_ext(s_mem_cur.clone());
             builder.when_last_row().assert_zero_ext(s_mem_cur);
 
+            // Image LogUp (perm_cur[3] / perm_nxt[3]): an image row sends its
+            // entry, a flagged first read receives it. A salt (kind 2) is
+            // sent nowhere: `kind * (kind - 1) / 2` is one on it and zero on
+            // the two table kinds.
+            {
+                let img_bus = AB::Expr::from(AB::F::from_u64(IMAGE_BUS_ID));
+                let img: AB::Expr = cur[COL_IMG_ACTIVE].into();
+                let kind: AB::Expr = cur[COL_IMG_KIND].into();
+                let half = AB::Expr::from(AB::F::from_u64(9_223_372_034_707_292_161));
+                let is_salt = kind.clone() * (kind.clone() - one.clone()) * half;
+                let send: AB::ExprEF = (img * (one.clone() - is_salt)).into();
+                let c_img = term(
+                    img_bus.clone(),
+                    kind,
+                    cur[COL_IMG_KEY].into(),
+                    cur[COL_IMG_VAL].into(),
+                    zero.clone(),
+                );
+                let c_mem_init = term(
+                    img_bus.clone(),
+                    AB::Expr::from(AB::F::from_u64(bud_vm::IMAGE_KIND_MEMORY)),
+                    m_key.clone(),
+                    m_val.clone(),
+                    zero.clone(),
+                );
+                let c_reg_init = term(
+                    img_bus,
+                    AB::Expr::from(AB::F::from_u64(bud_vm::IMAGE_KIND_REGISTER)),
+                    reg_idx.clone(),
+                    reg_val.clone(),
+                    zero.clone(),
+                );
+                let d_img = gamma_expr.clone() - c_img;
+                let d_mem_init = gamma_expr.clone() - c_mem_init;
+                let d_reg_init = gamma_expr.clone() - c_reg_init;
+                let recv_mem: AB::ExprEF = cur[COL_MEM_IS_INIT].into().into();
+                let recv_reg: AB::ExprEF = cur[COL_REG_IS_INIT].into().into();
+                let s_img_cur: AB::ExprEF = perm_cur[3].into();
+                let s_img_nxt: AB::ExprEF = perm_nxt[3].into();
+                builder.when_transition().assert_zero_ext(
+                    (s_img_nxt - s_img_cur.clone())
+                        * d_img.clone()
+                        * d_mem_init.clone()
+                        * d_reg_init.clone()
+                        - (send * d_mem_init.clone() * d_reg_init.clone()
+                            - recv_mem * d_img.clone() * d_reg_init
+                            - recv_reg * d_img * d_mem_init),
+                );
+                builder.when_first_row().assert_zero_ext(s_img_cur.clone());
+                builder.when_last_row().assert_zero_ext(s_img_cur);
+            }
+
             // Program CTL LogUp (perm_cur[2] / perm_nxt[2])
             let pre = builder.preprocessed();
             let pre_cur = pre.current_slice();
@@ -2844,6 +3253,8 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
             let pre_rs1: AB::Expr = pre_cur[5].into();
             let pre_rs2: AB::Expr = pre_cur[6].into();
             let pre_imm: AB::Expr = pre_cur[7].into();
+            let pre_cost: AB::Expr = pre_cur[8].into();
+            let cost_col: AB::Expr = cur[COL_INST_COST].into();
             let opcode_col: AB::Expr = cur[COL_OPCODE].into();
             let rd_idx_col: AB::Expr = cur[COL_RD_IDX].into();
             let rs1_idx_col: AB::Expr = cur[COL_RS1_IDX].into();
@@ -2864,6 +3275,8 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
             let pre_rs2_ext: AB::ExprEF = pre_rs2.into();
             let imm_ext: AB::ExprEF = imm_col.into();
             let pre_imm_ext: AB::ExprEF = pre_imm.into();
+            let cost_ext: AB::ExprEF = cost_col.into();
+            let pre_cost_ext: AB::ExprEF = pre_cost.into();
 
             // Tuple is (pc, raw_inst, opcode, rd, rs1, rs2): the whole decode.
             //
@@ -2906,7 +3319,8 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
                 + b4.clone() * rd_ext
                 + b5.clone() * rs1_ext
                 + b6.clone() * rs2_ext
-                + b7.clone() * imm_ext;
+                + b7.clone() * imm_ext
+                + b8.clone() * cost_ext;
             let term_pre_prog = alpha_expr.clone()
                 + beta_expr.clone() * pre_pc_ext
                 + b2.clone() * pre_inst_ext
@@ -2914,7 +3328,8 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
                 + b4.clone() * pre_rd_ext
                 + b5.clone() * pre_rs1_ext
                 + b6.clone() * pre_rs2_ext
-                + b7.clone() * pre_imm_ext;
+                + b7.clone() * pre_imm_ext
+                + b8.clone() * pre_cost_ext;
 
             let diff_cpu_prog: AB::ExprEF = gamma_expr.clone() - term_cpu_prog;
             let diff_pre_prog: AB::ExprEF = gamma_expr.clone() - term_pre_prog;
@@ -2932,9 +3347,11 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
             // 1 original + 8 expansion rows map to 1 preprocessed ROM row;
             // without COL_INFERENCE_IS_EXPAND here the LogUp multiplicity
             // never balances and every VerifyInference proof is InvalidProof.
-            let is_non_prog_fetch: AB::Expr = cur[COL_VM_MERKLE_IS_EXPAND].into()
-                + cur[COL_INFERENCE_IS_EXPAND].into()
-                + cur[COL_EXIT_CODE].into();
+            // Every active row fetches its instruction except the expansion
+            // rows of a multi-row instruction. That includes the fault row:
+            // the instruction that failed is the one the program holds there.
+            let is_non_prog_fetch: AB::Expr =
+                cur[COL_VM_MERKLE_IS_EXPAND].into() + cur[COL_INFERENCE_IS_EXPAND].into();
             let prog_active: AB::Expr = cpu_active.clone() * (one.clone() - is_non_prog_fetch);
             let prog_active_ext: AB::ExprEF = prog_active.into();
             // A row outside the program can lend nothing: the multiplicity can be
@@ -3164,13 +3581,27 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
             let p_sw: AB::Expr = is_swrite.clone();
             // The last row of a Merkle path group: the gadget compresses two nodes.
             let p_merkle: AB::Expr = cur[COL_MERKLE_HASH].into();
+            // Event chain link: a `Log` (one event) or a `Syscall` 6 (the
+            // marker and its operand).
+            let p_log: AB::Expr = is_log.clone();
+            let p_sc6: AB::Expr = syscall6_flag.clone();
+            let p_ev: AB::Expr = p_log.clone() + p_sc6.clone();
+            // Hash accumulator link.
+            let p_hash: AB::Expr = is_hash_absorb.clone();
+            // Image chain link, on a row the CPU does not use.
+            let p_img: AB::Expr = cur[COL_IMG_ACTIVE].into();
             // Any row that needs the Poseidon gadget.
             let p: AB::Expr = p_poseidon.clone()
                 + p_inf.clone()
                 + p_commit.clone()
                 + p_null.clone()
                 + p_sw.clone()
-                + p_merkle.clone();
+                + p_merkle.clone()
+                + p_ev.clone()
+                + p_hash.clone();
+            // An image row uses the gadget alone.
+            builder.assert_zero(p_img.clone() * p.clone());
+            let p: AB::Expr = p + p_img.clone();
 
             // Opcode ↔ selector binding (malicious prover cannot flip selector).
             let opcode_at: AB::Expr = cur[COL_OPCODE].into();
@@ -3238,6 +3669,47 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
             expected[3] = p_sw.clone() * acc_lane(1) + p_inf.clone() * imm.clone();
             expected[4] = p_sw.clone() * acc_lane(2);
             expected[5] = p_sw.clone() * acc_lane(3);
+            // Event link lanes: [first, second, count, acc0..3, tag].
+            let ev_lane = |k: usize| {
+                cur[COL_EVENT_DIGEST_0 + 2 * k].into()
+                    + cur[COL_EVENT_DIGEST_0 + 2 * k + 1].into()
+                        * AB::Expr::from(AB::F::from_u64(1u64 << 32))
+            };
+            expected[0] = expected[0].clone()
+                + p_log.clone() * rs1_val.clone()
+                + p_sc6.clone() * AB::Expr::from(AB::F::from_u64(bud_vm::AI_REQUEST_EVENT_MARKER));
+            expected[1] = expected[1].clone() + p_sc6.clone() * rs1_val.clone();
+            expected[2] = expected[2].clone()
+                + p_log.clone()
+                + p_sc6.clone() * AB::Expr::from(AB::F::from_u64(2));
+            for k in 0..4 {
+                expected[3 + k] = expected[3 + k].clone() + p_ev.clone() * ev_lane(k);
+            }
+            expected[7] = expected[7].clone()
+                + p_ev.clone() * AB::Expr::from(AB::F::from_u64(bud_vm::EVENT_CHAIN_TAG));
+            // Hash link lanes: [rs1, rs2, acc0..3, tag].
+            expected[0] = expected[0].clone() + p_hash.clone() * rs1_val.clone();
+            expected[1] = expected[1].clone() + p_hash.clone() * rs2_val.clone();
+            for k in 0..4 {
+                expected[2 + k] =
+                    expected[2 + k].clone() + p_hash.clone() * cur[COL_HASH_ACC_BASE + k].into();
+            }
+            expected[6] = expected[6].clone()
+                + p_hash.clone() * AB::Expr::from(AB::F::from_u64(bud_vm::HASH4_CHAIN_TAG));
+            // Image link lanes: [key, val, kind, acc0..3, tag].
+            let img_lane = |k: usize| {
+                cur[COL_INIT_ROOT_0 + 2 * k].into()
+                    + cur[COL_INIT_ROOT_0 + 2 * k + 1].into()
+                        * AB::Expr::from(AB::F::from_u64(1u64 << 32))
+            };
+            expected[0] = expected[0].clone() + p_img.clone() * cur[COL_IMG_KEY].into();
+            expected[1] = expected[1].clone() + p_img.clone() * cur[COL_IMG_VAL].into();
+            expected[2] = expected[2].clone() + p_img.clone() * cur[COL_IMG_KIND].into();
+            for k in 0..4 {
+                expected[3 + k] = expected[3 + k].clone() + p_img.clone() * img_lane(k);
+            }
+            expected[7] = expected[7].clone()
+                + p_img.clone() * AB::Expr::from(AB::F::from_u64(bud_vm::IMAGE_CHAIN_TAG));
             for k in 0..4 {
                 expected[k] = expected[k].clone() + p_merkle.clone() * merkle_lane(k, false);
                 expected[4 + k] = expected[4 + k].clone() + p_merkle.clone() * merkle_lane(k, true);
@@ -3323,6 +3795,22 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
                         builder.when_transition().when(is_swrite.clone()).assert_eq(
                             next_limb_lo
                                 + next_limb_hi * AB::Expr::from(AB::F::from_u64(1u64 << 32)),
+                            out_k.clone(),
+                        );
+                        let next_ev_lo: AB::Expr = nxt[COL_EVENT_DIGEST_0 + 2 * k].into();
+                        let next_ev_hi: AB::Expr = nxt[COL_EVENT_DIGEST_0 + 2 * k + 1].into();
+                        builder.when_transition().when(p_ev.clone()).assert_eq(
+                            next_ev_lo + next_ev_hi * AB::Expr::from(AB::F::from_u64(1u64 << 32)),
+                            out_k.clone(),
+                        );
+                        builder
+                            .when_transition()
+                            .when(p_hash.clone())
+                            .assert_eq(nxt[COL_HASH_ACC_BASE + k].into(), out_k.clone());
+                        let next_img_lo: AB::Expr = nxt[COL_INIT_ROOT_0 + 2 * k].into();
+                        let next_img_hi: AB::Expr = nxt[COL_INIT_ROOT_0 + 2 * k + 1].into();
+                        builder.when_transition().when(p_img.clone()).assert_eq(
+                            next_img_lo + next_img_hi * AB::Expr::from(AB::F::from_u64(1u64 << 32)),
                             out_k,
                         );
                     }
@@ -3416,30 +3904,32 @@ mod base_air_boundary_tests {
     #[test]
     fn base_air_metadata_and_degree_boundaries_are_exact_and_overflow_safe() {
         let air = BudAir {
+            hiding: false,
             num_steps: 2,
             program: vec![Opcode::Halt as u64],
         };
         assert_eq!(BaseAir::<Goldilocks>::width(&air), TRACE_WIDTH);
-        assert_eq!(BaseAir::<Goldilocks>::num_public_values(&air), 56);
+        assert_eq!(
+            BaseAir::<Goldilocks>::num_public_values(&air),
+            NUM_PUBLIC_VALUES
+        );
         assert!(
             BaseAir::<Goldilocks>::preprocessed_next_row_columns(&air).is_empty(),
             "preprocessed trace looks up current-row tuples only; next-row columns must stay empty"
         );
 
-        // Degree law: `(3 * num_steps + 1).next_power_of_two().max(16)`.
-        // `num_steps = 11` exercises the `3 * 11 = 33` straddle: `33 + 1 = 34 -> 64`
-        // whereas `33 - 1 = 32 -> 32`.
+        // Degree law: `bud_air_rows`, `(3 * num_steps + 36).next_power_of_two().max(64)`.
+        // `num_steps = 9` gives 63 -> 64 and `num_steps = 10` gives 66 -> 128.
         for (num_steps, expected_height) in [
-            (0usize, 16usize),
-            (1, 16),
-            (5, 16),
-            (6, 32),
-            (10, 32),
-            (11, 64),
-            (21, 64),
-            (22, 128),
+            (0usize, 64usize),
+            (1, 64),
+            (9, 64),
+            (10, 128),
+            (30, 128),
+            (31, 256),
         ] {
             let trace = BaseAir::<Goldilocks>::preprocessed_trace(&BudAir {
+                hiding: false,
                 num_steps,
                 program: vec![Opcode::Halt as u64],
             })
@@ -3450,11 +3940,13 @@ mod base_air_boundary_tests {
 
         // Arithmetic overflow on extreme `num_steps` returns `None` instead of panicking.
         assert!(BaseAir::<Goldilocks>::preprocessed_trace(&BudAir {
+            hiding: false,
             num_steps: usize::MAX,
             program: Vec::new(),
         })
         .is_none());
         assert!(BaseAir::<Goldilocks>::preprocessed_trace(&BudAir {
+            hiding: false,
             num_steps: (usize::MAX / 3) + 1,
             program: Vec::new(),
         })
@@ -3511,11 +4003,12 @@ mod base_air_boundary_tests {
 
         let program = vec![i_zero, i_pos, i_neg_one, i_min, i_halt];
         let air = BudAir {
+            hiding: false,
             num_steps: 2,
             program: program.clone(),
         };
         let trace = BaseAir::<Goldilocks>::preprocessed_trace(&air).expect("preprocessed trace");
-        assert_eq!(trace.height(), 16);
+        assert_eq!(trace.height(), 64);
 
         let cell = |row: usize, col: usize| trace.values[row * PREPROCESSED_WIDTH + col];
 
@@ -3569,6 +4062,7 @@ mod base_air_boundary_tests {
 
         // An empty program has zero active rows, including row 0.
         let empty_trace = BaseAir::<Goldilocks>::preprocessed_trace(&BudAir {
+            hiding: false,
             num_steps: 1,
             program: Vec::new(),
         })
@@ -3577,7 +4071,7 @@ mod base_air_boundary_tests {
     }
 
     #[test]
-    fn the_air_refuses_exactly_the_shared_sender_word_range() {
+    fn the_air_builds_a_program_table_for_every_syscall_number() {
         let program_with = |imm: i32| {
             vec![
                 Instruction {
@@ -3591,18 +4085,16 @@ mod base_air_boundary_tests {
                 Opcode::Halt as u64,
             ]
         };
+        // The caller-word syscalls 10 to 13 are proven, not refused.
         for imm in [9, 10, 11, 12, 13, 14] {
             let air = BudAir {
+                hiding: false,
                 num_steps: 2,
                 program: program_with(imm),
             };
             let trace: Option<p3_matrix::dense::RowMajorMatrix<Goldilocks>> =
                 air.preprocessed_trace();
-            assert_eq!(
-                trace.is_none(),
-                bud_isa::is_sender_word_syscall(imm),
-                "imm {imm}"
-            );
+            assert!(trace.is_some(), "imm {imm}");
         }
     }
 
@@ -3745,12 +4237,8 @@ mod base_air_boundary_tests {
         program: &[u64],
     ) -> crate::adapter::ExecutionPublicInputs {
         let initial_state_root = crate::adapter::initial_state_root_of(
-            crate::adapter::memory_image_commitment_of_reads(
-                &crate::plonky3_prover::initial_memory_reads(&vm.trace),
-            ),
-            crate::adapter::register_image_commitment_of_reads(
-                &crate::plonky3_prover::initial_register_reads(&vm.trace),
-            ),
+            &crate::plonky3_prover::initial_memory_reads(&vm.trace),
+            &crate::plonky3_prover::initial_register_reads(&vm.trace),
         );
         crate::adapter::ExecutionPublicInputs {
             chain_id: 1,
@@ -3760,11 +4248,13 @@ mod base_air_boundary_tests {
             sender: vm.context.sender,
             nonce: vm.context.nonce,
             block_height: vm.context.block_height,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: receipt.gas_used,
             exit_code: receipt.exit_code,
             trace_len: vm.trace.len() as u64,
-            event_digest: crate::adapter::event_digest_from_events(&receipt.events),
+            event_digest: receipt.event_digest,
             state_writes_digest: receipt.state_writes_digest,
         }
     }
@@ -3803,6 +4293,7 @@ mod base_air_boundary_tests {
         let (clean_matrix, clean_len) =
             trace_matrix(&clean_vm.trace, &program, &clean_pi).expect("clean trace matrix");
         let clean_air = BudAir {
+            hiding: false,
             num_steps: clean_len,
             program: program.clone(),
         };
@@ -3826,52 +4317,56 @@ mod base_air_boundary_tests {
             "clean Halt -> padding transition must enforce exact gas step instead of skipping it"
         );
 
-        // 2. Synthetic fault Halt (OutOfGas) + wide 64-bit gas_used (> 2^32):
-        //    - Active synth-halt transition skips the +1 Halt gas step so `gas_used` lands in padding;
-        //    - Padding->padding transitions (cpu_active=0, COL_EXIT_CODE=1) still enforce gas constancy;
-        //    - Last row reconstructs `public_inputs[34] + public_inputs[35] * 2^32`.
+        // 2. Proven fault Halt (OutOfGas): the fault row carries the gas the
+        //    VM used, padding rows with `exit_code == 1` conserve it, and a
+        //    statement that claims more gas than the fault row allows is
+        //    refused (the fault is proven, so `gas_used` is no longer free).
         let mut fault_vm = bud_vm::Vm::with_gas_limit(64, 0);
         let fault_receipt = fault_vm.run_receipt(&program);
         assert!(!fault_receipt.success);
         assert_eq!(fault_receipt.exit_code, 1);
-
-        let mut wide_fault_pi = inputs_for_vm(&fault_vm, &fault_receipt, &program);
-        let wide_gas = (1u64 << 32) + 7;
-        wide_fault_pi.gas_used = wide_gas;
-        wide_fault_pi.gas_limit = wide_gas + 100;
+        let fault_pi = inputs_for_vm(&fault_vm, &fault_receipt, &program);
 
         let (fault_matrix, fault_len) =
-            trace_matrix(&fault_vm.trace, &program, &wide_fault_pi).expect("fault trace matrix");
+            trace_matrix(&fault_vm.trace, &program, &fault_pi).expect("fault trace matrix");
         let fault_air = BudAir {
+            hiding: false,
             num_steps: fault_len,
             program: program.clone(),
         };
         assert!(
-            base_constraints_satisfied(
-                &fault_air,
-                &fault_matrix,
-                &to_public_values(&wide_fault_pi),
-            ),
-            "honest synthetic fault Halt with wide 64-bit gas_used must satisfy all base constraints"
+            base_constraints_satisfied(&fault_air, &fault_matrix, &to_public_values(&fault_pi)),
+            "an honest out-of-gas fault must satisfy all base constraints"
         );
 
-        // Corrupt a single padding row on the synthetic-halt matrix (`cpu_active = 0, exit_code = 1`).
+        // Corrupt a single padding row after the fault row.
         let mut drifted_padding_matrix = fault_matrix.clone();
         drifted_padding_matrix.values[fault_len * TRACE_WIDTH + COL_GAS_USED] =
-            Goldilocks::from_u64(wide_gas + 1);
+            Goldilocks::from_u64(fault_pi.gas_used + 1);
         assert!(
             !base_constraints_satisfied(
                 &fault_air,
                 &drifted_padding_matrix,
-                &to_public_values(&wide_fault_pi),
+                &to_public_values(&fault_pi),
             ),
             "inactive padding rows carrying exit_code == 1 must still conserve COL_GAS_USED"
         );
 
-        let envelope = Plonky3Adapter::prove(&fault_vm.trace, &wide_fault_pi, &program)
-            .expect("synthetic fault Halt with wide gas_used must prove");
-        Plonky3Adapter::verify(&envelope, &wide_fault_pi, &program)
-            .expect("synthetic fault Halt with wide gas_used must verify");
+        // A wide claimed gas_used (> 2^32) is not what the fault row proves.
+        let mut wide_fault_pi = fault_pi.clone();
+        wide_fault_pi.gas_used = (1u64 << 32) + 7;
+        wide_fault_pi.gas_limit = wide_fault_pi.gas_used + 100;
+        if let Ok(wide) = Plonky3Adapter::prove(&fault_vm.trace, &wide_fault_pi, &program) {
+            assert!(
+                Plonky3Adapter::verify(&wide, &wide_fault_pi, &program).is_err(),
+                "a fault Halt cannot claim gas the trace did not use"
+            );
+        }
+
+        let envelope = Plonky3Adapter::prove(&fault_vm.trace, &fault_pi, &program)
+            .expect("an honest fault Halt must prove");
+        Plonky3Adapter::verify(&envelope, &fault_pi, &program)
+            .expect("an honest fault Halt must verify");
     }
 
     #[test]
@@ -3928,6 +4423,7 @@ mod base_air_boundary_tests {
         let (matrix, trace_len) =
             trace_matrix(&vm.trace, &program, &pi).expect("wide context trace matrix");
         let air = BudAir {
+            hiding: false,
             num_steps: trace_len,
             program: program.clone(),
         };
@@ -4035,6 +4531,7 @@ mod base_air_boundary_tests {
         let (matrix, trace_len) =
             trace_matrix(&vm.trace, &branch_stack_prog, &pi).expect("branch+stack matrix");
         let air = BudAir {
+            hiding: false,
             num_steps: trace_len,
             program: branch_stack_prog.clone(),
         };
@@ -4088,6 +4585,7 @@ mod base_air_boundary_tests {
         let (jmp_mat, jmp_len) =
             trace_matrix(&jmp_vm.trace, &jmp_prog, &jmp_pi).expect("jmp matrix");
         let jmp_air = BudAir {
+            hiding: false,
             num_steps: jmp_len,
             program: jmp_prog,
         };
@@ -4135,6 +4633,7 @@ mod base_air_boundary_tests {
         let mpi = inputs_for_vm(&mvm, &mrec, &merkle_prog);
         let (mut mmat, mlen) = trace_matrix(&mvm.trace, &merkle_prog, &mpi).expect("merkle matrix");
         let mair = BudAir {
+            hiding: false,
             num_steps: mlen,
             program: merkle_prog,
         };

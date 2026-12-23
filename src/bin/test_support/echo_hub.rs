@@ -7,6 +7,9 @@
 
 use std::sync::{Arc, Mutex};
 
+/// A lane's members and their signers.
+type LaneSigners = Vec<([u8; 32], LaneSigner)>;
+
 use budlum_core::consensus::global_block::{LaneSetRoots, FINALITY_POLICY_ID};
 use budlum_core::consensus::ldf::certificate::{
     CheckpointSubject, LaneAttestation, LdfCertificate,
@@ -74,7 +77,7 @@ impl EchoHub {
     }
 
     /// The lanes whose keys sign from checkpoint number `first` on.
-    fn seat(first: u64) -> (Lanes, [Vec<([u8; 32], LaneSigner)>; 2]) {
+    fn seat(first: u64) -> (Lanes, [LaneSigners; 2]) {
         let interval = LdfParams::for_chain(CHAIN).checkpoint_blocks;
         let mut lanes = [LaneSet::new(Lane::A), LaneSet::new(Lane::B)];
         let mut signers = [Vec::new(), Vec::new()];

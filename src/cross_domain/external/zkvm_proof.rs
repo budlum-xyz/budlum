@@ -737,17 +737,15 @@ mod tests {
             chain_id: 1,
             program_hash: bud_proof::canonical_set::program_hash_of(&program),
             initial_state_root: bud_proof::initial_state_root_of(
-                bud_proof::memory_image_commitment_of_reads(&bud_proof::initial_memory_reads(
-                    &vm.trace,
-                )),
-                bud_proof::register_image_commitment_of_reads(&bud_proof::initial_register_reads(
-                    &vm.trace,
-                )),
+                &bud_proof::initial_memory_reads(&vm.trace),
+                &bud_proof::initial_register_reads(&vm.trace),
             ),
             final_state_root: [0; 32],
             sender: 0,
             nonce: 0,
             block_height: 1,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -806,22 +804,20 @@ mod tests {
             chain_id: 1,
             program_hash: bud_proof::canonical_set::program_hash_of(&program),
             initial_state_root: bud_proof::initial_state_root_of(
-                bud_proof::memory_image_commitment_of_reads(&bud_proof::initial_memory_reads(
-                    &vm.trace,
-                )),
-                bud_proof::register_image_commitment_of_reads(&bud_proof::initial_register_reads(
-                    &vm.trace,
-                )),
+                &bud_proof::initial_memory_reads(&vm.trace),
+                &bud_proof::initial_register_reads(&vm.trace),
             ),
             final_state_root: [0; 32],
             sender: vm.context.sender,
             nonce: vm.context.nonce,
             block_height: vm.context.block_height,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
             trace_len: vm.trace.len() as u64,
-            event_digest: bud_proof::event_digest_from_events(&receipt.events),
+            event_digest: receipt.event_digest,
             state_writes_digest: [0; 32],
         };
         let envelope =
@@ -1171,12 +1167,8 @@ mod tests {
         let seeded_receipt = seeded_vm.run_receipt(&matmul);
         assert!(seeded_receipt.success);
         let seeded_init = bud_proof::initial_state_root_of(
-            bud_proof::memory_image_commitment_of_reads(&bud_proof::initial_memory_reads(
-                &seeded_vm.trace,
-            )),
-            bud_proof::register_image_commitment_of_reads(&bud_proof::initial_register_reads(
-                &seeded_vm.trace,
-            )),
+            &bud_proof::initial_memory_reads(&seeded_vm.trace),
+            &bud_proof::initial_register_reads(&seeded_vm.trace),
         );
         assert_ne!(seeded_init, [0u8; 32]);
         let seeded_inputs = ExecutionPublicInputs {
@@ -1187,11 +1179,13 @@ mod tests {
             sender: seeded_vm.context.sender,
             nonce: seeded_vm.context.nonce,
             block_height: 2,
+            sender_words: seeded_vm.syscall_sender_words(),
+            memory_words: seeded_vm.memory_words(),
             gas_limit: seeded_vm.gas_limit,
             gas_used: seeded_vm.gas_used,
             exit_code: 0,
             trace_len: u64::try_from(seeded_vm.trace.len()).expect("fits"),
-            event_digest: bud_proof::event_digest_from_events(&seeded_receipt.events),
+            event_digest: seeded_receipt.event_digest,
             state_writes_digest: seeded_receipt.state_writes_digest,
         };
         let seeded_env =
@@ -1288,5 +1282,49 @@ mod tests {
             blank.verify(&blank_raw, &VerificationPolicy::proven(50)),
             Err(AdapterError::ConsensusRule { .. })
         ));
+    }
+
+    /// Every production constructor leaves ZkVm admission closed: a valid
+    /// proof of the pinned canonical program, under the pinned chain id, with
+    /// or without the continuity and data-availability pins, is refused. The
+    /// canonical programs do not encode a domain state transition, so there
+    /// is nothing for an attestation to mean until registered transition
+    /// circuits replace them.
+    #[test]
+    fn zkvm_adapter_admission_is_closed_on_public_networks() {
+        let canonical = bud_vm::syscall_context::build_syscall_context_check_program()
+            .expect("canonical build");
+        let pinned_hash = bud_proof::canonical_set::program_hash_of(&canonical);
+        let opened = ZkVmFinalityAdapter::new("testnet", Some(pinned_hash), Some(1))
+            .with_air_chain_id_binding_for_test();
+        let evidence = honest_evidence(&opened, canonical);
+        // The evidence is good: the test-only opening admits it.
+        opened
+            .verify(&evidence, &VerificationPolicy::proven(10))
+            .expect("the evidence itself verifies");
+        let decoded = ZkFinalityEvidence::decode(&evidence.payload).expect("decodes");
+        let production = [
+            ZkVmFinalityAdapter::new("testnet", Some(pinned_hash), Some(1)),
+            ZkVmFinalityAdapter::new("testnet", Some(pinned_hash), Some(1))
+                .with_expected_da_commitment(decoded.inputs.state_writes_digest),
+            ZkVmFinalityAdapter::new("testnet", Some(pinned_hash), Some(1))
+                .with_golden(evidence.clone()),
+        ];
+        for adapter in production {
+            let err = adapter
+                .verify(&evidence, &VerificationPolicy::proven(10))
+                .unwrap_err();
+            assert!(
+                matches!(&err, AdapterError::ConsensusRule { rule } if rule.contains("admission is closed")
+                    || rule.contains("data-availability")),
+                "a production adapter must refuse: {err:?}"
+            );
+        }
+        // An adapter with nothing pinned is closed as well.
+        let unpinned = ZkVmFinalityAdapter::new("testnet", None, None);
+        assert!(!unpinned.has_pinned_trust_anchor());
+        assert!(unpinned
+            .verify(&evidence, &VerificationPolicy::proven(10))
+            .is_err());
     }
 }

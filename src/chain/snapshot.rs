@@ -233,7 +233,7 @@ impl PruningManager {
     }
 
     /// The oldest snapshot worth its disk when `newest` bounds the ones a
-    /// start would use: that one, or the last of the [`SPARE_SNAPSHOTS`] behind
+    /// start would use: that one, or the last of the `SPARE_SNAPSHOTS` behind
     /// it, which are kept in case a newer file is damaged later.
     #[must_use]
     pub fn oldest_kept_snapshot(&self, newest: u64) -> Option<u64> {

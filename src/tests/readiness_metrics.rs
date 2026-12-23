@@ -213,7 +213,7 @@ fn nodes_that_finalized_different_blocks_export_different_prefixes() {
         metrics.finalized_hash_prefix.get()
     };
     let hash = format!("0123456789abc{}", "d".repeat(51));
-    assert_eq!(exported(&hash), 0x0123_4567_89ab_c);
+    assert_eq!(exported(&hash), 0x1234_5678_9abc);
     assert_eq!(exported(&"f".repeat(64)), (1 << 52) - 1);
     assert_ne!(exported(&hash), exported(&"a".repeat(64)));
 }
