@@ -12,16 +12,16 @@
 //! it (`needs`); the others still run, so one night shows every fault.
 //! `--steps 6,10` runs some of them alone.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
 use super::network::{self, field, local, tries, ECHO_DOMAINS};
 use super::{
-    balance, ballots, bank, external, identity, life, line_value, load, nonce, signed_tx_hash,
-    wait_for, wallet, zk, Backend, LocalStack, Verdict, Wallets, BANK_RECORD, PARTNER_RECORD,
-    TREASURY,
+    alarms, balance, ballots, bank, external, identity, life, line_value, load, nonce,
+    signed_tx_hash, wait_for, wallet, zk, Backend, LocalStack, Verdict, Wallets, BANK_RECORD,
+    PARTNER_RECORD, TREASURY,
 };
 use crate::json::{self, Value};
 
@@ -29,6 +29,19 @@ use crate::json::{self, Value};
 pub(super) const BUD: u64 = 1_000_000;
 /// Votes a proposal takes, in epochs: the least the chain accepts.
 pub(super) const BALLOT_EPOCHS: &str = "10";
+
+/// The alarm of a domain whose signers contradicted themselves.
+const FROZEN: &str = "BudlumDomainFrozen";
+/// The alarms an operator can hear besides [`FROZEN`], since a step does on
+/// purpose what they watch for: a slashed validator and one that left hold
+/// their seats, a silent one is suspended, and a flood is turned away.
+const CAUSED: [&str; 5] = [
+    "BudlumLaneBelowFloor",
+    "BudlumLaneSeatsHeld",
+    "BudlumRpcRateLimitedSpike",
+    "BudlumRpcRefusalRateHigh",
+    "BudlumValidatorSuspended",
+];
 
 type Step = for<'w, 'b, 'r> fn(&'w mut World<'b, 'r>) -> Result<String, String>;
 
@@ -441,6 +454,30 @@ pub(super) fn run(
         }
         verdicts.push(Verdict::landed(step.name, result));
     }
+    if only.is_empty() && fallen.is_empty() {
+        let heard = alarms::heard().and_then(|heard| rang_for_cause(&heard));
+        verdicts.push(Verdict::landed("30. what an operator heard", heard));
+    }
+}
+
+/// The frozen domain was heard, and nothing no step gave a cause for.
+fn rang_for_cause(heard: &BTreeSet<String>) -> Result<String, String> {
+    if !heard.contains(FROZEN) {
+        return Err(format!(
+            "a domain froze and {FROZEN} did not ring: {heard:?}"
+        ));
+    }
+    let strange: Vec<&str> = heard
+        .iter()
+        .map(String::as_str)
+        .filter(|name| *name != FROZEN && !CAUSED.contains(name))
+        .collect();
+    if strange.is_empty() {
+        let names: Vec<&str> = heard.iter().map(String::as_str).collect();
+        Ok(format!("each with its cause: {}", names.join(", ")))
+    } else {
+        Err(format!("no step gave a cause for {}", strange.join(", ")))
+    }
 }
 
 /// Whole BUD an account gets that only pays fees.
@@ -482,4 +519,24 @@ fn funds(world: &mut World<'_, '_>) -> Result<String, String> {
         stack.start_producer(root, domain)?;
     }
     Ok(format!("{} accounts hold their BUD", to.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_alarm_without_a_cause_fails_the_doors() {
+        let heard = |names: &[&str]| names.iter().map(ToString::to_string).collect();
+        assert!(rang_for_cause(&heard(&[FROZEN, "BudlumLaneSeatsHeld"])).is_ok());
+        let silent = rang_for_cause(&heard(&[])).unwrap_err();
+        assert!(silent.contains("did not ring"), "{silent}");
+        let strange = rang_for_cause(&heard(&[FROZEN, "BudlumChainHalted"])).unwrap_err();
+        assert!(strange.ends_with("BudlumChainHalted"), "{strange}");
+        // Every name is one the rules have.
+        let rules = include_str!("../../../ops/monitoring/alerts.yml");
+        for name in CAUSED.iter().chain([&FROZEN]) {
+            assert!(rules.contains(&format!("alert: {name}\n")), "{name}");
+        }
+    }
 }

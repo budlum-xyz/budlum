@@ -90,6 +90,67 @@ fn register_object(
     (key, full, mobile)
 }
 
+/// Every series that is exported moves in the program and not only in a test:
+/// a counter nobody counts reads as "all is well" for ever, and an alert over
+/// it never rings.
+#[test]
+fn every_exported_series_is_moved_by_the_program() {
+    fn sources(dir: &std::path::Path, into: &mut String) {
+        for entry in std::fs::read_dir(dir).expect("source directory") {
+            let path = entry.expect("source entry").path();
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            if path.is_dir() {
+                if name != "tests" && name != "test_support" {
+                    sources(&path, into);
+                }
+            } else if name.ends_with(".rs") && name != "tests.rs" && name != "metrics.rs" {
+                let text = std::fs::read_to_string(&path).expect("source file");
+                let text = text.split("#[cfg(test)]\nmod ").next().unwrap_or("");
+                into.push_str(text);
+            }
+        }
+    }
+    let mut code = String::new();
+    sources(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut code,
+    );
+    let own = include_str!("../core/metrics.rs");
+    let own = own.split("#[cfg(test)]").next().unwrap_or("");
+    let declared = own
+        .split_once("pub struct Metrics {")
+        .and_then(|(_, rest)| rest.split_once("\n}"))
+        .map(|(fields, _)| fields)
+        .expect("the declaration of the series");
+    let fields: Vec<&str> = declared
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("pub ")?.split_once(": "))
+        .filter(|(_, kind)| !kind.starts_with("Registry"))
+        .map(|(field, _)| field)
+        .collect();
+    assert!(fields.len() > 150, "only {} series found", fields.len());
+    let moved = |text: &str, field: &str| {
+        text.match_indices(&format!(".{field}")).any(|(at, found)| {
+            !text[at + found.len()..]
+                .starts_with(|next: char| next.is_alphanumeric() || next == '_')
+        })
+    };
+    let still: Vec<&str> = fields
+        .into_iter()
+        .filter(|field| !moved(&code, field) && !moved(own, field))
+        .collect();
+    assert_eq!(still, Vec::<&str>::new(), "nothing moves these series");
+    // A series is moved by a function, and a function nobody calls moves
+    // nothing.
+    let idle: Vec<&str> = include_str!("../chain/blockchain.rs")
+        .split("fn emit_")
+        .skip(1)
+        .filter_map(|rest| rest.split_once('(').map(|(name, _)| name))
+        .filter(|name| !code.contains(&format!(".emit_{name}(")))
+        .collect();
+    assert_eq!(idle, Vec::<&str>::new(), "nothing calls these");
+}
+
 /// The recovery trigger is stated in checkpoints, so the export is
 /// in checkpoints, and the stall gauge turns on at the threshold.
 ///

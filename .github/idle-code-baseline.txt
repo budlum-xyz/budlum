@@ -266,9 +266,6 @@ src/chain/blockchain.rs	fn	build_global_header
 src/chain/blockchain.rs	fn	credit_development_account
 src/chain/blockchain.rs	fn	current_unix_secs
 src/chain/blockchain.rs	fn	emit_chain_metrics
-src/chain/blockchain.rs	fn	emit_mempool_cleanup
-src/chain/blockchain.rs	fn	emit_mempool_eviction
-src/chain/blockchain.rs	fn	emit_reorg
 src/chain/blockchain.rs	fn	emit_tx_processed
 src/chain/blockchain.rs	fn	enqueue_bridge_relay
 src/chain/blockchain.rs	fn	find_fork_point

@@ -51,6 +51,7 @@ pub struct Metrics {
     pub blocks_produced: IntCounter,
     pub transactions_processed: IntCounter,
     pub reorgs_total: IntCounter,
+    pub reorged_blocks_total: IntCounter,
     pub finalized_height: IntGauge,
     /// The leading 52 bits of the finalized checkpoint's block hash.
     pub finalized_hash_prefix: IntGauge,
@@ -162,7 +163,7 @@ pub struct Metrics {
     pub p2p_gossip_duplicates: IntCounter,
     pub p2p_sync_requests: IntCounter,
     pub mempool_evictions: IntCounter,
-    pub mempool_expired_cleanups: IntCounter,
+    pub mempool_expired: IntCounter,
     pub rpc_request_duration_seconds: Histogram,
     pub rpc_requests_total: IntCounter,
     pub rpc_rate_limited_total: IntCounter,
@@ -453,6 +454,10 @@ impl Metrics {
         let transactions_processed =
             IntCounter::new("budlum_transactions_processed", "Total transactions")?;
         let reorgs_total = IntCounter::new("budlum_reorgs_total", "Total chain reorgs")?;
+        let reorged_blocks_total = IntCounter::new(
+            "budlum_reorged_blocks_total",
+            "Blocks of this node's chain that a reorg replaced",
+        )?;
         let finalized_height = IntGauge::new("budlum_finalized_height", "Finalized block height")?;
         let finalized_hash_prefix = IntGauge::new(
             "budlum_finalized_hash_prefix",
@@ -676,11 +681,11 @@ impl Metrics {
         )?;
         let mempool_evictions = IntCounter::new(
             "budlum_mempool_evictions",
-            "Transactions evicted from mempool",
+            "Transactions that had to make room for another sender's",
         )?;
-        let mempool_expired_cleanups = IntCounter::new(
-            "budlum_mempool_expired_cleanups",
-            "Expired mempool cleanup runs",
+        let mempool_expired = IntCounter::new(
+            "budlum_mempool_expired",
+            "Transactions dropped from the mempool after their time to live",
         )?;
         let rpc_request_duration_seconds = Histogram::with_opts(HistogramOpts::new(
             "budlum_rpc_request_duration_seconds",
@@ -1079,6 +1084,7 @@ impl Metrics {
         registry.register(Box::new(blocks_produced.clone()))?;
         registry.register(Box::new(transactions_processed.clone()))?;
         registry.register(Box::new(reorgs_total.clone()))?;
+        registry.register(Box::new(reorged_blocks_total.clone()))?;
         registry.register(Box::new(finalized_height.clone()))?;
         registry.register(Box::new(finalized_hash_prefix.clone()))?;
         registry.register(Box::new(active_validators.clone()))?;
@@ -1137,7 +1143,7 @@ impl Metrics {
         registry.register(Box::new(p2p_gossip_duplicates.clone()))?;
         registry.register(Box::new(p2p_sync_requests.clone()))?;
         registry.register(Box::new(mempool_evictions.clone()))?;
-        registry.register(Box::new(mempool_expired_cleanups.clone()))?;
+        registry.register(Box::new(mempool_expired.clone()))?;
         registry.register(Box::new(rpc_request_duration_seconds.clone()))?;
         registry.register(Box::new(rpc_requests_total.clone()))?;
         registry.register(Box::new(bridge_transfers_total.clone()))?;
@@ -1248,6 +1254,7 @@ impl Metrics {
             blocks_produced,
             transactions_processed,
             reorgs_total,
+            reorged_blocks_total,
             finalized_height,
             finalized_hash_prefix,
             active_validators,
@@ -1306,7 +1313,7 @@ impl Metrics {
             p2p_gossip_duplicates,
             p2p_sync_requests,
             mempool_evictions,
-            mempool_expired_cleanups,
+            mempool_expired,
             rpc_request_duration_seconds,
             rpc_requests_total,
             rpc_rate_limited_total,

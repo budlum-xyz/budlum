@@ -643,6 +643,14 @@ impl Blockchain {
             // from `mempool_size` alone.
             m.mempool_sender_count
                 .set(i64::try_from(self.mempool.sender_count()).unwrap_or(i64::MAX));
+            // The pool counts from its own start; the series catch up with it.
+            let (evicted, expired) = self.mempool.dropped();
+            for (series, seen) in [
+                (&m.mempool_evictions, evicted),
+                (&m.mempool_expired, expired),
+            ] {
+                series.inc_by(seen.saturating_sub(series.get()));
+            }
             // Locked bridge inventory: sum of transfer amounts still in
             // `BridgeStatus::Locked`. Minted/unlocked transfers drop out.
             m.bridge_amount_locked.set(
@@ -884,21 +892,12 @@ impl Blockchain {
         }
     }
 
-    pub fn emit_reorg(&self) {
+    /// Count a reorg that replaced `depth` blocks.
+    fn emit_reorg(&self, depth: usize) {
         if let Some(ref m) = self.metrics {
             m.reorgs_total.inc();
-        }
-    }
-
-    pub fn emit_mempool_eviction(&self) {
-        if let Some(ref m) = self.metrics {
-            m.mempool_evictions.inc();
-        }
-    }
-
-    pub fn emit_mempool_cleanup(&self) {
-        if let Some(ref m) = self.metrics {
-            m.mempool_expired_cleanups.inc();
+            m.reorged_blocks_total
+                .inc_by(u64::try_from(depth).unwrap_or(u64::MAX));
         }
     }
 
@@ -2572,6 +2571,9 @@ impl Blockchain {
         severity: u8,
     ) {
         let height = self.chain.len() as u64;
+        // The ledger is a record on this node's disk; the log is where an
+        // operator reads that something was quarantined, and why.
+        tracing::warn!(code, severity, height, "Security alarm: {message}");
         self.quarantine_ledger
             .quarantine_entity(target, reason, height);
         self.quarantine_ledger
@@ -10989,6 +10991,7 @@ impl Blockchain {
         };
 
         info!("Reorg: replacing {reorg_depth} blocks from height {fork_point}");
+        self.emit_reorg(reorg_depth);
 
         let previous_finalized_height = self.finalized_height;
         let previous_finalized_hash = self.finalized_hash.clone();
@@ -17634,6 +17637,27 @@ mod bond_and_reorg_tests {
             right.produce_block(Address::from([3u8; 32])).unwrap();
         }
         (left, right)
+    }
+
+    /// An operator is warned of deep reorgs by two counters: how many there
+    /// were and how many blocks they replaced. A refused one counts nothing.
+    #[test]
+    fn a_reorg_and_its_depth_are_counted() {
+        let metrics = std::sync::Arc::new(crate::core::metrics::Metrics::new().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reorg.db");
+        let (left, right) = stored_divergent_chains(path.to_str().unwrap());
+        let mut left = left.with_metrics(metrics.clone());
+        let counted = || {
+            (
+                metrics.reorgs_total.get(),
+                metrics.reorged_blocks_total.get(),
+            )
+        };
+        assert!(!left.try_reorg(left.chain.clone()).unwrap_or(false));
+        assert_eq!(counted(), (0, 0));
+        assert!(left.try_reorg(right.chain.clone()).unwrap());
+        assert_eq!(counted(), (1, 2));
     }
 
     /// A reorg replaces the stored suffix in one write: a restart finds the
