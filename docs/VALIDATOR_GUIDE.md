@@ -484,8 +484,9 @@ bud --rpc-url http://127.0.0.1:18545 --signing-chain-id 45261 \
   validator resume --key-file ./secrets/testnet-validator.key
 ```
 
-The seat returns at the epoch the command prints. The transaction is paid from
-the validator's own account. The node says in its log that it is suspended, and
+The seat returns at the epoch the command prints. A validator that signs
+nothing in the first four epochs after that is suspended again. The transaction
+is paid from the validator's own account. The node says in its log that it is suspended, and
 `BudlumValidatorSuspended` fires on it.
 
 ## 10. Rewards

@@ -5,17 +5,19 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use super::doors::{note, Signer, World, BUD};
-use super::network::{field, gauge, tries};
+use super::keys::{JOINER, JOINER_WORK};
+use super::network::{back_up, field, gauge, restore, seat_port, tries};
 use super::{
     call, nonce, seat_bootnodes, wait_for, Lanes, ValidatorNode, LOCAL_VAL_METRICS_BASE, RPC_NODE,
     TREASURY,
 };
-use crate::json::Value;
+use crate::json::{self, Value};
 
 /// The nodes these steps start beside the seats, with their place in the
 /// port ranges: the validator that joins and the second holder of a seat's
 /// keys.
-pub(super) const GUESTS: [(&str, u16); 2] = [("joiner", 11), (COPY, COPY_PLACE)];
+pub(super) const GUESTS: [(&str, u16); 2] = [(JOINER, JOINER_PLACE), (COPY, COPY_PLACE)];
+const JOINER_PLACE: u16 = 11;
 
 /// The alarms these steps cause.
 #[cfg(test)]
@@ -29,12 +31,46 @@ pub(super) const ALARMS: &[&str] = &[
 const COPIED: usize = 6;
 const COPY: &str = "copy";
 const COPY_PLACE: u16 = 12;
+/// The seat whose database comes back from a backup.
+const RESTORED: usize = 8;
+/// The seat that goes silent.
+const SILENT: usize = 7;
+/// Whole BUD a validator and a work-lane member bond.
+const BOND: &str = "1000";
 
 /// `bud_validatorProfile` of the validator of `seat`.
 fn profile(world: &World<'_, '_>, seat: usize) -> Result<Value, String> {
-    let address = world.backend.validator_address(seat)?;
+    profile_of(&world.backend.validator_address(seat)?)
+}
+
+fn profile_of(address: &str) -> Result<Value, String> {
     call("bud_validatorProfile", &format!("[\"{address}\"]"))
         .ok_or_else(|| format!("the chain knows no validator {address}"))
+}
+
+/// The last block `profile`'s validator proposed.
+fn last_block(profile: &Value) -> u64 {
+    profile
+        .get("lastProposedBlock")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+}
+
+/// `profile` has lost nothing and was never punished.
+fn unpunished(profile: &Value, before: u64) -> Result<(), String> {
+    let count = profile.get("slashCount").and_then(Value::as_u64);
+    if stake(profile)? < before || count != Some(0) || holds(profile, "slashed") {
+        return Err(format!("an honest validator was punished: {profile}"));
+    }
+    Ok(())
+}
+
+/// Wait until the node with metrics at `port` stands at the head of the chain.
+fn at_the_head(port: u16, secs: u64) -> Result<u64, String> {
+    wait_for(tries(secs), || {
+        gauge(port, "budlum_chain_height").filter(|height| *height + 2 >= super::tip())
+    })
+    .ok_or_else(|| format!("the node at {port} did not reach the head in {secs} s"))
 }
 
 /// Whether `profile` says yes to `name`.
@@ -122,11 +158,7 @@ fn until_slashed(world: &mut World<'_, '_>, patience: u64) -> Result<u64, String
     let begun = Instant::now();
     let payee = world.address(Signer::Seat(1))?;
     let treasury = world.address(Signer::Wallet(TREASURY))?;
-    wait_for(tries(120), || {
-        gauge(LOCAL_VAL_METRICS_BASE + COPY_PLACE, "budlum_chain_height")
-            .filter(|height| *height + 2 >= super::tip())
-    })
-    .ok_or("the second machine did not catch up in 120 s")?;
+    at_the_head(LOCAL_VAL_METRICS_BASE + COPY_PLACE, 120)?;
     note("a second machine runs with a validator's keys");
     while begun.elapsed().as_secs() < patience {
         let stack = world.stack()?.1;
@@ -171,4 +203,155 @@ fn signal(signal: &str, processes: &[u32]) -> Result<(), String> {
         .success()
         .then_some(())
         .ok_or_else(|| format!("kill -{signal} {processes:?} failed"))
+}
+
+/// A validator's disk is lost and its database comes back from a backup that
+/// is older than its last blocks. It goes on without signing a height again.
+pub(super) fn restored(world: &mut World<'_, '_>) -> Result<String, String> {
+    let before = stake(&profile(world, RESTORED)?)?;
+    let (root, stack) = world.stack()?;
+    let home = stack.work_dir.join(format!("validator{RESTORED}"));
+    stack.stop_seat(RESTORED)?;
+    let backup = back_up(root, stack, &home)?;
+    let saved = super::tip();
+    stack.spawn_seat(root, RESTORED, Lanes::Both)?;
+    let blocks_past = |world: &World<'_, '_>, height: u64| {
+        wait_for(tries(900), || {
+            profile(world, RESTORED)
+                .map(|profile| last_block(&profile))
+                .ok()
+                .filter(|last| *last > height)
+        })
+        .ok_or_else(|| format!("validator {RESTORED} proposed no block past {height} in 900 s"))
+    };
+    let lost = blocks_past(world, saved)?;
+    let (root, stack) = world.stack()?;
+    stack.stop_seat(RESTORED)?;
+    restore(root, stack, &home, &backup)?;
+    stack.spawn_seat(root, RESTORED, Lanes::Both)?;
+    at_the_head(seat_port(RESTORED)?, 300)?;
+    let next = blocks_past(world, lost)?;
+    unpunished(&profile(world, RESTORED)?, before)?;
+    Ok(format!(
+        "validator {RESTORED} proposed block {lost}, came back from a backup of block {saved}, \
+         proposed block {next} and lost nothing"
+    ))
+}
+
+/// An operator who was not at the genesis starts a node, bonds in both lanes
+/// and gets a seat in each. A seat held for a slashed validator is free then.
+pub(super) fn joins(world: &mut World<'_, '_>) -> Result<String, String> {
+    let begun = Instant::now();
+    let paper = |world: &World<'_, '_>, name: &str, what: &str| {
+        let path = world.file(&format!("{name}.json"));
+        fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read {path}: {e}"))
+            .and_then(|text| json::parse(&text).map_err(|e| format!("{path} is no JSON: {e}")))
+            .and_then(|record| field(&record, what).ok_or_else(|| format!("{path} has no {what}")))
+            .map(|address| address.trim_start_matches("0x").to_string())
+    };
+    let validator = paper(world, JOINER, "validator")?;
+    let member = paper(world, JOINER_WORK, "address")?;
+    let [key, work_key, work_wallet] = [
+        format!("{JOINER}.key"),
+        format!("{JOINER_WORK}.key"),
+        format!("{JOINER_WORK}.wallet"),
+    ]
+    .map(|name| world.file(&name));
+    let (root, stack) = world.stack()?;
+    let child = stack.spawn_validator_node(
+        root,
+        &ValidatorNode {
+            name: JOINER.into(),
+            place: JOINER_PLACE,
+            stake_key: key.clone().into(),
+            work_key: work_key.clone().into(),
+            identity: stack.ceremony_dir.join(format!("{JOINER}.p2p")),
+            lanes: Lanes::Both,
+            peers: seat_bootnodes(0, &stack.bootnodes),
+        },
+    )?;
+    stack.guests.insert(JOINER.into(), child);
+    at_the_head(LOCAL_VAL_METRICS_BASE + JOINER_PLACE, 300)?;
+    world.pay(&[(validator.clone(), 1_010), (member.clone(), 1_010)])?;
+    world
+        .backend
+        .bud(&["validator", "join", "--key-file", &key, "--stake-bud", BOND])?;
+    world.backend.bud(&[
+        "work",
+        "join",
+        "--key-file",
+        &work_wallet,
+        "--work-key-file",
+        &work_key,
+        "--bond-bud",
+        BOND,
+    ])?;
+    note("the ninth validator bonded in both lanes");
+    let proposed = wait_for(tries(1_800), || {
+        profile_of(&validator)
+            .map(|profile| last_block(&profile))
+            .ok()
+            .filter(|last| *last > 0)
+    })
+    .ok_or("the ninth validator proposed no block in 1800 s")?;
+    let signed = wait_for(tries(900), || {
+        call("bud_workMemberProfile", &format!("[\"0x{member}\"]"))
+            .filter(|profile| holds(profile, "onCommittee"))
+            .and_then(|profile| profile.get("lastLeaf").and_then(Value::as_u64))
+    })
+    .ok_or("the ninth work-lane member signed nothing in 900 s")?;
+    wait_for(tries(300), || {
+        gauge(RPC_NODE.metrics, "budlum_lane_held_seats").filter(|held| *held == 0)
+    })
+    .ok_or("a seat is still held with nine validators")?;
+    Ok(format!(
+        "proposed block {proposed} and signed leaf {signed} of lane B, {} s after its node \
+         started; no seat is held any more",
+        begun.elapsed().as_secs()
+    ))
+}
+
+/// A validator's machine stops. What comes of it is seen in [`returns`].
+pub(super) fn falls_silent(world: &mut World<'_, '_>) -> Result<String, String> {
+    unpunished(&profile(world, SILENT)?, 0)?;
+    world.stack()?.1.stop_seat(SILENT)?;
+    Ok(format!(
+        "validator {SILENT} stopped at block {}",
+        super::tip()
+    ))
+}
+
+/// A silent validator is taken out of the set after twenty epochs, keeps its
+/// stake, and is back when its operator asks for the seat.
+pub(super) fn returns(world: &mut World<'_, '_>) -> Result<String, String> {
+    let before = stake(&profile(world, SILENT)?)?;
+    let suspended = wait_for(tries(4_000), || {
+        profile(world, SILENT)
+            .ok()
+            .filter(|profile| holds(profile, "suspended"))
+    })
+    .ok_or("a silent validator was not suspended in 4000 s")?;
+    unpunished(&suspended, before)?;
+    let last = last_block(&suspended);
+    note("the silent validator is suspended");
+    let (root, stack) = world.stack()?;
+    stack.spawn_seat(root, SILENT, Lanes::Both)?;
+    at_the_head(seat_port(SILENT)?, 600)?;
+    let key = world.file(&format!("validator{SILENT}.key"));
+    world
+        .backend
+        .bud(&["validator", "resume", "--key-file", &key])?;
+    let block = wait_for(tries(1_800), || {
+        profile(world, SILENT)
+            .map(|profile| last_block(&profile))
+            .ok()
+            .filter(|now| *now > last)
+    })
+    .ok_or("the validator proposed no block in 1800 s after it resumed")?;
+    unpunished(&profile(world, SILENT)?, before)?;
+    Ok(format!(
+        "validator {SILENT} was suspended after its block {last}, kept its stake, resumed and \
+         proposed block {block}"
+    ))
 }

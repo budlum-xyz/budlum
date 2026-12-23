@@ -4736,7 +4736,11 @@ impl AccountState {
         // delegated stake carry a self-bond the validator had unstaked below
         // the floor while it was suspended, which every other activation
         // path refuses.
-        for resumed in self.liveness.activate_due_resumes(self.epoch_index) {
+        let threshold = self.registry.params().liveness_max_missed_epochs;
+        for resumed in self
+            .liveness
+            .activate_due_resumes(self.epoch_index, threshold)
+        {
             if self.may_rejoin_active_set(&resumed, chain_id) {
                 if let Some(v) = self.validators.get_mut(&resumed) {
                     v.active = true;
