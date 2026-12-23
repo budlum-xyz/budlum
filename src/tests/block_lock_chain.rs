@@ -517,6 +517,29 @@ fn a_silent_lane_a_leaves_the_block_to_the_lock_leader() {
     );
 }
 
+/// A node that has just started derives its lane B signer for a while. Its
+/// turn came in that time, and it had written the height down as signed: it
+/// neither proposed the block when it could nor locked it afterwards.
+#[test]
+fn a_fallback_turn_waits_for_the_signer() {
+    let keys = ValidatorKeys::generate().unwrap();
+    let mut worker = waiting_worker(&keys);
+    let seat = |node: &mut Blockchain, key: LaneKey| {
+        let seat = node.state.settlement.ldf.committee.members.get_mut(&MEMBER);
+        std::mem::replace(&mut seat.unwrap().key, key)
+    };
+    // No signer for the key the lane takes: what a derivation still running
+    // looks like to the chain.
+    let other = LaneSigner::lms(LmsHeight::H5, [0x7a; 32], [0x7b; 16]).key();
+    let own = seat(&mut worker, other);
+    assert!(worker.produce_fallback_block().is_none());
+    assert!(worker.block_locks_signed.is_empty(), "nothing was signed");
+    seat(&mut worker, own);
+    let block = worker.produce_fallback_block().expect("its turn stands");
+    assert_eq!(block.index, 1);
+    assert!(worker.block_locks_signed.contains_key(&1));
+}
+
 /// While lane A may still come, the block of its producer goes first.
 #[test]
 fn a_fallback_block_waits_for_the_gap_and_yields_to_lane_a() {

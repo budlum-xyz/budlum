@@ -5250,10 +5250,13 @@ impl Node {
                             NodeCommand::Broadcast(topic, msg) => {
                                 let topic = gossipsub::IdentTopic::new(topic);
                                 let data = msg.to_bytes();
+                                let size = data.len();
                                 if let Err(e) = self.swarm.behaviour_mut().gossipsub.publish(topic.clone(), data) {
                                     warn!("Failed to publish: {e}");
                                 } else {
-                                    info!("Broadcasted to {}: {:?}", topic, msg);
+                                    // Its size, not the message: a block
+                                    // printed whole is most of a log.
+                                    info!("Broadcasted {size} bytes to {topic}");
                                 }
                             }
                             NodeCommand::RequestSync => {
@@ -5913,7 +5916,7 @@ impl Node {
                                 m.p2p_messages_received.inc();
                             }
 
-                            info!("Received from {peer_id}: id={id}");
+                            tracing::debug!("Received from {peer_id}: id={id}");
                             let is_handshaked = self.peer_manager_lock().is_handshaked(&peer_id);
                             if !is_handshaked
                                 && !NetworkMessage::wire_is_handshake(&message.data)

@@ -4806,6 +4806,12 @@ impl Blockchain {
         else {
             return false;
         };
+        // A signer that is still being derived signed nothing: the turn
+        // stands, and so does the lock of this height.
+        if let Err(e) = self.ready_lane_b(&seat, block.index) {
+            tracing::debug!(height = block.index, "no fallback block yet: {e}");
+            return false;
+        }
         // Marked first: whatever happens to this block, the node signs no
         // other one at the height.
         self.block_locks_signed
@@ -5060,6 +5066,26 @@ impl Blockchain {
         }
     }
 
+    /// Have the signer of the key that signs for `seat` at `height`. Nothing
+    /// is signed and no leaf is spent.
+    ///
+    /// # Errors
+    ///
+    /// No live key, a key this node does not hold, or a signer that is still
+    /// being derived: the call starts the derivation, and a later one finds it.
+    fn ready_lane_b(
+        &self,
+        seat: &crate::consensus::ldf::lanes::LaneMember,
+        height: u64,
+    ) -> Result<(), String> {
+        let settlement = &self.state.settlement;
+        let key = seat
+            .live_key(height, &settlement.ldf.dead_lane_schemes)
+            .ok_or("the member has no live lane B key: its era ended, or its scheme is disabled")?;
+        self.consensus
+            .sync_lane_b(key, settlement.work_lane.spent_leaf(&seat.id))
+    }
+
     /// This node's lane B signature over `message` at `height`, under the key
     /// that signs for `seat` there: the one of the era, or the standby once
     /// the primary's scheme is disabled.
@@ -5074,12 +5100,7 @@ impl Blockchain {
         height: u64,
         message: &[u8],
     ) -> Result<Vec<u8>, String> {
-        let settlement = &self.state.settlement;
-        let key = seat
-            .live_key(height, &settlement.ldf.dead_lane_schemes)
-            .ok_or("the member has no live lane B key: its era ended, or its scheme is disabled")?;
-        self.consensus
-            .sync_lane_b(key, settlement.work_lane.spent_leaf(&seat.id))?;
+        self.ready_lane_b(seat, height)?;
         let lane = crate::consensus::ldf::sig::Lane::B;
         let (_, signature) =
             self.consensus
@@ -6097,7 +6118,8 @@ impl Blockchain {
         let (height, proposal_commit) = (tip.index, tip.proposal_commit);
         if let Some(signed) = self.block_locks_signed.get(&height) {
             if *signed != proposal_commit {
-                warn!(height, "refusing to lock a second proposal at one height");
+                // Asked several times a second while the tip stands.
+                tracing::debug!(height, "refusing to lock a second proposal at one height");
                 return None;
             }
             return self
@@ -8676,7 +8698,10 @@ impl Blockchain {
             self.tip_first_seen = Some((tip_hash, now));
         }
         let seen = self.tip_first_seen.as_ref().map_or(now, |(_, at)| *at);
+        // A node that has just started derives its signer here, before its
+        // turn comes.
         let ldf = &self.state.settlement.ldf;
+        self.ready_lane_b(ldf.committee.get(&leader)?, index).ok()?;
         let rank = ldf.fallback_rank(self.chain_id, index, tip_ms.max(seen), now, &leader)?;
         // The key signs one block message per height, so nothing is tried that
         // the time rules refuse.
