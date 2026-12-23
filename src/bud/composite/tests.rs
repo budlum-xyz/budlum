@@ -419,6 +419,10 @@ fn a_range_of_a_framed_base_is_read_through_its_hint() {
     let mut wrong = vec![0u8; 100];
     assert!(read_public_range(&mut at, 2 * block as u64 + 7, hints[1], &mut wrong).unwrap());
     assert_ne!(wrong, buf);
+    // The hint is the map writer's number: one no object can hold is refused.
+    for hint in [bytes.len() as u64, u64::MAX - 5, u64::MAX] {
+        assert!(read_public_range(&mut at, 7, hint, &mut wrong).is_err());
+    }
 }
 
 #[test]
