@@ -39,8 +39,8 @@ use crate::execution::coordinator::foreign::{
     ForeignAdmissionError, ForeignTx, VerifiedForeignOutcome,
 };
 use crate::execution::coordinator::gas::{
-    effective_priority_fee_attos, next_uel_base_fee_attos, settle_uel_fee_attos, BlockBguMeter,
-    UelFeeSettlement, MIN_UEL_BASE_FEE_ATTOS,
+    effective_priority_fee_attos, next_uel_base_fee_attos, settle_uel_fee_attos,
+    uel_fee_charge_attos, BlockBguMeter, UelFeeSettlement, MIN_UEL_BASE_FEE_ATTOS,
 };
 use crate::execution::coordinator::move_ee::MoveEe;
 use crate::execution::coordinator::overlay::{BlockReadCache, TxOverlay};
@@ -1211,8 +1211,8 @@ impl ExecutionCoordinator {
                 .ok_or_else(|| AttemptError::Deterministic(String::from("unsupported EE unit")))?;
             if tx.value_attos > 0 {
                 if let Some(dst) = target_addr {
-                    if state
-                        .transfer_attos_in_unit(&tx.sender, &dst, tx.value_attos, unit)
+                    if overlay
+                        .transfer_attos(state, &tx.sender, &dst, tx.value_attos, unit)
                         .is_err()
                     {
                         overlay.rollback_root(state);
@@ -1278,9 +1278,27 @@ impl ExecutionCoordinator {
                             // transaction (writes never commit); the vault
                             // settles refunds on deletion.
                             let deposit = overlay.storage_deposit_quote(&state.execution_state);
-                            if deposit.net_charge_attos > 0
-                                && state.spendable_attos(&tx.sender) < deposit.net_charge_attos
-                            {
+                            // The call itself may have moved the sender's
+                            // balance (an SVM transfer debits the caller, not
+                            // `value`). What is left must still pay the
+                            // deposit and the gas fee: otherwise the fee
+                            // could not be settled below, and the whole block
+                            // would be refused after the work was done for
+                            // free.
+                            let owed = uel_fee_charge_attos(
+                                gas_spent,
+                                base_fee,
+                                tx.max_fee_per_bgu_attos,
+                                tx.max_priority_fee_per_bgu_attos,
+                            )
+                            .and_then(|(base_total, tip_total)| {
+                                base_total
+                                    .checked_add(tip_total)
+                                    .and_then(|fee| fee.checked_add(deposit.net_charge_attos))
+                                    .ok_or_else(|| String::from("UEL fee + deposit overflow"))
+                            })
+                            .map_err(AttemptError::Deterministic)?;
+                            if state.spendable_attos(&tx.sender) < owed {
                                 overlay.rollback_root(state);
                                 registration.rollback(state);
                                 (UelReceiptStatus::Revert, Vec::new(), None)
@@ -1620,8 +1638,8 @@ impl HostApi for HostBridge<'_> {
         // Record a newly derived target-EE alias only when the frame is
         // non-static AND the child frame ultimately commits; a static call or a
         // reverted/faulted child call must never leak new alias rows into the
-        // consensus state root.
-        let mut newly_registered_alias_key: Option<[u8; 33]> = None;
+        // consensus state root. The overlay undoes the row with the frame, and
+        // with every scope around it.
         let child_caller = if call.from.ee != call.to_ee {
             if let Some(owner) = self
                 .state
@@ -1645,7 +1663,7 @@ impl HostApi for HostBridge<'_> {
                         .ensure_alias_registered(&owner, call.to_ee)
                     {
                         Ok(bytes) => {
-                            newly_registered_alias_key = Some(alias_key);
+                            self.overlay.record_alias(alias_key);
                             Ok(bytes)
                         }
                         Err(err) => Err(err),
@@ -1663,11 +1681,6 @@ impl HostApi for HostBridge<'_> {
             }
         } else {
             call.from
-        };
-        let rollback_alias = |st: &mut AccountState, key: Option<[u8; 33]>| {
-            if let Some(k) = key {
-                let _ = st.execution_state.write(alias::ALIAS_NAMESPACE, &k, None);
-            }
         };
         let child_depth = u32::try_from(self.overlay.universal_depth()).unwrap_or(u32::MAX);
         let child_call = EeCall {
@@ -1708,7 +1721,6 @@ impl HostApi for HostBridge<'_> {
                     })
                 } else {
                     self.overlay.rollback_universal_frame(self.state);
-                    rollback_alias(self.state, newly_registered_alias_key);
                     let out = if within_budget {
                         outcome.output
                     } else {
@@ -1723,7 +1735,6 @@ impl HostApi for HostBridge<'_> {
             }
             Ok(Err(fault)) => {
                 self.overlay.rollback_universal_frame(self.state);
-                rollback_alias(self.state, newly_registered_alias_key);
                 let _ = self.overlay.charge_bgu(budget);
                 if let Err(w_err) = self.supervisor.note_fault_and_restart(fault.ee) {
                     self.transport_failure = Some(w_err);
@@ -1737,13 +1748,11 @@ impl HostApi for HostBridge<'_> {
             }
             Err(AttemptError::Transport(w_err)) => {
                 self.overlay.rollback_universal_frame(self.state);
-                rollback_alias(self.state, newly_registered_alias_key);
                 self.transport_failure = Some(w_err);
                 Err(HostError::Denied(String::from("worker transport lost")))
             }
             Err(AttemptError::Deterministic(reason)) => {
                 self.overlay.rollback_universal_frame(self.state);
-                rollback_alias(self.state, newly_registered_alias_key);
                 Err(HostError::Denied(reason))
             }
         }
