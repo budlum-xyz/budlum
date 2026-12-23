@@ -111,7 +111,15 @@ Scope: `budzero/bud-proof/src/plonky3_prover.rs` (`build_config`, the
   `budzero/bud-proof/src/bud_stark`;
 - the shielded transfer circuit in `src/privacy/private_transfer_v1.rs`;
 - the universal light proof circuit and its verification mode in
-  `src/aggregation/universal_light_proof.rs`.
+  `src/aggregation/universal_light_proof.rs`, and the post-quantum profile it is
+  proven under, `budzero/bud-proof/src/pq.rs`;
+- the recursion circuit, its child class and its trees in
+  `budzero/bud-proof/src/recursion/`, and the archive rule in
+  `budzero/bud-pul/src/archive.rs`;
+- the leaf proof of a frame (`src/aggregation/leaf_proof.rs`) and the proof of a
+  block's contract calls (`src/execution/block_proof.rs`);
+- the SHA-256 subroutine and the Bitcoin header chain program in
+  `src/aggregation/programs/sha256.rs` and `src/aggregation/pow_chain.rs`.
 
 Threat: a soundness level below 128 provable bits; a 64-bit binding; a VM and
 AIR mismatch; a hiding proof that reveals its witness; a public input the AIR

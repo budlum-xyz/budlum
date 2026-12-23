@@ -290,6 +290,6 @@ These steps, applied while building BudZKVM from scratch and preparing it for pr
 14. **[x] Fault rows:** a fault row looks up the program ROM and the gas after it is constrained; the verifier reads the exit code.
 15. **[x] Hiding class:** the hiding PCS adds random codewords and salts Merkle leaves; the open class does not hide and is not used for private witnesses.
 16. **[x] 256-bit binding:** `Map<K, V>` entries, shielded notes, the 32-byte caller (syscalls 10 to 13) and every adapter binding are 256 bits wide; the `no-64-bit-binding` gate refuses a 64-bit hash on those paths.
-17. **[ ] Recursion:** not implemented. Proofs are verified one by one; `docs/pq/RECURSION_PLAN.md` is the plan.
+17. **[x] Recursion:** trees over VM executions and stamp windows (`bud-proof/src/recursion`). There is no circuit for ML-DSA signatures or polynomial openings; `docs/pq/RECURSION_PLAN.md` says what each step holds.
 
 > **Status (2026):** The path AIR and the inference and privacy AIRs have isolated proof tests. `MainnetActivation::default()` leaves `VerifyMerkle` off: the path proof does not bind the challenged shard bytes needed for storage credit or slashing. `VerifyInference` stays off as well, until its opening gates and its own review pass; the privacy trio is active with its 30-round AIR constraints. No claim that storage possession is proved follows from a path proof. The test count is measured by CI on the current tree. See [Chapter 9: Stabilization](STABILIZATION.md).

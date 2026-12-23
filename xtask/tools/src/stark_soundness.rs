@@ -814,9 +814,9 @@ fn render_pq_profile(pq: &Setup) -> String {
     let mut s = String::new();
     s.push_str("\n### Post-quantum profile\n\n");
     s.push_str(
-        "The `PQ_PROFILE_*` constants of `plonky3_prover.rs`, over the same trace shape. The profile is a \
-specification: no prover in the tree builds proofs with it yet, so its numbers describe the parameters a \
-post-quantum proof must use, not a proof that exists.\n\n",
+        "The `PQ_PROFILE_*` constants of `plonky3_prover.rs`, over the same trace shape. `bud_proof::pq` \
+builds proofs with it and the universal light proof uses them; the open and hiding classes and the recursion \
+trees do not.\n\n",
     );
     s.push_str("| Parameter | Value |\n|---|---|\n");
     let _ = writeln!(s, "| `log_blowup` | {} |", fri.log_blowup);

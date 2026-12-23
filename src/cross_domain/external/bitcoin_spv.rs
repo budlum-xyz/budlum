@@ -408,7 +408,7 @@ fn u256_div(num: ChainWork256, den: ChainWork256) -> ChainWork256 {
 /// Refuses negative, zero, oversized and sub-3-exponent encodings rather than
 /// truncating them: an unrepresentable target is a refusal, not a smaller
 /// target that happens to fit.
-fn target_from_bits(bits: u32) -> Result<[u8; 32], AdapterError> {
+pub(crate) fn target_from_bits(bits: u32) -> Result<[u8; 32], AdapterError> {
     let exponent = bits >> 24;
     let mantissa = bits & 0x007f_ffff;
     if bits & 0x0080_0000 != 0 {
