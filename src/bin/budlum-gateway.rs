@@ -2281,6 +2281,8 @@ async fn main() -> Result<(), String> {
             Ok(pair) => pair,
             Err(e) => {
                 tracing::warn!(error = %e, "accept failed");
+                // Out of descriptors, accept fails at once: wait for one.
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 continue;
             }
         };

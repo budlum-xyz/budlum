@@ -2106,9 +2106,9 @@ impl Transaction {
                     debug!("Contract call TX amount must be 0");
                     return false;
                 }
-                if self.data.is_empty() || !self.data.len().is_multiple_of(8) {
+                if !crate::execution::coordinator::is_contract_call_data(&self.data) {
                     debug!(
-                        "Contract call TX data must be non-empty BudZKVM bytecode (multiple of 8)"
+                        "Contract call TX data must be BudZKVM bytecode (multiple of 8) or a contract envelope"
                     );
                     return false;
                 }

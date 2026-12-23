@@ -630,6 +630,25 @@ impl IdentityRegistry {
         })
     }
 
+    /// Whether a transaction `sender` signed acts for the DID `issuer`: an
+    /// account that is a live method of its record, or the DID's own address
+    /// while no recovery has replaced its keys. A recovery revokes the lost
+    /// key everywhere: it must not keep issuing and revoking in the name of
+    /// the DID it lost, and the key that replaced it must be able to.
+    fn acts_for(&self, issuer: &Address, sender: &Address, now: u64) -> bool {
+        if self.speaks_for(issuer, sender, now) {
+            return true;
+        }
+        issuer == sender
+            && self.record(issuer).is_none_or(|record| {
+                record.recovery_nonce == 0
+                    && !record
+                        .methods
+                        .iter()
+                        .any(|m| m.key_id == *sender.as_bytes())
+            })
+    }
+
     /// The subjects that hold a record, in address order.
     pub fn subjects(&self) -> impl Iterator<Item = &Address> {
         self.records.keys()
@@ -1506,7 +1525,8 @@ pub fn execute_identity_tx(
 /// registry: the executor's `TransactionType::Identity` arm delegates here
 /// with the chain's scheme statuses and account policies. The sender rules are here because
 /// they are identity semantics, not plumbing: `from` must BE the subject
-/// being registered, the issuer revoking, or the DID rotating its own key;
+/// being registered, act for the issuer (the DID itself or a live method of
+/// it, never a key a recovery revoked), or be the DID rotating its own key;
 /// naming somebody else in the payload and hoping for a check is the shape
 /// `BudlumxyzAttestApp` refused for the same reason, in this same tree.
 ///
@@ -1579,7 +1599,7 @@ pub fn execute_identity_tx_in(
             credential,
             consent,
         } => {
-            if &credential.issuer != from {
+            if !registry.acts_for(&credential.issuer, from, epoch) {
                 return Err(IdentityError::BadApproval(format!(
                     "issue: sender {} is not the issuer {}",
                     did_of(from),
@@ -1599,7 +1619,7 @@ pub fn execute_identity_tx_in(
             registry.apply(domain, IdentityOp::Issue { credential }, epoch)
         }
         IdentityTx::Revoke { credential } => {
-            if &credential.issuer != from {
+            if !registry.acts_for(&credential.issuer, from, epoch) {
                 return Err(IdentityError::BadApproval(format!(
                     "revoke: sender {} is not the issuer {}",
                     did_of(from),
@@ -3222,6 +3242,60 @@ mod tests {
             .unwrap()
             .live_method(&new_key, 200)
             .is_some());
+    }
+
+    /// After a guardian recovery the lost key issues and revokes nothing in
+    /// the DID's name, and the key that replaced it does both.
+    #[test]
+    fn a_recovered_did_is_spoken_for_by_its_new_key_alone() {
+        // The DID's own address may or may not be one of its methods.
+        for listed in [true, false] {
+            let mut registry = IdentityRegistry::new();
+            let (subject, guardian, new) = (addr(1), addr(5), addr(7));
+            let methods = if listed {
+                vec![VerificationMethod::new(
+                    *subject.as_bytes(),
+                    MethodKind::AccountPolicy,
+                )]
+            } else {
+                vec![VerificationMethod::new([9; 32], MethodKind::AccountPolicy)]
+            };
+            let record = IdentityRecord::new(subject, methods, vec![guardian], 1).unwrap();
+            registry
+                .apply(&ConsensusKind::PoA, IdentityOp::Register { record }, 100)
+                .unwrap();
+            let own = |issued_at: u64| {
+                let mut c = credential().0;
+                (c.issuer, c.subject, c.issued_at) = (subject, subject, issued_at);
+                c
+            };
+            let mut run = |from: &Address, tx: IdentityTx| {
+                execute_identity_tx(&mut registry, from, tx, &ConsensusKind::PoA, 200, 1)
+            };
+            let issue = |credential| IdentityTx::Issue {
+                credential,
+                consent: None,
+            };
+            run(&subject, issue(own(100))).expect("the DID speaks for itself");
+            assert!(run(&new, issue(own(101))).is_err());
+            let recover = IdentityTx::Recover {
+                subject,
+                new_key: *new.as_bytes(),
+                approvals: vec![],
+            };
+            run(&guardian, recover).expect("one guardian is the quorum");
+            let revoke = IdentityTx::Revoke {
+                credential: own(100),
+            };
+            for refused in [issue(own(101)), revoke.clone()] {
+                assert!(matches!(
+                    run(&subject, refused),
+                    Err(IdentityError::BadApproval(_))
+                ));
+            }
+            run(&new, revoke).expect("the new key revokes what the DID issued");
+            run(&new, issue(own(101))).expect("the new key issues for the DID");
+        }
     }
 
     #[test]

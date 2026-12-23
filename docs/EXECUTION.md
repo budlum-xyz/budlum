@@ -70,13 +70,21 @@ All environments share the single Budlum BUD supply:
  base fee routed to `reward_pool`, `100%` of priority tip routed to the block
  proposer.
 
+- A block counts every contract call against the `60,000,000 BGU` limit before it
+ executes: an envelope at the gas limit it names, a BudZero call at 1,000,000.
+- Storage deposit: a row is priced by its key and its value; stateful BudZero
+ calls pay it as UEL transactions do.
+
 ## 5. Sparse-Merkle State Commitment (`execution_root`) and Stateful Contracts
 
 Twelve canonical namespaces (`ee/evm/{account,code,storage}`,
 `ee/wasm/{code,contract,store}`, `ee/svm/account`, `ee/move/state`,
 `ee/budzero/{program,storage}`, `uel/alias`, `uel/assets`) commit into seven
 256-depth sparse binary Merkle sub-trees folded with `u64`-LE length prefixes
-under `BDLM_UEL_ROOT_V1`. Stateful `ContractCall` (`BDLM_UEL_STATEFUL_V1`)
+under `BDLM_UEL_ROOT_V1`. The staged EVM imports, the storage deposit rate and
+a digest of the frozen environments, the base fee and the foreign lane fold in
+after the groups when they are not at their defaults, and a proof from
+`bud_getExecutionProof` carries them. Stateful `ContractCall` (`BDLM_UEL_STATEFUL_V1`)
 deploys persistent BudZero programs to deterministic contract addresses and
 persists contract storage across transactions without running validator-side
 STARK proving on every call.

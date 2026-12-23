@@ -33,7 +33,7 @@ use sha3::{Digest, Keccak256};
 
 use crate::core::address::Address;
 use crate::core::hash::hash_fields_bytes;
-use crate::unification::interop::{to_erc7930, AccountId};
+use crate::unification::interop::{evm_chain_id, to_erc7930, AccountId};
 
 /// Accounts one hub address may bind.
 const MAX_BINDINGS_PER_ACCOUNT: usize = 8;
@@ -85,7 +85,9 @@ pub enum BindingError {
     Unknown,
 }
 
-/// The account in canonical CAIP-10 form: an EVM address in lowercase hex.
+/// The account in canonical CAIP-10 form: an EVM address in lowercase hex, on
+/// a chain id in its one decimal spelling. A second spelling would be a second
+/// key, and one account could then bind to two hub addresses.
 ///
 /// # Errors
 ///
@@ -96,7 +98,7 @@ pub fn canonical_account(account: &str) -> Result<AccountId, BindingError> {
     let parsed = AccountId::parse(account).map_err(|_| bad())?;
     let bytes = parsed.address_bytes().map_err(|_| bad())?;
     match (parsed.chain.namespace.as_str(), bytes.len()) {
-        ("eip155", 20) => Ok(AccountId {
+        ("eip155", 20) if evm_chain_id(&parsed.chain.reference).is_some() => Ok(AccountId {
             chain: parsed.chain,
             address: format!("0x{}", hex::encode(bytes)),
         }),
@@ -399,6 +401,20 @@ mod tests {
             Err(BindingError::Proof(_))
         ));
         assert_eq!(bindings.unbind(&hub, &account), Err(BindingError::Unknown));
+    }
+
+    /// `eip155:01` is no second name of `eip155:1`: the account would bind to
+    /// two hub addresses at once.
+    #[test]
+    fn a_chain_id_has_one_spelling() {
+        let address = "0x".to_string() + &"ab".repeat(20);
+        assert!(canonical_account(&format!("eip155:1:{address}")).is_ok());
+        for reference in ["01", "001", "one", "18446744073709551616"] {
+            assert!(
+                canonical_account(&format!("eip155:{reference}:{address}")).is_err(),
+                "{reference}"
+            );
+        }
     }
 
     #[test]

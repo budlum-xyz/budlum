@@ -292,10 +292,13 @@ impl PoaComplianceRegistry {
     }
 
     fn push_audit_event(&mut self, event: ComplianceAuditEvent) {
-        if self.audit_log.len() >= MAX_POA_COMPLIANCE_AUDIT_EVENTS {
-            self.audit_log.remove(0);
-        }
-        self.audit_log.push(event);
+        // One domain's freezes must not push another domain's out of the record.
+        crate::registry::poa_onboarding::push_bounded_by_domain(
+            &mut self.audit_log,
+            MAX_POA_COMPLIANCE_AUDIT_EVENTS,
+            event,
+            |retained| retained.domain_id,
+        );
     }
 
     /// Performs the requested operation.
@@ -941,6 +944,34 @@ mod tests {
         let serialized = serde_json::to_string(&reg).unwrap();
         let restored: PoaComplianceRegistry = serde_json::from_str(&serialized).unwrap();
         assert_eq!(restored.root(), reg.root());
+    }
+
+    /// A domain that freezes and unfreezes without end only costs its own
+    /// history: the other domain's one freeze stays on record.
+    #[test]
+    fn one_domains_volume_keeps_the_other_domains_freeze_on_record() {
+        let mut registry = PoaComplianceRegistry::new();
+        let (bank, busy) = (7, 8);
+        let subject = Address::from([5u8; 32]);
+        let freeze = |registry: &mut PoaComplianceRegistry, domain, block| {
+            registry
+                .freeze_suspicious(
+                    ComplianceDomainKind::PoA,
+                    domain,
+                    Address::from([9u8; 32]),
+                    subject,
+                    [1u8; 32],
+                    block,
+                )
+                .unwrap();
+        };
+        freeze(&mut registry, bank, 1);
+        for block in 0..MAX_POA_COMPLIANCE_AUDIT_EVENTS as u64 + 5 {
+            freeze(&mut registry, busy, block);
+        }
+        let events = registry.audit_events();
+        assert_eq!(events.len(), MAX_POA_COMPLIANCE_AUDIT_EVENTS);
+        assert!(events.iter().any(|event| event.domain_id == bank));
     }
 
     #[test]

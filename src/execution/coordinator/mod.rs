@@ -111,6 +111,23 @@ pub fn is_uel_tx_payload(data: &[u8]) -> bool {
     data.starts_with(UEL_TX_WIRE_MAGIC)
 }
 
+/// Whether `data` has the shape of a contract call: an envelope that decodes,
+/// or `BudZKVM` bytecode, whose words are eight bytes long.
+///
+/// Every door asks this one question. They asked the bytecode rule of the
+/// envelopes too, whose length is what their contents make it: a UEL envelope
+/// got in when its length happened to divide by eight, a stateful call never.
+#[must_use]
+pub fn is_contract_call_data(data: &[u8]) -> bool {
+    if is_uel_tx_payload(data) {
+        UelTx::decode(data).is_ok()
+    } else if stateful_contract::is_stateful_contract_payload(data) {
+        stateful_contract::StatefulContractEnvelope::decode(data).is_ok()
+    } else {
+        !data.is_empty() && data.len().is_multiple_of(8)
+    }
+}
+
 impl UelTx {
     /// Deterministic domain-separated digest authenticated by [`Self::auth`].
     /// Decode a [`UelTx`] prefixed by [`UEL_TX_WIRE_MAGIC`].
@@ -493,7 +510,7 @@ struct CallerRegistration {
     alias_key: [u8; 33],
     /// Whether this attempt wrote the alias entry (it was absent before).
     wrote_alias: bool,
-    /// Whether this attempt registered the sender in the foreign lane.
+    /// Whether this attempt recorded the sender as a post-quantum account.
     registered_lane: bool,
 }
 
@@ -508,11 +525,10 @@ impl CallerRegistration {
                 .execution_state
                 .read(ALIAS_NAMESPACE, &alias_key)?
                 .is_none(),
-            registered_lane: !state
-                .execution_state
-                .foreign_lane
-                .accounts
-                .contains_key(&sender),
+            registered_lane: {
+                let lane = &state.execution_state.foreign_lane;
+                !lane.accounts.contains_key(&sender) && !lane.native_pq_accounts.contains(&sender)
+            },
         })
     }
 
@@ -528,7 +544,7 @@ impl CallerRegistration {
             state
                 .execution_state
                 .foreign_lane
-                .accounts
+                .native_pq_accounts
                 .remove(&self.sender);
         }
     }

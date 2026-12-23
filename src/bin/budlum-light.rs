@@ -413,11 +413,11 @@ fn check_finality_reads_unique(reads: &[FinalityRead]) -> Result<(), String> {
 /// as trusted while part of what it was asked to verify went unchecked.
 fn ensure_finality_reads_consumed(
     reads: &[FinalityRead],
-    verified_heights: &std::collections::BTreeSet<u64>,
+    verified: &VerifiedCertificates,
 ) -> Result<(), String> {
     match reads
         .iter()
-        .find(|r| !verified_heights.contains(&r.certificate.checkpoint_height))
+        .find(|r| !verified.contains_key(&r.certificate.checkpoint_height))
     {
         Some(read) => Err(format!(
             "finality read for checkpoint height {} names a checkpoint this run never verified",
@@ -648,7 +648,7 @@ fn verify_export(cli: ExportArgs) -> ExitCode {
     // The anchor itself is not re-verified; everything strictly above it must
     // carry a verified finality certificate.
     let mut verified_count = 0usize;
-    let mut verified_heights = std::collections::BTreeSet::new();
+    let mut verified_certificates = VerifiedCertificates::new();
     if let Err(e) = check_finality_reads_unique(&export.finality_reads) {
         eprintln!("{e}");
         return ExitCode::FAILURE;
@@ -670,6 +670,7 @@ fn verify_export(cli: ExportArgs) -> ExitCode {
             .ldf_certificates
             .iter()
             .find(|l| l.subject.height == header.index && l.block_hash_hex() == header.hash);
+        let certificate = ldf.map(LdfCertificate::digest);
         let verified = match (cert, ldf) {
             (Some(cert), Some(ldf)) => client.verify_checkpoint(
                 header,
@@ -739,7 +740,7 @@ fn verify_export(cli: ExportArgs) -> ExitCode {
                         return ExitCode::FAILURE;
                     }
                 }
-                verified_heights.insert(verified.height);
+                verified_certificates.extend(certificate.map(|digest| (verified.height, digest)));
                 if let Err(e) = client.advance(&verified) {
                     eprintln!("cannot advance trust anchor: {e}");
                     return ExitCode::FAILURE;
@@ -759,7 +760,7 @@ fn verify_export(cli: ExportArgs) -> ExitCode {
         eprintln!("{e}");
         return ExitCode::FAILURE;
     }
-    if let Err(e) = ensure_finality_reads_consumed(&export.finality_reads, &verified_heights) {
+    if let Err(e) = ensure_finality_reads_consumed(&export.finality_reads, &verified_certificates) {
         eprintln!("{e}");
         return ExitCode::FAILURE;
     }
@@ -774,7 +775,7 @@ fn verify_export(cli: ExportArgs) -> ExitCode {
         },
         &export,
         client.trusted().height,
-        &verified_heights,
+        &verified_certificates,
     ) {
         eprintln!("succession rejected: {e}");
         return ExitCode::FAILURE;
@@ -818,6 +819,31 @@ fn parse_heir_cursor(
     })
 }
 
+/// The LDF certificate this run verified at each checkpoint, by its digest.
+/// An export may carry another certificate for the same height beside the one
+/// that verified, so what follows a checkpoint rests on this digest and never
+/// on a second look into the file.
+type VerifiedCertificates = std::collections::BTreeMap<u64, [u8; 32]>;
+
+/// The joint run at `heights`: dual checkpoints this run verified, never
+/// digests the export asserts.
+fn joint_run(
+    heights: &[u64],
+    verified: &VerifiedCertificates,
+) -> Result<Vec<(u64, [u8; 32])>, String> {
+    heights
+        .iter()
+        .map(|height| {
+            verified
+                .get(height)
+                .map(|digest| (*height, *digest))
+                .ok_or_else(|| {
+                    format!("the joint run names height {height}, which this run did not verify")
+                })
+        })
+        .collect()
+}
+
 /// The heir trust the command line names.
 struct HeirTrustArgs<'a> {
     root: Option<&'a str>,
@@ -835,7 +861,7 @@ fn verify_successions(
     args: &HeirTrustArgs<'_>,
     export: &ChainExport,
     tip: u64,
-    verified: &std::collections::BTreeSet<u64>,
+    verified: &VerifiedCertificates,
 ) -> Result<(), String> {
     use budlum_core::light_client::succession::{
         verify_return, verify_succession, SuccessionTrust,
@@ -855,13 +881,10 @@ fn verify_successions(
     );
     args.ledger.clone_into(&mut heir.ledger_address);
     let heir_root = args.root.map(decode_hash32).transpose()?;
-    let last = export
-        .ldf_certificates
-        .iter()
-        .find(|c| c.subject.height == tip)
-        .ok_or("no verified dual certificate to extend")?;
     let mut cursor = parse_heir_cursor(args.cursor)?;
-    let mut prev = last.digest();
+    let mut prev = *verified
+        .get(&tip)
+        .ok_or("no verified dual certificate to extend")?;
     let mut tip_height = tip;
     for proof in &export.successions {
         let verified = verify_succession(
@@ -891,22 +914,7 @@ fn verify_successions(
         tip_height = verified.height;
     }
     for ret in &export.returns {
-        // The joint run rests on dual checkpoints this run verified, never
-        // on digests the export asserts.
-        let mut joint = Vec::with_capacity(ret.joint_heights.len());
-        for height in &ret.joint_heights {
-            if !verified.contains(height) {
-                return Err(format!(
-                    "the joint run names height {height}, which this run did not verify"
-                ));
-            }
-            let cert = export
-                .ldf_certificates
-                .iter()
-                .find(|c| c.subject.height == *height)
-                .ok_or_else(|| format!("no LDF certificate at joint height {height}"))?;
-            joint.push((*height, cert.digest()));
-        }
+        let joint = joint_run(&ret.joint_heights, verified)?;
         let verified_return = verify_return(
             &SuccessionTrust {
                 chain_id,
@@ -958,6 +966,18 @@ mod tests {
         assert_eq!(decode_hash32(&format!("0x{digest}")), Ok([0xab; 32]));
         assert!(decode_hash32("abcd").is_err());
         assert!(decode_hash32(&"zz".repeat(32)).is_err());
+    }
+
+    /// The joint run is read from what verified: a height that did not is
+    /// refused, whatever the export carries for it.
+    #[test]
+    fn a_joint_run_names_verified_certificates_only() {
+        let verified = super::VerifiedCertificates::from([(10, [1; 32]), (20, [2; 32])]);
+        assert_eq!(
+            super::joint_run(&[10, 20], &verified),
+            Ok(vec![(10, [1; 32]), (20, [2; 32])])
+        );
+        assert!(super::joint_run(&[10, 30], &verified).is_err());
     }
 
     /// A run that verifies nothing must not end as trusted.
@@ -1087,7 +1107,7 @@ mod finality_read_tests {
     };
     use budlum_core::core::account::AccountState;
     use budlum_core::crypto::facts::QuantumClass;
-    use std::collections::BTreeSet;
+    use std::collections::BTreeMap;
 
     const HEIGHT: u64 = 10;
 
@@ -1508,10 +1528,12 @@ mod finality_read_tests {
     #[test]
     fn a_read_for_a_checkpoint_this_run_never_verified_is_refused() {
         let reads = [read(certificate(0x01), &[1])];
-        let err = ensure_finality_reads_consumed(&reads, &BTreeSet::from([HEIGHT + 10]))
+        let err = ensure_finality_reads_consumed(&reads, &BTreeMap::from([(HEIGHT + 10, [0; 32])]))
             .expect_err("an unread finality read must not end the run as trusted");
         assert!(err.contains("never verified"), "unexpected error: {err}");
-        assert!(ensure_finality_reads_consumed(&reads, &BTreeSet::from([HEIGHT])).is_ok());
+        assert!(
+            ensure_finality_reads_consumed(&reads, &BTreeMap::from([(HEIGHT, [0; 32])])).is_ok()
+        );
     }
 
     #[test]

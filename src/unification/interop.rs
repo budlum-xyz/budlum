@@ -259,15 +259,23 @@ const fn namespace_of(chain_type: u16) -> Option<&'static str> {
     }
 }
 
+/// An EVM chain id in its one decimal spelling: `01` names no chain, or one
+/// account would have as many names as leading zeros.
+#[must_use]
+pub fn evm_chain_id(reference: &str) -> Option<u64> {
+    reference
+        .parse::<u64>()
+        .ok()
+        .filter(|id| id.to_string() == reference)
+}
+
 /// The chain reference bytes ERC-7930 carries: an EVM chain id as its
 /// minimal big-endian bytes, a Solana genesis reference as its base58 bytes.
 fn reference_bytes(chain: &ChainId) -> Result<Vec<u8>, InteropError> {
     match chain.namespace.as_str() {
         "eip155" => {
-            let id: u64 = chain
-                .reference
-                .parse()
-                .map_err(|_| InteropError::ChainId(chain.to_string()))?;
+            let id = evm_chain_id(&chain.reference)
+                .ok_or_else(|| InteropError::ChainId(chain.to_string()))?;
             let bytes = id.to_be_bytes();
             let first = bytes.iter().position(|b| *b != 0).unwrap_or(7);
             Ok(bytes.iter().skip(first).copied().collect())
@@ -280,7 +288,9 @@ fn reference_bytes(chain: &ChainId) -> Result<Vec<u8>, InteropError> {
 fn reference_string(namespace: &str, bytes: &[u8]) -> Result<String, InteropError> {
     match namespace {
         "eip155" => {
-            if bytes.is_empty() || bytes.len() > 8 {
+            // Minimal bytes only, as `reference_bytes` writes them.
+            if bytes.is_empty() || bytes.len() > 8 || (bytes.len() > 1 && bytes.first() == Some(&0))
+            {
                 return Err(InteropError::Malformed("an EVM chain reference".into()));
             }
             let value = bytes
@@ -573,6 +583,10 @@ mod tests {
         let mut versioned = binary;
         versioned[1] = 2;
         assert!(from_erc7930(&versioned).is_err());
+        // A chain reference with a leading zero is a second binary name.
+        let mut padded = hex::decode("0001000002000114").unwrap();
+        padded.extend_from_slice(&[0xd8; 20]);
+        assert!(from_erc7930(&padded).is_err());
         let sol = AccountId::parse(
             "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM",
         )

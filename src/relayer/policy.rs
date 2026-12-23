@@ -610,15 +610,24 @@ pub struct RelayerPolicyRegistry {
     /// transfer from closing two separate intents.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub consumed_delivery_transfers: BTreeSet<[u8; 32]>,
-    /// Cumulative settled value outflow in atoms per domain (K4-C O-C.10).
-    /// Checked against the universal finality certificate's
-    /// `safe_value_outflow_ceiling_atoms`.
+    /// Settled value outflow in atoms per domain in the running epoch (K4-C
+    /// O-C.10), checked against the universal finality certificate's
+    /// `safe_value_outflow_ceiling_atoms`. That ceiling is a per-epoch bound,
+    /// so [`Self::open_epoch`] clears this map: a sum over the life of the
+    /// chain would close every domain for good once it reached one bond.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub domain_outflow_atoms: BTreeMap<u32, u128>,
+    /// The keys of `consumed_delivery_transfers` by the block that consumed
+    /// them, so a full table gives up its oldest key and never the next
+    /// solver's payment.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub consumed_delivery_order: BTreeSet<(u64, [u8; 32])>,
 }
 
 /// Maximum number of consumed external delivery transfer keys retained in
-/// consensus state to bound memory growth (A-F.1 / K4-C O-C.7).
+/// consensus state to bound memory growth (A-F.1 / K4-C O-C.7). Past it the
+/// oldest key leaves. A receipt names the one intent it executed whether or
+/// not its key is still held.
 pub const MAX_CONSUMED_DELIVERY_TRANSFERS: usize = 65_536;
 
 /// Domain-separated canonical key for an external delivery transfer `(chain, tx_hash)`
@@ -719,6 +728,7 @@ impl RelayerPolicyRegistry {
             && self.freeze_grace_blocks.is_empty()
             && self.consumed_delivery_transfers.is_empty()
             && self.domain_outflow_atoms.is_empty()
+            && self.consumed_delivery_order.is_empty()
     }
 
     /// Ensure `(chain, tx_hash)` has not already been consumed to settle another
@@ -739,30 +749,61 @@ impl RelayerPolicyRegistry {
                 chain.domain_id()
             ));
         }
-        if self.consumed_delivery_transfers.len() >= MAX_CONSUMED_DELIVERY_TRANSFERS {
-            return Err(format!(
-                "relayer consumed delivery transfer capacity exceeded (max={MAX_CONSUMED_DELIVERY_TRANSFERS})"
-            ));
-        }
         Ok(key)
     }
 
     /// Record a consumed external delivery transfer key and accumulate
     /// settled outflow atoms across each distinct touched domain (K4-C O-C.7 / O-C.10).
+    /// A full table drops its oldest key first: refusing the new one would
+    /// leave every solver after it unpaid and then slashed at the deadline.
     pub fn record_delivery_transfer_and_outflow(
         &mut self,
         transfer_key: [u8; 32],
         source_domain: u32,
         target_domain: u32,
         amount_atoms: u128,
+        current_block: u64,
     ) {
-        self.consumed_delivery_transfers.insert(transfer_key);
+        while self.consumed_delivery_transfers.len() >= MAX_CONSUMED_DELIVERY_TRANSFERS {
+            // A key recorded before the order was kept has no block: it is
+            // older than every key that has one.
+            let undated =
+                if self.consumed_delivery_order.len() < self.consumed_delivery_transfers.len() {
+                    let dated: BTreeSet<[u8; 32]> = self
+                        .consumed_delivery_order
+                        .iter()
+                        .map(|(_, k)| *k)
+                        .collect();
+                    self.consumed_delivery_transfers
+                        .iter()
+                        .find(|key| !dated.contains(*key))
+                        .copied()
+                } else {
+                    None
+                };
+            let Some(oldest) =
+                undated.or_else(|| self.consumed_delivery_order.pop_first().map(|(_, k)| k))
+            else {
+                break;
+            };
+            self.consumed_delivery_transfers.remove(&oldest);
+        }
+        if self.consumed_delivery_transfers.insert(transfer_key) {
+            self.consumed_delivery_order
+                .insert((current_block, transfer_key));
+        }
         let entry = self.domain_outflow_atoms.entry(source_domain).or_insert(0);
         *entry = entry.saturating_add(amount_atoms);
         if target_domain != source_domain {
             let dst = self.domain_outflow_atoms.entry(target_domain).or_insert(0);
             *dst = dst.saturating_add(amount_atoms);
         }
+    }
+
+    /// Open an epoch: the outflow of the last one no longer counts against
+    /// the per-epoch ceiling.
+    pub fn open_epoch(&mut self) {
+        self.domain_outflow_atoms.clear();
     }
 
     /// Measure single-solver concentration across `Executed` settlements and
@@ -817,16 +858,31 @@ impl RelayerPolicyRegistry {
     /// Record that `domain_id` returned to `DomainStatus::Active` at
     /// `block_height`, extending `freeze_grace_blocks` for every open intent
     /// touching `domain_id` by the exact freeze duration (K4-J O-J.4).
+    ///
+    /// An intent whose other domain is still frozen is credited only up to the
+    /// block that freeze began: the rest is counted when that domain returns,
+    /// and one block of suspension is one block of grace.
     pub fn record_domain_unfreeze(&mut self, domain_id: u32, block_height: u64) {
         let Some(started) = self.frozen_domains.remove(&domain_id) else {
             return;
         };
-        let duration = block_height.saturating_sub(started);
-        if duration == 0 {
-            return;
-        }
         for (id, intent) in &self.intents {
             if intent.source_domain == domain_id || intent.target_domain == domain_id {
+                let other = if intent.source_domain == domain_id {
+                    intent.target_domain
+                } else {
+                    intent.source_domain
+                };
+                let until = self
+                    .frozen_domains
+                    .get(&other)
+                    .map_or(block_height, |&other_started| {
+                        other_started.min(block_height)
+                    });
+                let duration = until.saturating_sub(started);
+                if duration == 0 {
+                    continue;
+                }
                 let entry = self.freeze_grace_blocks.entry(*id).or_insert(0);
                 *entry = entry.saturating_add(duration);
             }
@@ -858,6 +914,15 @@ impl RelayerPolicyRegistry {
             .get(&intent.target_domain)
             .map_or(0, |&s| current_block.saturating_sub(s));
         stored.saturating_add(active_src.max(active_dst))
+    }
+
+    /// The deadline of an open intent with its freeze grace.
+    fn effective_deadline(&self, intent: &UserIntent, current_block: u64) -> u64 {
+        intent.deadline_block.saturating_add(self.intent_grace_at(
+            &intent.intent_id,
+            intent,
+            current_block,
+        ))
     }
 
     /// Submit a chain-bound intent, refusing cross-chain or testnet-to-mainnet
@@ -909,6 +974,12 @@ impl RelayerPolicyRegistry {
         self.prune_expired(current_block);
         if self.intents.contains_key(&intent.intent_id) || self.is_settled(&intent.intent_id) {
             return Err("RelayerPolicyRegistry intent already exists".into());
+        }
+        // The grace of a freeze is measured from its start, so an intent
+        // opened inside one would inherit the time before it existed and hold
+        // its owner's escrow that much past the deadline the owner signed.
+        if self.intent_has_frozen_domain(&intent) {
+            return Err("RelayerPolicyRegistry intent names a frozen domain".into());
         }
         if self.intents.len() >= MAX_RELAYER_INTENTS {
             return Err("RelayerPolicyRegistry intent limit exceeded".into());
@@ -1034,7 +1105,7 @@ impl RelayerPolicyRegistry {
         if self.is_settled(&bid.intent_id) {
             return Err("RelayerPolicyRegistry intent already settled".into());
         }
-        if intent.deadline_block <= current_block {
+        if self.effective_deadline(intent, current_block) <= current_block {
             return Err("RelayerPolicyRegistry intent expired".into());
         }
         bid.validate_for_intent(intent, current_block)?;
@@ -1098,17 +1169,21 @@ impl RelayerPolicyRegistry {
         if intent.owner != owner {
             return Err("only the intent owner may award a relayer bid".into());
         }
-        if intent.deadline_block.saturating_sub(current_block) < MIN_RELAYER_AWARD_WINDOW_BLOCKS {
+        let grace = self.intent_grace_at(&intent_id, intent, current_block);
+        if self
+            .effective_deadline(intent, current_block)
+            .saturating_sub(current_block)
+            < MIN_RELAYER_AWARD_WINDOW_BLOCKS
+        {
             return Err("relayer award leaves too little time to fulfil".into());
         }
         if let Some(existing) = self.awards.get(&intent_id) {
-            if self
-                .bids
-                .get(&intent_id)
-                .into_iter()
-                .flatten()
-                .any(|bid| bid.relayer == existing.relayer && bid.expires_at_block > current_block)
-            {
+            if self.bids.get(&intent_id).into_iter().flatten().any(|bid| {
+                // The same window `settle_intent` honours: an award a
+                // freeze suspended is still the solver's to deliver.
+                bid.relayer == existing.relayer
+                    && bid.expires_at_block.saturating_add(grace) > current_block
+            }) {
                 return Err("RelayerPolicyRegistry already has an active award".into());
             }
         }
@@ -1332,6 +1407,14 @@ impl RelayerPolicyRegistry {
                 hasher.update(atoms.to_le_bytes());
             }
         }
+        if !self.consumed_delivery_order.is_empty() {
+            hasher.update(b"BDLM_RELAYER_POLICY_DELIVERY_ORDER_V1");
+            hasher.update((self.consumed_delivery_order.len() as u64).to_le_bytes());
+            for (block, key) in &self.consumed_delivery_order {
+                hasher.update(block.to_le_bytes());
+                hasher.update(key);
+            }
+        }
         hasher.finalize().into()
     }
 }
@@ -1408,19 +1491,144 @@ mod tests {
     }
 
     fn intent(owner: Address, policy: &PolicyEnvelope) -> UserIntent {
-        UserIntent::new(
-            owner,
-            1,
-            2,
-            RelayerActionKind::DwebResolve {
-                name: "ayaz.bud".into(),
-            },
-            50,
-            50,
-            7,
-            policy.policy_hash(),
-            addr(9),
-        )
+        long_intent(owner, policy, 50)
+    }
+
+    fn long_intent(owner: Address, policy: &PolicyEnvelope, deadline: u64) -> UserIntent {
+        let action = RelayerActionKind::DwebResolve {
+            name: "ayaz.bud".into(),
+        };
+        let hash = policy.policy_hash();
+        UserIntent::new(owner, 1, 2, action, 50, deadline, 7, hash, addr(9))
+    }
+
+    fn bid(id: [u8; 32], relayer: Address, expires_at_block: u64) -> SolverBid {
+        SolverBid {
+            intent_id: id,
+            relayer,
+            quoted_fee: 10,
+            proof_commitment: [1; 32],
+            bond: 1,
+            expires_at_block,
+        }
+    }
+
+    /// The outflow ceiling is a per-epoch bound, so a new epoch starts at zero.
+    #[test]
+    fn an_epoch_starts_with_no_outflow() {
+        let mut reg = RelayerPolicyRegistry::new();
+        reg.record_delivery_transfer_and_outflow([1; 32], 1, 2, 70, 5);
+        assert_eq!(reg.domain_outflow_atoms.get(&1), Some(&70));
+        reg.open_epoch();
+        assert!(reg.domain_outflow_atoms.is_empty());
+        assert!(
+            reg.consumed_delivery_transfers.contains(&[1; 32]),
+            "a consumed transfer stays consumed"
+        );
+    }
+
+    /// A full table never refuses the next delivery; it gives up the oldest
+    /// key, and a key from before the order was kept goes before a dated one.
+    #[test]
+    fn a_full_transfer_table_drops_its_oldest_key() {
+        let key = |n: usize| {
+            let mut k = [0u8; 32];
+            k[24..].copy_from_slice(&(n as u64).to_be_bytes());
+            k
+        };
+        let mut reg = RelayerPolicyRegistry::new();
+        // The largest key is undated; the dated ones run against key order.
+        reg.consumed_delivery_transfers.insert([0xFF; 32]);
+        for n in 1..MAX_CONSUMED_DELIVERY_TRANSFERS {
+            let block = (MAX_CONSUMED_DELIVERY_TRANSFERS - n) as u64;
+            reg.consumed_delivery_transfers.insert(key(n));
+            reg.consumed_delivery_order.insert((block, key(n)));
+        }
+        assert!(reg
+            .ensure_delivery_transfer_unused(ExternalChain::Ethereum, "0x01")
+            .is_ok());
+        reg.record_delivery_transfer_and_outflow([0xAA; 32], 1, 2, 1, 1_000_000);
+        assert!(!reg.consumed_delivery_transfers.contains(&[0xFF; 32]));
+        reg.record_delivery_transfer_and_outflow([0xBB; 32], 1, 2, 1, 1_000_000);
+        let oldest = key(MAX_CONSUMED_DELIVERY_TRANSFERS - 1);
+        assert!(!reg.consumed_delivery_transfers.contains(&oldest));
+        for held in [key(1), [0xAA; 32], [0xBB; 32]] {
+            assert!(reg.consumed_delivery_transfers.contains(&held));
+        }
+        assert_eq!(
+            reg.consumed_delivery_transfers.len(),
+            MAX_CONSUMED_DELIVERY_TRANSFERS
+        );
+        assert_eq!(
+            reg.consumed_delivery_order.len(),
+            MAX_CONSUMED_DELIVERY_TRANSFERS
+        );
+    }
+
+    /// Both domains frozen over 10..=30 and 20..=40 suspend the intent for 30
+    /// blocks, whichever returns first.
+    #[test]
+    fn overlapping_freezes_count_each_block_once() {
+        let owner = addr(1);
+        let policy = make_policy(owner);
+        for (first, second) in [(1, 2), (2, 1)] {
+            let mut reg = RelayerPolicyRegistry::new();
+            let intent = intent(owner, &policy);
+            let id = reg.submit_intent(intent.clone(), &policy, 1).unwrap();
+            reg.record_domain_freeze(first, 10);
+            reg.record_domain_freeze(second, 20);
+            assert_eq!(reg.intent_grace_at(&id, &intent, 30), 20);
+            reg.record_domain_unfreeze(first, 30);
+            assert_eq!(reg.intent_grace_at(&id, &intent, 30), 20);
+            reg.record_domain_unfreeze(second, 40);
+            assert_eq!(reg.intent_grace_at(&id, &intent, 40), 30);
+        }
+        // One freeze inside the other adds nothing of its own.
+        let mut reg = RelayerPolicyRegistry::new();
+        let intent = intent(owner, &policy);
+        let id = reg.submit_intent(intent.clone(), &policy, 1).unwrap();
+        reg.record_domain_freeze(1, 10);
+        reg.record_domain_freeze(2, 20);
+        reg.record_domain_unfreeze(2, 30);
+        reg.record_domain_unfreeze(1, 40);
+        assert_eq!(reg.intent_grace_at(&id, &intent, 40), 30);
+    }
+
+    #[test]
+    fn an_intent_does_not_open_on_a_frozen_domain() {
+        let owner = addr(1);
+        let policy = make_policy(owner);
+        let mut reg = RelayerPolicyRegistry::new();
+        reg.record_domain_freeze(2, 1);
+        let intent = intent(owner, &policy);
+        assert!(reg.submit_intent(intent.clone(), &policy, 40).is_err());
+        reg.record_domain_unfreeze(2, 41);
+        let id = reg.submit_intent(intent, &policy, 41).unwrap();
+        assert!(!reg.freeze_grace_blocks.contains_key(&id));
+    }
+
+    /// A freeze suspends the award with the intent: the owner cannot hand the
+    /// job to another solver while the first may still settle it, and an intent
+    /// the freeze carried past its signed deadline can still be bid and awarded.
+    #[test]
+    fn a_freeze_keeps_the_award_and_the_door_open() {
+        let owner = addr(1);
+        let mut policy = make_policy(owner);
+        policy.expires_at_block = 1_000;
+        let mut reg = RelayerPolicyRegistry::new();
+        let intent = long_intent(owner, &policy, 100);
+        let id = reg.submit_intent(intent, &policy, 1).unwrap();
+        reg.submit_bid(bid(id, addr(3), 40), 2).unwrap();
+        reg.submit_bid(bid(id, addr(4), 400), 2).unwrap();
+        reg.award_intent(id, owner, addr(3), 3).unwrap();
+        reg.record_domain_freeze(2, 20);
+        reg.record_domain_unfreeze(2, 120);
+        // The awarded window is 40 + 100.
+        assert!(reg.award_intent(id, owner, addr(4), 130).is_err());
+        reg.submit_bid(bid(id, addr(5), 300), 130).unwrap();
+        assert!(reg.settle_intent(id, addr(3), 10, 140).is_err());
+        reg.award_intent(id, owner, addr(5), 141).unwrap();
+        assert!(reg.submit_bid(bid(id, addr(6), 300), 200).is_err());
     }
 
     /// An anchored, well-formed result settles an intent only when its
