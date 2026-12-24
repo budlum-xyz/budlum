@@ -16,6 +16,7 @@
 use crate::aggregation::domain_finality::ClaimedDomainFinalityAdapter;
 use crate::consensus::global_block::GlobalHeaderWindow;
 use crate::core::hash::hash_fields_bytes;
+use crate::core::shared::Shared;
 use crate::cross_domain::external::IntakeState;
 use crate::cross_domain::UniversalRelayer;
 use crate::domain::{ConsensusDomainRegistry, DomainCommitmentRegistry, SovereignDomainRegistry};
@@ -43,26 +44,26 @@ pub struct SettlementRegistries {
     pub external_intake: IntakeState,
     /// The consensus domains Budlum settles: genesis bootstrap domains and
     /// the ones registered by the `Settlement` door since.
-    pub domains: ConsensusDomainRegistry,
+    pub domains: Shared<ConsensusDomainRegistry>,
     /// Every accepted domain commitment, applied or staged ahead of its
     /// domain's tip.
-    pub commitments: DomainCommitmentRegistry,
+    pub commitments: Shared<DomainCommitmentRegistry>,
     /// Sovereign templates bound to the domains they describe.
-    pub sovereign: SovereignDomainRegistry,
+    pub sovereign: Shared<SovereignDomainRegistry>,
     /// Accepted ZK proof claims, first valid claim per domain height.
-    pub proof_claims: ProofClaimRegistry,
+    pub proof_claims: Shared<ProofClaimRegistry>,
     /// The universal relayer: the pending relays bridge locks and burns
     /// enqueue, and the ledger of completed relays. Written by the `Bridge`
     /// door; swept at block end.
-    pub relayer: UniversalRelayer,
+    pub relayer: Shared<UniversalRelayer>,
     /// User intents, solver bids, explicit fee escrow and settlement rows.
     /// Written only by `SettlementTx::RelayerIntent`.
     #[serde(default)]
-    pub relayer_policy: crate::relayer::RelayerPolicyRegistry,
+    pub relayer_policy: Shared<crate::relayer::RelayerPolicyRegistry>,
     /// `AppBinding` applications, mirror payments, externally proven claims, and
     /// solver-intent bindings. Every write enters through `SettlementTx::AppBinding`.
     #[serde(default)]
-    pub app_binding: crate::settlement::app_binding::AppBindingRegistry,
+    pub app_binding: Shared<crate::settlement::app_binding::AppBindingRegistry>,
     /// The finality checkpoint headers: built by the transition of
     /// every checkpoint block from the state at its end.
     pub global_headers: GlobalHeaderWindow,
@@ -86,18 +87,18 @@ pub struct SettlementRegistries {
     /// `SettlementTx::SharedSecurity`; folded into the root once it holds
     /// anything.
     #[serde(default)]
-    pub shared_security: crate::settlement::shared_security::SharedSecurityRegistry,
+    pub shared_security: Shared<crate::settlement::shared_security::SharedSecurityRegistry>,
     /// The quantum canary book: pending commits and the solved
     /// canaries that drive the alarm. Written by the `CanaryCommit` and
     /// `CanaryReveal` doors; empty on a chain that never saw one, and then
     /// absent from the serialization and from the root.
     #[serde(default, skip_serializing_if = "CanaryBook::is_empty")]
-    pub quantum: CanaryBook,
+    pub quantum: Shared<CanaryBook>,
     /// The Universal Object Layer. Written only by
     /// `ObjectLayerTx`; closed on the testnet until its activation height.
     /// Empty: absent from the serialization and from the root.
     #[serde(default, skip_serializing_if = "ObjectLayerRegistry::is_empty")]
-    pub object_layer: ObjectLayerRegistry,
+    pub object_layer: Shared<ObjectLayerRegistry>,
     /// Verified Phase 4 `Claim::Prog` domain-transition finality adapter backing
     /// proven rows in [`Self::universal_finality_certificate`].
     /// Empty: absent from the serialization and from the root.
@@ -105,32 +106,32 @@ pub struct SettlementRegistries {
         default,
         skip_serializing_if = "ClaimedDomainFinalityAdapter::is_empty"
     )]
-    pub claimed_domain_finality: ClaimedDomainFinalityAdapter,
+    pub claimed_domain_finality: Shared<ClaimedDomainFinalityAdapter>,
     /// Hub messages waiting for their in-tree target domain (mandatory
     /// inclusion). Empty: absent from the serialization and from the root.
     #[serde(
         default,
         skip_serializing_if = "crate::settlement::delivery::DeliveryQueue::is_empty"
     )]
-    pub delivery: crate::settlement::delivery::DeliveryQueue,
+    pub delivery: Shared<crate::settlement::delivery::DeliveryQueue>,
     /// The Fact Ledger: facts verified once, used by id. Empty: absent from
     /// the serialization and from the root.
     #[serde(default, skip_serializing_if = "FactLedger::is_empty")]
-    pub facts: FactLedger,
+    pub facts: Shared<FactLedger>,
     /// Hash-locked and fact-closed swaps with chains that cannot verify the
     /// hub. Empty: absent from the serialization and from the root.
     #[serde(
         default,
         skip_serializing_if = "crate::settlement::swap::SwapBook::is_empty"
     )]
-    pub swaps: crate::settlement::swap::SwapBook,
+    pub swaps: Shared<crate::settlement::swap::SwapBook>,
     /// Messages in flight to external domains, settled by delivery or
     /// absence facts. Empty: absent from the serialization and from the root.
     #[serde(
         default,
         skip_serializing_if = "crate::settlement::outbox::ExternalOutbox::is_empty"
     )]
-    pub outbox: crate::settlement::outbox::ExternalOutbox,
+    pub outbox: Shared<crate::settlement::outbox::ExternalOutbox>,
     /// Mirrors of B.U.D. objects on other chains and the deletion notices
     /// waiting for them. Empty: absent from the serialization and from the
     /// root.
@@ -138,21 +139,21 @@ pub struct SettlementRegistries {
         default,
         skip_serializing_if = "crate::settlement::content_facts::MirrorRegistry::is_empty"
     )]
-    pub mirrors: crate::settlement::content_facts::MirrorRegistry,
+    pub mirrors: Shared<crate::settlement::content_facts::MirrorRegistry>,
     /// Atomic bundles across domains, open and decided. Empty: absent from
     /// the serialization and from the root.
     #[serde(
         default,
         skip_serializing_if = "crate::settlement::bundle::BundleBook::is_empty"
     )]
-    pub bundles: crate::settlement::bundle::BundleBook,
+    pub bundles: Shared<crate::settlement::bundle::BundleBook>,
     /// The objects that hold domains' block data and the custody proofs
     /// behind them. Empty: absent from the serialization and from the root.
     #[serde(
         default,
         skip_serializing_if = "crate::settlement::content_facts::DomainDataRegistry::is_empty"
     )]
-    pub domain_data: crate::settlement::content_facts::DomainDataRegistry,
+    pub domain_data: Shared<crate::settlement::content_facts::DomainDataRegistry>,
     /// Parts of proofs posted ahead of the submissions that name them. Empty:
     /// absent from the serialization and from the root.
     #[serde(
@@ -195,11 +196,24 @@ impl SettlementRegistries {
     /// replay), so every node sees the same clock at the same height.
     pub fn on_block_end(&mut self, height: u64) {
         self.external_intake.on_block_committed(height);
-        self.relayer.sweep_retired(height);
+        self.relayer.change_if(
+            |relayer| relayer.holds_retired(height),
+            |relayer| {
+                relayer.sweep_retired(height);
+            },
+        );
         // Facts whose time ran out leave the ledger; the proof archive
         // proves them again.
-        self.facts.expire(height);
-        self.bundles.prune(height);
+        self.facts.change_if(
+            |facts| facts.holds_expired(height),
+            |facts| {
+                facts.expire(height);
+            },
+        );
+        self.bundles.change_if(
+            |bundles| bundles.holds_expired(height),
+            |bundles| bundles.prune(height),
+        );
         crate::settlement::bundle::decide_overdue(self, height);
         self.proof_parts.sweep(height);
     }
@@ -384,14 +398,14 @@ impl SettlementRegistries {
         let intake = self
             .external_intake_digest()
             .unwrap_or_else(|_| unencodable_marker());
-        let domains = self.domains.root();
+        let domains = self.domains.root_of(|rows| rows.root());
         let progress = self.domains.progress_root();
-        let commitments = self.commitments.root();
-        let sovereign = self.sovereign.root();
-        let proof_claims = self.proof_claims.root();
-        let relayer = self.relayer.state_root();
-        let relayer_policy = self.relayer_policy.root();
-        let app_binding = self.app_binding.root();
+        let commitments = self.commitments.root_of(|rows| rows.root());
+        let sovereign = self.sovereign.root_of(|rows| rows.root());
+        let proof_claims = self.proof_claims.root_of(|rows| rows.root());
+        let relayer = self.relayer.root_of(|rows| rows.state_root());
+        let relayer_policy = self.relayer_policy.root_of(|rows| rows.root());
+        let app_binding = self.app_binding.root_of(|rows| rows.root());
         let headers = self.global_headers.root();
         let mut fields: Vec<&[u8]> = vec![
             b"BDLM_SETTLEMENT_REGISTRIES_V1",
@@ -407,60 +421,60 @@ impl SettlementRegistries {
             &headers,
         ];
         // Shared security joins only once it holds something, like the canary book.
-        let shared_security = self.shared_security.root();
+        let shared_security = self.shared_security.root_of(|rows| rows.root());
         if !self.shared_security.is_empty() {
             fields.push(b"BDLM_SHARED_SECURITY_V1");
             fields.push(&shared_security);
         }
         // The canary book joins only once it holds something, so a chain that
         // never saw a canary transaction keeps its pinned roots.
-        let quantum = self.quantum.state_root();
+        let quantum = self.quantum.root_of(|rows| rows.state_root());
         if !self.quantum.is_empty() {
             fields.push(&quantum);
         }
         // The object layer joins only once it holds a record, so a chain that
         // never chartered a domain keeps its pinned roots.
-        let object_layer = self.object_layer.root();
+        let object_layer = self.object_layer.root_of(|rows| rows.root());
         if !self.object_layer.is_empty() {
             fields.push(b"BDLM_OBJECT_LAYER_V1");
             fields.push(&object_layer);
         }
-        let claimed_domain_finality = self.claimed_domain_finality.root();
+        let claimed_domain_finality = self.claimed_domain_finality.root_of(|rows| rows.root());
         if !self.claimed_domain_finality.is_empty() {
             fields.push(b"BDLM_CLAIMED_DOMAIN_FINALITY_V1");
             fields.push(&claimed_domain_finality);
         }
-        let delivery = self.delivery.root();
+        let delivery = self.delivery.root_of(|rows| rows.root());
         if !self.delivery.is_empty() {
             fields.push(b"BDLM_DELIVERY_V1");
             fields.push(&delivery);
         }
-        let facts = self.facts.root();
+        let facts = self.facts.root_of(|rows| rows.root());
         if !self.facts.is_empty() {
             fields.push(b"BDLM_FACTS_V1");
             fields.push(&facts);
         }
-        let swaps = self.swaps.root();
+        let swaps = self.swaps.root_of(|rows| rows.root());
         if !self.swaps.is_empty() {
             fields.push(b"BDLM_SWAPS_V1");
             fields.push(&swaps);
         }
-        let outbox = self.outbox.root();
+        let outbox = self.outbox.root_of(|rows| rows.root());
         if !self.outbox.is_empty() {
             fields.push(b"BDLM_OUTBOX_V1");
             fields.push(&outbox);
         }
-        let mirrors = self.mirrors.root();
+        let mirrors = self.mirrors.root_of(|rows| rows.root());
         if !self.mirrors.is_empty() {
             fields.push(b"BDLM_MIRRORS_V1");
             fields.push(&mirrors);
         }
-        let bundles = self.bundles.root();
+        let bundles = self.bundles.root_of(|rows| rows.root());
         if !self.bundles.is_empty() {
             fields.push(b"BDLM_BUNDLES_V1");
             fields.push(&bundles);
         }
-        let domain_data = self.domain_data.root();
+        let domain_data = self.domain_data.root_of(|rows| rows.root());
         if !self.domain_data.is_empty() {
             fields.push(b"BDLM_DOMAIN_DATA_V1");
             fields.push(&domain_data);
@@ -1076,6 +1090,11 @@ impl FactLedger {
             .retain(|_, r| r.fact.domain != domain || r.fact.height <= height);
     }
 
+    /// Whether [`Self::expire`] at `height` finds anything.
+    fn holds_expired(&self, height: u64) -> bool {
+        self.facts.values().any(|r| !r.live_at(height))
+    }
+
     /// Drop the facts whose time ran out at `height`. Returns how many.
     /// A consumed fact leaves its id in `spent`, so proving it again does not
     /// make it usable again.
@@ -1166,13 +1185,61 @@ mod tests {
         use crate::object_layer::ObjectLayerRegistry;
         let mut registries = SettlementRegistries::new();
         let before = registries.root();
-        registries.object_layer = ObjectLayerRegistry::default();
+        registries.object_layer = ObjectLayerRegistry::default().into();
         registries.object_layer.departure_seq = 0;
         registries
             .object_layer
             .home_nonces
             .insert(crate::object_layer::HomeIdentity([1; 32]), 1);
         assert_ne!(before, registries.root());
+    }
+
+    /// A table no transaction wrote to is copied by no block, whatever it
+    /// holds; the block a row runs out at writes to its table alone.
+    #[test]
+    fn a_block_copies_only_the_settlement_tables_it_writes_to() {
+        use crate::bud::registry::TombstoneKind;
+        use crate::core::address::Address;
+        use crate::settlement::content_facts::{deletion_fact, DeletionRecord};
+
+        /// The names of the tables `a` and `b` do not share.
+        macro_rules! written {
+            ($a:expr, $b:expr; $($table:ident)*) => {
+                [$((stringify!($table), $a.$table.is_shared_with(&$b.$table)),)*]
+                    .into_iter()
+                    .filter_map(|(name, shared)| (!shared).then_some(name))
+                    .collect::<Vec<_>>()
+            };
+        }
+        let written = |a: &SettlementRegistries, b: &SettlementRegistries| {
+            written!(a, b; domains commitments sovereign proof_claims relayer relayer_policy
+                app_binding shared_security quantum object_layer claimed_domain_finality delivery
+                facts swaps outbox mirrors bundles domain_data)
+        };
+        let consensus = std::sync::Arc::new(crate::consensus::pow::PoWEngine::new(0));
+        let mut chain = crate::chain::blockchain::Blockchain::new(consensus, None, 45_262, None);
+        chain.produce_block(Address::zero()).unwrap();
+        let deleted = DeletionRecord {
+            commitment: [3; 32],
+            kind: TombstoneKind::OwnerDeleted,
+            epoch: 0,
+        };
+        let facts = &mut chain.state.settlement.facts;
+        facts
+            .record(deletion_fact(&deleted, 1), Address::zero(), 1, None)
+            .unwrap();
+        let before = chain.state.settlement.clone();
+        chain.produce_block(Address::zero()).unwrap();
+        let mut after = chain.state.settlement.clone();
+        assert_eq!(after.facts.len(), 1);
+        assert_eq!(written(&before, &after), Vec::<&str>::new());
+
+        after.on_block_end(FACT_TTL_BLOCKS);
+        assert_eq!(written(&before, &after), Vec::<&str>::new());
+        after.on_block_end(1 + FACT_TTL_BLOCKS);
+        assert_eq!(written(&before, &after), ["facts"]);
+        assert!(after.facts.is_empty());
+        assert_ne!(before.root(), after.root());
     }
 
     #[test]

@@ -205,13 +205,22 @@ impl BundleBook {
         }
     }
 
+    /// Whether `bundle` was decided more than a fact lifetime before `height`.
+    fn expired(bundle: &BundleState, height: u64) -> bool {
+        bundle
+            .decision
+            .is_some_and(|(_, at)| height >= at.saturating_add(FACT_TTL_BLOCKS))
+    }
+
+    /// Whether [`Self::prune`] at `height` finds anything.
+    pub(crate) fn holds_expired(&self, height: u64) -> bool {
+        self.bundles.values().any(|b| Self::expired(b, height))
+    }
+
     /// Drop the bundles decided more than a fact lifetime before `height`:
     /// their decision fact has expired.
     pub fn prune(&mut self, height: u64) {
-        self.bundles.retain(|_, b| {
-            b.decision
-                .is_none_or(|(_, at)| height < at.saturating_add(FACT_TTL_BLOCKS))
-        });
+        self.bundles.retain(|_, b| !Self::expired(b, height));
     }
 
     /// The book's commitment.

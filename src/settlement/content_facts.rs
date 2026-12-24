@@ -312,6 +312,11 @@ pub struct MirrorNotice {
 }
 
 impl MirrorNotice {
+    /// Whether its deletion fact has expired at `at`.
+    const fn expired(&self, at: u64) -> bool {
+        at >= self.height.saturating_add(FACT_TTL_BLOCKS)
+    }
+
     fn row(&self, id: u64) -> [u8; 32] {
         hash_fields_bytes(&[
             b"BDLM_MIRROR_NOTICE_V1",
@@ -444,8 +449,12 @@ impl MirrorRegistry {
     /// Drop the notices older than the fact lifetime at `height`: their
     /// deletion fact has expired, and its archive proves it again.
     pub fn expire(&mut self, height: u64) {
-        self.notices
-            .retain(|_, n| height < n.height.saturating_add(FACT_TTL_BLOCKS));
+        self.notices.retain(|_, n| !n.expired(height));
+    }
+
+    /// Whether [`Self::expire`] at `height` finds anything.
+    fn holds_expired(&self, height: u64) -> bool {
+        self.notices.values().any(|n| n.expired(height))
     }
 
     /// The registry's commitment.
@@ -823,7 +832,10 @@ pub fn record_deletions(state: &mut AccountState, height: u64) {
                 .on_deletion(&commitment, id, height);
         }
     }
-    state.settlement.mirrors.expire(height);
+    state.settlement.mirrors.change_if(
+        |mirrors| mirrors.holds_expired(height),
+        |mirrors| mirrors.expire(height),
+    );
 }
 
 /// The read view of the mirrors and notices of `object`

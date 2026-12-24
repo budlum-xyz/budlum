@@ -236,6 +236,11 @@ pub enum DeliveryError {
     Unbound(DomainId),
 }
 
+/// Whether a message that expires at `expires` left the queue by `height`.
+const fn forgotten(expires: u64, height: u64) -> bool {
+    expires.saturating_add(MESSAGE_RETENTION_BLOCKS) <= height
+}
+
 impl DeliveryQueue {
     /// Whether nothing waits.
     #[must_use]
@@ -256,7 +261,14 @@ impl DeliveryQueue {
     /// it: a message `MESSAGE_RETENTION_BLOCKS` past its expiry.
     pub fn forget_expired(&mut self, height: u64) {
         self.pending
-            .retain(|_, row| row.expires.saturating_add(MESSAGE_RETENTION_BLOCKS) > height);
+            .retain(|_, row| !forgotten(row.expires, height));
+    }
+
+    /// Whether [`Self::forget_expired`] at `height` finds anything.
+    pub(crate) fn holds_expired(&self, height: u64) -> bool {
+        self.pending
+            .values()
+            .any(|row| forgotten(row.expires, height))
     }
 
     /// Drop what waits for `domain`, a domain that left the registry: no

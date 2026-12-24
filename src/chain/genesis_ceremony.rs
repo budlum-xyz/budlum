@@ -882,6 +882,40 @@ mod tests {
         assert!(err.contains("fixed supply"), "{err}");
     }
 
+    /// Two members never answer with one key: not as a spare, not under
+    /// another era and not in an echo domain.
+    #[test]
+    fn one_signing_key_under_two_members_is_refused() {
+        use crate::consensus::ldf::sig::LaneKey;
+        let decode = |text: &str| LaneKey::from_bytes(&hex::decode(text).unwrap()).unwrap();
+        let later = |mut key: LaneKey| {
+            match &mut key {
+                LaneKey::Budl { era_start, .. } | LaneKey::Lms { era_start, .. } => {
+                    *era_start += 1;
+                }
+            }
+            hex::encode(key.to_bytes())
+        };
+        let base = || inputs(operators(8));
+
+        let mut spares = base();
+        spares.operators[1].lane_standby_key = spares.operators[0].lane_standby_key.clone();
+        let mut eras = base();
+        let spare = eras.work_members[0].standby_key.clone().unwrap();
+        eras.work_members[1].standby_key = Some(later(decode(&spare)));
+        let mut echoes = base();
+        let first = decode(&echoes.echo_domains.bft_validators[0].lane_key);
+        echoes.echo_domains.bft_validators[1].lane_key = later(first);
+        for (case, shared) in [("spare", spares), ("era", eras), ("echo", echoes)] {
+            let refusal = assemble(Network::Testnet, shared).unwrap_err();
+            assert!(
+                refusal.contains("name one signing key"),
+                "{case}: {refusal}"
+            );
+        }
+        assemble(Network::Testnet, base()).unwrap();
+    }
+
     #[test]
     fn a_duplicate_validator_is_refused() {
         let mut records = operators(8);
