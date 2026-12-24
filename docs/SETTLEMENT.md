@@ -313,8 +313,8 @@ legacy wire identifiers remain unchanged for compatibility.
 ### Relayer intent awards
 
 Before executing externally, the intent owner submits a signed
-`RelayerIntentTx::Award { intent_id }`. It locks the lowest eligible live bid
-(ties: larger bond, then address). A later underbid cannot displace that award.
+`RelayerIntentTx::Award { intent_id, solver }`. It locks the bid of the solver
+the owner names. A later underbid cannot displace that award.
 The bid and intent must each have at least eight blocks left; operators should
 choose longer windows when the target chain needs more time for finality. After
 the selected bid expires, the owner can award another eligible bid. Solvers
@@ -322,8 +322,12 @@ should wait for the award to finalize before acting. The intent-executed
 receipt must name the awarded Budlum relayer in `message.recipient`; a public
 receipt for another solver cannot be reused. On intent expiry only an awarded
 bid still live through the deadline can be slashed; unawarded or earlier-lapsed
-bids are not liveness offences. This is a consensus/protocol upgrade, so use a
-fresh testnet genesis or coordinate activation with all validators.
+bids are not liveness offences.
+
+A freeze of the source or target domain carries the deadline along with it, up
+to 100,800 blocks (three and a half days at three-second slots). An intent whose
+domain is still frozen then can be expired like any other: the owner takes the
+escrow back, and the awarded relayer, who could not deliver, is not slashed.
 
 ## Reorg rule (probabilistic proof of work)
 

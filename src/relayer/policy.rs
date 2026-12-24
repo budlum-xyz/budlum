@@ -34,6 +34,12 @@ pub(crate) const MAX_RELAYER_SETTLEMENTS: usize = 10_000;
 /// deadline rents a global slot for the life of the chain. 259,200 blocks is
 /// about nine days at the three-second testnet slot.
 const MAX_RELAYER_INTENT_LIFETIME_BLOCKS: u64 = 259_200;
+
+/// The longest a domain freeze may carry an intent past its signed deadline.
+/// Only governance thaws a domain and nothing obliges it to, so a suspension
+/// without an end would hold the owner's escrow and the awarded relayer's
+/// bond for as long as the domain stays frozen.
+const MAX_FREEZE_GRACE_BLOCKS: u64 = 100_800;
 /// Minimum time a new award must leave both the selected solver and the
 /// intent to deliver an anchored proof; operators should use longer windows
 /// when the target chain's finality needs them.
@@ -898,7 +904,20 @@ impl RelayerPolicyRegistry {
             || self.frozen_domains.contains_key(&intent.target_domain)
     }
 
+    /// The blocks a freeze carries the intent past its signed deadline: the
+    /// blocks it was suspended for, up to [`MAX_FREEZE_GRACE_BLOCKS`].
     fn intent_grace_at(
+        &self,
+        intent_id: &[u8; 32],
+        intent: &UserIntent,
+        current_block: u64,
+    ) -> u64 {
+        self.suspended_blocks(intent_id, intent, current_block)
+            .min(MAX_FREEZE_GRACE_BLOCKS)
+    }
+
+    /// The blocks the intent was suspended for.
+    fn suspended_blocks(
         &self,
         intent_id: &[u8; 32],
         intent: &UserIntent,
@@ -1033,6 +1052,11 @@ impl RelayerPolicyRegistry {
     /// bids are the exact commitments that the transaction door must slash;
     /// pruning cannot silently erase an unhonoured bid or its owner's refund.
     ///
+    /// A freeze moves the deadline instead of shutting this door, so an intent
+    /// whose domain never thaws is refunded once its grace is used up. Its
+    /// awarded relayer could not deliver while the domain was frozen and owes
+    /// nothing for it.
+    ///
     /// # Errors
     ///
     /// Returns an error if the operation fails.
@@ -1048,20 +1072,14 @@ impl RelayerPolicyRegistry {
         if self.is_settled(&intent_id) {
             return Err("RelayerPolicyRegistry intent already settled".into());
         }
-        if self.intent_has_frozen_domain(intent) {
-            return Err(
-                "RelayerPolicyRegistry intent suspended while source or target domain is frozen"
-                    .into(),
-            );
+        let deadline = self.effective_deadline(intent, current_block);
+        if deadline > current_block {
+            return Err(format!(
+                "RelayerPolicyRegistry intent is not expired: its deadline is block {deadline}"
+            ));
         }
-        let effective_deadline = intent.deadline_block.saturating_add(self.intent_grace_at(
-            &intent_id,
-            intent,
-            current_block,
-        ));
-        if effective_deadline > current_block {
-            return Err("RelayerPolicyRegistry intent is not expired".into());
-        }
+        let stranded =
+            self.suspended_blocks(&intent_id, intent, current_block) > MAX_FREEZE_GRACE_BLOCKS;
         let owner = intent.owner;
         let escrow = self
             .escrowed
@@ -1076,7 +1094,9 @@ impl RelayerPolicyRegistry {
             .unwrap_or_default()
             .into_iter()
             .filter(|bid| {
-                Some(bid.relayer) == awarded && bid.expires_at_block > intent.deadline_block
+                !stranded
+                    && Some(bid.relayer) == awarded
+                    && bid.expires_at_block > intent.deadline_block
             })
             .collect();
         self.intents.remove(&intent_id);
@@ -1288,13 +1308,7 @@ impl RelayerPolicyRegistry {
             .intents
             .iter()
             .filter_map(|(id, intent)| {
-                let effective = intent.deadline_block.saturating_add(self.intent_grace_at(
-                    id,
-                    intent,
-                    current_block,
-                ));
-                (!self.intent_has_frozen_domain(intent)
-                    && effective <= current_block
+                (self.effective_deadline(intent, current_block) <= current_block
                     && !self.escrowed.contains_key(id))
                 .then_some(*id)
             })
@@ -1596,6 +1610,48 @@ mod tests {
         reg.record_domain_unfreeze(2, 30);
         reg.record_domain_unfreeze(1, 40);
         assert_eq!(reg.intent_grace_at(&id, &intent, 40), 30);
+    }
+
+    /// Only governance thaws a domain, and nothing obliges it to. The escrow
+    /// comes back once the freeze used up its grace, the relayer that could
+    /// not deliver is not charged, and an intent that was overdue before the
+    /// freeze gains nothing from it.
+    #[test]
+    fn a_domain_that_never_thaws_does_not_hold_the_escrow() {
+        let owner = addr(1);
+        let solver = addr(2);
+        let policy = make_policy(owner);
+        let open = || {
+            let mut reg = RelayerPolicyRegistry::new();
+            let intent = intent(owner, &policy);
+            let deadline = intent.deadline_block;
+            let id = reg.submit_intent(intent, &policy, 1).unwrap();
+            reg.lock_escrow(id, 40).unwrap();
+            reg.submit_bid(bid(id, solver, deadline + 1), 1).unwrap();
+            reg.award_intent(id, owner, solver, 1).unwrap();
+            (reg, id, deadline)
+        };
+
+        let (mut reg, id, deadline) = open();
+        reg.record_domain_freeze(2, 5);
+        let last = deadline + MAX_FREEZE_GRACE_BLOCKS - 1;
+        let early = reg.expire_intent(id, last).unwrap_err();
+        assert!(early.contains("not expired"), "{early}");
+        assert_eq!(reg.total_escrowed_supply(), 40);
+        let (paid, escrow, slashed) = reg.expire_intent(id, last + 1).unwrap();
+        assert_eq!((paid, escrow), (owner, 40));
+        assert!(
+            slashed.is_empty(),
+            "a frozen domain is not the relayer's fault"
+        );
+        assert_eq!(reg.total_escrowed_supply(), 0);
+
+        // Overdue at `deadline`, frozen only after it.
+        let (mut reg, id, deadline) = open();
+        reg.record_domain_freeze(2, deadline + 5);
+        let (_, escrow, slashed) = reg.expire_intent(id, deadline + 6).unwrap();
+        assert_eq!(escrow, 40);
+        assert_eq!(slashed.len(), 1, "the job was already unhonoured");
     }
 
     #[test]
