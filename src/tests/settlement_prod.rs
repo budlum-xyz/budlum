@@ -1654,7 +1654,7 @@ mod settlement_prod_tests {
                 Address::zero(),
             )
             .unwrap_err();
-        assert!(err.contains("already processed") || err.contains("replay"));
+        assert!(err.contains("fact was consumed already"), "{err}");
     }
 
     #[test]
