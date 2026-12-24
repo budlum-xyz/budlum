@@ -14,6 +14,7 @@ mod foreign_tests;
 use crate::core::account::{AccountState, BudEnvUnit, ATTOS_PER_ATOM};
 use crate::core::address::Address;
 use crate::core::hash::hash_fields_bytes;
+use crate::core::shared::Shared;
 use crate::crypto::secp256k1_recover::recover_address;
 use crate::execution::coordinator::alias::{
     derive_evm_alias, derive_foreign_account, derive_foreign_cosmos_bech32, derive_move_alias,
@@ -258,8 +259,10 @@ pub struct ForeignLaneState {
     pub solana_sigs_by_blockhash: BTreeMap<[u8; 32], Vec<[u8; 64]>>,
     /// Native post-quantum accounts proven on chain. A recipient absent from
     /// this set is not a PQ target, so the direct-PQ guard fails closed.
+    /// Shared between copies of the state: it grows by every account that
+    /// calls a contract once.
     #[serde(default)]
-    pub native_pq_accounts: BTreeSet<Address>,
+    pub native_pq_accounts: Shared<BTreeSet<Address>>,
 }
 
 /// Verified outcome of admitting a [`ForeignTx`].
@@ -425,7 +428,7 @@ impl ForeignLaneState {
             }
         }
         count(&mut out, native_pq_accounts.len());
-        for address in native_pq_accounts {
+        for address in native_pq_accounts.iter() {
             out.extend_from_slice(&address.0);
         }
         out
@@ -440,7 +443,10 @@ impl ForeignLaneState {
     /// Records `address` as a proven native post-quantum account. Only recorded
     /// addresses may be the target of a direct PQ transfer.
     pub fn register_native_pq_account(&mut self, address: Address) {
-        self.native_pq_accounts.insert(address);
+        // The set is copied on a write, so a known account writes nothing.
+        if !self.native_pq_accounts.contains(&address) {
+            self.native_pq_accounts.insert(address);
+        }
     }
 
     fn validate_ethereum_pq_rescue(

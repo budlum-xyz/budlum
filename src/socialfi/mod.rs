@@ -8,6 +8,7 @@ use crate::core::address::Address;
 pub use crate::socialfi::types::{
     Nft, NftError, NftMeta, NftMint, NftMintData, NftVisibility, PublicMeta,
 };
+use crate::tokenomics::pool_deposit::{crowding_floor, occupancy_floor};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -36,6 +37,11 @@ pub const MAX_AUTHOR_NAME_BYTES: usize = 64;
 /// Global ceiling on total live NFTs in [`NftRegistry`] so Sybil wallets cannot
 /// grow consensus snapshot state without limit.
 const MAX_TOTAL_NFTS: usize = 10_000_000;
+
+/// The NFTs the chain carries before a mint locks a deposit. A block that
+/// touches the registry copies and hashes all of it, so the rows past these
+/// are held by money and not by the base fee alone.
+const FREE_NFT_ROWS: usize = 100_000;
 
 const fn is_disallowed_metadata_char(c: char) -> bool {
     c.is_control()
@@ -335,6 +341,22 @@ impl NftRegistry {
     #[must_use]
     pub fn get_nft(&self, id: u64) -> Option<&Nft> {
         self.nfts.get(&id)
+    }
+
+    /// What a mint locks beside its fee. An NFT stays until its holder burns
+    /// it and a mint costs little, so a large table asks for a deposit.
+    pub(crate) fn mint_deposit(&self) -> u64 {
+        occupancy_floor(self.nfts.len(), FREE_NFT_ROWS, MAX_TOTAL_NFTS)
+    }
+
+    /// What a transfer to `to` locks. Nobody agrees to receive, so NFTs sent
+    /// to an account could fill its list and shut it. Past half full the
+    /// sender pays for the place, and whoever burns the NFT takes it out.
+    pub(crate) fn transfer_deposit(&self, to: &Address) -> u64 {
+        crowding_floor(
+            self.ownership.get(to).map_or(0, Vec::len),
+            MAX_NFTS_PER_OWNER,
+        )
     }
 
     /// The links of an NFT's lineage chain, mint first.

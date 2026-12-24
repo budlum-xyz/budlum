@@ -1,7 +1,9 @@
 //! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use crate::consensus::pos::SlashingEvidence;
+use crate::core::account_map::AccountMap;
 use crate::core::address::Address;
+use crate::core::shared::Shared;
 
 #[cfg(test)]
 fn test_addr_from_byte(byte: u8) -> crate::core::address::Address {
@@ -677,7 +679,7 @@ impl Validator {
 
 #[derive(Clone)]
 pub struct AccountState {
-    pub accounts: BTreeMap<Address, Account>,
+    pub accounts: AccountMap,
     pub validators: BTreeMap<Address, Validator>,
     /// $BUD tokenomics parameters (distribution, burn schedule, vesting).
     pub tokenomics: crate::tokenomics::TokenomicsParams,
@@ -686,17 +688,17 @@ pub struct AccountState {
     /// Lifetime total removed from supply by `burn_from`. Burned BUD must not
     /// reopen mint headroom, so issuance is committed supply plus this total.
     pub burned_total: u64,
-    pub bns_registry: crate::bns::BnsRegistry,
-    pub nft_registry: crate::socialfi::NftRegistry,
+    pub bns_registry: Shared<crate::bns::BnsRegistry>,
+    pub nft_registry: Shared<crate::socialfi::NftRegistry>,
     /// Identity registry (`did:bud`): DID records, credential commitments and
     /// revocations. Persisted through the snapshot's schema-5 field; the
     /// state root folds its `root()` only when non-empty, on the bns pattern.
-    pub identity: crate::registry::IdentityRegistry,
+    pub identity: Shared<crate::registry::IdentityRegistry>,
     /// Folder memberships over the NFT ids (`socialfi::vault`): the state
     /// the folders live in, not a copy of the folders' contents. Persisted
     /// through the snapshot's schema-6 field; the state root folds its
     /// `root()` only when non-empty, on the identity pattern.
-    pub vault: crate::socialfi::VaultRegistry,
+    pub vault: Shared<crate::socialfi::VaultRegistry>,
     /// The quantum-account registry (`account_abstraction::registry`).
     ///
     /// Consensus state: an account registered through the replay-safe
@@ -705,7 +707,7 @@ pub struct AccountState {
     /// pattern, so a chain that never opened account abstraction keeps the
     /// roots it always had. Persisted through the snapshot's schema-16 field
     /// and digested under the same gate.
-    pub quantum_accounts: crate::account_abstraction::QuantumAccountRegistry,
+    pub quantum_accounts: Shared<crate::account_abstraction::QuantumAccountRegistry>,
     /// The scheme and suite statuses of this chain.
     ///
     /// Consensus state: every signature check that decides a block or a
@@ -726,11 +728,11 @@ pub struct AccountState {
     /// state nobody wired is a plain `PoS` state, and the master registry
     /// refuses writes there.
     pub execution_domain: crate::domain::ConsensusKind,
-    pub marketplace: crate::data_market::MarketplaceRegistry,
-    pub budlumxyz: crate::budlumxyz::BudlumxyzRegistry,
-    pub ai_registry: crate::ai::registry::AiRegistry,
+    pub marketplace: Shared<crate::data_market::MarketplaceRegistry>,
+    pub budlumxyz: Shared<crate::budlumxyz::BudlumxyzRegistry>,
+    pub ai_registry: Shared<crate::ai::registry::AiRegistry>,
     /// Parallel note subtree (privacy transfers).
-    pub note_registry: crate::privacy::L1NoteRegistry,
+    pub note_registry: Shared<crate::privacy::L1NoteRegistry>,
     pub bridge_state: BridgeState,
     /// `PoA` admission: who may act in each permissioned domain, and until when.
     ///
@@ -771,7 +773,7 @@ pub struct AccountState {
     /// Account policies: the keys every policy-signed transaction is held
     /// to, and each device's leaf counter. Rooted (`auth_policy_v1`) and
     /// snapshotted (schema 18).
-    pub auth_policies: crate::account_abstraction::auth_policy::AuthPolicyRegistry,
+    pub auth_policies: Shared<crate::account_abstraction::auth_policy::AuthPolicyRegistry>,
     /// The settlement registries (the external-domain intake first): state
     /// that used to live on `Blockchain`, outside the state root, written by
     /// operator RPCs. Written only by block execution now, and folded into
@@ -846,9 +848,9 @@ pub struct AccountState {
     pub base_fee: u64,
     pub(crate) dirty_accounts: HashSet<Address>,
     pub(crate) keys_dirty: bool,
-    cached_leaves: Vec<[u8; 32]>,
-    cached_keys: Vec<Address>,
-    cached_tree: Vec<Vec<[u8; 32]>>,
+    /// The tree over the accounts, leaves first, and the address of each leaf.
+    cached_keys: Shared<Vec<Address>>,
+    cached_tree: Shared<Vec<Vec<[u8; 32]>>>,
     pub bridge_root: [u8; 32],
     pub message_root: [u8; 32],
     pub settlement_root: [u8; 32],
@@ -856,7 +858,7 @@ pub struct AccountState {
     /// Permissionless registry: stake-based membership for
     /// Validator/relayer/prover roles. `PermissionlessRegistry::new`
     /// Gives a deterministic empty state for tests and fresh chains.
-    pub registry: crate::registry::PermissionlessRegistry,
+    pub registry: Shared<crate::registry::PermissionlessRegistry>,
     /// Liveness tracker: per-epoch participation counters used
     /// To detect absent validators and trigger liveness slashing.
     pub liveness: crate::registry::LivenessTracker,
@@ -880,10 +882,10 @@ pub struct AccountState {
     pub validator_directory: crate::validators::ValidatorDirectory,
     /// The B.U.D. registry: objects, references, shares and audits.
     /// Rooted and snapshotted.
-    pub bud: crate::bud::registry::BudRegistry,
+    pub bud: Shared<crate::bud::registry::BudRegistry>,
     /// Universal Execution Layer state: per-environment namespaces, alias table,
     /// asset registry, deploy freeze flags and UEL base fee.
-    pub execution_state: crate::execution::coordinator::state::ExecutionState,
+    pub execution_state: Shared<crate::execution::coordinator::state::ExecutionState>,
     /// Governance-queued compliance freezes/unfreezes awaiting
     /// application (see [`PendingPoaCompliance`]).
     pub pending_poa_freezes: Vec<PendingPoaCompliance>,
@@ -987,7 +989,7 @@ impl AccountState {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            accounts: BTreeMap::new(),
+            accounts: AccountMap::new(),
             validators: BTreeMap::new(),
             tokenomics: crate::tokenomics::TokenomicsParams::default(),
             timed_burn: crate::tokenomics::TimedBurnState::new(),
@@ -1005,46 +1007,46 @@ impl AccountState {
             carriage_credits: std::collections::BTreeSet::new(),
             tx_facts: std::collections::BTreeSet::new(),
             governance: GovernanceState::default(),
-            bns_registry: crate::bns::BnsRegistry::new(),
-            nft_registry: crate::socialfi::NftRegistry::new(),
-            identity: crate::registry::IdentityRegistry::new(),
-            vault: crate::socialfi::VaultRegistry::new(),
-            quantum_accounts: crate::account_abstraction::QuantumAccountRegistry::new(),
+            bns_registry: crate::bns::BnsRegistry::new().into(),
+            nft_registry: crate::socialfi::NftRegistry::new().into(),
+            identity: crate::registry::IdentityRegistry::new().into(),
+            vault: crate::socialfi::VaultRegistry::new().into(),
+            quantum_accounts: crate::account_abstraction::QuantumAccountRegistry::new().into(),
             scheme_registry: crate::crypto::scheme::SchemeStatusRegistry::genesis(),
             execution_domain: crate::domain::ConsensusKind::PoS,
-            marketplace: crate::data_market::MarketplaceRegistry::new(),
-            ai_registry: crate::ai::registry::AiRegistry::new(),
-            note_registry: crate::privacy::L1NoteRegistry::new(),
+            marketplace: crate::data_market::MarketplaceRegistry::new().into(),
+            ai_registry: crate::ai::registry::AiRegistry::new().into(),
+            note_registry: crate::privacy::L1NoteRegistry::new().into(),
             bridge_state: BridgeState::new(),
             poa_onboarding: crate::registry::poa_onboarding::PoAOnboarding::new(),
             poa_admitted: BTreeMap::new(),
             message_registry: CrossDomainMessageRegistry::new(),
-            budlumxyz: crate::budlumxyz::BudlumxyzRegistry::new(),
+            budlumxyz: crate::budlumxyz::BudlumxyzRegistry::new().into(),
             external_roots: BTreeMap::new(),
             external_bond_escrow: BTreeMap::new(),
             pool_deposit_escrow: BTreeMap::new(),
             pool_deposit_rows: BTreeMap::new(),
-            auth_policies: crate::account_abstraction::auth_policy::AuthPolicyRegistry::default(),
+            auth_policies: crate::account_abstraction::auth_policy::AuthPolicyRegistry::default()
+                .into(),
             settlement: crate::settlement::SettlementRegistries::new(),
             base_fee: MIN_TX_FEE,
             dirty_accounts: HashSet::new(),
             keys_dirty: true,
-            cached_leaves: Vec::new(),
-            cached_keys: Vec::new(),
-            cached_tree: Vec::new(),
+            cached_keys: Shared::default(),
+            cached_tree: Shared::default(),
             bridge_root: [0u8; 32],
             message_root: [0u8; 32],
             settlement_root: [0u8; 32],
             global_header_summary: [0u8; 32],
-            registry: crate::registry::PermissionlessRegistry::new(),
+            registry: crate::registry::PermissionlessRegistry::new().into(),
             liveness: crate::registry::LivenessTracker::new(),
             invalid_votes: crate::registry::InvalidVoteTracker::new(),
             pending_domain_unfreezes: Vec::new(),
             pending_domain_tip_resets: Vec::new(),
             poa_compliance: crate::registry::PoaComplianceRegistry::new(),
             validator_directory: crate::validators::ValidatorDirectory::new(),
-            bud: crate::bud::registry::BudRegistry::default(),
-            execution_state: crate::execution::coordinator::state::ExecutionState::new(),
+            bud: crate::bud::registry::BudRegistry::default().into(),
+            execution_state: crate::execution::coordinator::state::ExecutionState::new().into(),
             burned_total: 0,
             pending_poa_freezes: Vec::new(),
             pending_poa_unfreezes: Vec::new(),
@@ -1053,7 +1055,7 @@ impl AccountState {
     }
 
     pub fn from_snapshot_v2(snapshot: &crate::chain::snapshot::StateSnapshotV2) -> Self {
-        let mut accounts = BTreeMap::new();
+        let mut accounts = AccountMap::new();
         for (addr, balance) in &snapshot.balances {
             let mut acc = Account::new(*addr);
             acc.balance = *balance;
@@ -1064,16 +1066,10 @@ impl AccountState {
         // does not hold creates the account, so a doctored snapshot fails the
         // state root check instead of having the row dropped quietly.
         for (addr, attos) in snapshot.account_frac_attos.iter().flatten() {
-            accounts
-                .entry(*addr)
-                .or_insert_with(|| Account::new(*addr))
-                .frac_attos = *attos;
+            accounts.get_or_open(addr).frac_attos = *attos;
         }
         for (addr, program) in snapshot.account_auth_programs.iter().flatten() {
-            accounts
-                .entry(*addr)
-                .or_insert_with(|| Account::new(*addr))
-                .auth_program_hash = Some(*program);
+            accounts.get_or_open(addr).auth_program_hash = Some(*program);
         }
         let mut validators = BTreeMap::new();
         for (addr, v) in &snapshot.validators {
@@ -1197,9 +1193,8 @@ impl AccountState {
             base_fee: snapshot.base_fee,
             dirty_accounts: HashSet::new(),
             keys_dirty: true,
-            cached_leaves: Vec::new(),
-            cached_keys: Vec::new(),
-            cached_tree: Vec::new(),
+            cached_keys: Shared::default(),
+            cached_tree: Shared::default(),
             bridge_root,
             message_root,
             settlement_root: snapshot.settlement_root,
@@ -2343,16 +2338,7 @@ impl AccountState {
         acct.auth_program_hash = program_hash;
     }
     pub fn get_or_create(&mut self, public_key: &Address) -> &mut Account {
-        if !self.accounts.contains_key(public_key) {
-            self.accounts.insert(*public_key, Account::new(*public_key));
-            self.keys_dirty = true;
-        }
-        self.mark_dirty(public_key);
-        // `entry` returns the reference without a second fallible lookup, so
-        // the insert above and the read here cannot drift apart.
-        self.accounts
-            .entry(*public_key)
-            .or_insert_with(|| Account::new(*public_key))
+        self.accounts.get_or_open(public_key)
     }
     pub fn mark_dirty(&mut self, public_key: &Address) {
         self.dirty_accounts.insert(*public_key);
@@ -2380,7 +2366,17 @@ impl AccountState {
                 .max(self.required_governance_proposal_fee(&tx.from)),
             _ => self.base_fee,
         };
+        let opens =
+            matches!(tx.tx_type, TransactionType::Transfer) && !self.accounts.contains_key(&tx.to);
         base.saturating_add(attachments)
+            .saturating_add(self.opening_fee(usize::from(opens)))
+    }
+
+    /// What opening `opened` accounts costs beside the fee of the transaction
+    /// that does it.
+    pub(crate) fn opening_fee(&self, opened: usize) -> u64 {
+        crate::tokenomics::pool_deposit::account_opening_fee(self.accounts.len())
+            .saturating_mul(opened as u64)
     }
 
     pub fn required_governance_proposal_fee(&self, proposer: &Address) -> u64 {
@@ -4435,6 +4431,7 @@ impl AccountState {
         self.settlement.quantum.prune(self.current_block_height);
         self.release_ended_canary_deposits();
         self.release_ended_market_deposits();
+        self.retire_notary_roots();
 
         // B13: drop the names whose grace window closed at or before this
         // epoch, before anything below reads the registry. The epoch boundary
@@ -5998,19 +5995,67 @@ impl AccountState {
         Ok(())
     }
 
+    /// Lock what a crowded table asks `owner` for a new row, beside the `fee`
+    /// of the transaction that opens it. A row whose id was swept and is
+    /// written again gives back what its first life still held.
+    ///
+    /// # Errors
+    ///
+    /// The owner cannot cover the fee and the deposit.
+    pub(crate) fn lock_crowded_row(
+        &mut self,
+        row: &str,
+        owner: &Address,
+        fee: u64,
+        deposit: u64,
+    ) -> Result<(), String> {
+        self.release_pool_deposit_row(row)?;
+        if deposit == 0 {
+            return Ok(());
+        }
+        if self.spendable_balance(owner) < fee.saturating_add(deposit) {
+            return Err(format!(
+                "the table is crowded: a new row needs its fee and a deposit of {deposit} atoms"
+            ));
+        }
+        self.lock_pool_deposit_row(row, owner, deposit)
+    }
+
+    /// The deposit row of an anchored notary root.
+    pub(crate) fn notary_row(root: &[u8; 32]) -> String {
+        format!("notary:{}", hex::encode(root))
+    }
+
+    /// Takes the notary roots out that stood their time and gives their
+    /// deposits back. The epoch step calls this, so it refuses nothing.
+    fn retire_notary_roots(&mut self) {
+        for root in self.settlement.notary.due(self.current_block_height) {
+            self.settlement.notary.retire(&root);
+            if let Err(error) = self.release_pool_deposit_row(&Self::notary_row(&root)) {
+                tracing::error!(%error, root = %hex::encode(root), "notary deposit not released");
+            }
+        }
+    }
+
     /// The deposit row of NFT folder `id`.
     pub(crate) fn nft_folder_row(id: u64) -> String {
         format!("nft-folder:{id}")
     }
 
+    /// The deposit row of NFT `id` itself, folder or not.
+    pub(crate) fn nft_row(id: u64) -> String {
+        format!("nft:{id}")
+    }
+
     /// Drops a deleted token from the vault: its listings, the folder it may
-    /// have been, and that folder's deposit, which goes back to who locked
-    /// it. The epoch step calls this, so it refuses nothing; a release that
+    /// have been, and the deposits of both, which go back to who holds them. The epoch step calls this, so it refuses nothing; a release that
     /// cannot be booked leaves the row, and the money, where they stand.
     pub(crate) fn forget_folder_token(&mut self, id: u64) {
         self.vault.forget_token(id);
-        if let Err(error) = self.release_pool_deposit_row(&Self::nft_folder_row(id)) {
-            tracing::error!(%error, id, "NFT folder deposit not released");
+        for row in [Self::nft_folder_row(id), Self::nft_row(id)] {
+            if let Err(error) = self.release_pool_deposit_row(&row) {
+                tracing::error!(%error, row, "NFT deposit not released");
+            }
         }
     }
 
@@ -6543,113 +6588,55 @@ impl AccountState {
     fn ensure_accounts_tree(&mut self) {
         use sha2::{Digest, Sha256};
 
+        let node = |left: &[u8; 32], right: &[u8; 32]| -> [u8; 32] {
+            let mut h = Sha256::new();
+            h.update([0x01]);
+            h.update(left);
+            h.update(right);
+            h.finalize().into()
+        };
+        let mut changes = self.accounts.take_changes();
+        changes.written.extend(self.dirty_accounts.drain());
+        changes.reshaped |= std::mem::take(&mut self.keys_dirty);
+
         if self.accounts.is_empty() {
-            self.cached_keys.clear();
-            self.cached_leaves.clear();
-            self.cached_tree.clear();
-            self.keys_dirty = false;
-        } else if self.keys_dirty || self.cached_tree.is_empty() {
-            self.cached_keys = self.accounts.keys().cloned().collect();
-
-            #[cfg(not(miri))]
-            {
-                self.cached_leaves = self
-                    .accounts
-                    .par_iter()
-                    .map(|(pubkey, account)| Self::hash_account_leaf(pubkey, account))
-                    .collect();
+            self.cached_keys = Shared::default();
+            self.cached_tree = Shared::default();
+        } else if changes.reshaped || self.cached_tree.is_empty() {
+            self.cached_keys = self.accounts.par_map(|address, _| *address).into();
+            let mut tree = vec![self.accounts.par_map(Self::hash_account_leaf)];
+            while let Some(level) = tree.last().filter(|level| level.len() > 1) {
+                let pair = |pair: &[[u8; 32]]| node(&pair[0], pair.get(1).unwrap_or(&pair[0]));
+                // Miri does not follow the thread pool.
+                let above = if cfg!(miri) {
+                    level.chunks(2).map(pair).collect()
+                } else {
+                    level.par_chunks(2).map(pair).collect()
+                };
+                tree.push(above);
             }
-            #[cfg(miri)]
-            {
-                self.cached_leaves = self
-                    .accounts
-                    .iter()
-                    .map(|(pubkey, account)| Self::hash_account_leaf(pubkey, account))
-                    .collect();
-            }
-
-            self.cached_tree = Vec::new();
-            let mut level = self.cached_leaves.clone();
-            self.cached_tree.push(level.clone());
-
-            while level.len() > 1 {
-                #[cfg(not(miri))]
-                let next_level: Vec<[u8; 32]> = level
-                    .par_chunks(2)
-                    .map(|chunk| {
-                        let left = &chunk[0];
-                        let right = if chunk.len() > 1 { &chunk[1] } else { left };
-                        let mut h = Sha256::new();
-                        h.update([0x01]);
-                        h.update(left);
-                        h.update(right);
-                        h.finalize().into()
-                    })
-                    .collect();
-                #[cfg(miri)]
-                let next_level: Vec<[u8; 32]> = level
-                    .chunks(2)
-                    .map(|chunk| {
-                        let left = &chunk[0];
-                        let right = if chunk.len() > 1 { &chunk[1] } else { left };
-                        let mut h = Sha256::new();
-                        h.update([0x01]);
-                        h.update(left);
-                        h.update(right);
-                        h.finalize().into()
-                    })
-                    .collect();
-                level = next_level;
-                self.cached_tree.push(level.clone());
-            }
-            self.keys_dirty = false;
-        } else {
-            let mut affected_indices: HashSet<usize> = HashSet::new();
-
-            for dirty_key in &self.dirty_accounts {
-                if let Ok(pos) = self.cached_keys.binary_search(dirty_key) {
-                    if let Some(account) = self.accounts.get(dirty_key) {
-                        self.cached_leaves[pos] = Self::hash_account_leaf(dirty_key, account);
-                        affected_indices.insert(pos);
-                    }
+            self.cached_tree = tree.into();
+        } else if !changes.written.is_empty() {
+            let mut affected = BTreeSet::new();
+            let tree = &mut *self.cached_tree;
+            for address in &changes.written {
+                if let (Ok(at), Some(account)) = (
+                    self.cached_keys.binary_search(address),
+                    self.accounts.get(address),
+                ) {
+                    tree[0][at] = Self::hash_account_leaf(address, account);
+                    affected.insert(at / 2);
                 }
             }
-
-            self.cached_tree[0] = self.cached_leaves.clone();
-
-            for level_idx in 0..self.cached_tree.len() - 1 {
-                if affected_indices.is_empty() {
-                    break;
+            for above in 1..tree.len() {
+                for &at in &affected {
+                    let below = &tree[above - 1];
+                    let left = &below[at * 2];
+                    tree[above][at] = node(left, below.get(at * 2 + 1).unwrap_or(left));
                 }
-
-                let mut next_affected = HashSet::new();
-
-                let mut parent_to_children: HashMap<usize, (usize, usize)> = HashMap::new();
-                for &idx in &affected_indices {
-                    let parent_idx = idx / 2;
-                    let left_idx = parent_idx * 2;
-                    let right_idx = if left_idx + 1 < self.cached_tree[level_idx].len() {
-                        left_idx + 1
-                    } else {
-                        left_idx
-                    };
-                    parent_to_children.insert(parent_idx, (left_idx, right_idx));
-                }
-
-                for (parent_idx, (left_idx, right_idx)) in parent_to_children {
-                    let mut h = Sha256::new();
-                    h.update([0x01]);
-                    h.update(self.cached_tree[level_idx][left_idx]);
-                    h.update(self.cached_tree[level_idx][right_idx]);
-
-                    self.cached_tree[level_idx + 1][parent_idx] = h.finalize().into();
-                    next_affected.insert(parent_idx);
-                }
-                affected_indices = next_affected;
+                affected = affected.iter().map(|at| at / 2).collect();
             }
         }
-
-        self.dirty_accounts.clear();
     }
 
     /// The accounts subtree root: the root of the tree
@@ -6683,7 +6670,7 @@ impl AccountState {
         };
         match self.cached_keys.binary_search(addr) {
             Ok(idx) => {
-                let acct = &self.accounts[addr];
+                let acct = self.held_account(addr);
                 let (siblings, directions) = consensus_tree_path(&self.cached_tree, idx);
                 ConsensusAccountProof {
                     root,
@@ -6693,7 +6680,7 @@ impl AccountState {
                     nonce: acct.nonce,
                     frac_attos: acct.frac_attos,
                     auth_program_hash: acct.auth_program_hash,
-                    leaf_hash: self.cached_leaves[idx],
+                    leaf_hash: self.cached_tree[0][idx],
                     siblings,
                     directions,
                     predecessor: None,
@@ -6722,9 +6709,17 @@ impl AccountState {
         }
     }
 
+    /// The account of an address the cached tree has a leaf for.
+    fn held_account(&self, addr: &Address) -> Account {
+        self.accounts
+            .get(addr)
+            .cloned()
+            .unwrap_or_else(|| Account::new(*addr))
+    }
+
     fn consensus_leaf_at(&self, idx: usize) -> ConsensusTreeLeaf {
         let addr = self.cached_keys[idx];
-        let acct = &self.accounts[&addr];
+        let acct = self.held_account(&addr);
         let (siblings, directions) = consensus_tree_path(&self.cached_tree, idx);
         ConsensusTreeLeaf {
             address: addr,
@@ -6732,7 +6727,7 @@ impl AccountState {
             nonce: acct.nonce,
             frac_attos: acct.frac_attos,
             auth_program_hash: acct.auth_program_hash,
-            leaf_hash: self.cached_leaves[idx],
+            leaf_hash: self.cached_tree[0][idx],
             siblings,
             directions,
         }
@@ -6925,27 +6920,77 @@ impl AccountState {
         tree.insert("bridge_v1", self.bridge_root);
         tree.insert("message_v1", self.message_root);
         tree.insert("settlement_window_v1", self.settlement_root);
-        tree.insert("ai_v1", self.ai_registry.state_root());
-        tree.insert("note_v1", self.note_registry.state_root());
+        tree.insert(
+            "ai_v1",
+            self.ai_registry
+                .root_of(crate::ai::registry::AiRegistry::state_root),
+        );
+        tree.insert(
+            "note_v1",
+            self.note_registry
+                .root_of(crate::privacy::L1NoteRegistry::state_root),
+        );
         tree.insert("proof_market_v1", self.proof_market.root());
-        tree.insert("bns_v1", self.bns_registry.root());
-        tree.insert("socialfi_v1", self.nft_registry.root());
-        tree.insert("identity_v1", self.identity.root());
-        tree.insert("vault_v1", self.vault.root());
-        tree.insert("quantum_accounts_v1", self.quantum_accounts.root());
+        tree.insert(
+            "bns_v1",
+            self.bns_registry.root_of(crate::bns::BnsRegistry::root),
+        );
+        tree.insert(
+            "socialfi_v1",
+            self.nft_registry
+                .root_of(crate::socialfi::NftRegistry::root),
+        );
+        tree.insert(
+            "identity_v1",
+            self.identity
+                .root_of(crate::registry::IdentityRegistry::root),
+        );
+        tree.insert(
+            "vault_v1",
+            self.vault.root_of(crate::socialfi::VaultRegistry::root),
+        );
+        tree.insert(
+            "quantum_accounts_v1",
+            self.quantum_accounts
+                .root_of(crate::account_abstraction::QuantumAccountRegistry::root),
+        );
         tree.insert("scheme_registry_v1", self.scheme_registry.commitment());
-        tree.insert("pollen_v1", self.marketplace.root());
-        tree.insert("hub_v1", self.budlumxyz.root());
-        tree.insert("registry_v1", self.registry.root());
+        tree.insert(
+            "pollen_v1",
+            self.marketplace
+                .root_of(crate::data_market::MarketplaceRegistry::root),
+        );
+        tree.insert(
+            "hub_v1",
+            self.budlumxyz
+                .root_of(crate::budlumxyz::BudlumxyzRegistry::root),
+        );
+        tree.insert(
+            "registry_v1",
+            self.registry
+                .root_of(crate::registry::PermissionlessRegistry::root),
+        );
         tree.insert("liveness_v1", self.liveness.root());
         tree.insert("invalid_votes_v1", self.invalid_votes.root());
         tree.insert("poa_admission_v1", self.poa_onboarding.root());
         tree.insert("poa_compliance_v1", self.poa_compliance.root());
         tree.insert("validator_directory_v1", self.validator_directory.root());
-        tree.insert("bud_v1", self.bud.state_root());
+        tree.insert(
+            "bud_v1",
+            self.bud
+                .root_of(crate::bud::registry::BudRegistry::state_root),
+        );
         tree.insert("key_release_v1", self.bud.key_release_root());
-        tree.insert("auth_policy_v1", self.auth_policies.root());
-        tree.insert("uel_execution_v1", self.execution_state.execution_root());
+        tree.insert(
+            "auth_policy_v1",
+            self.auth_policies
+                .root_of(crate::account_abstraction::auth_policy::AuthPolicyRegistry::root),
+        );
+        tree.insert(
+            "uel_execution_v1",
+            self.execution_state
+                .root_of(crate::execution::coordinator::state::ExecutionState::execution_root),
+        );
         tree.insert(
             "external_roots_v1",
             encoded(
@@ -6979,7 +7024,9 @@ impl AccountState {
         tree.insert("work_lane_v1", self.settlement.work_lane.root());
         tree.insert(
             crate::consensus::notary::NOTARY_MODULE_TAG,
-            self.settlement.notary.root(),
+            self.settlement
+                .notary
+                .root_of(crate::consensus::notary::NotaryRegistry::root),
         );
         tree.insert("governance_v1", self.governance.root());
         tree.insert(
@@ -8250,6 +8297,85 @@ mod tests {
         assert_eq!(state.total_staked_supply(), 2_000);
         assert_eq!(state.total_unbonding_supply(), 3_000);
         assert_eq!(state.total_bud_committed(), 6_000);
+    }
+
+    /// Whatever writes an account, through a door or straight into the map,
+    /// the kept tree gives the root a node computes that starts afresh.
+    #[test]
+    fn the_kept_account_tree_gives_the_root_of_a_fresh_one() {
+        let at = |n: u64| {
+            let mut bytes = [0u8; 32];
+            bytes[..8].copy_from_slice(&n.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes());
+            Address::from(bytes)
+        };
+        let mut state = AccountState::new();
+        for n in 0..700 {
+            state.add_balance(&at(n), n + 1);
+        }
+        for step in 0..60u64 {
+            match step % 5 {
+                0 => state.add_balance(&at(step * 11), 5),
+                1 => state.get_or_create(&at(1_000 + step)).nonce = step,
+                2 => state.accounts.get_mut(&at(step)).unwrap().balance = step,
+                3 => drop(state.accounts.remove(&at(step * 7))),
+                _ => drop(state.accounts.insert(at(step), Account::new(at(step)))),
+            }
+            let mut fresh = AccountState::new();
+            fresh.accounts =
+                bincode::deserialize(&bincode::serialize(&state.accounts).unwrap()).unwrap();
+            assert_eq!(state.accounts_root(), fresh.accounts_root(), "step {step}");
+            let proof = state.get_account_proof(&at(step));
+            assert_eq!(proof, fresh.get_account_proof(&at(step)));
+        }
+    }
+
+    /// Ten BUD of fees filled the notary for good, and each anchor cost every
+    /// block a hash of all of them.
+    #[test]
+    fn a_notary_root_stands_its_time_and_a_crowded_notary_asks_for_a_deposit() {
+        use crate::consensus::notary::{MAX_NOTARY_ROOTS, NOTARY_KEEP_BLOCKS};
+        use crate::settlement::domains::{
+            execute_settlement_tx, SettlementTx, SettlementTxContext,
+        };
+        let who = Address::from([7; 32]);
+        let mut state = AccountState::new();
+        state.current_block_height = 5;
+        let anchor = |state: &mut AccountState, root: u8| {
+            let ctx = SettlementTxContext {
+                chain_id: 1,
+                sender: who,
+                fee: 10,
+                bls: || Box::new(crate::cross_domain::external::intake::PairingBls),
+            };
+            let tx = SettlementTx::NotaryAnchor {
+                root: [root; 32],
+                entry_count: 1,
+            };
+            execute_settlement_tx(state, &ctx, &tx)
+        };
+        anchor(&mut state, 1).expect("an empty notary asks for nothing");
+        for n in 1..MAX_NOTARY_ROOTS as u64 / 2 {
+            let mut root = [0xD7; 32];
+            root[..8].copy_from_slice(&n.to_be_bytes());
+            state.settlement.notary.anchor(root, 1, 9).unwrap();
+        }
+        let floor = crate::tokenomics::pool_deposit::crowding_floor(1, 2);
+        state.add_balance(&who, floor + 9);
+        anchor(&mut state.clone(), 2).unwrap_err();
+        state.add_balance(&who, 1);
+        state.current_block_height = 6;
+        anchor(&mut state, 2).unwrap();
+        assert_eq!(state.get_balance(&who), 10);
+
+        state.current_block_height = 5 + NOTARY_KEEP_BLOCKS;
+        state.retire_notary_roots();
+        assert!(!state.settlement.notary.roots.contains_key(&[1; 32]));
+        assert_eq!(state.get_balance(&who), 10);
+        state.current_block_height += 1;
+        state.retire_notary_roots();
+        assert!(!state.settlement.notary.roots.contains_key(&[2; 32]));
+        assert_eq!(state.get_balance(&who), floor + 10);
+        assert!(!state.settlement.notary.roots.is_empty());
     }
 
     /// A release the escrow cannot cover keeps the row that names the deposit.
@@ -10167,7 +10293,6 @@ mod supply_and_governance_tests {
             execution_domain: _,
             dirty_accounts: _,
             keys_dirty: _,
-            cached_leaves: _,
             cached_keys: _,
             cached_tree: _,
             // Block context: written before every block that reads it.

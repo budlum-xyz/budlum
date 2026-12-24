@@ -545,7 +545,8 @@ pub struct GenesisConfig {
     /// The per-byte deposit, in attoBUD, a UEL transaction pays into the
     /// storage deposit vault for the namespace bytes it adds and is refunded
     /// for the bytes it deletes. `0` (the default) leaves state growth
-    /// unpriced and the execution root unchanged.
+    /// unpriced and the execution root unchanged; a public network's genesis
+    /// has to price it.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub uel_storage_deposit_attos_per_byte: u64,
 
@@ -570,6 +571,11 @@ pub struct GenesisConfig {
     pub canary_bounty_atoms: u64,
 }
 
+/// One atom for each byte a contract keeps, on the public networks. Gas prices
+/// the work of a write and not the years every node carries the row: without
+/// a deposit three BUD of gas a day grew the state by thirteen gigabytes. The
+/// deposit comes back with the byte.
+const UEL_STORAGE_DEPOSIT_ATTOS_PER_BYTE: u64 = crate::core::account::ATTOS_PER_ATOM;
 /// The mainnet bounty of one quantum canary: 1,000 BUD.
 const MAINNET_CANARY_BOUNTY_ATOMS: u64 = 1_000 * crate::tokenomics::BUD_UNIT;
 
@@ -927,6 +933,12 @@ impl GenesisConfig {
         if self.canary_bounty_atoms > 0 && self.bud_tokenomics.is_none() {
             return Err(
                 "a canary bounty is drawn from the ecosystem share; this genesis has none".into(),
+            );
+        }
+        if network != Network::Devnet && self.uel_storage_deposit_attos_per_byte == 0 {
+            return Err(
+                "a public network prices contract storage: uel_storage_deposit_attos_per_byte is 0"
+                    .into(),
             );
         }
         self.validate_aggregation()?;
@@ -1990,7 +2002,7 @@ fn mainnet_genesis_with(tokenomics: crate::tokenomics::TokenomicsParams) -> Gene
         bud: Some(network_bud_params(Network::Mainnet)),
         bns_primary_sellers: default_bns_primary_sellers(),
         bns_reserved_labels: default_bns_reserved_labels(),
-        uel_storage_deposit_attos_per_byte: 0,
+        uel_storage_deposit_attos_per_byte: UEL_STORAGE_DEPOSIT_ATTOS_PER_BYTE,
         work_lane: Vec::new(),
         // The ceremony writes the anchor log's address and recomputes the
         // cutoffs from the launch timestamp.
@@ -2038,7 +2050,7 @@ pub fn testnet_genesis() -> GenesisConfig {
         bud: Some(network_bud_params(Network::Testnet)),
         bns_primary_sellers: default_bns_primary_sellers(),
         bns_reserved_labels: default_bns_reserved_labels(),
-        uel_storage_deposit_attos_per_byte: 0,
+        uel_storage_deposit_attos_per_byte: UEL_STORAGE_DEPOSIT_ATTOS_PER_BYTE,
         work_lane: Vec::new(),
         heir: crate::consensus::ldf::heir::HeirConfig::template(Network::Testnet),
         protocol_cutoffs: Some(crate::consensus::ldf::heir::ProtocolCutoffs::latest(
@@ -2709,6 +2721,31 @@ mod tests {
             block.hash, "2ee3ab6fec213e4381dc3c73b09247a721858fb4396e15513e28cdfcc6533808",
             "the pin in xtask/tools/src/docker_smoke.rs must move with devnet_genesis()"
         );
+    }
+
+    /// The files and the templates of the public networks price the bytes a
+    /// contract keeps, and a genesis that does not is refused.
+    #[test]
+    fn a_public_network_prices_contract_storage() {
+        for network in [Network::Mainnet, Network::Testnet] {
+            let mut config = GenesisConfig::for_network(network);
+            let state = config.build_state();
+            assert_eq!(
+                state.execution_state.storage_deposit_attos_per_byte,
+                u128::from(crate::core::account::ATTOS_PER_ATOM)
+            );
+            let file = format!("config/{network}-genesis.json");
+            let file: GenesisConfig =
+                serde_json::from_str(&std::fs::read_to_string(&file).expect("the file is there"))
+                    .expect("the file parses");
+            assert_eq!(
+                file.uel_storage_deposit_attos_per_byte,
+                config.uel_storage_deposit_attos_per_byte
+            );
+            config.uel_storage_deposit_attos_per_byte = 0;
+            let refused = config.validate_consensus_ceremony(network).unwrap_err();
+            assert!(refused.contains("contract storage"), "{refused}");
+        }
     }
 
     /// A genesis that lists `PoA` authorities declares the

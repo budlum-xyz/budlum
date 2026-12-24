@@ -604,13 +604,13 @@ impl TxOverlay {
         for ((ns, hex_key), val) in &self.writes {
             // A row costs its key and its value, as `namespace_bytes` counts
             // it: a long key over an empty value is state too.
-            let row_len = |value: &Vec<u8>| (hex_key.len() / 2).saturating_add(value.len());
+            let row_len = |value: usize| (hex_key.len() / 2).saturating_add(value);
             let old_len = committed
                 .namespaces
                 .get(ns)
                 .and_then(|bucket| bucket.get(hex_key))
-                .map_or(0, row_len);
-            let new_len = val.as_ref().map_or(0, row_len);
+                .map_or(0, |value| row_len(value.len()));
+            let new_len = val.as_ref().map_or(0, |value| row_len(value.len()));
             let delta = new_len as i128 - old_len as i128;
             if delta == 0 {
                 continue;

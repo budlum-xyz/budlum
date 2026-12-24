@@ -7852,7 +7852,7 @@ mod tests {
         let escrow = account(escrow_account());
         let mut state = AccountState::new();
         state.add_balance(&escrow, 10);
-        state.bud = r;
+        state.bud = r.into();
         let held = |state: &AccountState| {
             [escrow, account(addr(1)), account(addr(2))].map(|who| state.get_balance(&who))
         };

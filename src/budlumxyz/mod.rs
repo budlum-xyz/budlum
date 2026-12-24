@@ -133,6 +133,13 @@ impl BudlumxyzRegistry {
         Self::default()
     }
 
+    /// What the next app locks beside its fee. No app leaves the directory
+    /// and an account is free, so the cap per developer holds nobody back:
+    /// seven BUD of fees filled it for good.
+    pub(crate) fn app_deposit(&self) -> u64 {
+        crate::tokenomics::pool_deposit::crowding_floor(self.apps.len(), MAX_HUB_APPS)
+    }
+
     /// Performs the requested operation.
     ///
     /// # Errors

@@ -2835,11 +2835,20 @@ pub fn execute_settlement_tx(
         SettlementTx::ObjectLayer(uol_tx) => execute_object_layer_tx(state, ctx, uol_tx),
         SettlementTx::NotaryAnchor { root, entry_count } => {
             let height = state.current_block_height;
+            let deposit = state.settlement.notary.anchor_deposit();
             state
                 .settlement
                 .notary
                 .anchor(*root, *entry_count, height)
-                .map_err(|e| SettlementTxError::Refused(e.to_string()))
+                .map_err(|e| SettlementTxError::Refused(e.to_string()))?;
+            state
+                .lock_crowded_row(
+                    &AccountState::notary_row(root),
+                    &ctx.sender,
+                    ctx.fee,
+                    deposit,
+                )
+                .map_err(SettlementTxError::Refused)
         }
         SettlementTx::DeepLock(lock) => {
             let params = crate::consensus::ldf::params::LdfParams::for_chain(ctx.chain_id);
@@ -5575,13 +5584,14 @@ mod tests {
 
         // The bidder paid for a previous liveness fault elsewhere. Its role
         // remains Active, so this separate unhonoured award remains slashable.
+        let half = state.registry.params().liveness_slash_ratio_fixed / 2;
         state
             .registry
             .slash_role_only(
                 relayer,
                 crate::registry::role::roles::RELAYER,
                 crate::registry::permissionless::SlashingCondition::LivenessFault,
-                state.registry.params().liveness_slash_ratio_fixed / 2,
+                half,
             )
             .unwrap();
         let registration = state

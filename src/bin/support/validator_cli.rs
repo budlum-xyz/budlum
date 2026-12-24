@@ -1,5 +1,5 @@
-//! `bud validator exit`, `resume`, `leave`, `send`, `status`, `heir-header` and `heir-sync`: what an
-//! operator does with a seat it already holds.
+//! `bud validator exit`, `resume`, `leave`, `send`, `status`, `hcle`, `heir-header` and `heir-sync`:
+//! what an operator does with a seat it already holds.
 //!
 //! A validator's stake and rewards sit in the account of its own key set, not
 //! in a wallet. `bud validator join` put the stake there; without these an
@@ -8,6 +8,7 @@
 
 use std::path::Path;
 
+use budlum_core::consensus::hash_chain_election::{self, HcleChains, HcleCommitment};
 use budlum_core::consensus::ldf::lane_tx::LaneTx;
 use budlum_core::core::address::Address;
 use budlum_core::core::transaction::TransactionType;
@@ -147,6 +148,98 @@ pub(super) fn send(
     )?;
     println!("sent: {hash}");
     wait_for_receipt(rpc_url, &hash)
+}
+
+/// The HCLE chain a profile names under `field`: `None` when there is none.
+fn registered_hcle(
+    profile: &Value,
+    field: &str,
+    address: &Address,
+) -> Result<Option<HcleCommitment>, String> {
+    let Some(chain) = profile.get(field).filter(|chain| !chain.is_null()) else {
+        return Ok(None);
+    };
+    let head = chain
+        .get("commitment")
+        .and_then(Value::as_str)
+        .and_then(|head| hex::decode(head.trim_start_matches("0x")).ok())
+        .and_then(|head| <[u8; 32]>::try_from(head).ok());
+    let left = chain.get("linksLeft").and_then(Value::as_u64);
+    match (head, left) {
+        (Some(head), Some(left)) => Ok(Some(HcleCommitment::at(address.0, head, left))),
+        _ => Err(format!("the profile's {field} names no chain")),
+    }
+}
+
+/// The chain that `profile` leaves the validator to register next out of
+/// `chains`: the one after the newest it names, so no link opened in public is
+/// registered again.
+fn hcle_after(
+    profile: &Value,
+    address: &Address,
+    chains: &mut HcleChains,
+) -> Result<([u8; 32], u64), String> {
+    let newest = match registered_hcle(profile, "nextHcle", address)? {
+        Some(waiting) => Some(waiting),
+        None => registered_hcle(profile, "hcle", address)?,
+    };
+    chains.registration_after(newest.as_ref()).ok_or_else(|| {
+        "the last HCLE chain of this seed is registered: take a new seed file (`--seed-file`)"
+            .to_string()
+    })
+}
+
+/// What the validator with `keys` registers next out of `chains`.
+pub(super) fn next_hcle(
+    rpc_url: &str,
+    keys: &ValidatorKeys,
+    chains: &mut HcleChains,
+) -> Result<([u8; 32], u64), String> {
+    let address = keys.address();
+    let profile = rpc_call(rpc_url, "bud_validatorProfile", json!([address.to_hex()]))?;
+    hcle_after(&profile, &address, chains)
+}
+
+/// `bud validator hcle`: `RegisterHcle` with the next chain of the key set, or
+/// of the seed file.
+pub(super) fn register_hcle(
+    rpc_url: &str,
+    key_file: &Path,
+    seed_file: Option<&Path>,
+    fee: Option<u64>,
+) -> Result<(), String> {
+    let keys = load(key_file)?;
+    let chain_id = super::node_chain_id(rpc_url)?;
+    let mut chains = match seed_file {
+        Some(path) => {
+            let seed = hash_chain_election::read_seed_file(path)?;
+            HcleChains::new(keys.address().0, seed.into(), chain_id)
+        }
+        None => keys.hcle_chains(chain_id).map_err(|e| e.to_string())?,
+    };
+    let (commitment, length) = next_hcle(rpc_url, &keys, &mut chains)?;
+    let register = TransactionType::RegisterHcle { commitment, length };
+    let hash = send_signed(rpc_url, &keys, 0, fee, register)?;
+    println!("sent: {hash}");
+    wait_for_receipt(rpc_url, &hash)?;
+    let profile = rpc_call(
+        rpc_url,
+        "bud_validatorProfile",
+        json!([keys.address().to_hex()]),
+    )?;
+    println!(
+        "the chain opens {length} blocks and counts from epoch {}",
+        profile
+            .pointer("/nextHcle/fromEpoch")
+            .unwrap_or(&Value::Null)
+    );
+    if seed_file.is_some() {
+        println!(
+            "restart the node with the seed file in {} before that epoch",
+            hash_chain_election::HCLE_SEED_FILE_ENV
+        );
+    }
+    Ok(())
 }
 
 /// `bud validator status`: what the chain holds about a validator.
@@ -348,6 +441,45 @@ mod tests {
         assert!(exit_amount(&profile, Some(u64::MAX)).is_err());
         assert!(exit_amount(&json!({ "selfStake": 0 }), None).is_err());
         assert!(exit_amount(&json!({ "found": false }), None).is_err());
+    }
+
+    /// The command registers the chain after the newest one the profile names,
+    /// and the first one only for a validator that never used the seed.
+    #[test]
+    fn the_next_hcle_chain_follows_the_newest_one_of_the_profile() {
+        let address = Address::from([0x41; 32]);
+        let mut chains = HcleChains::new(address.0, [7; 32].into(), 45_262);
+        let heads: Vec<_> = (0..64)
+            .map(|number| chains.registration(number).expect("a chain"))
+            .collect();
+        let shown = |number: usize| {
+            let (head, left) = heads[number];
+            json!({ "commitment": format!("0x{}", hex::encode(head)), "linksLeft": left })
+        };
+        let mut after = |profile: &Value| hcle_after(profile, &address, &mut chains);
+        assert_eq!(after(&json!({ "found": false })), Ok(heads[0]));
+        assert_eq!(
+            after(&json!({ "hcle": null, "nextHcle": null })),
+            Ok(heads[0])
+        );
+        assert_eq!(
+            after(&json!({ "hcle": shown(0), "nextHcle": null })),
+            Ok(heads[1])
+        );
+        assert_eq!(
+            after(&json!({ "hcle": shown(0), "nextHcle": shown(1) })),
+            Ok(heads[2])
+        );
+        // A spent chain stands at its seed.
+        let spent = json!({ "commitment": "07".repeat(32), "linksLeft": 0 });
+        assert_eq!(after(&json!({ "hcle": spent })), Ok(heads[1]));
+        // The chain of another seed: this seed starts at its first chain.
+        let foreign = json!({ "commitment": "09".repeat(32), "linksLeft": 40 });
+        assert_eq!(after(&json!({ "hcle": foreign })), Ok(heads[0]));
+        assert!(after(&json!({ "hcle": shown(63) }))
+            .unwrap_err()
+            .contains("--seed-file"));
+        assert!(after(&json!({ "hcle": { "commitment": "07" } })).is_err());
     }
 
     /// Only a suspended validator that has not asked yet sends a resume; every

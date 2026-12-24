@@ -114,6 +114,9 @@ pub struct Metrics {
     /// Finality seats of members that left, are suspended or are slashed: a
     /// lane without a spare member keeps them until others join.
     pub lane_held_seats: IntGauge,
+    /// Blocks the newest registered HCLE chain of this node's validator still
+    /// opens; below zero without a validator that registered one.
+    pub lane_a_hcle_links_left: IntGauge,
     /// LMS leaves this node's lane B key has left; 0 without a lane B key.
     pub lane_b_leaves_left: IntGauge,
     /// LMS leaves of this node's lane B key; 0 without a lane B key.
@@ -572,6 +575,11 @@ impl Metrics {
             "budlum_lane_held_seats",
             "Finality seats of members that left, are suspended or are slashed",
         )?;
+        let lane_a_hcle_links_left = IntGauge::new(
+            "budlum_lane_a_hcle_links_left",
+            "Blocks this node's validator can still lead with its newest HCLE chain (-1 without one)",
+        )?;
+        lane_a_hcle_links_left.set(-1);
         let lane_b_leaves_left = IntGauge::new(
             "budlum_lane_b_leaves_left",
             "LMS leaves this node's lane B key has left (0 without a lane B key)",
@@ -1120,6 +1128,7 @@ impl Metrics {
         registry.register(Box::new(validator_suspended.clone()))?;
         registry.register(Box::new(lane_spare_members.clone()))?;
         registry.register(Box::new(lane_held_seats.clone()))?;
+        registry.register(Box::new(lane_a_hcle_links_left.clone()))?;
         registry.register(Box::new(lane_b_leaves_left.clone()))?;
         registry.register(Box::new(lane_b_leaves_total.clone()))?;
         registry.register(Box::new(lane_b_eras_ahead.clone()))?;
@@ -1291,6 +1300,7 @@ impl Metrics {
             validator_suspended,
             lane_spare_members,
             lane_held_seats,
+            lane_a_hcle_links_left,
             lane_b_leaves_left,
             lane_b_leaves_total,
             lane_b_eras_ahead,

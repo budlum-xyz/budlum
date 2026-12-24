@@ -16,6 +16,7 @@ pub mod foreign;
 pub mod gas;
 pub mod migration;
 pub mod move_ee;
+pub mod namespaces;
 pub mod overlay;
 pub mod scheduler;
 pub mod state;

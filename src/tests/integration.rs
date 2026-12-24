@@ -684,7 +684,7 @@ mod integration_tests {
     fn genesis_hcle(
         keys: &ValidatorKeys,
     ) -> (
-        crate::consensus::hash_chain_election::HcleChain,
+        crate::consensus::hash_chain_election::HcleChains,
         crate::consensus::hash_chain_election::HcleRegistration,
     ) {
         let chain = keys.hcle_chain(45262).expect("the validator's HCLE chain");
@@ -694,7 +694,10 @@ mod integration_tests {
             chain.length(),
         )
         .expect("genesis HCLE registration");
-        (chain, registration)
+        let chains = keys
+            .hcle_chains(45262)
+            .expect("the validator's HCLE chains");
+        (chains, registration)
     }
 
     #[test]
@@ -708,7 +711,7 @@ mod integration_tests {
 
         let (slot_chain, hcle) = genesis_hcle(&keys);
         let consensus =
-            Arc::new(PoSEngine::new(PoSConfig::default(), Some(keys)).with_hcle_chain(slot_chain));
+            Arc::new(PoSEngine::new(PoSConfig::default(), Some(keys)).with_hcle_chains(slot_chain));
         let mut blockchain = Blockchain::new(consensus, None, 45262, None);
         blockchain
             .fund_development_account(&pubkey)
@@ -819,7 +822,7 @@ mod integration_tests {
 
         let (slot_chain, hcle) = genesis_hcle(&keys);
         let consensus =
-            Arc::new(PoSEngine::new(PoSConfig::default(), Some(keys)).with_hcle_chain(slot_chain));
+            Arc::new(PoSEngine::new(PoSConfig::default(), Some(keys)).with_hcle_chains(slot_chain));
         let mut blockchain = Blockchain::new(consensus, None, 45262, None);
         blockchain
             .fund_development_account(&pubkey)
@@ -881,7 +884,7 @@ mod integration_tests {
 
         let (slot_chain, hcle) = genesis_hcle(&keys);
         let consensus =
-            Arc::new(PoSEngine::new(PoSConfig::default(), Some(keys)).with_hcle_chain(slot_chain));
+            Arc::new(PoSEngine::new(PoSConfig::default(), Some(keys)).with_hcle_chains(slot_chain));
         let mut blockchain = Blockchain::new(consensus, None, 45262, None);
         blockchain
             .fund_development_account(&pubkey)

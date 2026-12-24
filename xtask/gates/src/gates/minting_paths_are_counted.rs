@@ -250,13 +250,15 @@ const TRANSFER_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/tokenomics/reward_pool.rs",
-        2,
+        3,
         "one in `pay_epoch`: the epoch payout moves the pool account's own \
          pre-funded balance to the validators, capped by what the pool holds - \
          recorded value changing hands, and nothing is minted. One in \
          `pay_work_lane_share`: the work lane's cut is carved out of those same \
          validator payouts before they are paid, and what it pays is added to \
-         the `paid` total that `pay_epoch` debits from the pool account.",
+         the `paid` total that `pay_epoch` debits from the pool account. One \
+         in `pay_epoch` for the delegators' shares when the table of \
+         unclaimed rewards is full: the same shares, added to the same `paid`.",
     ),
     (
         "src/settlement/binding_proof.rs",

@@ -1,6 +1,7 @@
 use crate::chain::finality::FinalityCert;
 use crate::core::account::AccountState;
 use crate::core::address::Address;
+use crate::core::shared::Shared;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 /// The V1 snapshot file: balances and nonces, no registry. Nothing writes one
@@ -688,7 +689,7 @@ pub struct StateSnapshotV2 {
     // Keeps pre- V2 snapshots compatible: their `None` values get
     // Materialized as the empty registry/tracker on load.
     #[serde(default)]
-    pub registry: Option<crate::registry::PermissionlessRegistry>,
+    pub registry: Option<Shared<crate::registry::PermissionlessRegistry>>,
     #[serde(default)]
     pub liveness: Option<crate::registry::LivenessTracker>,
     #[serde(default)]
@@ -698,19 +699,19 @@ pub struct StateSnapshotV2 {
     // BNS registry was previously NOT round-tripped, so names were lost on restart from snapshot.
     // Now persisted with #[serde(default)] for backwards compatibility (old snapshots -> empty).
     #[serde(default)]
-    pub bns_registry: Option<crate::bns::BnsRegistry>,
+    pub bns_registry: Option<Shared<crate::bns::BnsRegistry>>,
     #[serde(default)]
-    pub nft_registry: Option<crate::socialfi::NftRegistry>,
+    pub nft_registry: Option<Shared<crate::socialfi::NftRegistry>>,
     #[serde(default)]
-    pub marketplace: Option<crate::data_market::MarketplaceRegistry>,
+    pub marketplace: Option<Shared<crate::data_market::MarketplaceRegistry>>,
     #[serde(default, rename = "hub")]
-    pub budlumxyz: Option<crate::budlumxyz::BudlumxyzRegistry>,
+    pub budlumxyz: Option<Shared<crate::budlumxyz::BudlumxyzRegistry>>,
     #[serde(default)]
     pub governance: Option<crate::core::governance::GovernanceState>,
     #[serde(default)]
-    pub ai_registry: Option<crate::ai::registry::AiRegistry>,
+    pub ai_registry: Option<Shared<crate::ai::registry::AiRegistry>>,
     #[serde(default)]
-    pub note_registry: Option<crate::privacy::L1NoteRegistry>,
+    pub note_registry: Option<Shared<crate::privacy::L1NoteRegistry>>,
     #[serde(default)]
     pub bridge_state: Option<crate::cross_domain::BridgeState>,
     /// `PoA` admission records: admins, approvals and the KYC horizons.
@@ -760,7 +761,7 @@ pub struct StateSnapshotV2 {
     /// The B.U.D. registry. `None` reads as empty, which is what a chain
     /// that predates the B.U.D. door had.
     #[serde(default)]
-    pub bud: Option<crate::bud::registry::BudRegistry>,
+    pub bud: Option<Shared<crate::bud::registry::BudRegistry>>,
     /// Proof tasks and unpaid receipts.
     ///
     /// `#[serde(default)]` like its neighbours: a snapshot taken before this
@@ -780,7 +781,7 @@ pub struct StateSnapshotV2 {
     /// `calculate_digest`), so snapshots written by older releases keep
     /// verifying against the pinned digests that existed before identity.
     #[serde(default)]
-    pub identity: Option<crate::registry::IdentityRegistry>,
+    pub identity: Option<Shared<crate::registry::IdentityRegistry>>,
 
     /// The social-fi folder registry (schema-6 bump): which minted tokens
     /// are folders, and what each holds.
@@ -790,12 +791,13 @@ pub struct StateSnapshotV2 {
     /// `calculate_digest`), so snapshots written before folders keep
     /// verifying against their pinned digests.
     #[serde(default)]
-    pub vault: Option<crate::socialfi::VaultRegistry>,
+    pub vault: Option<Shared<crate::socialfi::VaultRegistry>>,
     /// The quantum-account registry (schema-16 bump). `#[serde(default)]` so
     /// pre-registry snapshots load; the field enters the digest under the
     /// `>= 16` gate, so a pre-16 pinned digest stays byte-exact.
     #[serde(default)]
-    pub quantum_accounts: Option<crate::account_abstraction::registry::QuantumAccountRegistry>,
+    pub quantum_accounts:
+        Option<Shared<crate::account_abstraction::registry::QuantumAccountRegistry>>,
     /// The shared-pool deposit escrow (schema-17 bump): the money locked
     /// behind occupancy rows of the `tokenomics::pool_deposit` table.
     /// `#[serde(default)]` so pre-deposit snapshots load; the field enters
@@ -811,14 +813,14 @@ pub struct StateSnapshotV2 {
     /// snapshots load; the field enters the digest under the `>= 18` gate,
     /// so a pre-18 pinned digest stays byte-exact.
     #[serde(default)]
-    pub auth_policies: Option<crate::account_abstraction::auth_policy::AuthPolicyRegistry>,
+    pub auth_policies: Option<Shared<crate::account_abstraction::auth_policy::AuthPolicyRegistry>>,
     /// The Universal Execution Layer state (schema-19 bump): every contract
     /// namespace, the deploy freezes, the UEL base fee, the foreign lane, the
     /// staged migrations and the storage deposit rate. `#[serde(default)]` so
     /// older snapshots load; the field enters the digest under the `>= 19`
     /// gate, so a pre-19 pinned digest stays byte-exact.
     #[serde(default)]
-    pub execution_state: Option<crate::execution::coordinator::state::ExecutionState>,
+    pub execution_state: Option<Shared<crate::execution::coordinator::state::ExecutionState>>,
     /// The sub-atom balance of every account that has one (schema-19 group,
     /// same gate). Part of the account leaf, so a restore without it computes
     /// another accounts root.
@@ -1270,7 +1272,7 @@ impl StateSnapshotV2 {
             return self
                 .bud
                 .as_ref()
-                .is_none_or(|registry| registry == &crate::bud::registry::BudRegistry::default());
+                .is_none_or(|registry| **registry == crate::bud::registry::BudRegistry::default());
         }
         // New snapshots must carry the registry, even when empty. Otherwise a
         // missing field could be silently defaulted into an apparently valid
@@ -1298,7 +1300,7 @@ impl StateSnapshotV2 {
             // Compare the whole value, not `is_empty`: that is an operational
             // predicate and calls an empty bucket empty.
             let unbound_execution = self.execution_state.as_ref().is_some_and(|state| {
-                *state != crate::execution::coordinator::state::ExecutionState::default()
+                **state != crate::execution::coordinator::state::ExecutionState::default()
             });
             let unbound_accounts = self
                 .account_frac_attos
@@ -2329,14 +2331,14 @@ mod tests {
         at5.schema_version = 5;
         let mut at5b = at5.clone();
         at5.identity = None;
-        at5b.identity = Some(crate::registry::IdentityRegistry::new());
+        at5b.identity = Some(crate::registry::IdentityRegistry::new().into());
         assert_ne!(at5.calculate_digest(), at5b.calculate_digest());
 
         let mut at4 = StateSnapshotV2::from_state(&account_state, legacy_params(9));
         at4.schema_version = 4;
         let mut at4b = at4.clone();
         at4.identity = None;
-        at4b.identity = Some(crate::registry::IdentityRegistry::new());
+        at4b.identity = Some(crate::registry::IdentityRegistry::new().into());
         assert_eq!(
             at4.calculate_digest(),
             at4b.calculate_digest(),
@@ -2354,14 +2356,14 @@ mod tests {
         at6.schema_version = 6;
         let mut at6b = at6.clone();
         at6.vault = None;
-        at6b.vault = Some(crate::socialfi::VaultRegistry::new());
+        at6b.vault = Some(crate::socialfi::VaultRegistry::new().into());
         assert_ne!(at6.calculate_digest(), at6b.calculate_digest());
 
         let mut at5 = StateSnapshotV2::from_state(&account_state, legacy_params(9));
         at5.schema_version = 5;
         let mut at5b = at5.clone();
         at5.vault = None;
-        at5b.vault = Some(crate::socialfi::VaultRegistry::new());
+        at5b.vault = Some(crate::socialfi::VaultRegistry::new().into());
         assert_eq!(
             at5.calculate_digest(),
             at5b.calculate_digest(),
@@ -2562,7 +2564,7 @@ mod tests {
         assert!(snapshot.verify(), "the fixture must verify as issued");
 
         // The attack: serve the same snapshot with the note registry emptied.
-        snapshot.note_registry = Some(crate::privacy::L1NoteRegistry::new());
+        snapshot.note_registry = Some(crate::privacy::L1NoteRegistry::new().into());
         assert!(
             !snapshot.verify(),
             "the note registry crossed the wire outside the digest, so a peer \
@@ -3449,7 +3451,7 @@ mod tests {
 
         let mut without_execution = snapshot.clone();
         without_execution.execution_state =
-            Some(crate::execution::coordinator::state::ExecutionState::default());
+            Some(crate::execution::coordinator::state::ExecutionState::default().into());
         let mut without_frac = snapshot.clone();
         without_frac.account_frac_attos = Some(BTreeMap::new());
         let mut without_programs = snapshot;
@@ -3503,7 +3505,7 @@ mod tests {
             }),
             ("execution_state.namespaces", |s| {
                 let state = s.execution_state.as_mut().expect("carried");
-                state.namespaces.clear();
+                state.namespaces = Default::default();
             }),
             ("account_frac_attos", |s| {
                 let rows = s.account_frac_attos.as_mut().expect("carried");

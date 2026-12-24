@@ -45,6 +45,24 @@ across Budlum's execution environments.
 | Per-byte calldata gas | `1` | All envelopes | Matches `gas_schedule.gas_per_byte` |
 | Post-quantum signature verification gas | `500` | Per verified signature | Matches `gas_schedule.gas_per_signature` | <!-- claim:L-FINALITY-01 -->
 
+### What a lasting row costs
+
+A row that nothing ever closes is paid for once and carried by every block
+after it. The tables where a base fee opens one ask for more once they are
+large (`src/tokenomics/pool_deposit.rs`):
+
+| Table | Free | After that |
+|---|---:|---|
+| Accounts | 1,000,000 | 0.001 BUD more in the fee for each account a transaction opens |
+| NFTs | 100,000 | a deposit of 0.01 BUD, back at the burn; four times more per sixteenth past half of 10,000,000 |
+| NFTs of one account | 50,000 | a transfer to it takes the same kind of deposit from the sender, and the NFT carries it along |
+| Notary roots | 32,768 | a deposit from 0.01 BUD until the root retires after 30 days |
+| Apps of the hub | 32,768 | a deposit from 0.01 BUD, for as long as the app stands |
+
+A byte of contract state on the public networks takes a deposit of one atom
+(`uel_storage_deposit_attos_per_byte` of the genesis) from the sender of the
+transaction that writes it; the sender of the one that deletes it gets it back.
+
 ## 2. Cross-Architecture Determinism Rules (`x86_64` == `aarch64`)
 
 1. **Zero floating-point instructions in consensus or contract execution:** WASM float

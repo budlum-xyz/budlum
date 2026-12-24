@@ -19,6 +19,7 @@ use crate::core::chain_config::slash_penalty;
 use crate::registry::evidence::{EvidenceError, SlashingReport};
 use crate::registry::params::RegistryParams;
 use crate::registry::role::RoleId;
+use crate::tokenomics::pool_deposit::crowding_floor;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -277,6 +278,11 @@ pub struct SlashOutcome {
 /// Maximum active delegation positions and pending exits retained in live state.
 /// WIRING: registry surface - the delegation door that reads it lands with its wiring.
 pub const MAX_DELEGATIONS: usize = 100_000;
+
+/// Most rows the active positions and the exits under way take together. A
+/// whole exit turns a position into an exit, so with both counted at the
+/// entry it always has a place.
+const MAX_DELEGATION_ROWS: usize = 2 * MAX_DELEGATIONS;
 // The unbonding period, the commission cap and the per-epoch commission
 // change limit are economic values: they live in `RegistryParams`
 // (`delegation_unbonding_epochs`, `max_validator_commission_ppm`,
@@ -1362,21 +1368,69 @@ impl PermissionlessRegistry {
         }
     }
 
-    /// The entry-side bounds on a new delegation position.
-    fn admit_new_delegation_position(&self, validator: Address, amount: u64) -> Result<(), String> {
-        let floor = self.params.min_delegation_amount;
-        if amount < floor {
+    /// The active positions and the exits under way.
+    const fn delegation_rows(&self) -> usize {
+        self.delegations.len() + self.delegation_unbonding.len()
+    }
+
+    /// The least a new position with `validator` holds now. The fixed minimum
+    /// is small, and the stake behind it comes back: alone it let a tenth of a
+    /// BUD take every place of a validator. Past half full, in the
+    /// validator's share or in the shared table, the least amount grows.
+    fn delegation_entry_floor(&self, validator: &Address) -> u64 {
+        let places =
+            usize::try_from(self.params.max_delegations_per_validator).unwrap_or(MAX_DELEGATIONS);
+        self.params
+            .min_delegation_amount
+            .max(crowding_floor(
+                self.delegation_span(validator).len(),
+                places,
+            ))
+            .max(crowding_floor(self.delegations.len(), MAX_DELEGATIONS))
+            .max(crowding_floor(self.delegation_rows(), MAX_DELEGATION_ROWS))
+    }
+
+    /// What may stay of a position of `held` with `validator` when a part of
+    /// it leaves. A position that would be let in today does not shrink below
+    /// that, or its stake would only be shown at the door; one that is
+    /// smaller already answers to the fixed minimum.
+    fn check_position_remainder(
+        &self,
+        validator: &Address,
+        held: u64,
+        remainder: u64,
+    ) -> Result<(), String> {
+        let entry = self.delegation_entry_floor(validator);
+        let floor = if held >= entry {
+            entry
+        } else {
+            self.params.min_delegation_amount
+        };
+        if remainder > 0 && remainder < floor {
             return Err(format!(
-                "delegation amount must be at least {floor} base units"
+                "the remainder of the position, {remainder}, must be 0 or at least {floor} base units"
             ));
         }
-        if self.delegations.len() >= MAX_DELEGATIONS {
+        Ok(())
+    }
+
+    /// The entry-side bounds on a new delegation position.
+    fn admit_new_delegation_position(&self, validator: Address, amount: u64) -> Result<(), String> {
+        if self.delegations.len() >= MAX_DELEGATIONS
+            || self.delegation_rows() >= MAX_DELEGATION_ROWS
+        {
             return Err("delegation position limit reached".into());
         }
         let cap = self.params.max_delegations_per_validator;
         if (self.delegation_span(&validator).len() as u64) >= cap {
             return Err(format!(
                 "this validator already holds the maximum of {cap} delegation positions"
+            ));
+        }
+        let floor = self.delegation_entry_floor(&validator);
+        if amount < floor {
+            return Err(format!(
+                "delegation amount must be at least {floor} base units"
             ));
         }
         Ok(())
@@ -1437,6 +1491,12 @@ impl PermissionlessRegistry {
         if !merges && live_records >= MAX_DELEGATIONS {
             return Err("redelegation record limit reached".into());
         }
+        let floor = crowding_floor(live_records, MAX_DELEGATIONS);
+        if !merges && amount < floor {
+            return Err(format!(
+                "the redelegation records are crowded: a move must be at least {floor} base units"
+            ));
+        }
         let source = self
             .delegation_slot(delegator, from)
             .map_err(|_| "no active delegation to redelegate from".to_string())?;
@@ -1446,13 +1506,7 @@ impl PermissionlessRegistry {
         }
         // A partial move may not strand a position under the floor that
         // creating one requires.
-        let remainder = source_amount - amount;
-        let floor = self.params.min_delegation_amount;
-        if remainder > 0 && remainder < floor {
-            return Err(format!(
-                "redelegation remainder {remainder} must be 0 or at least {floor} base units"
-            ));
-        }
+        self.check_position_remainder(&from, source_amount, source_amount - amount)?;
         match self.delegation_slot(delegator, to) {
             Ok(index) => {
                 self.delegations[index].amount = self.delegations[index]
@@ -1826,20 +1880,22 @@ impl PermissionlessRegistry {
             ));
         }
         let remainder = available - amount;
-        let floor = self.params.min_delegation_amount;
-        if remainder > 0 && remainder < floor {
-            return Err(format!(
-                "delegation unbond remainder {remainder} must be 0 or at least {floor} base units"
-            ));
-        }
+        self.check_position_remainder(&validator, available, remainder)?;
         let release_epoch = current_epoch.saturating_add(self.params.delegation_unbonding_epochs);
         let has_release_entry = self.delegation_unbonding.iter().any(|entry| {
             entry.delegator == delegator
                 && entry.validator == validator
                 && entry.release_epoch == release_epoch
         });
-        if !has_release_entry && self.delegation_unbonding.len() >= MAX_DELEGATIONS {
-            return Err("delegation unbonding limit reached".into());
+        // A whole exit is never refused for want of room: its position leaves
+        // the place it takes. Only a part of one adds a row.
+        if !has_release_entry && remainder > 0 {
+            let floor = crowding_floor(self.delegation_rows(), MAX_DELEGATION_ROWS);
+            if self.delegation_rows() >= MAX_DELEGATION_ROWS || amount < floor {
+                return Err(format!(
+                    "the exits are crowded: leave whole, or take at least {floor} base units"
+                ));
+            }
         }
         let release_index = self.delegation_unbonding.iter().position(|entry| {
             entry.delegator == delegator
@@ -2367,7 +2423,8 @@ mod tests {
             // Delegators start at 0x10: the zero address is refused.
             let mut byte = [0u8; 32];
             byte[0] = 0x10 + u8::try_from(index).unwrap();
-            reg.delegate(Address::from(byte), validator, 1).unwrap();
+            reg.delegate(Address::from(byte), validator, crowding_floor(15, 16))
+                .unwrap();
         }
         let err = reg
             .delegate(addr(200), validator, 1)
@@ -2398,6 +2455,102 @@ mod tests {
         reg.delegate(addr(9), validator, 100).unwrap();
         reg.delegate(addr(9), validator, 1).unwrap();
         assert_eq!(reg.delegated_amount(addr(9), validator), 101);
+    }
+
+    fn nth(n: usize) -> Address {
+        let mut bytes = [0xD7; 32];
+        bytes[..8].copy_from_slice(&(n as u64).to_be_bytes());
+        Address::from(bytes)
+    }
+
+    /// The stake behind a position comes back, so the fixed minimum let a
+    /// tenth of a BUD take every place of a validator. Its second half asks
+    /// for more, and what came in for more does not shrink back to dust.
+    #[test]
+    fn dust_does_not_take_the_places_of_a_validator() {
+        let mut reg = PermissionlessRegistry::new();
+        let (validator, other) = (addr(1), addr(2));
+        let dust = reg.params().min_delegation_amount;
+        let half = reg.params().max_delegations_per_validator as usize / 2;
+        let floor = crowding_floor(1, 2);
+        for n in 0..half {
+            reg.delegate(nth(n), validator, dust).unwrap();
+        }
+        reg.delegate(addr(9), validator, floor - 1).unwrap_err();
+        reg.delegate(addr(9), validator, floor + dust).unwrap();
+        reg.delegate(addr(9), other, dust)
+            .expect("another validator's places are not crowded");
+        reg.move_delegation(addr(9), other, validator, dust, 0)
+            .expect("a position that stands is grown by any amount");
+
+        let shrink = |reg: &mut PermissionlessRegistry, amount| {
+            reg.begin_delegation_unbonding(addr(9), validator, amount, 0)
+        };
+        shrink(&mut reg, floor).unwrap_err();
+        shrink(&mut reg, 2 * dust).expect("down to the floor");
+        shrink(&mut reg, floor).expect("or whole");
+        // One that came in while there was room answers to its own minimum.
+        reg.delegate(nth(0), validator, 5 * dust).unwrap();
+        reg.begin_delegation_unbonding(nth(0), validator, 4 * dust, 0)
+            .unwrap();
+    }
+
+    /// Small parts taken out of a few positions filled the exits, and nobody
+    /// could leave. A part must be worth its row; a whole exit always goes.
+    #[test]
+    fn nobody_fills_the_exits_for_the_others() {
+        let mut reg = PermissionlessRegistry::new();
+        let validator = addr(1);
+        reg.delegate(addr(9), validator, 10_000).unwrap();
+        reg.delegation_unbonding = (0..MAX_DELEGATION_ROWS)
+            .map(|n| DelegationUnbonding {
+                delegator: nth(n),
+                validator,
+                amount: 1,
+                release_epoch: 7,
+            })
+            .collect();
+        let refused = reg
+            .begin_delegation_unbonding(addr(9), validator, 100, 0)
+            .unwrap_err();
+        assert!(refused.contains("leave whole"), "{refused}");
+        reg.delegate(addr(8), validator, 1 << 60).unwrap_err();
+        reg.begin_delegation_unbonding(addr(9), validator, 10_000, 0)
+            .expect("the whole position leaves");
+        assert_eq!(reg.delegated_amount(addr(9), validator), 0);
+
+        // Half full, a part of dust is refused and one worth its row is not.
+        reg.delegation_unbonding.truncate(MAX_DELEGATION_ROWS / 2);
+        let floor = crowding_floor(1, 2);
+        reg.delegate(addr(9), validator, 3 * floor).unwrap();
+        reg.begin_delegation_unbonding(addr(9), validator, floor - 1, 0)
+            .unwrap_err();
+        reg.begin_delegation_unbonding(addr(9), validator, floor, 0)
+            .unwrap();
+    }
+
+    /// The records of moves are shared as well, for a whole window.
+    #[test]
+    fn dust_moves_do_not_close_redelegation() {
+        let mut reg = PermissionlessRegistry::new();
+        let floor = crowding_floor(1, 2);
+        reg.delegate(addr(9), addr(1), 3 * floor).unwrap();
+        reg.redelegations = (0..MAX_DELEGATIONS / 2)
+            .map(|n| Redelegation {
+                delegator: nth(n),
+                from: addr(3),
+                to: addr(4),
+                amount: 100,
+                release_epoch: 7,
+            })
+            .collect();
+        reg.move_delegation(addr(9), addr(1), addr(2), floor - 1, 0)
+            .unwrap_err();
+        reg.move_delegation(addr(9), addr(1), addr(2), floor, 0)
+            .unwrap();
+        // The records lapse with their window, and the least amount with them.
+        reg.move_delegation(addr(9), addr(1), addr(2), 100, 8)
+            .unwrap();
     }
 
     /// The claimable table is sorted by `(validator, delegator)` too, and the

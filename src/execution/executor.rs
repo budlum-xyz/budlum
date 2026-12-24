@@ -272,28 +272,16 @@ impl Executor {
         }
     }
 
-    /// Lock what a crowded data-market table asks for a new row, beside the
-    /// fee. A row whose id was swept and is written again gives back what its
-    /// first life still held.
-    fn lock_market_row(
+    /// Lock what a crowded table asks for a new row, beside the fee.
+    fn lock_crowded_row(
         state: &mut AccountState,
         tx: &Transaction,
         row: &str,
         deposit: u64,
     ) -> Result<(), BudlumError> {
-        let refused = |e| BudlumError::validation("data_market_deposit", e);
-        state.release_pool_deposit_row(row).map_err(refused)?;
-        if deposit == 0 {
-            return Ok(());
-        }
-        if state.spendable_balance(&tx.from) < tx.fee.saturating_add(deposit) {
-            return Err(refused(format!(
-                "the table is crowded: a new row needs its fee and a deposit of {deposit} atoms"
-            )));
-        }
         state
-            .lock_pool_deposit_row(row, &tx.from, deposit)
-            .map_err(refused)
+            .lock_crowded_row(row, &tx.from, tx.fee, deposit)
+            .map_err(|e| BudlumError::validation("crowded_table_deposit", e))
     }
 
     fn checked_next_nonce(nonce: u64) -> BudlumResult<u64> {
@@ -519,6 +507,25 @@ impl Executor {
         state: &mut AccountState,
         tx: &Transaction,
     ) -> BudlumResult<()> {
+        let accounts = state.accounts.len();
+        let price = state.opening_fee(1);
+        Self::run_transaction(state, tx)?;
+        // Whatever door opened them: on a large chain each new account is
+        // paid for by the fee that covers no more than the base fee without.
+        let opened = state.accounts.len().saturating_sub(accounts) as u64;
+        if price > 0 && opened > 0 && !tx.relays_the_heir() {
+            let due = price.saturating_mul(opened).saturating_add(state.base_fee);
+            if tx.fee < due {
+                return Err(BudlumError::validation(
+                    "account_opening_fee",
+                    format!("the transaction opens {opened} accounts, which takes a fee of {due}"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn run_transaction(state: &mut AccountState, tx: &Transaction) -> BudlumResult<()> {
         check_transaction_features(tx.chain_id, &tx.tx_type)?;
 
         // The zero address is not a sender: only the canonical genesis
@@ -2150,10 +2157,12 @@ impl Executor {
                     content_id,
                     meta: data.meta,
                 };
-                state
+                let deposit = state.nft_registry.mint_deposit();
+                let id = state
                     .nft_registry
                     .mint(tx.from, request, state.epoch_index)
                     .map_err(|e| BudlumError::validation("nft_mint_refused", e.to_string()))?;
+                Self::lock_crowded_row(state, tx, &AccountState::nft_row(id), deposit)?;
 
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
@@ -2195,10 +2204,19 @@ impl Executor {
                         BudlumError::validation("bud_nft_transfer_refused", format!("{e:?}"))
                     })?;
 
+                let row = AccountState::nft_row(id);
+                let held = state.pool_deposit_rows.get(&row).map_or(0, |(_, held)| *held);
+                let asked = state.nft_registry.transfer_deposit(&to);
                 state
                     .nft_registry
                     .transfer(id, &tx.from, to)
                     .map_err(|e| BudlumError::validation("nft_transfer_failed", e.to_string()))?;
+                if to != tx.from && asked > held {
+                    Self::lock_crowded_row(state, tx, &row, asked)?;
+                }
+                state
+                    .move_pool_deposit_row(&row, &to)
+                    .map_err(|e| BudlumError::validation("nft_pool_deposit", e))?;
                 // An empty folder stays a folder in new hands, and only the
                 // new holder can close it: its deposit goes along.
                 state
@@ -2279,6 +2297,9 @@ impl Executor {
                         .nft_registry
                         .burn(id, &tx.from)
                         .map_err(|e| BudlumError::validation("nft_burn_failed", e.to_string()))?;
+                    state
+                        .release_pool_deposit_row(&AccountState::nft_row(id))
+                        .map_err(|e| BudlumError::validation("nft_pool_deposit", e))?;
                     // An empty folder token that is burned must not stay registered.
                     if state.vault.is_folder(id) {
                         state.vault.close_folder(id).map_err(|e| {
@@ -2751,8 +2772,9 @@ impl Executor {
                 // developer's listing, and refused here, before the fee is
                 // taken below: charging for a registration that did not
                 // happen would be the worse of the two failures.
-                state
-                    .budlumxyz
+                let hub = &mut state.budlumxyz;
+                let deposit = hub.app_deposit();
+                let app = hub
                     .register_app(
                         name.clone(),
                         tx.from,
@@ -2781,6 +2803,9 @@ impl Executor {
                         ),
                     ));
                 }
+                state
+                    .lock_crowded_row(&format!("hub-app:{app}"), &tx.from, hub_total, deposit)
+                    .map_err(|e| BudlumError::validation("crowded_table_deposit", e))?;
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender
                     .balance
@@ -3212,7 +3237,7 @@ impl Executor {
                     .marketplace
                     .bind_content_to_asset(asset_manifest_id, asset_id, asset_owner)
                     .map_err(|e| BudlumError::validation("pollen_asset_bind_failed", e))?;
-                Self::lock_market_row(state, tx, &row, deposit)?;
+                Self::lock_crowded_row(state, tx, &row, deposit)?;
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
                     BudlumError::validation("balance_underflow", "balance underflow")
@@ -3234,7 +3259,7 @@ impl Executor {
                     .create_sale_authorization_by_seller(authorization, height)
                     .map_err(|e| BudlumError::validation("pollen_sale_authorization_failed", e))?;
                 let row = AccountState::sale_authorization_row(&id);
-                Self::lock_market_row(state, tx, &row, deposit)?;
+                Self::lock_crowded_row(state, tx, &row, deposit)?;
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
                     BudlumError::validation("balance_underflow", "balance underflow")
@@ -3280,7 +3305,7 @@ impl Executor {
                     .create_access_grant_by_owner(grant)
                     .map_err(|e| BudlumError::validation("pollen_grant_failed", e))?;
                 let row = AccountState::access_grant_row(&id);
-                Self::lock_market_row(state, tx, &row, deposit)?;
+                Self::lock_crowded_row(state, tx, &row, deposit)?;
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
                     BudlumError::validation("balance_underflow", "balance underflow")
@@ -8351,7 +8376,30 @@ mod tests {
             DEFAULT_CHAIN_ID,
             TransactionType::NftTransfer,
         );
+        // Nobody asks the receiver, so gifts could fill an account's list.
+        // Past half of it the sender pays for the place, and the money goes
+        // along with the NFT.
+        let received = crate::socialfi::MAX_NFTS_PER_OWNER as u64 / 2;
+        state
+            .nft_registry
+            .ownership
+            .insert(bob, (1_000..1_000 + received).collect());
+        let floor = crate::tokenomics::pool_deposit::crowding_floor(1, 2);
+        let mut poor = state.clone();
+        poor.get_or_create(&alice).balance = floor + transfer_tx.fee - 1;
+        Executor::apply_transaction_checked(&mut poor, &transfer_tx).unwrap_err();
+        state.add_balance(&alice, floor);
+        let before = (state.get_balance(&alice), state.get_balance(&bob));
+        let committed = state.total_bud_committed();
         Executor::apply_transaction_checked(&mut state, &transfer_tx).unwrap();
+        assert_eq!(
+            state.get_balance(&alice),
+            before.0 - floor - transfer_tx.fee
+        );
+        assert_eq!(
+            state.pool_deposit_rows.get(&AccountState::nft_row(id)),
+            Some(&(bob, floor))
+        );
         assert_eq!(state.nft_registry.get_nft(id).unwrap().owner, bob);
         assert_eq!(state.bud.nft_binding(&bud_nft_id), Some((key, bob.0)));
         assert_eq!(state.bud.object(&key).unwrap().owner, bob.0);
@@ -8379,6 +8427,9 @@ mod tests {
             TransactionType::NftBurn,
         );
         Executor::apply_transaction_checked(&mut state, &bob_burn).unwrap();
+        assert!(state.pool_deposit_rows.is_empty());
+        assert_eq!(state.get_balance(&bob), before.1 + floor - bob_burn.fee);
+        assert!(state.total_bud_committed() <= committed);
         assert!(state.nft_registry.get_nft(id).is_none());
         assert!(state.bud.nft_binding(&bud_nft_id).is_none());
         assert!(state.bud.object(&key).is_none());

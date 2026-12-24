@@ -5,6 +5,7 @@ use super::{
 use crate::core::account::AccountState;
 use crate::core::address::Address;
 
+use crate::consensus::hash_chain_election::{HcleChains, HcleError};
 use crate::consensus::split_resolver::{resolve_split_tie, SplitCandidate, SplitDecision};
 use crate::core::block::Block;
 use sha3::{Digest, Sha3_256};
@@ -294,7 +295,9 @@ pub struct PoSEngine {
     signer: Option<Arc<dyn ConsensusSigner>>,
     epoch_seed: RwLock<[u8; 32]>,
     /// This node's HCLE Chain, when it produces with one.
-    hcle_chain: Option<Arc<crate::consensus::hash_chain_election::HcleChain>>,
+    /// The HCLE chains this node opens, a store for each seed it holds; the
+    /// one that opened a block last comes first.
+    hcle_chains: Arc<std::sync::Mutex<Vec<HcleChains>>>,
     round_prices: RoundPriceBook,
     /// The lane A signer (BUDL), built from the validator keys' lane seed:
     /// at start-up by the node ([`PoSEngine::with_lane_a_signer`]), else on
@@ -359,7 +362,7 @@ impl PoSEngine {
             validator_keys,
             signer: None,
             epoch_seed: RwLock::new([0u8; 32]),
-            hcle_chain: None,
+            hcle_chains: Arc::default(),
             round_prices: RoundPriceBook::new(),
             lane_a: Arc::new(std::sync::Mutex::new(None)),
             lane_a_mark: None,
@@ -507,14 +510,14 @@ impl PoSEngine {
         self
     }
 
-    /// Produce with `chain` once its commitment is registered and active.
-    /// A validator without one cannot lead a slot.
+    /// Produce with whichever of `chains` the state names as the validator's
+    /// registered one, beside those of another seed given before. A validator
+    /// without one cannot lead a slot.
     #[must_use]
-    pub fn with_hcle_chain(
-        mut self,
-        chain: crate::consensus::hash_chain_election::HcleChain,
-    ) -> Self {
-        self.hcle_chain = Some(Arc::new(chain));
+    pub fn with_hcle_chains(self, chains: HcleChains) -> Self {
+        if let Ok(mut held) = self.hcle_chains.lock() {
+            held.push(chains);
+        }
         self
     }
 
@@ -533,18 +536,25 @@ impl PoSEngine {
         let Some(commitment) = validator.hcle.as_ref().and_then(|r| r.at_epoch(epoch)) else {
             return Ok(None);
         };
-        let chain = self.hcle_chain.as_ref().ok_or_else(|| {
-            ConsensusError("The validator registered a HCLE Chain this node does not hold".into())
-        })?;
-        let reveal = chain
-            .reveal_for_remaining(commitment.remaining())
-            .map_err(|e| ConsensusError(format!("HCLE reveal unavailable: {e:?}")))?;
-        if !commitment.accepts(&reveal) {
-            return Err(ConsensusError(
-                "This node's HCLE Chain does not open the registered commitment".into(),
-            ));
+        let mut stores = self
+            .hcle_chains
+            .lock()
+            .map_err(|_| ConsensusError("The HCLE chains are poisoned".into()))?;
+        for at in 0..stores.len() {
+            match stores.get_mut(at).map(|store| store.reveal_for(commitment)) {
+                Some(Err(HcleError::NotHeld)) | None => {}
+                Some(Err(e)) => {
+                    return Err(ConsensusError(format!("HCLE reveal unavailable: {e:?}")))
+                }
+                Some(Ok(reveal)) => {
+                    stores.swap(0, at);
+                    return Ok(Some(reveal));
+                }
+            }
         }
-        Ok(Some(reveal))
+        Err(ConsensusError(
+            "The validator registered a HCLE Chain this node does not hold".into(),
+        ))
     }
 
     pub(crate) fn verify_evidence(&self, evidence: &SlashingEvidence) -> bool {
@@ -1816,6 +1826,17 @@ impl ConsensusEngine for PoSEngine {
         }
         tx.sign(&keys.sig_key);
         Ok(())
+    }
+    fn next_hcle_registration(
+        &self,
+        in_force: &crate::consensus::hash_chain_election::HcleCommitment,
+    ) -> Option<([u8; 32], u64)> {
+        let mut stores = self.hcle_chains.lock().ok()?;
+        // The next chain is of the seed the validator already uses.
+        let store = stores
+            .iter_mut()
+            .find_map(|store| store.find(in_force).is_some().then_some(store))?;
+        store.registration_after(Some(in_force))
     }
     fn lane_b_hcle_reveal(&self, head: &[u8; 32]) -> Option<[u8; 32]> {
         let mut chains = self.lane_b_hcle.as_ref()?.lock().ok()?;

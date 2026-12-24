@@ -479,7 +479,7 @@ impl MarketplaceRegistry {
         }
         let id = self.next_offer_id;
         // Third instance of the same shape, after `NftRegistry::mint` and
-        // `BudlumxyzRegistry::register_app`: `insert` overwrites, and the
+        // the hub's `register_app`: `insert` overwrites, and the
         // record it replaces is another seller's offer. Theirs vanishes from
         // `offers` while the id keeps resolving, now to this seller's price
         // and content.
@@ -2256,7 +2256,7 @@ mod tests {
     /// A counter behind its own contents must not overwrite an offer.
     ///
     /// Third instance of the shape fixed in `NftRegistry::mint` and
-    /// `BudlumxyzRegistry::register_app`. The overwritten record is another
+    /// the hub's `register_app`. The overwritten record is another
     /// seller's: theirs disappears from `offers` while the id keeps
     /// resolving, now to this seller's price and content, so a buyer paying
     /// against that id pays the wrong party for the wrong thing.
