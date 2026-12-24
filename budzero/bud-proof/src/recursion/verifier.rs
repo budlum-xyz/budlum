@@ -26,7 +26,7 @@ use p3_goldilocks::Goldilocks;
 use p3_merkle_tree::PrunedMerklePaths;
 use p3_symmetric::{MerkleCap, Permutation};
 
-use super::air::{MAX_CHILD_COLUMNS, RECURSION_MAX_LOG_ROWS};
+use super::air::{MAX_CHILD_OPENINGS, RECURSION_MAX_LOG_ROWS};
 use super::builder::{Builder, Lane, Wire};
 use super::config::{RecursionConfig, RecursionHidingConfig, DIGEST, EF, F, RATE, WIDTH};
 use crate::bud_stark::{get_log_num_quotient_chunks, Commitments, OpenedValues, Proof};
@@ -123,14 +123,9 @@ impl ChildShape {
 
     /// Refuse a shape outside the one the soundness figures are for.
     pub(super) fn check(&self) -> Result<(), String> {
-        let columns: usize = self
-            .claims()
-            .iter()
-            .flatten()
-            .map(|points| points.first().copied().unwrap_or(0))
-            .sum();
-        if columns > MAX_CHILD_COLUMNS {
-            return Err(format!("a child of {columns} columns"));
+        let openings: usize = self.claims().iter().flatten().flatten().sum();
+        if openings > MAX_CHILD_OPENINGS {
+            return Err(format!("a child of {openings} openings"));
         }
         if self.degree_bits > RECURSION_MAX_LOG_ROWS {
             return Err(format!("a child of 2^{} rows", self.degree_bits));
@@ -1367,5 +1362,24 @@ impl Hasher {
             level = above;
         }
         paths
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chips::fib::FibonacciAir;
+
+    /// The low-degree test batches a column once per opening point, so the
+    /// bound the soundness figure stands on is a bound on openings.
+    #[test]
+    fn a_child_is_bounded_by_its_openings() {
+        let mut shape = ChildShape::new(&FibonacciAir, 3, 0, 0, false);
+        let quotient = 3 * shape.quotient_chunks;
+        shape.main_width = (MAX_CHILD_OPENINGS - quotient) / 2;
+        shape.check().expect("within the bound");
+        shape.main_width += 1;
+        assert!(shape.main_width < MAX_CHILD_OPENINGS);
+        shape.check().expect_err("more openings than the bound");
     }
 }

@@ -82,8 +82,10 @@ pub const RECURSION_AUX_WIDTH: usize = GROUPS + 1;
 
 /// Rows of the longest circuit or child, as a power of two.
 pub const RECURSION_MAX_LOG_ROWS: usize = 20;
-/// Columns of the widest child, all commitments together.
-pub const MAX_CHILD_COLUMNS: usize = 4096;
+/// Openings of the widest child, all commitments together: a column opened at
+/// two points counts twice, because the low-degree test batches one quotient,
+/// with a power of the challenge of its own, per column and point.
+pub const MAX_CHILD_OPENINGS: usize = 4096;
 /// Ports of the recursion bus per row.
 const RECURSION_BUS_PORTS: usize = 37;
 /// Fields of one port: the address and three value limbs.

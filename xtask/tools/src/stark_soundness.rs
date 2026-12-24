@@ -16,8 +16,7 @@
 //!
 //! # Why these formulas
 //!
-//! The arithmetic is a port of Plonky3's own `p3-security` crate (0.7.0, the version
-//! the prover is pinned to), which mirrors the Ethereum Foundation `soundcalc`
+//! The arithmetic is a port of Plonky3's own `p3-security` crate, version 0.7.0, which mirrors the Ethereum Foundation `soundcalc`
 //! calculator [S-17] and the papers below. The port is dependency-free on purpose
 //! (this crate has no dependencies). Every term is `-log2(error)`, higher is better,
 //! and the composite is the minimum over terms (the round-by-round convention used by
@@ -31,8 +30,8 @@
 //!   with `c` the number of opening points and `chunks` the quotient split.
 //! * `LogUp`: `N * (W + 2) / |F|` with `N` the number of interactions times `k`
 //!   and `W` the widest message.
-//! * Batching of committed columns into one low-degree test (Johnson regime):
-//!   `2 (m + 1/2)^5 n / (3 rho^(3/2)) * (columns - 1) / |F|`.
+//! * Batching of the openings into one low-degree test (Johnson regime):
+//!   `2 (m + 1/2)^5 n / (3 rho^(3/2)) * (openings - 1) / |F|`.
 //! * FRI commit phase, unique decoding: `(arity - 1) (n + 1) / |F|`, plus the
 //!   commit-phase grinding bits.
 //! * FRI commit phase, list decoding (BCHKS25 Theorem 1.5):
@@ -128,8 +127,9 @@ pub struct Setup {
     pub ext_degree: u32,
     /// `log2` of the longest trace.
     pub log_trace: u32,
-    /// Committed columns batched into the low-degree test.
-    pub batched_columns: u32,
+    /// Openings batched into the low-degree test: `p3-fri` gives every column a
+    /// power of the batching challenge per point it is opened at.
+    pub batched_openings: u32,
     /// Output length of the Merkle hash in bits.
     pub hash_bits: u32,
     /// Upper bounds on the `LogUp` interactions per row and on the fields of
@@ -292,9 +292,9 @@ fn query_bits(alpha: f64, fri: &Fri) -> f64 {
     f(fri.query_pow_bits) - f(fri.num_queries) * alpha.log2()
 }
 
-/// Batching of the committed columns into one low-degree test, list-decoding regime.
+/// Batching of the openings into one low-degree test, list-decoding regime.
 fn batch_list(setup: &Setup, m: u32) -> Option<f64> {
-    if setup.batched_columns < 2 {
+    if setup.batched_openings < 2 {
         return None;
     }
     let fri = &setup.fri;
@@ -303,16 +303,16 @@ fn batch_list(setup: &Setup, m: u32) -> Option<f64> {
     let constant = (2.0 * m_half.powi(5) / 3.0).log2();
     let log_rho_neg = 1.5 * f(fri.log_blowup);
     let error = log_n + constant + log_rho_neg;
-    Some((field_bits(setup) - (error + (f(setup.batched_columns) - 1.0).log2())).max(0.0))
+    Some((field_bits(setup) - (error + (f(setup.batched_openings) - 1.0).log2())).max(0.0))
 }
 
 /// Batching, unique-decoding regime.
 fn batch_unique(setup: &Setup) -> Option<f64> {
-    if setup.batched_columns < 2 {
+    if setup.batched_openings < 2 {
         return None;
     }
     let error = f(setup.log_trace) + f(setup.fri.log_blowup);
-    Some((field_bits(setup) - (error + (f(setup.batched_columns) - 1.0).log2())).max(0.0))
+    Some((field_bits(setup) - (error + (f(setup.batched_openings) - 1.0).log2())).max(0.0))
 }
 
 fn collision_bits(setup: &Setup) -> f64 {
@@ -634,10 +634,8 @@ pub fn parse_pq_profile(prover_src: &str, base: &Setup) -> Result<Setup, String>
         ));
     }
     let base_ext = u64::from(base.ext_degree);
-    let base_cols = u64::from(base.batched_columns);
-    let trace_cols = base_cols - 3 * base_ext - constraint_chunks_u64() * base_ext;
-    let batched =
-        trace_cols + u64::from(3 * ext_degree) + constraint_chunks_u64() * u64::from(ext_degree);
+    let batched = u64::from(base.batched_openings) - challenge_openings(base_ext)
+        + challenge_openings(u64::from(ext_degree));
     Ok(Setup {
         fri: Fri {
             log_blowup: c("PQ_PROFILE_LOG_BLOWUP")?,
@@ -649,7 +647,7 @@ pub fn parse_pq_profile(prover_src: &str, base: &Setup) -> Result<Setup, String>
         },
         ext_degree,
         log_trace: base.log_trace,
-        batched_columns: u32::try_from(batched).map_err(|e| format!("column count: {e}"))?,
+        batched_openings: u32::try_from(batched).map_err(|e| format!("opening count: {e}"))?,
         hash_bits: c("PQ_PROFILE_MERKLE_HASH_BITS")?,
         bus: VM_BUS,
     })
@@ -682,7 +680,7 @@ pub fn read_recursion(root: &Path, base: &Setup) -> Result<Setup, String> {
     };
     Ok(Setup {
         log_trace: const_u32(&air, "RECURSION_MAX_LOG_ROWS")?,
-        batched_columns: const_u32(&air, "MAX_CHILD_COLUMNS")?,
+        batched_openings: const_u32(&air, "MAX_CHILD_OPENINGS")?,
         bus: (
             const_u32(&air, "RECURSION_BUS_PORTS")?,
             const_u32(&air, "RECURSION_BUS_FIELDS")?,
@@ -715,19 +713,22 @@ pub fn read_setup(root: &Path) -> Result<Setup, String> {
     let main = const_value(&air, "TRACE_WIDTH")?;
     let pre = const_value(&air, "PREPROCESSED_WIDTH")?;
     let ext_degree = parse_ext_degree(&prover)?;
-    // Main trace, preprocessed trace, three accumulator columns in the extension
-    // field and the quotient chunks (each an extension element, so `degree` base
-    // columns).
-    let batched =
-        main + pre + u64::from(3 * ext_degree) + (constraint_chunks_u64() * u64::from(ext_degree));
+    let batched = u64::from(AIR_COMBO) * (main + pre) + challenge_openings(u64::from(ext_degree));
     Ok(Setup {
         fri: parse_fri(&prover)?,
         ext_degree,
         log_trace: log2_exact(max_trace)?,
-        batched_columns: u32::try_from(batched).map_err(|e| format!("column count: {e}"))?,
+        batched_openings: u32::try_from(batched).map_err(|e| format!("opening count: {e}"))?,
         hash_bits: HASH_OUTPUT_BITS,
         bus: VM_BUS,
     })
+}
+
+/// Openings of the columns whose number depends on the extension degree: three
+/// accumulator columns at the current and the next row and the quotient chunks at
+/// one point, each an extension element, so `degree` base columns.
+fn challenge_openings(degree: u64) -> u64 {
+    (u64::from(3 * AIR_COMBO) + constraint_chunks_u64()) * degree
 }
 
 fn constraint_chunks_u64() -> u64 {
@@ -802,7 +803,7 @@ fn render_parameters(setup: &Setup) -> String {
         "| longest trace (`MAX_TRACE_LEN`) | 2^{} |",
         setup.log_trace
     );
-    let _ = writeln!(s, "| batched columns | {} |", setup.batched_columns);
+    let _ = writeln!(s, "| batched openings | {} |", setup.batched_openings);
     s.push_str("| Merkle hash | Keccak-256 (256 bit output) |\n\n");
     s
 }
@@ -835,7 +836,7 @@ trees do not.\n\n",
         pq.ext_degree
     );
     let _ = writeln!(s, "| challenge field size | 2^{:.1} |", field_bits(pq));
-    let _ = writeln!(s, "| batched columns | {} |", pq.batched_columns);
+    let _ = writeln!(s, "| batched openings | {} |", pq.batched_openings);
     let _ = writeln!(s, "| Merkle hash output | {} bit |", pq.hash_bits);
     s.push_str("\n| Reading | Bits | Binding term | Regime |\n|---|---|---|---|\n");
     for (label, r) in [
@@ -870,10 +871,10 @@ fn render_recursion(setup: &Setup) -> String {
     let _ = writeln!(
         s,
         "The same FRI parameters over the largest shape `Tree::new` admits for a child or a recursive proof: \
-2^{} rows, {} batched columns, {} `LogUp` ports of {} fields per row. The Merkle hash is the width-12 Poseidon \
+2^{} rows, {} batched openings, {} `LogUp` ports of {} fields per row. The Merkle hash is the width-12 Poseidon \
 permutation with four lanes of capacity and output. The statement of a tree rests on every level, so the \
 error of a tree is at most the sum over its proofs.\n",
-        setup.log_trace, setup.batched_columns, setup.bus.0, setup.bus.1
+        setup.log_trace, setup.batched_openings, setup.bus.0, setup.bus.1
     );
     s.push_str("| Reading | Bits | Binding term | Regime |\n|---|---|---|---|\n");
     for (label, r) in [
@@ -1047,7 +1048,7 @@ pub fn self_test() -> Result<String, String> {
         },
         ext_degree: 2,
         log_trace: 10,
-        batched_columns: 10,
+        batched_openings: 10,
         hash_bits: HASH_OUTPUT_BITS,
         bus: VM_BUS,
     };
@@ -1068,7 +1069,7 @@ pub fn self_test() -> Result<String, String> {
         },
         ext_degree: 5,
         log_trace: 20,
-        batched_columns: 900,
+        batched_openings: 900,
         hash_bits: HASH_OUTPUT_BITS,
         bus: VM_BUS,
     };
@@ -1255,7 +1256,7 @@ fn build_config() {\n\
             fri: parse_fri(SRC).expect("fri"),
             ext_degree: 5,
             log_trace: 20,
-            batched_columns: 900,
+            batched_openings: 900,
             hash_bits: HASH_OUTPUT_BITS,
             bus: VM_BUS,
         };
@@ -1274,7 +1275,7 @@ fn build_config() {\n\
             fri: parse_fri(SRC).expect("fri"),
             ext_degree: 5,
             log_trace: 20,
-            batched_columns: 900,
+            batched_openings: 900,
             hash_bits: HASH_OUTPUT_BITS,
             bus: VM_BUS,
         };
@@ -1291,7 +1292,7 @@ fn build_config() {\n\
                 fri,
                 ext_degree: degree,
                 log_trace: 20,
-                batched_columns: 900,
+                batched_openings: 900,
                 hash_bits: HASH_OUTPUT_BITS,
                 bus: VM_BUS,
             })
@@ -1307,7 +1308,7 @@ fn build_config() {\n\
             fri: parse_fri(SRC).expect("fri"),
             ext_degree: 3,
             log_trace: 20,
-            batched_columns: 100 + 9 + 24,
+            batched_openings: 200 + 18 + 24,
             hash_bits: HASH_OUTPUT_BITS,
             bus: VM_BUS,
         };
@@ -1322,9 +1323,27 @@ pub const PQ_PROFILE_MERKLE_HASH_BITS: u32 = 512;\n";
         let pq = parse_pq_profile(src, &base).expect("profile");
         assert_eq!(pq.ext_degree, 5);
         assert_eq!(pq.hash_bits, 512);
-        assert_eq!(pq.batched_columns, 100 + 15 + 40);
+        assert_eq!(pq.batched_openings, 200 + 30 + 40);
         let missing = src.replace("PQ_PROFILE_NUM_QUERIES", "OTHER");
         assert!(parse_pq_profile(&missing, &base).is_err());
+    }
+
+    /// `p3-fri` weighs every column once per opening point. Counting columns
+    /// alone reads one bit too many.
+    #[test]
+    fn a_column_opened_twice_is_batched_twice() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let setup = read_setup(&root).expect("setup");
+        let air = std::fs::read_to_string(root.join(AIR_REL)).expect("air");
+        let trace = const_value(&air, "TRACE_WIDTH").expect("main")
+            + const_value(&air, "PREPROCESSED_WIDTH").expect("preprocessed");
+        assert!(u64::from(setup.batched_openings) > 2 * trace);
+        let once = Setup {
+            batched_openings: setup.batched_openings / 2,
+            ..setup
+        };
+        let lost = batch_unique(&once).expect("once") - batch_unique(&setup).expect("twice");
+        assert!((lost - 1.0).abs() < 0.01, "{lost}");
     }
 
     #[test]
@@ -1336,7 +1355,7 @@ pub const PQ_PROFILE_MERKLE_HASH_BITS: u32 = 512;\n";
             },
             ext_degree: 5,
             log_trace: 20,
-            batched_columns: 900,
+            batched_openings: 900,
             hash_bits: 256,
             bus: VM_BUS,
         };
