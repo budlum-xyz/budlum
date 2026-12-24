@@ -4,6 +4,7 @@
 //! |---|---|
 //! | Two thirds of lane A turn, lane B honest | A conflicting checkpoint cannot be final |
 //! | Two thirds of lane B turn, lane A honest | The same |
+//! | Just under a third of both lanes turn, honest votes split at random | At most one of two blocks is final |
 //! | More than a third of both lanes turn, two certificates | Evidence; both lanes slashed |
 //! | A lane B member signs two locks for one height and round | Slashed |
 //! | An echo domain stops or contradicts | The grade falls or the domain freezes; finality goes on |
@@ -132,6 +133,183 @@ fn the_honest_checkpoint_still_finalizes_and_the_attacker_cannot_overwrite_it() 
     let other = cert(&mut lanes(3), 10, 2, 3, 3);
     assert!(s.apply_certificate(&other, &mut w, P).is_err());
     assert_eq!(s.certificates.get(&10), Some(&honest.digest()));
+}
+
+/// Lanes of nine members each, of the weights `a` and `b`.
+fn weighted(a: &[u128; 9], b: &[u128; 9]) -> Lanes {
+    let mut l = lanes(9);
+    for (set, weights) in [(&mut l.a, a), (&mut l.b, b)] {
+        for (member, weight) in set.members.values_mut().zip(weights) {
+            member.weight = *weight;
+        }
+    }
+    l
+}
+
+/// The members of `all` whose place in `votes` is one of `sides`.
+fn voted(
+    all: &[crate::consensus::ldf::certificate::LaneAttestation],
+    votes: &[u8],
+    sides: &[u8],
+) -> Vec<crate::consensus::ldf::certificate::LaneAttestation> {
+    all.iter()
+        .zip(votes)
+        .filter(|(_, vote)| sides.contains(vote))
+        .map(|(attestation, _)| attestation.clone())
+        .collect()
+}
+
+/// The most members, in the order `priority` gives, whose weight stays below
+/// a third: one more unit of weight and two conflicting quorums could share
+/// only them.
+fn turned_below_a_third(set: &LaneSet, priority: &[usize]) -> Vec<usize> {
+    let weights: Vec<u128> = set.members.values().map(|m| m.weight).collect();
+    let total: u128 = weights.iter().sum();
+    let mut turned = Vec::new();
+    let mut weight = 0;
+    for index in priority {
+        if 3 * (weight + weights[*index]) < total {
+            weight += weights[*index];
+            turned.push(*index);
+        }
+    }
+    turned
+}
+
+/// Two blocks compete for one checkpoint. The turned members of both lanes
+/// sign both, up to one unit below a third of each lane; every honest member
+/// signs one of them or stays silent. However the honest votes fall, and
+/// whichever certificate a node sees first, no two nodes finalize different
+/// blocks.
+#[test]
+fn no_split_of_the_votes_finalizes_two_blocks_with_less_than_a_third_turned() {
+    use proptest::prelude::*;
+    use proptest::test_runner::{Config, TestRunner};
+
+    const A: [u128; 9] = [1, 7, 3, 9, 4, 2, 8, 6, 5];
+    const B: [u128; 9] = [2, 2, 1, 2, 1, 2, 2, 1, 2];
+    // The second set of keys is a restored copy: a device signs a leaf once.
+    let (mut one, mut two) = (weighted(&A, &B), weighted(&A, &B));
+    let (all_one, all_two) = (cert(&mut one, 10, 1, 9, 9), cert(&mut two, 10, 2, 9, 9));
+    let (left, right) = (std::cell::Cell::new(0u32), std::cell::Cell::new(0u32));
+
+    let order = || Just((0usize..9).collect::<Vec<_>>()).prop_shuffle();
+    // An honest vote: mostly for the first block, the second, or silence, so
+    // that quorums on either side are common.
+    let votes = || {
+        prop_oneof![Just([8, 1, 1]), Just([1, 8, 1]), Just([4, 4, 1])].prop_flat_map(|[a, b, c]| {
+            proptest::collection::vec(
+                prop_oneof![a => Just(1u8), b => Just(2u8), c => Just(0u8)],
+                9,
+            )
+        })
+    };
+    TestRunner::new(Config::with_cases(96))
+        .run(
+            &(order(), order(), votes(), votes()),
+            |(order_a, order_b, mut votes_a, mut votes_b)| {
+                for index in turned_below_a_third(&one.a, &order_a) {
+                    votes_a[index] = 3;
+                }
+                for index in turned_below_a_third(&one.b, &order_b) {
+                    votes_b[index] = 3;
+                }
+                let of = |all: &crate::consensus::ldf::certificate::LdfCertificate, side: u8| {
+                    let mut c = all.clone();
+                    c.lane_a = voted(&all.lane_a, &votes_a, &[side, 3]);
+                    c.lane_b = voted(&all.lane_b, &votes_b, &[side, 3]);
+                    c
+                };
+                let (first, second) = (of(&all_one, 1), of(&all_two, 2));
+                let finalizes = |cert| {
+                    let (mut s, mut w) = state_with(&one);
+                    let done = s.apply_certificate(cert, &mut w, P).is_ok();
+                    prop_assert_eq!(s.final_height, if done { 10 } else { 0 });
+                    Ok(done)
+                };
+                let (first, second) = (finalizes(&first)?, finalizes(&second)?);
+                prop_assert!(!(first && second));
+                left.set(left.get() + u32::from(first));
+                right.set(right.get() + u32::from(second));
+                Ok(())
+            },
+        )
+        .unwrap();
+    // The run is not vacuous: both blocks were final in some of the splits.
+    assert!(
+        left.get() > 5 && right.get() > 5,
+        "{} / {}",
+        left.get(),
+        right.get()
+    );
+}
+
+/// The bound is exact: with a full third of both lanes turned, an even split
+/// of the honest members gives two valid certificates.
+#[test]
+fn a_full_third_turned_in_both_lanes_is_where_safety_ends() {
+    let even = [1u128; 9];
+    let (mut one, mut two) = (weighted(&even, &even), weighted(&even, &even));
+    let of = |all: crate::consensus::ldf::certificate::LdfCertificate, votes: [u8; 9], side| {
+        let mut c = all.clone();
+        c.lane_a = voted(&all.lane_a, &votes, &[side, 3]);
+        c.lane_b = voted(&all.lane_b, &votes, &[side, 3]);
+        c
+    };
+    let third = [3, 3, 3, 1, 1, 1, 2, 2, 2];
+    let (all_one, all_two) = (cert(&mut one, 10, 1, 9, 9), cert(&mut two, 10, 2, 9, 9));
+    let fork = [of(all_one.clone(), third, 1), of(all_two.clone(), third, 2)];
+    for certificate in &fork {
+        let (mut s, mut w) = state_with(&one);
+        s.apply_certificate(certificate, &mut w, P).unwrap();
+    }
+    // Whoever holds both certificates holds the evidence against all six.
+    assert_eq!(fork[0].double_signers(&fork[1]).len(), 6);
+    // One turned member less in either lane, and only one side is left.
+    let below = [3, 3, 1, 1, 1, 1, 2, 2, 2];
+    for lane in [Lane::A, Lane::B] {
+        let mut short = fork[1].clone();
+        let fewer = of(all_two.clone(), below, 2);
+        match lane {
+            Lane::A => short.lane_a = fewer.lane_a,
+            Lane::B => short.lane_b = fewer.lane_b,
+        }
+        let (mut s, mut w) = state_with(&one);
+        assert!(matches!(
+            s.apply_certificate(&short, &mut w, P),
+            Err(LdfError::Certificate(CertificateError::NoQuorum { lane: short, .. })) if short == lane
+        ));
+    }
+}
+
+/// Certificates reach a node in any order, late, twice, and for two blocks of
+/// one height: `final_height` never falls and a recorded checkpoint never
+/// changes.
+#[test]
+fn final_height_never_falls_whatever_order_certificates_come_in() {
+    use proptest::prelude::*;
+    use proptest::test_runner::{Config, TestRunner};
+
+    let arrivals = proptest::collection::vec((1u64..=80, 1u8..=2), 1..200);
+    TestRunner::new(Config::with_cases(200))
+        .run(&arrivals, |arrivals| {
+            let mut s = LdfState::default();
+            let mut recorded = BTreeMap::new();
+            for (checkpoint, block) in arrivals {
+                let (height, before) = (checkpoint * 5, s.final_height);
+                let accepted = s.record_certificate(height, [block; 32]).is_ok();
+                prop_assert!(s.final_height >= before);
+                if accepted {
+                    prop_assert_eq!(*recorded.entry(height).or_insert(block), block);
+                }
+                prop_assert_eq!(s.final_height, recorded.keys().last().copied().unwrap_or(0));
+                for (height, digest) in &s.certificates {
+                    prop_assert_eq!(digest, &[recorded[height]; 32]);
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
 }
 
 /// A chain at its first checkpoint, whose lanes are four members each.

@@ -2373,6 +2373,36 @@ mod tests {
         assert_eq!(threshold, u64::MAX);
     }
 
+    /// A validator is eligible in the share of the turns its stake is of the
+    /// whole: the draw of the slot and round against the threshold, exactly as
+    /// production and validation run it. Eight validators of one to eight
+    /// parts, 12,000 turns each; the bound is five standard deviations.
+    #[test]
+    fn turns_are_proportional_to_stake() {
+        use crate::consensus::hash_chain_election::eligibility_output;
+        const TURNS: u64 = 12_000;
+        const PARTS: u64 = 36;
+        let engine = PoSEngine::new(PoSConfig::default(), None);
+        for part in 1..=8u64 {
+            let address = Address::from([u8::try_from(part).unwrap(); 32]);
+            let threshold = engine.calculate_threshold_for_round(part * 10_000, PARTS * 10_000, 0);
+            let won = (0..TURNS)
+                .filter(|turn| {
+                    let reveal: [u8; 32] = Sha3_256::digest(turn.to_le_bytes()).into();
+                    let draw = eligibility_output(&address.0, &[7; 32], &reveal, 45_261, *turn);
+                    engine.meets_threshold(&draw, threshold)
+                })
+                .count() as u64;
+            let expected = TURNS * part / PARTS;
+            // Five standard deviations of a binomial count, squared.
+            let off = won.abs_diff(expected);
+            assert!(
+                off * off <= 25 * expected,
+                "{part} of {PARTS} parts: {won} turns, {expected} expected"
+            );
+        }
+    }
+
     #[test]
     fn test_double_sign_detection() {
         let engine = PoSEngine::new(PoSConfig::default(), None);
