@@ -7,11 +7,57 @@
 //! few transactions back: only a refusal pays for one, and is undone from it.
 
 use crate::core::account::AccountState;
-use crate::core::transaction::Transaction;
+use crate::core::transaction::{Transaction, TransactionType};
 use crate::execution::executor::Executor;
+use std::time::Duration;
 
 /// How many accepted transactions a refusal has to run again at most.
 const COPY_EVERY: usize = 64;
+
+/// How many executions may be refused while one block is put together.
+const MAX_REFUSALS: usize = 256;
+
+/// How long refused executions may take in one block: a quarter of a slot. A
+/// refused proof costs its whole verification, so a count alone let a few of
+/// them take the slot from everybody else.
+pub(super) const REFUSAL_TIME: Duration =
+    Duration::from_millis(crate::core::chain_config::SLOT_MS / 4);
+
+/// How many plain transfers may be refused once the rest is spent.
+const MAX_REFUSED_TRANSFERS: usize = 16;
+
+/// What a producer still spends on transactions that pay nothing.
+///
+/// A refused transaction pays no fee. When the allowance is gone only plain
+/// transfers are tried: the check of balance and nonce before the execution
+/// already refuses nearly all that would fail, so whoever fills the front of
+/// the queue with what no block takes does not empty the block behind it.
+#[derive(Debug, Default)]
+pub(super) struct RefusalAllowance {
+    refused: usize,
+    refused_transfers: usize,
+    spent: Duration,
+}
+
+impl RefusalAllowance {
+    /// Whether `tx` may still be executed.
+    pub(super) fn allows(&self, tx: &Transaction) -> bool {
+        if self.refused < MAX_REFUSALS && self.spent < REFUSAL_TIME {
+            return true;
+        }
+        matches!(tx.tx_type, TransactionType::Transfer)
+            && self.refused_transfers < MAX_REFUSED_TRANSFERS
+    }
+
+    /// Note that `tx` was refused after `took`.
+    pub(super) fn refused(&mut self, tx: &Transaction, took: Duration) {
+        self.refused = self.refused.saturating_add(1);
+        self.spent = self.spent.saturating_add(took);
+        if matches!(tx.tx_type, TransactionType::Transfer) {
+            self.refused_transfers = self.refused_transfers.saturating_add(1);
+        }
+    }
+}
 
 /// The transactions taken so far and the state after them.
 pub(super) struct Selection {
@@ -136,5 +182,31 @@ mod tests {
         }
         assert_eq!(selection.len(), usize::try_from(accepted).unwrap());
         assert!(selection.into_taken().iter().all(|tx| tx.nonce % 2 == 0));
+    }
+
+    /// Few slow refusals or many quick ones end the search the same way, and
+    /// neither keeps the transfers behind them out of the block.
+    #[test]
+    fn refusals_end_by_time_and_by_count_and_leave_room_for_transfers() {
+        let transfer = tx(0);
+        let mut other = tx(0);
+        other.tx_type = TransactionType::Stake;
+        for (took, last) in [
+            (REFUSAL_TIME / 2, 2),
+            (Duration::ZERO, MAX_REFUSALS),
+            (Duration::MAX, 1),
+        ] {
+            let mut allowance = RefusalAllowance::default();
+            for _ in 0..last {
+                assert!(allowance.allows(&other));
+                allowance.refused(&other, took);
+            }
+            assert!(!allowance.allows(&other));
+            for _ in 0..MAX_REFUSED_TRANSFERS {
+                assert!(allowance.allows(&transfer));
+                allowance.refused(&transfer, took);
+            }
+            assert!(!allowance.allows(&transfer));
+        }
     }
 }

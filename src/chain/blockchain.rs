@@ -1,4 +1,4 @@
-use crate::chain::block_selection::Selection;
+use crate::chain::block_selection::{RefusalAllowance, Selection, REFUSAL_TIME};
 use crate::chain::finality::{
     FinalityAggregator, FinalityCert, Precommit, Prevote, ValidatorEntry, ValidatorSetSnapshot,
     BLS_VOTE_SIGNATURE_BYTES, MAX_CHECKPOINT_HASH_LEN,
@@ -168,13 +168,9 @@ pub(crate) const fn is_garden_domain_id(id: DomainId) -> bool {
 /// Gathered domain commitments a node holds for its next block at most.
 const MAX_PENDING_CARRIAGE: usize = 64;
 
-/// How many executions may be refused while one block is put together. Each
-/// costs a copy of the state, and the transaction pays nothing for it.
-const MAX_REFUSALS_PER_BLOCK: usize = 256;
-
 /// How many transactions `bud_txPrecheck` executes between two blocks. Each
-/// run copies the state and pays nothing; past the limit the answer says that
-/// nothing was executed.
+/// run copies the state and pays nothing; past the limit, or past
+/// [`REFUSAL_TIME`] of runs, the answer says that nothing was executed.
 const MAX_DRY_RUNS_PER_BLOCK: u32 = 64;
 
 /// What the next block would say to a transaction.
@@ -211,7 +207,7 @@ pub struct Blockchain {
     pub consensus: Arc<dyn ConsensusEngine>,
     pub mempool: Mempool,
     /// The dry runs since the block at this height ([`MAX_DRY_RUNS_PER_BLOCK`]).
-    dry_runs: (usize, u32),
+    dry_runs: (usize, u32, std::time::Duration),
     pub storage: Option<Storage>,
     pub state: AccountState,
     pub chain_id: u64,
@@ -1576,7 +1572,7 @@ impl Blockchain {
             chain: chain_vec,
             consensus,
             mempool,
-            dry_runs: (0, 0),
+            dry_runs: (0, 0, std::time::Duration::ZERO),
             storage,
             state,
             chain_id,
@@ -7360,7 +7356,10 @@ impl Blockchain {
 
         // Only what the pool would take is worth a copy of the state.
         let verdict = if reasons.is_empty() && self.take_dry_run() {
-            self.execution_refusal(tx)
+            let started = std::time::Instant::now();
+            let verdict = self.execution_refusal(tx);
+            self.dry_runs.2 = self.dry_runs.2.saturating_add(started.elapsed());
+            verdict
         } else {
             DryRun::Skipped
         };
@@ -7742,7 +7741,7 @@ impl Blockchain {
         let mut selection = Selection::new(temp_state, valid_txs);
         // Why each pending transaction was refused, by its latest attempt.
         let mut refused: BTreeMap<String, String> = BTreeMap::new();
-        let mut refusals: usize = 0;
+        let mut allowance = RefusalAllowance::default();
         // Refused by the state's own check, which is asked once a block.
         let mut unfit = std::collections::HashSet::new();
         let mut progress = true;
@@ -7773,12 +7772,11 @@ impl Blockchain {
         while progress && selection.len() < crate::consensus::MAX_TRANSACTIONS_PER_BLOCK {
             progress = false;
             for tx in &pending_txs {
-                if selection.len() >= crate::consensus::MAX_TRANSACTIONS_PER_BLOCK
-                    || refusals >= MAX_REFUSALS_PER_BLOCK
-                {
+                if selection.len() >= crate::consensus::MAX_TRANSACTIONS_PER_BLOCK {
                     break;
                 }
-                if included.contains(&tx.hash) || unfit.contains(&tx.hash) {
+                if included.contains(&tx.hash) || unfit.contains(&tx.hash) || !allowance.allows(tx)
+                {
                     continue;
                 }
                 if let Err(reason) = selection.state().validate_transaction(tx) {
@@ -7819,6 +7817,7 @@ impl Blockchain {
                 }
                 // Only a transaction that executed leaves a trace in the
                 // selection; a refused one is undone whole.
+                let started = std::time::Instant::now();
                 match selection.execute(tx) {
                     Ok(()) => {
                         contract_gas = gas_with_tx;
@@ -7828,7 +7827,7 @@ impl Blockchain {
                         progress = true;
                     }
                     Err(reason) => {
-                        refusals += 1;
+                        allowance.refused(tx, started.elapsed());
                         refused.insert(tx.hash.clone(), reason);
                     }
                 }
@@ -7856,9 +7855,9 @@ impl Blockchain {
     fn take_dry_run(&mut self) -> bool {
         let height = self.chain.len();
         if self.dry_runs.0 != height {
-            self.dry_runs = (height, 0);
+            self.dry_runs = (height, 0, std::time::Duration::ZERO);
         }
-        if self.dry_runs.1 >= MAX_DRY_RUNS_PER_BLOCK {
+        if self.dry_runs.1 >= MAX_DRY_RUNS_PER_BLOCK || self.dry_runs.2 >= REFUSAL_TIME {
             return false;
         }
         self.dry_runs.1 = self.dry_runs.1.saturating_add(1);
