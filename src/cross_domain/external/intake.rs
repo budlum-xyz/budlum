@@ -5220,8 +5220,8 @@ impl IntakeState {
     }
 
     /// Verify an objective ICS-07 `Tendermint`/`CometBFT` misbehaviour proof
-    /// (double-sign equivocation, BFT time violation, or lunatic header)
-    /// against the domain's governance-pinned `chain_id` and
+    /// (double-sign equivocation or BFT time violation) against the domain's
+    /// governance-pinned `chain_id` and
     /// `validator_set_hash`, record an adverse round, and freeze the domain
     /// (`DomainState::Faulted`).
     ///
@@ -5284,8 +5284,12 @@ impl IntakeState {
                 },
             )));
         }
-        let verdict = crate::cross_domain::external::tendermint::verify_tendermint_misbehaviour(
+        let trusted = crate::cross_domain::external::tendermint::trust_from_pin(
             trusted, params, evidence, now_secs,
+        )
+        .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
+        let verdict = crate::cross_domain::external::tendermint::verify_tendermint_misbehaviour(
+            &trusted, params, evidence, now_secs,
         )
         .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
         let local_height = self.registry.height();

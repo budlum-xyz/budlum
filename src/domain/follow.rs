@@ -836,7 +836,9 @@ mod tests {
             now,
         )
         .unwrap();
-        assert!(check(&extra).unwrap_err().contains("queued no such message"));
+        assert!(check(&extra)
+            .unwrap_err()
+            .contains("queued no such message"));
         assert!(quorum_block(
             &domain(1, ConsensusKind::PoW, POW_HEADER_CHAIN_ADAPTER),
             &checkpoint(10),

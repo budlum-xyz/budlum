@@ -46,7 +46,7 @@ use crate::domain::types::DomainId;
 const DELIVERY_DEADLINE_CHECKPOINTS: u64 = 8;
 
 /// Messages a single domain commitment may name as delivered.
-pub(crate) const MAX_DELIVERIES_PER_COMMITMENT: usize = 256;
+const MAX_DELIVERIES_PER_COMMITMENT: usize = 256;
 
 /// The clock of one queued message, in hub heights.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -402,9 +402,10 @@ pub fn takes_deliveries(domain: &crate::domain::types::ConsensusDomain) -> bool 
     crate::settlement::domains::CommitmentAttestation::for_domain(domain).hub_echo
 }
 
-/// What waits for `domain` at the hub state `hub`.
+/// What waits for `domain` at the hub state `hub`. This function is
+/// exposed for the tests in `src/settlement/domains.rs`.
 #[must_use]
-pub fn waiting_for(
+pub(crate) fn waiting_for(
     hub: &crate::core::account::AccountState,
     hub_chain_id: u64,
     domain: DomainId,

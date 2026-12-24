@@ -3330,9 +3330,54 @@ mod tests {
             height: 500,
             time_secs: 1_780_000_000,
             trusting_period_secs: params.trusting_period_secs,
-            validators: tm_vals,
+            validators: tm_vals.clone(),
             next_validators_hash: tm_val_hash,
         };
+
+        // What the challenger writes about the next set proves nothing: an
+        // honest header is no lunatic one, and two headers of a set nobody
+        // pinned are no fork of this chain.
+        let next_height = make_tm_commit(501, 1_780_000_300, [0x78; 32], &[0, 1, 2, 3]);
+        let mut own_forks = Vec::new();
+        for app_hash in [[0xE1; 32], [0xE2; 32]] {
+            let own = TendermintValidator {
+                address: validator_address_of(&forged_key.public_key_bytes()),
+                public_key: forged_key.public_key_bytes(),
+                voting_power: 1,
+            };
+            let mut c = make_tm_commit(501, 1_780_000_300, app_hash, &[0]);
+            c.validators = vec![own];
+            c.validators_hash = validator_set_commitment(&c.validators);
+            c.block_hash = c.header_hash();
+            let bytes = c.canonical_vote_bytes(&c.signatures[0]);
+            c.signatures[0].address = own.address;
+            c.signatures[0].signature = forged_key.sign(&bytes).to_vec();
+            own_forks.push(c);
+        }
+        let own_set = own_forks[0].validators_hash;
+        let second = own_forks.pop();
+        for (next, header_1, header_2) in [
+            ([0xAB; 32], next_height, None),
+            (own_set, own_forks.remove(0), second),
+        ] {
+            let mut trusted = honest_trusted.clone();
+            trusted.next_validators_hash = next;
+            assert!(execute_external_domain_tx(
+                &mut state,
+                &ctx(challenger),
+                &ExternalDomainTx::SubmitFaultProof {
+                    domain: tm_key,
+                    proof: ObjectiveFaultProof::TendermintMisbehaviour {
+                        trusted: Box::new(trusted),
+                        params,
+                        evidence: Box::new(TendermintMisbehaviour { header_1, header_2 }),
+                    },
+                },
+            )
+            .is_err());
+            assert_fault_domain_state(&state, &tm_key, DomainState::Admitted);
+        }
+
         execute_external_domain_tx(
             &mut state,
             &ctx(challenger),

@@ -1413,6 +1413,53 @@ fn misbehaviour_evidence_id(
     hasher.finalize().into()
 }
 
+/// What a pinned validator set lets a caller claim about misbehaviour. The
+/// pin names a chain and a set, no header: the height, the time and the next
+/// set in `trusted` are the caller's word. So the next set is dropped, which
+/// leaves both headers to be backed by more than a third of the pinned set,
+/// and a claim that rests on it alone is refused.
+///
+/// The caller compares the chain id and the set in `trusted` with its pin.
+///
+/// # Errors
+///
+/// Refuses a single-header claim, and headers from before the trusted time or
+/// from outside the trusting window.
+pub(crate) fn trust_from_pin(
+    trusted: &TrustedTendermintState,
+    params: &TendermintLightParams,
+    evidence: &TendermintMisbehaviour,
+    now_secs: u64,
+) -> Result<TrustedTendermintState, AdapterError> {
+    let Some(header_2) = evidence.header_2.as_ref() else {
+        return Err(rule(
+            "a single-header Tendermint lunatic claim needs an authenticated parent commit: \
+             supply two conflicting commits",
+        ));
+    };
+    let trusting = trusted
+        .trusting_period_secs
+        .min(params.trusting_period_secs)
+        .min(crate::cross_domain::external::IntakeState::MAX_TENDERMINT_TRUSTING_PERIOD_SECS);
+    if trusting == 0 {
+        return Err(rule("Tendermint trusting period must be positive"));
+    }
+    let earliest = evidence.header_1.commit_time.min(header_2.commit_time);
+    if trusted.time_secs > earliest {
+        return Err(rule(
+            "trusted Tendermint state cannot postdate the misbehaviour it judges",
+        ));
+    }
+    if now_secs.saturating_sub(earliest) >= trusting {
+        return Err(rule(
+            "Tendermint misbehaviour is older than the trusting window",
+        ));
+    }
+    let mut pinned = trusted.clone();
+    pinned.next_validators_hash = [0u8; 32];
+    Ok(pinned)
+}
+
 /// Verify an IBC ICS-07 [`TendermintMisbehaviour`] proof against an unexpired
 /// [`TrustedTendermintState`] and validated [`TendermintLightParams`].
 ///
@@ -1548,7 +1595,12 @@ pub fn verify_tendermint_misbehaviour(
             ));
         }
         TendermintMisbehaviourKind::DoubleSignEquivocation
-    } else if low_h.commit_time >= high_h.commit_time || low_c.median_ts >= high_c.median_ts {
+    } else if (low_h.commit_time, low_h.commit_time_nanos)
+        >= (high_h.commit_time, high_h.commit_time_nanos)
+    {
+        // The signed header times, to the nanosecond. Blocks of an honest
+        // chain may share a second, and the median of the votes depends on
+        // which signatures the submitter leaves out.
         TendermintMisbehaviourKind::BftTimeViolation
     } else {
         return Err(rule(
@@ -4701,6 +4753,46 @@ mod tests {
         .expect("BFT time violation detected");
         assert_eq!(tv.kind, TendermintMisbehaviourKind::BftTimeViolation);
         assert_eq!(tv.culprits.len(), 2);
+
+        // Two blocks inside one second are an honest chain, whatever votes the
+        // submitter picks to carry.
+        let fast = |height: u64, nanos: u32, signers: &[usize]| {
+            let mut c = build_signed_tm_commit(
+                chain_id,
+                height,
+                1_780_000_900,
+                [0xC3; 32],
+                set_hash,
+                &set,
+                signers,
+            );
+            c.commit_time_nanos = nanos;
+            c.block_hash = c.header_hash();
+            for (index, late) in signers.iter().zip([3i64, 3, 0]) {
+                let at = c
+                    .signatures
+                    .iter()
+                    .position(|s| s.address == vals[*index].address)
+                    .expect("signed");
+                c.signatures[at].timestamp_seconds += late;
+                let bytes = c.canonical_vote_bytes(&c.signatures[at]);
+                c.signatures[at].signature = keys[*index].sign(&bytes).to_vec();
+            }
+            c
+        };
+        let honest = verify_tendermint_misbehaviour(
+            &trusted,
+            &params,
+            &TendermintMisbehaviour {
+                header_1: fast(530, 100, &[0, 1, 2]),
+                header_2: Some(fast(531, 400_000_100, &[3, 2, 1])),
+            },
+            1_780_001_000,
+        );
+        assert!(
+            matches!(honest, Err(AdapterError::ConsensusRule { ref rule }) if rule.contains("respect BFT time")),
+            "{honest:?}"
+        );
 
         // 3. Lunatic header at `trusted.height + 1 = 501`: [0, 1] (>1/3 trusted)
         //    collude with attacker key[4] to sign a validator set contradicting `trusted.next_validators_hash`.
