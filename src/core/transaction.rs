@@ -1102,6 +1102,26 @@ impl Transaction {
         )
     }
 
+    /// The registration of a validator's HCLE chain: its head and its length.
+    #[must_use]
+    pub(crate) fn new_hcle_registration(
+        from: Address,
+        (commitment, length): ([u8; 32], u64),
+        nonce: u64,
+        chain_id: u64,
+    ) -> Self {
+        Self::new_with_chain_id(
+            from,
+            Address::zero(),
+            0,
+            0,
+            nonce,
+            vec![],
+            chain_id,
+            TransactionType::RegisterHcle { commitment, length },
+        )
+    }
+
     #[must_use]
     pub fn new_stake(from: Address, amount: u64, nonce: u64) -> Self {
         Self::new_with_chain_id(

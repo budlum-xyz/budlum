@@ -51,13 +51,14 @@ async fn main() {
     // A slot leader reveals the next link of its HCLE chain in every block,
     // so the engine holds the chain and the validator registers its
     // commitment at genesis.
-    let hcle_chain = || {
-        validator_keys
-            .hcle_chain(chain_id)
-            .expect("validator keys carry a lane seed")
-    };
+    let mut hcle_chains = validator_keys
+        .hcle_chains(chain_id)
+        .expect("validator keys carry a lane seed");
+    let (hcle_commitment, hcle_length) = hcle_chains
+        .registration(0)
+        .expect("a seed has a first chain");
     let consensus = Arc::new(
-        PoSEngine::new(pos_config, Some(validator_keys.clone())).with_hcle_chain(hcle_chain()),
+        PoSEngine::new(pos_config, Some(validator_keys.clone())).with_hcle_chains(hcle_chains),
     );
 
     let mut blockchain = Blockchain::new(consensus, None, chain_id, None);
@@ -84,8 +85,8 @@ async fn main() {
         validator.hcle = Some(
             budlum_core::consensus::hash_chain_election::HcleRegistration::genesis(
                 producer_addr.0,
-                hcle_chain().commitment(),
-                hcle_chain().remaining(),
+                hcle_commitment,
+                hcle_length,
             )
             .expect("a fresh HCLE chain registers"),
         );

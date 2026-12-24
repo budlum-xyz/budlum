@@ -586,20 +586,34 @@ impl ValidatorKeys {
         Some(Zeroizing::new(hasher.finalize().into()))
     }
 
-    /// The lane A HCLE chain of these keys on `chain_id`.
+    /// The first HCLE chain of these keys, whose links a test opens itself.
+    #[cfg(test)]
+    pub(crate) fn hcle_chain(
+        &self,
+        chain_id: u64,
+    ) -> Option<crate::consensus::hash_chain_election::HcleChain> {
+        let seed = self.hcle_seed()?;
+        crate::consensus::hash_chain_election::chain_for_network(self.address().0, *seed, chain_id)
+            .ok()
+    }
+
+    /// The lane A HCLE chains of these keys on `chain_id`.
     ///
     /// # Errors
     ///
     /// [`CryptoError::InvalidKey`] when the key set has no lane seed.
-    pub fn hcle_chain(
+    pub fn hcle_chains(
         &self,
         chain_id: u64,
-    ) -> Result<crate::consensus::hash_chain_election::HcleChain, CryptoError> {
+    ) -> Result<crate::consensus::hash_chain_election::HcleChains, CryptoError> {
         let seed = self
             .hcle_seed()
             .ok_or_else(|| CryptoError::InvalidKey("the key set holds no lane seed".into()))?;
-        crate::consensus::hash_chain_election::chain_for_network(self.address().0, *seed, chain_id)
-            .map_err(|e| CryptoError::InvalidKey(format!("{e:?}")))
+        Ok(crate::consensus::hash_chain_election::HcleChains::new(
+            self.address().0,
+            seed,
+            chain_id,
+        ))
     }
 
     /// The public consensus-key registration of these keys on `chain_id`:
@@ -641,14 +655,17 @@ impl ValidatorKeys {
             .as_ref()
             .ok_or_else(|| CryptoError::InvalidKey("the key set holds no BLS key".into()))?;
         let address = self.address();
-        let hcle = self.hcle_chain(chain_id)?;
+        let (hcle_commitment, hcle_length) = self
+            .hcle_chains(chain_id)?
+            .registration(0)
+            .ok_or_else(|| CryptoError::InvalidKey("the HCLE chain cannot be built".into()))?;
         Ok(crate::core::transaction::ConsensusKeyRegistration {
             scheme_id: crate::chain::finality::BLS_SCHEME_RFC9380_V1.to_string(),
             bls_public_key: bls.public_key.clone(),
             pop_signature: bls.generate_pop(chain_id, &address),
             lane_key,
-            hcle_commitment: hcle.commitment(),
-            hcle_length: hcle.remaining(),
+            hcle_commitment,
+            hcle_length,
         })
     }
 

@@ -387,7 +387,8 @@ deleted.
    --address <address>`) or from another holder. Joining needs the minimum
    stake plus two fees; one faucet grant (100 BUD) pays fees and not a stake.
    Keep some BUD in the validator's account after joining: governance votes and
-   the lane A handover (section 7) are transactions of that account.
+   the lane A handover and the next HCLE chain (section 7) are transactions of
+   that account.
 2. Bond the stake and register the keys:
 
    ```
@@ -446,6 +447,22 @@ bud --rpc-url http://127.0.0.1:18545 --signing-chain-id 45261 \
 - The chain records, per validator, the last height it accepted a finality
   signature of the lane A key for. A restarted node resumes above it and never
   signs a checkpoint the chain already holds.
+
+### The next HCLE chain
+
+A block a validator leads opens one link of its HCLE chain, which holds
+1,048,576 of them: with eight equal validators on the testnet, ten months. The
+key file holds eight chains, one after another. When 65,536 links are left the
+node registers the next one from the validator's own account, as it does with
+the lane key, and it counts three epochs later. Nothing has to be restarted.
+
+`hcle` and `nextHcle` in `bud validator status` show the chain in force and the
+one that waits; `BudlumLaneAHcleLow` fires when the node could not register.
+Then run `bud validator hcle --key-file ./secrets/testnet-validator.key`, or
+add `--seed-file <file>` to go on with a chain of another seed: 64 hex
+characters, mode 0600. Such a node runs with the file named in
+`BUDLUM_HCLE_SEED_FILE` and keeps its key file, whose chain leads until the new
+one counts.
 
 ## 8. Leave
 

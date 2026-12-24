@@ -514,6 +514,11 @@ impl Blockchain {
             crate::consensus::ldf::lane_tx::lane_margin(&self.state, self.chain_id, head_height);
         m.lane_spare_members.set(spare);
         m.lane_held_seats.set(held);
+        let links = self
+            .own_hcle()
+            .and_then(|chains| chains.links_left(self.state.epoch_index));
+        m.lane_a_hcle_links_left
+            .set(links.map_or(-1, |left| i64::try_from(left).unwrap_or(i64::MAX)));
         let (left, total) = self.consensus.lane_b_leaves().unwrap_or((0, 0));
         m.lane_b_leaves_left.set(i64::from(left));
         m.lane_b_leaves_total.set(i64::from(total));
@@ -4869,6 +4874,93 @@ impl Blockchain {
         }
     }
 
+    /// The HCLE chains this node's validator registered.
+    fn own_hcle(&self) -> Option<&crate::consensus::hash_chain_election::HcleRegistration> {
+        let own = self.consensus.validator_address()?;
+        self.state.validators.get(&own)?.hcle.as_ref()
+    }
+
+    /// Register this validator's next HCLE chain while the one in force still
+    /// opens blocks: a validator whose chain ran out leads no slot, and a new
+    /// chain counts only three epochs later. The validators of a genesis
+    /// start with equal chains, so without this theirs end together, and the
+    /// chain with them. Returns whether a registration went into the pool.
+    fn submit_next_hcle_chain(&mut self) -> bool {
+        let height = self.chain.len() as u64;
+        let Some(sender) = self.consensus.validator_address() else {
+            return false;
+        };
+        let Some(in_force) = self
+            .own_hcle()
+            .and_then(|chains| chains.running_out(self.chain_id, self.state.epoch_index))
+            .copied()
+        else {
+            return false;
+        };
+        let waiting = self.mempool.sender_transactions(&sender);
+        if waiting.iter().any(|tx| {
+            matches!(
+                tx.tx_type,
+                crate::core::transaction::TransactionType::RegisterHcle { .. }
+            )
+        }) {
+            return false;
+        }
+        let Some(next) = self.consensus.next_hcle_registration(&in_force) else {
+            return false;
+        };
+        let nonce = self
+            .state
+            .get_nonce(&sender)
+            .saturating_add(waiting.len() as u64);
+        let mut tx = Transaction::new_hcle_registration(sender, next, nonce, self.chain_id);
+        tx.fee = self.state.required_fee(&tx);
+        let sent = self
+            .consensus
+            .sign_transaction(&mut tx)
+            .and_then(|()| self.add_transaction(tx));
+        match sent {
+            Ok(()) => {
+                info!(
+                    height,
+                    left = in_force.remaining(),
+                    "the next HCLE chain is submitted"
+                );
+                true
+            }
+            Err(e) => {
+                tracing::debug!(height, "the next HCLE chain is not submitted: {e}");
+                false
+            }
+        }
+    }
+
+    /// Tell the operator, at every epoch, that this validator's HCLE chain is
+    /// about to run out with no next one on the chain. The node registers one
+    /// by itself ([`Self::submit_next_hcle_chain`]); the notice is for the
+    /// node that cannot: no key file to sign with, an empty account, or a
+    /// seed whose last chain this is.
+    fn warn_of_a_short_hcle_chain(&self) {
+        let height = self.chain.last().map_or(0, |block| block.index);
+        let epoch_blocks = crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id)
+            .epoch_blocks()
+            .max(1);
+        if !height.is_multiple_of(epoch_blocks) {
+            return;
+        }
+        if let Some(in_force) = self
+            .own_hcle()
+            .and_then(|chains| chains.running_out(self.chain_id, self.state.epoch_index))
+        {
+            warn!(
+                height,
+                "this validator's HCLE chain opens {} more blocks and no next one is registered: \
+                 run `bud validator hcle` with its key file",
+                in_force.remaining()
+            );
+        }
+    }
+
     /// Have the signer of the key that signs for `seat` at `height`. Nothing
     /// is signed and no leaf is spent.
     ///
@@ -8683,6 +8775,7 @@ impl Blockchain {
             self.submit_deep_lock();
         }
         self.submit_lane_a_handover();
+        self.submit_next_hcle_chain();
         // Built-in carriage: the domain commitments this node gathered go
         // into its own block.
         if !self.pending_carriage.is_empty() {
@@ -9198,6 +9291,7 @@ impl Blockchain {
             .sync_duty_validators(self.active_duty_validators());
         self.emit_chain_metrics();
         self.warn_of_a_suspension();
+        self.warn_of_a_short_hcle_chain();
         self.emit_tx_processed(block.transactions.len() as u64);
         self.emit_applied_tx_metrics(&block.transactions, ai_outcomes_before);
         Some(block)
@@ -9844,6 +9938,7 @@ impl Blockchain {
         }
         self.emit_chain_metrics();
         self.warn_of_a_suspension();
+        self.warn_of_a_short_hcle_chain();
         self.emit_tx_processed(applied_tx_count);
         Ok(())
     }
@@ -15100,16 +15195,17 @@ mod tests {
         let config = PoSConfig::default();
         // Alice leads her slots with the HCLE chain of her keys, registered
         // at genesis so that it is active from the first block.
-        let hcle = || alice_keys.hcle_chain(45262).expect("hcle chain");
+        let hcle = alice_keys.hcle_chain(45262).expect("hcle chain");
+        let chains = || alice_keys.hcle_chains(45262).expect("hcle chains");
         let registration = crate::consensus::hash_chain_election::HcleRegistration::genesis(
             alice_pub.0,
-            hcle().commitment(),
-            hcle().length(),
+            hcle.commitment(),
+            hcle.length(),
         )
         .expect("genesis registration");
 
         let engine = Arc::new(
-            PoSEngine::new(config.clone(), Some(alice_keys.clone())).with_hcle_chain(hcle()),
+            PoSEngine::new(config.clone(), Some(alice_keys.clone())).with_hcle_chains(chains()),
         );
 
         let mut blockchain = Blockchain::new(engine.clone(), None, 45262, None);
@@ -15143,7 +15239,7 @@ mod tests {
         assert_eq!(produced_block.slashing_evidence.as_ref().unwrap().len(), 1);
 
         let fresh_engine =
-            Arc::new(PoSEngine::new(config, Some(alice_keys.clone())).with_hcle_chain(hcle()));
+            Arc::new(PoSEngine::new(config, Some(alice_keys.clone())).with_hcle_chains(chains()));
         let mut blockchain2 = Blockchain::new(fresh_engine, None, 45262, None);
         blockchain2.state.validators.clear();
         blockchain2.state.add_validator(alice_pub, 2000);
