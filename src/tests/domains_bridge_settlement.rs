@@ -648,7 +648,7 @@ fn bridge_round(kind: &ConsensusKind, adapter: &str, confirmations: u64) {
         let refused = execute_bridge_tx(&mut bc.state, &mint_ctx, &mint)
             .expect_err("no bond stands behind the bank yet");
         assert!(refused.to_string().contains("ceiling"), "{refused}");
-        bond_a_prover(&mut bc.state, SOURCE, addr(0x46));
+        bond_a_prover(&mut bc.state, SOURCE);
     }
     execute_bridge_tx(&mut bc.state, &mint_ctx, &mint).expect("mint from verified lock event");
 
@@ -712,7 +712,7 @@ fn bridge_round(kind: &ConsensusKind, adapter: &str, confirmations: u64) {
             unlock_from_verified_event(&mut bc.state, &burned, relayer, 35).is_err(),
             "the burn domain's own prover answers for the release"
         );
-        bond_a_prover(&mut bc.state, TARGET, addr(0x47));
+        bond_a_prover(&mut bc.state, TARGET);
     }
     unlock_from_verified_event(&mut bc.state, &burned, relayer, 35)
         .expect("unlock from verified burn event");
@@ -747,9 +747,15 @@ fn install_authority_ceiling(state: &mut AccountState, domain: u32) {
 /// What [`bond_a_prover`] puts behind a domain.
 const PROVER_BOND: u64 = 10_000;
 
-/// Put a prover's bond behind `domain` and pin the key it answers with, both
-/// through the bridge door.
-fn bond_a_prover(state: &mut AccountState, domain: u32, prover: Address) {
+/// The operator of `domain` puts a bond behind it and pins the key it answers
+/// with, both through the bridge door.
+fn bond_a_prover(state: &mut AccountState, domain: u32) {
+    let prover = state
+        .settlement
+        .domains
+        .get(domain)
+        .and_then(|row| row.operator)
+        .expect("an operated domain");
     let key = crate::crypto::primitives::KeyPair::generate().expect("a prover key");
     state.add_balance(&prover, PROVER_BOND);
     for write in [
