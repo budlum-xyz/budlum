@@ -38,7 +38,7 @@ const MAX_PROCESSED_CHANNELS: usize = 65_536;
 /// nonce `n`" is exactly "the high water is at or past `n`". One row per
 /// bridging sender bounds the memory by the number of distinct senders. The
 /// mark only moves forward, and it leaves the store
-/// ([`ReplayNonceStore::drop_outlived`]) only when every message it stands
+/// (`ReplayNonceStore::drop_outlived`) only when every message it stands
 /// before has expired: no traffic can push a live one out.
 ///
 /// Gap semantics: accepting nonce `n` advances the mark past every
