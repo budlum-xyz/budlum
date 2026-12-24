@@ -1007,7 +1007,7 @@ impl NodeConfig {
             if self.metrics_listener.is_none() {
                 if let Some(listener) = metrics
                     .listener
-                    .or_else(|| metrics.port.map(|p| format!("0.0.0.0:{p}")))
+                    .or_else(|| metrics.port.map(|p| format!("127.0.0.1:{p}")))
                 {
                     self.metrics_listener = Some(listener.clone());
                     if let Some((_, port)) = parse_listener(&listener) {
@@ -1483,8 +1483,9 @@ impl NodeConfig {
                 );
                 std::process::exit(1);
             }
-            // Rule 1 / H4.1: mainnet validators - pure policy (crypto::mainnet_policy).
-            if self.role == "validator" {
+            // Rule 1 / H4.1: mainnet consensus signers - pure policy
+            // (crypto::mainnet_policy).
+            if self.signs_mainnet_consensus() {
                 use crate::crypto::mainnet_policy::{
                     check_mainnet_validator_key_policy, MainnetValidatorKeyConfig,
                 };
@@ -1589,6 +1590,22 @@ impl NodeConfig {
                 std::process::exit(1);
             }
         }
+    }
+
+    /// Whether this node signs consensus on mainnet. The engine signs with
+    /// the token of the signer backend whatever role the node was given, so a
+    /// configured token counts as the validator role does: the role is a label
+    /// a config file makes up.
+    #[must_use]
+    pub fn signs_mainnet_consensus(&self) -> bool {
+        let holds = |field: Option<&str>| field.is_some_and(|s| !s.is_empty());
+        self.network == Network::Mainnet
+            && (self.role == "validator"
+                || holds(self.validator_key_file.as_deref())
+                || self
+                    .signer_backend
+                    .as_deref()
+                    .is_some_and(|backend| backend != "local"))
     }
 
     /// Mainnet refuses an RPC listener that has auth off or allows every
@@ -1952,6 +1969,35 @@ mod tests {
         std::fs::write(&file, r#"{"validators":["aa"]}"#).unwrap();
         assert_eq!(cfg.load_validators(), Ok(vec!["aa".to_string()]));
         assert!(read_to_string_bounded(&file, 4).is_err());
+    }
+
+    /// The token signs for whatever role the node names, so the custody rules
+    /// follow the token.
+    #[test]
+    fn a_token_makes_a_mainnet_node_a_signer_whatever_its_role_says() {
+        let node = |network, role: &str, backend: Option<&str>| NodeConfig {
+            network,
+            role: role.to_string(),
+            signer_backend: backend.map(str::to_string),
+            ..Default::default()
+        };
+        for role in ["archive", "rpc", "sentry", "relayer", "seed", "validator"] {
+            for backend in ["pkcs11", "softhsm"] {
+                assert!(node(Network::Mainnet, role, Some(backend)).signs_mainnet_consensus());
+                assert!(!node(Network::Testnet, role, Some(backend)).signs_mainnet_consensus());
+            }
+        }
+        assert!(node(Network::Mainnet, "validator", None).signs_mainnet_consensus());
+        assert!(!node(Network::Mainnet, "archive", None).signs_mainnet_consensus());
+        assert!(!node(Network::Mainnet, "archive", Some("local")).signs_mainnet_consensus());
+    }
+
+    #[test]
+    fn a_metrics_port_alone_stays_on_loopback() {
+        let mut cfg = NodeConfig::default();
+        cfg.apply_file_config(toml::from_str("[metrics]\nport = 9191\n").unwrap());
+        assert_eq!(cfg.metrics_listener.as_deref(), Some("127.0.0.1:9191"));
+        assert_eq!(cfg.metrics_port, 9191);
     }
 
     #[test]

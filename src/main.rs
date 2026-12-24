@@ -173,6 +173,12 @@ fn claim_new_key_file_or_exit(path: &str) {
 /// have led.
 const PRODUCER_SYNC_HOLD: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// The most metrics connections open at once.
+const METRICS_MAX_CONNECTIONS: usize = 32;
+
+/// How long one metrics connection may stay open.
+const METRICS_CONNECTION_TIME: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// How often a producer asks whether it leads the next height. The parent and
 /// its lane B lock arrive at any moment of a slot: a producer that asked once
 /// a slot answered a slot late, and the chain ran a quarter behind its
@@ -502,7 +508,9 @@ async fn async_main() {
                 }
             };
             let dev_addr = Address::from(dev_key.public_key_bytes());
+            claim_new_key_file_or_exit(&key_output);
             if let Err(e) = dev_key.save(&key_output) {
+                release_key_file(&key_output);
                 eprintln!("Error: could not save generated dev key: {e}");
                 std::process::exit(1);
             }
@@ -897,9 +905,7 @@ async fn async_main() {
     // role and a validator key file signed through the software fallback with
     // no HSM custody and no post-quantum key at all. The key is the fact; the
     // role is a label a config file can make up.
-    let mainnet_signs_consensus = config.network
-        == budlum_core::core::chain_config::Network::Mainnet
-        && (config.role == "validator" || local_signer_address.is_some());
+    let mainnet_signs_consensus = config.signs_mainnet_consensus();
 
     // `[features] verify_merkle` does not reach the VM: `bud-vm` decodes
     // with `MainnetActivation::default()` and reads no environment variable
@@ -1209,9 +1215,14 @@ async fn async_main() {
                         });
                         match built {
                             Ok(chain) => Some(chain),
+                            // The chain of another seed is not the one the
+                            // validator registered: a node on it would win no
+                            // slot while its stake counts.
                             Err(e) => {
-                                eprintln!("HCLE Chain not loaded: {e}");
-                                None
+                                eprintln!(
+                                    "CRITICAL: HCLE Chain not loaded: {e}; refusing to start"
+                                );
+                                std::process::exit(1);
                             }
                         }
                     })
@@ -1268,13 +1279,13 @@ async fn async_main() {
                     .filter(|path| !path.is_empty());
             let engine = match work_key_file {
                 Some(path) => {
-                    if config.network == budlum_core::core::chain_config::Network::Testnet
+                    if config.network != budlum_core::core::chain_config::Network::Devnet
                         && !budlum_core::crypto::key_file::file_is_sealed(std::path::Path::new(
                             &path,
                         ))
                     {
                         eprintln!(
-                            "CRITICAL: the work-lane key file {path} is not sealed; the testnet takes only a sealed key file (bud work init with {})",
+                            "CRITICAL: the work-lane key file {path} is not sealed; only a devnet takes an unsealed key file (bud work init with {})",
                             budlum_core::crypto::key_file::KEY_PASSWORD_FILE_ENV
                         );
                         std::process::exit(1);
@@ -2161,6 +2172,9 @@ async fn async_main() {
             }
         };
         println!("Prometheus metrics on {metrics_bind}/metrics");
+        // A scraper asks and leaves. Connections that stay, or come in
+        // numbers, would take the descriptors the node needs for its peers.
+        let scrapers = Arc::new(tokio::sync::Semaphore::new(METRICS_MAX_CONNECTIONS));
         loop {
             // A persistent `accept` error (file descriptor limit reached,
             // for one) used to spin this loop at full speed. Log it and
@@ -2173,10 +2187,14 @@ async fn async_main() {
                     continue;
                 }
             };
+            let Ok(permit) = scrapers.clone().try_acquire_owned() else {
+                continue;
+            };
             let m = metrics_clone.clone();
             tokio::spawn(async move {
+                let _permit = permit;
                 let io = TokioIo::new(stream);
-                let _ = hyper::server::conn::http1::Builder::new()
+                let scrape = hyper::server::conn::http1::Builder::new()
                         .serve_connection(
                             io,
                             service_fn(move |req: Request<hyper::body::Incoming>| {
@@ -2237,8 +2255,8 @@ async fn async_main() {
                                     Ok::<_, std::convert::Infallible>(resp)
                                 }
                             }),
-                        )
-                        .await;
+                        );
+                let _ = tokio::time::timeout(METRICS_CONNECTION_TIME, scrape).await;
             });
         }
     });

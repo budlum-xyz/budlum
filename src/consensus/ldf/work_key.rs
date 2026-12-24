@@ -496,8 +496,11 @@ pub fn write_new(path: &Path, body: &str, password: Option<&str>) -> Result<(), 
 ///
 /// # Errors
 ///
-/// Another process signs with the file, or any error of [`load`].
+/// Another process signs with the file, accounts other than its owner can
+/// read it, or any error of [`load`].
 pub fn load_for_signing(path: &Path) -> Result<WorkLaneKey, String> {
+    crate::crypto::key_file::require_owner_only(path)
+        .map_err(|e| format!("the work-lane key file: {e}"))?;
     let lock = SigningLock::take(path)?;
     let mut key = load(path)?;
     key.lock = Some(lock);
@@ -711,6 +714,14 @@ mod tests {
             ),
         )
         .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |bits| std::fs::Permissions::from_mode(bits);
+            std::fs::set_permissions(&path, mode(0o644)).unwrap();
+            assert!(load_for_signing(&path).unwrap_err().contains("chmod 600"));
+            std::fs::set_permissions(&path, mode(0o600)).unwrap();
+        }
         let first = load_for_signing(&path).unwrap();
         assert!(first.lock.is_some());
         // A signature replaces the key file; the lock outlives that.
