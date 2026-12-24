@@ -3536,9 +3536,9 @@ impl IntakeState {
                     .to_string(),
             });
         }
-        if verified.commits_same_roots(&existing) {
+        if !adapter.contradicts(&existing, &verified) {
             return Err(IntakeError::InvalidContradiction {
-                reason: "challenge attestation commits identical state_root and attested sub-roots"
+                reason: "challenge attestation can be true together with the accepted one"
                     .to_string(),
             });
         }

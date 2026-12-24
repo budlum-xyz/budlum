@@ -1031,23 +1031,15 @@ impl TonCatchainAdapter {
         }
 
         // 3. Determine attested root (Masterchain or verified dynamic Shardchain).
-        let (state_root, tx_root, event_root, block_hash) =
-            if let Some(shard) = &decoded.target_shard {
-                verify_shard_proof(shard, &mc.shard_hashes_root)?;
-                (
-                    shard.state_root,
-                    shard.tx_root,
-                    shard.event_root,
-                    shard.file_hash,
-                )
-            } else {
-                (
-                    mc.mc_state_root,
-                    mc.mc_tx_root,
-                    mc.mc_event_root,
-                    mc.root_hash,
-                )
-            };
+        // The block is the Masterchain block either way: it is what the
+        // validators signed, and what tells two shards of one block from two
+        // blocks at one seqno.
+        let (state_root, tx_root, event_root) = if let Some(shard) = &decoded.target_shard {
+            verify_shard_proof(shard, &mc.shard_hashes_root)?;
+            (shard.state_root, shard.tx_root, shard.event_root)
+        } else {
+            (mc.mc_state_root, mc.mc_tx_root, mc.mc_event_root)
+        };
 
         if policy.require_declared_match {
             if evidence.declared_height != mc.mc_seqno {
@@ -1118,7 +1110,7 @@ impl TonCatchainAdapter {
             domain: DomainKey::from_parts(&self.descriptor.id, &evidence.network),
             height: mc.mc_seqno,
             state_root,
-            attested_block_hash: Some(block_hash),
+            attested_block_hash: Some(mc.root_hash),
             attested_event_root: (event_root != [0u8; 32]).then_some(event_root),
             attested_tx_root: (tx_root != [0u8; 32]).then_some(tx_root),
             finalized_at: mc.mc_seqno,
@@ -1141,6 +1133,12 @@ impl TonCatchainAdapter {
 impl ExternalFinalityAdapter for TonCatchainAdapter {
     fn descriptor(&self) -> AdapterDescriptor {
         self.descriptor.clone()
+    }
+
+    /// A seqno holds the Masterchain's own roots and one set per shard, and
+    /// the submitter picks which to carry. Only another block contradicts.
+    fn contradicts(&self, accepted: &FinalityAttestation, second: &FinalityAttestation) -> bool {
+        accepted.attested_block_hash != second.attested_block_hash
     }
 
     fn has_pinned_trust_anchor(&self) -> bool {
@@ -1537,6 +1535,7 @@ mod tests {
         let conflict = adapter.verify(&ev_b, &policy).unwrap();
         assert_eq!(conflict.height, att.height);
         assert_ne!(conflict.state_root, att.state_root);
+        assert!(adapter.contradicts(&att, &conflict));
         assert!(registry.submit(&adapter, &ev_b, &policy).is_err());
         registry
             .mark_faulted(&domain, "TON Catchain equivocation proof")
@@ -1560,6 +1559,59 @@ mod tests {
             .unwrap()
             .attestations
             .contains_key(&(att.height, EVIDENCE_VERSION)));
+    }
+
+    /// One Masterchain block holds its own roots and those of every shard.
+    /// Whoever shows another part of the block an honest prover carried has
+    /// contradicted nothing, and must not take the bond for it.
+    #[test]
+    fn another_part_of_the_same_block_does_not_slash_its_carrier() {
+        use crate::cross_domain::external::intake::{
+            AdapterSpec, IntakeError, IntakeState, PinnedExternalAnchor, RegistrationRequest,
+        };
+        use crate::cross_domain::external::{DomainState, VersionPolicy};
+
+        let (pinned, _, mut bundle, shard) = build_rotated_shard_fixture();
+        let spec = AdapterSpec::TonCatchainBft {
+            network: "ton-mainnet".into(),
+            pinned: Some(pinned),
+        };
+        let mut intake = IntakeState::new();
+        for anchor in spec.governance_anchors().unwrap() {
+            assert!(matches!(anchor, PinnedExternalAnchor::InlineSpec(_)));
+            intake.install_pinned_anchor("ton-mainnet", anchor);
+        }
+        let economics = IntakeState::conservative_economics(1_000_000);
+        let adapter_id = AdapterId::from_name(ADAPTER_NAME);
+        let key = intake
+            .register_domain(
+                RegistrationRequest {
+                    spec,
+                    policy: VerificationPolicy::strict(0),
+                    economics,
+                    versions: VersionPolicy::single(adapter_id, EVIDENCE_VERSION, 0),
+                    bond_atoms: economics.required_bond_atoms(),
+                    poster: shard.submitter,
+                    golden: shard.clone(),
+                },
+                None,
+            )
+            .unwrap();
+        intake.submit_evidence(&shard, None).unwrap();
+
+        // The same signed block, shown without the shard proof.
+        let challenger = Address::from([0x96; 32]);
+        let mut masterchain = shard;
+        bundle.target_shard = None;
+        masterchain.declared_root = bundle.masterchain.mc_state_root;
+        masterchain.payload = encode_ton_evidence(&bundle).unwrap();
+        masterchain.submitter = challenger;
+        assert!(matches!(
+            intake.slash_on_contradiction(&masterchain, challenger, None),
+            Err(IntakeError::InvalidContradiction { .. })
+        ));
+        let record = &intake.registry.domain(&key).unwrap().record;
+        assert_ne!(record.state, DomainState::Faulted);
     }
 
     fn assert_ton_shape_and_future_freshness(

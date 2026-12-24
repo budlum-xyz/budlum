@@ -349,6 +349,9 @@ impl FinalityAttestation {
     /// sub-roots (`attested_block_hash`, `attested_event_root`,
     /// `attested_tx_root`). Returns `false` if any root or presence flag
     /// diverges.
+    ///
+    /// WIRING: the rule `ExternalFinalityAdapter::contradicts` applies when an
+    /// adapter names none of its own.
     #[must_use]
     pub fn commits_same_roots(&self, other: &Self) -> bool {
         use subtle::ConstantTimeEq;
@@ -710,6 +713,18 @@ pub trait ExternalFinalityAdapter: Send + Sync {
     fn attested_parent(&self, evidence: &RawConsensusEvidence) -> Option<[u8; 32]> {
         let _ = evidence;
         None
+    }
+
+    /// Whether `second`, verified for the slot `accepted` stands in, shows
+    /// that one of the two is false.
+    ///
+    /// By default a slot has one true claim, so any difference in the roots is
+    /// a contradiction. An adapter whose one block holds several claims the
+    /// submitter may choose from (the shards of a block, the blobs of a
+    /// namespace) overrides this: two claims out of one block are both true,
+    /// and reading them as a contradiction takes the bond of an honest prover.
+    fn contradicts(&self, accepted: &FinalityAttestation, second: &FinalityAttestation) -> bool {
+        !second.commits_same_roots(accepted)
     }
 
     /// Returns `true` when this adapter instance holds a pinned trust anchor
