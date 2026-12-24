@@ -574,6 +574,11 @@ impl ProofClaimRegistry {
             .retain(|k, _| !(k.domain_id == domain_id && k.target_height > target_height));
         before.saturating_sub(self.claims.len())
     }
+
+    /// Drop every claim of `domain_id`, a domain that left the registry.
+    pub fn forget_domain(&mut self, domain_id: DomainId) {
+        self.claims.retain(|key, _| key.domain_id != domain_id);
+    }
 }
 
 /// Result of [`ProofClaimRegistry::classify`].

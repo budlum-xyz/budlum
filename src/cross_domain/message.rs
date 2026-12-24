@@ -441,19 +441,22 @@ pub fn register_relayed_cross_domain_on_state(
             message.source_domain
         ));
     }
-    if let Some(target_domain) = state.settlement.domains.get(message.target_domain) {
-        if target_domain.status != crate::domain::types::DomainStatus::Active {
-            return Err(format!(
-                "target domain {} is not active (status={:?})",
-                message.target_domain, target_domain.status
-            ));
-        }
-        if !target_domain.bridge_enabled {
-            return Err(format!(
-                "target domain {} is not bridge-enabled",
-                message.target_domain
-            ));
-        }
+    let target_domain = state
+        .settlement
+        .domains
+        .get(message.target_domain)
+        .ok_or_else(|| format!("unknown target domain {}", message.target_domain))?;
+    if target_domain.status != crate::domain::types::DomainStatus::Active {
+        return Err(format!(
+            "target domain {} is not active (status={:?})",
+            message.target_domain, target_domain.status
+        ));
+    }
+    if !target_domain.bridge_enabled {
+        return Err(format!(
+            "target domain {} is not bridge-enabled",
+            message.target_domain
+        ));
     }
     let derived = Some(state.settlement.domains.quantum_class(source_domain));
     if message.source_quantum_class != derived {
@@ -626,6 +629,17 @@ mod tests {
                 1,
             ))
             .expect("register domain 2");
+        state
+            .settlement
+            .domains
+            .register(crate::domain::plugin::default_domain(
+                3,
+                crate::domain::ConsensusKind::PoS,
+                3000,
+                "pos",
+                0,
+            ))
+            .expect("register domain 3");
         let mut facts = CryptoFacts::new();
         facts.record(ObservedScheme::Secp256k1);
         state.settlement.domains.record_observed(2, &facts);
@@ -775,8 +789,10 @@ mod tests {
         let d10 = default_domain(10, ConsensusKind::PoS, 46010, "pos-checkpoint-v1", 1);
         let mut d20 = default_domain(20, ConsensusKind::PoS, 46020, "pos-checkpoint-v1", 1);
         d20.bridge_enabled = false;
-        state.settlement.domains.register(d10).unwrap();
-        state.settlement.domains.register(d20).unwrap();
+        let d30 = default_domain(30, ConsensusKind::PoS, 46030, "pos-checkpoint-v1", 1);
+        for row in [d10, d20, d30] {
+            state.settlement.domains.register(row).unwrap();
+        }
 
         let mut to_disabled = CrossDomainMessage::new(CrossDomainMessageParams {
             source_domain: 10,
@@ -796,9 +812,18 @@ mod tests {
             .expect_err("relayed message to bridge-disabled target domain must be refused");
         assert!(derr.contains("target domain"), "got: {derr}");
 
+        // A domain that is not in the registry (it never was, or it retired)
+        // would hold the message for ever.
+        let mut to_nobody = to_disabled;
+        to_nobody.target_domain = 99;
+        to_nobody.message_id = to_nobody.calculate_message_id();
+        let nobody = register_relayed_cross_domain_on_state(&mut state, &to_nobody)
+            .expect_err("a relayed message names a registered target");
+        assert!(nobody.contains("unknown target domain 99"), "got: {nobody}");
+
         let mut far_horizon = CrossDomainMessage::new(CrossDomainMessageParams {
             source_domain: 10,
-            target_domain: 99,
+            target_domain: 30,
             source_height: 50,
             event_index: 1,
             nonce: 2,

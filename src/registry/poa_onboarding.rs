@@ -697,6 +697,14 @@ impl PoAOnboarding {
         hasher.finalize().into()
     }
 
+    /// Drop the admins, members and KYC horizons of `domain`, a domain that
+    /// left the registry. The audit trail keeps its events, within its bound.
+    pub fn forget_domain(&mut self, domain: DomainId) {
+        self.registry.forget_domain(domain);
+        self.kyc_expiry.retain(|key, _| key.0 != domain);
+        self.logged_expiry.retain(|key| key.0 != domain);
+    }
+
     /// Is `domain` a permissioned domain at all?
     ///
     /// True once it has an admin. See

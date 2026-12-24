@@ -738,6 +738,35 @@ fn lock_fact(
     Ok(Some(fact))
 }
 
+/// The domain a burn happens on is registered, active, carries the bridge and
+/// is not stopped by the quantum alarm. A burn on a domain that left the
+/// registry could never be proven: it would only hold the units until its
+/// expiry.
+///
+/// # Errors
+///
+/// The rule that fails.
+pub(crate) fn ensure_burn_domain_open(
+    state: &AccountState,
+    domain_id: DomainId,
+) -> Result<(), String> {
+    let domain = state
+        .settlement
+        .domains
+        .get(domain_id)
+        .ok_or_else(|| format!("Bridge burn domain {domain_id} is not registered"))?;
+    if domain.status != crate::domain::types::DomainStatus::Active {
+        return Err(format!(
+            "Bridge burn domain {domain_id} is not active (status={:?})",
+            domain.status
+        ));
+    }
+    if !domain.bridge_enabled {
+        return Err(format!("Bridge burn disabled for domain {domain_id}"));
+    }
+    ensure_classical_bridge_not_stopped(state, domain_id)
+}
+
 /// Burn the units the transfer's recipient holds and emit the burn event.
 /// `reserve` is what the burner must still hold afterwards (the fee).
 ///
@@ -768,21 +797,7 @@ pub fn burn_with_event(
             crate::cross_domain::bridge::MAX_BURN_EXPIRY_BLOCKS
         ));
     }
-    if let Some(domain_cfg) = state.settlement.domains.get(request.domain) {
-        if domain_cfg.status != crate::domain::types::DomainStatus::Active {
-            return Err(format!(
-                "Bridge burn domain {} is not active (status={:?})",
-                request.domain, domain_cfg.status
-            ));
-        }
-        if !domain_cfg.bridge_enabled {
-            return Err(format!(
-                "Bridge burn disabled for domain {}",
-                request.domain
-            ));
-        }
-        ensure_classical_bridge_not_stopped(state, request.domain)?;
-    }
+    ensure_burn_domain_open(state, request.domain)?;
     let burn = crate::cross_domain::bridge::BridgeBurnParams {
         message_id: request.message_id,
         domain: request.domain,
@@ -2795,6 +2810,90 @@ mod tests {
         let (_, event) = lock(&mut state, owner, &lock_request(1_000), FEE, 1).unwrap();
         let sealed = seal_block(&mut state, 1, 5, 4, &[event]).remove(0);
         (state, sealed)
+    }
+
+    /// A domain that retires holds nobody's units: a lock from it and a burn
+    /// on it both expire by hub blocks and pay back in full, and what was
+    /// sealed before can no longer be carried.
+    #[test]
+    fn a_retired_domain_holds_no_transfer() {
+        use crate::domain::registry::DOMAIN_INACTIVITY_RETIREMENT_BLOCKS;
+        use crate::settlement::domains::{
+            execute_settlement_tx, SettlementTx, SettlementTxContext,
+        };
+        let retire = |state: &mut AccountState, domain: DomainId| {
+            let row = state.settlement.domains.get(domain).unwrap();
+            let (operator, bond) = (row.operator.unwrap(), row.operator_bond);
+            state.add_balance(&operator, bond);
+            state.lock_external_bond(&operator, bond).unwrap();
+            state.settlement.domains.open_lease(domain, 0);
+            state.current_block_height = DOMAIN_INACTIVITY_RETIREMENT_BLOCKS;
+            let context = SettlementTxContext {
+                sender: operator,
+                fee: FEE,
+                chain_id: 45_262,
+                bls: crate::cross_domain::external::intake::IntakeState::production_bls,
+            };
+            let tx = SettlementTx::RetireDomain { domain_id: domain };
+            execute_settlement_tx(state, &context, &tx).expect("the domain retires");
+        };
+        let sweep = |state: &mut AccountState| {
+            let released = state.bridge_state.sweep_expired_locks(u64::MAX);
+            for (to, amount) in &released {
+                state.add_balance(to, amount.get());
+            }
+            released.len()
+        };
+        let owner = Address::from([0x71; 32]);
+        let holder = lock_request(1).recipient;
+        let carrier = Address::from([0x73; 32]);
+
+        let (mut locked, sealed) = sealed_lock();
+        retire(&mut locked, 1);
+        execute_bridge_tx(
+            &mut locked,
+            &ctx(carrier),
+            &BridgeTx::Mint(Box::new(sealed.clone())),
+        )
+        .expect_err("a retired domain proves no lock");
+        assert_eq!(sweep(&mut locked), 1);
+        assert_eq!(locked.get_balance(&owner), 1_000 + FEE);
+
+        let (mut burned, sealed) = sealed_lock();
+        execute_bridge_tx(
+            &mut burned,
+            &ctx(carrier),
+            &BridgeTx::Mint(Box::new(sealed.clone())),
+        )
+        .unwrap();
+        burned.add_balance(&holder, FEE);
+        let held = burned.get_balance(&holder);
+        let request = BurnRequest {
+            message_id: sealed.event.message.as_ref().unwrap().message_id,
+            domain: 2,
+            domain_height: 9,
+            event_index: 0,
+            expiry_height: 600,
+            recipient_eth: [0; 20],
+        };
+        burn_with_event(&mut burned, &request, FEE, 6).unwrap();
+        assert!(burned.get_balance(&holder) < held);
+        retire(&mut burned, 2);
+        assert_eq!(sweep(&mut burned), 1);
+        assert_eq!(burned.get_balance(&holder), held);
+        // A second burn there could never be proven, so it is refused.
+        let refused = burn_with_event(
+            &mut burned,
+            &BurnRequest {
+                domain_height: 10,
+                expiry_height: 700,
+                ..request
+            },
+            FEE,
+            650,
+        )
+        .expect_err("a retired domain takes no burn");
+        assert!(refused.contains("not registered"), "{refused}");
     }
 
     /// Both doors that carry a lock ask for the same things: the relay door

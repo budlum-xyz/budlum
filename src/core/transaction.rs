@@ -4126,6 +4126,10 @@ fn encode_settlement_tx(tx: &crate::settlement::domains::SettlementTx, out: &mut
             put_u8(out, 19);
             put_fixed(out, &part.id());
         }
+        SettlementTx::RetireDomain { domain_id } => {
+            put_u8(out, 20);
+            put_u64(out, (*domain_id).into());
+        }
     }
 }
 

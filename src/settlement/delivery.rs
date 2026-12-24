@@ -86,6 +86,12 @@ impl DeliveryQueue {
         self.pending.entry((domain, id)).or_insert(height);
     }
 
+    /// Drop what waits for `domain`, a domain that left the registry: no
+    /// block of it will name a message again.
+    pub fn forget_domain(&mut self, domain: DomainId) {
+        self.pending.retain(|key, _| key.0 != domain);
+    }
+
     /// The messages waiting for `domain`, oldest first, with the hub height
     /// each one becomes due at.
     #[must_use]

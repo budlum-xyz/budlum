@@ -1458,7 +1458,10 @@ mod tests {
             .get(&key)
             .expect("entry");
         assert_eq!(entry.registrant, poster);
-        assert!(!state.settlement.is_empty());
+        assert_ne!(
+            state.settlement.root(),
+            AccountState::new().settlement.root()
+        );
     }
 
     /// The bond is collateral moved out of the
@@ -1491,7 +1494,10 @@ mod tests {
         );
         assert_eq!(state.get_balance(&poster), bond() * 4);
         assert!(!state.external_bond_escrow.contains_key(&poster));
-        assert!(state.settlement.is_empty());
+        assert_eq!(
+            state.settlement.root(),
+            AccountState::new().settlement.root()
+        );
     }
 
     #[test]
@@ -1503,7 +1509,10 @@ mod tests {
         let tx = ExternalDomainTx::Register(Box::new(request(poster)));
         let err = execute_external_domain_tx(&mut state, &ctx(stranger), &tx).unwrap_err();
         assert_eq!(err, ExternalDomainTxError::PosterIsNotSender);
-        assert!(state.settlement.is_empty());
+        assert_eq!(
+            state.settlement.root(),
+            AccountState::new().settlement.root()
+        );
         assert_eq!(state.get_balance(&stranger), bond() * 4);
     }
 
@@ -1518,7 +1527,10 @@ mod tests {
             matches!(err, ExternalDomainTxError::BondUnfunded { .. }),
             "{err}"
         );
-        assert!(state.settlement.is_empty());
+        assert_eq!(
+            state.settlement.root(),
+            AccountState::new().settlement.root()
+        );
         assert!(state.external_bond_escrow.is_empty());
     }
 
@@ -1614,7 +1626,10 @@ mod tests {
         let tx = ExternalDomainTx::SubmitEvidence(Box::new(evidence(who, 64, [0xcc; 32])));
         let err = execute_external_domain_tx(&mut state, &ctx(who), &tx).unwrap_err();
         assert_eq!(err, ExternalDomainTxError::UnknownDomain);
-        assert!(state.settlement.is_empty());
+        assert_eq!(
+            state.settlement.root(),
+            AccountState::new().settlement.root()
+        );
     }
 
     #[test]

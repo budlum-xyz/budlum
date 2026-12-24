@@ -144,6 +144,15 @@ pub(super) struct ZkProgramArgs {
 }
 
 #[derive(clap::Args, Clone, Debug)]
+pub(super) struct RetireArgs {
+    #[command(flatten)]
+    signer: DoorSigner,
+    /// The domain you operate.
+    #[arg(long, required = true)]
+    domain: u32,
+}
+
+#[derive(clap::Args, Clone, Debug)]
 pub(super) struct ZkProofArgs {
     #[command(flatten)]
     signer: DoorSigner,
@@ -474,6 +483,18 @@ pub(super) fn run_zk_program(rpc_url: &str, args: &ZkProgramArgs) -> Result<(), 
         domain_id: args.domain,
         program,
         allow: !args.revoke,
+    };
+    args.signer
+        .open()?
+        .send(rpc_url, TransactionType::Settlement(write))
+        .map(|_| ())
+}
+
+/// `bud domain retire`: take a domain out of the registry and get its
+/// operator bond back.
+pub(super) fn run_retire(rpc_url: &str, args: &RetireArgs) -> Result<(), String> {
+    let write = SettlementTx::RetireDomain {
+        domain_id: args.domain,
     };
     args.signer
         .open()?
