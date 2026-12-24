@@ -212,6 +212,8 @@ pub struct DepositProofPackage {
     pub tx_hash: String,
 }
 
+/// This type is exposed for the callers of `EvmDepositProof::sync_attestation`.
+///
 /// A sync-committee attestation bundled with the state that validates it.
 ///
 /// Grouped rather than added as loose `Option` fields, so it is impossible

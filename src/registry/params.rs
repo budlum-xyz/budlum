@@ -305,7 +305,7 @@ impl RegistryParams {
     /// amount above roughly 18 trillion at a 1% rate, and the whole point of
     /// this function is that large amounts pay proportionally.
     #[must_use]
-    pub fn proportional_fee(&self, amount: u64, rate_ppm: u64) -> u64 {
+    pub(crate) fn proportional_fee(&self, amount: u64, rate_ppm: u64) -> u64 {
         if rate_ppm == 0 || amount == 0 {
             return 0;
         }

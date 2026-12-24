@@ -885,6 +885,29 @@ pub fn verify_commitment_finality_observed(
     bls: fn() -> Box<dyn BlsVerifier>,
     observer: &mut dyn crate::crypto::facts::CryptoObserver,
 ) -> Result<(), String> {
+    match commitment_finality_status(state, commitment, proof, bls, observer)? {
+        FinalityStatus::Finalized => Ok(()),
+        FinalityStatus::Pending {
+            required_depth,
+            observed_depth,
+        } => Err(format!(
+            "Domain commitment is not finalized: required={required_depth}, observed={observed_depth}"
+        )),
+        FinalityStatus::Rejected(reason) => {
+            Err(format!("Domain commitment finality rejected: {reason}"))
+        }
+    }
+}
+
+/// What the domain's adapter says of `commitment`. `Finalized` also means the
+/// proof binds every field settlement anchors for the domain.
+fn commitment_finality_status(
+    state: &AccountState,
+    commitment: &DomainCommitment,
+    proof: &FinalityProof,
+    bls: fn() -> Box<dyn BlsVerifier>,
+    observer: &mut dyn crate::crypto::facts::CryptoObserver,
+) -> Result<FinalityStatus, String> {
     let domain = validate_commitment_metadata(state, commitment)?;
     // Domain authorities may attest their own domain, not authorize writes to
     // another native account. Permissionless registration makes that distinction
@@ -1156,41 +1179,94 @@ pub fn verify_commitment_finality_observed(
     }
     .map_err(|e| e.to_string())?;
 
+    // Account writes were refused before the proof was checked. A
+    // finality verdict cannot upgrade a domain authority into an account
+    // owner, even when the domain is governance-admitted.
+    // The same seam, applied to the roots' consumers rather than to
+    // the commitment itself: a root no proof binds is never anchored
+    // (`accept_verified_commitment`) and never trusted as an event
+    // root (`SettlementProofVerifier`, `submit_relay_proof`). See
+    // [`CommitmentAttestation`] for why a PoS or BFT certificate
+    // cannot make one trustworthy.
+    //
+    // The attestation table is written per domain kind and the proof
+    // shape per proof family; both encode the same fact from one side
+    // each. They are checked against each other here so a future
+    // adapter cannot anchor a root its own proof does not bind: the
+    // shape is what the signatures actually cover, and it is not
+    // trusted - it is the table this module's tests pin.
+    if status == FinalityStatus::Finalized
+        && !CommitmentAttestation::for_domain(domain).is_bound_by(proof.shape().binds)
+    {
+        return Err(format!(
+            "Domain {} proof does not bind a field settlement anchors for it",
+            commitment.domain_id
+        ));
+    }
+    Ok(status)
+}
+
+/// What a prover's answer to a proof-market task is worth.
+enum ProverAnswer {
+    /// The commitment is final.
+    Proven,
+    /// The proof is false whatever the chain holds: the prover answers for it.
+    False(String),
+}
+
+/// Judge a prover's proof, and tell a false one from one the chain cannot take
+/// now.
+///
+/// Between assignment and answer the domain may freeze, change its signer set
+/// or lose a member, and none of that is the prover's doing: the operator of
+/// the domain, who may be the task's creator, could otherwise burn the bond of
+/// an honest prover. Such an answer is refused; the task stays assigned and the
+/// prover may answer again until the deadline.
+///
+/// # Errors
+///
+/// The reason the chain cannot judge the proof now.
+fn judge_prover_answer(
+    state: &AccountState,
+    ctx: &SettlementTxContext,
+    answer: &crate::domain::VerifiedDomainCommitment,
+) -> Result<ProverAnswer, SettlementTxError> {
+    let commitment = &answer.commitment;
+    let proof = &answer.proof;
+    let domain =
+        validate_commitment_metadata(state, commitment).map_err(SettlementTxError::Refused)?;
+    if commitment.validator_set_hash != domain.validator_set_hash {
+        return Err(SettlementTxError::Refused(format!(
+            "domain {} stands under another validator set than the proof",
+            domain.id
+        )));
+    }
+    refuse_weak_quorum_on_public_networks(state, ctx.chain_id, commitment.domain_id, proof)?;
+    let status = commitment_finality_status(
+        state,
+        commitment,
+        proof,
+        ctx.bls,
+        &mut crate::crypto::facts::NullObserver,
+    );
+    // The verdict on these also reads the clock, the registrations or the
+    // memberships of the day, so a refusal does not say the proof is false.
+    let reads_the_day = matches!(
+        domain.kind,
+        ConsensusKind::Custom(_) | ConsensusKind::AiInference
+    ) || state.poa_is_permissioned(domain.id);
     match status {
-        FinalityStatus::Finalized => {
-            // Account writes were refused before the proof was checked. A
-            // finality verdict cannot upgrade a domain authority into an account
-            // owner, even when the domain is governance-admitted.
-            // The same seam, applied to the roots' consumers rather than to
-            // the commitment itself: a root no proof binds is never anchored
-            // (`accept_verified_commitment`) and never trusted as an event
-            // root (`SettlementProofVerifier`, `submit_relay_proof`). See
-            // [`CommitmentAttestation`] for why a PoS or BFT certificate
-            // cannot make one trustworthy.
-            //
-            // The attestation table is written per domain kind and the proof
-            // shape per proof family; both encode the same fact from one side
-            // each. They are checked against each other here so a future
-            // adapter cannot anchor a root its own proof does not bind: the
-            // shape is what the signatures actually cover, and it is not
-            // trusted - it is the table this module's tests pin.
-            if !CommitmentAttestation::for_domain(domain).is_bound_by(proof.shape().binds) {
-                return Err(format!(
-                    "Domain {} proof does not bind a field settlement anchors for it",
-                    commitment.domain_id
-                ));
-            }
-            Ok(())
-        }
-        FinalityStatus::Pending {
+        Ok(FinalityStatus::Finalized) => Ok(ProverAnswer::Proven),
+        Ok(FinalityStatus::Pending {
             required_depth,
             observed_depth,
-        } => Err(format!(
-            "Domain commitment is not finalized: required={required_depth}, observed={observed_depth}"
-        )),
-        FinalityStatus::Rejected(reason) => {
-            Err(format!("Domain commitment finality rejected: {reason}"))
+        }) => Err(SettlementTxError::Refused(format!(
+            "the proof is not deep enough yet: required={required_depth}, observed={observed_depth}"
+        ))),
+        Ok(FinalityStatus::Rejected(reason)) | Err(reason) if reads_the_day => {
+            Err(SettlementTxError::Refused(reason))
         }
+        Ok(FinalityStatus::Rejected(reason)) | Err(reason) => Ok(ProverAnswer::False(reason)),
     }
 }
 
@@ -3903,20 +3979,15 @@ fn execute_proof_market_tx(
                 }
             }
 
-            // The adapter is state-rooted and cryptographic. A failed proof is
+            // The adapter is state-rooted and cryptographic. A false proof is
             // a failed task, not a successful receipt with a self-reported
             // hash: return the reserved reward to its creator and leave the
             // assigned prover's bond available to the slashing path.
-            if let Err(reason) = refuse_weak_quorum_on_public_networks(
-                state,
-                ctx.chain_id,
-                proof.commitment.domain_id,
-                &proof.proof,
-            )
-            .map_err(|e| e.to_string())
-            .and_then(|()| {
-                verify_commitment_finality(state, &proof.commitment, &proof.proof, ctx.bls)
-            }) {
+            if let ProverAnswer::False(reason) = judge_prover_answer(state, ctx, proof)? {
+                // The market bounds the text it takes, and the adapter's can
+                // quote the proof: a long one must not turn the failure into
+                // a refusal that leaves the bond alone.
+                tracing::info!(prover = %ctx.sender, "domain proof verification failed: {reason}");
                 let creator = task.creator;
                 let reward = task.reward;
                 let balance = state.get_balance(&creator);
@@ -3927,10 +3998,7 @@ fn execute_proof_market_tx(
                 }
                 let (rooted_creator, refunded) = state
                     .proof_market
-                    .fail_task(
-                        *task_id,
-                        format!("domain proof verification failed: {reason}"),
-                    )
+                    .fail_task(*task_id, "domain proof verification failed".into())
                     .map_err(SettlementTxError::Refused)?;
                 debug_assert_eq!(rooted_creator, creator);
                 debug_assert_eq!(refunded, reward);
@@ -5253,6 +5321,30 @@ mod tests {
             commitment,
             proof: FinalityProof::Raw(vec![1]),
         };
+
+        // What the domain did since the assignment is not the prover's fault:
+        // the answer is refused, and neither the task nor the bond moves.
+        let answer = SettlementTx::ProofMarket(Box::new(ProofMarketTx::SubmitReceipt {
+            task_id,
+            proof: Box::new(invalid.clone()),
+        }));
+        let mut rotated = state.clone();
+        let record = rotated.settlement.domains.get_mut(1).unwrap();
+        record.validator_set_hash = [0x77; 32];
+        let mut frozen = state.clone();
+        let domains = &mut frozen.settlement.domains;
+        domains.set_status(1, DomainStatus::Frozen).unwrap();
+        for mut moved in [rotated, frozen] {
+            execute_settlement_tx(&mut moved, &ctx(prover), &answer)
+                .expect_err("the chain cannot judge the proof now");
+            assert_eq!(moved.proof_market.active_tasks.len(), 1);
+            let bond = moved
+                .registry
+                .get(&prover, crate::registry::role::roles::PROVER)
+                .unwrap()
+                .stake;
+            assert_eq!(bond, prover_stake);
+        }
         execute_settlement_tx(
             &mut state,
             &ctx(prover),

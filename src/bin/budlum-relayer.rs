@@ -55,7 +55,7 @@ use std::time::Duration;
 /// The relayer CLI configuration, permissionless.
 #[derive(Debug, Clone)]
 /// exposed for: public surface of this module - production readers land with the wiring change.
-pub struct RelayerConfig {
+struct RelayerConfig {
     pub eth_rpc_url: String,
     /// Additional independent Ethereum RPC endpoints for multi-source
     /// cross-checking: if any source disagrees on block height or deposit logs,
@@ -230,7 +230,7 @@ fn reconcile_deposit_logs(
 
 /// Minimal Ethereum deposit event, parsed from `eth_getLogs`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EthDepositEvent {
+struct EthDepositEvent {
     pub tx_hash: String,
     pub block_number: u64,
     pub log_index: u64,
@@ -242,14 +242,14 @@ pub struct EthDepositEvent {
 
 /// The Budlum JSON-RPC client, the gate onto the permissionless registry.
 #[derive(Debug, Clone)]
-pub struct BudlumClient {
+struct BudlumClient {
     pub url: String,
     pub client: reqwest::Client,
 }
 
 impl BudlumClient {
     #[must_use]
-    pub fn new(url: String) -> Self {
+    fn new(url: String) -> Self {
         // reqwest is built with the provider-less rustls feature, so it uses the
         // process-wide provider. `main` installs Budlum's TLS 1.3 hybrid-only
         // provider before anything runs; doing it here too keeps a client built
@@ -271,7 +271,7 @@ impl BudlumClient {
     ///
     /// Returns an error when the request cannot be sent, the body is over
     /// the size cap or not JSON, or the node answers with an `error` field.
-    pub async fn rpc_call(
+    async fn rpc_call(
         &self,
         method: &str,
         params: serde_json::Value,
@@ -308,7 +308,7 @@ impl BudlumClient {
     ///
     /// Returns an error when the RPC call fails or the answer has neither a
     /// `members` array nor the shape of one.
-    pub async fn is_active_relayer(&self, address: &str) -> Result<bool, String> {
+    async fn is_active_relayer(&self, address: &str) -> Result<bool, String> {
         let params = serde_json::json!([3]); // RELAYER role id
         let val = self.rpc_call("bud_registryActiveMembers", params).await?;
 
@@ -331,7 +331,7 @@ impl BudlumClient {
     /// # Errors
     ///
     /// Returns the RPC error, unchanged.
-    pub async fn submit_relay_proof(
+    async fn submit_relay_proof(
         &self,
         message_id: &str,
         relayer_addr: &str,
@@ -346,7 +346,7 @@ impl BudlumClient {
 /// The Ethereum JSON-RPC client, observing deposits for the permissionless
 /// relayer.
 #[derive(Debug, Clone)]
-pub struct EthClient {
+struct EthClient {
     pub url: String,
     pub bridge_address: String,
     pub client: reqwest::Client,
@@ -354,7 +354,7 @@ pub struct EthClient {
 
 impl EthClient {
     #[must_use]
-    pub fn new(url: String, bridge_address: String) -> Self {
+    fn new(url: String, bridge_address: String) -> Self {
         // reqwest is built with the provider-less rustls feature, so it uses the
         // process-wide provider. `main` installs Budlum's TLS 1.3 hybrid-only
         // provider before anything runs; doing it here too keeps a client built
@@ -410,7 +410,7 @@ impl EthClient {
     ///
     /// Returns an error when the call fails or the answer is not a hex
     /// string.
-    pub async fn get_block_number(&self) -> Result<u64, String> {
+    async fn get_block_number(&self) -> Result<u64, String> {
         let val = self
             .rpc_call("eth_blockNumber", serde_json::json!([]))
             .await?;
@@ -432,7 +432,7 @@ impl EthClient {
     /// # Errors
     ///
     /// Returns the RPC error, unchanged.
-    pub async fn get_deposit_logs(
+    async fn get_deposit_logs(
         &self,
         from_block: u64,
         to_block: u64,
@@ -505,10 +505,7 @@ impl EthClient {
     ///
     /// Always, until the proof assembly exists: a placeholder proof is never
     /// submitted.
-    pub fn build_deposit_proof(
-        &self,
-        event: &EthDepositEvent,
-    ) -> Result<serde_json::Value, String> {
+    fn build_deposit_proof(&self, event: &EthDepositEvent) -> Result<serde_json::Value, String> {
         let _ = event;
         Err(
             "EthToBud deposit proof assembly is not implemented yet; refusing to submit placeholder proofs"
@@ -523,7 +520,7 @@ impl EthClient {
 ///
 /// Returns an error for an unknown flag, a flag without its value, a value
 /// that does not parse, or `--relayer-key`.
-pub fn parse_args(args: &[String]) -> Result<RelayerConfig, String> {
+fn parse_args(args: &[String]) -> Result<RelayerConfig, String> {
     let mut config = RelayerConfig::default();
     let mut i = 1;
     while i < args.len() {
@@ -658,7 +655,7 @@ fn print_usage() {
 /// # Errors
 ///
 /// Returns an error for a placeholder bridge or relayer address.
-pub fn run_relayer(config: &RelayerConfig) -> Result<(), String> {
+fn run_relayer(config: &RelayerConfig) -> Result<(), String> {
     eprintln!("budlum-relayer D1 permissionless starting:");
     eprintln!("  eth-rpc: {}", config.eth_rpc_url);
     eprintln!("  budlum-rpc: {}", config.budlum_rpc_url);

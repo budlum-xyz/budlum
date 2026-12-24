@@ -1,5 +1,5 @@
 use budlum_core::account_abstraction::{
-    QuantumAccount, QuantumAccountRegistry, QuantumAccountRegistryError, RecoveryProposal,
+    QuantumAccount, QuantumAccountRegistry, QuantumAccountRegistryError,
 };
 use budlum_core::crypto::primitives::ML_DSA_87_PUBLIC_KEY_LEN;
 
@@ -79,16 +79,6 @@ fn registry_update_rejects_account_nonce_rollback() {
 }
 
 #[test]
-fn recovery_proposal_rejects_zero_chain_id() {
-    let cur = [0x11u8; ML_DSA_87_PUBLIC_KEY_LEN];
-    let nxt = [0x22u8; ML_DSA_87_PUBLIC_KEY_LEN];
-    assert!(
-        RecoveryProposal::new(cur, nxt, 100, 10, 0, 0).is_err(),
-        "RecoveryProposal::new must reject chain_id == 0"
-    );
-}
-
-#[test]
 fn valid_snapshot_restore_and_monotonic_nonce_update_succeed() {
     let mut registry = QuantumAccountRegistry::new();
     registry.set_epoch(9);
@@ -105,9 +95,4 @@ fn valid_snapshot_restore_and_monotonic_nonce_update_succeed() {
     assert_eq!(restored.epoch, 9);
     assert_eq!(restored.root(), registry.root());
     assert_eq!(restored.get(&addr).map(|a| a.nonce), Some(4));
-
-    let cur = [0x11u8; ML_DSA_87_PUBLIC_KEY_LEN];
-    let nxt = [0x22u8; ML_DSA_87_PUBLIC_KEY_LEN];
-    let proposal = RecoveryProposal::new(cur, nxt, 100, 10, 45_262, 4).expect("valid chain_id");
-    assert_eq!(proposal.chain_id, 45_262);
 }

@@ -138,14 +138,6 @@ fn canonical_set_digest() -> Result<[u8; 32], String> {
 /// low enough not to trip on small reorganizations.
 const MIN_CANONICAL_PRODUCERS: usize = 4;
 
-/// The only place whose use of a domain tag is JUSTIFIED.
-///
-/// `program_hash_from_words` is a record identity: SHA3-256 plus the
-/// `BDLM_AI_GUEST_PROGRAM_V1` tag and the guest version. It is not the value
-/// the proof binds and must not be confused with it; the source marks it as
-/// "not interchangeable" as well.
-const TAGGED_ALLOWLIST: &[&str] = &["src/ai/execution/guest.rs"];
-
 /// The canonical feed: every word little-endian, no tag.
 ///
 /// This is the form the verifier (`plonky3_prover.rs`) binds into the AIR; the
@@ -889,19 +881,14 @@ pub fn run(root: &Path) -> Result<String, String> {
         ));
     }
 
-    // A tagged hash may only exist in a known and justified place.
-    // `program_hash_from_words` is a RECORD identity (SHA3-256 + a domain tag),
-    // not the value the proof binds; the two differ deliberately. A tag appearing
-    // anywhere else is a production silently diverging from the canonical value.
+    // A tag in the feed is a production silently diverging from the value the
+    // proof binds.
     for p in producers.iter().filter(|p| p.tagged) {
-        if !TAGGED_ALLOWLIST.contains(&p.file.as_str()) {
-            findings.push(format!(
-                "{}:{}: the program-hash production carries a domain tag and this file \
-                 is not among the justified exceptions; a tagged hash diverges from \
-                 the verifier's value",
-                p.file, p.line
-            ));
-        }
+        findings.push(format!(
+            "{}:{}: the program-hash production carries a domain tag; a tagged hash \
+             diverges from the verifier's value",
+            p.file, p.line
+        ));
     }
 
     // Is the verifier surface still there: it is the authority for the canonical form.

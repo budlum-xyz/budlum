@@ -16,10 +16,10 @@
 //!      no assignment, and every method it calls on the state is a read.
 //!   2. Every `Blockchain` method it calls is classified in [`CALLS`]: a
 //!      read, node-local work outside the state root, a block path (the
-//!      functions that apply blocks), snapshot sync, or a devnet-only credit.
-//!      There is no class for a consensus write, so the set of out-of-block
-//!      consensus writes is empty and cannot grow; a new call fails here
-//!      until a reviewer classifies it.
+//!      functions that apply blocks) or snapshot sync. There is no
+//!      class for a consensus write, so the set of out-of-block consensus
+//!      writes is empty and cannot grow; a new call fails here until a
+//!      reviewer classifies it.
 //!   3. A method classified as a read or as node-local does not write
 //!      `self.state` in its own body.
 
@@ -39,11 +39,9 @@ enum Class {
     BlockPath,
     /// Replaces the state with a verified snapshot.
     Sync,
-    /// Credits a development account; refused outside the devnet chain id.
-    DevnetOnly,
 }
 
-use Class::{BlockPath, DevnetOnly, NodeLocal, Read, Sync};
+use Class::{BlockPath, NodeLocal, Read, Sync};
 
 /// Every `Blockchain` method the chain actor's production code calls.
 const CALLS: &[(&str, Class)] = &[
@@ -69,7 +67,6 @@ const CALLS: &[(&str, Class)] = &[
     ("bud_symbol_source", Read),
     ("build_global_header", Read),
     ("consensus", Read),
-    ("credit_development_account", DevnetOnly),
     ("domain_commitment_view", Read),
     ("drain_local_slashing_evidence", NodeLocal),
     ("enable_aggregator", NodeLocal),
@@ -103,7 +100,6 @@ const CALLS: &[(&str, Class)] = &[
     ("gather_carriage", NodeLocal),
     // `&self`: the finality grade and covering certificate of one height.
     ("finality_status", Read),
-    ("fund_development_account", DevnetOnly),
     ("get_aggregator_state", Read),
     ("global_header", Read),
     ("global_header_proof", Read),
@@ -505,7 +501,7 @@ pub fn run(root: &Path) -> Result<String, String> {
             return Err(format!(
                 "chain_actor.rs calls `Blockchain::{call}`, which is not classified in \
                  no_out_of_block_consensus_writes::CALLS. Classify it (read, node-local, block \
-                 path, sync, devnet-only); a consensus write belongs in a transaction door."
+                 path, sync); a consensus write belongs in a transaction door."
             ));
         };
         if matches!(class, Read | NodeLocal) {

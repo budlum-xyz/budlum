@@ -48,7 +48,7 @@ pub const MIN_REGISTRATION_STAKE: u64 = 1_000;
 /// Changing this value is a consensus change: every node must apply the same
 /// cap or two nodes that observed the same slashes would compute different
 /// registry roots.
-pub const MAX_SLASHING_HISTORY: usize = 4096;
+pub(crate) const MAX_SLASHING_HISTORY: usize = 4096;
 
 /// How many past commission rates one validator's row keeps.
 ///
@@ -814,31 +814,6 @@ impl PermissionlessRegistry {
                 }
             }
         }
-    }
-
-    /// Performs the requested operation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn add_stake(
-        &mut self,
-        account: Address,
-        role: RoleId,
-        amount: u64,
-    ) -> Result<u64, RegistryError> {
-        let reg = self
-            .registrations
-            .get_mut(&(role, account))
-            .ok_or(RegistryError::NotRegistered { account, role })?;
-        if !matches!(reg.status, MemberStatus::Active) {
-            return Err(RegistryError::NotActive { account, role });
-        }
-        reg.stake = reg
-            .stake
-            .checked_add(amount)
-            .ok_or(RegistryError::StakeOverflow { account, role })?;
-        Ok(reg.stake)
     }
 
     /// Performs the requested operation.
@@ -2258,10 +2233,6 @@ impl PermissionlessRegistry {
         }
         hasher.finalize().into()
     }
-
-    pub fn registrations_as_seq(&self) -> Vec<&Registration> {
-        self.registrations.values().collect()
-    }
 }
 
 #[cfg(test)]
@@ -2560,17 +2531,6 @@ mod tests {
         reg.register_validator(addr(1), MIN_REGISTRATION_STAKE, 0)
             .unwrap();
         assert!(reg.is_active(&addr(1), roles::VALIDATOR));
-    }
-
-    #[test]
-    fn add_stake_refuses_overflow_and_inactive_members() {
-        let mut reg = PermissionlessRegistry::new();
-        reg.register_validator(addr(4), u64::MAX, 0).unwrap();
-        let err = reg.add_stake(addr(4), roles::VALIDATOR, 1).unwrap_err();
-        assert!(matches!(err, RegistryError::StakeOverflow { .. }));
-        reg.begin_unbonding(addr(4), roles::VALIDATOR, 0).unwrap();
-        let err = reg.add_stake(addr(4), roles::VALIDATOR, 1).unwrap_err();
-        assert!(matches!(err, RegistryError::NotActive { .. }));
     }
 
     #[test]

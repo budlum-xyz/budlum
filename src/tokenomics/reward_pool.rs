@@ -133,6 +133,7 @@ impl Default for RewardPoolSchedule {
     }
 }
 
+/// This type is exposed for the callers of `RewardPoolSchedule::validate`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RewardPoolError {
     EmptyEpochSchedule,
@@ -186,6 +187,8 @@ impl RewardPoolSchedule {
 /// active validator stakes. The first address in sorted order receives the
 /// rounding remainder. The storage share and the repair and relay share are
 /// not paid here (see [`RewardPoolSplit`]).
+///
+/// This function is exposed for `tests/tokenomics_message_hardening.rs`.
 #[must_use]
 pub fn reward_for_epoch(
     schedule: RewardPoolSchedule,

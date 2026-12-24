@@ -501,16 +501,23 @@ impl AiRegistry {
                 // With block timestamp (dispute window).
                 // Before returning the error. This enables future slashing
                 // Hooks and dispute resolution mechanisms.
-                self.equivocation_events
-                    .insert((result.request_id, result.verifier.0), current_block);
-
-                // Record equivocation in QoS.
-                self.verifier_qos
-                    .entry(result.verifier)
-                    .or_insert_with(|| AiVerifierQos::new(result.verifier))
-                    .record_equivocation();
-                self.reputation_of(result.verifier)
-                    .record_equivocation(current_block);
+                // The first conflict is the offence and starts the window. A
+                // third answer used to move it, so an operator that kept
+                // contradicting itself put off the block that burns its bond
+                // for as long as the request was open.
+                let key = (result.request_id, result.verifier.0);
+                if let std::collections::btree_map::Entry::Vacant(event) =
+                    self.equivocation_events.entry(key)
+                {
+                    event.insert(current_block);
+                    // Record equivocation in QoS.
+                    self.verifier_qos
+                        .entry(result.verifier)
+                        .or_insert_with(|| AiVerifierQos::new(result.verifier))
+                        .record_equivocation();
+                    self.reputation_of(result.verifier)
+                        .record_equivocation(current_block);
+                }
                 return Err(format!(
                     "{} verifier {:?} submitted conflicting commitments for request {} - dispute flagged",
                     EQUIVOCATION_ERROR_PREFIX,
@@ -1262,7 +1269,7 @@ impl AiRegistry {
     /// closed rather than be silently downgraded to a cheaper answer."
     /// `None` = serviceable.
     #[must_use]
-    pub fn unservable_reason(&self, tier: EffortTier) -> Option<String> {
+    pub(crate) fn unservable_reason(&self, tier: EffortTier) -> Option<String> {
         let ceilings = self.authorized_ceilings();
         // With no authorized operator at all this is a liveness problem, not an
         // admission one: the request will not finalize, but rejecting it is not

@@ -640,6 +640,16 @@ enum ValidatorAction {
         #[arg(long, value_parser = parse_positive_fee)]
         fee: Option<u64>,
     },
+    /// Take a Mobile validator out of the directory (`Leave`): its bond
+    /// unbonds into the owner's account. A Full validator uses `exit`.
+    Leave {
+        /// The key set of the owner account.
+        #[arg(long, required = true)]
+        key_file: std::path::PathBuf,
+        /// Fee (base units; defaults to the network base fee).
+        #[arg(long, value_parser = parse_positive_fee)]
+        fee: Option<u64>,
+    },
     /// Send base units from the validator's own account, where its rewards
     /// and a released stake arrive, to a wallet.
     Send {
@@ -6476,6 +6486,9 @@ fn main() {
             }) => validator_cli::exit(&cli.rpc_url, key_file, *amount_bud, *fee),
             Some(ValidatorAction::Resume { key_file, fee }) => {
                 validator_cli::resume(&cli.rpc_url, key_file, *fee)
+            }
+            Some(ValidatorAction::Leave { key_file, fee }) => {
+                validator_cli::leave(&cli.rpc_url, key_file, *fee)
             }
             Some(ValidatorAction::Send {
                 key_file,

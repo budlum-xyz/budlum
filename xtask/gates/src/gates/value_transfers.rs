@@ -63,6 +63,7 @@ fn strip_comments(text: &str) -> String {
 /// Brace-matched body of the item whose header is `pub fn NAME\s*\(`.
 fn body_of<'a>(src: &'a str, name: &str) -> Option<&'a str> {
     body_of_with_header(src, &format!("pub fn {name}"))
+        .or_else(|| body_of_with_header(src, &format!("pub(crate) fn {name}")))
 }
 
 /// Brace-matched body of the item whose header is `fn NAME\s*\(` (no `pub`).

@@ -60,6 +60,7 @@ pub struct DomainView {
     pub zk_state: Option<crate::prover::ZkState>,
 }
 
+/// This type is exposed for the callers of `ChainHandle::new`.
 #[derive(Debug)]
 pub enum ChainCommand {
     GetHeight(oneshot::Sender<u64>),
@@ -276,7 +277,9 @@ pub enum ChainCommand {
     GetValidatorAddress(oneshot::Sender<Option<Address>>),
     GetAggregatorState(oneshot::Sender<crate::chain::finality::AggregatorState>),
     GetStateRoot(u64, oneshot::Sender<Option<String>>),
+    #[cfg(test)]
     AddBalance(Address, u64, oneshot::Sender<Result<(), String>>),
+    #[cfg(test)]
     FundDevelopmentAccount(Address, oneshot::Sender<Result<(), String>>),
     GetStateSnapshotData(
         u64,
@@ -542,6 +545,7 @@ pub enum ChainCommand {
     GetAiAgentRanking(oneshot::Sender<Vec<(crate::core::address::Address, u64)>>),
     GetPruneStatus(oneshot::Sender<serde_json::Value>),
     RequestPrune(Option<u64>, oneshot::Sender<Result<u64, String>>),
+    #[cfg(test)]
     BuildGlobalHeader(
         oneshot::Sender<Result<crate::consensus::global_block::GlobalBlockHeader, String>>,
     ),
@@ -1686,7 +1690,8 @@ impl ChainHandle {
     /// signature returned `()` and logged, so a caller could not tell a
     /// credit from a no-op; a faucet that silently does nothing is as
     /// misleading as one that silently works.
-    pub async fn credit_development_account(
+    #[cfg(test)]
+    pub(crate) async fn credit_development_account(
         &self,
         address: &Address,
         amount: u64,
@@ -1711,7 +1716,8 @@ impl ChainHandle {
     /// # Errors
     ///
     /// Refuses on every chain id except devnet (testnet included).
-    pub async fn fund_development_account(&self, address: &Address) -> Result<(), String> {
+    #[cfg(test)]
+    pub(crate) async fn fund_development_account(&self, address: &Address) -> Result<(), String> {
         let (tx, rx) = oneshot::channel();
         if let Err(e) = self
             .tx
@@ -2029,7 +2035,8 @@ impl ChainHandle {
     /// # Errors
     ///
     /// Returns an error if the chain actor stopped or header construction fails.
-    pub async fn build_global_header(
+    #[cfg(test)]
+    pub(crate) async fn build_global_header(
         &self,
         _dummy: Option<()>,
     ) -> Result<crate::consensus::global_block::GlobalBlockHeader, String> {
@@ -3830,10 +3837,12 @@ impl ChainActor {
                     let res = self.blockchain.get_state_root(height);
                     let _ = tx.send(res);
                 }
+                #[cfg(test)]
                 ChainCommand::AddBalance(addr, amount, tx) => {
                     let res = self.blockchain.credit_development_account(&addr, amount);
                     let _ = tx.send(res);
                 }
+                #[cfg(test)]
                 ChainCommand::FundDevelopmentAccount(addr, tx) => {
                     let res = self.blockchain.fund_development_account(&addr);
                     let _ = tx.send(res);
@@ -4355,6 +4364,7 @@ impl ChainActor {
                 ChainCommand::RequestPrune(min_blocks, res_tx) => {
                     let _ = res_tx.send(self.blockchain.prune_old_bodies(min_blocks));
                 }
+                #[cfg(test)]
                 ChainCommand::BuildGlobalHeader(res_tx) => {
                     let header = self.blockchain.build_global_header(None);
                     let _ = res_tx.send(Ok(header));

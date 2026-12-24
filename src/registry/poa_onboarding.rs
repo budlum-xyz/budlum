@@ -78,6 +78,8 @@ pub const MAX_POA_ONBOARDING_AUDIT_EVENTS: usize = 10_000;
 /// Maximum UTF-8 byte length of a rejection or revocation reason recorded on chain.
 pub const MAX_POA_DECISION_REASON_BYTES: usize = 512;
 
+/// This type is exposed for the callers of `OnboardingEvent::decision`.
+///
 /// What an authorized admin decided about an applicant, the audit vocabulary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OnboardingDecision {
@@ -106,6 +108,8 @@ pub enum OnboardingDecision {
     KycExpired { applicant: Address, at_block: u64 },
 }
 
+/// This type is exposed for the callers of `PoaDomainRecord::audit`.
+///
 /// One immutable audit-log entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OnboardingEvent {
@@ -116,6 +120,8 @@ pub struct OnboardingEvent {
     pub decision: OnboardingDecision,
 }
 
+/// This type is exposed for the callers of `PoAOnboarding::whitelist`.
+///
 /// A point-in-time, expiry-aware snapshot of the accounts authorized to act in
 /// One `PoA` domain. This is the **enforcement object** consensus should consult.
 ///

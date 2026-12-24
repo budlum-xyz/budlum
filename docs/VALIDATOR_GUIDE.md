@@ -461,6 +461,11 @@ Keep the node running until the next epoch. A lane A that has nobody to spare
 whole, and its stake waits in the queue, until another validator has joined:
 `budlum_lane_held_seats` counts such seats.
 
+The bond of a Mobile validator is not in the consensus set but in its directory
+record. `bud validator leave --key-file owner.key` (`ValidatorTx::Leave`) removes
+the record and unbonds the bond over the same window. The owner may register
+again. Release the shares the phone holds first.
+
 Rewards and released stake arrive in the account of the key set.
 `bud validator send --key-file validator.key --to <wallet> --amount <base units>`
 moves them to a wallet.

@@ -4,6 +4,8 @@ use crate::core::transaction::Transaction;
 use jsonrpsee::proc_macros::rpc;
 use jsonrpsee::types::error::ErrorObjectOwned;
 
+/// The RPC methods. The trait is exposed for the `rpc` macro, which derives
+/// `BudlumApiServer`, the name the server implements, from it.
 #[rpc(server)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) trait BudlumApi {

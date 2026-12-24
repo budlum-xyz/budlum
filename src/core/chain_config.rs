@@ -346,7 +346,7 @@ impl std::fmt::Display for Network {
     }
 }
 
-pub const EPOCH_LEN: u64 = 100;
+pub(crate) const EPOCH_LEN: u64 = 100;
 
 /// The shared-security parameters of the profile `chain_id` names; an unknown
 /// chain has the feature off.
@@ -580,6 +580,7 @@ pub fn first_placeholder_peer(entries: &[String]) -> Option<String> {
         .cloned()
 }
 
+/// This type is exposed for the callers of `Network::consensus_params`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConsensusParams {
     pub epoch_len: u64,

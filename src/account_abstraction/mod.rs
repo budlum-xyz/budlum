@@ -24,5 +24,5 @@ pub mod auth_policy;
 pub mod quantum_account;
 pub mod registry;
 
-pub use quantum_account::{QuantumAccount, RecoveryProposal};
+pub use quantum_account::QuantumAccount;
 pub use registry::{QuantumAccountRegistry, QuantumAccountRegistryError};

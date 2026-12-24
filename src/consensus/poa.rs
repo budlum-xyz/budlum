@@ -141,7 +141,8 @@ impl PoAEngine {
         }
     }
 
-    pub fn with_authorities(mut self, authorities: Vec<Address>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_authorities(mut self, authorities: Vec<Address>) -> Self {
         self.authorities = authorities;
         self
     }

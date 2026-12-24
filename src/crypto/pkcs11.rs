@@ -697,6 +697,8 @@ impl Pkcs11Signer {
     }
 }
 
+/// This type is exposed for the callers of `Pkcs11Signer::vendor_capabilities`.
+///
 /// Vendor-native BLS capability snapshot (audit / mainnet advertisement).
 ///
 /// PKCS#11 standard has no portable BLS mechanism. Vendors expose
@@ -941,7 +943,8 @@ mod tests {
 // For native BLS signing. These must be validated before use to prevent
 // Invalid mechanism IDs from causing undefined behavior in the HSM firmware.
 
-/// Known vendor-defined mechanism ID ranges for supported HSMs.
+/// Known vendor-defined mechanism ID ranges for supported HSMs. This type is
+/// exposed for the callers of [`yubihsm2_default_capabilities`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pkcs11Vendor {
     /// `YubiHSM` 2: vendor mechanisms in `0x8000_0000..0x8000_FFFF` range.
@@ -950,7 +953,8 @@ pub enum Pkcs11Vendor {
     Generic,
 }
 
-/// Vendor mechanism capability descriptor.
+/// Vendor mechanism capability descriptor. This type is exposed for the callers
+/// of [`yubihsm2_default_capabilities`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pkcs11VendorCapability {
     /// Vendor identifier.
@@ -964,14 +968,14 @@ pub struct Pkcs11VendorCapability {
 }
 
 /// `CKM_VENDOR_DEFINED` constant from PKCS#11 spec.
-pub const CKM_VENDOR_DEFINED: u64 = 0x8000_0000;
+pub(crate) const CKM_VENDOR_DEFINED: u64 = 0x8000_0000;
 
 /// Known `YubiHSM` 2 vendor mechanism IDs for BLS signing.
 pub(crate) const YUBIHSM2_CKM_BLS_SIGN: u64 = 0x8000_0001;
 
 impl Pkcs11VendorCapability {
     /// Validate that the mechanism ID is in the vendor-defined range.
-    pub fn validate_mechanism_id(&self) -> Result<(), String> {
+    pub(crate) fn validate_mechanism_id(&self) -> Result<(), String> {
         if self.mechanism_id < CKM_VENDOR_DEFINED {
             return Err(format!(
                 "mechanism_id 0x{:08X} is below CKM_VENDOR_DEFINED (0x{:08X})",

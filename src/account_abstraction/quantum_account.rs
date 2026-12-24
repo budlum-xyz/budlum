@@ -25,39 +25,6 @@ use sha3::{Digest, Sha3_256};
 
 const MAX_MULTISIG_OWNERS: usize = 16;
 pub use crate::crypto::primitives::ADDRESS_DOMAIN_V2;
-pub(crate) const SEED_DOMAIN_V1: &[u8] = b"BUDLUM_MLDSA87_SEED_V1";
-pub(crate) const RECOVERY_DOMAIN_V3: &[u8] = b"BUDLUM_WALLET_RECOVERY_PROPOSAL_V3";
-
-/// The minimum input bytes needed to derive a signing seed.
-///
-/// The derived seed is 256 bits. If the input is shorter the seed's search space is
-/// that much smaller, and the hash does not grow it - it only hides it. The full rationale is
-/// on [`QuantumAccount::seed_from_entropy`].
-pub(crate) const MIN_SEED_ENTROPY_BYTES: usize = 32;
-
-/// The condition seed derivation refuses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SeedError {
-    /// The input is shorter than `MIN_SEED_ENTROPY_BYTES` bytes.
-    InsufficientEntropy { given: usize, required: usize },
-}
-
-impl std::fmt::Display for SeedError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::InsufficientEntropy { given, required } => write!(
-                f,
-                "seed entropy: the seed input is {given} bytes, at least {required} are required. \
-                 The derived seed claims to carry 256 bits; if it is derived from a shorter input \
-                 that claim is false and the addresses can be precomputed. \
-                 The input must come from the operating system randomness source - \
-                 the length is checked, the quality cannot be."
-            ),
-        }
-    }
-}
-
-impl std::error::Error for SeedError {}
 
 /// Serde for byte arrays longer than 32: array impls stop there, so the
 /// fields travel as length-prefixed byte strings instead.
@@ -139,60 +106,6 @@ impl QuantumAccount {
         h.update(ADDRESS_DOMAIN_V2);
         h.update(pubkey);
         h.finalize().into()
-    }
-
-    /// Derives the seed of an ML-DSA-87 signing key from entropy.
-    ///
-    /// # Why there is a lower bound
-    ///
-    /// This function always returns 32 bytes, whatever its input.
-    /// The output **always looks high entropy**: the output of SHA3-256 is
-    /// It reads like a random bit string even when it comes from a two-byte
-    /// input, and that appearance misleads, because what breaks a seed is not
-    /// the shape of the output but
-    /// **the search space of the input**. If the input comes from 2 bytes the seed is one of
-    /// 65 536 possibilities; an attacker precomputes them all, looks the
-    /// published address up in that table and recovers the private key. The
-    /// strength of the hash does nothing here - it has already found the right
-    /// answer, it just does not know which one it is.
-    ///
-    /// This was the case of "a function named after entropy that never
-    /// measured any": the signature took `&[u8]` and an empty slice was valid
-    /// too. Returning `Result`
-    /// makes it impossible for the caller to **skip** this decision; `#[must_use]`
-    /// makes ignoring a value harder, but an `Err` cannot be ignored.
-    ///
-    /// # Why 32 bytes
-    ///
-    /// What is derived is a 256-bit seed. If the input is shorter, the output is
-    /// only as strong as the bits it carries and the rest is decoration. Setting the lower
-    /// bound equal to the output width makes the seed actually carry the
-    /// security level it **declares**. A longer input is allowed: the excess
-    /// does no harm.
-    ///
-    /// What is measured is length, not Shannon entropy. A caller can pass 32
-    /// zero bytes and the gate stays silent. The reason is that whether a byte
-    /// is genuinely random **cannot be measured** from this layer: 32 zero
-    /// bytes and 32 bytes from a CSPRNG are indistinguishable here. Length is
-    /// the part that is measurable and on the right side; the quality of the
-    /// entropy source is the caller's responsibility, and the text of
-    /// `SeedError` says so.
-    ///
-    /// # Errors
-    ///
-    /// If the input is shorter than `MIN_SEED_ENTROPY_BYTES` bytes
-    /// [`SeedError::InsufficientEntropy`].
-    pub fn seed_from_entropy(entropy: &[u8]) -> Result<[u8; 32], SeedError> {
-        if entropy.len() < MIN_SEED_ENTROPY_BYTES {
-            return Err(SeedError::InsufficientEntropy {
-                given: entropy.len(),
-                required: MIN_SEED_ENTROPY_BYTES,
-            });
-        }
-        let mut h = Sha3_256::new();
-        h.update(SEED_DOMAIN_V1);
-        h.update(entropy);
-        Ok(h.finalize().into())
     }
 
     #[must_use]
@@ -315,82 +228,6 @@ impl QuantumAccount {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct RecoveryProposal {
-    pub current_owner: [u8; ML_DSA_87_PUBLIC_KEY_LEN],
-    pub current_address: [u8; 32],
-    pub new_owner: [u8; ML_DSA_87_PUBLIC_KEY_LEN],
-    pub new_address: [u8; 32],
-    pub created_block: u64,
-    pub executable_after: u64,
-    /// The chain this recovery is bound to. Before this
-    /// field the digest said nothing about chains, so guardian votes collected
-    /// on a testnet (or any fork that reused the keys) carried over verbatim
-    /// to mainnet - same keys, same proposal, same digest, valid forever.
-    pub chain_id: u64,
-    /// Current account nonce, read from trusted state when proposing recovery.
-    pub account_nonce: u64,
-}
-
-impl RecoveryProposal {
-    /// # Errors
-    ///
-    /// Errors if the new owner equals the current owner or the time lock overflows.
-    pub fn new(
-        current_owner: [u8; ML_DSA_87_PUBLIC_KEY_LEN],
-        new_owner: [u8; ML_DSA_87_PUBLIC_KEY_LEN],
-        timelock: u64,
-        created: u64,
-        chain_id: u64,
-        account_nonce: u64,
-    ) -> Result<Self, &'static str> {
-        if chain_id == 0 {
-            return Err("wallet recovery: zero chain_id");
-        }
-        if current_owner == new_owner {
-            return Err("wallet recovery: new==current");
-        }
-        let executable_after = created
-            .checked_add(timelock)
-            .ok_or("wallet recovery: timelock overflow")?;
-        let current_address = QuantumAccount::address_from_public_key(&current_owner);
-        let new_address = QuantumAccount::address_from_public_key(&new_owner);
-        Ok(Self {
-            current_owner,
-            current_address,
-            new_owner,
-            new_address,
-            created_block: created,
-            executable_after,
-            chain_id,
-            account_nonce,
-        })
-    }
-
-    #[must_use]
-    pub fn digest(&self) -> [u8; 32] {
-        let mut h = Sha3_256::new();
-        // V3: domain, chain and current account nonce precede
-        // the owner fields. V1/V2 approvals cannot authorize this format.
-        h.update(RECOVERY_DOMAIN_V3);
-        h.update(self.chain_id.to_be_bytes());
-        h.update(self.account_nonce.to_be_bytes());
-        h.update(self.current_owner);
-        h.update(self.current_address);
-        h.update(self.new_owner);
-        h.update(self.new_address);
-        h.update(self.created_block.to_be_bytes());
-        h.update(self.executable_after.to_be_bytes());
-        h.finalize().into()
-    }
-
-    #[must_use]
-    #[cfg(test)]
-    pub(crate) const fn is_timelock_satisfied(&self, current: u64) -> bool {
-        current >= self.executable_after
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,8 +273,8 @@ mod tests {
     }
 
     #[test]
-    fn guardian_list_and_recovery_digest_are_pinned() {
-        //half one: a duplicated guardian key is now a
+    fn a_padded_guardian_list_is_refused() {
+        // A duplicated guardian key is a
         // refused account, so the deduped `guardian_root` and the list the
         // threshold is chosen against can no longer disagree.
         let mut a = [0u8; ML_DSA_87_PUBLIC_KEY_LEN];
@@ -479,37 +316,6 @@ mod tests {
             QuantumAccount::guardian_root(&[b, a]),
             "the root is order-insensitive, so order is not a second channel"
         );
-
-        // half two: the recovery digest binds the chain. The same
-        // (owner, owner, block) proposal on two chains must not share a
-        // digest, or one chain's guardian votes finalize the other's.
-        let mut cur = [0u8; ML_DSA_87_PUBLIC_KEY_LEN];
-        cur[0] = 7;
-        let mut nxt = [0u8; ML_DSA_87_PUBLIC_KEY_LEN];
-        nxt[0] = 8;
-        let on_main = RecoveryProposal::new(cur, nxt, 100, 10, 45_262, 0).expect("distinct owners");
-        let on_test = RecoveryProposal::new(cur, nxt, 100, 10, 45_263, 0).expect("distinct owners");
-        assert_ne!(
-            on_main.digest(),
-            on_test.digest(),
-            "chain id must enter the recovery digest"
-        );
-        assert_eq!(
-            on_main.digest(),
-            on_main.digest(),
-            "digest is a pure function"
-        );
-        assert_eq!(
-            on_main.chain_id, 45_262,
-            "the proposal carries its chain binding"
-        );
-        let mut later_nonce = on_main.clone();
-        later_nonce.account_nonce = 1;
-        assert_ne!(
-            on_main.digest(),
-            later_nonce.digest(),
-            "account nonce is signed"
-        );
     }
 
     /// `validate_all` must report all three gates passing; if one drops
@@ -536,80 +342,6 @@ mod tests {
         assert_ne!(
             QuantumAccount::guardian_root(&[a]),
             QuantumAccount::guardian_root(&[a, b])
-        );
-    }
-
-    #[test]
-    fn a_recovery_proposal_respects_its_timelock() {
-        let current = [1u8; ML_DSA_87_PUBLIC_KEY_LEN];
-        let next = [2u8; ML_DSA_87_PUBLIC_KEY_LEN];
-        let p = RecoveryProposal::new(current, next, 100, 10, 45_262, 0).expect("distinct owners");
-        assert_eq!(p.executable_after, 110);
-        assert!(!p.is_timelock_satisfied(109));
-        assert!(p.is_timelock_satisfied(110));
-        assert!(RecoveryProposal::new(current, current, 100, 10, 45_262, 0).is_err());
-        assert!(RecoveryProposal::new(current, next, u64::MAX, 10, 45_262, 0).is_err());
-    }
-
-    /// A seed cannot be derived from a short input.
-    ///
-    /// What the gate measures is not the shape of the output but the search space of the input.
-    /// Before the gate this function accepted any length: even from a single
-    /// byte it produced a 32-byte, random-looking seed. That seed had exactly
-    /// one possible value, and the address derived from it could be precomputed
-    /// by anyone.
-    #[test]
-    fn a_seed_cannot_be_derived_from_thin_entropy() {
-        // Every length below the bound is refused - including the empty slice.
-        for len in [0usize, 1, 2, 16, MIN_SEED_ENTROPY_BYTES - 1] {
-            let err = QuantumAccount::seed_from_entropy(&vec![7u8; len])
-                .expect_err("input below the bound must be refused");
-            assert_eq!(
-                err,
-                SeedError::InsufficientEntropy {
-                    given: len,
-                    required: MIN_SEED_ENTROPY_BYTES,
-                },
-                "the given/required values must be reported for {len} bytes"
-            );
-            // The message has to tell the caller what to do: the numbers and
-            // the text must say where the entropy has to come from.
-            let text = err.to_string();
-            assert!(
-                text.contains(&len.to_string()),
-                "the message has to state the given length"
-            );
-            assert!(
-                text.contains("32"),
-                "the message has to state the required length"
-            );
-        }
-
-        // Input at and above the bound passes.
-        let at = QuantumAccount::seed_from_entropy(&[7u8; MIN_SEED_ENTROPY_BYTES])
-            .expect("input at the bound must be accepted");
-        let over = QuantumAccount::seed_from_entropy(&[7u8; MIN_SEED_ENTROPY_BYTES + 48])
-            .expect("longer input must be accepted");
-
-        // Extra input is not decoration: it enters the derivation, otherwise
-        // raising the length would not raise the security.
-        assert_ne!(at, over, "the whole input has to enter the seed");
-
-        // The derivation is deterministic: the same input gives the same seed.
-        assert_eq!(
-            at,
-            QuantumAccount::seed_from_entropy(&[7u8; MIN_SEED_ENTROPY_BYTES])
-                .expect("the same input must be accepted again")
-        );
-
-        // The domain separator really separates: the same bytes in another context
-        // must not give the same seed.
-        let mut raw = sha3::Sha3_256::new();
-        raw.update([7u8; MIN_SEED_ENTROPY_BYTES]);
-        let undomained: [u8; 32] = raw.finalize().into();
-        assert_ne!(
-            at, undomained,
-            "the domain separator has to enter the derivation"
         );
     }
 

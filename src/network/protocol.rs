@@ -32,6 +32,7 @@ pub const MAX_CHAIN_SYNC_BLOCKS: usize = (MAX_MESSAGE_SIZE / MAX_BLOCK_SIZE).sat
 pub const MAX_HEADERS_PER_REQUEST: u32 = 2000;
 pub const MAX_HEADER_LOCATOR_HASHES: usize = 64;
 
+/// This type is exposed for the callers of `NetworkMessage::from_bytes_validated`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MessageError {
     TooLarge(usize),

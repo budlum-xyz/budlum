@@ -1219,6 +1219,7 @@ impl Transaction {
         tx.hash = tx.calculate_hash();
         tx
     }
+    /// This constructor is exposed for the aggregation devnet test (`tests/aggregation/agg_devnet.rs`).
     #[must_use]
     pub fn new_with_fee(
         from: Address,
@@ -3110,6 +3111,9 @@ fn encode_validator_tx(tx: &crate::validators::ValidatorTx, out: &mut Vec<u8>) {
         }
         ValidatorTx::Resume => {
             put_u8(out, 4);
+        }
+        ValidatorTx::Leave => {
+            put_u8(out, 5);
         }
     }
 }

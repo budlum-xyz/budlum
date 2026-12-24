@@ -346,6 +346,36 @@ pub fn evaluate_quote_against_proven_twap(
     })
 }
 
+/// The scale of a price: `10^18`.
+const PRICE_SCALE: u128 = 1_000_000_000_000_000_000;
+
+/// `collateral_y / price` over `debt_x`, in basis points. The products run
+/// over 256 bits: cut off at 128, a large position reads as unhealthy. A ratio
+/// beyond the type is as healthy as it gets.
+fn health_factor_bps(collateral_y: u128, twap_price_scaled: u128, debt_x: u128) -> u128 {
+    use crate::unification::mul_div_floor;
+    let value_x = mul_div_floor(collateral_y, PRICE_SCALE, twap_price_scaled.max(1));
+    value_x
+        .and_then(|value| mul_div_floor(value, u128::from(BPS_DEN), debt_x))
+        .unwrap_or(u128::MAX)
+}
+
+/// The collateral worth `debt_x` at the price, times `multiplier_bps`, and at
+/// most `available_y`.
+fn seizure_y(
+    debt_x: u128,
+    twap_price_scaled: u128,
+    multiplier_bps: u64,
+    available_y: u128,
+) -> u128 {
+    twap_price_scaled
+        .checked_mul(u128::from(multiplier_bps))
+        .and_then(|price| {
+            crate::unification::mul_div_floor(debt_x, price, PRICE_SCALE * u128::from(BPS_DEN))
+        })
+        .map_or(available_y, |seized| seized.min(available_y))
+}
+
 /// Compute the amount of collateral to seize for a liquidation.
 /// Returns (seized, `debt_repaid`, remainder).
 fn compute_seized_collateral(
@@ -353,17 +383,8 @@ fn compute_seized_collateral(
     collateral_y: u128,
     twap_price_scaled: u128,
 ) -> (u128, u128, u128) {
-    let scale: u128 = 1_000_000_000_000_000_000; // 1e18
     let penalty_multiplier = BPS_DEN + LIQUIDATION_PENALTY_BPS; // 10500
-
-    // debt_in_y = debt_x * price * (1 + penalty) / scale / BPS_DEN
-    // = debt_x * twap_price_scaled * penalty_multiplier / (scale * BPS_DEN)
-    let debt_in_y = debt_x
-        .saturating_mul(twap_price_scaled)
-        .saturating_mul(u128::from(penalty_multiplier))
-        / (scale * u128::from(BPS_DEN));
-
-    let seized = debt_in_y.min(collateral_y);
+    let seized = seizure_y(debt_x, twap_price_scaled, penalty_multiplier, collateral_y);
     let remainder = collateral_y.saturating_sub(seized);
     (seized, debt_x, remainder)
 }
@@ -412,7 +433,6 @@ pub fn execute_liquidation(
     let twap_epoch = observations.last().map_or(0, |o| o.epoch);
 
     let mut outcomes = Vec::new();
-    let scale: u128 = 1_000_000_000_000_000_000; // 1e18
 
     for pos in positions {
         if pos.debt_x == 0 {
@@ -421,15 +441,7 @@ pub fn execute_liquidation(
             });
         }
 
-        // Health factor = (collateral_y * scale / twap_price) / debt_x * 10000
-        // = collateral_y * scale * 10000 / (twap_price * debt_x)
-        let collateral_value_x = pos.collateral_y.saturating_mul(scale) / twap_price.max(1);
-
-        // health_bps = collateral_value_x * 10000 / debt_x
-        let health_bps = collateral_value_x
-            .saturating_mul(u128::from(BPS_DEN))
-            .checked_div(pos.debt_x)
-            .unwrap_or(u128::from(u64::MAX));
+        let health_bps = health_factor_bps(pos.collateral_y, twap_price, pos.debt_x);
 
         if health_bps > u128::from(pos.maintenance_threshold_bps) {
             // Position is healthy, skip.
@@ -647,12 +659,8 @@ pub fn prove_position_health(
     let twap_price_scaled = compute_twap_price(&snapshots)?;
     let twap_epoch = snapshots.last().map_or(0, |s| s.epoch);
 
-    let scale: u128 = 1_000_000_000_000_000_000;
-    let collateral_value_x = position.collateral_y.saturating_mul(scale) / twap_price_scaled.max(1);
-    let health_bps_u128 = collateral_value_x
-        .saturating_mul(u128::from(BPS_DEN))
-        .checked_div(position.debt_x)
-        .unwrap_or(u128::from(u64::MAX));
+    let health_bps_u128 =
+        health_factor_bps(position.collateral_y, twap_price_scaled, position.debt_x);
     let health_bps = u64::try_from(health_bps_u128).unwrap_or(u64::MAX);
     let liquidatable = health_bps <= position.maintenance_threshold_bps;
 
@@ -782,14 +790,12 @@ pub fn execute_proven_cross_domain_liquidation(
         });
     }
 
-    let scale: u128 = 1_000_000_000_000_000_000;
-    let bonus_mult = u128::from(BPS_DEN.saturating_add(params.bonus_bps));
-    let mut target_seize_y = params
-        .repay_debt_x
-        .saturating_mul(health.twap_price_scaled)
-        .saturating_mul(bonus_mult)
-        / (scale * u128::from(BPS_DEN));
-    target_seize_y = target_seize_y.min(position.collateral_y);
+    let target_seize_y = seizure_y(
+        params.repay_debt_x,
+        health.twap_price_scaled,
+        BPS_DEN.saturating_add(params.bonus_bps),
+        position.collateral_y,
+    );
 
     // Deterministic canonical ordering by `(domain_id, asset_id)` so seizure is
     // caller-order-independent across multi-domain collateral legs.
@@ -836,6 +842,20 @@ mod tests {
                 proof: vec![[0x01; 32]],
             })
             .collect()
+    }
+
+    /// Amounts in 18-decimal units: the products pass 128 bits. They used to
+    /// stop there, and a position worth three times its debt was liquidated.
+    #[test]
+    fn a_large_position_is_priced_whole() {
+        const UNIT: u128 = 1_000_000_000_000_000_000;
+        let price = 2 * UNIT;
+        let debt = 1_000_000 * UNIT;
+        assert_eq!(health_factor_bps(6 * debt, price, debt), 30_000);
+        assert_eq!(health_factor_bps(u128::MAX, 1, 1), u128::MAX);
+        assert_eq!(seizure_y(debt, price, 10_500, 6 * debt), debt * 21 / 10);
+        assert_eq!(seizure_y(debt, price, 10_500, debt), debt);
+        assert_eq!(seizure_y(u128::MAX, price, 10_500, 7), 7);
     }
 
     #[test]

@@ -4316,6 +4316,20 @@ impl Executor {
                     ValidatorTx::Resume => {
                         state.liveness.request_resume(&tx.from, epoch);
                     }
+                    // The bond of a class without a seat lives in the
+                    // directory record, where `Unstake` does not look. It
+                    // unbonds, and stays slashable, like any other stake.
+                    ValidatorTx::Leave => {
+                        let amount = state.validator_directory.leave(&tx.from).map_err(refuse)?;
+                        let window = state.registry.params().unbonding_epochs;
+                        state
+                            .unbonding_queue
+                            .push(crate::core::account::UnbondingEntry {
+                                address: tx.from,
+                                amount,
+                                release_epoch: epoch.saturating_add(window),
+                            });
+                    }
                 }
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(total_cost).ok_or_else(|| {
