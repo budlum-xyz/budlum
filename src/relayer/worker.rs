@@ -254,7 +254,7 @@ impl RelayerWorker {
 
     /// Bind the chain adapters this worker may relay through.
     ///
-    /// Without this, [`Self::build_verified_result`] refuses every chain: the
+    /// Without this, `Self::build_verified_result` refuses every chain: the
     /// worker has no way to observe an external chain, so it has nothing
     /// truthful to report.
     ///

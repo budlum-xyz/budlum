@@ -70,7 +70,7 @@ pub struct LockRequest {
 
 /// A burn of the units held for transfer `message_id`: the burner is the
 /// transfer's recipient. `expiry_height` is not zero and `recipient_eth` is
-/// (see [`ensure_burn_event`]).
+/// (see `ensure_burn_event`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BurnRequest {
     pub message_id: MessageId,
@@ -227,7 +227,7 @@ pub fn verify_domain_event_proof(
 /// Register a cross-domain message the bridge emitted or a domain's block
 /// proved: the id must match its preimage, source and target must differ, and
 /// the message must be live at `height`
-/// ([`CrossDomainMessage::check_live_at`]).
+/// (`CrossDomainMessage::check_live_at`).
 ///
 /// # Errors
 ///

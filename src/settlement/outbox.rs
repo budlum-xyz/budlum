@@ -19,7 +19,7 @@
 //!   the sender. No timeout keeper, no relayer.
 //! * **neither proven.** A target that is frozen, halts, or keeps no slot
 //!   for a message it never saw proves nothing. The value still comes back:
-//!   from [`RETURN_AFTER_BLOCKS`] hub blocks after the send, a refund needs
+//!   from `RETURN_AFTER_BLOCKS` hub blocks after the send, a refund needs
 //!   no proof. Whoever carries the effect out therefore settles it before
 //!   that height, the same way a swap is claimed before its timeout.
 //!
@@ -220,7 +220,7 @@ pub enum OutboxTx {
         fact: FactId,
     },
     /// Refund a message neither fact settled within
-    /// [`RETURN_AFTER_BLOCKS`]. Anyone may send it; the sender is paid.
+    /// `RETURN_AFTER_BLOCKS`. Anyone may send it; the sender is paid.
     Refund {
         /// The target.
         target: DomainId,

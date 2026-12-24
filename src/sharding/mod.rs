@@ -4,9 +4,9 @@
 //! cross-shard atomic commits backed by BLS finality.
 //!
 //! * The address space is partitioned deterministically into `num_shards`
-//!   shards ([`shard_of`]), so the state machine is horizontally partitioned
+//!   shards (`shard_of`), so the state machine is horizontally partitioned
 //!   by construction.
-//! * Every shard has its own Merkle root ([`shard_state_root`]), computed
+//! * Every shard has its own Merkle root (`shard_state_root`), computed
 //!   with the exact leaf format `AccountState::calculate_state_root` uses, so
 //!   a shard root is comparable with the whole-state root.
 //! * A single commitment over all shard roots ([`shards_commitment`]) is
