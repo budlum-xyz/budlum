@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 133d439e252f1d1b52f6e60d034983ee8205152113301346de8f93a235ede83c # shrinks to a = FinalityGuarantee { reversibility: DataAvailabilitySampled { min_samples: 0 }, quantum_posture: Classical, attestation: CommitmentAttestation { state_root: false, tx_root: false, event_root: true, parent: false, hub_echo: false }, slashable_backing: false, fault_tolerance_bps: 1, data_availability: false }, b = FinalityGuarantee { reversibility: ProbabilisticWork { confirmations: 6 }, quantum_posture: Classical, attestation: CommitmentAttestation { state_root: false, tx_root: false, event_root: true, parent: false, hub_echo: false }, slashable_backing: false, fault_tolerance_bps: 1, data_availability: false }, c = FinalityGuarantee { reversibility: DataAvailabilitySampled { min_samples: 0 }, quantum_posture: Classical, attestation: CommitmentAttestation { state_root: false, tx_root: false, event_root: true, parent: false, hub_echo: false }, slashable_backing: false, fault_tolerance_bps: 1, data_availability: false }

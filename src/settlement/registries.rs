@@ -337,17 +337,8 @@ impl SettlementRegistries {
         &self,
         checkpoint: u64,
     ) -> Option<crate::consensus::universal_finality::CoFinality> {
-        let mut record = self.ldf.co_finality(checkpoint)?;
-        let frozen: Vec<u32> = record
-            .legs
-            .iter()
-            .map(|l| l.domain)
-            .filter(|d| self.domain_frozen(*d))
-            .collect();
-        for domain in frozen {
-            record.freeze(domain);
-        }
-        Some(record)
+        self.ldf
+            .co_finality(checkpoint, |domain| self.domain_frozen(domain))
     }
 
     /// The external intake's digest, for the RPC surface and the root below.

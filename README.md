@@ -133,8 +133,9 @@ lane returns. If lane A proposes nothing for a minute, the lock leaders propose
 in its place.
 
 Operations that create or release value, delete data or release keys take
-effect only at `final`. High-value releases to other chains also ask for an
-echo from a different consensus family.
+effect only at `final`. Releases of 100,000 BUD or more (a bridge unlock, a
+payment proof for another chain) also ask for an echo from a different
+consensus family; what leaves together is counted together.
 
 Every hour (1,200 blocks on testnet) a **deep lock** keeps the hash signatures
 of both lanes permanently, and each deep lock must be signed by more than a

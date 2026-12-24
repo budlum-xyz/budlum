@@ -1911,6 +1911,19 @@ impl BridgeEconomicGuard {
         Ok(())
     }
 
+    /// The atoms `domain_id` moved in the window `height` falls in.
+    #[must_use]
+    pub fn window_flow(&self, domain_id: DomainId, height: u64) -> u128 {
+        self.domains.get(&domain_id).map_or(0, |record| {
+            let window = height / record.policy.window_blocks.max(1);
+            if window == record.active_window {
+                record.window_used_atoms
+            } else {
+                0
+            }
+        })
+    }
+
     /// Verify and record an asymmetric directional bridge transfer.
     ///
     /// WIRING: Directional bridge guard entry point enforcing asymmetric deposit

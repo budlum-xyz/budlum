@@ -976,21 +976,30 @@ impl LdfState {
     }
 
     /// The co-finality record of `checkpoint`: the LDF leg and one leg per
-    /// echo of the window. `None` while the checkpoint has no recorded
-    /// certificate. The state holds no signer set of an echo domain beyond
-    /// the echo's own check, so two echo domains of one family are counted
-    /// as one (the overlap between them cannot be derived here).
+    /// echo of the window from a domain that is not `frozen`. `None` while
+    /// the checkpoint has no recorded certificate.
+    ///
+    /// The signer sets of the echoes counted here were checked against each
+    /// other when the later one was recorded ([`echo::check_echo`]). An echo
+    /// that names no signer (a work domain) cannot be shown apart from
+    /// another of its family, so of those one counts per family.
     #[must_use]
     pub fn co_finality(
         &self,
         checkpoint: u64,
+        frozen: impl Fn(u32) -> bool,
     ) -> Option<crate::consensus::universal_finality::CoFinality> {
         use crate::consensus::universal_finality::{CoFinality, CoFinalityLeg, FinalityGuarantee};
         self.certificates.get(&checkpoint)?;
         let mut record = CoFinality::ldf(FinalityGuarantee::settlement_hub());
-        let mut families = std::collections::BTreeSet::new();
-        for ((_, domain), att) in self.echoes.range((checkpoint, 0)..=(checkpoint, u32::MAX)) {
-            if !families.insert(att.family) {
+        let mut unsigned = std::collections::BTreeSet::new();
+        for (key, att) in self.echoes.range((checkpoint, 0)..=(checkpoint, u32::MAX)) {
+            let (_, domain) = key;
+            let signed = self
+                .echo_signers
+                .get(key)
+                .is_some_and(|set| !set.is_empty());
+            if frozen(*domain) || (!signed && !unsigned.insert(att.family)) {
                 continue;
             }
             record.add_echo(CoFinalityLeg {
@@ -2296,43 +2305,85 @@ mod tests {
         }
     }
 
+    /// Two authority domains with sets of their own are two consensuses.
+    #[test]
+    fn two_signed_echoes_of_one_family_are_two_consensuses() {
+        use crate::consensus::universal_finality::FinalityGrade;
+        let mut s = LdfState::default();
+        s.record_certificate(10, [1; 32]).unwrap();
+        let mut grade = FinalityGrade::Dual;
+        for domain in [4, 5] {
+            assert_eq!(s.co_finality(10, |_| false).unwrap().grade, grade);
+            let signers = BTreeMap::from([([u8::try_from(domain).unwrap(); 32], 1)]);
+            s.record_echo_attestation(&echo_at(10, domain, FinalityFamily::Authority), &signers);
+            grade = FinalityGrade::DualFamily;
+        }
+        let both = s.co_finality(10, |_| false).unwrap();
+        assert_eq!((both.legs.len(), both.grade), (3, FinalityGrade::Triple));
+        // Two miners cannot show that they are not one.
+        for domain in [1, 2] {
+            s.record_echo_attestation(&echo_at(20, domain, FinalityFamily::Work), &BTreeMap::new());
+        }
+        s.record_certificate(20, [2; 32]).unwrap();
+        let work = s.co_finality(20, |_| false).unwrap();
+        assert_eq!(
+            (work.legs.len(), work.grade),
+            (2, FinalityGrade::DualFamily)
+        );
+    }
+
     #[test]
     fn echoes_raise_the_grade_once_per_family_and_a_frozen_domain_drops_out() {
         use crate::consensus::universal_finality::FinalityGrade;
         let mut s = LdfState::default();
-        assert!(s.co_finality(10).is_none());
+        assert!(s.co_finality(10, |_| false).is_none());
         s.record_certificate(10, [1; 32]).unwrap();
-        assert_eq!(s.co_finality(10).unwrap().grade, FinalityGrade::Dual);
+        assert_eq!(
+            s.co_finality(10, |_| false).unwrap().grade,
+            FinalityGrade::Dual
+        );
         // A stake-quorum echo (BFT) adds a leg but no family.
         s.record_echo_attestation(
             &echo_at(10, 3, FinalityFamily::StakeQuorum),
             &BTreeMap::new(),
         );
-        let record = s.co_finality(10).unwrap();
+        let record = s.co_finality(10, |_| false).unwrap();
         assert_eq!(record.legs.len(), 2);
         assert_eq!(record.grade, FinalityGrade::Dual);
         // With an authority echo (PoA): three consensuses, two families.
         s.record_echo_attestation(&echo_at(10, 4, FinalityFamily::Authority), &BTreeMap::new());
-        assert_eq!(s.co_finality(10).unwrap().grade, FinalityGrade::Triple);
-        // A second authority domain is not counted separately.
+        assert_eq!(
+            s.co_finality(10, |_| false).unwrap().grade,
+            FinalityGrade::Triple
+        );
+        // A second one that shows no signer set is not counted separately.
         s.record_echo_attestation(&echo_at(10, 5, FinalityFamily::Authority), &BTreeMap::new());
-        assert_eq!(s.co_finality(10).unwrap().legs.len(), 3);
+        assert_eq!(s.co_finality(10, |_| false).unwrap().legs.len(), 3);
         // A work echo makes three families.
         s.record_echo_attestation(&echo_at(10, 1, FinalityFamily::Work), &BTreeMap::new());
         assert_eq!(
-            s.co_finality(10).unwrap().grade,
+            s.co_finality(10, |_| false).unwrap().grade,
             FinalityGrade::TripleFamily
         );
         // Echoes of another checkpoint do not count here.
         s.record_echo_attestation(&echo_at(15, 6, FinalityFamily::Authority), &BTreeMap::new());
-        assert_eq!(s.co_finality(10).unwrap().legs.len(), 4);
+        assert_eq!(s.co_finality(10, |_| false).unwrap().legs.len(), 4);
+        // A frozen domain leaves the record, and the other echo of its family
+        // stands in its place.
+        let without_4 = s.co_finality(10, |domain| domain == 4).unwrap();
+        assert_eq!(without_4.legs.len(), 4);
+        assert!(without_4.legs.iter().any(|leg| leg.domain == 5));
+        assert_eq!(without_4.break_conditions.len(), 4);
         s.drop_domain_echoes(1);
         s.drop_domain_echoes(4);
         s.drop_domain_echoes(5);
-        assert_eq!(s.co_finality(10).unwrap().grade, FinalityGrade::Dual);
+        assert_eq!(
+            s.co_finality(10, |_| false).unwrap().grade,
+            FinalityGrade::Dual
+        );
         // The LDF leg's guarantee never changes with the grade.
         assert_eq!(
-            s.co_finality(10).unwrap().hub_guarantee(),
+            s.co_finality(10, |_| false).unwrap().hub_guarantee(),
             crate::consensus::universal_finality::FinalityGuarantee::settlement_hub()
         );
     }

@@ -140,8 +140,9 @@ yazılırsa ve o zincirin başlıkları taşınırsa başlar; tasarımı
 ile okunur.
 
 Değer doğuran veya bırakan, veri silen, anahtar bırakan işlemler ancak
-`final` durumunda yürürlüğe girer. Başka zincirlere yüksek tutarlı değer
-bırakmak ayrıca farklı bir konsensüs ailesinden yankı ister.
+`final` durumunda yürürlüğe girer. 100.000 BUD ve üstünü bırakmak (köprünün
+kilit açması, başka zincire ödeme kanıtı) ayrıca farklı bir konsensüs
+ailesinden yankı ister; birlikte çıkan tutarlar birlikte sayılır.
 
 Her saatte bir (testnette 1.200 blok) **derin kilit** iki şeridin hash
 imzalarını kalıcı olarak saklar; her derin kilidi bir öncekinin kurulunun

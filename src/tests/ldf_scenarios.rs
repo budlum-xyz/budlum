@@ -293,7 +293,10 @@ fn an_echo_domain_that_stops_or_freezes_lowers_the_grade_and_finality_goes_on() 
         &echo(10, c1.subject.block_hash, d1, 4),
         &std::collections::BTreeMap::new(),
     );
-    assert_eq!(s.co_finality(10).unwrap().grade, FinalityGrade::DualFamily);
+    assert_eq!(
+        s.co_finality(10, |_| false).unwrap().grade,
+        FinalityGrade::DualFamily
+    );
 
     // The domain stops: the next checkpoint gets no echo and stays at the
     // LDF floor, and still becomes final.
@@ -302,12 +305,18 @@ fn an_echo_domain_that_stops_or_freezes_lowers_the_grade_and_finality_goes_on() 
     let c2 = certify(&mut l, s2, 2, 2);
     s.apply_certificate(&c2, &mut w, P).unwrap();
     assert_eq!(s.final_height, 20);
-    assert_eq!(s.co_finality(20).unwrap().grade, FinalityGrade::Dual);
+    assert_eq!(
+        s.co_finality(20, |_| false).unwrap().grade,
+        FinalityGrade::Dual
+    );
 
     // The domain contradicts the hub and is frozen: it drops out of every
     // record, and the older checkpoint's grade is recomputed.
     s.drop_domain_echoes(4);
-    assert_eq!(s.co_finality(10).unwrap().grade, FinalityGrade::Dual);
+    assert_eq!(
+        s.co_finality(10, |_| false).unwrap().grade,
+        FinalityGrade::Dual
+    );
     assert_eq!(s.final_height, 20);
 }
 

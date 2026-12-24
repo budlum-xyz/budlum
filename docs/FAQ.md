@@ -6,8 +6,8 @@ release value, delete data or release keys wait for finality (LDF).
 
 **What does "grade" mean?**
 How many independent consensuses have echoed a final checkpoint under their
-own finality. Finality never waits for the grade; high-value releases to
-other chains ask for an echo from a different consensus family.
+own finality. Finality never waits for the grade; a release of 100,000 BUD
+or more asks for an echo from a different consensus family.
 
 **What happens if one of the lanes stops?**
 Blocks go on, finality pauses, and operations that need finality wait until

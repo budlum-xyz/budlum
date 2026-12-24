@@ -659,7 +659,7 @@ mod tests {
     fn a_work_chain_echoes_every_checkpoint_after_six_of_its_own_blocks() {
         let mut state = hub();
         let mut chain = WorkChain::at(record(&state), HUB).unwrap();
-        let grade = |state: &AccountState, at| state.settlement.ldf.co_finality(at).unwrap().grade;
+        let grade = |state: &AccountState, at| state.settlement.co_finality(at).unwrap().grade;
         let mut hashes = Vec::new();
         for (round, height) in (5..=50).step_by(5).enumerate() {
             chain

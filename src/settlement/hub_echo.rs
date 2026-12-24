@@ -639,7 +639,7 @@ mod tests {
         assert_eq!(built.commitment.hub_echo, Some(echo()));
         let outcome = record_commitment_echo(&mut state, DEV, &built.commitment, &built.proof);
         assert!(matches!(outcome, EchoOutcome::Recorded(_)), "{outcome:?}");
-        let record = state.settlement.ldf.co_finality(10).unwrap();
+        let record = state.settlement.co_finality(10).unwrap();
         assert_eq!(record.grade, FinalityGrade::DualFamily);
         assert_eq!(record.legs[1].family, FinalityFamily::Work);
         assert_ne!(
@@ -663,7 +663,7 @@ mod tests {
             matches!(&outcome, EchoOutcome::NotCounted(why) if why.contains("genesis")),
             "{outcome:?}"
         );
-        assert!(state.settlement.ldf.co_finality(10).is_none_or(|record| {
+        assert!(state.settlement.co_finality(10).is_none_or(|record| {
             record.grade != FinalityGrade::DualFamily && record.grade != FinalityGrade::Triple
         }));
         assert_eq!(
@@ -675,7 +675,7 @@ mod tests {
         let outcome = record_commitment_echo(&mut state, DEV, &seeded.commitment, &seeded.proof);
         assert!(matches!(outcome, EchoOutcome::Recorded(_)), "{outcome:?}");
         assert_eq!(
-            state.settlement.ldf.co_finality(10).unwrap().grade,
+            state.settlement.co_finality(10).unwrap().grade,
             FinalityGrade::DualFamily
         );
     }
@@ -748,7 +748,7 @@ mod tests {
         );
         assert!(state.settlement.ldf.echoes.is_empty());
         assert_eq!(
-            state.settlement.ldf.co_finality(10).unwrap().grade,
+            state.settlement.co_finality(10).unwrap().grade,
             FinalityGrade::Dual
         );
     }
@@ -771,7 +771,7 @@ mod tests {
             record_commitment_echo(&mut state, DEV, &good.commitment, &good.proof),
             EchoOutcome::Recorded(_)
         ));
-        let grade = state.settlement.ldf.co_finality(10).unwrap().grade;
+        let grade = state.settlement.co_finality(10).unwrap().grade;
         let mut wrong = echo();
         wrong.certificate_digest = [9; 32];
         let bad = mined(&domain, Some(wrong), 7);
@@ -784,7 +784,7 @@ mod tests {
             DomainStatus::Active
         );
         assert_eq!(
-            state.settlement.ldf.co_finality(10).unwrap().grade,
+            state.settlement.co_finality(10).unwrap().grade,
             grade,
             "the lie neither counts nor drops the honest echo"
         );
@@ -945,7 +945,7 @@ mod tests {
             let outcome = record_commitment_echo(&mut state, DEV, &built.commitment, &built.proof);
             assert!(matches!(outcome, EchoOutcome::Recorded(_)), "{outcome:?}");
             assert_eq!(
-                state.settlement.ldf.co_finality(10).unwrap().grade,
+                state.settlement.co_finality(10).unwrap().grade,
                 FinalityGrade::DualFamily
             );
         }
