@@ -358,7 +358,10 @@ fn inner_node(identifier: &[u8; 16], node: u32, left: &[u8; N], right: &[u8; N])
 }
 
 /// A stateful LMS signer.
-#[derive(Clone)]
+///
+/// It is not `Clone`: two copies would each hold the same unspent leaves, and
+/// a leaf that signs two messages gives its one-time key away. Its seed is
+/// wiped on drop.
 pub struct LmsSigner {
     seed: [u8; 32],
     public: LmsPublicKey,
@@ -371,6 +374,12 @@ pub struct LmsSigner {
     spent_ahead: alloc::collections::BTreeSet<u32>,
 }
 
+impl Drop for LmsSigner {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
 impl core::fmt::Debug for LmsSigner {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("LmsSigner")
@@ -381,6 +390,13 @@ impl core::fmt::Debug for LmsSigner {
 }
 
 impl LmsSigner {
+    /// Overwrite the seed and spend every leaf.
+    fn wipe(&mut self) {
+        self.seed.fill(0);
+        core::hint::black_box(&mut self.seed);
+        self.next_leaf = u32::MAX;
+    }
+
     /// Derive the whole tree of the reserved `W4` type from `seed` and
     /// `identifier`, starting at leaf 0.
     #[must_use]
@@ -724,6 +740,16 @@ mod tests {
             assert_eq!(signature_leaf(&sig), Ok(q));
         }
         assert_eq!(s.sign(b"one more"), Err(LmsError::Exhausted));
+    }
+
+    #[test]
+    fn a_wiped_signer_holds_no_seed_and_signs_nothing() {
+        let mut s = signer();
+        s.wipe();
+        assert_eq!(s.seed, [0u8; 32]);
+        assert_eq!(s.remaining(), 0);
+        assert_eq!(s.sign(b"after"), Err(LmsError::Exhausted));
+        assert_eq!(s.sign_leaf(3, 1, b"after"), Err(LmsError::Exhausted));
     }
 
     /// A signer from a stored leaf row, or from a row derived in parts, is the

@@ -184,7 +184,12 @@ pub fn read_frame<R: Read>(reader: &mut R) -> Result<pb::Envelope, FrameError> {
     let mut header = [0u8; 4];
     let mut filled = 0;
     while filled < header.len() {
-        let n = reader.read(&mut header[filled..])?;
+        let n = match reader.read(&mut header[filled..]) {
+            Ok(n) => n,
+            // A signal is not the peer's fault; `read_to_end` below retries too.
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
         if n == 0 {
             return Err(if filled == 0 {
                 FrameError::Closed
