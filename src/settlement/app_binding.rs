@@ -386,6 +386,27 @@ pub fn window_proof(
     ))
 }
 
+/// What the application of `payment` may be paid on the word of the hub alone
+/// when `payment` is proven: the payment itself and every other one of its
+/// window that no echoed checkpoint covers yet (recorded above `echoed`).
+#[must_use]
+pub fn released_together(
+    payments: &[AppBindingPayment],
+    payment: &AppBindingPayment,
+    echoed: u64,
+) -> u128 {
+    payments
+        .iter()
+        .filter(|other| {
+            other.app_binding_id == payment.app_binding_id
+                && other.payment_id != payment.payment_id
+                && other.paid_at_block > echoed
+        })
+        .fold(u128::from(payment.amount), |sum, other| {
+            sum.saturating_add(u128::from(other.amount))
+        })
+}
+
 /// Everything an application needs to check a `app_binding` payment itself
 /// the payment, its path to the payment window root, the
 /// other half of the registry root, and the checkpoint header that commits
@@ -2555,6 +2576,41 @@ mod tests {
     /// and the state root this chain commits to, and contracts/test/AppBinding.t.sol
     /// pins these values for it. A header that changes here changes there, or
     /// no payment can be proven to a contract.
+    /// A payment cut into parts under the bar waits for what the whole waits
+    /// for, until an echo covers the parts in front.
+    #[test]
+    fn parts_of_a_payment_are_released_together() {
+        use crate::consensus::universal_finality::co_finality::HIGH_VALUE_RELEASE_ATOMS as BAR;
+        use crate::consensus::universal_finality::GatedAction;
+        let payment = |id: u8, app: u8, amount: u64, paid_at_block: u64| AppBindingPayment {
+            payment_id: [id; 32],
+            app_binding_id: [app; 32],
+            payer: Address::from([id; 32]),
+            recipient: Address::from([9; 32]),
+            amount,
+            origin_recipient: Vec::new(),
+            memo_hash: [0; 32],
+            paid_at_block,
+            target_chain_id: 0,
+            target_receiver: Vec::new(),
+        };
+        let window = [
+            payment(1, 1, BAR - 1, 10),
+            payment(2, 1, 1, 12),
+            payment(3, 2, BAR - 1, 12),
+        ];
+        let high = |at: usize, echoed| {
+            GatedAction::release_of(released_together(&window, &window[at], echoed))
+                == GatedAction::BridgeRelease { high_value: true }
+        };
+        assert!(high(0, 0) && high(1, 0));
+        // Another application's payment is another release.
+        assert!(!high(2, 0));
+        // An echo over block 10 leaves the second part alone.
+        assert!(!high(1, 10));
+        assert_eq!(released_together(&window, &window[1], 10), 1);
+    }
+
     #[test]
     fn a_payment_proof_hashes_as_the_receiver_contract_does() {
         let payment = AppBindingPayment {

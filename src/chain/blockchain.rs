@@ -2757,21 +2757,23 @@ impl Blockchain {
     /// path to the window root, the rest of the registry opening, and the
     /// header with its own proof material. An outward proof releases value,
     /// so only a header whose checkpoint is LDF-final is used, and one with
-    /// a `DualFamily` grade for a high-value payment.
+    /// a `DualFamily` grade for a high-value payment. What counts is what the
+    /// application may be paid on the hub's word alone: this payment and
+    /// every other of its window that no `DualFamily` checkpoint covers yet.
     #[must_use]
     pub fn app_binding_payment_proof(
         &self,
         payment_id: &[u8; 32],
     ) -> Option<crate::settlement::app_binding::AppBindingPaymentProof> {
+        let echoed = crate::settlement::hub_gate::echoed_height(&self.state);
         self.app_binding_payment_windows.iter().rev().find_map(
             |(global_height, (payments, rest_hash))| {
                 let (payment, path) =
                     crate::settlement::app_binding::window_proof(payments, payment_id)?;
                 let header = self.global_header_proof(*global_height)?;
-                let release = crate::consensus::universal_finality::GatedAction::BridgeRelease {
-                    high_value: payment.amount
-                        >= crate::consensus::universal_finality::co_finality::HIGH_VALUE_RELEASE_ATOMS,
-                };
+                let release = crate::consensus::universal_finality::GatedAction::release_of(
+                    crate::settlement::app_binding::released_together(payments, &payment, echoed),
+                );
                 crate::settlement::hub_gate::admit(&self.state, release, header.block_height)
                     .ok()?;
                 Some(crate::settlement::app_binding::AppBindingPaymentProof {
@@ -3565,8 +3567,9 @@ impl Blockchain {
     /// both lanes certified a checkpoint at or above it, then `final`;
     /// `provisional` is set when the block was accepted without a lane B
     /// lock. Once final, `checkpoint` and `certificateDigest` name the first
-    /// certified checkpoint covering the block and `grade` is its co-finality
-    /// grade, while that checkpoint is still in the certificate window.
+    /// certified checkpoint covering the block and `grade` is the best grade
+    /// of the checkpoints over it, while the first one is still in the
+    /// certificate window.
     pub fn finality_status(&self, height: u64) -> serde_json::Value {
         use crate::consensus::ldf::lock::LaneFlags;
         let ldf = &self.state.settlement.ldf;
@@ -3578,9 +3581,8 @@ impl Blockchain {
         let covering = is_final
             .then(|| ldf.certificates.range(height..).next())
             .flatten();
-        let grade = covering
-            .and_then(|(checkpoint, _)| ldf.co_finality(*checkpoint))
-            .map(|record| record.grade.label());
+        let grade =
+            covering.map(|_| crate::settlement::hub_gate::grade_at(&self.state, height).label());
         serde_json::json!({
             "finality": if is_final { "final" } else { "in_block" },
             "provisional": provisional,

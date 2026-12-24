@@ -1190,6 +1190,52 @@ mod tests {
         );
     }
 
+    /// A route moves value when each of its two legs alone would, and the bar
+    /// of a work leg is six confirmations. The meet of the legs does not
+    /// answer this: deep work met with a quorum that has nothing at stake
+    /// reads as deep work.
+    #[test]
+    fn a_route_moves_value_only_when_each_leg_alone_would() {
+        use FinalityReversibility::{
+            CryptographicValidity, DataAvailabilitySampled, DeterministicQuorum, ProbabilisticWork,
+        };
+        let leg = |reversibility, slashable_backing| FinalityGuarantee {
+            reversibility,
+            quantum_posture: QuantumClass::Hash,
+            attestation: FINALITY_BINDS_ALL,
+            slashable_backing,
+            data_availability: false,
+            fault_tolerance_bps: 2_500,
+        };
+        let work = |confirmations| leg(ProbabilisticWork { confirmations }, false);
+        let legs = [
+            (work(5), false),
+            (work(6), true),
+            (work(7), true),
+            (leg(DeterministicQuorum, false), false),
+            (leg(DeterministicQuorum, true), true),
+            (
+                leg(DataAvailabilitySampled { min_samples: 64 }, false),
+                false,
+            ),
+            (leg(CryptographicValidity, false), true),
+        ];
+        let hub = FinalityGuarantee::settlement_hub();
+        for (source, out) in &legs {
+            assert_eq!(source.admits_cross_domain_value(), *out);
+            for (target, into) in &legs {
+                assert_eq!(
+                    evaluate_route_guarantee(source, &hub, target).is_some(),
+                    *out && *into,
+                    "{source:?} to {target:?}"
+                );
+            }
+        }
+        let quorum = leg(DeterministicQuorum, false);
+        assert!(work(6).meet(&quorum).admits_cross_domain_value());
+        assert!(evaluate_route_guarantee(&work(6), &hub, &quorum).is_none());
+    }
+
     // -- Gate 1: certificate origin ----------------------------------------
     #[test]
     fn hand_built_certificate_cannot_pass_value_gate() {

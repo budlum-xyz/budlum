@@ -25,8 +25,8 @@
 //! Laws (property tests in this file): `meet` is monotone and commutative;
 //! the grade claims no bit security; one domain is never counted twice; a
 //! `Validity` leg shows in the leg list but does not count as a family; the
-//! grade of a route is the least grade of its stops; a `Frozen` domain drops
-//! out of every record and the grade is recomputed.
+//! grade of a route is the least grade of its stops; a `Frozen` domain is in
+//! no record, so the grade is the one the others give.
 //!
 //! # Actions that wait for finality
 //!
@@ -247,19 +247,6 @@ impl CoFinality {
         self.grade = grade_of(&self.legs);
     }
 
-    /// Drop a frozen domain from the record and recompute the grade.
-    pub fn freeze(&mut self, domain: u32) {
-        if domain == HUB_DOMAIN {
-            return;
-        }
-        self.legs.retain(|l| l.domain != domain);
-        self.break_conditions.retain(|b| match b {
-            BreakCondition::Domain { domain: d, .. } => *d != domain,
-            BreakCondition::LdfDoubleSign { .. } => true,
-        });
-        self.grade = grade_of(&self.legs);
-    }
-
     /// The LDF leg's guarantee. The grade never changes it.
     #[must_use]
     #[cfg(test)]
@@ -280,9 +267,10 @@ pub enum GatedAction {
     /// Minting on the bridge against a lock on the other side: source fact
     /// established, containing checkpoint LDF-final, ceilings in place.
     BridgeMint,
-    /// Releasing value outward; a high amount needs `DualFamily`.
+    /// Releasing value outward; a high amount needs `DualFamily`
+    /// ([`Self::release_of`]).
     BridgeRelease {
-        /// Whether the amount is above the high-value bar.
+        /// Whether the amount is at or above the high-value bar.
         high_value: bool,
     },
     /// Object-layer arrivals and departures.
@@ -332,8 +320,12 @@ pub struct GateRequirement {
 /// Epochs an irreversible slash waits after finality.
 pub const SLASH_EXECUTION_DELAY_EPOCHS: u64 = 2;
 
-/// The amount (in atoms, 100 000 BUD) from which an outward value proof is
-/// a high-value release: it needs a `DualFamily` grade besides LDF.
+/// The amount (in atoms, 100 000 BUD) from which a release is a high-value
+/// one: it needs a `DualFamily` grade besides LDF. It is compared with what
+/// leaves together, not with one transfer, so that splitting an amount does
+/// not take it below the bar.
+///
+/// WIRING: every release asks through [`GatedAction::release_of`].
 pub const HIGH_VALUE_RELEASE_ATOMS: u64 = 100_000 * 1_000_000;
 
 /// What is known about the checkpoint holding a gated action.
@@ -343,7 +335,7 @@ pub struct GateContext {
     pub ldf_final: bool,
     /// Its grade.
     pub grade: FinalityGrade,
-    /// Whether at least one echo domain is live.
+    /// Whether an echo domain of a family that raises the grade is live.
     pub echo_live: bool,
     /// Whether a two-lane 2/3 vote passed.
     pub dual_lane_vote: bool,
@@ -415,6 +407,15 @@ impl std::fmt::Display for GateRefusal {
 impl std::error::Error for GateRefusal {}
 
 impl GatedAction {
+    /// The release of `atoms` that leave together.
+    #[must_use]
+    pub const fn release_of(atoms: u128) -> Self {
+        Self::BridgeRelease {
+            // A widening cast: `u128::from` is not const.
+            high_value: atoms >= HIGH_VALUE_RELEASE_ATOMS as u128,
+        }
+    }
+
     /// What the action needs.
     #[must_use]
     pub const fn requirement(self) -> GateRequirement {
@@ -465,8 +466,8 @@ impl GatedAction {
 
     /// Whether the action may take effect now.
     ///
-    /// When no echo domain is live, an action that asks for `DualFamily`
-    /// goes ahead on LDF alone ("otherwise LDF").
+    /// When no echo domain that could give the grade is live, an action that
+    /// asks for `DualFamily` goes ahead on LDF alone ("otherwise LDF").
     ///
     /// # Errors
     ///
@@ -568,17 +569,32 @@ mod tests {
         assert_eq!(c.legs.len(), 3);
     }
 
+    /// Every state a checkpoint can be in: no echo, one of each family, two
+    /// of one family and two of different ones.
     #[test]
-    fn a_frozen_domain_drops_out_and_the_grade_is_recomputed() {
-        let mut c = CoFinality::ldf(FinalityGuarantee::settlement_hub());
-        c.add_echo(leg(4, FinalityFamily::Authority));
-        c.add_echo(leg(1, FinalityFamily::Work));
-        assert_eq!(c.grade, FinalityGrade::TripleFamily);
-        c.freeze(1);
-        assert_eq!(c.grade, FinalityGrade::DualFamily);
-        assert_eq!(c.break_conditions.len(), 2);
-        c.freeze(HUB_DOMAIN);
-        assert_eq!(c.legs.len(), 2);
+    fn every_set_of_echoes_has_its_grade() {
+        use FinalityFamily::{Authority as A, StakeQuorum as S, Validity as V, Work as W};
+        use FinalityGrade::{Dual, DualFamily, Triple, TripleFamily};
+        for (echoes, grade) in [
+            (vec![], Dual),
+            (vec![S], Dual),
+            (vec![A], DualFamily),
+            (vec![W], DualFamily),
+            (vec![V], Dual),
+            (vec![S, S], Dual),
+            (vec![A, A], Triple),
+            (vec![S, A], Triple),
+            (vec![S, W], Triple),
+            (vec![A, W], TripleFamily),
+            (vec![S, A, W], TripleFamily),
+            (vec![A, V], DualFamily),
+        ] {
+            let mut record = CoFinality::ldf(FinalityGuarantee::settlement_hub());
+            for (domain, family) in (1..).zip(&echoes) {
+                record.add_echo(leg(domain, *family));
+            }
+            assert_eq!(record.grade, grade, "{echoes:?}");
+        }
     }
 
     #[test]
@@ -629,6 +645,18 @@ mod tests {
             FinalityFamily::derive(&ConsensusKind::Zk),
             FinalityFamily::Validity
         );
+    }
+
+    #[test]
+    fn a_release_is_high_value_from_the_bar_on() {
+        let bar = u128::from(HIGH_VALUE_RELEASE_ATOMS);
+        for (atoms, high_value) in [(0, false), (bar - 1, false), (bar, true), (u128::MAX, true)] {
+            assert_eq!(
+                GatedAction::release_of(atoms),
+                GatedAction::BridgeRelease { high_value },
+                "{atoms}"
+            );
+        }
     }
 
     #[test]
@@ -719,7 +747,7 @@ mod laws {
         (
             reversibility(),
             quantum(),
-            any::<[bool; 4]>(),
+            any::<[bool; 5]>(),
             any::<bool>(),
             0u16..=10_000,
         )
@@ -735,10 +763,28 @@ mod laws {
                         hub_echo: false,
                     },
                     slashable_backing: slashable,
-                    data_availability: false,
+                    data_availability: roots[4],
                     fault_tolerance_bps: bps,
                 }
             })
+    }
+
+    /// Whether `a` promises nothing that `b` does not.
+    fn at_most(a: &FinalityGuarantee, b: &FinalityGuarantee) -> bool {
+        a.meet(b).reversibility == a.reversibility
+            && (a.quantum_posture == QuantumClass::Classical
+                || a.quantum_posture == b.quantum_posture)
+            && a.fault_tolerance_bps <= b.fault_tolerance_bps
+            && [
+                (a.attestation.state_root, b.attestation.state_root),
+                (a.attestation.tx_root, b.attestation.tx_root),
+                (a.attestation.event_root, b.attestation.event_root),
+                (a.attestation.parent, b.attestation.parent),
+                (a.slashable_backing, b.slashable_backing),
+                (a.data_availability, b.data_availability),
+            ]
+            .iter()
+            .all(|(held, there)| !held || *there)
     }
 
     fn legs() -> impl Strategy<Value = Vec<CoFinalityLeg>> {
@@ -779,6 +825,25 @@ mod laws {
                 || (a.attestation.event_root && b.attestation.event_root));
         }
 
+        /// A route is worth its weakest leg on every axis, and a stronger leg
+        /// in one place makes no route weaker.
+        #[test]
+        fn a_route_is_its_weakest_leg_on_every_axis(
+            a in guarantee(), b in guarantee(), c in guarantee()
+        ) {
+            let route = a.meet(&b).meet(&c);
+            for leg in [&a, &b, &c] {
+                prop_assert!(at_most(&route, leg), "{route:?} against {leg:?}");
+            }
+            // Greatest lower bound: whatever is under both legs is under the route.
+            prop_assert!(at_most(&a.meet(&c).meet(&b), &b.meet(&c)));
+            if at_most(&a, &b) {
+                prop_assert!(at_most(&a.meet(&c), &b.meet(&c)));
+            }
+            let weaker = a.meet(&b);
+            prop_assert!(at_most(&weaker.meet(&c), &a.meet(&c)));
+        }
+
         #[test]
         fn the_grade_never_touches_the_ldf_guarantee(hub in guarantee(), echoes in legs()) {
             let c = record(hub, &echoes);
@@ -816,22 +881,17 @@ mod laws {
         }
 
         #[test]
-        fn a_frozen_domain_drops_out_and_the_grade_is_recomputed(hub in guarantee(), echoes in legs(), pick in 0usize..8) {
-            let mut c = record(hub, &echoes);
-            let Some(domain) = c.legs.iter().skip(1).nth(pick).map(|l| l.domain) else {
-                return Ok(());
-            };
-            c.freeze(domain);
-            prop_assert!(c.legs.iter().all(|l| l.domain != domain));
-            prop_assert_eq!(c.grade, grade_of(&c.legs));
-            let dropped = c.break_conditions.iter().all(|b| match b {
-                BreakCondition::Domain { domain: d, .. } => *d != domain,
-                BreakCondition::LdfDoubleSign { .. } => true,
-            });
-            prop_assert!(dropped);
-            // The hub leg cannot be frozen away.
-            c.freeze(HUB_DOMAIN);
-            prop_assert_eq!(c.legs[0].domain, HUB_DOMAIN);
+        fn the_order_of_the_echoes_does_not_matter(hub in guarantee(), echoes in legs()) {
+            // One leg per domain: which of two legs of one domain counts is
+            // the first one's right (`a_domain_counts_once`).
+            let mut domains = BTreeSet::new();
+            let mut echoes = echoes;
+            echoes.retain(|l| domains.insert(l.domain));
+            let there = record(hub, &echoes);
+            echoes.reverse();
+            let back = record(hub, &echoes);
+            prop_assert_eq!(there.grade, back.grade);
+            prop_assert_eq!(there.legs.len(), back.legs.len());
         }
 
         #[test]

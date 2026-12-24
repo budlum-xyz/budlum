@@ -101,7 +101,6 @@ fn submit(state: &mut AccountState, built: VerifiedDomainCommitment) -> Result<(
 fn grade(state: &AccountState) -> FinalityGrade {
     state
         .settlement
-        .ldf
         .co_finality(CHECKPOINT)
         .expect("the hub certified the checkpoint")
         .grade
