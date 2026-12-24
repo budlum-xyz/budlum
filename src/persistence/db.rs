@@ -776,6 +776,8 @@ impl Storage {
             Ok(None)
         }
     }
+    /// This function is exposed for the tests in `src/tests/hardening.rs`.
+    ///
     /// # Errors
     ///
     /// Propagates `std::io::Error` from the step that failed; its variants name the refused

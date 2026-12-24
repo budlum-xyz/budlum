@@ -315,6 +315,20 @@ impl SettlementRegistries {
         self.facts.consume(id, height)
     }
 
+    /// Take back what rests on the blocks of `domain` above `height`, blocks a
+    /// tip reset left behind: their facts, consumed or not, the locks they
+    /// showed for undecided bundles, their echoes and their stored data. The
+    /// restored chain proves its own, at the same places.
+    ///
+    /// A bundle keeps only the ids of its lock facts, so every lock of the
+    /// domain is withdrawn. One that still stands is shown again.
+    pub(crate) fn take_back_above(&mut self, domain: u32, height: u64) {
+        self.facts.forget_above(domain, height);
+        self.bundles.withdraw_locks_of(domain);
+        self.ldf.drop_domain_echoes(domain);
+        self.domain_data.cap(domain, height);
+    }
+
     /// The co-finality record of `checkpoint` as the hub reads it: every
     /// frozen echo domain is dropped and the grade recomputed, whichever
     /// path froze it.
@@ -1077,6 +1091,12 @@ impl FactLedger {
         }
         record.consumed = true;
         Ok(())
+    }
+
+    /// Drop the facts of `domain` above `height`.
+    fn forget_above(&mut self, domain: crate::domain::types::DomainId, height: u64) {
+        self.facts
+            .retain(|_, r| r.fact.domain != domain || r.fact.height <= height);
     }
 
     /// Drop the facts whose time ran out at `height`. Returns how many.

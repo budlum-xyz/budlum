@@ -16,7 +16,8 @@
 //!   contract that names this swap ([`CounterPayment`]). Anyone proves it
 //!   once into the Fact Ledger. Once that fact is live the swap pays the
 //!   counterparty; nobody signs for it and nobody can stop it. The fact is
-//!   used up, so one payment closes one swap.
+//!   used up, so one payment closes one swap, and a slot is waited for by one
+//!   open swap at a time, so nobody uses its fact up in another.
 //!
 //! The two sides time out in order. Whoever holds the secret claims first,
 //! and the other side has to have time left after the secret is public. The
@@ -266,6 +267,18 @@ impl SwapBook {
         hash_fields_bytes(&fields)
     }
 
+    /// The open swap that waits for the slot `payment` names. An event names
+    /// its own swap, so two swaps never wait for the same one.
+    fn waiting_for(&self, payment: &CounterPayment) -> Option<&SwapId> {
+        if !matches!(payment, CounterPayment::Slot { .. }) {
+            return None;
+        }
+        self.open
+            .iter()
+            .find(|(_, swap)| swap.payment.as_ref() == Some(payment))
+            .map(|(id, _)| id)
+    }
+
     fn open_count(&self, opener: &Address) -> usize {
         self.open.values().filter(|s| s.opener == *opener).count()
     }
@@ -363,6 +376,16 @@ pub fn execute_swap_tx(
                     .ok_or_else(|| refused(format!("unknown payment domain {id}")))?;
                 if !domain.is_active() {
                     return Err(refused(format!("payment domain {id} is not active")));
+                }
+                // The payment's fact closes one swap. Were a second one to
+                // wait for the same slot, its opener could spend the fact on a
+                // swap of one unit and take the first swap back at its
+                // timeout, with the payment received.
+                if let Some(other) = state.settlement.swaps.waiting_for(p) {
+                    return Err(refused(format!(
+                        "swap {} waits for this payment already",
+                        hex::encode(other)
+                    )));
                 }
             }
             let earliest = height.saturating_add(MIN_SWAP_WINDOW_BLOCKS);
@@ -677,7 +700,23 @@ mod tests {
         let slot = (FactKind::StorageSlot, slot_subject(b"alice/invoice/1"));
         let short = fact_of_domain_3(&mut state, 7, slot, slot_value_hash(b"4 paid to alice"));
         let paid = fact_of_domain_3(&mut state, 8, slot, value_hash);
+        // The payment is in: the opener cannot spend its fact on another swap
+        // of theirs, or of a friend's, and wait for the refund.
         let stranger = Address::from([8u8; 32]);
+        state.try_add_balance(&stranger, 1).unwrap();
+        for opener in [alice, stranger] {
+            let decoy = SwapTx::Open {
+                salt: [1u8; 32],
+                counterparty: Address::from([4u8; 32]),
+                amount: 1,
+                hash_lock: None,
+                payment: Some(payment),
+                timeout_height: 200,
+            };
+            let refused = execute_swap_tx(&mut state, &ctx(opener), &decoy)
+                .expect_err("one open swap waits for a slot");
+            assert!(refused.to_string().contains("already"), "{refused}");
+        }
         let claim = |fact| SwapTx::ClaimByFact {
             id,
             fact,
