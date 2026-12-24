@@ -2048,7 +2048,7 @@ impl Executor {
                 // named domain: the one its last finalized commitment
                 // anchored. A root nobody finalized proves nothing to a
                 // reader, so it is refused here and not stored.
-                if state.external_roots.get(&dom_id) != Some(&root) {
+                if state.finalized_external_root(dom_id) != Some(&root) {
                     return Err(BudlumError::validation(
                         "bns_storage_unknown",
                         format!("domain {dom_id} has no finalized root equal to the one named"),
@@ -2478,7 +2478,7 @@ impl Executor {
                     }
                 }
                 let domain_id = res.chain.domain_id();
-                match state.external_roots.get(&domain_id) {
+                match state.finalized_external_root(domain_id) {
                     Some(finalized_root) if finalized_root == &res.external_state_root => {}
                     _ => {
                         return Err(BudlumError::validation(
