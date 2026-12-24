@@ -234,7 +234,9 @@ fn drill_t1_and_t4_mobile_departure_and_one_epoch_activation() {
     };
     dir.register_verified(&reg, MIN_MOBILE_STAKE, MIN_MOBILE_STAKE, 10, 45_261)
         .expect("mobile registration");
-    dir.request_quota_increase(&owner, MIN_MOBILE_QUOTA_BYTES * 2, 0, 10)
+    // The sequence starts at the registration epoch, not at zero: a signature
+    // given to an earlier record of the owner never fits this one.
+    dir.request_quota_increase(&owner, MIN_MOBILE_QUOTA_BYTES * 2, 10, 10)
         .expect("quota increase queued for E + 1");
     assert_eq!(
         dir.get(&owner).map(|r| r.custody_quota_bytes),

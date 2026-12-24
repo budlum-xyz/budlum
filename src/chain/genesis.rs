@@ -2697,12 +2697,16 @@ mod tests {
     /// moved when the devnet registry took its own 120-epoch unbonding window,
     /// and again when the state gained the tables the genesis state root
     /// commits to (inline-spec pins among them), and again when the storage
-    /// registry's parameters became part of the genesis state.
+    /// registry's parameters became part of the genesis state. It moved again
+    /// when the hub, marketplace and protected-content roots began to cover the
+    /// whole content id (`BDLM_HUB_REGISTRY_V4`,
+    /// `BDLM_MARKETPLACE_REGISTRY_V3`, `BDLM_POLLEN_PROTECTED_CONTENT_V2`):
+    /// with the three old tags the previous pin comes out unchanged.
     #[test]
     fn devnet_genesis_hash_matches_the_docker_smoke_pin() {
         let block = devnet_genesis().build_genesis_block();
         assert_eq!(
-            block.hash, "bd4c891d283fd7a6f608b82ae8531e2c4c941d4fb507c44c009576d28a9d6be8",
+            block.hash, "2ee3ab6fec213e4381dc3c73b09247a721858fb4396e15513e28cdfcc6533808",
             "the pin in xtask/tools/src/docker_smoke.rs must move with devnet_genesis()"
         );
     }

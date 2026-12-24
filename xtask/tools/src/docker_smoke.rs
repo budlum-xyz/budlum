@@ -31,7 +31,7 @@ const DEVNET_CONTAINER: &str = "budlum-smoke-devnet";
 const RPC_PORT: u16 = 8545;
 pub const DEVNET_CHAIN_ID: &str = "0xb0ce";
 pub const DEVNET_GENESIS_HASH: &str =
-    "0xbd4c891d283fd7a6f608b82ae8531e2c4c941d4fb507c44c009576d28a9d6be8";
+    "0x2ee3ab6fec213e4381dc3c73b09247a721858fb4396e15513e28cdfcc6533808";
 const WAIT_SECONDS: u32 = 60;
 const REFUSAL_MARKER: &str = "CRITICAL SECURITY FAILURE";
 

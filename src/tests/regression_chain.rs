@@ -360,7 +360,7 @@ fn actor_commands_do_not_mutate_state_between_blocks() {
     }
     // The remaining direct credit path is devnet-only.
     let chain = production_part(include_str!("../chain/blockchain.rs"));
-    let credit = window(chain, "pub fn credit_development_account(", 1600);
+    let credit = window(chain, "fn credit_development_account(", 1600);
     assert!(credit.contains("self.mainnet_chain_id()"));
     assert!(credit.contains("self.devnet_chain_id()"));
 }
