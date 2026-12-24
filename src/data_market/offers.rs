@@ -976,6 +976,16 @@ impl MarketplaceRegistry {
             return Err("PollenPurchaseReceipt already registered".into());
         }
         if self.purchase_receipts.len() >= MAX_PURCHASE_RECEIPTS {
+            // A receipt stands as long as the grant it paid for can read. Kept
+            // for good, the first hundred thousand purchases were the last.
+            let grants = &self.access_grants;
+            self.purchase_receipts.retain(|_, receipt| {
+                grants
+                    .get(&receipt.grant_id)
+                    .is_some_and(|grant| grant_can_read(grant, current_block))
+            });
+        }
+        if self.purchase_receipts.len() >= MAX_PURCHASE_RECEIPTS {
             return Err("purchase receipt registry is full".into());
         }
 
@@ -1958,6 +1968,56 @@ mod tests {
             )
             .expect("a purchase below the ceiling should pass");
         assert!(registry.access_grants.contains_key(&grant_id));
+    }
+
+    /// A purchase leaves a receipt behind, and nothing took one out: after the
+    /// hundred thousandth, no data could be bought any more.
+    #[test]
+    fn a_full_receipt_table_lets_go_of_the_ones_whose_grant_ended() {
+        let mut registry = MarketplaceRegistry::new();
+        let asset = DataAsset::new(addr(1), ContentId::public(b"asset"), [1u8; 32], true);
+        registry.register_data_asset(asset.clone()).unwrap();
+        let authorization_id = registry
+            .create_sale_authorization(signed_sale_authorization(&asset))
+            .unwrap();
+        let buy = |registry: &mut MarketplaceRegistry, at: u64, payment: u8| {
+            let buyer = addr(2);
+            let payment = [payment; 32];
+            let signature = signed_purchase(
+                registry,
+                authorization_id,
+                buyer,
+                buyer,
+                at,
+                1,
+                2,
+                payment,
+                2,
+            );
+            registry.issue_grant_from_sale_authorization(
+                authorization_id,
+                buyer,
+                buyer,
+                at,
+                1,
+                2,
+                payment,
+                signature,
+            )
+        };
+        let (_, live) = buy(&mut registry, 10, 0x91).expect("the first purchase");
+        for n in 1..MAX_PURCHASE_RECEIPTS as u64 {
+            let mut old = live.clone();
+            old.receipt_id.0[..8].copy_from_slice(&n.to_le_bytes());
+            old.grant_id.0[..8].copy_from_slice(&n.to_le_bytes());
+            registry.purchase_receipts.insert(old.receipt_id, old);
+        }
+        assert_eq!(registry.purchase_receipts.len(), MAX_PURCHASE_RECEIPTS);
+
+        let (_, next) = buy(&mut registry, 11, 0x92).expect("a purchase of a full table");
+        let kept: Vec<_> = registry.purchase_receipts.keys().copied().collect();
+        assert_eq!(kept.len(), 2, "the live receipt and the new one");
+        assert!(kept.contains(&live.receipt_id) && kept.contains(&next.receipt_id));
     }
 
     #[test]

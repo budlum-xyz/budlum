@@ -2505,12 +2505,22 @@ impl BudRegistry {
         self.catalogs.get(tag)
     }
 
+    /// The least a paid view costs now. Every receipt stands in one table for
+    /// its whole retention time, and at the plain minimum all of its places
+    /// cost less than 7 BUD.
+    fn paid_view_floor(&self) -> u64 {
+        MIN_PAID_VIEW_FEE_ATOMS.max(crate::tokenomics::pool_deposit::crowding_floor(
+            self.paid_views.len(),
+            MAX_PAID_VIEWS,
+        ))
+    }
+
     /// Record an on-chain G8 paid fallback decode authorization for a public object.
     ///
     /// # Errors
     ///
     /// Returns [`RegistryError::InvalidPaidView`] when the receipt ID was already
-    /// used, the amount is below `MIN_PAID_VIEW_FEE_ATOMS`, the object is missing or
+    /// used, the amount is below [`Self::paid_view_floor`], the object is missing or
     /// tombstoned, or the object is sealed (G8 validator fallback is strictly forbidden).
     pub fn record_paid_view(
         &mut self,
@@ -2520,7 +2530,7 @@ impl BudRegistry {
         amount_atoms: u64,
         epoch: u64,
     ) -> Result<(), RegistryError> {
-        if amount_atoms < MIN_PAID_VIEW_FEE_ATOMS {
+        if amount_atoms < self.paid_view_floor() {
             return Err(RegistryError::InvalidPaidView(
                 "paid view fee below minimum",
             ));
@@ -2533,16 +2543,13 @@ impl BudRegistry {
         if self.tombstones.contains_key(&object) {
             return Err(RegistryError::Tombstoned);
         }
-        // Reap expired or orphaned receipts before checking capacity so stale
-        // entries awaiting the next epoch boundary cannot crowd out new views.
-        let objects = &self.objects;
-        let tombstones = &self.tombstones;
         let retention = self.params.paid_view_retention_epochs();
-        self.paid_views.retain(|_, rec| {
-            rec.paid_at_epoch.saturating_add(retention) >= epoch
-                && objects.contains_key(&rec.object)
-                && !tombstones.contains_key(&rec.object)
-        });
+        if self.paid_views.len() >= MAX_PAID_VIEWS {
+            // The epoch sweep is what takes ended receipts out; a full table
+            // does not wait for it.
+            self.paid_views
+                .retain(|_, rec| rec.paid_at_epoch.saturating_add(retention) >= epoch);
+        }
         if self.paid_views.len() >= MAX_PAID_VIEWS {
             return Err(RegistryError::InvalidPaidView(
                 "global paid view receipt limit reached",
@@ -2552,15 +2559,24 @@ impl BudRegistry {
             .resolve_live_object(&object)
             .map(|(k, _)| k)
             .ok_or(RegistryError::UnknownObject)?;
+        // Only the receipts of this object are read: a pass over the whole
+        // table made each view cost what every other one had left there.
         let mut object_receipts = 0usize;
         let mut payer_object_receipts = 0usize;
-        for rec in self.paid_views.values() {
-            if rec.object == target_object {
-                object_receipts += 1;
-                if rec.payer == payer {
-                    payer_object_receipts += 1;
+        if let Some(ids) = self.local.paid_views_by_object.get_mut(&target_object) {
+            let paid_views = &mut self.paid_views;
+            ids.retain(|id| {
+                let Some(rec) = paid_views.get(id).filter(|rec| rec.object == target_object) else {
+                    return false;
+                };
+                if rec.paid_at_epoch.saturating_add(retention) < epoch {
+                    paid_views.remove(id);
+                    return false;
                 }
-            }
+                object_receipts += 1;
+                payer_object_receipts += usize::from(rec.payer == payer);
+                true
+            });
         }
         if object_receipts >= MAX_PAID_VIEWS_PER_OBJECT {
             return Err(RegistryError::InvalidPaidView(
@@ -4634,7 +4650,15 @@ impl BudRegistry {
             .map(|(receipt_id, _)| *receipt_id)
             .collect();
         for receipt_id in stale_paid_views {
-            self.paid_views.remove(&receipt_id);
+            let Some(rec) = self.paid_views.remove(&receipt_id) else {
+                continue;
+            };
+            if let Some(ids) = self.local.paid_views_by_object.get_mut(&rec.object) {
+                ids.remove(&receipt_id);
+                if ids.is_empty() {
+                    self.local.paid_views_by_object.remove(&rec.object);
+                }
+            }
         }
         due
     }
@@ -7771,6 +7795,68 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r.paid_views.len(), 1);
+    }
+
+    /// Fills the paid view table to `rows` receipts for `objects` objects,
+    /// paid at `epoch`.
+    fn crowd_paid_views(r: &mut BudRegistry, rows: usize, objects: usize, epoch: u64) {
+        for n in 0..rows {
+            let mut id = [0x5A; 32];
+            id[..8].copy_from_slice(&(n as u64).to_le_bytes());
+            let mut object = [0x5B; 32];
+            object[..8].copy_from_slice(&((n % objects) as u64).to_le_bytes());
+            let rec = PaidViewRecord {
+                payer: addr(9),
+                object,
+                amount_atoms: MIN_PAID_VIEW_FEE_ATOMS,
+                paid_at_epoch: epoch,
+                consumed: false,
+            };
+            r.paid_views.insert(id, rec);
+        }
+        r.local = LocalIndexes::rebuild(&r.objects, &r.paid_views);
+    }
+
+    #[test]
+    fn a_crowded_view_table_asks_for_more_and_a_full_one_lets_the_ended_go() {
+        let mut r = BudRegistry::with_full_custodians(4);
+        let up = upload(b"one more view");
+        let key = up.record.commitment;
+        let retention = BudParams::default().paid_view_retention_epochs();
+        placed(&mut r, addr(1), up.record, 1, retention + 50).unwrap();
+
+        crowd_paid_views(&mut r, MAX_PAID_VIEWS / 2, 64, 5);
+        let refused = r.record_paid_view(addr(2), key, [0xD1; 32], MIN_PAID_VIEW_FEE_ATOMS, 5);
+        assert!(refused.is_err(), "the plain minimum buys no place any more");
+        let floor = r.paid_view_floor();
+        assert!(floor > MIN_PAID_VIEW_FEE_ATOMS);
+        r.record_paid_view(addr(2), key, [0xD1; 32], floor, 5)
+            .unwrap();
+
+        crowd_paid_views(&mut r, MAX_PAID_VIEWS, 64, 5);
+        let price = r.paid_view_floor();
+        assert!(r
+            .record_paid_view(addr(2), key, [0xD2; 32], price, 5 + retention)
+            .is_err());
+        r.record_paid_view(addr(2), key, [0xD2; 32], price, 6 + retention)
+            .unwrap();
+        assert_eq!(r.paid_views.len(), 1);
+    }
+
+    /// The index the counts are read from forgets what the epoch sweep takes.
+    #[test]
+    fn the_view_index_holds_nothing_the_table_does_not() {
+        let mut r = BudRegistry::with_full_custodians(4);
+        let up = upload(b"indexed views");
+        let key = up.record.commitment;
+        let retention = BudParams::default().paid_view_retention_epochs();
+        placed(&mut r, addr(1), up.record, 1, 2 * retention + 50).unwrap();
+        r.record_paid_view(addr(2), key, [0xD1; 32], MIN_PAID_VIEW_FEE_ATOMS, 5)
+            .unwrap();
+        assert_eq!(r.local.paid_views_by_object.len(), 1);
+        r.expire(6 + retention);
+        assert!(r.paid_views.is_empty());
+        assert!(r.local.paid_views_by_object.is_empty());
     }
 
     #[test]
