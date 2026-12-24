@@ -271,11 +271,6 @@ fn a_tendermint_domain_lives_its_whole_life_on_the_committed_files() {
     };
     let err = hub.send(registrar, &back).expect_err("too early");
     assert!(err.contains("readmission opens at block 360"), "{err}");
-    let leave = ExternalDomainTx::Unbond { domain: key };
-    let err = hub
-        .send(partner, &leave)
-        .expect_err("a frozen domain keeps");
-    assert!(err.contains("while the domain is faulted"), "{err}");
 
     hub.0.settlement.external_intake.on_block_committed(360);
     hub.send(registrar, &back).expect("the period is over");
@@ -288,7 +283,8 @@ fn a_tendermint_domain_lives_its_whole_life_on_the_committed_files() {
     hub.carry(watcher, &fourth).expect("the second answer");
     assert!(hub.accepted(&key, 103));
 
-    hub.send(partner, &leave).expect("a serving domain lets go");
+    let leave = ExternalDomainTx::Unbond { domain: key };
+    hub.send(partner, &leave).expect("the domain lets go");
     let take = ExternalDomainTx::Withdraw { domain: key };
     let err = hub.send(partner, &take).expect_err("the window is open");
     assert!(err.contains("stays slashable until epoch"), "{err}");

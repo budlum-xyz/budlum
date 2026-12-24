@@ -29,17 +29,11 @@ fn addr(b: u8) -> Address {
 fn fresh_chain() -> Blockchain {
     let consensus = Arc::new(PoWEngine::new(0));
     let mut bc = Blockchain::new(consensus, None, 45262, None);
-    let _ = bc
-        .state
-        .settlement
-        .domains
-        .register(crate::domain::default_domain(
-            1,
-            crate::domain::types::ConsensusKind::PoS,
-            1338,
-            "pos",
-            0,
-        ));
+    for (id, chain) in [(1, 1338), (2, 1339)] {
+        let kind = crate::domain::types::ConsensusKind::PoS;
+        let row = crate::domain::default_domain(id, kind, chain, "pos", 0);
+        bc.state.settlement.domains.register(row).unwrap();
+    }
     bc
 }
 

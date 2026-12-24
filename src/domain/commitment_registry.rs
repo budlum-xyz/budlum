@@ -282,6 +282,17 @@ impl DomainCommitmentRegistry {
         dropped
     }
 
+    /// Drop every row of `domain_id`: its commitments, their block markers and
+    /// acceptance heights, and its quarantined blocks. For a domain that left
+    /// the registry; its id is never given out again.
+    pub fn forget_domain(&mut self, domain_id: DomainId) {
+        self.commitments.retain(|key, _| key.0 != domain_id);
+        self.accepted_at_height.retain(|key, _| key.0 != domain_id);
+        self.seen_blocks.retain(|key| key.0 != domain_id);
+        self.unavailable_quarantined
+            .retain(|key| key.0 != domain_id);
+    }
+
     /// Compute the canonical content-addressed SHA3-256 locator digest for a
     /// `DomainCommitment`, domain-separated from any Merkle leaf encoding.
     ///

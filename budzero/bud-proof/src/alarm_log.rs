@@ -38,6 +38,7 @@ pub enum AlarmKind {
     InvalidEnvelope,
     DeserializationError,
     TransferViolation,
+    NullifierRefused,
 }
 
 impl AlarmKind {
@@ -50,6 +51,7 @@ impl AlarmKind {
             Self::InvalidEnvelope => 3,
             Self::DeserializationError => 4,
             Self::TransferViolation => 5,
+            Self::NullifierRefused => 6,
         }
     }
 
@@ -62,6 +64,7 @@ impl AlarmKind {
             Self::InvalidEnvelope => "invalid_envelope",
             Self::DeserializationError => "deserialization_error",
             Self::TransferViolation => "transfer_violation",
+            Self::NullifierRefused => "nullifier_refused",
         }
     }
 }

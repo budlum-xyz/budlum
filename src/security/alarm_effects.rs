@@ -198,7 +198,7 @@ pub fn apply_to_state(state: &mut AccountState) -> AlarmEffectReport {
         }
     }
     if isolate {
-        report.domains_frozen = state.settlement.domains.freeze_classical_domains();
+        report.domains_frozen = freeze_classical_domains(state);
         report.external_isolated = state
             .settlement
             .external_intake
@@ -206,6 +206,20 @@ pub fn apply_to_state(state: &mut AccountState) -> AlarmEffectReport {
             .isolate_classical_domains();
     }
     report
+}
+
+/// Freeze the active classical domains, and suspend the relayer intents on
+/// them from this block as every other freeze does: a solver cannot deliver
+/// to a domain the alarm closed and must not pay for that.
+fn freeze_classical_domains(state: &mut AccountState) -> Vec<crate::domain::types::DomainId> {
+    let frozen = state.settlement.domains.freeze_classical_domains();
+    for id in &frozen {
+        state
+            .settlement
+            .relayer_policy
+            .record_domain_freeze(*id, state.current_block_height);
+    }
+    frozen
 }
 
 /// Re-apply the Isolate sweep behind an accepted transaction.
@@ -222,7 +236,7 @@ pub fn sweep_while_isolated(state: &mut AccountState) -> AlarmEffectReport {
     if state.settlement.quantum.alarm().level() < AlarmLevel::Isolate {
         return report;
     }
-    report.domains_frozen = state.settlement.domains.freeze_classical_domains();
+    report.domains_frozen = freeze_classical_domains(state);
     report.external_isolated = state
         .settlement
         .external_intake
@@ -363,6 +377,10 @@ mod tests {
             state.settlement.domains.get(2).map(|d| d.status),
             Some(crate::domain::types::DomainStatus::Active)
         );
+        // The freeze suspends the relayer intents on the domain, as every
+        // other freeze does.
+        let suspended = &state.settlement.relayer_policy.frozen_domains;
+        assert_eq!(suspended.keys().copied().collect::<Vec<_>>(), [1]);
         // Idempotent: a second pass moves nothing.
         assert_eq!(apply_to_state(&mut state), AlarmEffectReport::default());
     }

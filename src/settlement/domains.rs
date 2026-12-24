@@ -142,6 +142,14 @@ pub enum SettlementTx {
     /// Post one part of a proof that is larger than a transaction, ahead of
     /// the `SubmitZkProof` that names it.
     PostProofPart(crate::settlement::proof_parts::ProofPart),
+    /// Take a domain out of the registry and return the operator bond. Sent
+    /// by its operator, once the domain committed nothing for
+    /// `DOMAIN_INACTIVITY_RETIREMENT_BLOCKS` blocks. The id is never given
+    /// out again.
+    RetireDomain {
+        /// The domain that leaves.
+        domain_id: DomainId,
+    },
 }
 
 /// Equality by wire encoding: the payloads carry proof types that define no
@@ -609,9 +617,7 @@ fn awaited_domains(state: &AccountState, idle: &[DomainId]) -> BTreeSet<DomainId
 /// Runs in front of a permissionless registration, the one event that needs a
 /// free slot. Only a domain nobody ever used goes
 /// ([`crate::domain::ConsensusDomainRegistry::reclaimable_domains`]); one that
-/// something still waits for (`awaited_domains`) keeps its record. The bond
-/// moves first: when the refund is refused the record stays, so the escrow
-/// never holds a bond no domain answers for.
+/// something still waits for (`awaited_domains`) keeps its record.
 fn reclaim_idle_domains(state: &mut AccountState) {
     let idle = state.settlement.domains.reclaimable_domains(
         state.current_block_height,
@@ -625,33 +631,108 @@ fn reclaim_idle_domains(state: &mut AccountState) {
         if awaited.contains(&domain_id) {
             continue;
         }
-        let Some((operator, bond)) = state
-            .settlement
-            .domains
-            .get(domain_id)
-            .and_then(|domain| Some((domain.operator?, domain.operator_bond)))
-        else {
-            continue;
-        };
-        if let Err(error) = state.release_external_bond(&operator, bond) {
-            tracing::warn!("idle domain {domain_id} keeps its slot, its bond cannot move: {error}");
-            continue;
-        }
-        match state.settlement.domains.reclaim_domain(domain_id) {
-            Ok(_) => {
-                state.bridge_state.consensus_sentry.forget_domain(
-                    &crate::cross_domain::external::sentry::ConsensusSentry::domain_key_for_id(
-                        domain_id,
-                    ),
-                );
-                tracing::info!(
-                    "idle domain {domain_id} reclaimed, bond of {bond} back to {operator}"
-                );
-            }
-            // `reclaimable_domains` names only domains this call accepts.
-            Err(error) => tracing::error!("idle domain {domain_id} was not reclaimed: {error}"),
+        if let Err(error) = remove_domain(state, domain_id) {
+            tracing::warn!("idle domain {domain_id} keeps its slot: {error}");
         }
     }
+}
+
+/// Take a leased domain out of the registry: its bond goes back to its
+/// operator and every row keyed by its id goes with the record.
+///
+/// The bond moves first and the record right behind it: when the refund is
+/// refused the record stays, so the escrow never holds a bond no domain
+/// answers for.
+///
+/// A bridge transfer that names the domain keeps its row. Its expiry counts
+/// hub blocks, so the sweep returns its units with or without the domain.
+/// The operator's bond behind a value ceiling (`BridgeTx::PostProverBond`)
+/// leaves through its own window.
+///
+/// # Errors
+///
+/// A domain without a lease or an operator, a full list of retired ids, or a
+/// bond that cannot move. Nothing changes then.
+fn remove_domain(state: &mut AccountState, domain_id: DomainId) -> Result<(), String> {
+    state.settlement.domains.check_reclaim(domain_id)?;
+    let (operator, bond) = state
+        .settlement
+        .domains
+        .get(domain_id)
+        .and_then(|domain| Some((domain.operator?, domain.operator_bond)))
+        .ok_or_else(|| format!("Domain {domain_id} names no operator to refund"))?;
+    state.release_external_bond(&operator, bond)?;
+    state.settlement.domains.reclaim_domain(domain_id)?;
+    state.settlement.commitments.forget_domain(domain_id);
+    state.settlement.proof_claims.forget_domain(domain_id);
+    state.settlement.domain_data.forget_domain(domain_id);
+    state.settlement.delivery.forget_domain(domain_id);
+    state.settlement.sovereign.templates.remove(&domain_id);
+    let height = state.current_block_height;
+    let settlement = &mut state.settlement;
+    let domains = &settlement.domains;
+    settlement
+        .relayer_policy
+        .record_domain_departure(domain_id, height, |id| domains.get(id).is_some());
+    state.external_roots.remove(&domain_id);
+    state.poa_onboarding.forget_domain(domain_id);
+    state.poa_admitted.remove(&domain_id);
+    state.bridge_state.consensus_sentry.forget_domain(
+        &crate::cross_domain::external::sentry::ConsensusSentry::domain_key_for_id(domain_id),
+    );
+    tracing::info!("domain {domain_id} left the registry, bond of {bond} back to {operator}");
+    Ok(())
+}
+
+/// `SettlementTx::RetireDomain`: the operator ends a domain.
+///
+/// Until this door a domain that committed even once held its operator's bond
+/// for good: only an unused domain returned it, and only when somebody else
+/// needed the slot.
+///
+/// # Errors
+///
+/// A sender who is not the operator, a domain that is not due
+/// (`ConsensusDomainRegistry::check_retirement`), one an application or an
+/// object-layer charter still stands on, or a bond that cannot move.
+fn retire_domain(
+    state: &mut AccountState,
+    sender: Address,
+    domain_id: DomainId,
+) -> Result<(), SettlementTxError> {
+    let domain = state
+        .settlement
+        .domains
+        .get(domain_id)
+        .ok_or_else(|| SettlementTxError::Refused(format!("Unknown domain {domain_id}")))?;
+    if domain.operator != Some(sender) {
+        return Err(SettlementTxError::OperatorIsNotSender);
+    }
+    state
+        .settlement
+        .domains
+        .check_retirement(
+            domain_id,
+            state.current_block_height,
+            crate::domain::registry::DOMAIN_INACTIVITY_RETIREMENT_BLOCKS,
+        )
+        .map_err(SettlementTxError::Refused)?;
+    if state
+        .settlement
+        .app_binding
+        .pinned_domains()
+        .contains(&domain_id)
+        || state
+            .settlement
+            .object_layer
+            .charters
+            .contains_key(&domain_id)
+    {
+        return Err(SettlementTxError::Refused(format!(
+            "domain {domain_id} still carries an application or an object-layer charter"
+        )));
+    }
+    remove_domain(state, domain_id).map_err(SettlementTxError::Refused)
 }
 
 fn validate_commitment_metadata<'a>(
@@ -2642,6 +2723,7 @@ pub fn execute_settlement_tx(
             let parts = &mut state.settlement.proof_parts;
             parts.post(part, height).map_err(SettlementTxError::Refused)
         }
+        SettlementTx::RetireDomain { domain_id } => retire_domain(state, ctx.sender, *domain_id),
     }
 }
 
@@ -4695,6 +4777,126 @@ mod tests {
             .filter(|id| state.settlement.domains.get(*id).is_some())
             .collect();
         assert_eq!(kept, vec![311, 312, 315]);
+    }
+
+    /// A domain that ran and ends gives its bond back, and nothing keyed by
+    /// its id stays behind. Only a domain that never committed anything could
+    /// leave before, and only when somebody else needed its slot: the bond of
+    /// a used one was locked for good.
+    #[test]
+    fn a_used_domain_retires_and_its_bond_comes_home() {
+        use crate::domain::registry::DOMAIN_INACTIVITY_RETIREMENT_BLOCKS;
+        let mut state = AccountState::new();
+        let ended = pow(331);
+        let boss = operator(&ended);
+        register_funded(&mut state, &ended);
+        register_funded(&mut state, &pow(332));
+        let committed = state.total_bud_committed();
+        let left = state.get_balance(&boss);
+
+        state.current_block_height = 7;
+        for id in [331, 332] {
+            let first = block(1, &"00".repeat(32), 0x71);
+            accept_verified_commitment(&mut state, commitment(&pow(id), &first, 0))
+                .expect("the first block advances the domain");
+            state.settlement.delivery.enqueue(id, [0x7D; 32], 7);
+            state
+                .settlement
+                .domain_data
+                .bind(id, [0x7E; 32], 1)
+                .expect("bind the block data");
+            state.external_roots.insert(id, [0x7F; 32]);
+            state.poa_onboarding.add_admin(id, boss);
+            state.poa_admitted.insert(id, BTreeSet::from([boss]));
+        }
+        let retire = SettlementTx::RetireDomain { domain_id: 331 };
+
+        // Not a stranger, and not before the window after the last commitment.
+        let refused = execute_settlement_tx(&mut state, &ctx(Address::from([0x5B; 32])), &retire);
+        assert_eq!(refused, Err(SettlementTxError::OperatorIsNotSender));
+        let due = 7 + DOMAIN_INACTIVITY_RETIREMENT_BLOCKS;
+        state.current_block_height = due - 1;
+        let before = state.settlement.root();
+        let refused = execute_settlement_tx(&mut state, &ctx(boss), &retire)
+            .expect_err("the last commitment is still open to a contradiction");
+        assert!(
+            refused.to_string().contains(&format!("block {due}")),
+            "{refused}"
+        );
+        assert_eq!(state.settlement.root(), before);
+
+        state.current_block_height = due;
+        execute_settlement_tx(&mut state, &ctx(boss), &retire).expect("the domain retires");
+        assert_eq!(state.get_balance(&boss), left + MIN_DOMAIN_OPERATOR_BOND);
+        assert_eq!(state.total_bud_committed(), committed);
+
+        // 332 stands with every row, 331 is gone with all of its own.
+        for (id, stands) in [(331, false), (332, true)] {
+            let settlement = &state.settlement;
+            let rows = [
+                settlement.domains.get(id).is_some(),
+                settlement.commitments.find_by_height(id, 1).is_some(),
+                settlement.commitments.accepted_height(id, 1, 0).is_some(),
+                !settlement.delivery.waiting(id, 1).is_empty(),
+                settlement.domain_data.get(id).is_some(),
+                state.external_roots.contains_key(&id),
+                state.poa_is_permissioned(id),
+                state.poa_admitted.contains_key(&id),
+            ];
+            assert_eq!(rows, [stands; 8], "domain {id}");
+        }
+
+        // The id is spent, and a commitment for it is a commitment of nobody.
+        state.add_balance(&boss, FEE);
+        let again = SettlementTx::RegisterDomain(Box::new(pow(331)));
+        let refused = execute_settlement_tx(&mut state, &ctx(boss), &again)
+            .expect_err("a spent id names no second domain");
+        assert!(
+            refused.to_string().contains("never given out again"),
+            "{refused}"
+        );
+        let next = block(1, &"00".repeat(32), 0x71);
+        accept_verified_commitment(&mut state, commitment(&pow(331), &next, 0))
+            .expect_err("a retired domain commits nothing");
+    }
+
+    /// Retirement is no way out of a contradiction, no way to remove a domain
+    /// the genesis seeded, and does not pull a domain from under an
+    /// application somebody claimed.
+    #[test]
+    fn a_frozen_a_seeded_and_a_used_by_others_domain_do_not_retire() {
+        let mut state = AccountState::new();
+        for id in [341, 342] {
+            register_funded(&mut state, &pow(id));
+        }
+        register_domain(&mut state, pow(343)).expect("a seeded domain holds no lease");
+        freeze_domain(&mut state, 341, "contradiction".into());
+        let app = b"origin-app".to_vec();
+        let binding = &mut state.settlement.app_binding;
+        binding
+            .register(342, app.clone(), [7; 32], 1)
+            .expect("register the application");
+        let row = crate::settlement::app_binding::app_binding_id(342, &app);
+        binding.apps.get_mut(&row).expect("the row stands").owner = Address::from([0x77; 32]);
+        state.current_block_height =
+            10 * crate::domain::registry::DOMAIN_INACTIVITY_RETIREMENT_BLOCKS;
+
+        for (id, why) in [
+            (341, "is not active"),
+            (342, "still carries an application"),
+            (343, "seeded by genesis"),
+        ] {
+            let boss = operator(&pow(id));
+            let before = (state.settlement.root(), state.get_balance(&boss));
+            let refused = execute_settlement_tx(
+                &mut state,
+                &ctx(boss),
+                &SettlementTx::RetireDomain { domain_id: id },
+            )
+            .expect_err("the domain stays");
+            assert!(refused.to_string().contains(why), "domain {id}: {refused}");
+            assert_eq!((state.settlement.root(), state.get_balance(&boss)), before);
+        }
     }
 
     /// A bond that cannot move keeps the record, so the escrow never holds a

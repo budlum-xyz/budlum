@@ -4675,6 +4675,32 @@ mod rpc_tests {
             Some("bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi")
         );
 
+        // A custody root the caller made up proves nothing to this node.
+        assert!(server
+            .resolve_unified_storage(serde_json::json!({
+                "uri": "bns://site.bud",
+                "objects": [&obj],
+                "bns_bindings": &bns,
+                "verified_replicas": [{
+                    "digest": digest,
+                    "replica": StorageReplica {
+                        network: StorageNetworkKind::Bud,
+                        domain_id: StorageNetworkKind::Bud.default_domain_id(),
+                        native_locator: hex::encode(digest),
+                        verification: VerificationStrength::ErasureVerified,
+                        available: true,
+                        latency_ms: 1,
+                    },
+                    "proof": crate::unification::storage_fabric::StorageReplicaProof::BudCustody {
+                        data_shards: 4,
+                        parity_shards: 2,
+                        custody_merkle_root: [0x99; 32],
+                    },
+                }],
+            }))
+            .await
+            .is_err());
+
         // 5. bud_encodeCrossVmCall reads the same live chain-state catalog as
         //    bud_getUniversalDomains: unregistered ecosystem templates (3 =
         //    Ethereum, 7 = Sui in the static preset list) are not registered

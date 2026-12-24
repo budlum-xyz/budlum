@@ -16,7 +16,7 @@ use budlum_types::follow::LdfFollower;
 use budlum_types::ldf::{LdfCheckpointProof, LdfTrust, LdfVerifyError};
 use budlum_types::module_proof::ModuleProof;
 
-use crate::bns::TrustedBnsHeader;
+use crate::bns::{StaleProofHeader, TrustedBnsHeader, MAX_PROOF_LAG_BLOCKS};
 
 /// The state module that holds the `.bud` names.
 const BNS_MODULE: &str = "bns_v1";
@@ -39,6 +39,19 @@ fn result_of(answer: &str) -> Result<serde_json::Value, String> {
         _ if enveloped => serde_json::Value::Null,
         _ => value,
     })
+}
+
+/// Refuse a checkpoint at `height` that lies further below the highest one
+/// `trust` has verified than a proof may lag.
+const fn refuse_stale(height: u64, trust: &LdfTrust) -> Result<(), StaleProofHeader> {
+    let tip = trust.verified_height;
+    if height.saturating_add(MAX_PROOF_LAG_BLOCKS) < tip {
+        return Err(StaleProofHeader {
+            anchored_at: height,
+            tip,
+        });
+    }
+    Ok(())
 }
 
 impl HeaderFollower {
@@ -113,14 +126,18 @@ impl HeaderFollower {
     ///
     /// # Errors
     ///
-    /// The walk is not over, or the module proof does not open the state root
-    /// the checkpoint certifies.
+    /// The walk is not over, the module proof does not open the state root
+    /// the checkpoint certifies, or the checkpoint is further below the
+    /// highest one the trust has verified than a proof may lag: a node that
+    /// names an old checkpoint would have a name resolve to an owner the
+    /// wallet has already seen the chain move past.
     pub fn header(&self) -> Result<TrustedBnsHeader, String> {
         let checkpoint = self
             .walk
             .verified()
             .ok_or("the checkpoint is not verified yet")?;
         let height = checkpoint.height;
+        refuse_stale(height, self.walk.trust()).map_err(|stale| stale.to_string())?;
         let bns_root = self
             .module
             .verified_root(BNS_MODULE, height, &checkpoint.state_root)
@@ -171,6 +188,24 @@ mod tests {
         assert_eq!(follower.request(), None);
         let stored: LdfTrust = serde_json::from_str(&follower.trust_json().unwrap()).unwrap();
         assert_eq!(stored, serde_json::from_str(TRUST).unwrap());
+    }
+
+    /// The lane sets may not have changed since an older checkpoint, so its
+    /// certificate still verifies: the wallet's own memory refuses it.
+    #[test]
+    fn a_checkpoint_far_below_the_newest_one_verified_is_stale() {
+        let mut trust: LdfTrust = serde_json::from_str(TRUST).unwrap();
+        assert_eq!(refuse_stale(0, &trust), Ok(()));
+        trust.verified_height = 100;
+        assert_eq!(refuse_stale(100 - MAX_PROOF_LAG_BLOCKS, &trust), Ok(()));
+        assert_eq!(
+            refuse_stale(100 - MAX_PROOF_LAG_BLOCKS - 1, &trust),
+            Err(StaleProofHeader {
+                anchored_at: 100 - MAX_PROOF_LAG_BLOCKS - 1,
+                tip: 100,
+            })
+        );
+        assert_eq!(refuse_stale(u64::MAX, &trust), Ok(()));
     }
 
     #[test]

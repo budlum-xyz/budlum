@@ -50,9 +50,9 @@ pub(super) struct EventPlace {
 
 #[derive(clap::Subcommand, Debug, Clone)]
 pub(super) enum BridgeAction {
-    /// Escrow your own bond behind a domain's installed ceiling
-    /// (`BridgeTx::PostProverBond`). A standing bond of yours is only topped
-    /// up; a live bond of another prover is not displaced.
+    /// Escrow your own bond behind the installed ceiling of a domain you
+    /// operate (`BridgeTx::PostProverBond`). A standing bond is only topped
+    /// up.
     PostBond {
         #[command(flatten)]
         signer: DoorSigner,
@@ -75,6 +75,26 @@ pub(super) enum BridgeAction {
         /// The prover's Ed25519 public key (32 bytes, hex).
         #[arg(long, required = true)]
         prover_ed25519_pubkey: String,
+    },
+    /// Start taking your bond out from behind a domain
+    /// (`BridgeTx::UnbondProver`). From that moment it backs no new transfer,
+    /// and a proven double root still takes it until the unbonding window has
+    /// passed.
+    UnbondProver {
+        #[command(flatten)]
+        signer: DoorSigner,
+        /// The domain the bond stands behind.
+        #[arg(long, required = true)]
+        domain: u32,
+    },
+    /// Take the bond out once its unbonding window has passed
+    /// (`BridgeTx::WithdrawProverBond`). The pinned key goes with it.
+    WithdrawBond {
+        #[command(flatten)]
+        signer: DoorSigner,
+        /// The domain the bond stood behind.
+        #[arg(long, required = true)]
+        domain: u32,
     },
     /// Report that a domain's pinned prover signed two different state roots
     /// for one height (`BridgeTx::ReportDoubleRoot`). Anyone may send it; the
@@ -216,6 +236,14 @@ pub(super) fn run(rpc_url: &str, action: &BridgeAction) -> Result<(), String> {
             };
             send(rpc_url, signer, write)
         }
+        BridgeAction::UnbondProver { signer, domain } => {
+            send(rpc_url, signer, BridgeTx::UnbondProver { domain: *domain })
+        }
+        BridgeAction::WithdrawBond { signer, domain } => send(
+            rpc_url,
+            signer,
+            BridgeTx::WithdrawProverBond { domain: *domain },
+        ),
         BridgeAction::ReportDoubleRoot {
             signer,
             domain,

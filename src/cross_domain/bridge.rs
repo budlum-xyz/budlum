@@ -1883,22 +1883,9 @@ pub fn apply_burn_to_state(
             burn.expiry_height
         ));
     }
-    if let Some(domain_cfg) = state.settlement.domains.get(burn.domain) {
-        if domain_cfg.status != crate::domain::types::DomainStatus::Active {
-            return Err(format!(
-                "Bridge burn domain {} is not active (status={:?})",
-                burn.domain, domain_cfg.status
-            ));
-        }
-        if !domain_cfg.bridge_enabled {
-            return Err(format!("Bridge burn disabled for domain {}", burn.domain));
-        }
-    }
-    // The quantum alarm's stop on classical-class domains binds this door as
-    // it binds `BridgeTx::BurnWithEvent`: this one skipped it, so a holder
-    // could start value toward a door the alarm had already shut by picking
-    // the other transaction type.
-    crate::cross_domain::bridge_tx::ensure_classical_bridge_not_stopped(state, burn.domain)?;
+    // The rules of `BridgeTx::BurnWithEvent`, the quantum alarm's stop
+    // included, so a holder gains nothing by picking the other type.
+    crate::cross_domain::bridge_tx::ensure_burn_domain_open(state, burn.domain)?;
     crate::cross_domain::bridge_tx::ensure_burn_event(state, burn)?;
     let transfer = state
         .bridge_state
@@ -2526,6 +2513,14 @@ mod bridge_fee_split {
             .mint(&lock_ev.message.unwrap(), 20)
             .unwrap();
         state.add_balance(&recipient, 2_000);
+        let row = crate::domain::plugin::default_domain(
+            2,
+            crate::domain::ConsensusKind::PoS,
+            1338,
+            "pos",
+            0,
+        );
+        state.settlement.domains.register(row).unwrap();
         state.clear_dirty();
 
         let immortal = super::BridgeBurnParams {

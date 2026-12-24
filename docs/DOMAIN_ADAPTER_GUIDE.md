@@ -94,6 +94,10 @@ Registration, evidence and the other external domain doors are sent with
    resolution period: the later of the intake guard's cooldown and one
    first-strike cooldown counted from the block the domain last became
    faulted.
+   A bond does not wait for it. `Unbond` starts a prover's exit in every state
+   of the domain and `Retire` the registrant's: from then on the prover carries
+   no new evidence, a contradiction still takes the bond, and `Withdraw` pays
+   it back once the unbonding window has passed.
 5. A new evidence format is introduced with `ScheduleFork`; a multi-prover
    rule with `SetQuorumPolicy`. Only the registrant changes the rules.
 
@@ -150,6 +154,13 @@ The registered set hash names the signers of a quorum domain. The set changes
 only through `SettlementTx::ChangeSignerSet`: a quorum of the current set signs
 the next one, under the same rule that finalizes the domain's blocks
 (`docs/SETTLEMENT.md`, "Changing a domain's signers").
+
+`bud domain retire --key-file OPERATOR --domain 4711` ends a domain and
+returns its operator bond, once the domain committed nothing for 100,000 hub
+blocks (`docs/SETTLEMENT.md`, "Retiring a domain"). The id is spent then. A
+prover bond the operator posted behind the domain's value ceiling leaves on
+its own: `bud bridge unbond-prover`, and `bud bridge withdraw-bond` after the
+window.
 
 ## 5. What each adapter actually checks
 

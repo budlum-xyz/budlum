@@ -3893,6 +3893,14 @@ fn encode_bridge_tx(tx: &crate::cross_domain::bridge_tx::BridgeTx, out: &mut Vec
             put_fixed(out, state_root_b);
             put_bytes(out, ed25519_sig_b);
         }
+        BridgeTx::UnbondProver { domain } => {
+            put_u8(out, 9);
+            put_u32(out, *domain);
+        }
+        BridgeTx::WithdrawProverBond { domain } => {
+            put_u8(out, 10);
+            put_u32(out, *domain);
+        }
     }
 }
 
@@ -4117,6 +4125,10 @@ fn encode_settlement_tx(tx: &crate::settlement::domains::SettlementTx, out: &mut
         SettlementTx::PostProofPart(part) => {
             put_u8(out, 19);
             put_fixed(out, &part.id());
+        }
+        SettlementTx::RetireDomain { domain_id } => {
+            put_u8(out, 20);
+            put_u64(out, (*domain_id).into());
         }
     }
 }
@@ -7885,6 +7897,10 @@ mod v29_signing_tests {
                 domain: 2,
                 prover_ed25519_pubkey: [5u8; 32],
             }),
+            hash_of(BridgeTx::UnbondProver { domain: 1 }),
+            hash_of(BridgeTx::UnbondProver { domain: 2 }),
+            hash_of(BridgeTx::WithdrawProverBond { domain: 1 }),
+            hash_of(BridgeTx::WithdrawProverBond { domain: 2 }),
         ]);
 
         let report = |domain_height: u64, root_a: u8, sig_a: u8, root_b: u8, sig_b: u8| {

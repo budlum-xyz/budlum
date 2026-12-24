@@ -899,6 +899,27 @@ impl RelayerPolicyRegistry {
         }
     }
 
+    /// Record that `domain_id` left the registry at `block_height`. An open
+    /// intent on it is suspended as on a frozen domain: its solver can no
+    /// longer deliver there, and must not pay for that. `stands` tells which
+    /// domains are still registered; the mark of one that is gone stays only
+    /// while an open intent names it.
+    pub fn record_domain_departure(
+        &mut self,
+        domain_id: u32,
+        block_height: u64,
+        stands: impl Fn(u32) -> bool,
+    ) {
+        self.record_domain_freeze(domain_id, block_height);
+        let named: BTreeSet<u32> = self
+            .intents
+            .values()
+            .flat_map(|intent| [intent.source_domain, intent.target_domain])
+            .collect();
+        self.frozen_domains
+            .retain(|id, _| stands(*id) || named.contains(id));
+    }
+
     fn intent_has_frozen_domain(&self, intent: &UserIntent) -> bool {
         self.frozen_domains.contains_key(&intent.source_domain)
             || self.frozen_domains.contains_key(&intent.target_domain)
@@ -1652,6 +1673,38 @@ mod tests {
         let (_, escrow, slashed) = reg.expire_intent(id, deadline + 6).unwrap();
         assert_eq!(escrow, 40);
         assert_eq!(slashed.len(), 1, "the job was already unhonoured");
+    }
+
+    /// A domain that left the registry suspends the intents that name it, and
+    /// its mark leaves with the last of them.
+    #[test]
+    fn a_departed_domain_suspends_its_open_intents_only() {
+        let owner = addr(1);
+        let policy = make_policy(owner);
+        let mut reg = RelayerPolicyRegistry::new();
+        reg.record_domain_departure(9, 3, |_| false);
+        assert!(reg.frozen_domains.is_empty(), "no intent names domain 9");
+
+        let intent = intent(owner, &policy);
+        let deadline = intent.deadline_block;
+        let id = reg.submit_intent(intent, &policy, 1).unwrap();
+        reg.lock_escrow(id, 40).unwrap();
+        reg.submit_bid(bid(id, addr(2), deadline + 1), 1).unwrap();
+        reg.award_intent(id, owner, addr(2), 1).unwrap();
+        reg.record_domain_departure(2, 5, |_| false);
+        reg.record_domain_departure(9, 6, |_| false);
+        assert_eq!(reg.frozen_domains.keys().copied().collect::<Vec<_>>(), [2]);
+
+        let (_, escrow, slashed) = reg
+            .expire_intent(id, deadline + MAX_FREEZE_GRACE_BLOCKS)
+            .unwrap();
+        assert_eq!(escrow, 40);
+        assert!(
+            slashed.is_empty(),
+            "nobody can deliver to a domain that left"
+        );
+        reg.record_domain_departure(9, 7, |_| false);
+        assert!(reg.frozen_domains.is_empty());
     }
 
     #[test]

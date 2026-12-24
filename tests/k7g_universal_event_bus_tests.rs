@@ -68,7 +68,6 @@ fn finalized_commitment(domain_id: u32, height: u64, event_root: [u8; 32]) -> Do
 fn universal_event_bus_delivers_finalized_sepolia_transfer_exactly_once_and_updates_state_root() {
     let mut registries = SettlementRegistries::new();
     let empty_root = registries.root();
-    assert!(registries.is_empty());
     assert!(registries.event_bus.is_empty());
 
     let sepolia_domain = 11_155_111u32;

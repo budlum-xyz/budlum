@@ -1080,6 +1080,10 @@ enum DomainAction {
     ZkProgram(settlement_cli::ZkProgramArgs),
     /// Advance a zk domain with a proof of an allowed program.
     ZkProof(settlement_cli::ZkProofArgs),
+    /// Retire a domain you operate and get its operator bond back. The domain
+    /// must have committed nothing for 100,000 hub blocks, and its id is
+    /// never given out again.
+    Retire(settlement_cli::RetireArgs),
     /// Deliver a message another domain emitted, with the proof its producer
     /// wrote (`budlum-domain-producer --follow --outbox`).
     Deliver(settlement_cli::DeliverArgs),
@@ -6593,6 +6597,7 @@ fn main() {
             DomainAction::Poa { action } => poa_cli::run(&cli.rpc_url, action),
             DomainAction::Template { action } => settlement_cli::run_template(&cli.rpc_url, action),
             DomainAction::ZkProgram(args) => settlement_cli::run_zk_program(&cli.rpc_url, args),
+            DomainAction::Retire(args) => settlement_cli::run_retire(&cli.rpc_url, args),
             DomainAction::RegisterZk(args) => settlement_cli::run_register_zk(&cli.rpc_url, args),
             DomainAction::ZkProof(args) => settlement_cli::run_zk_proof(&cli.rpc_url, args),
             DomainAction::Deliver(args) => settlement_cli::run_deliver(&cli.rpc_url, args),

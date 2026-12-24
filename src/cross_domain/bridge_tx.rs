@@ -108,8 +108,9 @@ pub enum BridgeTx {
         proof: MerkleProof,
     },
     /// Post the sender's bond as the slashable prover bond behind `domain`'s
-    /// bridge ceiling. The ceiling must already be installed; a live bond
-    /// of another prover is not displaced.
+    /// bridge ceiling. The ceiling must already be installed, and the sender
+    /// must operate the domain: there is one bond behind a ceiling, and a
+    /// stranger's smallest one would keep the operator's own out.
     PostProverBond { domain: DomainId, bond_atoms: u64 },
     /// Pin the Ed25519 key whose state statements for `domain` the bonded
     /// prover answers for. Only the prover whose bond is live may pin.
@@ -129,6 +130,13 @@ pub enum BridgeTx {
         state_root_b: [u8; 32],
         ed25519_sig_b: Vec<u8>,
     },
+    /// Start the exit of the sender's prover bond behind `domain`. The bond
+    /// backs no new flow from here on and stays slashable for the unbonding
+    /// window.
+    UnbondProver { domain: DomainId },
+    /// Take the sender's prover bond out from behind `domain`, once its exit
+    /// has served the unbonding window. The key it pinned goes with it.
+    WithdrawProverBond { domain: DomainId },
 }
 
 /// Equality by wire encoding: the payloads carry event and proof types that
@@ -730,6 +738,35 @@ fn lock_fact(
     Ok(Some(fact))
 }
 
+/// The domain a burn happens on is registered, active, carries the bridge and
+/// is not stopped by the quantum alarm. A burn on a domain that left the
+/// registry could never be proven: it would only hold the units until its
+/// expiry.
+///
+/// # Errors
+///
+/// The rule that fails.
+pub(crate) fn ensure_burn_domain_open(
+    state: &AccountState,
+    domain_id: DomainId,
+) -> Result<(), String> {
+    let domain = state
+        .settlement
+        .domains
+        .get(domain_id)
+        .ok_or_else(|| format!("Bridge burn domain {domain_id} is not registered"))?;
+    if domain.status != crate::domain::types::DomainStatus::Active {
+        return Err(format!(
+            "Bridge burn domain {domain_id} is not active (status={:?})",
+            domain.status
+        ));
+    }
+    if !domain.bridge_enabled {
+        return Err(format!("Bridge burn disabled for domain {domain_id}"));
+    }
+    ensure_classical_bridge_not_stopped(state, domain_id)
+}
+
 /// Burn the units the transfer's recipient holds and emit the burn event.
 /// `reserve` is what the burner must still hold afterwards (the fee).
 ///
@@ -760,21 +797,7 @@ pub fn burn_with_event(
             crate::cross_domain::bridge::MAX_BURN_EXPIRY_BLOCKS
         ));
     }
-    if let Some(domain_cfg) = state.settlement.domains.get(request.domain) {
-        if domain_cfg.status != crate::domain::types::DomainStatus::Active {
-            return Err(format!(
-                "Bridge burn domain {} is not active (status={:?})",
-                request.domain, domain_cfg.status
-            ));
-        }
-        if !domain_cfg.bridge_enabled {
-            return Err(format!(
-                "Bridge burn disabled for domain {}",
-                request.domain
-            ));
-        }
-        ensure_classical_bridge_not_stopped(state, request.domain)?;
-    }
+    ensure_burn_domain_open(state, request.domain)?;
     let burn = crate::cross_domain::bridge::BridgeBurnParams {
         message_id: request.message_id,
         domain: request.domain,
@@ -1457,6 +1480,17 @@ pub fn execute_bridge_tx(
                 .map(|_| ())
                 .map_err(refused)
         }
+        BridgeTx::UnbondProver { domain } => {
+            let epoch = state.epoch_index;
+            state
+                .bridge_state
+                .economic_guard
+                .begin_bond_exit(*domain, &ctx.sender, epoch)
+                .map_err(refused)
+        }
+        BridgeTx::WithdrawProverBond { domain } => {
+            withdraw_prover_bond(state, &ctx.sender, *domain).map_err(refused)
+        }
     }
 }
 
@@ -1471,6 +1505,19 @@ fn post_prover_bond(
 ) -> Result<(), String> {
     if bond_atoms == 0 {
         return Err("a zero prover bond backs nothing".into());
+    }
+    // There is one bond behind a ceiling and a live one is not displaced, so
+    // an open seat would go to whoever puts a single atom in it first, and
+    // the domain would carry no value for as long as they liked.
+    let operator = state
+        .settlement
+        .domains
+        .get(domain)
+        .and_then(|d| d.operator);
+    if operator != Some(*prover) {
+        return Err(format!(
+            "only the operator of domain {domain} may back its bridge ceiling"
+        ));
     }
     let record = state
         .bridge_state
@@ -1512,6 +1559,25 @@ fn post_prover_bond(
         unbonding_epoch: None,
     };
     configure_domain_economic_guard(state, prover, domain, policy, Some(bond))
+}
+
+/// The body of `BridgeTx::WithdrawProverBond`: the bond goes home when its
+/// exit has served the unbonding window, the same one validator stake waits.
+fn withdraw_prover_bond(
+    state: &mut AccountState,
+    prover: &Address,
+    domain: DomainId,
+) -> Result<(), String> {
+    let window = state.registry.params().unbonding_epochs;
+    let atoms = state
+        .bridge_state
+        .economic_guard
+        .matured_bond(domain, prover, state.epoch_index, window)
+        .map_err(|e| e.to_string())?;
+    let atoms = u64::try_from(atoms).map_err(|_| "the bond exceeds the escrow".to_string())?;
+    state.release_external_bond(prover, atoms)?;
+    state.bridge_state.economic_guard.clear_bond(domain);
+    Ok(())
 }
 
 /// The body of `BridgeTx::PinProver`: the prover whose bond is live behind
@@ -2746,6 +2812,90 @@ mod tests {
         (state, sealed)
     }
 
+    /// A domain that retires holds nobody's units: a lock from it and a burn
+    /// on it both expire by hub blocks and pay back in full, and what was
+    /// sealed before can no longer be carried.
+    #[test]
+    fn a_retired_domain_holds_no_transfer() {
+        use crate::domain::registry::DOMAIN_INACTIVITY_RETIREMENT_BLOCKS;
+        use crate::settlement::domains::{
+            execute_settlement_tx, SettlementTx, SettlementTxContext,
+        };
+        let retire = |state: &mut AccountState, domain: DomainId| {
+            let row = state.settlement.domains.get(domain).unwrap();
+            let (operator, bond) = (row.operator.unwrap(), row.operator_bond);
+            state.add_balance(&operator, bond);
+            state.lock_external_bond(&operator, bond).unwrap();
+            state.settlement.domains.open_lease(domain, 0);
+            state.current_block_height = DOMAIN_INACTIVITY_RETIREMENT_BLOCKS;
+            let context = SettlementTxContext {
+                sender: operator,
+                fee: FEE,
+                chain_id: 45_262,
+                bls: crate::cross_domain::external::intake::IntakeState::production_bls,
+            };
+            let tx = SettlementTx::RetireDomain { domain_id: domain };
+            execute_settlement_tx(state, &context, &tx).expect("the domain retires");
+        };
+        let sweep = |state: &mut AccountState| {
+            let released = state.bridge_state.sweep_expired_locks(u64::MAX);
+            for (to, amount) in &released {
+                state.add_balance(to, amount.get());
+            }
+            released.len()
+        };
+        let owner = Address::from([0x71; 32]);
+        let holder = lock_request(1).recipient;
+        let carrier = Address::from([0x73; 32]);
+
+        let (mut locked, sealed) = sealed_lock();
+        retire(&mut locked, 1);
+        execute_bridge_tx(
+            &mut locked,
+            &ctx(carrier),
+            &BridgeTx::Mint(Box::new(sealed.clone())),
+        )
+        .expect_err("a retired domain proves no lock");
+        assert_eq!(sweep(&mut locked), 1);
+        assert_eq!(locked.get_balance(&owner), 1_000 + FEE);
+
+        let (mut burned, sealed) = sealed_lock();
+        execute_bridge_tx(
+            &mut burned,
+            &ctx(carrier),
+            &BridgeTx::Mint(Box::new(sealed.clone())),
+        )
+        .unwrap();
+        burned.add_balance(&holder, FEE);
+        let held = burned.get_balance(&holder);
+        let request = BurnRequest {
+            message_id: sealed.event.message.as_ref().unwrap().message_id,
+            domain: 2,
+            domain_height: 9,
+            event_index: 0,
+            expiry_height: 600,
+            recipient_eth: [0; 20],
+        };
+        burn_with_event(&mut burned, &request, FEE, 6).unwrap();
+        assert!(burned.get_balance(&holder) < held);
+        retire(&mut burned, 2);
+        assert_eq!(sweep(&mut burned), 1);
+        assert_eq!(burned.get_balance(&holder), held);
+        // A second burn there could never be proven, so it is refused.
+        let refused = burn_with_event(
+            &mut burned,
+            &BurnRequest {
+                domain_height: 10,
+                expiry_height: 700,
+                ..request
+            },
+            FEE,
+            650,
+        )
+        .expect_err("a retired domain takes no burn");
+        assert!(refused.contains("not registered"), "{refused}");
+    }
+
     /// Both doors that carry a lock ask for the same things: the relay door
     /// that names the event by its message is no way around the finality of
     /// the hub, the ceiling of the domain, a frozen domain or a second
@@ -3147,9 +3297,8 @@ mod tests {
     #[test]
     fn a_bonded_prover_pins_once_and_a_double_root_report_slashes_it() {
         use crate::crypto::primitives::KeyPair;
-        let (mut state, _) = bridged();
+        let (mut state, prover) = bridged();
         install_test_ceiling(&mut state, 1);
-        let prover = Address::from([0x71; 32]);
         let stranger = Address::from([0x72; 32]);
         let reporter = Address::from([0x73; 32]);
         state.add_balance(&prover, 10_000);
@@ -3230,6 +3379,190 @@ mod tests {
         .is_err());
     }
 
+    /// Domain 1 under a ceiling of authorities, where nothing but the prover
+    /// bond backs a transfer, with its operator's bond of 5,000 behind it and
+    /// its key pinned.
+    fn backed_by_a_bond() -> (AccountState, Address, crate::crypto::primitives::KeyPair) {
+        use crate::cross_domain::economic_guard::DomainCeilingPolicy;
+        use crate::cross_domain::external::spec::SecurityBacking;
+        let (mut state, prover) = bridged();
+        let policy = DomainCeilingPolicy {
+            backing: SecurityBacking::Authority { count: 3 },
+            ..DomainCeilingPolicy::default()
+        };
+        state
+            .bridge_state
+            .economic_guard
+            .configure_domain(1, policy, None)
+            .unwrap();
+        state.add_balance(&prover, 10_000);
+        let key = crate::crypto::primitives::KeyPair::from_seed(&[0x71; 32]).unwrap();
+        for write in [
+            BridgeTx::PostProverBond {
+                domain: 1,
+                bond_atoms: 5_000,
+            },
+            BridgeTx::PinProver {
+                domain: 1,
+                prover_ed25519_pubkey: key.public_key_bytes(),
+            },
+        ] {
+            execute_bridge_tx(&mut state, &ctx(prover), &write).unwrap();
+        }
+        (state, prover, key)
+    }
+
+    fn ceiling_of(state: &AccountState, domain: DomainId) -> u128 {
+        crate::cross_domain::economic_guard::effective_ceiling_atoms(
+            state.bridge_state.economic_guard.record(domain).unwrap(),
+        )
+    }
+
+    /// `key` signed two roots for height 77 of domain 1.
+    fn double_root(key: &crate::crypto::primitives::KeyPair) -> BridgeTx {
+        let signed = |root: [u8; 32]| {
+            key.sign(
+                &crate::cross_domain::economic_guard::contradiction_statement_bytes(1, 77, &root),
+            )
+            .to_vec()
+        };
+        BridgeTx::ReportDoubleRoot {
+            domain: 1,
+            domain_height: 77,
+            state_root_a: [0xAA; 32],
+            ed25519_sig_a: signed([0xAA; 32]),
+            state_root_b: [0xBB; 32],
+            ed25519_sig_b: signed([0xBB; 32]),
+        }
+    }
+
+    /// There is one bond behind a ceiling and a live one is not displaced. A
+    /// stranger who could put one atom there would shut the domain's bridge
+    /// for as long as they liked, so the place is the operator's.
+    #[test]
+    fn a_stranger_cannot_take_the_bond_seat_of_a_domain() {
+        let (mut state, operator) = bridged();
+        install_test_ceiling(&mut state, 1);
+        let open = ceiling_of(&state, 1);
+        let stranger = Address::from([0x72; 32]);
+        for who in [stranger, operator] {
+            state.add_balance(&who, 10_000);
+        }
+        let post = |bond_atoms| BridgeTx::PostProverBond {
+            domain: 1,
+            bond_atoms,
+        };
+        let refusal = execute_bridge_tx(&mut state, &ctx(stranger), &post(1)).unwrap_err();
+        assert!(refusal.to_string().contains("operator"), "{refusal}");
+        assert_eq!(ceiling_of(&state, 1), open);
+        assert_eq!(state.get_balance(&stranger), 10_000);
+        execute_bridge_tx(&mut state, &ctx(operator), &post(4_000)).unwrap();
+    }
+
+    /// A prover bond comes home: it backs nothing from the moment its exit
+    /// begins, stays in escrow for the unbonding window, and is paid out once
+    /// and whole. The seat is then free for a new bond with a new key.
+    #[test]
+    fn a_prover_bond_leaves_after_its_window_and_backs_nothing_meanwhile() {
+        let (mut state, prover, _) = backed_by_a_bond();
+        let supply = state.total_bud_committed();
+        let leave = BridgeTx::UnbondProver { domain: 1 };
+        let withdraw = BridgeTx::WithdrawProverBond { domain: 1 };
+        let post = BridgeTx::PostProverBond {
+            domain: 1,
+            bond_atoms: 6_000,
+        };
+        assert_eq!(ceiling_of(&state, 1), 4_500);
+        let early = execute_bridge_tx(&mut state, &ctx(prover), &withdraw).unwrap_err();
+        assert!(early.to_string().contains("not begun"), "{early}");
+        let stranger = Address::from([0x72; 32]);
+        for write in [&leave, &withdraw] {
+            assert!(execute_bridge_tx(&mut state, &ctx(stranger), write).is_err());
+        }
+
+        state.epoch_index = 40;
+        let standing = state.bridge_state.economic_guard.root();
+        execute_bridge_tx(&mut state, &ctx(prover), &leave).unwrap();
+        assert_ne!(state.bridge_state.economic_guard.root(), standing);
+        assert_eq!(ceiling_of(&state, 1), 0);
+        assert!(execute_bridge_tx(&mut state, &ctx(prover), &leave).is_err());
+        assert!(execute_bridge_tx(&mut state, &ctx(prover), &post).is_err());
+
+        let window = state.registry.params().unbonding_epochs;
+        state.epoch_index = 40 + window - 1;
+        let waiting = execute_bridge_tx(&mut state, &ctx(prover), &withdraw).unwrap_err();
+        assert!(waiting.to_string().contains("window"), "{waiting}");
+        assert_eq!(state.get_balance(&prover), 5_000);
+        state.epoch_index += 1;
+        execute_bridge_tx(&mut state, &ctx(prover), &withdraw).unwrap();
+        assert_eq!(state.get_balance(&prover), 10_000);
+        assert!(state.external_bond_escrow.is_empty());
+        assert_eq!(state.total_bud_committed(), supply);
+        assert!(execute_bridge_tx(&mut state, &ctx(prover), &withdraw).is_err());
+
+        execute_bridge_tx(&mut state, &ctx(prover), &post).unwrap();
+        let next = crate::crypto::primitives::KeyPair::from_seed(&[0x73; 32]).unwrap();
+        let pin = BridgeTx::PinProver {
+            domain: 1,
+            prover_ed25519_pubkey: next.public_key_bytes(),
+        };
+        execute_bridge_tx(&mut state, &ctx(prover), &pin).unwrap();
+        assert_eq!(ceiling_of(&state, 1), 5_400);
+    }
+
+    /// The way out is no way around the evidence: a double root reported on
+    /// the last epoch of the window takes the bond that is leaving.
+    #[test]
+    fn a_leaving_prover_bond_still_answers_for_a_double_root() {
+        let (mut state, prover, key) = backed_by_a_bond();
+        let reporter = Address::from([0x73; 32]);
+        execute_bridge_tx(
+            &mut state,
+            &ctx(prover),
+            &BridgeTx::UnbondProver { domain: 1 },
+        )
+        .unwrap();
+        let window = state.registry.params().unbonding_epochs;
+        state.epoch_index += window - 1;
+        execute_bridge_tx(&mut state, &ctx(reporter), &double_root(&key)).unwrap();
+        assert!(state.get_balance(&reporter) > 0);
+        state.epoch_index += 1;
+        assert!(execute_bridge_tx(
+            &mut state,
+            &ctx(prover),
+            &BridgeTx::WithdrawProverBond { domain: 1 }
+        )
+        .is_err());
+        assert_eq!(state.get_balance(&prover), 5_000);
+        assert!(state.external_bond_escrow.is_empty());
+    }
+
+    /// The freeze of a contradiction has no end, and a bond the contradiction
+    /// did not take is not held by it: it leaves through the same window.
+    #[test]
+    fn a_bond_behind_a_frozen_ceiling_leaves_too() {
+        let (mut state, prover, _) = backed_by_a_bond();
+        state
+            .bridge_state
+            .economic_guard
+            .freeze_from_intake_contradiction(1, [0xEE; 32], 5);
+        execute_bridge_tx(
+            &mut state,
+            &ctx(prover),
+            &BridgeTx::UnbondProver { domain: 1 },
+        )
+        .unwrap();
+        state.epoch_index += state.registry.params().unbonding_epochs;
+        execute_bridge_tx(
+            &mut state,
+            &ctx(prover),
+            &BridgeTx::WithdrawProverBond { domain: 1 },
+        )
+        .unwrap();
+        assert_eq!(state.get_balance(&prover), 10_000);
+        assert_eq!(ceiling_of(&state, 1), 0);
+    }
+
     /// A relay mint credits the recipient and then the relayer with no
     /// rollback between, so the pre-check is what keeps a mint from landing
     /// half: when both credits go to one account, each fits alone and only
@@ -3265,13 +3598,14 @@ mod tests {
         let mut state = AccountState::new();
         let d10 = default_domain(10, ConsensusKind::PoW, 45262, POW_HEADER_CHAIN_ADAPTER, 6);
         let d11 = default_domain(11, ConsensusKind::PoW, 45263, POW_HEADER_CHAIN_ADAPTER, 6);
+        let d10_operator = d10.operator.expect("an operated domain");
         crate::settlement::domains::register_domain(&mut state, d10).unwrap();
         crate::settlement::domains::register_domain(&mut state, d11).unwrap();
         register_asset(&mut state, ASSET, 10).unwrap();
         let owner = Address::from([0x41; 32]);
         let recipient = Address::from([0x22; 32]);
         let carrier = Address::from([0xCA; 32]);
-        let prover = Address::from([0x71; 32]);
+        let prover = d10_operator;
         let min_stake = state.registry.params().min_stake;
         state.add_balance(&owner, 10_000 + FEE);
         state.add_balance(&recipient, FEE);

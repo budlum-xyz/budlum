@@ -173,34 +173,10 @@ impl SettlementRegistries {
         Self::default()
     }
 
-    /// True when no registry holds a record. An empty value stays out of the
-    /// state root, like every other optional registry fold, so a chain that
-    /// never used these registries keeps its pinned roots. The block clocks
-    /// do not count: every node at a height holds the same clock value, so
-    /// the clock alone carries nothing a root has to witness.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        !self.has_external_intake()
-            && self.domains.is_empty()
-            && self.commitments.is_empty()
-            && self.sovereign.templates.is_empty()
-            && self.proof_claims.is_empty()
-            && self.relayer.is_empty()
-            && self.relayer_policy.is_empty()
-            && self.app_binding.is_empty()
-            && self.global_headers.is_empty()
-            && self.shared_security.is_empty()
-            && self.quantum.is_empty()
-            && self.object_layer.is_empty()
-            && self.event_bus.is_empty()
-            && self.claimed_domain_finality.is_empty()
-            && self.proof_parts.is_empty()
-    }
-
     /// True when the external intake holds any record - including governance-
     /// pinned sync committees submitted before the first external domain
-    /// registers. The block clock does not count, for the reason given at
-    /// [`Self::is_empty`].
+    /// registers. The block clock does not count: every node at a height holds
+    /// the same clock value, so it carries nothing a root has to witness.
     #[must_use]
     fn has_external_intake(&self) -> bool {
         let intake = &self.external_intake;
@@ -1129,11 +1105,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_clock_tick_alone_leaves_the_registries_empty() {
+    fn a_clock_tick_alone_is_no_external_intake() {
         let mut registries = SettlementRegistries::new();
-        assert!(registries.is_empty());
+        assert!(!registries.has_external_intake());
         registries.on_block_end(5);
-        assert!(registries.is_empty());
+        assert!(!registries.has_external_intake());
         assert_eq!(registries.external_intake.registry.height(), 5);
     }
 
@@ -1154,7 +1130,7 @@ mod tests {
         let mut with_params = SettlementRegistries::new();
         // Genesis parameters alone are not a record.
         with_params.object_layer.params.min_class_bond = 7;
-        assert!(with_params.is_empty());
+        assert!(with_params.object_layer.is_empty());
         assert_eq!(plain.root(), with_params.root());
         // And an empty registry stays out of the serialization.
         let json = serde_json::to_string(&plain).unwrap();
@@ -1172,7 +1148,6 @@ mod tests {
             .object_layer
             .home_nonces
             .insert(crate::object_layer::HomeIdentity([1; 32]), 1);
-        assert!(!registries.is_empty());
         assert_ne!(before, registries.root());
     }
 
@@ -1195,7 +1170,6 @@ mod tests {
         let mut empty = AccountState::new();
         let empty_root = empty.state_root_body();
         assert!(!empty.settlement.has_external_intake());
-        assert!(empty.settlement.is_empty());
 
         let mut pinned = AccountState::new();
         pinned
@@ -1211,7 +1185,6 @@ mod tests {
                 },
             );
         assert!(pinned.settlement.has_external_intake());
-        assert!(!pinned.settlement.is_empty());
         assert_ne!(pinned.state_root_body(), empty_root);
     }
 

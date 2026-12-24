@@ -12,6 +12,7 @@ RPC methods expose reads and point writers at `bud_sendRawTransaction`.
 |---|---|
 | `RegisterDomain`, `SubmitCommitment`, `RegisterSovereignTemplate`, `SetZkProgram`, `SubmitZkProof` | consensus domains, their commitments and anchors |
 | `ChangeSignerSet` | the next signer set of a quorum domain |
+| `RetireDomain` | the end of a domain: its record leaves the registry, its operator bond goes home |
 | `ProofMarket` | proof-market escrow, tasks, receipts, payments and refunds |
 | `RelayerIntent` | outbound relayer intents, solver bids, settlement and expiry |
 | `AppBinding` | AppBinding applications, payments, ownership claims and solver intents |
@@ -33,6 +34,31 @@ that holds the quorum of the stake, or a permissioned domain with one
 admitted authority left. Such a domain does not freeze. It waits until its
 admin admits a second authority, and until then the last one can neither
 commit nor name another set.
+
+## Retiring a domain
+
+`RetireDomain` ends a domain, used or not. Its operator sends it. The door
+takes it when:
+
+- the domain came in through `RegisterDomain`; a domain the genesis seeded
+  never leaves;
+- the domain is active. A frozen domain first needs the governance thaw, so
+  no operator walks out of a contradiction;
+- the domain committed nothing for 100,000 hub blocks. Its last commitment
+  stays open to a contradiction for that long, and a stolen operator key
+  cannot end a domain that is running;
+- no claimed application and no object-layer charter stands on it.
+
+The operator bond goes back in the same transaction. The commitments, proof
+claims, template, `PoA` membership, data binding and waiting deliveries of the
+domain leave the state with its record, and the id is never given out again.
+Bridge transfers do not hold a domain: their expiry counts hub blocks, so an
+open one returns its units on time without the domain. Write the audit exports
+you still owe before you retire: they read the commitments that leave.
+
+An unused domain needs no transaction. When somebody registers a domain, the
+registry first returns the slots and bonds of the domains that never committed
+anything for the same 100,000 blocks.
 
 ## Changing a domain's signers
 

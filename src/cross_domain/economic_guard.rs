@@ -658,6 +658,8 @@ pub enum EconomicGuardError {
     /// bond names no fresh offender: it would slash nothing and only take a
     /// slot in the replay ledger every other domain shares.
     RedundantEvidence(Hash32),
+    /// A prover bond that cannot start, or finish, its way out.
+    BondExitRefused(&'static str),
 }
 
 impl std::fmt::Display for EconomicGuardError {
@@ -758,6 +760,7 @@ impl std::fmt::Display for EconomicGuardError {
                 "evidence {} against a frozen domain with no live bond slashes no one",
                 hex::encode(digest)
             ),
+            Self::BondExitRefused(reason) => write!(f, "prover bond exit refused: {reason}"),
             Self::InvalidEvidence(msg) => write!(f, "invalid contradiction evidence: {msg}"),
         }
     }
@@ -988,7 +991,24 @@ fn hash_prover_bond(bond: &ProverBond) -> Hash32 {
     for leaf in &slash_leaves {
         fields.push(leaf);
     }
+    // A standing bond hashes as it always did; one that is leaving adds when
+    // it began to, or two nodes could disagree on the day it may be taken out.
+    let leaving_since = bond.unbonding_epoch.map(u64::to_le_bytes);
+    if let Some(epoch) = &leaving_since {
+        fields.push(epoch);
+    }
     hash_fields_bytes(&fields)
+}
+
+/// The haircut worth of the bond standing behind `record`. A bond that has
+/// begun to leave stays slashable for its window and backs nothing new: value
+/// moved on its last day would outlive the bond that answers for it.
+fn standing_bond_cap(record: &DomainEconomicRecord) -> Option<u128> {
+    record
+        .prover_bond
+        .as_ref()
+        .filter(|bond| bond.unbonding_epoch.is_none())
+        .map(|bond| mul_bps_floor(bond.live_atoms(), record.policy.bond_haircut_bps))
 }
 
 /// Pure-integer computation of a domain's per-window bridge ceiling in atoms.
@@ -1018,10 +1038,7 @@ pub fn effective_ceiling_atoms(record: &DomainEconomicRecord) -> u128 {
         return 0;
     }
     let policy = &record.policy;
-    let bond_cap = record
-        .prover_bond
-        .as_ref()
-        .map(|b| mul_bps_floor(b.live_atoms(), policy.bond_haircut_bps));
+    let bond_cap = standing_bond_cap(record);
 
     match &policy.backing {
         SecurityBacking::None => 0,
@@ -1134,9 +1151,7 @@ fn answerable_bond_cap(record: &DomainEconomicRecord) -> u128 {
     if record.policy.prover_ed25519_pubkey.is_none() {
         return 0;
     }
-    record.prover_bond.as_ref().map_or(0, |bond| {
-        mul_bps_floor(bond.live_atoms(), record.policy.bond_haircut_bps)
-    })
+    standing_bond_cap(record).unwrap_or(0)
 }
 
 /// Consensus-deterministic adaptive escrow ceiling and contradiction slashing
@@ -1506,6 +1521,81 @@ impl BridgeEconomicGuard {
             },
         );
         Ok(())
+    }
+
+    /// Start the exit of the bond `prover` keeps behind `domain_id`: from
+    /// `epoch` on it backs no new flow, and evidence still takes it until the
+    /// unbonding window has passed. A frozen domain does not hold the bond
+    /// back, as its freeze has no end.
+    ///
+    /// # Errors
+    ///
+    /// [`EconomicGuardError::BondExitRefused`] when `prover` has no live bond
+    /// there, or the bond is already leaving.
+    pub(crate) fn begin_bond_exit(
+        &mut self,
+        domain_id: DomainId,
+        prover: &Address,
+        epoch: u64,
+    ) -> Result<(), EconomicGuardError> {
+        let bond = self
+            .domains
+            .get_mut(&domain_id)
+            .and_then(|record| record.prover_bond.as_mut())
+            .filter(|bond| bond.prover == *prover && bond.live_atoms() > 0)
+            .ok_or(EconomicGuardError::BondExitRefused(
+                "the sender keeps no live bond behind this domain",
+            ))?;
+        if bond.unbonding_epoch.is_some() {
+            return Err(EconomicGuardError::BondExitRefused(
+                "the bond is already leaving",
+            ));
+        }
+        bond.unbonding_epoch = Some(epoch);
+        Ok(())
+    }
+
+    /// What `prover` may take out from behind `domain_id` at `epoch`: the
+    /// whole live bond once its exit has served `window_epochs`.
+    ///
+    /// # Errors
+    ///
+    /// [`EconomicGuardError::BondExitRefused`] when `prover` has no live bond
+    /// there, its exit has not begun or its window has not passed.
+    pub(crate) fn matured_bond(
+        &self,
+        domain_id: DomainId,
+        prover: &Address,
+        epoch: u64,
+        window_epochs: u64,
+    ) -> Result<u128, EconomicGuardError> {
+        let bond = self
+            .record(domain_id)
+            .and_then(|record| record.prover_bond.as_ref())
+            .filter(|bond| bond.prover == *prover && bond.live_atoms() > 0)
+            .ok_or(EconomicGuardError::BondExitRefused(
+                "the sender keeps no live bond behind this domain",
+            ))?;
+        if bond.unbonding_epoch.is_none() {
+            return Err(EconomicGuardError::BondExitRefused(
+                "the exit of the bond has not begun",
+            ));
+        }
+        if !bond.unbonding_matured(epoch, window_epochs) {
+            return Err(EconomicGuardError::BondExitRefused(
+                "the unbonding window of the bond has not passed",
+            ));
+        }
+        Ok(bond.live_atoms())
+    }
+
+    /// Clear the bond behind `domain_id` with the key it pinned: nobody is
+    /// left to answer for that key.
+    pub(crate) fn clear_bond(&mut self, domain_id: DomainId) {
+        if let Some(record) = self.domains.get_mut(&domain_id) {
+            record.prover_bond = None;
+            record.policy.prover_ed25519_pubkey = None;
+        }
     }
 
     /// Take the backing the external-domain intake just verified for

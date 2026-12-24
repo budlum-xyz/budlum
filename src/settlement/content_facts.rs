@@ -541,6 +541,11 @@ impl DomainDataRegistry {
         Ok(())
     }
 
+    /// Drop the binding of `domain`, a domain that left the registry.
+    pub fn forget_domain(&mut self, domain: DomainId) {
+        self.bindings.remove(&domain);
+    }
+
     /// A custody proof of `object` at hub height `height`: set the flag of
     /// every domain whose data it holds when the custody stands, clear it
     /// otherwise. Returns how many domains it touched.

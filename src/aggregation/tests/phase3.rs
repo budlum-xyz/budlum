@@ -63,7 +63,12 @@ fn agg_merge_vm_executes_and_enforces_program_hash_allowlist() {
     assert_eq!(run.merge_pi, expected);
     assert_eq!(
         run.state_writes_digest,
-        published_writes_digest_many(&[&left_pi, &right_pi, &expected])
+        published_writes_digest_many(&[
+            &left_pi,
+            &right_pi,
+            &expected,
+            &merge_prog.self_program_hash,
+        ])
     );
 
     // Merge + Tick allowed.

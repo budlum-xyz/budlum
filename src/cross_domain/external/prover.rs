@@ -94,6 +94,13 @@ impl ProverBond {
         self.bond_atoms
     }
 
+    /// Whether this bond backs anything new: it holds atoms and has not begun
+    /// to leave.
+    #[must_use]
+    pub(crate) const fn stands(&self) -> bool {
+        self.bond_atoms > 0 && self.unbonding_epoch.is_none()
+    }
+
     /// Whether this bond's exit has served the whole unbonding window at
     /// `epoch`. A bond that never began to leave is never withdrawable.
     #[must_use]

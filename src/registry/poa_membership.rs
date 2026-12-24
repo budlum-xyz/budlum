@@ -299,6 +299,13 @@ impl PoaMembershipRegistry {
         self.admins.remove(&(domain, admin));
     }
 
+    /// Drop the admins and members of `domain`, a domain that left the
+    /// registry.
+    pub fn forget_domain(&mut self, domain: DomainId) {
+        self.admins.retain(|key, ()| key.0 != domain);
+        self.members.retain(|key, _| key.0 != domain);
+    }
+
     /// Write the refreshed KYC commitment into the
     /// member record. `renew_kyc` used to push the expiry horizon forward
     /// and leave the commitment itself untouched, so the record kept naming

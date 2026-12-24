@@ -4285,16 +4285,15 @@ impl IntakeState {
         Box::new(PairingBls)
     }
 
-    /// Whether a quorum round of `domain` is open or disputed, which blocks
-    /// a bond exit for that domain: a prover leaving mid-round removes the
-    /// collateral behind its answer. Disputed rounds survive the sweep until
-    /// the challenge resolves them, so waiting does not open the exit.
+    /// Whether a round of `domain` that `prover` answered is still open: its
+    /// answer may yet be the claim the round agrees on, and the bond behind it
+    /// has to be there when it is. A leaving prover answers nothing new and an
+    /// open round is swept, so this ends by itself.
     #[must_use]
-    pub fn rounds_block_bond_exit(&self, domain: &DomainKey) -> bool {
-        self.quorum
-            .rounds_of(domain)
-            .iter()
-            .any(|round| matches!(round.state, RoundState::Open | RoundState::Disputed))
+    pub(crate) fn awaits_decision(&self, domain: &DomainKey, prover: &Address) -> bool {
+        self.quorum.rounds_of(domain).iter().any(|round| {
+            round.state == RoundState::Open && round.entries.iter().any(|e| e.prover == *prover)
+        })
     }
 
     /// Default economics for a newly proposed domain: a conservative ceiling
@@ -6322,6 +6321,11 @@ mod tests {
             round.state,
             crate::cross_domain::external::RoundState::Open
         ));
+        assert!(state.awaits_decision(&key, &addr(2)));
+        assert!(
+            !state.awaits_decision(&key, &addr(9)),
+            "it answered nothing"
+        );
         let _ = state.submit_evidence(&rival_b, Some(Box::new(StrictTestBls)));
         // 1 vs 1 vs 1 with every seat taken: no group can reach 2.
         let round = state
@@ -6338,6 +6342,20 @@ mod tests {
             crate::cross_domain::external::DomainState::Faulted,
             "an unrecoverable split must freeze the domain"
         );
+        // Nothing ends a disputed round by itself, so it holds nobody's bond.
+        for voter in [2, 3, 9] {
+            assert!(!state.awaits_decision(&key, &addr(voter)));
+        }
+        let height = honest_a.declared_height;
+        state
+            .quorum
+            .sweep(crate::cross_domain::external::ROUND_RETENTION_BLOCKS * 2);
+        assert!(
+            state.quorum.round_of(&key, height).is_some(),
+            "the evidence stays for as long as the domain is faulted"
+        );
+        state.quorum.close_disputes(&key);
+        assert!(state.quorum.round_of(&key, height).is_none());
     }
 
     /// The dispute-to-fault wiring through `IntakeState`

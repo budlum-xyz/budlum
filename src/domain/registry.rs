@@ -326,6 +326,58 @@ impl ConsensusDomainRegistry {
             .collect()
     }
 
+    /// Whether the operator of `id` may retire it at `current_block_height`,
+    /// used or not: the domain holds a lease, it is active, and it committed
+    /// nothing for `inactivity_window` global blocks.
+    ///
+    /// The window leaves the last commitment open to a contradiction, and it
+    /// keeps a stolen operator key from ending a domain that is running.
+    ///
+    /// # Errors
+    ///
+    /// The rule that fails, with the first block that would pass it where one
+    /// is known.
+    pub fn check_retirement(
+        &self,
+        id: DomainId,
+        current_block_height: u64,
+        inactivity_window: u64,
+    ) -> Result<(), String> {
+        self.check_reclaim(id)?;
+        let status = self.domains.get(&id).map(|domain| domain.status);
+        if status != Some(DomainStatus::Active) {
+            return Err(format!(
+                "Domain {id} is not active (status={status:?}); a frozen domain retires after governance thaws it"
+            ));
+        }
+        let last_seen = self.last_activity_block.get(&id).copied().unwrap_or(0);
+        if current_block_height.saturating_sub(last_seen) < inactivity_window {
+            return Err(format!(
+                "Domain {id} was last active at block {last_seen}; it can retire from block {}",
+                last_seen.saturating_add(inactivity_window)
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether [`Self::reclaim_domain`] would take `id`.
+    pub(crate) fn check_reclaim(&self, id: DomainId) -> Result<(), String> {
+        if !self.domains.contains_key(&id) {
+            return Err(format!("Unknown domain {id}"));
+        }
+        if !self.last_activity_block.contains_key(&id) {
+            return Err(format!(
+                "Domain {id} was seeded by genesis and never leaves the registry"
+            ));
+        }
+        if self.reclaimed_ids.len() >= MAX_RECLAIMED_DOMAIN_IDS {
+            return Err(format!(
+                "Domain {id} cannot leave: {MAX_RECLAIMED_DOMAIN_IDS} ids are retired already"
+            ));
+        }
+        Ok(())
+    }
+
     /// Takes the record of `id` out of the registry, with its CAIP-2 binding
     /// and its lease, and retires the id for good. The caller releases what
     /// the returned record held.
@@ -335,16 +387,7 @@ impl ConsensusDomainRegistry {
     /// A domain that is not registered or holds no lease, or a full list of
     /// reclaimed ids. Nothing changes then.
     pub fn reclaim_domain(&mut self, id: DomainId) -> Result<ConsensusDomain, String> {
-        if !self.last_activity_block.contains_key(&id) {
-            return Err(format!(
-                "Domain {id} holds no lease and cannot be reclaimed"
-            ));
-        }
-        if self.reclaimed_ids.len() >= MAX_RECLAIMED_DOMAIN_IDS {
-            return Err(format!(
-                "Domain {id} cannot be reclaimed: {MAX_RECLAIMED_DOMAIN_IDS} ids are retired already"
-            ));
-        }
+        self.check_reclaim(id)?;
         let domain = self
             .domains
             .remove(&id)
@@ -1487,7 +1530,7 @@ mod tests {
         let err = reg
             .reclaim_domain(303)
             .expect_err("a domain without a lease stays");
-        assert!(err.contains("holds no lease"), "{err}");
+        assert!(err.contains("seeded by genesis"), "{err}");
         assert!(reg.get(303).is_some());
     }
 

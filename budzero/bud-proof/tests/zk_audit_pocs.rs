@@ -11,7 +11,7 @@ use bud_proof::hiding::{prove_hiding, verify_with_class, ProofClass};
 use bud_proof::plonky3_air::COL_RD_VAL_NEW;
 use bud_proof::plonky3_prover::{
     chip_commitment_from_bytes, chip_ext_from_limbs, extract_bud_envelope_pcs, trace_matrix,
-    verify_chip_pcs_openings, ChipExtensionField,
+    verify_bud_air_algebra_u64, verify_chip_pcs_openings, ChipExtensionField,
 };
 use bud_proof::DefaultAdapter as Prover;
 use bud_vm::Vm;
@@ -817,4 +817,38 @@ fn air_refuses_a_load_the_vm_did_not_perform() {
         verdict.is_err(),
         "the AIR must refuse a memory row between two words"
     );
+}
+
+/// The split verifier (`VerifyStark`) holds a statement to the same rules as
+/// the whole verifier. The AIR takes `gas_used <= gas_limit` from the
+/// statement and does not prove it: a run past its own limit gives a trace
+/// that satisfies every constraint, so the statement itself is refused.
+#[test]
+fn the_split_verifier_refuses_what_the_whole_verifier_refuses() {
+    let program = two_secret_program();
+    let (vm, pi) = run_seeded(&program, &[]);
+    let split = |statement: &ExecutionPublicInputs| {
+        let envelope = Prover::prove(&vm.trace, statement, &program).expect("prove");
+        let whole = Prover::verify(&envelope, statement, &program).is_ok();
+        let (proof, _, pvs, _) =
+            extract_bud_envelope_pcs(&envelope, &program, statement).expect("extract");
+        let algebra = verify_bud_air_algebra_u64(
+            &program,
+            statement,
+            &proof.commitments,
+            &proof.opened_values,
+            proof.degree_bits,
+            &pvs,
+        );
+        (whole, algebra.map(|_| ()))
+    };
+    assert_eq!(split(&pi), (true, Ok(())));
+    let over = ExecutionPublicInputs {
+        gas_limit: pi.gas_used - 1,
+        ..pi.clone()
+    };
+    let (whole, algebra) = split(&over);
+    assert!(!whole, "the whole verifier refuses the run past its limit");
+    let refusal = algebra.expect_err("the split verifier refuses it too");
+    assert!(refusal.contains("statement refused"), "{refusal}");
 }

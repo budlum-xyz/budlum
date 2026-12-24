@@ -2686,7 +2686,8 @@ cost while the domain owner gets their money back after a while.
 
 `MAX_REGISTERED_DOMAINS` breaks that composition. When the ceiling fills, new registrations are refused,
 and that forces a governance decision: raise the ceiling or retire the unused. From a silently growing
-cost to a discussed decision.
+cost to a discussed decision. An operator who is done frees the slot without one: `RetireDomain` takes the
+leaf and every row keyed by the domain out of the state, and only then does the bond go home.
 
 ### Entropy: the measurable and the unmeasurable
 
