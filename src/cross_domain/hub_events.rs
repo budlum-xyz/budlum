@@ -317,19 +317,9 @@ mod tests {
             record(&mut state, &late, 40);
             let list = EventList::read(&state, DOMAIN, HEIGHT);
             let root = events_root(&list.for_block(11));
-            let (_, proof) = list.prove(&relayed.message_id, &root).unwrap();
-            state
-                .settlement
-                .relayer
-                .process_relay(
-                    relayed.message_id,
-                    Address::from([0xAA; 32]),
-                    &proof,
-                    DOMAIN,
-                    root,
-                    50,
-                )
-                .unwrap();
+            let carrier = Address::from([0xAA; 32]);
+            let relayer = &mut state.settlement.relayer;
+            relayer.note_carried(&relayed.message_id, carrier, [1; 32], 50);
             let list = EventList::read(&state, DOMAIN, HEIGHT);
             let (_, proof) = list.prove(&left.message_id, &root).unwrap();
             assert!(proof.verify(root));

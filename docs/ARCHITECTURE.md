@@ -2322,10 +2322,8 @@ question.
 
 ## 65. A check standing on one path is not a rule
 
-`BridgeRelayerPipeline` was never constructed in production. It looked like a "dead
-module"; measurement said something else.
-
-The work it did **was already being done, inline and in order, on two production
+A pipeline type listed the bridge steps in one place and was never constructed in
+production. The work it did **was being done, inline and in order, on two other
 paths**: `Blockchain::submit_relay_proof` and the executor's foreign-outcome handler.
 Both walk the same six steps: open the lock, fetch the transfer, take the fee, two
 overflow refusals, write the recipient's and the relayer's balances.
@@ -2382,9 +2380,10 @@ It also verifies the old inline comparison has **not come back**: one rule, one 
 
 ### What happened to the pipeline
 
-It was not deleted. What it promised - listing the bridge steps in one place - was
-right; it was simply **at the wrong layer**. As shared checks move under
-`cross_domain/bridge`, what the pipeline says finds its counterpart in the code.
+It is gone. What it promised - the bridge steps in one place - is what
+`cross_domain/bridge_tx` holds: every door runs those bodies, and the shared checks
+live in `cross_domain/bridge`. Until then its tests proved a third copy of the
+steps, which no transaction ever reached.
 
 ## 68. A verifier returns what it proved
 
@@ -2620,7 +2619,9 @@ same way:
 
 1. **A computed but never consulted limit.** `supply_capacity_remaining` correctly computed the 100
    million supply ceiling. No production path called it - only tests. The ceiling was a document;
-   every asset arriving over the bridge was minted directly with `try_add_balance`.
+   every asset arriving over the bridge was minted directly with `try_add_balance`. (Today the genesis
+   holds the whole supply and no block creates any: a bridge lock moves units into the bridge, the
+   committed supply counts them there, and the mint pays out the same units.)
 2. **A limit that measures but is not itself measured.** `step_budget` bound how many steps a
    generation request could spend. The budget itself was free across the `u32` range: a request
    declaring close to four billion steps could make **every validator that recorded it** do that work.

@@ -161,8 +161,9 @@ pub(super) enum BridgeAction {
     /// Release the locked units of a burned transfer (`BridgeTx::Unlock`).
     /// Takes the message id the burn printed.
     Unlock(ProveArgs),
-    /// Show the hub that a domain block carries a pending event
-    /// (`BridgeTx::RelayProof`), which takes it off the relayers' list.
+    /// Do what `mint` or `unlock` does for the event of a message id, whichever
+    /// of the two it is (`BridgeTx::RelayProof`), while the event is on the
+    /// relayers' list.
     Relay(ProveArgs),
     /// The transfer of a lock: its owner, amount, status and expiry
     /// (`bud_getBridgeTransfer`).

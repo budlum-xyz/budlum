@@ -4940,7 +4940,7 @@ impl BudlumApiServer for RpcServer {
         relayer: crate::core::address::Address,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
         // /: a mint is a signed `Bridge` transaction
-        // (`BridgeTx::Mint`) from a bonded RELAYER, applied in block.
+        // (`BridgeTx::Mint`) from any account, applied in block.
         self.require_operator("bud_mintBridgeTransfer")?;
         let _ = (
             source_domain,
@@ -4953,7 +4953,7 @@ impl BudlumApiServer for RpcServer {
         );
         Err(Self::door_refusal(
             "Out-of-block bridge mints are refused: they wrote the bridge state and balances on \
-             this node alone. A bonded RELAYER sends a signed Bridge transaction \
+             this node alone. Any account sends a signed Bridge transaction \
              (BridgeTx::Mint) carrying the lock event and its inclusion proof through \
              bud_sendRawTransaction.",
         ))
@@ -5008,7 +5008,7 @@ impl BudlumApiServer for RpcServer {
         self.require_operator("bud_unlockBridgeTransfer")?;
         let _ = (message_id, source_domain);
         Err(Self::door_refusal(
-            "Raw bridge unlock is disabled; a bonded RELAYER sends a signed Bridge transaction \
+            "Raw bridge unlock is disabled; any account sends a signed Bridge transaction \
              (BridgeTx::Unlock) carrying the verified burn event through bud_sendRawTransaction.",
         ))
     }
@@ -5023,7 +5023,7 @@ impl BudlumApiServer for RpcServer {
         proof: crate::cross_domain::MerkleProof,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
         // /: an unlock is a signed `Bridge` transaction
-        // (`BridgeTx::Unlock`) from a bonded RELAYER, applied in block.
+        // (`BridgeTx::Unlock`) from any account, applied in block.
         self.require_operator("bud_unlockBridgeTransferVerified")?;
         let _ = (
             target_domain,
@@ -5035,7 +5035,7 @@ impl BudlumApiServer for RpcServer {
         );
         Err(Self::door_refusal(
             "Out-of-block bridge unlocks are refused: they wrote the bridge state and balances \
-             on this node alone. A bonded RELAYER sends a signed Bridge transaction \
+             on this node alone. Any account sends a signed Bridge transaction \
              (BridgeTx::Unlock) carrying the burn event and its inclusion proof through \
              bud_sendRawTransaction.",
         ))
@@ -5049,15 +5049,15 @@ impl BudlumApiServer for RpcServer {
         source_domain: crate::domain::types::DomainId,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
         // /: a relay proof is a signed
-        // `Bridge` transaction (`BridgeTx::RelayProof`) from the bonded
-        // RELAYER it pays, applied in block. It used to record the relay and
-        // mint or unlock on this node alone.
+        // `Bridge` transaction (`BridgeTx::RelayProof`) from the account
+        // it pays, applied in block. It used to record the relay and mint or
+        // unlock on this node alone.
         self.require_operator("bud_submitRelayProof")?;
         let _ = (message_id, relayer, proof, source_domain);
         Err(Self::door_refusal(
             "Out-of-block relay proofs are refused: they wrote the relayer ledger, the bridge \
-             state and balances on this node alone. The bonded RELAYER sends a signed Bridge \
-             transaction (BridgeTx::RelayProof) through bud_sendRawTransaction.",
+             state and balances on this node alone. Whoever carries the proof sends a signed \
+             Bridge transaction (BridgeTx::RelayProof) through bud_sendRawTransaction.",
         ))
     }
 

@@ -157,7 +157,7 @@ impl DomainCommitmentRegistry {
 
     /// The commitments of one domain at one height, in sequence order. The key order of the
     /// map makes this a range read, not a scan of every commitment.
-    fn at_height(
+    pub(crate) fn at_height(
         &self,
         domain_id: DomainId,
         height: u64,

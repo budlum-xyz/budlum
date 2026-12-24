@@ -709,12 +709,12 @@ fn bridge_round(kind: &ConsensusKind, adapter: &str, confirmations: u64) {
     };
     if bonded {
         assert!(
-            unlock_from_verified_event(&mut bc.state, &burned, 35).is_err(),
+            unlock_from_verified_event(&mut bc.state, &burned, relayer, 35).is_err(),
             "the burn domain's own prover answers for the release"
         );
         bond_a_prover(&mut bc.state, TARGET, addr(0x47));
     }
-    unlock_from_verified_event(&mut bc.state, &burned, 35)
+    unlock_from_verified_event(&mut bc.state, &burned, relayer, 35)
         .expect("unlock from verified burn event");
     assert_eq!(bc.state.get_balance(&owner), 9_000 + held_bud.get());
     assert_eq!(
@@ -882,10 +882,10 @@ fn bridge_lock_and_burn_enforce_vesting_and_debit_burner() {
     assert_eq!(state.get_balance(&vested_owner), 50_000);
 }
 
-/// `submit_relay_proof` rolls back `settlement.relayer` if downstream
-/// supply/balance checks fail so the pending relay is never permanently lost.
+/// A relay whose credit does not fit its balance is refused before the bridge
+/// state moves, so the pending relay is not lost.
 #[test]
-fn relay_proof_rolls_back_ledger_on_supply_ceiling_refusal() {
+fn a_relay_whose_credit_overflows_changes_nothing() {
     let mut state = AccountState::new();
     let op = addr(0x61);
     for id in [1u32, 2u32] {
@@ -960,12 +960,12 @@ fn relay_proof_rolls_back_ledger_on_supply_ceiling_refusal() {
         ))
         .expect("commit");
 
+    crate::cross_domain::bridge_tx::install_test_ceiling(&mut state, 1);
+    let bridge_root = state.bridge_state.root();
     let err = submit_relay_proof(&mut state, msg_id, relayer, &proof, 1, 15)
         .expect_err("overflowing recipient credit must refuse");
-    assert!(
-        err.contains("overflow") || err.contains("Mint") || err.contains("supply"),
-        "{err}"
-    );
+    assert!(err.contains("overflow"), "{err}");
+    assert_eq!(state.bridge_state.root(), bridge_root);
     assert!(
         state.settlement.relayer.pending_relay(&msg_id).is_some(),
         "pending relay must remain intact after rollback"

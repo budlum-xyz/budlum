@@ -84,10 +84,10 @@ fn unproven_mint_creates_no_supply() {
     let mut bc = fixture_bridge_chain();
     let (owner, recipient) = (fixture_addr(77), fixture_addr(12));
     bc.state.add_balance(&owner, 1_000);
+    let supply_before = bc.state.total_bud_committed();
     let (_, lock_event) = bc
         .lock_bridge_transfer(1, 2, 20, 0, fixture_asset(), owner, recipient, 400, 1_000)
         .expect("lock");
-    let supply_before = bc.state.total_bud_committed();
     let refused = bc.mint_bridge_transfer_from_verified_event(
         1,
         20,
@@ -137,9 +137,9 @@ fn mint_refuses_expired_and_replayed_messages() {
     );
 }
 
-/// A refused relay keeps its pending entry, and the supply ceiling refuses a mint.
+/// A refused relay keeps its pending entry.
 #[test]
-fn refused_relay_keeps_pending_entry_and_ceiling_holds() {
+fn a_refused_relay_keeps_its_pending_entry() {
     let mut bc = fixture_bridge_chain();
     let (owner, recipient) = (fixture_addr(77), fixture_addr(12));
     bc.state.add_balance(&owner, 1_000);
@@ -163,9 +163,6 @@ fn refused_relay_keeps_pending_entry_and_ceiling_holds() {
     assert!(refused.is_err());
     assert_eq!(bc.pending_relay_count(), 1);
     assert!(!bc.state.settlement.relayer.is_relayed(&message_id));
-    let mut full = crate::core::account::AccountState::new();
-    full.add_balance(&fixture_addr(1), crate::tokenomics::BUD_TOTAL_SUPPLY);
-    assert!(full.ensure_mint_headroom(1).is_err());
 }
 
 /// A compliance freeze has an unfreeze.
