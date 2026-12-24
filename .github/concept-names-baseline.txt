@@ -27,5 +27,5 @@ Regeneration|22|91
 Sera|0|0
 Tarif|5|12
 Universal Gateway|0|0
-Vault (SocialFi)|7|150
-budlumxyz|24|157
+Vault (SocialFi)|7|149
+budlumxyz|24|154

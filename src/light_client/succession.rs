@@ -18,6 +18,13 @@
 //! A half certificate without its ledger proof is never a succession: the
 //! same signatures, outside the ledger, are no finality at all.
 //!
+//! What the client does not check is that the other lane was dead: the melt,
+//! the alive marks and the heir's clock are the hub's to count. An accepted
+//! succession says that two thirds of one lane signed the checkpoint and that
+//! the heir orders it first, no more; a captured lane can show that for a
+//! checkpoint the hub never finalized. Its grade is `succession` for that
+//! reason, and a client that holds value waits for the return.
+//!
 //! The return to two lanes (`verify_return`) is the same anchor proof over
 //! a run of full certificates the client verified itself: at least
 //! `return_checkpoints` in a row, the anchor on the last of them, and the

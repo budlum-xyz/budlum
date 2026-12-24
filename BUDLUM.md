@@ -45,7 +45,8 @@ one ladder step a lane A block of the same or an earlier slot goes first.
 **One-lane mode.** When one lane loses its quorum, the other anchors two-thirds half certificates in the heir's
 ledger: [contracts/BudlumHeirLog.sol](contracts/BudlumHeirLog.sol), ownerless and not upgradeable,
 on the chain the genesis names (Ethereum Sepolia for testnet). Every witnessed checkpoint melts the
-silent lane a little; a valid alive mark undoes it. After the full witnessed period the silent
+silent lane a little, never faster than the heir's own finalized clock runs from the first anchor on;
+a valid alive mark, on any anchor not answered yet, undoes it. After the full witnessed period the silent
 lane is dead and the chain runs in one-lane mode: a canonical anchor of the surviving lane is final
 at the `succession` grade, below `dual`. The heir orders; it never signs. The dead lane returns
 after sixteen joint checkpoints and an anchor over the last of them. Bridge exits and governance

@@ -171,6 +171,12 @@ as a reorg, and a new fault after the vote voids it. An alert is written once,
 when a hold begins. `bud_getDomainHealth` names the holds of a domain in
 `circuitHolds`.
 
+A tip reset also takes back what the dropped blocks had shown: their facts,
+consumed or not, the locks the domain showed for undecided bundles, the domain's
+echoes, and its stored data above the target height. The hub messages those blocks
+had taken in wait for the domain again. A swap or bundle that was already decided
+stays decided.
+
 ### Mandatory inclusion (in-tree domains)
 
 A message one domain sends another (`SettlementTx::DeliverMessage`) enters the
@@ -286,9 +292,9 @@ flag and the archive.
   that rests on one is refused). The facts are held, not used up: when the
   dual-lane vote thaws the domain they are usable again until their time
   runs out.
-- **Waiting for finality.** Once both lanes run, a single-use fact (an
-  inbox slot that settles a message, a payment that closes a swap) is
-  consumed only after the hub checkpoint that recorded it is LDF-final; a
+- **Waiting for finality.** Once both lanes run, a fact that moves value (an
+  inbox slot that settles a message, a payment that closes a swap) does so
+  only after the hub checkpoint that recorded it is LDF-final; a
   `Deletion` fact reports `sharesReleasable` once its checkpoint is final;
   `bud_appBindingPaymentProof` answers only from an LDF-final checkpoint,
   and for 100 000 BUD or more from one with a `DualFamily` grade; a
@@ -302,7 +308,8 @@ another chain closes the swap (`src/settlement/swap.rs`). The opener names the
 payment by where it stands:
 
 - a storage slot and the value it will hold. The slot has to be one that only
-  the payment can write;
+  the payment can write, and one open swap waits for it at a time: a second
+  one could use the payment's fact up and leave the first to its refund;
 - or an event: the contract that emits it and the hash of its terms. Its
   payload is `payment_digest(swap id, terms)`, so a payment for another swap
   closes nothing. `ClaimByFact` carries the event beside its fact.

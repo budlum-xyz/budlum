@@ -2305,6 +2305,17 @@ mod tests {
         // Third attempt (also equivocation - compared against first [1u8;32])
         let err2 = submit_ai_result(&mut registry, req_id, v_a, b"three", 3, 17).unwrap_err();
         assert!(err2.contains("EQUIVOCATION"));
+
+        // It is the same offence: the window that burns the bond still closes
+        // where the first conflict put it, and the offence counts once.
+        assert_eq!(
+            registry.closing_equivocations(16 + crate::ai::registry::DISPUTE_WINDOW_BLOCKS),
+            vec![(req_id, v_a)]
+        );
+        assert_eq!(
+            registry.get_verifier_qos(&v_a).unwrap().equivocation_count,
+            1
+        );
     }
 
     // ---- (c) Fee reclaim re-entry protection ----

@@ -264,6 +264,85 @@ fn a_directory_bond_still_counts_against_the_supply_cap() {
     );
 }
 
+/// The bond of a Mobile validator had no way back: `Unstake` reads the
+/// consensus set, and the record that held it was never removed.
+#[test]
+fn a_mobile_validator_leaves_with_its_bond_and_may_return() {
+    let m = fixture(0x7B, DEFAULT_CHAIN_ID);
+    let mut state = funded(&m.owner, 10_000);
+    let register = |nonce| {
+        let registration = registration(&m, ValidatorClass::Mobile, 0x7B);
+        let register = ValidatorTx::Register(Box::new(registration));
+        tx(m.owner, 100, nonce, DEFAULT_CHAIN_ID, register)
+    };
+    let leave = |nonce| tx(m.owner, 0, nonce, DEFAULT_CHAIN_ID, ValidatorTx::Leave);
+    let raise = |nonce| {
+        let quota = 2 << 30;
+        let update = ValidatorTx::UpdateCustodyQuota {
+            owner: m.owner,
+            new_quota_bytes: quota,
+            seq: 0,
+            operator_signature: operator_sign(0x7B, DEFAULT_CHAIN_ID, &m.owner, quota, 0),
+        };
+        tx(m.owner, 0, nonce, DEFAULT_CHAIN_ID, update)
+    };
+    assert_eq!(
+        apply(&mut state, &leave(0)).unwrap_err(),
+        "validator_not_registered"
+    );
+    apply(&mut state, &register(0)).unwrap();
+    apply(&mut state, &raise(1)).unwrap();
+    assert_eq!(
+        apply(&mut state, &leave(2)).unwrap_err(),
+        "validator_quota_pending"
+    );
+    state.advance_epoch(1_000, DEFAULT_CHAIN_ID);
+
+    let committed = state.total_bud_committed();
+    apply(&mut state, &leave(2)).expect("the owner leaves");
+    assert!(state.validator_directory.get(&m.owner).is_none());
+    assert_eq!(state.total_bud_committed(), committed - 1, "only the fee");
+    let window = state.registry.params().unbonding_epochs;
+    let entry = &state.unbonding_queue[0];
+    assert_eq!((entry.address, entry.amount), (m.owner, 100));
+    assert_eq!(entry.release_epoch, state.epoch_index + window);
+
+    // The signature given to the first record does not fit the second.
+    apply(&mut state, &register(3)).expect("the owner returns");
+    assert_eq!(
+        apply(&mut state, &raise(4)).unwrap_err(),
+        "validator_quota_sequence"
+    );
+
+    let before = state.get_balance(&m.owner);
+    for step in 0..=window {
+        state.advance_epoch(2_000 + u128::from(step), DEFAULT_CHAIN_ID);
+    }
+    assert_eq!(
+        state.get_balance(&m.owner),
+        before + 100,
+        "the bond is home"
+    );
+}
+
+/// A Full validator's stake is in the consensus set and leaves there.
+#[test]
+fn a_full_validator_does_not_leave_through_the_directory() {
+    let f = fixture(0x7C, DEFAULT_CHAIN_ID);
+    let mut state = funded(&f.owner, 10_000);
+    let register = ValidatorTx::Register(Box::new(registration(&f, ValidatorClass::Full, 0x7C)));
+    apply(
+        &mut state,
+        &tx(f.owner, 1_000, 0, DEFAULT_CHAIN_ID, register),
+    )
+    .unwrap();
+    let leave = tx(f.owner, 0, 1, DEFAULT_CHAIN_ID, ValidatorTx::Leave);
+    assert_eq!(
+        apply(&mut state, &leave).unwrap_err(),
+        "validator_full_leaves_by_unstake"
+    );
+}
+
 #[test]
 fn the_testnet_floors_are_ten_bud_for_a_phone_and_a_thousand_for_a_full_validator() {
     use crate::tokenomics::bud;

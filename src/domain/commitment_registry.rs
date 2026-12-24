@@ -282,6 +282,20 @@ impl DomainCommitmentRegistry {
         dropped
     }
 
+    /// The hub messages that the commitments of `domain_id` strictly above
+    /// `target_height` took in.
+    pub(crate) fn delivered_above(
+        &self,
+        domain_id: DomainId,
+        target_height: u64,
+    ) -> Vec<crate::cross_domain::message::MessageId> {
+        self.commitments
+            .range((domain_id, target_height, u64::MAX)..=(domain_id, u64::MAX, u64::MAX))
+            .filter(|((_, height, _), _)| *height > target_height)
+            .flat_map(|(_, commitment)| commitment.delivered.iter().copied())
+            .collect()
+    }
+
     /// Drop every row of `domain_id`: its commitments, their block markers and
     /// acceptance heights, and its quarantined blocks. For a domain that left
     /// the registry; its id is never given out again.

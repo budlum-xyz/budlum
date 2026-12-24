@@ -127,7 +127,7 @@ what stopped it:
 | What happened | What the settlement domain does | What opens it again |
 |---|---|---|
 | A contradiction or a fault was proven (`ChallengeContradiction`, `ChallengeAncestry`, `SubmitFaultProof`) | it is `Frozen` and its bridge ceiling is closed for good | governance (`UnfreezeConsensusDomain`) for the domain; bridged value needs a new domain |
-| Its provers dispute one height, or the quantum alarm isolated it | it stays `Active`, its facts are quarantined and its certificate row is pending | `Readmit` of the external chain |
+| Its provers dispute one height, or the quantum alarm isolated it <!-- claim:L-ALARM-01 --> | it stays `Active`, its facts are quarantined and its certificate row is pending | `Readmit` of the external chain |
 
 A lock toward a stopped domain returns to its owner at the lock's own expiry.
 

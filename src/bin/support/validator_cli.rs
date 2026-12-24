@@ -1,4 +1,4 @@
-//! `bud validator exit`, `resume`, `send`, `status`, `heir-header` and `heir-sync`: what an
+//! `bud validator exit`, `resume`, `leave`, `send`, `status`, `heir-header` and `heir-sync`: what an
 //! operator does with a seat it already holds.
 //!
 //! A validator's stake and rewards sit in the account of its own key set, not
@@ -108,6 +108,18 @@ pub(super) fn resume(rpc_url: &str, key_file: &Path, fee: Option<u64>) -> Result
         "the validator returns at epoch {}: its node has to run by then",
         after.get("resumeEpoch").unwrap_or(&Value::Null)
     );
+    Ok(())
+}
+
+/// `bud validator leave`: `ValidatorTx::Leave` from the owner account of a
+/// Mobile validator.
+pub(super) fn leave(rpc_url: &str, key_file: &Path, fee: Option<u64>) -> Result<(), String> {
+    let keys = load(key_file)?;
+    let leave = TransactionType::Validator(ValidatorTx::Leave);
+    let hash = send_signed(rpc_url, &keys, 0, fee, leave)?;
+    println!("sent: {hash}");
+    wait_for_receipt(rpc_url, &hash)?;
+    println!("the bond is unbonding; it stays slashable until its release");
     Ok(())
 }
 

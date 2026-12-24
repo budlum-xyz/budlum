@@ -189,6 +189,20 @@ fn anchor_ahead(w: &mut World, checkpoints: u64) -> EntryOutcome {
     replay(w, anchor_entries(&half)).unwrap().pop().unwrap()
 }
 
+/// The certificate step of the empty block at `height` of a chain whose
+/// earlier blocks all hash to `held`.
+fn pass_block(w: &mut World, height: u64, held: [u8; 32]) {
+    let view = crate::consensus::ldf::BlockCertificateView {
+        chain_id: CHAIN,
+        height,
+        digest: None,
+        certificate: None,
+    };
+    w.ldf
+        .apply_block_certificate(&mut w.work, &view, |_| Some(held))
+        .unwrap();
+}
+
 fn alive_b(w: &World, signers: u8) -> LaneAlive {
     let tip = w.ldf.succession.section.as_ref().unwrap().tip_digest;
     let mut alive = LaneAlive {
@@ -342,6 +356,57 @@ fn captured_lane_cannot_leak_living_lane() {
     assert!(w.ldf.succession.witnessed_missed(&p) < death_checkpoints());
 }
 
+/// The anchor lane writes the heights, the heir's clock says how much time
+/// they had: one anchor a whole period ahead used to kill the other lane at
+/// once, before it could answer anything.
+#[test]
+fn a_height_ahead_of_the_heir_clock_melts_nothing() {
+    let mut w = world();
+    open(&mut w);
+    let p = params();
+    let period = death_checkpoints();
+    let slots = (period * cp() * p.slot_secs).div_ceil(12);
+    let read = |w: &mut World, half: &HalfCertificate, slot: u64| {
+        let entries = anchor_entries(half);
+        let mut out = w.ldf.replay_at_slot(&entries, CHAIN, slot, &mut w.work);
+        out.pop().unwrap()
+    };
+    let next = |w: &World, height: u64| {
+        let tip = w.ldf.succession.section.as_ref().unwrap().tip_digest;
+        half_a(subject(w, height, tip), 3)
+    };
+    let alive = |outcome| matches!(outcome, EntryOutcome::Anchor { death: false, .. });
+
+    let first = next(&w, (period + 5) * cp());
+    assert!(alive(read(&mut w, &first, 1_000)));
+    assert_eq!(w.ldf.succession.witnessed_missed(&p), 0);
+    let mark = alive_b(&w, 3);
+    let second = next(&w, (period + 6) * cp());
+    assert!(alive(read(&mut w, &second, 1_000 + slots - 1)));
+    assert!(w.ldf.succession.witnessed_missed(&p) > 0);
+
+    // The mark answers the first anchor: the second did not void it.
+    let entry = mark.entry().unwrap();
+    let marked = 1_000 + slots;
+    let mut replay_mark = || {
+        let entries = std::slice::from_ref(&entry);
+        w.ldf.replay_at_slot(entries, CHAIN, marked, &mut w.work)
+    };
+    assert_eq!(replay_mark(), vec![EntryOutcome::Alive]);
+    assert!(
+        matches!(replay_mark()[..], [EntryOutcome::Void(_)]),
+        "a mark counts once"
+    );
+    assert_eq!(w.ldf.succession.witnessed_missed(&p), 0);
+
+    // Heights and clock together: the whole period again, then death.
+    let third = next(&w, (3 * period) * cp());
+    assert!(alive(read(&mut w, &third, marked + slots - 1)));
+    let last = next(&w, (3 * period + 1) * cp());
+    let outcome = read(&mut w, &last, marked + slots);
+    assert!(matches!(outcome, EntryOutcome::Anchor { death: true, .. }));
+}
+
 #[test]
 fn death_after_full_witnessed_period() {
     let mut w = world();
@@ -389,8 +454,21 @@ fn succession_needs_half_certificate_and_canonical_anchor() {
             ..
         }]
     ));
+    // Final only on the chain that holds the certified block: a chain that is
+    // not there yet waits, one that holds another block never takes it.
+    let mut elsewhere = w.ldf.clone();
+    assert_eq!(w.ldf.final_height, before);
+    pass_block(&mut w, height, [0; 32]);
+    assert_eq!(w.ldf.final_height, before);
+    pass_block(&mut w, height + 1, good.subject.block_hash);
     assert_eq!(w.ldf.final_height, height);
     assert_eq!(w.ldf.last_certificate, good.digest());
+    assert!(w.ldf.succession.waiting.is_empty());
+    std::mem::swap(&mut w.ldf, &mut elsewhere);
+    pass_block(&mut w, height + 1, [0xEE; 32]);
+    assert_eq!(w.ldf.final_height, before);
+    assert!(w.ldf.succession.successions.is_empty() && w.ldf.succession.waiting.is_empty());
+    w.ldf = elsewhere;
     let cert = w.ldf.succession.successions.last().unwrap();
     assert_eq!((cert.height, cert.heir), (height, 1));
     assert!(FinalityGrade::Succession < FinalityGrade::Dual);
@@ -878,6 +956,7 @@ fn rpc_reports_grade_and_lane_state() {
     let (height, prev) = (tip.tip_height + cp(), tip.tip_digest);
     let good = half_a(subject(&w, height, prev), 3);
     replay(&mut w, anchor_entries(&good)).unwrap();
+    pass_block(&mut w, height + 1, good.subject.block_hash);
     state.settlement.ldf = w.ldf.clone();
     let one_lane = lane_status(&state, CHAIN, height);
     assert_eq!(one_lane.lane_a, "healthy");

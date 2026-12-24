@@ -704,6 +704,7 @@ impl LdfState {
     ) -> Result<Option<[u8; 32]>, BlockCertificateError> {
         let p = params::LdfParams::for_chain(view.chain_id);
         let window = p.certificate_window();
+        self.settle_successions(view.height, &checkpoint_hash);
         let recorded = match (view.certificate, view.digest) {
             (None, None) => None,
             (Some(cert), Some(digest)) => {
