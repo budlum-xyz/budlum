@@ -14,12 +14,22 @@
 //!   slot of its sequence (`inbox_slot_key`). A live storage fact of the
 //!   target with that value pays the beneficiary.
 //! * **not delivered.** A live storage fact of the target at a height past
-//!   the deadline whose inbox slot is still empty is an absence proof: the
-//!   receiver can no longer take the message, so the hub refunds the
-//!   sender by itself. No timeout keeper, no relayer.
+//!   the deadline whose inbox slot holds the empty value is an absence
+//!   proof: the receiver can no longer take the message, so the hub refunds
+//!   the sender. No timeout keeper, no relayer.
+//! * **neither proven.** A target that is frozen, halts, or keeps no slot
+//!   for a message it never saw proves nothing. The value still comes back:
+//!   from [`RETURN_AFTER_BLOCKS`] hub blocks after the send, a refund needs
+//!   no proof. Whoever carries the effect out therefore settles it before
+//!   that height, the same way a swap is claimed before its timeout.
 //!
 //! Either fact is used up. Anyone may present it; the payee is fixed by the
 //! message.
+//!
+//! A message is taken only for a domain that can prove it in: the external
+//! chain its canonical id names, with a finality that attests its state
+//! root. The hub's echo domains hold canonical ids too; they are no external
+//! chain, and a miner of one could write any inbox slot it likes.
 
 use std::collections::BTreeMap;
 
@@ -30,11 +40,18 @@ use crate::core::address::Address;
 use crate::core::hash::hash_fields_bytes;
 use crate::domain::types::DomainId;
 use crate::settlement::binding_proof::{slot_subject, slot_value_hash};
-use crate::settlement::domains::{SettlementTxContext, SettlementTxError};
-use crate::settlement::registries::{FactId, FactKind};
+use crate::settlement::domains::{
+    is_the_chain_it_names, CommitmentAttestation, SettlementTxContext, SettlementTxError,
+};
+use crate::settlement::registries::{FactId, FactKind, FACT_TTL_BLOCKS};
 
 /// Messages one sender may hold in flight at once.
 const MAX_IN_FLIGHT_PER_SENDER: usize = 256;
+
+/// Hub blocks after which a message in flight is refunded without a proof:
+/// one fact life for the target to be proven, one more to settle with the
+/// fact.
+const RETURN_AFTER_BLOCKS: u64 = 2 * FACT_TTL_BLOCKS;
 
 /// The inbox key the external receiver keeps for hub sequence `sequence`:
 /// `"bdlm/inbox/" ‖ be64(sequence)`. Empty while the message is not taken
@@ -84,6 +101,11 @@ impl OutboundMessage {
             self.beneficiary.as_bytes(),
             &self.deadline_target_height.to_le_bytes(),
         ])
+    }
+
+    /// The first hub height at which it is refunded without a proof.
+    const fn returnable_from(&self) -> u64 {
+        self.sent_at.saturating_add(RETURN_AFTER_BLOCKS)
     }
 
     fn row(&self) -> [u8; 32] {
@@ -197,6 +219,14 @@ pub enum OutboxTx {
         /// The fact of its inbox slot still empty past the deadline.
         fact: FactId,
     },
+    /// Refund a message neither fact settled within
+    /// [`RETURN_AFTER_BLOCKS`]. Anyone may send it; the sender is paid.
+    Refund {
+        /// The target.
+        target: DomainId,
+        /// The sequence.
+        sequence: u64,
+    },
 }
 
 fn refused(msg: impl Into<String>) -> SettlementTxError {
@@ -241,6 +271,18 @@ pub fn execute_outbox_tx(
                 .ok_or_else(|| refused(format!("unknown domain {target}")))?;
             if !domain.is_active() {
                 return Err(refused(format!("domain {target} is not active")));
+            }
+            if !is_the_chain_it_names(domain) {
+                return Err(refused(format!(
+                    "domain {target} is not the external chain its id names, so it has no hub \
+                     inbox"
+                )));
+            }
+            if !CommitmentAttestation::for_domain(domain).state_root {
+                return Err(refused(format!(
+                    "the finality of domain {target} does not attest its state root, so no \
+                     inbox slot of it can be proven"
+                )));
             }
             if *deadline_target_height <= domain.last_committed_height {
                 return Err(refused(format!(
@@ -307,7 +349,8 @@ pub fn execute_outbox_tx(
             let message = in_flight(state, *target, *sequence)?;
             let expected = slot_value_hash(&message.digest());
             check_inbox_fact(state, &message, fact, expected)?;
-            settle(state, &message, fact, message.beneficiary)
+            settle(state, &message, message.beneficiary)?;
+            use_up(state, fact)
         }
         OutboxTx::RefundByAbsence {
             target,
@@ -323,7 +366,18 @@ pub fn execute_outbox_tx(
                     message.deadline_target_height
                 )));
             }
-            settle(state, &message, fact, message.sender)
+            settle(state, &message, message.sender)?;
+            use_up(state, fact)
+        }
+        OutboxTx::Refund { target, sequence } => {
+            let message = in_flight(state, *target, *sequence)?;
+            if height < message.returnable_from() {
+                return Err(refused(format!(
+                    "the message is refundable without a proof from height {}, now {height}",
+                    message.returnable_from()
+                )));
+            }
+            settle(state, &message, message.sender)
         }
     }
 }
@@ -373,17 +427,21 @@ fn check_inbox_fact(
     Ok(record.fact.height)
 }
 
-fn settle(
-    state: &mut AccountState,
-    message: &OutboundMessage,
-    fact: &FactId,
-    payee: Address,
-) -> Result<(), SettlementTxError> {
+/// One fact settles one message.
+fn use_up(state: &mut AccountState, fact: &FactId) -> Result<(), SettlementTxError> {
     let height = state.current_block_height;
     state
         .settlement
         .consume_fact(fact, height)
-        .map_err(|e| refused(e.to_string()))?;
+        .map_err(|e| refused(e.to_string()))
+}
+
+/// Pay the message's value to `payee` and take it out of flight.
+fn settle(
+    state: &mut AccountState,
+    message: &OutboundMessage,
+    payee: Address,
+) -> Result<(), SettlementTxError> {
     if message.value > 0 {
         state
             .try_add_balance(&payee, message.value)
@@ -415,6 +473,7 @@ pub fn outbound_json(state: &AccountState, target: DomainId) -> serde_json::Valu
                 "beneficiary": hex32(&m.beneficiary.0),
                 "deadlineTargetHeight": m.deadline_target_height,
                 "sentAt": m.sent_at,
+                "refundableFrom": m.returnable_from(),
                 "digest": hex32(&m.digest()),
                 "inboxKey": format!("0x{}", hex::encode(inbox_slot_key(m.sequence))),
             })
@@ -430,6 +489,7 @@ pub fn outbound_json(state: &AccountState, target: DomainId) -> serde_json::Valu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::types::ConsensusKind;
     use crate::settlement::registries::Fact;
 
     const DEV: u64 = 45_262;
@@ -445,34 +505,44 @@ mod tests {
     }
 
     fn setup(sender: Address) -> AccountState {
+        setup_with(
+            sender,
+            ConsensusKind::PoA,
+            crate::core::transaction::ExternalChain::Ethereum.canonical_chain_id(),
+        )
+    }
+
+    /// A hub whose domain at Ethereum's id is of `kind` and declares
+    /// `domain_chain_id`.
+    fn setup_with(sender: Address, kind: ConsensusKind, domain_chain_id: u64) -> AccountState {
         let mut state = AccountState::new();
         state.current_block_height = 50;
         state.try_add_balance(&sender, 100).unwrap();
-        let mut domain = crate::domain::plugin::default_domain(
-            ETHEREUM,
-            crate::domain::types::ConsensusKind::PoS,
-            DEV,
-            "pos-qc-finality",
-            1,
-        );
+        let adapter = match kind {
+            ConsensusKind::PoW => "pow-header-chain-v1",
+            ConsensusKind::PoA => "poa-authority-quorum",
+            ConsensusKind::Bft => "bft-quorum-commit",
+            _ => "pos-qc-finality",
+        };
+        let mut domain =
+            crate::domain::plugin::default_domain(ETHEREUM, kind, domain_chain_id, adapter, 1);
         domain.last_committed_height = 1_000;
         crate::settlement::domains::register_domain(&mut state, domain).unwrap();
         state
     }
 
+    fn a_send(beneficiary: Address) -> OutboxTx {
+        OutboxTx::Send {
+            target: ETHEREUM,
+            payload_hash: [7u8; 32],
+            value: 30,
+            beneficiary,
+            deadline_target_height: 1_100,
+        }
+    }
+
     fn send(state: &mut AccountState, sender: Address, beneficiary: Address) -> OutboundMessage {
-        execute_outbox_tx(
-            state,
-            &ctx(sender),
-            &OutboxTx::Send {
-                target: ETHEREUM,
-                payload_hash: [7u8; 32],
-                value: 30,
-                beneficiary,
-                deadline_target_height: 1_100,
-            },
-        )
-        .unwrap();
+        execute_outbox_tx(state, &ctx(sender), &a_send(beneficiary)).unwrap();
         state.settlement.outbox.get(ETHEREUM, 0).unwrap().clone()
     }
 
@@ -568,6 +638,101 @@ mod tests {
         assert_eq!(state.get_balance(&alice), 100);
         assert_eq!(state.get_balance(&solver), 0);
         assert!(state.settlement.facts.get(&late).unwrap().consumed);
+    }
+
+    /// The escrow of a message has an exit that asks the target for nothing:
+    /// a domain that is frozen, halts or keeps no slot for a message it never
+    /// saw proves neither fact.
+    #[test]
+    fn a_message_neither_fact_settles_returns_to_its_sender() {
+        let alice = Address::from([1u8; 32]);
+        let solver = Address::from([2u8; 32]);
+        let mut state = setup(alice);
+        let before = state.total_bud_committed();
+        let from = send(&mut state, alice, solver).returnable_from();
+        state
+            .settlement
+            .domains
+            .set_status(ETHEREUM, crate::domain::DomainStatus::Frozen)
+            .unwrap();
+        let refund = OutboxTx::Refund {
+            target: ETHEREUM,
+            sequence: 0,
+        };
+        let anyone = ctx(Address::from([5u8; 32]));
+        state.current_block_height = from - 1;
+        let refused_early = execute_outbox_tx(&mut state, &anyone, &refund);
+        assert!(
+            refused_early
+                .unwrap_err()
+                .to_string()
+                .contains(&format!("from height {from}")),
+            "a refund without a proof waits its whole term"
+        );
+        state.current_block_height = from;
+        execute_outbox_tx(&mut state, &anyone, &refund).unwrap();
+        assert_eq!(state.get_balance(&alice), 100);
+        assert_eq!(state.get_balance(&solver), 0);
+        assert_eq!(state.total_bud_committed(), before);
+        let again = execute_outbox_tx(&mut state, &anyone, &refund);
+        assert!(again.unwrap_err().to_string().contains("no message 0"));
+        assert_eq!(state.get_balance(&alice), 100);
+    }
+
+    /// A message goes only where its inbox can be proven. The canonical ids
+    /// also seat the hub's echo domains, and no block there holds an inbox
+    /// anyone but its producer wrote.
+    #[test]
+    fn only_a_target_that_can_prove_its_inbox_takes_a_message() {
+        let alice = Address::from([1u8; 32]);
+        for (kind, chain_id, why) in [
+            (ConsensusKind::PoW, DEV, "not the external chain"),
+            (ConsensusKind::PoA, DEV, "not the external chain"),
+            (ConsensusKind::PoS, 1, "does not attest its state root"),
+            (ConsensusKind::Bft, 1, "does not attest its state root"),
+        ] {
+            let mut state = setup_with(alice, kind.clone(), chain_id);
+            let sent = execute_outbox_tx(&mut state, &ctx(alice), &a_send(alice));
+            assert!(
+                sent.unwrap_err().to_string().contains(why),
+                "{kind:?} at chain id {chain_id}"
+            );
+            assert_eq!(state.get_balance(&alice), 100);
+            assert!(state.settlement.outbox.is_empty());
+        }
+    }
+
+    /// No launch genesis seats an external chain, so no message can be sent
+    /// on a public network and no value waits for one.
+    #[test]
+    fn no_launch_genesis_domain_takes_an_outbound_message() {
+        use crate::chain::genesis::{devnet_genesis, mainnet_genesis, testnet_genesis};
+        let alice = Address::from([1u8; 32]);
+        for config in [mainnet_genesis(), testnet_genesis(), devnet_genesis()] {
+            for domain in config.bootstrap_consensus_domains().unwrap() {
+                let target = domain.id;
+                let mut state = AccountState::new();
+                state.try_add_balance(&alice, 100).unwrap();
+                crate::settlement::domains::register_domain(&mut state, domain).unwrap();
+                let sent = execute_outbox_tx(
+                    &mut state,
+                    &ctx(alice),
+                    &OutboxTx::Send {
+                        target,
+                        payload_hash: [7u8; 32],
+                        value: 30,
+                        beneficiary: alice,
+                        deadline_target_height: 1_100,
+                    },
+                );
+                assert!(
+                    sent.is_err(),
+                    "chain {} domain {target} took a message",
+                    config.chain_id
+                );
+                assert_eq!(state.get_balance(&alice), 100);
+            }
+        }
     }
 
     #[test]

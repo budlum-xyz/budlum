@@ -182,7 +182,9 @@ pub struct AnnexEntry {
 }
 
 impl AnnexEntry {
-    /// The leaf: `H(tx_index ‖ key_digest ‖ M ‖ raw_signature)`.
+    /// The leaf: `H(tx_index ‖ key_digest ‖ M ‖ raw_signature ‖ public_key)`.
+    /// Everything the entry carries is under it: a fault report that swaps the
+    /// public key for another one is not under the annex root.
     #[must_use]
     pub fn leaf(&self) -> Hash32 {
         hash_fields_bytes(&[
@@ -191,7 +193,16 @@ impl AnnexEntry {
             &self.key_digest,
             &self.msg,
             &self.raw_signature,
+            &self.public_key,
         ])
+    }
+
+    /// Whether the public key, when the entry carries one, is the key it
+    /// names.
+    #[must_use]
+    fn names_its_key(&self) -> bool {
+        self.public_key.is_empty()
+            || crate::crypto::auth_policy::key_digest(&self.public_key) == self.key_digest
     }
 
     /// The raw bytes the entry carries: what the lean block saves.
@@ -565,6 +576,7 @@ impl AggFrame {
                     usize::try_from(entry.tx_index).ok() != Some(i)
                         || entry.key_digest != *key_digest
                         || entry.msg != *msg
+                        || !entry.names_its_key()
                 })
         {
             return Err(StampError::AnnexMismatch);
@@ -885,6 +897,63 @@ mod tests {
             ),
             Err(StampError::BitmapMismatch)
         );
+    }
+
+    /// The public key of an annex entry is the one the statement names. A key
+    /// of junk bytes would otherwise outweigh any frame under the half rule.
+    #[test]
+    fn an_annex_entry_carries_the_key_it_names_or_none() {
+        let backend = MockBackend;
+        let public_key = vec![0x5A; 2_592];
+        let mut keyed = entry(0);
+        keyed.key_digest = crate::crypto::auth_policy::key_digest(&public_key);
+        keyed.public_key = public_key;
+        let statements = [statement_of(&keyed)];
+        let root = statements_root(&statements).expect("root");
+        let frame = AggFrame {
+            backend: MOCK_BACKEND,
+            statements_root: root,
+            tx_bitmap: AggFrame::bitmap(1, &[0]),
+            proof: backend.prove(&root, 1),
+        };
+        let verify =
+            |annex: AnnexEntry| frame.verify(devnet(), 1, &[0], &statements, &[annex], &backend);
+        assert_eq!(verify(keyed.clone()), Ok(()));
+        let mut padded = keyed;
+        padded.public_key.resize(1 << 20, 0);
+        assert_eq!(verify(padded), Err(StampError::AnnexMismatch));
+    }
+
+    /// A true annex entry reported with another public key is no fault: the
+    /// report would otherwise slash the lockers of an honest block.
+    #[test]
+    fn a_fault_report_cannot_swap_the_public_key() {
+        let public_key = vec![0x5A; 2_592];
+        let annex: Vec<AnnexEntry> = (0..3)
+            .map(|i| AnnexEntry {
+                public_key: public_key.clone(),
+                ..entry(i)
+            })
+            .collect();
+        let root = annex_root(&annex).expect("root");
+        let locally_valid = |entry: &AnnexEntry| entry.public_key == public_key;
+        let mut fault = ProofFault {
+            block: 9,
+            tx_index: 1,
+            annex_entry: annex[1].clone(),
+            path: annex_path(&annex, 1).expect("path"),
+        };
+        assert_eq!(
+            fault.verify(&root, locally_valid),
+            Err(StampError::NoFault("the raw signature verifies"))
+        );
+        for swapped in [vec![0xA5; 2_592], Vec::new()] {
+            fault.annex_entry.public_key = swapped;
+            assert_eq!(
+                fault.verify(&root, locally_valid),
+                Err(StampError::NoFault("the entry is not under the annex root"))
+            );
+        }
     }
 
     #[test]
