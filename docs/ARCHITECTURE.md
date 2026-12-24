@@ -568,7 +568,7 @@ flowchart TD
     BftVerify --> Global
     ZkVerify --> Global
     PoaVerify --> Global
-    Global --> DomainSep[BDLM_GLOBAL_BLOCK_V2 domain separation]
+    Global --> DomainSep[BDLM_GLOBAL_BLOCK_V12 domain separation]
     Checkpoint[finality checkpoint block] --> Build[apply_block_end_roots builds the header in block]
     Build --> Global
     Global --> Summary[global_header_summary in the state root]
@@ -1414,7 +1414,7 @@ flowchart TD
   Roots --> Storage[storage_root]
   Roots --> AI[ai_root]
   Roots --> Pollen[pollen_root]
-  DomainSep[BDLM_GLOBAL_BLOCK_V2 domain separation] --> Hash[GlobalBlockHeader hash]
+  DomainSep[BDLM_GLOBAL_BLOCK_V12 domain separation] --> Hash[GlobalBlockHeader hash]
   Proof[SettlementProofVerifier] --> Merkle["Merkle proof + domain/height/index check"]
   Merkle --> Forge[expected_block_hash forgery gate]
 ```

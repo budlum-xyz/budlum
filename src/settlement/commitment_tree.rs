@@ -41,6 +41,18 @@ mod tests {
         assert_ne!(merkle_root(&[a, b]), merkle_root(&[b, a]));
     }
 
+    /// Cross-language known answer: contracts/test/BudlumHash.t.sol opens two
+    /// leaves of this root with the library the receiver contract walks a
+    /// payment path with. Five leaves, so the last one is promoted twice.
+    #[test]
+    fn the_settlement_tree_opens_as_the_contracts_walk_it() {
+        let leaves = [1u8, 2, 3, 4, 5].map(|n| [n; 32]);
+        assert_eq!(
+            hex::encode(merkle_root(&leaves)),
+            "12a635910005b9508dff48159b74251fae053bd7081a32898f6a3c444300eb21"
+        );
+    }
+
     /// The ambiguity this root must not have: duplicating the odd tail
     /// leaf produced the same digest as the three-leaf tree, because the
     /// self-paired tail and a real fourth leaf hashed identically. The

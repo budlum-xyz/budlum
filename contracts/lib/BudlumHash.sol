@@ -12,10 +12,6 @@ library BudlumHash {
     uint256 private constant U64_BYTE_LEN = 8;
     uint256 private constant U128_BYTE_LEN = 16;
     uint256 private constant BITS_PER_BYTE = 8;
-    uint256 private constant BALANCE_LEAF_FIELDS = 5;
-    uint256 private constant BURN_LEAF_FIELDS = 7;
-    uint256 private constant PAYMENT_LEAF_FIELDS = 6;
-    uint256 private constant MESSAGE_LEAF_FIELDS = 6;
     uint256 private constant MERKLE_PAIR_ARITY = 2;
     uint256 private constant MERKLE_PROMOTE_FIELDS = 2;
     uint256 private constant MERKLE_NODE_FIELDS = 3;
@@ -115,87 +111,5 @@ library BudlumHash {
         for (uint256 i = 0; i < U128_BYTE_LEN; i++) {
             out[i] = bytes1(uint8(value >> (BITS_PER_BYTE * i)));
         }
-    }
-
-    /// Canonical leaf commitment for a Budlum account asset balance fact.
-    function balanceLeaf(bytes32 account, bytes32 assetId, uint128 amount, uint64 nonce)
-        internal
-        pure
-        returns (bytes32)
-    {
-        bytes[] memory fields = new bytes[](BALANCE_LEAF_FIELDS);
-        fields[0] = "BDLM_STATE_BALANCE_LEAF_V1";
-        fields[1] = bytes.concat(account);
-        fields[2] = bytes.concat(assetId);
-        fields[3] = le128(amount);
-        fields[4] = le64(nonce);
-        return hashFields(fields);
-    }
-
-    /// Canonical leaf commitment for a Budlum bridge burn record fact.
-    function bridgeBurnLeaf(
-        bytes32 burnId,
-        uint32 sourceDomainId,
-        uint32 destDomainId,
-        bytes32 token,
-        uint128 amount,
-        bytes32 recipient
-    ) internal pure returns (bytes32) {
-        bytes[] memory fields = new bytes[](BURN_LEAF_FIELDS);
-        fields[0] = "BDLM_STATE_BRIDGE_BURN_LEAF_V1";
-        fields[1] = bytes.concat(burnId);
-        fields[2] = le32(sourceDomainId);
-        fields[3] = le32(destDomainId);
-        fields[4] = bytes.concat(token);
-        fields[5] = le128(amount);
-        fields[6] = bytes.concat(recipient);
-        return hashFields(fields);
-    }
-
-    /// Canonical leaf commitment for an AppBinding payment fact.
-    function appBindingPaymentLeaf(bytes32 intentId, bytes32 appId, bytes32 payer, bytes32 assetId, uint128 amount)
-        internal
-        pure
-        returns (bytes32)
-    {
-        bytes[] memory fields = new bytes[](PAYMENT_LEAF_FIELDS);
-        fields[0] = "BDLM_STATE_APP_PAYMENT_LEAF_V1";
-        fields[1] = bytes.concat(intentId);
-        fields[2] = bytes.concat(appId);
-        fields[3] = bytes.concat(payer);
-        fields[4] = bytes.concat(assetId);
-        fields[5] = le128(amount);
-        return hashFields(fields);
-    }
-
-    /// Canonical leaf commitment for a cross-domain delivered message fact.
-    function crossDomainMessageLeaf(
-        bytes32 messageId,
-        uint32 sourceDomainId,
-        uint32 destDomainId,
-        uint64 nonce,
-        bytes32 payloadHash
-    ) internal pure returns (bytes32) {
-        bytes[] memory fields = new bytes[](MESSAGE_LEAF_FIELDS);
-        fields[0] = "BDLM_STATE_MESSAGE_LEAF_V1";
-        fields[1] = bytes.concat(messageId);
-        fields[2] = le32(sourceDomainId);
-        fields[3] = le32(destDomainId);
-        fields[4] = le64(nonce);
-        fields[5] = bytes.concat(payloadHash);
-        return hashFields(fields);
-    }
-
-    /// Verify a Merkle inclusion proof for `leaf` against a non-zero `finalizedRoot`.
-    function verifyLeafAgainstRoot(bytes32 finalizedRoot, bytes32 leaf, uint256 index, bytes32[] memory siblings)
-        internal
-        pure
-        returns (bool)
-    {
-        if (finalizedRoot == bytes32(0) || leaf == bytes32(0)) {
-            return false;
-        }
-        (bool ok, bytes32 computed) = rootFromProof(leaf, index, siblings);
-        return ok && computed == finalizedRoot;
     }
 }

@@ -27,6 +27,7 @@ awarded origin account recorded by that permit.
 | `app_binding/AppBindingExecutor.sol` (`BudlumAppBindingClaimer`) | What an origin application inherits to name its Budlum payout | `AppBindingTx::Claim`, `claim_payload_hash` |
 | `app_binding/BudlumPaymentReceiver.sol` | On-chain check of an AppBinding payment: finalized state root, global header, AppBinding root, payment window | `verify_app_binding_payment` |
 | `app_binding/BudlumRemoteAccountFactory.sol` | AppBinding level 3: CREATE2 accounts a Budlum user controls with Budlum payments | AppBinding payments with a call authorization as memo |
+| `erc7786/BudlumGateway.sol` | Sends a message to the hub behind the ERC-7786 source interface. It takes none in | `erc7786_payload_hash` |
 | `shared_security/BudlumRegistrar.sol` | The shared security AVS: binds a Budlum validator and BLS key to an EigenLayer operator, reports allocations | `SharedSecurityTx::Observe`, `allocation_payload_hash` |
 | `shared_security/BudlumSlasher.sol` | Slashes an operator for a Budlum finality double vote, verified with EIP-2537 | `checkpoint_signing_message` |
 
