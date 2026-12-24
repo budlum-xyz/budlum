@@ -125,6 +125,7 @@ jobs:
             --lockfile=crates/note-packing/Cargo.lock \
             --lockfile=crates/uel-abi/Cargo.lock \
             --lockfile=crates/wallet-core/Cargo.lock \
+            --lockfile=contracts/object-layer/svm/Cargo.lock \
             --lockfile=fuzz/Cargo.lock \
             --lockfile=kani/Cargo.lock \
             --lockfile=mobile/core/Cargo.lock \
@@ -161,6 +162,7 @@ jobs:
             --lockfile=crates/note-packing/Cargo.lock \
             --lockfile=crates/uel-abi/Cargo.lock \
             --lockfile=crates/wallet-core/Cargo.lock \
+            --lockfile=contracts/object-layer/svm/Cargo.lock \
             --lockfile=fuzz/Cargo.lock \
             --lockfile=kani/Cargo.lock \
             --lockfile=mobile/core/Cargo.lock \
@@ -169,6 +171,31 @@ jobs:
             --lockfile=xtask/gates/Cargo.lock \
             --lockfile=xtask/release/Cargo.lock \
             --lockfile=xtask/tools/Cargo.lock
+
+      # The execution workers are sandboxed processes with third-party virtual
+      # machines in them, and the CosmWasm contract runs its tests on a host
+      # crate. Their exceptions live in their own config, so that none of them
+      # can hide a finding in the node's lock.
+      - name: Scan - the execution workers and the CosmWasm contract
+        run: |
+          set -euo pipefail
+          osv-scanner scan source \
+            --config=execution/osv-scanner.toml \
+            --lockfile=execution/budzero/Cargo.lock \
+            --lockfile=execution/cairo/Cargo.lock \
+            --lockfile=execution/conformance/Cargo.lock \
+            --lockfile=execution/evm/Cargo.lock \
+            --lockfile=execution/mock/Cargo.lock \
+            --lockfile=execution/move/Cargo.lock \
+            --lockfile=execution/move-sui/Cargo.lock \
+            --lockfile=execution/near/Cargo.lock \
+            --lockfile=execution/plutus/Cargo.lock \
+            --lockfile=execution/polkavm/Cargo.lock \
+            --lockfile=execution/svm/Cargo.lock \
+            --lockfile=execution/tvm/Cargo.lock \
+            --lockfile=execution/utxo/Cargo.lock \
+            --lockfile=execution/wasm/Cargo.lock \
+            --lockfile=contracts/object-layer/cosmwasm/Cargo.lock
 
       # So the list above never shrinks: every Cargo.lock in the repository must
       # be scanned. If a new sub-crate is added and its lock silently stays out
