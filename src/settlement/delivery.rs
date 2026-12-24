@@ -402,10 +402,9 @@ pub fn takes_deliveries(domain: &crate::domain::types::ConsensusDomain) -> bool 
     crate::settlement::domains::CommitmentAttestation::for_domain(domain).hub_echo
 }
 
-/// What waits for `domain` at the hub state `hub`. This function is
-/// exposed for the tests in `src/settlement/domains.rs`.
+/// What waits for `domain` at the hub state `hub`.
 #[must_use]
-pub(crate) fn waiting_for(
+fn waiting_for(
     hub: &crate::core::account::AccountState,
     hub_chain_id: u64,
     domain: DomainId,

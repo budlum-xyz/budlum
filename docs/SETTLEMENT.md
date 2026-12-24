@@ -338,23 +338,31 @@ mirror notice reports the same.
 ## Atomic bundles
 
 A bundle (`settlement::bundle`) is a set of steps on several domains that
-all happen or none does. It names its steps (a domain and the digest of
-the action there) and a hub deadline, and runs in three phases:
+all happen or none does. It names its steps (a domain, the digest of the
+action there and the contract that locks for it) and a hub deadline, and runs
+in three phases:
 
-1. **Prepare.** Each step locks on its own domain and emits an event whose
-   payload is the step's lock digest. Once that event is a live `Event`
-   fact, `BundleTx::Prepare` records it against the step, before the
-   deadline.
-2. **Decide.** Anyone may ask. With every step prepared and an LDF
-   certificate on the checkpoint that holds the last preparation, the hub
-   writes a `BundleDecision` fact that says committed. With the deadline
-   passed, a step missing and a checkpoint at or past the deadline LDF
-   final, it says aborted. Before LDF finality there is no decision.
+1. **Prepare.** Each step locks on its own domain, and the contract the step
+   names emits an event whose payload is the step's lock digest. Once that
+   event is a live `Event` fact, `BundleTx::Prepare` records it against the
+   step, before the deadline. The same payload from another emitter prepares
+   nothing. The bundle's id binds the contracts, so every party checks them
+   before it locks.
+2. **Decide.** Anyone may ask. With every step prepared, no step's domain
+   frozen or gone and an LDF certificate on the checkpoint that holds the last
+   preparation, the hub writes a `BundleDecision` fact that says committed.
+   With the deadline passed without that and a checkpoint at or past the
+   deadline LDF final, it says aborted. Before LDF finality there is no
+   decision. Past the deadline the hub decides by itself at the end of a
+   block.
 3. **Settle.** Each domain reads the decision fact and completes its step
    or releases its lock. One missing step rolls every step back.
 
-At most 16 steps per bundle and 64 undecided bundles per opener; a decided
-bundle leaves the book with its decision fact. `bud_getBundle` reads one.
+At most 16 steps per bundle and 64 undecided bundles per opener. The deadline
+lies at most 100,800 blocks ahead, the lifetime of a fact: a decided bundle
+leaves the book with its decision fact, and by then its id cannot open again
+and be decided the other way. A domain settles its step within that time.
+`bud_getBundle` reads one.
 
 ## External evidence
 
