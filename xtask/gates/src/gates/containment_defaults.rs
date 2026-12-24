@@ -57,22 +57,29 @@ pub fn check(isa_code: &str, vm_code: &str, zkvm_code: &str) -> Result<String, S
             "bud-vm decodes against MainnetActivation::full() instead of MainnetActivation::default().",
         ));
     }
-    if zkvm_code.contains("with_mainnet_mode(") && zkvm_code.contains("false)") {
-        // Test helpers may construct non-mainnet VMs, so check production path.
-        if let Some(exec_idx) = zkvm_code.find("pub fn execute_bytecode_mainnet") {
-            // Read this function's body only: the neighbouring test helper
-            // builds a non-mainnet VM on purpose.
+    // The door every transaction takes to the machine. Read its body only: the
+    // neighbouring test helper builds a machine without the gates on purpose.
+    match zkvm_code.find("pub fn execute_for_block") {
+        None => missing.push(String::from(
+            "execute_for_block, the door every transaction takes to the machine, is gone.",
+        )),
+        Some(exec_idx) => {
             let rest = &zkvm_code[exec_idx..];
             let fn_slice = &rest[..rest.find("\n    }\n").unwrap_or(rest.len())];
-            let direct = fn_slice.contains("with_mainnet_mode");
-            // The door may delegate, as long as it passes `true` to the one
-            // inner function that builds the VM from that flag.
-            let delegated = fn_slice.contains("execute_bytecode_inner(")
+            // The door passes `true` to the one function that builds the
+            // machine from that flag.
+            let gated = fn_slice.contains("run_contract(")
                 && fn_slice.contains(", true,")
+                && !fn_slice.contains("false")
                 && zkvm_code.contains("gas_limit, mainnet)");
-            if !(direct || delegated) || fn_slice.contains("false") {
+            if !gated {
                 missing.push(String::from(
-                    "execute_bytecode_mainnet does not invoke Vm::with_mainnet_mode(..., true).",
+                    "execute_for_block does not run under Vm::with_mainnet_mode(..., true).",
+                ));
+            }
+            if fn_slice.contains("prove(") {
+                missing.push(String::from(
+                    "execute_for_block proves inside a block: one cheap call costs every validator a proof.",
                 ));
             }
         }
@@ -120,8 +127,7 @@ pub fn run(root: &Path) -> Result<String, String> {
 pub fn self_test() -> Result<String, String> {
     let good_isa = "pub struct MainnetActivation {}\nimpl Default for MainnetActivation {\n    fn default() -> Self {\n        Self {\n            verify_merkle_enabled: false,\n            verify_inference_enabled: false,\n        }\n    }\n}\n";
     let good_vm = "fn decode() { MainnetActivation::default(); }\n";
-    let good_zkvm =
-        "pub fn execute_bytecode_mainnet() { Vm::with_mainnet_mode(1024, 100, true); }\n";
+    let good_zkvm = "    pub fn execute_for_block(b: &[u8]) -> R {\n        run_contract(b, gas_limit, true, ctx)\n    }\nfn m() { Vm::with_mainnet_mode(1024, gas_limit, mainnet) }\n";
     if check(good_isa, good_vm, good_zkvm).is_err() {
         return Err(String::from("canary: closed default fixture failed"));
     }
@@ -138,7 +144,23 @@ pub fn self_test() -> Result<String, String> {
         ));
     }
 
+    for (bad, what) in [
+        (good_zkvm.replace("true", "false"), "an ungated block run"),
+        (
+            good_zkvm.replace("run_contract(b", "Prover::prove(&t); run_contract(b"),
+            "a block run that proves",
+        ),
+        (
+            good_zkvm.replace("execute_for_block", "other"),
+            "a missing block run",
+        ),
+    ] {
+        if check(good_isa, good_vm, &bad).is_ok() {
+            return Err(format!("canary: {what} passed"));
+        }
+    }
+
     Ok(String::from(
-        "canary OK: closed defaults -> PASS, opened/full override -> FAIL.",
+        "canary OK: closed defaults -> PASS; opened/full override, an ungated, a proving or a missing block run -> FAIL.",
     ))
 }

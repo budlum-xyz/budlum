@@ -175,7 +175,6 @@ crates/wallet-core/src/lib.rs	fn	binding_capabilities
 crates/wallet-core/src/lib.rs	struct	WalletBindingCapabilities
 crates/wallet-core/src/privacy_crypto.rs	fn	poseidon4_hash3
 crates/wallet-core/src/privacy_crypto.rs	fn	poseidon4_hash_state
-src/execution/zkvm.rs	fn	execute_bytecode_mainnet
 src/ai_inference/effort.rs	const	DEEPEST
 src/ai_inference/effort.rs	const	FASTEST
 src/ai_inference/effort.rs	const	TIER_BASELINE_TENTHS

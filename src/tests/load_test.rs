@@ -190,7 +190,7 @@ async fn test_chaos_v2_differential_vm_oracle() {
                 inst(Opcode::Halt, 0, 0, 0, 0),
             ];
             let bytecode: Vec<u8> = program.iter().flat_map(|i| i.to_le_bytes()).collect();
-            let receipt = ZkVmExecutor::execute_bytecode(
+            let receipt = ZkVmExecutor::execute_for_block(
                 &bytecode,
                 1_000_000,
                 crate::execution::zkvm::TxContext::default(),

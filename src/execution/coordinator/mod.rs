@@ -694,13 +694,10 @@ impl ExecutionEnvironment for StatefulBudZeroEe {
                     nonce: 0,
                     block_height: ctx.height,
                 };
-                // The transaction supplies `call.gas_limit`, and the proving
-                // wrapper turns gas into trace rows: an uncapped limit lets
-                // one call demand a whole block of proving work. The
-                // per-contract ceiling is the bound every other BudZero
-                // entry point already applies.
+                // The transaction supplies `call.gas_limit`. The per-contract
+                // ceiling is the bound the bare contract call applies.
                 let gas_limit = call.gas_limit.min(DEFAULT_CONTRACT_GAS_LIMIT);
-                let Ok(receipt) = ZkVmExecutor::execute_bytecode(&code, gas_limit, vm_ctx) else {
+                let Ok(receipt) = ZkVmExecutor::execute_for_block(&code, gas_limit, vm_ctx) else {
                     return Ok(EeOutcome {
                         status: OutcomeStatus::Revert,
                         output: Vec::new(),
