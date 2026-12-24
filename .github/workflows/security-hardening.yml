@@ -119,7 +119,7 @@ jobs:
   # change. A green test suite can also consist of tests that assert nothing.
   #
   mutants:
-    name: cargo mutants (mutation testing) ${{ matrix.scope.name }} ${{ matrix.shard }}/3
+    name: cargo mutants (mutation testing) ${{ matrix.scope.name }} ${{ matrix.shard }}/6
     runs-on: ubuntu-latest
     # Measured 2026-09-24, run 36063084319 shard 0/8: with `--timeout 900`
     # the baseline passed for the first time ("ok Unmutated baseline in 72s
@@ -145,7 +145,16 @@ jobs:
     # 1800 s and this ceiling 240 minutes. Neither softens a verdict - a
     # TIMEOUT is never "caught" - they only let a slower suite finish saying
     # what it was already trying to say.
-    timeout-minutes: 240
+    #
+    # Fifth measurement, run 51477112683: the three ldf shards held 419 to 421
+    # mutants each, spent 720 to 910 s building every one and were cut at four
+    # hours with about 18 tested. The Rust install action writes
+    # `CARGO_INCREMENTAL=0` into the environment, so each one-line change built
+    # the whole crate again. With incremental builds the same change builds in
+    # 48 s on a development machine. The mutants step turns them on, six shards
+    # share a scope, and the ceiling is the hosted maximum. A shard that is cut
+    # still fails: it never reads as "nothing survived".
+    timeout-minutes: 360
     strategy:
       # The point of the run is the LIST of survivors; cancelling seven shards
       # because one found something hides the rest of that list.
@@ -177,7 +186,7 @@ jobs:
           - { name: settlement, files: "src/settlement/**", tests: "settlement::" }
           - { name: cross-domain, files: "src/cross_domain/**", tests: "cross_domain::" }
           - { name: chain, files: "src/chain/**", tests: "chain::" }
-        shard: [0, 1, 2]
+        shard: [0, 1, 2, 3, 4, 5]
     env:
       SHARD: ${{ matrix.shard }}
       SCOPE_FILES: ${{ matrix.scope.files }}
@@ -287,6 +296,8 @@ jobs:
           git diff "$base"...HEAD -- 'src/**/*.rs' > /tmp/pr.diff
           wc -l /tmp/pr.diff
       - name: cargo mutants (code touched in the last week)
+        env:
+          CARGO_INCREMENTAL: "1"
         run: |
           set -euo pipefail
           if [ ! -s /tmp/pr.diff ]; then
@@ -298,8 +309,8 @@ jobs:
           # for 59 minutes and was KILLED by `timeout-minutes: 60` with no
           # verdict at all - the most expensive possible way to learn nothing.
           # Shards need no coordination: each independently discovers the same
-          # mutant set and tests the subset `k/8`, so every mutant is still
-          # tested exactly once and the wall clock is roughly an eighth.
+          # mutant set and tests its own subset, so every mutant is still
+          # tested exactly once.
           # `--baseline=skip` is NOT used: each shard proves its own tree is
           # green before trusting a "caught" verdict.
           # `--timeout` applies to the baseline as well as to each mutant,
@@ -336,7 +347,7 @@ jobs:
           # filter, so it proves that slice green before any verdict.
           cargo mutants --in-place --timeout 1800 --in-diff /tmp/pr.diff \
             --file "${SCOPE_FILES}" \
-            --shard "${SHARD}/3" -- --lib "${SCOPE_TESTS}"
+            --shard "${SHARD}/6" -- --lib "${SCOPE_TESTS}"
 
   supply-chain:
     name: cargo-supply-chain (publisher visibility)
@@ -709,7 +720,12 @@ jobs:
           # filter cannot quietly grow into a blindfold: if that number ever
           # reaches zero the list is dead weight and gets deleted, and if it
           # jumps the cause is read before the number is accepted.
-          export TSAN_OPTIONS="suppressions=${GITHUB_WORKSPACE}/.github/tsan-suppressions.txt print_suppressions=1"
+          # `memory_limit_mb` makes the runtime flush its shadow memory when the
+          # process passes that size. Run 51477112683 lost its runner 100 minutes
+          # into this step without a test failure or a report, which is how a
+          # hosted machine out of memory looks; it has 16 GB. A flush forgets old
+          # accesses, never invents a race, and the race canary runs before.
+          export TSAN_OPTIONS="suppressions=${GITHUB_WORKSPACE}/.github/tsan-suppressions.txt print_suppressions=1 memory_limit_mb=9000"
           set +e
           cargo +nightly-2026-07-19 test --lib -Zbuild-std \
             --target x86_64-unknown-linux-gnu -- --test-threads=1 \
