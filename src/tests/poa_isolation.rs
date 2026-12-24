@@ -325,6 +325,16 @@ mod poa_compliance_gate {
         d
     }
 
+    /// Register `poa_domain(id)` and seat its operator as the first admin.
+    fn permissioned(bc: &mut Blockchain, id: u32) -> Address {
+        let domain = poa_domain(id);
+        let operator = domain.operator.expect("an operator");
+        bc.register_consensus_domain(domain)
+            .expect("the domain registers");
+        bc.state.poa_onboarding.add_admin(id, operator);
+        operator
+    }
+
     /// Freezing in a permissionless domain is REFUSED.
     ///
     /// On a network that claims sovereignty, a central administrator must not be
@@ -403,18 +413,7 @@ mod poa_compliance_gate {
         };
 
         let mut bc = chain();
-        bc.register_consensus_domain(poa_domain(11))
-            .expect("the domain registers");
-        // The operator is read from the domain RECORD. Had the test invented its own address,
-        // it would bypass the gate that verifies the record is consistent with the template; the record
-        // already says the template operator must equal the domain operator.
-        let operator = bc
-            .state
-            .settlement
-            .domains
-            .get(11)
-            .and_then(|d| d.operator)
-            .expect("the operator of the registered domain");
+        let operator = permissioned(&mut bc, 11);
 
         let compliance = ComplianceEvidence {
             policy_hash: [3u8; 32],
@@ -517,15 +516,7 @@ mod poa_compliance_gate {
             AuditExportBundle, ComplianceEvidence, DomainLifecycleState, SovereignDomainClass,
             SovereignDomainTemplate,
         };
-        bc.register_consensus_domain(poa_domain(domain_id))
-            .expect("the domain registers");
-        let operator = bc
-            .state
-            .settlement
-            .domains
-            .get(domain_id)
-            .and_then(|domain| domain.operator)
-            .expect("an operator");
+        let operator = permissioned(bc, domain_id);
         let template = SovereignDomainTemplate::new(
             domain_id,
             SovereignDomainClass::EnterprisePoa,
@@ -550,6 +541,36 @@ mod poa_compliance_gate {
         };
         bc.register_sovereign_template(template).expect("registers");
         export
+    }
+
+    /// A template is the operator's word. The chain takes "known by KYC" only
+    /// for a domain that admits its authorities, and a reader gets what the
+    /// chain knows beside the claim.
+    #[test]
+    fn a_template_claims_no_kyc_the_chain_does_not_run() {
+        use crate::domain::sovereign::DomainLifecycleState;
+        use crate::settlement::domains::{freeze_domain, sovereign_template_view};
+
+        let mut bc = chain();
+        invented_export(&mut bc, 31);
+        let template = bc.state.settlement.sovereign.templates[&31].clone();
+        let view = |bc: &Blockchain| sovereign_template_view(&bc.state, 31).expect("a template");
+        assert_eq!(view(&bc).domain_status, DomainLifecycleState::Active);
+        assert!(view(&bc).admission_enforced);
+        assert!(!view(&bc).authority_set_current, "it names another set");
+
+        let _ = freeze_domain(&mut bc.state, 31, "contradiction".into());
+        let after = view(&bc);
+        assert_eq!(after.template.lifecycle, DomainLifecycleState::Active);
+        assert_eq!(after.domain_status, DomainLifecycleState::Frozen);
+
+        let mut open = chain();
+        open.register_consensus_domain(poa_domain(31))
+            .expect("the domain registers");
+        let root = open.sovereign_template_root();
+        let error = open.register_sovereign_template(template).unwrap_err();
+        assert!(error.contains("admits nobody by KYC"), "{error}");
+        assert_eq!(open.sovereign_template_root(), root);
     }
 
     /// The two roots of an audit export used to be free: any non-zero values
@@ -834,27 +855,8 @@ mod poa_compliance_gate {
         };
 
         let mut bc = chain();
-        bc.register_consensus_domain(poa_domain(21))
-            .expect("domain 21");
-        bc.register_consensus_domain(poa_domain(22))
-            .expect("domain 22");
-
-        let op21 = bc
-            .state
-            .settlement
-            .domains
-            .get(21)
-            .unwrap()
-            .operator
-            .unwrap();
-        let op22 = bc
-            .state
-            .settlement
-            .domains
-            .get(22)
-            .unwrap()
-            .operator
-            .unwrap();
+        let op21 = permissioned(&mut bc, 21);
+        let op22 = permissioned(&mut bc, 22);
 
         let compliance = ComplianceEvidence {
             policy_hash: [3u8; 32],

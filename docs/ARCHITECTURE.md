@@ -1676,10 +1676,21 @@ The same defect existed for the operator: the operator a template pointed at did
 not have to be the domain's actual operator, so an audit document could be
 written on behalf of someone else's domain.
 
-`register_template_for_domain` establishes that link. Three gates in order: the
+`register_template_for_domain` establishes that link. The gates in order: the
 domain must be registered, the consensus type must match, the operator must
-match. The template's own validation runs **after** these - you first need to
-know that the thing it names exists and is that thing.
+match, the domain must be active, and a template that is no draft must say so.
+The template's own validation runs **after** these - you first need to know that
+the thing it names exists and is that thing. A template that requires KYC also
+needs a domain that runs admission: without a first admin every registered key
+counts, whoever holds it.
+
+A template is the operator's word on the day it was registered, and the domain
+moves on. `bud_getSovereignTemplate` therefore answers three facts beside it:
+`domain_status` (a frozen domain says so, whatever the template claims),
+`admission_enforced`, and `authority_set_current`. When the policy, the
+authority set or the audit commitment changes, the operator registers a new
+template in the place of the old one. The blocks keep every earlier template,
+and an audit export names the one that stands.
 
 The same class of defect was present in the audit bundle. `AuditExportBundle`
 carries a `template_id` and validates itself against that identity; but the
@@ -1712,7 +1723,9 @@ flowchart TD
   G2 -->|"claims PoA, registered PoS"| Rej
   G2 -->|"yes"| G3{"Operator equal?"}
   G3 -->|"no"| Rej
-  G3 -->|"yes"| G4{"Template's own validation"}
+  G3 -->|"yes"| G5{"Domain active, lifecycle true, admission runs if KYC claimed?"}
+  G5 -->|"no"| Rej
+  G5 -->|"yes"| G4{"Template's own validation"}
   G4 -->|"PoA but no KYC"| Rej
   G4 -->|"passed"| Acc["Registered, root changes"]
   Bundle["Audit bundle: template_id"] --> L{"Identity present in registry?"}
@@ -3168,6 +3181,7 @@ real events or live state:
 | `p2p_sync_requests` | inbound `/sync` accept and outbound `send_request` |
 | `peer_connection_quality` | mean gossip score on connect/disconnect |
 | `storage_db_size_bytes` | `Storage::size_on_disk` on chain metric emit |
+| `storage_lost_blocks` | `Storage::lost_blocks`, counted when the store opens |
 | `bridge_amount_locked` | sum of `BridgeStatus::Locked` amounts |
 | `bridge_transfers_total` | successful bridge mint |
 | `bns_names_registered` | committed `BnsRegister` transactions |
