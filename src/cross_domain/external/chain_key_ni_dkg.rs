@@ -273,8 +273,10 @@ fn verify_delegation_and_cup(
     if del.committee_size == 0
         || del.committee_size > MAX_SUBNET_COMMITTEE_SIZE
         || del.signing_threshold > del.committee_size
-        || u128::from(del.signing_threshold).saturating_mul(3)
-            <= u128::from(del.committee_size).saturating_mul(2)
+        || !crate::consensus::quorum_math::has_strict_two_thirds(
+            u128::from(del.signing_threshold),
+            u128::from(del.committee_size),
+        )
     {
         return Err(AdapterError::ConsensusRule {
             rule: "Chain-Key NiDKG threshold must strictly exceed 2/3 of bounded committee".into(),

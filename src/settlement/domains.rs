@@ -1494,8 +1494,10 @@ impl CommitmentAttestation {
     /// finality profile derivation without loosening [`Self::for_domain`].
     #[must_use]
     pub fn for_proof(domain: &ConsensusDomain, proof: &FinalityProof) -> Self {
-        // Raw bytes are refused by every adapter and bind no commitment
-        // field, whatever the domain's kind would otherwise attest.
+        // `Raw` is the envelope of an external proof. No in-tree adapter takes
+        // it, and the one that does (`external-domain-finality-v1`, for a
+        // `Custom` domain) hands it to the external intake, which vouches for
+        // the evidence and for no field of the commitment around it.
         if matches!(proof, FinalityProof::Raw(_)) {
             return Self {
                 state_root: false,
@@ -6387,6 +6389,33 @@ mod tests {
             err.contains("requires a decided external quorum attestation"),
             "got: {err}"
         );
+    }
+
+    /// Two consensus domains cannot stand on one external chain: a value
+    /// ceiling per domain would count the same backing twice.
+    #[test]
+    fn one_consensus_domain_claims_an_external_key() {
+        let mut state = AccountState::new();
+        let claim = |id: u32, key: [u8; 32]| {
+            let mut domain = default_domain(
+                id,
+                ConsensusKind::Custom("external".to_string()),
+                45262,
+                crate::cross_domain::external::EXTERNAL_DOMAIN_FINALITY_ADAPTER,
+                1,
+            );
+            domain.config_hash = key;
+            domain.plugin_code_hash = Some([9; 32]);
+            domain
+        };
+        let unbound = register_domain(&mut state, claim(77, [0; 32]))
+            .expect_err("a domain that names no external chain");
+        assert!(unbound.contains("must bind"), "{unbound}");
+        register_domain(&mut state, claim(77, [0x5e; 32])).expect("the first claim stands");
+        let second = register_domain(&mut state, claim(78, [0x5e; 32]))
+            .expect_err("the chain is another domain's");
+        assert!(second.contains("already claimed"), "{second}");
+        register_domain(&mut state, claim(78, [0x5f; 32])).expect("another chain is free");
     }
 
     #[test]

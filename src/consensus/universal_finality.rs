@@ -186,8 +186,9 @@ impl FinalityGuarantee {
     /// WIRING: proof-aware settlement route surface paired with `CommitmentAttestation::for_proof`.
     #[must_use]
     pub fn for_proof(domain: &ConsensusDomain, proof: &crate::domain::FinalityProof) -> Self {
-        // Raw bytes are refused by every adapter and bind nothing: the
-        // guarantee is the empty one, whatever the domain's kind.
+        // The envelope of an external proof binds no field of the commitment
+        // (`CommitmentAttestation::for_proof`): the guarantee is the empty
+        // one, whatever the domain's kind.
         if matches!(proof, crate::domain::FinalityProof::Raw(_)) {
             return Self::no_observed_backing();
         }

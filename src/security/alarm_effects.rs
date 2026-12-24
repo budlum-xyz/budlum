@@ -12,7 +12,7 @@
 //!
 //! | Level | Effect |
 //! |---|---|
-//! | Watch | a classical-class message waits seven days; the RPC warns |
+//! | Watch | a classical-class message waits [`CLASSICAL_MESSAGE_WAIT_BLOCKS`]; the RPC warns |
 //! | Restrict | a classical-class message is no longer taken; account sessions are suspended; the stamp (aggregation) is off; no new classical key registers |
 //! | Isolate | `ED25519` and `BLS12381_MINSIG` go `Disabled` (the classical leg is a dead leg); classical native domains freeze, classical external domains isolate (an heir resting on BLS loses its eligibility); the BLS half leaves finality |
 //!
@@ -33,8 +33,9 @@ use super::quantum_canary::{AlarmKind, AlarmLevel, QuantumAlarmState};
 use crate::core::account::AccountState;
 use crate::crypto::scheme::{SchemeId, SchemeStatus};
 
-/// Blocks a classical-class message waits at Watch: seven days at the one
-/// second block time.
+/// Blocks a classical-class message waits at Watch: seven days of one-second
+/// blocks, and longer in days on a chain with a longer slot (three weeks at
+/// three seconds).
 pub const CLASSICAL_MESSAGE_WAIT_BLOCKS: u64 = 7 * 24 * 60 * 60;
 
 /// What the message door does with a classical-class message.

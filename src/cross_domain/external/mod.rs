@@ -620,6 +620,10 @@ mod tests {
             !report.admitted,
             "an adapter that refuses everything must not be admitted"
         );
+        assert!(
+            report.probes.is_empty(),
+            "the exam ends at the golden sample; no probe is paid for after it"
+        );
     }
 
     #[test]

@@ -457,10 +457,6 @@ fn decode_simplex_evidence(payload: &[u8]) -> Result<SimplexBftEvidence, Adapter
     Ok(decoded)
 }
 
-const fn min_simplex_supermajority(total: u128) -> u128 {
-    (total.saturating_mul(2) / 3).saturating_add(1)
-}
-
 type IndexedSimplexSet<'a> = BTreeMap<[u8; 32], (u64, &'a [u8])>;
 
 fn index_simplex_committee<'a>(
@@ -583,7 +579,7 @@ fn verify_simplex_quorum(
                     rule: format!("{label} signed stake overflow"),
                 })?;
     }
-    let required = min_simplex_supermajority(total_weight);
+    let required = crate::consensus::quorum_math::strict_two_thirds_threshold(total_weight);
     if signed < required {
         return Err(AdapterError::ConsensusRule {
             rule: format!("{label} signed stake {signed} below required >2/3 threshold {required}"),
@@ -1114,7 +1110,8 @@ impl SimplexBftAdapter {
             return Err(AdapterError::UnslashableBacking);
         }
         let min_signed = notarize_signers.min(finalize_signers);
-        let required_weight = min_simplex_supermajority(active_total);
+        let required_weight =
+            crate::consensus::quorum_math::strict_two_thirds_threshold(active_total);
         let shift = 128u32
             .saturating_sub(active_total.leading_zeros())
             .saturating_sub(64);

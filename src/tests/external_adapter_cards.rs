@@ -6,16 +6,23 @@
 //! a new family cannot be added without sitting the exam and an old one
 //! cannot quietly stop passing it.
 
+use crate::core::account::AccountState;
 use crate::core::address::Address;
+use crate::core::chain_config::Network;
+use crate::cross_domain::external::external_tx::{
+    execute_external_domain_tx, ExternalDomainTx, ExternalDomainTxContext, ObjectiveFaultProof,
+};
 use crate::cross_domain::external::intake::variant_table::{
     every_variant_unpinned, variant_name, VARIANT_NAMES,
 };
-use crate::cross_domain::external::intake::{AdapterSpec, IntakeState};
+use crate::cross_domain::external::intake::{AdapterSpec, IntakeState, RegistrationRequest};
 use crate::cross_domain::external::selftest::{admit_observed, ProbeOutcome};
 use crate::cross_domain::external::spec::{
     AdapterError, DomainKey, ExternalFinalityAdapter, FinalityAttestation, RawConsensusEvidence,
     SecurityBacking, VerificationPolicy,
 };
+use crate::cross_domain::external::versioning::VersionPolicy;
+use crate::cross_domain::external::DomainState;
 use crate::cross_domain::external::{
     aptos_jolteon_bft, auxpow_pop, babylon_eots, based_preconf, bitcoin_spv, bitvm_covenant,
     casper_ffg, chain_key_ni_dkg, da_sampling, dag_bft, ghostdag, heterogeneous_multiprover,
@@ -23,7 +30,11 @@ use crate::cross_domain::external::{
     pospace_vdf, restaking_avs, simplex_bft, solana_tower_bft, stark_validity_rollup, stellar_fba,
     tendermint, ton_catchain,
 };
-use crate::crypto::facts::CryptoFacts;
+use crate::crypto::facts::{CryptoFacts, QuantumClass};
+use crate::network::bounded_bincode::decode_bounded_bincode;
+use crate::network::protocol::MAX_TX_SIZE;
+use crate::security::alarm_effects::sweep_while_isolated;
+use crate::security::quantum_canary::{CanaryClaim, CanaryId};
 use crate::tests::{avalanche_warp_finality, polkadot_grandpa_finality};
 
 /// What a family brings to the exam: a registration with its anchor pinned, a
@@ -50,6 +61,19 @@ const PROOF_FAMILIES: [&str; 3] = [
 /// target makes that the cost the attestation reports.
 const REMINED: [(&str, std::ops::Range<usize>); 2] =
     [("BitVmCovenant", 416..496), ("AuxPowPop", 612..692)];
+
+/// The families whose evidence rests on hashes alone.
+const HASH_FAMILIES: [&str; 5] = [
+    "BitcoinSpv",
+    "PoSpaceVdf",
+    "NipopowSuperblock",
+    "Ghostdag",
+    "StarkValidityRollup",
+];
+
+/// The families whose one block holds several claims, of which the carrier
+/// picks one: only another block contradicts.
+const MANY_CLAIMS_A_BLOCK: [&str; 3] = ["DataAvailability", "BitVmCovenant", "TonCatchainBft"];
 
 /// The families no production build admits.
 const CLOSED_FAMILIES: [&str; 3] = ["EthereumSync", "ZkVm", "HoneyBadgerBft"];
@@ -193,6 +217,18 @@ fn sit(card: &Card) -> Vec<String> {
         .is_ok(),
         || "no canonical proof shape".into(),
     );
+    if let SecurityBacking::SignatureSet {
+        signers,
+        required,
+        total_weight,
+        ..
+    } = att.security
+    {
+        exam.owes(
+            0 < required && required <= signers && total_weight > 0,
+            || format!("accepted with {signers} of {required}, set of {total_weight}"),
+        );
+    }
     exam.owes(adapter.has_pinned_trust_anchor(), || {
         "a pinned registration reports no anchor".into()
     });
@@ -489,6 +525,289 @@ fn the_proof_families_pass_the_shared_exam() {
     assert!(findings.is_empty(), "{findings:#?}");
 }
 
+/// Governance pins the anchor, a transaction registers the family, and its
+/// evidence lands in the book: the whole road, for every family that is open.
+#[test]
+fn every_family_takes_its_seat_and_attests_by_transaction() {
+    for card in cards().into_iter().chain(proof_cards()) {
+        let name = variant_name(&card.spec);
+        let (mut state, key) = seat(&card);
+        let mut evidence = card.golden.clone();
+        evidence.submitter = POSTER;
+        let submit = ExternalDomainTx::SubmitEvidence(Box::new(evidence.clone()));
+        execute_external_domain_tx(&mut state, &door(POSTER), &submit)
+            .unwrap_or_else(|e| panic!("{name}: honest evidence is refused: {e}"));
+        let book = &state
+            .settlement
+            .external_intake
+            .registry
+            .domain(&key)
+            .expect("registered")
+            .attestations;
+        let truth = card
+            .spec
+            .build(None, None)
+            .verify(&evidence, &card.policy)
+            .expect("the golden verifies");
+        assert!(
+            book.values().any(|att| claim(att) == claim(&truth)),
+            "{name}: the book holds {book:?}"
+        );
+    }
+}
+
+/// Two roots at one height: whoever carried the false one pays, and the
+/// domain stops. The book here holds a claim with another root, and the
+/// family's genuine evidence is the challenge, so what is asked of each
+/// family is that its own evidence can refute. Evidence that agrees refutes
+/// nothing, and a chain of equal work is that chain's own fork, for which
+/// nobody pays.
+#[test]
+fn every_family_catches_a_second_root_at_the_same_height() {
+    let challenger = Address([0xC4; 32]);
+    for card in cards().into_iter().chain(proof_cards()) {
+        let name = variant_name(&card.spec);
+        let (mut state, key) = seat(&card);
+        state.add_balance(&challenger, 1_000_000);
+        let mut evidence = card.golden.clone();
+        evidence.submitter = POSTER;
+        let submit = ExternalDomainTx::SubmitEvidence(Box::new(evidence.clone()));
+        execute_external_domain_tx(&mut state, &door(POSTER), &submit)
+            .unwrap_or_else(|e| panic!("{name}: honest evidence is refused: {e}"));
+        evidence.submitter = challenger;
+        let challenge = ExternalDomainTx::ChallengeContradiction(Box::new(evidence));
+        let refused = |state: &AccountState, why: &str| {
+            let mut state = state.clone();
+            let before = state.settlement.root();
+            execute_external_domain_tx(&mut state, &door(challenger), &challenge)
+                .expect_err(&format!("{name}: {why}"));
+            assert_eq!(state.settlement.root(), before, "{name}: {why}");
+        };
+        refused(&state, "evidence that agrees is no contradiction");
+
+        let slot = (card.golden.declared_height, card.golden.evidence_version);
+        let held = |state: &mut AccountState, change: &dyn Fn(&mut FinalityAttestation)| {
+            let registry = &mut state.settlement.external_intake.registry;
+            let book = &mut registry.domain_mut(&key).expect("seated").attestations;
+            change(book.get_mut(&slot).expect("the golden's slot"));
+        };
+        held(&mut state, &|att| att.state_root = [0xFA; 32]);
+        if MANY_CLAIMS_A_BLOCK.contains(&name) {
+            refused(&state, "one block holds both claims");
+            held(&mut state, &|att| {
+                att.attested_block_hash = Some([0xFB; 32])
+            });
+        }
+        if let SecurityBacking::Work { difficulty_bits } = card
+            .spec
+            .build(None, None)
+            .verify(&card.golden, &card.policy)
+            .expect("the golden verifies")
+            .security
+        {
+            refused(&state, "a fork of equal work proves nobody false");
+            held(&mut state, &|att| {
+                att.security = SecurityBacking::Work {
+                    difficulty_bits: difficulty_bits - 1,
+                }
+            });
+        }
+
+        let bond = state.external_bond_escrow[&POSTER];
+        let paid = state.get_balance(&challenger);
+        execute_external_domain_tx(&mut state, &door(challenger), &challenge)
+            .unwrap_or_else(|e| panic!("{name}: the contradiction is not heard: {e}"));
+        let slashed = bond
+            - state
+                .external_bond_escrow
+                .get(&POSTER)
+                .copied()
+                .unwrap_or(0);
+        let reward = state.get_balance(&challenger) - paid;
+        assert!(slashed > 0 && reward > 0 && reward <= slashed, "{name}");
+        let registry = &state.settlement.external_intake.registry;
+        let domain = registry.domain(&key).expect("seated");
+        assert_eq!(domain.record.state, DomainState::Faulted, "{name}");
+        assert!(!domain.attestations.contains_key(&slot), "{name}");
+    }
+}
+
+/// What the quantum alarm does with each family follows from the schemes its
+/// evidence shows: one that shows hashes alone stays, every other leaves the
+/// moment the alarm stands and is neither registered, heard nor readmitted
+/// under it.
+#[test]
+fn the_alarm_stops_every_family_that_shows_more_than_hashes() {
+    let raise = |state: &mut AccountState| {
+        let claim = CanaryClaim {
+            commit_height: 1,
+            claimer: Address([0x4D; 32]),
+            accepted_height: 2,
+        };
+        state
+            .settlement
+            .quantum
+            .force_solved(CanaryId::EccK1, claim);
+    };
+    let mut stay = Vec::new();
+    for card in cards().into_iter().chain(proof_cards()) {
+        let name = variant_name(&card.spec);
+        let (mut state, key) = seat(&card);
+        let shown = |state: &AccountState| {
+            let registry = &state.settlement.external_intake.registry;
+            let record = &registry.domain(&key).expect("seated").record;
+            (record.state, record.crypto_facts.quantum_class())
+        };
+        let (_, class) = shown(&state);
+        assert!(class.is_some(), "{name}: the seat shows no scheme");
+        let hashes_only = class == Some(QuantumClass::Hash);
+
+        let mut fresh = AccountState::new();
+        fresh.current_block_unix_secs = card.policy.now;
+        fresh.add_balance(&POSTER, 100_000_000);
+        for anchor in card.spec.governance_anchors().expect("a pinned spec") {
+            let intake = &mut fresh.settlement.external_intake;
+            intake.install_pinned_anchor(card.spec.network(), anchor);
+        }
+        raise(&mut fresh);
+        let register = ExternalDomainTx::Register(Box::new(request_for(&card)));
+        let answer = execute_external_domain_tx(&mut fresh, &door(POSTER), &register);
+        assert_eq!(answer.is_ok(), hashes_only, "{name}: {answer:?}");
+
+        raise(&mut state);
+        sweep_while_isolated(&mut state);
+        let mut evidence = card.golden.clone();
+        evidence.submitter = POSTER;
+        let submit = ExternalDomainTx::SubmitEvidence(Box::new(evidence));
+        // A refusal is an accepted transaction that writes no attestation.
+        let _ = execute_external_domain_tx(&mut state, &door(POSTER), &submit);
+        let registry = &state.settlement.external_intake.registry;
+        let heard = !registry
+            .domain(&key)
+            .expect("seated")
+            .attestations
+            .is_empty();
+        assert_eq!(heard, hashes_only, "{name}: evidence under the alarm");
+        if hashes_only {
+            stay.push(name);
+            continue;
+        }
+        assert_eq!(shown(&state).0, DomainState::QuantumIsolated, "{name}");
+        let readmit = ExternalDomainTx::Readmit {
+            domain: key,
+            reason: "the operator looked".into(),
+        };
+        execute_external_domain_tx(&mut state, &door(POSTER), &readmit)
+            .expect_err("no way back while the alarm stands");
+    }
+    assert_eq!(stay, HASH_FAMILIES);
+}
+
+/// A registration that cannot stand is refused before its evidence is read:
+/// the exam costs a verification per probe, and a refused transaction pays
+/// nothing.
+#[test]
+fn a_registration_without_a_seat_never_reaches_the_exam() {
+    let card = simplex_bft::tests::card();
+    let (mut state, _) = seat(&card);
+    let mut request = request_for(&card);
+    // A sample the exam would refuse, under a name that is taken, then with
+    // a bond too small, then with an anchor governance did not pin.
+    request.golden.payload.clear();
+    let mut answer = |request: &RegistrationRequest| {
+        let register = ExternalDomainTx::Register(Box::new(request.clone()));
+        execute_external_domain_tx(&mut state, &door(POSTER), &register)
+            .expect_err("no seat")
+            .to_string()
+    };
+    let taken = answer(&request);
+    assert!(taken.contains("already registered"), "{taken}");
+    request.bond_atoms = 1;
+    let small = answer(&request);
+    assert!(small.contains("bond"), "{small}");
+    request.spec = spec_on(&request.spec, "another");
+    let unpinned = answer(&request);
+    assert!(unpinned.contains("pinned"), "{unpinned}");
+}
+
+/// A registration travels in one transaction with its golden sample inside.
+/// The families whose evidence is a validity proof do not fit one, so no
+/// public network can seat them until evidence travels in parts.
+#[test]
+fn only_a_validity_proof_is_too_large_for_the_doors() {
+    let fits = |card: &Card| {
+        let evidence = ExternalDomainTx::SubmitEvidence(Box::new(card.golden.clone()));
+        let spec = bincode::serialized_size(&card.spec).expect("a spec encodes");
+        let whole = bincode::serialized_size(&evidence).expect("evidence encodes") + spec;
+        whole < MAX_TX_SIZE as u64
+    };
+    for card in cards() {
+        assert!(fits(&card), "{}", variant_name(&card.spec));
+    }
+    for card in proof_cards() {
+        assert!(!fits(&card), "{}", variant_name(&card.spec));
+    }
+}
+
+/// Two thirds and one third are worked out in `consensus::quorum_math`, whose
+/// boundaries are proved for every input, and nowhere in a family. The rows
+/// are the places that mean something else by a three.
+#[test]
+fn no_family_does_its_own_quorum_arithmetic() {
+    const OTHER_THREES: [(&str, usize); 5] = [
+        // The sync-committee rule of the Ethereum spec, at least two thirds
+        // of a constant 512.
+        ("ethereum.rs", 1),
+        // Reports whether a third of the committee was slashed.
+        ("da_sampling.rs", 1),
+        ("dag_bft.rs", 1),
+        // The trusting period, two thirds of the unbonding time.
+        ("tendermint.rs", 1),
+        // Where the probes cut a payload.
+        ("spec.rs", 1),
+    ];
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cross_domain/external");
+    let mut found = std::collections::BTreeMap::new();
+    for file in std::fs::read_dir(dir).expect("the adapter folder") {
+        let path = file.expect("a folder entry").path();
+        let name = path
+            .file_name()
+            .expect("a name")
+            .to_string_lossy()
+            .into_owned();
+        if !path.extension().is_some_and(|e| e == "rs") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).expect("a source file");
+        let live = text
+            .split("#[cfg(test)]\nmod ")
+            .next()
+            .expect("the live half")
+            .split("#[cfg(test)]\npub(crate) mod ")
+            .next()
+            .expect("the live half");
+        let count = live
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(line))
+            .filter(|line| {
+                ["_mul(3)", "/ 3", "_div(3)", "* 3"].iter().any(|three| {
+                    // `* 32` counts hash bytes.
+                    line.match_indices(three)
+                        .any(|(at, _)| !line[at + three.len()..].starts_with('2'))
+                })
+            })
+            .count();
+        if count > 0 {
+            found.insert(name, count);
+        }
+    }
+    let expected = OTHER_THREES
+        .iter()
+        .map(|(name, count)| ((*name).to_string(), *count))
+        .collect();
+    assert_eq!(found, expected);
+}
+
 /// A closed family answers nothing in a production build: not with a pin, not
 /// without one, not to noise.
 #[test]
@@ -522,4 +841,152 @@ fn a_closed_family_attests_nothing() {
                 .admitted
         );
     }
+}
+
+/// The bonded registrant of every seated card.
+const POSTER: Address = Address([0xA7; 32]);
+
+fn request_for(card: &Card) -> RegistrationRequest {
+    let economics = IntakeState::conservative_economics(1_000);
+    let mut golden = card.golden.clone();
+    golden.submitter = POSTER;
+    RegistrationRequest {
+        spec: card.spec.clone(),
+        policy: card.policy.clone(),
+        economics,
+        versions: VersionPolicy::single(golden.adapter, golden.evidence_version, 0),
+        golden,
+        bond_atoms: economics.required_bond_atoms(),
+        poster: POSTER,
+    }
+}
+
+/// The family of `card`, registered by its poster's transaction under an
+/// anchor governance pinned. Returns the hub state and the domain's key.
+pub(crate) fn seat(card: &Card) -> (AccountState, DomainKey) {
+    let name = variant_name(&card.spec);
+    let mut state = AccountState::new();
+    state.current_block_unix_secs = card.policy.now;
+    state.add_balance(&POSTER, 100_000_000);
+    let key = DomainKey::from_parts(&card.golden.adapter, card.spec.network());
+    let ctx = door(POSTER);
+    let register = ExternalDomainTx::Register(Box::new(request_for(card)));
+    let unpinned = execute_external_domain_tx(&mut state, &ctx, &register);
+    assert!(
+        unpinned.is_err(),
+        "{name}: the registrant chose its own trust anchor"
+    );
+    for anchor in card.spec.governance_anchors().expect("a pinned spec") {
+        state
+            .settlement
+            .external_intake
+            .install_pinned_anchor(card.spec.network(), anchor);
+    }
+    execute_external_domain_tx(&mut state, &ctx, &register)
+        .unwrap_or_else(|e| panic!("{name}: the registration is refused: {e}"));
+    let record = &state
+        .settlement
+        .external_intake
+        .registry
+        .domain(&key)
+        .unwrap_or_else(|| panic!("{name}: registered under another key"))
+        .record;
+    assert_eq!(record.state, DomainState::Admitted, "{name}");
+    (state, key)
+}
+
+fn door(sender: Address) -> ExternalDomainTxContext {
+    ExternalDomainTxContext {
+        sender,
+        chain_id: Network::Testnet.chain_id().value(),
+        fee: 10,
+        bls: IntakeState::production_bls,
+    }
+}
+
+/// What a fault proof does to the domain under `key`: the offence the
+/// registry writes down, or the refusal.
+fn judged(
+    intake: &IntakeState,
+    key: &DomainKey,
+    proof: ObjectiveFaultProof,
+    now_secs: u64,
+) -> Result<String, String> {
+    let challenger = Address::from([0xC7u8; 32]);
+    let mut state = AccountState::new();
+    state.settlement.external_intake = intake.clone();
+    state.current_block_unix_secs = now_secs;
+    state.add_balance(&challenger, 1_000_000);
+    let ctx = door(challenger);
+    let tx = ExternalDomainTx::SubmitFaultProof {
+        domain: *key,
+        proof,
+    };
+    execute_external_domain_tx(&mut state, &ctx, &tx).map_err(|e| e.to_string())?;
+    let record = &state
+        .settlement
+        .external_intake
+        .registry
+        .domain(key)
+        .expect("a judged domain stays registered")
+        .record;
+    assert_eq!(record.state, DomainState::Faulted);
+    Ok(record
+        .history
+        .last()
+        .expect("a fault is written")
+        .reason
+        .clone())
+}
+
+/// A genuine fault proof against a serving domain convicts one offender of
+/// one offence on one network: the same proof says nothing about the domain
+/// on its twin network, and a changed byte is refused or convicts the same
+/// offender of the same offence, so whoever carries a proof cannot choose
+/// whom it blames and cannot spend one offence twice.
+pub(crate) fn fault_exam(
+    intake: &IntakeState,
+    key: &DomainKey,
+    proof: &ObjectiveFaultProof,
+    now_secs: u64,
+) {
+    let offence = judged(intake, key, proof.clone(), now_secs).expect("the genuine proof convicts");
+
+    let mut twin = intake.clone();
+    let entry = twin.entries.get_mut(key).expect("the domain is registered");
+    let name = variant_name(&entry.spec);
+    entry.spec = spec_on(&entry.spec, &format!("{}-twin", entry.spec.network()));
+    // A CometBFT chain is named by its chain id, whatever label the hub uses.
+    if let AdapterSpec::TendermintCommit { chain_id, .. } = &mut entry.spec {
+        chain_id.push_str("-twin");
+    }
+    let elsewhere = judged(&twin, key, proof.clone(), now_secs);
+    assert!(
+        elsewhere.is_err(),
+        "{name}: a fault of one network convicts its twin: {elsewhere:?}"
+    );
+
+    let bytes = bincode::serialize(proof).expect("a proof encodes");
+    let mut findings = Vec::new();
+    for at in spread(bytes.len(), 1_200) {
+        for bit in [0x01u8, 0x80] {
+            let mut changed = bytes.clone();
+            changed[at] ^= bit;
+            let Ok(changed) = decode_bounded_bincode::<ObjectiveFaultProof>(&changed, MAX_TX_SIZE)
+            else {
+                continue;
+            };
+            match judged(intake, key, changed, now_secs) {
+                Err(_) => {}
+                // The amount behind the parenthesis is what this copy of the
+                // proof shows; the offence is what is judged once.
+                Ok(same) if same.split(" (").next() == offence.split(" (").next() => {}
+                Ok(other) => findings.push(format!("byte {at}: {other}")),
+            }
+        }
+    }
+    assert!(
+        findings.is_empty(),
+        "{name}: {offence} became {findings:#?}"
+    );
 }
