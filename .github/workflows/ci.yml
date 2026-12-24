@@ -1479,43 +1479,43 @@ jobs:
         run: cargo clippy --manifest-path crates/uel-abi/Cargo.toml --all-targets -- -D warnings
       - name: Clippy (ee-budzero)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo clippy --manifest-path execution/budzero/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path execution/budzero/Cargo.toml --all-targets -- -D warnings
       - name: Clippy (ee-cairo)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo clippy --manifest-path execution/cairo/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path execution/cairo/Cargo.toml --all-targets -- -D warnings
       - name: Clippy (ee-conformance)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo clippy --manifest-path execution/conformance/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path execution/conformance/Cargo.toml --all-targets -- -D warnings
       - name: Clippy (ee-evm)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo clippy --manifest-path execution/evm/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path execution/evm/Cargo.toml --all-targets -- -D warnings
       - name: Clippy (ee-move)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo clippy --manifest-path execution/move/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path execution/move/Cargo.toml --all-targets -- -D warnings
       - name: Clippy (ee-move-sui)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo clippy --manifest-path execution/move-sui/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path execution/move-sui/Cargo.toml --all-targets -- -D warnings
       - name: Clippy (ee-near)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo clippy --manifest-path execution/near/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path execution/near/Cargo.toml --all-targets -- -D warnings
       - name: Clippy (ee-plutus)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo clippy --manifest-path execution/plutus/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path execution/plutus/Cargo.toml --all-targets -- -D warnings
       - name: Clippy (ee-polkavm)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo clippy --manifest-path execution/polkavm/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path execution/polkavm/Cargo.toml --all-targets -- -D warnings
       - name: Clippy (ee-svm)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo clippy --manifest-path execution/svm/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path execution/svm/Cargo.toml --all-targets -- -D warnings
       - name: Clippy (ee-tvm)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo clippy --manifest-path execution/tvm/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path execution/tvm/Cargo.toml --all-targets -- -D warnings
       - name: Clippy (ee-utxo)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo clippy --manifest-path execution/utxo/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path execution/utxo/Cargo.toml --all-targets -- -D warnings
       - name: Clippy (ee-wasm)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo clippy --manifest-path execution/wasm/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path execution/wasm/Cargo.toml --all-targets -- -D warnings
       - name: Tests (budl)
         if: always() && steps.rust.outcome == 'success'
         run: cargo test --manifest-path crates/budl/Cargo.toml
@@ -1537,46 +1537,46 @@ jobs:
         run: cargo test --manifest-path crates/budlum-nipopow/Cargo.toml
       - name: Tests (ee-mock)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo test --manifest-path execution/mock/Cargo.toml
+        run: cargo test --locked --manifest-path execution/mock/Cargo.toml
       - name: Tests (ee-budzero)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo test --manifest-path execution/budzero/Cargo.toml
+        run: cargo test --locked --manifest-path execution/budzero/Cargo.toml
       - name: Tests (ee-cairo)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo test --manifest-path execution/cairo/Cargo.toml
+        run: cargo test --locked --manifest-path execution/cairo/Cargo.toml
       - name: Tests (ee-conformance)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo test --manifest-path execution/conformance/Cargo.toml
+        run: cargo test --locked --manifest-path execution/conformance/Cargo.toml
       - name: Tests (ee-evm)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo test --manifest-path execution/evm/Cargo.toml
+        run: cargo test --locked --manifest-path execution/evm/Cargo.toml
       - name: Tests (ee-move)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo test --manifest-path execution/move/Cargo.toml
+        run: cargo test --locked --manifest-path execution/move/Cargo.toml
       - name: Tests (ee-move-sui)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo test --manifest-path execution/move-sui/Cargo.toml
+        run: cargo test --locked --manifest-path execution/move-sui/Cargo.toml
       - name: Tests (ee-near)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo test --manifest-path execution/near/Cargo.toml
+        run: cargo test --locked --manifest-path execution/near/Cargo.toml
       - name: Tests (ee-plutus)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo test --manifest-path execution/plutus/Cargo.toml
+        run: cargo test --locked --manifest-path execution/plutus/Cargo.toml
       - name: Tests (ee-polkavm)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo test --manifest-path execution/polkavm/Cargo.toml
+        run: cargo test --locked --manifest-path execution/polkavm/Cargo.toml
       - name: Tests (ee-svm)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo test --manifest-path execution/svm/Cargo.toml
+        run: cargo test --locked --manifest-path execution/svm/Cargo.toml
       - name: Tests (ee-tvm)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo test --manifest-path execution/tvm/Cargo.toml
+        run: cargo test --locked --manifest-path execution/tvm/Cargo.toml
       - name: Tests (ee-utxo)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo test --manifest-path execution/utxo/Cargo.toml
+        run: cargo test --locked --manifest-path execution/utxo/Cargo.toml
       - name: Tests (ee-wasm)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo test --manifest-path execution/wasm/Cargo.toml
+        run: cargo test --locked --manifest-path execution/wasm/Cargo.toml
 
   # ============================  /  (P0) ============================
   # Strict mode: every job below is a FAIL gate from day one (by intent).

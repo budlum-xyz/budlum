@@ -7326,6 +7326,8 @@ mod tests {
         assert!(agreed_price(&serde_json::json!({}), 7, 500).is_err());
     }
 
+    /// A work floor past 64 bits reaches the node digit for digit: a
+    /// `serde_json::Value` cannot hold it.
     #[test]
     fn a_transaction_with_a_wide_number_is_sent_digit_for_digit() {
         use budlum_core::cross_domain::external::external_tx::ExternalDomainTx;
