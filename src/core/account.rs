@@ -4403,6 +4403,9 @@ impl AccountState {
         self.settlement.relayer_policy.open_epoch();
         self.advance_bud_epoch(selection_seed);
 
+        self.settlement.quantum.prune(self.current_block_height);
+        self.release_ended_canary_deposits();
+
         // B13: drop the names whose grace window closed at or before this
         // epoch, before anything below reads the registry. The epoch boundary
         // is the one point every node reaches with the same epoch value, so the
@@ -5978,6 +5981,44 @@ impl AccountState {
         self.vault.forget_token(id);
         if let Err(error) = self.release_pool_deposit_row(&Self::nft_folder_row(id)) {
             tracing::error!(%error, id, "NFT folder deposit not released");
+        }
+    }
+
+    /// What every deposit row of a canary commit starts with.
+    const CANARY_ROW: &'static str = "canary-commit:";
+
+    /// The deposit row of one canary commit.
+    pub(crate) fn canary_commit_row(commitment: &[u8; 32], claimer: &Address) -> String {
+        format!(
+            "{}{}:{}",
+            Self::CANARY_ROW,
+            hex::encode(commitment),
+            hex::encode(claimer.as_bytes())
+        )
+    }
+
+    /// Gives back the deposit of every canary commit that left the book,
+    /// revealed or past its window. Like [`Self::forget_folder_token`] it
+    /// refuses nothing: the epoch step calls it.
+    pub(crate) fn release_ended_canary_deposits(&mut self) {
+        let ended: Vec<String> = self
+            .pool_deposit_rows
+            .range(Self::CANARY_ROW.to_string()..)
+            .take_while(|(key, _)| key.starts_with(Self::CANARY_ROW))
+            .filter(|(key, (owner, _))| {
+                let commitment = key
+                    .strip_prefix(Self::CANARY_ROW)
+                    .and_then(|rest| rest.split_once(':'))
+                    .and_then(|(hex, _)| hex::decode(hex).ok())
+                    .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok());
+                !commitment.is_some_and(|c| self.settlement.quantum.holds_commit(owner, c))
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in ended {
+            if let Err(error) = self.release_pool_deposit_row(&key) {
+                tracing::error!(%error, key, "canary commit deposit not released");
+            }
         }
     }
 

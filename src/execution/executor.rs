@@ -5460,13 +5460,16 @@ impl Executor {
                         "a canary commit requires zero amount, zero recipient and empty data",
                     ));
                 }
-                if state.spendable_balance(&tx.from) < tx.fee {
+                let height = state.current_block_height;
+                let deposit = state.settlement.quantum.commit_deposit(height);
+                if state.spendable_balance(&tx.from) < tx.fee.saturating_add(deposit) {
                     return Err(BudlumError::validation(
                         "insufficient_balance_for_fee",
-                        "insufficient balance for the canary commit fee",
+                        format!(
+                            "a canary commit needs its fee and, in a crowded book, a deposit of {deposit} atoms"
+                        ),
                     ));
                 }
-                let height = state.current_block_height;
                 state
                     .settlement
                     .quantum
@@ -5474,6 +5477,18 @@ impl Executor {
                     .map_err(|e| {
                         BudlumError::validation("canary_commit_refused", format!("{e:?}"))
                     })?;
+                // The commit swept the book, so the places it freed pay back.
+                // A commit made again after its window takes a new row.
+                state.release_ended_canary_deposits();
+                let row = AccountState::canary_commit_row(commitment, &tx.from);
+                state
+                    .release_pool_deposit_row(&row)
+                    .map_err(|e| BudlumError::validation("canary_commit_deposit", e))?;
+                if deposit > 0 {
+                    state
+                        .lock_pool_deposit_row(&row, &tx.from, deposit)
+                        .map_err(|e| BudlumError::validation("canary_commit_deposit", e))?;
+                }
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
                     BudlumError::validation("balance_underflow", "balance underflow")
@@ -5543,6 +5558,7 @@ impl Executor {
                     .map_err(|e| {
                         BudlumError::validation("canary_reveal_refused", format!("{e:?}"))
                     })?;
+                state.release_ended_canary_deposits();
                 if let Some(claim) = claim {
                     tracing::error!(
                         canary = id.name(),

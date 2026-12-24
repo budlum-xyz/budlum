@@ -1043,6 +1043,18 @@ impl ProofMarketState {
         if self.active_tasks.len() >= MAX_PROOF_MARKET_ACTIVE_TASKS {
             return Err("ProofMarketState active task limit exceeded".into());
         }
+        // The per-creator ceiling below costs an attacker forty accounts. The
+        // reward is the creator's own locked money, so a crowded queue asks
+        // for more of it.
+        let floor = crate::tokenomics::pool_deposit::crowding_floor(
+            self.active_tasks.len(),
+            MAX_PROOF_MARKET_ACTIVE_TASKS,
+        );
+        if task.reward < floor {
+            return Err(format!(
+                "ProofMarketState is crowded: a task must offer at least {floor} atoms"
+            ));
+        }
         let creator_active = self
             .active_tasks
             .iter()
@@ -2740,6 +2752,37 @@ mod tests {
 
         // The rival is free to take the task nobody holds.
         market.assign_task(id2, rival, 1_000, 5).unwrap();
+    }
+
+    #[test]
+    fn dust_tasks_do_not_crowd_the_market_shut() {
+        let task_for = |creator: Address, height: u64, reward: u64| {
+            let kind = ProofTaskKind::DomainCommitment {
+                domain_id: 1,
+                domain_height: height,
+                sequence: height,
+            };
+            task_with(kind, creator, 1, 50, reward)
+        };
+        let floor = crate::tokenomics::pool_deposit::crowding_floor(1, 2);
+        let mut market = ProofMarketState::default();
+        let crowd = Address::from([0x71; 32]);
+        let honest = Address::from([0x72; 32]);
+        market.fund_escrow(honest, 3 * floor).unwrap();
+        for height in 1..MAX_PROOF_MARKET_ACTIVE_TASKS as u64 / 2 {
+            market.active_tasks.push(task_for(crowd, height, 1));
+        }
+        market
+            .add_task(task_for(honest, 1, 1), 1)
+            .expect("a queue less than half full asks nothing");
+        let refused = market
+            .add_task(task_for(honest, 2, floor - 1), 1)
+            .unwrap_err();
+        assert!(refused.contains("crowded"), "{refused}");
+        assert_eq!(market.escrow_balance(&honest), 3 * floor - 1);
+        market
+            .add_task(task_for(honest, 2, floor), 1)
+            .expect("whoever pays for the room still gets in");
     }
 
     #[test]
