@@ -59,6 +59,10 @@ large (`src/tokenomics/pool_deposit.rs`):
 | Notary roots | 32,768 | a deposit from 0.01 BUD until the root retires after 30 days |
 | Apps of the hub | 32,768 | a deposit from 0.01 BUD, for as long as the app stands |
 
+A byte of contract state on the public networks takes a deposit of one atom
+(`uel_storage_deposit_attos_per_byte` of the genesis) from the sender of the
+transaction that writes it; the sender of the one that deletes it gets it back.
+
 ## 2. Cross-Architecture Determinism Rules (`x86_64` == `aarch64`)
 
 1. **Zero floating-point instructions in consensus or contract execution:** WASM float

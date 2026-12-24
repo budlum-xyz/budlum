@@ -169,5 +169,6 @@
     },
     "epoch_secs": 600
   },
-  "canary_bounty_atoms": 1000000000
+  "canary_bounty_atoms": 1000000000,
+  "uel_storage_deposit_attos_per_byte": 1000000000000
 }
