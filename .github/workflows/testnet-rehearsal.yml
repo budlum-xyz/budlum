@@ -50,11 +50,12 @@ jobs:
   testnet-native-e2e:
     name: Testnet Native E2E (chain 45261)
     runs-on: ubuntu-24.04
-    # A run without cached keys makes them first (about two hours). The storage
+    # A run without cached keys makes them first: two hours on one runner, four
+    # on another, so the limit is the longest a hosted job may have. The storage
     # steps wait on epochs of 150 s: a placement is drawn three epochs after
     # its registration, a stopped holder is lost after ten minutes and a
     # handover is drawn three epochs after the deletion.
-    timeout-minutes: 300
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
