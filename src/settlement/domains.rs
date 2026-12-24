@@ -1494,8 +1494,10 @@ impl CommitmentAttestation {
     /// finality profile derivation without loosening [`Self::for_domain`].
     #[must_use]
     pub fn for_proof(domain: &ConsensusDomain, proof: &FinalityProof) -> Self {
-        // Raw bytes are refused by every adapter and bind no commitment
-        // field, whatever the domain's kind would otherwise attest.
+        // `Raw` is the envelope of an external proof. No in-tree adapter takes
+        // it, and the one that does (`external-domain-finality-v1`, for a
+        // `Custom` domain) hands it to the external intake, which vouches for
+        // the evidence and for no field of the commitment around it.
         if matches!(proof, FinalityProof::Raw(_)) {
             return Self {
                 state_root: false,

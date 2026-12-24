@@ -4319,6 +4319,104 @@ mod tests {
         ));
     }
 
+    /// Every number a work domain registers is a bound the proof is held to:
+    /// at the bound it finalizes, one past it it does not.
+    #[test]
+    fn pow_header_chain_holds_every_registered_bound() {
+        use crate::domain::types::PoWDomainParameters;
+        let registered = PoWDomainParameters {
+            min_difficulty_bits: 3,
+            max_difficulty_bits: 5,
+            min_cumulative_work: 3 * (1u128 << 4),
+            max_headers: 3,
+        };
+        let mut domain = default_domain(
+            9,
+            ConsensusKind::PoW,
+            9_001,
+            crate::domain::types::POW_HEADER_CHAIN_ADAPTER,
+            3,
+        );
+        domain.pow_parameters = Some(registered.clone());
+        // A mined chain from height 10 with the bits, heights and stamps the
+        // case names, under a commitment its first header binds.
+        let mine = |domain: &ConsensusDomain, shape: &[(u32, u64, u128)]| {
+            let mut headers = Vec::new();
+            let mut parent_hash = [7u8; 32];
+            let mut first = [0u8; 32];
+            for (bits, height, timestamp_ms) in shape {
+                let (header, hash) = mine_header(
+                    domain,
+                    PoWHeader {
+                        height: *height,
+                        parent_hash,
+                        state_root: [11u8; 32],
+                        tx_root: [12u8; 32],
+                        event_root: [13u8; 32],
+                        timestamp_ms: *timestamp_ms,
+                        nonce: 0,
+                        difficulty_bits: *bits,
+                        hub_echo: None,
+                    },
+                );
+                if headers.is_empty() {
+                    first = hash;
+                }
+                parent_hash = hash;
+                headers.push(header);
+            }
+            let mut commitment = commitment(ConsensusKind::PoW);
+            commitment.domain_id = domain.id;
+            commitment.domain_height = 10;
+            commitment.parent_domain_block_hash = [7u8; 32];
+            commitment.state_root = [11u8; 32];
+            commitment.tx_root = [12u8; 32];
+            commitment.event_root = [13u8; 32];
+            commitment.timestamp_ms = shape[0].2;
+            commitment.domain_block_hash = first;
+            PoWHeaderChainFinalityAdapter
+                .verify_finality(
+                    domain,
+                    &commitment,
+                    &FinalityProof::PoWHeaderChain { headers },
+                )
+                .unwrap()
+        };
+        let refused = |shape: &[(u32, u64, u128)], why: &str| {
+            let FinalityStatus::Rejected(reason) = mine(&domain, shape) else {
+                panic!("{why}: accepted");
+            };
+            assert!(reason.contains(why), "{why}: {reason}");
+        };
+
+        // Exactly the depth, the header count and the work registered.
+        let exact = [(4, 10, 100), (4, 11, 100), (4, 12, 101)];
+        assert_eq!(mine(&domain, &exact), FinalityStatus::Finalized);
+        // Both ends of the difficulty range count: 8 + 32 + 8 is the floor too.
+        let ends = [(3, 10, 100), (5, 11, 100), (3, 12, 100)];
+        assert_eq!(mine(&domain, &ends), FinalityStatus::Finalized);
+
+        refused(&[(4, 10, 1), (3, 11, 1), (4, 12, 1)], "cumulative work");
+        refused(&[(2, 10, 1), (5, 11, 1), (5, 12, 1)], "outside registered");
+        refused(&[(6, 10, 1), (4, 11, 1), (4, 12, 1)], "outside registered");
+        refused(&[(4, 10, 2), (4, 11, 1), (4, 12, 2)], "move backwards");
+        refused(&[(4, 10, 1), (4, 12, 1), (4, 13, 1)], "not contiguous");
+        let long = [(4, 10, 1), (4, 11, 1), (4, 12, 1), (4, 13, 1)];
+        refused(&long, "maximum is 3");
+        assert_eq!(
+            mine(&domain, &exact[..2]),
+            FinalityStatus::Pending {
+                required_depth: 3,
+                observed_depth: 2,
+            }
+        );
+
+        // The registration cannot ask for work a u128 does not hold.
+        let mut wide = registered;
+        wide.max_difficulty_bits = 121;
+        assert!(wide.validate(3).is_err());
+    }
+
     #[test]
     fn poa_finality_enforces_quorum_and_empty_validator_set_rejection() {
         use crate::crypto::primitives::KeyPair;
