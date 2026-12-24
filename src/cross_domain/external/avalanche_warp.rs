@@ -492,29 +492,14 @@ fn required_warp_quorum_weight(total: u128, num: u64, den: u64) -> Result<u128, 
             rule: "Avalanche Warp quorum fraction is zero or exceeds 1".into(),
         });
     }
-    if u128::from(num).saturating_mul(3) <= u128::from(den).saturating_mul(2) {
+    if !crate::consensus::quorum_math::has_strict_two_thirds(u128::from(num), u128::from(den)) {
         return Err(AdapterError::ConsensusRule {
             rule: format!(
                 "Avalanche Warp quorum {num}/{den} must strictly exceed 2/3 Byzantine threshold"
             ),
         });
     }
-    let q3 = total / 3;
-    let r3 = total % 3;
-    let floor_two_thirds = if r3 == 2 {
-        q3.checked_mul(2).and_then(|v| v.checked_add(1))
-    } else {
-        q3.checked_mul(2)
-    }
-    .ok_or_else(|| AdapterError::ConsensusRule {
-        rule: "Avalanche two-thirds floor overflows u128".into(),
-    })?;
-    let strict_two_thirds =
-        floor_two_thirds
-            .checked_add(1)
-            .ok_or_else(|| AdapterError::ConsensusRule {
-                rule: "Avalanche strict two-thirds threshold overflows u128".into(),
-            })?;
+    let strict_two_thirds = crate::consensus::quorum_math::strict_two_thirds_threshold(total);
 
     // Compute ceil((total * num) / den) without overflowing total * num:
     // write total = q * den + rem => (total * num) = q * den * num + rem * num.

@@ -13,6 +13,7 @@ use crate::cross_domain::external::avalanche_warp::{
     AvalancheWarpAdapter, AvalancheWarpContradictionProof, AvalancheWarpHeader,
     AvalancheWarpSignature, PinnedAvalancheSubnet, EVIDENCE_VERSION,
 };
+use crate::cross_domain::external::external_tx::ObjectiveFaultProof;
 use crate::cross_domain::external::selftest::admit;
 use crate::cross_domain::external::spec::{
     AdapterError, ExternalFinalityAdapter, RawConsensusEvidence, SecurityBacking, TimeUnit,
@@ -611,6 +612,12 @@ fn avalanche_warp_intake_lifecycle_pins_rotates_and_faults_on_contradiction() {
         second_block_hash: fork_b.block_hash,
         second_sig: next_voters[0].sign_header(NET, &fork_b),
     };
+    crate::tests::external_adapter_cards::fault_exam(
+        &intake,
+        &key,
+        &ObjectiveFaultProof::AvalancheWarpContradiction(Box::new(contra.clone())),
+        0,
+    );
     let offender = intake
         .adjudicate_avalanche_warp_contradiction(&key, &contra)
         .expect("a verified Warp contradiction faults the domain");

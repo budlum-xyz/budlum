@@ -164,7 +164,7 @@ impl PinnedFfgCommittee {
     /// Smallest stake strictly exceeding two thirds: `floor(2 * total / 3) + 1`.
     #[must_use]
     pub fn threshold_stake(&self) -> u128 {
-        (self.total_stake().saturating_mul(2)) / 3 + 1
+        crate::consensus::quorum_math::strict_two_thirds_threshold(self.total_stake())
     }
 }
 

@@ -78,6 +78,8 @@ pub const MAX_MULTIPROVER_COMMITTEE: usize = 128;
 
 /// Required minimum distinct agreeing proof families (`2` of `3`).
 pub const REQUIRED_PROVER_FAMILIES: usize = 2;
+/// The families a batch can be proved by: STARK, fault proof, committee.
+const PROVER_FAMILIES: u128 = 3;
 
 fn update_lp(h: &mut Sha256, bytes: &[u8]) {
     let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
@@ -983,19 +985,12 @@ impl HeterogeneousMultiProverAdapter {
             } else {
                 ObservedScheme::Scheme(SchemeId::ED25519)
             };
-            let total_weight = pinned
-                .committee
-                .iter()
-                .fold(0u128, |acc, m| acc.saturating_add(u128::from(m.weight)));
-            let req = total_weight
-                .saturating_mul(2)
-                .saturating_div(3)
-                .saturating_add(1);
+            // The quorum is counted in families, whatever stands behind each.
             SecurityBacking::SignatureSet {
                 scheme,
-                signers: u64::try_from(legs.len()).unwrap_or(2),
-                required: u64::try_from(req).unwrap_or(u64::MAX),
-                total_weight,
+                signers: legs.len() as u64,
+                required: REQUIRED_PROVER_FAMILIES as u64,
+                total_weight: PROVER_FAMILIES,
                 // External rollup fault bonds and re-execution committees have no
                 // local Budlum confiscation arm in BridgeEconomicGuard yet.
                 slashable: false,
@@ -1534,6 +1529,9 @@ pub(crate) mod tests {
             matches!(
                 att2.security,
                 SecurityBacking::SignatureSet {
+                    signers: 2,
+                    required: 2,
+                    total_weight: 3,
                     slashable: false,
                     ..
                 }

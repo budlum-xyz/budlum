@@ -2587,6 +2587,7 @@ mod tests {
                 .state,
             DomainState::Admitted
         );
+        exam_fault(state, &bad_tx(hs_proof.clone()));
         execute_external_domain_tx(state, &ctx(challenger), &bad_tx(hs_proof.clone()))
             .expect("hotstuff SubmitFaultProof");
         assert_eq!(
@@ -2635,6 +2636,19 @@ mod tests {
             .expect("a new fault freezes again");
         assert_fault_domain_state(state, &hs_key, DomainState::Faulted);
         (hs_key, hs_proof)
+    }
+
+    /// The questions every genuine fault proof answers, asked of `tx`.
+    fn exam_fault(state: &AccountState, tx: &ExternalDomainTx) {
+        let ExternalDomainTx::SubmitFaultProof { domain, proof } = tx else {
+            panic!("not a fault proof");
+        };
+        crate::tests::external_adapter_cards::fault_exam(
+            &state.settlement.external_intake,
+            domain,
+            proof,
+            state.current_block_unix_secs,
+        );
     }
 
     fn register_fault_test_domain(
@@ -2823,6 +2837,7 @@ mod tests {
             domain: ffg_key,
             proof: ObjectiveFaultProof::CasperFfgEquivocation(Box::new(ffg_proof)),
         };
+        exam_fault(state, &ok_tx);
         execute_external_domain_tx(state, &ctx(challenger), &ok_tx)
             .expect("casper SubmitFaultProof");
         assert_fault_domain_state(state, &ffg_key, DomainState::Faulted);
@@ -2917,6 +2932,7 @@ mod tests {
             domain: my_key,
             proof,
         };
+        exam_fault(state, &tx);
         execute_external_domain_tx(state, &ctx(challenger), &tx)
             .expect("mysticeti SubmitFaultProof");
         assert_fault_domain_state(state, &my_key, DomainState::Faulted);
@@ -3034,15 +3050,12 @@ mod tests {
             poster,
         );
         let proof = build_bitvm_disprove_proof(bv_net, claim, chunk, sib, ed);
-        execute_external_domain_tx(
-            state,
-            &ctx(challenger),
-            &ExternalDomainTx::SubmitFaultProof {
-                domain: bv_key,
-                proof,
-            },
-        )
-        .expect("bitvm SubmitFaultProof");
+        let tx = ExternalDomainTx::SubmitFaultProof {
+            domain: bv_key,
+            proof,
+        };
+        exam_fault(state, &tx);
+        execute_external_domain_tx(state, &ctx(challenger), &tx).expect("bitvm SubmitFaultProof");
         assert_fault_domain_state(state, &bv_key, DomainState::Faulted);
     }
 
@@ -3152,15 +3165,13 @@ mod tests {
 
         // The pinned provider's equivocation freezes the domain.
         let proof = test_support::equivocation_proof(&pin, test_support::PINNED_SEED);
-        execute_external_domain_tx(
-            &mut state,
-            &ctx(challenger),
-            &ExternalDomainTx::SubmitFaultProof {
-                domain: key,
-                proof: ObjectiveFaultProof::BabylonEotsEquivocation(Box::new(proof.clone())),
-            },
-        )
-        .expect("babylon SubmitFaultProof freezes serving domain");
+        let tx = ExternalDomainTx::SubmitFaultProof {
+            domain: key,
+            proof: ObjectiveFaultProof::BabylonEotsEquivocation(Box::new(proof.clone())),
+        };
+        exam_fault(&state, &tx);
+        execute_external_domain_tx(&mut state, &ctx(challenger), &tx)
+            .expect("babylon SubmitFaultProof freezes serving domain");
         assert_fault_domain_state(&state, &key, DomainState::Faulted);
         // In the same transaction everything that rests on the chain stops.
         let refused = state.settlement.usable_fact(&fact, 5).unwrap_err();
@@ -3332,23 +3343,21 @@ mod tests {
         alt_anchor.state_root = [0xB1; 32];
         alt_anchor.digest = alt_anchor.compute_digest(dag_net);
         let alt_cert_sigs = sign_cert(&alt_anchor.digest);
-        execute_external_domain_tx(
-            &mut state,
-            &ctx(challenger),
-            &ExternalDomainTx::SubmitFaultProof {
-                domain: dag_key,
-                proof: ObjectiveFaultProof::DagEquivocation(Box::new(
-                    DagEquivocationProof::AnchorCertificate {
-                        round: 100,
-                        first_anchor_digest: anchor.digest,
-                        first_sigs: cert_sigs,
-                        second_anchor_digest: alt_anchor.digest,
-                        second_sigs: alt_cert_sigs,
-                    },
-                )),
-            },
-        )
-        .expect("dag SubmitFaultProof freezes serving domain");
+        let tx = ExternalDomainTx::SubmitFaultProof {
+            domain: dag_key,
+            proof: ObjectiveFaultProof::DagEquivocation(Box::new(
+                DagEquivocationProof::AnchorCertificate {
+                    round: 100,
+                    first_anchor_digest: anchor.digest,
+                    first_sigs: cert_sigs,
+                    second_anchor_digest: alt_anchor.digest,
+                    second_sigs: alt_cert_sigs,
+                },
+            )),
+        };
+        exam_fault(&state, &tx);
+        execute_external_domain_tx(&mut state, &ctx(challenger), &tx)
+            .expect("dag SubmitFaultProof freezes serving domain");
         assert_fault_domain_state(&state, &dag_key, DomainState::Faulted);
 
         // --- 2. Tendermint/CometBFT ICS-07 double-sign equivocation ---
@@ -3544,22 +3553,20 @@ mod tests {
             assert_fault_domain_state(&state, &tm_key, DomainState::Admitted);
         }
 
-        execute_external_domain_tx(
-            &mut state,
-            &ctx(challenger),
-            &ExternalDomainTx::SubmitFaultProof {
-                domain: tm_key,
-                proof: ObjectiveFaultProof::TendermintMisbehaviour {
-                    trusted: Box::new(honest_trusted),
-                    params,
-                    evidence: Box::new(TendermintMisbehaviour {
-                        header_1: fork_a,
-                        header_2: Some(fork_b),
-                    }),
-                },
+        let tx = ExternalDomainTx::SubmitFaultProof {
+            domain: tm_key,
+            proof: ObjectiveFaultProof::TendermintMisbehaviour {
+                trusted: Box::new(honest_trusted),
+                params,
+                evidence: Box::new(TendermintMisbehaviour {
+                    header_1: fork_a,
+                    header_2: Some(fork_b),
+                }),
             },
-        )
-        .expect("tendermint SubmitFaultProof freezes serving domain");
+        };
+        exam_fault(&state, &tx);
+        execute_external_domain_tx(&mut state, &ctx(challenger), &tx)
+            .expect("tendermint SubmitFaultProof freezes serving domain");
         assert_fault_domain_state(&state, &tm_key, DomainState::Faulted);
     }
 
