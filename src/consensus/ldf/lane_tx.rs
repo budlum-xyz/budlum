@@ -274,6 +274,18 @@ impl LaneEvidence {
         }
     }
 
+    /// The chain the offence was committed on, which is the only one whose
+    /// bond answers for it: a leader that runs one key on a test network and
+    /// here locked nothing twice here. A leaf used twice names no chain, for
+    /// the key it opens is the same one everywhere.
+    const fn chain(&self) -> Option<u64> {
+        match self {
+            Self::LockEquivocation(e) => Some(e.first.chain_id),
+            Self::ConflictingCertificates(c) => Some(c.first.subject.chain_id),
+            Self::LeafReuse(_) => None,
+        }
+    }
+
     /// Verify the evidence and return the offenders.
     ///
     /// Each kind is checked against every key the member signs or signed with
@@ -765,10 +777,8 @@ pub fn apply(
                 return Err(LaneTxError::EvidenceReplay);
             }
             let offenders = evidence.bonded_offenders(state)?;
-            if let LaneEvidence::ConflictingCertificates(c) = evidence.as_ref() {
-                if c.first.subject.chain_id != ctx.chain_id {
-                    return Err(LaneTxError::Evidence("another chain"));
-                }
+            if evidence.chain().is_some_and(|chain| chain != ctx.chain_id) {
+                return Err(LaneTxError::Evidence("another chain"));
             }
             let lane_a_ratio = state
                 .registry
@@ -1770,7 +1780,7 @@ mod tests {
         let mut one = state
             .settlement
             .ldf
-            .unsigned_lock(45_262, 7, [1; 32], 0, who.0, reveal);
+            .unsigned_lock(CHAIN, 7, [1; 32], 0, who.0, reveal);
         // A leader signs a lock on the block leaf of its height; a second
         // process on the same key file signs the other one.
         let mut twin = LaneSigner::lms(LmsHeight::H5, [1; 32], [1; 16]);
@@ -1781,7 +1791,7 @@ mod tests {
         let mut two = state
             .settlement
             .ldf
-            .unsigned_lock(45_262, 7, [2; 32], 0, who.0, reveal);
+            .unsigned_lock(CHAIN, 7, [2; 32], 0, who.0, reveal);
         two.signature = twin.sign_role(7, LaneRole::Block, &two.message()).unwrap();
         let equivocation = LaneEvidence::LockEquivocation(LockEquivocation {
             first: one.clone(),
@@ -1800,6 +1810,14 @@ mod tests {
         let issued =
             |state: &AccountState| state.total_bud_committed() + u128::from(state.burned_total);
         let issued_before = issued(&state);
+        let mut foreign = ctx(reporter, 3);
+        foreign.chain_id = CHAIN + 1;
+        assert_eq!(
+            apply(&mut state, &foreign, &evidence),
+            Err(LaneTxError::Evidence("another chain")),
+            "two locks of another network cost nothing here"
+        );
+        assert!(state.settlement.work_lane.members.contains_key(&who.0));
         apply(&mut state, &ctx(reporter, 3), &evidence).unwrap();
         assert!(!state.settlement.work_lane.members.contains_key(&who.0));
         assert_eq!(state.settlement.work_lane.slashes.len(), 1);

@@ -6,7 +6,8 @@
 //! file ([`WORK_LANE_KEY_FILE_ENV`]), never the config or a log. The one seed
 //! gives the LMS tree of every era ([`era_seed`]), the BUDL-2 standby of every
 //! era, the LMS identifiers and the HCLE chain, each under its own tag. An
-//! operator keeps one file for the life of the membership.
+//! operator keeps one file for the life of the membership, and one for each
+//! network ([`tie_to_chain`]).
 //!
 //! There is no leaf counter: the leaf of a signature follows from its slot and
 //! role. The key file keeps a crash-safe record of the highest leaf it signed
@@ -405,48 +406,103 @@ fn field_name(line: &str) -> Option<&str> {
     line.split_once('=').map(|(k, _)| k.trim())
 }
 
-/// Write `next` into the key file at `path` durably: the file is rewritten
-/// whole to an owner-only sibling, synced, and renamed over itself, so it is
-/// always either the old or the new file. The counter never moves back: a
-/// lower `next` than the file holds keeps the file's.
+/// The value of the clear line `name` of a key file.
+fn clear_line<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    text.lines()
+        .filter_map(|line| line.trim().split_once('='))
+        .filter(|(k, _)| k.trim() == name)
+        .map(|(_, v)| v.trim())
+        .next_back()
+}
+
+/// Set the clear line `name` of the key file at `path` durably: the file is
+/// rewritten whole to an owner-only sibling, synced, and renamed over itself,
+/// so it is always either the old or the new file.
+fn set_clear_line(path: &Path, text: &str, name: &str, value: u64) -> std::io::Result<()> {
+    let mut out = zeroize::Zeroizing::new(String::with_capacity(text.len() + 64));
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if field_name(line) != Some(name) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.push_str(&format!("{name}={value}\n"));
+    crate::crypto::key_file::write_durable_owner_only(path, out.as_bytes())
+}
+
+/// Write `next` into the key file at `path` durably. The counter never moves
+/// back: a lower `next` than the file holds keeps the file's.
 ///
 /// # Errors
 ///
 /// Any I/O error: the caller must not sign then.
 pub fn write_next_leaf(path: &Path, next: u64) -> std::io::Result<()> {
-    let text = std::fs::read_to_string(path)?;
-    let mut stored = 0u64;
-    let mut out = String::new();
-    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        if field_name(line) == Some("next_leaf") {
-            stored = line
-                .split_once('=')
-                .and_then(|(_, v)| v.trim().parse().ok())
-                .unwrap_or(0);
-            continue;
-        }
-        out.push_str(line);
-        out.push('\n');
-    }
-    out.push_str(&format!("next_leaf={}\n", next.max(stored)));
-    let out = zeroize::Zeroizing::new(out);
-    crate::crypto::key_file::write_durable_owner_only(path, out.as_bytes())
+    let text = zeroize::Zeroizing::new(std::fs::read_to_string(path)?);
+    let stored = clear_line(&text, "next_leaf")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    set_clear_line(path, &text, "next_leaf", next.max(stored))
 }
 
 /// The leaf counter a key file's clear lines hold, 0 when none.
 fn stored_next_leaf(text: &str) -> Result<u64, String> {
-    let mut next_leaf = 0u64;
-    for line in text.lines().map(str::trim) {
-        if field_name(line) == Some("next_leaf") {
-            next_leaf = line
-                .split_once('=')
-                .map(|(_, v)| v.trim())
-                .unwrap_or_default()
-                .parse()
-                .map_err(|_| String::from("the work-lane key next_leaf is not a number"))?;
-        }
+    clear_line(text, "next_leaf").map_or(Ok(0), |v| {
+        v.parse()
+            .map_err(|_| String::from("the work-lane key next_leaf is not a number"))
+    })
+}
+
+/// Tie the key file at `path` to the chain `chain_id`: the first chain it is
+/// used on is written into its clear `chain` line, and no other takes it.
+///
+/// The leaf of a signature follows from its height, so one key on two networks
+/// signs the same leaves over two chains' messages. That gives the one-time
+/// keys away and costs the member its bond, and the counter in the file does
+/// not see it once the file is copied to a second machine.
+///
+/// # Errors
+///
+/// The file belongs to another chain, a running node signs with an untied
+/// file, or the file cannot be read or written.
+pub fn tie_to_chain(path: &Path, chain_id: u64) -> Result<(), String> {
+    if tied_to(path, chain_id)? {
+        return Ok(());
     }
-    Ok(next_leaf)
+    // A signing node replaces the file at every signature: a write beside it
+    // could take its counter back.
+    let _lock = SigningLock::take(path)?;
+    tie_locked(path, chain_id)
+}
+
+/// Whether the file names `chain_id`; `false` when it names no chain yet.
+fn tied_to(path: &Path, chain_id: u64) -> Result<bool, String> {
+    let text = read_key_text(path)?;
+    let Some(tied) = clear_line(&text, "chain") else {
+        return Ok(false);
+    };
+    if tied.parse() == Ok(chain_id) {
+        return Ok(true);
+    }
+    Err(format!(
+        "the work-lane key file {} belongs to chain {tied}, not {chain_id}: a key that signs on \
+         two networks gives its one-time keys away. Make one for this network with `bud work init`",
+        path.display()
+    ))
+}
+
+/// [`tie_to_chain`] for the process that holds the file's lock.
+fn tie_locked(path: &Path, chain_id: u64) -> Result<(), String> {
+    if tied_to(path, chain_id)? {
+        return Ok(());
+    }
+    set_clear_line(path, &read_key_text(path)?, "chain", chain_id)
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+fn read_key_text(path: &Path) -> Result<zeroize::Zeroizing<String>, String> {
+    std::fs::read_to_string(path)
+        .map(zeroize::Zeroizing::new)
+        .map_err(|e| format!("cannot read the work-lane key file {}: {e}", path.display()))
 }
 
 /// Write a new work-lane key file holding `body` (its `member`, `seed` and
@@ -497,12 +553,14 @@ pub fn write_new(path: &Path, body: &str, password: Option<&str>) -> Result<(), 
 /// # Errors
 ///
 /// Another process signs with the file, accounts other than its owner can
-/// read it, or any error of [`load`].
-pub fn load_for_signing(path: &Path) -> Result<WorkLaneKey, String> {
+/// read it, it belongs to another chain than `chain_id`, or any error of
+/// [`load`].
+pub fn load_for_signing(path: &Path, chain_id: u64) -> Result<WorkLaneKey, String> {
     crate::crypto::key_file::require_owner_only(path)
         .map_err(|e| format!("the work-lane key file: {e}"))?;
     let lock = SigningLock::take(path)?;
     let mut key = load(path)?;
+    tie_locked(path, chain_id)?;
     key.lock = Some(lock);
     // Hashed before the node runs, not when it leads its first lock.
     let _ = key.hcle.commitment(0);
@@ -514,16 +572,16 @@ pub fn load_for_signing(path: &Path) -> Result<WorkLaneKey, String> {
 /// The secret part holds `member=<64 hex>`, `seed=<64 hex>` and, optionally,
 /// `height=<5|20>` (20 by default), one per line. On the testnet it is sealed
 /// (`crypto::key_file`) and opened with the node key password; the
-/// `next_leaf=<n>` counter (0 by default) is a clear line of the same file
-/// either way, so the counter is written without the password.
+/// `next_leaf=<n>` counter (0 by default) and the `chain=<id>` line of
+/// [`tie_to_chain`] are clear lines of the same file either way, so they are
+/// written without the password.
 ///
 /// # Errors
 ///
 /// An unreadable or malformed file, or a sealed file the password does not
 /// open.
 pub fn load(path: &Path) -> Result<WorkLaneKey, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("cannot read the work-lane key file {}: {e}", path.display()))?;
+    let text = read_key_text(path)?;
     let password = if crate::crypto::key_file::is_sealed(text.as_bytes()) {
         Some(crate::crypto::key_file::node_key_password()?)
     } else {
@@ -564,7 +622,7 @@ fn load_text(text: &str, password: Option<&str>, path: &Path) -> Result<WorkLane
                     other => return Err(format!("unknown LMS height {other}")),
                 }
             }
-            "next_leaf" => {}
+            "next_leaf" | "chain" => {}
             other => return Err(format!("unknown work-lane key field {other}")),
         }
     }
@@ -719,17 +777,69 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let mode = |bits| std::fs::Permissions::from_mode(bits);
             std::fs::set_permissions(&path, mode(0o644)).unwrap();
-            assert!(load_for_signing(&path).unwrap_err().contains("chmod 600"));
+            assert!(load_for_signing(&path, 7)
+                .unwrap_err()
+                .contains("chmod 600"));
             std::fs::set_permissions(&path, mode(0o600)).unwrap();
         }
-        let first = load_for_signing(&path).unwrap();
+        let first = load_for_signing(&path, 7).unwrap();
         assert!(first.lock.is_some());
         // A signature replaces the key file; the lock outlives that.
         write_next_leaf(&path, 1).unwrap();
-        assert!(load_for_signing(&path).unwrap_err().contains("cannot lock"));
+        assert!(load_for_signing(&path, 7)
+            .unwrap_err()
+            .contains("cannot lock"));
         assert!(load(&path).unwrap().lock.is_none());
         drop(first);
-        assert_eq!(load_for_signing(&path).unwrap().next_leaf, 1);
+        assert_eq!(load_for_signing(&path, 7).unwrap().next_leaf, 1);
+    }
+
+    /// The leaf follows from the height alone, so a copy of one key file on a
+    /// second network would sign every leaf twice.
+    #[test]
+    fn a_key_file_signs_on_the_network_it_first_signed_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = format!(
+            "member={}\nseed={}\nheight=5\n",
+            "11".repeat(32),
+            "22".repeat(32)
+        );
+        for password in [None, Some("a key password")] {
+            let path = dir.path().join(format!("work-{}.key", password.is_some()));
+            write_new(&path, &body, password).unwrap();
+            write_next_leaf(&path, 5).unwrap();
+            tie_to_chain(&path, 45_261).unwrap();
+            // Tied once, a signature and a second tie leave the line alone.
+            write_next_leaf(&path, 6).unwrap();
+            tie_to_chain(&path, 45_261).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(text.matches("chain=45261\n").count(), 1);
+            assert_eq!(text.matches("next_leaf=6\n").count(), 1);
+            let loaded = load_text(&text, password, &path).unwrap();
+            assert_eq!((loaded.member, loaded.next_leaf), ([0x11; 32], 6));
+            // The copy is refused elsewhere, and nothing is written into it.
+            let copy = dir.path().join("copy.key");
+            std::fs::copy(&path, &copy).unwrap();
+            let refused = tie_to_chain(&copy, 45_260).unwrap_err();
+            assert!(refused.contains("belongs to chain 45261"), "{refused}");
+            assert_eq!(std::fs::read_to_string(&copy).unwrap(), text);
+        }
+        // A file with a line that is no number belongs to no chain it can say.
+        let odd = dir.path().join("odd.key");
+        write_new(&odd, &format!("{body}chain=main\n"), None).unwrap();
+        assert!(load_for_signing(&odd, 1).is_err());
+    }
+
+    /// Whoever ties an untied file writes it, which a signing node does too.
+    #[test]
+    fn an_untied_file_is_not_written_beside_a_signing_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("work.key");
+        write_new(&path, "member=\n", None).unwrap();
+        let lock = SigningLock::take(&path).unwrap();
+        assert!(tie_to_chain(&path, 1).unwrap_err().contains("cannot lock"));
+        drop(lock);
+        tie_to_chain(&path, 1).unwrap();
     }
 
     /// One key file serves every era. Each LMS era is a tree of its own: the

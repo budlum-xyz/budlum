@@ -1292,6 +1292,7 @@ async fn async_main() {
                     }
                     match budlum_core::consensus::ldf::work_key::load_for_signing(
                         std::path::Path::new(&path),
+                        config.network.chain_id().value(),
                     ) {
                         Ok(key) => engine.with_work_lane_key(key),
                         Err(e) => {

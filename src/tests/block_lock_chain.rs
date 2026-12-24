@@ -1166,7 +1166,7 @@ fn work_key_file(dir: &std::path::Path) -> work_key::WorkLaneKey {
         "51".repeat(32)
     );
     work_key::write_new(&path, &body, None).expect("writes");
-    work_key::load_for_signing(&path).expect("loads")
+    work_key::load_for_signing(&path, 1).expect("loads")
 }
 
 /// The lane keys of a genesis all end at one slot, in the middle of an epoch.
