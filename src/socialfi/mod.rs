@@ -8,6 +8,7 @@ use crate::core::address::Address;
 pub use crate::socialfi::types::{
     Nft, NftError, NftMeta, NftMint, NftMintData, NftVisibility, PublicMeta,
 };
+use crate::tokenomics::pool_deposit::crowding_floor;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -335,6 +336,22 @@ impl NftRegistry {
     #[must_use]
     pub fn get_nft(&self, id: u64) -> Option<&Nft> {
         self.nfts.get(&id)
+    }
+
+    /// What a mint locks beside its fee. An NFT stays until its holder burns
+    /// it and a mint costs little, so a crowded table asks for a deposit.
+    pub(crate) fn mint_deposit(&self) -> u64 {
+        crowding_floor(self.nfts.len(), MAX_TOTAL_NFTS)
+    }
+
+    /// What a transfer to `to` locks. Nobody agrees to receive, so NFTs sent
+    /// to an account could fill its list and shut it. Past half full the
+    /// sender pays for the place, and whoever burns the NFT takes it out.
+    pub(crate) fn transfer_deposit(&self, to: &Address) -> u64 {
+        crowding_floor(
+            self.ownership.get(to).map_or(0, Vec::len),
+            MAX_NFTS_PER_OWNER,
+        )
     }
 
     /// The links of an NFT's lineage chain, mint first.
