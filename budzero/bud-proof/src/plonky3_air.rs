@@ -294,7 +294,25 @@ pub const MERKLE_ROUNDS: usize = 4 + 64 * 4 + 4;
 /// `bit_r = (key >> r) & 1` for every round. Ending at zero after 64 rounds
 /// additionally pins `key` to 64 bits, which the old code assumed but never
 /// checked.
+///
+/// The chain is over field elements, so 64 boolean steps alone admit a second
+/// path for a key below `2^32 - 1`: the bits of `key + P`, which is still
+/// below `2^64`. That path ends at another leaf, so a prover could show the
+/// content of one position as the content of another. The rule of
+/// [`COL_CMP_RS1_HI_INV`] closes it here as well. On the first row of level 32
+/// (row [`MERKLE_HALF_ROUND`]) `rem` is the high half of the path; when that
+/// half is all ones, the low half `key - 2^32 * rem` has to be zero.
+///
+/// The three witnesses use columns that only `Div`, `Inv`, `Not` and the
+/// comparisons constrain, which an expansion row is not: `COL_DIV_ZERO` is 1
+/// on row [`MERKLE_HALF_ROUND`] and `COL_DIV_INV` the inverse that proves it,
+/// `COL_INV_ZERO` is 1 when `rem` is `2^32 - 1` and `COL_CMP_RS1_HI_INV` the
+/// inverse that proves that.
 pub const COL_MERKLE_KEY_REM: usize = 916;
+
+/// The expansion row whose remaining key is the high half of the path key:
+/// the first of the four rows of level 32.
+pub const MERKLE_HALF_ROUND: usize = 4 + 32 * 4;
 
 /// Inverse witness for `next_reg_idx - reg_idx`, the column that makes
 /// [`COL_REG_SAME`] mean what its name says.
@@ -413,6 +431,16 @@ pub const COL_RD_IDX_INV: usize = 918;
 /// Before that rule a padding row or the middle of a block could carry the
 /// flag and add an entry to the folded image that no first read backs.
 pub const COL_REG_IS_INIT: usize = 919;
+
+/// Inverse witness of the register index on a row that carries
+/// [`COL_REG_IS_INIT`]: the index of a starting value is not zero.
+///
+/// r0 is the constant zero. The rule on `COL_RD_IDX_INV` keeps a program from
+/// writing to it, but a prover could still state that r0 started at another
+/// value: the first read of r0 carried the flag, and the invented value went
+/// into the image digest, which a caller that takes the digest from the proof
+/// cannot tell from an honest one. Every register move is `Add rd, rs, r0`.
+pub const COL_REG_INIT_INV: usize = 32;
 
 /// Value of the image entry an image row absorbs. See [`COL_IMG_ACTIVE`].
 pub const COL_IMG_VAL: usize = 920;
@@ -1829,6 +1857,32 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
             .when(merkle_hash.clone())
             .when(nxt_rootg.clone())
             .assert_eq(cur[COL_MERKLE_KEY_REM].into(), merkle_bit.clone());
+        // The bits are those of the key and not of `key + P`; see
+        // `COL_MERKLE_KEY_REM`.
+        {
+            let from_half =
+                merkle_round.clone() - AB::Expr::from(AB::F::from_u64(MERKLE_HALF_ROUND as u64));
+            let at_half: AB::Expr = cur[COL_DIV_ZERO].into();
+            let below_max = cu(COL_MERKLE_KEY_REM) - AB::Expr::from(AB::F::from_u64(0xFFFF_FFFF));
+            let is_max: AB::Expr = cur[COL_INV_ZERO].into();
+            let mut on_row = builder.when(is_expand.clone());
+            on_row.assert_eq(
+                at_half.clone(),
+                one.clone() - from_half.clone() * cu(COL_DIV_INV),
+            );
+            on_row.assert_zero(from_half * at_half.clone());
+            on_row.assert_eq(
+                is_max.clone(),
+                one.clone() - below_max.clone() * cu(COL_CMP_RS1_HI_INV),
+            );
+            on_row.assert_zero(below_max * is_max.clone());
+            on_row.assert_zero(
+                at_half
+                    * is_max
+                    * (merkle_key.clone()
+                        - cu(COL_MERKLE_KEY_REM) * AB::Expr::from(AB::F::from_u64(1u64 << 32))),
+            );
+        }
 
         // The root group: one word per row. `held` is the word of the node the row's
         // index names, `diff` its difference from the word read, and `COL_MERKLE_EQ` is 1
@@ -2617,6 +2671,9 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
         // register block. A flagged row receives its entry from the image
         // chain; see `COL_IMG_ACTIVE`.
         builder.assert_zero(r_is_init.clone() * (one.clone() - r_active.clone()));
+        // r0 has no starting value but zero; see `COL_REG_INIT_INV`.
+        let r_init_inv: AB::Expr = cur[COL_REG_INIT_INV].into();
+        builder.assert_zero(r_is_init.clone() * (r_idx.clone() * r_init_inv - one.clone()));
         builder.when_transition().assert_zero(
             r_active.clone() * nr_active.clone() * r_same.clone() * nr_is_init.clone(),
         );
@@ -4645,6 +4702,10 @@ mod base_air_boundary_tests {
         for r in 0..mmat.height() {
             if mmat.values[r * TRACE_WIDTH + COL_MERKLE_ROOTG] == Goldilocks::ONE {
                 mmat.values[r * TRACE_WIDTH + COL_MERKLE_KEY_REM] = Goldilocks::from_u64(7);
+                // The witnesses of the cell follow it.
+                crate::plonky3_prover::fill_merkle_key_halves(
+                    &mut mmat.values[r * TRACE_WIDTH..(r + 1) * TRACE_WIDTH],
+                );
             }
         }
         assert!(

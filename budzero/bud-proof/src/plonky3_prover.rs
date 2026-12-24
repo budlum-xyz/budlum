@@ -869,6 +869,30 @@ fn merkle_hash_lanes(step: &Step) -> Option<[u64; POSEIDON_WIDTH]> {
     Some(lanes)
 }
 
+/// The witnesses that a path key has one bit string, for the expansion row
+/// `row` whose round and remaining key are filled in. See
+/// `COL_MERKLE_KEY_REM`.
+pub(crate) fn fill_merkle_key_halves(row: &mut [Goldilocks]) {
+    let half = Goldilocks::new(MERKLE_HALF_ROUND as u64);
+    for (value, target, flag, inverse) in [
+        (COL_VM_MERKLE_ROUND, half, COL_DIV_ZERO, COL_DIV_INV),
+        (
+            COL_MERKLE_KEY_REM,
+            Goldilocks::new(0xFFFF_FFFF),
+            COL_INV_ZERO,
+            COL_CMP_RS1_HI_INV,
+        ),
+    ] {
+        let diff = (row[value] - target).as_canonical_u64();
+        row[flag] = Goldilocks::new(u64::from(diff == 0));
+        row[inverse] = Goldilocks::new(if diff == 0 {
+            0
+        } else {
+            bud_vm::field_inverse_goldilocks(diff)
+        });
+    }
+}
+
 fn register_events(trace: &[Step]) -> Vec<RegEvent> {
     let mut events = Vec::new();
 
@@ -1977,6 +2001,7 @@ pub fn trace_matrix_class(
             values[row_start + COL_VM_MERKLE_SIBLING] = Goldilocks::new(word);
             values[row_start + COL_VM_MERKLE_ROUND] = Goldilocks::new(round as u64);
             values[row_start + COL_VM_MERKLE_IS_EXPAND] = Goldilocks::new(1);
+            fill_merkle_key_halves(&mut values[row_start..row_start + TRACE_WIDTH]);
             values[row_start + COL_MERKLE_LEAFG] = Goldilocks::new(u64::from(leaf_group));
             values[row_start + COL_MERKLE_ROOTG] = Goldilocks::new(u64::from(root_group));
             values[row_start + COL_MERKLE_HASH] =
@@ -2127,6 +2152,10 @@ pub fn trace_matrix_class(
         };
         values[row_start + COL_REG_ACTIVE] = Goldilocks::new(1);
         values[row_start + COL_REG_IS_INIT] = Goldilocks::new(u64::from(e.is_init));
+        if e.is_init {
+            values[row_start + COL_REG_INIT_INV] =
+                Goldilocks::new(bud_vm::field_inverse_goldilocks(e.idx));
+        }
 
         if i < n_reg - 1 && events[i + 1].idx == e.idx {
             values[row_start + COL_REG_SAME] = Goldilocks::new(1);
@@ -4035,6 +4064,52 @@ mod tests {
         assert!(
             verdict.is_err(),
             "a flipped direction bit verified. verdict={verdict:?}"
+        );
+    }
+
+    /// A key below `2^32 - 1` has a second 64-bit string, `key + P`, that sums
+    /// to the same field element. Walking it ends at another leaf, so the
+    /// content of that position would pass for the content of `key`.
+    #[test]
+    fn rejects_verify_merkle_walking_the_path_of_another_key() {
+        const KEY: u64 = 9;
+        const OTHER: u64 = KEY + bud_vm::GOLDILOCKS_P;
+        let leaf = [0xBEEF, 2, 3, 4];
+        let siblings = merkle_siblings();
+
+        let root = merkle_root_of(KEY, leaf, &siblings);
+        let (program, vm) = merkle_run(&merkle_window(KEY, leaf, &siblings, root));
+        let honest = verify_forged_trace(&program, &vm.trace, vm.gas_limit, vm.gas_used);
+        assert!(honest.is_ok(), "the honest walk must verify: {honest:?}");
+
+        // The leaf sits at `OTHER`, not at `KEY`: the machine says no.
+        let root = merkle_root_of(OTHER, leaf, &siblings);
+        let (program, vm) = merkle_run(&merkle_window(KEY, leaf, &siblings, root));
+        assert_eq!(vm.registers[1], 0);
+
+        // The same run with the walk and the answer of the other key.
+        let mut trace = vm.trace.clone();
+        trace[0].dst_val = 1;
+        let mut node = leaf;
+        for round in 4..bud_vm::MERKLE_ROUNDS {
+            let level = round / 4 - 1;
+            trace[1 + round].merkle_current = Some(node);
+            if round < bud_vm::MERKLE_ROOT_ROUND {
+                trace[1 + round].merkle_key = Some(OTHER);
+                if round % 4 == 3 {
+                    node = if (OTHER >> level) & 1 == 0 {
+                        bud_vm::merkle_node(node, siblings[level])
+                    } else {
+                        bud_vm::merkle_node(siblings[level], node)
+                    };
+                }
+            }
+        }
+        assert_eq!(node, root);
+        let verdict = verify_forged_trace(&program, &trace, vm.gas_limit, vm.gas_used);
+        assert!(
+            verdict.is_err(),
+            "the leaf of another key verified under this one. verdict={verdict:?}"
         );
     }
 
@@ -9742,6 +9817,35 @@ mod tests {
             verdict.is_err(),
             "the starting-file flag was accepted on a padding row. \
              verdict={verdict:?}"
+        );
+    }
+
+    /// r0 is zero from the start of a run. A prover that states another
+    /// starting value for it changes every register move, which is
+    /// `Add rd, rs, r0`.
+    #[test]
+    fn rejects_a_starting_value_for_r0() {
+        let program = vec![
+            inst(Opcode::Load, 1, 0, 0, 7),
+            inst(Opcode::Add, 2, 1, 0, 0),
+            inst(Opcode::Halt, 0, 0, 0, 0),
+        ];
+        let mut vm = Vm::new(1024);
+        let receipt = vm.run_receipt(&program);
+        assert!(receipt.success, "the honest run must succeed");
+        let honest = verify_forged_trace(&program, &vm.trace, vm.gas_limit, vm.gas_used);
+        assert!(honest.is_ok(), "the honest run must verify: {honest:?}");
+
+        let mut trace = vm.trace.clone();
+        trace[0].src1_val = 5;
+        trace[0].src2_val = 5;
+        trace[1].src2_val = 5;
+        trace[1].dst_val = 12;
+        assert_eq!(initial_register_reads(&trace), vec![(0, 5)]);
+        let verdict = verify_forged_trace(&program, &trace, vm.gas_limit, vm.gas_used);
+        assert!(
+            verdict.is_err(),
+            "a run that started with 5 in r0 verified. verdict={verdict:?}"
         );
     }
 
