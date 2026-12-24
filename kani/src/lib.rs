@@ -42,7 +42,8 @@
 //!
 //! [`allocate_capped_seats`] is a model of the per-entity cap, not of
 //! production's allocator (largest remainder, `validators::committee`), so
-//! no comparison binds it.
+//! no comparison binds it. The allocator is held to the same rules over drawn
+//! weights by `drawn_committees_keep_the_cap_and_the_order_of_weights`.
 //!
 //! The harness-count gate (`xtask/gates/src/gates/kani.rs`) checks that every
 //! declared harness ran.
