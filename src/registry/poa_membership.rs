@@ -36,6 +36,10 @@ pub enum MembershipStatus {
     /// Approved and currently authorized to act in the `PoA` domain.
     Approved,
     /// Approval revoked (compliance action, offboarding, ...).
+    ///
+    /// Only an admin's approval ends it. A revoked account may hand in a new
+    /// dossier, and the record then names no decider until an admin answers,
+    /// but it stays revoked.
     Revoked,
     /// Application rejected.
     Rejected,
@@ -461,6 +465,11 @@ impl PoaMembershipRegistry {
     /// Step 1 of admission: a candidate submits a KYC commitment. This does NOT
     /// Grant any authority - it only creates a `Pending` record.
     ///
+    /// A revoked account stays revoked while it waits. Turning it back into
+    /// an ordinary applicant let whoever held a revoked key wipe the
+    /// revocation with one transaction, and the last admin could then leave
+    /// (`check_admin_leaves`) and give that key its vote back.
+    ///
     /// # Errors
     ///
     /// Returns an error if the operation fails.
@@ -473,12 +482,21 @@ impl PoaMembershipRegistry {
         if kyc_commitment == [0u8; 32] {
             return Err(PoaMembershipError::MissingKyc);
         }
-        if let Some(existing) = self.members.get(&(domain, account)) {
-            if matches!(
-                existing.status,
-                MembershipStatus::Pending | MembershipStatus::Approved
-            ) {
+        if let Some(existing) = self.members.get_mut(&(domain, account)) {
+            let waits =
+                existing.status == MembershipStatus::Revoked && existing.decided_by.is_none();
+            if waits
+                || matches!(
+                    existing.status,
+                    MembershipStatus::Pending | MembershipStatus::Approved
+                )
+            {
                 return Err(PoaMembershipError::AlreadyApplied { account, domain });
+            }
+            if existing.status == MembershipStatus::Revoked {
+                existing.kyc_commitment = kyc_commitment;
+                existing.decided_by = None;
+                return Ok(());
             }
         } else {
             // A rejected record says nothing the audit trail does not, and
@@ -530,7 +548,8 @@ impl PoaMembershipRegistry {
         }
     }
 
-    /// Reject a pending application (admin only).
+    /// Reject a pending application (admin only). The new dossier of a
+    /// revoked account is rejected back to its revocation.
     ///
     /// # Errors
     ///
@@ -549,6 +568,10 @@ impl PoaMembershipRegistry {
         match member.status {
             MembershipStatus::Pending => {
                 member.status = MembershipStatus::Rejected;
+                member.decided_by = Some(admin);
+                Ok(())
+            }
+            MembershipStatus::Revoked if member.decided_by.is_none() => {
                 member.decided_by = Some(admin);
                 Ok(())
             }

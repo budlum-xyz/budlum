@@ -7282,11 +7282,7 @@ impl Blockchain {
                 if tx.amount != 0 || tx.to != Address::zero() || !tx.data.is_empty() {
                     reasons.push("invalid_ai_operator_unbond_shape".to_string());
                 }
-                if !self
-                    .state
-                    .registry
-                    .is_active(&tx.from, crate::registry::role::roles::AI_OPERATOR)
-                {
+                if !self.state.ai_bond_can_leave(&tx.from) {
                     reasons.push("ai_operator_not_active".to_string());
                 }
                 if self

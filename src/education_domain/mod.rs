@@ -20,8 +20,10 @@ use crate::registry::role::RoleId;
 
 /// Domain tag committing an Education Domain artifact record.
 pub const DOMAIN_EDUCATION_ARTIFACT: &[u8] = b"BDLM_BUD_EDUCATION_ARTIFACT_V1";
-/// Industry sponsor permissionless role id.
-pub const ROLE_INDUSTRY_SPONSOR: RoleId = RoleId(10);
+/// Industry sponsor permissionless role id. It was 10, the id of the work
+/// lane validator (`roles::WORK_VALIDATOR`), so a sponsor read as one
+/// everywhere a role is shown or looked up.
+pub const ROLE_INDUSTRY_SPONSOR: RoleId = RoleId(12);
 /// Research contributor permissionless role id.
 pub const ROLE_RESEARCH_CONTRIBUTOR: RoleId = RoleId(11);
 
