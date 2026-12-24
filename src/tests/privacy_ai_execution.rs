@@ -571,7 +571,7 @@ fn private_transfer_spending_an_unregistered_commitment_is_refused() {
     let from = Address::from(kp.public_key_bytes());
     let mut state = funded_state(from, 1_000_000);
     let (sub, c_in, c_out) = transfer_fixture(&kp, &mut state);
-    state.note_registry = L1NoteRegistry::default();
+    state.note_registry = L1NoteRegistry::default().into();
     let tx = signed_tx(
         &kp,
         crate::core::transaction::DEFAULT_CHAIN_ID,

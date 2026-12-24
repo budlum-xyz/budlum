@@ -126,7 +126,7 @@ mod tests {
         forged
             .register("evil.bud".to_string(), eve, 0, 100)
             .expect("register");
-        snap.bns_registry = Some(forged);
+        snap.bns_registry = Some(forged.into());
 
         // Schema-4: the BNS registry is part of the digest, so the mutation has
         // to be refused.

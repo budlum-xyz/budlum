@@ -2,6 +2,7 @@
 
 use crate::consensus::pos::SlashingEvidence;
 use crate::core::address::Address;
+use crate::core::shared::Shared;
 
 #[cfg(test)]
 fn test_addr_from_byte(byte: u8) -> crate::core::address::Address {
@@ -686,17 +687,17 @@ pub struct AccountState {
     /// Lifetime total removed from supply by `burn_from`. Burned BUD must not
     /// reopen mint headroom, so issuance is committed supply plus this total.
     pub burned_total: u64,
-    pub bns_registry: crate::bns::BnsRegistry,
-    pub nft_registry: crate::socialfi::NftRegistry,
+    pub bns_registry: Shared<crate::bns::BnsRegistry>,
+    pub nft_registry: Shared<crate::socialfi::NftRegistry>,
     /// Identity registry (`did:bud`): DID records, credential commitments and
     /// revocations. Persisted through the snapshot's schema-5 field; the
     /// state root folds its `root()` only when non-empty, on the bns pattern.
-    pub identity: crate::registry::IdentityRegistry,
+    pub identity: Shared<crate::registry::IdentityRegistry>,
     /// Folder memberships over the NFT ids (`socialfi::vault`): the state
     /// the folders live in, not a copy of the folders' contents. Persisted
     /// through the snapshot's schema-6 field; the state root folds its
     /// `root()` only when non-empty, on the identity pattern.
-    pub vault: crate::socialfi::VaultRegistry,
+    pub vault: Shared<crate::socialfi::VaultRegistry>,
     /// The quantum-account registry (`account_abstraction::registry`).
     ///
     /// Consensus state: an account registered through the replay-safe
@@ -705,7 +706,7 @@ pub struct AccountState {
     /// pattern, so a chain that never opened account abstraction keeps the
     /// roots it always had. Persisted through the snapshot's schema-16 field
     /// and digested under the same gate.
-    pub quantum_accounts: crate::account_abstraction::QuantumAccountRegistry,
+    pub quantum_accounts: Shared<crate::account_abstraction::QuantumAccountRegistry>,
     /// The scheme and suite statuses of this chain.
     ///
     /// Consensus state: every signature check that decides a block or a
@@ -726,11 +727,11 @@ pub struct AccountState {
     /// state nobody wired is a plain `PoS` state, and the master registry
     /// refuses writes there.
     pub execution_domain: crate::domain::ConsensusKind,
-    pub marketplace: crate::data_market::MarketplaceRegistry,
-    pub budlumxyz: crate::budlumxyz::BudlumxyzRegistry,
-    pub ai_registry: crate::ai::registry::AiRegistry,
+    pub marketplace: Shared<crate::data_market::MarketplaceRegistry>,
+    pub budlumxyz: Shared<crate::budlumxyz::BudlumxyzRegistry>,
+    pub ai_registry: Shared<crate::ai::registry::AiRegistry>,
     /// Parallel note subtree (privacy transfers).
-    pub note_registry: crate::privacy::L1NoteRegistry,
+    pub note_registry: Shared<crate::privacy::L1NoteRegistry>,
     pub bridge_state: BridgeState,
     /// `PoA` admission: who may act in each permissioned domain, and until when.
     ///
@@ -771,7 +772,7 @@ pub struct AccountState {
     /// Account policies: the keys every policy-signed transaction is held
     /// to, and each device's leaf counter. Rooted (`auth_policy_v1`) and
     /// snapshotted (schema 18).
-    pub auth_policies: crate::account_abstraction::auth_policy::AuthPolicyRegistry,
+    pub auth_policies: Shared<crate::account_abstraction::auth_policy::AuthPolicyRegistry>,
     /// The settlement registries (the external-domain intake first): state
     /// that used to live on `Blockchain`, outside the state root, written by
     /// operator RPCs. Written only by block execution now, and folded into
@@ -856,7 +857,7 @@ pub struct AccountState {
     /// Permissionless registry: stake-based membership for
     /// Validator/relayer/prover roles. `PermissionlessRegistry::new`
     /// Gives a deterministic empty state for tests and fresh chains.
-    pub registry: crate::registry::PermissionlessRegistry,
+    pub registry: Shared<crate::registry::PermissionlessRegistry>,
     /// Liveness tracker: per-epoch participation counters used
     /// To detect absent validators and trigger liveness slashing.
     pub liveness: crate::registry::LivenessTracker,
@@ -880,10 +881,10 @@ pub struct AccountState {
     pub validator_directory: crate::validators::ValidatorDirectory,
     /// The B.U.D. registry: objects, references, shares and audits.
     /// Rooted and snapshotted.
-    pub bud: crate::bud::registry::BudRegistry,
+    pub bud: Shared<crate::bud::registry::BudRegistry>,
     /// Universal Execution Layer state: per-environment namespaces, alias table,
     /// asset registry, deploy freeze flags and UEL base fee.
-    pub execution_state: crate::execution::coordinator::state::ExecutionState,
+    pub execution_state: Shared<crate::execution::coordinator::state::ExecutionState>,
     /// Governance-queued compliance freezes/unfreezes awaiting
     /// application (see [`PendingPoaCompliance`]).
     pub pending_poa_freezes: Vec<PendingPoaCompliance>,
@@ -1005,26 +1006,27 @@ impl AccountState {
             carriage_credits: std::collections::BTreeSet::new(),
             tx_facts: std::collections::BTreeSet::new(),
             governance: GovernanceState::default(),
-            bns_registry: crate::bns::BnsRegistry::new(),
-            nft_registry: crate::socialfi::NftRegistry::new(),
-            identity: crate::registry::IdentityRegistry::new(),
-            vault: crate::socialfi::VaultRegistry::new(),
-            quantum_accounts: crate::account_abstraction::QuantumAccountRegistry::new(),
+            bns_registry: crate::bns::BnsRegistry::new().into(),
+            nft_registry: crate::socialfi::NftRegistry::new().into(),
+            identity: crate::registry::IdentityRegistry::new().into(),
+            vault: crate::socialfi::VaultRegistry::new().into(),
+            quantum_accounts: crate::account_abstraction::QuantumAccountRegistry::new().into(),
             scheme_registry: crate::crypto::scheme::SchemeStatusRegistry::genesis(),
             execution_domain: crate::domain::ConsensusKind::PoS,
-            marketplace: crate::data_market::MarketplaceRegistry::new(),
-            ai_registry: crate::ai::registry::AiRegistry::new(),
-            note_registry: crate::privacy::L1NoteRegistry::new(),
+            marketplace: crate::data_market::MarketplaceRegistry::new().into(),
+            ai_registry: crate::ai::registry::AiRegistry::new().into(),
+            note_registry: crate::privacy::L1NoteRegistry::new().into(),
             bridge_state: BridgeState::new(),
             poa_onboarding: crate::registry::poa_onboarding::PoAOnboarding::new(),
             poa_admitted: BTreeMap::new(),
             message_registry: CrossDomainMessageRegistry::new(),
-            budlumxyz: crate::budlumxyz::BudlumxyzRegistry::new(),
+            budlumxyz: crate::budlumxyz::BudlumxyzRegistry::new().into(),
             external_roots: BTreeMap::new(),
             external_bond_escrow: BTreeMap::new(),
             pool_deposit_escrow: BTreeMap::new(),
             pool_deposit_rows: BTreeMap::new(),
-            auth_policies: crate::account_abstraction::auth_policy::AuthPolicyRegistry::default(),
+            auth_policies: crate::account_abstraction::auth_policy::AuthPolicyRegistry::default()
+                .into(),
             settlement: crate::settlement::SettlementRegistries::new(),
             base_fee: MIN_TX_FEE,
             dirty_accounts: HashSet::new(),
@@ -1036,15 +1038,15 @@ impl AccountState {
             message_root: [0u8; 32],
             settlement_root: [0u8; 32],
             global_header_summary: [0u8; 32],
-            registry: crate::registry::PermissionlessRegistry::new(),
+            registry: crate::registry::PermissionlessRegistry::new().into(),
             liveness: crate::registry::LivenessTracker::new(),
             invalid_votes: crate::registry::InvalidVoteTracker::new(),
             pending_domain_unfreezes: Vec::new(),
             pending_domain_tip_resets: Vec::new(),
             poa_compliance: crate::registry::PoaComplianceRegistry::new(),
             validator_directory: crate::validators::ValidatorDirectory::new(),
-            bud: crate::bud::registry::BudRegistry::default(),
-            execution_state: crate::execution::coordinator::state::ExecutionState::new(),
+            bud: crate::bud::registry::BudRegistry::default().into(),
+            execution_state: crate::execution::coordinator::state::ExecutionState::new().into(),
             burned_total: 0,
             pending_poa_freezes: Vec::new(),
             pending_poa_unfreezes: Vec::new(),
@@ -6931,27 +6933,77 @@ impl AccountState {
         tree.insert("bridge_v1", self.bridge_root);
         tree.insert("message_v1", self.message_root);
         tree.insert("settlement_window_v1", self.settlement_root);
-        tree.insert("ai_v1", self.ai_registry.state_root());
-        tree.insert("note_v1", self.note_registry.state_root());
+        tree.insert(
+            "ai_v1",
+            self.ai_registry
+                .root_of(crate::ai::registry::AiRegistry::state_root),
+        );
+        tree.insert(
+            "note_v1",
+            self.note_registry
+                .root_of(crate::privacy::L1NoteRegistry::state_root),
+        );
         tree.insert("proof_market_v1", self.proof_market.root());
-        tree.insert("bns_v1", self.bns_registry.root());
-        tree.insert("socialfi_v1", self.nft_registry.root());
-        tree.insert("identity_v1", self.identity.root());
-        tree.insert("vault_v1", self.vault.root());
-        tree.insert("quantum_accounts_v1", self.quantum_accounts.root());
+        tree.insert(
+            "bns_v1",
+            self.bns_registry.root_of(crate::bns::BnsRegistry::root),
+        );
+        tree.insert(
+            "socialfi_v1",
+            self.nft_registry
+                .root_of(crate::socialfi::NftRegistry::root),
+        );
+        tree.insert(
+            "identity_v1",
+            self.identity
+                .root_of(crate::registry::IdentityRegistry::root),
+        );
+        tree.insert(
+            "vault_v1",
+            self.vault.root_of(crate::socialfi::VaultRegistry::root),
+        );
+        tree.insert(
+            "quantum_accounts_v1",
+            self.quantum_accounts
+                .root_of(crate::account_abstraction::QuantumAccountRegistry::root),
+        );
         tree.insert("scheme_registry_v1", self.scheme_registry.commitment());
-        tree.insert("pollen_v1", self.marketplace.root());
-        tree.insert("hub_v1", self.budlumxyz.root());
-        tree.insert("registry_v1", self.registry.root());
+        tree.insert(
+            "pollen_v1",
+            self.marketplace
+                .root_of(crate::data_market::MarketplaceRegistry::root),
+        );
+        tree.insert(
+            "hub_v1",
+            self.budlumxyz
+                .root_of(crate::budlumxyz::BudlumxyzRegistry::root),
+        );
+        tree.insert(
+            "registry_v1",
+            self.registry
+                .root_of(crate::registry::PermissionlessRegistry::root),
+        );
         tree.insert("liveness_v1", self.liveness.root());
         tree.insert("invalid_votes_v1", self.invalid_votes.root());
         tree.insert("poa_admission_v1", self.poa_onboarding.root());
         tree.insert("poa_compliance_v1", self.poa_compliance.root());
         tree.insert("validator_directory_v1", self.validator_directory.root());
-        tree.insert("bud_v1", self.bud.state_root());
+        tree.insert(
+            "bud_v1",
+            self.bud
+                .root_of(crate::bud::registry::BudRegistry::state_root),
+        );
         tree.insert("key_release_v1", self.bud.key_release_root());
-        tree.insert("auth_policy_v1", self.auth_policies.root());
-        tree.insert("uel_execution_v1", self.execution_state.execution_root());
+        tree.insert(
+            "auth_policy_v1",
+            self.auth_policies
+                .root_of(crate::account_abstraction::auth_policy::AuthPolicyRegistry::root),
+        );
+        tree.insert(
+            "uel_execution_v1",
+            self.execution_state
+                .root_of(crate::execution::coordinator::state::ExecutionState::execution_root),
+        );
         tree.insert(
             "external_roots_v1",
             encoded(
@@ -6985,7 +7037,9 @@ impl AccountState {
         tree.insert("work_lane_v1", self.settlement.work_lane.root());
         tree.insert(
             crate::consensus::notary::NOTARY_MODULE_TAG,
-            self.settlement.notary.root(),
+            self.settlement
+                .notary
+                .root_of(crate::consensus::notary::NotaryRegistry::root),
         );
         tree.insert("governance_v1", self.governance.root());
         tree.insert(

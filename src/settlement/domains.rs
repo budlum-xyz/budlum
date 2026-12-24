@@ -5575,13 +5575,14 @@ mod tests {
 
         // The bidder paid for a previous liveness fault elsewhere. Its role
         // remains Active, so this separate unhonoured award remains slashable.
+        let half = state.registry.params().liveness_slash_ratio_fixed / 2;
         state
             .registry
             .slash_role_only(
                 relayer,
                 crate::registry::role::roles::RELAYER,
                 crate::registry::permissionless::SlashingCondition::LivenessFault,
-                state.registry.params().liveness_slash_ratio_fixed / 2,
+                half,
             )
             .unwrap();
         let registration = state

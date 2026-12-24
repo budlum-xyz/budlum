@@ -1994,7 +1994,7 @@ mod tests {
         let seller = Address::from([8; 32]);
         let mut state = AccountState::new();
         state.current_block_height = 12;
-        state.auth_policies = reg;
+        state.auth_policies = reg.into();
         state.add_balance(&from, FUNDS);
         let mut buy = |state: &mut AccountState, price: u64, leaf: u32| {
             let cid = crate::bud::ContentId::public(&leaf.to_le_bytes());
