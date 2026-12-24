@@ -1821,33 +1821,29 @@ mod tests {
         }
     }
 
-    /// Equality on struct values stays allowed (comparing two pointers for
-    /// Equality is meaningful) - the hardening rejects only arithmetic and
-    /// Ordering on struct/void operands.
+    /// `==` on two structs compared their heap addresses: `p == q` was false
+    /// for equal points, and `h1 != h2` held for two equal digests. It is
+    /// refused; the fields are what a contract compares.
     #[test]
-    fn test_struct_equality_still_allowed() {
-        let source = r#"
-            contract StructEq {
-                struct Point {
-                    x: u64,
-                    y: u64,
-                }
-
-                pub fn main() {
-                    let p = Point { x: 1, y: 2 };
-                    let q = Point { x: 1, y: 2 };
-                    let same = p == q;
-                    emit Result(same);
-                }
-            }
-        "#;
-
-        let res = compile(source, IsaProfile::Production);
-        assert!(
-            res.is_ok(),
-            "struct equality should still compile: {:?}",
-            res.err()
-        );
+    fn struct_equality_is_refused_and_field_equality_works() {
+        let program = |same: &str| {
+            format!(
+                "contract StructEq {{
+                    struct Point {{ x: u64, y: u64, }}
+                    pub fn main() {{
+                        let p = Point {{ x: 1, y: 2 }};
+                        let q = Point {{ x: 1, y: 2 }};
+                        emit Result({same});
+                    }}
+                }}"
+            )
+        };
+        for op in ["==", "!="] {
+            let err = compile(&program(&format!("p {op} q")), IsaProfile::Production)
+                .expect_err("struct comparison");
+            assert!(err.to_string().contains("compare their fields"), "{err}");
+        }
+        assert_eq!(run_events(&program("p.x == q.x")), vec![1]);
     }
 
     // === CONDITION TYPE HARDENING ==============================================

@@ -1766,6 +1766,27 @@ impl Wait {
     }
 }
 
+/// Merge the catalog version this machine sealed last into `cat`, the one
+/// read at `head`. Two devices that write over the same version leave the
+/// chain pointing at one of the two; the other still stands as an object of
+/// this wallet, and its entries (and the origins that revoke its grants)
+/// come back here. A version that is not `live` on the chain never landed,
+/// or was replaced by one that carries it, and adds nothing.
+fn merge_standing(
+    cat: &mut Catalog,
+    head: Option<ObjectKey>,
+    (object, key): &(Object, ObjectKey),
+    root: &DataRoot,
+    live: &dyn Fn(&ObjectKey) -> Result<bool, String>,
+) -> Result<(), String> {
+    if head == Some(*key) || !live(key)? {
+        return Ok(());
+    }
+    let (ours, _) = Catalog::open(object, root).map_err(|e| format!("catalog: {e}"))?;
+    cat.merge(&ours);
+    Ok(())
+}
+
 /// A file removed when this goes out of scope, unless kept.
 struct TempFile(Option<PathBuf>);
 
@@ -1787,6 +1808,40 @@ impl Drop for TempFile {
     }
 }
 
+/// The most objects open inside one another in one view. The chain admits maps
+/// three deep over plain content, or a derivative over its base; the rest is
+/// room.
+const MAX_VIEW_NESTING: u8 = 8;
+
+/// How many objects a view is inside of. A node's record, or a container
+/// lying beside a played one, can name an object as its own base, and the
+/// check of the base's content comes only after the base was viewed.
+#[derive(Clone, Default)]
+struct Nesting(std::rc::Rc<std::cell::Cell<u8>>);
+
+/// One object open in a [`Nesting`], closed when dropped.
+struct Nested(Nesting);
+
+impl Nesting {
+    fn enter(&self) -> Result<Nested, String> {
+        let open = self.0.get();
+        if open >= MAX_VIEW_NESTING {
+            return Err(format!(
+                "more than {MAX_VIEW_NESTING} objects stand on one another: no chain admits that"
+            ));
+        }
+        self.0.set(open + 1);
+        Ok(Nested(self.clone()))
+    }
+}
+
+impl Drop for Nested {
+    fn drop(&mut self) {
+        let open = &self.0 .0;
+        open.set(open.get().saturating_sub(1));
+    }
+}
+
 /// One invocation: the wallet, its Data Root, the node and the nonce run.
 struct Session {
     rpc: String,
@@ -1803,6 +1858,8 @@ struct Session {
     /// The directory a played container sits in: a base's container there
     /// is read before the network.
     local: std::cell::RefCell<Option<PathBuf>>,
+    /// The objects the view in progress is inside of.
+    nesting: Nesting,
     /// The pace every `bud_storage*` call and push of this run keeps.
     pace: Pace,
 }
@@ -1826,6 +1883,7 @@ impl Session {
             wait: Duration::from_secs(wait_secs),
             limits: std::cell::OnceCell::new(),
             local: std::cell::RefCell::new(None),
+            nesting: Nesting::default(),
             pace: Pace::new(CALLS_PER_SEC),
         })
     }
@@ -1914,9 +1972,31 @@ impl Session {
         Ok(plan)
     }
 
-    /// The wallet catalog the chain points at, and that version's object.
-    /// A wallet that never wrote one starts empty.
+    /// The wallet catalog the chain points at with what this machine wrote
+    /// and another device's version left out, and the object pointed at. A
+    /// wallet that never wrote one starts empty.
     fn load_catalog(&self) -> Result<(Catalog, Option<ObjectKey>), String> {
+        let (mut cat, head) = self.pointed_catalog()?;
+        // The copy kept here only adds to what the chain points at: one that
+        // does not read is said and left.
+        let local = self.local_catalog().unwrap_or_else(|e| {
+            eprintln!("note: the catalog copy kept here does not read: {e}");
+            None
+        });
+        if let Some(local) = local {
+            merge_standing(&mut cat, head, &local, &self.root, &|key| {
+                let answer = self.call(
+                    "bud_storageGetObject",
+                    json!({ "object": hex::encode(key) }),
+                )?;
+                Ok(answer.get("status").and_then(Value::as_str) == Some("live"))
+            })?;
+        }
+        Ok((cat, head))
+    }
+
+    /// The wallet catalog the chain points at, and that version's object.
+    fn pointed_catalog(&self) -> Result<(Catalog, Option<ObjectKey>), String> {
         let ptr = self.call(
             "bud_storageGetCatalog",
             json!({ "tag": hex::encode(self.root.catalog_tag()) }),
@@ -2180,6 +2260,7 @@ impl Session {
         key: Option<&ContentKey>,
         out: &mut dyn Write,
     ) -> Result<u64, String> {
+        let _nested = self.nesting.enter()?;
         let (record, seg) = self.record_of(object)?;
         // A container beside a played one is read before the network.
         if let Some((file, guard)) = qr::local_object(self, object, &record)? {
@@ -3609,34 +3690,64 @@ impl S3Reply {
     }
 }
 
+/// Why a body in `aws-chunked` framing is refused, and what to set.
+const CHUNKED: &str = "the face takes a plain body, not aws-chunked: set the client's \
+     request checksum calculation to when_required and turn payload signing off";
+
+/// How long the face waits on one read or write: it serves one call at a
+/// time, so a silent connection must not hold it.
+const S3_IO_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// The request line, headers and the rest of the stream of one call.
 struct S3Request {
     method: String,
     target: String,
     content_length: Option<u64>,
     content_type: String,
-    reader: std::io::BufReader<std::net::TcpStream>,
+    reader: std::io::BufReader<Box<dyn Read>>,
 }
 
-fn read_s3_request(stream: &std::net::TcpStream) -> Result<S3Request, String> {
+/// Whether a `Host` header names this machine's loopback: `localhost` or a
+/// loopback address, with or without a port.
+fn is_loopback_host(host: &str) -> bool {
+    let name = match host.strip_prefix('[') {
+        Some(rest) => rest.split_once(']').map_or("", |(name, _)| name),
+        None => host.rsplit_once(':').map_or(host, |(name, _)| name),
+    };
+    name.eq_ignore_ascii_case("localhost")
+        || name
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Read one call's request line and headers.
+///
+/// The face opens sealed objects and spends for whoever calls it, so a
+/// request must name the loopback it was sent to: a web page whose name was
+/// pointed at this machine carries its own name there. A body in `aws-chunked`
+/// framing is refused, since its frames would be stored as content.
+fn read_s3_request(stream: Box<dyn Read>) -> Result<S3Request, String> {
     use std::io::BufRead as _;
-    const MAX_HEAD: usize = 16 * 1024;
-    let mut reader = std::io::BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
-    let mut line = String::new();
-    let mut head_len = 0usize;
-    reader.read_line(&mut line).map_err(|e| e.to_string())?;
-    head_len += line.len();
+    const MAX_HEAD: u64 = 16 * 1024;
+    let mut reader = std::io::BufReader::new(stream);
+    let mut head = Read::by_ref(&mut reader).take(MAX_HEAD);
+    let mut next_line = || -> Result<String, String> {
+        let mut line = String::new();
+        head.read_line(&mut line).map_err(|e| e.to_string())?;
+        if line.ends_with('\n') {
+            Ok(line)
+        } else {
+            Err(String::from("the request head is cut short or over 16 KiB"))
+        }
+    };
+    let line = next_line()?;
     let mut parts = line.split_whitespace();
     let method = parts.next().ok_or("an empty request")?.to_string();
     let target = parts.next().ok_or("a request with no target")?.to_string();
     let (mut content_length, mut content_type) = (None, String::from("application/octet-stream"));
+    let mut host = None;
     loop {
-        let mut header = String::new();
-        reader.read_line(&mut header).map_err(|e| e.to_string())?;
-        head_len += header.len();
-        if head_len > MAX_HEAD {
-            return Err(String::from("the request head is over 16 KiB"));
-        }
+        let header = next_line()?;
         let header = header.trim_end();
         if header.is_empty() {
             break;
@@ -3645,9 +3756,24 @@ fn read_s3_request(stream: &std::net::TcpStream) -> Result<S3Request, String> {
             match name.trim().to_ascii_lowercase().as_str() {
                 "content-length" => content_length = value.trim().parse().ok(),
                 "content-type" => content_type = value.trim().chars().take(128).collect(),
+                "host" if host.is_some() => {
+                    return Err(String::from("the request names two hosts"));
+                }
+                "host" => host = Some(value.trim().to_string()),
+                "content-encoding" if value.to_ascii_lowercase().contains("aws-chunked") => {
+                    return Err(String::from(CHUNKED));
+                }
+                "x-amz-content-sha256" if value.trim().starts_with("STREAMING-") => {
+                    return Err(String::from(CHUNKED));
+                }
                 _ => {}
             }
         }
+    }
+    if !host.as_deref().is_some_and(is_loopback_host) {
+        return Err(String::from(
+            "the request does not name this machine's loopback as its host",
+        ));
     }
     Ok(S3Request {
         method,
@@ -3684,7 +3810,13 @@ fn serve_s3(
     println!("S3 face for {bucket} on http://{addr} (path-style; objects sealed on this machine)");
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
-        let reply = match read_s3_request(&stream) {
+        let request = stream
+            .set_read_timeout(Some(S3_IO_TIMEOUT))
+            .and_then(|()| stream.set_write_timeout(Some(S3_IO_TIMEOUT)))
+            .and_then(|()| stream.try_clone())
+            .map_err(|e| e.to_string())
+            .and_then(|reader| read_s3_request(Box::new(reader)));
+        let reply = match request {
             Ok(request) => s3_call(s, bucket, lifetime, request),
             Err(e) => S3Reply::xml(
                 400,
@@ -3760,8 +3892,10 @@ fn s3_call(
                 return fail(404, "NoSuchKey", format!("no object {key}"));
             };
             let content_key = s.key_of(&entry);
-            let path = std::env::temp_dir().join(format!(
-                "bud-s3-{}-{}",
+            // The opened content stays in the wallet's own folder: a shared
+            // one lets another account place the file first.
+            let path = s.state_dir.join(format!(
+                ".bud-s3-{}-{}",
                 std::process::id(),
                 hex::encode(entry.object)
             ));
@@ -3799,7 +3933,9 @@ fn s3_call(
                     "a larger file goes through bud storage put".into(),
                 );
             }
-            let path = std::env::temp_dir().join(format!("bud-s3-put-{}", std::process::id()));
+            let path = s
+                .state_dir
+                .join(format!(".bud-s3-put-{}", std::process::id()));
             let guard = TempFile::new(&path);
             let copied = create_private(&path).and_then(|mut file| {
                 let mut body = (&mut request.reader).take(len);
@@ -3823,6 +3959,9 @@ fn s3_call(
                 dictionary: None,
             };
             if let Err(e) = put(s, &path, &how, &name, &kind) {
+                // A transaction that never landed leaves a gap after it: the
+                // next call reads the nonce from the chain again.
+                s.next_nonce = None;
                 return fail(500, "InternalError", e);
             }
             drop(guard);
@@ -3966,6 +4105,83 @@ mod lifetime_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_catalog_version_another_device_wrote_past_comes_back() {
+        let root = DataRoot::from_seed(&[3; 32]);
+        let sealed = |cat: &Catalog, prev| {
+            let object = cat.seal(&root, fresh_sealed_salt(), prev).unwrap();
+            let bytes = object.encode().unwrap();
+            let profile = budlum_core::bud::limits::Profile::P0;
+            let key = commit_object(&bytes, &profile).unwrap();
+            (object, key)
+        };
+        let mut base = Catalog::new();
+        base.append(1, CatalogOp::Add(entry("base", 1))).unwrap();
+        let mut mine = base.clone();
+        mine.append(1, CatalogOp::Add(entry("mine", 2))).unwrap();
+        let mut theirs = base.clone();
+        theirs
+            .append(9, CatalogOp::Add(entry("theirs", 3)))
+            .unwrap();
+        let local = sealed(&mine, None);
+        let head = Some([8; 32]);
+        let names = |cat: &Catalog| -> Vec<String> {
+            cat.view().entries.into_values().map(|e| e.name).collect()
+        };
+
+        // Theirs landed last: the chain points past mine, which still stands.
+        let mut cat = theirs.clone();
+        merge_standing(&mut cat, head, &local, &root, &|_| Ok(true)).unwrap();
+        assert_eq!(names(&cat), ["base", "mine", "theirs"]);
+        assert!(cat.next_index(1) > 2, "the index of mine is not used again");
+
+        // Mine never landed (or was replaced): nothing of it is shown.
+        let mut cat = theirs.clone();
+        merge_standing(&mut cat, head, &local, &root, &|_| Ok(false)).unwrap();
+        assert_eq!(names(&cat), ["base", "theirs"]);
+
+        // The pointed version is read already; the chain is not asked.
+        let mut cat = mine.clone();
+        let asked = |_: &ObjectKey| Err(String::from("asked"));
+        merge_standing(&mut cat, Some(local.1), &local, &root, &asked).unwrap();
+        assert_eq!(names(&cat), ["base", "mine"]);
+        assert!(merge_standing(&mut cat, head, &local, &root, &asked).is_err());
+    }
+
+    #[test]
+    fn the_s3_face_answers_only_a_plain_request_to_loopback() {
+        let read = |head: &str| {
+            let bytes = std::io::Cursor::new(head.as_bytes().to_vec());
+            read_s3_request(Box::new(bytes))
+        };
+        let with = |headers: &str| read(&format!("PUT /a.bud/k HTTP/1.1\r\n{headers}\r\nbody"));
+        for host in [
+            "localhost:9000",
+            "127.0.0.1:9000",
+            "127.0.0.1",
+            "[::1]:9000",
+        ] {
+            let mut request = with(&format!("Host: {host}\r\nContent-Length: 4\r\n")).unwrap();
+            assert_eq!(request.content_length, Some(4));
+            let mut body = String::new();
+            request.reader.read_to_string(&mut body).unwrap();
+            assert_eq!(body, "body");
+        }
+        for headers in [
+            "",
+            "Host: evil.example:9000\r\n",
+            "Host: 127.0.0.1.evil.example\r\n",
+            "Host: localhost\r\nHost: evil.example\r\n",
+            "Host: localhost\r\nContent-Encoding: aws-chunked\r\n",
+            "Host: localhost\r\nx-amz-content-sha256: STREAMING-UNSIGNED-PAYLOAD-TRAILER\r\n",
+        ] {
+            assert!(with(headers).is_err(), "{headers}");
+        }
+        // A head that ends early or never ends is no request.
+        assert!(read("GET /a.bud/k HTTP/1.1\r\nHost: localhost\r\n").is_err());
+        assert!(read(&"x".repeat(1 << 20)).is_err());
+    }
 
     /// A batch the holder refused is offered again until it is taken; one
     /// that is never taken fails the delivery instead of being reported as

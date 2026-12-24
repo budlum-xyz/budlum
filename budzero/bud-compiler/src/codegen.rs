@@ -174,6 +174,7 @@ impl Codegen {
         }
 
         self.emit(Opcode::Load, 31, 0, 0, crate::HEAP_BASE); // Initialize heap ptr!
+        self.constrain_bool_witnesses(contract);
         let jump_to_main_idx = self.instructions.len();
         self.emit(Opcode::Call, 0, 0, 0, 0);
         self.emit(Opcode::Halt, 0, 0, 0, 0);
@@ -213,6 +214,23 @@ impl Codegen {
             Err(err)
         } else {
             Ok(self.instructions.clone())
+        }
+    }
+
+    /// The prover writes the witness words, so the type of a `bool` one is a
+    /// claim. Flags are combined with field arithmetic (`a + b`), where a
+    /// "bool" of 5 stands for five of them: hold each to 0 or 1 before `main`.
+    fn constrain_bool_witnesses(&mut self, contract: &Contract) {
+        for w in contract.witnesses.iter().filter(|w| w.ty == "bool") {
+            let Some(&offset) = self.witness_offsets.get(&w.name) else {
+                continue;
+            };
+            let (value, check) = (1, 2);
+            self.emit(Opcode::Load, value, 0, 0, offset);
+            self.emit(Opcode::Load, value, value, 0, 0);
+            self.emit(Opcode::Mul, check, value, value, 0);
+            self.emit(Opcode::Eq, check, check, value, 0);
+            self.emit(Opcode::Assert, 0, check, 0, 0);
         }
     }
 

@@ -21,6 +21,7 @@ use p3_air::{
 /// Wraps an inner window and exposes only the columns within
 /// The given range. Lets a sub-AIR see a contiguous subset
 /// Of the parent trace without copying data.
+/// This type is exposed for the callers of `SubAirBuilder`.
 #[derive(Clone)]
 pub struct SubSliced<W, T> {
     window: W,

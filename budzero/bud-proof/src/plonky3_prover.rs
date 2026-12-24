@@ -1204,6 +1204,9 @@ fn write_fault_witness(
 /// # Errors
 ///
 /// Refuses a trace whose matrix exceeds the prover cap or overflows `usize`.
+///
+/// Convenience: exposed for the integration tests of this crate, which forge
+/// one cell of an honest trace.
 #[doc(hidden)]
 pub fn trace_matrix(
     trace: &[Step],

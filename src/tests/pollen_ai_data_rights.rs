@@ -80,6 +80,17 @@ fn request(
     req
 }
 
+/// The request with the content of the asset it names declared.
+fn of_asset(mut req: AiInferenceRequest, state: &AccountState) -> AiInferenceRequest {
+    if let Some(perception) = req.perception.as_mut() {
+        if let Some(asset) = state.marketplace.data_assets.get(&perception.asset_id) {
+            perception.content_id = asset.manifest_id;
+        }
+    }
+    req.request_id = req.calculate_id();
+    req
+}
+
 fn ai_request_tx(from: Address, req: AiInferenceRequest, nonce: u64) -> Transaction {
     Transaction::new_with_chain_id(
         from,
@@ -174,7 +185,7 @@ fn pollen_ai_data_ref_without_access_grant_is_rejected() {
         grant_id: GrantId::from([0x44; 32]),
     }
     .encode();
-    let req = request(requester, model_id, input, 1);
+    let req = of_asset(request(requester, model_id, input, 1), &state);
     let tx = ai_request_tx(requester, req, 0);
 
     let err = Executor::apply_transaction_checked(&mut state, &tx).unwrap_err();
@@ -211,7 +222,13 @@ fn pollen_ai_data_ref_with_access_grant_is_consumed_once() {
         .unwrap();
     let input = AiDataInputRef { asset_id, grant_id }.encode();
 
-    let first_req = request(requester, model_id, input.clone(), 1);
+    // The grant opens the asset's own content, not whatever is named next
+    // to it.
+    let wrong = request(requester, model_id, input.clone(), 1);
+    let err = Executor::apply_transaction_checked(&mut state, &ai_request_tx(requester, wrong, 0))
+        .unwrap_err();
+    assert_eq!(err.code(), "ai_data_access_denied");
+    let first_req = of_asset(request(requester, model_id, input.clone(), 1), &state);
     let first_tx = ai_request_tx(requester, first_req, 0);
     Executor::apply_transaction_checked(&mut state, &first_tx).unwrap();
     assert_eq!(
@@ -224,7 +241,7 @@ fn pollen_ai_data_ref_with_access_grant_is_consumed_once() {
         1
     );
 
-    let second_req = request(requester, model_id, input, 2);
+    let second_req = of_asset(request(requester, model_id, input, 2), &state);
     let second_tx = ai_request_tx(requester, second_req, 1);
     let err = Executor::apply_transaction_checked(&mut state, &second_tx).unwrap_err();
     assert_eq!(err.code(), "ai_data_access_denied");
@@ -351,7 +368,7 @@ fn tx_backed_pollen_asset_and_grant_unlock_ai_read() {
     .unwrap();
 
     let input = AiDataInputRef { asset_id, grant_id }.encode();
-    let req = request(requester, model_id, input, 1);
+    let req = of_asset(request(requester, model_id, input, 1), &state);
     Executor::apply_transaction_checked(&mut state, &ai_request_tx(requester, req, 0)).unwrap();
     assert_eq!(
         state
@@ -463,7 +480,7 @@ fn ai_request_by_a_requester_who_is_not_the_grantee_is_refused() {
         .unwrap();
 
     let input = AiDataInputRef { asset_id, grant_id }.encode();
-    let req = request(stranger, model_id, input, 1);
+    let req = of_asset(request(stranger, model_id, input, 1), &state);
     let outcome = Executor::apply_transaction_checked(&mut state, &ai_request_tx(stranger, req, 0));
     assert!(outcome.is_err(), "a grant belongs to its grantee only");
     assert_eq!(
@@ -505,7 +522,7 @@ fn ai_request_after_the_asset_is_revoked_is_refused_by_the_executor() {
     .unwrap();
 
     let input = AiDataInputRef { asset_id, grant_id }.encode();
-    let req = request(requester, model_id, input, 1);
+    let req = of_asset(request(requester, model_id, input, 1), &state);
     let outcome =
         Executor::apply_transaction_checked(&mut state, &ai_request_tx(requester, req, 0));
     assert!(outcome.is_err(), "a revoked asset cannot be read");
@@ -569,7 +586,7 @@ fn revoking_the_bud_grant_row_closes_the_ai_read() {
         .revoke_view_grant(&row, &[0x70; 32])
         .expect("revoke the row");
     let input = AiDataInputRef { asset_id, grant_id }.encode();
-    let req = request(requester, model_id, input, 1);
+    let req = of_asset(request(requester, model_id, input, 1), &state);
     let err = Executor::apply_transaction_checked(&mut state, &ai_request_tx(requester, req, 0))
         .unwrap_err();
     assert_eq!(err.code(), "ai_data_access_denied");

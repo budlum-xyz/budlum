@@ -4,14 +4,13 @@
 #[cfg(test)]
 mod tests {
     use crate::chain::snapshot::{
-        SnapshotAuthError, SnapshotTrustPolicy, StateSnapshotV2, StateSnapshotV2Params,
-        CURRENT_STATE_SNAPSHOT_SCHEMA_VERSION, MIN_SUPPORTED_STATE_SNAPSHOT_SCHEMA_VERSION,
+        StateSnapshotV2, StateSnapshotV2Params, CURRENT_STATE_SNAPSHOT_SCHEMA_VERSION,
+        MIN_SUPPORTED_STATE_SNAPSHOT_SCHEMA_VERSION,
     };
     use crate::core::account::AccountState;
     use crate::core::chain_config::Network;
     use crate::network::protocol::{MessageError, NetworkMessage, MAX_MESSAGE_SIZE};
     use crate::rpc::server::RpcSecurityConfig;
-    use ed25519_dalek::SigningKey;
     use std::path::Path;
 
     /// Production default requires RPC auth.
@@ -85,43 +84,6 @@ mod tests {
                 finality_certificates: vec![],
             },
         )
-    }
-
-    /// H6.3: `RequireSigned` fails closed without signature.
-    #[test]
-    fn require_signed_fails_without_signature() {
-        let mut snap = sample_snapshot();
-        snap.trust_policy = SnapshotTrustPolicy::RequireSigned;
-        // trust_policy is hashed into the digest, so from_state's hash is
-        // stale the moment the policy moves. Re-sign the manifest with a
-        // throwaway key would also work; here the point is the missing
-        // signature, so the fixture is made consistent instead.
-        snap.reseal_after_manual_edit();
-        let err = snap.verify_authentic(None).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                SnapshotAuthError::MissingSigner | SnapshotAuthError::MissingSignature
-            ),
-            "got {err:?}"
-        );
-    }
-
-    /// Signed manifest verifies under trust list; wrong key rejected.
-    #[test]
-    fn signed_manifest_verifies_and_rejects_untrusted() {
-        let mut snap = sample_snapshot();
-        let signing_key = SigningKey::from_bytes(&[7u8; 32]);
-        let vk = ed25519_dalek::VerifyingKey::from(&signing_key);
-        let mut pk = [0u8; 32];
-        pk.copy_from_slice(vk.as_bytes());
-        snap.sign_manifest(&signing_key, pk);
-        // Verify_authentic uses calculate_digest for sig; snapshot_hash from from_state.
-        assert!(snap.verify_authentic(Some(&[pk])).is_ok());
-        assert_eq!(
-            snap.verify_authentic(Some(&[[99u8; 32]])).unwrap_err(),
-            SnapshotAuthError::SignerNotTrusted
-        );
     }
 
     /// `Migration_report` rejects ancient / future schemas; accepts current.

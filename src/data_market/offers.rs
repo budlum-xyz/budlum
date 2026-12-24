@@ -414,7 +414,7 @@ impl MarketplaceRegistry {
             }
         }
         for asset in self.data_assets.values() {
-            if asset.manifest_id == cid && asset.owner != seller {
+            if asset.manifest_id.names_same_bytes(&cid) && asset.owner != seller {
                 return Err("Content is registered as another account's data asset".into());
             }
         }
@@ -1023,25 +1023,57 @@ impl MarketplaceRegistry {
     /// Polen reference must not point at an asset another account owns.
     /// Without a grant only the owner may name its own asset.
     ///
+    /// With a reference the declaration names the asset of the grant: a grant
+    /// for one asset opens no other. Either way the declared content is the
+    /// asset's own, and content sold under another account's asset cannot be
+    /// read under an asset id that says something else.
+    ///
     /// # Errors
     ///
-    /// The declared asset exists and belongs to another account.
+    /// The declared asset is not the granted one, belongs to another account
+    /// without a grant, or does not hold the declared content.
     pub fn validate_ai_declared_asset(
         &self,
         input_ref: &[u8],
         declared_asset: &AssetId,
+        declared_content: &ContentId,
         requester: &Address,
     ) -> Result<(), String> {
-        if AiDataInputRef::decode(input_ref)?.is_some() {
-            return Ok(());
+        let reference = AiDataInputRef::decode(input_ref)?;
+        if reference
+            .as_ref()
+            .is_some_and(|reference| reference.asset_id != *declared_asset)
+        {
+            return Err(
+                "AI data read denied: the grant is for another asset than the declared one".into(),
+            );
         }
-        match self.data_assets.get(declared_asset) {
-            Some(asset) if asset.owner != *requester => Err(
-                "AI data read denied: declared asset belongs to another account and no grant was given"
+        if let Some(asset) = self.data_assets.get(declared_asset) {
+            if reference.is_none() && asset.owner != *requester {
+                return Err(
+                    "AI data read denied: declared asset belongs to another account and no grant was given"
+                        .into(),
+                );
+            }
+            if !asset.manifest_id.names_same_bytes(declared_content) {
+                return Err(
+                    "AI data read denied: the declared content is not the asset's content".into(),
+                );
+            }
+        }
+        let sold_by_another = self
+            .protected_content
+            .asset_for(declared_content)
+            .filter(|bound| bound != declared_asset)
+            .and_then(|bound| self.data_assets.get(&bound))
+            .is_some_and(|asset| asset.owner != *requester);
+        if sold_by_another {
+            return Err(
+                "AI data read denied: the declared content is sold under another account's asset"
                     .into(),
-            ),
-            _ => Ok(()),
+            );
         }
+        Ok(())
     }
 
     /// Owner of the paid `DataAsset` bound to `manifest_id`, if any.
@@ -1155,13 +1187,13 @@ impl MarketplaceRegistry {
     pub fn root(&self) -> [u8; 32] {
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
-        hasher.update(b"BDLM_MARKETPLACE_REGISTRY_V2");
+        hasher.update(b"BDLM_MARKETPLACE_REGISTRY_V3");
         hasher.update(self.next_offer_id.to_le_bytes());
         for (id, offer) in &self.offers {
             hasher.update(b"offer");
             hasher.update(id.to_le_bytes());
             hasher.update(offer.seller.0);
-            hasher.update(offer.cid.digest);
+            hasher.update(offer.cid.canonical_bytes());
             hasher.update(offer.price.to_le_bytes());
             hasher.update([u8::from(offer.active)]);
             // Folded only when known: a pre-field row carries 0, adds no
@@ -1601,12 +1633,12 @@ mod tests {
         );
         registry.next_offer_id = 4;
         let mut hasher = Sha256::new();
-        hasher.update(b"BDLM_MARKETPLACE_REGISTRY_V2");
+        hasher.update(b"BDLM_MARKETPLACE_REGISTRY_V3");
         hasher.update(4u64.to_le_bytes());
         hasher.update(b"offer");
         hasher.update(3u64.to_le_bytes());
         hasher.update(addr(1).0);
-        hasher.update(ContentId::public(b"x").digest);
+        hasher.update(ContentId::public(b"x").canonical_bytes());
         hasher.update(9u64.to_le_bytes());
         hasher.update([1u8]);
         hasher.update(b"protected_content");
@@ -2099,15 +2131,68 @@ mod tests {
         let asset = DataAsset::new(addr(1), ContentId::public(b"asset"), [1u8; 32], true);
         registry.register_data_asset(asset.clone()).unwrap();
         let err = registry
-            .validate_ai_declared_asset(b"opaque", &asset.asset_id, &addr(2))
+            .validate_ai_declared_asset(b"opaque", &asset.asset_id, &asset.manifest_id, &addr(2))
             .unwrap_err();
         assert!(err.contains("another account"), "{err}");
         registry
-            .validate_ai_declared_asset(b"opaque", &asset.asset_id, &addr(1))
+            .validate_ai_declared_asset(b"opaque", &asset.asset_id, &asset.manifest_id, &addr(1))
             .unwrap();
         registry
-            .validate_ai_declared_asset(b"opaque", &AssetId([9; 32]), &addr(2))
+            .validate_ai_declared_asset(
+                b"opaque",
+                &AssetId([9; 32]),
+                &ContentId::public(b"free"),
+                &addr(2),
+            )
             .unwrap();
+    }
+
+    /// A grant for one asset opens that asset and its content, nothing else.
+    #[test]
+    fn a_grant_for_one_asset_does_not_open_another() {
+        let mut registry = MarketplaceRegistry::new();
+        let cheap = DataAsset::new(addr(1), ContentId::public(b"cheap"), [1u8; 32], true);
+        let dear = DataAsset::new(addr(3), ContentId::public(b"dear"), [2u8; 32], true);
+        for asset in [&cheap, &dear] {
+            registry.register_data_asset(asset.clone()).unwrap();
+            registry
+                .bind_content_to_asset(asset.manifest_id, asset.asset_id, asset.owner)
+                .unwrap();
+        }
+        let grant = AiDataInputRef {
+            asset_id: cheap.asset_id,
+            grant_id: AssetId([7; 32]),
+        }
+        .encode();
+        let check = |input: &[u8], asset: AssetId, content| {
+            registry.validate_ai_declared_asset(input, &asset, &content, &addr(2))
+        };
+        check(&grant, cheap.asset_id, cheap.manifest_id).unwrap();
+        assert!(check(&grant, dear.asset_id, dear.manifest_id).is_err());
+        assert!(check(&grant, cheap.asset_id, dear.manifest_id).is_err());
+        // An asset id nobody registered does not hide what is sold, not even
+        // under another length.
+        let mut twin = dear.manifest_id;
+        twin.len += 1;
+        assert!(check(b"opaque", AssetId([9; 32]), dear.manifest_id).is_err());
+        assert!(check(b"opaque", AssetId([9; 32]), twin).is_err());
+    }
+
+    /// Sold bytes stay sold when an offer names them with another length.
+    #[test]
+    fn an_offer_cannot_relabel_sold_content() {
+        let mut registry = MarketplaceRegistry::new();
+        let asset = DataAsset::new(addr(1), ContentId::public(b"asset"), [1u8; 32], true);
+        registry.register_data_asset(asset.clone()).unwrap();
+        let mut twin = asset.manifest_id;
+        twin.len += 1;
+        assert!(registry.create_offer(addr(2), twin, 5, 1).is_err());
+        assert!(registry.create_offer(addr(1), twin, 5, 1).is_ok());
+        registry
+            .bind_content_to_asset(asset.manifest_id, asset.asset_id, addr(1))
+            .unwrap();
+        assert!(registry.create_offer(addr(2), twin, 5, 1).is_err());
+        assert!(registry.check_content_may_be_public(&twin).is_err());
     }
 
     #[test]

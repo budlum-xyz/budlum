@@ -54,7 +54,7 @@ mod zkvm_tests {
 
     #[test]
     fn zkvm_executor_returns_receipt_for_valid_bytecode() {
-        let receipt = ZkVmExecutor::execute_bytecode(
+        let (receipt, proof_bytes) = ZkVmExecutor::execute_and_prove(
             &logging_program(42),
             DEFAULT_CONTRACT_GAS_LIMIT,
             TxContext::default(),
@@ -64,7 +64,7 @@ mod zkvm_tests {
         assert_eq!(receipt.events, vec![42]);
         assert_eq!(receipt.steps, 3);
         assert!(receipt.gas_used > 0);
-        assert!(receipt.proof_bytes > 0);
+        assert!(proof_bytes > 0);
     }
 
     /// A program that logs what syscall 1 (sender) and syscall 3 (nonce)
@@ -90,10 +90,10 @@ mod zkvm_tests {
         assert_eq!(ctx.sender, u64::from_le_bytes(word));
 
         let with_ctx =
-            ZkVmExecutor::execute_bytecode(&program, DEFAULT_CONTRACT_GAS_LIMIT, ctx).unwrap();
+            ZkVmExecutor::execute_for_block(&program, DEFAULT_CONTRACT_GAS_LIMIT, ctx).unwrap();
         assert_eq!(with_ctx.events, vec![ctx.sender, 9, 1234]);
 
-        let without = ZkVmExecutor::execute_bytecode(
+        let without = ZkVmExecutor::execute_for_block(
             &program,
             DEFAULT_CONTRACT_GAS_LIMIT,
             TxContext::default(),
@@ -108,7 +108,7 @@ mod zkvm_tests {
 
     #[test]
     fn zkvm_executor_rejects_malformed_bytecode() {
-        let err = ZkVmExecutor::execute_bytecode(
+        let err = ZkVmExecutor::execute_for_block(
             &[1, 2, 3],
             DEFAULT_CONTRACT_GAS_LIMIT,
             TxContext::default(),
@@ -120,8 +120,9 @@ mod zkvm_tests {
 
     #[test]
     fn zkvm_executor_maps_out_of_gas_to_error() {
-        let err = ZkVmExecutor::execute_bytecode(&infinite_loop_program(), 3, TxContext::default())
-            .expect_err("gas exhaustion must abort execution");
+        let err =
+            ZkVmExecutor::execute_for_block(&infinite_loop_program(), 3, TxContext::default())
+                .expect_err("gas exhaustion must abort execution");
 
         // The reason is part of the contract now. It used to be flattened into
         // "BudZKVM execution failed" for every failure alike, which told an

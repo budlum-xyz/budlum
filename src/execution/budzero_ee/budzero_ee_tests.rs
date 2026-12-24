@@ -10,7 +10,7 @@ use crate::execution::coordinator::state::{
 };
 use crate::execution::coordinator::{ExecutionCoordinator, UelAction, UelReceiptStatus, UelTx};
 use crate::execution::proof_verifier::MAX_DEGREE_BITS;
-use crate::execution::zkvm::{ZkVmExecutor, DEFAULT_CONTRACT_GAS_LIMIT};
+use crate::execution::zkvm::{TxContext, ZkVmExecutor, DEFAULT_CONTRACT_GAS_LIMIT};
 use bud_isa::{Instruction, Opcode};
 use budlum_uel_abi::{BlockContext, EeId};
 
@@ -64,8 +64,12 @@ fn verify_merkle_is_closed_on_testnet() {
     let refusal = decode_budzero_for_testnet(&bytecode)
         .expect_err("an unbound storage path must not deploy on testnet");
     assert!(refusal.contains("VerifyMerkle"), "{refusal}");
-    let refusal = ZkVmExecutor::execute_bytecode_mainnet(&bytecode, DEFAULT_CONTRACT_GAS_LIMIT)
-        .expect_err("the production VM must not prove unbound VerifyMerkle");
+    let refusal = ZkVmExecutor::execute_for_block(
+        &bytecode,
+        DEFAULT_CONTRACT_GAS_LIMIT,
+        TxContext::default(),
+    )
+    .expect_err("the production VM must not run unbound VerifyMerkle");
     assert!(format!("{refusal:?}").contains("VerifyMerkle"));
 }
 
@@ -104,8 +108,12 @@ fn verify_inference_stays_closed_at_budzero_ee_and_vm_doors() {
     let deploy = decode_budzero_for_testnet(&bytecode)
         .expect_err("testnet deployment must not bypass the staged inference gate");
     assert!(deploy.contains("VerifyInference"), "{deploy}");
-    let runtime = ZkVmExecutor::execute_bytecode_mainnet(&bytecode, DEFAULT_CONTRACT_GAS_LIMIT)
-        .expect_err("the production VM must refuse staged inference");
+    let runtime = ZkVmExecutor::execute_for_block(
+        &bytecode,
+        DEFAULT_CONTRACT_GAS_LIMIT,
+        TxContext::default(),
+    )
+    .expect_err("the production VM must refuse staged inference");
     assert!(format!("{runtime:?}").contains("VerifyInference"));
 }
 

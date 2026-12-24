@@ -41,7 +41,7 @@ where
     skip_all,
     level = "debug"
 )]
-pub fn get_log_quotient_degree_extension<F, EF, A>(
+fn get_log_quotient_degree_extension<F, EF, A>(
     air: &A,
     layout: AirLayout,
     trace_len: usize,

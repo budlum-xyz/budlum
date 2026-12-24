@@ -611,20 +611,39 @@ fn parties_and_heads(
     Ok((parties, heads))
 }
 
+/// Create a new file `<name>` in `dir`, or `<name>.1`, `<name>.2`, ... where
+/// a file of that name stands: the node hands a message out once, so an
+/// earlier one (another session has the same sender and number) is never
+/// written over.
+fn create_beside(dir: &std::path::Path, name: &str) -> Result<(PathBuf, std::fs::File), String> {
+    let mut path = dir.join(name);
+    for n in 1..=u32::MAX {
+        match std::fs::File::create_new(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                path = dir.join(format!("{name}.{n}"));
+            }
+            Err(e) => return Err(format!("cannot write {}: {e}", path.display())),
+        }
+    }
+    Err(format!("no free name for {name} in {}", dir.display()))
+}
+
 /// Write one message into `dir` as `<sender>-<first seq>`: what was
-/// written.
+/// written. The two come from the node's answer and make a file name, so
+/// they are read as an address and a number, never taken as text.
 fn write_message(
     dir: &std::path::Path,
     m: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     let content = content_of(m)?;
-    let sender = at(m, "sender")
-        .as_str()
-        .unwrap_or_default()
-        .trim_start_matches("0x");
-    let name = format!("{sender}-{}", at(m, "first_seq"));
-    let path = dir.join(&name);
-    std::fs::write(&path, &content).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    let sender = hex32(at(m, "sender").as_str().unwrap_or_default(), "the sender")?;
+    let first_seq = at(m, "first_seq")
+        .as_u64()
+        .ok_or("the node answered a message without its number")?;
+    let (path, mut file) = create_beside(dir, &format!("{}-{first_seq}", hex::encode(sender)))?;
+    file.write_all(&content)
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     Ok(serde_json::json!({
         "sender": at(m, "sender"),
         "first_seq": at(m, "first_seq"),
@@ -752,6 +771,42 @@ fn call(rpc_url: &str, session: &str, segment_ms: u64) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_message_lands_in_its_folder_and_never_on_another_message() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("in");
+        std::fs::create_dir(&dir).unwrap();
+        let sender = "ab".repeat(32);
+        let message = |sender: &str, seq: serde_json::Value, content: &str| {
+            serde_json::json!({
+                "sender": sender,
+                "first_seq": seq,
+                "last_seq": seq,
+                "content_hex": hex::encode(content),
+            })
+        };
+        let written = |m: &serde_json::Value| {
+            let out = write_message(&dir, m).unwrap();
+            std::fs::read_to_string(at(&out, "out").as_str().unwrap()).unwrap()
+        };
+        let one = message(&format!("0x{sender}"), 0.into(), "one");
+        let two = message(&sender, 0.into(), "two");
+        assert_eq!(written(&one), "one");
+        assert_eq!(written(&two), "two");
+        let read = |name: String| std::fs::read_to_string(dir.join(name)).unwrap();
+        assert_eq!(read(format!("{sender}-0")), "one");
+        assert_eq!(read(format!("{sender}-0.1")), "two");
+
+        // A node that answers a path instead writes nothing anywhere.
+        let outside = root.path().join("out").display().to_string();
+        for bad in ["../out", outside.as_str(), ""] {
+            assert!(write_message(&dir, &message(bad, 0.into(), "x")).is_err());
+        }
+        assert!(write_message(&dir, &message(&sender, "/../../out".into(), "x")).is_err());
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    }
 
     #[test]
     fn a_party_record_needs_consent_and_reads_its_heads_in_party_order() {

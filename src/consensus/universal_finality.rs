@@ -1273,6 +1273,17 @@ impl FinalityGuarantee {
         }
     }
 
+    /// This guarantee without the two claims a certificate row does not
+    /// digest ([`absorb_guarantee_keccak`]): the hub echo binding and the
+    /// data availability flag. Both live in the facts of a domain, which
+    /// have digests of their own.
+    #[must_use]
+    const fn as_sealed(mut self) -> Self {
+        self.attestation.hub_echo = false;
+        self.data_availability = false;
+        self
+    }
+
     /// Associative, commutative weakest-link meet across two domain guarantees.
     ///
     /// Public because the global certificate composer ([`compose`]) folds the
@@ -1717,7 +1728,10 @@ pub struct DomainFinalityEntry {
     pub finality_proof_hash: [u8; 32],
     /// Digest of the cryptographic/economic backing anchor (validator set or config hash).
     pub guarantee_backing_hash: [u8; 32],
-    /// Escrowed slashable operator bond backing this domain (in atoms).
+    /// The operator's bond for this domain (in atoms): a deposit that comes
+    /// home when the domain retires. It bounds the value a row admits; the
+    /// collateral a contradiction takes is the prover bond of
+    /// [`crate::cross_domain::economic_guard`], which has a ceiling of its own.
     pub bond_atoms: u128,
     /// Which attestation fields this row actually bound, as a bit set drawn
     /// from [`FinalityBinds::STATE_ROOT`] and friends.
@@ -1991,6 +2005,11 @@ impl DomainFinalityInclusionProof {
         if !self.bucket.matches_verdict(self.entry.verdict) {
             return false;
         }
+        // A claim the row digest does not cover can be written into an honest
+        // proof by whoever relays it: the row may not carry one.
+        if self.entry.guarantee != self.entry.guarantee.as_sealed() {
+            return false;
+        }
         let Ok(leaf_count_usize) = usize::try_from(self.leaf_count) else {
             return false;
         };
@@ -2179,6 +2198,11 @@ pub fn compose(
                 found: entry.checkpoint_height,
             });
         }
+        // The certificate holds only what its digest seals.
+        let entry = DomainFinalityEntry {
+            guarantee: entry.guarantee.as_sealed(),
+            ..entry.clone()
+        };
         match entry.verdict {
             FinalityVerdict::Established => {
                 // A row may not claim a binding it did not compute: `binds` is
@@ -2193,10 +2217,10 @@ pub fn compose(
                         domain_id: entry.domain_id,
                     });
                 }
-                established.push(entry.clone());
+                established.push(entry);
             }
-            FinalityVerdict::Pending { .. } => pending.push(entry.clone()),
-            FinalityVerdict::Refuted { .. } => refuted.push(entry.clone()),
+            FinalityVerdict::Pending { .. } => pending.push(entry),
+            FinalityVerdict::Refuted { .. } => refuted.push(entry),
         }
     }
 
@@ -3341,6 +3365,46 @@ mod tests {
             hub.label(),
             "deterministic-quorum|hash|slashable|ft=3333bps"
         );
+    }
+
+    #[test]
+    fn a_claim_outside_the_row_digest_never_travels_with_a_certificate() {
+        // A work domain's row arrives with its hub echo claim, which the row
+        // digest does not cover.
+        let mut row = cert_entry(
+            7,
+            4_999,
+            FinalityReversibility::ProbabilisticWork { confirmations: 6 },
+            FinalityVerdict::Established,
+        );
+        row.guarantee.attestation.hub_echo = true;
+        row.guarantee.data_availability = true;
+        let cert = compose(&[row]).expect("one established domain");
+        assert!(!cert.established[0].guarantee.attestation.hub_echo);
+        assert!(!cert.established[0].guarantee.data_availability);
+        cert.verify_integrity().expect("composed as sealed");
+        let honest = cert.prove_domain(7).expect("row 7");
+        assert!(honest.verify(&cert.established_root));
+
+        // A relay that writes either claim into the honest proof, or into the
+        // certificate itself, changes no digest and is refused.
+        for flip in [
+            |g: &mut FinalityGuarantee| g.data_availability = true,
+            |g: &mut FinalityGuarantee| g.attestation.hub_echo = true,
+        ] {
+            let mut proof = honest.clone();
+            flip(&mut proof.entry.guarantee);
+            assert_eq!(proof.entry.row_digest(), honest.entry.row_digest());
+            assert!(!proof.verify(&cert.established_root));
+
+            let mut dressed = cert.clone();
+            flip(&mut dressed.established[0].guarantee);
+            flip(dressed.guarantee.as_mut().expect("folded guarantee"));
+            assert_eq!(
+                dressed.verify_integrity(),
+                Err(FinalityComposeError::IntegrityMismatch)
+            );
+        }
     }
 
     #[test]

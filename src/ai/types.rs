@@ -432,7 +432,7 @@ pub struct AiInferenceRequest {
 /// `input_commitment` equals this value. Without that check, an attacker can
 /// submit the same content under arbitrarily many distinct commitments -
 /// each yielding a distinct request id - and multiply operator work without
-/// paying for new content. The builder (`ai_inference::inference`) uses the same
+/// paying for new content. A client uses the same
 /// function, so honest requests pass unchanged.
 #[must_use]
 pub fn canonical_input_commitment(input_ref: &[u8]) -> [u8; 32] {

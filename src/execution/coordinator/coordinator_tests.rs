@@ -758,6 +758,94 @@ fn budzero_stateful_storage_persists_across_blocks() {
     );
 }
 
+/// A `BudZero` call through the coordinator runs the machine and proves nothing, as a bare
+/// contract call does. It proved and verified a STARK inside the block, so one cheap transaction
+/// with a long loop cost every validator a proof of its whole trace.
+#[test]
+fn a_budzero_call_in_a_block_runs_without_a_proof() {
+    let (sender_seed, sender) = test_uel_signer(0x85);
+    let proposer = Address::from([0x86; 32]);
+    let mut state = funded_state(&[sender, proposer]);
+    let mut coord = ExecutionCoordinator::new();
+    let inst = |opcode, rd, rs1, rs2, imm| {
+        Instruction {
+            opcode,
+            rd,
+            rs1,
+            rs2,
+            imm,
+        }
+        .encode()
+        .to_le_bytes()
+    };
+    // Count down from 8,000 in two steps a turn: 16,003 of the 16,384 steps a
+    // call may take.
+    let code: Vec<u8> = [
+        inst(Opcode::Load, 1, 0, 0, 8_000),
+        inst(Opcode::Load, 2, 0, 0, 1),
+        inst(Opcode::Sub, 1, 1, 2, 0),
+        inst(Opcode::Jnz, 0, 1, 0, -1),
+        inst(Opcode::Halt, 0, 0, 0, 0),
+    ]
+    .concat();
+    let tx = |tag: u8, nonce, action| {
+        UelTx {
+            tx_hash: [tag; 32],
+            sender,
+            nonce,
+            ee: EeId::BUDZERO,
+            action,
+            value_attos: 0,
+            gas_limit_bgu: 1_000_000,
+            max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
+            max_priority_fee_per_bgu_attos: 0,
+            auth: UelTxAuth::default(),
+        }
+        .signed(sample_ctx().chain_id, &sender_seed)
+    };
+    let salt = [0xAB; 32];
+    let deployed = state
+        .execute_uel_block(
+            &mut coord,
+            sample_ctx(),
+            proposer,
+            &[tx(
+                0xB3,
+                0,
+                UelAction::Deploy {
+                    code: code.clone(),
+                    salt,
+                },
+            )],
+        )
+        .expect("deploy the counting contract");
+    let target = deployed[0].contract_address.expect("a contract address");
+    let bare = crate::execution::zkvm::ZkVmExecutor::execute_for_block(
+        &code,
+        crate::execution::zkvm::DEFAULT_CONTRACT_GAS_LIMIT,
+        crate::execution::zkvm::TxContext::default(),
+    )
+    .expect("the bare call runs");
+    assert_eq!(bare.steps, 16_003);
+    let called = state
+        .execute_uel_block(
+            &mut coord,
+            sample_ctx(),
+            proposer,
+            &[tx(
+                0xB4,
+                1,
+                UelAction::Call {
+                    target: target.0.to_vec(),
+                    input: Vec::new(),
+                },
+            )],
+        )
+        .expect("call the counting contract");
+    assert_eq!(called[0].status, UelReceiptStatus::Success);
+    assert!(called[0].gas_used_bgu >= bare.gas_used);
+}
+
 /// A `BudZero` contract's storage is its owner's to write. The owner is the account that deployed
 /// it, and a call from anyone else that carries a slot and a value is refused with the storage
 /// untouched.

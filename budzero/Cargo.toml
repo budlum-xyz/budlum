@@ -7,7 +7,6 @@ members = [
   "bud-proof",
   "bud-pul",
   "bud-cli",
-  "verifier-registry",
 ]
 resolver = "2"
 

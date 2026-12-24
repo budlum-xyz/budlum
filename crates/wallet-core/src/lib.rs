@@ -57,7 +57,7 @@ pub mod wallet_v3;
 
 pub use privacy_crypto::{
     address_to_recipient_tag, field_from_hash, hash_from_field, is_packed, poseidon4_hash,
-    poseidon4_hash3, privacy_commit, privacy_nullifier, DOMAIN_NULLIFIER,
+    privacy_commit, privacy_nullifier, DOMAIN_NULLIFIER,
 };
 
 use sha2::{Digest, Sha256};
@@ -259,7 +259,7 @@ pub fn mnemonic_to_entropy(mnemonic: &str) -> Result<Vec<u8>, WalletError> {
 }
 
 /// Mobile/browser binding ABI marker.
-pub const WALLET_BINDING_STUB_VERSION: &str = "task11.14-binding-stub-v1";
+const WALLET_BINDING_STUB_VERSION: &str = "binding-stub-v1";
 
 /// What the mobile and browser bindings can actually do today.
 ///
@@ -279,8 +279,10 @@ pub const WALLET_BINDING_STUB_VERSION: &str = "task11.14-binding-stub-v1";
 ///
 /// The flags now say what is true: the feature gates compile, and no operation
 /// crosses them. `bindings_are_wired` is the field to flip when a `.udl` or a
-/// `#[wasm_bindgen]` export actually lands, and
-/// `check-binding-claims-match-reality.sh` fails if it is flipped without one.
+/// `#[wasm_bindgen]` export actually lands, and the gate on binding claims
+/// fails if it is flipped without one.
+///
+/// This type is exposed for the callers of `binding_capabilities`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WalletBindingCapabilities {
     pub stub_version: String,
@@ -315,6 +317,7 @@ impl WalletBindingCapabilities {
 pub mod uniffi_bindings {
     use super::WalletBindingCapabilities;
 
+    /// Convenience: exposed for the host.
     #[must_use]
     pub fn binding_capabilities() -> WalletBindingCapabilities {
         WalletBindingCapabilities::current()
@@ -386,6 +389,7 @@ pub mod wasm_bindings {
     use super::WalletBindingCapabilities;
     use wasm_bindgen::prelude::*;
 
+    /// Convenience: exposed for the host.
     #[must_use]
     pub fn binding_capabilities() -> WalletBindingCapabilities {
         WalletBindingCapabilities::current()
@@ -795,13 +799,25 @@ mod tests {
         let address = account.address;
         let witness = account
             .signer
-            .sign_full(crypto::ctx::TX_V10, 45_261, &address, &hash, 0, true, &[7u8; 32])
+            .sign_full(
+                crypto::ctx::TX_V10,
+                45_261,
+                &address,
+                &hash,
+                0,
+                true,
+                &[7u8; 32],
+            )
             .unwrap();
         let opening = account.signer.keys().clone();
         let registry = crypto::scheme::SchemeStatusRegistry::genesis();
         let check = |payload: &[u8; 32]| {
-            let mut req =
-                crypto::auth_policy::VerifyRequest::full(crypto::ctx::TX_V10, 45_261, &address, payload);
+            let mut req = crypto::auth_policy::VerifyRequest::full(
+                crypto::ctx::TX_V10,
+                45_261,
+                &address,
+                payload,
+            );
             req.opening_lattice = Some(&opening.ml_dsa_87);
             crypto::auth_policy::verify_v5(&registry, &opening.view(), &req, &witness)
         };

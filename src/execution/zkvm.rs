@@ -81,13 +81,22 @@ const _: () = assert!(
     "MAX_CONTRACT_TRACE_STEPS must stay within MAX_PROVER_WITNESS_ROWS"
 );
 
-/// This type is exposed for the callers of `ZkVmExecutor::execute_bytecode_vm_only`.
+/// This type is exposed for the callers of `ZkVmExecutor::execute_for_block`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZkVmReceipt {
     pub gas_used: u64,
     pub steps: usize,
     pub events: Vec<u64>,
-    pub proof_bytes: usize,
+}
+
+impl ZkVmReceipt {
+    fn of(receipt: &bud_vm::ExecutionReceipt) -> Self {
+        Self {
+            gas_used: receipt.gas_used,
+            steps: receipt.trace_len as usize,
+            events: receipt.events.clone(),
+        }
+    }
 }
 
 /// The transaction the bytecode runs for, as the VM sees it.
@@ -220,147 +229,60 @@ pub fn contract_statement(
 pub struct ZkVmExecutor;
 
 impl ZkVmExecutor {
-    /// Execute contract bytecode under the staged-rollout opcode gates.
+    /// Execute contract bytecode inside the block state transition, under the
+    /// staged-rollout opcode gates and `MAX_CONTRACT_TRACE_STEPS`.
     ///
-    /// This used to pass `mainnet = false`, which skipped
-    /// `decode_for_mainnet` entirely and decoded under `IsaProfile::Production`
-    /// with no activation check at all. `ContractCall` in the executor is the
-    /// one path that runs bytecode straight out of a user transaction, so the
-    /// gates that hold `VerifyMerkle` and `VerifyInference` closed were not
-    /// applied to the only input an attacker controls.
+    /// This is the one way a transaction reaches the machine, whether it
+    /// carries bare bytecode or a coordinator call. It proves nothing: every
+    /// validator runs the same program, and a proof of the run belongs to the
+    /// `SubmitZkProof` settlement path. A validator that proved here would pay
+    /// seconds of proving for the fee of one cheap call.
     ///
-    /// The gate is not a network property - it tracks whether the verification
-    /// behind an opcode is finished, and it is not finished on any network. So
-    /// the gated decode is unconditional here rather than keyed off a chain id
-    /// the executor does not have.
+    /// The gated decode is unconditional. It tracks whether the verification
+    /// behind an opcode is finished, and that is not a property of a network.
     ///
-    /// `ctx` is the transaction the bytecode runs for: the VM context carries
-    /// its sender, nonce and block height, so the syscalls that read them and
-    /// the public inputs that repeat them describe this transaction rather
-    /// than a zeroed one.
-    ///
-    /// Deprecated alias for `execute_for_block`.
-    ///
-    /// Convenience: kept as a compatibility entry point for out-of-tree
-    /// callers. The block path and this name share one implementation: two
-    /// copies of the gated VM run can drift, and only one would be consensus.
+    /// `ctx` is the transaction the bytecode runs for: the machine's context
+    /// carries its sender, nonce and block height, which the syscalls read.
     ///
     /// # Errors
     ///
-    /// Returns an error if the operation fails.
-    pub fn execute_bytecode_vm_only(
-        bytecode: &[u8],
-        gas_limit: u64,
-        ctx: TxContext,
-    ) -> Result<ZkVmReceipt, String> {
-        Self::execute_for_block(bytecode, gas_limit, ctx)
-    }
-
-    /// Performs the requested operation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn execute_bytecode(
-        bytecode: &[u8],
-        gas_limit: u64,
-        ctx: TxContext,
-    ) -> Result<ZkVmReceipt, String> {
-        Self::execute_bytecode_inner(bytecode, gas_limit, true, ctx)
-    }
-
-    /// Explicitly gated execution. Same behaviour as `execute_bytecode`; kept
-    /// as a separate name because call sites use it to say the gating is the
-    /// point, and because removing it would be a silent API break.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn execute_bytecode_mainnet(
-        bytecode: &[u8],
-        gas_limit: u64,
-    ) -> Result<ZkVmReceipt, String> {
-        Self::execute_bytecode_inner(bytecode, gas_limit, true, TxContext::default())
-    }
-
-    /// Ungated execution for local tooling and tests.
-    ///
-    /// Decodes under the testing profile and applies no activation gate. Never
-    /// reachable from transaction execution.
-    #[cfg(test)]
-    pub fn execute_bytecode_ungated(
-        bytecode: &[u8],
-        gas_limit: u64,
-    ) -> Result<ZkVmReceipt, String> {
-        Self::execute_bytecode_inner(bytecode, gas_limit, false, TxContext::default())
-    }
-
-    /// Execute contract bytecode inside the deterministic block state
-    /// transition without running the inline Plonky3 STARK prover.
-    ///
-    /// Every validator re-executes the same deterministic VM bytecode under the
-    /// staged-rollout activation gates and `MAX_CONTRACT_TRACE_STEPS`; proofs
-    /// belong on the dedicated `SubmitZkProof` settlement path rather than on
-    /// the per-block validator critical path.
+    /// The bytecode does not decode under the gates, or the run fails.
     pub fn execute_for_block(
         bytecode: &[u8],
         gas_limit: u64,
         ctx: TxContext,
     ) -> Result<ZkVmReceipt, String> {
-        Self::execute_bytecode_mode(bytecode, gas_limit, true, ctx, false)
+        let (_, _, receipt) = run_contract(bytecode, gas_limit, true, ctx)?;
+        Ok(ZkVmReceipt::of(&receipt))
     }
 
-    fn execute_bytecode_inner(
+    /// The run of [`Self::execute_for_block`] with its proof made and
+    /// verified, and the length of that proof.
+    #[cfg(test)]
+    pub(crate) fn execute_and_prove(
         bytecode: &[u8],
         gas_limit: u64,
-        mainnet: bool,
         ctx: TxContext,
-    ) -> Result<ZkVmReceipt, String> {
-        Self::execute_bytecode_mode(bytecode, gas_limit, mainnet, ctx, true)
+    ) -> Result<(ZkVmReceipt, usize), String> {
+        let (program, vm, receipt) = run_contract(bytecode, gas_limit, true, ctx)?;
+        let public_inputs =
+            build_public_inputs_for_chain(&program, &vm, &receipt, DEFAULT_CHAIN_ID);
+        let proof = Prover::prove(&vm.trace, &public_inputs, &program)
+            .map_err(|err| format!("BudZKVM proof generation failed: {err:?}"))?;
+        Prover::verify(&proof, &public_inputs, &program)
+            .map_err(|err| format!("BudZKVM proof verification failed: {err:?}"))?;
+        Ok((ZkVmReceipt::of(&receipt), proof.proof_bytes.len()))
     }
 
-    fn execute_bytecode_mode(
+    /// Ungated execution: decodes under the testing profile and applies no
+    /// activation gate. Never reachable from transaction execution.
+    #[cfg(test)]
+    pub(crate) fn execute_bytecode_ungated(
         bytecode: &[u8],
         gas_limit: u64,
-        mainnet: bool,
-        ctx: TxContext,
-        prove_execution: bool,
     ) -> Result<ZkVmReceipt, String> {
-        let (program, vm, receipt) = run_contract(bytecode, gas_limit, mainnet, ctx)?;
-
-        let proof_bytes = if prove_execution {
-            let public_inputs = build_public_inputs(&program, &vm, &receipt);
-            let proof = Prover::prove(&vm.trace, &public_inputs, &program)
-                .map_err(|err| format!("BudZKVM proof generation failed: {err:?}"))?;
-            Prover::verify(&proof, &public_inputs, &program)
-                .map_err(|err| format!("BudZKVM proof verification failed: {err:?}"))?;
-            proof.proof_bytes.len()
-        } else {
-            0
-        };
-
-        Ok(ZkVmReceipt {
-            gas_used: receipt.gas_used,
-            steps: receipt.trace_len as usize,
-            events: receipt.events,
-            proof_bytes,
-        })
-    }
-
-    /// Generates and checks a universal `BudZero` predicate STARK proof.
-    ///
-    /// exposed for: `ZkVm` universal predicate adapters and contract verification callers.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`bud_proof::predicates::PredicateError`] if the predicate statement
-    /// fails validation or STARK verification.
-    pub fn prove_and_verify_predicate(
-        statement: &bud_proof::predicates::PredicateStatement,
-    ) -> Result<bud_proof::predicates::PredicateProof, bud_proof::predicates::PredicateError> {
-        let proof = bud_proof::predicates::prove_predicate(statement)?;
-        bud_proof::predicates::verify_predicate(&proof)?;
-        Ok(proof)
+        let (_, _, receipt) = run_contract(bytecode, gas_limit, false, TxContext::default())?;
+        Ok(ZkVmReceipt::of(&receipt))
     }
 }
 
@@ -394,8 +316,7 @@ fn contract_machine(
     Ok((program, vm))
 }
 
-/// The one contract run behind execution, proving on request and
-/// [`trace_for_block`].
+/// The one contract run behind execution and [`trace_for_block`].
 fn run_contract(
     bytecode: &[u8],
     gas_limit: u64,
@@ -597,7 +518,7 @@ fn prove_run(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| vm.run_receipt(&program)))
             .map_err(|_| "BudZKVM execution failed".to_string())?;
     if !receipt.success {
-        // The VM's own error, as `execute_bytecode_inner` reports it: an
+        // The VM's own error, as `run_contract` reports it: an
         // activation refusal reaching this branch through
         // `prove_bytecode_mainnet` was flattened to one string, so the caller
         // could not tell a gated opcode from an out-of-gas.
@@ -618,20 +539,12 @@ fn prove_run(
     // a proof that is attached to a transaction and only checked much later,
     // can be a long way from the code that caused it.
     //
-    // `ZkVmExecutor::execute_bytecode` has always done this. `prove_bytecode`
+    // `ZkVmExecutor::execute_for_block` has always done this. `prove_bytecode`
     // did not, and that gap is how a guest reading a host-seeded memory image
     // produced an "ok" envelope that no verifier would accept.
     Prover::verify(&proof, &public_inputs, &program)
         .map_err(|err| format!("BudZKVM produced a proof it cannot verify: {err:?}"))?;
     Ok(((proof, public_inputs, program), vm.state_writes))
-}
-
-fn build_public_inputs(
-    program: &[u64],
-    vm: &Vm,
-    receipt: &bud_vm::ExecutionReceipt,
-) -> ExecutionPublicInputs {
-    build_public_inputs_for_chain(program, vm, receipt, DEFAULT_CHAIN_ID)
 }
 
 fn build_public_inputs_for_chain(
@@ -790,7 +703,7 @@ mod tests {
         ];
         let bytecode: Vec<u8> = program.into_iter().flat_map(u64::to_le_bytes).collect();
 
-        let receipt = ZkVmExecutor::execute_bytecode(
+        let (receipt, proof_bytes) = ZkVmExecutor::execute_and_prove(
             &bytecode,
             DEFAULT_CONTRACT_GAS_LIMIT,
             TxContext::default(),
@@ -799,7 +712,7 @@ mod tests {
 
         assert_eq!(receipt.events, vec![7]);
         assert!(receipt.steps > 0);
-        assert!(receipt.proof_bytes > 0);
+        assert!(proof_bytes > 0);
     }
 
     /// Testnet keeps `VerifyMerkle` and `VerifyInference` closed under the
@@ -850,7 +763,7 @@ mod tests {
         ];
         let bytecode: Vec<u8> = inf_program.into_iter().flat_map(u64::to_le_bytes).collect();
         assert!(
-            ZkVmExecutor::execute_bytecode(
+            ZkVmExecutor::execute_for_block(
                 &bytecode,
                 DEFAULT_CONTRACT_GAS_LIMIT,
                 TxContext::default(),
@@ -989,9 +902,12 @@ mod tests {
         assert!(receipt_normal.steps > 0);
 
         // Mainnet mode with full activation should also work for basic opcodes.
-        let receipt_mainnet =
-            ZkVmExecutor::execute_bytecode_mainnet(&bytecode, DEFAULT_CONTRACT_GAS_LIMIT)
-                .expect("mainnet mode should work for basic opcodes");
+        let receipt_mainnet = ZkVmExecutor::execute_for_block(
+            &bytecode,
+            DEFAULT_CONTRACT_GAS_LIMIT,
+            TxContext::default(),
+        )
+        .expect("mainnet mode should work for basic opcodes");
         assert!(receipt_mainnet.steps > 0);
     }
 
@@ -1025,20 +941,20 @@ mod tests {
             .encode(),
         ];
         let bytecode: Vec<u8> = program.into_iter().flat_map(u64::to_le_bytes).collect();
-        let receipt = ZkVmExecutor::execute_bytecode(
+        let (receipt, proof_bytes) = ZkVmExecutor::execute_and_prove(
             &bytecode,
             DEFAULT_CONTRACT_GAS_LIMIT,
             TxContext::default(),
         )
         .expect("prove/verify against BudZero main");
         assert_eq!(receipt.events, vec![7]);
-        assert!(receipt.proof_bytes > 0);
+        assert!(proof_bytes > 0);
     }
 
     /// `VerifyInference` opcode wired into `ZkVmExecutor`.
     ///
     /// This test verifies that a ZKVM program containing `VerifyInference`
-    /// Can be executed through the `ZkVmExecutor` pipeline (`execute_bytecode`).
+    /// Can be executed through the `ZkVmExecutor` pipeline (`execute_and_prove`).
     /// The opcode is mainnet-gated (requires `MainnetActivation`), so:
     /// - Non-mainnet mode: `VerifyInference` is allowed
     /// - Mainnet mode without activation: `VerifyInference` is rejected
@@ -1101,7 +1017,7 @@ mod tests {
 
         // Non-mainnet mode: opcode must decode + execute in the VM.
         // Full STARK prove/verify for VerifyInference AIR is still experimental
-        // (expansion rows); ZkVmExecutor::execute_bytecode would fail InvalidProof.
+        // (expansion rows); ZkVmExecutor::execute_and_prove would fail InvalidProof.
         // Wiring gate = VM run_receipt success + non-zero steps.
         let program_words = decode_program(&bytecode).expect("program decodes");
         let mut vm = bud_vm::Vm::with_mainnet_mode(8192, DEFAULT_CONTRACT_GAS_LIMIT, false);
@@ -1238,7 +1154,12 @@ mod tests {
             .collect();
 
         assert!(
-            ZkVmExecutor::execute_bytecode_mainnet(&bytecode, DEFAULT_CONTRACT_GAS_LIMIT).is_err(),
+            ZkVmExecutor::execute_for_block(
+                &bytecode,
+                DEFAULT_CONTRACT_GAS_LIMIT,
+                TxContext::default()
+            )
+            .is_err(),
             "the default testnet activation must refuse VerifyInference"
         );
     }
@@ -1253,7 +1174,7 @@ mod tests {
             imm: 0,
         };
         let bytecode: Vec<u8> = jump.encode().to_le_bytes().to_vec();
-        let err = ZkVmExecutor::execute_bytecode(
+        let err = ZkVmExecutor::execute_for_block(
             &bytecode,
             DEFAULT_CONTRACT_GAS_LIMIT,
             TxContext::default(),
@@ -1263,7 +1184,7 @@ mod tests {
     }
 
     #[test]
-    fn execute_for_block_runs_gated_vm_without_prover_allocation() {
+    fn a_block_run_and_a_proven_run_report_the_same() {
         let halt = Instruction {
             opcode: Opcode::Halt,
             rd: 0,
@@ -1278,39 +1199,14 @@ mod tests {
             TxContext::default(),
         )
         .expect("halt must succeed");
-        assert_eq!(receipt.proof_bytes, 0);
         assert!(receipt.steps >= 1);
-    }
-
-    #[test]
-    fn execute_bytecode_still_proves_what_execute_for_block_deliberately_skips() {
-        let halt = Instruction {
-            opcode: Opcode::Halt,
-            rd: 0,
-            rs1: 0,
-            rs2: 0,
-            imm: 0,
-        };
-        let bytecode = halt.encode().to_le_bytes().to_vec();
-        let receipt = ZkVmExecutor::execute_bytecode(
+        let (proven, proof_bytes) = ZkVmExecutor::execute_and_prove(
             &bytecode,
             DEFAULT_CONTRACT_GAS_LIMIT,
             TxContext::default(),
         )
-        .expect("halt must succeed");
-        assert!(receipt.steps >= 1);
-        // The block path moved to `execute_for_block` (no prover allocation on
-        // the validator critical path); this call pins that the proving entry
-        // point still runs the inline prover, so a future refactor cannot
-        // silently turn every receipt into an unproved one.
-        assert!(receipt.proof_bytes > 0);
-        // The same program under the block path proves nothing.
-        let unproved = ZkVmExecutor::execute_for_block(
-            &bytecode,
-            DEFAULT_CONTRACT_GAS_LIMIT,
-            TxContext::default(),
-        )
-        .expect("halt must succeed");
-        assert_eq!(unproved.proof_bytes, 0);
+        .expect("halt proves");
+        assert_eq!(proven, receipt);
+        assert!(proof_bytes > 0);
     }
 }

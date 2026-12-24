@@ -146,11 +146,11 @@ impl ProtectedContent {
                 provided: caller,
             });
         }
-        match self.bindings.get(&manifest_id) {
-            Some(existing) if *existing == asset_id => Ok(()),
+        match self.asset_for(&manifest_id) {
+            Some(existing) if existing == asset_id => Ok(()),
             Some(existing) => Err(ContentGateError::AlreadyBound {
                 manifest_id,
-                bound_to: *existing,
+                bound_to: existing,
             }),
             None => {
                 self.bindings.insert(manifest_id, asset_id);
@@ -160,9 +160,25 @@ impl ProtectedContent {
     }
 
     /// Which asset sells this content, if any.
+    ///
+    /// Content is its digest. An id that repeats the digest of sold content
+    /// under another length or kind names the same bytes, so it finds the
+    /// same asset: matched field by field, a wrong length was enough to list
+    /// or publish what another account sells.
     #[must_use]
     pub fn asset_for(&self, manifest_id: &ContentId) -> Option<AssetId> {
-        self.bindings.get(manifest_id).copied()
+        use crate::bud::content_id::ContentIdKind;
+        [ContentIdKind::Public, ContentIdKind::Sealed]
+            .into_iter()
+            .find_map(|kind| {
+                let id = |len| ContentId {
+                    kind,
+                    digest: manifest_id.digest,
+                    len,
+                };
+                self.bindings.range(id(0)..=id(u64::MAX)).next()
+            })
+            .map(|(_, asset)| *asset)
     }
 
     /// How many objects are behind a paywall. Used by the state root and by
@@ -207,10 +223,10 @@ impl ProtectedContent {
         let mut buf = Vec::with_capacity(8 + self.bindings.len() * 64);
         buf.extend_from_slice(&(self.bindings.len() as u64).to_le_bytes());
         for (manifest, asset) in &self.bindings {
-            buf.extend_from_slice(&manifest.digest);
+            buf.extend_from_slice(&manifest.canonical_bytes());
             buf.extend_from_slice(&asset.0);
         }
-        hash_fields_bytes(&[b"BDLM_POLLEN_PROTECTED_CONTENT_V1", &buf])
+        hash_fields_bytes(&[b"BDLM_POLLEN_PROTECTED_CONTENT_V2", &buf])
     }
 }
 
@@ -276,6 +292,45 @@ mod tests {
             ContentGateError::AlreadyBound { bound_to, .. } => assert_eq!(bound_to, aid(9)),
             other => panic!("wrong error: {other:?}"),
         }
+    }
+
+    /// The digest is the content. Another length or kind next to it names
+    /// the same bytes and neither sells them again nor frees them.
+    #[test]
+    fn a_wrong_length_does_not_make_other_content() {
+        use crate::bud::content_id::ContentIdKind;
+        let mut gate = ProtectedContent::new();
+        gate.bind(mid(1), aid(9), addr(5), addr(5)).unwrap();
+        for (kind, len) in [
+            (ContentIdKind::Public, 1),
+            (ContentIdKind::Public, u64::MAX),
+            (ContentIdKind::Sealed, 0),
+            (ContentIdKind::Sealed, 77),
+        ] {
+            let twin = ContentId {
+                kind,
+                digest: [1; 32],
+                len,
+            };
+            assert_eq!(gate.asset_for(&twin), Some(aid(9)));
+            assert!(gate.check_may_be_public(&twin).is_err());
+            assert!(gate.bind(twin, aid(8), addr(6), addr(6)).is_err());
+        }
+        assert_eq!(gate.asset_for(&mid(2)), None);
+        assert_eq!(gate.asset_for(&mid(0)), None);
+    }
+
+    /// The root covers the whole id, so two nodes that hold different
+    /// lengths for one digest do not agree on a root.
+    #[test]
+    fn the_root_covers_the_whole_content_id() {
+        let root = |len| {
+            let mut gate = ProtectedContent::new();
+            let id = ContentId::from_public_digest([1; 32], len);
+            gate.bind(id, aid(9), addr(5), addr(5)).unwrap();
+            gate.root()
+        };
+        assert_ne!(root(1), root(2));
     }
 
     #[test]
