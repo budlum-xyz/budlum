@@ -521,7 +521,7 @@ pub fn begin_import(
 }
 
 impl MigrationPlan {
-    /// Returns `true` when this staged migration has outlived [`PENDING_MIGRATION_TTL_EPOCHS`].
+    /// Returns `true` when this staged migration has outlived `PENDING_MIGRATION_TTL_EPOCHS`.
     #[must_use]
     pub const fn is_expired(&self, current_epoch: u64) -> bool {
         current_epoch

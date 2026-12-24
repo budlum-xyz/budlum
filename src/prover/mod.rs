@@ -524,8 +524,8 @@ impl ProofClaimRegistry {
     /// Persist a newly accepted claim.
     ///
     /// The domain's older claims give up their published state, and the
-    /// oldest go once it has more than [`MAX_PROOF_CLAIMS_PER_DOMAIN`] or the
-    /// book is at [`MAX_PROOF_CLAIMS`].
+    /// oldest go once it has more than `MAX_PROOF_CLAIMS_PER_DOMAIN` or the
+    /// book is at `MAX_PROOF_CLAIMS`.
     ///
     /// # Errors
     ///

@@ -5,7 +5,7 @@
 //! anchored on chain by a `SettlementTx::NotaryAnchor` into the
 //! [`NotaryRegistry`], whose root is the `notary_v1` leaf of the Module Root
 //! Tree. The next deep lock certifies a state root that holds it.
-//! The row stands for [`NOTARY_KEEP_BLOCKS`]; a proof taken in that time holds
+//! The row stands for `NOTARY_KEEP_BLOCKS`; a proof taken in that time holds
 //! for good.
 //!
 //! The offline proof ([`NotaryTimestampProof`]) is a chain of hashes from the

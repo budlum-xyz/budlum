@@ -6,7 +6,7 @@
 //!
 //! 1. **Prepare.** Each step locks on its own domain, and the contract it
 //!    names emits an event whose payload is the step's lock digest
-//!    ([`step_lock_digest`]). The same payload from anybody else says nothing
+//!    (`step_lock_digest`). The same payload from anybody else says nothing
 //!    about a lock. Once the event is a live `Event` fact on the hub (carried
 //!    by the domain's block producer, by the user, or pulled),
 //!    `BundleTx::Prepare` records it against the step, before the deadline.

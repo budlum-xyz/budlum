@@ -120,7 +120,7 @@ impl LevelRecord {
         self.refuted = true;
     }
 
-    /// Whether the result may move value: at least [`MIN_LEVEL_FOR_VALUE`]
+    /// Whether the result may move value: at least `MIN_LEVEL_FOR_VALUE`
     /// and not refuted.
     #[must_use]
     pub fn may_carry_value(&self) -> bool {

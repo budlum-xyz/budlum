@@ -2,7 +2,7 @@
 //!
 //! Legacy `ContractCall` executed raw `BudZKVM` bytecode statelessly and generated
 //! a full STARK proof inside every validator. When a
-//! `ContractCall` payload begins with [`STATEFUL_CONTRACT_MAGIC`]
+//! `ContractCall` payload begins with `STATEFUL_CONTRACT_MAGIC`
 //! (`BDLM_UEL_STATEFUL_V1`), the coordinator decodes a [`StatefulContractEnvelope`]:
 //!
 //! * `Deploy`: checks [`DeployPolicy`], validates bytecode, derives the canonical
@@ -60,7 +60,7 @@ pub enum StatefulContractEnvelope {
 }
 
 impl StatefulContractEnvelope {
-    /// Encode this envelope with [`STATEFUL_CONTRACT_MAGIC`] for `Transaction::data`.
+    /// Encode this envelope with `STATEFUL_CONTRACT_MAGIC` for `Transaction::data`.
     ///
     /// Convenience: used by SDK builders and stateful contract tests.
     #[must_use]

@@ -1144,7 +1144,7 @@ const ALL_RESTAKE_SOURCES: [RestakeSource; 3] = [
 /// (run at the epoch boundary, so weight changes take effect there).
 ///
 /// A validator counts only while it is eligible and not slashed. The sum is
-/// capped at [`SharedSecurityParams::restaked_cap`] of the eligible BUD
+/// capped at `SharedSecurityParams::restaked_cap` of the eligible BUD
 /// stake; above the cap every weight is scaled by the same ratio (rounded
 /// down, so the cap holds).
 pub fn apply_restaked_weights(state: &mut AccountState, params: &SharedSecurityParams) {

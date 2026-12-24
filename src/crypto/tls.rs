@@ -71,7 +71,7 @@ pub(crate) fn try_install_default_provider() -> Result<(), String> {
     }
 }
 
-/// Installs [`hybrid_only_provider`] as the process-wide default. Idempotent:
+/// Installs `hybrid_only_provider` as the process-wide default. Idempotent:
 /// when a hybrid-only default is already installed it is kept.
 pub fn install_default_provider() {
     let _ = try_install_default_provider();

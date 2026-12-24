@@ -413,7 +413,7 @@ impl PinnedGhostdagAnchor {
 /// One blockDAG header in topological order following the pinned anchor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GhostdagHeader {
-    /// Canonical `SHA-256d` header hash (must equal [`Self::compute_pow_hash`]).
+    /// Canonical `SHA-256d` header hash (must equal `Self::compute_pow_hash`).
     pub block_hash: Hash32,
     /// Direct parent block hashes in strictly ascending byte order (antichain).
     pub parents: Vec<Hash32>,

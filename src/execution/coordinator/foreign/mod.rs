@@ -128,7 +128,7 @@ pub struct AdoptForeignAccountTx {
     /// (or to carry its lattice key); empty otherwise.
     pub policy_keys: Vec<u8>,
     /// The target account's `FULL` policy witness over
-    /// [`adopt_signing_digest`] under `BDLM/ADOPT_FOREIGN/V1`.
+    /// `adopt_signing_digest` under `BDLM/ADOPT_FOREIGN/V1`.
     pub policy_signature: Vec<u8>,
     pub classical_proof: ClassicalAdoptProof,
     pub chain_id: u64,

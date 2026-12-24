@@ -982,8 +982,8 @@ impl BridgeEconomicGuard {
     }
 
     /// Construct an economic guard scoped to `chain_id`: strict fail-closed on
-    /// mainnet ([`MAINNET_GUARD_CHAIN_ID`]) and public testnet
-    /// ([`TESTNET_GUARD_CHAIN_ID`]), permissive on local devnet IDs.
+    /// mainnet (`MAINNET_GUARD_CHAIN_ID`) and public testnet
+    /// (`TESTNET_GUARD_CHAIN_ID`), permissive on local devnet IDs.
     ///
     /// WIRING: invoked by
     /// [`crate::cross_domain::bridge_tx::enable_chain_economic_guard_mode`].

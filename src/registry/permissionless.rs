@@ -374,7 +374,7 @@ pub struct ValidatorCommission {
     /// The rates this validator set, oldest first, each with the first epoch it
     /// prices, so the epoch close can pay an epoch at the rate that was in
     /// force for it rather than at the live one. Bounded by
-    /// [`MAX_COMMISSION_RATE_HISTORY`]: an epoch older than the retained window
+    /// `MAX_COMMISSION_RATE_HISTORY`: an epoch older than the retained window
     /// reads as no commission, the direction that pays the delegator.
     #[serde(default)]
     pub rates: Vec<CommissionRate>,

@@ -79,7 +79,7 @@ const MAX_NONCE_ATTEMPTS: u64 = 1 << 32;
 /// # Errors
 ///
 /// The domain's hash scheme is not one the light client implements, or no
-/// nonce within [`MAX_NONCE_ATTEMPTS`] meets the difficulty.
+/// nonce within `MAX_NONCE_ATTEMPTS` meets the difficulty.
 pub fn mine_pow_header(
     domain: &ConsensusDomain,
     mut header: PoWHeader,

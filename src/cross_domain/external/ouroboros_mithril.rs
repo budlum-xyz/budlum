@@ -176,7 +176,7 @@ pub struct EpochSigner {
 pub struct EpochStake {
     /// The epoch this distribution is for.
     pub epoch: u64,
-    /// The registered signers, at most [`MAX_SIGNERS`].
+    /// The registered signers, at most `MAX_SIGNERS`.
     pub signers: Vec<EpochSigner>,
 }
 
@@ -266,7 +266,7 @@ pub struct PraosSlotProof {
     /// ECVRF output read as a big-endian integer. This is the number the
     /// ledger's threshold is compared against.
     pub vrf_output: u64,
-    /// The producer's signature over [`praos_vote_message`], 64 bytes as
+    /// The producer's signature over `praos_vote_message`, 64 bytes as
     /// carried on the wire and checked by [`PraosSlotProof::exact_signature`].
     pub signature: Vec<u8>,
 }

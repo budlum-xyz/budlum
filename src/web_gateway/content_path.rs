@@ -78,7 +78,7 @@ pub(crate) fn fallback_location(link: &str, suffix: &str) -> Option<String> {
 }
 
 /// The redirect target of an `/open` request: the `uri` query value,
-/// percent-decoded, through [`fallback_location`].
+/// percent-decoded, through `fallback_location`.
 #[must_use]
 pub fn open_redirect(query: Option<&str>, suffix: &str) -> Option<String> {
     let raw = query?

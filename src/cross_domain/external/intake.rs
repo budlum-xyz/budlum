@@ -4136,7 +4136,7 @@ impl IntakeState {
             .map_err(|e| e.to_string())
     }
 
-    /// Queues an evidence-format fork for [`FORK_SCHEDULE_CHALLENGE_WINDOW_BLOCKS`]
+    /// Queues an evidence-format fork for `FORK_SCHEDULE_CHALLENGE_WINDOW_BLOCKS`
     /// Budlum blocks. The fork is checked now, against the version policy as
     /// it stands and against the spec's pinned fork schedule, but the version
     /// policy does not change until the window has passed unrefuted

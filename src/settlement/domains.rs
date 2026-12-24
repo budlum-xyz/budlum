@@ -1484,7 +1484,7 @@ impl CommitmentAttestation {
     ///
     /// Structural DAG-family proofs ([`FinalityProof::Dag`], [`FinalityProof::DagPq`],
     /// [`FinalityProof::Poh`], [`FinalityProof::PohPq`], [`FinalityProof::Pospace`],
-    /// [`FinalityProof::PospacePq`]) fold [`crate::domain::finality_adapter::poa_commit_signing_message`]
+    /// [`FinalityProof::PospacePq`]) fold `crate::domain::finality_adapter::poa_commit_signing_message`
     /// into every authority signature, binding `state_root`, `tx_root`, `event_root`,
     /// and `parent_domain_block_hash`; BFT/PoS certificates accepted by those same
     /// domains bind `domain_block_hash` alone and remain `false`.

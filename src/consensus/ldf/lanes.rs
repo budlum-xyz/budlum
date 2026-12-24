@@ -648,7 +648,7 @@ pub(crate) const MIN_WORK_BOND: u128 = 10_000;
 
 /// The work-lane bond floor of `chain_id`: the network's validator minimum
 /// stake (1,000 BUD on testnet), so the two lanes ask the same bond, and never
-/// below [`MIN_WORK_BOND`].
+/// below `MIN_WORK_BOND`.
 #[must_use]
 pub fn work_bond_floor(chain_id: u64) -> u128 {
     crate::core::chain_config::Network::from_chain_id(chain_id).map_or(MIN_WORK_BOND, |network| {
@@ -662,7 +662,7 @@ impl WorkLaneState {
     /// # Errors
     ///
     /// [`LaneError::WrongLane`] for a key that is not an LMS key,
-    /// [`LaneError::BondTooLow`] below [`MIN_WORK_BOND`], and
+    /// [`LaneError::BondTooLow`] below `MIN_WORK_BOND`, and
     /// [`LaneError::NotDisjoint`] when the account or key sits in lane A.
     pub fn register(
         &mut self,

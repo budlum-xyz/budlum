@@ -210,7 +210,7 @@ const FREE_ACCOUNTS: usize = 1_000_000;
 /// What a transaction pays for each account it opens, beside its base fee,
 /// when the chain already holds `accounts`. An account never closes and every
 /// block that opens one hashes the whole table again, so past
-/// [`FREE_ACCOUNTS`] a new one costs a tenth of a deposit atom.
+/// `FREE_ACCOUNTS` a new one costs a tenth of a deposit atom.
 #[must_use]
 pub const fn account_opening_fee(accounts: usize) -> u64 {
     if accounts < FREE_ACCOUNTS {

@@ -154,7 +154,7 @@ impl CrossVmBridge {
     ///
     /// Returns [`AbiBridgeError`] when either domain is unknown or
     /// non-executable, arguments violate bounds, or the projected payload
-    /// exceeds [`MAX_CROSS_VM_PAYLOAD_BYTES`].
+    /// exceeds `MAX_CROSS_VM_PAYLOAD_BYTES`.
     pub fn encode_call(
         catalog: &UniversalDomainCatalog,
         request: &CrossVmCallRequest,

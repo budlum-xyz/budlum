@@ -6,7 +6,7 @@
 //! a fixed length per scheme, so the object has exactly one length and its
 //! two halves need no length prefix.
 //!
-//! WIRING: [`AGG_SCHEMES`] is read through [`agg_scheme`]; with the table
+//! WIRING: `AGG_SCHEMES` is read through [`agg_scheme`]; with the table
 //! empty, every signature object is refused at admission as an unknown
 //! scheme.
 
