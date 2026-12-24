@@ -57,6 +57,9 @@ pub enum AlarmCode {
     /// broke conservation (Σinputs != Σoutputs). A proof attests the trace;
     /// this is the law check the proof alone does not answer.
     TransferViolation,
+    /// The nullifier of the transfer is spent, or the spent set could not
+    /// say. The program did nothing wrong: only this transfer is refused.
+    NullifierRefused,
 }
 
 /// Proof fingerprint: the envelope fields an external party can compare
@@ -210,6 +213,7 @@ impl CanonicalRelayReport {
                     AlarmCode::InvalidEnvelope => b"invalid_envelope",
                     AlarmCode::DeserializationError => b"deserialization_error",
                     AlarmCode::TransferViolation => b"transfer_violation",
+                    AlarmCode::NullifierRefused => b"nullifier_refused",
                 });
                 p.push(0);
                 p.extend_from_slice(a.detail.as_bytes());
@@ -500,13 +504,14 @@ fn reexecute_transfer(program: &[u64]) -> TransferReexecution {
     }
 }
 
-fn mark_transfer_violation(report: &mut CanonicalRelayReport, detail: String) {
+fn mark_alarm(report: &mut CanonicalRelayReport, code: AlarmCode, detail: String) {
     report.status = RelayStatus::Alarm;
-    report.alarm = Some(AlarmDetail {
-        code: AlarmCode::TransferViolation,
-        detail,
-    });
+    report.alarm = Some(AlarmDetail { code, detail });
     report.report_sig = keccak256(&report.canonical_payload());
+}
+
+fn mark_transfer_violation(report: &mut CanonicalRelayReport, detail: String) {
+    mark_alarm(report, AlarmCode::TransferViolation, detail);
 }
 
 /// Verify and re-run the canonical transfer program against the bound public
@@ -614,7 +619,8 @@ pub fn verify_and_report_with_reexecution_at(
 /// assigns to it (r8, see `private_transfer.rs`), so a parameterized transfer
 /// builder feeds per-transfer claims through the same seam with no relay
 /// change and no ISA change. A spent nullifier - or an oracle that cannot
-/// answer, which must fail closed - is a [`AlarmCode::TransferViolation`].
+/// answer, which must fail closed - is an [`AlarmCode::NullifierRefused`]: an
+/// alarm on this transfer, never on the program every transfer runs.
 pub fn verify_and_report_with_spentset_at(
     envelope: &ProofEnvelope,
     pi: &ExecutionPublicInputs,
@@ -651,14 +657,16 @@ pub fn verify_and_report_with_spentset_at(
     match spent_set.is_spent(claimed) {
         Ok(false) => {}
         Ok(true) => {
-            mark_transfer_violation(
+            mark_alarm(
                 &mut report,
+                AlarmCode::NullifierRefused,
                 format!("nullifier 0x{claimed:016x} already spent (double-spend)"),
             );
         }
         Err(e) => {
-            mark_transfer_violation(
+            mark_alarm(
                 &mut report,
+                AlarmCode::NullifierRefused,
                 format!("spent-set oracle could not answer for 0x{claimed:016x}: {e}"),
             );
         }
@@ -1027,7 +1035,7 @@ mod tests {
     }
 
     #[test]
-    fn spent_nullifier_is_a_transfer_violation() {
+    fn a_spent_nullifier_alarms_on_the_transfer() {
         use bud_vm::private_transfer::CANONICAL_CLAIMED_NULLIFIER;
         let (envelope, pi, program) = prove_transfer();
         let oracle = MockSpentSet {
@@ -1044,7 +1052,7 @@ mod tests {
         );
         assert_eq!(report.status, RelayStatus::Alarm);
         let alarm = report.alarm.as_ref().expect("alarm present");
-        assert_eq!(alarm.code, AlarmCode::TransferViolation);
+        assert_eq!(alarm.code, AlarmCode::NullifierRefused);
         assert!(
             alarm.detail.contains("double-spend"),
             "detail must name the double-spend, got: {}",
@@ -1071,7 +1079,7 @@ mod tests {
         assert_eq!(report.status, RelayStatus::Alarm);
         assert_eq!(
             report.alarm.as_ref().map(|a| a.code),
-            Some(AlarmCode::TransferViolation),
+            Some(AlarmCode::NullifierRefused),
             "an oracle that cannot answer must fail closed"
         );
     }
