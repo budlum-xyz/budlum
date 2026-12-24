@@ -3993,14 +3993,39 @@ fn create_private(path: &Path) -> Result<std::fs::File, String> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options
-        .open(path)
-        .map_err(|e| format!("{}: {e}", path.display()))
+    let at = |e: std::io::Error| format!("{}: {e}", path.display());
+    let file = options.open(path).map_err(at)?;
+    // The mode above is for a file made here. One that stood already keeps
+    // its own, and would show the new content to whoever could read the old.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = file.metadata().map_err(at)?;
+        if meta.is_file() && meta.permissions().mode() & 0o077 != 0 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(at)?;
+        }
+    }
+    Ok(file)
 }
 
+/// Write `bytes` to `path` for this user alone. A plain file is replaced in
+/// one step: a catalog copy, a resume journal or a device number cut in the
+/// middle would stop later commands or name another device.
 fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    create_private(path)?
-        .write_all(bytes)
+    let plain = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta.is_file(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    if !plain {
+        return create_private(path)?
+            .write_all(bytes)
+            .map_err(|e| format!("{}: {e}", path.display()));
+    }
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    budlum_core::crypto::key_file::write_atomic_owner_only(path, bytes)
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -4105,6 +4130,47 @@ mod lifetime_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_others_could_read_is_closed_before_it_is_written() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().mode() & 0o777;
+        let open = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, "old and longer").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            path
+        };
+
+        let streamed = open("streamed");
+        let mut file = create_private(&streamed).unwrap();
+        assert_eq!(mode(&streamed), 0o600, "before the first byte");
+        file.write_all(b"new").unwrap();
+        assert_eq!(std::fs::read(&streamed).unwrap(), b"new");
+
+        // Replaced in one step: who holds the old file open reads the old one.
+        let whole = open("whole");
+        let mut reader = std::fs::File::open(&whole).unwrap();
+        write_private(&whole, b"new").unwrap();
+        let mut held = String::new();
+        reader.read_to_string(&mut held).unwrap();
+        assert_eq!(held, "old and longer");
+        assert_eq!(std::fs::read(&whole).unwrap(), b"new");
+        assert_eq!(mode(&whole), 0o600);
+
+        // A link is followed, not replaced, and a missing folder is made.
+        let target = open("target");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write_private(&link, b"new").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert_eq!(mode(&target), 0o600);
+        let deep = dir.path().join("a/b/deep");
+        write_private(&deep, b"new").unwrap();
+        assert_eq!(mode(&deep), 0o600);
+    }
 
     #[test]
     fn a_catalog_version_another_device_wrote_past_comes_back() {
