@@ -3,11 +3,12 @@
 
 #[cfg(test)]
 mod tests {
+    use crate::crypto::domain_tags::CRITICAL_DOMAIN_TAGS;
     use crate::crypto::mainnet_policy::{
         check_mainnet_validator_key_policy, MainnetKeyPolicyViolation, MainnetValidatorKeyConfig,
     };
     use crate::crypto::primitives::{CryptoError, ValidatorKeys};
-    use crate::crypto::{CRITICAL_DOMAIN_TAGS, DOMAIN_TAGS};
+    use crate::crypto::DOMAIN_TAGS;
     use crate::rpc::server::constant_time_eq_str;
     use std::collections::BTreeSet;
 
@@ -146,7 +147,9 @@ mod tests {
     /// as a non-domain literal).
     #[test]
     fn legacy_prefix_lists_are_sorted_unique_and_well_formed() {
-        use crate::crypto::{BUDLUM_PREFIXED_DOMAIN_TAGS, BUDLUM_PREFIXED_NON_DOMAIN_LITERALS};
+        use crate::crypto::domain_tags::{
+            BUDLUM_PREFIXED_DOMAIN_TAGS, BUDLUM_PREFIXED_NON_DOMAIN_LITERALS,
+        };
         for list in [
             BUDLUM_PREFIXED_DOMAIN_TAGS,
             BUDLUM_PREFIXED_NON_DOMAIN_LITERALS,

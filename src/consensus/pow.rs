@@ -72,7 +72,7 @@ impl U256 {
     /// Only for reporting. A saturating value cannot order two chains, which
     /// is why `is_better_chain` compares `U256` directly.
     #[must_use]
-    pub const fn saturating_to_u128(self) -> u128 {
+    pub(crate) const fn saturating_to_u128(self) -> u128 {
         if self.limbs[2] != 0 || self.limbs[3] != 0 {
             return u128::MAX;
         }
@@ -231,7 +231,7 @@ impl PoWEngine {
     /// block made this quadratic in chain length, and fork choice calls it
     /// for both candidates on every comparison.
     #[must_use]
-    pub fn accumulated_work(&self, chain: &[Block]) -> U256 {
+    pub(crate) fn accumulated_work(&self, chain: &[Block]) -> U256 {
         let interval = self.config.adjustment_interval as usize;
         let mut difficulty = self.config.difficulty;
         let mut next_boundary = interval;
@@ -323,7 +323,7 @@ impl PoWEngine {
         difficulty
     }
 
-    pub fn get_difficulty(&self) -> usize {
+    pub(crate) fn get_difficulty(&self) -> usize {
         *self
             .current_difficulty
             .read()
@@ -444,7 +444,7 @@ impl PoWEngine {
         next.clamp(1, 32)
     }
 
-    pub fn difficulty_for_next_block(&self, chain: &[Block]) -> usize {
+    pub(crate) fn difficulty_for_next_block(&self, chain: &[Block]) -> usize {
         let interval = self.config.adjustment_interval as usize;
         let mut difficulty = self.config.difficulty;
         if interval == 0 {
@@ -458,7 +458,7 @@ impl PoWEngine {
         difficulty
     }
 
-    pub fn calculate_new_difficulty(&self, chain: &[Block]) -> usize {
+    pub(crate) fn calculate_new_difficulty(&self, chain: &[Block]) -> usize {
         self.difficulty_for_next_block(chain)
     }
 

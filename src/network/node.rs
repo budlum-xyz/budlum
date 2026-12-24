@@ -774,7 +774,7 @@ fn is_globally_routable(ip: std::net::IpAddr) -> bool {
 }
 
 #[derive(NetworkBehaviour)]
-pub struct BudlumBehaviour {
+pub(crate) struct BudlumBehaviour {
     /// Swarm-boundary sentry shield gate: runs before `identify`, `ping`,
     /// `gossipsub`, `kad`, and `/sync` so shielded validators reject
     /// non-sentry peers prior to opening any protocol substream and sentries
@@ -931,21 +931,6 @@ impl NodeClient {
     }
     pub fn is_syncing(&self) -> bool {
         self.sync_state.load(Ordering::SeqCst) == 1
-    }
-    pub fn broadcast_domain_commitment_sync(&self, commitment: crate::domain::DomainCommitment) {
-        let _ = self.sender.try_send(NodeCommand::Broadcast(
-            "blocks".into(),
-            NetworkMessage::DomainCommitment(commitment),
-        ));
-    }
-    pub fn broadcast_slashing_evidence_sync(
-        &self,
-        evidence: crate::consensus::pos::SlashingEvidence,
-    ) {
-        let _ = self.sender.try_send(NodeCommand::Broadcast(
-            "blocks".into(),
-            NetworkMessage::SlashingEvidence(Box::new(evidence)),
-        ));
     }
 
     /// Bans a peer by id through the node loop (`bud_adminBanPeer`). The
@@ -1149,8 +1134,8 @@ fn handshake_requires_rfc9380_bls_scheme() {
     assert!(!supports_required_bls_scheme(&legacy));
 }
 
-pub const MAX_PEERS: usize = 50;
-pub const DHT_BOOTSTRAP_INTERVAL: Duration = Duration::from_mins(5);
+pub(crate) const MAX_PEERS: usize = 50;
+pub(crate) const DHT_BOOTSTRAP_INTERVAL: Duration = Duration::from_mins(5);
 /// Reconcile beats (four seconds each) in a row without a new block or
 /// without finality after which the lost bootstrap peers are dialled again.
 const LOST_PEER_REDIAL_TICKS: u8 = 8;
@@ -1253,7 +1238,7 @@ fn supports_required_bls_scheme(schemes: &[String]) -> bool {
         .any(|scheme| scheme == crate::chain::finality::BLS_SCHEME_RFC9380_V1)
 }
 
-pub fn resolve_dns_seeds(seeds: &[String], port: u16) -> Vec<String> {
+pub(crate) fn resolve_dns_seeds(seeds: &[String], port: u16) -> Vec<String> {
     let mut addrs = Vec::new();
     for seed in seeds {
         let dns_host = format!("{}:{}", seed, if seed.contains(':') { 0 } else { port });
@@ -1546,16 +1531,8 @@ pub struct Node {
     /// and "not mobile".
     ///
     /// `None` is a mains-powered node and keeps the server budget.
-    /// `--mobile-mode` installs a profile, and [`Self::apply_power_mode`]
-    /// re-derives the budgets from it when the battery moves.
+    /// `--mobile-mode` installs a profile at startup.
     pub mobile_profile: Option<crate::network::mobile::MobileNodeProfile>,
-    /// The peer cap in force before any battery reading lowered it.
-    ///
-    /// Recorded once, when the profile is installed, so recharging restores
-    /// the budget the network profile and the operator agreed on rather than
-    /// leaving the node stuck at whatever its flattest battery earned it. It
-    /// is a ceiling and never a floor: a profile can only ask for fewer.
-    mobile_peer_ceiling: usize,
     /// The reversion ledger the state recovery tick assesses and moves.
     ///
     /// Node-local and in memory: the ledger records what this node verified
@@ -3797,7 +3774,6 @@ impl Node {
             aggregation: false,
             mobile_mode,
             mobile_profile: None,
-            mobile_peer_ceiling: MAX_PEERS,
             recovery_tick: StateRecoveryTick::default(),
             recovery_mempool: crate::chain::state_recovery::RecoveryMempool::new(),
             recovery_stash_from: None,
@@ -3834,7 +3810,6 @@ impl Node {
         // operator's `--max-peers` have both already spoken by the time a
         // profile is installed, and a battery is a reason to hold fewer
         // connections than they allowed, never more.
-        self.mobile_peer_ceiling = self.max_peers;
         self.max_peers = self
             .max_peers
             .min(crate::network::mobile::ChallengePolicy::peer_budget(
@@ -3846,64 +3821,18 @@ impl Node {
         Ok(self)
     }
 
-    /// Re-read the battery and move every budget with it.
-    ///
-    /// Returns the mode now in force, or `None` on a node with no profile,
-    /// which is every mains-powered one.
-    ///
-    /// The peer cap moves here because it is the largest continuous cost a
-    /// node pays: each connection is a keepalive, a gossip mesh slot and a
-    /// share of every broadcast. Leaving it fixed while the challenge budget
-    /// falls to zero, which is what this file did before, saves the work the
-    /// device was not doing anyway and none of the work it was.
-    pub fn apply_power_mode(
-        &mut self,
-        level_pct: u8,
-        charging: bool,
-        estimated_minutes: u32,
-    ) -> Option<crate::network::mobile::PowerMode> {
-        let ceiling = self.mobile_peer_ceiling;
-        let profile = self.mobile_profile.as_mut()?;
-        // A malformed reading leaves the previous budgets standing. The last
-        // good reading is a better basis than one the profile itself refuses.
-        profile
-            .try_update_battery(level_pct, charging, estimated_minutes)
-            .ok()?;
-        let mode = profile.battery.power_mode();
-        // Same direction as `with_mobile_profile`: charging the phone must
-        // not hand it more connections than the network profile allowed.
-        self.max_peers = ceiling.min(crate::network::mobile::ChallengePolicy::peer_budget(
-            mode, MAX_PEERS,
-        ));
-        self.sync_connection_caps();
-        Some(mode)
-    }
-
     /// Whether this node should take on storage challenge work right now.
     ///
     /// A node with no profile is mains-powered and always may. A node with
     /// one is asked, and the answer is the profile's, not a second opinion
     /// formed here.
     #[must_use]
-    pub fn accepts_storage_work(&self) -> bool {
+    pub(crate) fn accepts_storage_work(&self) -> bool {
         self.mobile_profile
             .as_ref()
             .is_none_or(|p| p.challenge_policy.storage_attestation && p.can_accept_tasks())
     }
 
-    /// Performs the requested operation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn new_with_bootstrap(
-        chain: ChainHandle,
-        bootstrap_peers: Vec<String>,
-    ) -> Result<Self, Box<dyn Error>> {
-        let mut node = Self::new(chain)?;
-        node.bootstrap_peers = bootstrap_peers;
-        Ok(node)
-    }
     pub fn apply_network_security(&mut self, network: crate::core::chain_config::Network) {
         let security = network.security_config();
         self.max_peers = security.max_peers;
@@ -5913,10 +5842,7 @@ impl Node {
                             };
                             if let Some(should_ban) = duplicate_action {
                                 // Event-local: one increment per duplicate
-                                // observation. Setting from
-                                // `total_duplicates()` would require a
-                                // gauge and would hide the rate under a
-                                // cumulative level.
+                                // observation.
                                 if let Some(ref m) = self.metrics {
                                     m.p2p_gossip_duplicates.inc();
                                 }
@@ -8699,6 +8625,19 @@ fn saturating_atomic_sub(counter: &AtomicUsize) {
         Ordering::SeqCst,
     ) {
         cur = actual;
+    }
+}
+
+#[cfg(test)]
+impl NodeClient {
+    pub(crate) fn broadcast_domain_commitment_sync(
+        &self,
+        commitment: crate::domain::DomainCommitment,
+    ) {
+        let _ = self.sender.try_send(NodeCommand::Broadcast(
+            "blocks".into(),
+            NetworkMessage::DomainCommitment(commitment),
+        ));
     }
 }
 

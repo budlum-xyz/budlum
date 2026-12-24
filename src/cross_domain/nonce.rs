@@ -205,13 +205,6 @@ impl ReplayNonceStore {
         Ok(())
     }
 
-    /// Number of distinct (direction, sender) rows the replay memory holds.
-    /// Bounded by the number of distinct bridging senders, never by traffic.
-    #[must_use]
-    pub fn processed_count(&self) -> usize {
-        self.processed_high_water.len()
-    }
-
     #[must_use]
     pub fn root(&self) -> [u8; 32] {
         let mut leaves = Vec::new();
@@ -238,6 +231,16 @@ impl ReplayNonceStore {
         }
 
         crate::settlement::commitment_tree::merkle_root(&leaves)
+    }
+}
+
+#[cfg(test)]
+impl ReplayNonceStore {
+    /// Number of distinct (direction, sender) rows the replay memory holds.
+    /// Bounded by the number of distinct bridging senders, never by traffic.
+    #[must_use]
+    pub(crate) fn processed_count(&self) -> usize {
+        self.processed_high_water.len()
     }
 }
 

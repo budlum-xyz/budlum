@@ -861,7 +861,7 @@ impl PermissionlessRegistry {
     /// # Errors
     ///
     /// Returns an error if the operation fails.
-    pub fn begin_unbonding_with_delay(
+    pub(crate) fn begin_unbonding_with_delay(
         &mut self,
         account: Address,
         role: RoleId,
@@ -1260,16 +1260,6 @@ impl PermissionlessRegistry {
 
     pub fn is_active_content_validator(&self, account: &Address) -> bool {
         self.get(account, crate::registry::role::roles::CONTENT_VALIDATOR)
-            .is_some_and(Registration::has_role_authority)
-    }
-
-    pub fn is_active_ai_verifier(&self, account: &Address) -> bool {
-        self.get(account, crate::registry::role::roles::AI_VERIFIER)
-            .is_some_and(Registration::has_role_authority)
-    }
-
-    pub fn is_active_prover(&self, account: &Address) -> bool {
-        self.get(account, crate::registry::role::roles::PROVER)
             .is_some_and(Registration::has_role_authority)
     }
 

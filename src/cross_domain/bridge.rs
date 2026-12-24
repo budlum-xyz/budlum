@@ -187,10 +187,9 @@ pub struct BridgeTransfer {
     /// Preventing permanent `DoS` via a forgotten/abandoned lock.
     #[serde(default)]
     pub expiry_height: u64,
-    /// The Ethereum destination declared AT the burn
-    /// and folded into the burn payload. A claim that names a different
-    /// recipient is refused - `recipient_eth` used to be a free parameter
-    /// the burn never saw.
+    /// The Ethereum destination the burn declared, folded into the burn
+    /// payload. Both burn doors take only the zero address: no contract pays
+    /// a burn out on Ethereum, so every burn is released on the hub.
     #[serde(default)]
     pub recipient_eth: Option<[u8; 20]>,
     /// Units actually debited from `recipient` when the transfer burned.
@@ -212,13 +211,6 @@ pub struct BridgeTransfer {
     /// and read by the only refund path there is.
     #[serde(default)]
     pub delivered_height: Option<u64>,
-    /// Height at which an off-chain release claim for this burn was built
-    /// by the Bud-to-Ethereum claim builder. A burn whose payout executes on
-    /// an external domain is delivered by that claim rather than `unlock`, so
-    /// the expiry sweep must never treat `delivered_height == None` as "never
-    /// delivered" once a claim has been issued.
-    #[serde(default)]
-    pub claim_issued_height: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -287,15 +279,16 @@ pub struct BridgeState {
 pub(crate) const SETTLED_RETENTION_BLOCKS: u64 =
     10 * crate::cross_domain::nonce::FINALITY_PRUNE_DEPTH;
 
-/// Longest burn expiry a burner may declare, in blocks past the burn height.
+/// Longest burn expiry a burner may declare, in hub blocks past the hub height
+/// the burn lands at.
 ///
 /// The expiry was entirely the burner's to choose: any height above the burn
 /// height was accepted, so a caller could pick one no sweep in the chain's
 /// lifetime would reach, or one so far ahead that the row outlives every
 /// retention rule the bridge has. The window belongs to the protocol - a burn
 /// message is a refund claim on the bridge, not a lease the burner sets - and
-/// this bounds it. A burn with no expiry (`0`) is unaffected: that is the
-/// "never refunded" case the state machine already understands.
+/// this bounds it. The burn doors measure it, because only they know the hub
+/// height: the domain height of the burn counts another chain's blocks.
 pub(crate) const MAX_BURN_EXPIRY_BLOCKS: u64 = 100_000;
 
 /// Split an inbound bridge amount into the recipient's share and the relayer's.
@@ -526,15 +519,13 @@ impl BridgeState {
         // and a relayer could order a later lock first and leave the
         // earlier one waiting on a deadline it does not have. The
         // production path already forced this; the state machine owns it
-        // now, so no caller can skip it.
+        // now, so no caller can skip it. The expiry is a hub height and
+        // `source_height` counts the source domain's blocks, so the two are
+        // never compared: the lock door measures the expiry from the hub's
+        // own height.
         if expiry_height == 0 {
             return Err(BridgeError(
                 "Bridge lock expiry must be set (zero never expires)".into(),
-            ));
-        }
-        if expiry_height <= source_height {
-            return Err(BridgeError(
-                "Bridge lock expiry must be after the source height".into(),
             ));
         }
         if source_domain == target_domain {
@@ -590,7 +581,6 @@ impl BridgeState {
             recipient_eth: None,
             burned_amount: 0,
             delivered_height: None,
-            claim_issued_height: None,
         };
 
         self.transfers.insert(transfer.message_id, transfer.clone());
@@ -799,25 +789,6 @@ impl BridgeState {
         expiry_height: u64,
         recipient_eth: [u8; 20],
     ) -> Result<DomainEvent, BridgeError> {
-        // A burn message that is already expired when it is made could never
-        // be relayed, and the row would wait for a sweep that was due at once.
-        if expiry_height != 0 && expiry_height <= domain_height {
-            return Err(BridgeError(
-                "Burn expiry must be above the burn domain height".into(),
-            ));
-        }
-        // The upper bound is the protocol's, not the burner's. Above the
-        // window the expiry stops being a deadline and becomes a choice: the
-        // refund would fire at a height the burner picked, and the row would
-        // outlive the retention rules every other settled transfer obeys.
-        if expiry_height != 0
-            && expiry_height > domain_height.saturating_add(MAX_BURN_EXPIRY_BLOCKS)
-        {
-            return Err(BridgeError(format!(
-                "Burn expiry is beyond the protocol window (burn height {domain_height}, \
-                 expiry {expiry_height}, window {MAX_BURN_EXPIRY_BLOCKS} blocks)"
-            )));
-        }
         let transfer = self
             .transfers
             .get(&message_id)
@@ -945,12 +916,6 @@ impl BridgeState {
                 "Transfer is not burned on target domain".into(),
             ));
         }
-        if transfer.claim_issued_height.is_some() {
-            return Err(BridgeError(
-                "Burn already has an external release claim issued; local unlock is forbidden"
-                    .into(),
-            ));
-        }
         // Half-open live window `[burn_height, expiry_height)`:
         // `sweep_expired_locks_with_fee` refunds a burn once
         // `current_height >= expiry_height`, so a delivery at or after that
@@ -1059,10 +1024,9 @@ impl BridgeState {
                 // delivered and a node that did not must not agree on the
                 // bridge root while disagreeing about who is owed the money.
                 &transfer.delivered_height.unwrap_or(u64::MAX).to_le_bytes(),
-                &transfer
-                    .claim_issued_height
-                    .unwrap_or(u64::MAX)
-                    .to_le_bytes(),
+                // The position of a retired field no transfer ever wrote. It
+                // stays, so the leaf of an unchanged transfer does not move.
+                &u64::MAX.to_le_bytes(),
             ]));
         }
         // The settled queue decides when a transfer leaf above disappears,
@@ -1121,41 +1085,6 @@ impl BridgeState {
     #[must_use]
     pub fn transfer(&self, message_id: &MessageId) -> Option<&BridgeTransfer> {
         self.transfers.get(message_id)
-    }
-
-    /// Record positive evidence that an off-chain release claim was built for
-    /// a burned transfer, refusing claims past the burn's expiry height so
-    /// off-chain release and local expiry refund are mutually exclusive.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn record_claim_issued(
-        &mut self,
-        message_id: &MessageId,
-        finalized_height: u64,
-    ) -> Result<(), BridgeError> {
-        let transfer = self
-            .transfers
-            .get_mut(message_id)
-            .ok_or_else(|| BridgeError("Unknown bridge transfer".into()))?;
-        if !matches!(transfer.status, BridgeStatus::Burned { .. }) {
-            return Err(BridgeError("Transfer is not in Burned status".into()));
-        }
-        if transfer.delivered_height.is_some() {
-            return Err(BridgeError(
-                "Burn was already delivered locally; external claim issuance is forbidden".into(),
-            ));
-        }
-        if transfer.expiry_height > 0 && finalized_height >= transfer.expiry_height {
-            return Err(BridgeError(
-                "Burn expired before external claim issuance".into(),
-            ));
-        }
-        if transfer.claim_issued_height.is_none() {
-            transfer.claim_issued_height = Some(finalized_height);
-        }
-        Ok(())
     }
 
     /// Verify every binding field of a `BridgeBurn` message against its stored
@@ -1383,9 +1312,7 @@ impl BridgeState {
                             BridgeStatus::Burned { domain }
                                 if t.expiry_height > 0
                                     && t.expiry_height <= h
-                                    && t.delivered_height.is_none()
-                                    && t.claim_issued_height.is_none()
-                                    && t.recipient_eth.is_none_or(|eth| eth == [0u8; 20]) =>
+                                    && t.delivered_height.is_none() =>
                             {
                                 let _ = (fee_ppm, min_fee);
                                 let returned = Bud::new(t.burned_amount);
@@ -1921,9 +1848,8 @@ pub fn apply_burn_to_state(
     burner: Address,
 ) -> Result<DomainEvent, String> {
     let current_height = state.current_block_height;
-    // `expiry_height == 0` means "no refund window" everywhere in this
-    // module: the burn is final and no sweep ever refunds it. A nonzero
-    // expiry must still be live and inside the protocol window.
+    // `ensure_burn_event` below refuses a burn without an expiry. One that is
+    // given must still be live and inside the protocol window.
     if burn.expiry_height != 0 && burn.expiry_height <= current_height {
         return Err(format!(
             "Bridge burn expiry must be above current block height (current {current_height}, expiry {})",
@@ -2061,7 +1987,7 @@ pub struct BridgeBurnParams {
 mod bridge_fee_split {
     use super::{
         check_burn_matches_lock_domain, hash_fields_bytes, split_bridge_fee, split_bridge_fee_u128,
-        Address, AssetId, BridgeState, BridgeStatus, Bud, MAX_BURN_EXPIRY_BLOCKS,
+        Address, AssetId, BridgeState, BridgeStatus, Bud,
     };
 
     const PPM_1_PCT: u64 = 10_000;
@@ -2224,7 +2150,6 @@ mod bridge_fee_split {
             .unwrap();
         let id = transfer.message_id;
         bridge.mint(&event.message.unwrap(), 0).unwrap();
-        assert!(bridge.burn_with_event(id, 2, 20, 0, 20, [7u8; 20]).is_err());
         bridge
             .burn_with_event(id, 2, 20, 0, 200, [0u8; 20])
             .unwrap();
@@ -2340,38 +2265,8 @@ mod bridge_fee_split {
         assert!(bridge.transfer(&id).unwrap().delivered_height.is_none());
     }
 
-    /// The expiry window is the protocol's, not the burner's.
-    #[test]
-    fn a_burn_expiry_beyond_the_protocol_window_is_refused() {
-        let mut bridge = BridgeState::new();
-        let asset = AssetId(hash_fields_bytes(&[b"expiry-window"]));
-        let owner = Address::from([1u8; 32]);
-        let recipient = Address::from([2u8; 32]);
-        bridge.register_asset(asset, 1).unwrap();
-        let (transfer, event) = bridge
-            .lock(1, 2, 10, 0, asset, owner, recipient, 100, 50)
-            .unwrap();
-        let id = transfer.message_id;
-        bridge.mint(&event.message.unwrap(), 0).unwrap();
-
-        let beyond = 20 + MAX_BURN_EXPIRY_BLOCKS + 1;
-        let error = bridge
-            .burn_with_event(id, 2, 20, 0, beyond, [7u8; 20])
-            .expect_err("an expiry outside the window must be refused");
-        assert!(
-            error.0.contains("protocol window"),
-            "the refusal must name the window, got: {error:?}"
-        );
-
-        // At the edge it is still accepted, so the bound is a window and not
-        // a ban on long-lived burns.
-        bridge
-            .burn_with_event(id, 2, 20, 0, 20 + MAX_BURN_EXPIRY_BLOCKS, [7u8; 20])
-            .unwrap();
-    }
-
-    /// The state machine refuses a lock with no expiry
-    /// and a lock whose expiry has already passed at its source height.
+    /// The state machine refuses a lock with no expiry, and never compares the
+    /// expiry, a hub height, with the height of the source domain.
     #[test]
     fn lock_requires_a_real_expiry() {
         let mut bridge = BridgeState::new();
@@ -2385,8 +2280,9 @@ mod bridge_fee_split {
             zero.unwrap_err().to_string().contains("expiry must be set"),
             "zero expiry must be refused"
         );
-        let past = bridge.lock(1, 2, 100, 0, a, owner, recipient, 10, 50);
-        assert!(past.is_err());
+        bridge
+            .lock(1, 2, 900_000, 0, a, owner, recipient, 10, 50)
+            .expect("a domain of any height");
     }
 
     /// The burn commits the Ethereum destination and
@@ -2537,33 +2433,6 @@ mod bridge_fee_split {
     }
 
     #[test]
-    fn external_eth_burn_is_not_refunded_by_local_expiry_sweep() {
-        let mut bridge = BridgeState::new();
-        let asset = AssetId(hash_fields_bytes(&[b"eth-burn-no-local-refund"]));
-        let owner = Address::from([1u8; 32]);
-        let recipient = Address::from([2u8; 32]);
-        bridge.register_asset(asset, 1).unwrap();
-        let (transfer, event) = bridge
-            .lock(1, 2, 10, 0, asset, owner, recipient, 100, 50)
-            .unwrap();
-        let id = transfer.message_id;
-        bridge.mint(&event.message.unwrap(), 0).unwrap();
-        bridge
-            .burn_with_event(id, 2, 20, 0, 200, [0x42; 20])
-            .unwrap();
-        bridge.record_burn_debit(&id, Bud::new(100));
-
-        assert!(
-            bridge.sweep_expired_locks(250).is_empty(),
-            "burns targeting a non-zero Ethereum recipient must never be locally refunded without delivery proof"
-        );
-        assert_eq!(
-            bridge.transfer(&id).unwrap().status,
-            BridgeStatus::Burned { domain: 2 }
-        );
-    }
-
-    #[test]
     fn unwind_lock_removes_empty_expiry_bucket() {
         let mut bridge = BridgeState::new();
         let asset = AssetId(hash_fields_bytes(&[b"unwind-lock-bucket-cleanup"]));
@@ -2576,33 +2445,6 @@ mod bridge_fee_split {
         assert!(bridge.expiry_queue.contains_key(&99));
         bridge.unwind_lock(&transfer.message_id);
         assert!(!bridge.expiry_queue.contains_key(&99));
-    }
-
-    #[test]
-    fn unlock_refuses_transfer_after_external_claim_issued() {
-        let mut bridge = BridgeState::new();
-        let asset = AssetId(hash_fields_bytes(&[b"double-payout-claim-unlock"]));
-        let owner = Address::from([0x11; 32]);
-        let recipient = Address::from([0x22; 32]);
-        bridge.register_asset(asset, 1).unwrap();
-        let (transfer, lock_ev) = bridge
-            .lock(1, 2, 10, 0, asset, owner, recipient, 500, 100)
-            .unwrap();
-        let id = transfer.message_id;
-        bridge.mint(&lock_ev.message.unwrap(), 12).unwrap();
-        bridge
-            .burn_with_event(id, 2, 20, 0, 200, [0xAB; 20])
-            .unwrap();
-        bridge.record_burn_debit(&id, Bud::new(490));
-        bridge.record_claim_issued(&id, 30).unwrap();
-
-        let root_before = bridge.root();
-        let err = bridge
-            .unlock(id, 2, 40)
-            .expect_err("transfer with external claim issued must never unlock locally");
-        assert!(err.0.contains("claim"), "unexpected error: {err:?}");
-        assert_eq!(bridge.root(), root_before);
-        assert_eq!(bridge.sweep_expired_locks(250), vec![]);
     }
 
     #[test]
@@ -2663,16 +2505,13 @@ mod bridge_fee_split {
             domain_height: u64::MAX - 10,
             event_index: 0,
             expiry_height: u64::MAX - 5,
-            recipient_eth: [0x11; 20],
+            recipient_eth: [0; 20],
         };
         let err = super::apply_burn_to_state(&mut state, &immortal, recipient)
             .expect_err("caller-picked domain_height near u64::MAX must not create immortal burn");
         assert!(err.contains("expiry"), "got: {err}");
         assert_eq!(state.dirty_account_count(), 0);
 
-        // `expiry_height == 0` (the final burn with no refund window) is
-        // covered end-to-end by the bridge_lifecycle tests; here the horizon
-        // refusal and the dirty marking are the claims under test.
         let valid = super::BridgeBurnParams {
             domain_height: 100,
             expiry_height: 500,

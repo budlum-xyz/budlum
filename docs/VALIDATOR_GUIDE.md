@@ -523,8 +523,9 @@ Transactions of an existing type without a subcommand of their own (`PoA`
 onboarding, identity, settlement doors, external domains, bridge) are sent
 with `bud tx submit --tx-type-file <file>`, the file holding the
 `TransactionType` as JSON. `bud domain poa-onboarding --id <domain>`
-(`bud_getPoaOnboarding`) reads a domain's admins, membership records and
-audit trail; the chain holds KYC commitments, not dossiers.
+(`bud_getPoaOnboarding`) reads a domain's admins, membership records, frozen
+accounts and the audit trails of both; the chain holds KYC commitments, not
+dossiers.
 
 ## 11. Resource measurement (open)
 

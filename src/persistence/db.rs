@@ -311,7 +311,7 @@ impl Storage {
     ///
     /// Propagates `std::io::Error` from the step that failed; its variants name the refused
     /// conditions.
-    pub fn apply_migrations(&self) -> std::io::Result<()> {
+    pub(crate) fn apply_migrations(&self) -> std::io::Result<()> {
         const CURRENT_SCHEMA_VERSION: u64 = 1;
         let current = self.schema_version()?;
         // An older binary must not open a newer database: it would decode
@@ -621,7 +621,7 @@ impl Storage {
     ///
     /// Propagates `std::io::Error` from the step that failed; its variants name the refused
     /// conditions.
-    pub fn recover_interrupted_commit(&self) -> std::io::Result<()> {
+    pub(crate) fn recover_interrupted_commit(&self) -> std::io::Result<()> {
         if let Some(height_bytes) = self.db.get(b"IN_PROGRESS_HEIGHT")? {
             let height_str = from_utf8(&height_bytes)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -2261,56 +2261,6 @@ impl Storage {
         Ok(())
     }
 
-    fn content_key(cid: &crate::bud::ContentId) -> String {
-        format!("CONTENT:{}", hex::encode(cid.digest))
-    }
-
-    /// Store raw content bytes by their canonical `ContentId`.
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn put_content(&self, cid: &crate::bud::ContentId, bytes: &[u8]) -> std::io::Result<()> {
-        let expected = crate::bud::ContentId::public(bytes);
-        if &expected != cid {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "content bytes do not match ContentId",
-            ));
-        }
-        self.db.insert(Self::content_key(cid).as_bytes(), bytes)?;
-        self.db.flush()?;
-        Ok(())
-    }
-
-    /// Retrieve raw content bytes by `ContentId`.
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    #[cfg(test)]
-    pub(crate) fn get_content(&self, cid: &crate::bud::ContentId) -> std::io::Result<Vec<u8>> {
-        let bytes = self
-            .db
-            .get(Self::content_key(cid).as_bytes())?
-            .map(|value| value.to_vec())
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!("content {cid} not found"),
-                )
-            })?;
-        // The row is addressed by its hash; a row that no longer hashes to its
-        // key is damage and must not be served as that content.
-        if &crate::bud::ContentId::public(&bytes) != cid {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("content {cid} does not match its stored bytes"),
-            ));
-        }
-        Ok(bytes)
-    }
-
     const fn bud_symbol_object_prefix(object: &[u8; 32]) -> [u8; BUD_SYMBOL_OBJECT_END] {
         let mut prefix = [0u8; BUD_SYMBOL_OBJECT_END];
         let (tag, rest) = prefix.split_at_mut(BUD_SYMBOL_PREFIX.len());
@@ -2923,21 +2873,6 @@ mod tests {
     }
 
     #[test]
-    fn get_content_refuses_a_row_that_no_longer_hashes_to_its_key() {
-        let dir = tempdir().unwrap();
-        let storage = Storage::new(dir.path().to_str().unwrap()).unwrap();
-        let cid = crate::bud::ContentId::public(b"hello");
-        storage.put_content(&cid, b"hello").unwrap();
-        assert_eq!(storage.get_content(&cid).unwrap(), b"hello");
-        storage
-            .db()
-            .insert(Storage::content_key(&cid).as_bytes(), b"tampered")
-            .unwrap();
-        let err = storage.get_content(&cid).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-    }
-
-    #[test]
     fn snapshot_is_refused_while_a_commit_is_in_flight() {
         let dir = tempdir().unwrap();
         let storage = Storage::new(dir.path().join("db").to_str().unwrap()).unwrap();
@@ -3416,21 +3351,6 @@ mod tests {
         assert!(seen.contains_key(&(producer, 5)));
         assert!(storage.db.get(bad_value_key.as_bytes()).unwrap().is_none());
         assert!(storage.db.get(b"SEEN:not-hex:7").unwrap().is_none());
-    }
-
-    #[test]
-    fn content_store_roundtrip_and_rejects_wrong_cid() {
-        let dir = tempdir().unwrap();
-        let storage = Storage::new(dir.path().to_str().unwrap()).unwrap();
-        let bytes = b"B.U.D. local blob";
-        let cid = crate::bud::ContentId::public(bytes);
-
-        storage.put_content(&cid, bytes).unwrap();
-        assert_eq!(storage.get_content(&cid).unwrap(), bytes);
-
-        let wrong = crate::bud::ContentId::from_public_digest([0xFF; 32], 0);
-        let error = storage.put_content(&wrong, bytes).unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     }
 
     #[test]

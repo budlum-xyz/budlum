@@ -34,7 +34,7 @@ pub const DISPUTE_WINDOW_BLOCKS: u64 = 10_080;
 /// the state root for the life of the chain. The agent-payment path had this
 /// bound already; requests and model deadline windows now share it.
 pub const MAX_DEADLINE_HORIZON_BLOCKS: u64 = 5_256_000;
-pub const EQUIVOCATION_ERROR_PREFIX: &str = "EQUIVOCATION:";
+pub(crate) const EQUIVOCATION_ERROR_PREFIX: &str = "EQUIVOCATION:";
 
 #[must_use]
 pub fn is_equivocation_error(error: &str) -> bool {
@@ -50,23 +50,19 @@ pub const MIN_VERIFIER_STAKE: u64 = 1_000;
 /// Baseline, `1.0x`. Defaulting to `DEEPEST` would treat a machine that has
 /// declared nothing as eligible for a `10.0x` request, which is precisely the
 /// case the gate exists to stop.
-pub const DEFAULT_OPERATOR_CEILING: EffortTier = EffortTier::BASELINE;
+pub(crate) const DEFAULT_OPERATOR_CEILING: EffortTier = EffortTier::BASELINE;
 
 /// Callback events retained per address.
 ///
-/// `callback_queue` is drained by `consume_callback_events`, which nothing in
-/// Production calls: the RPC path (`bud_aiCallbackQueue` ->
-/// `get_ai_callback_queue`) only *reads* the queue. So for any callback
-/// Address whose owner never consumes, the vector grew for the life of the
-/// Chain - and it is hashed into `AiRegistry::root` under
-/// `BDLM_AI_CALLBACK_QUEUE`, so every validator rehashes the whole backlog on
-/// Every block.
+/// The queue is a record a consumer polls through `bud_aiCallbackQueue`:
+/// reading it removes nothing. An event leaves with its outcome
+/// (`prune_expired`) or when this bound pushes it out, oldest first. The
+/// queue is hashed into the registry root, so an unbounded one would be
+/// rehashed whole by every validator on every block.
 ///
-/// Bounding it per address rather than in total keeps one noisy consumer from
-/// Evicting another's events. Oldest-first, matching `record_slash`: a
-/// Callback that has not been collected in 256 finalized inferences is not
-/// Going to be.
-pub const MAX_CALLBACK_EVENTS_PER_ADDRESS: usize = 256;
+/// The bound is per address, so one noisy consumer cannot evict another's
+/// events.
+pub(crate) const MAX_CALLBACK_EVENTS_PER_ADDRESS: usize = 256;
 
 /// Maximum distinct verifier result submissions stored per pending request (`DoS` bound).
 ///
@@ -385,6 +381,8 @@ impl AiRegistry {
             return Err(format!("Request is unservable: {reason}"));
         }
         let id = request.request_id;
+        self.reputation_of(request.requester)
+            .record_request(current_block);
         self.requests.insert(id, request);
         Ok(id)
     }
@@ -511,6 +509,8 @@ impl AiRegistry {
                     .entry(result.verifier)
                     .or_insert_with(|| AiVerifierQos::new(result.verifier))
                     .record_equivocation();
+                self.reputation_of(result.verifier)
+                    .record_equivocation(current_block);
                 return Err(format!(
                     "{} verifier {:?} submitted conflicting commitments for request {} - dispute flagged",
                     EQUIVOCATION_ERROR_PREFIX,
@@ -550,6 +550,8 @@ impl AiRegistry {
                 result.request_id.to_hex()
             ));
         }
+        self.reputation_of(result.verifier)
+            .record_result(current_block);
         let entries = self.results.entry(result.request_id).or_default();
         entries.push(result.clone());
 
@@ -610,12 +612,7 @@ impl AiRegistry {
             };
             self.outcomes.insert(result.request_id, outcome.clone());
 
-            // Record finalization in QoS for agreeing verifiers.
-            for verifier_addr in &outcome.agreeing_verifiers {
-                if let Some(qos) = self.verifier_qos.get_mut(verifier_addr) {
-                    qos.record_finalization();
-                }
-            }
+            self.credit_finalization(&outcome, current_block);
 
             // Record callback event if callback address is set.
             // The callback queue allows off-chain systems to discover finalized
@@ -634,17 +631,6 @@ impl AiRegistry {
         }
 
         Ok(None)
-    }
-
-    #[must_use]
-    pub fn get_outcome(&self, request_id: &AiRequestId) -> Option<&AiInferenceOutcome> {
-        self.outcomes.get(request_id)
-    }
-
-    /// Accessor: get a pending (non-finalized) request by ID.
-    #[must_use]
-    pub fn get_request(&self, request_id: &AiRequestId) -> Option<&AiInferenceRequest> {
-        self.requests.get(request_id)
     }
 
     /// Deactivate a model. Only the model owner can deactivate.
@@ -706,134 +692,6 @@ impl AiRegistry {
         }
 
         spec.active = true;
-        Ok(())
-    }
-
-    /// Update mutable model specification fields.
-    /// Only the model owner can update. Immutable fields (`model_id`, `model_hash`,
-    /// Owner, version) cannot be changed - those require registering a new model.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    #[allow(clippy::too_many_arguments)]
-    pub fn update_model_spec(
-        &mut self,
-        model_id: &AiModelId,
-        caller: &Address,
-        min_verifier_count: u32,
-        agreement_threshold: u32,
-        max_input_ref_bytes: u64,
-        max_output_ref_bytes: u64,
-        request_deadline_blocks: u64,
-        result_deadline_blocks: u64,
-    ) -> Result<(), String> {
-        let owner = self
-            .models
-            .get(model_id)
-            .map(|spec| spec.owner)
-            .ok_or_else(|| format!("Model ID {} not found", model_id.to_hex()))?;
-
-        if owner != *caller {
-            return Err(format!(
-                "Only the model owner can update model {}",
-                model_id.to_hex()
-            ));
-        }
-
-        // A pending request binds only `model_id`; `submit_result` and
-        // `reclaim_fee` read the thresholds, the output limit and the
-        // deadline window from the current spec. An update while requests
-        // are open would change the terms after the requester signed them,
-        // and the version bump does not help because the request does not
-        // carry the version. The terms stay fixed until every request on
-        // the model has settled or been retired.
-        //
-        // Cancelled and reclaimed requests are terminal too: their escrow
-        // already went back and `submit_result` refuses further results for
-        // them. Counting them as pending kept the spec pinned until
-        // `prune_expired` retired the row a full retention window later.
-        let pending = self
-            .requests
-            .iter()
-            .filter(|(id, req)| {
-                req.model_id == *model_id
-                    && !self.outcomes.contains_key(*id)
-                    && !self.cancelled_requests.contains(*id)
-                    && !self.reclaimed_fees.contains(*id)
-            })
-            .count();
-        if pending > 0 {
-            return Err(format!(
-                "Model {} has {pending} pending request(s); its terms cannot change until they settle",
-                model_id.to_hex()
-            ));
-        }
-        let spec = self
-            .models
-            .get_mut(model_id)
-            .ok_or_else(|| format!("Model ID {} not found", model_id.to_hex()))?;
-
-        // Validate the candidate through the same `AiModelSpec::validate` that
-        // registration uses, so an update cannot reach a state registration
-        // would have refused (the ref-byte caps were missing from an earlier
-        // hand-written copy of these checks).
-        let mut candidate = spec.clone();
-        candidate.min_verifier_count = min_verifier_count;
-        candidate.agreement_threshold = agreement_threshold;
-        candidate.max_input_ref_bytes = max_input_ref_bytes;
-        candidate.max_output_ref_bytes = max_output_ref_bytes;
-        candidate.request_deadline_blocks = request_deadline_blocks;
-        candidate.result_deadline_blocks = result_deadline_blocks;
-        candidate.validate()?;
-
-        spec.min_verifier_count = min_verifier_count;
-        spec.agreement_threshold = agreement_threshold;
-        spec.max_input_ref_bytes = max_input_ref_bytes;
-        spec.max_output_ref_bytes = max_output_ref_bytes;
-        spec.request_deadline_blocks = request_deadline_blocks;
-        spec.result_deadline_blocks = result_deadline_blocks;
-
-        // Auto-increment version on spec update.
-        // Every spec change produces a new version number, providing a clear
-        // On-chain audit trail. External systems can detect spec mutations
-        // By comparing version values. The version is immutable from the
-        // Caller's perspective - only this method may increment it.
-        spec.version = spec.version.saturating_add(1);
-
-        Ok(())
-    }
-
-    /// Transfer model ownership to a new address.
-    /// Only the current owner can transfer. The new owner gains full control
-    /// (deactivation, reactivation, spec updates, further transfers).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn transfer_model_ownership(
-        &mut self,
-        model_id: &AiModelId,
-        caller: &Address,
-        new_owner: Address,
-    ) -> Result<(), String> {
-        let spec = self
-            .models
-            .get_mut(model_id)
-            .ok_or_else(|| format!("Model ID {} not found", model_id.to_hex()))?;
-
-        if spec.owner != *caller {
-            return Err(format!(
-                "Only the model owner can transfer ownership of model {}",
-                model_id.to_hex()
-            ));
-        }
-
-        if spec.owner == new_owner {
-            return Err("New owner must be different from current owner".into());
-        }
-
-        spec.owner = new_owner;
         Ok(())
     }
 
@@ -1217,7 +1075,7 @@ impl AiRegistry {
     /// Get the total count of equivocation events
     /// For a specific verifier across all requests.
     #[must_use]
-    pub fn equivocation_count_for_verifier(&self, verifier: &Address) -> usize {
+    pub(crate) fn equivocation_count_for_verifier(&self, verifier: &Address) -> usize {
         self.equivocation_events
             .iter()
             .filter(|((_, addr), _)| *addr == verifier.0)
@@ -1382,7 +1240,7 @@ impl AiRegistry {
 
     /// The ceiling the operator declared, or `DEFAULT_OPERATOR_CEILING`.
     #[must_use]
-    pub fn effort_ceiling(&self, verifier: &Address) -> EffortTier {
+    pub(crate) fn effort_ceiling(&self, verifier: &Address) -> EffortTier {
         self.verifier_effort_ceilings
             .get(verifier)
             .copied()
@@ -1425,67 +1283,6 @@ impl AiRegistry {
         Some(format!(
             "effort tier {tier} exceeds every declared operator ceiling (deepest {best})"
         ))
-    }
-
-    /// Withdraw verifier stake (only if no pending equivocation).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn withdraw_verifier_stake(
-        &mut self,
-        verifier: &Address,
-        amount: u64,
-        current_block: u64,
-    ) -> Result<u64, String> {
-        if amount == 0 {
-            return Err("Withdrawal amount must be > 0".into());
-        }
-        // Cannot withdraw if there are active equivocation events
-        let has_pending = self
-            .equivocation_events
-            .iter()
-            .any(|((_, addr), &detected_block)| {
-                *addr == verifier.0
-                    && current_block <= detected_block.saturating_add(DISPUTE_WINDOW_BLOCKS)
-            });
-        if has_pending {
-            return Err(format!(
-                "Cannot withdraw stake: verifier {} has pending equivocation disputes",
-                verifier.to_hex()
-            ));
-        }
-        // Refuse unbonding while any submitted result is still inside its live
-        // request or post-submission dispute window; otherwise a Byzantine
-        // verifier submits a result and drains its slashable stake in the very
-        // same block before a conflicting submission or fraud challenge lands.
-        if self.operator_has_open_obligations(verifier, current_block) {
-            return Err(format!(
-                "Cannot withdraw stake: verifier {} has open inference or dispute obligations",
-                verifier.to_hex()
-            ));
-        }
-        let current = self
-            .verifier_stakes
-            .get(verifier)
-            .copied()
-            .ok_or_else(|| format!("No stake found for verifier {}", verifier.to_hex()))?;
-        if amount > current {
-            return Err(format!(
-                "Withdrawal {amount} exceeds staked amount {current}"
-            ));
-        }
-        let remaining = current.saturating_sub(amount);
-        if remaining == 0 {
-            self.verifier_stakes.remove(verifier);
-            self.verifier_effort_ceilings.remove(verifier);
-        } else {
-            self.verifier_stakes.insert(*verifier, remaining);
-            if !self.is_verifier_authorized(verifier) {
-                self.verifier_effort_ceilings.remove(verifier);
-            }
-        }
-        Ok(amount)
     }
 
     /// Check if a verifier has staked.
@@ -1593,16 +1390,6 @@ impl AiRegistry {
         if queue.len() > MAX_CALLBACK_EVENTS_PER_ADDRESS {
             let excess = queue.len() - MAX_CALLBACK_EVENTS_PER_ADDRESS;
             queue.drain(..excess);
-        }
-    }
-
-    /// Consume (drain) callback events for an address.
-    /// Called after off-chain system has delivered the callbacks.
-    /// Returns the number of events consumed.
-    pub fn consume_callback_events(&mut self, callback_address: &Address) -> usize {
-        match self.callback_queue.remove(callback_address) {
-            Some(events) => events.len(),
-            None => 0,
         }
     }
 
@@ -1732,6 +1519,7 @@ impl AiRegistry {
     pub fn try_finalize_with_proofs(
         &mut self,
         request_id: &AiRequestId,
+        current_block: u64,
     ) -> Option<AiInferenceOutcome> {
         if self.outcomes.contains_key(request_id)
             || self.cancelled_requests.contains(request_id)
@@ -1807,16 +1595,12 @@ impl AiRegistry {
             request_id: *request_id,
             output_commitment,
             output_ref,
-            agreeing_verifiers: agreeing_verifiers.clone(),
+            agreeing_verifiers,
             finalized_at_block,
             callback: request.callback,
         };
         self.outcomes.insert(*request_id, outcome.clone());
-        for verifier_addr in &agreeing_verifiers {
-            if let Some(qos) = self.verifier_qos.get_mut(verifier_addr) {
-                qos.record_finalization();
-            }
-        }
+        self.credit_finalization(&outcome, current_block);
         if let Some(ref cb_addr) = outcome.callback {
             let event = AiCallbackEvent {
                 request_id: outcome.request_id,
@@ -1829,19 +1613,10 @@ impl AiRegistry {
         Some(outcome)
     }
 
-    /// Check if a result has an execution proof.
-    /// Results with execution proofs are "trustless", verified by
-    /// Mathematics rather than by verifier reputation.
-    #[must_use]
-    pub fn has_execution_proof(&self, request_id: &AiRequestId, verifier: &Address) -> bool {
-        self.execution_proofs
-            .contains_key(&(*request_id, verifier.0))
-    }
-
     /// True only when the (request, verifier) proof cleared FULL STARK
     /// verification. `require_proof` escrow release gates on this, not on
-    /// the structural-only `has_execution_proof`: a payer that asked for a
-    /// verified proof must not be settled against envelope-shaped bytes.
+    /// `execution_proofs` holding a structurally sound one: a payer that asked
+    /// for a verified proof must not be settled against envelope-shaped bytes.
     #[must_use]
     pub fn has_verified_execution_proof(
         &self,
@@ -1940,6 +1715,33 @@ impl AiRegistry {
         Ok(())
     }
 
+    /// Whether the recipient of an escrowed payment has done what it is for:
+    /// the linked request has an outcome, the recipient agreed to it, and the
+    /// proof the payer asked for is verified.
+    fn check_payment_is_earned(&self, payment: &AiAgentPayment) -> Result<(), String> {
+        let Some(request_id) = &payment.request_id else {
+            return Err(String::from(
+                "Agent payment: cannot release non-escrowed payment (already available)",
+            ));
+        };
+        let outcome = self.outcomes.get(request_id).ok_or_else(|| {
+            String::from("Agent payment: linked request has no finalized outcome yet")
+        })?;
+        if !outcome.agreeing_verifiers.contains(&payment.to_agent) {
+            return Err(String::from(
+                "Agent payment: recipient is not an agreeing verifier for this outcome",
+            ));
+        }
+        if payment.require_proof
+            && !self.has_verified_execution_proof(request_id, &payment.to_agent)
+        {
+            return Err(String::from(
+                "Agent payment: fully verified execution proof required but not attached",
+            ));
+        }
+        Ok(())
+    }
+
     /// Release an escrowed payment to the recipient.
     ///
     /// # Errors
@@ -1961,27 +1763,7 @@ impl AiRegistry {
                     "Agent payment: payment has expired, use reclaim",
                 ));
             }
-            if let Some(ref rid) = payment.request_id {
-                let outcome = self.outcomes.get(rid).ok_or_else(|| {
-                    String::from("Agent payment: linked request has no finalized outcome yet")
-                })?;
-                if !outcome.agreeing_verifiers.contains(&payment.to_agent) {
-                    return Err(String::from(
-                        "Agent payment: recipient is not an agreeing verifier for this outcome",
-                    ));
-                }
-                if payment.require_proof
-                    && !self.has_verified_execution_proof(rid, &payment.to_agent)
-                {
-                    return Err(String::from(
-                        "Agent payment: fully verified execution proof required but not attached",
-                    ));
-                }
-            } else {
-                return Err(String::from(
-                    "Agent payment: cannot release non-escrowed payment (already available)",
-                ));
-            }
+            self.check_payment_is_earned(payment)?;
         }
         // Remove live entry and archive settlement (audit trail).
         let payment = self
@@ -1989,11 +1771,17 @@ impl AiRegistry {
             .remove(payment_id)
             .ok_or_else(|| String::from("Agent payment: entry vanished before release"))?;
         let to = payment.to_agent;
+        self.reputation_of(payment.from_agent)
+            .record_payment_completed(current_block);
         self.archive_settled_payment(payment, current_block, AiPaymentEscrowStatus::Released);
         Ok(to)
     }
 
     /// Reclaim an expired escrowed payment.
+    ///
+    /// Taking back a payment the recipient had earned counts as a default in
+    /// the payer's reputation. Taking back one for work that was never
+    /// delivered does not.
     ///
     /// # Errors
     ///
@@ -2034,11 +1822,16 @@ impl AiRegistry {
             ));
         }
         let amount = payment.amount;
+        let earned = self.check_payment_is_earned(payment).is_ok();
         // Past every refusal: one removal, and it cannot fail.
         let payment = self
             .agent_payments
             .remove(payment_id)
             .ok_or_else(|| String::from("Agent payment: payment_id not found"))?;
+        if earned {
+            self.reputation_of(payment.from_agent)
+                .record_payment_defaulted(current_block);
+        }
         self.archive_settled_payment(payment, current_block, AiPaymentEscrowStatus::Reclaimed);
         Ok(amount)
     }
@@ -2082,13 +1875,13 @@ impl AiRegistry {
             .agent_payments
             .remove(payment_id)
             .ok_or_else(|| String::from("Agent payment: payment_id not found for settle"))?;
-        let receipt = AiAgentPaymentSettlement::from_payment(
-            &payment,
+        self.reputation_of(payment.from_agent)
+            .record_payment_completed(settled_at_block);
+        self.archive_settled_payment(
+            payment,
             settled_at_block,
             AiPaymentEscrowStatus::SettledImmediate,
         );
-        self.settled_agent_payments
-            .insert(payment.payment_id, receipt);
         Ok(())
     }
 
@@ -2102,14 +1895,6 @@ impl AiRegistry {
         let id = payment.payment_id;
         let receipt = AiAgentPaymentSettlement::from_payment(&payment, settled_at_block, status);
         self.settled_agent_payments.insert(id, receipt);
-    }
-
-    #[must_use]
-    pub fn get_settled_agent_payment(
-        &self,
-        payment_id: &[u8; 32],
-    ) -> Option<&AiAgentPaymentSettlement> {
-        self.settled_agent_payments.get(payment_id)
     }
 
     /// Return the portable accountability receipt for a settled agent payment.
@@ -2146,7 +1931,7 @@ impl AiRegistry {
     }
 
     #[must_use]
-    pub fn is_payment_id_consumed(&self, payment_id: &[u8; 32]) -> bool {
+    pub(crate) fn is_payment_id_consumed(&self, payment_id: &[u8; 32]) -> bool {
         self.agent_payments.contains_key(payment_id)
             || self.settled_agent_payments.contains_key(payment_id)
     }
@@ -2155,24 +1940,6 @@ impl AiRegistry {
     #[must_use]
     pub fn get_agent_payment(&self, payment_id: &[u8; 32]) -> Option<&AiAgentPayment> {
         self.agent_payments.get(payment_id)
-    }
-
-    /// Get escrow status of a payment.
-    #[must_use]
-    pub fn get_payment_escrow_status(
-        &self,
-        payment_id: &[u8; 32],
-    ) -> Option<AiPaymentEscrowStatus> {
-        if let Some(payment) = self.agent_payments.get(payment_id) {
-            if payment.request_id.is_some() {
-                return Some(AiPaymentEscrowStatus::Pending);
-            }
-            // Live non-escrowed should be rare settle path.
-            return Some(AiPaymentEscrowStatus::Pending);
-        }
-        self.settled_agent_payments
-            .get(payment_id)
-            .map(|s| s.status.clone())
     }
 
     /// Get all payments from a specific agent.
@@ -2211,7 +1978,7 @@ impl AiRegistry {
     /// If whitelist is empty (permissionless mode), any sufficiently staked verifier is allowed.
     /// If whitelist is non-empty (permissioned mode), only whitelisted verifiers.
     #[must_use]
-    pub fn is_verifier_authorized(&self, verifier: &Address) -> bool {
+    pub(crate) fn is_verifier_authorized(&self, verifier: &Address) -> bool {
         // Security review (HIGH): the stake threshold is mandatory in every
         // mode. "Staked" only means an entry exists, and an entry below
         // `MIN_VERIFIER_STAKE` buys no Sybil resistance.
@@ -2227,76 +1994,32 @@ impl AiRegistry {
         }
     }
 
-    /// Check if whitelist mode is active.
-    #[must_use]
-    pub fn is_whitelist_mode(&self) -> bool {
-        !self.verifier_whitelist.is_empty()
-    }
-
     /// Get all whitelisted verifiers.
     #[must_use]
     pub fn get_whitelisted_verifiers(&self) -> &BTreeSet<Address> {
         &self.verifier_whitelist
     }
 
-    /// Clear the whitelist (switch to permissionless mode).
-    pub fn clear_whitelist(&mut self) {
-        self.verifier_whitelist.clear();
-    }
-
     // ─── Agent Reputation ────────────────────────────
 
-    /// Get or create an agent's reputation record.
-    /// Returns a mutable reference so the caller can record events.
-    pub fn get_or_create_reputation(&mut self, agent: Address) -> &mut AiAgentReputation {
+    /// An agent's reputation record, opened at its first event.
+    fn reputation_of(&mut self, agent: Address) -> &mut AiAgentReputation {
         self.agent_reputations
             .entry(agent)
             .or_insert_with(|| AiAgentReputation::new(agent))
     }
 
-    /// Record a completed payment for an agent (as payer).
-    pub fn record_reputation_payment_completed(&mut self, agent: &Address, current_block: u64) {
-        let agent = *agent;
-        self.get_or_create_reputation(agent)
-            .record_payment_completed(current_block);
-    }
-
-    /// Record a defaulted/expired payment for an agent (as payer).
-    pub fn record_reputation_payment_defaulted(&mut self, agent: &Address, current_block: u64) {
-        let agent = *agent;
-        self.get_or_create_reputation(agent)
-            .record_payment_defaulted(current_block);
-    }
-
-    /// Record an inference request submission for an agent.
-    pub fn record_reputation_request(&mut self, agent: &Address, current_block: u64) {
-        let agent = *agent;
-        self.get_or_create_reputation(agent)
-            .record_request(current_block);
-    }
-
-    /// Record a result submission for a verifier agent.
-    pub fn record_reputation_result_submitted(&mut self, verifier: &Address, current_block: u64) {
-        let verifier = *verifier;
-        let rep = self.get_or_create_reputation(verifier);
-        rep.results_submitted = rep.results_submitted.saturating_add(1);
-        rep.update_activity(current_block);
-    }
-
-    /// Record that a verifier's result contributed to finalization.
-    pub fn record_reputation_result_finalized(&mut self, verifier: &Address, current_block: u64) {
-        let verifier = *verifier;
-        let rep = self.get_or_create_reputation(verifier);
-        rep.results_finalized = rep.results_finalized.saturating_add(1);
-        rep.update_activity(current_block);
-    }
-
-    /// Record an equivocation detection for a verifier.
-    pub fn record_reputation_equivocation(&mut self, verifier: &Address, current_block: u64) {
-        let verifier = *verifier;
-        let rep = self.get_or_create_reputation(verifier);
-        rep.equivocations = rep.equivocations.saturating_add(1);
-        rep.update_activity(current_block);
+    /// Credit every agreeing verifier with a finalized result, in the
+    /// quality record and in the reputation. Both finalization paths come
+    /// through here.
+    fn credit_finalization(&mut self, outcome: &AiInferenceOutcome, current_block: u64) {
+        for verifier in &outcome.agreeing_verifiers {
+            if let Some(qos) = self.verifier_qos.get_mut(verifier) {
+                qos.record_finalization();
+            }
+            self.reputation_of(*verifier)
+                .record_finalization(current_block);
+        }
     }
 
     /// Get an agent's reputation record.
@@ -2305,33 +2028,8 @@ impl AiRegistry {
         self.agent_reputations.get(agent)
     }
 
-    /// Get all agents sorted by trust score (descending - highest trust first).
-    /// Returns Vec of (`agent_address`, `trust_score`) tuples.
-    ///
-    /// The returned score is the `f64` display column, but the *ordering*
-    /// comes from the integer permyriad score ( / ), with the
-    /// address breaking ties. Keeping the float in the signature keeps the
-    /// RPC's display column stable while removing it from the decision.
-    ///
-    /// WIRING: the read model for ranking agents by trust; the operator
-    /// surface that lists agents this way does not call it yet, so the
-    /// ordering is pinned by this module's tests.
-    #[must_use]
-    pub fn agents_by_trust_score(&self) -> Vec<(Address, f64)> {
-        let mut scored: Vec<(Address, u64, f64)> = self
-            .agent_reputations
-            .iter()
-            .map(|(addr, rep)| (*addr, rep.trust_score_permyriad(), rep.trust_score()))
-            .collect();
-        scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        scored
-            .into_iter()
-            .map(|(addr, _, score)| (addr, score))
-            .collect()
-    }
-
-    /// The agent ranking as integers: `(address, permyriad score)`, ordered
-    /// exactly as [`Self::agents_by_trust_score`] orders ( / ).
+    /// The agent ranking as integers: `(address, permyriad score)`, the
+    /// best first, ties by address.
     ///
     /// This is the form a consensus or cross-process consumer should use.
     /// One permyriad is `1/10_000` of a unit of trust; the range is
@@ -2345,33 +2043,6 @@ impl AiRegistry {
             .collect();
         scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         scored
-    }
-
-    /// Get the top-N agents by trust score.
-    ///
-    /// WIRING: the bounded cut of the ranking above, for the same
-    /// unwired operator surface; pinned by tests beside it.
-    #[must_use]
-    pub fn top_agents(&self, n: usize) -> Vec<(Address, f64)> {
-        self.agents_by_trust_score().into_iter().take(n).collect()
-    }
-
-    /// The ranking in fixed-point permyriad scores (`1/10_000` of a unit
-    /// trust), ordered as `agents_by_trust_score` orders.
-    /// The actor and RPC boundary carries this, not the raw
-    /// `f64` - a float crossing process boundaries is the Z8 rule.
-    ///
-    ///  / : this used to re-quantize the display float
-    /// (`(score * 10_000.0).round() as u64`), which put a float back on the
-    /// boundary it was meant to keep off, and rounded where the ranking
-    /// truncates. It now returns the integer score itself, so the value the
-    /// boundary carries and the value the sort used are the same number.
-    /// The name is kept because the actor command and the RPC reply are
-    /// wired to it; the unit is permyriad, as the `trust_score_basis: 10_000`
-    /// field already advertised.
-    #[must_use]
-    pub fn agents_by_trust_score_permille(&self) -> Vec<(Address, u64)> {
-        self.agents_by_trust_score_permyriad()
     }
 
     /// Calculate deterministic Merkle/SHA256 root of all AI registry maps.
@@ -2605,37 +2276,16 @@ mod tests {
         assert_eq!(actual, expected, "QoS order must follow the integer score");
         assert_eq!(actual, vec![7_000, 6_750]);
 
-        // Agent trust: the permille-named boundary accessor carries the
-        // permyriad integer, never a re-quantized float.
-        registry.record_reputation_payment_completed(&addr(3), 10);
-        registry.record_reputation_payment_completed(&addr(3), 11);
-        registry.record_reputation_payment_defaulted(&addr(4), 12);
+        // Agent trust: the ranking carries the permyriad integer itself,
+        // never a re-quantized float.
+        registry.reputation_of(addr(3)).record_payment_completed(10);
+        registry.reputation_of(addr(3)).record_payment_completed(11);
+        registry.reputation_of(addr(4)).record_payment_defaulted(12);
 
-        let integer_ranking = registry.agents_by_trust_score_permyriad();
-        let displayed = registry.agents_by_trust_score();
-        assert_eq!(integer_ranking.len(), displayed.len());
-        for pair in integer_ranking.windows(2) {
-            assert!(pair[0].1 >= pair[1].1, "descending integer order");
-        }
-        for (i, (address, score)) in displayed.iter().enumerate() {
-            assert_eq!(*address, integer_ranking[i].0, "same order as integers");
-            let rep = registry.get_agent_reputation(address).unwrap();
-            assert_eq!(integer_ranking[i].1, rep.trust_score_permyriad());
-            assert!(
-                (*score - f64::from(u32::try_from(integer_ranking[i].1).unwrap()) / 10_000.0).abs()
-                    < 0.01
-            );
-        }
+        // Full payment reliability, and none: 40% of the score.
         assert_eq!(
-            registry.agents_by_trust_score_permille(),
-            integer_ranking,
-            "the actor/RPC boundary must carry the integer score itself"
-        );
-        let top: Vec<Address> = registry.top_agents(1).into_iter().map(|(a, _)| a).collect();
-        assert_eq!(
-            top,
-            vec![integer_ranking[0].0],
-            "top-N is the same ordering, cut"
+            registry.agents_by_trust_score_permyriad(),
+            vec![(addr(3), 10_000), (addr(4), 6_000)]
         );
     }
 
@@ -2649,7 +2299,9 @@ mod tests {
             qos.total_results_submitted = 2;
             qos.successful_finalizations = 1;
             registry.verifier_qos.insert(addr(byte), qos);
-            registry.record_reputation_payment_completed(&addr(byte), 1);
+            registry
+                .reputation_of(addr(byte))
+                .record_payment_completed(1);
         }
         let qos_order: Vec<Address> = registry
             .verifiers_by_reliability()
@@ -2799,7 +2451,7 @@ mod registry_security_regression_tests {
     }
 
     #[test]
-    fn withdraw_stake_is_blocked_until_result_dispute_window_closes() {
+    fn an_operator_stays_answerable_until_its_dispute_window_closes() {
         let mut reg = AiRegistry::new();
         let owner = addr(0x50);
         let v1 = addr(0x51);
@@ -2813,23 +2465,16 @@ mod registry_security_regression_tests {
         reg.submit_result(build_res(req_id, v1, b"out-a", 1, 20), 20)
             .unwrap();
 
-        // Immediate same-block and in-window stake escape must fail closed.
-        let err_now = reg
-            .withdraw_verifier_stake(&v1, MIN_VERIFIER_STAKE, 20)
-            .expect_err("same-block stake withdrawal after submit_result must fail");
-        assert!(err_now.contains("open inference or dispute obligations"));
-        let last_locked = 20 + DISPUTE_WINDOW_BLOCKS;
-        assert!(reg
-            .withdraw_verifier_stake(&v1, MIN_VERIFIER_STAKE, last_locked)
-            .is_err());
-        assert_eq!(reg.verifier_stake(&v1), MIN_VERIFIER_STAKE * 2);
+        // The bond's exit asks this: from the block of the result to the last
+        // block of its dispute window the answer is yes.
+        assert!(reg.operator_has_open_obligations(&v1, 20));
+        assert!(reg.operator_has_open_obligations(&v1, 20 + DISPUTE_WINDOW_BLOCKS));
+        assert!(!reg.operator_has_open_obligations(&addr(0x52), 20));
 
-        // Once both the dispute window and request deadline have passed, unbonding works.
+        // Once both the dispute window and the request deadline have passed
+        // the bond is free.
         let free_block = (20 + DISPUTE_WINDOW_BLOCKS + 1).max(220);
-        let withdrawn = reg
-            .withdraw_verifier_stake(&v1, MIN_VERIFIER_STAKE, free_block)
-            .expect("withdrawal after all obligations close succeeds");
-        assert_eq!(withdrawn, MIN_VERIFIER_STAKE);
+        assert!(!reg.operator_has_open_obligations(&v1, free_block));
     }
 
     #[test]
@@ -2858,7 +2503,7 @@ mod registry_security_regression_tests {
             .submit_result(build_res(req_id, shallow_op, b"cheap", 1, 6), 6)
             .expect_err("shallow operator must not finalize a deep request");
         assert!(err.contains("effort ceiling"), "{err}");
-        assert!(reg.get_outcome(&req_id).is_none());
+        assert!(!reg.outcomes.contains_key(&req_id));
 
         let ok = reg
             .submit_result(build_res(req_id, deep_op, b"deep-ok", 1, 6), 6)

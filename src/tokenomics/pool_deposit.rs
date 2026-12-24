@@ -164,7 +164,8 @@ pub const fn policy_of(pool: SharedPool) -> PoolDepositPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::privacy::{MAX_LIVE_COMMITMENTS, MAX_LIVE_COMMITMENTS_PER_OWNER};
+    use crate::privacy::note_registry::MAX_LIVE_COMMITMENTS;
+    use crate::privacy::MAX_LIVE_COMMITMENTS_PER_OWNER;
 
     #[test]
     fn the_privacy_note_row_is_shielded_and_carries_no_ttl() {

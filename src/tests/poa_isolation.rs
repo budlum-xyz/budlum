@@ -681,8 +681,9 @@ mod poa_compliance_gate {
             .state
             .poa_compliance
             .is_frozen(ComplianceDomainKind::PoA, 10, &target));
-        assert!(
-            !bc.state.poa_compliance.audit_events().is_empty(),
+        assert_eq!(
+            bc.state.poa_compliance.domain_events(10).len(),
+            1,
             "the freeze must enter the audit trail"
         );
     }

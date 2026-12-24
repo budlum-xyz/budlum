@@ -2045,6 +2045,13 @@ mod rpc_tests {
                 1,
             ))
             .unwrap();
+        let frozen = Address::from([0x63; 32]);
+        for unfreeze in [false, true, false] {
+            blockchain
+                .state
+                .apply_poa_compliance_request(4, admin, frozen, [8u8; 32], unfreeze, 0)
+                .unwrap();
+        }
         let ids = blockchain
             .state
             .governance
@@ -2082,12 +2089,28 @@ mod rpc_tests {
         assert_eq!(record["members"][0]["status"], "Pending");
         assert_eq!(record["members"][0]["live"], false);
         assert_eq!(record["audit"].as_array().unwrap().len(), 1);
+        // The freezes of the domain and their trail, with who stood behind
+        // each: a frozen operator can read why its audit export is refused.
+        assert_eq!(record["frozen"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            record["frozen"][0]["address"],
+            serde_json::to_value(frozen).unwrap()
+        );
+        let trail = record["freeze_audit"].as_array().unwrap();
+        let actions = trail.iter().map(|e| &e["action"]).collect::<Vec<_>>();
+        assert_eq!(
+            actions,
+            ["AccountFrozen", "AccountUnfrozen", "AccountFrozen"]
+        );
+        assert_eq!(trail[1]["admin"], serde_json::to_value(admin).unwrap());
         // An application admits nobody: the empty list says no signature
         // counts, where null would say the registered set counts.
         let info = server.get_domain_info(4).await.unwrap();
         assert_eq!(info["admittedAuthorities"], serde_json::json!([]));
         let empty = server.get_poa_onboarding(5).await.unwrap();
         assert!(empty["members"].as_array().unwrap().is_empty());
+        assert!(empty["frozen"].as_array().unwrap().is_empty());
+        assert!(empty["freeze_audit"].as_array().unwrap().is_empty());
     }
 
     /// With the chain actor gone the governance and `PoA` reads refuse
@@ -3312,7 +3335,7 @@ mod rpc_tests {
     /// fails: the proportional cut alone is 1% of the amount.
     #[tokio::test]
     async fn estimate_gas_quotes_the_proportional_transfer_fee() {
-        use crate::chain::fee_market::PPM_DENOMINATOR;
+        use crate::registry::params::PPM_DENOMINATOR;
 
         let consensus = Arc::new(PoWEngine::new(0));
         let mut blockchain = Blockchain::new(consensus, None, 45262, None);

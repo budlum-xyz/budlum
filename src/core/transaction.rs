@@ -40,7 +40,7 @@ pub const SIGNATURE_VERSION_V5: u32 = 5;
 /// `from` is the hash not of a single key but of the **owner set**. That way
 /// which set spends is bound to the address itself; an attacker cannot spend
 /// somebody else's address with their own owner set.
-pub const SIGNATURE_VERSION_V6: u32 = 6;
+pub(crate) const SIGNATURE_VERSION_V6: u32 = 6;
 /// The account policy form, `TxV10` (`crate::crypto::auth_policy`).
 ///
 /// `signature` carries the policy witness (`FULL`, `SESSION`, `STAMPED`,
@@ -1117,74 +1117,6 @@ impl Transaction {
     }
 
     #[must_use]
-    pub fn new_consensus_key_registration(
-        from: Address,
-        fee: u64,
-        nonce: u64,
-        chain_id: u64,
-        registration: ConsensusKeyRegistration,
-    ) -> Self {
-        Self::new_with_chain_id(
-            from,
-            Address::zero(),
-            0,
-            fee,
-            nonce,
-            Vec::new(),
-            chain_id,
-            TransactionType::RegisterConsensusKeys(registration),
-        )
-    }
-
-    #[must_use]
-    pub fn new_ai_operator_bond(
-        from: Address,
-        amount: u64,
-        fee: u64,
-        nonce: u64,
-        chain_id: u64,
-    ) -> Self {
-        Self::new_with_chain_id(
-            from,
-            Address::zero(),
-            amount,
-            fee,
-            nonce,
-            vec![],
-            chain_id,
-            TransactionType::AiOperatorBond,
-        )
-    }
-
-    #[must_use]
-    pub fn new_ai_operator_unbond(from: Address, fee: u64, nonce: u64, chain_id: u64) -> Self {
-        Self::new_with_chain_id(
-            from,
-            Address::zero(),
-            0,
-            fee,
-            nonce,
-            vec![],
-            chain_id,
-            TransactionType::AiOperatorUnbond,
-        )
-    }
-
-    #[must_use]
-    pub fn new_ai_operator_withdraw(from: Address, fee: u64, nonce: u64, chain_id: u64) -> Self {
-        Self::new_with_chain_id(
-            from,
-            Address::zero(),
-            0,
-            fee,
-            nonce,
-            vec![],
-            chain_id,
-            TransactionType::AiOperatorWithdraw,
-        )
-    }
-
-    #[must_use]
     pub fn new_proposal(from: Address, p_type: ProposalType, duration: u64, nonce: u64) -> Self {
         let mut data = Vec::new();
         data.extend_from_slice(&duration.to_le_bytes());
@@ -1220,11 +1152,6 @@ impl Transaction {
             DEFAULT_CHAIN_ID,
             TransactionType::Vote,
         )
-    }
-
-    #[must_use]
-    pub fn new_contract_call(from: Address, fee: u64, nonce: u64, bytecode: Vec<u8>) -> Self {
-        Self::new_contract_call_to(from, Address::zero(), fee, nonce, bytecode)
     }
 
     /// Build a contract call that names its application fee recipient.
@@ -2121,26 +2048,6 @@ impl Transaction {
     pub fn to_bytes(&self) -> Vec<u8> {
         serde_json::to_vec(self).unwrap_or_else(|_| TX_SERIALIZE_FAILED.to_vec())
     }
-    #[must_use]
-    pub const fn fee_bid(&self) -> crate::chain::fee_market::FeeBid {
-        crate::chain::fee_market::FeeBid {
-            max_fee: if self.max_fee == 0 {
-                self.fee
-            } else {
-                self.max_fee
-            },
-            priority_fee: self.priority_fee,
-        }
-    }
-
-    /// Consensus-charged fee in the flat-fee protocol.
-    ///
-    /// `max_fee` and `priority_fee` remain signed wire-compatibility fields;
-    /// State validation rejects any value that diverges from this flat fee.
-    #[must_use]
-    pub const fn fee_limit(&self) -> u64 {
-        self.fee
-    }
 
     /// Whether the transaction relays the heir's ledger or its light client:
     /// a system transaction that may carry no fee. Every one that moves
@@ -2192,255 +2099,99 @@ impl Transaction {
     pub const fn checked_total_cost(&self) -> Option<u64> {
         self.amount.checked_add(self.fee)
     }
+}
 
-    /// Per-type gas cost under a `GasSchedule`.
-    ///
-    /// **This is not what the chain charges.** The live protocol is a flat fee:
-    /// `AccountState::validate_transaction` rejects `fee < base_fee`, rejects a
-    /// `max_fee` that diverges from `fee`, and rejects any `priority_fee`;
-    /// `total_cost` is `amount + fee`. No settlement path consults
-    /// `transfer_gas`, `stake_gas`, `vote_gas`, `contract_call_gas`,
-    /// `gas_per_byte` or `gas_per_signature`.
-    ///
-    /// It is kept because `GasSchedule` is part of the genesis document and is
-    /// Pinned per network, so the shape has to stay round-trippable, but a
-    /// Caller reaching for this to size a transaction will get a number the
-    /// Chain has never charged. `bud_estimateGas` deliberately does not use it;
-    /// It returns the flat fee floor instead.
+#[cfg(test)]
+impl Transaction {
     #[must_use]
-    pub fn estimate_gas_with_schedule(&self, schedule: GasSchedule) -> u64 {
-        let intrinsic = match &self.tx_type {
-            TransactionType::Transfer => schedule.transfer_gas,
-            TransactionType::Stake
-            | TransactionType::Unstake
-            | TransactionType::Delegate { .. }
-            | TransactionType::Undelegate { .. }
-            | TransactionType::WithdrawDelegation { .. }
-            | TransactionType::SetValidatorCommission { .. }
-            | TransactionType::Redelegate { .. }
-            | TransactionType::ClaimRewards { .. }
-            | TransactionType::RegisterConsensusKeys(_)
-            | TransactionType::RegisterHcle { .. } => schedule.stake_gas,
-            TransactionType::Vote => schedule.vote_gas,
-            TransactionType::ContractCall => schedule.contract_call_gas,
-            TransactionType::BnsCreateOffer
-            | TransactionType::BnsCancelOffer
-            | TransactionType::BnsBuyName
-            | TransactionType::BnsSetAddress
-            | TransactionType::BnsSetPrimary
-            | TransactionType::BnsSetRecords
-            | TransactionType::BnsSetContent
-            | TransactionType::BnsRegisterSubdomain
-            | TransactionType::BnsRemoveSubdomain
-            | TransactionType::BnsSetSubdomainContent
-            | TransactionType::BnsSetStorage
-            | TransactionType::BnsRenew
-            | TransactionType::BnsTransfer => schedule.contract_call_gas,
-            TransactionType::NftMint
-            | TransactionType::NftTransfer
-            | TransactionType::NftBurn
-            | TransactionType::NftBoost { .. }
-            | TransactionType::NftUpdateLight { .. }
-            | TransactionType::NftTag { .. } => schedule.transfer_gas * 2,
-            TransactionType::UniversalRelay(_) | TransactionType::RelayerResult(_) => {
-                schedule.contract_call_gas * 3
-            }
-            // Both write registry state and one moves the transfer's balance;
-            // priced with the other state-writing doors rather than as a plain
-            // transfer.
-            TransactionType::BridgeBurn(_) | TransactionType::CrossDomainMessage(_) => {
-                schedule.contract_call_gas
-            }
-            TransactionType::AiOfferData { .. } | TransactionType::AiPurchaseData { .. } => {
-                schedule.transfer_gas * 5
-            }
-            TransactionType::BudlumxyzRegisterApp { .. } => schedule.contract_call_gas * 2,
-            // A flag flip on a record the sender already owns: one lookup and
-            // one boolean, nothing like the registration above.
-            TransactionType::BudlumxyzAttestApp { .. } => schedule.contract_call_gas,
-            TransactionType::AiModelRegister(_) => schedule.contract_call_gas * 3,
-            TransactionType::AiInferenceRequest(_) => schedule.contract_call_gas * 2,
-            TransactionType::AiInferenceResult(_) => schedule.contract_call_gas,
-            TransactionType::AiFeeReclaim(_) => schedule.contract_call_gas,
-            TransactionType::AiModelDeactivate(_) => schedule.contract_call_gas,
-            TransactionType::AiModelReactivate(_) => schedule.contract_call_gas,
-            TransactionType::AiRequestCancel(_) => schedule.contract_call_gas,
-            TransactionType::PollenRegisterDataAsset(_)
-            | TransactionType::PollenAuthorizeSale(_)
-            | TransactionType::PollenGrantAccess(_)
-            | TransactionType::PollenRevokeGrant(_)
-            | TransactionType::PollenRevokeDataAsset(_) => schedule.contract_call_gas * 2,
-            TransactionType::AiDisputeSlash { .. } => schedule.contract_call_gas,
-            TransactionType::AiAgentPayment(_) => schedule.contract_call_gas * 2,
-            TransactionType::AiAgentPaymentRelease(_) => schedule.contract_call_gas,
-            TransactionType::AiAgentPaymentReclaim(_) => schedule.contract_call_gas,
-            TransactionType::PrivateTransferSubmit(_) => schedule.contract_call_gas * 2,
-            TransactionType::PrivacyNoteInsert(_) => schedule.transfer_gas,
-            TransactionType::AiAttachExecutionProof { .. } => schedule.contract_call_gas * 2,
-            TransactionType::AiOperatorBond
-            | TransactionType::AiOperatorUnbond
-            | TransactionType::AiOperatorWithdraw => schedule.stake_gas,
-            // One lookup plus one write per state-update entry; priced like a
-            // registry mutation, not a value transfer.
-            TransactionType::StateUpdate { .. } => schedule.contract_call_gas * 2,
-            // Registry mutation for register/issue/revoke; recovery adds a
-            // quorum of ML-DSA verifications whose weight the door bounds by
-            // transaction size, not by a per-approval price. Priced like the
-            // registry arms beside it.
-            TransactionType::Identity(_) => schedule.contract_call_gas * 2,
-            // Same family of registry mutations: the vault ops read
-            // `NftRegistry` beside their own map, which is exactly what the
-            // registry arms already price.
-            TransactionType::Vault(_) => schedule.contract_call_gas * 2,
-            TransactionType::PoaOnboarding(_) => schedule.contract_call_gas * 2,
-            // A registry write; registration and a quota update also verify a
-            // BLS proof of possession or an disabled signature profile operator signature.
-            TransactionType::Validator(_) => {
-                schedule.contract_call_gas * 2 + schedule.gas_per_signature * 2
-            }
-            // A registry write; a proof batch also hashes Merkle paths.
-            TransactionType::Bud(_) => schedule.contract_call_gas * 2,
-            // Stage 2 (`verify_algebra`) constraint evaluation without FRI.
-            TransactionType::VerifyStark(_) => schedule.contract_call_gas,
-            // A lane write; evidence verifies two LMS signatures.
-            TransactionType::Lane(_) => {
-                schedule.contract_call_gas * 2 + schedule.gas_per_signature * 2
-            }
-            // One policy write behind an SLH-DSA-SHAKE-256s verification, the
-            // costliest signature on any path.
-            TransactionType::AuthPolicy(_) => {
-                schedule.contract_call_gas * 2 + schedule.gas_per_signature * 8
-            }
-            TransactionType::RoleBond { .. } => schedule.contract_call_gas,
-            // One registry insert behind a relayer-bond lookup: priced like
-            // the registry arms above.
-            TransactionType::RelayCrossDomainMessage(_) => schedule.contract_call_gas * 2,
-            // A commit is one book insert; a reveal verifies a curve, lattice,
-            // hash-based or collision proof (a pairing-class check at worst).
-            TransactionType::CanaryCommit { .. } => schedule.contract_call_gas,
-            TransactionType::CanaryReveal { .. } => {
-                schedule.contract_call_gas * 4 + schedule.gas_per_signature * 8
-            }
-            // One registry status write (unbond) or one registry removal and
-            // one balance credit (withdraw): priced like the bond itself.
-            TransactionType::RoleUnbond { .. } | TransactionType::RoleWithdraw { .. } => {
-                schedule.contract_call_gas
-            }
-            // Registration runs the adapter's admission probes and evidence
-            // runs a pairing check: both are verification work on top of the
-            // registry write. The policy and bond doors are registry writes.
-            TransactionType::ExternalDomain(
-                crate::cross_domain::external::ExternalDomainTx::Register(_)
-                | crate::cross_domain::external::ExternalDomainTx::RegisterRollup(_)
-                | crate::cross_domain::external::ExternalDomainTx::Readmit { .. },
-            ) => schedule.contract_call_gas * 4 + schedule.gas_per_signature * 8,
-            // Five trie walks against the parent's root.
-            TransactionType::ExternalDomain(
-                crate::cross_domain::external::ExternalDomainTx::SubmitRollupStateProof(_),
-            ) => schedule.contract_call_gas * 4,
-            TransactionType::ExternalDomain(
-                crate::cross_domain::external::ExternalDomainTx::SubmitEvidence(_)
-                | crate::cross_domain::external::ExternalDomainTx::ChallengeContradiction(_)
-                | crate::cross_domain::external::ExternalDomainTx::ChallengeAncestry(_),
-            ) => schedule.contract_call_gas * 2 + schedule.gas_per_signature,
-            TransactionType::ExternalDomain(
-                crate::cross_domain::external::ExternalDomainTx::SubmitFaultProof { .. }
-                | crate::cross_domain::external::ExternalDomainTx::RotateCommittee { .. }
-                | crate::cross_domain::external::ExternalDomainTx::ChallengeScheduledFork(_),
-            ) => schedule.contract_call_gas * 2 + schedule.gas_per_signature * 2,
-            TransactionType::ExternalDomain(_) => schedule.contract_call_gas * 2,
-            // Registration validates the domain record and escrows a bond; a
-            // ZK proof runs the STARK verifier: both are verification work on
-            // top of the registry write. A commitment runs one finality
-            // check. The template and allowlist doors are registry writes.
-            TransactionType::Settlement(
-                crate::settlement::domains::SettlementTx::RegisterDomain(_)
-                | crate::settlement::domains::SettlementTx::SubmitZkProof(_),
-            ) => schedule.contract_call_gas * 4 + schedule.gas_per_signature * 8,
-            TransactionType::Settlement(
-                crate::settlement::domains::SettlementTx::SubmitCommitment(_),
-            ) => schedule.contract_call_gas * 2 + schedule.gas_per_signature,
-            // One signature check per approval and at most three per member of
-            // the next set (its proof of possession is a pairing).
-            TransactionType::Settlement(
-                crate::settlement::domains::SettlementTx::ChangeSignerSet(change),
-            ) => {
-                let checks = change
-                    .next
-                    .len()
-                    .saturating_mul(3)
-                    .saturating_add(change.approval.len());
-                (schedule.contract_call_gas * 2).saturating_add(
-                    schedule
-                        .gas_per_signature
-                        .saturating_mul(u64::try_from(checks).unwrap_or(u64::MAX)),
-                )
-            }
-            TransactionType::Settlement(crate::settlement::domains::SettlementTx::ProofMarket(
-                market,
-            )) => match market.as_ref() {
-                crate::settlement::proof_market::ProofMarketTx::SubmitZkProof { .. }
-                | crate::settlement::proof_market::ProofMarketTx::SubmitReceipt { .. } => {
-                    schedule.contract_call_gas * 4 + schedule.gas_per_signature * 8
-                }
-                _ => schedule.contract_call_gas * 2,
-            },
-            TransactionType::Settlement(
-                crate::settlement::domains::SettlementTx::RelayerIntent(intent),
-            ) => match intent.as_ref() {
-                crate::relayer::policy::RelayerIntentTx::Settle { .. } => {
-                    schedule.contract_call_gas * 4 + schedule.gas_per_signature * 8
-                }
-                _ => schedule.contract_call_gas * 2,
-            },
-            TransactionType::Settlement(crate::settlement::domains::SettlementTx::AppBinding(
-                app_binding,
-            )) => match app_binding.as_ref() {
-                crate::settlement::app_binding::AppBindingTx::Claim { .. }
-                | crate::settlement::app_binding::AppBindingTx::ClaimBySignature { .. }
-                | crate::settlement::app_binding::AppBindingTx::Fulfill { .. } => {
-                    schedule.contract_call_gas * 4 + schedule.gas_per_signature * 8
-                }
-                _ => schedule.contract_call_gas * 2,
-            },
-            // An allocation verifies an anchored external result, like a
-            // AppBinding claim.
-            TransactionType::Settlement(
-                crate::settlement::domains::SettlementTx::SharedSecurity(shared),
-            ) => match shared.as_ref() {
-                crate::settlement::shared_security::SharedSecurityTx::Observe { .. } => {
-                    schedule.contract_call_gas * 4 + schedule.gas_per_signature * 8
-                }
-                crate::settlement::shared_security::SharedSecurityTx::SetRegistrar { .. } => {
-                    schedule.contract_call_gas * 2
-                }
-            },
-            TransactionType::Settlement(_) => schedule.contract_call_gas * 2,
-            // A mint, an unlock and a relay proof verify an inclusion proof
-            // against a committed root before they move value; the asset
-            // registration, the lock and the burn are bridge state writes.
-            TransactionType::Bridge(
-                crate::cross_domain::bridge_tx::BridgeTx::Mint(_)
-                | crate::cross_domain::bridge_tx::BridgeTx::Unlock(_)
-                | crate::cross_domain::bridge_tx::BridgeTx::RelayProof { .. },
-            ) => schedule.contract_call_gas * 3 + schedule.gas_per_signature,
-            // A double-root report checks two prover signatures before it
-            // freezes the domain and slashes the bond.
-            TransactionType::Bridge(
-                crate::cross_domain::bridge_tx::BridgeTx::ReportDoubleRoot { .. },
-            ) => schedule.contract_call_gas * 3 + schedule.gas_per_signature * 2,
-            TransactionType::Bridge(_) => schedule.contract_call_gas * 2,
-        };
-        let signature_gas = if self.signature.is_some() {
-            schedule.gas_per_signature
-        } else {
-            0
-        };
-        intrinsic
-            .saturating_add((self.data.len() as u64).saturating_mul(schedule.gas_per_byte))
-            .saturating_add(signature_gas)
+    pub(crate) fn new_consensus_key_registration(
+        from: Address,
+        fee: u64,
+        nonce: u64,
+        chain_id: u64,
+        registration: ConsensusKeyRegistration,
+    ) -> Self {
+        Self::new_with_chain_id(
+            from,
+            Address::zero(),
+            0,
+            fee,
+            nonce,
+            Vec::new(),
+            chain_id,
+            TransactionType::RegisterConsensusKeys(registration),
+        )
+    }
+
+    #[must_use]
+    pub(crate) fn new_ai_operator_bond(
+        from: Address,
+        amount: u64,
+        fee: u64,
+        nonce: u64,
+        chain_id: u64,
+    ) -> Self {
+        Self::new_with_chain_id(
+            from,
+            Address::zero(),
+            amount,
+            fee,
+            nonce,
+            vec![],
+            chain_id,
+            TransactionType::AiOperatorBond,
+        )
+    }
+
+    #[must_use]
+    pub(crate) fn new_ai_operator_unbond(
+        from: Address,
+        fee: u64,
+        nonce: u64,
+        chain_id: u64,
+    ) -> Self {
+        Self::new_with_chain_id(
+            from,
+            Address::zero(),
+            0,
+            fee,
+            nonce,
+            vec![],
+            chain_id,
+            TransactionType::AiOperatorUnbond,
+        )
+    }
+
+    #[must_use]
+    pub(crate) fn new_ai_operator_withdraw(
+        from: Address,
+        fee: u64,
+        nonce: u64,
+        chain_id: u64,
+    ) -> Self {
+        Self::new_with_chain_id(
+            from,
+            Address::zero(),
+            0,
+            fee,
+            nonce,
+            vec![],
+            chain_id,
+            TransactionType::AiOperatorWithdraw,
+        )
+    }
+
+    #[must_use]
+    pub(crate) fn new_contract_call(
+        from: Address,
+        fee: u64,
+        nonce: u64,
+        bytecode: Vec<u8>,
+    ) -> Self {
+        Self::new_contract_call_to(from, Address::zero(), fee, nonce, bytecode)
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;

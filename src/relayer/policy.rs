@@ -25,9 +25,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const MAX_RELAYER_INTENTS: usize = 10_000;
-pub const MAX_RELAYER_BIDS_PER_INTENT: usize = 64;
-pub const MAX_RELAYER_SETTLEMENTS: usize = 10_000;
+pub(crate) const MAX_RELAYER_INTENTS: usize = 10_000;
+pub(crate) const MAX_RELAYER_BIDS_PER_INTENT: usize = 64;
+pub(crate) const MAX_RELAYER_SETTLEMENTS: usize = 10_000;
 /// Longest time an intent may hold one of the `MAX_RELAYER_INTENTS` slots.
 ///
 /// The prune sweep keeps every escrowed row until its deadline, so an unbounded
@@ -182,7 +182,11 @@ impl PolicyEnvelope {
     /// # Errors
     ///
     /// Returns an error if the operation fails.
-    pub fn validate_for_owner(&self, owner: &Address, current_block: u64) -> Result<(), String> {
+    pub(crate) fn validate_for_owner(
+        &self,
+        owner: &Address,
+        current_block: u64,
+    ) -> Result<(), String> {
         if self.owner == Address::zero() {
             return Err("PolicyEnvelope owner cannot be zero".into());
         }
@@ -394,7 +398,7 @@ impl SolverBid {
     /// # Errors
     ///
     /// Returns an error if the operation fails.
-    pub fn validate_for_intent(
+    pub(crate) fn validate_for_intent(
         &self,
         intent: &UserIntent,
         current_block: u64,
@@ -1309,7 +1313,7 @@ impl RelayerPolicyRegistry {
     /// first (ties broken by id, so every node evicts the same rows). The
     /// intent id stays in `settled_intents`, so a pruned settlement cannot be
     /// paid twice.
-    pub fn prune_settlements(&mut self, max_settlements: usize) -> usize {
+    pub(crate) fn prune_settlements(&mut self, max_settlements: usize) -> usize {
         if self.settlements.len() <= max_settlements {
             return 0;
         }

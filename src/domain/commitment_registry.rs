@@ -155,17 +155,6 @@ impl DomainCommitmentRegistry {
         self.at_height(domain_id, height).next().cloned()
     }
 
-    #[must_use]
-    pub fn get_by_block_hash(
-        &self,
-        domain_id: DomainId,
-        domain_height: u64,
-        block_hash: Hash32,
-    ) -> Option<&DomainCommitment> {
-        self.at_height(domain_id, domain_height)
-            .find(|commitment| commitment.domain_block_hash == block_hash)
-    }
-
     /// The commitments of one domain at one height, in sequence order. The key order of the
     /// map makes this a range read, not a scan of every commitment.
     fn at_height(
@@ -409,6 +398,20 @@ impl CommitmentInclusionProof {
             crate::settlement::commitment_tree::merkle_odd_promote_hash,
         )
         .is_some_and(|rebuilt| rebuilt == *root)
+    }
+}
+
+#[cfg(test)]
+impl DomainCommitmentRegistry {
+    #[must_use]
+    pub(crate) fn get_by_block_hash(
+        &self,
+        domain_id: DomainId,
+        domain_height: u64,
+        block_hash: Hash32,
+    ) -> Option<&DomainCommitment> {
+        self.at_height(domain_id, domain_height)
+            .find(|commitment| commitment.domain_block_hash == block_hash)
     }
 }
 

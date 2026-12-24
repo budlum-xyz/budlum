@@ -25,12 +25,12 @@ pub const MAX_PROOF_BYTES: usize = 1 << 20; // 1 MB
 pub const MAX_DEGREE_BITS: u32 = 24; // 2^24 = 16M rows
 
 /// Gas cost per degree bit (linear scaling).
-pub const GAS_PER_DEGREE_BIT: u64 = 1000;
+pub(crate) const GAS_PER_DEGREE_BIT: u64 = 1000;
 
 /// The proof format version accepted. Read from the proof library, which is
 /// the only place the number is written: the library refuses every other
 /// version, so a second copy here could only disagree with it.
-pub const MIN_PROOF_FORMAT_VERSION: u32 = bud_proof::adapter::PROOF_FORMAT_VERSION;
+pub(crate) const MIN_PROOF_FORMAT_VERSION: u32 = bud_proof::adapter::PROOF_FORMAT_VERSION;
 
 /// Errors during proof verification.
 #[derive(Debug, Clone, PartialEq, Eq)]

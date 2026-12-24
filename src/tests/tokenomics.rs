@@ -78,24 +78,6 @@ fn timed_burn_triggers_at_year_boundary_not_before() {
 }
 
 #[test]
-fn timed_burn_can_use_wall_clock_year_boundaries() {
-    let (mut state, addrs) = genesis_state();
-    let per_year = state.tokenomics.annual_burn_amount();
-    let one_year_secs = state.tokenomics.seconds_per_year();
-
-    state.epoch_index = state.tokenomics.epochs_per_year * 99;
-    assert_eq!(
-        state.process_timed_burn_at_time(0, one_year_secs - 1, &addrs.burn_reserve),
-        0
-    );
-    assert_eq!(state.timed_burn.years_burned, 0);
-
-    let burned = state.process_timed_burn_at_time(0, one_year_secs, &addrs.burn_reserve);
-    assert_eq!(burned, per_year);
-    assert_eq!(state.timed_burn.years_burned, 1);
-}
-
-#[test]
 fn timed_burn_catches_up_multiple_years() {
     let (mut state, addrs) = genesis_state();
     // Jump straight to year 3.
@@ -416,18 +398,10 @@ fn fixed_supply_tokenomics_disables_epoch_yield_minting() {
 
 /// Vesting advances with the epoch counter the schedule was written against.
 ///
-/// Previously set `last_epoch_time` to
-/// `seconds_per_epoch() * team_cliff_epochs` and assert the cliff had just
-/// opened. That number is synthetic: it is the value
-/// `epoch_at_timestamp` needs in order to return `cliff_epochs`, not a value
-/// production can produce. Production passes `block.timestamp` - absolute Unix
-/// time in milliseconds - so the same call returned about 5.5 billion, and the
-/// cliff was long expired before the chain made its second block.
-///
-/// The schedule is genesis-relative (`start_epoch = 0`), so the epoch counter
-/// is the quantity that belongs on the other side of the comparison. Unlike a
-/// wall-clock division it is also anchored: it starts at zero at genesis and
-/// only ever advances by one.
+/// The schedule is genesis-relative (`start_epoch = 0`), and so is the epoch
+/// counter: it starts at zero at genesis and only ever advances by one. A
+/// block timestamp is Unix time in milliseconds; divided by the epoch length
+/// it is about 5.5 billion, past every cliff before the second block.
 #[test]
 fn team_vesting_tracks_the_genesis_relative_epoch_counter() {
     let addrs = TokenomicsAddresses::reserved();
@@ -728,17 +702,11 @@ fn mainnet_state_with_distribution() -> AccountState {
 
 /// One epoch boundary must not expire a one-year cliff.
 ///
-/// `spendable_balance` read the team schedule at
-/// `tokenomics.epoch_at_timestamp(last_epoch_time)`. That function divides an
-/// absolute Unix timestamp by the epoch length, so it returns epochs elapsed
-/// since 1970 - around 5.5 billion. The schedule counts from genesis
+/// `spendable_balance` used to read the team schedule at the epochs elapsed
+/// since 1970, around 5.5 billion, while the schedule counts from genesis
 /// (`team_vesting(0)` sets `start_epoch = 0`) with a cliff of `52_560` epochs.
-///
-/// Measured with a canary before the fix, on `mainnet_genesis()`:
-///
-///     epoch_at_timestamp       = 5579531250
-///     spendable before advance = 0
-///     spendable after  advance = 20000000000000
+/// Measured on `mainnet_genesis()` before the fix: spendable went from 0 to
+/// 20000000000000 at the first epoch close.
 ///
 /// 20M $BUD, 20% of total supply, unlocked at the first epoch close.
 /// `spendable_balance` gates transfers (`executor.rs`), so this was spendable.
@@ -792,11 +760,9 @@ fn the_team_cliff_still_opens_after_its_epochs_elapse() {
 
 /// One epoch boundary must not burn a ten-year reserve.
 ///
-/// `advance_epoch` passed `block.timestamp` - absolute Unix time in
-/// milliseconds - to `process_timed_burn_at_time`, whose parameter is seconds
-/// since genesis, with the genesis anchor hardcoded to `0`.
-///
-/// Measured with a canary before the fix, on `mainnet_genesis()`:
+/// `advance_epoch` used to count the due years from `block.timestamp`, Unix
+/// time in milliseconds, as if it were seconds since genesis. Measured on
+/// `mainnet_genesis()` before the fix:
 ///
 ///     years_burned    0 -> 106155
 ///     reserve balance 40000000000000 -> 0

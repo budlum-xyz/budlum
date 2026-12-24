@@ -155,7 +155,10 @@ fn registered_prover_valid_proof_is_fee_only_without_mint() {
     // Fund + register as prover.
     bc.state.add_balance(&prover, 5_000);
     bc.state.bond_prover(&prover, 2_000).unwrap();
-    assert!(bc.state.registry.is_active_prover(&prover));
+    assert!(bc
+        .state
+        .registry
+        .is_active(&prover, crate::registry::role::roles::PROVER));
 
     let fee = bc.state.registry.params().proof_submission_fee;
     let before = bc.state.get_balance(&prover);

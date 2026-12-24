@@ -4385,7 +4385,7 @@
       "x-listener": "public"
     },
     {
-      "description": "Read and verify a persisted state snapshot by block height.\n`null` selects the current chain height. Operator listener only: the\nresponse is the whole state.",
+      "description": "The state after block `height`, rebuilt as the snapshot this node would\nsave there, with `verified` telling whether its digest holds.\n`null` selects the current chain height. Operator listener only: the\nresponse is the whole state.",
       "name": "bud_getStateSnapshot",
       "paramStructure": "by-position",
       "params": [
@@ -4402,7 +4402,7 @@
         "name": "result",
         "schema": {}
       },
-      "summary": "Read and verify a persisted state snapshot by block height.",
+      "summary": "The state after block `height`, rebuilt as the snapshot this node would save there, with `verified` telling whether its digest holds.",
       "x-effect": "read",
       "x-listener": "operator"
     },
@@ -5879,7 +5879,7 @@
       "x-listener": "public"
     },
     {
-      "description": "The `PoA` onboarding record of a settlement domain: its admins, every\nmembership record with its KYC commitment and horizon, and the\ndomain's retained audit trail. The chain holds commitments, not\ndossiers.",
+      "description": "The `PoA` record of a settlement domain: its admins, every membership\nrecord with its KYC commitment and horizon, the accounts frozen there,\nand the retained audit trails of both. The chain holds commitments,\nnot dossiers.",
       "name": "bud_getPoaOnboarding",
       "paramStructure": "by-position",
       "params": [
@@ -5896,7 +5896,7 @@
         "name": "result",
         "schema": {}
       },
-      "summary": "The `PoA` onboarding record of a settlement domain: its admins, every membership record with its KYC commitment and horizon, and the domain's retained audit trail.",
+      "summary": "The `PoA` record of a settlement domain: its admins, every membership record with its KYC commitment and horizon, the accounts frozen there, and the retained audit trails of both.",
       "x-effect": "read",
       "x-listener": "public"
     },

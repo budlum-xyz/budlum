@@ -1,8 +1,7 @@
 //! Private transfer submit + AI execution guest skeleton tests.
 
-use crate::ai::execution::{
-    build_fixed_point_mlp_guest, input_commitment, program_hash_from_words, FixedPointMlpSpec,
-};
+use crate::ai::execution::guest::build_fixed_point_mlp_guest;
+use crate::ai::execution::{input_commitment, program_hash_from_words, FixedPointMlpSpec};
 use crate::core::account::AccountState;
 use crate::core::address::Address;
 #[cfg(test)]

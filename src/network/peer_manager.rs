@@ -2,10 +2,10 @@ use libp2p::PeerId;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::warn;
-pub const INVALID_BLOCK_PENALTY: i32 = -10;
-pub const INVALID_TX_PENALTY: i32 = -5;
-pub const OVERSIZED_MESSAGE_PENALTY: i32 = -3;
-pub const RATE_LIMIT_PENALTY: i32 = -3;
+pub(crate) const INVALID_BLOCK_PENALTY: i32 = -10;
+pub(crate) const INVALID_TX_PENALTY: i32 = -5;
+pub(crate) const OVERSIZED_MESSAGE_PENALTY: i32 = -3;
+pub(crate) const RATE_LIMIT_PENALTY: i32 = -3;
 /// A request this node sent came back unanswered. Below the ban threshold by
 /// design: the ask was this node's own choice, so an unanswerable one costs
 /// the peer its place in the sync order, not an hour of silence.
@@ -25,11 +25,11 @@ const SYNC_REST_BASE: Duration = Duration::from_secs(60);
 /// A batch that does not join this chain: a fork signal, priced like an
 /// unanswered request and, like it, floored at `DEMOTION_FLOOR`.
 const UNJOINED_BLOCK_PENALTY: i32 = -5;
-pub const SLOW_SYNC_PENALTY: i32 = -5;
-pub const INVALID_HANDSHAKE_PENALTY: i32 = -20;
-pub const GOOD_BEHAVIOR_REWARD: i32 = 1;
-pub const BAN_THRESHOLD: i32 = -100;
-pub const BAN_DURATION: Duration = Duration::from_secs(3600);
+pub(crate) const SLOW_SYNC_PENALTY: i32 = -5;
+pub(crate) const INVALID_HANDSHAKE_PENALTY: i32 = -20;
+pub(crate) const GOOD_BEHAVIOR_REWARD: i32 = 1;
+pub(crate) const BAN_THRESHOLD: i32 = -100;
+pub(crate) const BAN_DURATION: Duration = Duration::from_secs(3600);
 /// How long an unbanned negative-score record survives without activity.
 ///
 /// One ban-length. A misbehaving id keeps refreshing `last_seen` while it
@@ -71,8 +71,8 @@ fn charge_rate_overrun(score: &mut PeerScore, penalty: i32, authored_by_peer: bo
     score.last_seen = Some(Instant::now());
     authored_by_peer && score.score <= BAN_THRESHOLD
 }
-pub const MAX_MSG_BURST: f64 = 20.0;
-pub const MSG_REFILL_RATE: f64 = 5.0;
+pub(crate) const MAX_MSG_BURST: f64 = 20.0;
+pub(crate) const MSG_REFILL_RATE: f64 = 5.0;
 
 /// The wire bytes one unit of a peer's transaction budget pays for: a wallet's
 /// transaction with its witness is one unit, the largest transaction 21.
@@ -215,7 +215,7 @@ impl PeerScore {
         }
     }
     #[must_use]
-    pub fn ban_remaining(&self) -> Option<Duration> {
+    pub(crate) fn ban_remaining(&self) -> Option<Duration> {
         self.banned_until.and_then(|until| {
             let now = Instant::now();
             if now < until {
@@ -385,11 +385,6 @@ impl PeerManager {
     }
 
     #[must_use]
-    pub const fn msg_refill_rate(&self) -> f64 {
-        self.msg_refill_rate
-    }
-
-    #[must_use]
     pub fn connected_peers(&self) -> Vec<PeerId> {
         self.connected_peers.iter().copied().collect()
     }
@@ -418,24 +413,10 @@ impl PeerManager {
             .count()
     }
 
-    #[must_use]
-    pub fn tracked_peer_count(&self) -> usize {
-        self.peers.len()
-    }
-
-    #[must_use]
-    pub const fn max_tracked_peers(&self) -> usize {
-        self.max_tracked_peers
-    }
-
     /// Maximum admitted connections sharing the same IPv4 /24.
     #[must_use]
     pub const fn max_peers_per_subnet(&self) -> usize {
         self.max_peers_per_subnet
-    }
-
-    pub fn set_max_peers_per_subnet(&mut self, n: usize) {
-        self.max_peers_per_subnet = n.max(1);
     }
 
     /// Outbound subnet diversity bound (0 = no limit).
@@ -546,9 +527,6 @@ impl PeerManager {
         true
     }
 
-    pub fn subnet_connection_count<K: Into<SubnetKey>>(&self, subnet: K) -> usize {
-        self.subnet_counts.get(&subnet.into()).copied().unwrap_or(0)
-    }
     /// Score entry for a peer, creating one if the map has room.
     ///
     /// Returns `None` when the peer is new and the map is at
@@ -1230,6 +1208,27 @@ fn unix_now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+#[cfg(test)]
+impl PeerManager {
+    #[must_use]
+    pub(crate) const fn msg_refill_rate(&self) -> f64 {
+        self.msg_refill_rate
+    }
+
+    #[must_use]
+    pub(crate) fn tracked_peer_count(&self) -> usize {
+        self.peers.len()
+    }
+
+    pub(crate) fn set_max_peers_per_subnet(&mut self, n: usize) {
+        self.max_peers_per_subnet = n.max(1);
+    }
+
+    pub(crate) fn subnet_connection_count<K: Into<SubnetKey>>(&self, subnet: K) -> usize {
+        self.subnet_counts.get(&subnet.into()).copied().unwrap_or(0)
+    }
 }
 
 #[cfg(test)]

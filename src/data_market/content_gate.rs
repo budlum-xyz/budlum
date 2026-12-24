@@ -208,12 +208,6 @@ impl ProtectedContent {
         self.bindings.get(manifest_id).copied()
     }
 
-    /// Whether this content is sold through Polen.
-    #[must_use]
-    pub fn is_protected(&self, manifest_id: &ContentId) -> bool {
-        self.bindings.contains_key(manifest_id)
-    }
-
     /// How many objects are behind a paywall. Used by the state root and by
     /// operators reporting what they hold.
     #[must_use]
@@ -298,6 +292,15 @@ impl ProtectedContent {
             buf.extend_from_slice(&asset.0);
         }
         hash_fields_bytes(&[b"BDLM_POLLEN_PROTECTED_CONTENT_V1", &buf])
+    }
+}
+
+#[cfg(test)]
+impl ProtectedContent {
+    /// Whether this content is sold through Polen.
+    #[must_use]
+    pub(crate) fn is_protected(&self, manifest_id: &ContentId) -> bool {
+        self.bindings.contains_key(manifest_id)
     }
 }
 

@@ -23,37 +23,6 @@ fn write_key_file(path: &Path, bytes: &[u8]) -> Result<(), CryptoError> {
         .map_err(|e| CryptoError::Io(e.to_string()))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum KeyBackend {
-    LocalFile,
-    Hsm {
-        slot: String,
-    },
-    Threshold {
-        shares_required: u8,
-        shares_total: u8,
-    },
-    AirGappedColdStorage,
-}
-
-#[derive(Debug, Clone)]
-pub struct ValidatorKeyPolicy {
-    pub backend: KeyBackend,
-    pub rotation_interval_epochs: u64,
-    pub allow_export: bool,
-}
-
-impl ValidatorKeyPolicy {
-    #[must_use]
-    pub fn devnet_default() -> Self {
-        Self {
-            backend: KeyBackend::LocalFile,
-            rotation_interval_epochs: 0,
-            allow_export: true,
-        }
-    }
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub enum CryptoError {
     KeyGeneration(String),
@@ -79,6 +48,7 @@ impl std::fmt::Display for CryptoError {
     }
 }
 impl std::error::Error for CryptoError {}
+
 #[derive(Clone)]
 pub struct KeyPair {
     signing_key: SigningKey,

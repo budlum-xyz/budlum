@@ -280,11 +280,7 @@ pub enum ChainCommand {
     FundDevelopmentAccount(Address, oneshot::Sender<Result<(), String>>),
     GetStateSnapshotData(
         u64,
-        oneshot::Sender<Result<Option<crate::chain::snapshot::StateSnapshot>, String>>,
-    ),
-    ApplySnapshot(
-        crate::chain::snapshot::StateSnapshot,
-        oneshot::Sender<Result<(), String>>,
+        oneshot::Sender<Result<Option<crate::chain::snapshot::StateSnapshotV2>, String>>,
     ),
     GetSettlementInfo(oneshot::Sender<serde_json::Value>),
     /// One fact of the Fact Ledger.
@@ -481,10 +477,6 @@ pub enum ChainCommand {
     GetAiOutcome(
         crate::ai::types::AiRequestId,
         oneshot::Sender<Option<crate::ai::types::AiInferenceOutcome>>,
-    ),
-    GetAiRequest(
-        crate::ai::types::AiRequestId,
-        oneshot::Sender<Option<crate::ai::types::AiInferenceRequest>>,
     ),
     /// Requests with no outcome whose deadline has not passed (test
     /// verifier harness).
@@ -1734,7 +1726,7 @@ impl ChainHandle {
     pub async fn get_state_snapshot_data(
         &self,
         height: u64,
-    ) -> Result<Option<crate::chain::snapshot::StateSnapshot>, String> {
+    ) -> Result<Option<crate::chain::snapshot::StateSnapshotV2>, String> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
@@ -1742,20 +1734,6 @@ impl ChainHandle {
             .await;
         rx.await
             .map_err(|e| format!("chain actor dropped the snapshot request: {e}"))?
-    }
-
-    pub async fn apply_snapshot(
-        &self,
-        snapshot: crate::chain::snapshot::StateSnapshot,
-    ) -> Result<(), String> {
-        let (res_tx, res_rx) = oneshot::channel();
-        let _ = self
-            .tx
-            .send(ChainCommand::ApplySnapshot(snapshot, res_tx))
-            .await;
-        res_rx
-            .await
-            .unwrap_or_else(|_| Err("Actor dropped".to_string()))
     }
 
     /// One fact of the Fact Ledger, as JSON (`null` fact when unknown).
@@ -2037,24 +2015,6 @@ impl ChainHandle {
         let (tx, rx) = oneshot::channel();
         let _ = self.tx.send(ChainCommand::GetDomainCommitments(tx)).await;
         rx.await.unwrap_or_default()
-    }
-
-    /// Query the latest committed height of `domain_id`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the chain actor stopped or the domain is unknown.
-    pub async fn get_domain_height(
-        &self,
-        domain_id: crate::domain::DomainId,
-    ) -> Result<u64, String> {
-        let (tx, rx) = oneshot::channel();
-        let _ = self
-            .tx
-            .send(ChainCommand::GetDomainHeight(domain_id, tx))
-            .await;
-        rx.await
-            .unwrap_or_else(|_| Err("Actor dropped".to_string()))
     }
 
     /// Build the current global settlement header.
@@ -2426,22 +2386,6 @@ impl ChainHandle {
             return Vec::new();
         }
         rx.await.unwrap_or_default()
-    }
-
-    pub async fn get_ai_request(
-        &self,
-        id: crate::ai::types::AiRequestId,
-    ) -> Option<crate::ai::types::AiInferenceRequest> {
-        let (tx, rx) = oneshot::channel();
-        if self
-            .tx
-            .send(ChainCommand::GetAiRequest(id, tx))
-            .await
-            .is_err()
-        {
-            return None;
-        }
-        rx.await.unwrap_or(None)
     }
 
     pub async fn get_ai_fee_reclaim_status(
@@ -3875,10 +3819,6 @@ impl ChainActor {
                     let res = self.blockchain.get_state_snapshot(height);
                     let _ = tx.send(res);
                 }
-                ChainCommand::ApplySnapshot(snapshot, res_tx) => {
-                    let res = self.blockchain.apply_state_snapshot(snapshot);
-                    let _ = res_tx.send(res.map_err(|e: String| e));
-                }
                 ChainCommand::GetFact(id, tx) => {
                     let _ = tx.send(crate::settlement::binding_proof::fact_json(
                         &self.blockchain.state,
@@ -4242,10 +4182,6 @@ impl ChainActor {
                         .collect();
                     let _ = res_tx.send(res);
                 }
-                ChainCommand::GetAiRequest(id, res_tx) => {
-                    let res = self.blockchain.state.ai_registry.requests.get(&id).cloned();
-                    let _ = res_tx.send(res);
-                }
                 ChainCommand::GetAiFeeReclaimStatus(id, res_tx) => {
                     let current_block = self.ai_query_height();
                     let res = self
@@ -4378,7 +4314,7 @@ impl ChainActor {
                         .blockchain
                         .state
                         .ai_registry
-                        .agents_by_trust_score_permille();
+                        .agents_by_trust_score_permyriad();
                     let _ = res_tx.send(ranking);
                 }
                 ChainCommand::GetPruneStatus(res_tx) => {
@@ -4665,11 +4601,12 @@ impl ChainActor {
                     domain_id,
                     response,
                 } => {
-                    let _ =
-                        response.send(self.blockchain.state.poa_onboarding.get_domain_record(
-                            domain_id,
-                            self.blockchain.state.current_block_height,
-                        ));
+                    let state = &self.blockchain.state;
+                    let _ = response.send(state.poa_onboarding.get_domain_record(
+                        domain_id,
+                        state.current_block_height,
+                        &state.poa_compliance,
+                    ));
                 }
                 ChainCommand::ObjectLayerAssetClass { class_id, response } => {
                     let uol = &self.blockchain.state.settlement.object_layer;
@@ -4874,6 +4811,27 @@ impl ChainActor {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+impl ChainHandle {
+    /// Query the latest committed height of `domain_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the chain actor stopped or the domain is unknown.
+    pub(crate) async fn get_domain_height(
+        &self,
+        domain_id: crate::domain::DomainId,
+    ) -> Result<u64, String> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::GetDomainHeight(domain_id, tx))
+            .await;
+        rx.await
+            .unwrap_or_else(|_| Err("Actor dropped".to_string()))
     }
 }
 

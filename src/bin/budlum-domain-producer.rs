@@ -1835,7 +1835,7 @@ mod tests {
                 topic: "statement/v1".into(),
                 payload_hash: [8; 32],
                 nonce: 0,
-                expiry_height: 0,
+                expiry_height: 900,
             };
             let outboxes = ["one", "two", "carrier"].map(|name| {
                 let dir = set.dir.path().join(name);

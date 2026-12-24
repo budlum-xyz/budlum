@@ -26,8 +26,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 pub const MIN_TX_FEE: u64 = 1;
 /// Protocol bounds for governance fee/reward proposals.
 pub const MAX_BASE_FEE: u64 = 1_000_000;
-pub const MIN_BLOCK_REWARD: u64 = 0;
-pub const MAX_BLOCK_REWARD: u64 = 10_000 * crate::tokenomics::BUD_UNIT;
 pub const GENESIS_BALANCE: u64 = 1_000_000_000;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnbondingEntry {
@@ -508,16 +506,6 @@ impl Account {
             auth_program_hash: None,
         }
     }
-    #[must_use]
-    pub const fn with_balance(public_key: Address, balance: u64) -> Self {
-        Self {
-            public_key,
-            balance,
-            nonce: 0,
-            frac_attos: 0,
-            auth_program_hash: None,
-        }
-    }
 
     /// Creates a program-authorized account (Phase 4) with `balance` and
     /// `auth_program_hash`.
@@ -642,74 +630,12 @@ impl Validator {
         }
     }
 
-    /// Add a role to this validator (e.g. `AI_OPERATOR`).
-    /// Returns true if the role was newly added, false if already present.
-    pub fn add_role(&mut self, role: RoleId) -> bool {
-        self.roles.insert(role)
-    }
-
-    /// Remove a role from this validator.
-    /// Returns true if the role was present and removed.
-    pub fn remove_role(&mut self, role: &RoleId) -> bool {
-        self.roles.remove(role)
-    }
-
-    /// Check if this validator has a specific role.
-    #[must_use]
-    pub fn has_role(&self, role: &RoleId) -> bool {
-        self.roles.contains(role)
-    }
-
-    /// Check if this validator is a consensus validator (has VALIDATOR role).
-    #[must_use]
-    pub fn is_consensus_validator(&self) -> bool {
-        self.has_role(&roles::VALIDATOR)
-    }
-
-    /// Check if this validator is an AI inference layer compute provider.
-    #[must_use]
-    pub fn is_ai_operator(&self) -> bool {
-        self.has_role(&roles::AI_OPERATOR)
-    }
-
-    /// WIRING: library - kept as the `AccountState` view of a rule the chain
-    /// enforces one layer down. Nothing on any production path calls this.
-    ///
-    /// The live cross-role sweep is
-    /// [`PermissionlessRegistry::slash_cross_role`](crate::registry::permissionless),
-    /// reached from `PermissionlessRegistry::slash`; the consensus paths jail
-    /// through [`AccountState::slash_validator`] and through the liveness pass
-    /// in the blockchain, which set `slashed` / `active` / `jailed` /
-    /// `jail_until` here directly. The AI inference role is deliberately
-    /// excluded from any sweep: `slash_role_only` cuts the role's bond and
-    /// leaves the rest, because an equivocation proved in the inference layer
-    /// is not consensus evidence against a validator's stake.
-    ///
-    /// What this function used to claim - "this ensures a validator cannot
-    /// continue operating in other roles" - is true of the system and false of
-    /// this function, which is the worse combination: a reader of this file
-    /// concludes the guarantee lives here and does not go look. It stays
-    /// because the field writes are the shape `jail_until` needs, and deleting
-    /// an unused setter pair without a decision on that shape is its own
-    /// change. See `docs/AUDIT-DEAD-PUB-API-2026-09-10.md`.
-    pub fn slash_all_roles(&mut self, jail_until_epoch: u64) {
-        self.slashed = true;
-        self.jailed = true;
-        self.jail_until = jail_until_epoch;
-        tracing::warn!(
-            validator = %self.address,
-            roles = ?self.roles,
-            jail_until = jail_until_epoch,
-            "Cross-role slash: all roles jailed"
-        );
-    }
-
     /// Whether this validator holds the consensus keys block production and
     /// finality need: the BLS vote key and the lane A key, both bound to the
     /// same validator stake set. Leader election needs the HCLE Chain
     /// besides, registered on its own.
     #[must_use]
-    pub const fn has_consensus_keys(&self) -> bool {
+    pub(crate) const fn has_consensus_keys(&self) -> bool {
         !self.bls_public_key.is_empty() && !self.lane_key.is_empty()
     }
 
@@ -769,14 +695,6 @@ impl Validator {
         self.stake.saturating_add(self.restaked_weight)
     }
 
-    #[must_use]
-    pub const fn effective_stake(&self) -> u64 {
-        if self.slashed || self.jailed {
-            0
-        } else {
-            self.stake
-        }
-    }
     #[must_use]
     pub const fn is_eligible(&self, current_epoch: u64) -> bool {
         self.active && !self.slashed && (!self.jailed || current_epoch >= self.jail_until)
@@ -953,10 +871,6 @@ pub struct AccountState {
     pub tx_facts: std::collections::BTreeSet<crate::settlement::registries::FactId>,
     pub governance: GovernanceState,
     pub base_fee: u64,
-    /// Legacy EIP-1559 preview records. Not part of live flat-fee settlement.
-    /// NOT included in `calculate_state_root` - this is an audit log, not
-    /// Consensus state. Overwritten each block (not appended).
-    pub fee_distributions: Vec<crate::chain::fee_market::FeeDistribution>,
     pub(crate) dirty_accounts: HashSet<Address>,
     pub(crate) keys_dirty: bool,
     cached_leaves: Vec<[u8; 32]>,
@@ -994,9 +908,9 @@ pub struct AccountState {
     /// Governance-controlled consensus-domain tip rollbacks awaiting deterministic
     /// application inside `apply_block_effects` before `calculate_state_root`.
     pub pending_domain_tip_resets: Vec<PendingDomainTipReset>,
-    /// The `PoA` compliance ledger (screening,
-    /// freeze, travel-rule) in consensus state - rooted and snapshotted
-    /// with everything else that decides writes.
+    /// The account freezes of `PoA` domains and their audit trail, in
+    /// consensus state: rooted and snapshotted with everything else that
+    /// decides writes.
     pub poa_compliance: crate::registry::PoaComplianceRegistry,
     /// The validator directory: class, operator key, quota and the
     /// bond of every mobile validator. Rooted and snapshotted.
@@ -1155,7 +1069,6 @@ impl AccountState {
             auth_policies: crate::account_abstraction::auth_policy::AuthPolicyRegistry::default(),
             settlement: crate::settlement::SettlementRegistries::new(),
             base_fee: MIN_TX_FEE,
-            fee_distributions: Vec::new(),
             dirty_accounts: HashSet::new(),
             keys_dirty: true,
             cached_leaves: Vec::new(),
@@ -1228,7 +1141,6 @@ impl AccountState {
             auth_policies: crate::account_abstraction::auth_policy::AuthPolicyRegistry::default(),
             settlement: crate::settlement::SettlementRegistries::new(),
             base_fee: MIN_TX_FEE,
-            fee_distributions: Vec::new(),
             dirty_accounts: HashSet::new(),
             keys_dirty: true,
             cached_leaves: Vec::new(),
@@ -1255,87 +1167,6 @@ impl AccountState {
         };
         state.load_from_storage()?;
         Ok(state)
-    }
-    #[must_use]
-    pub fn from_snapshot(snapshot: &crate::chain::snapshot::StateSnapshot) -> Self {
-        let mut accounts = BTreeMap::new();
-        for (addr, balance) in &snapshot.balances {
-            let mut acc = Account::new(*addr);
-            acc.balance = *balance;
-            acc.nonce = *snapshot.nonces.get(addr).unwrap_or(&0);
-            accounts.insert(*addr, acc);
-        }
-        let mut validators = BTreeMap::new();
-        for (addr, v) in &snapshot.validators {
-            validators.insert(*addr, v.clone());
-        }
-        Self {
-            accounts,
-            validators,
-            tokenomics: crate::tokenomics::TokenomicsParams::default(),
-            timed_burn: crate::tokenomics::TimedBurnState::new(),
-            burn_reserve_address: None,
-            team_vesting: None,
-            reward_pool_enabled: false,
-            unbonding_queue: Vec::new(),
-            storage: None,
-            ai_registry: crate::ai::registry::AiRegistry::new(),
-            note_registry: crate::privacy::L1NoteRegistry::new(),
-            bridge_state: BridgeState::new(),
-            poa_onboarding: crate::registry::poa_onboarding::PoAOnboarding::new(),
-            poa_admitted: BTreeMap::new(),
-            message_registry: CrossDomainMessageRegistry::new(),
-            epoch_index: snapshot.height / 100,
-            last_epoch_time: 0,
-            current_block_height: 0,
-            current_block_unix_secs: 0,
-            current_block_entropy: [0u8; 32],
-            current_block_lock_leader: None,
-            useful_carriage: false,
-            carriage_credits: std::collections::BTreeSet::new(),
-            tx_facts: std::collections::BTreeSet::new(),
-            governance: GovernanceState::default(),
-            bns_registry: crate::bns::BnsRegistry::new(),
-            nft_registry: crate::socialfi::NftRegistry::new(),
-            identity: crate::registry::IdentityRegistry::new(),
-            vault: crate::socialfi::VaultRegistry::new(),
-            quantum_accounts: crate::account_abstraction::QuantumAccountRegistry::new(),
-            scheme_registry: crate::crypto::scheme::SchemeStatusRegistry::genesis(),
-            execution_domain: crate::domain::ConsensusKind::PoS,
-            marketplace: crate::data_market::MarketplaceRegistry::new(),
-            budlumxyz: crate::budlumxyz::BudlumxyzRegistry::new(),
-            external_roots: BTreeMap::new(),
-            external_bond_escrow: BTreeMap::new(),
-            pool_deposit_escrow: BTreeMap::new(),
-            pool_deposit_rows: BTreeMap::new(),
-            auth_policies: crate::account_abstraction::auth_policy::AuthPolicyRegistry::default(),
-            settlement: crate::settlement::SettlementRegistries::new(),
-            base_fee: MIN_TX_FEE,
-            fee_distributions: Vec::new(),
-            dirty_accounts: HashSet::new(),
-            keys_dirty: true,
-            cached_leaves: Vec::new(),
-            cached_keys: Vec::new(),
-            cached_tree: Vec::new(),
-            bridge_root: [0u8; 32],
-            message_root: [0u8; 32],
-            settlement_root: [0u8; 32],
-            global_header_summary: [0u8; 32],
-            registry: crate::registry::PermissionlessRegistry::new(),
-            liveness: crate::registry::LivenessTracker::new(),
-            invalid_votes: crate::registry::InvalidVoteTracker::new(),
-            pending_bridge_burns: Vec::new(),
-            pending_domain_unfreezes: Vec::new(),
-            pending_domain_tip_resets: Vec::new(),
-            poa_compliance: crate::registry::PoaComplianceRegistry::new(),
-            validator_directory: crate::validators::ValidatorDirectory::new(),
-            bud: crate::bud::registry::BudRegistry::default(),
-            execution_state: crate::execution::coordinator::state::ExecutionState::new(),
-            burned_total: 0,
-            pending_poa_freezes: Vec::new(),
-            pending_poa_unfreezes: Vec::new(),
-            proof_market: crate::settlement::ProofMarketState::new(),
-        }
     }
 
     pub fn from_snapshot_v2(snapshot: &crate::chain::snapshot::StateSnapshotV2) -> Self {
@@ -1482,7 +1313,6 @@ impl AccountState {
             auth_policies: snapshot.auth_policies.clone().unwrap_or_default(),
             settlement: snapshot.settlement.clone().unwrap_or_default(),
             base_fee: snapshot.base_fee,
-            fee_distributions: Vec::new(),
             dirty_accounts: HashSet::new(),
             keys_dirty: true,
             cached_leaves: Vec::new(),
@@ -1525,12 +1355,6 @@ impl AccountState {
         }
     }
 
-    pub fn init_genesis(&mut self, genesis_pubkey: &Address) {
-        let account = Account::with_balance(*genesis_pubkey, GENESIS_BALANCE);
-        self.accounts.insert(*genesis_pubkey, account);
-        self.keys_dirty = true;
-        tracing::info!("Genesis account created: {} coins", GENESIS_BALANCE);
-    }
     pub fn add_validator(&mut self, address: Address, stake: u64) {
         let validator = Validator::new(address, stake);
         self.validators.insert(address, validator);
@@ -2500,43 +2324,6 @@ impl AccountState {
         signers
     }
 
-    /// Run one epoch's liveness check on the state-level
-    /// `LivenessTracker`. Returns the validators newly **suspended** this
-    /// Epoch (absence suspends, it never slashes). `participated` is
-    /// The set of validators that showed the expected participation;
-    /// Everyone else in `validators` is treated as an absentee.
-    pub fn record_liveness_epoch(
-        &mut self,
-        epoch: u64,
-        participated: &std::collections::HashSet<Address>,
-    ) -> Vec<Address> {
-        let params = *self.registry.params();
-        // Only validators eligible for new duty. A suspended, slashed or
-        // jailed validator remains in `self.validators` for resume/unbonding,
-        // but cannot accrue further absence for duty it may not perform.
-        // Counting it absent accrues downtime for blocks it is barred from
-        // Signing (Cosmos SDK #1867). `Blockchain::apply_epoch_close_liveness`
-        // Has always filtered this way; the other two paths did not.
-        let expected: Vec<Address> = self
-            .validators
-            .keys()
-            .filter(|addr| {
-                self.validators.get(*addr).is_some_and(|validator| {
-                    validator.active && !validator.slashed && !validator.jailed
-                }) && self
-                    .registry
-                    .is_active(addr, crate::registry::role::roles::VALIDATOR)
-            })
-            .copied()
-            .collect();
-        self.liveness.record_epoch(
-            epoch,
-            &expected,
-            |addr| participated.contains(addr),
-            &params,
-        )
-    }
-
     /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
     pub fn get_total_stake(&self) -> u64 {
         let total = self
@@ -2648,23 +2435,6 @@ impl AccountState {
         self.dirty_accounts.insert(*public_key);
     }
 
-    /// Mark every restored account as needing durable persistence.
-    ///
-    /// Snapshot restoration replaces the in-memory account map wholesale. The
-    /// Restored values therefore cannot be treated as clean cache entries: a
-    /// Subsequent durable commit must write them even when no transaction has
-    /// Touched an account yet. Keeping this operation on `AccountState` avoids
-    /// Callers reaching into the persistence bookkeeping directly.
-    pub fn mark_all_accounts_dirty(&mut self) {
-        self.dirty_accounts.extend(self.accounts.keys().copied());
-    }
-
-    /// Number of account entries currently awaiting durable persistence.
-    /// Primarily useful for persistence/integration tests and diagnostics.
-    pub fn dirty_account_count(&self) -> usize {
-        self.dirty_accounts.len()
-    }
-
     /// The smallest fee `tx` can carry and still pass the fee rules of
     /// [`Self::validate_transaction`]: the flat floor, plus the proportional
     /// cut on a value transfer, and the escalating proposal fee on a
@@ -2707,39 +2477,6 @@ impl AccountState {
             self.spendable_balance(&tx.from),
             TxAuthority::Inline,
         )
-    }
-
-    /// Legacy EIP-1559 distribution preview retained for API compatibility.
-    ///
-    /// This method is deliberately side-effect free. The live flat-fee protocol
-    /// Rejects `priority_fee`, and `Executor::apply_block_checked` is the only
-    /// Authority that credits `fee - metabolic_burn` to the block producer.
-    pub fn distribute_block_fees(
-        &mut self,
-        _proposer: &Address,
-        _treasury: Option<&Address>,
-        txs: &[&Transaction],
-    ) -> Vec<crate::chain::fee_market::FeeDistribution> {
-        let mut distributions = Vec::with_capacity(txs.len());
-        let treasury_rate = crate::chain::fee_market::DEFAULT_TREASURY_RATE_PPM;
-
-        for tx in txs {
-            let bid = tx.fee_bid();
-            // Gas_used defaults to 1 for simple tx (fee is flat, not gas-based)
-            let gas_used = 1u64;
-
-            if let Ok(dist) = crate::chain::fee_market::distribute_fee(
-                bid,
-                self.base_fee,
-                gas_used,
-                treasury_rate,
-            ) {
-                distributions.push(dist);
-            }
-        }
-
-        self.fee_distributions = distributions.clone();
-        distributions
     }
 
     /// Validate a claimed transaction of a block whose claim frame was
@@ -3994,7 +3731,7 @@ impl AccountState {
         Ok(outcome)
     }
 
-    pub fn process_unbonding(&mut self) {
+    pub(crate) fn process_unbonding(&mut self) {
         let current_epoch = self.epoch_index;
         let mut released: Vec<(Address, u64)> = Vec::new();
         let mut deferred_overflow: Vec<UnbondingEntry> = Vec::new();
@@ -4853,30 +4590,12 @@ impl AccountState {
             }
         }
 
-        // $BUD timed reserve burn: production uses wall-clock
-        // Timestamps, while legacy/unit tests that pass timestamp=0 retain the
-        // Deterministic epoch-index path. Idempotent per year and a no-op
-        // Unless a burn-reserve account is configured.
+        // $BUD timed reserve burn, by the epoch index. Idempotent per year and
+        // a no-op unless a burn-reserve account is configured.
         if let Some(reserve) = self.burn_reserve_address {
-            // The wall-clock path took `current_timestamp` as seconds since
-            // genesis. It is neither: `apply_system_effects` passes
-            // `block.timestamp`, which is absolute Unix time in *milliseconds*,
-            // and the genesis anchor was hardcoded to `0`.
-            //
-            // Both errors push the same way. Measured with a canary before the
-            // fix, on `mainnet_genesis()` at one epoch boundary:
-            //
-            //     seconds_per_year   = 16819200
-            //     annual_burn_amount = 4000000000000
-            //     years_burned  0 -> 106155
-            //     reserve balance    40000000000000 -> 0
-            //
-            // The entire 40M $BUD burn reserve, a ten-year schedule, was
-            // consumed at the first epoch close.
-            //
-            // `epoch_index` is the anchored, monotonic counter the schedule was
-            // written against, so the epoch-index path is the correct one for
-            // every caller. `due_years` subtracts `genesis_epoch` itself.
+            // Never by `current_timestamp`: that is Unix time in milliseconds,
+            // and read as seconds since genesis it burned the whole ten-year
+            // reserve at the first epoch close.
             let burned = self.process_timed_burn(0, &reserve);
             if burned > 0 {
                 tracing::info!(
@@ -5846,7 +5565,7 @@ impl AccountState {
     /// Validator stake and unbonding entries are bonded separately and are not
     /// Part of `accounts`, so supply-cap checks must use [`Self::total_bud_committed`]
     /// Instead of this helper alone.
-    pub fn circulating_supply(&self) -> u128 {
+    pub(crate) fn circulating_supply(&self) -> u128 {
         let attos = self.circulating_supply_attos();
         let q = u128::from(ATTOS_PER_ATOM);
         if attos == 0 {
@@ -6031,14 +5750,14 @@ impl AccountState {
     /// This is a supply-denominator helper, not an active-consensus-stake helper:
     /// Inactive but unslashed stake still exists and must count against the fixed
     /// 100M cap.
-    pub fn total_staked_supply(&self) -> u128 {
+    pub(crate) fn total_staked_supply(&self) -> u128 {
         self.validators
             .values()
             .fold(0u128, |acc, v| acc + u128::from(v.stake))
     }
 
     /// Total $BUD in unbonding limbo.
-    pub fn total_unbonding_supply(&self) -> u128 {
+    pub(crate) fn total_unbonding_supply(&self) -> u128 {
         self.unbonding_queue
             .iter()
             .fold(0u128, |acc, e| acc + u128::from(e.amount))
@@ -6048,7 +5767,7 @@ impl AccountState {
     ///
     /// VALIDATOR is excluded because its registry entry mirrors
     /// `self.validators` and is already counted by `total_staked_supply`.
-    pub fn total_registry_role_bonded_supply(&self) -> u128 {
+    pub(crate) fn total_registry_role_bonded_supply(&self) -> u128 {
         self.registry.total_bonded_stake_excluding(roles::VALIDATOR)
     }
 
@@ -6401,7 +6120,7 @@ impl AccountState {
     }
 
     /// Remaining headroom under the fixed 100M cap.
-    pub fn supply_capacity_remaining(&self) -> u64 {
+    pub(crate) fn supply_capacity_remaining(&self) -> u64 {
         let cap = u128::from(crate::tokenomics::BUD_TOTAL_SUPPLY);
         // Burned BUD was issued once; counting it keeps lifetime issuance
         // under the cap instead of letting a burn reopen the same room.
@@ -6451,25 +6170,11 @@ impl AccountState {
     /// `genesis_epoch` is the epoch tokenomics started (usually 0);
     /// `reserve_addr` is the on-chain burn-reserve account.
     /// Returns the total amount burned by this call.
-    pub fn process_timed_burn(&mut self, genesis_epoch: u64, reserve_addr: &Address) -> u64 {
+    pub(crate) fn process_timed_burn(&mut self, genesis_epoch: u64, reserve_addr: &Address) -> u64 {
         let epochs_per_year = self.tokenomics.epochs_per_year;
         let due = self
             .timed_burn
             .due_years(genesis_epoch, self.epoch_index, epochs_per_year);
-        self.process_due_timed_burn(due, reserve_addr)
-    }
-
-    pub fn process_timed_burn_at_time(
-        &mut self,
-        genesis_timestamp_secs: u64,
-        current_timestamp_secs: u64,
-        reserve_addr: &Address,
-    ) -> u64 {
-        let due = self.timed_burn.due_years_by_time(
-            genesis_timestamp_secs,
-            current_timestamp_secs,
-            self.tokenomics.seconds_per_year(),
-        );
         self.process_due_timed_burn(due, reserve_addr)
     }
 
@@ -6504,22 +6209,6 @@ impl AccountState {
         total
     }
 
-    pub fn save_to_storage(&self) -> Result<(), String> {
-        let storage = match &self.storage {
-            Some(s) => s,
-            None => return Ok(()),
-        };
-        for (pubkey, account) in &self.accounts {
-            storage
-                .save_account(pubkey, account)
-                .map_err(|e| format!("Storage error: {e}"))?;
-        }
-        storage
-            .db()
-            .flush()
-            .map_err(|e| format!("Flush error: {e}"))?;
-        Ok(())
-    }
     fn load_from_storage(&mut self) -> Result<(), String> {
         let storage = match &self.storage {
             Some(s) => s,
@@ -7204,9 +6893,6 @@ impl AccountState {
         );
         tree
     }
-    pub fn clear_dirty(&mut self) {
-        self.dirty_accounts.clear();
-    }
 
     /// What the settlement state says about a registered consensus domain, in
     /// the form the Sentry reads. The registration door seeds a new domain
@@ -7346,6 +7032,71 @@ impl Default for AccountState {
         Self::new()
     }
 }
+
+#[cfg(test)]
+impl Account {
+    #[must_use]
+    pub(crate) const fn with_balance(public_key: Address, balance: u64) -> Self {
+        Self {
+            public_key,
+            balance,
+            nonce: 0,
+            frac_attos: 0,
+            auth_program_hash: None,
+        }
+    }
+}
+
+#[cfg(test)]
+impl AccountState {
+    /// Run one epoch's liveness check on the state-level
+    /// `LivenessTracker`. Returns the validators newly **suspended** this
+    /// Epoch (absence suspends, it never slashes). `participated` is
+    /// The set of validators that showed the expected participation;
+    /// Everyone else in `validators` is treated as an absentee.
+    pub(crate) fn record_liveness_epoch(
+        &mut self,
+        epoch: u64,
+        participated: &std::collections::HashSet<Address>,
+    ) -> Vec<Address> {
+        let params = *self.registry.params();
+        // Only validators eligible for new duty. A suspended, slashed or
+        // jailed validator remains in `self.validators` for resume/unbonding,
+        // but cannot accrue further absence for duty it may not perform.
+        // Counting it absent accrues downtime for blocks it is barred from
+        // Signing (Cosmos SDK #1867). `Blockchain::apply_epoch_close_liveness`
+        // Has always filtered this way; the other two paths did not.
+        let expected: Vec<Address> = self
+            .validators
+            .keys()
+            .filter(|addr| {
+                self.validators.get(*addr).is_some_and(|validator| {
+                    validator.active && !validator.slashed && !validator.jailed
+                }) && self
+                    .registry
+                    .is_active(addr, crate::registry::role::roles::VALIDATOR)
+            })
+            .copied()
+            .collect();
+        self.liveness.record_epoch(
+            epoch,
+            &expected,
+            |addr| participated.contains(addr),
+            &params,
+        )
+    }
+
+    /// Number of account entries currently awaiting durable persistence.
+    /// Primarily useful for persistence/integration tests and diagnostics.
+    pub(crate) fn dirty_account_count(&self) -> usize {
+        self.dirty_accounts.len()
+    }
+
+    pub(crate) fn clear_dirty(&mut self) {
+        self.dirty_accounts.clear();
+    }
+}
+
 #[cfg(test)]
 mod redelegation_and_claim_tests {
     use super::*;
@@ -8095,46 +7846,6 @@ mod tests {
             .validate_transaction(&tx)
             .expect_err("flat-fee mode must reject a divergent max_fee");
         assert!(err.contains("max_fee == fee"));
-    }
-
-    #[test]
-    fn legacy_eip_preview_has_no_balance_side_effects() {
-        let alice_kp = KeyPair::generate().unwrap();
-        let alice = Address::from(alice_kp.public_key_bytes());
-        let bob = test_addr_from_byte(11u8);
-        let proposer = test_addr_from_byte(20u8);
-        let mut state = AccountState::new();
-        state.base_fee = 10;
-        state.add_balance(&alice, 1_000);
-
-        let mut tx = Transaction::new_with_fee(alice, bob, 1, 15, 0, vec![]);
-        tx.priority_fee = 5;
-        tx.sign(&alice_kp);
-
-        let distributions = state.distribute_block_fees(&proposer, None, &[&tx]);
-        assert_eq!(distributions.len(), 1);
-        assert_eq!(distributions[0].base_fee_burned, 10);
-        assert_eq!(distributions[0].priority_fee_to_proposer, 5);
-        assert_eq!(state.get_balance(&proposer), 0);
-    }
-
-    #[test]
-    fn legacy_eip_preview_cannot_mint_tip() {
-        let alice_kp = KeyPair::generate().unwrap();
-        let alice = Address::from(alice_kp.public_key_bytes());
-        let bob = test_addr_from_byte(11u8);
-        let proposer = test_addr_from_byte(20u8);
-        let mut state = AccountState::new();
-        state.base_fee = 10;
-        state.add_balance(&alice, 1_000);
-
-        let mut tx = Transaction::new_with_fee(alice, bob, 1, 15, 0, vec![]);
-        tx.priority_fee = 5;
-        tx.sign(&alice_kp);
-
-        let proposer_before = state.get_balance(&proposer);
-        let _ = state.distribute_block_fees(&proposer, None, &[&tx]);
-        assert_eq!(state.get_balance(&proposer), proposer_before);
     }
 
     /// A start-up add must not reset a slashed validator to an
@@ -9338,7 +9049,7 @@ mod tests {
         let mut state = AccountState::new();
         state.tokenomics.block_reward = 0;
 
-        for (id, proposed) in [(1, MAX_BLOCK_REWARD + 1), (2, 100)] {
+        for (id, proposed) in [(1, u64::MAX), (2, 100)] {
             let proposal = Proposal::new(
                 id,
                 test_addr_from_byte(3u8),
@@ -9501,10 +9212,9 @@ mod tests {
 
         state
             .budlumxyz
-            .update_app(app_id, &dev, Some("https://new.example.bud".into()), None)
+            .attest_app_as_developer(app_id, &dev)
             .unwrap();
-        let root_after_update = state.calculate_state_root();
-        assert_ne!(root_after_register, root_after_update);
+        assert_ne!(root_after_register, state.calculate_state_root());
     }
 
     #[test]
@@ -10256,7 +9966,6 @@ mod supply_and_governance_tests {
             useful_carriage: _,
             carriage_credits: _,
             tx_facts: _,
-            fee_distributions: _,
             // Queues a block fills and empties before its state root is taken,
             // so a snapshot of a committed state finds them empty.
             pending_bridge_burns,

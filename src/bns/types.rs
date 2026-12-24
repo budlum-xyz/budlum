@@ -204,13 +204,6 @@ impl NameRecord {
         self.storage_root_height = Some(height);
         self
     }
-
-    #[must_use]
-    pub fn with_address(mut self, address: Address, domain_id: Option<u32>) -> Self {
-        self.address = Some(address);
-        self.consensus_domain_id = domain_id;
-        self
-    }
 }
 
 /// Lifecycle state of a registered `.bud` name at a given epoch.

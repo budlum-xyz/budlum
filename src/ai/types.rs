@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 /// Maximum allowed byte size for `input_ref` or `output_ref` payloads (`64 KiB`).
 /// Prevents state/mempool/snapshot `DoS` vectors via oversize inference references.
-pub const MAX_INFERENCE_REF_BYTES: usize = 65_536;
+pub(crate) const MAX_INFERENCE_REF_BYTES: usize = 65_536;
 
 /// Highest whitelisted execution class id (1 = `FixedPointMlpV1`, 0 = none).
 const MAX_EXECUTION_CLASS: u8 = 1;
@@ -531,40 +531,6 @@ pub struct AiInferenceResult {
 }
 
 impl AiInferenceResult {
-    /// Digest an AI verifier would sign over its result.
-    ///
-    /// # Nothing calls this
-    ///
-    /// Zero call sites outside this file. The result reaches consensus wrapped
-    /// In a `TransactionType::AiInferenceResult`, and it is the *transaction*
-    /// Signature that is checked - `Transaction::signing_hash` commits to
-    /// `chain_id`, so the envelope is bound to one network even though this
-    /// Digest is not.
-    ///
-    /// That matters if this ever becomes load-bearing. The preimage below
-    /// Commits to `request_id`, the verifier, the output and a nonce, and
-    /// `AiInferenceRequest::calculate_id` does not fold in `chain_id` either -
-    /// So an identical request submitted on testnet and mainnet derives the
-    /// Same `request_id`, and a signature over this digest would verify on
-    /// Both. Today the transaction envelope is what stops that.
-    ///
-    /// Anyone wiring this into verification must add `chain_id` to the
-    /// Preimage first, or the inner signature will be replayable between
-    /// Networks in a way the outer one is not.
-    /// Convenience: exposed for envelope-verified AI result digest inspection once `chain_id` is folded in.
-    #[must_use]
-    pub fn calculate_signing_hash(&self) -> [u8; 32] {
-        let mut hasher = Sha256::new();
-        hasher.update(b"BDLM_AI_RESULT_SIG_V1");
-        hasher.update(self.request_id.0);
-        hasher.update(self.verifier.as_bytes());
-        hasher.update(self.output_commitment);
-        hasher.update(self.output_ref.as_slice());
-        hasher.update(self.result_nonce.to_le_bytes());
-        hasher.update(self.submitted_at_block.to_le_bytes());
-        hasher.finalize().into()
-    }
-
     #[must_use]
     pub fn calculate_leaf(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
@@ -1177,8 +1143,26 @@ impl AiAgentReputation {
         self.update_activity(current_block);
     }
 
+    /// Record a submitted inference result.
+    pub fn record_result(&mut self, current_block: u64) {
+        self.results_submitted = self.results_submitted.saturating_add(1);
+        self.update_activity(current_block);
+    }
+
+    /// Record a result that contributed to a finalized outcome.
+    pub fn record_finalization(&mut self, current_block: u64) {
+        self.results_finalized = self.results_finalized.saturating_add(1);
+        self.update_activity(current_block);
+    }
+
+    /// Record a pair of conflicting results for one request.
+    pub fn record_equivocation(&mut self, current_block: u64) {
+        self.equivocations = self.equivocations.saturating_add(1);
+        self.update_activity(current_block);
+    }
+
     /// Update activity tracking.
-    pub(crate) const fn update_activity(&mut self, current_block: u64) {
+    const fn update_activity(&mut self, current_block: u64) {
         if self.first_active_block == 0 {
             self.first_active_block = current_block;
         }
@@ -1189,7 +1173,7 @@ impl AiAgentReputation {
     /// The trust score in permyriad (`0..=10_000`), integer only.
     ///
     /// The ordering key behind `AiRegistry::agents_by_trust_score*` and the
-    /// value the actor/RPC boundary carries ( / ). Weights and
+    /// value the actor/RPC boundary carries. Weights and
     /// penalties match [`Self::trust_score`]: 40% payment reliability, 60%
     /// inference quality, a saturating equivocation penalty, and a neutral
     /// full score for a dimension with no data. An agent with neither

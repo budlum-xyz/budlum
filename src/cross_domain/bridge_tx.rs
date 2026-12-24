@@ -69,8 +69,8 @@ pub struct LockRequest {
 }
 
 /// A burn of the units held for transfer `message_id`: the burner is the
-/// transfer's recipient.: the burner declares the
-/// Ethereum destination here, at burn time.
+/// transfer's recipient. `expiry_height` is not zero and `recipient_eth` is
+/// (see [`ensure_burn_event`]).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BurnRequest {
     pub message_id: MessageId,
@@ -216,9 +216,10 @@ pub fn verify_domain_event_proof(
     )
 }
 
-/// Register a cross-domain message the bridge emitted: the id must match
-/// its preimage, source and target must differ, and an expiry must lie
-/// ahead of `height`.
+/// Register a cross-domain message the bridge emitted or a domain's block
+/// proved: the id must match its preimage, source and target must differ, and
+/// the message must be live at `height`
+/// ([`CrossDomainMessage::check_live_at`]).
 ///
 /// # Errors
 ///
@@ -239,15 +240,7 @@ pub fn register_bridge_message(
             message.source_domain
         ));
     }
-    // Half-open live window `[source_height, expiry_height)`, the one every
-    // other message door and the expiry sweep use: at the expiry height the
-    // message is already dead.
-    if message.expiry_height > 0 && height >= message.expiry_height {
-        return Err(format!(
-            "Cross-domain message expired (expiry={}, current={height})",
-            message.expiry_height
-        ));
-    }
+    message.check_live_at(height)?;
     state.message_registry.insert(message)
 }
 
@@ -326,13 +319,13 @@ fn ensure_event_index_free(
 /// `BridgeBurn` transaction) on the event a burn names: its index is free, and
 /// its units cannot be stranded.
 ///
-/// A burn without an expiry is never refunded, so it is for units that leave
-/// the hub: it names the Ethereum address that claims them. A burn that is
-/// released on the hub names an expiry, because nothing promises the release:
-/// the domain may be frozen, its bridge ceiling may be used up or gone, its
-/// finality may bind no event, or a later burn of the same holder may be
-/// unlocked first and spend this one's nonce. Past the expiry the units go
-/// back to the holder, who burns again.
+/// Every burn is released on the hub. No contract pays one out on Ethereum, so
+/// a burn that names an Ethereum recipient is refused: its holder would give
+/// the units up for a claim nobody honours. A burn also names an expiry,
+/// because nothing promises the release: the domain may be frozen, its bridge
+/// ceiling may be used up or gone, its finality may bind no event, or a later
+/// burn of the same holder may be unlocked first and spend this one's nonce.
+/// Past the expiry the units go back to the holder, who burns again.
 ///
 /// # Errors
 ///
@@ -342,10 +335,16 @@ pub(crate) fn ensure_burn_event(
     burn: &crate::cross_domain::bridge::BridgeBurnParams,
 ) -> Result<(), String> {
     ensure_event_index_free(state, burn.domain, burn.domain_height, burn.event_index)?;
-    if burn.expiry_height != 0 || burn.recipient_eth != [0; 20] {
-        return Ok(());
+    if burn.recipient_eth != [0; 20] {
+        return Err("a bridge burn names no Ethereum recipient: no contract pays one, and the units are released on the hub".into());
     }
-    Err("a bridge burn needs an expiry height or an Ethereum recipient: without either, units no unlock releases are gone".into())
+    if burn.expiry_height == 0 {
+        return Err(
+            "a bridge burn needs an expiry height: without one, units no unlock releases are gone"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 /// Maximum lock expiry window above `source_height`, matching `MAX_BURN_EXPIRY_BLOCKS`.
@@ -402,9 +401,6 @@ pub fn lock(
             "Bridge transfer expiry exceeds the protocol window (current height {height}, expiry {}, max window {MAX_BRIDGE_LOCK_EXPIRY_BLOCKS} blocks)",
             params.expiry_height
         ));
-    }
-    if params.expiry_height <= params.source_height {
-        return Err("Bridge transfer expiry must be after source height".into());
     }
     // The owner is debited, so the balance is checked before the transfer
     // row exists: a refusal after the insert would leave a lock that never
@@ -745,8 +741,8 @@ pub fn burn_with_event(
     reserve: u64,
     height: u64,
 ) -> Result<DomainEvent, String> {
-    // `expiry_height == 0` means "no refund window": the burn is final and
-    // no sweep ever refunds it. A nonzero expiry must still be live.
+    // Without an expiry the burn is refused below; one that is given must
+    // still be live.
     if request.expiry_height != 0 && request.expiry_height <= height {
         return Err(format!(
             "Bridge burn expiry must be above current block height (current {height}, expiry {})",
@@ -2174,14 +2170,14 @@ mod tests {
         let minted_balance = state.get_balance(&recipient) - FEE;
         assert!(minted_balance > 0 && minted_balance <= 1_000);
 
-        // 3. Burn on domain 11 at domain_height 1 naming an Ethereum destination.
+        // 3. Burn on domain 11 at domain_height 1.
         let burn_req = BurnRequest {
             message_id: lock_id,
             domain: 11,
             domain_height: 1,
             event_index: 0,
             expiry_height: 600,
-            recipient_eth: [0xAB; 20],
+            recipient_eth: [0; 20],
         };
         let burn_event = burn_with_event(&mut state, &burn_req, FEE, 2).unwrap();
         assert_eq!(state.get_balance(&recipient), FEE);
@@ -2356,7 +2352,7 @@ mod tests {
                 domain_height: 1,
                 event_index: 0,
                 expiry_height: 600,
-                recipient_eth: [0xAB; 20],
+                recipient_eth: [0; 20],
             },
             FEE,
             6,
@@ -2377,7 +2373,7 @@ mod tests {
                 domain_height: 0,
                 event_index: 0,
                 expiry_height: 600,
-                recipient_eth: [0xAB; 20],
+                recipient_eth: [0; 20],
             },
             owner,
         )
@@ -2412,8 +2408,8 @@ mod tests {
         };
         assert!(lock(&mut state, owner, &at_limit, FEE, 5).is_ok());
 
-        // A far-future caller-supplied `source_height` cannot extend the
-        // expiry window past `height + MAX_BRIDGE_LOCK_EXPIRY_BLOCKS`.
+        // The caller's `source_height` does not extend the expiry window past
+        // `height + MAX_BRIDGE_LOCK_EXPIRY_BLOCKS`.
         let forged_source = LockRequest {
             source_height: 10_000_000,
             expiry_height: 10_000_500,
@@ -2477,7 +2473,7 @@ mod tests {
     }
 
     #[test]
-    fn burn_with_event_refuses_unbounded_horizon_and_accepts_final_zero_expiry() {
+    fn burn_with_event_refuses_an_expiry_the_chain_cannot_reach_or_has_passed() {
         let (mut state, _) = bridged();
         state.current_block_height = 50;
         let owner = Address::from([0x51; 32]);
@@ -2497,7 +2493,7 @@ mod tests {
             domain_height: u64::MAX - 20,
             event_index: 0,
             expiry_height: u64::MAX - 10,
-            recipient_eth: [0x55; 20],
+            recipient_eth: [0; 20],
         };
         let err = burn_with_event(&mut state, &immortal, FEE, 50)
             .expect_err("caller domain_height near u64::MAX must be refused");
@@ -2514,25 +2510,23 @@ mod tests {
         assert!(serr.contains("expiry"), "got: {serr}");
         assert_eq!(state.bridge_state.root(), root_before);
 
-        // `expiry_height == 0` is the final burn: no refund window, no sweep.
-        // The door takes it for units an Ethereum address claims.
-        let zero_exp = BurnRequest {
+        let live = BurnRequest {
             domain_height: 50,
-            expiry_height: 0,
+            expiry_height: 51,
             ..immortal
         };
-        burn_with_event(&mut state, &zero_exp, FEE, 50)
-            .expect("zero expiry_height is a final burn with no refund window");
+        burn_with_event(&mut state, &live, FEE, 50).expect("a live expiry inside the window");
         assert_ne!(state.bridge_state.root(), root_before);
     }
 
-    /// A burn without an expiry is never refunded. Nothing promises its
-    /// release on the hub - the domain may freeze, its ceiling may be used
-    /// up, a later burn of the holder may be unlocked first - so without an
-    /// Ethereum recipient both burn doors refuse it instead of taking the
-    /// units for good.
+    /// Nothing promises a burn's release on the hub - the domain may freeze,
+    /// its ceiling may be used up, a later burn of the holder may be unlocked
+    /// first - and no contract pays one out on Ethereum. Both burn doors
+    /// refuse a burn without an expiry or with an Ethereum recipient instead of
+    /// taking the units for good, and a burn they take comes back at its
+    /// expiry.
     #[test]
-    fn a_burn_released_on_the_hub_names_an_expiry() {
+    fn a_burn_that_could_strand_its_units_is_refused_at_both_doors() {
         let (mut state, _) = bridged();
         let owner = Address::from([0x51; 32]);
         let recipient = Address::from([0x22; 32]);
@@ -2543,34 +2537,102 @@ mod tests {
             .bridge_state
             .mint(&event.message.unwrap(), 15)
             .unwrap();
-        let request = |expiry_height| BurnRequest {
+        let request = |expiry_height, recipient_eth| BurnRequest {
             message_id: transfer.message_id,
             domain: 2,
             domain_height: 50,
             event_index: 0,
             expiry_height,
-            recipient_eth: [0; 20],
+            recipient_eth,
         };
         let balance = state.get_balance(&recipient);
-        let refused = burn_with_event(&mut state, &request(0), FEE, 50).unwrap_err();
-        assert!(refused.contains("needs an expiry"), "{refused}");
-        // The `BridgeBurn` transaction is the other door to the same burn.
+        let bridge = state.bridge_state.root();
         state.current_block_height = 50;
-        let other_door = crate::cross_domain::bridge::BridgeBurnParams {
-            message_id: transfer.message_id,
-            domain: 2,
-            domain_height: 50,
-            event_index: 0,
-            expiry_height: 0,
-            recipient_eth: [0; 20],
-        };
-        let refused =
-            crate::cross_domain::bridge::apply_burn_to_state(&mut state, &other_door, recipient)
-                .unwrap_err();
-        assert!(refused.contains("needs an expiry"), "{refused}");
+        for (expiry_height, recipient_eth, reason) in [
+            (0, [0; 20], "needs an expiry"),
+            (0, [0x55; 20], "names no Ethereum recipient"),
+            (400, [0x55; 20], "names no Ethereum recipient"),
+        ] {
+            let burn = request(expiry_height, recipient_eth);
+            let refused = burn_with_event(&mut state, &burn, FEE, 50).unwrap_err();
+            assert!(refused.contains(reason), "{refused}");
+            // The `BridgeBurn` transaction is the other door to the same burn.
+            let other_door = crate::cross_domain::bridge::BridgeBurnParams {
+                message_id: burn.message_id,
+                domain: burn.domain,
+                domain_height: burn.domain_height,
+                event_index: burn.event_index,
+                expiry_height: burn.expiry_height,
+                recipient_eth: burn.recipient_eth,
+            };
+            let refused = crate::cross_domain::bridge::apply_burn_to_state(
+                &mut state,
+                &other_door,
+                recipient,
+            )
+            .unwrap_err();
+            assert!(refused.contains(reason), "{refused}");
+        }
         assert_eq!(state.get_balance(&recipient), balance);
-        burn_with_event(&mut state, &request(400), FEE, 50)
-            .expect("a burn with an expiry is refunded");
+        assert_eq!(state.bridge_state.root(), bridge);
+
+        burn_with_event(&mut state, &request(400, [0; 20]), FEE, 50)
+            .expect("a burn with an expiry is taken");
+        let debited = balance - state.get_balance(&recipient);
+        assert!(debited > 0);
+        assert_eq!(
+            state.bridge_state.sweep_expired_locks(400),
+            vec![(recipient, crate::core::money::Bud::new(debited))],
+            "an unreleased burn returns to its holder"
+        );
+    }
+
+    /// The expiry of a lock or burn counts hub blocks and the event height
+    /// counts the domain's own, so a domain far ahead of the hub and one far
+    /// behind it are bridged alike.
+    #[test]
+    fn a_domain_of_any_height_locks_and_burns() {
+        let hub = 5_000_000;
+        for (locked_at, burned_at) in [(1, 2), (hub, hub), (900_000_000, 900_000_000)] {
+            for other_door in [false, true] {
+                let (mut state, _) = bridged();
+                state.current_block_height = hub;
+                let owner = Address::from([0x51; 32]);
+                let recipient = Address::from([0x22; 32]);
+                state.add_balance(&owner, 1_000 + FEE);
+                state.add_balance(&recipient, 1_000 + FEE);
+                let request = LockRequest {
+                    source_height: locked_at,
+                    expiry_height: hub + 7_200,
+                    ..lock_request(1_000)
+                };
+                let (transfer, event) = lock(&mut state, owner, &request, FEE, hub).unwrap();
+                let message = event.message.unwrap();
+                state.bridge_state.mint(&message, hub).unwrap();
+                let burn = crate::cross_domain::bridge::BridgeBurnParams {
+                    message_id: transfer.message_id,
+                    domain: 2,
+                    domain_height: burned_at,
+                    event_index: 0,
+                    expiry_height: hub + 7_200,
+                    recipient_eth: [0; 20],
+                };
+                if other_door {
+                    crate::cross_domain::bridge::apply_burn_to_state(&mut state, &burn, recipient)
+                } else {
+                    let request = BurnRequest {
+                        message_id: burn.message_id,
+                        domain: burn.domain,
+                        domain_height: burn.domain_height,
+                        event_index: burn.event_index,
+                        expiry_height: burn.expiry_height,
+                        recipient_eth: burn.recipient_eth,
+                    };
+                    burn_with_event(&mut state, &request, FEE, hub)
+                }
+                .unwrap_or_else(|e| panic!("domain height {burned_at}: {e}"));
+            }
+        }
     }
 
     /// What the message registry refuses leaves no row, no sweep entry and no
@@ -2662,7 +2724,7 @@ mod tests {
     }
 
     #[test]
-    fn relay_unlock_refuses_claimed_transfer_and_forged_burn_fields() {
+    fn a_relayed_unlock_refuses_forged_burn_fields() {
         use crate::cross_domain::message::CrossDomainMessageParams;
 
         let (mut state, _) = bridged();
@@ -2685,7 +2747,7 @@ mod tests {
                 domain_height: 20,
                 event_index: 0,
                 expiry_height: 400,
-                recipient_eth: [0xAB; 20],
+                recipient_eth: [0; 20],
             },
             FEE,
             20,
@@ -2717,39 +2779,61 @@ mod tests {
         );
         assert_eq!(state.get_balance(&owner), owner_before);
 
-        state
-            .bridge_state
-            .record_claim_issued(&transfer.message_id, 25)
-            .unwrap();
-        let cerr = apply_relay_effects(&mut state, &real_burn, relayer, 30)
-            .expect_err("externally claimed burn must not unlock through relay");
-        assert!(cerr.contains("claim"), "got: {cerr}");
-        assert_eq!(state.get_balance(&owner), owner_before);
+        apply_relay_effects(&mut state, &real_burn, relayer, 30).expect("the burn itself unlocks");
+        assert!(state.get_balance(&owner) > owner_before);
     }
 
+    /// A message is registered once in its life. It names an expiry inside the
+    /// lifetime ceiling, and when the registry has forgotten it, it is long
+    /// expired, whatever the heights of its source domain are.
     #[test]
-    fn a_bridge_message_is_dead_at_its_expiry_height() {
+    fn a_message_the_registry_forgot_is_not_registered_again() {
         use crate::cross_domain::message::{CrossDomainMessage, CrossDomainMessageParams};
-        let message = |nonce: u64| {
+        use crate::cross_domain::message_registry::MAX_MESSAGE_LIFETIME_BLOCKS;
+        const RETENTION: u64 = 10_000;
+        let message = |source_height: u64, expiry_height: u64| {
             CrossDomainMessage::new(CrossDomainMessageParams {
                 source_domain: 1,
                 target_domain: 2,
-                source_height: 1,
+                source_height,
                 event_index: 0,
-                nonce,
+                nonce: 1,
                 sender: Address::from([0x31; 32]),
                 recipient: Address::from([0x32; 32]),
                 payload_hash: [0x33; 32],
-                kind: MessageKind::BridgeLock,
-                expiry_height: 50,
+                kind: MessageKind::Custom(b"statement/v1".to_vec()),
+                expiry_height,
             })
         };
-        let mut state = AccountState::new();
-        let err = register_bridge_message(&mut state, message(1), 50)
-            .expect_err("at the expiry height the message is dead");
-        assert!(err.contains("expired"), "got: {err}");
-        register_bridge_message(&mut state, message(2), 49)
-            .expect("one block before expiry the message lives");
+        let now = 200_000;
+        for source_height in [1, now, 900_000_000] {
+            let mut state = AccountState::new();
+            for (expiry, reason) in [
+                (0, "needs an expiry"),
+                (now, "expired"),
+                (now + MAX_MESSAGE_LIFETIME_BLOCKS + 1, "lifetime ceiling"),
+                (u64::MAX, "lifetime ceiling"),
+            ] {
+                let refused =
+                    register_bridge_message(&mut state, message(source_height, expiry), now)
+                        .expect_err(reason);
+                assert!(refused.contains(reason), "{refused}");
+            }
+            let live = message(source_height, now + 1);
+            register_bridge_message(&mut state, live.clone(), now).expect("one block to live");
+            for height in now..=now + RETENTION {
+                let dropped = state.message_registry.prune_expired(height, RETENTION);
+                assert_eq!(dropped, 0, "the row is kept at {height}");
+            }
+            let forgotten = now + 1 + RETENTION;
+            assert_eq!(
+                state.message_registry.prune_expired(forgotten, RETENTION),
+                1
+            );
+            let refused = register_bridge_message(&mut state, live, forgotten)
+                .expect_err("the message is not delivered again");
+            assert!(refused.contains("expired"), "{refused}");
+        }
     }
 
     #[test]

@@ -6,7 +6,7 @@ use jsonrpsee::types::error::ErrorObjectOwned;
 
 #[rpc(server)]
 #[allow(clippy::too_many_arguments)]
-pub trait BudlumApi {
+pub(crate) trait BudlumApi {
     #[method(name = "bud_chainId")]
     async fn chain_id(&self) -> Result<String, ErrorObjectOwned>;
 
@@ -1394,7 +1394,8 @@ pub trait BudlumApi {
     #[method(name = "bud_pruneStatus")]
     async fn prune_status(&self) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// Read and verify a persisted state snapshot by block height.
+    /// The state after block `height`, rebuilt as the snapshot this node would
+    /// save there, with `verified` telling whether its digest holds.
     /// `null` selects the current chain height. Operator listener only: the
     /// response is the whole state.
     #[method(name = "bud_getStateSnapshot")]
@@ -1930,10 +1931,10 @@ pub trait BudlumApi {
     #[method(name = "bud_getProposal")]
     async fn get_proposal(&self, id: u64) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// The `PoA` onboarding record of a settlement domain: its admins, every
-    /// membership record with its KYC commitment and horizon, and the
-    /// domain's retained audit trail. The chain holds commitments, not
-    /// dossiers.
+    /// The `PoA` record of a settlement domain: its admins, every membership
+    /// record with its KYC commitment and horizon, the accounts frozen there,
+    /// and the retained audit trails of both. The chain holds commitments,
+    /// not dossiers.
     #[method(name = "bud_getPoaOnboarding")]
     async fn get_poa_onboarding(
         &self,

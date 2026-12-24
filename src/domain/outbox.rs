@@ -44,8 +44,9 @@ pub struct OutboxMessage {
     /// Tells two messages with the same content apart.
     #[serde(default)]
     pub nonce: u64,
-    /// The hub height after which nobody delivers it, 0 for never.
-    #[serde(default)]
+    /// The hub height at which nobody delivers it any more. The hub takes no
+    /// message without one: it forgets a message some time after its expiry,
+    /// and one that never expires could then be delivered again.
     pub expiry_height: u64,
 }
 
@@ -54,10 +55,14 @@ impl OutboxMessage {
     ///
     /// # Errors
     ///
-    /// A topic of the wrong length, or a message to the domain itself.
+    /// A topic of the wrong length, no expiry, or a message to the domain
+    /// itself.
     pub fn check(&self, source: DomainId) -> Result<(), String> {
         if self.topic.is_empty() || self.topic.len() > MAX_TOPIC_BYTES {
             return Err(format!("the topic must have 1 to {MAX_TOPIC_BYTES} bytes"));
+        }
+        if self.expiry_height == 0 {
+            return Err("the message needs an expiry: a hub height, not 0".into());
         }
         if self.target_domain == source {
             return Err("the message is addressed to the domain that sends it".into());
@@ -252,6 +257,11 @@ mod tests {
             ..message(0)
         };
         assert!(long.check(4).is_err());
+        let immortal = OutboxMessage {
+            expiry_height: 0,
+            ..message(0)
+        };
+        assert!(immortal.check(4).unwrap_err().contains("expiry"));
 
         let events = send(std::slice::from_ref(&one), SOURCE, 12);
         assert_eq!(OutboxMessage::of(&events[0]), Some(one.clone()));

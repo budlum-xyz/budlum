@@ -6,13 +6,13 @@ use crate::core::chain_config::Network;
 use crate::core::transaction::Transaction;
 use serde::{Deserialize, Serialize};
 
-pub const BLOCK_REWARD: u64 = 50;
+pub(crate) const BLOCK_REWARD: u64 = 50;
 
-pub const BASE_FEE: u64 = 1;
+pub(crate) const BASE_FEE: u64 = 1;
 
-pub const GENESIS_ALLOCATION: u64 = 1_000_000_000;
+pub(crate) const GENESIS_ALLOCATION: u64 = 1_000_000_000;
 
-pub const GENESIS_TIMESTAMP: u128 = 0;
+pub(crate) const GENESIS_TIMESTAMP: u128 = 0;
 
 /// Minimum per-header difficulty (leading zero bits) of a mainnet
 /// bridge-enabled `PoW` domain. 2^64 hashes per header is out of reach
@@ -198,7 +198,7 @@ impl BootstrapDomainConfig {
     /// letting the proof name its own validator set, would let anyone
     /// finalize a commitment and mint against it.
     #[must_use]
-    pub fn mainnet_defaults() -> Vec<Self> {
+    pub(crate) fn mainnet_defaults() -> Vec<Self> {
         vec![
             Self {
                 id: 1,
@@ -638,32 +638,6 @@ impl GenesisConfig {
     #[must_use]
     pub fn with_allocation(mut self, address: Address, amount: u64) -> Self {
         self.allocations.push((address, amount));
-        self
-    }
-
-    /// Enable $BUD tokenomics for this genesis: the $BUD distribution
-    /// Accounts are seeded and the burn-reserve address + team vesting are
-    /// Configured on the resulting state. Uses reserved tokenomics addresses.
-    /// Default genesis is unchanged unless this is explicitly called.
-    #[must_use]
-    pub fn with_bud_tokenomics(mut self) -> Self {
-        self.bud_tokenomics = Some(crate::tokenomics::TokenomicsParams::default());
-        self
-    }
-
-    /// Enable $BUD tokenomics with explicit parameters.
-    #[must_use]
-    pub const fn with_bud_tokenomics_params(
-        mut self,
-        params: crate::tokenomics::TokenomicsParams,
-    ) -> Self {
-        self.bud_tokenomics = Some(params);
-        self
-    }
-
-    #[must_use]
-    pub fn with_validator(mut self, address: Address) -> Self {
-        self.validators.push(address);
         self
     }
 
@@ -2120,6 +2094,25 @@ pub fn devnet_genesis() -> GenesisConfig {
 }
 
 #[cfg(test)]
+impl GenesisConfig {
+    /// Enable $BUD tokenomics for this genesis: the $BUD distribution
+    /// Accounts are seeded and the burn-reserve address + team vesting are
+    /// Configured on the resulting state. Uses reserved tokenomics addresses.
+    /// Default genesis is unchanged unless this is explicitly called.
+    #[must_use]
+    pub(crate) fn with_bud_tokenomics(mut self) -> Self {
+        self.bud_tokenomics = Some(crate::tokenomics::TokenomicsParams::default());
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn with_validator(mut self, address: Address) -> Self {
+        self.validators.push(address);
+        self
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -3175,7 +3168,7 @@ mod mainnet_genesis_tests {
 
     #[test]
     fn test_mainnet_genesis_token_distribution() {
-        use crate::tokenomics::{Allocation, BUD_TOTAL_SUPPLY};
+        use crate::tokenomics::BUD_TOTAL_SUPPLY;
 
         let config = mainnet_genesis();
         let params = config.bud_tokenomics.unwrap();
@@ -3188,26 +3181,11 @@ mod mainnet_genesis_tests {
         );
 
         // Verify individual allocations
-        assert_eq!(
-            params.amount_of(Allocation::Community),
-            crate::tokenomics::bud(10_000_000)
-        );
-        assert_eq!(
-            params.amount_of(Allocation::Liquidity),
-            crate::tokenomics::bud(10_000_000)
-        );
-        assert_eq!(
-            params.amount_of(Allocation::Ecosystem),
-            crate::tokenomics::bud(20_000_000)
-        );
-        assert_eq!(
-            params.amount_of(Allocation::Team),
-            crate::tokenomics::bud(20_000_000)
-        );
-        assert_eq!(
-            params.amount_of(Allocation::BurnReserve),
-            crate::tokenomics::bud(40_000_000)
-        );
+        assert_eq!(params.community, crate::tokenomics::bud(10_000_000));
+        assert_eq!(params.liquidity, crate::tokenomics::bud(10_000_000));
+        assert_eq!(params.ecosystem, crate::tokenomics::bud(20_000_000));
+        assert_eq!(params.team, crate::tokenomics::bud(20_000_000));
+        assert_eq!(params.burn_reserve, crate::tokenomics::bud(40_000_000));
     }
 
     #[test]

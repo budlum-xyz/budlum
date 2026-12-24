@@ -26,7 +26,8 @@ pub const MAX_AUDIT_EXPORT_SPAN_BLOCKS: u64 = 20_000;
 /// ceiling. A smaller number here would let the first registrants take every
 /// template slot and silently shut later domains out of a layer the domain
 /// registry already admitted them to.
-pub const MAX_SOVEREIGN_DOMAIN_TEMPLATES: usize = crate::domain::registry::MAX_REGISTERED_DOMAINS;
+pub(crate) const MAX_SOVEREIGN_DOMAIN_TEMPLATES: usize =
+    crate::domain::registry::MAX_REGISTERED_DOMAINS;
 const _: () =
     assert!(MAX_SOVEREIGN_DOMAIN_TEMPLATES == crate::domain::registry::MAX_REGISTERED_DOMAINS);
 
@@ -92,18 +93,6 @@ pub enum DomainLifecycleState {
 }
 
 impl DomainLifecycleState {
-    #[must_use]
-    pub fn can_transition_to(&self, next: &Self) -> bool {
-        match (self, next) {
-            (Self::Draft, Self::Active | Self::Frozen | Self::Retired) => true,
-            (Self::Active, Self::Frozen | Self::Retired) => true,
-            (Self::Frozen, Self::Active | Self::Retired) => true,
-            (Self::Retired, _) => false,
-            (current, next) if current == next => true,
-            _ => false,
-        }
-    }
-
     pub(crate) fn tag(&self) -> u8 {
         match self {
             Self::Draft => 1,
@@ -266,20 +255,6 @@ impl SovereignDomainTemplate {
         }
         Ok(())
     }
-
-    /// Performs the requested operation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn transition_to(&mut self, next: DomainLifecycleState) -> Result<(), String> {
-        if !self.lifecycle.can_transition_to(&next) {
-            return Err("SovereignDomainTemplate lifecycle transition invalid".into());
-        }
-        self.lifecycle = next;
-        self.template_id = self.calculate_id();
-        Ok(())
-    }
 }
 
 /// What an operator hands to an auditor about a stretch of its domain.
@@ -408,7 +383,10 @@ impl SovereignDomainRegistry {
     /// # Errors
     ///
     /// Returns an error if the operation fails.
-    pub fn register_template(&mut self, template: SovereignDomainTemplate) -> Result<(), String> {
+    pub(crate) fn register_template(
+        &mut self,
+        template: SovereignDomainTemplate,
+    ) -> Result<(), String> {
         template.validate()?;
         if self.templates.len() >= MAX_SOVEREIGN_DOMAIN_TEMPLATES
             && !self.templates.contains_key(&template.domain_id)
@@ -456,23 +434,6 @@ impl SovereignDomainRegistry {
             .values()
             .find(|t| t.template_id == template_id)
             .map(|t| (t.domain_id, t.operator))
-    }
-
-    /// Performs the requested operation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn transition_lifecycle(
-        &mut self,
-        domain_id: DomainId,
-        next: DomainLifecycleState,
-    ) -> Result<(), String> {
-        let template = self
-            .templates
-            .get_mut(&domain_id)
-            .ok_or_else(|| "SovereignDomainRegistry domain not found".to_string())?;
-        template.transition_to(next)
     }
 
     #[must_use]
@@ -709,46 +670,6 @@ mod tests {
             DomainLifecycleState::Draft,
         );
         assert!(template.validate().unwrap_err().contains("EnterprisePoa"));
-    }
-
-    #[test]
-    fn lifecycle_transition_rejects_retired_reactivation() {
-        let mut template = SovereignDomainTemplate::new(
-            7,
-            SovereignDomainClass::EnterprisePoa,
-            ConsensusKind::PoA,
-            addr(9),
-            true,
-            evidence(),
-            DomainLifecycleState::Active,
-        );
-        template
-            .transition_to(DomainLifecycleState::Retired)
-            .unwrap();
-        assert!(template
-            .transition_to(DomainLifecycleState::Active)
-            .unwrap_err()
-            .contains("transition"));
-    }
-
-    #[test]
-    fn registry_root_changes_when_lifecycle_transitions() {
-        let template = SovereignDomainTemplate::new(
-            7,
-            SovereignDomainClass::EnterprisePoa,
-            ConsensusKind::PoA,
-            addr(9),
-            true,
-            evidence(),
-            DomainLifecycleState::Draft,
-        );
-        let mut registry = SovereignDomainRegistry::new();
-        registry.register_template(template).unwrap();
-        let before = registry.root();
-        registry
-            .transition_lifecycle(7, DomainLifecycleState::Active)
-            .unwrap();
-        assert_ne!(before, registry.root());
     }
 
     #[test]

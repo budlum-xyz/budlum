@@ -4,8 +4,13 @@ use crate::core::address::Address;
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+/// The V1 snapshot file: balances and nonces, no registry. Nothing writes one
+/// any more, and a start that finds only a V1 file stops.
+///
+/// exposed for `Blockchain::refuse_v1_snapshot`, which reads its chain and
+/// height.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StateSnapshot {
+pub(crate) struct StateSnapshot {
     pub height: u64,
     pub block_hash: String,
     pub chain_id: u64,
@@ -35,37 +40,6 @@ const COUNTED_DIGEST_VERSION: u8 = 1;
 const SNAPSHOT_SERIALIZE_FAILED: &[u8] = b"budlum/serialize-failed/snapshot";
 
 impl StateSnapshot {
-    pub fn from_state(
-        height: u64,
-        block_hash: String,
-        chain_id: u64,
-        account_state: &AccountState,
-        finalized_height: u64,
-        finalized_hash: String,
-    ) -> Self {
-        let created_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis();
-        let balances = account_state.get_all_balances();
-        let nonces = account_state.get_all_nonces();
-        let validators = account_state.validators.clone().into_iter().collect();
-        let mut snapshot = Self {
-            height,
-            block_hash,
-            chain_id,
-            created_at,
-            balances,
-            nonces,
-            finalized_height,
-            finalized_hash,
-            validators,
-            snapshot_hash: String::new(),
-            digest_version: COUNTED_DIGEST_VERSION,
-        };
-        snapshot.snapshot_hash = snapshot.calculate_hash();
-        snapshot
-    }
     fn calculate_hash(&self) -> String {
         use sha3::{Digest, Sha3_256};
         let mut hasher = Sha3_256::new();
@@ -120,30 +94,6 @@ impl StateSnapshot {
     #[must_use]
     pub fn verify(&self) -> bool {
         self.snapshot_hash == self.calculate_hash()
-    }
-    #[must_use]
-    pub fn to_bytes(&self) -> Vec<u8> {
-        // Fail-fast instead of silently serializing to empty bytes (a
-        // Corrupt persistence blob is worse than a panic). StateSnapshot is a
-        // Plain data type; a failure here is a deterministic bug.
-        serde_json::to_vec(self).unwrap_or_else(|_| SNAPSHOT_SERIALIZE_FAILED.to_vec())
-    }
-    /// Performs the requested operation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn from_bytes(data: &[u8]) -> Result<Self, String> {
-        // The disk-read path enforces MAX_SNAPSHOT_BYTES; a snapshot handed
-        // to this entry point directly (remote sync, tests, imports) must
-        // not skip that ceiling, or the parse allocates on trust.
-        if data.len() as u64 > crate::core::bounded_read::MAX_SNAPSHOT_BYTES {
-            return Err(format!(
-                "snapshot exceeds the {} byte ceiling",
-                crate::core::bounded_read::MAX_SNAPSHOT_BYTES
-            ));
-        }
-        serde_json::from_slice(data).map_err(|e| format!("Failed to parse snapshot: {e}"))
     }
     // `size` and `chunk` were deleted. No caller in the
     // tree and no entry in any baseline; a paged-transfer API that exists only
@@ -317,31 +267,7 @@ impl PruningManager {
     /// # Errors
     ///
     /// Returns an error if the operation fails.
-    pub fn save_snapshot(&self, snapshot: &StateSnapshot) -> Result<(), String> {
-        use std::fs;
-        use std::path::Path;
-        let dir = Path::new(&self.snapshot_dir);
-        if !dir.exists() {
-            fs::create_dir_all(dir).map_err(|e| format!("Failed to create snapshot dir: {e}"))?;
-        }
-        let filename = format!("snapshot_{}.json", snapshot.height);
-        let path = dir.join(filename);
-        let data = serde_json::to_string_pretty(snapshot)
-            .map_err(|e| format!("Failed to serialize snapshot: {e}"))?;
-        fs::write(&path, data).map_err(|e| format!("Failed to write snapshot: {e}"))?;
-        println!(
-            "Snapshot saved: {} ({} accounts)",
-            path.display(),
-            snapshot.balances.len()
-        );
-        Ok(())
-    }
-    /// Performs the requested operation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn load_latest_snapshot(&self) -> Result<Option<StateSnapshot>, String> {
+    pub(crate) fn load_latest_snapshot(&self) -> Result<Option<StateSnapshot>, String> {
         use std::fs;
         use std::path::Path;
         let dir = Path::new(&self.snapshot_dir);
@@ -690,7 +616,7 @@ pub const MIN_SUPPORTED_STATE_SNAPSHOT_SCHEMA_VERSION: u32 = 2;
 pub const CURRENT_STATE_SNAPSHOT_SCHEMA_VERSION: u32 = 19;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StateSnapshotV2MigrationReport {
+pub(crate) struct StateSnapshotV2MigrationReport {
     pub original_schema_version: u32,
     pub target_schema_version: u32,
     pub migrated: bool,
@@ -798,9 +724,8 @@ pub struct StateSnapshotV2 {
     /// was derived from.
     #[serde(default)]
     pub poa_onboarding: Option<crate::registry::poa_onboarding::PoAOnboarding>,
-    /// The `PoA` compliance ledger (screening, freeze,
-    /// travel-rule) alongside the admission records, both digested from
-    /// schema 7.
+    /// The `PoA` freezes and their audit trail, alongside the admission
+    /// records, both digested from schema 7.
     #[serde(default)]
     pub poa_compliance: Option<crate::registry::PoaComplianceRegistry>,
     /// Lifetime burned total, digested from schema 9.
@@ -1169,7 +1094,7 @@ impl StateSnapshotV2 {
     /// - `< 4`: legacy digest (backward compatible - verifies old on-disk snapshots).
     /// - `>= 4`: extended digest (`budlum.snapshot.v4` prefix + 15
     ///   previously unhashed fields). Closes the forgery surface (`RFC_GAP1`, "remaining gaps").
-    pub fn calculate_digest(&self) -> [u8; 32] {
+    pub(crate) fn calculate_digest(&self) -> [u8; 32] {
         use sha3::{Digest, Sha3_256};
         let mut hasher = Sha3_256::new();
         // Schema-4 domain-separation prefix (RFC_ACCESSGRANT_V2; the
@@ -1423,18 +1348,6 @@ impl StateSnapshotV2 {
         hasher.finalize().into()
     }
 
-    /// Recompute `snapshot_hash` over the current field set.
-    ///
-    /// Exists for fixtures that mutate a hashed field by hand. `trust_policy`
-    /// is inside the digest, so a test that flips it and then calls
-    /// `verify_authentic` gets `DigestMismatch` and never reaches the check
-    /// it meant to exercise. Production code has no reason to call this: the
-    /// hash is written once at construction and again by `sign_manifest`,
-    /// which is the only writer that moves a hashed field.
-    pub fn reseal_after_manual_edit(&mut self) {
-        self.snapshot_hash = self.calculate_hash();
-    }
-
     fn calculate_hash(&self) -> String {
         hex::encode(self.calculate_digest())
     }
@@ -1610,7 +1523,7 @@ impl StateSnapshotV2 {
     /// # Errors
     ///
     /// Returns an error if the operation fails.
-    pub fn migration_report(&self) -> Result<StateSnapshotV2MigrationReport, String> {
+    pub(crate) fn migration_report(&self) -> Result<StateSnapshotV2MigrationReport, String> {
         if !self.bud_payload_is_bound() {
             return Err(String::from(
                 "B.U.D. registry missing from schema 14 or nonempty without a schema 14 digest",
@@ -1732,6 +1645,85 @@ impl StateSnapshotV2 {
         self.snapshot_hash = hex::encode(digest);
     }
 }
+
+#[cfg(test)]
+impl PruningManager {
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub(crate) fn save_snapshot(&self, snapshot: &StateSnapshot) -> Result<(), String> {
+        use std::fs;
+        use std::path::Path;
+        let dir = Path::new(&self.snapshot_dir);
+        if !dir.exists() {
+            fs::create_dir_all(dir).map_err(|e| format!("Failed to create snapshot dir: {e}"))?;
+        }
+        let filename = format!("snapshot_{}.json", snapshot.height);
+        let path = dir.join(filename);
+        let data = serde_json::to_string_pretty(snapshot)
+            .map_err(|e| format!("Failed to serialize snapshot: {e}"))?;
+        fs::write(&path, data).map_err(|e| format!("Failed to write snapshot: {e}"))?;
+        println!(
+            "Snapshot saved: {} ({} accounts)",
+            path.display(),
+            snapshot.balances.len()
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl StateSnapshotV2 {
+    /// Recompute `snapshot_hash` over the current field set.
+    ///
+    /// Exists for fixtures that mutate a hashed field by hand. `trust_policy`
+    /// is inside the digest, so a test that flips it and then calls
+    /// `verify_authentic` gets `DigestMismatch` and never reaches the check
+    /// it meant to exercise. Production code has no reason to call this: the
+    /// hash is written once at construction and again by `sign_manifest`,
+    /// which is the only writer that moves a hashed field.
+    pub(crate) fn reseal_after_manual_edit(&mut self) {
+        self.snapshot_hash = self.calculate_hash();
+    }
+}
+
+#[cfg(test)]
+impl StateSnapshot {
+    pub fn from_state(
+        height: u64,
+        block_hash: String,
+        chain_id: u64,
+        account_state: &AccountState,
+        finalized_height: u64,
+        finalized_hash: String,
+    ) -> Self {
+        let created_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let balances = account_state.get_all_balances();
+        let nonces = account_state.get_all_nonces();
+        let validators = account_state.validators.clone().into_iter().collect();
+        let mut snapshot = Self {
+            height,
+            block_hash,
+            chain_id,
+            created_at,
+            balances,
+            nonces,
+            finalized_height,
+            finalized_hash,
+            validators,
+            snapshot_hash: String::new(),
+            digest_version: COUNTED_DIGEST_VERSION,
+        };
+        snapshot.snapshot_hash = snapshot.calculate_hash();
+        snapshot
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

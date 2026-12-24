@@ -128,37 +128,6 @@ fn threshold_crossing_suspends_without_slashing_when_legacy_flag_is_disabled() {
     );
 }
 
-/// Direct proof that `observe_liveness_epoch` returns reports but performs no
-/// Slash, even when the offender is registered and over threshold.
-#[test]
-fn observe_liveness_epoch_returns_reports_without_slashing() {
-    use std::collections::HashSet;
-    let producer = addr(1);
-    let absentee = addr(2);
-    let mut bc = chain_with_validators(producer, absentee);
-    bc.state.registry.set_params(RegistryParams {
-        liveness_max_missed_epochs: 1,
-        ..RegistryParams::default()
-    });
-    // Absentee is already registered as a validator via add_validator (sync).
-
-    // Nobody participates -> absentee misses; threshold 1 suspends.
-    let empty: HashSet<Address> = HashSet::new();
-    let suspended = bc.observe_liveness_epoch(0, &empty);
-    assert!(suspended >= 1, "a suspension should be recorded");
-
-    // But observe mode applied no slash.
-    assert_eq!(
-        bc.state
-            .registry
-            .get(&absentee, roles::VALIDATOR)
-            .unwrap()
-            .stake,
-        10_000
-    );
-    assert!(bc.state.registry.is_active(&absentee, roles::VALIDATOR));
-}
-
 /// A validator whose signature a checkpoint certificate on chain carries was
 /// up, whether or not a slot came to it. Counting producers alone took each
 /// epoch's reward from every validator the election had passed over, and
@@ -372,14 +341,10 @@ fn a_slashed_validator_stops_accruing_downtime() {
     );
 }
 
-/// All three liveness call sites must agree on who is expected to sign.
-///
-/// `apply_epoch_close_liveness` filtered on `registry.is_active` from the
-/// start; `Blockchain::record_liveness_epoch` and
-/// `AccountState::record_liveness_epoch` did not. One filter in three places is
-/// how the two views drift, so this pins that they are the same set.
+/// A member that is not active is not expected to sign, so it collects no
+/// misses for the epochs it sits out.
 #[test]
-fn every_liveness_path_expects_the_same_validators() {
+fn an_inactive_member_is_not_expected_to_sign() {
     use std::collections::HashSet;
 
     let producer = addr(1);
@@ -398,16 +363,8 @@ fn every_liveness_path_expects_the_same_validators() {
     let only_producer: HashSet<Address> = std::iter::once(producer).collect();
 
     let before = bc.state.liveness.missed_count(&offender);
-    bc.observe_liveness_epoch(10, &only_producer);
-    let after_observe = bc.state.liveness.missed_count(&offender);
     bc.record_liveness_epoch(11, &only_producer);
-    let after_record = bc.state.liveness.missed_count(&offender);
-
-    assert_eq!(
-        (before, after_observe, after_record),
-        (before, before, before),
-        "both entry points must exclude an inactive member identically"
-    );
+    assert_eq!(bc.state.liveness.missed_count(&offender), before);
 }
 
 /// A liveness suspension follows the one-epoch resume schedule and never

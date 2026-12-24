@@ -218,7 +218,7 @@ fn burn_bridge_transfer_with_event_auto_enqueues_pending_relay() {
     bc.state.add_balance(&recipient(), 100);
 
     let burn_event = bc
-        .burn_bridge_transfer_with_event(lock_message.message_id, 2, 20, 0, 1_000, [7u8; 20])
+        .burn_bridge_transfer_with_event(lock_message.message_id, 2, 20, 0, 1_000, [0; 20])
         .unwrap();
     let burn_message_id = burn_event.message.unwrap().message_id;
 
@@ -522,7 +522,7 @@ fn full_internal_relay_cycle_burn_unlock() {
     // 3. Burn on Domain 2 via the blockchain wrapper so production relay
     // Enqueue wiring is exercised.
     let burn_event = bc
-        .burn_bridge_transfer_with_event(lock_msg.message_id, 2, 20, 0, 1000, [7u8; 20])
+        .burn_bridge_transfer_with_event(lock_msg.message_id, 2, 20, 0, 1000, [0; 20])
         .unwrap();
     let burn_msg = burn_event.message.clone().unwrap();
     let burn_msg_id = burn_msg.message_id;

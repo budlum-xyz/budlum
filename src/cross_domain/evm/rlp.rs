@@ -27,8 +27,6 @@
 //! consumed, and truncation are all an `Err`. This is critical for security,
 //! because it is the surface on which a proof would be invented.
 
-use serde::{Deserialize, Serialize};
-
 /// The RLP item hierarchy: a byte string or a list of items.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Item {
@@ -394,27 +392,6 @@ pub fn as_bytes(item: &Item) -> Result<&[u8], RlpError> {
     }
 }
 
-/// A serde-safe wrapper for the snapshot and RPC surface: a
-/// `#[serde(transparent)]` `Vec<u8>`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct RlpBytes(pub Vec<u8>);
-
-impl RlpBytes {
-    #[must_use]
-    pub fn from_item(item: &Item) -> Self {
-        Self(encode(item))
-    }
-    /// Decodes the wrapped RLP bytes back into an [`Item`].
-    ///
-    /// # Errors
-    ///
-    /// Propagates [`RlpError`] from [`decode`].
-    pub fn decode(&self) -> Result<Item, RlpError> {
-        decode(&self.0)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -577,18 +554,6 @@ mod tests {
         ]);
         let enc = encode(&item);
         assert_eq!(decode(&enc).unwrap(), item);
-    }
-
-    #[test]
-    fn rlp_bytes_serde_roundtrip() {
-        let item = Item::List(vec![Item::String(b"abc".to_vec()), Item::String(vec![])]);
-        let rb = RlpBytes::from_item(&item);
-        // With `#[serde(transparent)]` over `Vec<u8>`, serde_json serialises it as
-        // a byte array.
-        let json = serde_json::to_string(&rb).unwrap();
-        assert!(json.starts_with('['), "byte-array serde: {json}");
-        let back: RlpBytes = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.decode().unwrap(), item);
     }
 
     /// Non-canonical forms are refused exactly as the

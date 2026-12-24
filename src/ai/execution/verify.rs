@@ -115,7 +115,7 @@ pub fn verify_execution_proof_structural_with_model(
 /// # Errors
 ///
 /// Returns an error if the operation fails.
-pub fn expected_initial_state_root(
+pub(crate) fn expected_initial_state_root(
     spec: &crate::ai::execution::FixedPointMlpSpec,
     input: &[i32],
 ) -> Result<[u8; 32], String> {
@@ -759,8 +759,8 @@ mod tests {
     #[test]
     fn the_expected_root_matches_a_real_proof() {
         use crate::ai::execution::{
-            build_matmul_guest_program, setup_guest_memory, words_to_bytecode, FixedPointMlpSpec,
-            GUEST_MEMORY_BYTES,
+            build_matmul_guest_program, guest::words_to_bytecode, setup_guest_memory,
+            FixedPointMlpSpec, GUEST_MEMORY_BYTES,
         };
 
         let spec = FixedPointMlpSpec {
@@ -799,8 +799,8 @@ mod stark_path_e2e {
     #[test]
     fn a_real_inference_proof_verifies_against_the_registered_model() {
         use crate::ai::execution::{
-            guest_program_for_model, matmul_program_hash, prove_mlp_inference, weights_digest,
-            FixedPointMlpSpec,
+            guest::prove_mlp_inference, guest_program_for_model, matmul_program_hash,
+            weights_digest, FixedPointMlpSpec,
         };
         use crate::ai::types::{AiModelId, AiModelSpec};
 
@@ -908,8 +908,8 @@ mod stark_path_e2e {
     #[test]
     fn ai_execution_proof_refuses_other_weights() {
         use crate::ai::execution::{
-            encode_input_limbs, expected_initial_state_root_for_proof, matmul_program_hash,
-            prove_mlp_inference, weights_digest, FixedPointMlpSpec,
+            encode_input_limbs, expected_initial_state_root_for_proof, guest::prove_mlp_inference,
+            matmul_program_hash, weights_digest, FixedPointMlpSpec,
         };
         use crate::ai::types::{
             canonical_input_commitment, AiExecutionWeights, AiInferenceRequest, AiModelId,
@@ -1019,8 +1019,8 @@ mod stark_path_e2e {
     #[test]
     fn tampering_with_the_carried_public_inputs_is_refused() {
         use crate::ai::execution::{
-            guest_program_for_model, matmul_program_hash, prove_mlp_inference, weights_digest,
-            FixedPointMlpSpec,
+            guest::prove_mlp_inference, guest_program_for_model, matmul_program_hash,
+            weights_digest, FixedPointMlpSpec,
         };
         use crate::ai::types::{AiModelId, AiModelSpec};
 
@@ -1096,7 +1096,7 @@ mod stark_path_e2e {
     #[test]
     fn a_proof_does_not_verify_against_a_different_architecture() {
         use crate::ai::execution::{
-            guest_program_for_model, prove_mlp_inference, FixedPointMlpSpec,
+            guest::prove_mlp_inference, guest_program_for_model, FixedPointMlpSpec,
         };
 
         let spec = FixedPointMlpSpec {
@@ -1188,8 +1188,8 @@ mod stark_path_e2e {
     #[test]
     fn full_verifier_rejects_forged_result_output_and_trailing_envelope_bytes() {
         use crate::ai::execution::{
-            encode_input_limbs, encode_output_limbs, guest_program_for_model, matmul_program_hash,
-            prove_mlp_inference, weights_digest, FixedPointMlpSpec,
+            encode_input_limbs, encode_output_limbs, guest::prove_mlp_inference,
+            guest_program_for_model, matmul_program_hash, weights_digest, FixedPointMlpSpec,
         };
         use crate::ai::types::{
             canonical_input_commitment, canonical_output_commitment, AiModelId, AiRequestId,
