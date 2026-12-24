@@ -76,18 +76,21 @@ fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, std::path::PathBuf)>) {
     }
 }
 
-/// Every `(file, function)` in production code that builds a genesis registry
+/// A file and the function in it.
+type Site = (String, String);
+
+/// Every [`Site`] in production code that builds a genesis registry
 /// outside the initial-state constructors. Test items are stripped before the
 /// scan, so a line number would not match the file; the function names the
 /// site.
 ///
 /// Beside them, the constructors of the list whose file still stands and no
 /// longer makes the call: a name left there lets a later call through unread.
-fn offenders(root: &Path) -> (Vec<(String, String)>, Vec<(String, String)>) {
+fn offenders(root: &Path) -> (Vec<Site>, Vec<Site>) {
     let mut files = Vec::new();
     walk(&root.join("src"), root, &mut files);
     let mut out = Vec::new();
-    let mut idle: Vec<(String, String)> = INITIAL_STATE
+    let mut idle: Vec<Site> = INITIAL_STATE
         .iter()
         .filter(|(file, ..)| root.join(file).is_file())
         .map(|(file, function, _)| ((*file).to_string(), (*function).to_string()))
