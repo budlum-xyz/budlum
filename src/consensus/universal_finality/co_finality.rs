@@ -324,6 +324,8 @@ pub const SLASH_EXECUTION_DELAY_EPOCHS: u64 = 2;
 /// one: it needs a `DualFamily` grade besides LDF. It is compared with what
 /// leaves together, not with one transfer, so that splitting an amount does
 /// not take it below the bar.
+///
+/// WIRING: every release asks through [`GatedAction::release_of`].
 pub const HIGH_VALUE_RELEASE_ATOMS: u64 = 100_000 * 1_000_000;
 
 /// What is known about the checkpoint holding a gated action.
