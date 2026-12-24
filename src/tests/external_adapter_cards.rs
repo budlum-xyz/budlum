@@ -30,9 +30,11 @@ use crate::cross_domain::external::{
     pospace_vdf, restaking_avs, simplex_bft, solana_tower_bft, stark_validity_rollup, stellar_fba,
     tendermint, ton_catchain,
 };
-use crate::crypto::facts::CryptoFacts;
+use crate::crypto::facts::{CryptoFacts, QuantumClass};
 use crate::network::bounded_bincode::decode_bounded_bincode;
 use crate::network::protocol::MAX_TX_SIZE;
+use crate::security::alarm_effects::sweep_while_isolated;
+use crate::security::quantum_canary::{CanaryClaim, CanaryId};
 use crate::tests::{avalanche_warp_finality, polkadot_grandpa_finality};
 
 /// What a family brings to the exam: a registration with its anchor pinned, a
@@ -59,6 +61,19 @@ const PROOF_FAMILIES: [&str; 3] = [
 /// target makes that the cost the attestation reports.
 const REMINED: [(&str, std::ops::Range<usize>); 2] =
     [("BitVmCovenant", 416..496), ("AuxPowPop", 612..692)];
+
+/// The families whose evidence rests on hashes alone.
+const HASH_FAMILIES: [&str; 5] = [
+    "BitcoinSpv",
+    "PoSpaceVdf",
+    "NipopowSuperblock",
+    "Ghostdag",
+    "StarkValidityRollup",
+];
+
+/// The families whose one block holds several claims, of which the carrier
+/// picks one: only another block contradicts.
+const MANY_CLAIMS_A_BLOCK: [&str; 3] = ["DataAvailability", "BitVmCovenant", "TonCatchainBft"];
 
 /// The families no production build admits.
 const CLOSED_FAMILIES: [&str; 3] = ["EthereumSync", "ZkVm", "HoneyBadgerBft"];
@@ -539,6 +554,153 @@ fn every_family_takes_its_seat_and_attests_by_transaction() {
             "{name}: the book holds {book:?}"
         );
     }
+}
+
+/// Two roots at one height: whoever carried the false one pays, and the
+/// domain stops. The book here holds a claim with another root, and the
+/// family's genuine evidence is the challenge, so what is asked of each
+/// family is that its own evidence can refute. Evidence that agrees refutes
+/// nothing, and a chain of equal work is that chain's own fork, for which
+/// nobody pays.
+#[test]
+fn every_family_catches_a_second_root_at_the_same_height() {
+    let challenger = Address([0xC4; 32]);
+    for card in cards().into_iter().chain(proof_cards()) {
+        let name = variant_name(&card.spec);
+        let (mut state, key) = seat(&card);
+        state.add_balance(&challenger, 1_000_000);
+        let mut evidence = card.golden.clone();
+        evidence.submitter = POSTER;
+        let submit = ExternalDomainTx::SubmitEvidence(Box::new(evidence.clone()));
+        execute_external_domain_tx(&mut state, &door(POSTER), &submit)
+            .unwrap_or_else(|e| panic!("{name}: honest evidence is refused: {e}"));
+        evidence.submitter = challenger;
+        let challenge = ExternalDomainTx::ChallengeContradiction(Box::new(evidence));
+        let refused = |state: &AccountState, why: &str| {
+            let mut state = state.clone();
+            let before = state.settlement.root();
+            execute_external_domain_tx(&mut state, &door(challenger), &challenge)
+                .expect_err(&format!("{name}: {why}"));
+            assert_eq!(state.settlement.root(), before, "{name}: {why}");
+        };
+        refused(&state, "evidence that agrees is no contradiction");
+
+        let slot = (card.golden.declared_height, card.golden.evidence_version);
+        let held = |state: &mut AccountState, change: &dyn Fn(&mut FinalityAttestation)| {
+            let registry = &mut state.settlement.external_intake.registry;
+            let book = &mut registry.domain_mut(&key).expect("seated").attestations;
+            change(book.get_mut(&slot).expect("the golden's slot"));
+        };
+        held(&mut state, &|att| att.state_root = [0xFA; 32]);
+        if MANY_CLAIMS_A_BLOCK.contains(&name) {
+            refused(&state, "one block holds both claims");
+            held(&mut state, &|att| {
+                att.attested_block_hash = Some([0xFB; 32])
+            });
+        }
+        if let SecurityBacking::Work { difficulty_bits } = card
+            .spec
+            .build(None, None)
+            .verify(&card.golden, &card.policy)
+            .expect("the golden verifies")
+            .security
+        {
+            refused(&state, "a fork of equal work proves nobody false");
+            held(&mut state, &|att| {
+                att.security = SecurityBacking::Work {
+                    difficulty_bits: difficulty_bits - 1,
+                }
+            });
+        }
+
+        let bond = state.external_bond_escrow[&POSTER];
+        let paid = state.get_balance(&challenger);
+        execute_external_domain_tx(&mut state, &door(challenger), &challenge)
+            .unwrap_or_else(|e| panic!("{name}: the contradiction is not heard: {e}"));
+        let slashed = bond
+            - state
+                .external_bond_escrow
+                .get(&POSTER)
+                .copied()
+                .unwrap_or(0);
+        let reward = state.get_balance(&challenger) - paid;
+        assert!(slashed > 0 && reward > 0 && reward <= slashed, "{name}");
+        let registry = &state.settlement.external_intake.registry;
+        let domain = registry.domain(&key).expect("seated");
+        assert_eq!(domain.record.state, DomainState::Faulted, "{name}");
+        assert!(!domain.attestations.contains_key(&slot), "{name}");
+    }
+}
+
+/// What the quantum alarm does with each family follows from the schemes its
+/// evidence shows: one that shows hashes alone stays, every other leaves the
+/// moment the alarm stands and is neither registered, heard nor readmitted
+/// under it.
+#[test]
+fn the_alarm_stops_every_family_that_shows_more_than_hashes() {
+    let raise = |state: &mut AccountState| {
+        let claim = CanaryClaim {
+            commit_height: 1,
+            claimer: Address([0x4D; 32]),
+            accepted_height: 2,
+        };
+        state
+            .settlement
+            .quantum
+            .force_solved(CanaryId::EccK1, claim);
+    };
+    let mut stay = Vec::new();
+    for card in cards().into_iter().chain(proof_cards()) {
+        let name = variant_name(&card.spec);
+        let (mut state, key) = seat(&card);
+        let shown = |state: &AccountState| {
+            let registry = &state.settlement.external_intake.registry;
+            let record = &registry.domain(&key).expect("seated").record;
+            (record.state, record.crypto_facts.quantum_class())
+        };
+        let (_, class) = shown(&state);
+        assert!(class.is_some(), "{name}: the seat shows no scheme");
+        let hashes_only = class == Some(QuantumClass::Hash);
+
+        let mut fresh = AccountState::new();
+        fresh.current_block_unix_secs = card.policy.now;
+        fresh.add_balance(&POSTER, 100_000_000);
+        for anchor in card.spec.governance_anchors().expect("a pinned spec") {
+            let intake = &mut fresh.settlement.external_intake;
+            intake.install_pinned_anchor(card.spec.network(), anchor);
+        }
+        raise(&mut fresh);
+        let register = ExternalDomainTx::Register(Box::new(request_for(&card)));
+        let answer = execute_external_domain_tx(&mut fresh, &door(POSTER), &register);
+        assert_eq!(answer.is_ok(), hashes_only, "{name}: {answer:?}");
+
+        raise(&mut state);
+        sweep_while_isolated(&mut state);
+        let mut evidence = card.golden.clone();
+        evidence.submitter = POSTER;
+        let submit = ExternalDomainTx::SubmitEvidence(Box::new(evidence));
+        // A refusal is an accepted transaction that writes no attestation.
+        let _ = execute_external_domain_tx(&mut state, &door(POSTER), &submit);
+        let registry = &state.settlement.external_intake.registry;
+        let heard = !registry
+            .domain(&key)
+            .expect("seated")
+            .attestations
+            .is_empty();
+        assert_eq!(heard, hashes_only, "{name}: evidence under the alarm");
+        if hashes_only {
+            stay.push(name);
+            continue;
+        }
+        assert_eq!(shown(&state).0, DomainState::QuantumIsolated, "{name}");
+        let readmit = ExternalDomainTx::Readmit {
+            domain: key,
+            reason: "the operator looked".into(),
+        };
+        execute_external_domain_tx(&mut state, &door(POSTER), &readmit)
+            .expect_err("no way back while the alarm stands");
+    }
+    assert_eq!(stay, HASH_FAMILIES);
 }
 
 /// A registration that cannot stand is refused before its evidence is read:
