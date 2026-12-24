@@ -297,12 +297,6 @@ const BUDGETS: &[Budget] = &[
         reason: "the lock arguments are the transfer's parameter set (route, indices, parties, amount, expiry); a struct would mirror them one for one",
     },
     Budget {
-        file: "src/cross_domain/bridge_relayer.rs",
-        lint: "clippy::too_many_arguments",
-        count: 1,
-        reason: "the pipeline lock mirrors the bridge lock parameter set one for one",
-    },
-    Budget {
         file: "src/cross_domain/external/registry.rs",
         lint: "clippy::too_many_arguments",
         count: 2,

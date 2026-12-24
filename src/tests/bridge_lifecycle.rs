@@ -433,7 +433,7 @@ fn bridge_mint_forgery_gate_rejects_none_expected_block_hash() {
 /// transaction, apply it with the executor, and assert the debit landed and the
 /// relay request did not.
 #[test]
-fn a_bridge_burn_moves_balance_in_block_and_defers_the_relay_enqueue() {
+fn a_bridge_burn_moves_balance_and_queues_its_relay_in_block() {
     use crate::execution::executor::Executor;
 
     // PoW: the node's own consensus key plays no part in a burn. The holder
@@ -540,17 +540,19 @@ fn a_bridge_burn_moves_balance_in_block_and_defers_the_relay_enqueue() {
         )),
         "the row flips inside block execution"
     );
-    assert_eq!(
-        state.pending_bridge_burns.len(),
-        1,
-        "the relay request waits for the node, it is not written by the executor"
-    );
-    // The burn's OWN message is registered by the same body, inside the same
-    // execution - that is the half that must not wait for the node.
-    let burn_message = state
-        .pending_bridge_burns
-        .first()
-        .and_then(|event| event.message.as_ref())
+    // The burn's OWN message is registered and queued for the relayers by the
+    // same body, inside the same execution.
+    let relay = state
+        .settlement
+        .relayer
+        .pending_of(2, 40)
+        .next()
+        .expect("the burn is queued");
+    assert_eq!(relay.created_height, state.current_block_height);
+    let burn_message = relay
+        .source_event
+        .message
+        .as_ref()
         .expect("the burn carries a message");
     assert!(
         state
@@ -595,24 +597,16 @@ fn a_bridge_burn_moves_balance_in_block_and_defers_the_relay_enqueue() {
         before,
         "a refused window must not debit the holder"
     );
-    assert!(
-        refused.pending_bridge_burns.is_empty(),
+    assert_eq!(
+        refused.settlement.relayer.pending_of(2, 9_999_999).count(),
+        0,
         "a refused window must not enqueue a relay"
     );
+}
 
-    // Draining the queue performs the node-local half and nothing else.
-    let mut bc = bc;
-    bc.state = state;
-    assert_eq!(bc.drain_pending_bridge_burns(), 1);
-    assert!(
-        bc.state.pending_bridge_burns.is_empty(),
-        "the queue is drained once"
-    );
-    assert_eq!(
-        bc.state.get_balance(&recipient),
-        before - held - bc.state.base_fee,
-        "draining the relay queue must not move the balance again"
-    );
+/// How many burns of domain 2 at its height 40 wait for a relayer.
+fn burns_queued(state: &crate::core::account::AccountState) -> usize {
+    state.settlement.relayer.pending_of(2, 40).count()
 }
 
 /// A `BridgeBurn` is the holder's own act.
@@ -724,7 +718,7 @@ fn a_bridge_burn_needs_the_holders_own_authorization() {
         start,
         "the holder's balance is untouched"
     );
-    assert_eq!(state.pending_bridge_burns.len(), 0, "no burn was applied");
+    assert_eq!(burns_queued(&state), 0, "no burn was applied");
     assert_eq!(
         state.get_balance(&attacker),
         1_000,
@@ -751,7 +745,7 @@ fn a_bridge_burn_needs_the_holders_own_authorization() {
         0,
         "the holder's units AND the fee are the ones that leave"
     );
-    assert_eq!(state.pending_bridge_burns.len(), 1);
+    assert_eq!(burns_queued(&state), 1);
 }
 
 /// A holder that sends its own burn needs no second signature.
@@ -840,7 +834,7 @@ fn a_holder_that_sends_its_own_burn_needs_no_second_signature() {
         "a burn the holder did not send needs the holder's authorization: {err}"
     );
     assert_eq!(state.get_balance(&holder), start, "nothing moved");
-    assert!(state.pending_bridge_burns.is_empty(), "no burn was applied");
+    assert_eq!(burns_queued(&state), 0, "no burn was applied");
 
     // The holder sending it is the consent.
     let mut state = bc.state.clone();
@@ -851,5 +845,5 @@ fn a_holder_that_sends_its_own_burn_needs_no_second_signature() {
         0,
         "the minted units and the fee leave the holder"
     );
-    assert_eq!(state.pending_bridge_burns.len(), 1);
+    assert_eq!(burns_queued(&state), 1);
 }

@@ -244,20 +244,22 @@ pub fn register_bridge_message(
     state.message_registry.insert(message)
 }
 
-/// Enqueue a bridge event for the universal relayer, through the same
-/// pipeline the four-stage tests exercise.
+/// Enqueue a bridge event for the universal relayer.
 pub fn enqueue_bridge_relay(
     state: &mut AccountState,
     source_event: &DomainEvent,
     message: &CrossDomainMessage,
     height: u64,
 ) {
-    let mut stages = crate::cross_domain::bridge_relayer::BridgeRelayerPipeline::from_parts(
-        &mut state.bridge_state,
-        &mut state.settlement.relayer,
-        &mut state.message_registry,
-    );
-    stages.enqueue_stage(source_event, message, height);
+    // The relayer refuses an event that does not carry this message.
+    if let Err(error) =
+        state
+            .settlement
+            .relayer
+            .enqueue_relay(source_event.clone(), message, height)
+    {
+        tracing::error!(%error, "bridge relay enqueue refused");
+    }
 }
 
 /// Register a bridge asset against an active, bridge-enabled domain.
@@ -294,20 +296,8 @@ fn ensure_event_index_free(
     height: u64,
     index: u32,
 ) -> Result<(), String> {
-    let queued = state
-        .settlement
-        .relayer
-        .pending_of(domain, height)
-        .map(|relay| &relay.source_event);
-    // A `BridgeBurn` of the running block joins the queue when the block ends.
-    let of_this_block = state
-        .pending_bridge_burns
-        .iter()
-        .filter(|event| event.domain_id == domain && event.domain_height == height);
-    if queued
-        .chain(of_this_block)
-        .any(|event| event.event_index == index)
-    {
+    let mut queued = state.settlement.relayer.pending_of(domain, height);
+    if queued.any(|relay| relay.source_event.event_index == index) {
         return Err(format!(
             "Event {index} of block {height} on domain {domain} is taken by another transfer"
         ));
@@ -488,17 +478,22 @@ fn ensure_source_commitment_final(
 /// from the arriving asset, which is what lets a user bridge into Budlum
 /// without holding any $BUD yet.
 ///
+/// `BridgeTx::Mint` and `BridgeTx::RelayProof` both come here: the one brings
+/// the event, the other names it by its message.
+///
 /// # Errors
 ///
 /// A closed or unsettled source domain, a proof the verifier refuses, an
-/// event that is not this transfer's lock, or the supply ceiling. Every
-/// check runs before the bridge state moves.
+/// event that is not this transfer's lock, or a credit that does not fit its
+/// balance. Every check runs before the bridge state moves.
 pub fn mint_from_verified_event(
     state: &mut AccountState,
     proven: &ProvenBridgeEvent,
     relayer: Address,
     height: u64,
 ) -> Result<(), String> {
+    let fact = lock_fact(state, proven, height)?;
+    let proof_hash = crate::cross_domain::relayer::proof_hash(&proven.proof)?;
     let source_domain = proven.domain;
     let source_height = proven.height;
     // PoW mint is enabled only for domains whose commitments were verified
@@ -586,9 +581,9 @@ pub fn mint_from_verified_event(
         }
     }
 
-    // Amounts and the ceiling are settled before the bridge state moves:
-    // after `mint` the replay id is spent and the transfer reads as minted,
-    // so a refusal there would consume the lock and credit nothing.
+    // Amounts and credits are settled before the bridge state moves: after
+    // `mint` the replay id is spent and the transfer reads as minted, so a
+    // refusal there would consume the lock and credit nothing.
     let transfer = state
         .bridge_state
         .get_transfer(&message.message_id)
@@ -601,13 +596,6 @@ pub fn mint_from_verified_event(
         params.bridge_relayer_min_fee,
     )
     .map_err(|e| e.to_string())?;
-    let minted = final_amount
-        .get()
-        .checked_add(fee.get())
-        .ok_or_else(|| "Bridge amount exceeds maximum representable balance".to_string())?;
-    state
-        .ensure_mint_headroom(minted)
-        .map_err(|e| format!("Bridge mint: {e}"))?;
     // Lock-and-mint is not the primary value path: it opens for a source
     // domain only once that domain's ceiling is installed (a two-lane
     // governance decision, `InstallBridgeCeiling`), on every chain. Without
@@ -636,15 +624,29 @@ pub fn mint_from_verified_event(
             .mint(&message, height)
             .map_err(|e| e.to_string())?;
     }
-    // The supply-creating path: the on-chain counterpart of the asset
-    // arriving from the bridge is minted here, both legs under the fixed
-    // ceiling.
+    // The two legs are the units the lock took from its owner: the bridge
+    // held them until the transfer read as minted.
     state
-        .try_mint_balance(&transfer.recipient, final_amount.get())
+        .try_add_balance(&transfer.recipient, final_amount.get())
         .map_err(|e| format!("Bridge mint (recipient): {e}"))?;
     state
-        .try_mint_balance(&relayer, fee.get())
-        .map_err(|e| format!("Bridge mint fee (relayer): {e}"))
+        .try_add_balance(&relayer, fee.get())
+        .map_err(|e| format!("Bridge mint fee (relayer): {e}"))?;
+    // The lock event is a value-creating fact: its mint uses it up.
+    if let Some(fact) = fact {
+        let id = fact.id();
+        state
+            .settlement
+            .facts
+            .record(fact, relayer, height, None)
+            .and_then(|_| state.settlement.consume_fact(&id, height))
+            .map_err(|e| e.to_string())?;
+    }
+    state
+        .settlement
+        .relayer
+        .note_carried(&message.message_id, relayer, proof_hash, height);
+    Ok(())
 }
 
 /// The lock event of `proven` as the Fact Ledger vouches for it: `Some`
@@ -689,7 +691,7 @@ fn fact_backed_event(
 fn lock_fact(
     state: &AccountState,
     proven: &ProvenBridgeEvent,
-    ctx: &BridgeTxContext,
+    height: u64,
 ) -> Result<Option<crate::settlement::registries::Fact>, String> {
     let Some(domain) = state.settlement.domains.get(proven.domain) else {
         return Ok(None);
@@ -715,7 +717,7 @@ fn lock_fact(
             crate::consensus::universal_finality::FinalityGuarantee::for_domain(domain),
         ),
     };
-    if let Some(record) = state.settlement.facts.live(&fact.id(), ctx.height) {
+    if let Some(record) = state.settlement.facts.live(&fact.id(), height) {
         if record.consumed {
             return Err("the lock event's fact was consumed already".into());
         }
@@ -827,7 +829,8 @@ pub fn burn_with_event(
 }
 
 /// Unlock against a verified burn event: the owner receives back exactly
-/// the units the burn debited.
+/// the units the burn debited. `BridgeTx::Unlock` and `BridgeTx::RelayProof`
+/// both come here; `carrier` is who sent the proof.
 ///
 /// # Errors
 ///
@@ -837,8 +840,10 @@ pub fn burn_with_event(
 pub fn unlock_from_verified_event(
     state: &mut AccountState,
     proven: &ProvenBridgeEvent,
+    carrier: Address,
     height: u64,
 ) -> Result<(), String> {
+    let proof_hash = crate::cross_domain::relayer::proof_hash(&proven.proof)?;
     let domain = state
         .settlement
         .domains
@@ -962,16 +967,21 @@ pub fn unlock_from_verified_event(
         .map_err(|e| e.to_string())?;
     state
         .try_add_balance(&owner, returned)
-        .map_err(|e| format!("Bridge unlock (owner credit): {e}"))
+        .map_err(|e| format!("Bridge unlock (owner credit): {e}"))?;
+    state
+        .settlement
+        .relayer
+        .note_carried(&message.message_id, carrier, proof_hash, height);
+    Ok(())
 }
 
-/// Relay a pending message: verify the proof against the source domain's
-/// committed event root, record the relay, then mint or unlock.
+/// Relay a pending message: mint or unlock against the event the queue holds
+/// for it, as the door that brings the event itself does.
 ///
 /// # Errors
 ///
-/// No pending relay, no committed event root, the relayer's refusal, or the
-/// bridge effect's refusal. A refusal changes nothing.
+/// No pending relay, no committed block that carries it, or the refusal of
+/// the mint or the unlock. A refusal changes nothing.
 pub fn submit_relay_proof(
     state: &mut AccountState,
     message_id: MessageId,
@@ -979,259 +989,70 @@ pub fn submit_relay_proof(
     proof: &MerkleProof,
     source_domain: DomainId,
     height: u64,
-) -> Result<CrossDomainMessage, String> {
-    // The relay ledger only records relays that already completed, so it
-    // cannot authenticate a source event: the committed event root of the
-    // height the event was emitted at is the root of trust.
-    let event_tree_root = {
-        let pending = state
-            .settlement
-            .relayer
-            .pending_relay(&message_id)
-            .ok_or_else(|| format!("no pending relay for message {}", hex::encode(message_id)))?;
-        if pending.source_event.domain_id != source_domain {
-            return Err(format!(
-                "pending relay originates from domain {}, not caller-supplied domain {source_domain}",
-                pending.source_event.domain_id
-            ));
+) -> Result<(), String> {
+    let proven = pending_event(state, message_id, proof, source_domain)?;
+    match proven.event.kind {
+        DomainEventKind::BridgeLocked => mint_from_verified_event(state, &proven, relayer, height),
+        DomainEventKind::BridgeBurned => {
+            unlock_from_verified_event(state, &proven, relayer, height)
         }
-        let source_height = pending.source_event.domain_height;
-        let domain = state
-            .settlement
-            .domains
-            .get(source_domain)
-            .ok_or_else(|| format!("Unknown bridge source domain {source_domain}"))?;
-        if matches!(domain.kind, crate::domain::types::ConsensusKind::PoW)
-            && domain.finality_adapter != POW_HEADER_CHAIN_ADAPTER
-        {
-            return Err(
-                "Bridge relay from PoW domains requires pow-header-chain-v1 finality".into(),
-            );
-        }
-        if !domain.bridge_enabled {
-            return Err(format!("Bridge relay disabled for domain {source_domain}"));
-        }
-        ensure_domain_class_intake(state, source_domain, source_height)?;
-        let commitment = state
-            .settlement
-            .commitments
-            .find_by_height(source_domain, source_height)
-            .ok_or_else(|| {
-                format!(
-                    "No committed event root for domain {source_domain} at height {source_height}"
-                )
-            })?;
-        let has_conflict = state
-            .settlement
-            .commitments
-            .commitments_for_global_block()
-            .into_iter()
-            .filter(|c| c.domain_id == source_domain && c.domain_height == source_height)
-            .any(|c| {
-                c.domain_block_hash != commitment.domain_block_hash
-                    || c.event_root != commitment.event_root
-            });
-        if has_conflict {
-            return Err(format!(
-                "conflicting commitments recorded for domain {source_domain} at height {source_height}; refusing ambiguous relay"
-            ));
-        }
-        if source_height > domain.last_committed_height {
-            return Err(format!(
-                "Bridge source commitment at height {source_height} is not on the applied domain chain (tip {})",
-                domain.last_committed_height
-            ));
-        }
-        // The root is the root of trust only when the commitment's finality
-        // proof binds it. A PoS or BFT certificate signs the checkpoint hash
-        // and nothing else, so under one of those the event root is the
-        // submitter's claim and a relay proven against it would mint from a
-        // message the source domain never emitted.
-        if !crate::settlement::domains::CommitmentAttestation::for_domain(domain).event_root
-            || commitment.event_root == [0u8; 32]
-        {
-            return Err(format!(
-                "domain {source_domain} height {source_height}: event root is not bound by the \
-                 commitment's finality proof"
-            ));
-        }
-        commitment.event_root
-    };
-    // The ledger record is written inside `process_relay`; when the bridge
-    // effect refuses afterwards, the relayer is put back as it was.
-    let relayer_before = state.settlement.relayer.clone();
-    let message = state
-        .settlement
-        .relayer
-        .process_relay(
-            message_id,
-            relayer,
-            proof,
-            source_domain,
-            event_tree_root,
-            height,
-        )
-        .map_err(|e| e.to_string())?;
-    if let Err(e) = apply_relay_effects(state, &message, relayer, height) {
-        state.settlement.relayer = relayer_before;
-        return Err(e);
+        _ => Err(format!(
+            "a relay moves a lock or a burn, not {:?}",
+            proven.event.kind
+        )),
     }
-    Ok(message)
 }
 
-/// Bridge state change and credits for a relayed message. Every check that
-/// can fail runs before the first mutation.
-fn apply_relay_effects(
-    state: &mut AccountState,
-    message: &CrossDomainMessage,
-    relayer: Address,
-    height: u64,
-) -> Result<(), String> {
-    // A relayed lock or burn moves value exactly as a proven mint or unlock
-    // does: its id must re-derive from its preimage, and its source domain
-    // must pass the shared finality and Sentry doors, before any effect.
-    let gate = match message.kind {
-        MessageKind::BridgeLock => crate::settlement::finality_gate::ValueGate::BridgeMint,
-        MessageKind::BridgeBurn => crate::settlement::finality_gate::ValueGate::BridgeUnlock,
-        _ => {
-            return Err(format!(
-                "Unsupported relay message kind: {:?}",
-                message.kind
-            ))
-        }
-    };
-    if !message.verify_id() {
-        return Err("Relayed bridge message id does not match its preimage".into());
+/// The event the queue holds for `message_id`, under the commitment of the
+/// block that carries it.
+///
+/// # Errors
+///
+/// No pending relay, another source domain, no commitment at the event's
+/// height, or two different ones.
+fn pending_event(
+    state: &AccountState,
+    message_id: MessageId,
+    proof: &MerkleProof,
+    source_domain: DomainId,
+) -> Result<ProvenBridgeEvent, String> {
+    let pending = state
+        .settlement
+        .relayer
+        .pending_relay(&message_id)
+        .ok_or_else(|| format!("no pending relay for message {}", hex::encode(message_id)))?;
+    let event = &pending.source_event;
+    if event.domain_id != source_domain {
+        return Err(format!(
+            "pending relay originates from domain {}, not caller-supplied domain {source_domain}",
+            event.domain_id
+        ));
     }
-    crate::settlement::finality_gate::enforce_domain_not_refuted(
-        &state.settlement,
+    let height = event.domain_height;
+    let mut at_height = state
+        .settlement
+        .commitments
+        .at_height(source_domain, height);
+    let commitment = at_height.next().ok_or_else(|| {
+        format!("No committed event root for domain {source_domain} at height {height}")
+    })?;
+    let ambiguous = at_height.any(|other| {
+        other.domain_block_hash != commitment.domain_block_hash
+            || other.event_root != commitment.event_root
+    });
+    if ambiguous {
+        return Err(format!(
+            "conflicting commitments recorded for domain {source_domain} at height {height}; refusing ambiguous relay"
+        ));
+    }
+    Ok(ProvenBridgeEvent {
+        domain: source_domain,
         height,
-        gate,
-        message.source_domain,
-    )
-    .map_err(|e| e.to_string())?;
-    crate::settlement::finality_gate::enforce_sentry_circuit_clear(
-        &state.bridge_state.consensus_sentry,
-        gate,
-        message.source_domain,
-    )
-    .map_err(|e| e.to_string())?;
-    match message.kind {
-        MessageKind::BridgeLock => {
-            let transfer = state
-                .bridge_state
-                .get_transfer(&message.message_id)
-                .ok_or_else(|| "Unknown bridge transfer for mint".to_string())?
-                .clone();
-            let params = *state.registry.params();
-            let (final_amount, fee) = crate::cross_domain::bridge::split_bridge_fee(
-                transfer.amount,
-                params.bridge_relayer_fee_ppm,
-                params.bridge_relayer_min_fee,
-            )
-            .map_err(|e| e.to_string())?;
-            let minted = final_amount
-                .get()
-                .checked_add(fee.get())
-                .ok_or_else(|| "Bridge amount exceeds maximum representable balance".to_string())?;
-            state
-                .ensure_mint_headroom(minted)
-                .map_err(|e| format!("Bridge relay mint: {e}"))?;
-            if state.external_roots.contains_key(&message.source_domain) {
-                state
-                    .bridge_state
-                    .economic_guard
-                    .ensure_domain_configured(message.source_domain)
-                    .map_err(|e| e.to_string())?;
-            }
-            ensure_relay_credits_fit(
-                state,
-                (transfer.recipient, final_amount.get()),
-                (relayer, fee.get()),
-            )?;
-            if let Some(finality_cert) = state.settlement.universal_finality_certificate(height) {
-                state
-                    .bridge_state
-                    .mint_with_certificate(message, height, &finality_cert)
-                    .map_err(|e| e.to_string())?;
-            } else {
-                state
-                    .bridge_state
-                    .mint(message, height)
-                    .map_err(|e| e.to_string())?;
-            }
-            state
-                .try_mint_balance(&transfer.recipient, final_amount.get())
-                .map_err(|e| format!("Bridge relay mint (recipient): {e}"))?;
-            state
-                .try_mint_balance(&relayer, fee.get())
-                .map_err(|e| format!("Bridge relay mint fee (relayer): {e}"))?;
-        }
-        MessageKind::BridgeBurn => {
-            // The burn message has its own id; the transfer lives under the
-            // lock message id the burn correlates to, so the correlation id
-            // is mandatory.
-            let transfer_id = message.correlation_id.ok_or_else(|| {
-                "Bridge burn message missing correlation_id (required to identify the original lock transfer)".to_string()
-            })?;
-            let transfer = state
-                .bridge_state
-                .verify_burn_message_matches_transfer(&transfer_id, message)
-                .map_err(|e| e.to_string())?
-                .clone();
-            crate::cross_domain::bridge::check_burn_matches_lock_domain(
-                transfer.source_domain,
-                message.target_domain,
-            )
-            .map_err(|e| e.to_string())?;
-            if transfer.burned_amount == 0 {
-                return Err("Bridge burn recorded no debit for this transfer".into());
-            }
-            let returned = transfer.burned_amount;
-            ensure_relay_credits_fit(state, (transfer.owner, returned), (relayer, 0))?;
-            if state.external_roots.contains_key(&message.source_domain) {
-                state
-                    .bridge_state
-                    .economic_guard
-                    .ensure_domain_configured(message.source_domain)
-                    .map_err(|e| e.to_string())?;
-            }
-            state
-                .bridge_state
-                .check_burn_message_processable(message, height)
-                .map_err(|e| e.to_string())?;
-            if let Some(finality_cert) = state.settlement.universal_finality_certificate(height) {
-                state
-                    .bridge_state
-                    .unlock_with_certificate(
-                        transfer_id,
-                        message.source_domain,
-                        height,
-                        &finality_cert,
-                    )
-                    .map_err(|e| e.to_string())?;
-            } else {
-                state
-                    .bridge_state
-                    .unlock(transfer_id, message.source_domain, height)
-                    .map_err(|e| e.to_string())?;
-            }
-            state
-                .bridge_state
-                .record_burn_message_processed(message, height)
-                .map_err(|e| e.to_string())?;
-            state
-                .try_add_balance(&transfer.owner, returned)
-                .map_err(|e| format!("Bridge relay unlock overflow (owner): {e}"))?;
-        }
-        _ => {
-            return Err(format!(
-                "Unsupported relay message kind: {:?}",
-                message.kind
-            ));
-        }
-    }
-    Ok(())
+        sequence: commitment.sequence,
+        expected_block_hash: commitment.domain_block_hash,
+        event: event.clone(),
+        proof: proof.clone(),
+    })
 }
 
 /// Check that two credits fit in their balances. When both go to the same
@@ -1566,18 +1387,7 @@ pub fn execute_bridge_tx(
                 .map_err(refused)
         }
         BridgeTx::Mint(proven) => {
-            let fact = lock_fact(state, proven, ctx).map_err(refused)?;
             mint_from_verified_event(state, proven, ctx.sender, ctx.height).map_err(refused)?;
-            // The lock event is a value-creating fact: its mint uses it up.
-            if let Some(fact) = fact {
-                let id = fact.id();
-                state
-                    .settlement
-                    .facts
-                    .record(fact, ctx.sender, ctx.height, None)
-                    .and_then(|_| state.settlement.consume_fact(&id, ctx.height))
-                    .map_err(refused)?;
-            }
             state.note_useful_carriage();
             Ok(())
         }
@@ -1595,7 +1405,7 @@ pub fn execute_bridge_tx(
                 .map_err(refused)
         }
         BridgeTx::Unlock(proven) => {
-            unlock_from_verified_event(state, proven, ctx.height).map_err(refused)?;
+            unlock_from_verified_event(state, proven, ctx.sender, ctx.height).map_err(refused)?;
             state.note_useful_carriage();
             Ok(())
         }
@@ -1748,6 +1558,7 @@ fn pin_prover(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cross_domain::bridge::BridgeStatus;
     use crate::domain::plugin::default_domain;
     use crate::domain::ConsensusKind;
 
@@ -1779,6 +1590,25 @@ mod tests {
         (state, operator)
     }
 
+    /// The same state with two work domains deep enough to carry value and
+    /// their ceilings installed: everything a mint asks of a domain.
+    fn value_domains() -> AccountState {
+        let mut state = AccountState::new();
+        for domain in [1, 2] {
+            let row = default_domain(
+                domain,
+                ConsensusKind::PoW,
+                45_262,
+                POW_HEADER_CHAIN_ADAPTER,
+                6,
+            );
+            crate::settlement::domains::register_domain(&mut state, row).unwrap();
+            install_test_ceiling(&mut state, domain);
+        }
+        register_asset(&mut state, ASSET, 1).unwrap();
+        state
+    }
+
     fn lock_request(amount: u64) -> LockRequest {
         LockRequest {
             source_domain: 1,
@@ -1789,6 +1619,68 @@ mod tests {
             recipient: Address::from([0x22; 32]),
             amount,
             expiry_height: 500,
+        }
+    }
+
+    /// `domain` seals `events` into its block `height`, the hub records the
+    /// block's commitment at `recorded` and the domain's tip moves there.
+    /// What comes back proves each event, in order.
+    fn seal_block(
+        state: &mut AccountState,
+        domain: DomainId,
+        height: u64,
+        recorded: u64,
+        events: &[DomainEvent],
+    ) -> Vec<ProvenBridgeEvent> {
+        let mut tree = crate::cross_domain::event_tree::DomainEventTree::new();
+        for event in events {
+            tree.push(event.clone());
+        }
+        let row = state.settlement.domains.get_mut(domain).unwrap();
+        let mut block_hash = [u8::try_from(domain).unwrap(); 32];
+        for (slot, byte) in block_hash.iter_mut().zip(height.to_le_bytes()) {
+            *slot = byte;
+        }
+        let commitment = crate::domain::types::DomainCommitment {
+            domain_id: domain,
+            domain_height: height,
+            domain_block_hash: block_hash,
+            parent_domain_block_hash: row.last_committed_hash,
+            state_root: [0x11; 32],
+            tx_root: [0u8; 32],
+            event_root: tree.root(),
+            validator_set_hash: row.validator_set_hash,
+            consensus_kind: row.kind.clone(),
+            finality_proof_hash: [0x21; 32],
+            timestamp_ms: 1_000,
+            sequence: 1,
+            producer: None,
+            state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
+            delivered: Vec::new(),
+        };
+        row.last_committed_height = height;
+        row.last_committed_hash = block_hash;
+        let commitments = &mut state.settlement.commitments;
+        commitments.insert_at_height(commitment, recorded).unwrap();
+        let prove = |(index, event): (usize, &DomainEvent)| ProvenBridgeEvent {
+            domain,
+            height,
+            sequence: 1,
+            expected_block_hash: block_hash,
+            event: event.clone(),
+            proof: tree.proof(index).unwrap(),
+        };
+        events.iter().enumerate().map(prove).collect()
+    }
+
+    /// The transaction that carries `proven` by its message alone.
+    fn relay_of(proven: &ProvenBridgeEvent) -> BridgeTx {
+        BridgeTx::RelayProof {
+            message_id: proven.event.message.as_ref().unwrap().message_id,
+            source_domain: proven.domain,
+            proof: proven.proof.clone(),
         }
     }
 
@@ -2723,14 +2615,16 @@ mod tests {
         lock(&mut state, second, &next, 0, 5).expect("the next index is free");
     }
 
+    /// A burn event of the right transfer with another sender and payload is
+    /// refused even when the domain put it into its block, and the burn the
+    /// hub recorded is released to the owner by its relay.
     #[test]
-    fn a_relayed_unlock_refuses_forged_burn_fields() {
+    fn an_unlock_refuses_forged_burn_fields() {
         use crate::cross_domain::message::CrossDomainMessageParams;
 
-        let (mut state, _) = bridged();
+        let mut state = value_domains();
         let owner = Address::from([0x61; 32]);
         let recipient = Address::from([0x22; 32]);
-        let attacker = Address::from([0xEE; 32]);
         let relayer = Address::from([0xCA; 32]);
         state.add_balance(&owner, 1_000 + FEE);
         state.add_balance(&recipient, 2_000 + FEE);
@@ -2739,30 +2633,24 @@ mod tests {
             .bridge_state
             .mint(&lock_ev.message.unwrap(), 12)
             .unwrap();
-        let burn_ev = burn_with_event(
-            &mut state,
-            &BurnRequest {
-                message_id: transfer.message_id,
-                domain: 2,
-                domain_height: 20,
-                event_index: 0,
-                expiry_height: 400,
-                recipient_eth: [0; 20],
-            },
-            FEE,
-            20,
-        )
-        .unwrap();
-        let real_burn = burn_ev.message.unwrap();
+        let burn = BurnRequest {
+            message_id: transfer.message_id,
+            domain: 2,
+            domain_height: 20,
+            event_index: 0,
+            expiry_height: 400,
+            recipient_eth: [0; 20],
+        };
+        let burned = burn_with_event(&mut state, &burn, FEE, 20).unwrap();
 
-        let forged_burn = CrossDomainMessage::new_correlated(
+        let message = CrossDomainMessage::new_correlated(
             CrossDomainMessageParams {
                 source_domain: 2,
                 target_domain: 1,
                 source_height: 20,
-                event_index: 9,
+                event_index: 1,
                 nonce: 99,
-                sender: attacker,
+                sender: Address::from([0xEE; 32]),
                 recipient: owner,
                 payload_hash: [0xFF; 32],
                 kind: MessageKind::BridgeBurn,
@@ -2770,16 +2658,28 @@ mod tests {
             },
             transfer.message_id,
         );
+        let forged = DomainEvent {
+            event_index: 1,
+            payload_hash: message.payload_hash,
+            message: Some(message),
+            ..burned.clone()
+        };
+        let sealed = seal_block(&mut state, 2, 20, 21, &[burned, forged]);
         let owner_before = state.get_balance(&owner);
-        let ferr = apply_relay_effects(&mut state, &forged_burn, relayer, 25)
+        let refused = unlock_from_verified_event(&mut state, &sealed[1], relayer, 25)
             .expect_err("forged burn sender/payload must never unlock transfer");
         assert!(
-            ferr.contains("sender") || ferr.contains("payload"),
-            "got: {ferr}"
+            refused.contains("sender") || refused.contains("payload"),
+            "got: {refused}"
         );
         assert_eq!(state.get_balance(&owner), owner_before);
 
-        apply_relay_effects(&mut state, &real_burn, relayer, 30).expect("the burn itself unlocks");
+        let relay = relay_of(&sealed[0]);
+        let at = BridgeTxContext {
+            height: 25,
+            ..ctx(relayer)
+        };
+        execute_bridge_tx(&mut state, &at, &relay).expect("the burn itself unlocks");
         assert!(state.get_balance(&owner) > owner_before);
     }
 
@@ -2836,172 +2736,408 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_relay_from_a_frozen_domain_moves_nothing() {
-        use crate::cross_domain::event_tree::DomainEventTree;
-        use crate::domain::types::DomainCommitment;
-
-        let mut state = AccountState::new();
-        let d10 = default_domain(10, ConsensusKind::PoW, 45270, POW_HEADER_CHAIN_ADAPTER, 1);
-        let d11 = default_domain(11, ConsensusKind::PoW, 45271, POW_HEADER_CHAIN_ADAPTER, 1);
-        crate::settlement::domains::register_domain(&mut state, d10).unwrap();
-        crate::settlement::domains::register_domain(&mut state, d11).unwrap();
-        register_asset(&mut state, ASSET, 10).unwrap();
-
+    /// A sealed lock of 1,000 units from domain 1 to domain 2.
+    fn sealed_lock() -> (AccountState, ProvenBridgeEvent) {
+        let mut state = value_domains();
         let owner = Address::from([0x71; 32]);
-        let recipient = Address::from([0x72; 32]);
-        let relayer = Address::from([0x73; 32]);
         state.add_balance(&owner, 1_000 + FEE);
-        let (_, lock_ev) = lock(
-            &mut state,
-            owner,
-            &LockRequest {
-                source_domain: 10,
-                target_domain: 11,
-                source_height: 1,
-                event_index: 0,
-                asset_id: ASSET,
-                recipient,
-                amount: 1_000,
-                expiry_height: 500,
-            },
-            FEE,
-            1,
-        )
-        .unwrap();
-        let lock_id = lock_ev.message.as_ref().unwrap().message_id;
+        let (_, event) = lock(&mut state, owner, &lock_request(1_000), FEE, 1).unwrap();
+        let sealed = seal_block(&mut state, 1, 5, 4, &[event]).remove(0);
+        (state, sealed)
+    }
 
-        let mut tree_a = DomainEventTree::new();
-        tree_a.push(lock_ev);
-        let proof_a = tree_a.proof(0).unwrap();
-
-        let comm_a = DomainCommitment {
-            domain_id: 10,
-            domain_height: 1,
-            domain_block_hash: [0xA1; 32],
-            parent_domain_block_hash: [0u8; 32],
-            state_root: [0x11; 32],
-            tx_root: [0u8; 32],
-            event_root: tree_a.root(),
-            validator_set_hash: [0u8; 32],
-            consensus_kind: ConsensusKind::PoW,
-            finality_proof_hash: [0x21; 32],
-            timestamp_ms: 1_000,
-            sequence: 1,
-            producer: None,
-            state_updates: std::collections::BTreeMap::new(),
-            hub_echo: None,
-            echo_opening: None,
-            delivered: Vec::new(),
+    /// Both doors that carry a lock ask for the same things: the relay door
+    /// that names the event by its message is no way around the finality of
+    /// the hub, the ceiling of the domain, a frozen domain or a second
+    /// commitment of the block, and a refusal leaves every root in place.
+    #[test]
+    fn a_relay_asks_for_what_a_mint_asks_for() {
+        use crate::consensus::ldf::lanes::{CommitteeSeat, LaneMember, LaneSet};
+        use crate::consensus::ldf::sig::{Lane, LaneSigner};
+        type Break = fn(&mut AccountState);
+        let carrier = Address::from([0x73; 32]);
+        let not_final: Break = |state| {
+            let key = LaneSigner::lms(budlum_budl::lms::LmsHeight::H5, [7; 32], [7; 16]).key();
+            let mut committee = LaneSet::new(Lane::B);
+            let member = LaneMember {
+                id: [7; 32],
+                weight: 1,
+                key,
+                export_key: Vec::new(),
+                next: None,
+                standby: None,
+            };
+            committee.insert(member).unwrap();
+            let ldf = &mut state.settlement.ldf;
+            ldf.committee = committee;
+            ldf.committee_seats = vec![CommitteeSeat {
+                seat: 0,
+                member: [7; 32],
+            }];
+            ldf.final_height = 3;
         };
-        state
-            .settlement
-            .commitments
-            .insert_at_height(comm_a, 1)
-            .unwrap();
-        if let Some(d) = state.settlement.domains.get_mut(10) {
-            d.last_committed_height = 1;
-            d.last_committed_hash = [0xA1; 32];
-            d.status = crate::domain::types::DomainStatus::Frozen;
+        let no_ceiling: Break = |state| {
+            state.bridge_state.economic_guard =
+                crate::cross_domain::economic_guard::BridgeEconomicGuard::default();
+        };
+        let frozen: Break = |state| {
+            let domain = state.settlement.domains.get_mut(1).unwrap();
+            domain.status = crate::domain::types::DomainStatus::Frozen;
+        };
+        let expired: Break = |state| state.current_block_height = 500;
+        for (what, reason, spoil) in [
+            ("not final", "waits for hub finality", not_final),
+            ("no ceiling", "ceiling is installed", no_ceiling),
+            ("frozen", "", frozen),
+            ("expired", "expired", expired),
+        ] {
+            let (mut state, sealed) = sealed_lock();
+            spoil(&mut state);
+            let at = BridgeTxContext {
+                height: state.current_block_height.max(5),
+                ..ctx(carrier)
+            };
+            let before = (
+                state.bridge_state.root(),
+                state.settlement.root(),
+                state.total_bud_committed(),
+            );
+            for door in [BridgeTx::Mint(Box::new(sealed.clone())), relay_of(&sealed)] {
+                let refused = execute_bridge_tx(&mut state, &at, &door).unwrap_err();
+                assert!(refused.to_string().contains(reason), "{what}: {refused}");
+                let after = (
+                    state.bridge_state.root(),
+                    state.settlement.root(),
+                    state.total_bud_committed(),
+                );
+                assert_eq!(after, before, "{what}: a refusal changes nothing");
+            }
         }
-        let supply_before = state.bridge_state.root();
+    }
 
-        let err = submit_relay_proof(&mut state, lock_id, relayer, &proof_a, 10, 2)
-            .expect_err("a frozen source domain relays nothing");
-        assert!(!err.is_empty());
-        assert_eq!(state.get_balance(&recipient), 0);
-        assert_eq!(state.bridge_state.root(), supply_before);
-        assert!(
-            state.settlement.relayer.pending_relay(&lock_id).is_some(),
-            "the refused relay stays queued"
-        );
+    /// Whichever door carries the lock, its value moves once, its fact is
+    /// used up, and the event leaves the queue with its carrier's name.
+    #[test]
+    fn a_lock_is_carried_once_through_either_door() {
+        let carrier = Address::from([0x73; 32]);
+        for first_relays in [true, false] {
+            let (mut state, sealed) = sealed_lock();
+            let message_id = sealed.event.message.as_ref().unwrap().message_id;
+            let doors = [relay_of(&sealed), BridgeTx::Mint(Box::new(sealed.clone()))];
+            let (first, second) = if first_relays {
+                (&doors[0], &doors[1])
+            } else {
+                (&doors[1], &doors[0])
+            };
+            execute_bridge_tx(&mut state, &ctx(carrier), first).unwrap();
+            let queue = &state.settlement.relayer;
+            assert_eq!(queue.pending_count(), 0);
+            assert_eq!(
+                queue.ledger.get_record(&message_id).unwrap().relayer,
+                carrier
+            );
+            let fact = crate::settlement::binding_proof::lock_event_fact_id(1, 5, 0);
+            assert!(state.settlement.facts.get(&fact).unwrap().consumed);
+            let supply = state.total_bud_committed();
+            for again in [first, second] {
+                assert!(execute_bridge_tx(&mut state, &ctx(carrier), again).is_err());
+            }
+            assert_eq!(state.total_bud_committed(), supply);
+        }
     }
 
     #[test]
-    fn submit_relay_proof_refuses_ambiguous_commitments_at_same_height() {
-        use crate::cross_domain::event_tree::DomainEventTree;
-        use crate::domain::types::DomainCommitment;
-
-        let mut state = AccountState::new();
-        let d10 = default_domain(10, ConsensusKind::PoW, 45270, POW_HEADER_CHAIN_ADAPTER, 1);
-        let d11 = default_domain(11, ConsensusKind::PoW, 45271, POW_HEADER_CHAIN_ADAPTER, 1);
-        crate::settlement::domains::register_domain(&mut state, d10).unwrap();
-        crate::settlement::domains::register_domain(&mut state, d11).unwrap();
-        register_asset(&mut state, ASSET, 10).unwrap();
-
-        let owner = Address::from([0x71; 32]);
-        let recipient = Address::from([0x72; 32]);
-        let relayer = Address::from([0x73; 32]);
-        state.add_balance(&owner, 1_000 + FEE);
-        let (_, lock_ev) = lock(
-            &mut state,
-            owner,
-            &LockRequest {
-                source_domain: 10,
-                target_domain: 11,
-                source_height: 1,
-                event_index: 0,
-                asset_id: ASSET,
-                recipient,
-                amount: 1_000,
-                expiry_height: 500,
-            },
-            FEE,
-            1,
-        )
-        .unwrap();
-        let lock_id = lock_ev.message.as_ref().unwrap().message_id;
-
-        let mut tree_a = DomainEventTree::new();
-        tree_a.push(lock_ev);
-        let proof_a = tree_a.proof(0).unwrap();
-
-        let comm_a = DomainCommitment {
-            domain_id: 10,
-            domain_height: 1,
-            domain_block_hash: [0xA1; 32],
-            parent_domain_block_hash: [0u8; 32],
-            state_root: [0x11; 32],
-            tx_root: [0u8; 32],
-            event_root: tree_a.root(),
-            validator_set_hash: [0u8; 32],
-            consensus_kind: ConsensusKind::PoW,
-            finality_proof_hash: [0x21; 32],
-            timestamp_ms: 1_000,
-            sequence: 1,
-            producer: None,
-            state_updates: std::collections::BTreeMap::new(),
-            hub_echo: None,
-            echo_opening: None,
-            delivered: Vec::new(),
-        };
-        let comm_b = DomainCommitment {
+    fn a_relay_refuses_two_commitments_of_one_height() {
+        let (mut state, sealed) = sealed_lock();
+        let commitments = &mut state.settlement.commitments;
+        let other = crate::domain::types::DomainCommitment {
             domain_block_hash: [0xB2; 32],
             event_root: [0xEE; 32],
-            finality_proof_hash: [0x22; 32],
             sequence: 2,
-            ..comm_a.clone()
+            ..commitments.find_by_height(1, 5).unwrap()
         };
-        state
-            .settlement
-            .commitments
-            .insert_at_height(comm_a, 1)
-            .unwrap();
-        state
-            .settlement
-            .commitments
-            .insert_at_height(comm_b, 1)
-            .unwrap();
-        if let Some(d) = state.settlement.domains.get_mut(10) {
-            d.last_committed_height = 1;
+        commitments.insert_at_height(other, 4).unwrap();
+        let carrier = Address::from([0x73; 32]);
+        let refused = execute_bridge_tx(&mut state, &ctx(carrier), &relay_of(&sealed))
+            .expect_err("conflicting commitments at same (domain, height) must fail closed");
+        assert!(refused.to_string().contains("conflicting"), "{refused}");
+    }
+
+    /// A bridge between domains 1 and 2 that random steps drive, and what
+    /// those steps did to it.
+    struct History {
+        state: AccountState,
+        random: u64,
+        now: u64,
+        /// The events of each domain's open block.
+        open: [Vec<DomainEvent>; 2],
+        /// Every event a block sealed, carried already or not.
+        sealed: Vec<ProvenBridgeEvent>,
+        /// Steps that landed, by name.
+        landed: std::collections::BTreeMap<&'static str, u32>,
+    }
+
+    impl History {
+        const USERS: [Address; 4] = [
+            Address([0x91; 32]),
+            Address([0x92; 32]),
+            Address([0x93; 32]),
+            Address([0x94; 32]),
+        ];
+
+        /// The users hold the whole supply: a unit the bridge made up would
+        /// cross the cap, and a unit it lost would show.
+        fn new(seed: u64) -> Self {
+            let mut state = value_domains();
+            register_asset(&mut state, AssetId::for_domain(2, b"other"), 2).unwrap();
+            for user in Self::USERS {
+                state.add_balance(&user, crate::tokenomics::BUD_TOTAL_SUPPLY / 4);
+            }
+            Self {
+                state,
+                random: seed,
+                now: 1,
+                open: [Vec::new(), Vec::new()],
+                sealed: Vec::new(),
+                landed: std::collections::BTreeMap::new(),
+            }
         }
 
-        let err = submit_relay_proof(&mut state, lock_id, relayer, &proof_a, 10, 2)
-            .expect_err("conflicting commitments at same (domain, height) must fail closed");
-        assert!(
-            err.contains("conflicting") || err.contains("ambiguous"),
-            "got: {err}"
-        );
+        /// A number below `bound`, from a splitmix sequence.
+        fn below(&mut self, bound: u64) -> u64 {
+            self.random = self.random.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.random;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            (z ^ (z >> 31)) % bound
+        }
+
+        fn user(&mut self) -> Address {
+            Self::USERS[usize::try_from(self.below(4)).unwrap()]
+        }
+
+        /// The block `domain` builds and the index its next event takes.
+        fn slot(&self, domain: DomainId) -> (u64, u32) {
+            let row = self.state.settlement.domains.get(domain).unwrap();
+            let events = self.open[usize::from(domain == 2)].len();
+            (
+                row.last_committed_height + 1,
+                u32::try_from(events).unwrap(),
+            )
+        }
+
+        /// Run a transaction. A refused one changes nothing at all.
+        fn run(&mut self, name: &'static str, sender: Address, tx: &BridgeTx) -> bool {
+            let books = |state: &AccountState| {
+                let mut balances: Vec<_> = state.get_all_balances().into_iter().collect();
+                balances.sort_unstable();
+                (
+                    state.bridge_state.root(),
+                    state.settlement.root(),
+                    state.message_registry.root(),
+                    balances,
+                )
+            };
+            let before = books(&self.state);
+            let at = BridgeTxContext {
+                height: self.now,
+                ..ctx(sender)
+            };
+            if let Err(refused) = execute_bridge_tx(&mut self.state, &at, tx) {
+                assert_eq!(books(&self.state), before, "{name} refused: {refused}");
+                *self.landed.entry("refusal").or_default() += 1;
+                return false;
+            }
+            *self.landed.entry(name).or_default() += 1;
+            true
+        }
+
+        /// The event the step just queued goes into `domain`'s open block.
+        fn note_event(&mut self, domain: DomainId) {
+            let (height, index) = self.slot(domain);
+            let queue = &self.state.settlement.relayer;
+            let event = queue
+                .pending_of(domain, height)
+                .map(|relay| &relay.source_event)
+                .find(|event| event.event_index == index)
+                .cloned()
+                .expect("a lock or a burn queues its event");
+            self.open[usize::from(domain == 2)].push(event);
+        }
+
+        fn lock_step(&mut self) {
+            let (source_domain, asset_id) = match self.below(2) {
+                0 => (1, ASSET),
+                _ => (2, AssetId::for_domain(2, b"other")),
+            };
+            let (source_height, event_index) = self.slot(source_domain);
+            let (owner, recipient) = (self.user(), self.user());
+            // Mostly amounts the ceiling lets through, now and then one it
+            // stops or the owner does not have.
+            let most = if self.below(8) == 0 {
+                crate::tokenomics::BUD_TOTAL_SUPPLY / 3
+            } else {
+                400_000
+            };
+            let amount = self.below(most);
+            let request = LockRequest {
+                source_domain,
+                target_domain: 3 - source_domain,
+                source_height,
+                event_index,
+                asset_id,
+                recipient,
+                amount,
+                expiry_height: self.now + self.below(60),
+            };
+            if self.run("lock", owner, &BridgeTx::Lock(request)) {
+                self.note_event(source_domain);
+            }
+        }
+
+        fn burn_step(&mut self) {
+            let minted: Vec<_> = self
+                .sealed
+                .iter()
+                .filter_map(|proven| proven.event.message.as_ref())
+                .filter_map(|m| self.state.bridge_state.get_transfer(&m.message_id))
+                .filter_map(|transfer| match transfer.status {
+                    BridgeStatus::Minted { domain } => {
+                        Some((transfer.message_id, transfer.recipient, domain))
+                    }
+                    _ => None,
+                })
+                .collect();
+            if minted.is_empty() {
+                return;
+            }
+            let at = usize::try_from(self.below(minted.len() as u64)).unwrap();
+            let (message_id, holder, domain) = minted[at];
+            let (domain_height, event_index) = self.slot(domain);
+            let burn = BurnRequest {
+                message_id,
+                domain,
+                domain_height,
+                event_index,
+                expiry_height: self.now + self.below(60),
+                recipient_eth: [0; 20],
+            };
+            let burner = if self.below(5) == 0 {
+                self.user()
+            } else {
+                holder
+            };
+            if self.run("burn", burner, &BridgeTx::BurnWithEvent(burn)) {
+                self.note_event(domain);
+            }
+        }
+
+        fn seal_step(&mut self) {
+            let domain = if self.below(2) == 0 { 1 } else { 2 };
+            let events = std::mem::take(&mut self.open[usize::from(domain == 2)]);
+            let (height, _) = self.slot(domain);
+            let sealed = seal_block(&mut self.state, domain, height, self.now, &events);
+            self.sealed.extend(sealed);
+        }
+
+        /// Carry some sealed event, new or old, through some door.
+        fn carry_step(&mut self) {
+            if self.sealed.is_empty() {
+                return;
+            }
+            // Mostly a recent event, sometimes any event there ever was.
+            let len = self.sealed.len() as u64;
+            let window = if self.below(4) == 0 { len } else { len.min(12) };
+            let at = usize::try_from(len - 1 - self.below(window)).unwrap();
+            let proven = self.sealed[at].clone();
+            let (name, tx) = match self.below(3) {
+                0 => ("mint", BridgeTx::Mint(Box::new(proven))),
+                1 => ("unlock", BridgeTx::Unlock(Box::new(proven))),
+                _ => ("relay", relay_of(&proven)),
+            };
+            let carrier = self.user();
+            self.run(name, carrier, &tx);
+        }
+
+        fn freeze_step(&mut self) {
+            use crate::domain::types::DomainStatus;
+            let domain = if self.below(2) == 0 { 1 } else { 2 };
+            let thaw = self.below(4) != 0;
+            let row = self.state.settlement.domains.get_mut(domain).unwrap();
+            row.status = if thaw {
+                DomainStatus::Active
+            } else {
+                DomainStatus::Frozen
+            };
+        }
+
+        /// Blocks go by, and each of them pays the expired rows back.
+        fn time_step(&mut self, blocks: u64) {
+            for _ in 0..blocks {
+                self.now += 1;
+                let paid = crate::chain::blockchain::Blockchain::apply_bridge_sweep_to_state(
+                    &mut self.state,
+                    self.now,
+                )
+                .unwrap();
+                *self.landed.entry("expiry").or_default() += u32::try_from(paid.len()).unwrap();
+            }
+            self.state.settlement.relayer.sweep_retired(self.now);
+            self.state.settlement.facts.expire(self.now);
+            self.state.current_block_height = self.now;
+        }
+
+        /// Every unit is in a balance or in a bridge row, and they are all
+        /// the units there ever were.
+        fn check(&self) {
+            let supply = u128::from(crate::tokenomics::BUD_TOTAL_SUPPLY);
+            let held = self.state.bridge_state.held_units();
+            assert_eq!(self.state.circulating_supply() + held, supply);
+            assert_eq!(self.state.total_bud_committed(), supply);
+        }
+    }
+
+    /// The bridge moves units and never makes or loses one. Locks, mints,
+    /// relays, burns, unlocks, replays, expiries, freezes and thaws of two
+    /// domains come in a random order. After each of them the supply is what
+    /// it was and a refused one has changed nothing; and when the last expiry
+    /// has passed no unit is left in the bridge.
+    #[test]
+    fn a_random_bridge_history_conserves_every_unit() {
+        let mut landed = std::collections::BTreeMap::new();
+        for seed in 0..12 {
+            let mut history = History::new(seed);
+            for _ in 0..600 {
+                match history.below(20) {
+                    0..=4 => history.lock_step(),
+                    5..=6 => history.burn_step(),
+                    7..=9 => history.seal_step(),
+                    10..=16 => history.carry_step(),
+                    17 => history.freeze_step(),
+                    18 => {
+                        let blocks = 1 + history.below(8);
+                        history.time_step(blocks);
+                    }
+                    // Longer than the rows, the relay ledger and the queue
+                    // are kept: an old event meets a bridge that forgot it.
+                    _ if history.below(30) == 0 => history.time_step(12_000),
+                    _ => history.time_step(1),
+                }
+                history.check();
+            }
+            history.time_step(60);
+            history.check();
+            assert_eq!(history.state.bridge_state.held_units(), 0);
+            for (name, count) in history.landed {
+                *landed.entry(name).or_insert(0) += count;
+            }
+        }
+        for name in [
+            "lock", "mint", "relay", "burn", "unlock", "expiry", "refusal",
+        ] {
+            let count = landed.get(name).copied().unwrap_or(0);
+            assert!(count > 50, "{name} landed {count} times: {landed:?}");
+        }
     }
 
     /// The prover bond, the key pin and the double-root report are three

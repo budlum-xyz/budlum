@@ -23,7 +23,6 @@
 BridgeState::lock | bridge lock takes the full 9-argument envelope (recipient_eth, unwind paths) | PR #9 decision comment
 BridgeState::mint | mint takes the message reference plus the current height for expiry sweeps | PR #9 decision comment
 bridge_burn_payload_hash | burn payload hash binds (asset, amount, eth recipient) | PR #9 decision comment
-BridgeRelayerPipeline::from_parts | pipeline stages are explicit and enqueue_stage-carrying | PR #9 decision comment
 verify_evm_receipt | verification takes the operator trusted checkpoint for the trusted-checkpoint finality rule | PR #9 decision comment
 EthereumSyncAdapter::new | constructor takes the pinned committee (period, aggregate key, next root) | PR #9 decision comment
 FinalityAttestation | attestation binds attested block hash and event/tx roots | PR #9 decision comment
@@ -41,7 +40,6 @@ SyncCommitteeError | new RotationBranchRequired variant for the refused rotation
 # with the measured item count from the CI run for 8723664 on each line.
 # Approval: PR #95 landing decision (merge of 1101); revert path is the PR
 # itself, not a per-item appeal.
-auto_trait_impl_removed | PR #95: BridgeRelayerPipeline gained a lifetime-carrying stage set and lost UnwindSafe (2 items) | PR #95 approval (1101)
 constructible_struct_adds_field | PR #95: consensus/config structs gained bound fields (mine_time_budget_ms, anchor key_epoch, attested_block_hash; 64 items) | PR #95 approval (1101)
 constructible_struct_adds_private_field | PR #95: PeerScore duplicate-tracking fields (2 items) | PR #95 approval (1101)
 enum_discriminants_undefined_non_unit_variant | PR #95: EvidenceError explicit discriminant removed when payloads became non-unit (2 items) | PR #95 approval (1101)
@@ -62,7 +60,6 @@ struct_pub_field_missing | PR #95: PoSConfig and friends re-based on registry ec
 struct_pub_field_now_doc_hidden | PR #95: SlashingReport.provenance doc-hidden, constructor-verified only (2 items) | PR #95 approval (1101)
 trait_method_missing | PR #95: ConsensusEngine::can_reorg removed, reorg policy is per-domain now (1 item) | PR #95 approval (1101)
 trait_method_parameter_count_changed | PR #95: BudlumApiServer::burn_bridge_transfer_with_event takes the recipient binding (2 items) | PR #95 approval (1101)
-type_mismatched_generic_lifetimes | PR #95: BridgeRelayerPipeline gained a stage lifetime parameter (4 items incl. report noise) | PR #95 approval (1101)
 
 # PR110 (testnet and quantum) wave: two lints PR95's block never covered, from
 # the regen-health view rework and the AnchorSigner ledger extension. Same

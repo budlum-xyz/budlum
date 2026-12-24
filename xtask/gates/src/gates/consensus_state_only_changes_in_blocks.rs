@@ -185,7 +185,7 @@ fn check_validation_and_bridge_door(
             "message_registry.insert(",
             "a cross-domain message registration",
         ),
-        ("process_relay(", "a relay"),
+        ("relayer.note_carried(", "a relay"),
         ("save_bridge_state", "a bridge side-store write"),
         ("save_universal_relayer", "a relayer side-store write"),
         ("save_cross_domain_message", "a message side-store write"),

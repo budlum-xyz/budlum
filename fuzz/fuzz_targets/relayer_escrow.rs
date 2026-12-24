@@ -166,23 +166,16 @@ fuzz_target!(|data: &[u8]| {
                         }
                     };
                     let relayer_addr = addr(take(data, &mut i));
-                    // The source domain is fuzzed too: the relay was enqueued
-                    // from `lock_dom`, so any other value must be refused by
-                    // name and neither path may panic.
-                    let source_dom = if take(data, &mut i) & 1 == 1 {
-                        last_lock_domains.map(|(lock_dom, _)| lock_dom).unwrap_or(1)
-                    } else {
-                        take(data, &mut i) as u32
-                    };
-                    let _ =
-                        relayer.process_relay(mid, relayer_addr, &proof, source_dom, root, height);
+                    if proof.verify(root) {
+                        relayer.note_carried(&mid, relayer_addr, root, height);
+                    }
                 }
             }
             _ => {
                 // Sweep expired locks - must not panic
-                let _ =
-                    bridge.sweep_expired_locks(height.saturating_add(take(data, &mut i) as u64));
-                let _ = relayer.expired_relays(height.saturating_add(1000));
+                let at = height.saturating_add(take(data, &mut i) as u64);
+                let _ = bridge.sweep_expired_locks_with_fee(at, 0, 0);
+                let _ = relayer.sweep_retired(at);
                 let _ = relayer.pending_count();
                 let _ = relayer.ledger_root();
                 let _ = bridge.root();

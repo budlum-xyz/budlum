@@ -1652,7 +1652,7 @@
       "x-listener": "operator"
     },
     {
-      "description": "Refused: a bonded RELAYER mints with a signed `Bridge`\ntransaction (`BridgeTx::Mint`) carrying the verified lock event.",
+      "description": "Refused: any account mints with a signed `Bridge`\ntransaction (`BridgeTx::Mint`) carrying the verified lock event.",
       "name": "bud_mintBridgeTransfer",
       "paramStructure": "by-position",
       "params": [
@@ -1717,7 +1717,7 @@
         "name": "result",
         "schema": {}
       },
-      "summary": "Refused: a bonded RELAYER mints with a signed `Bridge` transaction (`BridgeTx::Mint`) carrying the verified lock event.",
+      "summary": "Refused: any account mints with a signed `Bridge` transaction (`BridgeTx::Mint`) carrying the verified lock event.",
       "x-effect": "refused",
       "x-listener": "operator"
     },
@@ -1846,7 +1846,7 @@
       "x-listener": "operator"
     },
     {
-      "description": "Refused: a bonded RELAYER unlocks with a signed `Bridge`\ntransaction (`BridgeTx::Unlock`) carrying the verified burn event.",
+      "description": "Refused: any account unlocks with a signed `Bridge`\ntransaction (`BridgeTx::Unlock`) carrying the verified burn event.",
       "name": "bud_unlockBridgeTransferVerified",
       "paramStructure": "by-position",
       "params": [
@@ -1903,12 +1903,12 @@
         "name": "result",
         "schema": {}
       },
-      "summary": "Refused: a bonded RELAYER unlocks with a signed `Bridge` transaction (`BridgeTx::Unlock`) carrying the verified burn event.",
+      "summary": "Refused: any account unlocks with a signed `Bridge` transaction (`BridgeTx::Unlock`) carrying the verified burn event.",
       "x-effect": "refused",
       "x-listener": "operator"
     },
     {
-      "description": "Refused: a bonded RELAYER relays with a signed `Bridge`\ntransaction (`BridgeTx::RelayProof`).",
+      "description": "Refused: a relay is a signed `Bridge` transaction\n(`BridgeTx::RelayProof`), and any account may send it.",
       "name": "bud_submitRelayProof",
       "paramStructure": "by-position",
       "params": [
@@ -1948,7 +1948,7 @@
         "name": "result",
         "schema": {}
       },
-      "summary": "Refused: a bonded RELAYER relays with a signed `Bridge` transaction (`BridgeTx::RelayProof`).",
+      "summary": "Refused: a relay is a signed `Bridge` transaction (`BridgeTx::RelayProof`), and any account may send it.",
       "x-effect": "refused",
       "x-listener": "operator"
     },

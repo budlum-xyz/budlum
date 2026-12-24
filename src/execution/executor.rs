@@ -5240,7 +5240,7 @@ impl Executor {
                     )
                     .map_err(|e| BudlumError::validation("bridge_burn_failed", e))?;
                 }
-                let event = crate::cross_domain::bridge::apply_burn_to_state(
+                crate::cross_domain::bridge::apply_burn_to_state(
                     state,
                     &crate::cross_domain::bridge::BridgeBurnParams {
                         message_id: burn.message_id,
@@ -5253,9 +5253,6 @@ impl Executor {
                     holder,
                 )
                 .map_err(|e| BudlumError::validation("bridge_burn_failed", e))?;
-                // The relay request is node-local work, so it is handed to the
-                // chain after the block rather than written from here.
-                state.pending_bridge_burns.push(event);
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
                     BudlumError::validation("balance_underflow", "balance underflow")

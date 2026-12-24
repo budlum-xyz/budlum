@@ -608,7 +608,7 @@ pub(crate) trait BudlumApi {
     // the RPC because it created locks without authentication. A lock is a
     // signed `Bridge` transaction from the owner it debits.
 
-    /// Refused: a bonded RELAYER mints with a signed `Bridge`
+    /// Refused: any account mints with a signed `Bridge`
     /// transaction (`BridgeTx::Mint`) carrying the verified lock event.
     #[method(name = "bud_mintBridgeTransfer")]
     async fn mint_bridge_transfer(
@@ -653,7 +653,7 @@ pub(crate) trait BudlumApi {
         source_domain: crate::domain::DomainId,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// Refused: a bonded RELAYER unlocks with a signed `Bridge`
+    /// Refused: any account unlocks with a signed `Bridge`
     /// transaction (`BridgeTx::Unlock`) carrying the verified burn event.
     #[method(name = "bud_unlockBridgeTransferVerified")]
     async fn unlock_bridge_transfer_verified(
@@ -666,8 +666,8 @@ pub(crate) trait BudlumApi {
         proof: crate::cross_domain::MerkleProof,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// Refused: a bonded RELAYER relays with a signed `Bridge`
-    /// transaction (`BridgeTx::RelayProof`).
+    /// Refused: a relay is a signed `Bridge` transaction
+    /// (`BridgeTx::RelayProof`), and any account may send it.
     #[method(name = "bud_submitRelayProof")]
     async fn submit_relay_proof(
         &self,
