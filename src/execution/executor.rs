@@ -272,27 +272,16 @@ impl Executor {
         }
     }
 
-    /// Lock what a crowded table asks for a new row, beside the fee. A row whose id was swept and is written again gives back what its
-    /// first life still held.
+    /// Lock what a crowded table asks for a new row, beside the fee.
     fn lock_crowded_row(
         state: &mut AccountState,
         tx: &Transaction,
         row: &str,
         deposit: u64,
     ) -> Result<(), BudlumError> {
-        let refused = |e| BudlumError::validation("crowded_table_deposit", e);
-        state.release_pool_deposit_row(row).map_err(refused)?;
-        if deposit == 0 {
-            return Ok(());
-        }
-        if state.spendable_balance(&tx.from) < tx.fee.saturating_add(deposit) {
-            return Err(refused(format!(
-                "the table is crowded: a new row needs its fee and a deposit of {deposit} atoms"
-            )));
-        }
         state
-            .lock_pool_deposit_row(row, &tx.from, deposit)
-            .map_err(refused)
+            .lock_crowded_row(row, &tx.from, tx.fee, deposit)
+            .map_err(|e| BudlumError::validation("crowded_table_deposit", e))
     }
 
     fn checked_next_nonce(nonce: u64) -> BudlumResult<u64> {
@@ -518,6 +507,25 @@ impl Executor {
         state: &mut AccountState,
         tx: &Transaction,
     ) -> BudlumResult<()> {
+        let accounts = state.accounts.len();
+        let price = state.opening_fee(1);
+        Self::run_transaction(state, tx)?;
+        // Whatever door opened them: on a large chain each new account is
+        // paid for by the fee that covers no more than the base fee without.
+        let opened = state.accounts.len().saturating_sub(accounts) as u64;
+        if price > 0 && opened > 0 && !tx.relays_the_heir() {
+            let due = price.saturating_mul(opened).saturating_add(state.base_fee);
+            if tx.fee < due {
+                return Err(BudlumError::validation(
+                    "account_opening_fee",
+                    format!("the transaction opens {opened} accounts, which takes a fee of {due}"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn run_transaction(state: &mut AccountState, tx: &Transaction) -> BudlumResult<()> {
         check_transaction_features(tx.chain_id, &tx.tx_type)?;
 
         // The zero address is not a sender: only the canonical genesis

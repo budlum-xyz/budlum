@@ -2835,11 +2835,20 @@ pub fn execute_settlement_tx(
         SettlementTx::ObjectLayer(uol_tx) => execute_object_layer_tx(state, ctx, uol_tx),
         SettlementTx::NotaryAnchor { root, entry_count } => {
             let height = state.current_block_height;
+            let deposit = state.settlement.notary.anchor_deposit();
             state
                 .settlement
                 .notary
                 .anchor(*root, *entry_count, height)
-                .map_err(|e| SettlementTxError::Refused(e.to_string()))
+                .map_err(|e| SettlementTxError::Refused(e.to_string()))?;
+            state
+                .lock_crowded_row(
+                    &AccountState::notary_row(root),
+                    &ctx.sender,
+                    ctx.fee,
+                    deposit,
+                )
+                .map_err(SettlementTxError::Refused)
         }
         SettlementTx::DeepLock(lock) => {
             let params = crate::consensus::ldf::params::LdfParams::for_chain(ctx.chain_id);
