@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use super::registry::BnsRegistry;
 use super::types::BnsError;
-use crate::bud::content_gateway::{BudContentGateway, ContentGatewayError};
+use crate::bud::content_gateway::{BudContentGateway, ContentGatewayError, MAX_FREE_VIEW_BYTES};
 use crate::bud::content_id::{ContentIdKind, ContentKey};
 use crate::bud::content_ref::{ContentRef, ContentRefError};
 use crate::bud::registry::BudRegistry;
@@ -236,8 +236,13 @@ impl BudBnsResolver {
             .map_err(BnsBudError::Gateway);
         }
 
-        let bundle = BudContentGateway::fetch_symbol_bundle(bud, &content_ref, network)
-            .map_err(BnsBudError::Gateway)?;
+        let bundle = BudContentGateway::fetch_symbol_bundle(
+            bud,
+            &content_ref,
+            network,
+            MAX_FREE_VIEW_BYTES as u64,
+        )
+        .map_err(BnsBudError::Gateway)?;
         BudContentGateway::decode_symbol_bundle(&bundle, access.content_key.as_ref())
             .map_err(BnsBudError::View)
     }
@@ -292,6 +297,40 @@ mod tests {
         fps: 10,
         k_max: 16,
     };
+
+    /// A name may point at an object of any size, and whoever reads the
+    /// name pays nothing: past the free ceiling the answer is the reference
+    /// alone, whoever holds the symbols.
+    #[test]
+    fn a_name_serves_no_more_than_the_free_ceiling() {
+        let alice = Address([0x11; 32]);
+        let mut bns = BnsRegistry::new();
+        bns.register(String::from("large.bud"), alice, 1, 20)
+            .unwrap();
+        let mut bud = BudRegistry::with_full_custodians(4);
+        let large = vec![0x5a; MAX_FREE_VIEW_BYTES + 1];
+        let cref = fixtures::public_object(&mut bud, alice.0, &large);
+        BudBnsResolver::set_bud_content(&mut bns, &bud, ("large.bud", &alice), Some(cref), 2)
+            .unwrap();
+        assert_eq!(
+            BudBnsResolver::resolve_via_bud_view(
+                &bns,
+                &bud,
+                &MemorySymbolNetwork::default(),
+                "large.bud",
+                2,
+                &BnsViewAccess::default(),
+            ),
+            Err(BnsBudError::Gateway(ViewBudError::TooLargeToDecode {
+                len: MAX_FREE_VIEW_BYTES as u64 + 1,
+                max: MAX_FREE_VIEW_BYTES as u64,
+            }))
+        );
+        assert_eq!(
+            BudBnsResolver::binding(&bns, "large.bud", 2).map(|b| b.content_ref),
+            Some(cref)
+        );
+    }
 
     #[test]
     fn bns_resolves_bud_content() {

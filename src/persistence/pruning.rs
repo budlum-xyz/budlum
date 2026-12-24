@@ -63,30 +63,6 @@ pub struct PruningPolicy {
 }
 
 impl PruningPolicy {
-    #[must_use]
-    pub const fn full_node_default() -> Self {
-        Self {
-            mode: NodeMode::Full,
-            pruning_enabled: true,
-            finalized_snapshot_retention: true,
-            retention_blocks: PRUNED_NODE_RETENTION_BLOCKS,
-            backups_enabled: true,
-            backup_dir_configured: true,
-        }
-    }
-
-    #[must_use]
-    pub const fn archive_node_default() -> Self {
-        Self {
-            mode: NodeMode::Archive,
-            pruning_enabled: false,
-            finalized_snapshot_retention: true,
-            retention_blocks: u64::MAX,
-            backups_enabled: true,
-            backup_dir_configured: true,
-        }
-    }
-
     /// # Errors
     ///
     /// Propagates `String` from the step that failed; its variants name the refused conditions.
@@ -121,6 +97,33 @@ impl PruningPolicy {
     #[must_use]
     pub fn should_prune_historical_state(&self) -> bool {
         self.validate().is_ok() && self.mode == NodeMode::Full && self.pruning_enabled
+    }
+}
+
+#[cfg(test)]
+impl PruningPolicy {
+    #[must_use]
+    pub(crate) const fn full_node_default() -> Self {
+        Self {
+            mode: NodeMode::Full,
+            pruning_enabled: true,
+            finalized_snapshot_retention: true,
+            retention_blocks: PRUNED_NODE_RETENTION_BLOCKS,
+            backups_enabled: true,
+            backup_dir_configured: true,
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn archive_node_default() -> Self {
+        Self {
+            mode: NodeMode::Archive,
+            pruning_enabled: false,
+            finalized_snapshot_retention: true,
+            retention_blocks: u64::MAX,
+            backups_enabled: true,
+            backup_dir_configured: true,
+        }
     }
 }
 

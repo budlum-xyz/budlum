@@ -5,7 +5,7 @@ use crate::core::hash::hash_fields_bytes;
 use crate::domain::finality_adapter::{
     block_finality_proof_hash, empty_event_root, BftFinalityAdapter, BitcoinSpvFinalityAdapter,
     DagFinalityAdapter, DomainFinalityAdapter, PoAFinalityAdapter, PoSFinalityAdapter,
-    PoWHeaderChainFinalityAdapter, PohFinalityAdapter, PospaceFinalityAdapter, ZkFinalityAdapter,
+    PoWHeaderChainFinalityAdapter, PohFinalityAdapter, PospaceFinalityAdapter,
 };
 use crate::domain::types::{
     ConsensusDomain, ConsensusKind, DomainCommitment, DomainId, DomainStatus, Hash32,
@@ -204,34 +204,6 @@ impl BftDomainPlugin {
 impl ConsensusDomainPlugin for BftDomainPlugin {
     fn kind(&self) -> ConsensusKind {
         ConsensusKind::Bft
-    }
-
-    fn consensus(&self) -> &dyn ConsensusEngine {
-        self.consensus.as_ref()
-    }
-
-    fn finality_adapter(&self) -> &dyn DomainFinalityAdapter {
-        &self.finality
-    }
-}
-
-pub struct ZkDomainPlugin {
-    consensus: Arc<dyn ConsensusEngine>,
-    finality: ZkFinalityAdapter,
-}
-
-impl ZkDomainPlugin {
-    pub fn new(consensus: Arc<dyn ConsensusEngine>) -> Self {
-        Self {
-            consensus,
-            finality: ZkFinalityAdapter,
-        }
-    }
-}
-
-impl ConsensusDomainPlugin for ZkDomainPlugin {
-    fn kind(&self) -> ConsensusKind {
-        ConsensusKind::Zk
     }
 
     fn consensus(&self) -> &dyn ConsensusEngine {

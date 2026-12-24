@@ -2,7 +2,6 @@ pub mod commitment_registry;
 pub mod finality_adapter;
 pub mod finality_proof_model;
 pub mod follow;
-pub mod fork_choice;
 pub mod outbox;
 pub mod plugin;
 pub mod plugin_registry;
@@ -21,14 +20,10 @@ pub use finality_adapter::{
     PoSFinalityAdapter, PoWHeader, PoWHeaderChainFinalityAdapter, PohFinalityAdapter,
     PospaceFinalityAdapter, ZkFinalityAdapter,
 };
-pub use fork_choice::{
-    ConsensusDomainForkChoice, DomainFinalityStatus, DomainForkChoice, DomainLifecycleStatus,
-    ForkCandidate, ForkChoiceError, ForkChoiceReason, ResolvedHead,
-};
 pub use plugin::{
     default_domain, BftDomainPlugin, ConsensusDomainPlugin, DagDomainPlugin, DomainContext,
     DomainError, PoADomainPlugin, PoSDomainPlugin, PoWDomainPlugin, PohDomainPlugin,
-    PospaceDomainPlugin, ZkDomainPlugin,
+    PospaceDomainPlugin,
 };
 pub use plugin_registry::DomainPluginRegistry;
 pub use pq_canonical::{PqCanonicalSource, SealId, SealKind, SourceError};

@@ -51,7 +51,7 @@ pub struct OutboundPosition {
     pub event_index: u32,
     /// The message nonce the reporter assigns.
     pub nonce: u64,
-    /// Zero for no expiry.
+    /// The hub height the message expires at, not zero.
     pub expiry_height: u64,
 }
 
@@ -106,7 +106,7 @@ pub fn message_from_log(
     {
         return Err(OutboundError::Data("domain routing"));
     }
-    if position.expiry_height != 0 && position.expiry_height <= position.source_height {
+    if position.expiry_height == 0 {
         return Err(OutboundError::Data("expiry height"));
     }
     let emitter: [u8; 20] = log
@@ -171,7 +171,7 @@ mod tests {
             source_height: 100,
             event_index: 0,
             nonce: 0,
-            expiry_height: 0,
+            expiry_height: 900,
         }
     }
 
@@ -252,8 +252,8 @@ mod tests {
         zero_src.source_domain = 0;
         assert!(message_from_log(&log(b"budlum/test/v1"), zero_src).is_err());
 
-        let mut pre_expired = position();
-        pre_expired.expiry_height = pre_expired.source_height;
-        assert!(message_from_log(&log(b"budlum/test/v1"), pre_expired).is_err());
+        let mut immortal = position();
+        immortal.expiry_height = 0;
+        assert!(message_from_log(&log(b"budlum/test/v1"), immortal).is_err());
     }
 }

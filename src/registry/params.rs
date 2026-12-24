@@ -9,9 +9,11 @@
 //! Economic behaviour.
 //! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
-use crate::chain::fee_market::PPM_DENOMINATOR;
 use crate::core::chain_config::FIXED_POINT_SCALE;
 use serde::{Deserialize, Serialize};
+
+/// Parts-per-million denominator. A rate equal to this is 100%.
+pub const PPM_DENOMINATOR: u64 = 1_000_000;
 
 /// How many epochs a liveness offender stays jailed.
 ///

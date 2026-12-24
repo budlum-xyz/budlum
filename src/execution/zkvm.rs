@@ -431,27 +431,6 @@ fn run_contract(
     Ok((program, vm, receipt))
 }
 
-/// Produce a real STARK proof for a `BudZKVM` bytecode program, returning the
-/// Proof envelope, its public inputs and the decoded program.
-///
-/// This is the proving counterpart used by the chain ↔ `BudZKVM` proof bridge (and
-/// By tests): it runs the VM, derives the canonical public inputs and generates
-/// A `ProofEnvelope` that `budlum-core` can verify natively.
-pub fn prove_bytecode(
-    bytecode: &[u8],
-    gas_limit: u64,
-) -> Result<(ProofEnvelope, ExecutionPublicInputs, Vec<u64>), String> {
-    prove_bytecode_inner(bytecode, gas_limit, false)
-}
-
-/// F2: Prove bytecode in mainnet mode where `VerifyMerkle` is gated.
-pub fn prove_bytecode_mainnet(
-    bytecode: &[u8],
-    gas_limit: u64,
-) -> Result<(ProofEnvelope, ExecutionPublicInputs, Vec<u64>), String> {
-    prove_bytecode_inner(bytecode, gas_limit, true)
-}
-
 /// Prove bytecode that reads a host-published memory image.
 ///
 /// Programs whose inputs live in memory (the AI matmul guest, for example)
@@ -554,21 +533,6 @@ pub struct ProvenTransition {
     pub program: Vec<u64>,
     /// `(slot, value)` of every state write.
     pub state: Vec<(u64, u64)>,
-}
-
-fn prove_bytecode_inner(
-    bytecode: &[u8],
-    gas_limit: u64,
-    mainnet: bool,
-) -> Result<(ProofEnvelope, ExecutionPublicInputs, Vec<u64>), String> {
-    prove_bytecode_inner_with_memory(
-        bytecode,
-        gas_limit,
-        mainnet,
-        DEFAULT_CHAIN_ID,
-        TxContext::default(),
-        None,
-    )
 }
 
 type MemorySetup<'a> = Box<dyn FnOnce(&mut [u8]) -> Result<(), String> + 'a>;
@@ -749,6 +713,45 @@ fn decode_program(bytecode: &[u8]) -> Result<Vec<u64>, String> {
         .iter()
         .map(|chunk| Ok(u64::from_le_bytes(*chunk)))
         .collect()
+}
+
+/// Produce a real STARK proof for a `BudZKVM` bytecode program, returning the
+/// Proof envelope, its public inputs and the decoded program.
+///
+/// This is the proving counterpart used by the chain ↔ `BudZKVM` proof bridge (and
+/// By tests): it runs the VM, derives the canonical public inputs and generates
+/// A `ProofEnvelope` that `budlum-core` can verify natively.
+#[cfg(test)]
+pub(crate) fn prove_bytecode(
+    bytecode: &[u8],
+    gas_limit: u64,
+) -> Result<(ProofEnvelope, ExecutionPublicInputs, Vec<u64>), String> {
+    prove_bytecode_inner(bytecode, gas_limit, false)
+}
+
+/// F2: Prove bytecode in mainnet mode where `VerifyMerkle` is gated.
+#[cfg(test)]
+pub(crate) fn prove_bytecode_mainnet(
+    bytecode: &[u8],
+    gas_limit: u64,
+) -> Result<(ProofEnvelope, ExecutionPublicInputs, Vec<u64>), String> {
+    prove_bytecode_inner(bytecode, gas_limit, true)
+}
+
+#[cfg(test)]
+fn prove_bytecode_inner(
+    bytecode: &[u8],
+    gas_limit: u64,
+    mainnet: bool,
+) -> Result<(ProofEnvelope, ExecutionPublicInputs, Vec<u64>), String> {
+    prove_bytecode_inner_with_memory(
+        bytecode,
+        gas_limit,
+        mainnet,
+        DEFAULT_CHAIN_ID,
+        TxContext::default(),
+        None,
+    )
 }
 
 #[cfg(test)]

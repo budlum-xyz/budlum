@@ -330,6 +330,5 @@ Every AI inference layer surface was checked against live code with call-site ev
 | Canonical input commitment | working | `admit_inference_request` (V3) |
 | Execution dims sanity | working | `AiModelSpec::validate` (2-32 layers, non-zero) |
 
-Open items (recorded, not silently closed): callback `consume_callback_events`
-drain has no production caller (queue is bounded; drain is an off-chain
-optimization - documented in `src/ai/registry.rs`).
+A callback event leaves the queue with its outcome or when the per-address
+bound pushes it out; reading the queue over RPC removes nothing.

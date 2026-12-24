@@ -99,30 +99,6 @@ mod hardening_tests {
     }
 
     #[test]
-    fn test_apply_snapshot_rejects_older_than_finalized() {
-        use crate::chain::blockchain::Blockchain;
-        use crate::consensus::pow::PoWEngine;
-        use std::sync::Arc;
-
-        let consensus = Arc::new(PoWEngine::new(0));
-        let mut bc = Blockchain::new(consensus, None, 45262, None);
-        bc.finalized_height = 10;
-
-        let snapshot = crate::chain::snapshot::StateSnapshot::from_state(
-            5,
-            "hash".to_string(),
-            45262,
-            &bc.state,
-            0,
-            "finalhash".to_string(),
-        );
-
-        let result = bc.apply_state_snapshot(snapshot);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("older than current finalized"));
-    }
-
-    #[test]
     fn test_db_repair_index() {
         use crate::core::block::Block;
         use crate::persistence::db::Storage;

@@ -136,7 +136,8 @@ mod tests {
             "live map must not keep settled immediate payment"
         );
         let receipt = registry
-            .get_settled_agent_payment(&pay.payment_id)
+            .settled_agent_payments
+            .get(&pay.payment_id)
             .expect("settlement receipt must exist");
         assert_eq!(receipt.amount, 500);
         assert_eq!(receipt.status, AiPaymentEscrowStatus::SettledImmediate);
@@ -176,7 +177,8 @@ mod tests {
         );
         assert!(
             registry
-                .get_settled_agent_payment(&escrowed.payment_id)
+                .settled_agent_payments
+                .get(&escrowed.payment_id)
                 .is_none(),
             "a refused settle must not write a receipt"
         );
@@ -193,7 +195,8 @@ mod tests {
             .settle_agent_payment_immediate(&pay.payment_id, 11)
             .expect("the first settle succeeds");
         let receipt_after_first = registry
-            .get_settled_agent_payment(&pay.payment_id)
+            .settled_agent_payments
+            .get(&pay.payment_id)
             .cloned()
             .expect("the first settle writes a receipt");
 
@@ -201,7 +204,8 @@ mod tests {
         assert!(second.is_err(), "the second settle must be refused");
 
         let receipt_after_second = registry
-            .get_settled_agent_payment(&pay.payment_id)
+            .settled_agent_payments
+            .get(&pay.payment_id)
             .expect("the receipt from the first settle must survive the refusal");
         assert_eq!(
             receipt_after_first.settled_at_block, receipt_after_second.settled_at_block,
@@ -235,7 +239,8 @@ mod tests {
             .unwrap();
         assert_eq!(amt, 200);
         let receipt = registry
-            .get_settled_agent_payment(&[0x72; 32])
+            .settled_agent_payments
+            .get(&[0x72; 32])
             .expect("reclaim must archive");
         assert_eq!(receipt.status, AiPaymentEscrowStatus::Reclaimed);
         assert!(registry
@@ -276,7 +281,8 @@ mod tests {
             .is_none());
         let receipt = state
             .ai_registry
-            .get_settled_agent_payment(&pay.payment_id)
+            .settled_agent_payments
+            .get(&pay.payment_id)
             .expect("executor must settle-immediate with receipt");
         assert_eq!(receipt.status, AiPaymentEscrowStatus::SettledImmediate);
         assert_eq!(receipt.amount, 1_000);

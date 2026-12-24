@@ -163,6 +163,39 @@ impl CrossDomainMessage {
         message
     }
 
+    /// Whether the hub may register this message at hub height `height`: the
+    /// message lives until `expiry_height`, a hub height no further ahead than
+    /// `MAX_MESSAGE_LIFETIME_BLOCKS`. Every door that registers a message
+    /// asks this.
+    ///
+    /// The expiry is what stops a second delivery. The registry forgets a
+    /// message some time after its expiry, and from then on only the expiry
+    /// tells an old proof from a new one; a message without one could be
+    /// delivered again and again. The source height says nothing here: it
+    /// counts the blocks of the source domain.
+    ///
+    /// # Errors
+    ///
+    /// No expiry, one that has passed, or one too far ahead.
+    pub(crate) fn check_live_at(&self, height: u64) -> Result<(), String> {
+        let expiry = self.expiry_height;
+        if expiry == 0 {
+            return Err("a cross-domain message needs an expiry, a hub height: without one it could be delivered again once the hub has forgotten it".into());
+        }
+        if height >= expiry {
+            return Err(format!(
+                "Cross-domain message expired (expiry={expiry}, current={height})"
+            ));
+        }
+        let ceiling = height.saturating_add(super::message_registry::MAX_MESSAGE_LIFETIME_BLOCKS);
+        if expiry > ceiling {
+            return Err(format!(
+                "Cross-domain message expiry {expiry} exceeds the lifetime ceiling {ceiling}"
+            ));
+        }
+        Ok(())
+    }
+
     /// Signs [`CrossDomainMessage::message_id`] with the sender's Ed25519
     /// account key. The V4 derivation makes the key
     /// bytes the address itself, so the envelope is self-identifying.
@@ -245,7 +278,7 @@ impl CrossDomainMessage {
     }
 
     #[must_use]
-    pub fn calculate_message_id(&self) -> MessageId {
+    pub(crate) fn calculate_message_id(&self) -> MessageId {
         let kind = self.kind.as_bytes();
         // Presence is folded in through the shared
         // `presence_tagged` helper - `None` and `Some([0; 32])` used to
@@ -304,8 +337,9 @@ pub struct CrossDomainMessageParams {
 /// # Errors
 ///
 /// The message's own refusals: an id that does not match its fields, a message
-/// addressed to its own source domain, one that has already expired, and the
-/// registry's duplicate and size limits.
+/// addressed to its own source domain, one that is not live
+/// ([`CrossDomainMessage::check_live_at`]), and the registry's duplicate and
+/// size limits.
 pub fn register_cross_domain_on_state(
     state: &mut crate::core::account::AccountState,
     message: &CrossDomainMessage,
@@ -335,15 +369,7 @@ pub fn register_cross_domain_on_state(
             message.source_domain
         ));
     }
-    // Half-open live window `[source_height, expiry_height)` matching bridge
-    // mint, unlock, claim issuance, relay verification, and expiry sweeps.
-    let height = state.current_block_height;
-    if message.expiry_height > 0 && height >= message.expiry_height {
-        return Err(format!(
-            "Cross-domain message expired (expiry={}, current={height})",
-            message.expiry_height
-        ));
-    }
+    message.check_live_at(state.current_block_height)?;
     state.message_registry.insert(message.clone())
 }
 
@@ -428,21 +454,6 @@ pub fn register_relayed_cross_domain_on_state(
                 message.target_domain
             ));
         }
-    }
-    let max_horizon = state
-        .current_block_height
-        .saturating_add(super::message_registry::MAX_MESSAGE_LIFETIME_BLOCKS);
-    if message.expiry_height > max_horizon {
-        return Err(format!(
-            "relayed message expiry horizon {} exceeds maximum lifetime ceiling {max_horizon}",
-            message.expiry_height
-        ));
-    }
-    if message.source_height > max_horizon {
-        return Err(format!(
-            "relayed message source height {} exceeds maximum lifetime ceiling {max_horizon}",
-            message.source_height
-        ));
     }
     let derived = Some(state.settlement.domains.quantum_class(source_domain));
     if message.source_quantum_class != derived {
@@ -797,13 +808,10 @@ mod tests {
             kind: MessageKind::Custom(b"relayed".to_vec()),
             expiry_height: u64::MAX - 1,
         });
-        far_horizon.source_quantum_class = Some(QuantumClass::Hash);
+        far_horizon.source_quantum_class = Some(QuantumClass::Classical);
         far_horizon.message_id = far_horizon.calculate_message_id();
         let herr = register_relayed_cross_domain_on_state(&mut state, &far_horizon)
             .expect_err("relayed message with immortal expiry horizon must be refused");
-        assert!(
-            herr.contains("lifetime") || herr.contains("horizon") || herr.contains("expiry"),
-            "got: {herr}"
-        );
+        assert!(herr.contains("lifetime ceiling"), "got: {herr}");
     }
 }

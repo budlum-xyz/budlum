@@ -132,7 +132,7 @@ pub const HARD_GUARDRAILS: [ConstitutionParameterKey; 21] = [
 
 impl ConstitutionParameterKey {
     #[must_use]
-    pub fn is_hard_guardrail(self) -> bool {
+    pub(crate) fn is_hard_guardrail(self) -> bool {
         !matches!(
             self,
             Self::MaxEmergencyHaltEpochs | Self::MinConstitutionProposalEpochs
@@ -348,7 +348,7 @@ impl ConstitutionRegistry {
     /// # Errors
     ///
     /// Returns an error if the operation fails.
-    pub fn assert_hard_guardrails(&self) -> Result<(), String> {
+    pub(crate) fn assert_hard_guardrails(&self) -> Result<(), String> {
         for key in HARD_GUARDRAILS {
             let parameter = self
                 .parameters

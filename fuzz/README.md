@@ -10,7 +10,7 @@
 |--------|---------|--------|
 | `block_deserialize` | Random bytes -> `Block` bincode deserialize, panic/DoS check | Present |
 | `transaction_deserialize` | Random bytes -> `Transaction` bincode deserialize, panic/DoS check | Present |
-| `snapshot_deserialize` | `StateSnapshot` + `StateSnapshotV2::from_bytes` parse/migration hook fuzz | Present |
+| `snapshot_deserialize` | `StateSnapshotV2::from_bytes` parse/migration hook fuzz | Present |
 | `consensus_validate` | `BlockHeader` serialize safety over random header fields | Present |
 | `fuzz_blockchain_serialize` | A minimal byte-slice harness; a placeholder for a future roundtrip extension | Present |
 | `evm_rlp_decode` | EVM RLP decoder: random relayer bytes -> canonical decode/error, no panic | Present |

@@ -36,7 +36,7 @@ pub const MAX_SHARDS: u16 = 64;
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
 )]
-pub struct ShardId(pub u16);
+pub(crate) struct ShardId(pub u16);
 
 /// State-machine sharding parameters, pinned before a chain starts.
 ///
@@ -86,20 +86,20 @@ impl ShardingConfig {
 /// node partitions identically. `num_shards` is clamped to `[1, MAX_SHARDS]`
 /// so a misconfigured value cannot produce an empty partition.
 #[must_use]
-pub fn shard_of(address: &Address, num_shards: u16) -> ShardId {
+pub(crate) fn shard_of(address: &Address, num_shards: u16) -> ShardId {
     let num_shards = num_shards.clamp(1, MAX_SHARDS);
     ShardId(u16::from(address.0[0]) % num_shards)
 }
 
 /// The shard a transaction is authored in: the shard of its `from` address.
 #[must_use]
-pub fn tx_source_shard(tx: &Transaction, num_shards: u16) -> ShardId {
+pub(crate) fn tx_source_shard(tx: &Transaction, num_shards: u16) -> ShardId {
     shard_of(&tx.from, num_shards)
 }
 
 /// The shard a transfer credits.
 #[must_use]
-pub fn tx_destination_shard(tx: &Transaction, num_shards: u16) -> Option<ShardId> {
+pub(crate) fn tx_destination_shard(tx: &Transaction, num_shards: u16) -> Option<ShardId> {
     match tx.tx_type {
         TransactionType::Transfer => Some(shard_of(&tx.to, num_shards)),
         _ => None,
@@ -108,7 +108,7 @@ pub fn tx_destination_shard(tx: &Transaction, num_shards: u16) -> Option<ShardId
 
 /// Whether a transaction moves value between two different shards.
 #[must_use]
-pub fn is_cross_shard(tx: &Transaction, num_shards: u16) -> bool {
+pub(crate) fn is_cross_shard(tx: &Transaction, num_shards: u16) -> bool {
     tx_destination_shard(tx, num_shards)
         .is_some_and(|destination| destination != tx_source_shard(tx, num_shards))
 }
@@ -158,7 +158,7 @@ fn fold_leaves(mut leaves: Vec<[u8; 32]>) -> [u8; 32] {
 /// An empty shard roots to the SHA256 of the empty leaf layer, mirroring the
 /// whole-state tree's handling of empty state.
 #[must_use]
-pub fn shard_state_root(state: &AccountState, shard: ShardId, num_shards: u16) -> [u8; 32] {
+pub(crate) fn shard_state_root(state: &AccountState, shard: ShardId, num_shards: u16) -> [u8; 32] {
     let leaves: Vec<[u8; 32]> = state
         .accounts
         .iter()

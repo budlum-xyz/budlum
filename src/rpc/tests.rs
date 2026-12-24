@@ -2045,6 +2045,13 @@ mod rpc_tests {
                 1,
             ))
             .unwrap();
+        let frozen = Address::from([0x63; 32]);
+        for unfreeze in [false, true, false] {
+            blockchain
+                .state
+                .apply_poa_compliance_request(4, admin, frozen, [8u8; 32], unfreeze, 0)
+                .unwrap();
+        }
         let ids = blockchain
             .state
             .governance
@@ -2082,12 +2089,28 @@ mod rpc_tests {
         assert_eq!(record["members"][0]["status"], "Pending");
         assert_eq!(record["members"][0]["live"], false);
         assert_eq!(record["audit"].as_array().unwrap().len(), 1);
+        // The freezes of the domain and their trail, with who stood behind
+        // each: a frozen operator can read why its audit export is refused.
+        assert_eq!(record["frozen"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            record["frozen"][0]["address"],
+            serde_json::to_value(frozen).unwrap()
+        );
+        let trail = record["freeze_audit"].as_array().unwrap();
+        let actions = trail.iter().map(|e| &e["action"]).collect::<Vec<_>>();
+        assert_eq!(
+            actions,
+            ["AccountFrozen", "AccountUnfrozen", "AccountFrozen"]
+        );
+        assert_eq!(trail[1]["admin"], serde_json::to_value(admin).unwrap());
         // An application admits nobody: the empty list says no signature
         // counts, where null would say the registered set counts.
         let info = server.get_domain_info(4).await.unwrap();
         assert_eq!(info["admittedAuthorities"], serde_json::json!([]));
         let empty = server.get_poa_onboarding(5).await.unwrap();
         assert!(empty["members"].as_array().unwrap().is_empty());
+        assert!(empty["frozen"].as_array().unwrap().is_empty());
+        assert!(empty["freeze_audit"].as_array().unwrap().is_empty());
     }
 
     /// With the chain actor gone the governance and `PoA` reads refuse
@@ -3312,7 +3335,7 @@ mod rpc_tests {
     /// fails: the proportional cut alone is 1% of the amount.
     #[tokio::test]
     async fn estimate_gas_quotes_the_proportional_transfer_fee() {
-        use crate::chain::fee_market::PPM_DENOMINATOR;
+        use crate::registry::params::PPM_DENOMINATOR;
 
         let consensus = Arc::new(PoWEngine::new(0));
         let mut blockchain = Blockchain::new(consensus, None, 45262, None);
@@ -5062,7 +5085,15 @@ mod rpc_tests {
             .unwrap();
         };
 
-        let mut local_bc = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
+        let local_dir = tempfile::tempdir().unwrap();
+        let local_store =
+            crate::persistence::db::Storage::new(local_dir.path().to_str().unwrap()).unwrap();
+        let mut local_bc = Blockchain::new(
+            Arc::new(PoWEngine::new(0)),
+            Some(local_store.clone()),
+            45262,
+            None,
+        );
         init_bc(&mut local_bc);
         let mut remote_bc = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
         init_bc(&mut remote_bc);
@@ -5145,6 +5176,9 @@ mod rpc_tests {
             .expect("bns_resolve_content must succeed");
         assert_eq!(res["bytes"], format!("0x{}", hex::encode(payload)));
         assert_eq!(res["view_error"], serde_json::Value::Null);
+        // The shares are other holders': the reader's node keeps them in its
+        // bounded cache and never on its disk.
+        assert!(local_store.list_bud_symbol_objects().unwrap().is_empty());
 
         local_task.abort();
         remote_task.abort();

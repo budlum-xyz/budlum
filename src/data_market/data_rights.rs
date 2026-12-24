@@ -724,7 +724,7 @@ pub struct AiDataInputRef {
 }
 
 impl AiDataInputRef {
-    pub const ENCODED_LEN: usize = POLLEN_AI_INPUT_REF_PREFIX.len() + 32 + 32;
+    pub(crate) const ENCODED_LEN: usize = POLLEN_AI_INPUT_REF_PREFIX.len() + 32 + 32;
 
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {

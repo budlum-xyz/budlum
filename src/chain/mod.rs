@@ -3,7 +3,6 @@ pub mod blockchain;
 pub mod chain_actor;
 pub mod client_proofs;
 pub mod domain_plugin_door;
-pub mod fee_market;
 pub mod finality;
 pub mod genesis;
 pub mod genesis_ceremony;

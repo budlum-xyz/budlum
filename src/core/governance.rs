@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Accepted parameter proposals activate after this delay.
-pub const GOVERNANCE_PARAMETER_ACTIVATION_DELAY_EPOCHS: u64 = 10;
+pub(crate) const GOVERNANCE_PARAMETER_ACTIVATION_DELAY_EPOCHS: u64 = 10;
 
 /// Activation delay for proposals that change what the chain enforces about
 /// itself, rather than a tunable number.
@@ -14,7 +14,7 @@ pub const GOVERNANCE_PARAMETER_ACTIVATION_DELAY_EPOCHS: u64 = 10;
 /// encryption policy, a constitution parameter or an unfrozen domain changes
 /// the rules other checks are written against, and an operator who disagrees
 /// needs time to react before it takes effect.
-pub const GOVERNANCE_POLICY_ACTIVATION_DELAY_EPOCHS: u64 = 20;
+pub(crate) const GOVERNANCE_POLICY_ACTIVATION_DELAY_EPOCHS: u64 = 20;
 
 /// Activation delay for proposals that take stake or verifier standing away
 /// from a specific account.
@@ -23,7 +23,7 @@ pub const GOVERNANCE_POLICY_ACTIVATION_DELAY_EPOCHS: u64 = 20;
 /// long window lets a proven equivocator keep signing. Still non-zero, because
 /// a governance slash names one account and the accused needs a window in
 /// which the decision can be seen and contested.
-pub const GOVERNANCE_TARGETED_ACTION_DELAY_EPOCHS: u64 = 5;
+pub(crate) const GOVERNANCE_TARGETED_ACTION_DELAY_EPOCHS: u64 = 5;
 
 /// The longest external network name an anchor vote may install.
 ///
@@ -59,7 +59,7 @@ const _: () = {
 /// `matches!(.., ParameterUpdate(..))`, so every variant added after it
 /// silently inherited a zero delay.
 #[must_use]
-pub const fn activation_delay_epochs(p_type: &ProposalType) -> u64 {
+pub(crate) const fn activation_delay_epochs(p_type: &ProposalType) -> u64 {
     match p_type {
         // Tunable numbers and parameter strings.
         ProposalType::ChangeBaseFee(_)
@@ -118,7 +118,7 @@ pub const GOVERNANCE_PARAMETER_WHITELIST: &[&str] = &[
 ];
 
 #[must_use]
-pub fn is_governance_parameter_whitelisted(key: &str) -> bool {
+pub(crate) fn is_governance_parameter_whitelisted(key: &str) -> bool {
     GOVERNANCE_PARAMETER_WHITELIST.contains(&key)
         || crate::bud::params::BUD_GOVERNANCE_KEYS.contains(&key)
 }
@@ -128,7 +128,7 @@ pub fn is_governance_parameter_whitelisted(key: &str) -> bool {
 /// # Errors
 ///
 /// Returns an error if the operation fails.
-pub fn validate_governance_parameter_update(key: &str, value: &str) -> Result<(), String> {
+pub(crate) fn validate_governance_parameter_update(key: &str, value: &str) -> Result<(), String> {
     if !is_governance_parameter_whitelisted(key) {
         return Err(format!("governance parameter is not whitelisted: {key}"));
     }
@@ -1409,30 +1409,6 @@ impl GovernanceState {
             .ok()
             .and_then(|shift| 1u64.checked_shl(shift))
             .unwrap_or(u64::MAX)
-    }
-
-    /// Cancel a proposal. Only the original proposer can cancel, and only
-    /// while the proposal is still `Active`.
-    ///
-    /// # Errors
-    ///
-    /// No such proposal, another proposer's, or one that is already closed.
-    pub fn cancel_proposal(&mut self, proposal_id: u64, caller: &Address) -> Result<(), String> {
-        let proposal = self
-            .proposals
-            .iter_mut()
-            .find(|p| p.id == proposal_id)
-            .ok_or_else(|| format!("Proposal {proposal_id} not found"))?;
-
-        if proposal.proposer != *caller {
-            return Err("Only the proposer can cancel the proposal".into());
-        }
-        if proposal.status != ProposalStatus::Active {
-            return Err("Proposal is not active".into());
-        }
-
-        proposal.status = ProposalStatus::Failed;
-        Ok(())
     }
 
     /// Emit the actions of the passed proposals this module hands to the

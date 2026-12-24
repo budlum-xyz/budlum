@@ -313,7 +313,7 @@ fn bonded_ai_operator_can_submit_result() {
         .expect("result must be recorded");
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].verifier, operator);
-    assert!(state.ai_registry.get_outcome(&request.request_id).is_none());
+    assert!(!state.ai_registry.outcomes.contains_key(&request.request_id));
     assert_eq!(state.accounts.get(&operator).expect("account").nonce, 2);
     assert_eq!(state.get_balance(&operator), 0);
 }
@@ -825,7 +825,7 @@ fn the_declared_ceiling_enters_the_state_root() {
 }
 
 #[test]
-fn withdrawing_the_stake_also_drops_the_ceiling() {
+fn unseating_an_operator_also_drops_its_ceiling() {
     use crate::ai::registry::{AiRegistry, MIN_VERIFIER_STAKE};
     use crate::ai_inference::effort::EffortTier;
 
@@ -837,9 +837,9 @@ fn withdrawing_the_stake_also_drops_the_ceiling() {
         .unwrap();
     assert_eq!(reg.effort_ceiling(&operator), EffortTier::DEEPEST);
 
-    // Once the stake is fully withdrawn, the declaration falls with it.
-    reg.withdraw_verifier_stake(&operator, MIN_VERIFIER_STAKE, 0)
-        .unwrap();
+    // Once the bond starts to leave, the declaration falls with it.
+    reg.unseat_operator(&operator);
+    assert_eq!(reg.verifier_stake(&operator), 0);
     assert_eq!(reg.effort_ceiling(&operator), EffortTier::BASELINE);
 }
 
@@ -1110,7 +1110,7 @@ fn the_answer_of_a_slashed_operator_never_reaches_a_quorum() {
     assert_eq!(
         state
             .ai_registry
-            .try_finalize_with_proofs(&request.request_id),
+            .try_finalize_with_proofs(&request.request_id, 1),
         None
     );
     assert!(

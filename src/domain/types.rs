@@ -71,11 +71,6 @@ impl ConsensusKind {
         }
     }
 
-    /// Convenience: is this an AI Inference domain?
-    pub const fn is_ai(&self) -> bool {
-        matches!(self, Self::AiInference)
-    }
-
     /// Convenience: is this a DAG domain?
     pub const fn is_dag(&self) -> bool {
         matches!(self, Self::Dag)

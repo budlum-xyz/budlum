@@ -547,7 +547,7 @@ impl PoSEngine {
         Ok(Some(reveal))
     }
 
-    pub fn verify_evidence(&self, evidence: &SlashingEvidence) -> bool {
+    pub(crate) fn verify_evidence(&self, evidence: &SlashingEvidence) -> bool {
         slashing_evidence_is_valid(evidence)
     }
 
@@ -600,24 +600,6 @@ impl PoSEngine {
             .read()
             .map(|guard| guard.clone())
             .map_err(|_| ConsensusError("Failed to acquire read lock on checkpoints".into()))
-    }
-
-    /// Record `block` as a committed `PoS` checkpoint.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ConsensusError`] when persisting the checkpoint fails.
-    pub fn add_checkpoint(
-        &self,
-        block: &Block,
-        storage: Option<&crate::persistence::db::Storage>,
-    ) -> Result<(), ConsensusError> {
-        let checkpoint = Checkpoint {
-            block_index: block.index,
-            block_hash: block.hash.clone(),
-            timestamp: block.timestamp,
-        };
-        self.commit_checkpoint(&checkpoint, storage)
     }
 
     /// Durably record one checkpoint. Called by `add_checkpoint` and by the
@@ -674,7 +656,7 @@ impl PoSEngine {
     /// exactly like an empty one - and the caller below treats an empty one as
     /// "nothing to violate". `get_checkpoints` next door has always reported
     /// the poisoning; this now matches it.
-    pub fn last_checkpoint(&self) -> Result<Option<(u64, String)>, ConsensusError> {
+    pub(crate) fn last_checkpoint(&self) -> Result<Option<(u64, String)>, ConsensusError> {
         self.checkpoints
             .read()
             .map(|guard| guard.last().map(|c| (c.block_index, c.block_hash.clone())))
@@ -689,7 +671,7 @@ impl PoSEngine {
     /// cannot be changed, so a fork that departs earlier is invalid *as a
     /// matter of mechanism design*, whatever its length. A candidate that
     /// does not contain the checkpoint is such a fork.
-    pub fn chain_honours_checkpoint(&self, chain: &[Block]) -> bool {
+    pub(crate) fn chain_honours_checkpoint(&self, chain: &[Block]) -> bool {
         let checkpoint = match self.last_checkpoint() {
             Ok(found) => found,
             Err(err) => {
@@ -735,7 +717,7 @@ impl PoSEngine {
     ///
     /// Returns [`ConsensusError`] when the epoch length is zero, the chain has no genesis
     /// anchor, or the anchor is not height 0 on `chain_id`.
-    pub fn epoch_randomness_from_chain(
+    pub(crate) fn epoch_randomness_from_chain(
         &self,
         chain_id: u64,
         target_epoch: u64,
@@ -829,7 +811,7 @@ impl PoSEngine {
     /// Returns [`ConsensusError`] when the epoch length is zero, the slot/epoch pair is
     /// non-canonical, the round exceeds `MAX_LEADER_ROUNDS`, or the epoch randomness cannot
     /// be derived (see [`Self::epoch_randomness_from_chain`]).
-    pub fn calculate_seed_with_chain(
+    pub(crate) fn calculate_seed_with_chain(
         &self,
         chain_id: u64,
         epoch: u64,
@@ -2246,6 +2228,28 @@ impl ConsensusEngine for PoSEngine {
         self.prune_slashing_evidence(min_height)
     }
 }
+
+#[cfg(test)]
+impl PoSEngine {
+    /// Record `block` as a committed `PoS` checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConsensusError`] when persisting the checkpoint fails.
+    pub(crate) fn add_checkpoint(
+        &self,
+        block: &Block,
+        storage: Option<&crate::persistence::db::Storage>,
+    ) -> Result<(), ConsensusError> {
+        let checkpoint = Checkpoint {
+            block_index: block.index,
+            block_hash: block.hash.clone(),
+            timestamp: block.timestamp,
+        };
+        self.commit_checkpoint(&checkpoint, storage)
+    }
+}
+
 #[cfg(test)]
 mod tests {
 

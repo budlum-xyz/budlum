@@ -1742,24 +1742,6 @@ mod integration_tests {
     }
 
     #[test]
-    fn test_v1_snapshot_roundtrip() {
-        use crate::chain::snapshot::StateSnapshot;
-
-        let mut state = crate::core::account::AccountState::new();
-        let addr = test_addr_from_byte(1u8);
-        state.add_balance(&addr, 3000);
-
-        let snapshot =
-            StateSnapshot::from_state(50, "test_hash".into(), 45262, &state, 10, "fin_hash".into());
-
-        assert!(snapshot.verify());
-        let bytes = snapshot.to_bytes();
-        let parsed = StateSnapshot::from_bytes(&bytes).unwrap();
-        assert!(parsed.verify());
-        assert_eq!(parsed.height, 50);
-    }
-
-    #[test]
     fn test_v2_snapshot_serialization_roundtrip() {
         use crate::chain::snapshot::{
             StateSnapshotV2, StateSnapshotV2Params, CURRENT_STATE_SNAPSHOT_SCHEMA_VERSION,

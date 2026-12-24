@@ -15,6 +15,7 @@
 //!    `MIN_PAID_VIEW_FEE_ATOMS` and unconditionally refuses `ContentIdKind::Sealed`
 //!    (`ViewBudError::SealedFallbackForbidden`).
 
+use super::content_gateway::MAX_GATEWAY_CONTENT_BYTES;
 use super::content_id::ContentIdKind;
 #[cfg(test)]
 use super::content_id::ContentKey;
@@ -225,6 +226,15 @@ pub enum ViewBudError {
     SealedFallbackForbidden,
     /// G8 fallback decode requires `fee_paid_atoms >= MIN_PAID_VIEW_FEE_ATOMS` for the target object.
     UnpaidFallbackView,
+    /// The object is larger than a node decodes for a caller: it is read
+    /// through its symbols and decoded by the reader.
+    TooLargeToDecode {
+        /// The content length the record commits to, or the coded length
+        /// when that alone is past the bound.
+        len: u64,
+        /// The most this door decodes.
+        max: u64,
+    },
     /// Network holders did not return `k + 2` valid symbols to rebuild segment `u64`.
     InsufficientNetworkSymbols(u64),
     /// Pipeline commitment or content-id verification failed.
@@ -361,14 +371,38 @@ fn isolate_verified_segment_symbols(
     Vec::new()
 }
 
+/// The most coded bytes an object may add over its content and still be
+/// decoded for a caller: its header, its chunk table, a sealed body's tags.
+const CODED_OVERHEAD: u64 = 1 << 20;
+
+/// Whether a door that decodes at most `max` content bytes takes `record`.
+/// Read before a symbol is fetched: fetching, checking and decoding all grow
+/// with the length the record commits to.
+///
+/// # Errors
+///
+/// [`ViewBudError::TooLargeToDecode`].
+pub fn decode_ceiling(record: &ObjectRecord, max: u64) -> Result<(), ViewBudError> {
+    let len = record.content_id.len;
+    if len > max || record.object_len > max.saturating_add(CODED_OVERHEAD) {
+        return Err(ViewBudError::TooLargeToDecode {
+            len: if len > max { len } else { record.object_len },
+            max,
+        });
+    }
+    Ok(())
+}
+
 fn collect_verified_for_live_key<N: NetworkSymbolSource>(
     registry: &BudRegistry,
     resolved_key: &ObjectKey,
     network: &N,
+    max_content: u64,
 ) -> Result<(ObjectRecord, Vec<VerifiedSymbol>, Option<u64>), ViewBudError> {
     let view = registry
         .object_view(resolved_key)
         .ok_or(ViewBudError::UnknownObject)?;
+    decode_ceiling(view.record, max_content)?;
     let record = view.record.clone();
     let roots = view.roots();
     let mut shares_ordered: Vec<(u64, Share)> = (0..view.segments())
@@ -471,13 +505,15 @@ fn collect_verified_for_live_key<N: NetworkSymbolSource>(
 ///
 /// # Errors
 ///
-/// [`ViewBudError::UnknownObject`] if `object` is not registered, or
-/// [`ViewBudError::InsufficientNetworkSymbols`] naming the first segment no
+/// [`ViewBudError::UnknownObject`] if `object` is not registered,
+/// [`ViewBudError::TooLargeToDecode`] if its content is longer than
+/// `max_content`, or [`ViewBudError::InsufficientNetworkSymbols`] naming the first segment no
 /// holder's reply rebuilt (after the confirmed predecessor, if any).
 pub fn collect_symbols_full_then_mobile<N: NetworkSymbolSource>(
     registry: &BudRegistry,
     object: &ObjectKey,
     network: &N,
+    max_content: u64,
 ) -> Result<(ObjectRecord, Vec<VerifiedSymbol>), ViewBudError> {
     let (resolved_key, _) = registry
         .resolve_live_object(object)
@@ -485,7 +521,8 @@ pub fn collect_symbols_full_then_mobile<N: NetworkSymbolSource>(
     // A successor whose placement is not drawn yet has no holders to ask:
     // like one whose holders do not serve it yet, it reads through its
     // confirmed predecessor.
-    let missing = match collect_verified_for_live_key(registry, &resolved_key, network) {
+    let missing = match collect_verified_for_live_key(registry, &resolved_key, network, max_content)
+    {
         Ok((record, collected, None)) => return Ok((record, collected)),
         Ok((_, _, Some(segment))) => Some(segment),
         Err(ViewBudError::UnknownObject) => None,
@@ -493,7 +530,7 @@ pub fn collect_symbols_full_then_mobile<N: NetworkSymbolSource>(
     };
     if let Some(fallback_key) = registry.pending_confirmed_fallback(&resolved_key) {
         if let Ok((fb_record, fb_collected, None)) =
-            collect_verified_for_live_key(registry, &fallback_key, network)
+            collect_verified_for_live_key(registry, &fallback_key, network, max_content)
         {
             return Ok((fb_record, fb_collected));
         }
@@ -519,7 +556,12 @@ pub fn view_from_network<N: NetworkSymbolSource>(
     grant_key: Option<&ContentKey>,
     network: &N,
 ) -> Result<Vec<u8>, ViewBudError> {
-    let (record, symbols) = collect_symbols_full_then_mobile(registry, object, network)?;
+    let (record, symbols) = collect_symbols_full_then_mobile(
+        registry,
+        object,
+        network,
+        MAX_GATEWAY_CONTENT_BYTES as u64,
+    )?;
     match record.content_id.kind {
         ContentIdKind::Public => Ok(view_public(&record, symbols)?),
         ContentIdKind::Sealed => {
@@ -557,7 +599,12 @@ pub fn fallback_decode_public<N: NetworkSymbolSource>(
     {
         return Err(ViewBudError::UnpaidFallbackView);
     }
-    let (record, symbols) = collect_symbols_full_then_mobile(registry, object, network)?;
+    let (record, symbols) = collect_symbols_full_then_mobile(
+        registry,
+        object,
+        network,
+        MAX_GATEWAY_CONTENT_BYTES as u64,
+    )?;
     Ok(view_public(&record, symbols)?)
 }
 
@@ -622,6 +669,55 @@ mod tests {
         let mut bad = up.segments[0][start..start + share.share.symbols as usize].to_vec();
         bad[0].data[0] ^= 0xFF;
         net.store_holder_share(*holder, *key, 0, bad);
+    }
+
+    /// What a node decodes for a caller is bounded by the length the record
+    /// commits to, and an object past the bound is refused before a single
+    /// symbol of it is asked for.
+    #[test]
+    fn an_object_past_the_ceiling_is_refused_before_a_symbol_is_fetched() {
+        struct Untouched;
+        impl NetworkSymbolSource for Untouched {
+            fn fetch_holder_symbols(
+                &self,
+                _: &Address,
+                _: &ObjectKey,
+                _: u64,
+                _: u32,
+                _: u32,
+            ) -> Vec<Symbol> {
+                panic!("a symbol of an object past the ceiling was fetched");
+            }
+            fn fetch_segment_path(
+                &self,
+                _: &Address,
+                _: &ObjectKey,
+                _: u64,
+            ) -> Option<([u8; 32], Vec<PathStep>)> {
+                panic!("a path of an object past the ceiling was fetched");
+            }
+        }
+        let mut reg = BudRegistry::with_full_custodians(4);
+        let up = public(b"forty bytes of public content, or nearly");
+        let key = up.record.commitment;
+        let len = up.record.content_id.len;
+        reg.register_placed([1; 32], up.record.clone(), 0, 20)
+            .unwrap();
+        assert_eq!(
+            collect_symbols_full_then_mobile(&reg, &key, &Untouched, len - 1),
+            Err(ViewBudError::TooLargeToDecode { len, max: len - 1 })
+        );
+        // The bound itself is taken: only holders are missing.
+        assert!(matches!(
+            collect_symbols_full_then_mobile(&reg, &key, &MemorySymbolNetwork::default(), len),
+            Err(ViewBudError::InsufficientNetworkSymbols(0))
+        ));
+        // A short content under a long coding is refused as well.
+        let mut padded = up.record;
+        padded.object_len = len + CODED_OVERHEAD + 1;
+        assert!(decode_ceiling(&padded, len).is_err());
+        padded.object_len -= 1;
+        assert_eq!(decode_ceiling(&padded, len), Ok(()));
     }
 
     #[test]
@@ -743,7 +839,8 @@ mod tests {
 
         // The optical path is built on the viewer's device from the same
         // collected symbols: object bytes, then frames, then back.
-        let (record, symbols) = collect_symbols_full_then_mobile(&reg, &key, &net).unwrap();
+        let (record, symbols) =
+            collect_symbols_full_then_mobile(&reg, &key, &net, u64::MAX).unwrap();
         let object_bytes = super::super::pipeline::decode_object(&record, symbols).unwrap();
         let frames =
             super::super::frame::frames_for_object_bytes(&object_bytes, &record.profile, 2)
@@ -789,7 +886,7 @@ mod tests {
         }
         assert!(
             matches!(
-                collect_symbols_full_then_mobile(&reg, &key, &net),
+                collect_symbols_full_then_mobile(&reg, &key, &net, u64::MAX),
                 Err(ViewBudError::InsufficientNetworkSymbols(0))
             ),
             "unverified Byzantine symbols must never leak out of collect_symbols_full_then_mobile"
@@ -951,7 +1048,7 @@ mod tests {
             payload
         );
         let cref = ContentRef::new(old_up.record.content_id, new_key, Some(nft)).unwrap();
-        let bundle = BudContentGateway::fetch_symbol_bundle(&reg, &cref, &net).unwrap();
+        let bundle = BudContentGateway::fetch_symbol_bundle(&reg, &cref, &net, u64::MAX).unwrap();
         assert_eq!(
             BudContentGateway::decode_symbol_bundle(&bundle, None).unwrap(),
             payload

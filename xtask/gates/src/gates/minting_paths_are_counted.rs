@@ -89,9 +89,9 @@ const DIRECT_BALANCE_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/core/account.rs",
-        11,
-        "one inside `Account::set_from_total_attos`, two snapshot restores \
-         (`from_snapshot` and `from_snapshot_v2`), three unbonding/withdrawal \
+        10,
+        "one inside `Account::set_from_total_attos`, the snapshot restore \
+         (`from_snapshot_v2`), three unbonding/withdrawal \
          settlements returning staked principal (`withdraw_delegation`, \
          `withdraw_role`, `withdraw_ai_operator`), one expired proof-market \
          escrow refund in epoch close, the single body line of `add_balance` \

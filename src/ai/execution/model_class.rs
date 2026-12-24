@@ -43,9 +43,6 @@ impl AiExecutionModelClass {
     }
 }
 
-/// Default class for v1 registration.
-pub const DEFAULT_EXECUTION_CLASS: AiExecutionModelClass = AiExecutionModelClass::FixedPointMlpV1;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelClassLimits {
     pub max_width: usize,
@@ -75,7 +72,7 @@ mod tests {
         assert!(AiExecutionModelClass::from_u8(1).is_some());
         assert!(AiExecutionModelClass::from_u8(0).is_none());
         assert!(AiExecutionModelClass::from_u8(99).is_none());
-        let lim = DEFAULT_EXECUTION_CLASS.limits();
+        let lim = AiExecutionModelClass::FixedPointMlpV1.limits();
         assert!(lim.max_params <= 4096);
     }
 

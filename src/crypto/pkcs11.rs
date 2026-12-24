@@ -503,24 +503,6 @@ impl Pkcs11Signer {
         }
     }
 
-    /// Performs the requested operation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn store_bls_key(&self, _keypair: &BlsKeypair) -> Result<(), CryptoError> {
-        // HIGH (CWE-922, 2026-08-17): storing a plaintext BLS key in a
-        // DATA object is refused in EVERY mode. Hardware custody means
-        // vendor-managed objects; a DATA object is readable from software
-        // (fallback loaders rehydrate it through CKA_VALUE), so the
-        // "hardware-only custody" claim would have been broken. Nothing was
-        // calling store_*, so the door was shut completely.
-        Err(CryptoError::Signing(
-            "BLS key storage refused: DATA objects are not hardware custody; use vendor-native key objects"
-                .into(),
-        ))
-    }
-
     fn extract_ed25519_public_key(
         session: &cryptoki::session::Session,
         key_label: Option<&str>,
@@ -740,12 +722,6 @@ impl Pkcs11VendorCapabilities {
     pub const fn vendor_native_signing_configured(&self) -> bool {
         self.bls_vendor_mechanism.is_some()
     }
-
-    /// True when BLS can be signed (vendor path OR software fallback material).
-    #[must_use]
-    pub const fn bls_signing_available(&self) -> bool {
-        self.bls_vendor_mechanism.is_some() || self.bls_software_fallback_present
-    }
 }
 
 impl Pkcs11Signer {
@@ -944,21 +920,18 @@ mod tests {
             bls_software_fallback_present: false,
         };
         assert!(caps.vendor_native_signing_configured());
-        assert!(caps.bls_signing_available());
 
         let fallback_only = Pkcs11VendorCapabilities {
             bls_vendor_mechanism: None,
             bls_software_fallback_present: true,
         };
         assert!(!fallback_only.vendor_native_signing_configured());
-        assert!(fallback_only.bls_signing_available());
 
         let empty = Pkcs11VendorCapabilities {
             bls_vendor_mechanism: None,
             bls_software_fallback_present: false,
         };
         assert!(!empty.vendor_native_signing_configured());
-        assert!(!empty.bls_signing_available());
     }
 }
 
@@ -994,7 +967,7 @@ pub struct Pkcs11VendorCapability {
 pub const CKM_VENDOR_DEFINED: u64 = 0x8000_0000;
 
 /// Known `YubiHSM` 2 vendor mechanism IDs for BLS signing.
-pub const YUBIHSM2_CKM_BLS_SIGN: u64 = 0x8000_0001;
+pub(crate) const YUBIHSM2_CKM_BLS_SIGN: u64 = 0x8000_0001;
 
 impl Pkcs11VendorCapability {
     /// Validate that the mechanism ID is in the vendor-defined range.
@@ -1020,7 +993,7 @@ impl Pkcs11VendorCapability {
     }
 
     /// Check if this capability is suitable for mainnet use.
-    pub fn check_mainnet_policy(&self) -> Result<(), String> {
+    pub(crate) fn check_mainnet_policy(&self) -> Result<(), String> {
         self.validate_mechanism_id()?;
         if !self.mainnet_allowed {
             return Err(format!(
@@ -1095,7 +1068,7 @@ pub fn check_mechanism_admissible_for_mainnet(
 
 /// Validate a mechanism ID against a set of known capabilities.
 /// Returns the matching capability or an error if unknown/invalid.
-pub fn validate_vendor_mechanism(
+pub(crate) fn validate_vendor_mechanism(
     mechanism_id: u64,
     capabilities: &[Pkcs11VendorCapability],
 ) -> Result<&Pkcs11VendorCapability, String> {

@@ -148,13 +148,8 @@ pub(super) enum BridgeAction {
         /// The transfer: the message id its lock printed.
         #[arg(long, required = true)]
         transfer: String,
-        /// The Ethereum address that collects the burned units on the other
-        /// side of an Ethereum bridge (20 bytes, hex).
-        #[arg(long)]
-        recipient_eth: Option<String>,
-        /// Hub blocks until the burn expires and the units return to you. 0
-        /// makes the burn final, which only a burn with `--recipient-eth` may
-        /// be: the units are then that address's claim and nobody else's.
+        /// Hub blocks until the burn expires and, unless it was released, its
+        /// units return to you.
         #[arg(long, default_value_t = DEFAULT_LIFE_BLOCKS)]
         expires_in: u64,
         #[command(flatten)]
@@ -282,25 +277,10 @@ pub(super) fn run(rpc_url: &str, action: &BridgeAction) -> Result<(), String> {
         BridgeAction::Burn {
             signer,
             transfer,
-            recipient_eth,
             expires_in,
             place,
         } => {
             let message_id = hex32(transfer, "--transfer")?;
-            let recipient_eth = match recipient_eth {
-                Some(text) => hex_bytes(text, "--recipient-eth")?
-                    .try_into()
-                    .map_err(|_| "--recipient-eth must be 20 bytes of hex")?,
-                None if *expires_in == 0 => {
-                    return Err(
-                        "a burn without --recipient-eth is released on the hub and needs \
-                                an expiry: --expires-in 0 would leave the units with nobody if \
-                                its event is never proven"
-                            .into(),
-                    )
-                }
-                None => [0; 20],
-            };
             let door = signer.open()?;
             let row = rpc_call(rpc_url, "bud_getBridgeTransfer", json!([transfer]))?;
             let domain = u32_field(&row, "targetDomain")
@@ -311,11 +291,8 @@ pub(super) fn run(rpc_url: &str, action: &BridgeAction) -> Result<(), String> {
                 domain,
                 domain_height: at.height,
                 event_index: at.index,
-                expiry_height: match expires_in {
-                    0 => 0,
-                    blocks => expiry(rpc_url, *blocks)?,
-                },
-                recipient_eth,
+                expiry_height: expiry(rpc_url, *expires_in)?,
+                recipient_eth: [0; 20],
             };
             send_event(rpc_url, &door, BridgeTx::BurnWithEvent(burn), &at)
         }

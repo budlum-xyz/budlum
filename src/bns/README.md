@@ -208,9 +208,10 @@
     The CLI command is `bud bns set-subdomain-content`.
 
 - **Open items (not implemented):**
-  - `bud_bnsResolveContent` returns `bytes: null` with a `view_error` on a
-    node that holds no symbols of the object: the RPC node has no symbol
-    transport of its own. The reference in `content` is always answered.
+  - `bud_bnsResolveContent` returns `bytes: null` with a `view_error` when no
+    holder the node can reach serves the object, and for content longer than
+    1 MiB: a name read is free, so larger objects are read through their
+    symbols. The reference in `content` is always answered.
   - The `uniffi_bindings` module is plain Rust: the crate has no UniFFI
     dependency and no `.udl`, so Kotlin and Swift code is not generated yet.
     `bindings_are_wired` stays false for that reason. The wasm-bindgen

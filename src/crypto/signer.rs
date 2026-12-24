@@ -1,5 +1,7 @@
 use crate::core::address::Address;
-use crate::crypto::primitives::{BlsKeypair, CryptoError, KeyPair};
+use crate::crypto::primitives::CryptoError;
+#[cfg(test)]
+use crate::crypto::primitives::{BlsKeypair, KeyPair};
 
 pub trait ConsensusSigner: Send + Sync {
     fn public_key_bytes(&self) -> [u8; 32];
@@ -71,11 +73,13 @@ pub trait ConsensusSigner: Send + Sync {
     fn backend_name(&self) -> &'static str;
 }
 
-pub struct KeyPairSigner {
+#[cfg(test)]
+pub(crate) struct KeyPairSigner {
     keypair: KeyPair,
     bls_key: Option<BlsKeypair>,
 }
 
+#[cfg(test)]
 impl KeyPairSigner {
     #[must_use]
     pub fn new(keypair: KeyPair) -> Self {
@@ -92,6 +96,7 @@ impl KeyPairSigner {
     }
 }
 
+#[cfg(test)]
 impl ConsensusSigner for KeyPairSigner {
     fn public_key_bytes(&self) -> [u8; 32] {
         self.keypair.public_key_bytes()

@@ -96,12 +96,6 @@ impl InvalidVoteTracker {
         self.current_epoch == 0 && self.counts.is_empty() && self.reported.is_empty()
     }
 
-    /// Current invalid-vote count for a validator in the tracker's active epoch.
-    #[must_use]
-    pub fn invalid_count(&self, validator: &Address) -> u64 {
-        self.counts.get(validator).copied().unwrap_or(0)
-    }
-
     #[must_use]
     pub fn tracked_validator_count(&self) -> usize {
         let mut validators = BTreeSet::new();
@@ -290,6 +284,15 @@ impl InvalidVoteTracker {
             hasher.update(addr.0);
         }
         hasher.finalize().into()
+    }
+}
+
+#[cfg(test)]
+impl InvalidVoteTracker {
+    /// Current invalid-vote count for a validator in the tracker's active epoch.
+    #[must_use]
+    pub fn invalid_count(&self, validator: &Address) -> u64 {
+        self.counts.get(validator).copied().unwrap_or(0)
     }
 }
 

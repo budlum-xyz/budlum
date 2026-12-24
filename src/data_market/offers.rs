@@ -338,7 +338,7 @@ impl MarketplaceRegistry {
     /// # Errors
     ///
     /// Returns an error if the operation fails.
-    pub fn purchase_signing_hash(
+    pub(crate) fn purchase_signing_hash(
         authorization: &SaleAuthorization,
         buyer: Address,
         grantee: Address,
@@ -735,19 +735,6 @@ impl MarketplaceRegistry {
         Ok(())
     }
 
-    #[must_use]
-    pub fn get_encryption_policy(&self, version: u32) -> Option<&EncryptionPolicy> {
-        self.encryption_policies.get(&version)
-    }
-
-    #[must_use]
-    pub fn active_encryption_policies(&self) -> Vec<&EncryptionPolicy> {
-        self.encryption_policies
-            .values()
-            .filter(|policy| policy.active)
-            .collect()
-    }
-
     /// Performs the requested operation.
     ///
     /// # Errors
@@ -988,14 +975,6 @@ impl MarketplaceRegistry {
         self.purchase_receipts
             .insert(receipt.receipt_id, receipt.clone());
         Ok((grant_id, receipt))
-    }
-
-    #[must_use]
-    pub fn get_sale_authorization(
-        &self,
-        authorization_id: &SaleAuthorizationId,
-    ) -> Option<&SaleAuthorization> {
-        self.sale_authorizations.get(authorization_id)
     }
 
     /// Strict AI gate. Returns `Ok(None)` for non-Polen `input_ref` payloads
@@ -1463,6 +1442,30 @@ impl MarketplaceRegistry {
             })
             .cloned()
             .collect()
+    }
+}
+
+#[cfg(test)]
+impl MarketplaceRegistry {
+    #[must_use]
+    pub(crate) fn get_encryption_policy(&self, version: u32) -> Option<&EncryptionPolicy> {
+        self.encryption_policies.get(&version)
+    }
+
+    #[must_use]
+    pub(crate) fn active_encryption_policies(&self) -> Vec<&EncryptionPolicy> {
+        self.encryption_policies
+            .values()
+            .filter(|policy| policy.active)
+            .collect()
+    }
+
+    #[must_use]
+    pub(crate) fn get_sale_authorization(
+        &self,
+        authorization_id: &SaleAuthorizationId,
+    ) -> Option<&SaleAuthorization> {
+        self.sale_authorizations.get(authorization_id)
     }
 }
 

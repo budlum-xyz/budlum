@@ -415,12 +415,6 @@ impl<'a> BridgeRelayerPipeline<'a> {
             .map(super::event_tree::DomainEventTree::root)
     }
 
-    /// Generate a Merkle proof for an event at a given index in a domain's tree.
-    #[must_use]
-    pub fn event_proof(&self, domain: DomainId, index: usize) -> Option<MerkleProof> {
-        self.event_trees.get(&domain).and_then(|t| t.proof(index))
-    }
-
     /// Get the bridge state for inspection.
     #[must_use]
     pub fn bridge_state(&self) -> &BridgeState {
@@ -440,6 +434,15 @@ impl<'a> BridgeRelayerPipeline<'a> {
         current_height: u64,
     ) -> Vec<(Address, crate::core::money::Bud)> {
         self.bridge.sweep_expired_locks(current_height)
+    }
+}
+
+#[cfg(test)]
+impl BridgeRelayerPipeline<'_> {
+    /// Generate a Merkle proof for an event at a given index in a domain's tree.
+    #[must_use]
+    pub(crate) fn event_proof(&self, domain: DomainId, index: usize) -> Option<MerkleProof> {
+        self.event_trees.get(&domain).and_then(|t| t.proof(index))
     }
 }
 
