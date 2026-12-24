@@ -176,10 +176,9 @@ mod tests {
              did, and it is here so the two branches cannot drift apart again"
         );
         assert!(
-            registry
+            !registry
                 .settled_agent_payments
-                .get(&escrowed.payment_id)
-                .is_none(),
+                .contains_key(&escrowed.payment_id),
             "a refused settle must not write a receipt"
         );
     }
