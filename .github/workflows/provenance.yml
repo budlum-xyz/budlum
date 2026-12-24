@@ -79,6 +79,13 @@ jobs:
       # repository secret PQ_RELEASE_SEED (hex); without it the step says so and
       # the artifact carries the Sigstore attestation alone, which is stated in
       # the log instead of being skipped silently.
+      #
+      # The tool is built before the seed is there: a build script or a macro of
+      # a dependency runs with the environment of its step, so the step that
+      # holds the seed starts a finished binary and compiles nothing.
+      - name: Build the release signer
+        run: cargo build --release --locked --manifest-path xtask/release/Cargo.toml --target-dir /tmp/release-signer
+
       - name: Sign the SBOM with SLH-DSA-SHAKE-256s
         env:
           PQ_RELEASE_SEED: ${{ secrets.PQ_RELEASE_SEED }}
@@ -89,12 +96,14 @@ jobs:
             exit 0
           fi
           umask 077
+          signer=/tmp/release-signer/release/budlum-release
+          trap 'rm -f /tmp/pq-release-seed.hex' EXIT
           printf '%s\n' "${PQ_RELEASE_SEED}" > /tmp/pq-release-seed.hex
-          cargo run -q --release --manifest-path xtask/release/Cargo.toml -- \
-            sign-release /tmp/pq-release-seed.hex . pq-signature sbom.cdx.json
+          unset PQ_RELEASE_SEED
+          "$signer" sign-release /tmp/pq-release-seed.hex . pq-signature sbom.cdx.json
           rm -f /tmp/pq-release-seed.hex
-          cargo run -q --release --manifest-path xtask/release/Cargo.toml -- \
-            verify-release release/RELEASE_PUBKEY.hex pq-signature/RELEASE.manifest pq-signature/RELEASE.manifest.sig \
+          cp sbom.cdx.json pq-signature/
+          "$signer" verify-release release/RELEASE_PUBKEY.hex pq-signature/RELEASE.manifest pq-signature/RELEASE.manifest.sig \
             || { echo "::error::the SBOM signature does not verify under the pinned release key"; exit 1; }
 
       - name: SBOM artifact

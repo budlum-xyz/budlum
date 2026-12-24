@@ -1021,7 +1021,7 @@ impl ExternalFinalityAdapter for NearDoomslugAdapter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest;
@@ -1082,7 +1082,9 @@ mod tests {
     }
 
     fn build_near_fixture() -> NearFixture {
-        let ed_keys: Vec<KeyPair> = (0..4).map(|_| KeyPair::generate().unwrap()).collect();
+        let ed_keys: Vec<KeyPair> = (0x4E..0x52)
+            .map(|seed| KeyPair::from_seed(&[seed; 32]).unwrap())
+            .collect();
         let stakes = [300u128, 250, 250, 200]; // total = 1000; first 3 = 800 > 666
 
         let bps: Vec<NearBlockProducer> = (0..4)
@@ -1095,7 +1097,7 @@ mod tests {
             })
             .collect();
 
-        let next_ed = KeyPair::generate().unwrap();
+        let next_ed = KeyPair::from_seed(&[0x52; 32]).unwrap();
         let next_bps = vec![NearBlockProducer {
             account_id: "next0.poolv1.near".into(),
             ed25519_pubkey: next_ed.public_key_bytes(),
@@ -1494,5 +1496,25 @@ mod tests {
             &fx.golden,
             fx.b0.prev_hash,
         );
+    }
+
+    /// The family's row of the shared adapter card.
+    pub(crate) fn card() -> crate::tests::external_adapter_cards::Card {
+        let NearFixture { pinned, golden, .. } = build_near_fixture();
+        let policy = VerificationPolicy {
+            min_depth: DOOMSLUG_BFT_DEPTH,
+            require_declared_match: true,
+            max_age: 100,
+            now: 130_000_010,
+            require_slashable: false,
+        };
+        crate::tests::external_adapter_cards::Card {
+            spec: crate::cross_domain::external::intake::AdapterSpec::NearDoomslugBft {
+                network: golden.network.clone(),
+                pinned: Some(pinned),
+            },
+            policy,
+            golden,
+        }
     }
 }

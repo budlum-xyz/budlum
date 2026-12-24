@@ -39,8 +39,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::ldf::{
     dec_u128, hash_fields, hex32, hex_bytes, hex_opt32, keyed_root, lane_root, member_leaf,
-    verify_lane, LaneMemberWire, LaneSignature, LdfSubject, LdfVerifyError, Quorum, SignedAt,
-    LANE_B_TAG, LANE_SET_DOMAIN,
+    total_weight, verify_lane, LaneMemberWire, LaneSignature, LdfSubject, LdfVerifyError, Quorum,
+    SignedAt, LANE_B_TAG, LANE_SET_DOMAIN,
 };
 
 /// The domain of the precommit message lane A's BLS quorum signs.
@@ -486,7 +486,7 @@ fn verify_bls_quorum(
     backend: &dyn BlsBackend,
 ) -> Result<(), ExportError> {
     let signers = bls_signers(lane_a.len(), &bls.signers)?;
-    let total = lane_a.iter().fold(0u128, |a, m| a.saturating_add(m.weight));
+    let total = total_weight(lane_a.iter().map(|m| m.weight));
     let mut signed = 0u128;
     let mut keys = Vec::with_capacity(signers.len());
     for i in &signers {
@@ -499,7 +499,7 @@ fn verify_bls_quorum(
         keys.push(key);
         signed = signed.saturating_add(member.weight);
     }
-    if total == 0 || signed.saturating_mul(3) < total.saturating_mul(2) {
+    if !Quorum::TwoThirds.reached(signed, total) {
         return Err(ExportError::NoQuorum("lane A"));
     }
     if bls.aggregate_signature.len() != BLS_SIGNATURE_LEN {

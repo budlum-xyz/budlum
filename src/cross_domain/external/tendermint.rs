@@ -2555,7 +2555,7 @@ impl ExternalFinalityAdapter for TendermintFinalityAdapter {
 pub const BACKING_SLASHABLE: bool = true;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::core::address::Address;
 
@@ -4886,5 +4886,21 @@ mod tests {
             &golden,
             commit.last_block_hash,
         );
+    }
+
+    /// The family's row of the shared adapter card.
+    pub(crate) fn card() -> crate::tests::external_adapter_cards::Card {
+        let commit = noble_commit();
+        let golden = evidence_for(&adapter(), &commit);
+        let policy = policy();
+        crate::tests::external_adapter_cards::Card {
+            spec: crate::cross_domain::external::intake::AdapterSpec::TendermintCommit {
+                network: golden.network.clone(),
+                chain_id: commit.chain_id.clone(),
+                validator_set_hash: Some(validator_set_hash(&commit.validators)),
+            },
+            policy,
+            golden,
+        }
     }
 }

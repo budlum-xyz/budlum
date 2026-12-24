@@ -69,6 +69,7 @@ use crate::cross_domain::external::spec::{
     FinalityAttestation, FinalityKind, RawConsensusEvidence, SecurityBacking, TimeUnit, TrustModel,
     VerificationPolicy,
 };
+use crate::crypto::facts::{AssumptionClass, CryptoObserver, ObservedScheme};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -1256,16 +1257,30 @@ impl ExternalFinalityAdapter for BitcoinSpvAdapter {
     /// pointer the submitter chose; hashing it would launder an unverified claim
     /// into a slash. Two headers are the minimum witness that says "this block
     /// exists and the tip descends from it".
+    ///
+    /// The headers are verified again first. The clock is the one check left
+    /// out: it was made when the evidence was accepted, against the block that
+    /// accepted it.
     fn attested_parent(&self, evidence: &RawConsensusEvidence) -> Option<[u8; 32]> {
-        let payload = &evidence.payload;
-        let count =
-            usize::try_from(u32::from_le_bytes(payload.get(0..4)?.try_into().ok()?)).ok()?;
-        if !(2..=MAX_HEADERS).contains(&count) {
-            return None;
-        }
-        let base = 4usize.checked_add(count.checked_sub(2)?.checked_mul(HEADER_LEN)?)?;
-        let raw = payload.get(base..base.checked_add(HEADER_LEN)?)?;
-        Some(sha256d(raw))
+        let policy = VerificationPolicy {
+            now: u64::MAX,
+            ..VerificationPolicy::reverification()
+        };
+        let headers = self.verify_chain(evidence, &policy).ok()?.headers;
+        let parent = headers.len().checked_sub(2)?;
+        headers.get(parent).map(|header| header.hash)
+    }
+
+    /// Bitcoin's own claim rests on double SHA-256 and nothing else.
+    fn verify_observed(
+        &self,
+        evidence: &RawConsensusEvidence,
+        policy: &VerificationPolicy,
+        observer: &mut dyn CryptoObserver,
+    ) -> Result<FinalityAttestation, AdapterError> {
+        let attestation = self.verify(evidence, policy)?;
+        observer.observe(ObservedScheme::Proof(AssumptionClass::Hash));
+        Ok(attestation)
     }
 
     fn fault_probes(&self) -> Vec<FaultProbe> {
@@ -1374,7 +1389,7 @@ pub(crate) fn spv_evidence(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::domain::finality_proof_model::{
         DepthClass, ExternalShapeError, FinalityProofShape, QuorumClass, TrustAnchor,
@@ -1428,24 +1443,21 @@ mod tests {
     fn attested_parent_is_the_parent_header_inside_the_payload_or_none() {
         let headers = header_bytes();
         let adapter = adapter();
-        let refs: Vec<&[u8; HEADER_LEN]> = headers.iter().collect();
-        let submitter = Address::from([0x11; 32]);
-
-        let single = spv_evidence(&adapter, "mainnet", &refs[0..1], submitter);
-        assert_eq!(adapter.attested_parent(&single), None);
-
-        let pair = spv_evidence(&adapter, "mainnet", &refs[0..2], submitter);
+        let mut evidence = golden(&adapter);
         assert_eq!(
-            adapter.attested_parent(&pair),
-            Some(sha256d(headers[0].as_slice()))
-        );
-
-        let triple = spv_evidence(&adapter, "mainnet", &refs[0..3], submitter);
-        assert_eq!(
-            adapter.attested_parent(&triple),
-            Some(sha256d(headers[1].as_slice())),
+            adapter.attested_parent(&evidence),
+            Some(sha256d(headers[headers.len() - 2].as_slice())),
             "the parent is the second-to-last header, never the first and never the tip"
         );
+
+        // Headers the pinned chain does not hold name no parent, however well
+        // they parse: too few of them, or one with a changed nonce.
+        let refs: Vec<&[u8; HEADER_LEN]> = headers.iter().skip(1).take(2).collect();
+        let short = spv_evidence(&adapter, "mainnet", &refs, Address::from([0x11; 32]));
+        assert_eq!(adapter.attested_parent(&short), None);
+        let nonce = 4 + 4 * HEADER_LEN + 76;
+        evidence.payload[nonce] ^= 1;
+        assert_eq!(adapter.attested_parent(&evidence), None);
     }
 
     fn header_bytes() -> Vec<[u8; HEADER_LEN]> {
@@ -1905,5 +1917,21 @@ mod tests {
             verified.headers.last().expect("tip").bits,
             expected_epoch2_bits
         );
+    }
+
+    /// The family's row of the shared adapter card.
+    pub(crate) fn card() -> crate::tests::external_adapter_cards::Card {
+        let adapter = adapter();
+        let golden = golden(&adapter);
+        let pinned = adapter.anchor.expect("the sample is pinned");
+        let policy = policy();
+        crate::tests::external_adapter_cards::Card {
+            spec: crate::cross_domain::external::intake::AdapterSpec::BitcoinSpv {
+                network: golden.network.clone(),
+                anchor: Some(pinned),
+            },
+            policy,
+            golden,
+        }
     }
 }

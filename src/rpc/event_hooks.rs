@@ -120,10 +120,7 @@ impl EventHook {
         chain: ChainHandle,
         to_json: fn(crate::core::block::Block) -> serde_json::Value,
     ) {
-        let client = match reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-        {
+        let client = match http_client() {
             Ok(client) => client,
             Err(e) => {
                 tracing::warn!("event hook disabled: {e}");
@@ -205,6 +202,17 @@ impl EventHook {
             .await;
         }
     }
+}
+
+/// The client of the deliveries. It follows no redirect: a delivery belongs to
+/// the URL the operator set, and an answer from there must not make the node
+/// send a request to a service of its own network. A redirect is a refusal,
+/// as every other answer that is no success.
+fn http_client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
 }
 
 /// The HMAC-SHA256 of `"<timestamp>.<body>"` under `secret`.
@@ -299,6 +307,32 @@ mod tests {
         // A captured delivery replayed later is refused by its timestamp.
         assert!(verify(SECRET, &header, body, 2_000, 300).is_err());
         assert!(verify(SECRET, "v1=00", body, 1_000, 300).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_delivery_goes_to_no_other_address_than_the_one_set() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        crate::crypto::tls::install_default_provider();
+        let inner = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let outer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let elsewhere = inner.local_addr().unwrap();
+        let url = format!("http://{}/hook", outer.local_addr().unwrap());
+        let backend = async {
+            let (mut stream, _) = outer.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            assert!(stream.read(&mut request).await.unwrap() > 0);
+            let answer = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nlocation: http://{elsewhere}/\r\n\
+                 content-length: 0\r\nconnection: close\r\n\r\n"
+            );
+            stream.write_all(answer.as_bytes()).await.unwrap();
+        };
+        let client = http_client().unwrap();
+        let send = client.post(&url).body("{}").send();
+        let (sent, ()) = tokio::join!(send, backend);
+        assert_eq!(sent.unwrap().status(), 307, "the redirect is the answer");
+        let reached = tokio::time::timeout(Duration::from_millis(50), inner.accept()).await;
+        assert!(reached.is_err(), "nothing connects to {elsewhere}");
     }
 
     #[test]

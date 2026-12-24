@@ -388,8 +388,9 @@ impl ChainKeyNiDkgAdapter {
         policy: &VerificationPolicy,
     ) -> Result<FinalityAttestation, AdapterError> {
         if evidence.adapter != self.descriptor.id {
-            return Err(AdapterError::ConsensusRule {
-                rule: "evidence adapter ID does not match ChainKeyNiDkgAdapter".into(),
+            return Err(AdapterError::WrongAdapter {
+                expected: self.descriptor.name.clone(),
+                found: hex::encode(evidence.adapter.as_bytes()),
             });
         }
         if evidence.evidence_version != EVIDENCE_VERSION {
@@ -572,7 +573,7 @@ impl ExternalFinalityAdapter for ChainKeyNiDkgAdapter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::chain::finality::sign_bls;
     use crate::core::address::Address;
@@ -725,5 +726,20 @@ mod tests {
             adapter.verify(&ev, &VerificationPolicy::strict(0)),
             Err(AdapterError::ConsensusRule { .. })
         ));
+    }
+
+    /// The family's row of the shared adapter card.
+    pub(crate) fn card() -> crate::tests::external_adapter_cards::Card {
+        let (adapter, golden) = sample_adapter_with_golden();
+        let pinned = adapter.pinned.expect("the sample is pinned");
+        let policy = VerificationPolicy::strict(0);
+        crate::tests::external_adapter_cards::Card {
+            spec: crate::cross_domain::external::intake::AdapterSpec::ChainKeyNiDkg {
+                network: golden.network.clone(),
+                pinned: Some(pinned),
+            },
+            policy,
+            golden,
+        }
     }
 }

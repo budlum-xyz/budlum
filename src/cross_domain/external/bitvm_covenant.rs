@@ -35,7 +35,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::crypto::facts::{CryptoObserver, ObservedScheme};
+use crate::crypto::facts::{AssumptionClass, CryptoObserver, ObservedScheme};
 use crate::crypto::scheme::SchemeId;
 
 use super::selftest::{BytePatch, ExpectedRefusal, FaultProbe, RefusalKind};
@@ -1057,6 +1057,7 @@ impl ExternalFinalityAdapter for BitVmCovenantAdapter {
         observer: &mut dyn CryptoObserver,
     ) -> Result<FinalityAttestation, AdapterError> {
         let (att, _, used_pq) = self.verify_envelope_and_policy(evidence, policy)?;
+        observer.observe(ObservedScheme::Proof(AssumptionClass::Hash));
         observer.observe(ObservedScheme::Scheme(SchemeId::ED25519));
         if used_pq {
             observer.observe(ObservedScheme::Scheme(SchemeId::BURNED_0102));
@@ -1115,7 +1116,7 @@ impl ExternalFinalityAdapter for BitVmCovenantAdapter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::{admit, ProbeOutcome};
@@ -1469,5 +1470,19 @@ mod tests {
             blank_adapter.verify(&blank_raw, &pow_policy()),
             Err(AdapterError::ConsensusRule { .. })
         ));
+    }
+
+    /// The family's row of the shared adapter card.
+    pub(crate) fn card() -> crate::tests::external_adapter_cards::Card {
+        let (_, pinned, _, _, golden) = fixture();
+        let policy = pow_policy();
+        crate::tests::external_adapter_cards::Card {
+            spec: crate::cross_domain::external::intake::AdapterSpec::BitVmCovenant {
+                network: golden.network.clone(),
+                anchor: Some(pinned),
+            },
+            policy,
+            golden,
+        }
     }
 }

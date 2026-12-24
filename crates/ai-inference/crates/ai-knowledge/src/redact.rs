@@ -38,6 +38,25 @@ const SECRET_KEYWORDS: &[&str] = &[
 /// configs), so exempting the name disables the keyword rule for exactly the
 /// keys that must be masked. The exemption is only for names that cannot hold
 /// a credential.
+/// Names of two words, written without a separator so that `private key`,
+/// `private_key`, `private-key` and `privateKey` are the same name.
+const TWO_WORD_KEYS: &[&str] = &[
+    "apikey",
+    "accesskey",
+    "privatekey",
+    "secretkey",
+    "signingkey",
+    "walletkey",
+    "seedphrase",
+    "recoveryphrase",
+    "secretphrase",
+    "backupphrase",
+];
+
+/// Names whose value is a run of words: masking the first one leaves the rest
+/// of the phrase on the line.
+const PHRASE_KEYWORDS: &[&str] = &["mnemonic", "seed", "phrase"];
+
 const BENIGN_KEYS: &[&str] = &["author", "authors", "max_tokens", "tokenizer", "secretary"];
 
 /// Does a key name carry one of the secret keywords?
@@ -51,7 +70,14 @@ fn is_secret_key(key: &str) -> bool {
     if BENIGN_KEYS.contains(&bare) {
         return false;
     }
-    SECRET_KEYWORDS.iter().any(|kw| key_norm.contains(kw))
+    if SECRET_KEYWORDS.iter().any(|kw| key_norm.contains(kw)) {
+        return true;
+    }
+    let joined: String = bare
+        .chars()
+        .filter(|c| *c != '_' && !c.is_whitespace())
+        .collect();
+    TWO_WORD_KEYS.iter().any(|name| joined.contains(name))
 }
 
 fn is_generic_sk_key(v: &str) -> bool {
@@ -70,7 +96,8 @@ fn is_aws_access_key(v: &str) -> bool {
 
 fn is_github_token(v: &str) -> bool {
     v.len() >= 22
-        && (v.starts_with("ghp_")
+        && (v.starts_with("github_pat_")
+            || v.starts_with("ghp_")
             || v.starts_with("gho_")
             || v.starts_with("ghu_")
             || v.starts_with("ghs_")
@@ -283,9 +310,19 @@ fn redact_key_value(line: &str, report: &mut RedactionReport) -> String {
         out.push_str(head);
         out.push_str(&line[pos..=pos]);
         start = pos + 1;
-        if !is_secret_key(key.trim()) {
+        // `seed phrase: ...`: the last word alone does not name a secret.
+        let mut last_two = key_seg.split_whitespace().rev();
+        let two_words = match (last_two.next(), last_two.next()) {
+            (Some(last), Some(first)) => format!("{first}{last}").to_lowercase(),
+            _ => String::new(),
+        };
+        let two_words = two_words.trim_matches(|c| c == '"' || c == '\'');
+        let named_by_two = TWO_WORD_KEYS.iter().any(|name| two_words.ends_with(name));
+        if !named_by_two && !is_secret_key(key.trim()) {
             continue;
         }
+        let key_lower = key.to_lowercase();
+        let is_phrase = PHRASE_KEYWORDS.iter().any(|kw| key_lower.contains(kw));
 
         let after = &line[start..];
         let trimmed = after.trim_start();
@@ -335,11 +372,20 @@ fn redact_key_value(line: &str, report: &mut RedactionReport) -> String {
 
         // Otherwise the value runs until the next unquoted field delimiter
         // (comma, semicolon, closing bracket, query `&`, or whitespace), and
-        // scanning continues across the rest of the line.
-        let value_end = body
-            .char_indices()
-            .find(|(_, c)| matches!(c, ',' | ';' | ')' | '}' | ']' | '&' | ' ' | '\t'))
-            .map_or(body.len(), |(i, _)| i);
+        // scanning continues across the rest of the line. A phrase holds
+        // whitespace, and a quote that never closes hides where its value
+        // ends: the first goes to the next other delimiter, the second to the
+        // end of the line.
+        let value_end = if quote.is_some() {
+            body.len()
+        } else {
+            body.char_indices()
+                .find(|(_, c)| {
+                    matches!(c, ',' | ';' | ')' | '}' | ']' | '&')
+                        || (!is_phrase && matches!(c, ' ' | '\t'))
+                })
+                .map_or(body.len(), |(i, _)| i)
+        };
         let value = &body[..value_end];
         out.push_str(lead_ws);
         out.push_str(&q);
@@ -672,6 +718,65 @@ pub fn redact_model_strings(value: &serde_json::Value) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_whole_phrase_is_masked_not_its_first_word() {
+        for line in [
+            "mnemonic: abandon ability able about above absent",
+            "MNEMONIC=abandon ability able about above absent",
+            "wallet_seed = abandon ability able about above absent",
+            "seed phrase: abandon ability able about above absent",
+            "my recovery phrase: abandon ability able about above absent",
+            "passphrase: \"abandon ability able about above absent",
+            "password: 'abandon ability able about above absent",
+        ] {
+            let out = redact_text(line);
+            for word in ["abandon", "ability", "absent"] {
+                assert!(!out.text().contains(word), "{line} -> {}", out.text());
+            }
+        }
+        // The next field on the line stays readable.
+        let out = redact_text("mnemonic: abandon ability, height: 7");
+        assert_eq!(
+            out.text(),
+            format!("mnemonic: {REDACTION_TOKEN}, height: 7")
+        );
+    }
+
+    #[test]
+    fn a_secret_named_by_two_words_is_masked() {
+        for line in [
+            "private key: 5f1e2d3c",
+            "Secret Key = 5f1e2d3c",
+            "the api key: 5f1e2d3c",
+            "\"signing key\": \"5f1e2d3c\"",
+            "privateKey: 5f1e2d3c",
+            "{\"walletPrivateKey\":\"5f1e2d3c\"}",
+        ] {
+            let out = redact_text(line);
+            assert!(!out.text().contains("5f1e2d3c"), "{line} -> {}", out.text());
+        }
+        let object = serde_json::json!({
+            "privateKey": "5f1e2d3c",
+            "recovery phrase": "abandon ability",
+            "publicKey": "aa",
+        });
+        let clean = redact_model_strings(&object);
+        assert_eq!(clean["privateKey"], REDACTION_TOKEN);
+        assert_eq!(clean["recovery phrase"], REDACTION_TOKEN);
+        assert_eq!(clean["publicKey"], "aa");
+        let pat = format!("use github_pat_{} here", "11ABCDEFG0abcdefghijkl");
+        assert_eq!(
+            redact_text(&pat).text(),
+            format!("use {REDACTION_TOKEN} here")
+        );
+        // A plain key that names no secret is left alone.
+        assert_eq!(
+            redact_text("public key: 5f1e2d3c").text(),
+            "public key: 5f1e2d3c"
+        );
+        assert_eq!(redact_text("sort key: name").text(), "sort key: name");
+    }
 
     #[test]
     fn dotted_names_are_not_token_shaped_but_mixed_tokens_are() {

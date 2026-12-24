@@ -1138,7 +1138,7 @@ impl ExternalFinalityAdapter for BasedPreconfAdapter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit;
@@ -1573,5 +1573,19 @@ mod tests {
             verify_based_preconf_equivocation(net, &pinned, &proof),
             Err(AdapterError::Crypto { .. })
         ));
+    }
+
+    /// The family's row of the shared adapter card.
+    pub(crate) fn card() -> crate::tests::external_adapter_cards::Card {
+        let (pinned, _, _, golden) = build_fixture("taiko-based-1", [0xBB; 32]);
+        let policy = VerificationPolicy::strict(1_510);
+        crate::tests::external_adapter_cards::Card {
+            spec: crate::cross_domain::external::intake::AdapterSpec::BasedPreconf {
+                network: golden.network.clone(),
+                pinned: Some(pinned),
+            },
+            policy,
+            golden,
+        }
     }
 }

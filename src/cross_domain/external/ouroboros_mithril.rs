@@ -302,13 +302,13 @@ impl PraosSlotProof {
 /// Praos tests `vrf_output / 2^64 < 1 - (1 - f)^(stake / total)`, i.e. the
 /// threshold is `2^64 * (1 - (1 - f)^(stake/total))`. Budlum does not carry
 /// `f` on chain: the epoch's active-slot coefficient is network policy, and
-/// this adapter is handed the threshold the ledger computed rather than
-/// re-deriving it from a coefficient it would have to guess. What the adapter
-/// *does* derive is the relation that matters for security: the threshold must
-/// not exceed `stake / total * 2^64 * f_max`, and `f_max` is the largest
-/// active-slot coefficient Cardano has ever run, 0.22 - so a validator with
-/// one percent of the stake cannot be handed a threshold worth ten percent of
-/// the lottery.
+/// this adapter would have to guess it. What it derives is the relation that
+/// matters for security: a VRF number must fall under
+/// `stake / total * 2^64 * f_max`, and `f_max` is the largest active-slot
+/// coefficient Cardano has ever run, 0.22 - so a validator with one percent of
+/// the stake cannot claim ten percent of the slots. A number between the
+/// ledger's own threshold and this bound is not told apart here; the
+/// certificate over the block is what a wrong slot has to get past.
 pub const MAX_ACTIVE_SLOT_COEFFICIENT_PPM: u128 = 220_000;
 
 /// The lottery space, `2^64`.
@@ -428,9 +428,6 @@ pub struct MithrilEvidence {
     pub state_root: [u8; 32],
     /// The Praos slot proof of the block at that height.
     pub slot_proof: PraosSlotProof,
-    /// The threshold the ledger computed for the producer this epoch, in
-    /// lottery units.
-    pub producer_threshold: u64,
     /// The certificate's signatures.
     pub signatures: Vec<MithrilSignature>,
 }
@@ -515,11 +512,6 @@ impl MithrilEvidence {
                     signature.signature.len()
                 ))
             })?;
-        }
-        if self.producer_threshold == 0 {
-            return Err(rule(
-                "the evidence claims a zero Praos threshold, which no stake entitles",
-            ));
         }
         if self.slot_proof.producer.iter().all(|b| *b == 0) {
             return Err(rule("the slot proof names an all-zero producer"));
@@ -836,21 +828,14 @@ impl OuroborosMithrilAdapter {
             return Err(rule("the block's producer holds zero stake this epoch"));
         }
         // The lottery: a slot is the producer's only when the VRF number falls
-        // under the threshold its stake entitles it to.
-        if u128::from(proof.vrf_output) >= u128::from(decoded.producer_threshold) {
-            return Err(rule(format!(
-                "the VRF number {} is not under the producer's threshold {}",
-                proof.vrf_output, decoded.producer_threshold
-            )));
-        }
-        // And the threshold itself must be one its stake could justify. This is
-        // the line that stops a producer from presenting a threshold of
-        // `2^64` and claiming every slot.
+        // under the largest threshold its pinned stake could justify. The
+        // threshold is computed here: one the evidence brought along would be
+        // a number nobody signed.
         let bound = max_threshold_for(producer_stake, total)?;
-        if u128::from(decoded.producer_threshold) > bound {
+        if u128::from(proof.vrf_output) >= bound {
             return Err(rule(format!(
-                "the producer's threshold {} exceeds the {bound} its {producer_stake} of {total} lovelace could justify",
-                decoded.producer_threshold
+                "the VRF number {} is not under the {bound} its producer's {producer_stake} of {total} lovelace could justify",
+                proof.vrf_output
             )));
         }
         let message = praos_vote_message(
@@ -1218,13 +1203,6 @@ pub(crate) mod tests {
                     keypair(producer_seed).sign(&slot_message),
                 ),
             },
-            // One sixth of the lottery space: exactly the bound a 1/6 stake
-            // holder can justify at the maximum active-slot coefficient.
-            producer_threshold: u64::try_from(
-                max_threshold_for(1_000_000_000_000_000_000, 6_000_000_000_000_000_000)
-                    .expect("bound"),
-            )
-            .expect("fits"),
             signatures,
         };
         let bytes = payload.encode().expect("encodes");
@@ -1497,15 +1475,19 @@ pub(crate) mod tests {
         );
     }
 
-    /// The Praos lottery: a VRF number at or above the producer's threshold
-    /// means the slot was not theirs.
+    /// The Praos lottery: a VRF number at or above what a sixth of the stake
+    /// could justify means the slot was not the producer's, and the evidence
+    /// has no way to bring another threshold.
     #[test]
     fn a_vrf_number_above_the_producers_threshold_is_refused() {
         let base = decoded(&golden_evidence());
-        let threshold = base.producer_threshold;
+        let threshold = u64::try_from(
+            max_threshold_for(1_000_000_000_000_000_000, 6_000_000_000_000_000_000).expect("bound"),
+        )
+        .expect("fits");
         // At the threshold the lottery fails (the test is strict), and above
         // it by one or by everything still fails.
-        for output in [threshold, threshold + 1, u64::MAX] {
+        for output in [threshold - 1, threshold, threshold + 1, u64::MAX] {
             let evidence = with_payload(&base, |copy| {
                 copy.slot_proof.vrf_output = output;
                 // Re-sign so only the lottery comparison can refuse.
@@ -1521,35 +1503,17 @@ pub(crate) mod tests {
                 copy.slot_proof.signature =
                     PraosSlotProof::signature_field(keypair(1).sign(&message));
             });
-            let refused = adapter()
-                .verify(&evidence, &policy())
-                .expect_err("the slot was not the producer's");
+            let answer = adapter().verify(&evidence, &policy());
+            if output < threshold {
+                answer.expect("one under the bound is the producer's slot");
+                continue;
+            }
+            let refused = answer.expect_err("the slot was not the producer's");
             assert!(
                 matches!(refused, AdapterError::ConsensusRule { .. }),
                 "{output}: {refused:?}"
             );
         }
-    }
-
-    /// The bound on the threshold itself: a producer cannot present a
-    /// threshold larger than its stake could justify and claim every slot.
-    #[test]
-    fn a_threshold_above_what_the_producers_stake_justifies_is_refused() {
-        let base = decoded(&golden_evidence());
-        let honest_bound =
-            max_threshold_for(1_000_000_000_000_000_000, 6_000_000_000_000_000_000).expect("bound");
-        // One unit above the bound is already a claim the stake cannot back.
-        let too_generous = u64::try_from(honest_bound + 1).expect("fits");
-        let evidence = with_payload(&base, |copy| {
-            copy.producer_threshold = too_generous;
-        });
-        let refused = adapter()
-            .verify(&evidence, &policy())
-            .expect_err("a threshold its stake cannot justify is a claim on every slot");
-        assert!(
-            matches!(refused, AdapterError::ConsensusRule { .. }),
-            "{refused:?}"
-        );
     }
 
     /// A block produced by a key that holds no stake this epoch is not a block
@@ -1780,5 +1744,23 @@ pub(crate) mod tests {
             producer_address(&public_of(1)),
             producer_address(&public_of(2))
         );
+    }
+
+    /// The family's row of the shared adapter card.
+    pub(crate) fn card() -> crate::tests::external_adapter_cards::Card {
+        let golden = golden_evidence();
+        let pinned = PinnedPraosEpochs {
+            chain_id: CHAIN_ID,
+            epochs: vec![stake_distribution(EPOCH)],
+        };
+        let policy = policy();
+        crate::tests::external_adapter_cards::Card {
+            spec: crate::cross_domain::external::intake::AdapterSpec::OuroborosMithril {
+                network: golden.network.clone(),
+                pinned: Some(pinned),
+            },
+            policy,
+            golden,
+        }
     }
 }
