@@ -3860,6 +3860,7 @@ impl IntakeState {
         let outcome = match state {
             RoundState::AgreedClaim { attestation, .. } => {
                 let winner = *attestation;
+                let slot = (winner.height, winner.evidence_version);
                 let winner_claim = winner.claim_digest();
                 if let Err(err) = self.guard.check_claim_allowed(
                     &key,
@@ -3882,7 +3883,21 @@ impl IntakeState {
                     return Err(IntakeError::MissingCarrier);
                 };
                 match self.registry.commit_attestation(&winner, carrier) {
-                    Ok(()) => Ok(Some(winner)),
+                    Ok(()) => {
+                        // The vote that closed the round carries the winning
+                        // claim, so its parent is the winner's.
+                        let carries_winner = verdict
+                            .as_ref()
+                            .is_ok_and(|att| att.claim_digest() == winner_claim);
+                        let parent = carries_winner
+                            .then(|| adapter.attested_parent(evidence))
+                            .flatten();
+                        if let (Some(parent), Some(reg)) = (parent, self.registry.domain_mut(&key))
+                        {
+                            reg.attested_parents.insert(slot, parent);
+                        }
+                        Ok(Some(winner))
+                    }
                     Err(err) => {
                         self.quorum = quorum_before;
                         Err(IntakeError::Registry(err))
@@ -5557,6 +5572,7 @@ pub(crate) mod variant_table {
                 network: "chia-mainnet".to_string(),
                 pinned: Some(PinnedPoSpaceAnchor {
                     genesis_challenge: h(3),
+                    genesis_height: 7,
                     min_plot_k: 20,
                     min_iterations_per_block: 1,
                     max_iterations_per_block: 1_000_000,
@@ -7556,6 +7572,7 @@ mod tests {
             declared_root: commit.state_root,
             submitter: addr(2),
         };
+        let first_wave = my_raw.clone();
         let my_spec = AdapterSpec::MysticetiDag {
             network: my_net.to_string(),
             committee: Some(my_comm),
@@ -7574,6 +7591,37 @@ mod tests {
                 None,
             )
             .expect("register mysticeti");
+        // The next anchor descends from this one. That is no refutation of it:
+        // whoever shows the honest successor must not take the carrier's bond.
+        intake
+            .submit_evidence(&first_wave, None)
+            .expect("first wave settles");
+        let next = MysticetiAnchorCommitment {
+            state_root: [0x71; 32],
+            tx_root: [0x72; 32],
+            event_root: [0x73; 32],
+            block_hash: [0x74; 32],
+            parent_anchor_digest: anchor_v.digest(my_net),
+        };
+        let next_anchor = sign_my(11, next.digest(), vec![next.parent_anchor_digest]);
+        let next_vote = sign_my(12, [0x81; 32], vec![next_anchor.digest(my_net)]);
+        let next_decision = sign_my(13, [0x91; 32], vec![next_vote.digest(my_net)]);
+        let successor = RawConsensusEvidence {
+            payload: encode_mysticeti_evidence(&MysticetiWaveEvidence {
+                commitment: next.clone(),
+                anchor: next_anchor,
+                voting_vertices: vec![next_vote],
+                decision_vertices: vec![next_decision],
+            }),
+            declared_height: 11,
+            declared_root: next.state_root,
+            submitter: addr(3),
+            ..first_wave
+        };
+        assert!(matches!(
+            intake.adjudicate_ancestry(&successor, addr(3), None),
+            Err(IntakeError::InvalidContradiction { ref reason }) if reason.contains("descends")
+        ));
         let fork_v = sign_my(10, [0xEE; 32], vec![commit.parent_anchor_digest]);
         let my_proof = MysticetiEquivocationProof {
             vertex_a: anchor_v,

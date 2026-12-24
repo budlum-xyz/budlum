@@ -98,6 +98,10 @@ pub const TAG_POSPACE_SIGNAGE: &[u8] = b"BDLM_POSPACE_EXT_SIGNAGE_V1";
 pub struct PinnedPoSpaceAnchor {
     /// Canonical genesis (or checkpointed sub-slot) challenge digest.
     pub genesis_challenge: Hash32,
+    /// Height of the block that challenge closes. The segment starts one
+    /// above it, so a height is a place in the chain and not a number its
+    /// miner picked.
+    pub genesis_height: u64,
     /// Minimum accepted plot size parameter `k` (`16..=50`).
     pub min_plot_k: u8,
     /// Minimum sequential SHA-256 VDF iterations required per block (`>= 1`).
@@ -324,6 +328,17 @@ pub const fn block_space_time_weight(plot_k: u8, difficulty: u64, vdf_iterations
     let d_weight = difficulty as u128;
     let i_weight = vdf_iterations as u128;
     k_weight.saturating_mul(d_weight).saturating_mul(i_weight)
+}
+
+/// Hashes a single valid block cost whoever made it: the tries its quality
+/// target expects, and the VDF steps. `block_space_time_weight` is the chain's
+/// own fork-choice weight and is far larger, because it multiplies the three;
+/// reporting it as work would price a forgery above what it costs.
+#[must_use]
+fn block_proven_work(plot_k: u8, difficulty: u64, vdf_iterations: u64) -> u128 {
+    let accepted = u128::from(quality_target_u64(difficulty, plot_k)).saturating_add(1);
+    let tries = (1u128 << 64).checked_div(accepted).unwrap_or(0);
+    tries.saturating_add(u128::from(vdf_iterations))
 }
 
 /// Canonical message signed by a farmer/timelord for a single signage point.
@@ -684,6 +699,7 @@ impl PoSpaceVdfAdapter {
         // hash VDF output, cumulative space-time weight, and infusion hash.
         let mut parent_infusion = pinned.genesis_challenge;
         let mut running_weight = decoded.base_cumulative_weight;
+        let mut proven_work = 0u128;
         let mut prev_pos: Option<(u64, u64, u8)> = None;
 
         for block in &decoded.blocks {
@@ -705,9 +721,9 @@ impl PoSpaceVdfAdapter {
                             .into(),
                     });
                 }
-            } else if block.height == 0 {
+            } else if Some(block.height) != pinned.genesis_height.checked_add(1) {
                 return Err(AdapterError::ConsensusRule {
-                    rule: "pospace-vdf block height must be >= 1".into(),
+                    rule: "pospace-vdf segment does not start one above the pinned height".into(),
                 });
             }
 
@@ -787,6 +803,11 @@ impl PoSpaceVdfAdapter {
 
             let delta =
                 block_space_time_weight(block.plot_k, block.difficulty, block.vdf_iterations);
+            proven_work = proven_work.saturating_add(block_proven_work(
+                block.plot_k,
+                block.difficulty,
+                block.vdf_iterations,
+            ));
             running_weight =
                 running_weight
                     .checked_add(delta)
@@ -841,9 +862,8 @@ impl PoSpaceVdfAdapter {
             return Err(AdapterError::UnslashableBacking);
         }
 
-        let weight_bits = 128u32.saturating_sub(verified_segment_weight.leading_zeros());
         let security = SecurityBacking::Work {
-            difficulty_bits: weight_bits,
+            difficulty_bits: 128u32.saturating_sub(proven_work.leading_zeros()),
         };
 
         let att = FinalityAttestation {
@@ -1057,6 +1077,7 @@ mod tests {
         };
         let pinned = PinnedPoSpaceAnchor {
             genesis_challenge,
+            genesis_height: 99,
             min_plot_k: 32,
             min_iterations_per_block: 32,
             max_iterations_per_block: 1_024,
@@ -1095,7 +1116,12 @@ mod tests {
         .expect("a verified attestation has a canonical proof shape");
         assert_eq!(att.height, 101);
         assert_eq!(att.finalized_at, 104);
-        assert!(matches!(att.security, SecurityBacking::Work { .. }));
+        // Five blocks of 64 VDF steps, each with a quality one try finds: 325
+        // hashes, whatever the chain's own weight says.
+        assert!(matches!(
+            att.security,
+            SecurityBacking::Work { difficulty_bits: 9 }
+        ));
 
         // An anchor that asks for a farmer attestation, or pins an attestor key,
         // names the retired post-quantum signature profile and is refused.
@@ -1121,6 +1147,27 @@ mod tests {
             adapter.verify(&attested_raw, &policy),
             Err(AdapterError::Crypto { what }) if what.contains("retired")
         ));
+    }
+
+    /// A segment mined at a height nobody else reaches would never meet a
+    /// contradiction. The pin fixes where the segment starts.
+    #[test]
+    fn a_segment_cannot_choose_its_own_height() {
+        let (_, pinned, _, raw) = build_fixture("chia-hash-only", 5, 1);
+        let policy = VerificationPolicy::strict(110);
+        for genesis_height in [0, 98, 100, u64::MAX] {
+            let adapter = PoSpaceVdfAdapter::new(
+                "chia-hash-only",
+                Some(PinnedPoSpaceAnchor {
+                    genesis_height,
+                    ..pinned.clone()
+                }),
+            );
+            assert!(matches!(
+                adapter.verify(&raw, &policy),
+                Err(AdapterError::ConsensusRule { ref rule }) if rule.contains("pinned height")
+            ));
+        }
     }
 
     #[test]
