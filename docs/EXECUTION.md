@@ -124,8 +124,10 @@ STARK proving on every call.
 
 ## 7. Ethereum JSON-RPC Compatibility Gateway
 
-- Public HTTP and WebSocket listener: `127.0.0.1:18547` (`src/rpc/compat/ethereum/`,
- configured under `[compat.ethereum]` in `config/*.toml`).
+- No listener of its own: the methods the node serves are the opening table of
+ `src/rpc/compat/ethereum/opening.rs` on the node's RPC listeners
+ (`docs/RPC_COMPAT.md`). The gateway module `src/rpc/compat/ethereum.rs` is a
+ library the tests drive; no node opens a socket for it.
 - Method classification table: `src/rpc/compat/ethereum/method_class.rs`
  (`ETH_METHOD_CLASSES`). `debug_traceTransaction` and `debug_traceCall` are served
  exclusively on the loopback operator listener (`127.0.0.1:18557`).
@@ -149,8 +151,8 @@ STARK proving on every call.
  against its own limit and does not charge it again.
 - Foreign transaction lane: `Foreign::Cosmos` (`src/execution/coordinator/foreign/cosmos.rs`),
  `cosmos.tx.v1beta1.TxRaw` under `SIGN_MODE_DIRECT` (`budlum-testnet-1`).
-- Gateways (`src/rpc/compat/cosmos/`): CometBFT JSON-RPC on `127.0.0.1:18550` and
- Cosmos LCD REST on `127.0.0.1:18551` (`[compat.cosmos]`).
+- Gateway (`src/rpc/compat/cosmos.rs`): the CometBFT JSON-RPC and Cosmos LCD REST
+ subsets are a library the tests drive. No node opens a socket for them.
 
 ## 9. Universal Call and Universal Asset Registry
 
