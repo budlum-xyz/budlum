@@ -383,6 +383,42 @@ impl SharedSecurityRegistry {
             .filter(|row| row.status == RestakeStatus::Active)
     }
 
+    /// Whether the row of `validator` still says something at `epoch`: a
+    /// slashed row is quarantine, an active one counts until its attestation
+    /// expires. An exited or expired row only takes a place.
+    fn row_stands(&self, validator: &Address, row: &RestakedValidator, epoch: u64) -> bool {
+        match row.status {
+            RestakeStatus::Slashed => true,
+            RestakeStatus::Exited => false,
+            RestakeStatus::Active => self
+                .attested_at
+                .get(validator)
+                .is_some_and(|at| epoch.saturating_sub(*at) <= MAX_ALLOCATION_AGE_EPOCHS),
+        }
+    }
+
+    fn standing_rows(&self, epoch: u64) -> usize {
+        self.validators
+            .iter()
+            .filter(|(validator, row)| self.row_stands(validator, row, epoch))
+            .count()
+    }
+
+    /// Drop the rows that say nothing any more. The epoch an operator last
+    /// reported stays in `operator_epochs`, so no old event brings one back.
+    fn drop_spent_rows(&mut self, epoch: u64) {
+        let spent: Vec<Address> = self
+            .validators
+            .iter()
+            .filter(|(validator, row)| !self.row_stands(validator, row, epoch))
+            .map(|(validator, _)| *validator)
+            .collect();
+        for validator in spent {
+            self.validators.remove(&validator);
+            self.attested_at.remove(&validator);
+        }
+    }
+
     /// Return `true` iff `(source, operator)` has been permanently slashed.
     #[must_use]
     pub fn is_operator_slashed(&self, source: RestakeSource, operator: &[u8; 20]) -> bool {
@@ -656,9 +692,6 @@ fn observe(
             "shared security allocation event has already been used",
         ));
     }
-    if registry.used_messages.len() >= MAX_USED_ALLOCATION_MESSAGES {
-        return Err(refused("shared security replay set is full"));
-    }
     // Enforce strict per-(source, eth_operator) epoch monotonicity across ALL
     // validators so an unconsumed older operator event cannot silently retire a
     // newer live allocation after the operator moved to another validator.
@@ -702,7 +735,8 @@ fn observe(
             "shared-security zero-unit allocation retires no live validator or operator binding",
         ));
     }
-    if !validator_exists && registry.validators.len() >= MAX_RESTAKED_VALIDATORS {
+    let crowded = !validator_exists && registry.validators.len() >= MAX_RESTAKED_VALIDATORS;
+    if crowded && registry.standing_rows(attested_at) >= MAX_RESTAKED_VALIDATORS {
         return Err(refused("shared security validator table is full"));
     }
     if !registry.operator_epochs.contains_key(&op_key)
@@ -711,6 +745,16 @@ fn observe(
         return Err(refused("shared-security operator epoch table is full"));
     }
 
+    if crowded {
+        registry.drop_spent_rows(attested_at);
+    }
+    // The set answers a repeat by name; what refuses one is the operator's
+    // epoch above, which only rises and is never forgotten. Once full it
+    // starts over: a set that refused instead stopped every report for good,
+    // the ones that lower an allocation included.
+    if registry.used_messages.len() >= MAX_USED_ALLOCATION_MESSAGES {
+        registry.used_messages.clear();
+    }
     registry.used_messages.insert(message_id);
     registry
         .operator_epochs
@@ -1333,6 +1377,74 @@ mod tests {
             .expect("active");
         assert_eq!(row.allocated_units, 1_000);
         assert!(execute_shared_security_tx(&mut state, &ctx(carrier, devnet()), &tx).is_err());
+    }
+
+    /// The replay set and the validator table took rows for good: after
+    /// enough reports nobody could report again, not even a lower allocation.
+    #[test]
+    fn full_tables_give_way_to_a_new_report_and_never_to_an_old_one() {
+        let numbered = |n: usize| {
+            let mut bytes = [0xF0u8; 32];
+            bytes[..8].copy_from_slice(&n.to_le_bytes());
+            bytes
+        };
+        let mut state = state_with_registrar(Address::from([1u8; 32]));
+        let carrier = ctx(Address::from([3u8; 32]), devnet());
+        let validator = Address::from([2u8; 32]);
+        let first = observe_tx(&mut state, &claim(validator, 1_000, 5), 0);
+        execute_shared_security_tx(&mut state, &carrier, &first).expect("records");
+
+        let registry = &mut state.settlement.shared_security;
+        for n in registry.used_messages.len()..MAX_USED_ALLOCATION_MESSAGES {
+            registry.used_messages.insert(numbered(n));
+        }
+        let row = registry.active(&validator).expect("active").clone();
+        for n in 1..MAX_RESTAKED_VALIDATORS {
+            let address = Address::from(numbered(n));
+            let mut other = row.clone();
+            other.budlum_validator = address;
+            other.eth_operator = [0x0B; 20];
+            other.bls_public_key = vec![0x0B; BLS_PUBLIC_KEY_BYTES];
+            registry.validators.insert(address, other);
+            registry.attested_at.insert(address, 0);
+        }
+
+        // A full replay set does not hold back the report of a lower stake,
+        // and what it forgets stays refused.
+        let lower = observe_tx(&mut state, &claim(validator, 1, 6), 1);
+        execute_shared_security_tx(&mut state, &carrier, &lower).expect("a newer report");
+        let units = |state: &AccountState| {
+            let row = state.settlement.shared_security.active(&validator);
+            row.map(|row| row.allocated_units)
+        };
+        assert_eq!(units(&state), Some(1));
+        assert_eq!(state.settlement.shared_security.used_messages.len(), 1);
+        let replay = observe_tx(&mut state, &claim(validator, 1_000, 5), 0);
+        execute_shared_security_tx(&mut state, &carrier, &replay).expect_err("an old report");
+        assert_eq!(units(&state), Some(1));
+
+        // The validator table refuses while its rows stand, and gives the
+        // place of an expired one. A slashed row keeps its own.
+        let slashed = Address::from(numbered(1));
+        let newcomer = Address::from([4u8; 32]);
+        let mut entry = claim(newcomer, 7, 9);
+        entry.eth_operator = [0x0C; 20];
+        entry.bls_public_key = vec![0x0C; BLS_PUBLIC_KEY_BYTES];
+        let entry = observe_tx(&mut state, &entry, 2);
+        state.epoch_index = MAX_ALLOCATION_AGE_EPOCHS;
+        execute_shared_security_tx(&mut state, &carrier, &entry).expect_err("every row stands");
+        let registry = &mut state.settlement.shared_security;
+        assert_eq!(registry.validators.len(), MAX_RESTAKED_VALIDATORS);
+        registry.validators.get_mut(&slashed).expect("row").status = RestakeStatus::Slashed;
+        state.epoch_index += 1;
+        execute_shared_security_tx(&mut state, &carrier, &entry).expect("a place is free");
+        let registry = &state.settlement.shared_security;
+        assert_eq!(registry.validators.len(), 2);
+        assert!(registry.validators.contains_key(&slashed));
+        assert_eq!(registry.attested_at.len(), 2);
+        let replay = observe_tx(&mut state, &claim(validator, 1_000, 5), 0);
+        execute_shared_security_tx(&mut state, &carrier, &replay)
+            .expect_err("a dropped row does not bring an old report back");
     }
 
     #[test]

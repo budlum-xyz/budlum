@@ -604,9 +604,8 @@ impl BridgeState {
     /// [`ReplayNonceStore::mark_processed_at`] records *when* the per-sender
     /// high-water mark was advanced; the height is committed in the replay
     /// root, so a node that mints the same message at a different height
-    /// carries a different root. The mark itself never needs pruning: one
-    /// row per direction and sender bounds the store by the number of
-    /// distinct bridging senders, not by traffic.
+    /// carries a different root. The mark goes in the expiry sweep, once every
+    /// message it stands before has expired.
     ///
     /// # Errors
     ///
@@ -1342,6 +1341,13 @@ impl BridgeState {
             }
         }
         self.drop_settled_rows(current_height);
+        // The longest a lock or a burn message lives, and a reorg on top.
+        self.replay.drop_outlived(
+            current_height,
+            MAX_BURN_EXPIRY_BLOCKS
+                .max(super::bridge_tx::MAX_BRIDGE_LOCK_EXPIRY_BLOCKS)
+                .saturating_add(crate::cross_domain::nonce::FINALITY_PRUNE_DEPTH),
+        );
         Ok(released)
     }
 
