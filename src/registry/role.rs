@@ -67,9 +67,10 @@ pub mod roles {
     pub const VALIDATOR: RoleId = RoleId(1);
     /// Settlement / proof verifier (generic).
     pub const VERIFIER: RoleId = RoleId(2);
-    /// Education domain master verifier - alias to VERIFIER (`RoleId` 2), same primitive,
-    /// Distinct semantic label matrix. Preserves `AI_OPERATOR`=8.
-    pub const MASTER_VERIFIER: RoleId = RoleId(2);
+    /// The education domain's name for [`VERIFIER`]: the same role id. The
+    /// tests hold the two together.
+    #[cfg(test)]
+    pub(crate) const MASTER_VERIFIER: RoleId = RoleId(2);
     /// Cross-domain message relayer (permissionless).
     pub const RELAYER: RoleId = RoleId(3);
     /// ZK proof producer (`BudZKVM` prover). Registration is OPTIONAL, proof

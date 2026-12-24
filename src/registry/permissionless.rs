@@ -633,30 +633,15 @@ impl PermissionlessRegistry {
         )
     }
 
-    /// Education domain master verifier - alias to VERIFIER (`RoleId` 2)
+    /// Registers a relayer bond.
+    ///
+    /// Convenience: integration tests and the registry benchmark open a relayer
+    /// with it; the bond of a transaction arrives through
+    /// [`Self::upsert_stake`].
     ///
     /// # Errors
     ///
-    /// Returns an error if the operation fails.
-    pub fn register_master_verifier(
-        &mut self,
-        account: Address,
-        stake: u64,
-        current_epoch: u64,
-    ) -> Result<(), RegistryError> {
-        self.register(
-            account,
-            crate::registry::role::roles::MASTER_VERIFIER,
-            stake,
-            current_epoch,
-        )
-    }
-
-    /// Performs the requested operation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
+    /// Whatever [`Self::register`] refuses.
     pub fn register_relayer(
         &mut self,
         account: Address,
@@ -723,25 +708,6 @@ impl PermissionlessRegistry {
         self.register(
             account,
             crate::registry::role::roles::AI_OPERATOR,
-            stake,
-            current_epoch,
-        )
-    }
-
-    /// `SocialFi` content validator (`RoleId` 9)
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn register_content_validator(
-        &mut self,
-        account: Address,
-        stake: u64,
-        current_epoch: u64,
-    ) -> Result<(), RegistryError> {
-        self.register(
-            account,
-            crate::registry::role::roles::CONTENT_VALIDATOR,
             stake,
             current_epoch,
         )
@@ -1204,36 +1170,6 @@ impl PermissionlessRegistry {
 
     pub fn is_active_attester(&self, account: &Address) -> bool {
         self.get(account, crate::registry::role::roles::ATTESTER)
-            .is_some_and(Registration::has_role_authority)
-    }
-
-    /// Performs the requested operation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn ensure_active_attester(&self, account: &Address) -> Result<(), RegistryError> {
-        if self.is_active_attester(account) {
-            Ok(())
-        } else {
-            Err(RegistryError::NotActive {
-                account: *account,
-                role: crate::registry::role::roles::ATTESTER,
-            })
-        }
-    }
-
-    pub fn is_active_master_verifier(&self, account: &Address) -> bool {
-        self.is_active(account, crate::registry::role::roles::MASTER_VERIFIER)
-    }
-
-    pub fn is_active_ai_operator(&self, account: &Address) -> bool {
-        self.get(account, crate::registry::role::roles::AI_OPERATOR)
-            .is_some_and(Registration::has_role_authority)
-    }
-
-    pub fn is_active_content_validator(&self, account: &Address) -> bool {
-        self.get(account, crate::registry::role::roles::CONTENT_VALIDATOR)
             .is_some_and(Registration::has_role_authority)
     }
 
@@ -2281,6 +2217,79 @@ impl PermissionlessRegistry {
             section!(b"redelegations", self.redelegations.iter());
         }
         hasher.finalize().into()
+    }
+}
+
+/// Names of single roles that only tests ask for. The chain reaches these
+/// roles by their role ids.
+#[cfg(test)]
+impl PermissionlessRegistry {
+    /// Education domain master verifier - alias to VERIFIER (`RoleId` 2)
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub(crate) fn register_master_verifier(
+        &mut self,
+        account: Address,
+        stake: u64,
+        current_epoch: u64,
+    ) -> Result<(), RegistryError> {
+        self.register(
+            account,
+            crate::registry::role::roles::MASTER_VERIFIER,
+            stake,
+            current_epoch,
+        )
+    }
+
+    /// `SocialFi` content validator (`RoleId` 9)
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub(crate) fn register_content_validator(
+        &mut self,
+        account: Address,
+        stake: u64,
+        current_epoch: u64,
+    ) -> Result<(), RegistryError> {
+        self.register(
+            account,
+            crate::registry::role::roles::CONTENT_VALIDATOR,
+            stake,
+            current_epoch,
+        )
+    }
+
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub(crate) fn ensure_active_attester(&self, account: &Address) -> Result<(), RegistryError> {
+        if self.is_active_attester(account) {
+            Ok(())
+        } else {
+            Err(RegistryError::NotActive {
+                account: *account,
+                role: crate::registry::role::roles::ATTESTER,
+            })
+        }
+    }
+
+    pub(crate) fn is_active_master_verifier(&self, account: &Address) -> bool {
+        self.is_active(account, crate::registry::role::roles::MASTER_VERIFIER)
+    }
+
+    pub(crate) fn is_active_ai_operator(&self, account: &Address) -> bool {
+        self.get(account, crate::registry::role::roles::AI_OPERATOR)
+            .is_some_and(Registration::has_role_authority)
+    }
+
+    pub(crate) fn is_active_content_validator(&self, account: &Address) -> bool {
+        self.get(account, crate::registry::role::roles::CONTENT_VALIDATOR)
+            .is_some_and(Registration::has_role_authority)
     }
 }
 
