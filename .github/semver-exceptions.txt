@@ -109,3 +109,4 @@ inherent_method_const_removed | PR #270: `LdfParams::lane_a_window`, `LaneKey::s
 method_no_longer_has_receiver | PR #270: `LdfParams::lane_a_window(chain_id)` is the chain's lane A row (one block per slot in production), not a field of one parameter set | PR #270 owner approval
 partial_ord_enum_struct_variant_fields_reordered | PR #270: `LaneKey::Budl` carries the BUDL-2 signer parameter `P` before its root; every hash call binds it, and no ordering of keys is consensus-relevant | PR #270 owner approval
 partial_ord_struct_fields_reordered | PR #270: `DeviceRecord` and `DeviceKey` carry the BUDL-2 signer parameter `P` before their root, for the same reason | PR #270 owner approval
+struct_with_pub_fields_changed_type | PR #270: `settlement::swap::CounterPayment` is an enum (`Slot` or `Event`), so a swap names the one place its counter payment is read from; as a struct it let any proven event of the right amount close the swap (1 item) | PR #270 owner approval

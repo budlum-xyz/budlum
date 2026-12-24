@@ -12,7 +12,6 @@ import {
 } from "../app_binding/BudlumPaymentReceiver.sol";
 import {FinalityMode} from "../external-domain/BudlumFinalityVerifier.sol";
 import {BudlumRemoteAccount, BudlumRemoteAccountFactory} from "../app_binding/BudlumRemoteAccountFactory.sol";
-import {BudlumStateReader} from "../lib/BudlumStateReader.sol";
 
 contract Counter {
     uint256 public count;
@@ -281,7 +280,7 @@ contract AppBindingTest is Harness {
         proof.path = new bytes32[](0);
         proof.paymentsRoot = receiver.paymentLeaf(proof.payment);
         proof.restHash = keccak256("rest");
-        proof.header.version = 8;
+        proof.header.version = 12;
         proof.header.timestampMs = uint128(block.timestamp) * 1000;
         proof.header.checkpointHeight = 20;
         proof.header.hasAppBindingRoot = true;
@@ -294,11 +293,12 @@ contract AppBindingTest is Harness {
         return bytes32(uint256(value) * (type(uint256).max / 255));
     }
 
-    /// Independent SHA-256/LE-length vectors for the payment leaf, V9 header,
-    /// and state-root opening. Prior tests created their trusted state root
-    /// with the same Solidity functions under test and could miss a shared
-    /// Rust/Solidity encoding mismatch.
-    function test_payment_and_v8_header_match_independent_vectors() public {
+    /// The values of `a_payment_proof_hashes_as_the_receiver_contract_does`
+    /// in src/settlement/app_binding.rs, taken there from the node's own types:
+    /// the payment leaf, the checkpoint header and the state root over it. The
+    /// other tests build their state root with the functions under test, so
+    /// this one alone sees a header the node no longer writes.
+    function test_a_payment_proof_hashes_as_the_node_does() public {
         Receiver receiver = new Receiver(new FinalityStub(), _word(1));
         AppBindingPayment memory payment = AppBindingPayment(
             _word(0x11),
@@ -319,7 +319,7 @@ contract AppBindingTest is Harness {
         );
 
         GlobalHeader memory header;
-        header.version = 8;
+        header.version = 12;
         header.globalHeight = 17;
         header.previousGlobalHash = _word(1);
         header.chainId = 45_261;
@@ -331,18 +331,36 @@ contract AppBindingTest is Harness {
         header.replayNonceRoot = _word(6);
         header.proposer = abi.encodePacked(_word(7));
         header.settlementFinalityRoot = _word(8);
-        header.hasStorageRoot = true;
-        header.storageRoot = _word(9);
         header.hasIdentityRoot = true;
-        header.identityRoot = _word(10);
-        header.checkpointHeight = 17;
+        header.identityRoot = _word(9);
+        header.checkpointHeight = 85;
         header.hasAppBindingRoot = true;
-        header.appBindingRoot = _word(11);
+        header.appBindingRoot = _word(10);
+        header.hasObjectLayerRoot = true;
+        header.objectLayerRoot = _word(11);
+        header.hasProofRoot = true;
+        header.proofRoot = _word(12);
+        header.provenHeight = 75;
+        header.hasUlpDomainsRoot = true;
+        header.ulpDomainsRoot = _word(13);
+        header.hasFinalityCertificateRoot = true;
+        header.finalityCertificateRoot = _word(14);
+        header.budRoot = _word(15);
+        header.moduleTreeRoot = _word(16);
+        header.ldfRoot = _word(17);
+        header.prevLdfRoot = _word(18);
+        header.finalHeight = 80;
+        header.finalityPolicyId = 1;
+        header.laneSetRootA = _word(19);
+        header.laneSetRootB = _word(20);
+        header.deepLockDigest = _word(21);
+        header.echoRoot = _word(22);
+        header.sidecarHash = _word(23);
         bytes32 headerHash = receiver.headerHash(header);
-        assertEq(headerHash, hex"570f166c9fc7b73b4fd2934964752678d7789ce7ece8da2552f7f184becd8151", "V9 header fixture");
+        assertEq(headerHash, hex"fd045c49dc2ebe1bdea3e639fe093a67d91ca7c4f01792820ea24f2f6bdf815b", "header fixture");
         assertEq(
-            receiver.stateRootFromOpening(_word(12), headerHash),
-            hex"7215039be4c3172fb04d6e331d2c77f62772e0223ed0ed6e53ee642cc426ce84",
+            receiver.stateRootFromOpening(_word(24), headerHash),
+            hex"1241807d2709250ebc12874b17d0a56c33c376929054ee3d1befc3472092880e",
             "state root opening fixture"
         );
     }
@@ -445,11 +463,14 @@ contract AppBindingTest is Harness {
         Receiver receiver = new Receiver(finality, appId);
 
         PaymentProof memory zeroVer = _proof(receiver, finality, appId);
-        zeroVer.header.version = 0;
-        assertTrue(
-            keccak256(bytes(receiver.checkPayment(zeroVer))) == keccak256("header version"),
-            "version 0 header must be refused"
-        );
+        uint16[3] memory others = [uint16(0), 11, 13];
+        for (uint256 i = 0; i < others.length; i++) {
+            zeroVer.header.version = others[i];
+            assertTrue(
+                keccak256(bytes(receiver.checkPayment(zeroVer))) == keccak256("header version"),
+                "a header of another version must be refused"
+            );
+        }
 
         PaymentProof memory deepPath = _proof(receiver, finality, appId);
         deepPath.path = new bytes32[](65);
@@ -521,7 +542,7 @@ contract AppBindingTest is Harness {
         remoteProof.path = new bytes32[](0);
         remoteProof.paymentsRoot = account.paymentLeaf(remoteProof.payment);
         remoteProof.restHash = keccak256("rest");
-        remoteProof.header.version = 8;
+        remoteProof.header.version = 12;
         remoteProof.header.timestampMs = uint128(block.timestamp) * 1000;
         remoteProof.header.checkpointHeight = 25;
         remoteProof.header.hasAppBindingRoot = true;
@@ -573,12 +594,7 @@ contract AppBindingTest is Harness {
         assertTrue(found, "BudlumOutbound log must be emitted on fulfilment");
     }
 
-    function _stateReaderProbe(IBudlumFinality f, uint64 h) external view returns (bool) {
-        bytes32[] memory sibs = new bytes32[](0);
-        return BudlumStateReader.verifyBalance(f, h, bytes32(uint256(1)), bytes32(uint256(2)), 100, 1, 0, sibs);
-    }
-
-    function test_SecurityGuardsCodelessTargetZeroRootsStateReaderAndZeroDomain() public {
+    function test_SecurityGuardsCodelessTargetZeroRootsAndZeroDomain() public {
         vm.warp(1_800_000_000);
         FinalityStub finality = new FinalityStub();
         bytes32 appId = keccak256("sec-app");
@@ -608,7 +624,7 @@ contract AppBindingTest is Harness {
         p.path = new bytes32[](0);
         p.paymentsRoot = account.paymentLeaf(p.payment);
         p.restHash = keccak256("rest");
-        p.header.version = 8;
+        p.header.version = 12;
         p.header.timestampMs = uint128(block.timestamp) * 1000;
         p.header.checkpointHeight = 30;
         p.header.hasAppBindingRoot = true;
@@ -657,11 +673,7 @@ contract AppBindingTest is Harness {
             "zero stateRootBody must fail checkPayment"
         );
 
-        // 3. BudlumStateReader must return false (not revert) on codeless verifier or height 0.
-        assertTrue(!this._stateReaderProbe(IBudlumFinality(address(0xBEEF)), 30), "codeless finality returns false");
-        assertTrue(!this._stateReaderProbe(finality, 0), "height 0 returns false");
-
-        // 4. BudlumAppBindingClaimer must reject domainKey == 0.
+        // 3. BudlumAppBindingClaimer must reject domainKey == 0.
         ClaimingApp claimer = new ClaimingApp();
         vm.expectPartialRevert(BudlumAppBindingClaimer.InvalidPayout.selector);
         claimer.claim(0, bytes32(uint256(99)));

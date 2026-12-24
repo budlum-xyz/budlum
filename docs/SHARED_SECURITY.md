@@ -27,6 +27,8 @@ payload the event commits to.
    the restaked collateral (one or two transactions).
 2. On Ethereum: bind. The operator records its Budlum validator address and
    its Budlum BLS public key in `BudlumRegistrar`. Both keys sign the binding.
+   The BLS half signs `BudlumRegistrar.bindingMessage`; no Budlum tool produces
+   that signature yet, so nobody can bind before one does.
    The record is the operator's own claim, keyed by `(validator, operator)`: an
    operator may rebind (a key rotation, a move to another validator) and two
    operators may claim the same validator. No claim is the validator's, and no

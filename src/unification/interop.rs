@@ -443,10 +443,10 @@ pub fn interop_json(input: &str) -> Result<serde_json::Value, InteropError> {
 /// WIRING: library - the hash an ERC-7786 gateway and a hub client both
 /// compute; the EVM side recomputes it in Solidity.
 ///
-/// The payload hash of one ERC-7786 message: what the hub registers and
-/// what the EVM gateway recomputes before it calls the recipient.
+/// The payload hash of one ERC-7786 message: what the EVM gateway puts in the
+/// log the hub reads. Both addresses are the bytes the sender named them with.
 #[must_use]
-pub fn erc7786_payload_hash(sender: &[u8], recipient: &[u8; 20], payload: &[u8]) -> [u8; 32] {
+pub fn erc7786_payload_hash(sender: &[u8], recipient: &[u8], payload: &[u8]) -> [u8; 32] {
     hash_fields_bytes(&[b"BDLM_ERC7786_PAYLOAD_V1", sender, recipient, payload])
 }
 
@@ -630,9 +630,19 @@ mod tests {
         assert_eq!(order.fill_instructions[0].destination_chain, "eip155:1");
         assert_eq!(order.max_spent[0].amount, "500");
         assert_eq!(order.fill_deadline, 90);
-        assert_ne!(
-            erc7786_payload_hash(b"a", &[1u8; 20], b"x"),
-            erc7786_payload_hash(b"a", &[1u8; 20], b"y")
+    }
+
+    /// Cross-language known answer: contracts/test/Erc7786Gateway.t.sol pins
+    /// the same value for `BudlumGateway.payloadHash`.
+    #[test]
+    fn the_erc7786_payload_hash_matches_the_gateway() {
+        assert_eq!(
+            hex::encode(erc7786_payload_hash(
+                &[0, 1],
+                &[0x22; 20],
+                &[0xc0, 0xff, 0xee]
+            )),
+            "f5b19acf6dbe397011d80dd9b487b207665d3720c0d5c49190eecdef6db6aa2c"
         );
     }
 }

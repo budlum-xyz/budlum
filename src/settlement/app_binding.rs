@@ -2514,8 +2514,8 @@ mod tests {
         assert_eq!(application_fee_recipient(&state, &pay(user)), None);
     }
 
-    /// Cross-language known answers: contracts/test/Parity.t.sol pins the
-    /// same values for `app_bindingExecutor` and `Budlumapp_bindingClaim`.
+    /// Cross-language known answers: contracts/test/AppBinding.t.sol pins the
+    /// same values for `AppBindingExecutor` and `BudlumAppBindingClaimer`.
     #[test]
     fn event_payload_hashes_match_the_solidity_known_answers() {
         let intent = AppBindingIntent {
@@ -2547,6 +2547,79 @@ mod tests {
         assert_eq!(
             hex::encode(claim_payload_hash([0x66; 32], Address::from([0x77; 32]))),
             "df19fce601b54d83b5233db52f5c9d767af6e434f4839e9382aeae049349d7c1"
+        );
+    }
+
+    /// Cross-language known answers of a payment proof. `BudlumPaymentReceiver`
+    /// (contracts/app_binding) rebuilds the payment leaf, the checkpoint header
+    /// and the state root this chain commits to, and contracts/test/AppBinding.t.sol
+    /// pins these values for it. A header that changes here changes there, or
+    /// no payment can be proven to a contract.
+    #[test]
+    fn a_payment_proof_hashes_as_the_receiver_contract_does() {
+        let payment = AppBindingPayment {
+            payment_id: [0x11; 32],
+            app_binding_id: [0x22; 32],
+            payer: Address::from([0x33; 32]),
+            recipient: Address::from([0x44; 32]),
+            amount: 500,
+            origin_recipient: vec![0xde, 0xad, 0xbe, 0xef],
+            memo_hash: [0x55; 32],
+            paid_at_block: 123,
+            target_chain_id: 1,
+            target_receiver: vec![0x11; 20],
+        };
+        assert_eq!(
+            hex::encode(payment.leaf_hash()),
+            "510b31874ed3e3e1a879168ea6bffc8269ae75d7c30c3c4158001878b45abfd9"
+        );
+        // Every field holds another value, so a swapped pair shows.
+        let header = crate::consensus::global_block::GlobalBlockHeader {
+            version: crate::consensus::global_block::GLOBAL_HEADER_VERSION,
+            global_height: 17,
+            previous_global_hash: [1; 32],
+            chain_id: 45_261,
+            timestamp_ms: 123_456,
+            domain_registry_root: [2; 32],
+            domain_commitment_root: [3; 32],
+            message_root: [4; 32],
+            bridge_state_root: [5; 32],
+            replay_nonce_root: [6; 32],
+            proposer: Some(Address::from([7; 32])),
+            settlement_finality_root: [8; 32],
+            ai_root: None,
+            identity_root: Some([9; 32]),
+            checkpoint_height: 85,
+            external_intake_root: None,
+            app_binding_root: Some([10; 32]),
+            delegation_root: None,
+            object_layer_root: Some([11; 32]),
+            proof_root: Some([12; 32]),
+            proven_height: 75,
+            ulp_domains_root: Some([13; 32]),
+            finality_certificate_root: Some([14; 32]),
+            bud_root: [15; 32],
+            module_tree_root: [16; 32],
+            ldf_root: [17; 32],
+            prev_ldf_root: [18; 32],
+            final_height: 80,
+            finality_policy_id: 1,
+            lane_set_roots: crate::consensus::global_block::LaneSetRoots {
+                lane_a: [19; 32],
+                lane_b: [20; 32],
+            },
+            deep_lock_digest: [21; 32],
+            echo_root: [22; 32],
+            sidecar_hash: [23; 32],
+        };
+        let summary = header.calculate_hash_bytes();
+        assert_eq!(
+            hex::encode(summary),
+            "fd045c49dc2ebe1bdea3e639fe093a67d91ca7c4f01792820ea24f2f6bdf815b"
+        );
+        assert_eq!(
+            hex::encode(AccountState::root_from_opening(&[24; 32], &summary)),
+            "1241807d2709250ebc12874b17d0a56c33c376929054ee3d1befc3472092880e"
         );
     }
 
