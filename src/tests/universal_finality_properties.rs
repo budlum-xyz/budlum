@@ -1129,6 +1129,10 @@ fn storage_fabric_verifies_external_domain_proofs_and_blocks_strength_inflation(
     let ar_root = build_storage_domain_commitment_root(&leaves);
     let ar_proof = build_storage_domain_inclusion_proof(&leaves, 0).expect("arweave proof");
 
+    let bud_domain = StorageNetworkKind::Bud.default_domain_id();
+    let known_roots =
+        std::collections::BTreeSet::from([(ar_domain, ar_root), (bud_domain, [0x99; 32])]);
+
     let ar_replica = StorageReplica {
         network: StorageNetworkKind::Arweave,
         domain_id: ar_domain,
@@ -1148,6 +1152,7 @@ fn storage_fabric_verifies_external_domain_proofs_and_blocks_strength_inflation(
                 leaf_count: leaves.len(),
                 proof: ar_proof.clone(),
             },
+            &known_roots,
         )
         .expect("verified Arweave Merkle replica accepted");
 
@@ -1165,6 +1170,7 @@ fn storage_fabric_verifies_external_domain_proofs_and_blocks_strength_inflation(
                 leaf_count: leaves.len(),
                 proof: ar_proof,
             },
+            &known_roots,
         )
         .is_err());
 
@@ -1189,6 +1195,7 @@ fn storage_fabric_verifies_external_domain_proofs_and_blocks_strength_inflation(
             &StorageReplicaProof::DeclaredDealOnly {
                 deal_commitment: [0x22; 32],
             },
+            &known_roots,
         )
         .is_err());
 
@@ -1208,6 +1215,7 @@ fn storage_fabric_verifies_external_domain_proofs_and_blocks_strength_inflation(
             &StorageReplicaProof::ContentHashPreimage {
                 payload: b"wrong-bytes".to_vec(),
             },
+            &known_roots,
         )
         .is_err());
     fabric
@@ -1215,6 +1223,7 @@ fn storage_fabric_verifies_external_domain_proofs_and_blocks_strength_inflation(
             &digest,
             ipfs_replica,
             &StorageReplicaProof::ContentHashPreimage { payload },
+            &known_roots,
         )
         .expect("exact IPFS payload preimage accepted");
 
@@ -1227,6 +1236,21 @@ fn storage_fabric_verifies_external_domain_proofs_and_blocks_strength_inflation(
         available: true,
         latency_ms: 10,
     };
+    // Neither a root nobody verified nor one of another domain will do.
+    for root in [[0x98; 32], ar_root] {
+        assert!(fabric
+            .verify_and_attach_replica(
+                &digest,
+                bud_replica.clone(),
+                &StorageReplicaProof::BudCustody {
+                    data_shards: 4,
+                    parity_shards: 2,
+                    custody_merkle_root: root,
+                },
+                &known_roots,
+            )
+            .is_err());
+    }
     fabric
         .verify_and_attach_replica(
             &digest,
@@ -1236,6 +1260,7 @@ fn storage_fabric_verifies_external_domain_proofs_and_blocks_strength_inflation(
                 parity_shards: 2,
                 custody_merkle_root: [0x99; 32],
             },
+            &known_roots,
         )
         .expect("valid B.U.D. custody proof accepted");
 }

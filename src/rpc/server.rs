@@ -6122,12 +6122,17 @@ impl BudlumApiServer for RpcServer {
                 .register_object(obj)
                 .map_err(|e| ErrorObjectOwned::owned(-32602, e.to_string(), None::<()>))?;
         }
+        // The node holds no verified root of a storage network, and a root in
+        // the request is the caller's word: only a proof that needs none (the
+        // content itself, or a bare deal) can attach a replica here.
+        let no_roots = std::collections::BTreeSet::new();
         for attachment in req.verified_replicas {
             fabric
                 .verify_and_attach_replica(
                     &attachment.digest,
                     attachment.replica,
                     &attachment.proof,
+                    &no_roots,
                 )
                 .map_err(|e| ErrorObjectOwned::owned(-32602, e.to_string(), None::<()>))?;
         }
