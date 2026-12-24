@@ -14,13 +14,12 @@ pub const FINALITY_PRUNE_DEPTH: u64 = 1000;
 /// transition. Bounds how many skipped nonces one out-of-order message can burn
 /// so a single forged or corrupted jump cannot advance the high-water mark to
 /// `u64::MAX` and permanently brick the sender's channel.
-///
-/// Convenience: exposed so relayers and callers can check the forward-gap
-/// ceiling against their own batching window.
-pub const MAX_NONCE_GAP: u64 = 65_536;
+pub(crate) const MAX_NONCE_GAP: u64 = 65_536;
 
-/// Hard ceiling on distinct `(source_domain, target_domain, sender)` replay
-/// channels hashed into [`ReplayNonceStore::root`].
+/// Rows of the table past which no mint opens another channel. From half of it
+/// on a new lock must carry ever more ([`ReplayNonceStore::channel_floor`]). The
+/// way home is not bound by it: units that were let in come back whatever the
+/// table holds.
 const MAX_PROCESSED_CHANNELS: usize = 65_536;
 
 /// Replay protection for cross-domain messages, held as one high-water mark
@@ -144,6 +143,33 @@ impl ReplayNonceStore {
         nonce: u64,
         current_height: u64,
     ) -> Result<(), String> {
+        let key = (source_domain, target_domain, *sender);
+        if self.processed_high_water.len() >= MAX_PROCESSED_CHANNELS
+            && !self.processed_high_water.contains_key(&key)
+        {
+            return Err(format!(
+                "Cross-domain replay channel table is full (max {MAX_PROCESSED_CHANNELS})"
+            ));
+        }
+        self.mark_returned_at(source_domain, target_domain, sender, nonce, current_height)
+    }
+
+    /// [`Self::mark_processed_at`] for a burn on its way home. It opens its
+    /// channel in a full table too: one return channel stands per transfer that
+    /// came in, and a sender who filled the table must not hold back units that
+    /// are already on the way out.
+    ///
+    /// # Errors
+    ///
+    /// The refusal of [`Self::check_processed_at`].
+    pub(crate) fn mark_returned_at(
+        &mut self,
+        source_domain: DomainId,
+        target_domain: DomainId,
+        sender: &Address,
+        nonce: u64,
+        current_height: u64,
+    ) -> Result<(), String> {
         self.check_processed_at(source_domain, target_domain, sender, nonce, current_height)?;
         self.processed_high_water.insert(
             (source_domain, target_domain, *sender),
@@ -152,7 +178,16 @@ impl ReplayNonceStore {
         Ok(())
     }
 
-    /// Whether [`Self::mark_processed_at`] would take the nonce, without
+    /// The least amount a new lock must carry for the room its mint takes in
+    /// this table: nothing while there is plenty.
+    pub(crate) fn channel_floor(&self) -> u64 {
+        crate::tokenomics::pool_deposit::crowding_floor(
+            self.processed_high_water.len(),
+            MAX_PROCESSED_CHANNELS,
+        )
+    }
+
+    /// Whether [`Self::mark_returned_at`] would take the nonce, without
     /// writing: a caller that has something else to do first asks here, so
     /// the mark cannot refuse a step that is already half done.
     ///
@@ -191,17 +226,10 @@ impl ReplayNonceStore {
                     "Cross-domain nonce gap {gap} exceeds {MAX_NONCE_GAP}"
                 ));
             }
-        } else {
-            if nonce > MAX_NONCE_GAP {
-                return Err(format!(
-                    "Cross-domain initial nonce {nonce} exceeds {MAX_NONCE_GAP}"
-                ));
-            }
-            if self.processed_high_water.len() >= MAX_PROCESSED_CHANNELS {
-                return Err(format!(
-                    "Cross-domain replay channel table is full (max {MAX_PROCESSED_CHANNELS})"
-                ));
-            }
+        } else if nonce > MAX_NONCE_GAP {
+            return Err(format!(
+                "Cross-domain initial nonce {nonce} exceeds {MAX_NONCE_GAP}"
+            ));
         }
         Ok(())
     }
@@ -213,8 +241,8 @@ impl ReplayNonceStore {
     /// `lifetime` blocks. Past that every one of them is refused as expired
     /// and its transfer has left the state the message moves, so the mark is
     /// memory of something that cannot come back. Kept for ever, the marks of
-    /// `MAX_PROCESSED_CHANNELS` senders closed the mint, and the way back
-    /// out, to everyone who came after them.
+    /// `MAX_PROCESSED_CHANNELS` senders would close the mint to everyone who
+    /// comes after them.
     ///
     /// A mark past half of [`MAX_NONCE_GAP`] stays: a channel without a mark
     /// may only begin inside the gap, and its next nonce would be outside.
@@ -456,12 +484,41 @@ mod tests {
             .mark_processed_at(1, 2, &late, 0, 110)
             .expect_err("every mark still stands before a live message");
         assert!(store.is_processed(1, 2, &numbered(0), 0));
+        // Units that came in go home through a full table.
+        store
+            .mark_returned_at(2, 1, &numbered(0), 0, 110)
+            .expect("the way home is open");
+        store
+            .mark_returned_at(2, 1, &numbered(0), 0, 110)
+            .expect_err("a burn comes home once");
 
         store.drop_outlived(111, 100);
-        assert_eq!(store.processed_count(), 0);
+        assert_eq!(
+            store.processed_count(),
+            1,
+            "only the burn of height 110 is remembered"
+        );
         store
             .mark_processed_at(1, 2, &late, 0, 111)
             .expect("the table opened");
+    }
+
+    #[test]
+    fn a_crowding_table_asks_ever_more_of_the_next_lock() {
+        let mut store = ReplayNonceStore::new();
+        let mut floors = std::collections::BTreeSet::new();
+        for n in 0..MAX_PROCESSED_CHANNELS {
+            let floor = store.channel_floor();
+            assert_eq!(floor == 0, n < MAX_PROCESSED_CHANNELS / 2, "at row {n}");
+            floors.insert(floor);
+            let mut bytes = [0u8; 32];
+            bytes[..8].copy_from_slice(&n.to_le_bytes());
+            store
+                .mark_processed_at(1, 2, &Address::from(bytes), 0, 10)
+                .expect("room");
+        }
+        assert_eq!(floors.len(), 9, "eight steps after the free half");
+        assert!(store.channel_floor() >= *floors.last().expect("steps"));
     }
 
     #[test]

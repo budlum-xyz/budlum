@@ -518,6 +518,7 @@ impl BridgeState {
     /// locks would otherwise close the bridge for good.
     pub(crate) fn lock_floor(&self) -> u64 {
         crate::tokenomics::pool_deposit::crowding_floor(self.transfers.len(), MAX_BRIDGE_TRANSFERS)
+            .max(self.replay.channel_floor())
     }
 
     #[expect(
@@ -1218,7 +1219,7 @@ impl BridgeState {
         settled_height: u64,
     ) -> Result<(), BridgeError> {
         self.replay
-            .mark_processed_at(
+            .mark_returned_at(
                 message.source_domain,
                 message.target_domain,
                 &message.sender,
