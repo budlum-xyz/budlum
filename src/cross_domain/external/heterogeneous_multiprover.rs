@@ -155,7 +155,8 @@ pub struct StarkProverLeg {
     pub inputs: ExecutionPublicInputs,
     /// Plonky3 FRI proof envelope.
     pub envelope: ProofEnvelope,
-    /// Claimed withdrawal root paired with `inputs.final_state_root`.
+    /// Withdrawal root the proof was made for: part of the digest in
+    /// `inputs.sender_words`.
     pub withdrawal_root: [u8; 32],
 }
 
@@ -241,6 +242,11 @@ pub struct PinnedFaultProposer {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PinnedMultiProverConfig {
     /// Pinned canonical `BudZKVM` guest program hash for `HashStark`.
+    ///
+    /// The statement carries `RollupBatchClaim::transition_digest` in its
+    /// caller words. The proof fixes those words but does not judge them: the
+    /// pinned guest has to read them and check the digest against what it
+    /// executed. A guest that ignores them certifies the state roots only.
     pub stark_program_hash: [u8; 32],
     /// Pinned target chain ID bound into `ExecutionPublicInputs::chain_id`.
     pub chain_id: u64,
@@ -350,6 +356,7 @@ pub fn fault_claim_sign_bytes(
         network.as_bytes(),
         &claim.batch_index.to_le_bytes(),
         &claim.l1_batch_hash,
+        &claim.batch_timestamp_secs.to_le_bytes(),
         &claim.pre_state_root,
         post_state_root,
         withdrawal_root,
@@ -374,6 +381,7 @@ pub fn committee_vote_sign_bytes(
         network.as_bytes(),
         &claim.batch_index.to_le_bytes(),
         &claim.l1_batch_hash,
+        &claim.batch_timestamp_secs.to_le_bytes(),
         &claim.pre_state_root,
         post_state_root,
         withdrawal_root,
@@ -470,6 +478,7 @@ fn verify_pinned_config(cfg: &PinnedMultiProverConfig) -> Result<(), AdapterErro
 }
 
 fn verify_stark_leg(
+    network: &str,
     pinned: &PinnedMultiProverConfig,
     claim: &RollupBatchClaim,
     leg: &StarkProverLeg,
@@ -512,6 +521,20 @@ fn verify_stark_leg(
     if leg.inputs.final_state_root == [0u8; 32] {
         return Err(AdapterError::ConsensusRule {
             rule: "MultiProver STARK final_state_root is zero".into(),
+        });
+    }
+    // The withdrawal root, the L1 batch hash and the batch time are no outputs
+    // of the execution. The statement carries them in its caller words, or the
+    // leg would lend its weight to any value written next to the proof.
+    let certified = RollupBatchClaim {
+        post_state_root: leg.inputs.final_state_root,
+        withdrawal_root: leg.withdrawal_root,
+        ..claim.clone()
+    };
+    let words = super::batch_binding_sender_words(&certified.transition_digest(network));
+    if leg.inputs.sender_words != words {
+        return Err(AdapterError::ConsensusRule {
+            rule: "MultiProver STARK statement does not bind the batch it is shown for".into(),
         });
     }
     if pinned.require_canonical_stark_set {
@@ -739,7 +762,7 @@ fn verify_present_legs(
     bundle.claim.validate_non_zero()?;
     let mut legs = Vec::with_capacity(3);
     if let Some(ref stark) = bundle.stark_leg {
-        legs.push(verify_stark_leg(pinned, &bundle.claim, stark)?);
+        legs.push(verify_stark_leg(network, pinned, &bundle.claim, stark)?);
     }
     if let Some(ref fault) = bundle.fault_leg {
         legs.push(verify_fault_leg(
@@ -888,9 +911,10 @@ impl HeterogeneousMultiProverAdapter {
                 return Err(AdapterError::DeclarationMismatch { field: "root" });
             }
         }
-        if policy.max_age > 0 && policy.now > bundle.claim.batch_timestamp_secs {
-            let age = policy.now - bundle.claim.batch_timestamp_secs;
-            if age > policy.max_age {
+        if policy.max_age > 0 {
+            let age = policy.now.abs_diff(bundle.claim.batch_timestamp_secs);
+            // A batch from the future is no fresher than an old one.
+            if age > policy.max_age || bundle.claim.batch_timestamp_secs > policy.now {
                 return Err(AdapterError::Stale {
                     age,
                     max_age: policy.max_age,
@@ -1118,7 +1142,7 @@ mod tests {
         measurement: [u8; 32],
     }
 
-    fn build_real_stark_leg() -> (StarkProverLeg, [u8; 32], [u8; 32], [u8; 32]) {
+    fn build_real_stark_leg() -> (StarkProverLeg, [u8; 32], RollupBatchClaim) {
         use bud_isa::{Instruction, Opcode};
         let enc = |opcode: Opcode, rd: u8, rs1: u8, rs2: u8, imm: i32| {
             Instruction {
@@ -1158,6 +1182,24 @@ mod tests {
         let post_root = receipt.state_writes_digest;
         assert_ne!(post_root, [0u8; 32], "SWrite must commit a non-zero root");
         let withdrawal_root = [0xE5; 32];
+        let claim = RollupBatchClaim {
+            batch_index: BATCH_INDEX,
+            l1_batch_hash: [0xC3; 32],
+            pre_state_root: pre_root,
+            post_state_root: post_root,
+            withdrawal_root,
+            batch_timestamp_secs: BATCH_TS,
+        };
+        // The run that is proven carries the batch in its caller words.
+        let mut vm = bud_vm::Vm::new(10_000);
+        vm.registers[3] = 0x5EED_0042;
+        vm.context.block_height = BATCH_INDEX;
+        vm.context
+            .set_sender_words(super::super::batch_binding_sender_words(
+                &claim.transition_digest(NET),
+            ));
+        let receipt = vm.run_receipt(&program);
+        assert_eq!(receipt.state_writes_digest, post_root);
         let inputs = ExecutionPublicInputs {
             chain_id: CHAIN_ID,
             program_hash,
@@ -1187,7 +1229,7 @@ mod tests {
             envelope,
             withdrawal_root,
         };
-        (leg, program_hash, pre_root, post_root)
+        (leg, program_hash, claim)
     }
 
     fn sign_fault_leg(
@@ -1249,7 +1291,7 @@ mod tests {
     }
 
     fn make_fixture() -> MultiProverFixture {
-        let (stark, program_hash, pre_root, post_root) = build_real_stark_leg();
+        let (stark, program_hash, claim) = build_real_stark_leg();
         let fault_key = KeyPair::generate().unwrap();
         let committee_keys: Vec<KeyPair> = (0..4).map(|_| KeyPair::generate().unwrap()).collect();
         let measurement = [0x7A; 32];
@@ -1274,14 +1316,6 @@ mod tests {
                 .collect(),
             require_canonical_stark_set: false,
             require_pq_leg: true,
-        };
-        let claim = RollupBatchClaim {
-            batch_index: BATCH_INDEX,
-            l1_batch_hash: [0xC3; 32],
-            pre_state_root: pre_root,
-            post_state_root: post_root,
-            withdrawal_root: stark.withdrawal_root,
-            batch_timestamp_secs: BATCH_TS,
         };
         MultiProverFixture {
             pinned,
@@ -1557,5 +1591,106 @@ mod tests {
         // above is the switch and nothing else.
         let _open = super::super::stark_admission::OpenStarkContinuityForTest::new();
         adapter.verify(&raw, &policy).expect("settles when counted");
+    }
+
+    /// The verdict on `bundle` once the fault window of an honest batch is over.
+    fn settle(
+        pinned: PinnedMultiProverConfig,
+        bundle: &MultiProverEvidence,
+    ) -> Result<FinalityAttestation, AdapterError> {
+        let raw = RawConsensusEvidence {
+            adapter: AdapterId::from_name(ADAPTER_NAME),
+            network: NET.into(),
+            evidence_version: EVIDENCE_VERSION,
+            declared_height: bundle.claim.batch_index,
+            declared_root: bundle.claim.post_state_root,
+            payload: encode_multiprover_evidence(bundle).unwrap(),
+            submitter: crate::core::address::Address([0x09; 32]),
+        };
+        let policy = VerificationPolicy {
+            min_depth: 0,
+            max_age: 2 * WINDOW_SECS,
+            now: BATCH_TS + 60 + WINDOW_SECS,
+            require_declared_match: true,
+            require_slashable: false,
+        };
+        HeterogeneousMultiProverAdapter::new(NET, Some(pinned)).verify(&raw, &policy)
+    }
+
+    /// The proof says nothing about a withdrawal root it was not made for, so
+    /// one proposer beside it is one family, not two.
+    #[test]
+    fn a_stark_proof_does_not_vouch_for_another_withdrawal_root() {
+        let mut fx = make_fixture();
+        let honest = MultiProverEvidence {
+            claim: fx.claim.clone(),
+            stark_leg: Some(fx.stark.clone()),
+            fault_leg: Some(sign_fault_leg(
+                &fx,
+                fx.claim.post_state_root,
+                fx.claim.withdrawal_root,
+            )),
+            committee_leg: None,
+        };
+        settle(fx.pinned.clone(), &honest).expect("the honest batch settles");
+
+        let forgeries: [fn(&mut RollupBatchClaim); 2] = [
+            |claim| claim.withdrawal_root = [0xBA; 32],
+            |claim| claim.l1_batch_hash = [0xBA; 32],
+        ];
+        for forge in forgeries {
+            let claim = fx.claim.clone();
+            forge(&mut fx.claim);
+            let mut stark = fx.stark.clone();
+            stark.withdrawal_root = fx.claim.withdrawal_root;
+            let forged = MultiProverEvidence {
+                claim: fx.claim.clone(),
+                stark_leg: Some(stark),
+                fault_leg: Some(sign_fault_leg(
+                    &fx,
+                    fx.claim.post_state_root,
+                    fx.claim.withdrawal_root,
+                )),
+                committee_leg: None,
+            };
+            let err = settle(fx.pinned.clone(), &forged).expect_err("one proposer is not enough");
+            assert!(
+                matches!(&err, AdapterError::ConsensusRule { rule } if rule.contains("does not bind")),
+                "{err:?}"
+            );
+            fx.claim = claim;
+        }
+    }
+
+    /// The batch time decides how old the evidence is, so whoever submits it
+    /// must not be the one who writes it.
+    #[test]
+    fn a_batch_cannot_be_dated_anew_by_its_submitter() {
+        let mut fx = make_fixture();
+        fx.pinned.require_pq_leg = false;
+        let honest = MultiProverEvidence {
+            claim: fx.claim.clone(),
+            stark_leg: None,
+            fault_leg: Some(sign_fault_leg(
+                &fx,
+                fx.claim.post_state_root,
+                fx.claim.withdrawal_root,
+            )),
+            committee_leg: Some(sign_committee_leg(
+                &fx,
+                fx.claim.post_state_root,
+                fx.claim.withdrawal_root,
+            )),
+        };
+        settle(fx.pinned.clone(), &honest).expect("the honest batch settles");
+        let mut dated = honest;
+        dated.claim.batch_timestamp_secs += 30;
+        assert!(matches!(
+            settle(fx.pinned.clone(), &dated),
+            Err(AdapterError::Crypto { .. })
+        ));
+        dated.fault_leg = None;
+        dated.stark_leg = Some(fx.stark.clone());
+        assert!(settle(fx.pinned, &dated).is_err());
     }
 }
