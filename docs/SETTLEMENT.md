@@ -171,6 +171,12 @@ as a reorg, and a new fault after the vote voids it. An alert is written once,
 when a hold begins. `bud_getDomainHealth` names the holds of a domain in
 `circuitHolds`.
 
+A tip reset also takes back what the dropped blocks had shown: their facts,
+consumed or not, the locks the domain showed for undecided bundles, the domain's
+echoes, and its stored data above the target height. The hub messages those blocks
+had taken in wait for the domain again. A swap or bundle that was already decided
+stays decided.
+
 ### Mandatory inclusion (in-tree domains)
 
 A message one domain sends another (`SettlementTx::DeliverMessage`) enters the

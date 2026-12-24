@@ -276,6 +276,113 @@ fn a_tip_reset_names_the_block_the_domain_committed() {
     );
 }
 
+/// What the dropped blocks had shown goes with them. Their facts stayed live:
+/// a payment that no longer happened still closed a swap, and the restored
+/// chain could not prove its own event at the same place.
+#[test]
+fn a_tip_reset_takes_back_what_the_dropped_blocks_showed() {
+    use crate::consensus::universal_finality::FinalityGuarantee;
+    use crate::cross_domain::message::{CrossDomainMessage, CrossDomainMessageParams, MessageKind};
+    use crate::settlement::bundle::{step_lock_digest, BundleSpec, BundleStep, BundleTx};
+    use crate::settlement::domains::{execute_settlement_tx, SettlementTx, SettlementTxContext};
+    use crate::settlement::registries::{Fact, FactKind};
+
+    let event = |height: u64, payload_hash: [u8; 32]| crate::cross_domain::DomainEvent {
+        domain_id: 60,
+        domain_height: height,
+        event_index: 0,
+        kind: crate::cross_domain::DomainEventKind::Custom(b"lock".to_vec()),
+        emitter: addr(0xE0),
+        message: None,
+        payload_hash,
+    };
+    let fact = |height: u64, value_hash: [u8; 32]| Fact {
+        domain: 60,
+        height,
+        kind: FactKind::Event,
+        subject: crate::settlement::binding_proof::event_subject(0),
+        value_hash,
+        finality_ref: [6; 32],
+        guarantee: FinalityGuarantee::settlement_hub(),
+    };
+    let message = CrossDomainMessage::new(CrossDomainMessageParams {
+        source_domain: 7,
+        target_domain: 60,
+        source_height: 3,
+        event_index: 0,
+        nonce: 0,
+        sender: addr(1),
+        recipient: addr(2),
+        payload_hash: [9; 32],
+        kind: MessageKind::Custom(b"note".to_vec()),
+        expiry_height: 500,
+    });
+
+    let mut state = committed_domain();
+    // The dropped block took a hub message in.
+    let mut taking = poa_commitment(4, 0x73, 0x74);
+    taking.delivered = vec![message.message_id];
+    state.message_registry.insert(message.clone()).unwrap();
+    let queued = |state: &AccountState| {
+        crate::settlement::delivery::pending_deliveries_json(state, DEFAULT_CHAIN_ID, 60)["waiting"]
+            .as_array()
+            .map_or(0, Vec::len)
+    };
+    let delivery = &mut state.settlement.delivery;
+    delivery.enqueue(60, message.message_id, 1, 500);
+    accept_verified_commitment(&mut state, taking).expect("the domain commits");
+    assert_eq!(queued(&state), 0);
+
+    // A bundle whose only step the dropped block locked.
+    let ctx = SettlementTxContext {
+        sender: addr(5),
+        chain_id: DEFAULT_CHAIN_ID,
+        fee: 0,
+        bls: crate::cross_domain::external::IntakeState::production_bls,
+    };
+    let spec = BundleSpec {
+        steps: vec![BundleStep {
+            domain: 60,
+            action_digest: [1; 32],
+            emitter: addr(0xE0),
+        }],
+        deadline: 100,
+    };
+    let bundle = spec.id(&addr(5));
+    let lock = event(4, step_lock_digest(&bundle, 0, &spec.steps[0]));
+    let open = SettlementTx::Bundle(Box::new(BundleTx::Open { spec }));
+    execute_settlement_tx(&mut state, &ctx, &open).expect("opens");
+    let kept = fact(2, [2; 32]);
+    let gone = fact(4, lock.leaf_hash());
+    for known in [&kept, &gone] {
+        let facts = &mut state.settlement.facts;
+        facts.record(known.clone(), addr(3), 0, None).unwrap();
+    }
+    let prepare = SettlementTx::Bundle(Box::new(BundleTx::Prepare {
+        bundle,
+        step: 0,
+        fact: gone.id(),
+        event: Box::new(lock),
+    }));
+    execute_settlement_tx(&mut state, &ctx, &prepare).expect("prepares");
+    state.settlement.consume_fact(&gone.id(), 0).unwrap();
+
+    let mut state = due(state, vec![tip_reset(60, 2, [0x72; 32])]);
+    apply_due(&mut state);
+    let pending = std::mem::take(&mut state.pending_domain_tip_resets);
+    assert_eq!(apply_domain_tip_resets(&mut state, &pending), vec![60]);
+
+    assert!(state.settlement.usable_fact(&kept.id(), 0).is_ok());
+    assert!(state.settlement.usable_fact(&gone.id(), 0).is_err());
+    let honest = fact(4, [7; 32]);
+    assert_eq!(honest.id(), gone.id());
+    let facts = &mut state.settlement.facts;
+    assert_eq!(facts.record(honest, addr(3), 0, None), Ok(true));
+    let held = state.settlement.bundles.get(&bundle).expect("still open");
+    assert!(held.prepared.is_empty(), "its lock is gone");
+    assert_eq!(queued(&state), 1, "the message waits for the domain again");
+}
+
 fn mint_door(state: &AccountState, domain_id: u32) -> bool {
     enforce_sentry_circuit_clear(
         &state.bridge_state.consensus_sentry,

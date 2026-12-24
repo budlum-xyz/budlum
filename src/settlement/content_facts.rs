@@ -541,6 +541,14 @@ impl DomainDataRegistry {
         Ok(())
     }
 
+    /// The blocks of `domain` above `height` are gone: the object it names
+    /// covers no more than the ones that stay.
+    pub(crate) fn cap(&mut self, domain: DomainId, height: u64) {
+        if let Some(data) = self.bindings.get_mut(&domain) {
+            data.through_height = data.through_height.min(height);
+        }
+    }
+
     /// Drop the binding of `domain`, a domain that left the registry.
     pub fn forget_domain(&mut self, domain: DomainId) {
         self.bindings.remove(&domain);

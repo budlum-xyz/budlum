@@ -192,6 +192,19 @@ impl BundleBook {
         self.bundles.get(id)
     }
 
+    /// Forget the locks shown on `domain` for the bundles still undecided.
+    pub(crate) fn withdraw_locks_of(&mut self, domain: DomainId) {
+        for bundle in self.bundles.values_mut().filter(|b| b.decision.is_none()) {
+            let steps = &bundle.spec.steps;
+            bundle.prepared.retain(|index, _| {
+                usize::try_from(*index)
+                    .ok()
+                    .and_then(|index| steps.get(index))
+                    .is_some_and(|step| step.domain != domain)
+            });
+        }
+    }
+
     /// Drop the bundles decided more than a fact lifetime before `height`:
     /// their decision fact has expired.
     pub fn prune(&mut self, height: u64) {

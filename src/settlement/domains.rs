@@ -2457,11 +2457,29 @@ pub fn check_domain_tip_reset(
     Ok(())
 }
 
+/// Queue again for `domain_id` the living hub messages its blocks above
+/// `height` took in. Those blocks are about to go; a message left out of the
+/// queue would never have to be taken in by the blocks that replace them.
+fn requeue_deliveries_above(state: &mut AccountState, domain_id: DomainId, height: u64) {
+    let now = state.current_block_height;
+    let settlement = &mut state.settlement;
+    for id in settlement.commitments.delivered_above(domain_id, height) {
+        if let Some(message) = state.message_registry.get(&id) {
+            settlement
+                .delivery
+                .enqueue(domain_id, id, now, message.expiry_height);
+        }
+    }
+}
+
 /// Apply governance-queued consensus domain tip rollbacks inside the
 /// deterministic `(state, block) -> state` transition, rolling back the
 /// domain's `last_committed_height`/`last_committed_hash`, any accepted proof
 /// claims strictly above `target_height`, any stored commitments strictly above
 /// `target_height`, and synchronizing `external_roots` with the target tip.
+/// What rested on the dropped blocks goes with them
+/// (`SettlementRegistries::take_back_above`), and the hub messages they had
+/// taken in wait for the domain again.
 pub fn apply_domain_tip_resets(
     state: &mut AccountState,
     pending: &[crate::core::account::PendingDomainTipReset],
@@ -2481,6 +2499,10 @@ pub fn apply_domain_tip_resets(
             domain.last_committed_hash = req.target_hash;
             CommitmentAttestation::for_domain(domain).state_root
         };
+        requeue_deliveries_above(state, domain_id, req.target_height);
+        state
+            .settlement
+            .take_back_above(domain_id, req.target_height);
         let pruned_claims = state
             .settlement
             .proof_claims
