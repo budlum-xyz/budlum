@@ -212,6 +212,68 @@ fn service_unit_sets_rpc_key_and_closes_core_dumps() {
     assert!(unit.contains("EnvironmentFile=/etc/budlum/rpc.env"));
 }
 
+/// The node's unit gives up what the node never uses, and writes its keys,
+/// votes and chain state for its own user alone.
+#[test]
+fn service_unit_drops_kernel_access_and_writes_private_files() {
+    let unit = read_repo("ops/budlum-core.service");
+    for line in [
+        "UMask=0077",
+        "NoNewPrivileges=yes",
+        "ProtectSystem=strict",
+        "ProtectKernelTunables=yes",
+        "ProtectKernelModules=yes",
+        "ProtectControlGroups=yes",
+        "RestrictNamespaces=yes",
+        "RestrictSUIDSGID=yes",
+        "LockPersonality=yes",
+        "CapabilityBoundingSet=",
+    ] {
+        assert!(unit.lines().any(|l| l == line), "the unit lost `{line}`");
+    }
+}
+
+/// Every image builds from the reviewed lockfile with the schema compiler the
+/// build script needs, and the build context holds no key and no old binary.
+#[test]
+fn every_image_builds_locked_and_from_sources_alone() {
+    for file in ["ops/Dockerfile", "ops/gateway/Dockerfile"] {
+        let text = read_repo(file);
+        let builds: Vec<&str> = text
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#') && l.contains("cargo build"))
+            .collect();
+        assert!(!builds.is_empty(), "{file} builds nothing");
+        for line in builds {
+            assert!(line.contains("--locked"), "{file}: {line}");
+        }
+        assert!(text.contains("protobuf-compiler"), "{file} has no protoc");
+    }
+    let ignored = read_repo(".dockerignore");
+    for entry in [".git", "**/target", "/data", "/secrets"] {
+        assert!(
+            ignored.lines().any(|l| l == entry),
+            "{entry} is not ignored"
+        );
+    }
+}
+
+/// The step that holds the release seed compiles nothing: a build script of a
+/// dependency runs with the environment of its step.
+#[test]
+fn the_release_seed_never_meets_a_build() {
+    let flow = read_repo(".github/workflows/provenance.yml");
+    let holders: Vec<&str> = flow
+        .split("\n      - ")
+        .filter(|step| step.contains("secrets.PQ_RELEASE_SEED"))
+        .collect();
+    assert_eq!(holders.len(), 1);
+    assert!(!holders[0].contains("cargo "), "{}", holders[0]);
+    let build = flow.find("Build the release signer").expect("a build step");
+    let sign = flow.find("secrets.PQ_RELEASE_SEED").expect("a sign step");
+    assert!(build < sign);
+}
+
 /// `--all-features` is a valid composition (no feature-exclusion
 /// macro anywhere in src/) and CI holds it with a must-build canary.
 #[test]

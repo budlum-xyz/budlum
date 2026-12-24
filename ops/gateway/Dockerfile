@@ -13,9 +13,18 @@
 # images are pinned by digest, so a build cannot silently pick up a different
 # image under the same tag.
 FROM rust:1-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea AS builder
+# The build script compiles the network schema with protoc.
+# hadolint ignore=DL3008
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends protobuf-compiler clang cmake \
+    && rm -rf /var/lib/apt/lists/*
+ENV PROTOC=/usr/bin/protoc
 WORKDIR /src
+# `.dockerignore` keeps keys, chain state and build output of the checkout out
+# of the context: a stale `target/` must not reach the binary this image ships.
 COPY . .
-RUN cargo build --release --bin budlum-gateway --bin budlum-light
+# `--locked`: the reviewed Cargo.lock, never a newer release of a dependency.
+RUN cargo build --release --locked --bin budlum-gateway --bin budlum-light
 
 FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS runtime
 RUN apt-get update \
