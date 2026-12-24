@@ -48,7 +48,7 @@ pub const FINALITY_DEPTH: usize = 50;
 /// One owner for the bound: `new_with_genesis` trims the set it loads from
 /// Disk, and `record_validator_snapshot` trims as it grows. Two literals
 /// Would let a reload keep more than the live path is willing to hold.
-pub const MAX_VALIDATOR_SNAPSHOTS: usize = 100;
+pub(crate) const MAX_VALIDATOR_SNAPSHOTS: usize = 100;
 /// Upper bound of the slashing evidence pool. The pool is copied into the next
 /// block, so it must stay small.
 /// How long an alarm stays in the ledger.
@@ -884,7 +884,7 @@ impl Blockchain {
         }
     }
 
-    pub fn emit_tx_processed(&self, count: u64) {
+    pub(crate) fn emit_tx_processed(&self, count: u64) {
         if let Some(ref m) = self.metrics {
             m.transactions_processed.inc_by(count);
         }
@@ -1789,18 +1789,6 @@ impl Blockchain {
         self.seed_round_price_window_from(self.chain.len().saturating_sub(1));
     }
 
-    /// Wall-clock seconds according to the chain, taken from the newest
-    /// block's timestamp.
-    ///
-    /// Block timestamps are milliseconds since the unix epoch, so this
-    /// divides. Reading the chain rather than the host clock is deliberate:
-    /// two nodes applying the same block have to reach the same answer, and
-    /// `SystemTime::now()` guarantees they will not.
-    #[must_use]
-    pub fn current_unix_secs(&self) -> u64 {
-        Self::block_timestamp_secs(self.last_block().timestamp)
-    }
-
     /// Converts a block timestamp in milliseconds to whole seconds.
     fn block_timestamp_secs(timestamp_ms: u128) -> u64 {
         u64::try_from(timestamp_ms / 1_000).unwrap_or(u64::MAX)
@@ -2080,12 +2068,6 @@ impl Blockchain {
         }
     }
 
-    /// The root of the registered sovereign templates.
-    #[must_use]
-    pub fn sovereign_template_root(&self) -> crate::domain::Hash32 {
-        self.state.settlement.sovereign.root()
-    }
-
     /// The roots of an audit export over the blocks `from..=to` of a domain:
     /// the Merkle root over their commitments, and the hash of the first
     /// global header that commits all of them.
@@ -2250,7 +2232,7 @@ impl Blockchain {
     ///
     /// Returns an error if the domain is not registered, is not `PoA`, if the
     /// named admin holds no authority on it, or if the reason digest is zero.
-    pub fn freeze_poa_account(
+    pub(crate) fn freeze_poa_account(
         &mut self,
         domain_id: u32,
         admin: crate::core::address::Address,
@@ -3688,103 +3670,6 @@ impl Blockchain {
         Self::build_validator_snapshot_from_state(epoch, &self.state, self.chain_id)
     }
 
-    /// Drive the liveness tracker over a synthetic epoch. Returns the number
-    /// of newly suspended validators. This observation path never changes
-    /// stake or duty; real epoch close applies the duty suspension.
-    pub fn observe_liveness_epoch(
-        &mut self,
-        epoch: u64,
-        participated: &std::collections::HashSet<Address>,
-    ) -> usize {
-        let params = *self.state.registry.params();
-        let expected: Vec<Address> = self
-            .state
-            .validators
-            .keys()
-            .filter(|addr| {
-                self.state.validators.get(*addr).is_some_and(|validator| {
-                    validator.active && !validator.slashed && !validator.jailed
-                }) && self
-                    .state
-                    .registry
-                    .is_active(addr, crate::registry::role::roles::VALIDATOR)
-            })
-            .copied()
-            .collect();
-        self.state
-            .liveness
-            .record_epoch(
-                epoch,
-                &expected,
-                |addr| participated.contains(addr),
-                &params,
-            )
-            .len()
-    }
-
-    /// Directly call `state.liveness.record_epoch` (exposed so tests
-    /// That want to exercise the tracker in isolation can do so without going
-    /// Through `apply_epoch_close_liveness`).
-    pub fn record_liveness_epoch(
-        &mut self,
-        epoch: u64,
-        participated: &std::collections::HashSet<Address>,
-    ) -> usize {
-        let params = *self.state.registry.params();
-        // Same filter as `apply_epoch_close_liveness`. Taking every
-        // Key of `validators` counts members that cannot sign, a slashed or
-        // Jailed validator stays in the map (that is how `jail_until` is
-        // Tracked) while `registry.is_active` has already gone false. Feeding
-        // Them in as absentees accrues a downtime streak for not doing
-        // Something they are barred from doing, which is the shape of
-        // Cosmos SDK #1867: a validator dropped from the set kept its
-        // `SigningInfo` and was slashed for the window it was not in.
-        let expected: Vec<Address> = self
-            .state
-            .validators
-            .keys()
-            .filter(|addr| {
-                self.state.validators.get(*addr).is_some_and(|validator| {
-                    validator.active && !validator.slashed && !validator.jailed
-                }) && self
-                    .state
-                    .registry
-                    .is_active(addr, crate::registry::role::roles::VALIDATOR)
-            })
-            .copied()
-            .collect();
-        let suspended = self.state.liveness.record_epoch(
-            epoch,
-            &expected,
-            |addr| participated.contains(addr),
-            &params,
-        );
-        // Liveness tracking: absence suspends, it never slashes. The tracker
-        // records the suspension; `apply_epoch_close_liveness` is the path
-        // that also removes the validator from the active set.
-        suspended.len()
-    }
-
-    /// The relay enqueue the lock and burn doors run.
-    ///
-    /// WIRING: `drain_pending_bridge_burns` calls it after every applied
-    /// block, and the bridge suite calls it directly. It used to be
-    /// `cfg(test)` only, which left the drain path calling a method that did
-    /// not exist in a release build.
-    pub fn enqueue_bridge_relay(
-        &mut self,
-        source_event: crate::cross_domain::DomainEvent,
-        message: &crate::cross_domain::CrossDomainMessage,
-    ) {
-        let height = self.harness_height();
-        crate::cross_domain::bridge_tx::enqueue_bridge_relay(
-            &mut self.state,
-            &source_event,
-            message,
-            height,
-        );
-    }
-
     /// Enqueue the relay requests of the bridge burns this block applied.
     ///
     /// The burn itself is already committed: the executor wrote
@@ -4018,18 +3903,6 @@ impl Blockchain {
             source_domain,
             height,
         )
-    }
-
-    /// The number of pending relays.
-    #[must_use]
-    pub fn pending_relay_count(&self) -> usize {
-        self.state.settlement.relayer.pending_count()
-    }
-
-    /// Merkle root of the relay ledger.
-    #[must_use]
-    pub fn relay_ledger_root(&self) -> crate::domain::types::Hash32 {
-        self.state.settlement.relayer.ledger_root()
     }
 
     /// Permissionless entry-point for slashing reports with an
@@ -9563,9 +9436,6 @@ impl Blockchain {
         self.emit_applied_tx_metrics(&block.transactions, ai_outcomes_before);
         Some(block)
     }
-    pub fn mine_pending_transactions(&mut self, miner_address: Address) {
-        self.produce_block(miner_address);
-    }
     /// The signers every admission door hands the pool's duty lane. One
     /// authority, [`AccountState::duty_lane_signers`], so no door can install
     /// a wider set than another.
@@ -9738,9 +9608,6 @@ impl Blockchain {
     }
 
     /// True when this chain is mainnet, by chain id.
-    ///
-    /// Mirrors `mainnet_requires_signed_remote_snapshot`, which is the
-    /// established way this file asks the question.
     const fn mainnet_chain_id(&self) -> bool {
         self.chain_id
             == crate::core::chain_config::Network::Mainnet
@@ -10380,12 +10247,6 @@ impl Blockchain {
     /// traffic and a mismatch is a determinism split.
     pub fn is_valid(&self) -> bool {
         self.validate_candidate_chain(&self.chain).is_ok()
-    }
-
-    /// Validate a candidate chain without adopting it. Counted like
-    /// [`Self::is_valid`].
-    pub fn is_valid_chain(&self, chain: &[Block]) -> bool {
-        self.validate_candidate_chain(chain).is_ok()
     }
 
     /// Blocks between two states a long replay can start from.
@@ -11449,15 +11310,6 @@ impl Blockchain {
         }
         Ok(state)
     }
-    pub fn print_info(&self) {
-        info!("Blockchain Info");
-        info!("Consensus: {}", self.consensus.info());
-        info!("Length: {}", self.chain.len());
-        info!("Pending Tx: {}", self.mempool.len());
-        for block in &self.chain {
-            info!("Block #{}: {}", block.index, &block.hash[..16]);
-        }
-    }
     /// Rebuild this node's state at `height` and serve it as a snapshot.
     ///
     /// # Errors
@@ -11469,7 +11321,7 @@ impl Blockchain {
     pub fn get_state_snapshot(
         &self,
         height: u64,
-    ) -> Result<Option<crate::chain::snapshot::StateSnapshot>, String> {
+    ) -> Result<Option<crate::chain::snapshot::StateSnapshotV2>, String> {
         if height >= self.chain.len() as u64 {
             return Ok(None);
         }
@@ -11485,7 +11337,6 @@ impl Blockchain {
             .get(finalized_height as usize)
             .map_or_else(|| self.finalized_hash.clone(), |block| block.hash.clone());
 
-        // Produce V2 snapshot with full consensus metadata
         let genesis_hash = self
             .chain
             .first()
@@ -11505,33 +11356,12 @@ impl Blockchain {
             genesis_hash,
             chain_id: self.chain_id,
             finalized_height,
-            finalized_hash: finalized_hash.clone(),
+            finalized_hash,
             finality_certificates: certs,
         };
-        let v2 = crate::chain::snapshot::StateSnapshotV2::from_state(&state, params);
-
-        // Encode V2 to JSON bytes; receivers try V2 first, V1 as fallback
-        let v2_bytes = v2.to_bytes();
-
-        // Wrap as V1-compatible bytes (serde ignores unknown fields on V1 parse)
-        let mut snapshot = crate::chain::snapshot::StateSnapshot::from_state(
-            height,
-            block.hash.clone(),
-            self.chain_id,
-            &state,
-            finalized_height,
-            finalized_hash,
-        );
-        // Embed V2 data for capable receivers
-        snapshot.snapshot_hash = format!("__v2__{}", hex::encode(&v2_bytes));
-        Ok(Some(snapshot))
-    }
-
-    const fn mainnet_requires_signed_remote_snapshot(&self) -> bool {
-        self.chain_id
-            == crate::core::chain_config::Network::Mainnet
-                .chain_id()
-                .value()
+        Ok(Some(crate::chain::snapshot::StateSnapshotV2::from_state(
+            &state, params,
+        )))
     }
 
     fn validate_startup_v2_snapshot(
@@ -11598,260 +11428,6 @@ impl Blockchain {
             ));
         }
         Ok(restored)
-    }
-
-    fn expected_snapshot_state_root(&self, block: &Block) -> Result<String, String> {
-        if !block.state_root.is_empty() {
-            return Ok(block.state_root.clone());
-        }
-        if block.index == 0 {
-            let mut genesis_state = self.genesis_config.build_state();
-            genesis_state.execution_domain = self.consensus.domain_kind();
-            return Ok(genesis_state.calculate_state_root());
-        }
-        Err(format!(
-            "Snapshot target block at height {} carries an empty state root",
-            block.index
-        ))
-    }
-
-    pub fn apply_state_snapshot(
-        &mut self,
-        snapshot: crate::chain::snapshot::StateSnapshot,
-    ) -> Result<(), String> {
-        use crate::chain::snapshot::{SnapshotTrustPolicy, StateSnapshotV2};
-
-        // Try V2 restore if available (embedded in snapshot_hash prefix)
-        if let Some(v2_data) = snapshot.snapshot_hash.strip_prefix("__v2__") {
-            if let Ok(v2_bytes) = hex::decode(v2_data) {
-                if let Ok(v2) = StateSnapshotV2::from_bytes(&v2_bytes) {
-                    if v2.chain_id == self.chain_id {
-                        if self.mainnet_requires_signed_remote_snapshot() {
-                            if v2.trust_policy != SnapshotTrustPolicy::RequireSigned {
-                                return Err(
-                                    "Mainnet remote snapshots require a signed V2 manifest".into(),
-                                );
-                            }
-                            let trust_list = Self::snapshot_trusted_signers_from_state(&self.state);
-                            if trust_list.is_empty() {
-                                return Err(
-                                    "Mainnet remote snapshots require a non-empty signer trust list"
-                                        .into(),
-                                );
-                            }
-                            v2.verify_authentic(Some(&trust_list))
-                                .map_err(|error| format!("V2 snapshot auth failed: {error}"))?;
-                        } else if !v2.verify() {
-                            return Err("V2 snapshot digest verification failed".into());
-                        }
-                        return self.apply_v2_snapshot(&v2);
-                    }
-                }
-            }
-        }
-
-        // Fall back to V1 restore. Mainnet has no unsigned/V1 remote
-        // Snapshot compatibility path; production remote sync must carry a
-        // Signed V2 manifest.
-        if self.mainnet_requires_signed_remote_snapshot() {
-            return Err("Mainnet remote snapshots require signed V2 manifests".into());
-        }
-        if !snapshot.verify() {
-            return Err("Snapshot verification failed".into());
-        }
-        if snapshot.height < self.finalized_height {
-            return Err(format!(
-                "Snapshot height {} is older than current finalized height {}",
-                snapshot.height, self.finalized_height
-            ));
-        }
-        if snapshot.chain_id != self.chain_id {
-            return Err(format!(
-                "Snapshot chain_id mismatch: expected {}, got {}",
-                self.chain_id, snapshot.chain_id
-            ));
-        }
-        if snapshot.finalized_height > snapshot.height {
-            return Err("Snapshot finalized height exceeds snapshot height".into());
-        }
-
-        let Some(block) = self.chain.get(snapshot.height as usize) else {
-            return Err(format!(
-                "Snapshot height {} is not available in local chain",
-                snapshot.height
-            ));
-        };
-        // The snapshot must be AT THE TIP. The old rule
-        // accepted any height whose block merely exists, so a snapshot at a
-        // lower height replaced a state that had already moved past it -
-        // state rollback dressed up as sync.
-        let tip = self.chain.len().saturating_sub(1) as u64;
-        if snapshot.height != tip {
-            return Err(format!(
-                "Snapshot height {} is not the chain tip ({tip}); applying it would \
-                 roll state back",
-                snapshot.height
-            ));
-        }
-        if block.hash != snapshot.block_hash {
-            return Err(format!(
-                "Snapshot block hash mismatch at height {}",
-                snapshot.height
-            ));
-        }
-
-        let finalized_block = self
-            .chain
-            .get(snapshot.finalized_height as usize)
-            .ok_or_else(|| {
-                format!(
-                    "Snapshot finalized height {} is not available in local chain",
-                    snapshot.finalized_height
-                )
-            })?;
-        if finalized_block.hash != snapshot.finalized_hash {
-            return Err(format!(
-                "Snapshot finalized hash mismatch at height {}",
-                snapshot.finalized_height
-            ));
-        }
-
-        let expected_state_root = self.expected_snapshot_state_root(block)?;
-        let mut snapshot_state = AccountState::from_snapshot(&snapshot);
-        // Snapshot loading replaces the whole state; the domain is not part
-        // of a snapshot (a peer's engine is not this node's), so re-stamp it
-        // from the local engine before the state goes live.
-        snapshot_state.execution_domain = self.consensus.domain_kind();
-        let snapshot_state_root = snapshot_state.calculate_state_root();
-        if snapshot_state_root != expected_state_root {
-            return Err(format!(
-                "Snapshot state root mismatch: expected {expected_state_root}, got {snapshot_state_root}"
-            ));
-        }
-
-        // Snapshot restore replaces the account map. Mark all restored
-        // Accounts dirty and have the next durable commit write every row, so
-        // the database cannot keep pre-restore balances/nonces.
-        snapshot_state.mark_all_accounts_dirty();
-        self.stored_accounts_match = false;
-        snapshot_state.current_block_unix_secs = Self::block_timestamp_secs(block.timestamp);
-        snapshot_state.current_block_entropy =
-            Self::block_context_entropy(&block.previous_hash, &block.hcle_reveal);
-        self.state = snapshot_state;
-        self.finalized_height = snapshot.finalized_height;
-        self.finalized_hash = snapshot.finalized_hash;
-        self.mempool.set_min_fee(self.state.base_fee);
-        self.seed_round_price_window();
-
-        Ok(())
-    }
-
-    fn apply_v2_snapshot(
-        &mut self,
-        v2: &crate::chain::snapshot::StateSnapshotV2,
-    ) -> Result<(), String> {
-        if v2.height < self.finalized_height {
-            return Err(format!(
-                "V2 snapshot height {} older than finalized {}",
-                v2.height, self.finalized_height
-            ));
-        }
-        // The same rule the V1 branch enforces. The V2 path is tried
-        // first, so leaving it out made the guard the V1 fallback never
-        // reached: any snapshot between the finalized height and the tip
-        // replaced state that had already moved past it while `self.chain`
-        // stayed at the tip, and the finalized marker was then overwritten
-        // from the snapshot.
-        let tip = self.chain.len().saturating_sub(1) as u64;
-        if v2.height != tip {
-            return Err(format!(
-                "V2 snapshot height {} is not the chain tip ({tip}); applying it would \
-                 roll state back",
-                v2.height
-            ));
-        }
-        if v2.finalized_height > v2.height {
-            return Err(format!(
-                "V2 snapshot finalized height {} is ahead of its own height {}",
-                v2.finalized_height, v2.height
-            ));
-        }
-        if v2.finalized_height < self.finalized_height {
-            return Err(format!(
-                "V2 snapshot finalized height {} would move finality back from {}",
-                v2.finalized_height, self.finalized_height
-            ));
-        }
-        // The named finalized block must exist on THIS chain: a snapshot whose
-        // finality names an unknown hash would move `finalized_hash` to a value
-        // no local block backs.
-        match self.chain.get(v2.finalized_height as usize) {
-            Some(finalized) if finalized.hash == v2.finalized_hash => {}
-            Some(_) => return Err("V2 snapshot finalized hash mismatch".into()),
-            None => {
-                return Err(format!(
-                    "V2 snapshot finalized height {} is not available in local chain",
-                    v2.finalized_height
-                ));
-            }
-        }
-
-        if self.mainnet_requires_signed_remote_snapshot() && v2.genesis_hash.is_empty() {
-            return Err("Mainnet remote V2 snapshots require a non-empty genesis hash".into());
-        }
-        if !v2.genesis_hash.is_empty()
-            && self
-                .chain
-                .first()
-                .is_some_and(|genesis| genesis.hash != v2.genesis_hash)
-        {
-            return Err("V2 snapshot genesis hash mismatch".into());
-        }
-
-        let Some(block) = self.chain.get(v2.height as usize) else {
-            return Err("V2 snapshot height not in local chain".into());
-        };
-        if block.hash != v2.block_hash {
-            return Err("V2 snapshot block hash mismatch".into());
-        }
-
-        let expected_state_root = self.expected_snapshot_state_root(block)?;
-        let mut v2_state = AccountState::from_snapshot_v2(v2);
-        v2_state.execution_domain = self.consensus.domain_kind();
-        let state_root = v2_state.calculate_state_root();
-        if state_root != expected_state_root {
-            return Err(format!(
-                "V2 snapshot state root mismatch: expected {expected_state_root}, got {state_root}"
-            ));
-        }
-
-        // V2 restore also replaces the account map; make the replacement
-        // Durable on the next commit rather than relying on a later mutation.
-        v2_state.mark_all_accounts_dirty();
-        self.stored_accounts_match = false;
-        v2_state.current_block_unix_secs = Self::block_timestamp_secs(block.timestamp);
-        v2_state.current_block_entropy =
-            Self::block_context_entropy(&block.previous_hash, &block.hcle_reveal);
-        self.state = v2_state;
-        self.finalized_height = v2.finalized_height;
-        self.finalized_hash = v2.finalized_hash.clone();
-        self.mempool.set_min_fee(self.state.base_fee);
-        self.seed_round_price_window();
-
-        // Restore finality certs from V2 snapshot through the same deduplicating,
-        // Total-entry bounded queue used by the live network path.
-        for cert in &v2.finality_certificates {
-            self.queue_pending_finality_cert(cert.clone());
-        }
-
-        info!(
-            "Applied V2 snapshot at height {} (epoch={}, base_fee={}, certs={})",
-            v2.height,
-            v2.epoch_index,
-            v2.base_fee,
-            v2.finality_certificates.len()
-        );
-        Ok(())
     }
 
     /// PARTIAL: allowed - draining the queue is the operation, not a lookup.
@@ -14253,6 +13829,108 @@ impl Clone for Blockchain {
 }
 
 #[cfg(test)]
+impl Blockchain {
+    /// Wall-clock seconds according to the chain, taken from the newest
+    /// block's timestamp.
+    ///
+    /// Block timestamps are milliseconds since the unix epoch, so this
+    /// divides. Reading the chain rather than the host clock is deliberate:
+    /// two nodes applying the same block have to reach the same answer, and
+    /// `SystemTime::now()` guarantees they will not.
+    #[must_use]
+    pub(crate) fn current_unix_secs(&self) -> u64 {
+        Self::block_timestamp_secs(self.last_block().timestamp)
+    }
+
+    /// The root of the registered sovereign templates.
+    #[must_use]
+    pub(crate) fn sovereign_template_root(&self) -> crate::domain::Hash32 {
+        self.state.settlement.sovereign.root()
+    }
+
+    /// Directly call `state.liveness.record_epoch` (exposed so tests
+    /// That want to exercise the tracker in isolation can do so without going
+    /// Through `apply_epoch_close_liveness`).
+    pub(crate) fn record_liveness_epoch(
+        &mut self,
+        epoch: u64,
+        participated: &std::collections::HashSet<Address>,
+    ) -> usize {
+        let params = *self.state.registry.params();
+        // Same filter as `apply_epoch_close_liveness`. Taking every
+        // Key of `validators` counts members that cannot sign, a slashed or
+        // Jailed validator stays in the map (that is how `jail_until` is
+        // Tracked) while `registry.is_active` has already gone false. Feeding
+        // Them in as absentees accrues a downtime streak for not doing
+        // Something they are barred from doing, which is the shape of
+        // Cosmos SDK #1867: a validator dropped from the set kept its
+        // `SigningInfo` and was slashed for the window it was not in.
+        let expected: Vec<Address> = self
+            .state
+            .validators
+            .keys()
+            .filter(|addr| {
+                self.state.validators.get(*addr).is_some_and(|validator| {
+                    validator.active && !validator.slashed && !validator.jailed
+                }) && self
+                    .state
+                    .registry
+                    .is_active(addr, crate::registry::role::roles::VALIDATOR)
+            })
+            .copied()
+            .collect();
+        let suspended = self.state.liveness.record_epoch(
+            epoch,
+            &expected,
+            |addr| participated.contains(addr),
+            &params,
+        );
+        // Liveness tracking: absence suspends, it never slashes. The tracker
+        // records the suspension; `apply_epoch_close_liveness` is the path
+        // that also removes the validator from the active set.
+        suspended.len()
+    }
+
+    /// The relay enqueue the lock and burn doors run.
+    ///
+    /// WIRING: `drain_pending_bridge_burns` calls it after every applied
+    /// block, and the bridge suite calls it directly. It used to be
+    /// `cfg(test)` only, which left the drain path calling a method that did
+    /// not exist in a release build.
+    pub(crate) fn enqueue_bridge_relay(
+        &mut self,
+        source_event: crate::cross_domain::DomainEvent,
+        message: &crate::cross_domain::CrossDomainMessage,
+    ) {
+        let height = self.harness_height();
+        crate::cross_domain::bridge_tx::enqueue_bridge_relay(
+            &mut self.state,
+            &source_event,
+            message,
+            height,
+        );
+    }
+
+    /// The number of pending relays.
+    #[must_use]
+    pub(crate) fn pending_relay_count(&self) -> usize {
+        self.state.settlement.relayer.pending_count()
+    }
+
+    /// Merkle root of the relay ledger.
+    #[must_use]
+    pub(crate) fn relay_ledger_root(&self) -> crate::domain::types::Hash32 {
+        self.state.settlement.relayer.ledger_root()
+    }
+
+    /// Validate a candidate chain without adopting it. Counted like
+    /// [`Self::is_valid`].
+    pub(crate) fn is_valid_chain(&self, chain: &[Block]) -> bool {
+        self.validate_candidate_chain(chain).is_ok()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::consensus::poa::{PoAConfig, PoAEngine};
@@ -16317,44 +15995,6 @@ mod tests {
     }
 
     #[test]
-    fn test_apply_snapshot_rejects_wrong_chain_id() {
-        let consensus = Arc::new(PoWEngine::new(0));
-        let mut bc = Blockchain::new(consensus, None, 45262, None);
-        let snapshot = crate::chain::snapshot::StateSnapshot::from_state(
-            0,
-            bc.chain[0].hash.clone(),
-            42,
-            &bc.state,
-            0,
-            bc.chain[0].hash.clone(),
-        );
-
-        let result = bc.apply_state_snapshot(snapshot);
-
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("chain_id"));
-    }
-
-    #[test]
-    fn test_apply_snapshot_rejects_unknown_block_hash() {
-        let consensus = Arc::new(PoWEngine::new(0));
-        let mut bc = Blockchain::new(consensus, None, 45262, None);
-        let snapshot = crate::chain::snapshot::StateSnapshot::from_state(
-            0,
-            "bad_hash".to_string(),
-            45262,
-            &bc.state,
-            0,
-            bc.chain[0].hash.clone(),
-        );
-
-        let result = bc.apply_state_snapshot(snapshot);
-
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("block hash"));
-    }
-
-    #[test]
     fn mainnet_startup_snapshot_requires_signed_v2_manifest() {
         let chain_id = crate::core::chain_config::Network::Mainnet
             .chain_id()
@@ -16399,44 +16039,61 @@ mod tests {
         assert!(err.contains("not in trust list"), "got: {err}");
     }
 
+    /// The snapshot a start reads back is bound to this chain: its genesis, its
+    /// block and the state root that block committed. A genesis header without
+    /// a state root still binds it, to the state the genesis file builds.
     #[test]
-    fn mainnet_apply_state_snapshot_rejects_unsigned_remote_v2() {
-        let consensus = Arc::new(PoWEngine::new(0));
-        let mut bc = Blockchain::new(
-            consensus,
+    fn a_startup_snapshot_of_another_state_block_or_genesis_is_refused() {
+        let funded = Address::from([7u8; 32]);
+        let genesis = GenesisConfig::new(45262).with_allocation(funded, 250);
+        let mut bc = Blockchain::new_with_genesis(
+            Arc::new(PoWEngine::new(0)),
             None,
-            crate::core::chain_config::Network::Mainnet
-                .chain_id()
-                .value(),
+            45262,
             None,
+            Some(genesis),
         );
-        let snapshot = bc
-            .get_state_snapshot(0)
-            .expect("rebuild state")
-            .expect("snapshot at 0");
-        let err = bc
-            .apply_state_snapshot(snapshot)
-            .expect_err("mainnet remote snapshot must require signed V2 manifest");
-        assert!(err.contains("signed V2"), "got: {err}");
-    }
+        bc.chain[0].state_root.clear();
+        let hash = bc.chain[0].hash.clone();
+        let snapshot = |state: &AccountState, block_hash: &str, genesis_hash: &str| {
+            crate::chain::snapshot::StateSnapshotV2::from_state(
+                state,
+                crate::chain::snapshot::StateSnapshotV2Params {
+                    height: 0,
+                    block_hash: block_hash.to_string(),
+                    genesis_hash: genesis_hash.to_string(),
+                    chain_id: 45262,
+                    finalized_height: 0,
+                    finalized_hash: hash.clone(),
+                    finality_certificates: vec![],
+                },
+            )
+        };
+        let read = |snapshot: &crate::chain::snapshot::StateSnapshotV2| {
+            Blockchain::validate_startup_v2_snapshot(
+                45262,
+                snapshot,
+                &bc.chain,
+                &bc.genesis_config,
+                bc.consensus.domain_kind(),
+            )
+        };
 
-    #[test]
-    fn test_apply_snapshot_accepts_local_verified_snapshot() {
-        let consensus = Arc::new(PoWEngine::new(0));
-        let restored_account = Address::from([7u8; 32]);
-        let genesis = GenesisConfig::new(45262).with_allocation(restored_account, 250);
-        let mut bc = Blockchain::new_with_genesis(consensus, None, 45262, None, Some(genesis));
-        let snapshot = bc
-            .get_state_snapshot(0)
-            .expect("rebuild state")
-            .expect("snapshot at 0");
-        bc.state.add_balance(&Address::from([9u8; 32]), 500);
+        let state = bc.genesis_config.build_state();
+        let restored = read(&snapshot(&state, &hash, &hash)).expect("the state of this chain");
+        assert_eq!(restored.get_balance(&funded), 250);
 
-        bc.apply_state_snapshot(snapshot).unwrap();
-
-        assert_eq!(bc.state.get_balance(&Address::from([9u8; 32])), 0);
-        assert_eq!(bc.state.dirty_account_count(), 1);
-        assert_eq!(bc.state.get_balance(&restored_account), 250);
+        let mut richer = state.clone();
+        richer.add_balance(&Address::from([0xee; 32]), 9_999);
+        let other = "ff".repeat(32);
+        for (forged, reason) in [
+            (snapshot(&richer, &hash, &hash), "state root mismatch"),
+            (snapshot(&state, &other, &hash), "block hash mismatch"),
+            (snapshot(&state, &hash, &other), "genesis hash mismatch"),
+        ] {
+            let refused = read(&forged).map(drop).expect_err(reason);
+            assert!(refused.contains(reason), "{refused}");
+        }
     }
 
     /// The round is a function of the finalized height alone, so every node
@@ -16623,7 +16280,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_snapshot_rejects_tampered_height_zero_state_and_wrong_genesis_hash() {
+    fn a_checkpoint_on_the_chain_opens_its_vote_round() {
         let consensus = Arc::new(PoWEngine::new(0));
         let mut bc = Blockchain::new(consensus, None, 45262, None);
         let cp_height = crate::core::chain_config::finality_checkpoint_interval_for_chain_id(45262);
@@ -16645,55 +16302,6 @@ mod tests {
         assert_eq!(agg.checkpoint_hash, cp_hash);
         assert!(!agg.prevote_quorum_reached);
         assert!(!agg.precommit_quorum_reached);
-    }
-
-    #[test]
-    fn apply_snapshot_rejects_tampered_height_zero_state_and_wrong_genesis_hash_v2() {
-        let consensus = Arc::new(PoWEngine::new(0));
-        let restored_account = Address::from([7u8; 32]);
-        let genesis = GenesisConfig::new(45262).with_allocation(restored_account, 250);
-        let mut bc = Blockchain::new_with_genesis(consensus, None, 45262, None, Some(genesis));
-        // Even if a legacy genesis header in memory lacked an explicit state_root,
-        // restoring a snapshot must still bind to the canonical genesis state.
-        bc.chain[0].state_root.clear();
-        let genesis_hash = bc.chain[0].hash.clone();
-
-        let mut forged_state = bc.state.clone();
-        forged_state.add_balance(&Address::from([0xee; 32]), 9_999);
-        let forged_v1 = crate::chain::snapshot::StateSnapshot::from_state(
-            0,
-            genesis_hash.clone(),
-            45262,
-            &forged_state,
-            0,
-            genesis_hash.clone(),
-        );
-        let err = bc
-            .apply_state_snapshot(forged_v1)
-            .expect_err("forged height-0 V1 snapshot must fail state root check");
-        assert!(err.contains("state root mismatch"), "got: {err}");
-
-        let wrong_genesis_v2 = crate::chain::snapshot::StateSnapshotV2::from_state(
-            &bc.state,
-            crate::chain::snapshot::StateSnapshotV2Params {
-                height: 0,
-                block_hash: genesis_hash.clone(),
-                genesis_hash: "ff".repeat(32),
-                chain_id: 45262,
-                finalized_height: 0,
-                finalized_hash: genesis_hash,
-                finality_certificates: vec![],
-            },
-        );
-        let mut carrier = bc
-            .get_state_snapshot(0)
-            .expect("rebuild state")
-            .expect("snapshot at 0");
-        carrier.snapshot_hash = format!("__v2__{}", hex::encode(wrong_genesis_v2.to_bytes()));
-        let err = bc
-            .apply_state_snapshot(carrier)
-            .expect_err("V2 snapshot with mismatched genesis_hash must fail");
-        assert!(err.contains("genesis hash mismatch"), "got: {err}");
     }
 
     #[test]

@@ -229,7 +229,7 @@ impl BnsRegistry {
     pub const GRACE_PERIOD: u64 = GRACE_PERIOD;
 
     /// Maximum subdomains per name.
-    pub const MAX_SUBDOMAINS_PER_NAME: usize = 1_000;
+    pub(crate) const MAX_SUBDOMAINS_PER_NAME: usize = 1_000;
 
     /// Required top-level suffix for every registrable BNS name.
     const SUFFIX: &'static str = ".bud";

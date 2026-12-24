@@ -273,7 +273,7 @@ mod tests {
             topic: "statement/v1".into(),
             payload_hash: [9; 32],
             nonce,
-            expiry_height: 0,
+            expiry_height: 900,
         }
     }
 

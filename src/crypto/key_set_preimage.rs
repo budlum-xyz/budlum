@@ -33,7 +33,7 @@
 //!
 //! So a snapshot carrying `bls = real_bls || real_pop, pop = []` reproduces the
 //! honest state root exactly, passes `verify()`, passes the block-hash and
-//! state-root comparisons in `apply_v2_snapshot`, and installs a validator set
+//! state-root comparisons of the snapshot loader, and installs a validator set
 //! in which that validator has no `PoP`. `is_consensus_ready` then excludes it
 //! from `build_validator_snapshot_from_state`, so the restoring node computes a
 //! different active set and a different `set_hash` from its peers while both

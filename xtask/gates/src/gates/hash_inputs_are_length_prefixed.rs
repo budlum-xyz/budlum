@@ -27,7 +27,7 @@
 //! neither `AccountState::from_snapshot` nor `from_snapshot_v2` re-derives
 //! the split; they copy the vectors verbatim. A snapshot carrying the `PoP`
 //! folded into the BLS key reproduces the honest state root, passes
-//! `verify()`, passes the state-root comparison in `apply_v2_snapshot`, and
+//! `verify()`, passes the state-root comparison of the snapshot loader, and
 //! installs a validator with no `PoP`. `is_consensus_ready` then drops it from
 //! the active set, so the restoring node computes a different `set_hash` from
 //! its peers while both agree on the state root. A partition with no error

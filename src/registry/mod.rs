@@ -79,15 +79,10 @@ pub use permissionless::{
     MemberStatus, PermissionlessRegistry, Registration, RegistryError, SlashOutcome,
     SlashingCondition, MIN_REGISTRATION_STAKE,
 };
-pub use poa_compliance::{
-    ComplianceAction, ComplianceAuditEvent, ComplianceDomainKind, FreezeRecord, PoaComplianceError,
-    PoaComplianceRegistry, ScreeningRecord, ScreeningStatus, TravelRuleRecord,
-};
+pub use poa_compliance::{ComplianceDomainKind, PoaComplianceError, PoaComplianceRegistry};
 pub use poa_membership::{
     KycCommitment, MembershipStatus, PoaMember, PoaMembershipError, PoaMembershipRegistry,
 };
-pub use poa_onboarding::{
-    OnboardingDecision, OnboardingEvent, PoAOnboarding, PoAWhitelist, DEFAULT_KYC_HORIZON,
-};
+pub use poa_onboarding::{OnboardingDecision, OnboardingEvent, PoAOnboarding, PoAWhitelist};
 pub use quarantine_ledger::{AlarmEntry, QuarantineEntry, QuarantineLedger, QuarantineReason};
 pub use role::{roles, RoleId};

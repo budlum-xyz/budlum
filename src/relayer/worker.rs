@@ -252,14 +252,6 @@ impl RelayerWorker {
         }
     }
 
-    /// Bind a signing key so result TXs are
-    /// cryptographically signed before injection into the chain.
-    #[must_use]
-    pub fn with_signing_key(mut self, keypair: Arc<KeyPair>) -> Self {
-        self.relayer_keypair = Some(RelayerKey::Legacy(keypair));
-        self
-    }
-
     /// Bind the chain adapters this worker may relay through.
     ///
     /// Without this, [`Self::build_verified_result`] refuses every chain: the
@@ -1035,7 +1027,7 @@ impl RelayerWorker {
     /// # Errors
     ///
     /// Returns an error if the operation fails.
-    pub async fn build_verified_result(
+    pub(crate) async fn build_verified_result(
         adapters: &AdapterRegistry,
         ext_tx: &crate::core::transaction::ExternalTransaction,
     ) -> Result<crate::core::transaction::RelayerExternalResult, AdapterError> {
@@ -1337,6 +1329,17 @@ const fn relay_outcome_for(error: &AdapterError) -> RelayOutcome {
 /// verifier was calibrated for. A one-block confirmation is not a
 /// confirmation on any chain this bridge targets.
 const CONFIRMATION_DEPTH: u32 = crate::cross_domain::evm::header::DEFAULT_CONFIRMATIONS;
+
+#[cfg(test)]
+impl RelayerWorker {
+    /// Bind a signing key so result TXs are
+    /// cryptographically signed before injection into the chain.
+    #[must_use]
+    pub(crate) fn with_signing_key(mut self, keypair: Arc<KeyPair>) -> Self {
+        self.relayer_keypair = Some(RelayerKey::Legacy(keypair));
+        self
+    }
+}
 
 #[cfg(test)]
 mod attempt_budget {

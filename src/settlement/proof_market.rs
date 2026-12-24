@@ -10,7 +10,7 @@ use crate::core::hash::hash_fields_bytes;
 use crate::domain::{DomainId, Hash32};
 use serde::{Deserialize, Serialize};
 
-pub const MAX_PROOF_MARKET_ACTIVE_TASKS: usize = 10_000;
+pub(crate) const MAX_PROOF_MARKET_ACTIVE_TASKS: usize = 10_000;
 /// Maximum number of active tasks a single creator may hold simultaneously in
 /// `ProofMarketState`, preventing one funded account from saturating the global
 /// queue ceiling and denying proof-market admission to every other creator.
@@ -39,7 +39,7 @@ const fn is_zero_u64(v: &u64) -> bool {
 ///
 /// The bound is a span rather than an absolute epoch so it stays correct as
 /// the chain advances.
-pub const MAX_PROOF_TASK_EPOCH_SPAN: u64 = 10_000;
+pub(crate) const MAX_PROOF_TASK_EPOCH_SPAN: u64 = 10_000;
 
 fn nonzero_hash(value: &Hash32) -> bool {
     *value != [0u8; 32]
@@ -680,7 +680,7 @@ impl ProofReceipt {
     /// # Errors
     ///
     /// Returns an error if the operation fails.
-    pub fn validate_for_task(&self, task: &ProofTask) -> Result<(), String> {
+    pub(crate) fn validate_for_task(&self, task: &ProofTask) -> Result<(), String> {
         task.validate_shape()?;
         if self.task_id != task.task_id {
             return Err("ProofReceipt task_id mismatch".into());
@@ -718,7 +718,7 @@ impl ProofReceipt {
     /// # Errors
     ///
     /// Returns an error if the operation fails.
-    pub fn mark_paid(&mut self) -> Result<(), String> {
+    pub(crate) fn mark_paid(&mut self) -> Result<(), String> {
         if self.status != ReceiptStatus::Pending {
             return Err("Receipt is not pending".to_string());
         }
@@ -747,13 +747,13 @@ impl ProofReceipt {
 
     /// Is the receipt payable?
     #[must_use]
-    pub fn is_payable(&self) -> bool {
+    pub(crate) fn is_payable(&self) -> bool {
         self.status == ReceiptStatus::Pending
     }
 
     /// Check if receipt has been paid (for pruning).
     #[must_use]
-    pub const fn is_paid(&self) -> bool {
+    pub(crate) const fn is_paid(&self) -> bool {
         matches!(self.status, ReceiptStatus::Paid)
     }
 
@@ -1279,7 +1279,7 @@ impl ProofMarketState {
     /// # Errors
     ///
     /// Returns an error if the operation fails.
-    pub fn pay_receipt(&mut self, receipt_idx: usize) -> Result<u64, String> {
+    pub(crate) fn pay_receipt(&mut self, receipt_idx: usize) -> Result<u64, String> {
         let receipt = self
             .pending_receipts
             .get_mut(receipt_idx)
@@ -1493,7 +1493,7 @@ impl ProofMarketState {
     /// Revoked receipts can never be paid, so keeping them jammed
     /// the market at `MAX_PROOF_MARKET_PENDING_RECEIPTS` for good. Only
     /// genuinely unpaid receipts may hold the queue.
-    pub fn prune_paid_receipts(&mut self) -> usize {
+    pub(crate) fn prune_paid_receipts(&mut self) -> usize {
         let before = self.pending_receipts.len();
         self.pending_receipts.retain(|r| !r.is_settled());
         before - self.pending_receipts.len()
@@ -1519,7 +1519,7 @@ impl ProofMarketState {
     ///
     /// `prune_expired` already took `current_epoch` and compared against it, so
     /// the two pruning paths disagreed about what expired meant.
-    pub fn enforce_max_sizes(&mut self, current_epoch: u64) {
+    pub(crate) fn enforce_max_sizes(&mut self, current_epoch: u64) {
         if self.active_tasks.len() > MAX_PROOF_MARKET_ACTIVE_TASKS {
             // Route expiry through `prune_expired` so every expired task's
             // reserved reward is refunded into `escrowed` and its `task_id` is

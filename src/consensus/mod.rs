@@ -35,7 +35,7 @@ impl Error for ConsensusError {}
 /// The refusal of a block preview by a node that does not lead the height in
 /// any round open to it.
 pub(crate) const NOT_ELECTED: &str = "Not elected to lead this slot";
-pub const MAX_FUTURE_BLOCK_TIME_MS: u128 = 15 * 1000;
+pub(crate) const MAX_FUTURE_BLOCK_TIME_MS: u128 = 15 * 1000;
 pub const MAX_PAST_BLOCK_TIME_MS: u128 = 2 * 60 * 60 * 1000;
 pub const MIN_BLOCK_INTERVAL_MS: u128 = 1000;
 /// How many leader-election rounds one slot may run.

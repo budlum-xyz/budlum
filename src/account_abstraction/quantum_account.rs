@@ -25,16 +25,15 @@ use sha3::{Digest, Sha3_256};
 
 const MAX_MULTISIG_OWNERS: usize = 16;
 pub use crate::crypto::primitives::ADDRESS_DOMAIN_V2;
-pub const SEED_DOMAIN_V1: &[u8] = b"BUDLUM_MLDSA87_SEED_V1";
-pub const RECOVERY_DOMAIN_V3: &[u8] = b"BUDLUM_WALLET_RECOVERY_PROPOSAL_V3";
-pub const STORAGE_PACT_DOMAIN: &[u8] = b"BUDLUM_STORAGE_PACT_V1";
+pub(crate) const SEED_DOMAIN_V1: &[u8] = b"BUDLUM_MLDSA87_SEED_V1";
+pub(crate) const RECOVERY_DOMAIN_V3: &[u8] = b"BUDLUM_WALLET_RECOVERY_PROPOSAL_V3";
 
 /// The minimum input bytes needed to derive a signing seed.
 ///
 /// The derived seed is 256 bits. If the input is shorter the seed's search space is
 /// that much smaller, and the hash does not grow it - it only hides it. The full rationale is
 /// on [`QuantumAccount::seed_from_entropy`].
-pub const MIN_SEED_ENTROPY_BYTES: usize = 32;
+pub(crate) const MIN_SEED_ENTROPY_BYTES: usize = 32;
 
 /// The condition seed derivation refuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,7 +58,6 @@ impl std::fmt::Display for SeedError {
 }
 
 impl std::error::Error for SeedError {}
-pub const BUD_MAGIC: [u8; 8] = *b"BUDLUM\x01\x00";
 
 /// Serde for byte arrays longer than 32: array impls stop there, so the
 /// fields travel as length-prefixed byte strings instead.
@@ -244,7 +242,7 @@ impl QuantumAccount {
     /// # Errors
     ///
     /// Errors if the threshold is outside 1..=16 or the guardian list is empty or larger than 16.
-    pub const fn verify_multisig_threshold(&self) -> Result<(), &'static str> {
+    pub(crate) const fn verify_multisig_threshold(&self) -> Result<(), &'static str> {
         if self.guardians.is_empty() {
             return Err("wallet multisig: guardians empty");
         }
@@ -260,7 +258,7 @@ impl QuantumAccount {
     /// # Errors
     ///
     /// Errors if the recovery threshold is outside 1..=16 or the guardian list is empty or larger than 16.
-    pub const fn verify_recovery_policy(&self) -> Result<(), &'static str> {
+    pub(crate) const fn verify_recovery_policy(&self) -> Result<(), &'static str> {
         if self.guardians.is_empty() {
             return Err("wallet recovery: empty");
         }

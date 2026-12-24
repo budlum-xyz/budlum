@@ -216,18 +216,6 @@ impl StorageStatus {
         Ok(())
     }
 
-    /// Space available to B.U.D., in bytes.
-    #[must_use]
-    pub fn bud_available(&self) -> u64 {
-        self.bud_reserved_bytes.min(self.available_bytes)
-    }
-
-    /// Is there enough storage, meaning at least 1 GB for B.U.D.?
-    #[must_use]
-    pub fn is_sufficient_for_bud(&self) -> bool {
-        self.bud_available() >= 1_073_741_824 // 1 GB
-    }
-
     /// Convenience: threshold (2 GiB free) below which mobile custody releases shares.
     #[must_use]
     pub const fn must_release_shares(&self) -> bool {
@@ -373,7 +361,7 @@ impl ChallengePolicy {
 
     /// Builds a challenge policy from the battery state.
     #[must_use]
-    pub const fn from_power_mode(mode: PowerMode) -> Self {
+    pub(crate) const fn from_power_mode(mode: PowerMode) -> Self {
         match mode {
             PowerMode::Full => Self {
                 max_challenges_per_epoch: 100,
@@ -412,7 +400,7 @@ impl ChallengePolicy {
     /// consistent with `validate`, which refuses a policy that disagrees
     /// with the battery mode.
     #[must_use]
-    pub const fn default_policy() -> Self {
+    pub(crate) const fn default_policy() -> Self {
         Self::from_power_mode(BatteryStatus::full().power_mode())
     }
 }
@@ -536,66 +524,6 @@ impl MobileNodeProfile {
         Ok(())
     }
 
-    /// Updates the battery state and retunes the challenge policy.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn update_battery(
-        &mut self,
-        level_pct: u8,
-        charging: bool,
-        estimated_minutes: u32,
-    ) -> Result<(), String> {
-        // One door, not two. The body used to be the same write as
-        // `try_update_battery` minus the `validate()` call, so this setter
-        // accepted a battery level of 101 while the fallible one refused it.
-        // The policy is then rebuilt from an impossible battery state.
-        self.try_update_battery(level_pct, charging, estimated_minutes)
-    }
-
-    /// Updates the NAT state.
-    ///
-    /// # Errors
-    ///
-    /// The candidate network state is validated before anything is written,
-    /// so `NatType::None` without a public address, which `NetworkStatus`
-    /// refuses, leaves the profile unchanged instead of being recorded and
-    /// then reported as hole-punched.
-    pub fn update_nat(&mut self, nat_type: NatType, public_ip: bool) -> Result<(), String> {
-        let candidate = NetworkStatus {
-            nat_type,
-            public_ip,
-            ..self.network.clone()
-        };
-        candidate.validate()?;
-        self.network = candidate;
-        // Changing the reported topology cannot establish a relay reservation,
-        // perform STUN detection or punch a hole. Invalidate any previous
-        // status; an address can be configured again separately, but cannot be
-        // reported as a working circuit without an actual transport event.
-        self.nat_status = NatTraversalStatus::default();
-        Ok(())
-    }
-
-    /// Performs the requested operation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn set_relay_address(&mut self, relay_address: String) -> Result<(), String> {
-        // Validate a candidate first, like `update_nat`: a refused address leaves the
-        // profile as it was.
-        let mut candidate = self.nat_status.clone();
-        // Configuring a candidate does not obtain a relay reservation.
-        candidate.using_relay = false;
-        candidate.relay_address = Some(relay_address);
-        candidate.hole_punched = false;
-        candidate.validate()?;
-        self.nat_status = candidate;
-        Ok(())
-    }
-
     /// Can the node take on active tasks?
     #[must_use]
     pub const fn can_accept_tasks(&self) -> bool {
@@ -624,6 +552,51 @@ impl MobileNodeProfile {
             DeviceType::Laptop => ":laptop",
             DeviceType::IoT => ":iot",
         }
+    }
+}
+
+#[cfg(test)]
+impl MobileNodeProfile {
+    /// Updates the NAT state.
+    ///
+    /// # Errors
+    ///
+    /// The candidate network state is validated before anything is written,
+    /// so `NatType::None` without a public address, which `NetworkStatus`
+    /// refuses, leaves the profile unchanged instead of being recorded and
+    /// then reported as hole-punched.
+    pub(crate) fn update_nat(&mut self, nat_type: NatType, public_ip: bool) -> Result<(), String> {
+        let candidate = NetworkStatus {
+            nat_type,
+            public_ip,
+            ..self.network.clone()
+        };
+        candidate.validate()?;
+        self.network = candidate;
+        // Changing the reported topology cannot establish a relay reservation,
+        // perform STUN detection or punch a hole. Invalidate any previous
+        // status; an address can be configured again separately, but cannot be
+        // reported as a working circuit without an actual transport event.
+        self.nat_status = NatTraversalStatus::default();
+        Ok(())
+    }
+
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub(crate) fn set_relay_address(&mut self, relay_address: String) -> Result<(), String> {
+        // Validate a candidate first, like `update_nat`: a refused address leaves the
+        // profile as it was.
+        let mut candidate = self.nat_status.clone();
+        // Configuring a candidate does not obtain a relay reservation.
+        candidate.using_relay = false;
+        candidate.relay_address = Some(relay_address);
+        candidate.hole_punched = false;
+        candidate.validate()?;
+        self.nat_status = candidate;
+        Ok(())
     }
 }
 
@@ -692,28 +665,13 @@ mod tests {
         assert_eq!(profile.challenge_policy.max_challenges_per_epoch, 100);
 
         // Battery critical
-        profile.update_battery(5, false, 15).unwrap();
+        profile.try_update_battery(5, false, 15).unwrap();
         assert_eq!(profile.challenge_policy.max_challenges_per_epoch, 0);
         assert!(!profile.can_accept_tasks());
 
         // Plug it in to charge
-        profile.update_battery(5, true, 60).unwrap();
+        profile.try_update_battery(5, true, 60).unwrap();
         assert_eq!(profile.challenge_policy.max_challenges_per_epoch, 100);
-    }
-
-    /// `update_battery` and `try_update_battery` are two doors into the same
-    /// Field, and one of them used to check nothing: `update_battery(101, ..)`
-    /// Wrote a battery level that cannot exist, and `power_mode()` then read
-    /// It as a healthy device - handing the profile the peer budget and the
-    /// Challenge policy of a state it is not in.
-    #[test]
-    fn update_battery_refuses_a_level_over_100() {
-        let mut profile = MobileNodeProfile::new(test_address(), DeviceType::Phone);
-        assert!(profile.try_update_battery(101, false, 1).is_err());
-        assert!(
-            profile.update_battery(101, false, 1).is_err(),
-            "two doors into the battery field must agree on what a battery level is"
-        );
     }
 
     #[test]
@@ -783,28 +741,6 @@ mod tests {
         assert!(!profile.nat_status.nat_detected);
         assert!(!profile.nat_status.hole_punched);
         assert!(profile.validate().is_ok());
-    }
-
-    #[test]
-    fn storage_sufficient_for_bud() {
-        let storage = StorageStatus {
-            total_bytes: 64_000_000_000,
-            available_bytes: 10_000_000_000,
-            bud_reserved_bytes: 5_000_000_000,
-        };
-        assert!(storage.is_sufficient_for_bud());
-        assert_eq!(storage.bud_available(), 5_000_000_000);
-    }
-
-    #[test]
-    fn storage_insufficient_for_bud() {
-        let storage = StorageStatus {
-            total_bytes: 64_000_000_000,
-            available_bytes: 500_000_000,
-            bud_reserved_bytes: 5_000_000_000,
-        };
-        assert!(!storage.is_sufficient_for_bud());
-        assert_eq!(storage.bud_available(), 500_000_000);
     }
 
     #[test]

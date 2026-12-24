@@ -793,7 +793,6 @@ flowchart TD
     Vote --> Against["votes_against += voter.stake"]
     Vote --> Snapshot[voter_weights snapshot]
     Snapshot --> Unstake[Unstake during voting -> reduce_vote_weight]
-    Active --> Cancel[cancel_proposal owner-only]
   end
 
   subgraph sg39["Epoch advance: finalize"]
@@ -1181,9 +1180,7 @@ flowchart LR
   Admin --> Active[Active PoA member]
   Active --> Sign[Ed25519 finality signatures]
   Active --> Compliance[PoaComplianceRegistry]
-  Compliance --> Screen[Address screening]
-  Compliance --> Freeze[Asset freeze]
-  Compliance --> TravelRule[Travel rule metadata hash]
+  Compliance --> Freeze[Account freeze]
   Compliance --> Audit[Append-only audit log]
   Isolation[PoA isolated from permissionless domains] -. no shared registry .-> Permissionless["Permissionless PoW / PoS / BFT domains"]
 ```
@@ -1344,10 +1341,10 @@ flowchart LR
 flowchart LR
   Developer[Developer address] --> Register[register_app auto-increment ID]
   Register --> Record["AppRecord: website_url + manifest_id"]
-  Record --> Update[update_app URL/manifest]
-  Register --> SelfVerify[verify_app developer self-verify]
+  Register --> SelfVerify[attest_app_as_developer]
   SelfVerify --> Attested[developer_attested = true]
-  Attested --> Verified[verified = true DAO override reserved]
+  Register --> Vote[passed VerifyHubApp proposal]
+  Vote --> Verified[verified = true]
   Root[Registry root hash] --> StateRoot[AccountState state_root]
   Audit[Attestation audit trail] --> SelfVerify
 ```
@@ -2854,7 +2851,7 @@ service: any peer that has earned a bad score reconnects clean, and the scoring 
 ```mermaid
 stateDiagram-v2
   [*] --> Scored: first message
-  Scored --> Scored: record_valid / record_invalid
+  Scored --> Scored: record_valid / duplicate
   Scored --> Queued: note_peer_disconnected - score KEPT, peer queued for eviction
   Queued --> Scored: note_peer_connected - removed from the queue, record intact
   Queued --> [*]: evicted first when the ceiling is reached
@@ -3177,9 +3174,9 @@ real events or live state:
 | `slashing_events_total` | QC fault slash, actionable registry slash, storage bond burn |
 | `settlement_equivocations_detected` | drained finality equivocation reports |
 
-Cumulative getters are not bind points. Setting a counter from
-`GossipDedup::total_duplicates()` would require a gauge and would hide the rate
-under a level; the event branch is the honest increment.
+Cumulative getters are not bind points. A counter set from a running total
+would need a gauge and would hide the rate under a level; the event branch is
+the honest increment.
 
 ### The canary set
 

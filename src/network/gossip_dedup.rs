@@ -12,16 +12,17 @@
 //! Each peer gets a score based on:
 //! - Valid messages delivered (+1 per valid message)
 //! - Duplicate messages sent (-0.5 per duplicate)
-//! - Invalid messages sent (-5 per invalid)
 //! - Timely messages (+0.5 for messages within propagation window)
 //!
-//! Peers below `MIN_SCORE` are candidates for disconnection.
+//! A peer that authors its duplicates is banned at `MIN_PEER_SCORE`, a relay
+//! only at `MAX_DUPLICATE_COUNT`. Invalid messages are charged by
+//! `PeerManager`, not here.
 
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Default deduplication window size (number of recent message hashes to keep).
-pub const DEFAULT_DEDUP_WINDOW: usize = 10_000;
+pub(crate) const DEFAULT_DEDUP_WINDOW: usize = 10_000;
 
 /// Hard upper bound on `window_size` to prevent OOM pre-allocation.
 const MAX_DEDUP_WINDOW: usize = 1_000_000;
@@ -45,33 +46,30 @@ const MAX_DEDUP_WINDOW: usize = 1_000_000;
 /// first.
 const MAX_SCORED_PEERS: usize = 4_096;
 
-/// Minimum peer score before disconnection candidate.
-pub const MIN_PEER_SCORE: f64 = -10.0;
+/// The score at which a peer that authors its duplicates is banned.
+pub(crate) const MIN_PEER_SCORE: f64 = -10.0;
 
 /// Maximum peer score (cap to prevent unbounded growth).
-pub const MAX_PEER_SCORE: f64 = 100.0;
+pub(crate) const MAX_PEER_SCORE: f64 = 100.0;
 
 /// Score increment for a valid message.
-pub const SCORE_VALID_MESSAGE: f64 = 1.0;
+pub(crate) const SCORE_VALID_MESSAGE: f64 = 1.0;
 
 /// Score decrement for a duplicate message.
-pub const SCORE_DUPLICATE: f64 = -0.5;
-
-/// Score decrement for an invalid message.
-pub const SCORE_INVALID: f64 = -5.0;
+pub(crate) const SCORE_DUPLICATE: f64 = -0.5;
 
 /// Score increment for a timely message (within propagation window).
-pub const SCORE_TIMELY: f64 = 0.5;
+pub(crate) const SCORE_TIMELY: f64 = 0.5;
 
 /// Propagation window in milliseconds - messages within this window
 /// Are considered "timely" and earn bonus score.
-pub const PROPAGATION_WINDOW_MS: u128 = 5_000; // 5 seconds
+pub(crate) const PROPAGATION_WINDOW_MS: u128 = 5_000; // 5 seconds
 
 /// Maximum number of duplicate messages a single peer may send before it is
 /// Flagged for automatic banning. A peer that produces an excessive message
 /// rate is auto-banned, not merely scored. This is the duplicate-flood half of
 /// that threshold; the score half is `MIN_PEER_SCORE`.
-pub const MAX_DUPLICATE_COUNT: u64 = 1_000;
+pub(crate) const MAX_DUPLICATE_COUNT: u64 = 1_000;
 
 /// Score the duplicate penalty regains per second. A relay is charged for
 /// a duplicate it cannot tell apart from a fresh message, so the charge
@@ -94,7 +92,6 @@ pub struct PeerScore {
     pub score: f64,
     pub valid_count: u64,
     pub duplicate_count: u64,
-    pub invalid_count: u64,
     pub timely_count: u64,
     pub last_message_at: u64, // timestamp in ms
     /// Part of `score` that duplicate charges still hold. Fades with time.
@@ -109,7 +106,6 @@ impl PeerScore {
             score: 0.0,
             valid_count: 0,
             duplicate_count: 0,
-            invalid_count: 0,
             timely_count: 0,
             last_message_at: 0,
             duplicate_penalty: 0.0,
@@ -134,11 +130,6 @@ impl PeerScore {
 
     fn is_auto_banned(&self) -> bool {
         self.duplicate_count >= MAX_DUPLICATE_COUNT || self.score <= MIN_PEER_SCORE
-    }
-
-    #[must_use]
-    pub fn is_below_threshold(&self) -> bool {
-        self.score < MIN_PEER_SCORE
     }
 }
 
@@ -175,10 +166,6 @@ pub struct GossipDedup {
     /// `peer_scores` so the eviction order does not depend on hash iteration
     /// order, which differs between processes.
     disconnected_order: VecDeque<libp2p::PeerId>,
-    /// Total messages processed (for metrics).
-    total_processed: u64,
-    /// Total duplicates rejected (for metrics).
-    total_duplicates: u64,
 }
 
 impl GossipDedup {
@@ -194,8 +181,6 @@ impl GossipDedup {
             window_size,
             peer_scores: HashMap::new(),
             disconnected_order: VecDeque::new(),
-            total_processed: 0,
-            total_duplicates: 0,
         }
     }
 
@@ -212,7 +197,6 @@ impl GossipDedup {
             // duplicates at the -100.0 floor can never accumulate phantom
             // recovery credit that launders invalid-message penalties or farms
             // positive reputation.
-            self.total_duplicates = self.total_duplicates.saturating_add(1);
             let score = self.peer_scores.entry(*peer).or_default();
             score.recover_duplicates(std::time::Instant::now());
             let before = score.score;
@@ -232,7 +216,6 @@ impl GossipDedup {
         }
         self.seen_set.insert(hash);
         self.seen_order.push_back(hash);
-        self.total_processed = self.total_processed.saturating_add(1);
 
         DedupResult::New
     }
@@ -268,37 +251,6 @@ impl GossipDedup {
         self.enforce_score_ceiling();
     }
 
-    /// Record an invalid message from a peer.
-    pub fn record_invalid(&mut self, peer: &libp2p::PeerId) {
-        let score = self.peer_scores.entry(*peer).or_default();
-        score.score += SCORE_INVALID;
-        score.invalid_count = score.invalid_count.saturating_add(1);
-        score.score = score.score.clamp(-100.0, MAX_PEER_SCORE);
-        self.enforce_score_ceiling();
-    }
-
-    /// Get the score for a peer.
-    #[must_use]
-    pub fn peer_score(&self, peer: &libp2p::PeerId) -> f64 {
-        self.peer_scores.get(peer).map_or(0.0, |s| s.score)
-    }
-
-    /// Get all peers below the minimum score threshold.
-    #[must_use]
-    pub fn peers_below_threshold(&self) -> Vec<libp2p::PeerId> {
-        self.peer_scores
-            .iter()
-            .filter(|(_, s)| s.is_below_threshold())
-            .map(|(id, _)| *id)
-            .collect()
-    }
-
-    /// Get detailed score info for a peer.
-    #[must_use]
-    pub fn get_peer_score(&self, peer: &libp2p::PeerId) -> Option<&PeerScore> {
-        self.peer_scores.get(peer)
-    }
-
     /// Returns `true` if an authoring peer must be auto-banned: its score has
     /// dropped to or below `MIN_PEER_SCORE` **or** it has sent more than
     /// `MAX_DUPLICATE_COUNT` duplicate messages (a replay/duplicate flood).
@@ -311,8 +263,9 @@ impl GossipDedup {
     /// the duplicate frame was authored by `peer` or forwarded through the
     /// gossipsub mesh. An honest mesh relayer routinely delivers redundant
     /// copies of third-party transactions and finality votes before `IDONTWANT`
-    /// converges; only a sustained replay flood (`MAX_DUPLICATE_COUNT`) or
-    /// previously recorded invalid messages may auto-ban a relayer.
+    /// converges; only a sustained replay flood (`MAX_DUPLICATE_COUNT`) may
+    /// auto-ban a relayer. Invalid messages are not counted here: they are
+    /// charged to their sender by `PeerManager`.
     pub(crate) fn peer_should_be_banned_from(
         &self,
         peer: &libp2p::PeerId,
@@ -321,7 +274,7 @@ impl GossipDedup {
         match self.peer_scores.get(peer) {
             Some(s) => {
                 s.duplicate_count >= MAX_DUPLICATE_COUNT
-                    || (s.score <= MIN_PEER_SCORE && (authored_by_peer || s.invalid_count > 0))
+                    || (authored_by_peer && s.score <= MIN_PEER_SCORE)
             }
             None => false,
         }
@@ -424,32 +377,12 @@ impl GossipDedup {
         }
     }
 
-    /// Total messages processed.
-    #[must_use]
-    pub fn total_processed(&self) -> u64 {
-        self.total_processed
-    }
-
-    /// Total duplicates rejected.
-    #[must_use]
-    pub fn total_duplicates(&self) -> u64 {
-        self.total_duplicates
-    }
-
-    /// Current dedup window utilization.
-    #[must_use]
-    pub fn window_utilization(&self) -> f64 {
-        self.seen_order.len() as f64 / self.window_size as f64
-    }
-
     /// Clear all state (e.g. on restart).
     pub fn clear(&mut self) {
         self.seen_set.clear();
         self.seen_order.clear();
         self.peer_scores.clear();
         self.disconnected_order.clear();
-        self.total_processed = 0;
-        self.total_duplicates = 0;
     }
 }
 
@@ -464,6 +397,22 @@ fn hash_message(data: &[u8]) -> [u8; 32] {
     hasher.update(b"BDLM_GOSSIP_MSG_V1");
     hasher.update(data);
     hasher.finalize().into()
+}
+
+#[cfg(test)]
+impl GossipDedup {
+    /// Get the score for a peer.
+    #[must_use]
+    fn peer_score(&self, peer: &libp2p::PeerId) -> f64 {
+        self.peer_scores.get(peer).map_or(0.0, |s| s.score)
+    }
+
+    /// Lower a peer's score by hand, as a run of duplicates would.
+    fn lower_score(&mut self, peer: &libp2p::PeerId, by: f64) {
+        let score = self.peer_scores.entry(*peer).or_default();
+        score.score = (score.score - by).clamp(-100.0, MAX_PEER_SCORE);
+        self.enforce_score_ceiling();
+    }
 }
 
 #[cfg(test)]
@@ -517,7 +466,7 @@ mod tests {
         let mut dedup = GossipDedup::new(64);
         for n in 0..(MAX_SCORED_PEERS + 500) {
             let peer = libp2p::PeerId::random();
-            dedup.record_invalid(&peer);
+            dedup.lower_score(&peer, 5.0);
             // Every one of them then goes away, as a churning attacker's would.
             dedup.note_peer_disconnected(&peer);
             assert!(
@@ -540,7 +489,7 @@ mod tests {
         let mut dedup = GossipDedup::new(64);
         let peer = libp2p::PeerId::random();
         for _ in 0..5 {
-            dedup.record_invalid(&peer);
+            dedup.lower_score(&peer, 5.0);
         }
         let before = dedup.peer_score(&peer);
         assert!(before < 0.0, "the setup did not produce a bad score");
@@ -579,12 +528,12 @@ mod tests {
 
         for _ in 0..(MAX_SCORED_PEERS + 10) {
             let churn = libp2p::PeerId::random();
-            dedup.record_invalid(&churn);
+            dedup.lower_score(&churn, 5.0);
             dedup.note_peer_disconnected(&churn);
         }
 
         assert!(
-            dedup.get_peer_score(&resident).is_some(),
+            dedup.peer_scores.contains_key(&resident),
             "the connected peer was evicted while disconnected records remained"
         );
     }
@@ -594,17 +543,17 @@ mod tests {
     fn reconnecting_protects_the_record_again() {
         let mut dedup = GossipDedup::new(64);
         let peer = libp2p::PeerId::random();
-        dedup.record_invalid(&peer);
+        dedup.lower_score(&peer, 5.0);
         dedup.note_peer_disconnected(&peer);
         dedup.note_peer_connected(&peer);
 
         for _ in 0..(MAX_SCORED_PEERS + 10) {
             let churn = libp2p::PeerId::random();
-            dedup.record_invalid(&churn);
+            dedup.lower_score(&churn, 5.0);
             dedup.note_peer_disconnected(&churn);
         }
         assert!(
-            dedup.get_peer_score(&peer).is_some(),
+            dedup.peer_scores.contains_key(&peer),
             "a reconnected peer stayed in the eviction queue"
         );
     }
@@ -625,14 +574,14 @@ mod tests {
     fn clear_empties_the_eviction_queue() {
         let mut dedup = GossipDedup::new(64);
         let peer = libp2p::PeerId::random();
-        dedup.record_invalid(&peer);
+        dedup.lower_score(&peer, 5.0);
         dedup.note_peer_disconnected(&peer);
         dedup.clear();
         assert_eq!(dedup.scored_peer_count(), 0);
 
         for _ in 0..(MAX_SCORED_PEERS + 5) {
             let churn = libp2p::PeerId::random();
-            dedup.record_invalid(&churn);
+            dedup.lower_score(&churn, 5.0);
             dedup.note_peer_disconnected(&churn);
         }
         assert!(dedup.scored_peer_count() <= MAX_SCORED_PEERS);
@@ -690,7 +639,7 @@ mod tests {
         dedup.check_and_record(b"hello", &p); // duplicate
         dedup.check_and_record(b"hello", &p); // duplicate
 
-        let score = dedup.get_peer_score(&p).unwrap();
+        let score = &dedup.peer_scores[&p];
         assert_eq!(score.duplicate_count, 2);
         assert!(score.score < 0.0); // negative from duplicates
     }
@@ -709,32 +658,6 @@ mod tests {
     }
 
     #[test]
-    fn invalid_message_degrades_score() {
-        let mut dedup = GossipDedup::new(100);
-        let p = peer(1);
-
-        dedup.record_invalid(&p);
-        dedup.record_invalid(&p);
-        dedup.record_invalid(&p);
-
-        assert!(dedup.peer_score(&p) < 0.0);
-    }
-
-    #[test]
-    fn peers_below_threshold_detected() {
-        let mut dedup = GossipDedup::new(100);
-        let p = peer(1);
-
-        // Push score below threshold
-        for _ in 0..25 {
-            dedup.record_invalid(&p);
-        }
-
-        let bad_peers = dedup.peers_below_threshold();
-        assert!(bad_peers.contains(&p));
-    }
-
-    #[test]
     fn timely_message_gets_bonus() {
         let mut dedup = GossipDedup::new(100);
         let p = peer(1);
@@ -745,23 +668,9 @@ mod tests {
         dedup.check_and_record(b"b", &p);
         dedup.record_valid(&p, 2000); // within 5s window
 
-        let score = dedup.get_peer_score(&p).unwrap();
+        let score = &dedup.peer_scores[&p];
         assert_eq!(score.timely_count, 1);
         assert!(score.score > 2.0); // 2 valid + 1 timely bonus
-    }
-
-    #[test]
-    fn total_counts_are_correct() {
-        let mut dedup = GossipDedup::new(100);
-        let p = peer(1);
-
-        dedup.check_and_record(b"a", &p);
-        dedup.check_and_record(b"b", &p);
-        dedup.check_and_record(b"a", &p); // dup
-        dedup.check_and_record(b"c", &p);
-
-        assert_eq!(dedup.total_processed(), 3); // 3 new
-        assert_eq!(dedup.total_duplicates(), 1); // 1 dup
     }
 
     #[test]
@@ -773,19 +682,6 @@ mod tests {
         }
         assert_eq!(dedup.seen_set.len(), 1);
         assert_eq!(dedup.seen_order.len(), 1);
-        assert!(dedup.window_utilization().is_finite());
-    }
-
-    #[test]
-    fn window_utilization() {
-        let mut dedup = GossipDedup::new(10);
-        let p = peer(1);
-
-        for i in 0..5u8 {
-            dedup.check_and_record(&[i], &p);
-        }
-
-        assert!((dedup.window_utilization() - 0.5).abs() < 0.01);
     }
 
     #[test]
@@ -868,9 +764,9 @@ mod tests {
         let spammer = peer(11);
         assert_eq!(dedup.check_and_record(b"seed", &attacker), DedupResult::New);
 
-        // Push attacker to the -100.0 floor purely via invalid messages.
+        // Push attacker to the -100.0 floor before any duplicate.
         for _ in 0..20 {
-            dedup.record_invalid(&attacker);
+            dedup.lower_score(&attacker, 5.0);
         }
         assert!(dedup.peer_should_be_banned(&attacker));
 
@@ -890,7 +786,7 @@ mod tests {
         assert_ne!(
             dedup.peer_score(&attacker).partial_cmp(&MIN_PEER_SCORE),
             Some(std::cmp::Ordering::Greater),
-            "clamped duplicate flood laundered invalid-message ban to score {}",
+            "clamped duplicate flood laundered the ban to score {}",
             dedup.peer_score(&attacker)
         );
         assert!(dedup.peer_should_be_banned(&attacker));
@@ -925,7 +821,7 @@ mod tests {
         dedup.record_valid(&p, 1_000);
         dedup.record_valid(&p, 0);
 
-        let s = dedup.get_peer_score(&p).unwrap();
+        let s = &dedup.peer_scores[&p];
         assert!(
             !(s.timely_count > 0),
             "backward timestamp earned timely bonus"
@@ -941,7 +837,7 @@ mod tests {
         let mut dedup = GossipDedup::new(64);
         let banned = peer(13);
         for _ in 0..10 {
-            dedup.record_invalid(&banned);
+            dedup.lower_score(&banned, 5.0);
         }
         assert!(dedup.peer_should_be_banned(&banned));
         dedup.note_peer_disconnected(&banned);
@@ -958,7 +854,7 @@ mod tests {
             "score table must still honor ceiling"
         );
         assert!(
-            dedup.get_peer_score(&banned).is_some(),
+            dedup.peer_scores.contains_key(&banned),
             "benign Sybil churn evicted a disconnected banned peer"
         );
         assert!(dedup.peer_should_be_banned(&banned));

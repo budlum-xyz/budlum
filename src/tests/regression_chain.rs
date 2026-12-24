@@ -506,7 +506,7 @@ fn interrupted_commit_recovery_errors_propagate() {
         db.matches("recover_interrupted_commit()?;").count() >= 2,
         "both open paths must propagate a recovery error"
     );
-    let body = window(db, "pub fn recover_interrupted_commit(", 900);
+    let body = window(db, "fn recover_interrupted_commit(", 900);
     assert!(
         body.contains("IN_PROGRESS_HEIGHT holds"),
         "a corrupt marker is an error, not height 0"

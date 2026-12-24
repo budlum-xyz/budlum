@@ -244,7 +244,7 @@ fn bridge_lock_mint_burn_unlock_conserves_supply() {
     // units back (what it was credited, not the relayer's fee).
     let message_id = lock_message.message_id;
     let burn_event = bc
-        .burn_bridge_transfer_with_event(message_id, 2, 40, 0, 0, [7u8; 20])
+        .burn_bridge_transfer_with_event(message_id, 2, 40, 0, 1_000, [0; 20])
         .expect("burn the minted transfer");
     assert_eq!(sum(&bc), start - held, "burn must debit the minted units");
 
@@ -487,8 +487,8 @@ fn a_bridge_burn_moves_balance_in_block_and_defers_the_relay_enqueue() {
         domain: 2,
         domain_height: 40,
         event_index: 0,
-        expiry_height: 0,
-        recipient_eth: [7u8; 20],
+        expiry_height: 1_000,
+        recipient_eth: [0; 20],
         holder_public_key: Vec::new(),
         holder_signature: Vec::new(),
     };
@@ -564,14 +564,12 @@ fn a_bridge_burn_moves_balance_in_block_and_defers_the_relay_enqueue() {
         "the burn message is its own id, correlated with the lock's"
     );
 
-    // A refund window is measured from a height the chain has reached. A burn
-    // whose declared base sits ahead of every block this node has seen would
-    // place the expiry an attacker's choice away from the real tip, so the
-    // executor refuses it before anything moves - the holder's own signature
-    // over the payload does not make a fabricated base true.
+    // The refund window is measured from this chain's own height. The height
+    // the burn names counts its domain's blocks, so a high one buys no expiry
+    // past the window, and the holder's signature over it changes nothing.
     let mut late = burn_tx.clone();
-    late.domain_height = 9_999;
-    late.expiry_height = 10_000;
+    late.domain_height = 9_999_999;
+    late.expiry_height = 10_000_000;
     late.sign_holder_authorization(&holder_keys, bc.chain_id);
     let mut late_tx = crate::core::transaction::Transaction::new_with_chain_id(
         recipient,
@@ -586,24 +584,19 @@ fn a_bridge_burn_moves_balance_in_block_and_defers_the_relay_enqueue() {
     late_tx.signature_version = crate::core::transaction::SIGNATURE_VERSION_V4;
     late_tx.signature = Some(holder_keys.sign(&late_tx.signing_hash()).to_vec());
     late_tx.hash = late_tx.calculate_hash();
-    let mut refused = state.clone();
-    // The fee payer must be able to reach the door, so the refusal below is
-    // the height rule and nothing before it.
-    refused.get_or_create(&recipient).balance += bc.state.base_fee;
+    let mut refused = bc.state.clone();
     let err = Executor::apply_transaction(&mut refused, &late_tx).unwrap_err();
     assert!(
-        err.contains("bridge burn domain height is ahead of the executing block")
-            && err.contains("refund window must be measured from a height the chain has reached"),
-        "an expiry base ahead of the chain must be refused: {err}"
+        err.contains("exceeds the protocol window"),
+        "an expiry no sweep reaches must be refused: {err}"
     );
     assert_eq!(
         refused.get_balance(&recipient),
-        state.get_balance(&recipient) + bc.state.base_fee,
+        before,
         "a refused window must not debit the holder"
     );
-    assert_eq!(
-        refused.pending_bridge_burns.len(),
-        state.pending_bridge_burns.len(),
+    assert!(
+        refused.pending_bridge_burns.is_empty(),
         "a refused window must not enqueue a relay"
     );
 
@@ -673,8 +666,8 @@ fn a_bridge_burn_needs_the_holders_own_authorization() {
         domain: 2,
         domain_height: 40,
         event_index: 0,
-        expiry_height: 0,
-        recipient_eth: [7u8; 20],
+        expiry_height: 1_000,
+        recipient_eth: [0; 20],
         holder_public_key: Vec::new(),
         holder_signature: Vec::new(),
     };
@@ -811,8 +804,8 @@ fn a_holder_that_sends_its_own_burn_needs_no_second_signature() {
         domain: 2,
         domain_height: 40,
         event_index: 0,
-        expiry_height: 0,
-        recipient_eth: [7u8; 20],
+        expiry_height: 1_000,
+        recipient_eth: [0; 20],
         holder_public_key: Vec::new(),
         holder_signature: Vec::new(),
     };

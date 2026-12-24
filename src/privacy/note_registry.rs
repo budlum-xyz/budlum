@@ -18,7 +18,7 @@ pub type NoteHash = budlum_note_packing::NoteHash;
 
 /// Maximum live commitments to prevent unbounded state growth.
 /// At 65536 entries × 32 bytes = 2MB - well within node memory limits.
-pub const MAX_LIVE_COMMITMENTS: usize = 65_536;
+pub(crate) const MAX_LIVE_COMMITMENTS: usize = 65_536;
 
 /// Maximum live commitments owned by any single account so one funded
 /// depositor cannot saturate `MAX_LIVE_COMMITMENTS` and refuse all other
@@ -31,7 +31,7 @@ const NEWCOMER_RESERVED_COMMITMENTS: usize = 4_096;
 
 /// Maximum spent nullifiers before fail-closed rejection.
 /// At 262144 entries × 32 bytes = 8MB - bounded memory for consensus replay protection.
-pub const MAX_SPENT_NULLIFIERS: usize = 262_144;
+pub(crate) const MAX_SPENT_NULLIFIERS: usize = 262_144;
 
 /// Whether `h` is a hash the note pipeline could have produced: a canonical
 /// Goldilocks field element in the low eight bytes, little-endian, and zero
@@ -519,26 +519,6 @@ impl L1NoteRegistry {
         let fe = u64::from_le_bytes(low) % budlum_note_packing::GOLDILOCKS_P;
         budlum_note_packing::hash_from_field(fe)
     }
-
-    /// Enforce bounded storage via hard caps.
-    /// Spent nullifiers are consensus replay protection, they cannot be deleted
-    /// Without breaking double-spend resistance. Instead, `MAX_SPENT_NULLIFIERS`
-    /// Enforces a hard ceiling (fail-closed): once the cap is reached, no new
-    /// Private transfers are accepted until the chain performs a state migration
-    /// To a non-deleting accumulator design (e.g., Bloom filter + Merkle mountain
-    /// Range). This method is retained for API compatibility but pruning is now
-    /// Bounded by the `MAX_SPENT_NULLIFIERS` constant enforced at insertion time.
-    pub fn prune_spent_nullifiers(&mut self, _keep_count: usize) {
-        // Intentional no-op: nullifiers are bounded by MAX_SPENT_NULLIFIERS
-        // Enforced at insertion in apply_transfer_with_proofs. Deleting any
-        // Nullifier would break consensus replay protection.
-    }
-
-    /// Returns the number of spent nullifiers currently stored.
-    #[must_use]
-    pub fn spent_nullifier_count(&self) -> usize {
-        self.spent_nullifiers.len()
-    }
 }
 
 #[cfg(test)]
@@ -841,29 +821,6 @@ mod tests {
         assert!(r
             .apply_transfer_with_proofs(&[h(3)], &[n1], &[h(4)], &[p1])
             .is_err());
-    }
-
-    #[test]
-    fn spent_nullifiers_are_never_deleted_by_compatibility_pruning() {
-        let mut r = L1NoteRegistry::new();
-        r.insert_note(h(1)).unwrap();
-        let p1 = h(100);
-        let n1 = L1NoteRegistry::derive_nullifier(&h(1), &p1);
-        r.apply_transfer_with_proofs(&[h(1)], &[n1], &[h(2)], &[p1])
-            .unwrap();
-        r.insert_note(h(3)).unwrap();
-        let p2 = h(101);
-        let n2 = L1NoteRegistry::derive_nullifier(&h(3), &p2);
-        r.apply_transfer_with_proofs(&[h(3)], &[n2], &[h(4)], &[p2])
-            .unwrap();
-
-        let root_before = r.state_root();
-        r.prune_spent_nullifiers(1);
-
-        assert_eq!(r.spent_nullifier_count(), 2);
-        assert!(r.is_nullifier_spent(&n1));
-        assert!(r.is_nullifier_spent(&n2));
-        assert_eq!(r.state_root(), root_before);
     }
 }
 

@@ -4400,7 +4400,7 @@ mod tests {
             recipient: Address::from([0x52; 32]),
             payload_hash: [0x53; 32],
             kind: MessageKind::Custom(b"app/transfer/v1".to_vec()),
-            expiry_height: 0,
+            expiry_height: 500,
         })
         .with_source_quantum_class(Some(crate::crypto::facts::QuantumClass::Hash));
         let event = DomainEvent {

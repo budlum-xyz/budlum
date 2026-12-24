@@ -1,7 +1,6 @@
 //! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use serde::{Deserialize, Serialize};
-pub const PROTOCOL_VERSION: u32 = 1;
 
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, clap::ValueEnum, Default,
@@ -510,7 +509,6 @@ pub fn slash_penalty(stake: u64, slash_ratio_fixed: u64) -> u64 {
         narrow
     }
 }
-pub const MAX_VOTES_PER_MSG: usize = 128;
 
 // Empty until the mainnet genesis ceremony fills in real multiaddrs.
 // Q7 dummy bootnodes - NOT production; ceremony must replace.

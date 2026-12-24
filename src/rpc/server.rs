@@ -1183,26 +1183,6 @@ impl RpcServer {
     }
 
     #[must_use]
-    pub fn with_security(
-        chain: ChainHandle,
-        node: NodeClient,
-        security: RpcSecurityConfig,
-    ) -> Self {
-        Self {
-            chain,
-            node,
-            security,
-            mode: RpcMode::Public,
-            eth_filters: Arc::new(Mutex::new(ethereum::filters::FilterPool::new())),
-            metrics: None,
-            tls: None,
-            aptos_listener: None,
-            solana_listener: None,
-            aptos_upstream: None,
-        }
-    }
-
-    #[must_use]
     pub fn with_security_and_mode(
         chain: ChainHandle,
         node: NodeClient,

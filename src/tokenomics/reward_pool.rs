@@ -27,8 +27,8 @@ use serde::{Deserialize, Serialize};
 /// Default decision: 10% of the fixed 100M supply.
 pub const DEFAULT_VALIDATION_REWARD_POOL: u64 = bud(10_000_000);
 /// Default treasury side-pool (2%) tracked separately from validator rewards.
-pub const DEFAULT_TREASURY_POOL: u64 = bud(2_000_000);
-pub const DEFAULT_VALIDATION_POOL_EPOCHS: u64 = 100_000;
+pub(crate) const DEFAULT_TREASURY_POOL: u64 = bud(2_000_000);
+pub(crate) const DEFAULT_VALIDATION_POOL_EPOCHS: u64 = 100_000;
 
 /// TESTNET-DEFAULT: the epoch budget is split 40 / 50 / 10.
 /// The three parts are whole tenths; the storage part carries the remainder,
@@ -283,13 +283,6 @@ fn split_budget(budget: u64) -> PoolSplit {
     }
 }
 
-#[must_use]
-pub fn total_epoch_payout(payouts: &[(Address, u64)]) -> u64 {
-    payouts
-        .iter()
-        .fold(0u64, |acc, (_, amount)| acc.saturating_add(*amount))
-}
-
 /// The keyless account the validation reward pool lives in. Its address is
 /// a domain-separated hash, not a public key anyone holds, so only
 /// [`pay_epoch`] moves its balance.
@@ -527,7 +520,7 @@ mod tests {
         // split rounds to 2 and 1, and the remainder of 1 goes to the first
         // address.
         let payouts = reward_for_epoch(schedule, 0, 100, &[(addr(2), 30), (addr(1), 70)]);
-        assert_eq!(total_epoch_payout(&payouts), 4);
+        assert_eq!(payouts.iter().map(|(_, paid)| *paid).sum::<u64>(), 4);
         assert_eq!(payouts, vec![(addr(1), 3), (addr(2), 1)]);
     }
 
@@ -545,7 +538,7 @@ mod tests {
             100,
             &[(addr(9), 1), (addr(1), 1), (addr(2), 1)],
         );
-        assert_eq!(total_epoch_payout(&payouts), 4);
+        assert_eq!(payouts.iter().map(|(_, paid)| *paid).sum::<u64>(), 4);
         assert_eq!(payouts[0], (addr(1), 2));
         assert_eq!(payouts[1], (addr(2), 1));
         assert_eq!(payouts[2], (addr(9), 1));

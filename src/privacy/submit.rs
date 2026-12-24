@@ -6,7 +6,7 @@ use super::note_registry::{is_note_hash, NoteHash};
 use serde::{Deserialize, Serialize};
 
 /// Max inputs/outputs per private transfer (`DoS` bound).
-pub const MAX_PRIVATE_IO: usize = 16;
+pub(crate) const MAX_PRIVATE_IO: usize = 16;
 
 /// Maximum per-note and aggregate value allowed in confidential transfer proofs (`2^59 - 1`).
 ///
@@ -80,10 +80,10 @@ fn stark_program_hash(program: &[u64]) -> [u8; 32] {
 }
 
 /// The length of the legacy Ed25519 authorisation signature.
-pub const ED25519_AUTH_SIG_LEN: usize = 64;
+pub(crate) const ED25519_AUTH_SIG_LEN: usize = 64;
 
 /// The length of the ML-DSA-87 authorisation signature.
-pub const ML_DSA_87_AUTH_SIG_LEN: usize = crate::crypto::primitives::ML_DSA_87_SIGNATURE_LEN;
+pub(crate) const ML_DSA_87_AUTH_SIG_LEN: usize = crate::crypto::primitives::ML_DSA_87_SIGNATURE_LEN;
 
 /// Chain-submitted private transfer (from wallet intent).
 ///
@@ -187,7 +187,7 @@ impl PrivateTransferSubmit {
     ///
     /// Convenience: exposed for confidential transfer bundle digest callers.
     #[must_use]
-    pub fn compute_public_digest(nullifiers: &[NoteHash], outputs: &[NoteHash]) -> [u8; 32] {
+    pub(crate) fn compute_public_digest(nullifiers: &[NoteHash], outputs: &[NoteHash]) -> [u8; 32] {
         use sha3::{Digest, Sha3_256};
         let mut h = Sha3_256::new();
         h.update(b"BUDLUM_PRIVATE_TRANSFER_V1");

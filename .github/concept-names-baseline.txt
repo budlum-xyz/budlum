@@ -22,10 +22,10 @@ Living Threshold|0|0
 Mikoriza|0|0
 Mobile Self|1|2
 PUL|12|66
-Pollen|44|524
+Pollen|44|519
 Regeneration|22|91
 Sera|0|0
 Tarif|5|12
 Universal Gateway|0|0
-Vault (SocialFi)|7|152
-budlumxyz|24|179
+Vault (SocialFi)|7|150
+budlumxyz|24|157

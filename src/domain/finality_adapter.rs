@@ -1469,7 +1469,7 @@ impl PoAFinalityAdapter {
     /// saturates instead of wrapping, so a numerator wide enough to overflow
     /// cannot lower the bar either.
     #[must_use]
-    pub fn required_signatures(&self, authority_count: usize) -> usize {
+    pub(crate) fn required_signatures(&self, authority_count: usize) -> usize {
         if self.quorum_denominator == 0 {
             return authority_count;
         }

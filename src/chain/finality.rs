@@ -9,9 +9,7 @@ use sha2_010::Sha256;
 use sha3::{Digest, Sha3_256};
 use std::collections::HashMap;
 
-use crate::core::chain_config::{
-    FINALITY_CHECKPOINT_INTERVAL, FINALITY_QUORUM_DENOMINATOR, FINALITY_QUORUM_NUMERATOR,
-};
+use crate::core::chain_config::{FINALITY_QUORUM_DENOMINATOR, FINALITY_QUORUM_NUMERATOR};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ValidatorSetSnapshot {
@@ -370,11 +368,6 @@ impl Precommit {
 }
 
 #[must_use]
-pub fn is_checkpoint_height(height: u64) -> bool {
-    height > 0 && height.is_multiple_of(FINALITY_CHECKPOINT_INTERVAL)
-}
-
-#[must_use]
 pub fn is_checkpoint_height_for_chain(height: u64, chain_id: u64) -> bool {
     let interval = crate::core::chain_config::finality_checkpoint_interval_for_chain_id(chain_id);
     height > 0 && height.is_multiple_of(interval)
@@ -493,7 +486,7 @@ pub(crate) const BLS_VOTE_SIGNATURE_BYTES: usize = 48;
 pub const BLS_SCHEME_LEGACY_SCALAR_V0: &str = "BUDLUM_BLS_SCALAR_SHA3_V0";
 /// Mainnet has not launched, so the safe single-epoch migration point is the
 /// Genesis epoch. There is no live epoch in which the forgeable scheme is valid.
-pub const BLS_RFC9380_ACTIVATION_EPOCH: u64 = 0;
+pub(crate) const BLS_RFC9380_ACTIVATION_EPOCH: u64 = 0;
 
 const BLS_SIGNATURE_DST: &[u8] = b"BLS_SIG_BLS12381G1_XMD:SHA-256_SSWU_RO_POP_";
 const BLS_POP_DST: &[u8] = b"BLS_POP_BLS12381G1_XMD:SHA-256_SSWU_RO_POP_";
@@ -531,7 +524,7 @@ pub fn hash_to_g2(msg: &[u8]) -> G2Affine {
 }
 
 #[must_use]
-pub fn hash_pop_to_g1(msg: &[u8]) -> G1Affine {
+pub(crate) fn hash_pop_to_g1(msg: &[u8]) -> G1Affine {
     G1Affine::from(
         <G1Projective as HashToCurve<ExpandMsgXmd<Sha256>>>::hash_to_curve(
             std::iter::once(msg),
@@ -1305,19 +1298,6 @@ impl FinalityCert {
     }
 
     #[must_use]
-    pub fn signer_count(&self, validator_count: usize) -> usize {
-        let mut count = 0;
-        for idx in 0..validator_count {
-            let byte_idx = idx / 8;
-            let bit_idx = idx % 8;
-            if byte_idx < self.bitmap.len() && (self.bitmap[byte_idx] & (1 << bit_idx)) != 0 {
-                count += 1;
-            }
-        }
-        count
-    }
-
-    #[must_use]
     pub fn signer_indices(&self, validator_count: usize) -> Vec<usize> {
         let mut indices = Vec::new();
         for idx in 0..validator_count {
@@ -1328,6 +1308,22 @@ impl FinalityCert {
             }
         }
         indices
+    }
+}
+
+#[cfg(test)]
+impl FinalityCert {
+    #[must_use]
+    pub(crate) fn signer_count(&self, validator_count: usize) -> usize {
+        let mut count = 0;
+        for idx in 0..validator_count {
+            let byte_idx = idx / 8;
+            let bit_idx = idx % 8;
+            if byte_idx < self.bitmap.len() && (self.bitmap[byte_idx] & (1 << bit_idx)) != 0 {
+                count += 1;
+            }
+        }
+        count
     }
 }
 
@@ -1511,12 +1507,6 @@ mod tests {
             &invalid,
             crate::core::transaction::DEFAULT_CHAIN_ID,
         ));
-    }
-
-    #[test]
-    fn test_checkpoint_height() {
-        assert!(!is_checkpoint_height(0));
-        assert!(is_checkpoint_height(10));
     }
 
     #[test]

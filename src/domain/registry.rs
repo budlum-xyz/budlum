@@ -848,7 +848,7 @@ impl ConsensusDomainRegistry {
 /// A domain with a zk program allowlist or a committed plugin code hash gets a V4 leaf that
 /// mixes both in. Other domains keep their earlier leaf byte for byte.
 #[must_use]
-pub fn domain_leaf_hash(domain: &ConsensusDomain) -> Hash32 {
+pub(crate) fn domain_leaf_hash(domain: &ConsensusDomain) -> Hash32 {
     let base = base_domain_leaf_hash(domain);
     let leaf = if domain.zk_program_allowlist.is_empty() && domain.plugin_code_hash.is_none() {
         base

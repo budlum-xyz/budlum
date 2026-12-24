@@ -1,32 +1,21 @@
-//! MASAK/AML compliance primitives isolated to `PoA` domains.
+//! The account freezes of `PoA` domains and their audit trail.
 //!
-//! The permissionless network must never inherit PoA-only compliance hooks. This
-//! Module therefore requires every state-changing operation to declare its
-//! Domain kind and fails closed for [`ComplianceDomainKind::Permissionless`].
+//! A permissioned domain may freeze an account of its own. The permissionless
+//! network never inherits that: every operation names the kind of its domain
+//! and [`ComplianceDomainKind::Permissionless`] is refused (`ensure_poa`). On
+//! a network that claims sovereignty no central administrator freezes an
+//! account in a permissionless domain.
 //!
-//! The compliance ledger for `PoA` domains: screening, freeze and travel-rule
-//! records, together with their audit trail.
+//! The kind and the admin come from the chain's own records, never from the
+//! request (`AccountState::apply_poa_compliance_request`), so nobody can call
+//! its own domain "`PoA`" and manufacture freeze authority. A freeze takes
+//! effect at `Blockchain::validate_sovereign_audit_export`: the audit bundle
+//! of a frozen operator is refused, the operator read from the recorded
+//! template. `bud_getPoaOnboarding` publishes a domain's freezes and trail.
 //!
-//! # A gate, not a ledger
-//!
-//! For a while this module only kept records: a freeze could be called, but
-//! being frozen had no consequence at all. "Frozen" stayed a note rather than a
-//! decision.
-//!
-//! It now lives on `Blockchain::poa_compliance` and is wired in from two
-//! places:
-//!
-//!   * `Blockchain::freeze_poa_account` - the kind of the domain is read from
-//!     its **record**, not from the caller, so a caller cannot declare its own
-//!     domain to be "`PoA`" and manufacture freeze authority.
-//!   * `Blockchain::validate_sovereign_audit_export` - the sovereign audit
-//!     bundle of a frozen operator is refused. The operator is read from the
-//!     **recorded template**, not from the bundle.
-//!
-//! On permissionless domains a freeze is refused **deliberately**
-//! (`ensure_poa`): on a network that claims sovereignty, no central
-//! administrator should be able to freeze an account in a permissionless
-//! domain.
+//! The chain holds no screening verdicts and no travel-rule records. A
+//! verdict about a named address on a public ledger cannot be taken back, so
+//! both stay with the domain's operator.
 
 use crate::core::address::Address;
 use crate::domain::types::DomainId;
@@ -40,28 +29,9 @@ pub enum ComplianceDomainKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ScreeningStatus {
-    Clear,
-    Watchlist,
-    Sanctioned,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ComplianceAction {
-    ScreeningUpdated,
-    AccountFrozen,
-    AccountUnfrozen,
-    TravelRuleMetadataRecorded,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ScreeningRecord {
-    #[serde(default)]
-    pub domain_id: DomainId,
-    pub address: Address,
-    pub status: ScreeningStatus,
-    pub oracle_reference_hash: [u8; 32],
-    pub updated_block: u64,
+    AccountFrozen = 1,
+    AccountUnfrozen = 2,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,14 +41,6 @@ pub struct FreezeRecord {
     pub address: Address,
     pub reason_hash: [u8; 32],
     pub frozen_at_block: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TravelRuleRecord {
-    pub tx_hash: [u8; 32],
-    pub subject: Address,
-    pub metadata_hash: [u8; 32],
-    pub recorded_block: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,7 +66,6 @@ pub enum PoaComplianceError {
     AdminRequired,
     ZeroSubjectAddress,
     ZeroEvidenceHash,
-    TravelRuleAlreadyRecorded,
     CapacityExceeded,
 }
 
@@ -126,9 +87,6 @@ impl std::fmt::Display for PoaComplianceError {
             Self::ZeroEvidenceHash => {
                 write!(f, "compliance evidence hash must be non-zero")
             }
-            Self::TravelRuleAlreadyRecorded => {
-                write!(f, "travel-rule metadata already recorded for transaction")
-            }
             Self::CapacityExceeded => {
                 write!(f, "PoA compliance registry capacity limit exceeded")
             }
@@ -146,22 +104,14 @@ pub const MAX_POA_COMPLIANCE_AUDIT_EVENTS: usize = 10_000;
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct PoaComplianceRegistry {
     #[serde(with = "crate::core::map_keys")]
-    screenings: BTreeMap<(DomainId, Address), ScreeningRecord>,
-    #[serde(with = "crate::core::map_keys")]
     freezes: BTreeMap<(DomainId, Address), FreezeRecord>,
-    #[serde(with = "crate::core::map_keys")]
-    travel_rules: BTreeMap<[u8; 32], TravelRuleRecord>,
     audit_log: Vec<ComplianceAuditEvent>,
 }
 
 #[derive(Deserialize)]
 struct PoaComplianceRegistryWire {
     #[serde(with = "crate::core::map_keys")]
-    screenings: BTreeMap<(DomainId, Address), ScreeningRecord>,
-    #[serde(with = "crate::core::map_keys")]
     freezes: BTreeMap<(DomainId, Address), FreezeRecord>,
-    #[serde(with = "crate::core::map_keys")]
-    travel_rules: BTreeMap<[u8; 32], TravelRuleRecord>,
     audit_log: Vec<ComplianceAuditEvent>,
 }
 
@@ -172,9 +122,7 @@ impl<'de> Deserialize<'de> for PoaComplianceRegistry {
     {
         let wire = PoaComplianceRegistryWire::deserialize(deserializer)?;
         let candidate = Self {
-            screenings: wire.screenings,
             freezes: wire.freezes,
-            travel_rules: wire.travel_rules,
             audit_log: wire.audit_log,
         };
         candidate.validate().map_err(serde::de::Error::custom)?;
@@ -193,13 +141,6 @@ impl PoaComplianceRegistry {
         self.freezes.len()
     }
 
-    fn domain_screening_count(&self, domain_id: DomainId) -> usize {
-        self.screenings
-            .range((domain_id, Address::zero())..)
-            .take_while(|((d, _), _)| *d == domain_id)
-            .count()
-    }
-
     fn domain_freeze_count(&self, domain_id: DomainId) -> usize {
         self.freezes
             .range((domain_id, Address::zero())..)
@@ -208,32 +149,10 @@ impl PoaComplianceRegistry {
     }
 
     fn validate(&self) -> Result<(), &'static str> {
-        if self.screenings.len() > MAX_POA_COMPLIANCE_ENTRIES_GLOBAL
-            || self.freezes.len() > MAX_POA_COMPLIANCE_ENTRIES_GLOBAL
-            || self.travel_rules.len() > MAX_POA_COMPLIANCE_ENTRIES_GLOBAL
+        if self.freezes.len() > MAX_POA_COMPLIANCE_ENTRIES_GLOBAL
             || self.audit_log.len() > MAX_POA_COMPLIANCE_AUDIT_EVENTS
         {
             return Err("PoA compliance registry exceeds global capacity");
-        }
-        let mut cur_screen_dom: Option<(DomainId, usize)> = None;
-        for ((domain_id, addr), rec) in &self.screenings {
-            if *addr == Address::zero() {
-                return Err("PoA screening subject address cannot be zero");
-            }
-            if rec.domain_id != *domain_id || rec.address != *addr {
-                return Err("PoA screening record disagrees with its map key");
-            }
-            if rec.oracle_reference_hash == [0u8; 32] {
-                return Err("PoA screening evidence hash cannot be zero");
-            }
-            let count = match cur_screen_dom {
-                Some((d, c)) if d == *domain_id => c + 1,
-                _ => 1,
-            };
-            if count > MAX_POA_COMPLIANCE_ENTRIES_PER_DOMAIN {
-                return Err("PoA screening per-domain capacity exceeded");
-            }
-            cur_screen_dom = Some((*domain_id, count));
         }
         let mut cur_freeze_dom: Option<(DomainId, usize)> = None;
         for ((domain_id, addr), rec) in &self.freezes {
@@ -254,17 +173,6 @@ impl PoaComplianceRegistry {
                 return Err("PoA freeze per-domain capacity exceeded");
             }
             cur_freeze_dom = Some((*domain_id, count));
-        }
-        for (tx_hash, rec) in &self.travel_rules {
-            if *tx_hash == [0u8; 32] || rec.metadata_hash == [0u8; 32] {
-                return Err("PoA travel-rule hash cannot be zero");
-            }
-            if rec.subject == Address::zero() {
-                return Err("PoA travel-rule subject address cannot be zero");
-            }
-            if rec.tx_hash != *tx_hash {
-                return Err("PoA travel-rule record disagrees with its map key");
-            }
         }
         for ev in &self.audit_log {
             if ev.address == Address::zero() || ev.evidence_hash == [0u8; 32] {
@@ -299,53 +207,6 @@ impl PoaComplianceRegistry {
             event,
             |retained| retained.domain_id,
         );
-    }
-
-    /// Performs the requested operation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn screen_address(
-        &mut self,
-        domain: ComplianceDomainKind,
-        domain_id: DomainId,
-        address: Address,
-        status: ScreeningStatus,
-        oracle_reference_hash: [u8; 32],
-        block: u64,
-    ) -> Result<(), PoaComplianceError> {
-        Self::ensure_poa(domain)?;
-        if address == Address::zero() {
-            return Err(PoaComplianceError::ZeroSubjectAddress);
-        }
-        let evidence_hash = Self::ensure_non_zero(oracle_reference_hash)?;
-        let key = (domain_id, address);
-        if !self.screenings.contains_key(&key) {
-            if self.screenings.len() >= MAX_POA_COMPLIANCE_ENTRIES_GLOBAL {
-                return Err(PoaComplianceError::CapacityExceeded);
-            }
-            if self.domain_screening_count(domain_id) >= MAX_POA_COMPLIANCE_ENTRIES_PER_DOMAIN {
-                return Err(PoaComplianceError::CapacityExceeded);
-            }
-        }
-        let record = ScreeningRecord {
-            domain_id,
-            address,
-            status,
-            oracle_reference_hash: evidence_hash,
-            updated_block: block,
-        };
-        self.screenings.insert((domain_id, address), record);
-        self.push_audit_event(ComplianceAuditEvent {
-            domain_id,
-            action: ComplianceAction::ScreeningUpdated,
-            address,
-            block,
-            evidence_hash,
-            admin: Address::zero(),
-        });
-        Ok(())
     }
 
     /// Whether the ledger has room to freeze `address` on `domain_id` once the
@@ -463,61 +324,6 @@ impl PoaComplianceRegistry {
         Ok(())
     }
 
-    /// Performs the requested operation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn record_travel_rule_metadata(
-        &mut self,
-        domain: ComplianceDomainKind,
-        tx_hash: [u8; 32],
-        subject: Address,
-        metadata_hash: [u8; 32],
-        block: u64,
-    ) -> Result<(), PoaComplianceError> {
-        Self::ensure_poa(domain)?;
-        if subject == Address::zero() {
-            return Err(PoaComplianceError::ZeroSubjectAddress);
-        }
-        let tx_hash = Self::ensure_non_zero(tx_hash)?;
-        let evidence_hash = Self::ensure_non_zero(metadata_hash)?;
-        if self.travel_rules.contains_key(&tx_hash) {
-            return Err(PoaComplianceError::TravelRuleAlreadyRecorded);
-        }
-        if self.travel_rules.len() >= MAX_POA_COMPLIANCE_ENTRIES_GLOBAL {
-            return Err(PoaComplianceError::CapacityExceeded);
-        }
-        self.travel_rules.insert(
-            tx_hash,
-            TravelRuleRecord {
-                tx_hash,
-                subject,
-                metadata_hash: evidence_hash,
-                recorded_block: block,
-            },
-        );
-        self.push_audit_event(ComplianceAuditEvent {
-            domain_id: 0,
-            action: ComplianceAction::TravelRuleMetadataRecorded,
-            address: subject,
-            block,
-            evidence_hash,
-            admin: Address::zero(),
-        });
-        Ok(())
-    }
-
-    #[must_use]
-    pub fn screening(&self, domain_id: DomainId, address: &Address) -> Option<&ScreeningRecord> {
-        self.screenings.get(&(domain_id, *address))
-    }
-
-    #[must_use]
-    pub fn travel_rule(&self, tx_hash: &[u8; 32]) -> Option<&TravelRuleRecord> {
-        self.travel_rules.get(tx_hash)
-    }
-
     /// Permissionless domains deliberately ignore `PoA` freeze state, and each
     /// `PoA` domain only sees freezes recorded for its own `domain_id`.
     #[must_use]
@@ -530,28 +336,37 @@ impl PoaComplianceRegistry {
         domain == ComplianceDomainKind::PoA && self.freezes.contains_key(&(domain_id, *address))
     }
 
+    /// The freezes in force on `domain_id`, by address.
     #[must_use]
-    pub fn audit_events(&self) -> &[ComplianceAuditEvent] {
-        &self.audit_log
+    pub fn domain_freezes(&self, domain_id: DomainId) -> Vec<FreezeRecord> {
+        self.freezes
+            .range((domain_id, Address::zero())..)
+            .take_while(|((domain, _), _)| *domain == domain_id)
+            .map(|(_, record)| record.clone())
+            .collect()
     }
 
-    /// The deterministic fold of the compliance ledger -
-    /// screenings, freezes and the audit trail. This is what enters the
-    /// state root, so a snapshot that drops a freeze diverges at the next
-    /// block instead of quietly clearing the gate.
+    /// The retained freeze and unfreeze events of `domain_id`, oldest first.
+    #[must_use]
+    pub fn domain_events(&self, domain_id: DomainId) -> Vec<ComplianceAuditEvent> {
+        self.audit_log
+            .iter()
+            .filter(|event| event.domain_id == domain_id)
+            .cloned()
+            .collect()
+    }
+
+    /// The deterministic fold of the ledger: the freezes and the audit
+    /// trail. This is what enters the state root, so a snapshot that drops a
+    /// freeze diverges at the next block instead of quietly clearing the
+    /// gate. The two zero counts hold the places of tables the ledger no
+    /// longer has, so the root of a chain without them did not move.
     #[must_use]
     pub fn root(&self) -> [u8; 32] {
         use sha3::{Digest, Sha3_256};
         let mut hasher = Sha3_256::new();
         hasher.update(b"BDLM_POA_COMPLIANCE_ROOT_V1");
-        hasher.update((self.screenings.len() as u64).to_le_bytes());
-        for ((domain_id, addr), rec) in &self.screenings {
-            hasher.update(domain_id.to_le_bytes());
-            hasher.update(addr.as_bytes());
-            hasher.update([rec.status as u8]);
-            hasher.update(rec.oracle_reference_hash);
-            hasher.update(rec.updated_block.to_le_bytes());
-        }
+        hasher.update(0u64.to_le_bytes());
         hasher.update((self.freezes.len() as u64).to_le_bytes());
         for ((domain_id, addr), rec) in &self.freezes {
             hasher.update(domain_id.to_le_bytes());
@@ -559,17 +374,7 @@ impl PoaComplianceRegistry {
             hasher.update(rec.reason_hash);
             hasher.update(rec.frozen_at_block.to_le_bytes());
         }
-        hasher.update((self.travel_rules.len() as u64).to_le_bytes());
-        for (tx_hash, rec) in &self.travel_rules {
-            // Length first, like every other variable-shaped feed into a
-            // consensus preimage: the key is a fixed `[u8; 32]` today, and
-            // the prefix keeps the fold injective if it ever widens.
-            hasher.update((tx_hash.len() as u64).to_le_bytes());
-            hasher.update(tx_hash);
-            hasher.update(rec.subject.as_bytes());
-            hasher.update(rec.metadata_hash);
-            hasher.update(rec.recorded_block.to_le_bytes());
-        }
+        hasher.update(0u64.to_le_bytes());
         hasher.update((self.audit_log.len() as u64).to_le_bytes());
         for event in &self.audit_log {
             hasher.update(event.domain_id.to_le_bytes());
@@ -580,32 +385,6 @@ impl PoaComplianceRegistry {
             hasher.update(event.admin.as_bytes());
         }
         hasher.finalize().into()
-    }
-
-    /// Performs the requested operation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn export_audit_json(&self) -> Result<String, serde_json::Error> {
-        serde_json::to_string(&self.audit_log)
-    }
-
-    #[must_use]
-    pub fn export_audit_csv(&self) -> String {
-        use std::fmt::Write as _;
-        let mut out = String::from("action,address,block,evidence_hash\n");
-        for event in &self.audit_log {
-            let _ = writeln!(
-                out,
-                "{:?},{},{},{}",
-                event.action,
-                hex::encode(event.address.as_bytes()),
-                event.block,
-                hex::encode(event.evidence_hash)
-            );
-        }
-        out
     }
 }
 
@@ -621,52 +400,6 @@ mod tests {
 
     fn hash(byte: u8) -> [u8; 32] {
         [byte; 32]
-    }
-
-    #[test]
-    fn poa_compliance_rejects_permissionless_screening() {
-        let mut registry = PoaComplianceRegistry::new();
-        let err = registry
-            .screen_address(
-                ComplianceDomainKind::Permissionless,
-                POA_DOMAIN,
-                addr(1),
-                ScreeningStatus::Watchlist,
-                hash(9),
-                10,
-            )
-            .unwrap_err();
-        assert_eq!(err, PoaComplianceError::PermissionlessDomainForbidden);
-        assert!(registry.audit_events().is_empty());
-    }
-
-    #[test]
-    fn poa_compliance_screening_updates_status() {
-        let mut registry = PoaComplianceRegistry::new();
-        registry
-            .screen_address(
-                ComplianceDomainKind::PoA,
-                POA_DOMAIN,
-                addr(2),
-                ScreeningStatus::Clear,
-                hash(1),
-                10,
-            )
-            .unwrap();
-        registry
-            .screen_address(
-                ComplianceDomainKind::PoA,
-                POA_DOMAIN,
-                addr(2),
-                ScreeningStatus::Sanctioned,
-                hash(2),
-                11,
-            )
-            .unwrap();
-        let record = registry.screening(POA_DOMAIN, &addr(2)).unwrap();
-        assert_eq!(record.status, ScreeningStatus::Sanctioned);
-        assert_eq!(record.updated_block, 11);
-        assert_eq!(registry.audit_events().len(), 2);
     }
 
     #[test]
@@ -701,21 +434,38 @@ mod tests {
             .unwrap();
         assert!(registry.is_frozen(ComplianceDomainKind::PoA, POA_DOMAIN, &addr(4)));
         assert!(!registry.is_frozen(ComplianceDomainKind::Permissionless, POA_DOMAIN, &addr(4)));
+
+        // A permissionless domain has no freeze to give or to lift.
+        let root = registry.root();
+        for refused in [
+            registry.freeze_suspicious(
+                ComplianceDomainKind::Permissionless,
+                POA_DOMAIN,
+                addr(1),
+                addr(5),
+                hash(4),
+                14,
+            ),
+            registry.unfreeze(
+                ComplianceDomainKind::Permissionless,
+                POA_DOMAIN,
+                addr(1),
+                addr(4),
+                hash(4),
+                14,
+            ),
+        ] {
+            assert_eq!(
+                refused.unwrap_err(),
+                PoaComplianceError::PermissionlessDomainForbidden
+            );
+        }
+        assert_eq!(registry.root(), root);
     }
 
     #[test]
     fn poa_compliance_audit_log_is_append_only() {
         let mut registry = PoaComplianceRegistry::new();
-        registry
-            .screen_address(
-                ComplianceDomainKind::PoA,
-                POA_DOMAIN,
-                addr(5),
-                ScreeningStatus::Watchlist,
-                hash(5),
-                20,
-            )
-            .unwrap();
         registry
             .freeze_suspicious(
                 ComplianceDomainKind::PoA,
@@ -726,33 +476,37 @@ mod tests {
                 21,
             )
             .unwrap();
-        assert_eq!(registry.audit_events().len(), 2);
+        registry
+            .unfreeze(
+                ComplianceDomainKind::PoA,
+                POA_DOMAIN,
+                addr(2),
+                addr(5),
+                hash(7),
+                22,
+            )
+            .unwrap();
+        // The freeze is gone and both edges are on record, each with the
+        // admin who stood behind it.
+        assert!(registry.domain_freezes(POA_DOMAIN).is_empty());
+        let events: Vec<_> = registry
+            .domain_events(POA_DOMAIN)
+            .iter()
+            .map(|event| (event.action, event.admin, event.block, event.evidence_hash))
+            .collect();
         assert_eq!(
-            registry.audit_events()[0].action,
-            ComplianceAction::ScreeningUpdated
+            events,
+            vec![
+                (ComplianceAction::AccountFrozen, addr(1), 21, hash(6)),
+                (ComplianceAction::AccountUnfrozen, addr(2), 22, hash(7)),
+            ]
         );
-        assert_eq!(
-            registry.audit_events()[1].action,
-            ComplianceAction::AccountFrozen
-        );
+        assert!(registry.domain_events(POA_DOMAIN + 1).is_empty());
     }
 
     #[test]
     fn poa_compliance_rejects_zero_evidence_hashes() {
         let mut registry = PoaComplianceRegistry::new();
-        assert_eq!(
-            registry
-                .screen_address(
-                    ComplianceDomainKind::PoA,
-                    POA_DOMAIN,
-                    addr(6),
-                    ScreeningStatus::Watchlist,
-                    [0u8; 32],
-                    30,
-                )
-                .unwrap_err(),
-            PoaComplianceError::ZeroEvidenceHash
-        );
         assert_eq!(
             registry
                 .freeze_suspicious(
@@ -766,75 +520,6 @@ mod tests {
                 .unwrap_err(),
             PoaComplianceError::ZeroEvidenceHash
         );
-    }
-
-    #[test]
-    fn poa_compliance_records_travel_rule_metadata_hash() {
-        let mut registry = PoaComplianceRegistry::new();
-        registry
-            .record_travel_rule_metadata(ComplianceDomainKind::PoA, hash(9), addr(9), hash(10), 42)
-            .unwrap();
-        let record = registry.travel_rule(&hash(9)).unwrap();
-        assert_eq!(record.subject, addr(9));
-        assert_eq!(record.metadata_hash, hash(10));
-        assert_eq!(record.recorded_block, 42);
-        assert_eq!(
-            registry.audit_events().last().unwrap().action,
-            ComplianceAction::TravelRuleMetadataRecorded
-        );
-    }
-
-    #[test]
-    fn poa_compliance_rejects_permissionless_travel_rule_metadata() {
-        let mut registry = PoaComplianceRegistry::new();
-        let err = registry
-            .record_travel_rule_metadata(
-                ComplianceDomainKind::Permissionless,
-                hash(9),
-                addr(9),
-                hash(10),
-                42,
-            )
-            .unwrap_err();
-        assert_eq!(err, PoaComplianceError::PermissionlessDomainForbidden);
-        assert!(registry.travel_rule(&hash(9)).is_none());
-    }
-
-    #[test]
-    fn poa_compliance_exports_audit_csv() {
-        let mut registry = PoaComplianceRegistry::new();
-        registry
-            .screen_address(
-                ComplianceDomainKind::PoA,
-                POA_DOMAIN,
-                addr(7),
-                ScreeningStatus::Clear,
-                hash(7),
-                40,
-            )
-            .unwrap();
-        let csv = registry.export_audit_csv();
-        assert!(csv.starts_with("action,address,block,evidence_hash\n"));
-        assert!(csv.contains("ScreeningUpdated"));
-        assert!(csv.contains(&hex::encode(addr(7).as_bytes())));
-    }
-
-    #[test]
-    fn poa_compliance_exports_audit_json() {
-        let mut registry = PoaComplianceRegistry::new();
-        registry
-            .freeze_suspicious(
-                ComplianceDomainKind::PoA,
-                POA_DOMAIN,
-                addr(1),
-                addr(8),
-                hash(8),
-                41,
-            )
-            .unwrap();
-        let json = registry.export_audit_json().unwrap();
-        assert!(json.contains("AccountFrozen"));
-        assert!(json.contains("evidence_hash"));
     }
 
     /// Freeze and unfreeze are both under the root, and
@@ -874,22 +559,22 @@ mod tests {
     fn poa_compliance_root_binds_collection_boundaries_and_caps_audit_log() {
         let mut reg = PoaComplianceRegistry::new();
         for i in 0..=(MAX_POA_COMPLIANCE_AUDIT_EVENTS as u64) {
-            reg.screen_address(
+            reg.freeze_suspicious(
                 ComplianceDomainKind::PoA,
                 POA_DOMAIN,
+                addr(1),
                 addr((i % 250 + 1) as u8),
-                ScreeningStatus::Clear,
                 hash(1),
                 i + 1,
             )
             .unwrap();
         }
-        assert_eq!(reg.audit_events().len(), MAX_POA_COMPLIANCE_AUDIT_EVENTS);
-        assert_eq!(reg.audit_events()[0].block, 2);
+        assert_eq!(reg.audit_log.len(), MAX_POA_COMPLIANCE_AUDIT_EVENTS);
+        assert_eq!(reg.audit_log[0].block, 2);
     }
 
     #[test]
-    fn poa_compliance_freezes_and_screenings_are_domain_scoped() {
+    fn poa_compliance_freezes_are_domain_scoped() {
         let mut reg = PoaComplianceRegistry::new();
         let subject = addr(0x22);
         let domain_a: DomainId = 10;
@@ -904,20 +589,11 @@ mod tests {
             5,
         )
         .unwrap();
-        reg.screen_address(
-            ComplianceDomainKind::PoA,
-            domain_a,
-            subject,
-            ScreeningStatus::Sanctioned,
-            hash(2),
-            5,
-        )
-        .unwrap();
 
         assert!(reg.is_frozen(ComplianceDomainKind::PoA, domain_a, &subject));
         assert!(!reg.is_frozen(ComplianceDomainKind::PoA, domain_b, &subject));
-        assert!(reg.screening(domain_a, &subject).is_some());
-        assert!(reg.screening(domain_b, &subject).is_none());
+        assert_eq!(reg.domain_freezes(domain_a).len(), 1);
+        assert!(reg.domain_freezes(domain_b).is_empty());
 
         // Freezing and unfreezing in domain_b cannot erase domain_a's freeze.
         reg.freeze_suspicious(
@@ -969,7 +645,7 @@ mod tests {
         for block in 0..MAX_POA_COMPLIANCE_AUDIT_EVENTS as u64 + 5 {
             freeze(&mut registry, busy, block);
         }
-        let events = registry.audit_events();
+        let events = &registry.audit_log;
         assert_eq!(events.len(), MAX_POA_COMPLIANCE_AUDIT_EVENTS);
         assert!(events.iter().any(|event| event.domain_id == bank));
     }
@@ -1022,23 +698,13 @@ mod tests {
     }
 
     #[test]
-    fn unfreeze_of_unfrozen_zero_subject_and_travel_rule_overwrite_are_refused() {
+    fn unfreeze_of_an_unfrozen_address_and_a_zero_subject_are_refused() {
         let mut reg = PoaComplianceRegistry::new();
         let domain_id = 17;
         let admin = addr(1);
         let subject = addr(2);
 
-        reg.screen_address(
-            ComplianceDomainKind::PoA,
-            domain_id,
-            subject,
-            ScreeningStatus::Watchlist,
-            hash(1),
-            10,
-        )
-        .unwrap();
         let root_before = reg.root();
-        let events_before = reg.audit_events().len();
 
         // Unfreezing an address that was never frozen is a pure no-op: it must never
         // append a phantom AccountUnfrozen entry, evict prior audit history, or move root.
@@ -1051,20 +717,10 @@ mod tests {
             11,
         )
         .unwrap();
-        assert_eq!(reg.audit_events().len(), events_before);
+        assert!(reg.domain_events(domain_id).is_empty());
         assert_eq!(reg.root(), root_before);
 
-        // Zero subject address is refused across screening, freeze, and travel rule.
-        assert!(reg
-            .screen_address(
-                ComplianceDomainKind::PoA,
-                domain_id,
-                Address::zero(),
-                ScreeningStatus::Sanctioned,
-                hash(3),
-                12,
-            )
-            .is_err());
+        // The zero address is nobody's account.
         assert!(reg
             .freeze_suspicious(
                 ComplianceDomainKind::PoA,
@@ -1075,31 +731,7 @@ mod tests {
                 12,
             )
             .is_err());
-        assert!(reg
-            .record_travel_rule_metadata(
-                ComplianceDomainKind::PoA,
-                hash(10),
-                Address::zero(),
-                hash(11),
-                12,
-            )
-            .is_err());
-
-        // Overwriting an existing travel-rule record for the same tx_hash is refused.
-        reg.record_travel_rule_metadata(ComplianceDomainKind::PoA, hash(10), subject, hash(11), 13)
-            .unwrap();
-        assert!(
-            reg.record_travel_rule_metadata(
-                ComplianceDomainKind::PoA,
-                hash(10),
-                subject,
-                hash(99),
-                14,
-            )
-            .is_err(),
-            "overwriting recorded travel-rule evidence must be refused"
-        );
-        assert_eq!(reg.travel_rule(&hash(10)).unwrap().metadata_hash, hash(11));
+        assert_eq!(reg.root(), root_before);
     }
 
     #[test]
@@ -1116,19 +748,6 @@ mod tests {
                 hash(1),
                 5,
             )
-            .unwrap();
-        honest
-            .screen_address(
-                ComplianceDomainKind::PoA,
-                domain_a,
-                subject,
-                ScreeningStatus::Sanctioned,
-                hash(2),
-                5,
-            )
-            .unwrap();
-        honest
-            .record_travel_rule_metadata(ComplianceDomainKind::PoA, hash(9), subject, hash(8), 6)
             .unwrap();
 
         let honest_json = serde_json::to_string(&honest).unwrap();
@@ -1153,34 +772,16 @@ mod tests {
             "deserialization must refuse FreezeRecord whose domain_id disagrees with its map key"
         );
 
-        // Split-brain inner `tx_hash` on TravelRuleRecord.
-        let mut bad_tr_val: serde_json::Value = serde_json::from_str(&honest_json).unwrap();
-        let tx_key = hex::encode(hash(9));
-        bad_tr_val
-            .get_mut("travel_rules")
-            .and_then(|m| m.get_mut(&tx_key))
-            .unwrap()
-            .as_object_mut()
-            .unwrap()
-            .insert(
-                "tx_hash".to_string(),
-                serde_json::to_value(hash(0x77)).unwrap(),
-            );
-        assert!(
-            serde_json::from_value::<PoaComplianceRegistry>(bad_tr_val).is_err(),
-            "deserialization must refuse TravelRuleRecord whose tx_hash disagrees with its map key"
-        );
-
-        // All-zero evidence hash inside a screening record.
+        // All-zero reason inside a freeze record.
         let mut zero_hash_val: serde_json::Value = serde_json::from_str(&honest_json).unwrap();
         zero_hash_val
-            .get_mut("screenings")
+            .get_mut("freezes")
             .and_then(|m| m.get_mut(&key_str))
             .unwrap()
             .as_object_mut()
             .unwrap()
             .insert(
-                "oracle_reference_hash".to_string(),
+                "reason_hash".to_string(),
                 serde_json::to_value([0u8; 32]).unwrap(),
             );
         assert!(
@@ -1191,7 +792,7 @@ mod tests {
         // Audit log exceeding MAX_POA_COMPLIANCE_AUDIT_EVENTS.
         let oversized_event = serde_json::to_value(ComplianceAuditEvent {
             domain_id: domain_a,
-            action: ComplianceAction::ScreeningUpdated,
+            action: ComplianceAction::AccountFrozen,
             address: subject,
             block: 1,
             evidence_hash: hash(2),

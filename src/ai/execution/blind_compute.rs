@@ -146,9 +146,9 @@ pub fn verify_compute_without_seeing(
 mod tests {
     use super::*;
     use crate::ai::execution::{
-        encode_input_limbs, encode_output_limbs, guest_program_for_model, matmul_program_hash,
-        prove_mlp_inference, verify_execution_proof_structural_with_model, weights_digest,
-        FixedPointMlpSpec,
+        encode_input_limbs, encode_output_limbs, guest::prove_mlp_inference,
+        guest_program_for_model, matmul_program_hash, verify_execution_proof_structural_with_model,
+        weights_digest, FixedPointMlpSpec,
     };
     use crate::ai::types::{
         canonical_output_commitment, AiModelId, AiModelSpec, AiRequestId, BoundedBytes,

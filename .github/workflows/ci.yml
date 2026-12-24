@@ -203,14 +203,11 @@ jobs:
             exit 1
           fi
           # Name the signature-verification locks explicitly. An approval
-          # that is not a sound signature, a recovery short of its guardian
-          # quorum, a transfer whose amount moves after committing and the
-          # closed unmasked transfer door must all stay rejected.
+          # that is not a sound signature and a recovery short of its
+          # guardian quorum must both stay rejected.
           for t in \
             registry::identity::tests::unsound_approvals_die_at_the_crypto_door_not_in_the_quorum \
-            registry::identity::tests::recovery_needs_the_quorum_it_promised \
-            account_abstraction::private_transfer_auth::tests::a_well_formed_unmasked_transfer_is_refused_as_closed \
-            account_abstraction::private_transfer_auth::tests::raising_the_amount_after_committing_is_refused; do
+            registry::identity::tests::recovery_needs_the_quorum_it_promised; do
             grep -qE "^test $t \.\.\. ok" /tmp/aa-tests.log \
               || { echo "ERROR: $t did not run/pass"; exit 1; }
           done

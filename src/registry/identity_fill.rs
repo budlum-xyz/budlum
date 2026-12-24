@@ -669,6 +669,9 @@ struct ShownValue {
 /// The reading hashes every short substring of the document, up to about a
 /// million, and needs nothing of the chain. It is a step of its own so that
 /// the thread that builds blocks does not do it.
+///
+/// exposed for `bud_identityVerifyPresentation`, which receives it from
+/// `check_receipt_at` without naming it.
 #[must_use = "the presentation holds only once the document is read"]
 pub struct UnreadDocument {
     document: String,

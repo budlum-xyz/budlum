@@ -8297,7 +8297,9 @@ mod rpc_auth_tests {
         tx.max_fee = fee;
         tx.sign(&kp);
         Executor::apply_transaction_checked(&mut state, &tx).unwrap();
-        let record = state.poa_onboarding.get_domain_record(4, 0);
+        let record = state
+            .poa_onboarding
+            .get_domain_record(4, 0, &state.poa_compliance);
         assert_eq!(record.members.len(), 1);
         assert_eq!(record.members[0].account, applicant);
 

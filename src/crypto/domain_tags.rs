@@ -89,7 +89,6 @@ pub const DOMAIN_TAGS: &[&str] = &[
     "BDLM_AI_REQUEST_LEAF_V1",
     "BDLM_AI_RESULTS",
     "BDLM_AI_RESULT_LEAF_V1",
-    "BDLM_AI_RESULT_SIG_V1",
     "BDLM_AI_SAMPLING_AUDIT_V1",
     "BDLM_AI_SPEC_LEAF_V1",
     "BDLM_AI_TILE64_PROOF_V1",
@@ -815,7 +814,8 @@ pub const DOMAIN_TAGS: &[&str] = &[
 ///
 /// Kept separate from [`DOMAIN_TAGS`] so a careless edit that drops one of them
 /// Fails a test that names the tag, instead of only shifting a count.
-pub const CRITICAL_DOMAIN_TAGS: &[&str] = &[
+#[cfg(test)]
+pub(crate) const CRITICAL_DOMAIN_TAGS: &[&str] = &[
     "BDLM_ADDR_V5",
     "BDLM_AI_AGENT_PAYMENT_SETTLEMENTS_V1",
     "BDLM_AI_AGENT_PAYMENT_SETTLEMENT_V1",
@@ -840,7 +840,8 @@ pub const CRITICAL_DOMAIN_TAGS: &[&str] = &[
 /// decision, which is why they are kept apart. Sorted and unique; the
 /// `domain-tags` gate goes red on anything outside the inventory and on
 /// anything unused.
-pub const BUDLUM_PREFIXED_DOMAIN_TAGS: &[&str] = &[
+#[cfg(test)]
+pub(crate) const BUDLUM_PREFIXED_DOMAIN_TAGS: &[&str] = &[
     "BUDLUM_ADDRESS_V2",
     "BUDLUM_BLS_SCALAR_SHA3_V0",
     "BUDLUM_BLS_SIG_DST_HI",
@@ -860,9 +861,7 @@ pub const BUDLUM_PREFIXED_DOMAIN_TAGS: &[&str] = &[
     "BUDLUM_PRECOMMIT_V2",
     "BUDLUM_PREVOTE_V2",
     "BUDLUM_PRIVATE_TRANSFER_AUTH_V1",
-    "BUDLUM_PRIVATE_TRANSFER_COMMITMENT_V1",
     "BUDLUM_PRIVATE_TRANSFER_V1",
-    "BUDLUM_STORAGE_PACT_V1",
     "BUDLUM_VOTE_AUTH_V3",
     "BUDLUM_WALLET_RECOVERY_PROPOSAL_V3",
 ];
@@ -875,7 +874,8 @@ pub const BUDLUM_PREFIXED_DOMAIN_TAGS: &[&str] = &[
 /// `BUDLUM_*` literal - tag or environment name alike - through this file, and
 /// the distinction between the two classes lives here, in the document, not in
 /// the code.
-pub const BUDLUM_PREFIXED_NON_DOMAIN_LITERALS: &[&str] = &[
+#[cfg(test)]
+pub(crate) const BUDLUM_PREFIXED_NON_DOMAIN_LITERALS: &[&str] = &[
     "BUDLUM_APTOS_LISTENER",
     "BUDLUM_APTOS_UPSTREAM_URL",
     "BUDLUM_BUD_ACCEPTANCE_TRIALS",

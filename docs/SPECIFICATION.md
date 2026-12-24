@@ -172,9 +172,5 @@ Budlum uses a trait-based storage abstraction (`BlockchainStorage`) currently im
 
 ### 5.2 Restore
 - `AccountState::from_snapshot_v2()` preserves all consensus metadata for replay equivalence.
-- Startup tries V2 snapshot first; falls back to V1.
-- P2P snapshots embed V2 data for backward-compatible transport.
-- `apply_v2_snapshot()` restores finality certificates alongside account state.
-
-### 5.3 Chunk-Session Binding
-`SnapshotChunk` carries a random `session_id`. Receivers reject chunks with mismatched session IDs, preventing cross-peer chunk mixing.
+- Startup takes the newest V2 snapshot that is bound to its own blocks: the genesis, the block at the snapshot height and the state root that block committed. A V1 file holds balances and nonces only and stops the start.
+- A snapshot is a file of the node that wrote it. No peer sends one: a node that joins replays the chain, and the old snapshot messages are ignored and count against the peer that sent them.

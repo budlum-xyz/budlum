@@ -187,7 +187,9 @@ async fn operator_peer_ban_sentry_prune_snapshot_endpoints_enforce_boundaries() 
         .get_state_snapshot(Some(0))
         .await
         .expect("operator reads genesis state snapshot");
-    assert!(snap_ok.is_object());
+    assert_eq!(snap_ok["verified"], true, "its digest holds");
+    assert_eq!(snap_ok["height"], 0);
+    assert!(snap_ok["schema_version"].is_number(), "the whole state");
 
     let snap_pub_err = pub_server.get_state_snapshot(Some(0)).await.unwrap_err();
     assert_eq!(snap_pub_err.code(), -32004);

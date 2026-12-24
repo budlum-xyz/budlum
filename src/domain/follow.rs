@@ -968,7 +968,7 @@ mod tests {
             topic: "statement/v1".into(),
             payload_hash: [8; 32],
             nonce: 0,
-            expiry_height: 0,
+            expiry_height: 900,
         };
         let class = crate::crypto::facts::domain_quantum_class(&ConsensusKind::PoW);
         let source = Source { domain: 1, class };

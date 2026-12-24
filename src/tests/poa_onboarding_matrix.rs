@@ -14,7 +14,7 @@
 mod tests {
     use crate::core::address::Address;
 
-    use crate::registry::poa_onboarding::{OnboardingDecision, PoAOnboarding, DEFAULT_KYC_HORIZON};
+    use crate::registry::poa_onboarding::{OnboardingDecision, PoAOnboarding};
 
     const DOMAIN: u32 = 3;
 
@@ -235,12 +235,5 @@ mod tests {
         assert_eq!(poa.audit_log().len(), baseline);
         // Still unauthorized
         assert!(!poa.whitelist(DOMAIN, 0).contains(&member));
-    }
-
-    /// 8. The default horizon is finite, so an open-ended approval cannot break
-    ///    the re-KYC discipline. We confirm the in-module test once more here.
-    #[test]
-    fn default_horizon_is_finite_and_positive() {
-        const _: () = assert!(DEFAULT_KYC_HORIZON > 0 && DEFAULT_KYC_HORIZON < u64::MAX);
     }
 }

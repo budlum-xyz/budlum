@@ -58,7 +58,6 @@ const CALLS: &[(&str, Class)] = &[
     // `self.state`; what they hold reaches the state only inside a block,
     // through `produce_block` and the block rules.
     ("aggregation_tick", NodeLocal),
-    ("apply_state_snapshot", Sync),
     // How far this node reduced old blocks to headers: `&self`, a getter the
     // status answer reports.
     ("bodies_pruned_through", Read),

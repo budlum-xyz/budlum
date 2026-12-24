@@ -182,12 +182,12 @@ pub const SYNC_COMMITTEE_SIZE: usize = 512;
 
 /// The participation threshold, two thirds, for Altair finality:
 /// 512 * 2 / 3 = 341.33, rounded up to 342.
-pub const PARTICIPATION_THRESHOLD: usize = (SYNC_COMMITTEE_SIZE * 2) / 3 + 1;
+pub(crate) const PARTICIPATION_THRESHOLD: usize = (SYNC_COMMITTEE_SIZE * 2) / 3 + 1;
 
 /// The BLS public key size, G1 compressed on BLS12-381. Ethereum mainnet's
 /// minimal-pubkey-size variant puts public keys in G1 (a compressed G1
 /// point is 48 bytes).
-pub const BLS_PUBKEY_LEN: usize = 48;
+pub(crate) const BLS_PUBKEY_LEN: usize = 48;
 
 /// The BLS signature size, G2 compressed. Ethereum mainnet puts signatures
 /// in G2 (a compressed G2 point is 96 bytes).
@@ -217,7 +217,7 @@ pub struct SyncAggregate {
 
 impl SyncAggregate {
     /// The participation count, the number of set bits in the bitmap.
-    pub fn participation_count(&self) -> usize {
+    pub(crate) fn participation_count(&self) -> usize {
         self.sync_committee_bits
             .iter()
             .map(|b| b.count_ones() as usize)
@@ -815,20 +815,6 @@ pub fn validate_sync_committee_pubkeys(
         return Err(SyncCommitteeError::InvalidPubkey);
     }
     Ok(())
-}
-
-/// The period rotation: on a finalized header, `next_sync_committee` becomes
-/// the current one.
-///
-/// A rotation without the branch that proves `next_sync_committee` to the
-/// finalized state is REFUSED.
-///
-/// # Errors
-///
-/// Returns an error if the operation fails.
-pub fn rotate_period(state: &mut SyncCommitteeState) -> Result<(), SyncCommitteeError> {
-    let _never_rotates_without_the_branch = state.current_period;
-    Err(SyncCommitteeError::RotationBranchRequired)
 }
 
 /// WIRING: exposed for external EVM light-client integrations that supply the
@@ -2216,25 +2202,6 @@ mod tests {
                 threshold: 342
             }
         );
-    }
-
-    /// Rotation without the branch
-    /// proving `next_sync_committee` to the finalized state REFUSES. The old
-    /// test pinned the unconditional swap - a controlled committee handed in
-    /// on a `SyncCommitteeState` became the signer on the next period. What
-    /// is pinned now is that the swap cannot happen without evidence.
-    #[test]
-    fn rotate_period_without_the_branch_refuses() {
-        let mut state = dummy_state();
-        state.next_sync_committee[0] = [0xAA; BLS_PUBKEY_LEN];
-        let original_period = state.current_period;
-        let original_committee = state.current_sync_committee;
-        assert_eq!(
-            rotate_period(&mut state),
-            Err(SyncCommitteeError::RotationBranchRequired)
-        );
-        assert_eq!(state.current_period, original_period);
-        assert_eq!(state.current_sync_committee, original_committee);
     }
 
     #[test]
