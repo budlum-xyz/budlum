@@ -207,6 +207,15 @@ impl CrossDomainMessageRegistry {
         Ok(())
     }
 
+    /// The least amount a transfer must carry for the bridge to send one more
+    /// message: nothing while there is plenty of room.
+    pub(crate) fn bridge_floor(&self) -> u64 {
+        crate::tokenomics::pool_deposit::crowding_floor(
+            self.tally.bridge,
+            MAX_REGISTERED_MESSAGES - MAX_CARRIED_MESSAGES,
+        )
+    }
+
     #[must_use]
     pub fn get(&self, message_id: &MessageId) -> Option<&CrossDomainMessage> {
         self.messages.get(message_id)

@@ -4181,7 +4181,7 @@ impl AccountState {
                 // checks never ran on this path, so the token's listings
                 // go with it instead of locking their folders for good.
                 if self.nft_registry.burn(id, &holder).is_ok() {
-                    self.vault.forget_token(id);
+                    self.forget_vault_token(id);
                 }
             }
         }
@@ -5962,6 +5962,40 @@ impl AccountState {
         self.lock_pool_deposit(owner, amount)?;
         self.pool_deposit_rows
             .insert(key.to_string(), (*owner, amount));
+        Ok(())
+    }
+
+    /// The deposit row of vault folder `id`.
+    pub(crate) fn vault_folder_row(id: u64) -> String {
+        format!("vault-folder:{id}")
+    }
+
+    /// Drops a deleted token from the vault: its listings, the folder it may
+    /// have been, and that folder's deposit, which goes back to who locked
+    /// it. The epoch step calls this, so it refuses nothing; a release that
+    /// cannot be booked leaves the row, and the money, where they stand.
+    pub(crate) fn forget_vault_token(&mut self, id: u64) {
+        self.vault.forget_token(id);
+        if let Err(error) = self.release_pool_deposit_row(&Self::vault_folder_row(id)) {
+            tracing::error!(%error, id, "vault folder deposit not released");
+        }
+    }
+
+    /// Hands a row and the money behind it to another account: the deposit
+    /// goes with what it pays for. A key without a row moves nothing.
+    ///
+    /// # Errors
+    ///
+    /// The escrow does not hold what the row says.
+    pub(crate) fn move_pool_deposit_row(&mut self, key: &str, to: &Address) -> Result<(), String> {
+        let Some((owner, amount)) = self.pool_deposit_rows.get(key).copied() else {
+            return Ok(());
+        };
+        if owner != *to && self.move_pool_deposit_claim(&owner, to, amount) != amount {
+            return Err(format!("the escrow does not hold the deposit of {key}"));
+        }
+        self.pool_deposit_rows
+            .insert(key.to_string(), (*to, amount));
         Ok(())
     }
 

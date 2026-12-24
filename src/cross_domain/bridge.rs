@@ -22,6 +22,11 @@ pub struct AssetId(#[serde(with = "asset_id_serde")] pub [u8; 32]);
 /// Most assets the bridge registers. Each row is hashed into the bridge root.
 const MAX_BRIDGE_ASSETS: usize = 65_536;
 
+/// Most of them one domain registers. A row never leaves, and the operator of
+/// one domain chooses the ids, so without a share of its own every other
+/// domain could be left without a row.
+const MAX_BRIDGE_ASSETS_PER_DOMAIN: usize = 1_024;
+
 /// Most live transfer rows. Settled rows are pruned after their retention
 /// window, so this bounds a burst of locks, not the bridge's lifetime.
 const MAX_BRIDGE_TRANSFERS: usize = 262_144;
@@ -497,9 +502,22 @@ impl BridgeState {
                 "The bridge holds its maximum of {MAX_BRIDGE_ASSETS} assets"
             )));
         }
-        self.asset_locations
-            .insert(asset_id, BridgeStatus::Active { domain });
+        let home = BridgeStatus::Active { domain };
+        let registered = self.asset_locations.values().filter(|h| **h == home);
+        if registered.count() >= MAX_BRIDGE_ASSETS_PER_DOMAIN {
+            return Err(BridgeError(format!(
+                "Domain {domain} holds its maximum of {MAX_BRIDGE_ASSETS_PER_DOMAIN} bridge assets"
+            )));
+        }
+        self.asset_locations.insert(asset_id, home);
         Ok(())
+    }
+
+    /// The least amount a new lock must carry: nothing while the table has
+    /// plenty of room. A minted row stays until its units come back, so dust
+    /// locks would otherwise close the bridge for good.
+    pub(crate) fn lock_floor(&self) -> u64 {
+        crate::tokenomics::pool_deposit::crowding_floor(self.transfers.len(), MAX_BRIDGE_TRANSFERS)
     }
 
     #[expect(
@@ -1457,6 +1475,20 @@ impl BridgeState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The operator of one domain cannot take the rows of the others.
+    #[test]
+    fn one_domain_registers_no_more_than_its_share_of_the_assets() {
+        let mut bridge = BridgeState::new();
+        for n in 0..MAX_BRIDGE_ASSETS_PER_DOMAIN {
+            let id = AssetId(hash_fields_bytes(&[&n.to_le_bytes()]));
+            bridge.register_asset(id, 1).unwrap();
+        }
+        let next = AssetId(hash_fields_bytes(&[b"next"]));
+        let refused = bridge.register_asset(next, 1).unwrap_err();
+        assert!(refused.to_string().contains("its maximum"), "{refused}");
+        bridge.register_asset(next, 2).unwrap();
+    }
 
     /// The zero asset is no asset; a lock moves a non-zero amount between
     /// two different domains, and a refused lock changes nothing.

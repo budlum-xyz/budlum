@@ -15,6 +15,8 @@ use crate::core::address::Address;
 use crate::core::transaction::{Transaction, TransactionType, DEFAULT_CHAIN_ID};
 use crate::execution::executor::Executor;
 use crate::socialfi::VaultTx;
+use crate::tokenomics::pool_deposit::{policy_of, SharedPool};
+use crate::tokenomics::BUD_UNIT;
 
 fn addr(byte: u8) -> Address {
     Address::from([byte; 32])
@@ -24,7 +26,7 @@ fn addr(byte: u8) -> Address {
 fn alice_state() -> (AccountState, Address, Vec<u64>) {
     let alice = addr(1);
     let mut state = AccountState::new();
-    state.add_balance(&alice, 1_000);
+    state.add_balance(&alice, 10 * BUD_UNIT);
     let mut ids = Vec::new();
     for tag in &["folder-a", "token-1", "token-2", "folder-b"] {
         ids.push(
@@ -69,6 +71,11 @@ fn nft_data_tx(from: Address, data: Vec<u8>, tx_type: TransactionType, nonce: u6
         DEFAULT_CHAIN_ID,
         tx_type,
     )
+}
+
+/// What one folder row locks.
+fn deposit() -> u64 {
+    policy_of(SharedPool::VaultFolder).deposit
 }
 
 /// Both halves of the refusal: the code is what the assertions below read
@@ -153,7 +160,11 @@ fn the_vault_lifecycle_runs_end_to_end_through_the_executor() {
     assert!(!state.vault.is_folder(folder_b));
     // One fee and one nonce per accepted step; nothing else moved.
     assert_eq!(state.get_nonce(&alice), 7);
-    assert_eq!(state.get_balance(&alice), 1_000 - 7);
+    assert_eq!(
+        state.get_balance(&alice),
+        10 * BUD_UNIT - 7 - deposit(),
+        "folder a still stands"
+    );
 }
 
 #[test]
@@ -302,4 +313,60 @@ fn somebody_elses_folder_reaches_the_frame_as_a_vault_refusal() {
         "the refusal wrote nothing"
     );
     assert_eq!(state.get_balance(&bob), 100, "and took nothing");
+}
+
+/// The folder table is one for everybody and a row costs no more than two
+/// base fees, so 100,000 cheap rows would close it for good. A row locks a
+/// deposit, and every way a folder ends gives it back.
+#[test]
+fn a_folder_locks_a_deposit_that_every_end_of_it_returns() {
+    let (mut state, alice, ids) = alice_state();
+    let bob = addr(7);
+    let full = state.get_balance(&alice);
+    let register = |id| VaultTx::RegisterFolder { folder: id };
+
+    // Closed by its holder.
+    apply(&mut state, vault_tx(alice, register(ids[0]), 0)).unwrap();
+    assert_eq!(state.get_balance(&alice), full - deposit() - 1);
+    let close = VaultTx::CloseFolder { folder: ids[0] };
+    apply(&mut state, vault_tx(alice, close, 1)).unwrap();
+    assert_eq!(state.get_balance(&alice), full - 2);
+
+    // Burned while empty.
+    apply(&mut state, vault_tx(alice, register(ids[0]), 2)).unwrap();
+    let burn = bincode::serialize(&ids[0]).unwrap();
+    let burn = nft_data_tx(alice, burn, TransactionType::NftBurn, 3);
+    apply(&mut state, burn).unwrap();
+    assert_eq!(state.get_balance(&alice), full - 4);
+
+    // Handed over: only the new holder can close it, so the deposit is theirs.
+    apply(&mut state, vault_tx(alice, register(ids[1]), 4)).unwrap();
+    let give = bincode::serialize(&(ids[1], bob)).unwrap();
+    let give = nft_data_tx(alice, give, TransactionType::NftTransfer, 5);
+    apply(&mut state, give).unwrap();
+    state.add_balance(&bob, 1);
+    let close = VaultTx::CloseFolder { folder: ids[1] };
+    apply(&mut state, vault_tx(bob, close, 0)).unwrap();
+    assert_eq!(state.get_balance(&bob), deposit());
+
+    // Deleted from outside, as the epoch step does it.
+    apply(&mut state, vault_tx(alice, register(ids[2]), 6)).unwrap();
+    state.forget_vault_token(ids[2]);
+    assert_eq!(state.get_balance(&alice), full - 7 - deposit());
+
+    assert!(state.vault.is_empty());
+    assert!(state.pool_deposit_rows.is_empty());
+    assert_eq!(state.total_pool_deposit_supply(), 0);
+}
+
+#[test]
+fn a_folder_nobody_can_back_is_not_registered() {
+    let (mut state, alice, ids) = alice_state();
+    let spare = state.get_balance(&alice) - deposit();
+    state.get_or_create(&alice).balance -= spare;
+    let register = VaultTx::RegisterFolder { folder: ids[0] };
+    let err = apply(&mut state, vault_tx(alice, register, 0)).expect_err("the fee is missing");
+    assert!(err.contains("vault_pool_deposit"), "{err}");
+    assert_eq!(state.get_balance(&alice), deposit(), "and nothing moved");
+    assert!(state.vault.is_empty());
 }

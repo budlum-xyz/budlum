@@ -1,6 +1,6 @@
 //! Shared-pool occupancy deposits: the single K/TTL table.
 //!
-//! Four registries share one failure shape: a fixed-capacity pool with a
+//! Five registries share one failure shape: a fixed-capacity pool with a
 //! cheap, non-expiring entry. Per-owner quotas bound one KEY, but addresses
 //! are free, so `capacity / per_owner_quota` addresses fill a pool for
 //! everyone (the privacy note pool needs only
@@ -44,6 +44,8 @@ pub enum SharedPool {
     ContentOffer,
     /// Live note commitments in the L1 privacy pool.
     PrivacyNote,
+    /// Vault folders: one table for every owner, a row per folder NFT.
+    VaultFolder,
 }
 
 /// How a locked deposit comes back - the type IS the policy.
@@ -158,7 +160,35 @@ pub const fn policy_of(pool: SharedPool) -> PoolDepositPolicy {
             class: PoolDepositClass::ShieldedBalance,
             deposit: 10 * POOL_DEPOSIT_ATOM,
         },
+        SharedPool::VaultFolder => PoolDepositPolicy {
+            class: PoolDepositClass::OwnerRefundable {
+                ttl_blocks: crate::registry::params::MAX_DURATION,
+            },
+            deposit: 100 * POOL_DEPOSIT_ATOM,
+        },
     }
+}
+
+/// The least value a new row must carry in a shared table that holds `rows`
+/// of `capacity`, for tables whose rows hold their opener's own money (a
+/// bridge lock) and so need no deposit beside it.
+///
+/// Nothing while the table is less than half full, so nobody pays for room
+/// nobody contends for. From there every further sixteenth asks four times
+/// the one before, from one atom up: whoever wants to shut the table must
+/// lock ever more, and whoever has something to move still gets in.
+#[must_use]
+pub const fn crowding_floor(rows: usize, capacity: usize) -> u64 {
+    let step = if capacity == 0 {
+        16
+    } else {
+        (rows as u128 * 16) / capacity as u128
+    };
+    if step < 8 {
+        return 0;
+    }
+    let over = if step > 15 { 7 } else { step as u32 - 8 };
+    POOL_DEPOSIT_ATOM << (2 * over)
 }
 
 #[cfg(test)]
@@ -180,6 +210,7 @@ mod tests {
             SharedPool::IdentityRecord,
             SharedPool::IssuedCredential,
             SharedPool::ContentOffer,
+            SharedPool::VaultFolder,
         ] {
             match policy_of(pool).class {
                 PoolDepositClass::OwnerRefundable { ttl_blocks } => {
@@ -190,6 +221,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_crowded_table_asks_ever_more_and_an_empty_one_nothing() {
+        let cap = 32_768;
+        assert_eq!(crowding_floor(0, cap), 0);
+        assert_eq!(crowding_floor(cap / 2 - 1, cap), 0);
+        assert_eq!(crowding_floor(cap / 2, cap), POOL_DEPOSIT_ATOM);
+        assert_eq!(crowding_floor(cap / 16 * 9, cap), 4 * POOL_DEPOSIT_ATOM);
+        let last = POOL_DEPOSIT_ATOM << 14;
+        assert_eq!(crowding_floor(cap - 1, cap), last);
+        assert_eq!(crowding_floor(usize::MAX, cap), last);
+        assert_eq!(crowding_floor(0, 0), last);
+        // Closing the smallest table that asks this takes over 400,000 BUD.
+        let price: u64 = (0..cap).map(|rows| crowding_floor(rows, cap)).sum();
+        assert!(price > 400_000 * BUD_UNIT, "{price}");
     }
 
     /// The occupancy arithmetic the K values price: the per-owner quota
@@ -263,6 +310,7 @@ mod tests {
             SharedPool::IssuedCredential,
             SharedPool::ContentOffer,
             SharedPool::PrivacyNote,
+            SharedPool::VaultFolder,
         ] {
             let p = policy_of(pool);
             assert!(p.deposit > 0, "{pool:?} locks nothing");

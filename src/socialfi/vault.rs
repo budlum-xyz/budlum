@@ -105,7 +105,8 @@ impl VaultRegistry {
     pub const MAX_MEMBERS_PER_FOLDER: usize = 1_000;
 
     /// Most folders the registry can hold. With the member cap it bounds the
-    /// scan in `referenced_by`.
+    /// scan in `referenced_by`. The table is one for every owner, so each row
+    /// locks a deposit (`SharedPool::VaultFolder`) until the folder closes.
     pub const MAX_FOLDERS: usize = 100_000;
 
     #[must_use]
