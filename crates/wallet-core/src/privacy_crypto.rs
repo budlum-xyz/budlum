@@ -20,7 +20,7 @@ pub const DOMAIN_NULLIFIER: u64 = 0x4e55_4c4c_4946_4552;
 /// Lane 0 of the permutation of a 12-lane state: the value the VM `Poseidon`
 /// opcode writes. It keeps its historical name so call sites do not churn.
 #[must_use]
-pub fn poseidon4_hash_state(state: [u64; poseidon::WIDTH]) -> u64 {
+fn poseidon4_hash_state(state: [u64; poseidon::WIDTH]) -> u64 {
     poseidon::permute(state)[0]
 }
 
@@ -40,7 +40,7 @@ pub fn poseidon4_hash(a: u64, b: u64) -> u64 {
 
 /// PrivacyCommit absorption: Poseidon3(amount, blinding, recipient).
 #[must_use]
-pub fn poseidon4_hash3(a: u64, b: u64, c: u64) -> u64 {
+fn poseidon4_hash3(a: u64, b: u64, c: u64) -> u64 {
     poseidon4_hash_state(lanes(&[a, b, c]))
 }
 

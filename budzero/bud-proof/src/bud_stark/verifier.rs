@@ -130,7 +130,7 @@ where
 ///
 /// The check is stated here so that the answer to "what if these disagree?"
 /// is in the same place as the code that would be wrong.
-pub fn recompose_quotient_from_chunks<SC>(
+fn recompose_quotient_from_chunks<SC>(
     quotient_chunks_domains: &[Domain<SC>],
     quotient_chunks: &[Vec<SC::Challenge>],
     zeta: SC::Challenge,
@@ -193,7 +193,7 @@ where
 /// This evaluates the [`Air`] constraints at the out-of-domain point and checks
 /// That constraints(zeta) / Z_H(zeta) = quotient(zeta).
 #[allow(clippy::too_many_arguments)]
-pub fn verify_constraints<SC, A, PcsErr>(
+fn verify_constraints<SC, A, PcsErr>(
     air: &A,
     trace_local: &[SC::Challenge],
     trace_next: &[SC::Challenge],
@@ -1068,6 +1068,7 @@ where
     verify_algebra_with_transcript::<SC, A>(air, opened_values, public_values, &transcript)
 }
 
+/// This type is exposed for the callers of `verify`.
 #[derive(Debug)]
 pub enum VerificationError<PcsErr>
 where

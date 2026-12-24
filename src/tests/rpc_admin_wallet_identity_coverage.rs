@@ -525,10 +525,11 @@ async fn settlement_app_binding_external_domain_and_ethereum_inspect_endpoints_r
         .expect("settlement hub domain info returns object");
     assert!(dom_ok.is_object());
 
-    let dom_missing = server.get_domain_info(u32::MAX - 1).await;
-    if let Ok(v) = dom_missing {
-        assert!(v.is_null() || v.is_object());
-    }
+    let dom_missing = server
+        .get_domain_info(u32::MAX - 1)
+        .await
+        .expect("an unregistered id is an answer");
+    assert_eq!(dom_missing["registered"], false);
 
     let sov_id: DomainId = 0;
     let sov_ok = server

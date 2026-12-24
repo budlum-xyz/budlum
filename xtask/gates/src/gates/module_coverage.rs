@@ -76,7 +76,6 @@ const MODULE_PREFIXES: &[(&str, &str)] = &[
     ("budzero:pul", "budzero/bud-pul/"),
     ("budzero:state", "budzero/bud-state/"),
     ("budzero:vm", "budzero/bud-vm/"),
-    ("budzero:verifier_registry", "budzero/verifier-registry/"),
 ];
 
 /// Files directly in `src/` (lib.rs, main.rs, error.rs, ...).

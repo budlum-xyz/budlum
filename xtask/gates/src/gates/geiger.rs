@@ -20,10 +20,7 @@ fn counters(line: &str) -> impl Iterator<Item = &str> {
 
 /// Is this crate name one of ours?
 fn is_first_party_name(name: &str) -> bool {
-    name == "verifier-registry"
-        || name == "budlum-explorer"
-        || name.starts_with("budlum-")
-        || name.starts_with("bud-")
+    name == "budlum-explorer" || name.starts_with("budlum-") || name.starts_with("bud-")
 }
 
 /// The first-party crate name on a cargo-geiger row, if the row names one.
@@ -41,8 +38,6 @@ fn first_party_name(line: &str) -> Option<&str> {
         t.split('.').count() == 3 && t.split('.').all(|p| p.parse::<u64>().is_ok())
     })?;
     let name = tokens.get(version_at.checked_sub(1)?)?;
-    // `verifier-registry` is the eighth budzero member and does not match the
-    // name pattern; if it were not listed by name it would count as third party.
     // The `budlum-*` crates and `budlum-explorer` are first-party path crates too.
     is_first_party_name(name).then_some(*name)
 }

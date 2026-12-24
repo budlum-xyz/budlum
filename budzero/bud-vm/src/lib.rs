@@ -329,7 +329,7 @@ pub fn field_sub_goldilocks(a: u64, b: u64) -> u64 {
 }
 
 /// Goldilocks field multiplication (`(a * b) mod P`).
-pub fn field_mul_goldilocks(a: u64, b: u64) -> u64 {
+fn field_mul_goldilocks(a: u64, b: u64) -> u64 {
     ((a as u128 * b as u128) % GOLDILOCKS_P as u128) as u64
 }
 
@@ -458,7 +458,7 @@ impl Vm {
         Ok(self.memory_word(addr))
     }
 
-    pub fn consume_gas(&mut self, amount: u64) -> Result<(), VmError> {
+    fn consume_gas(&mut self, amount: u64) -> Result<(), VmError> {
         let next = self.gas_used.saturating_add(amount);
         if next > self.gas_limit {
             self.halted = true;
@@ -1445,12 +1445,14 @@ pub const POSEIDON_PARTIAL_ROUNDS: usize = budlum_note_packing::poseidon::PARTIA
 
 /// S-box exponent. `gcd(7, P - 1) = 1` over Goldilocks, so `x -> x^7` is a
 /// permutation of the field.
-pub const POSEIDON_ALPHA: u64 = budlum_note_packing::poseidon::ALPHA;
+#[cfg(test)]
+const POSEIDON_ALPHA: u64 = budlum_note_packing::poseidon::ALPHA;
 
 /// Rounds evaluated by [`poseidon_full_state`] and constrained by the AIR.
 /// `vm_hash_still_matches_the_air_round_count` asserts the VM and the AIR
 /// agree, and that check keeps them from drifting apart.
-pub const POSEIDON_ROUNDS_IN_USE: usize = POSEIDON_FULL_ROUNDS + POSEIDON_PARTIAL_ROUNDS;
+#[cfg(test)]
+const POSEIDON_ROUNDS_IN_USE: usize = POSEIDON_FULL_ROUNDS + POSEIDON_PARTIAL_ROUNDS;
 
 /// The full 30-round permutation over the whole 12-lane state.
 ///
@@ -1634,13 +1636,13 @@ pub fn event_digest_from_events(events: &[u64]) -> [u8; 32] {
 }
 
 /// The permutation collapsed to lane 0, the value the `Poseidon` opcode writes.
-pub fn poseidon_full_hash_state(s: [u64; POSEIDON_WIDTH]) -> u64 {
+fn poseidon_full_hash_state(s: [u64; POSEIDON_WIDTH]) -> u64 {
     poseidon_full_state(s)[0]
 }
 
 /// Lane 0 of the permutation of an arbitrary 12-lane initial state. Shared by
 /// `poseidon4_hash`, `poseidon4_hash3` and the AIR Poseidon gadget.
-pub fn poseidon4_hash_state(s: [u64; POSEIDON_WIDTH]) -> u64 {
+fn poseidon4_hash_state(s: [u64; POSEIDON_WIDTH]) -> u64 {
     poseidon_full_hash_state(s)
 }
 
@@ -1660,7 +1662,7 @@ pub fn verify_inference_digest(model_commit: u64, input_commit: u64, aux_tag: u6
 }
 
 /// Poseidon with 3 absorbed field elements (state = [a, b, c, 0, ...]).
-pub fn poseidon4_hash3(a: u64, b: u64, c: u64) -> u64 {
+pub(crate) fn poseidon4_hash3(a: u64, b: u64, c: u64) -> u64 {
     poseidon4_hash4(a, b, c, 0)
 }
 

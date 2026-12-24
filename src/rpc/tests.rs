@@ -777,6 +777,17 @@ mod rpc_tests {
         );
 
         let info = server.get_domain_info(7).await.expect("the domain");
+        // The operator bond is a deposit: no part of it is called slashable,
+        // and without an installed ceiling no bridge window is open.
+        assert_eq!(
+            info["economicSecurity"],
+            serde_json::json!({
+                "operatorBondAtoms": domain.operator_bond.to_string(),
+                "slashableBondAtoms": "0",
+                "bridgeWindowCeilingAtoms": "0",
+            })
+        );
+        assert!(domain.operator_bond > 0, "a bond that could be miscounted");
         assert_eq!(info["signerSetChanges"], "0x0");
         assert!(info["admittedAuthorities"].is_null(), "no admins");
         let record: crate::domain::ConsensusDomain =
@@ -5378,6 +5389,12 @@ mod rpc_tests {
             .await
             .expect_err("unknown domain must refuse");
         assert_eq!(missing_dom.code(), -32004);
+
+        // No block end has put this domain under the Sentry's watch yet: the
+        // answer says so instead of naming a circuit nobody opened.
+        let health = server.get_domain_health(Some(1)).await.expect("in the row");
+        assert_eq!(health["watched"], false);
+        assert_eq!(health["circuitState"], "UNWATCHED");
 
         // Route between two established value-admitting domains (1 -> 2) succeeds with positive ceiling.
         let route_ok = server

@@ -163,8 +163,7 @@ pub struct SlashingReport {
     pub reporter: Option<Address>,
 }
 
-/// Shape bounds matching the sibling verifier-registry
-/// evidence: a post-quantum signature (ML-DSA-87, under 5 KiB) still fits.
+/// Shape bounds of the evidence: a post-quantum signature (ML-DSA-87, under 5 KiB) still fits.
 const MAX_BLOCK_HASH_LEN: usize = 128;
 const MAX_SIGNATURE_LEN: usize = 8192;
 const MAX_EVIDENCE_TAG_LEN: usize = 64;

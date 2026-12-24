@@ -42,7 +42,7 @@ pub enum Type {
 impl Type {
     /// Types that occupy 32 bytes and support no arithmetic.
     #[must_use]
-    pub fn is_opaque_bytes32(&self) -> bool {
+    pub(crate) fn is_opaque_bytes32(&self) -> bool {
         matches!(self, Type::Address | Type::Hash32)
     }
 
