@@ -5312,15 +5312,31 @@ fn bns_records(
     name: &str,
 ) -> Result<std::collections::BTreeMap<String, String>, String> {
     let ans = rpc_call(rpc_url, "bud_bnsGetRecords", serde_json::json!([name]))?;
-    let rows = ans.get("records").unwrap_or(&ans);
-    Ok(rows
-        .as_object()
-        .map(|map| {
-            map.iter()
-                .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
-                .collect()
+    records_of_answer(name, &ans)
+}
+
+/// The records in a `bud_bnsGetRecords` answer. `dns-bind` writes back what it
+/// read here with one domain added, so an answer that says nothing about the
+/// name is an error: read as "no records", it would erase the other domains.
+fn records_of_answer(
+    name: &str,
+    ans: &serde_json::Value,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    if ans.is_null() {
+        return Err(format!("{name} is not a live name on this chain"));
+    }
+    let rows = ans
+        .get("records")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| format!("the node answers no records of {name}: {ans}"))?;
+    rows.iter()
+        .map(|(key, value)| {
+            let value = value
+                .as_str()
+                .ok_or_else(|| format!("the node answers record {key:?} of {name} as no text"))?;
+            Ok((key.clone(), value.to_string()))
         })
-        .unwrap_or_default())
+        .collect()
 }
 
 /// `bud bns dns-bind`: the BNS half of a DNS binding, and the TXT record
@@ -5369,6 +5385,7 @@ fn run_bns_dns_check(
         .block_on(async {
             let client = reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(15))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|e| format!("HTTP client: {e}"))?;
             let response = client
@@ -7281,8 +7298,24 @@ fn run_cli_conformance(samples: usize) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// A work floor past 64 bits reaches the node digit for digit: a
-    /// `serde_json::Value` cannot hold it.
+    #[test]
+    fn an_answer_without_records_is_no_empty_record_set() {
+        let read = |ans: serde_json::Value| records_of_answer("alice.bud", &ans);
+        let full = serde_json::json!({"name": "alice.bud", "records": {"dns": "a.example"}});
+        assert_eq!(read(full).unwrap()["dns"], "a.example");
+        assert!(read(serde_json::json!({"records": {}})).unwrap().is_empty());
+        for said in [
+            serde_json::Value::Null,
+            serde_json::json!({}),
+            serde_json::json!({"dns": "a.example"}),
+            serde_json::json!({"records": null}),
+            serde_json::json!({"records": ["dns"]}),
+            serde_json::json!({"records": {"dns": 7}}),
+        ] {
+            assert!(read(said.clone()).is_err(), "{said}");
+        }
+    }
+
     #[test]
     fn a_purchase_is_signed_only_for_the_price_the_buyer_named() {
         let prepared = |price: serde_json::Value| serde_json::json!({ "price_atoms": price });
