@@ -1185,6 +1185,11 @@ impl OutputComposer {
     /// verification, any output digest disagrees with the attested UER receipt,
     /// or the declared [`AtomicityClass`] requirements are violated.
     ///
+    /// `known_roots` holds the UER batch and finality roots the caller has
+    /// verified, each with its domain. An attestation that names any other
+    /// root is refused: the root in it is the prover's word, and anyone can
+    /// build a tree over receipts that never ran.
+    ///
     /// Convenience: composes cross-VM outputs only after verifying each step's
     /// cryptographic execution receipt proof and atomicity discipline.
     ///
@@ -1196,6 +1201,7 @@ impl OutputComposer {
         plan: &OutputCompositionPlan,
         atomicity: AtomicityClass,
         attestations: &BTreeMap<String, StepReceiptAttestation>,
+        known_roots: &BTreeSet<(DomainId, Hash32)>,
     ) -> Result<AttestedOutputBundle, CompositionError> {
         if attestations.len() != plan.steps.len() {
             return Err(CompositionError::BundleVerificationFailed(format!(
@@ -1215,6 +1221,20 @@ impl OutputComposer {
                     step.step_id
                 )));
             };
+
+            let (StepReceiptAttestation::UerBatch {
+                batch_root: root, ..
+            }
+            | StepReceiptAttestation::ExternalDomainMerkle {
+                finality_root: root,
+                ..
+            }) = att;
+            if !known_roots.contains(&(step.domain_id, *root)) {
+                return Err(CompositionError::BundleVerificationFailed(format!(
+                    "the receipt root of step `{}` is not a verified root of domain {}",
+                    step.step_id, step.domain_id
+                )));
+            }
 
             let att_hash = match att {
                 StepReceiptAttestation::UerBatch {

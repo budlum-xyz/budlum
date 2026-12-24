@@ -960,8 +960,10 @@ pub fn build_external_attestation_proof(
 ///   `linked_address_bytes` equals the Address V5 the opening derives AND
 ///   the `FULL` witness verifies over `claim.binding_digest()`.
 /// - [`AccountOwnershipProof::ExternalDomainAttestation`] -> `Verified` only when
-///   `domain_id == claim.target_domain`, `finalized_state_root` and
-///   `attestation_digest` are non-zero, and the Merkle inclusion proof verifies.
+///   `domain_id == claim.target_domain`, `attestation_digest` is non-zero,
+///   `finalized_state_root` is the root the caller holds for that domain in
+///   `finalized_roots`, and the Merkle inclusion proof verifies. The root in
+///   the proof is the prover's word: anyone can build a tree over any claim.
 ///
 /// Convenience: ensures identity profiles only mark linked accounts and
 /// cross-chain attestations as `Verified` when backed by cryptographic proof.
@@ -970,6 +972,7 @@ pub fn evaluate_linked_account_evidence(
     claim: &LinkedAccountClaim,
     proof: &AccountOwnershipProof,
     registry: &crate::crypto::scheme::SchemeStatusRegistry,
+    finalized_roots: &std::collections::BTreeMap<u32, [u8; 32]>,
 ) -> EvidenceCard {
     let subject = format!("linked:{}", claim.account_label);
     if validate_passport_name(&claim.subject_name).is_err()
@@ -1057,6 +1060,17 @@ pub fn evaluate_linked_account_evidence(
                     warning: Some(
                         "External domain attestation domain mismatch or zero commitment root"
                             .into(),
+                    ),
+                };
+            }
+            if finalized_roots.get(domain_id) != Some(finalized_state_root) {
+                return EvidenceCard {
+                    subject,
+                    status: EvidenceStatus::Unverified,
+                    source: "External domain attestation".into(),
+                    root: Some(hex32(finalized_state_root)),
+                    warning: Some(
+                        "External domain root is not one this verifier knows as finalized".into(),
                     ),
                 };
             }

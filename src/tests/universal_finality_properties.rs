@@ -586,14 +586,29 @@ fn output_composer_attested_verifies_uer_batch_synchronous_steps_and_rejects_for
         },
     );
 
+    let known_roots = std::collections::BTreeSet::from([(1, batch_root)]);
+
     let attested = OutputComposer::compose_attested(
         &plan,
         AtomicityClass::SingleBlockSynchronous,
         &attestations,
+        &known_roots,
     )
     .expect("synchronous UER-attested composition must succeed");
     assert_eq!(attested.atomicity, AtomicityClass::SingleBlockSynchronous);
     assert_ne!(attested.attestation_root, [0u8; 32]);
+
+    // A batch root the caller does not know, or knows for another domain, is
+    // the prover's word and attests nothing.
+    for roots in [Vec::new(), vec![(2, batch_root)]] {
+        assert!(OutputComposer::compose_attested(
+            &plan,
+            AtomicityClass::SingleBlockSynchronous,
+            &attestations,
+            &roots.into_iter().collect(),
+        )
+        .is_err());
+    }
 
     // Tampering with return_data without matching UER receipt fails closed.
     let mut forged_plan = plan.clone();
@@ -605,6 +620,7 @@ fn output_composer_attested_verifies_uer_batch_synchronous_steps_and_rejects_for
             &forged_plan,
             AtomicityClass::SingleBlockSynchronous,
             &attestations,
+            &known_roots
         )
         .is_err(),
         "forged return_data disagreeing with UER output_digest must be rejected"
@@ -622,7 +638,8 @@ fn output_composer_attested_verifies_uer_batch_synchronous_steps_and_rejects_for
     assert!(OutputComposer::compose_attested(
         &plan,
         AtomicityClass::SingleBlockSynchronous,
-        &partial
+        &partial,
+        &known_roots
     )
     .is_err());
 }
@@ -700,25 +717,44 @@ fn output_composer_attested_enforces_external_two_phase_and_compensating_async_c
         },
     );
 
+    let known_roots = std::collections::BTreeSet::from([(10, root_a), (20, root_b)]);
+
+    // A tree the prover built itself attests nothing.
+    assert!(OutputComposer::compose_attested(
+        &plan,
+        AtomicityClass::FinalityBoundTwoPhase,
+        &two_phase,
+        &std::collections::BTreeSet::from([(10, root_a), (20, root_a)]),
+    )
+    .is_err());
+
     // External Merkle proofs cannot claim SingleBlockSynchronous atomicity.
     assert!(OutputComposer::compose_attested(
         &plan,
         AtomicityClass::SingleBlockSynchronous,
-        &two_phase
+        &two_phase,
+        &known_roots
     )
     .is_err());
 
     // FinalityBoundTwoPhase succeeds.
-    let res_2pc =
-        OutputComposer::compose_attested(&plan, AtomicityClass::FinalityBoundTwoPhase, &two_phase)
-            .expect("two-phase external attestation passes");
+    let res_2pc = OutputComposer::compose_attested(
+        &plan,
+        AtomicityClass::FinalityBoundTwoPhase,
+        &two_phase,
+        &known_roots,
+    )
+    .expect("two-phase external attestation passes");
     assert_eq!(res_2pc.atomicity, AtomicityClass::FinalityBoundTwoPhase);
 
     // CompensatingAsync rejects missing compensation_commitment.
-    assert!(
-        OutputComposer::compose_attested(&plan, AtomicityClass::CompensatingAsync, &two_phase)
-            .is_err()
-    );
+    assert!(OutputComposer::compose_attested(
+        &plan,
+        AtomicityClass::CompensatingAsync,
+        &two_phase,
+        &known_roots
+    )
+    .is_err());
 
     // With explicit non-zero compensation commitments, CompensatingAsync succeeds.
     let mut comp = BTreeMap::new();
@@ -744,9 +780,13 @@ fn output_composer_attested_enforces_external_two_phase_and_compensating_async_c
             compensation_commitment: Some([0xbb; 32]),
         },
     );
-    let res_async =
-        OutputComposer::compose_attested(&plan, AtomicityClass::CompensatingAsync, &comp)
-            .expect("compensating async passes");
+    let res_async = OutputComposer::compose_attested(
+        &plan,
+        AtomicityClass::CompensatingAsync,
+        &comp,
+        &known_roots,
+    )
+    .expect("compensating async passes");
     assert_eq!(res_async.atomicity, AtomicityClass::CompensatingAsync);
     assert_ne!(res_2pc.attestation_root, res_async.attestation_root);
 }
@@ -1394,11 +1434,14 @@ fn identity_profile_linked_account_requires_ownership_signature_or_external_doma
         linked_address_bytes: owned_addr.as_bytes().to_vec(),
     };
 
+    let no_roots = std::collections::BTreeMap::new();
+
     // 1. Unproven text record is NEVER Verified.
     let raw_card = evaluate_linked_account_evidence(
         &claim,
         &AccountOwnershipProof::UnprovenTextRecord,
         &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
+        &no_roots,
     );
     assert_eq!(raw_card.status, EvidenceStatus::Unverified);
     raw_card.validate().expect("unverified card validates");
@@ -1428,6 +1471,7 @@ fn identity_profile_linked_account_requires_ownership_signature_or_external_doma
             signature: sig,
         },
         &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
+        &no_roots,
     );
     assert_eq!(refused_card.status, EvidenceStatus::Unverified);
     refused_card
@@ -1457,12 +1501,14 @@ fn identity_profile_linked_account_requires_ownership_signature_or_external_doma
         &claim,
         &proof(chain_id),
         &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
+        &no_roots,
     );
     assert_eq!(owned_card.status, EvidenceStatus::Verified);
     let other_chain_card = evaluate_linked_account_evidence(
         &claim,
         &proof(chain_id + 1),
         &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
+        &no_roots,
     );
     assert_eq!(other_chain_card.status, EvidenceStatus::Unverified);
 
@@ -1473,6 +1519,7 @@ fn identity_profile_linked_account_requires_ownership_signature_or_external_doma
         &stolen_claim,
         &proof(chain_id),
         &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
+        &no_roots,
     );
     assert_eq!(rejected_card.status, EvidenceStatus::Unverified);
 
@@ -1489,6 +1536,8 @@ fn identity_profile_linked_account_requires_ownership_signature_or_external_doma
     let root = build_external_attestation_root(&leaves);
     let proof = build_external_attestation_proof(&leaves, 0).expect("attestation proof");
 
+    let known_roots = std::collections::BTreeMap::from([(10, root)]);
+
     let ext_card = evaluate_linked_account_evidence(
         &eth_claim,
         &AccountOwnershipProof::ExternalDomainAttestation {
@@ -1500,6 +1549,7 @@ fn identity_profile_linked_account_requires_ownership_signature_or_external_doma
             proof: proof.clone(),
         },
         &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
+        &known_roots,
     );
     assert_eq!(ext_card.status, EvidenceStatus::Verified);
     ext_card
@@ -1519,6 +1569,26 @@ fn identity_profile_linked_account_requires_ownership_signature_or_external_doma
             proof,
         },
         &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
+        &known_roots,
     );
     assert_eq!(bad_ext.status, EvidenceStatus::Unverified);
+
+    // A tree the prover built itself is no evidence: its root is not one the
+    // verifier knows, or is known for another domain only.
+    for roots in [no_roots, std::collections::BTreeMap::from([(11, root)])] {
+        let own_tree = evaluate_linked_account_evidence(
+            &eth_claim,
+            &AccountOwnershipProof::ExternalDomainAttestation {
+                domain_id: 10,
+                finalized_state_root: root,
+                attestation_digest: att_digest,
+                leaf_index: 0,
+                leaf_count: leaves.len(),
+                proof: build_external_attestation_proof(&leaves, 0).expect("attestation proof"),
+            },
+            &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
+            &roots,
+        );
+        assert_eq!(own_tree.status, EvidenceStatus::Unverified);
+    }
 }
