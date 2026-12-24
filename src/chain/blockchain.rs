@@ -915,14 +915,6 @@ impl Blockchain {
             .ok_or_else(|| format!("block position {position} has no valid replay prefix"))
     }
 
-    fn snapshot_trusted_signers_from_state(state: &AccountState) -> Vec<[u8; 32]> {
-        state
-            .validators
-            .keys()
-            .map(|address| *address.as_bytes())
-            .collect()
-    }
-
     /// Signers currently eligible for the zero-fee duty lane.
     ///
     /// Test seam over [`AccountState::duty_lane_signers_for_chain`]: the
@@ -931,29 +923,6 @@ impl Blockchain {
     #[cfg(test)]
     pub(crate) fn duty_validator_snapshot_for_test(&self) -> std::collections::BTreeSet<Address> {
         self.state.duty_lane_signers_for_chain(self.chain_id)
-    }
-
-    fn require_signed_startup_snapshot(
-        chain_id: u64,
-        snapshot: &crate::chain::snapshot::StateSnapshotV2,
-        trusted_signers: &[[u8; 32]],
-    ) -> Result<(), String> {
-        if chain_id
-            != crate::core::chain_config::Network::Mainnet
-                .chain_id()
-                .value()
-        {
-            return Ok(());
-        }
-        if trusted_signers.is_empty() {
-            return Err("mainnet startup snapshot requires a non-empty signer trust list".into());
-        }
-        if snapshot.trust_policy != crate::chain::snapshot::SnapshotTrustPolicy::RequireSigned {
-            return Err("mainnet startup snapshot requires signed V2 manifest".into());
-        }
-        snapshot
-            .verify_authentic(Some(trusted_signers))
-            .map_err(|error| format!("mainnet startup snapshot auth failed: {error}"))
     }
 
     /// The height the store was pruned through. A height that cannot be read
@@ -979,10 +948,6 @@ impl Blockchain {
     /// Snapshots at least [`MAX_REORG_DEPTH`] below the tip come first. A
     /// reorg needs the state before its fork point, and where the bodies below
     /// the snapshot are gone no replay can rebuild an older one.
-    ///
-    /// # Errors
-    ///
-    /// Mainnet only: the snapshot is not signed as mainnet requires.
     fn startup_snapshot(
         pm: &PruningManager,
         chain_id: u64,
@@ -990,34 +955,21 @@ impl Blockchain {
         pruned_through: u64,
         genesis_config: &GenesisConfig,
         domain: &crate::domain::ConsensusKind,
-        trusted_signers: &[[u8; 32]],
-    ) -> Result<Option<(crate::chain::snapshot::StateSnapshotV2, AccountState)>, String> {
+    ) -> Option<(crate::chain::snapshot::StateSnapshotV2, AccountState)> {
         let tip = chain.len().saturating_sub(1) as u64;
         let deep = tip.saturating_sub(MAX_REORG_DEPTH as u64);
         let oldest = pruned_through.max(1);
         for range in [oldest..=deep, oldest.max(deep.saturating_add(1))..=tip] {
-            let found = Self::backed_snapshot(
-                pm,
-                chain_id,
-                chain,
-                &range,
-                genesis_config,
-                domain,
-                trusted_signers,
-            )?;
+            let found = Self::backed_snapshot(pm, chain_id, chain, &range, genesis_config, domain);
             if found.is_some() {
-                return Ok(found);
+                return found;
             }
         }
-        Ok(None)
+        None
     }
 
     /// The newest snapshot with a height in `range` that reads back from disk,
     /// restores, and gives the state root its block committed.
-    ///
-    /// # Errors
-    ///
-    /// Mainnet only: the snapshot is not signed as mainnet requires.
     fn backed_snapshot(
         pm: &PruningManager,
         chain_id: u64,
@@ -1025,20 +977,18 @@ impl Blockchain {
         range: &std::ops::RangeInclusive<u64>,
         genesis_config: &GenesisConfig,
         domain: &crate::domain::ConsensusKind,
-        trusted_signers: &[[u8; 32]],
-    ) -> Result<Option<(crate::chain::snapshot::StateSnapshotV2, AccountState)>, String> {
+    ) -> Option<(crate::chain::snapshot::StateSnapshotV2, AccountState)> {
         let mut at_most = *range.end();
         while range.contains(&at_most) {
             let snapshot = match pm.load_latest_snapshot_v2(at_most) {
                 Ok(Some(snapshot)) if range.contains(&snapshot.height) => snapshot,
-                Ok(_) => return Ok(None),
+                Ok(_) => return None,
                 Err(e) => {
                     error!("No V2 snapshot at or below height {at_most} can be read: {e}");
-                    return Ok(None);
+                    return None;
                 }
             };
             let restored = if snapshot.chain_id == chain_id {
-                Self::require_signed_startup_snapshot(chain_id, &snapshot, trusted_signers)?;
                 Self::validate_startup_v2_snapshot(
                     chain_id,
                     &snapshot,
@@ -1050,7 +1000,7 @@ impl Blockchain {
                 Err(format!("it is of chain {}", snapshot.chain_id))
             };
             match restored {
-                Ok(state) => return Ok(Some((snapshot, state))),
+                Ok(state) => return Some((snapshot, state)),
                 Err(reason) => error!(
                     "Refusing the V2 snapshot at height {}: {reason}. Trying an older one.",
                     snapshot.height
@@ -1058,7 +1008,7 @@ impl Blockchain {
             }
             at_most = snapshot.height.saturating_sub(1);
         }
-        Ok(None)
+        None
     }
 
     /// Stop a start that finds only a V1 snapshot of this chain.
@@ -1320,9 +1270,8 @@ impl Blockchain {
                 bodies_pruned_through,
                 &resolved_genesis_config,
                 &consensus.domain_kind(),
-                &Self::snapshot_trusted_signers_from_state(&state),
             ) {
-                Ok(Some((snapshot, restored))) => {
+                Some((snapshot, restored)) => {
                     state = restored;
                     snapshot_height = snapshot.height;
                     restored_finalized_height = snapshot.finalized_height;
@@ -1337,14 +1286,7 @@ impl Blockchain {
                     start_index = held_at.saturating_add(1);
                     init_reorg_anchors.push((held_at, snapshot.block_hash, state.clone()));
                 }
-                Ok(None) => Self::refuse_v1_snapshot(pm, chain_id),
-                Err(error) => {
-                    error!("CRITICAL ERROR: invalid startup V2 snapshot authentication: {error}");
-                    #[cfg(not(test))]
-                    std::process::exit(1);
-                    #[cfg(test)]
-                    panic!("Invalid startup V2 snapshot authentication: {error}");
-                }
+                None => Self::refuse_v1_snapshot(pm, chain_id),
             }
         }
         if bodies_pruned_through > snapshot_height {
@@ -10066,16 +10008,14 @@ impl Blockchain {
         let Some(oldest_tried) = pm.oldest_kept_snapshot(deep) else {
             return Ok(0);
         };
-        let usable = Self::backed_snapshot(
+        let Some((usable, _)) = Self::backed_snapshot(
             &pm,
             self.chain_id,
             &self.chain,
             &(oldest_tried.max(self.bodies_pruned_through).max(1)..=deep),
             &self.genesis_config,
             &self.consensus.domain_kind(),
-            &Self::snapshot_trusted_signers_from_state(&self.state),
-        )?;
-        let Some((usable, _)) = usable else {
+        ) else {
             return Ok(0);
         };
         // The bodies above the oldest spare stay with it: a start that falls
@@ -15822,51 +15762,6 @@ mod tests {
         assert_eq!(snapshot.height, 0);
         assert_eq!(snapshot.balances.get(&late_account), None);
         assert_eq!(snapshot.block_hash, bc.chain[0].hash);
-    }
-
-    #[test]
-    fn mainnet_startup_snapshot_requires_signed_v2_manifest() {
-        let chain_id = crate::core::chain_config::Network::Mainnet
-            .chain_id()
-            .value();
-        let state = crate::core::account::AccountState::new();
-        let params = crate::chain::snapshot::StateSnapshotV2Params {
-            height: 0,
-            block_hash: "0".repeat(64),
-            genesis_hash: "0".repeat(64),
-            chain_id,
-            finalized_height: 0,
-            finalized_hash: "0".repeat(64),
-            finality_certificates: vec![],
-        };
-        let snapshot = crate::chain::snapshot::StateSnapshotV2::from_state(&state, params);
-        assert!(Blockchain::require_signed_startup_snapshot(chain_id, &snapshot, &[]).is_err());
-    }
-
-    #[test]
-    fn mainnet_startup_snapshot_rejects_untrusted_signer() {
-        let chain_id = crate::core::chain_config::Network::Mainnet
-            .chain_id()
-            .value();
-        let state = crate::core::account::AccountState::new();
-        let params = crate::chain::snapshot::StateSnapshotV2Params {
-            height: 0,
-            block_hash: "0".repeat(64),
-            genesis_hash: "0".repeat(64),
-            chain_id,
-            finalized_height: 0,
-            finalized_hash: "0".repeat(64),
-            finality_certificates: vec![],
-        };
-        let mut snapshot = crate::chain::snapshot::StateSnapshotV2::from_state(&state, params);
-        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
-        let signer = signing_key.verifying_key().to_bytes();
-        snapshot.sign_manifest(&signing_key, signer);
-        let trusted_other = [[8u8; 32]];
-
-        let err = Blockchain::require_signed_startup_snapshot(chain_id, &snapshot, &trusted_other)
-            .expect_err("untrusted signer must fail");
-        assert!(err.contains("not in trust list"), "got: {err}");
     }
 
     /// The snapshot a start reads back is bound to this chain: its genesis, its

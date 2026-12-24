@@ -133,6 +133,47 @@ fn a_pruned_node_starts_again_with_the_same_state() {
         .expect("the restarted node goes on");
 }
 
+/// Mainnet asked its startup snapshot for a manifest signed by a validator,
+/// and no code signs one: a node with pruning on stopped at its first restart
+/// after a snapshot, and never gave a body up. What binds a snapshot is the
+/// node's own chain: the genesis, the block and the state root of that block.
+#[test]
+fn a_mainnet_node_starts_again_from_its_own_snapshot() {
+    let mainnet = crate::core::chain_config::Network::Mainnet
+        .chain_id()
+        .value();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let open = || {
+        Blockchain::new_with_genesis(
+            Arc::new(PoWEngine::new(0)),
+            Some(open_store(dir.path())),
+            mainnet,
+            Some(snapshots(dir.path())),
+            Some(GenesisConfig::new(mainnet)),
+        )
+    };
+    let mut chain = open();
+    let tip = 340;
+    for _ in 1..=tip {
+        chain
+            .produce_block(Address::from([7; 32]))
+            .expect("a block follows");
+    }
+    chain.finalized_height = tip - 10;
+    chain.finalized_hash = at(&chain, tip - 10).hash.clone();
+    let pruned = chain.prune_old_bodies(None).expect("its snapshots restore");
+    assert!(pruned > 0, "two epochs of 100 blocks behind the tip can go");
+    let expected_root = root(&mut chain);
+    drop(chain);
+
+    let mut chain = open();
+    assert_eq!(root(&mut chain), expected_root);
+    assert_eq!(chain.bodies_pruned_through(), pruned);
+    chain
+        .produce_block(Address::from([7; 32]))
+        .expect("the restarted node goes on");
+}
+
 /// A crash while the newest snapshots were written, or a bad disk: the oldest
 /// kept one still starts the node, because the bodies above it stayed.
 #[test]
