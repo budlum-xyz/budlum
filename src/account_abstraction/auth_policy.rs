@@ -528,6 +528,19 @@ pub fn session_class(tx_type: &TransactionType) -> Option<SessionClass> {
     }
 }
 
+/// The value a transaction of `tx_type` states inside its own body, apart
+/// from the header amount: a session pays it from its budget too. A price
+/// that only the state knows is charged when the transaction has run
+/// ([`AuthPolicyRegistry::charge_session`]).
+const fn stated_value(tx_type: &TransactionType) -> u64 {
+    match tx_type {
+        TransactionType::NftBoost { amount, .. } => *amount,
+        TransactionType::AiInferenceRequest(request) => request.max_fee,
+        TransactionType::AiAgentPayment(payment) => payment.amount,
+        _ => 0,
+    }
+}
+
 /// Why a policy check or change was refused.
 ///
 /// exposed for: the error of every door of the registry; callers print it.
@@ -848,6 +861,7 @@ impl AuthPolicyRegistry {
             }
             spend = auth
                 .amount
+                .max(stated_value(auth.tx_type))
                 .checked_add(auth.fee)
                 .ok_or(AuthPolicyError::Session("value and fee overflow"))?;
             if spend > session.budget {
@@ -1006,6 +1020,36 @@ impl AuthPolicyRegistry {
                 .checked_sub(authorized.spend)
                 .ok_or(AuthPolicyError::Session("the session budget is spent"))?;
         }
+        Ok(())
+    }
+
+    /// Charge the session `id` of `from` for `taken`, what its transaction
+    /// took from the account once it had run, of which `paid` was charged
+    /// when it was authorized. A purchase names an offer and a contract call
+    /// may open an escrow, so what they cost is known only here.
+    ///
+    /// # Errors
+    ///
+    /// [`AuthPolicyError::Session`] when the budget does not cover it.
+    pub(crate) fn charge_session(
+        &mut self,
+        from: &Address,
+        id: u32,
+        taken: u64,
+        paid: u64,
+    ) -> Result<(), AuthPolicyError> {
+        let Some(rest) = taken.checked_sub(paid).filter(|rest| *rest > 0) else {
+            return Ok(());
+        };
+        let session = self
+            .policies
+            .get_mut(from)
+            .and_then(|policy| policy.sessions.iter_mut().find(|s| s.id == id))
+            .ok_or(AuthPolicyError::Session("the session closed"))?;
+        session.budget = session
+            .budget
+            .checked_sub(rest)
+            .ok_or(AuthPolicyError::Session("the session budget is spent"))?;
         Ok(())
     }
 
@@ -1889,6 +1933,108 @@ mod tests {
             8,
         );
         assert!(run(&mut reg, &genesis(), &t, &from, 12).is_err());
+    }
+
+    /// A session's budget counted the header amount and the fee alone, while a
+    /// boost, an agent payment, an inference request and a purchase take
+    /// their value from the body or from the state: a session of fifty units
+    /// could empty the account.
+    #[test]
+    fn a_session_pays_for_everything_its_transaction_takes() {
+        use crate::core::account::AccountState;
+        use crate::core::transaction::{Transaction, SIGNATURE_VERSION_V10};
+
+        const FUNDS: u64 = 1_000_000;
+        let (mut reg, mut s, from) = opened(23);
+        let open = own(
+            from,
+            PolicyChange::OpenSession {
+                device_tag: 0,
+                expires_height: 100,
+                budget: 50,
+                classes: SessionClass::Data as u32
+                    | SessionClass::Nft as u32
+                    | SessionClass::Ai as u32,
+            },
+        );
+        let tx = full_tx(
+            &mut s,
+            false,
+            TransactionType::AuthPolicy(Box::new(open)),
+            2,
+            1,
+        );
+        run(&mut reg, &genesis(), &tx, &from, 11).unwrap();
+        let id = reg.policy(&from).unwrap().sessions[0].id;
+
+        // A value in the body is refused before anything runs.
+        let boost = TransactionType::NftBoost {
+            nft_id: 1,
+            amount: 50,
+        };
+        let pay = TransactionType::AiAgentPayment(crate::ai::types::AiAgentPayment {
+            payment_id: [1; 32],
+            from_agent: from,
+            to_agent: Address::from([9; 32]),
+            amount: 50,
+            request_id: None,
+            require_proof: false,
+            submitted_at_block: 12,
+            expiry_block: 90,
+        });
+        for (leaf, tx_type) in [(2, boost), (3, pay)] {
+            let t = session_tx(&mut s, id, tx_type, 0, leaf);
+            assert_eq!(
+                reg.check_tx(&genesis(), &t.auth(&from, 12)),
+                Err(AuthPolicyError::Session("the session budget is spent"))
+            );
+        }
+
+        // A price only the state knows is charged when the purchase has run.
+        let seller = Address::from([8; 32]);
+        let mut state = AccountState::new();
+        state.current_block_height = 12;
+        state.auth_policies = reg;
+        state.add_balance(&from, FUNDS);
+        let mut buy = |state: &mut AccountState, price: u64, leaf: u32| {
+            let cid = crate::bud::ContentId::public(&leaf.to_le_bytes());
+            let offer_id = state
+                .marketplace
+                .create_offer(seller, cid, price, 12)
+                .unwrap();
+            let mut tx = Transaction::new_with_chain_id(
+                from,
+                Address::zero(),
+                0,
+                1,
+                state.get_nonce(&from),
+                Vec::new(),
+                DEVNET,
+                TransactionType::AiPurchaseData { offer_id },
+            );
+            tx.signature_version = SIGNATURE_VERSION_V10;
+            let hash = tx.signing_hash();
+            tx.signature = Some(
+                s.sign_session(
+                    crate::crypto::ctx::TX_V10,
+                    DEVNET,
+                    from.as_bytes(),
+                    &hash,
+                    leaf,
+                    id,
+                )
+                .unwrap(),
+            );
+            crate::execution::executor::Executor::apply_transaction_checked(state, &tx)
+        };
+        let refused = buy(&mut state.clone(), 50, 4).unwrap_err().to_string();
+        assert!(refused.contains("session budget"), "{refused}");
+        buy(&mut state, 29, 5).unwrap();
+        assert_eq!(state.get_balance(&from), FUNDS - 30);
+        assert_eq!(
+            state.auth_policies.policy(&from).unwrap().sessions[0].budget,
+            20
+        );
     }
 
     #[test]
