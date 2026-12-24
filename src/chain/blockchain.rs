@@ -1963,6 +1963,7 @@ impl Blockchain {
             self.chain_id,
             domain_id,
             &[],
+            echo.map(|echo| echo.checkpoint_height),
         )
         .map_err(|e| e.to_string())?;
         let mut commitment = plugin
@@ -8636,8 +8637,9 @@ impl Blockchain {
         // producers, validators, and replayers see identical message state.
         next_state.message_registry.prune_expired(
             block.index,
-            crate::cross_domain::nonce::FINALITY_PRUNE_DEPTH * 10,
+            crate::cross_domain::message_registry::MESSAGE_RETENTION_BLOCKS,
         );
+        next_state.settlement.delivery.forget_expired(block.index);
         // CWE-662: drain governance-queued PoA compliance and domain-unfreeze
         // requests inside the deterministic `(state, block) -> state` transition
         // BEFORE `state_root` is computed so producers, validators and all

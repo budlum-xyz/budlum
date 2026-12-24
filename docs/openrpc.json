@@ -846,7 +846,7 @@
       "x-listener": "public"
     },
     {
-      "description": "The hub messages waiting for an in-tree domain (mandatory inclusion):\neach id with the hub height it becomes due at, and the list the\ndomain's next block takes in. The domain producer reads it, as its\nhub light client would, before it seals a block.",
+      "description": "The hub messages waiting for an in-tree domain (mandatory inclusion):\neach id with the hub height it becomes due at, whether the next block\nhas to take it in and whether it has expired, and the list the\ndomain's next block takes in. `mandatory` is false for a domain whose\nproof cannot show such a list. The domain producer reads it, as its\nhub light client would, before it seals a block.",
       "name": "bud_getPendingDeliveries",
       "paramStructure": "by-position",
       "params": [
@@ -863,7 +863,7 @@
         "name": "result",
         "schema": {}
       },
-      "summary": "The hub messages waiting for an in-tree domain (mandatory inclusion): each id with the hub height it becomes due at, and the list the domain's next block takes in.",
+      "summary": "The hub messages waiting for an in-tree domain (mandatory inclusion): each id with the hub height it becomes due at, whether the next block has to take it in and whether it has expired, and the list the domain's next block takes in.",
       "x-effect": "read",
       "x-listener": "public"
     },

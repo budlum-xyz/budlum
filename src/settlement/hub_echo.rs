@@ -591,7 +591,7 @@ mod tests {
     fn the_delivery_list_is_bound_by_the_echo_the_header_commits() {
         use crate::settlement::delivery::{check_delivery_binding, delivered_root, DeliveryError};
         let (mut state, domain) = hub();
-        state.settlement.delivery.enqueue(DOMAIN, [5; 32], 1);
+        state.settlement.delivery.enqueue(DOMAIN, [5; 32], 1, 9_000);
         let list = vec![[5u8; 32]];
         let mut bound = echo();
         bound.delivered_root = delivered_root(&list);
