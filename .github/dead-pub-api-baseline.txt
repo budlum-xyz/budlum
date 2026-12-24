@@ -21,17 +21,3 @@
 # Format: one `path:name` per line, sorted, byte order. Comments and blank
 # lines are ignored; a line without a colon is an error, because a baseline
 # entry the gate cannot match is an entry that never matches again.
-src/ai_inference/executor.rs:build_ai_transaction
-src/ai_inference/executor.rs:from_inference_request
-src/ai_inference/inference.rs:build_ai_result
-src/ai_inference/metrics.rs:record_fee
-src/ai_inference/metrics.rs:record_query
-src/ai_inference/metrics.rs:record_verified
-src/ai_inference/metrics.rs:set_active_models
-src/ai_inference/mod.rs:consume_epoch
-src/ai_inference/mod.rs:operator_eligible
-src/ai_inference/mod.rs:register_operator
-src/ai_inference/perception.rs:perception_commitment_tag
-src/ai_inference/query.rs:prepare_ai_overview
-src/ai_inference/social.rs:social_nft_to_data_ref
-src/ai_inference/social.rs:tag_ai_nft

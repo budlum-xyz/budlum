@@ -87,51 +87,6 @@ fn execution_path_verifies_the_stark_for_proof_required_models() {
     }
 }
 
-/// The remaining STARK helpers are still scaffolding.
-///
-/// Neither `verify_execution_proof_stark` nor `verify_execution_proof_full` is
-/// in this list: the transaction path reaches the STARK through the bundle,
-/// which is what `execution_path_verifies_the_stark_for_proof_required_models`
-/// pins end to end. The two below belong to the AI inference layer paths that are not wired.
-#[test]
-fn stark_verification_helpers_have_no_production_callers() {
-    let scaffolding = ["verify_inference_stark", "generate_and_verify_proof"];
-
-    // Files that are allowed to mention them: their own definition sites, the
-    // re-export modules, the status document and this lock file.
-    let allowed = [
-        "src/ai/execution/verify.rs",
-        "src/ai/execution/mod.rs",
-        "src/ai/mod.rs",
-        "src/ai_inference/verify.rs",
-        "src/tests/ai_verification_status_locks.rs",
-    ];
-
-    let mut offenders = Vec::new();
-    walk(&repo_root().join("src"), &mut |path, body| {
-        let rel = path
-            .strip_prefix(repo_root())
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        if allowed.contains(&rel.as_str()) {
-            return;
-        }
-        for name in scaffolding {
-            if body.contains(&format!("{name}(")) {
-                offenders.push(format!("{rel} calls {name}"));
-            }
-        }
-    });
-
-    assert!(
-        offenders.is_empty(),
-        "STARK inference verification gained a caller ({offenders:?}) - that is \
-         good news, but docs/AI_VERIFICATION_STATUS.md and this test must be \
-         updated together with it"
-    );
-}
-
 /// `VerifyInference` stays closed under the default testnet activation.
 #[test]
 fn verify_inference_stays_gated_by_default() {
@@ -171,12 +126,11 @@ fn readme_does_not_claim_verified_inference() {
 
 /// The status document itself has to stay present and specific.
 #[test]
-fn status_document_lists_the_unreachable_helpers() {
+fn status_document_names_the_live_verifier() {
     let doc = read("docs/AI_VERIFICATION_STATUS.md");
     for needle in [
         "verify_execution_proof_stark",
         "verify_execution_proof_full",
-        "verify_inference_stark",
         "ai_exec_verifier_unavailable",
     ] {
         assert!(
@@ -316,20 +270,4 @@ fn weights_digest_binding_stays_wired() {
 /// Markdown paragraph can be re-wrapped without silently disarming a lock.
 fn squash(body: &str) -> String {
     body.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn walk(dir: &Path, f: &mut impl FnMut(&Path, &str)) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            walk(&path, f);
-        } else if path.extension().is_some_and(|e| e == "rs") {
-            if let Ok(body) = fs::read_to_string(&path) {
-                f(&path, &body);
-            }
-        }
-    }
 }

@@ -134,7 +134,7 @@ const CLAIMS: &[ReadmeClaim] = &[
         readme_marker: "src/ai_inference/",
         readme_tr_marker: "src/ai_inference/",
         prod_file: "src/ai_inference/mod.rs",
-        prod_symbol: "pub struct ",
+        prod_symbol: "pub fn admit_inference_request",
         call_site_file: "src/execution/executor.rs",
         call_site_token: "ai_inference",
         test_file: "src/ai_inference/mod.rs",

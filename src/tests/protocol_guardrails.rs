@@ -115,29 +115,6 @@ fn mainnet_inference_and_merkle_features_stay_closed() {
 }
 
 #[test]
-fn inference_grants_bind_the_requester() {
-    let owner = addr(2);
-    let requester = addr(9);
-    let grant = crate::ai_inference::build_ai_inference_grant(
-        crate::data_market::AssetId([1; 32]),
-        owner,
-        requester,
-        10,
-        0,
-        100,
-        3,
-        [0; 32],
-    );
-    assert_eq!(grant.grantee, requester, "grantee is the requester");
-    assert_eq!(grant.payer, requester, "payer is the requester");
-    assert!(grant.is_active_for(&requester, 1));
-    assert!(
-        !grant.is_active_for(&addr(3), 1),
-        "operator is not the grantee"
-    );
-}
-
-#[test]
 fn container_healthcheck_uses_jsonrpc() {
     let docker = include_str!("../../ops/Dockerfile");
     assert!(

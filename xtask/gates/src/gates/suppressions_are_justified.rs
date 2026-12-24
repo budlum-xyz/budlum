@@ -321,18 +321,6 @@ const BUDGETS: &[Budget] = &[
         reason: "fields or helpers read only under a feature or by a subset of tests; kept beside their siblings rather than deleted and rewritten",
     },
     Budget {
-        file: "src/ai_inference/executor.rs",
-        lint: "clippy::too_many_arguments",
-        count: 1,
-        reason: "a consensus or storage entry point whose arguments are all required and none of which groups into a meaningful struct; bundling them would hide which fields a caller must supply",
-    },
-    Budget {
-        file: "src/ai_inference/mod.rs",
-        lint: "clippy::too_many_arguments",
-        count: 1,
-        reason: "a consensus or storage entry point whose arguments are all required and none of which groups into a meaningful struct; bundling them would hide which fields a caller must supply",
-    },
-    Budget {
         file: "src/network/node.rs",
         lint: "clippy::large_enum_variant",
         count: 1,
@@ -385,12 +373,6 @@ const BUDGETS: &[Budget] = &[
         lint: "dead_code",
         count: 2,
         reason: "fields or helpers read only under a feature or by a subset of tests; kept beside their siblings rather than deleted and rewritten",
-    },
-    Budget {
-        file: "src/ai_inference/inference.rs",
-        lint: "clippy::too_many_arguments",
-        count: 1,
-        reason: "build_ai_request is a closed-circuit inference entry point whose eight parameters are all required request fields (requester, model, input, fee, timing x2, grant, perception) and none of which groups into a meaningful struct without hiding which fields a caller must supply",
     },
     Budget {
         file: "src/light_client/mod.rs",

@@ -2040,7 +2040,7 @@ hand:
 | New site found | What it does |
 |---|---|
 | `src/execution/zkvm.rs` | `hash_u64_words`, the zkVM's own program hash |
-| `src/ai_inference/verify.rs` | `build_public_inputs` on the AI inference layer STARK path |
+| `src/ai_inference/verify.rs` (removed since, with the uncalled helpers) | `build_public_inputs` on the AI inference layer STARK path |
 | the storage challenge (removed since, with the legacy storage tree) | storage challenge program hash |
 
 All three are production code, all three were where the gate could not see.
