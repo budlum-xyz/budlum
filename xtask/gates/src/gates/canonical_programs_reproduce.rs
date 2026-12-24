@@ -671,7 +671,7 @@ fn is_scannable(path: &Path) -> bool {
 /// locations by hand. If the same hash is produced in a fourth place tomorrow, a
 /// hand-kept list would stay silent - and that silence is exactly what the gate
 /// exists to protect against. The measurement confirmed it: the tree had more
-/// (`src/execution/zkvm.rs`, `src/ai_inference/verify.rs`).
+/// (`src/execution/zkvm.rs`, for one).
 ///
 /// The gate now says "find whatever is there and inspect it" rather than "inspect what I know about".
 fn discover_producers(root: &Path) -> Vec<Producer> {

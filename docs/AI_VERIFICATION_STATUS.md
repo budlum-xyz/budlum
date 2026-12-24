@@ -254,13 +254,7 @@ still run for every model; they bind the claim but do **not** prove that the
 claimed computation happened - the STARK is what does that, and only for
 proof-required models.
 
-## Code that is present but unreachable
-
-These functions compile and are unit-tested, but nothing in a production path
-calls them. They are the scaffolding for the feature, not the feature:
-
-- `src/ai_inference/verify.rs::verify_inference_stark`: only its own tests
-- `src/ai_inference/verify.rs::generate_and_verify_proof`: only its own tests
+## One call checks a proof
 
 `src/ai/execution/stark.rs::verify_execution_proof_stark` and
 `src/ai/execution/verify.rs::verify_execution_proof_full` are absent from the
