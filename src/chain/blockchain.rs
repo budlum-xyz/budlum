@@ -666,21 +666,7 @@ impl Blockchain {
             // B15: the two gauges kept beside the row count.
             let epoch = self.state.epoch_index;
             m.bns_names_in_grace.set(
-                i64::try_from(
-                    self.state
-                        .bns_registry
-                        .names()
-                        .values()
-                        .filter(|rec| {
-                            epoch >= rec.expires_at
-                                && epoch
-                                    < rec
-                                        .expires_at
-                                        .saturating_add(crate::bns::BnsRegistry::GRACE_PERIOD)
-                        })
-                        .count(),
-                )
-                .unwrap_or(i64::MAX),
+                i64::try_from(self.state.bns_registry.names_in_grace(epoch)).unwrap_or(i64::MAX),
             );
             m.bns_open_offers.set(
                 i64::try_from(

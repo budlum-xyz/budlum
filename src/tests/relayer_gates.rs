@@ -5,7 +5,7 @@
 // This file encodes the end of the era in which "an emptiness check is enough":
 // - RelayerResult now carries bincode(MerkleProof) plus a result-fact leaf and a root
 //   anchoring (the executor::TransactionType::RelayerResult arm).
-// - BudlumxyzRegisterApp now carries the app_registry::REGISTRATION_FEE requirement.
+// - registering a hub app carries the app_registry::REGISTRATION_FEE requirement.
 // - The BnsBuyName exact-price check (H1, executor) is sealed as a regression.
 
 use crate::core::account::AccountState;
@@ -290,6 +290,35 @@ fn test_hub_register_app_exact_min_fee_deducted_and_registered() {
     // The H1 pattern: the exact fee plus the exact registration cost, not an approximation.
     let expected = 1_000 - 1 - crate::app_registry::REGISTRATION_FEE;
     assert_eq!(state.get_balance(&relayer_addr()), expected);
+}
+
+/// No app leaves the directory, so a crowded one takes a deposit beside the
+/// fee, and only from a developer who can cover both.
+#[test]
+fn a_crowded_app_directory_asks_for_a_deposit() {
+    let deposit = crate::tokenomics::pool_deposit::crowding_floor(1, 2);
+    let mut state = AccountState::new();
+    let fee = 1 + crate::app_registry::REGISTRATION_FEE;
+    state.add_balance(&relayer_addr(), 2 * fee + deposit - 1);
+    let tx = budlumxyz_tx(crate::app_registry::REGISTRATION_FEE, 1);
+    Executor::apply_transaction(&mut state, &tx).expect("an empty directory is free");
+    assert_eq!(state.get_balance(&relayer_addr()), fee + deposit - 1);
+
+    let hub = &mut *state.budlumxyz;
+    let mut row = hub.apps[&0].clone();
+    row.developer = Address::from([9; 32]);
+    for id in 1..32_768 {
+        row.id = id;
+        hub.apps.insert(id, row.clone());
+    }
+    hub.next_app_id = 32_768;
+    let mut poor = state.clone();
+    let refused = Executor::apply_transaction(&mut poor, &tx).expect_err("one atom short");
+    assert!(refused.contains("deposit"), "{refused}");
+    state.add_balance(&relayer_addr(), 1);
+    Executor::apply_transaction(&mut state, &tx).expect("covered");
+    assert_eq!(state.get_balance(&relayer_addr()), 0);
+    assert_eq!(state.pool_deposit_rows["hub-app:32768"].1, deposit);
 }
 
 #[test]

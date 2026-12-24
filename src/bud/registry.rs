@@ -56,16 +56,31 @@ use super::segment::Segmentation;
 use super::view::{PaidViewReceipt, MIN_PAID_VIEW_FEE_ATOMS};
 use super::visibility::{Move as VisibilityMove, Visibility};
 use crate::consensus::ldf::sig::Lane;
+use crate::core::chunk_map::ChunkMap;
 use crate::core::hash::hash_fields_bytes;
+use crate::core::module_tree::{keyed_leaf, root_of_leaves};
+use crate::core::shared::Shared;
 use crate::data_market::sale::{
     BoardRelease, ListingTerms, SaleBook, SaleError, SaleFlow, SaleMode,
 };
+use crate::tokenomics::pool_deposit::occupancy_floor;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Maximum number of bound NFT references tracked on a single B.U.D. object.
 const MAX_OBJECT_REFERENCES: usize = 4096;
 /// Maximum concurrent unpruned paid-view receipts across the entire registry.
 const MAX_PAID_VIEWS: usize = 65_536;
+/// View grants, revoked ones included until they would have ended, before
+/// another one locks a deposit. A grant may name any last epoch, so without
+/// one a base fee bought a row every later root hashes for good.
+pub(crate) const FREE_VIEW_GRANTS: usize = 100_000;
+/// Most view grants the registry holds, revoked ones included.
+const MAX_VIEW_GRANTS: usize = 10_000_000;
+/// Catalog pointers before another one locks a deposit: a pointer is never
+/// taken out.
+pub(crate) const FREE_CATALOGS: usize = 100_000;
+/// Most catalog pointers the registry holds.
+const MAX_CATALOGS: usize = 10_000_000;
 /// Maximum concurrent unpruned paid-view receipts tracked for one object.
 const MAX_PAID_VIEWS_PER_OBJECT: usize = 1024;
 /// Maximum concurrent unpruned paid-view receipts one payer may hold per object.
@@ -360,6 +375,10 @@ impl BudObjectInclusion {
         )
     }
 }
+
+/// The live objects. A copy of the registry shares every object nobody
+/// wrote to since, and each object keeps its leaf of the registry root.
+type ObjectMap = ChunkMap<ObjectKey, Shared<ObjectEntry>>;
 
 /// An object is named by its commitment.
 pub type ObjectKey = [u8; 32];
@@ -833,7 +852,7 @@ pub enum Registered {
 #[serde(from = "FlatRegistry", into = "FlatRegistry")]
 pub struct BudRegistry {
     #[serde(with = "crate::core::map_keys")]
-    objects: BTreeMap<ObjectKey, ObjectEntry>,
+    objects: ObjectMap,
     /// Content digest to the live object holding it. Lookups run through the
     /// node-local filter in front of it (the dedup index module).
     public_index: DedupIndex,
@@ -963,12 +982,9 @@ impl PartialEq for LocalIndexes {
 impl Eq for LocalIndexes {}
 
 impl LocalIndexes {
-    fn rebuild(
-        objects: &BTreeMap<ObjectKey, ObjectEntry>,
-        paid_views: &BTreeMap<[u8; 32], PaidViewRecord>,
-    ) -> Self {
+    fn rebuild(objects: &ObjectMap, paid_views: &BTreeMap<[u8; 32], PaidViewRecord>) -> Self {
         let mut local = Self::default();
-        for (key, entry) in objects {
+        for (key, entry) in objects.iter() {
             local.stored_object_bytes = local
                 .stored_object_bytes
                 .saturating_add(u128::from(entry.record.object_len));
@@ -1027,7 +1043,7 @@ impl Eq for PendingBurns {}
 /// The serialized form of [`BudRegistry`].
 #[derive(serde::Serialize, serde::Deserialize)]
 struct FlatRegistry {
-    objects: Vec<(ObjectKey, ObjectEntry)>,
+    objects: Vec<(ObjectKey, Shared<ObjectEntry>)>,
     public_index: Vec<([u8; 32], ObjectKey)>,
     nfts: Vec<(NftId, (ObjectKey, Address))>,
     tombstones: Vec<(ObjectKey, Tombstone)>,
@@ -1097,7 +1113,7 @@ struct FlatRegistry {
 impl From<BudRegistry> for FlatRegistry {
     fn from(r: BudRegistry) -> Self {
         Self {
-            objects: r.objects.into_iter().collect(),
+            objects: r.objects.iter().map(|(k, o)| (*k, o.clone())).collect(),
             public_index: r.public_index.into_iter().collect(),
             nfts: r.nfts.into_iter().collect(),
             tombstones: r.tombstones.into_iter().collect(),
@@ -1142,7 +1158,7 @@ impl From<BudRegistry> for FlatRegistry {
 
 impl From<FlatRegistry> for BudRegistry {
     fn from(f: FlatRegistry) -> Self {
-        let objects: BTreeMap<ObjectKey, ObjectEntry> = f.objects.into_iter().collect();
+        let objects: ObjectMap = f.objects.into_iter().collect();
         let sketch_index = sketch_index_of(&objects);
         Self {
             objects,
@@ -1206,9 +1222,9 @@ fn index_entry(index: &mut SketchIndex, key: &ObjectKey, entry: &ObjectEntry) {
 }
 
 /// The similarity index of `objects`, rebuilt after a snapshot loads.
-fn sketch_index_of(objects: &BTreeMap<ObjectKey, ObjectEntry>) -> SketchIndex {
+fn sketch_index_of(objects: &ObjectMap) -> SketchIndex {
     let mut index = SketchIndex::default();
-    for (key, entry) in objects {
+    for (key, entry) in objects.iter() {
         index_entry(&mut index, key, entry);
     }
     index
@@ -1378,7 +1394,7 @@ impl BudRegistry {
                 .or_default()
                 .insert(key);
         }
-        if let Some(old) = self.objects.insert(key, entry) {
+        if let Some(old) = self.objects.insert(key, entry.into()) {
             self.local.stored_object_bytes = self
                 .local
                 .stored_object_bytes
@@ -1393,7 +1409,7 @@ impl BudRegistry {
             .local
             .stored_object_bytes
             .saturating_sub(u128::from(entry.record.object_len));
-        Some(entry)
+        Some((*entry).clone())
     }
 
     /// Live object bytes: the sum of `object_len` over live objects.
@@ -1455,7 +1471,7 @@ impl BudRegistry {
     /// A live object.
     #[must_use]
     pub fn object(&self, key: &ObjectKey) -> Option<&ObjectEntry> {
-        self.objects.get(key)
+        self.objects.get(key).map(|o| &**o)
     }
 
     /// Whether `nft` authorizes reads of `object`, accounting for finalized and
@@ -1584,8 +1600,11 @@ impl BudRegistry {
             *l = *p;
             *h = *p;
         }
-        self.objects
-            .range(lo..=hi)
+        let first = lo;
+        let mut named = self.objects.iter_from(&first);
+        named
+            .by_ref()
+            .take_while(|(key, _)| **key <= hi)
             .find(|(key, e)| {
                 link.names(key)
                     && e.custody_confirmed
@@ -2464,6 +2483,9 @@ impl BudRegistry {
             .is_some_and(|ptr| ptr.owner != signer)
         {
             return Err(RegistryError::NotAuthorized);
+        }
+        if self.catalogs.len() >= MAX_CATALOGS && !self.catalogs.contains_key(&tag) {
+            return Err(RegistryError::BadRecord("the catalog table is full"));
         }
         self.catalogs.insert(
             tag,
@@ -3720,6 +3742,9 @@ impl BudRegistry {
             return Err(RegistryError::Grant(GrantBudError::DuplicateOrRevokedTag));
         }
         row.validate_for_issue(epoch)?;
+        if self.view_grant_rows() >= MAX_VIEW_GRANTS {
+            return Err(RegistryError::Grant(GrantBudError::TableFull));
+        }
         let capsule = super::grants::check_capsule(row, capsule)?;
         if capsule.is_board() {
             // A board capsule names exactly the members the rule selects for
@@ -4129,6 +4154,30 @@ impl BudRegistry {
             .filter(|row| row.expires_at_epoch > current_epoch)
     }
 
+    /// View grants standing or revoked before their end.
+    fn view_grant_rows(&self) -> usize {
+        self.grants.len().saturating_add(self.revoked_grants.len())
+    }
+
+    /// What the next view grant locks until its last epoch.
+    pub(crate) fn view_grant_deposit(&self) -> u64 {
+        occupancy_floor(self.view_grant_rows(), FREE_VIEW_GRANTS, MAX_VIEW_GRANTS)
+    }
+
+    /// Whether the grant `tag` still takes a row, as a grant or as the record
+    /// of its revocation.
+    pub(crate) fn holds_view_grant(&self, tag: &[u8; 32]) -> bool {
+        self.grants.contains_key(tag) || self.revoked_grants.contains_key(tag)
+    }
+
+    /// What setting the catalog `tag` locks. Moving a pointer adds no row.
+    pub(crate) fn catalog_deposit(&self, tag: &[u8; 32]) -> u64 {
+        if self.catalogs.contains_key(tag) {
+            return 0;
+        }
+        occupancy_floor(self.catalogs.len(), FREE_CATALOGS, MAX_CATALOGS)
+    }
+
     /// `RevokeViewGrant`: check the revealed secret against the row's lock and
     /// delete the row; holders stop serving its capsule.
     ///
@@ -4270,7 +4319,9 @@ impl BudRegistry {
     fn resolve_renewal_target(&self, key: &ObjectKey) -> Option<(ObjectKey, &ObjectEntry)> {
         let (live_key, _) = self.resolve_live_object(key)?;
         let target_key = self.pending_replacement_leaf(&live_key);
-        self.objects.get(&target_key).map(|obj| (target_key, obj))
+        self.objects
+            .get(&target_key)
+            .map(|obj| (target_key, &**obj))
     }
 
     /// `RenewObject`: anyone may extend the paid lifetime.
@@ -4697,11 +4748,7 @@ impl BudRegistry {
     pub fn public_object(&self, public_digest: &[u8; 32]) -> Option<ObjectKey> {
         let row = self.public_candidates(public_digest);
         row.iter()
-            .find(|key| {
-                self.objects
-                    .get(*key)
-                    .is_some_and(ObjectEntry::custody_stands)
-            })
+            .find(|key| self.objects.get(*key).is_some_and(|o| o.custody_stands()))
             .or_else(|| row.first())
             .copied()
     }
@@ -4893,13 +4940,7 @@ impl BudRegistry {
         }
         // The new object carries the content from here on, so it enters the
         // public dedup index and any replaced object may let its custody go.
-        if n > 0
-            && complete
-            && self
-                .objects
-                .get(key)
-                .is_some_and(ObjectEntry::custody_stands)
-        {
+        if n > 0 && complete && self.objects.get(key).is_some_and(|o| o.custody_stands()) {
             if let Some(digest) = public_digest {
                 self.admit_public_candidate(digest, *key);
             }
@@ -4940,7 +4981,7 @@ impl BudRegistry {
     pub fn duty_objects(&self, holder: &Address) -> (Vec<ObjectKey>, Vec<ObjectKey>) {
         let mut lost = Vec::new();
         let mut unacked = Vec::new();
-        for (key, obj) in &self.objects {
+        for (key, obj) in self.objects.iter() {
             if obj.custody.placement.is_none() {
                 continue;
             }
@@ -5068,7 +5109,7 @@ impl BudRegistry {
     #[cfg(test)]
     pub fn renewals_for(&self, holder: &Address) -> Vec<(ObjectKey, Renewal)> {
         let mut out = Vec::new();
-        for (key, obj) in &self.objects {
+        for (key, obj) in self.objects.iter() {
             for r in &obj.custody.renewals {
                 if !r.acked && (r.share.validator == *holder || r.repairer == *holder) {
                     out.push((*key, *r));
@@ -5364,7 +5405,7 @@ impl BudRegistry {
             let seed = self.epoch_seed;
             let audit = self.params.audit_epochs();
             let mut opened: Vec<(ObjectKey, Address, OpenAudit)> = Vec::new();
-            for (key, obj) in &self.objects {
+            for (key, obj) in self.objects.iter() {
                 let Some(view) = self.view(obj) else {
                     continue;
                 };
@@ -5570,7 +5611,7 @@ impl BudRegistry {
         // there, not from the end of the answer window.
         let audit = self.params.audit_epochs();
         let mut ended: Vec<(ObjectKey, Address, u64)> = Vec::new();
-        for (key, obj) in &self.objects {
+        for (key, obj) in self.objects.iter() {
             let view = self.view(obj);
             for (h, a) in &obj.custody.audits {
                 if a.deadline >= epoch {
@@ -5612,7 +5653,7 @@ impl BudRegistry {
         let audit = self.params.audit_epochs();
         let ack_deadline = self.params.ack_deadline_epochs();
         let mut lost: Vec<(ObjectKey, Address)> = Vec::new();
-        for (key, obj) in &self.objects {
+        for (key, obj) in self.objects.iter() {
             let Some(view) = self.view(obj) else {
                 continue;
             };
@@ -5990,7 +6031,7 @@ impl BudRegistry {
 
     fn tick_endowments_at_epoch(&mut self, epoch: u64) {
         let mut payouts: Vec<(ObjectKey, Vec<ShareRewardInput>)> = Vec::new();
-        for (key, obj) in &self.objects {
+        for (key, obj) in self.objects.iter() {
             if obj.endowment.remaining_balance == 0 {
                 continue;
             }
@@ -6218,12 +6259,14 @@ impl BudRegistry {
         limit: usize,
         pending_only: bool,
     ) -> serde_json::Value {
-        use std::ops::Bound;
         let limit = limit.clamp(1, MAX_CUSTODY_PAGE);
-        let lower = cursor.map_or(Bound::Unbounded, Bound::Excluded);
+        let first = cursor.unwrap_or_default();
         let mut objects: Vec<serde_json::Value> = Vec::new();
         let mut next_cursor: Option<ObjectKey> = None;
-        for (k, o) in self.objects.range((lower, Bound::Unbounded)) {
+        for (k, o) in self.objects.iter_from(&first) {
+            if cursor == Some(*k) {
+                continue;
+            }
             let Some(view) = self.view(o) else {
                 continue;
             };
@@ -6592,16 +6635,37 @@ impl BudRegistry {
     /// The registry state root over every serialized field, in deterministic order.
     #[must_use]
     pub fn state_root(&self) -> [u8; 32] {
-        self.root_tree().root()
+        let mut leaves: Vec<[u8; 32]> = Vec::with_capacity(self.objects.len().saturating_add(1));
+        // `obj/` sorts before `sections`: the order of `root_tree`.
+        leaves.extend(self.objects.iter().map(|(key, o)| {
+            o.root_of(|o| {
+                let leaf = object_leaf(key, o);
+                keyed_leaf(BUD_ROOT_TREE_DOMAIN, &object_leaf_key(key), &leaf)
+            })
+        }));
+        leaves.push(keyed_leaf(
+            BUD_ROOT_TREE_DOMAIN,
+            b"sections",
+            &self.sections_digest(),
+        ));
+        let root = root_of_leaves(BUD_ROOT_TREE_DOMAIN, leaves);
+        // Every test that asks for a root checks the leaves kept against the
+        // ones the objects give now.
+        #[cfg(test)]
+        if self.objects.len() < 64 {
+            assert_eq!(root, self.root_tree().root());
+        }
+        root
     }
 
     /// The registry root as a keyed tree: one leaf per object
     /// (`obj/<key>`, [`object_leaf`]) and one leaf (`sections`) over every
     /// other index. An object record is therefore proven against `bud_root`
     /// with a logarithmic path ([`Self::prove_object`]).
+    #[cfg(test)]
     fn root_tree(&self) -> crate::core::module_tree::KeyedMerkle {
         let mut tree = crate::core::module_tree::KeyedMerkle::new(BUD_ROOT_TREE_DOMAIN);
-        for (k, o) in &self.objects {
+        for (k, o) in self.objects.iter() {
             tree.insert(object_leaf_key(k), object_leaf(k, o));
         }
         tree.insert(b"sections".to_vec(), self.sections_digest());
@@ -6848,6 +6912,30 @@ impl BudRegistry {
             directory: Self::full_directory(n),
             ..Self::default()
         }
+    }
+
+    /// Other accounts' view grants (ending at `until`) and catalog pointers,
+    /// up to what the tables carry without a deposit.
+    pub(crate) fn crowd_lasting_rows(&mut self, until: u64) {
+        let id = |n: usize| hash_fields_bytes(&[b"crowd", &n.to_le_bytes()]);
+        self.grants.extend((0..FREE_VIEW_GRANTS).map(|n| {
+            let row = GrantRow {
+                grant_tag: id(n),
+                revoke_lock: [1; 32],
+                capsule: [1; 32],
+                expires_at_epoch: until,
+                policy: GrantPolicy::DIRECT,
+                reserved: 0,
+            };
+            (id(n), row)
+        }));
+        let pointer = CatalogPointer {
+            owner: [1; 32],
+            object: [1; 32],
+            epoch: 0,
+        };
+        self.catalogs
+            .extend((0..FREE_CATALOGS).map(|n| (id(n), pointer)));
     }
 
     /// Open `audit` of `holder` on `key`, answerable through `deadline`.
@@ -7852,7 +7940,7 @@ mod tests {
         let escrow = account(escrow_account());
         let mut state = AccountState::new();
         state.add_balance(&escrow, 10);
-        state.bud = r;
+        state.bud = r.into();
         let held = |state: &AccountState| {
             [escrow, account(addr(1)), account(addr(2))].map(|who| state.get_balance(&who))
         };

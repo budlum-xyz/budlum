@@ -771,6 +771,7 @@ mod tests {
         assert!(!state
             .execution_state
             .namespaces
-            .contains_key(NS_BUDZERO_PROGRAM));
+            .get(NS_BUDZERO_PROGRAM)
+            .is_some());
     }
 }

@@ -633,6 +633,7 @@ fn a_crowded_market_table_asks_for_a_deposit() {
     let rows = &mut state.marketplace.sale_authorizations;
     rows.extend((0..MAX_SALE_AUTHORIZATIONS / 2).map(|n| (id(n), authorization.clone())));
     rows.values_mut().for_each(|row| row.seller = addr(8));
+    state.marketplace.forget_index();
     assert_eq!(send(&mut state, authorize.clone()), deposit);
     // In a quiet table the same row locks nothing.
     let held = quiet.total_pool_deposit_supply();
@@ -644,6 +645,7 @@ fn a_crowded_market_table_asks_for_a_deposit() {
     let rows = &mut state.marketplace.access_grants;
     rows.extend((0..MAX_ACCESS_GRANTS / 2).map(|n| (id(n), grant.clone())));
     rows.values_mut().for_each(|row| row.owner = addr(8));
+    state.marketplace.forget_index();
     let access = TransactionType::PollenGrantAccess(grant.clone());
     assert_eq!(send(&mut state, access), deposit);
 

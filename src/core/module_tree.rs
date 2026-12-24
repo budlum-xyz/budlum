@@ -22,8 +22,12 @@
 //! * empty tree: `(domain, 0x02)`.
 
 use crate::core::hash::hash_fields_bytes;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+/// A level this wide is hashed on every core.
+const PARALLEL_LEVEL: usize = 4_096;
 
 /// Domain tag of the Module Root Tree.
 pub const MODULE_TREE_DOMAIN: &[u8] = b"BDLM_MODULE_TREE_V1";
@@ -65,14 +69,32 @@ pub fn empty_root(domain: &[u8]) -> [u8; 32] {
 }
 
 fn next_level(domain: &[u8], level: &[[u8; 32]]) -> Vec<[u8; 32]> {
-    level
-        .chunks(2)
-        .map(|pair| match pair {
-            [left, right] => node_hash(domain, left, right),
-            [single] => *single,
-            _ => unreachable!("chunks(2) yields one or two items"),
-        })
-        .collect()
+    let node = |pair: &[[u8; 32]]| match pair {
+        [left, right] => node_hash(domain, left, right),
+        [single] => *single,
+        _ => unreachable!("chunks(2) yields one or two items"),
+    };
+    // Miri does not follow rayon's threads.
+    if level.len() < PARALLEL_LEVEL || cfg!(miri) {
+        level.chunks(2).map(node).collect()
+    } else {
+        level.par_chunks(2).map(node).collect()
+    }
+}
+
+/// The leaf of `value` under `key`, for a caller that keeps its leaves and
+/// folds them with [`root_of_leaves`].
+pub(crate) fn keyed_leaf(domain: &[u8], key: &[u8], value: &[u8; 32]) -> [u8; 32] {
+    leaf_hash(domain, key, value)
+}
+
+/// The root over leaves in key order: what [`KeyedMerkle::root`] gives for
+/// the same rows.
+pub(crate) fn root_of_leaves(domain: &[u8], mut level: Vec<[u8; 32]>) -> [u8; 32] {
+    while level.len() > 1 {
+        level = next_level(domain, &level);
+    }
+    level.first().copied().unwrap_or_else(|| empty_root(domain))
 }
 
 impl KeyedMerkle {
@@ -123,14 +145,7 @@ impl KeyedMerkle {
     /// The tree root.
     #[must_use]
     pub fn root(&self) -> [u8; 32] {
-        let mut level = self.leaf_level();
-        if level.is_empty() {
-            return empty_root(self.domain);
-        }
-        while level.len() > 1 {
-            level = next_level(self.domain, &level);
-        }
-        level[0]
+        root_of_leaves(self.domain, self.leaf_level())
     }
 
     /// The inclusion path of `key`, if the tree holds it.

@@ -498,7 +498,7 @@ fn sealed_object(state: &mut AccountState, owner: u8, content: &[u8]) -> [u8; 32
 fn a_promoted_nft_moves_from_the_record_to_the_object() {
     use crate::bud::lineage::{verify_chain, TransitionKind};
     let mut state = state_with(&[1, 2], &[5]);
-    state.bud = crate::bud::registry::BudRegistry::with_full_custodians(4);
+    state.bud = crate::bud::registry::BudRegistry::with_full_custodians(4).into();
     let key = confirmed_pair(&mut state, 1_000);
     let id = mint(&mut state, 1, key).unwrap();
     bind(&mut state, 1, id, key).unwrap();

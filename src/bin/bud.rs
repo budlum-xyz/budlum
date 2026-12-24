@@ -7131,6 +7131,86 @@ fn run_cli_conformance(samples: usize) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// The argument lists of the `backend.bud(&[..])` calls in `source`; an
+    /// argument that is no string literal reads as `1`.
+    fn rehearsed_commands(source: &str) -> Vec<Vec<String>> {
+        let mut found = Vec::new();
+        for (at, _) in source.match_indices("backend") {
+            let call = source[at + "backend".len()..].trim_start();
+            let Some(list) = call.strip_prefix(".bud(&[") else {
+                continue;
+            };
+            let (mut args, mut word) = (Vec::new(), String::new());
+            let (mut depth, mut quoted) = (0, false);
+            for ch in list.chars() {
+                match ch {
+                    '"' => quoted = !quoted,
+                    '(' | '[' if !quoted => depth += 1,
+                    ')' if !quoted => depth -= 1,
+                    ']' if !quoted && depth > 0 => depth -= 1,
+                    _ => {}
+                }
+                let ends = !quoted && depth == 0 && (ch == ',' || ch == ']');
+                if !ends {
+                    word.push(ch);
+                    continue;
+                }
+                let arg = word.trim();
+                if let Some(text) = arg.strip_prefix('"').and_then(|a| a.strip_suffix('"')) {
+                    args.push(text.to_string());
+                } else if !arg.is_empty() {
+                    args.push("1".to_string());
+                }
+                word.clear();
+                if ch == ']' {
+                    break;
+                }
+            }
+            found.push(args);
+        }
+        found
+    }
+
+    /// The testnet rehearsal types the commands a user types. One that no
+    /// longer parses used to show only hours into the nightly run: `bns buy`
+    /// had begun to ask for the agreed price.
+    #[test]
+    fn every_command_of_the_testnet_rehearsal_still_parses() {
+        use clap::error::ErrorKind as E;
+        let mut seen = 0;
+        for source in [
+            include_str!("../../xtask/tools/src/testnet_rehearsal.rs"),
+            include_str!("../../xtask/tools/src/testnet_rehearsal_bank.rs"),
+            include_str!("../../xtask/tools/src/testnet_rehearsal_doors.rs"),
+            include_str!("../../xtask/tools/src/testnet_rehearsal_identity.rs"),
+            include_str!("../../xtask/tools/src/testnet_rehearsal_life.rs"),
+            include_str!("../../xtask/tools/src/testnet_rehearsal_network.rs"),
+            include_str!("../../xtask/tools/src/testnet_rehearsal_storage.rs"),
+        ] {
+            for args in rehearsed_commands(source) {
+                seen += 1;
+                let line = ["bud", "--signing-chain-id", "1"]
+                    .into_iter()
+                    .chain(args.iter().map(String::as_str));
+                let Err(error) = Cli::try_parse_from(line) else {
+                    continue;
+                };
+                assert!(
+                    !matches!(
+                        error.kind(),
+                        E::MissingRequiredArgument
+                            | E::UnknownArgument
+                            | E::InvalidSubcommand
+                            | E::MissingSubcommand
+                    ),
+                    "`bud {}` of the rehearsal no longer parses: {error}",
+                    args.join(" ")
+                );
+            }
+        }
+        assert!(seen >= 25, "only {seen} rehearsed commands were found");
+    }
+
     #[test]
     fn an_answer_without_records_is_no_empty_record_set() {
         let read = |ans: serde_json::Value| records_of_answer("alice.bud", &ans);

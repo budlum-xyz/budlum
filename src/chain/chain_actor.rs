@@ -4865,7 +4865,7 @@ mod proof_cache_tests {
             45262,
             None,
         );
-        bc.state.bud = registry;
+        bc.state.bud = registry.into();
         let cached = |bc: &Blockchain, holder: &[u8; 32], first: u32, count: u32| {
             bc.bud_symbols
                 .cached_esis(holder, &object, 0, first, first + count - 1)
@@ -4975,7 +4975,7 @@ mod proof_cache_tests {
             45262,
             None,
         );
-        bc.state.bud = registry;
+        bc.state.bud = registry.into();
 
         // The gate is held on a thread of its own until `release` is sent
         // or dropped, so no lock guard lives across an await here.

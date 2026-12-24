@@ -115,5 +115,6 @@
       "pending_secs": 86400
     },
     "epoch_secs": 150
-  }
+  },
+  "uel_storage_deposit_attos_per_byte": 1000000000000
 }

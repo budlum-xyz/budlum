@@ -196,7 +196,7 @@ mod rpc_tests {
             presentation_fixture();
         let consensus = Arc::new(PoWEngine::new(0));
         let mut blockchain = Blockchain::new(consensus, None, 45262, None);
-        blockchain.state.identity = registry;
+        blockchain.state.identity = registry.into();
         let (server, _chain) = setup_with_blockchain(blockchain).await;
 
         let value = server
@@ -258,7 +258,7 @@ mod rpc_tests {
             presentation_fixture();
         let consensus = Arc::new(PoWEngine::new(0));
         let mut blockchain = Blockchain::new(consensus, None, 45262, None);
-        blockchain.state.identity = registry;
+        blockchain.state.identity = registry.into();
         let (server, _chain) = setup_with_blockchain(blockchain).await;
 
         let value = server
@@ -285,7 +285,7 @@ mod rpc_tests {
             presentation_fixture();
         let consensus = Arc::new(PoWEngine::new(0));
         let mut blockchain = Blockchain::new(consensus, None, 45262, None);
-        blockchain.state.identity = registry.clone();
+        blockchain.state.identity = registry.clone().into();
         let (server, _chain) = setup_with_blockchain(blockchain).await;
 
         let requester_hex = format!("0x{}", requester.to_hex());
@@ -364,7 +364,7 @@ mod rpc_tests {
             .expect("the issuer revokes its own credential");
         let consensus = Arc::new(PoWEngine::new(0));
         let mut revoked_chain = Blockchain::new(consensus, None, 45262, None);
-        revoked_chain.state.identity = registry;
+        revoked_chain.state.identity = registry.into();
         let (revoked_server, _chain) = setup_with_blockchain(revoked_chain).await;
         let after = revoked_server
             .identity_verify_presentation(receipt, requester_hex, filled)

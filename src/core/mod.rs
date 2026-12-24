@@ -1,9 +1,11 @@
 pub mod address;
 pub use address::Address;
 pub mod account;
+pub mod account_map;
 pub mod block;
 pub mod bounded_read;
 pub mod chain_config;
+pub mod chunk_map;
 pub mod constitution;
 pub mod encoding;
 pub mod governance;
@@ -12,4 +14,5 @@ pub mod map_keys;
 pub mod metrics;
 pub mod module_tree;
 pub mod money;
+pub mod shared;
 pub mod transaction;

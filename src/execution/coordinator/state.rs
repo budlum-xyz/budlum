@@ -17,12 +17,14 @@
 //! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use crate::core::address::Address;
+use crate::core::chunk_map::ChunkMap;
 use crate::core::hash::hash_fields_bytes;
 use crate::execution::coordinator::alias::{
     alias_storage_key, derive_alias_bytes, ALIAS_NAMESPACE,
 };
 use crate::execution::coordinator::foreign::ForeignLaneState;
 use crate::execution::coordinator::gas::MIN_UEL_BASE_FEE_ATTOS;
+use crate::execution::coordinator::namespaces::{Namespaces, Rows};
 use budlum_uel_abi::EeId;
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
@@ -198,7 +200,7 @@ pub fn derive_uel_asset_id(home_ee: EeId, home_ref: &[u8]) -> [u8; 32] {
 /// none, is read by walking, and is indexed by the next alias it registers.
 #[derive(Debug, Clone, Default)]
 struct AliasOwners {
-    entries: BTreeSet<(u8, Vec<u8>, [u8; 32])>,
+    entries: ChunkMap<(u8, Vec<u8>, [u8; 32]), ()>,
     /// How many `uel/alias` rows `entries` was built from.
     rows: usize,
 }
@@ -219,22 +221,20 @@ impl AliasOwners {
         Some((*ee, alias.to_vec(), <[u8; 32]>::try_from(owner).ok()?))
     }
 
-    fn build(bucket: Option<&BTreeMap<String, Vec<u8>>>) -> Self {
+    fn build(bucket: Option<&Rows>) -> Self {
         bucket.map_or_else(Self::default, |bucket| Self {
             entries: bucket
                 .iter()
-                .filter_map(|(key, alias)| Self::entry(key, alias))
+                .filter_map(|(key, alias)| Some((Self::entry(key, alias)?, ())))
                 .collect(),
             rows: bucket.len(),
         })
     }
 
     fn owner(&self, ee: EeId, alias: &[u8]) -> Option<Address> {
-        self.entries
-            .range((ee.0, alias.to_vec(), [0u8; 32])..)
-            .next()
-            .filter(|(found_ee, found, _)| *found_ee == ee.0 && found.as_slice() == alias)
-            .map(|(_, _, owner)| Address::from(*owner))
+        let least = (ee.0, alias.to_vec(), [0u8; 32]);
+        let (found_ee, found, owner) = self.entries.iter_from(&least).next()?.0;
+        (*found_ee == ee.0 && found.as_slice() == alias).then(|| Address::from(*owner))
     }
 }
 
@@ -245,7 +245,7 @@ impl AliasOwners {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionState {
     /// `namespace -> (hex_key -> value_bytes)`.
-    pub namespaces: BTreeMap<String, BTreeMap<String, Vec<u8>>>,
+    pub namespaces: Namespaces,
     /// Environments frozen against new contract deployments.
     /// Existing contracts and state remain readable and callable.
     #[serde(default)]
@@ -282,7 +282,7 @@ impl ExecutionState {
     /// fee has been written yet, preserving pre-UEL state roots.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.namespaces.values().all(BTreeMap::is_empty)
+        self.namespaces.is_empty()
             && self.deploy_frozen_ees.is_empty()
             && self.base_fee_per_bgu_attos == 0
             && self.foreign_lane == ForeignLaneState::default()
@@ -306,7 +306,8 @@ impl ExecutionState {
         Ok(self
             .namespaces
             .get(ns)
-            .and_then(|bucket| bucket.get(&hex_key).cloned()))
+            .and_then(|bucket| bucket.get(&hex_key))
+            .map(|value| value.to_vec()))
     }
 
     /// Returns `true` when `ns` holds at least one key starting with `prefix`.
@@ -322,10 +323,11 @@ impl ExecutionState {
             return Ok(false);
         };
         let hex_prefix = hex::encode(prefix);
-        Ok(bucket
-            .range(hex_prefix.clone()..)
+        let found = bucket
+            .iter_from(&hex_prefix)
             .next()
-            .is_some_and(|(k, _)| k.starts_with(&hex_prefix)))
+            .is_some_and(|(k, _)| k.starts_with(&hex_prefix));
+        Ok(found)
     }
 
     /// Drops staged EVM migrations whose TTL has elapsed at `current_epoch`,
@@ -346,29 +348,14 @@ impl ExecutionState {
         if ns == ALIAS_NAMESPACE {
             self.index_alias_write(&hex_key, value);
         }
-        match value {
-            Some(bytes) => {
-                self.namespaces
-                    .entry(ns.to_string())
-                    .or_default()
-                    .insert(hex_key, bytes.to_vec());
-            }
-            None => {
-                if let Some(bucket) = self.namespaces.get_mut(ns) {
-                    bucket.remove(&hex_key);
-                    if bucket.is_empty() {
-                        self.namespaces.remove(ns);
-                    }
-                }
-            }
-        }
+        self.namespaces.set(ns, hex_key, value);
         Ok(())
     }
 
     /// Carries one `uel/alias` write into the index, before the row changes.
     fn index_alias_write(&mut self, hex_key: &str, value: Option<&[u8]>) {
         let bucket = self.namespaces.get(ALIAS_NAMESPACE);
-        if self.alias_owners.rows != bucket.map_or(0, BTreeMap::len) {
+        if self.alias_owners.rows != bucket.map_or(0, |rows| rows.len()) {
             self.alias_owners = AliasOwners::build(bucket);
         }
         if let Some(old) = bucket.and_then(|rows| rows.get(hex_key)) {
@@ -379,7 +366,7 @@ impl ExecutionState {
         }
         if let Some(new) = value {
             if let Some(entry) = AliasOwners::entry(hex_key, new) {
-                self.alias_owners.entries.insert(entry);
+                self.alias_owners.entries.insert(entry, ());
             }
             self.alias_owners.rows = self.alias_owners.rows.saturating_add(1);
         }
@@ -468,23 +455,7 @@ impl ExecutionState {
     /// Computes the sparse 256-bit binary Merkle root of one `RootGroup`.
     #[must_use]
     fn group_root(&self, group: RootGroup) -> [u8; 32] {
-        let mut leaves: BTreeMap<[u8; 32], [u8; 32]> = BTreeMap::new();
-        for (ns, bucket) in &self.namespaces {
-            if RootGroup::for_namespace(ns) != Some(group) {
-                continue;
-            }
-            for (hex_key, value) in bucket {
-                let Ok(raw_key) = hex::decode(hex_key) else {
-                    continue;
-                };
-                let path_key = hash_fields_bytes(&[b"BDLM_UEL_NS_KEY_V1", ns.as_bytes(), &raw_key]);
-                let leaf_hash =
-                    hash_fields_bytes(&[b"BDLM_UEL_NS_LEAF_V1", ns.as_bytes(), &raw_key, value]);
-                leaves.insert(path_key, leaf_hash);
-            }
-        }
-        let entries: Vec<([u8; 32], [u8; 32])> = leaves.into_iter().collect();
-        sparse_merkle_subtree(&entries, 0)
+        self.namespaces.root(group)
     }
 
     /// Computes `execution_root` across all core and expansion root groups.
@@ -632,25 +603,6 @@ fn bit_at_msb(key: &[u8; 32], depth: usize) -> bool {
         .is_some_and(|b| ((b >> bit_in_byte) & 1) == 1)
 }
 
-/// Exact depth-256 sparse binary Merkle root over sorted `(path_key, leaf_hash)` pairs.
-fn sparse_merkle_subtree(entries: &[([u8; 32], [u8; 32])], depth: usize) -> [u8; 32] {
-    if entries.is_empty() {
-        return [0u8; 32];
-    }
-    if depth >= 256 {
-        return entries.first().map_or([0u8; 32], |(_, h)| *h);
-    }
-    let split = entries.partition_point(|(k, _)| !bit_at_msb(k, depth));
-    let (left_slice, right_slice) = entries.split_at(split);
-    let left = sparse_merkle_subtree(left_slice, depth + 1);
-    let right = sparse_merkle_subtree(right_slice, depth + 1);
-    if left == [0u8; 32] && right == [0u8; 32] {
-        [0u8; 32]
-    } else {
-        hash_fields_bytes(&[b"BDLM_UEL_NS_NODE_V1", &left, &right])
-    }
-}
-
 /// Depth-256 sparse binary Merkle proof for `bud_getExecutionProof`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UelExecutionProof {
@@ -686,26 +638,7 @@ impl ExecutionState {
             return Err(format!("unknown UEL namespace `{ns}`"));
         };
         let value = self.read(ns, key)?;
-        let target_path = hash_fields_bytes(&[b"BDLM_UEL_NS_KEY_V1", ns.as_bytes(), key]);
-
-        let mut leaves: BTreeMap<[u8; 32], [u8; 32]> = BTreeMap::new();
-        for (cur_ns, bucket) in &self.namespaces {
-            if RootGroup::for_namespace(cur_ns) != Some(group) {
-                continue;
-            }
-            for (hex_k, val) in bucket {
-                let Ok(raw_k) = hex::decode(hex_k) else {
-                    continue;
-                };
-                let pk = hash_fields_bytes(&[b"BDLM_UEL_NS_KEY_V1", cur_ns.as_bytes(), &raw_k]);
-                let lh =
-                    hash_fields_bytes(&[b"BDLM_UEL_NS_LEAF_V1", cur_ns.as_bytes(), &raw_k, val]);
-                leaves.insert(pk, lh);
-            }
-        }
-        let entries: Vec<([u8; 32], [u8; 32])> = leaves.into_iter().collect();
-        let mut siblings = Vec::new();
-        collect_sparse_siblings(&entries, &target_path, 0, &mut siblings);
+        let siblings = self.namespaces.siblings(group, ns, key);
 
         let group_roots = [
             self.group_root(RootGroup::Evm),
@@ -738,32 +671,6 @@ impl ExecutionState {
             storage_deposit_attos_per_byte: self.storage_deposit_attos_per_byte,
             context_digest: self.context_digest(),
         })
-    }
-}
-
-fn collect_sparse_siblings(
-    entries: &[([u8; 32], [u8; 32])],
-    target_path: &[u8; 32],
-    depth: usize,
-    out: &mut Vec<(u8, [u8; 32])>,
-) {
-    if entries.is_empty() || depth >= 256 {
-        return;
-    }
-    let split = entries.partition_point(|(k, _)| !bit_at_msb(k, depth));
-    let (left_slice, right_slice) = entries.split_at(split);
-    if bit_at_msb(target_path, depth) {
-        let sib = sparse_merkle_subtree(left_slice, depth + 1);
-        if sib != [0u8; 32] {
-            out.push((depth as u8, sib));
-        }
-        collect_sparse_siblings(right_slice, target_path, depth + 1, out);
-    } else {
-        let sib = sparse_merkle_subtree(right_slice, depth + 1);
-        if sib != [0u8; 32] {
-            out.push((depth as u8, sib));
-        }
-        collect_sparse_siblings(left_slice, target_path, depth + 1, out);
     }
 }
 

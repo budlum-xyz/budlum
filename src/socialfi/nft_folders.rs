@@ -433,7 +433,7 @@ fn ids_named_by(tx: &VaultTx) -> ([u64; 3], usize) {
 
 /// Reads one owner off the registry and compares it with the sender. This is
 /// the only authority question the door asks; everything structural stays in
-/// [`VaultRegistry`], which is ownership-blind by design and tested there.
+/// the registry, which is ownership-blind by design and tested there.
 fn require_sender_holds(
     nfts: &crate::socialfi::NftRegistry,
     who: &Address,
@@ -461,7 +461,7 @@ fn require_sender_holds(
 /// # Errors
 ///
 /// [`VaultError::UnknownToken`] or [`VaultError::NotOwner`] from the
-/// ownership pass, then whatever the underlying [`VaultRegistry`] operation
+/// ownership pass, then whatever the underlying registry operation
 /// refuses.
 pub fn execute_vault_tx(
     vault: &mut VaultRegistry,

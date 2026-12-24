@@ -191,6 +191,35 @@ pub const fn crowding_floor(rows: usize, capacity: usize) -> u64 {
     POOL_DEPOSIT_ATOM << (2 * over)
 }
 
+/// [`crowding_floor`] for a large table that costs every block that writes to
+/// it a pass over its rows: the first `free` rows cost nothing, and each one
+/// after them at least one atom, long before the table is half full.
+#[must_use]
+pub const fn occupancy_floor(rows: usize, free: usize, capacity: usize) -> u64 {
+    let crowding = crowding_floor(rows, capacity);
+    if rows >= free && crowding < POOL_DEPOSIT_ATOM {
+        POOL_DEPOSIT_ATOM
+    } else {
+        crowding
+    }
+}
+
+/// The accounts the chain carries before opening another one costs extra.
+const FREE_ACCOUNTS: usize = 1_000_000;
+
+/// What a transaction pays for each account it opens, beside its base fee,
+/// when the chain already holds `accounts`. An account never closes and every
+/// block that opens one hashes the whole table again, so past
+/// [`FREE_ACCOUNTS`] a new one costs a tenth of a deposit atom.
+#[must_use]
+pub const fn account_opening_fee(accounts: usize) -> u64 {
+    if accounts < FREE_ACCOUNTS {
+        0
+    } else {
+        POOL_DEPOSIT_ATOM / 10
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,6 +266,23 @@ mod tests {
         // Closing the smallest table that asks this takes over 400,000 BUD.
         let price: u64 = (0..cap).map(|rows| crowding_floor(rows, cap)).sum();
         assert!(price > 400_000 * BUD_UNIT, "{price}");
+    }
+
+    #[test]
+    fn a_large_table_is_held_by_money_long_before_it_is_half_full() {
+        let (free, cap) = (100_000, 10_000_000);
+        assert_eq!(occupancy_floor(free - 1, free, cap), 0);
+        assert_eq!(occupancy_floor(free, free, cap), POOL_DEPOSIT_ATOM);
+        assert_eq!(
+            occupancy_floor(cap - 1, free, cap),
+            crowding_floor(cap - 1, cap)
+        );
+        assert_eq!(account_opening_fee(FREE_ACCOUNTS - 1), 0);
+        // Ten million more accounts cost 10,000 BUD in fees.
+        assert_eq!(
+            account_opening_fee(FREE_ACCOUNTS) * 10_000_000,
+            10_000 * BUD_UNIT
+        );
     }
 
     /// The occupancy arithmetic the K values price: the per-owner quota
