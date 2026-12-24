@@ -94,6 +94,10 @@ Registration, evidence and the other external domain doors are sent with
    resolution period: the later of the intake guard's cooldown and one
    first-strike cooldown counted from the block the domain last became
    faulted.
+   A bond does not wait for it. `Unbond` starts a prover's exit in every state
+   of the domain and `Retire` the registrant's: from then on the prover carries
+   no new evidence, a contradiction still takes the bond, and `Withdraw` pays
+   it back once the unbonding window has passed.
 5. A new evidence format is introduced with `ScheduleFork`; a multi-prover
    rule with `SetQuorumPolicy`. Only the registrant changes the rules.
 
