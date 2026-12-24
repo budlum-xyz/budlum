@@ -10,8 +10,8 @@
 //! # Claim protocol
 //!
 //! 1. `CanaryCommit` publishes `H(canary, proof, claimer)`.
-//! 2. A reveal with a commitment aged at least [`CANARY_REVEAL_DELAY`] and
-//!    at most [`CANARY_REVEAL_WINDOW`] blocks may receive claim credit.
+//! 2. A reveal with a commitment aged at least `CANARY_REVEAL_DELAY` and
+//!    at most `CANARY_REVEAL_WINDOW` blocks may receive claim credit.
 //! 3. Any valid proof raises the alarm immediately, even if the commit book
 //!    is full or the publisher has no eligible commitment. A proof copied from
 //!    the mempool cannot earn claim credit without an earlier commitment.
@@ -687,15 +687,15 @@ pub fn commit_hash(id: CanaryId, proof: &[u8], claimer: &Address) -> [u8; 32] {
 pub enum CanaryError {
     /// The same commitment is already pending for this claimer.
     DuplicateCommit,
-    /// The claimer already holds [`MAX_PENDING_PER_CLAIMER`] commits.
+    /// The claimer already holds `MAX_PENDING_PER_CLAIMER` commits.
     ClaimerQuota,
     /// Every global slot is occupied by an unexpired commitment.
     BookFull,
     /// No pending commit matches the reveal and its claimer.
     UnknownCommit,
-    /// The reveal came before [`CANARY_REVEAL_DELAY`] blocks passed.
+    /// The reveal came before `CANARY_REVEAL_DELAY` blocks passed.
     RevealTooEarly,
-    /// The reveal came after [`CANARY_REVEAL_WINDOW`] blocks.
+    /// The reveal came after `CANARY_REVEAL_WINDOW` blocks.
     RevealExpired,
     /// The proof does not solve the puzzle.
     InvalidProof,

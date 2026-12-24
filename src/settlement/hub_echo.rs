@@ -21,9 +21,6 @@
 //! (`open_echo`). The external chain does not check what is written, so an
 //! external echo that names another certificate is simply not counted; only
 //! a domain that checked the echo under its own rules is frozen for it.
-//!
-//! Convenience: [`evm_echo_slot`], [`ics23_echo_key`] and
-//! [`BITCOIN_ECHO_TAG`] are exposed for the tools that write an external echo.
 
 use std::collections::BTreeMap;
 

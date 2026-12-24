@@ -50,7 +50,7 @@ pub(crate) const MAX_EXTERNAL_EVIDENCE_BYTES: usize =
 ///
 /// # Errors
 ///
-/// Returns an error if the evidence exceeds [`MAX_EXTERNAL_EVIDENCE_BYTES`]
+/// Returns an error if the evidence exceeds `MAX_EXTERNAL_EVIDENCE_BYTES`
 /// or if the carrier cannot serialize it.
 pub fn encode_external_evidence(
     evidence: &RawConsensusEvidence,

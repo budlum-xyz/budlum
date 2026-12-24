@@ -10,7 +10,7 @@
 //! takes the [`FrameFacts`] this file produces; rules 6, 7, 8 and 10 need the
 //! transactions and the header and live with the block.
 //!
-//! WIRING: [`tick_pi`], [`merge_pi`] and [`fold_shape`] are the public
+//! WIRING: [`tick_pi`], [`merge_pi`] and `fold_shape` are the public
 //! inputs of the `AggTick` and `AggMerge` programs; the STARK backend of
 //! Phases 2 and 3 calls them and chooses its verifying key by
 //! [`AggProgram`]. [`Segment`] and [`FrameFacts`] reach the node through the

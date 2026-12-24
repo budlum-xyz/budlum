@@ -282,7 +282,7 @@ pub struct ScpExternalizeEnvelope {
     pub highest_counter: u32,
     /// Declared `QuorumSet` commitment (`ScpQuorumSet::hash()`).
     pub quorum_set_hash: Hash32,
-    /// Detached Ed25519 signature over [`externalize_sign_bytes`].
+    /// Detached Ed25519 signature over `externalize_sign_bytes`.
     pub ed25519_sig: Vec<u8>,
     /// Mandatory disabled signature profile co-signature when `pq_pubkey` is configured.
     #[serde(default)]

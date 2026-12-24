@@ -1153,7 +1153,7 @@ pub struct AttestedOutputBundle {
 }
 
 /// Compute the deterministic Merkle root over external-domain normalized step
-/// artifact hashes using [`EXTERNAL_STEP_RECEIPT_TAG`].
+/// artifact hashes using `EXTERNAL_STEP_RECEIPT_TAG`.
 ///
 /// Convenience: external-domain relayers and test suites build step receipt
 /// roots committed into finality proofs.

@@ -92,7 +92,7 @@ pub struct DagBftSig {
 
 /// Summary of a round `r - 1` causal parent referenced by the wave anchor.
 ///
-/// WIRING: Causal ancestry witness in [`DagWaveCommitEvidence`] and [`DagEquivocationProof`].
+/// WIRING: Causal ancestry witness in `DagWaveCommitEvidence` and [`DagEquivocationProof`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DagCausalParent {
     pub round: u64,
@@ -121,7 +121,7 @@ impl DagCausalParent {
 
 /// Even-round Bullshark wave anchor vertex committing state, tx, and event roots.
 ///
-/// WIRING: Anchor commitment in [`DagWaveCommitEvidence`].
+/// WIRING: Anchor commitment in `DagWaveCommitEvidence`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DagAnchorVertex {
     pub epoch: u64,

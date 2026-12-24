@@ -114,7 +114,7 @@ pub enum UerError {
         /// Batch length.
         len: usize,
     },
-    /// Merkle proof exceeds [`MAX_UER_MERKLE_DEPTH`] or disagrees with `total_leaves` geometry.
+    /// Merkle proof exceeds `MAX_UER_MERKLE_DEPTH` or disagrees with `total_leaves` geometry.
     MalformedProofGeometry(&'static str),
     /// Recomputed Merkle root does not match the expected batch commitment.
     RootMismatch,

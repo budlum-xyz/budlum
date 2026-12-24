@@ -1253,7 +1253,7 @@ impl AccountState {
         );
     }
 
-    /// Like [`Self::sync_validator_registration`], but a validator with no
+    /// Like `Self::sync_validator_registration`, but a validator with no
     /// registration yet enters the registry only once its stake reaches
     /// `floor` (the network's onboarding floor). Existing registrations
     /// always follow the validator's stake, so an unstake is never skipped.
@@ -4247,7 +4247,7 @@ impl AccountState {
     /// The weight `voter` casts in each governance lane: its stake as an
     /// eligible validator (lane A) and its bond as a work-lane member (lane
     /// B); zero where it holds no seat. Admission and the executor both ask
-    /// this, and [`Self::governance_lane_totals`] counts the same seats, so
+    /// this, and `Self::governance_lane_totals` counts the same seats, so
     /// every weight in a total has a voter who can cast it.
     #[must_use]
     pub fn governance_weights_of(&self, voter: &Address) -> (u64, u128) {

@@ -14,7 +14,7 @@
 //!
 //! 1. **Self-derived header commitment**: every [`GrandpaHeader`] (`target_header`
 //!    and every entry in `votes_ancestries`) recomputes
-//!    [`compute_grandpa_header_hash`] over `(network, number, parent_hash,
+//!    `compute_grandpa_header_hash` over `(network, number, parent_hash,
 //!    state_root, extrinsics_root, timestamp_ms, scheduled_change)` and compares
 //!    `block_hash` in constant time, refusing zero `state_root` or `block_hash`.
 //! 2. **Bounded prefix ancestry DAG verification**: `votes_ancestries` is bounded
@@ -158,7 +158,7 @@ pub struct GrandpaHeader {
     pub timestamp_ms: u64,
     /// Optional scheduled authority-set rotation digest committed in this header.
     pub scheduled_change: Option<GrandpaScheduledChange>,
-    /// Canonical header hash matching [`compute_grandpa_header_hash`].
+    /// Canonical header hash matching `compute_grandpa_header_hash`.
     pub block_hash: Hash32,
 }
 
@@ -173,7 +173,7 @@ pub struct GrandpaSignedPrecommit {
     pub target_number: u64,
     /// Signing authority's 32-byte Ed25519 public key.
     pub authority_pubkey: [u8; 32],
-    /// 64-byte Ed25519 signature over [`grandpa_precommit_sign_bytes`].
+    /// 64-byte Ed25519 signature over `grandpa_precommit_sign_bytes`.
     pub ed25519_sig: Vec<u8>,
 }
 

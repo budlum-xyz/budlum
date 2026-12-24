@@ -278,7 +278,7 @@ pub enum AppBindingTx {
     Refund { intent_id: [u8; 32] },
     /// Prove the payout with the application's own key when the application
     /// is an externally owned account (8.2 (b)): an EIP-191
-    /// personal-sign signature over [`eoa_claim_hash`]. The signature expires
+    /// personal-sign signature over `eoa_claim_hash`. The signature expires
     /// at `valid_until_block`, so an old signature cannot undo a later
     /// rotation once the window is over, and each one works once.
     ClaimBySignature {

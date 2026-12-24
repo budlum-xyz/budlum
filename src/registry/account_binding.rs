@@ -22,7 +22,7 @@
 //!
 //! WIRING: `IdentityTx::BindAccount` and `IdentityTx::UnbindAccount` run
 //! through `execute_identity_tx_in`, `bud_bnsResolveFull` lists a name's
-//! bound accounts through [`accounts_json`], and `bud_identityAccounts` answers
+//! bound accounts through `accounts_json`, and `bud_identityAccounts` answers
 //! an address's bindings with the number its next statement carries through
 //! [`bindings_json`].
 

@@ -758,7 +758,7 @@ impl LightClient {
     ///
     /// Returns [`LightClientError`] if `checkpoint.block_hash` is not a 32-byte
     /// hex digest, does not match `batch.message_digest`, or fails
-    /// [`Self::verify_committee_batch`].
+    /// `Self::verify_committee_batch`.
     pub fn apply_committee_batch_checkpoint<F>(
         &self,
         checkpoint: &VerifiedCheckpoint,

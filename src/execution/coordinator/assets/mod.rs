@@ -180,7 +180,7 @@ pub fn encode_pointer_bytecode(desc: &PointerDescriptor) -> Result<Vec<u8>, Stri
     Ok(out)
 }
 
-/// Returns `true` when `code` starts with the reserved [`POINTER_BYTECODE_PREFIX`].
+/// Returns `true` when `code` starts with the reserved `POINTER_BYTECODE_PREFIX`.
 ///
 /// Convenience: checked by EE deploy validators and runtime dispatchers to block unprivileged
 /// contracts from spoofing immutable UEL asset pointers.
@@ -189,14 +189,14 @@ pub fn is_pointer_bytecode_prefixed(code: &[u8]) -> bool {
     code.starts_with(POINTER_BYTECODE_PREFIX)
 }
 
-/// Decodes a `PointerDescriptor` if `code` carries [`POINTER_BYTECODE_PREFIX`].
+/// Decodes a `PointerDescriptor` if `code` carries `POINTER_BYTECODE_PREFIX`.
 #[must_use]
 pub fn decode_pointer_bytecode(code: &[u8]) -> Option<PointerDescriptor> {
     let rest = code.strip_prefix(POINTER_BYTECODE_PREFIX)?;
     serde_json::from_slice(rest).ok()
 }
 
-/// Verifies that `code` either does not carry [`POINTER_BYTECODE_PREFIX`] (`Ok(None)`) or encodes
+/// Verifies that `code` either does not carry `POINTER_BYTECODE_PREFIX` (`Ok(None)`) or encodes
 /// a canonical `PointerDescriptor` bound to `(current_ee, target_addr)` (`Ok(Some(desc))`).
 ///
 /// WIRING: called by EVM, WASM, SVM, and Move runtime dispatchers before executing cross-EE
@@ -204,7 +204,7 @@ pub fn decode_pointer_bytecode(code: &[u8]) -> Option<PointerDescriptor> {
 ///
 /// # Errors
 ///
-/// Returns an error when `code` starts with [`POINTER_BYTECODE_PREFIX`] yet fails JSON decoding,
+/// Returns an error when `code` starts with `POINTER_BYTECODE_PREFIX` yet fails JSON decoding,
 /// sets `home_ee == current_ee`, carries a non-canonical `asset_id`, or is invoked at an address
 /// other than `derive_pointer_address(&desc.asset_id, current_ee)`.
 pub fn verify_canonical_pointer_bytecode(

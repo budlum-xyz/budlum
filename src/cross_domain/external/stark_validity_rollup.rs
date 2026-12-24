@@ -254,7 +254,7 @@ pub(crate) fn compute_forced_queue_head(
 /// Goldilocks prime field modulus `2^64 - 2^32 + 1` used by Plonky3 `BudAir`.
 const GOLDILOCKS_MODULUS: u64 = 0xFFFF_FFFF_0000_0001;
 
-/// Spreads a 32-byte [`compute_batch_da_binding`] digest over the four
+/// Spreads a 32-byte `compute_batch_da_binding` digest over the four
 /// caller words of the statement (`ExecutionPublicInputs::sender_words`),
 /// eight little-endian bytes per word, each reduced into the Goldilocks field
 /// as the VM's `Syscall` 10 to 13 return it.
@@ -306,7 +306,7 @@ pub(crate) fn compute_batch_da_binding(header: &StarkRollupBatchHeader) -> Hash3
 /// # Errors
 ///
 /// Returns [`AdapterError::Malformed`] if encoding fails or exceeds
-/// [`MAX_STARK_ROLLUP_PAYLOAD_BYTES`].
+/// `MAX_STARK_ROLLUP_PAYLOAD_BYTES`.
 pub fn encode_stark_rollup_evidence(ev: &StarkRollupEvidence) -> Result<Vec<u8>, AdapterError> {
     let body = bincode::options()
         .with_fixint_encoding()

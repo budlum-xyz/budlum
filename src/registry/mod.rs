@@ -19,7 +19,8 @@
 //! `tests::permissionless`.
 
 pub mod account_binding;
-pub mod d4_merge_tests;
+#[cfg(test)]
+mod d4_merge_tests;
 pub mod evidence;
 pub mod handover;
 pub mod identity;

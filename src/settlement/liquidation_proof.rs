@@ -417,7 +417,7 @@ fn validate_liquidation_params(
 /// # Errors
 ///
 /// Returns [`LiquidationError`] if the observation sequence is malformed,
-/// a position has no debt, or the batch exceeds [`MAX_BATCH_SIZE`].
+/// a position has no debt, or the batch exceeds `MAX_BATCH_SIZE`.
 pub fn execute_liquidation(
     observations: &[AmmReserveSnapshot],
     positions: &[LiquidationPosition],

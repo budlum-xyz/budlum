@@ -487,7 +487,7 @@ impl SaleBook {
     /// price from the bond; a board sale carries none and entitles the
     /// buyer to the listing's grant. The object is locked against its
     /// seller until the answer and dispute windows and
-    /// [`SALE_LOCK_EPOCHS`] have passed.
+    /// `SALE_LOCK_EPOCHS` have passed.
     ///
     /// # Errors
     ///

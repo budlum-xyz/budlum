@@ -124,7 +124,7 @@ impl RecoveryMempool {
 
     /// Empty the store for re-broadcast at `current_height`: the transactions
     /// the canonical chain does not contain (`is_confirmed` says which it
-    /// does) and that are not older than [`STASH_TTL_HEIGHTS`]. Everything
+    /// does) and that are not older than `STASH_TTL_HEIGHTS`. Everything
     /// else is dropped.
     pub fn take_unconfirmed(
         &mut self,

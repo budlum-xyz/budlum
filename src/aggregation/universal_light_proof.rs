@@ -358,7 +358,7 @@ impl UlpDomainInclusionProof {
     /// # Errors
     ///
     /// Returns [`UlpError`] if `snapshot` fails validation, the proof exceeds
-    /// [`MAX_ULP_MERKLE_DEPTH`], or the folded root does not equal `expected_root`.
+    /// `MAX_ULP_MERKLE_DEPTH`, or the folded root does not equal `expected_root`.
     pub fn verify(
         &self,
         snapshot: &UlpDomainSnapshot,

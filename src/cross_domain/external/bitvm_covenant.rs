@@ -26,7 +26,7 @@
 //! 4. **Single-Step Fraud Refutation ([`verify_disprove_script`]):** Verifies a
 //!    signed operator claim, opens the disputed trace chunk `(chunk_index,
 //!    pre_state, claimed_post_state, step_opcode, step_witness)` against the
-//!    claim's `trace_merkle_root`, re-executes [`evaluate_chunk_transition`],
+//!    claim's `trace_merkle_root`, re-executes `evaluate_chunk_transition`,
 //!    and proves fraud when `expected_post_state != claimed_post_state`.
 //!
 //! WIRING: re-exported by `crate::cross_domain::external`, constructible via

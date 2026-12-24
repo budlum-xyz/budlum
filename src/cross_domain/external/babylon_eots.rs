@@ -181,7 +181,7 @@ pub struct EotsVote {
     pub checkpoint: BtcCheckpoint,
     /// The EOTS key the vote is signed under.
     pub eots_key: EotsPublicKey,
-    /// The 64-byte BIP340 signature over [`epoch_vote_message`].
+    /// The 64-byte BIP340 signature over `epoch_vote_message`.
     pub signature: Vec<u8>,
     /// The optional disabled signature profile half over the same message.
     #[serde(default)]

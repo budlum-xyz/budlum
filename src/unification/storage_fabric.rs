@@ -870,7 +870,7 @@ impl UnifiedStorageFabric {
     /// Returns [`StorageFabricError`] if `digest` is unknown, the replica URI
     /// or metadata is invalid, the proof fails cryptographic verification, the
     /// storage network does not support the claimed proof family, or the object
-    /// has reached [`MAX_REPLICAS_PER_OBJECT`].
+    /// has reached `MAX_REPLICAS_PER_OBJECT`.
     pub fn verify_and_attach_replica(
         &mut self,
         digest: &Hash32,

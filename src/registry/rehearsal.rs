@@ -296,7 +296,7 @@ pub(crate) struct MobileFieldSample {
     pub rewards_credited_atoms: u64,
 }
 
-/// Summary aggregated over a JSONL stream of [`MobileFieldSample`] records.
+/// Summary aggregated over a JSONL stream of `MobileFieldSample` records.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct MobileFieldSummary {
     pub device_count: usize,

@@ -8,7 +8,7 @@
 //! - `finalizedHeads`: every block a finality certificate covers, in height
 //!   order, once it is covered. Each carries a `finality` object: the
 //!   covering checkpoint, its LDF certificate digest and its grade. The
-//!   last [`REGRADE_WINDOW`] heads are sent again when an echo raises their
+//!   last `REGRADE_WINDOW` heads are sent again when an echo raises their
 //!   grade.
 //! - `logs`: the transactions of every new block, one notification each;
 //!   with an address, only those it sends or receives.

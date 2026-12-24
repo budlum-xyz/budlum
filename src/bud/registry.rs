@@ -2834,7 +2834,7 @@ impl BudRegistry {
     /// [`RegistryError::NotAuthorized`] unless `nft_owner == Some(holder)`
     /// and the NFT is bound by `holder`, [`RegistryError::UnknownObject`] for
     /// an unbound NFT or an object that is not live, and the checks of
-    /// [`Self::can_bind_nft`] on the new object.
+    /// `Self::can_bind_nft` on the new object.
     pub fn move_nft(
         &mut self,
         nft: NftId,

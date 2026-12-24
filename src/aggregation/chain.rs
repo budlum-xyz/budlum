@@ -753,14 +753,14 @@ pub fn settlement_of_with_accounts(
 /// The claim fees of a block: what every paying transaction is charged,
 /// which transactions fail and who is paid.
 ///
-/// This checks no proof. The caller either ran [`check_block`] on the block
+/// This checks no proof. The caller either ran `check_block` on the block
 /// or replays a block the chain accepted earlier. A block without a frame,
 /// and every block while the layer is not on, settles nothing.
 ///
 /// # Errors
 ///
 /// A message when the transactions and the frame do not fit each other; a
-/// block that passed [`check_block`] never does that.
+/// block that passed `check_block` never does that.
 pub fn settlement_of(params: &AggParams, block: &Block) -> Result<ClaimSettlement, String> {
     settlement_of_with_accounts(params, None, block)
 }

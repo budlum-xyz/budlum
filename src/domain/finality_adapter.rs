@@ -607,12 +607,12 @@ pub fn poa_commit_digest(
 }
 
 /// The set hash a `PoA` domain with post-quantum authorities registers: the
-/// same derivation as [`poa_authority_set_hash`] with each authority's key in
+/// same derivation as `poa_authority_set_hash` with each authority's key in
 /// the entry's PQ key field.
 ///
 /// # Errors
 ///
-/// None today; the signature matches [`poa_authority_set_hash`].
+/// None today; the signature matches `poa_authority_set_hash`.
 pub fn poa_pq_authority_set_hash(
     domain: &ConsensusDomain,
     authorities: &[PoAAuthorityKey],

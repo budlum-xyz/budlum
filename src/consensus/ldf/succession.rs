@@ -28,7 +28,7 @@
 //!   the checkpoints the latest canonical anchor covers since the section
 //!   start or the last alive mark, and never over more of them than the
 //!   heir's own clock had room for since the first anchor or that mark
-//!   ([`SuccessionState::witnessed_missed`]). The anchor lane alone writes the
+//!   (`SuccessionState::witnessed_missed`). The anchor lane alone writes the
 //!   heights, so without the clock a captured lane would name a height one
 //!   whole period ahead and leave the other lane no time to answer.
 //!   Without an anchor nothing melts; the anchor lane never melts.

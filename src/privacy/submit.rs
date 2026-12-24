@@ -486,7 +486,7 @@ impl PrivateTransferSubmit {
     /// # Errors
     ///
     /// Returns an error if transfer shape/digest is invalid, value exceeds
-    /// [`MAX_CONFIDENTIAL_VALUE`] or is unconserved, or STARK proving fails.
+    /// `MAX_CONFIDENTIAL_VALUE` or is unconserved, or STARK proving fails.
     pub fn prove_confidential_bundle(
         &self,
         chain_id: u64,

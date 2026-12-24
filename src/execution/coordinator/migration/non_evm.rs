@@ -79,7 +79,7 @@ pub struct WasmMigrationRequest {
     pub creator: String,
     /// Compressed 33-byte secp256k1 public key deriving `creator`.
     pub creator_pubkey33: Vec<u8>,
-    /// 64-byte low-`s` secp256k1 signature over [`wasm_migration_digest`].
+    /// 64-byte low-`s` secp256k1 signature over `wasm_migration_digest`.
     pub creator_signature64: Vec<u8>,
     /// Contract label recorded in `WasmContractMeta`.
     pub label: String,

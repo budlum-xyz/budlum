@@ -103,7 +103,7 @@ impl EncryptionPolicy {
     /// [`Self::validate`] plus the rules of the chain the policy is for.
     ///
     /// A mainnet policy names suite 0x647a, and its version is at least
-    /// [`MAINNET_MIN_ENCRYPTION_POLICY_VERSION`]. Suite 0x0020 (X25519 only)
+    /// `MAINNET_MIN_ENCRYPTION_POLICY_VERSION`. Suite 0x0020 (X25519 only)
     /// is refused there. An unknown chain id is judged as mainnet: a chain
     /// the node cannot name gets the strict rule, not the loose one.
     ///

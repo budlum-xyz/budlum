@@ -271,7 +271,7 @@ pub struct BridgeBurnTx {
     /// payload and is the consent. That is the only way an account-policy
     /// holder can burn, since this key opens only an Ed25519-keyed address.
     pub holder_public_key: Vec<u8>,
-    /// The holder's signature over [`BridgeBurnTx::authorization_hash`].
+    /// The holder's signature over `BridgeBurnTx::authorization_hash`.
     pub holder_signature: Vec<u8>,
 }
 

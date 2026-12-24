@@ -587,7 +587,7 @@ impl LdfState {
     /// A certificate is collected on the state of its checkpoint and carried
     /// by a later block. A member that is slashed or withdraws in between, or
     /// that spends a higher leaf far above the one it attested with, makes
-    /// [`Self::apply_certificate`] refuse the whole certificate and with it
+    /// `Self::apply_certificate` refuse the whole certificate and with it
     /// the block. A producer that kept such a certificate built one invalid
     /// block after another for as long as its window was open.
     #[must_use]

@@ -161,7 +161,7 @@ pub struct AvalancheWarpHeader {
     pub timestamp_secs: u64,
     /// Optional P-Chain validator-set rotation commitment `(next_p_chain_height, set_hash)`.
     pub next_validator_set_hash: Option<(u64, Hash32)>,
-    /// Canonical header hash matching [`compute_avalanche_warp_block_hash`].
+    /// Canonical header hash matching `compute_avalanche_warp_block_hash`.
     pub block_hash: Hash32,
 }
 
@@ -172,7 +172,7 @@ pub struct AvalancheWarpHeader {
 pub struct AvalancheWarpSignature {
     /// Signing validator's 20-byte `NodeID`.
     pub node_id: [u8; 20],
-    /// 48-byte compressed `G1` `BLS12-381` signature over [`avalanche_warp_sign_bytes`].
+    /// 48-byte compressed `G1` `BLS12-381` signature over `avalanche_warp_sign_bytes`.
     pub bls_sig: Vec<u8>,
 }
 

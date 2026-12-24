@@ -1410,7 +1410,7 @@ pub struct SignedOfflineVoucher {
     pub amount_atoms: u128,
     pub valid_until_unix_secs: u64,
     /// The payer's `FULL` policy witness over
-    /// [`SignedOfflineVoucher::signing_payload`], bound to the escrow's
+    /// `SignedOfflineVoucher::signing_payload`, bound to the escrow's
     /// chain and to the payer's address.
     pub signature: Vec<u8>,
 }

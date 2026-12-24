@@ -108,7 +108,7 @@ impl HpkeKeyPair {
     ///
     /// # Errors
     ///
-    /// Fails when the seed is not [`HPKE_SECRET_KEY_LEN`] bytes.
+    /// Fails when the seed is not `HPKE_SECRET_KEY_LEN` bytes.
     pub fn from_seed(seed: &[u8]) -> Result<Self, HpkeError> {
         if seed.len() != HPKE_SECRET_KEY_LEN {
             return Err(HpkeError::BadLength {

@@ -13,7 +13,7 @@
 //! still rests on the aggregator's bond ([`super::fraud`]).
 //!
 //! WIRING: library - a reader of a frame calls it. Consensus accepts frames through
-//! [`super::chain::check_block`] and `AggMode` is off on every network; a
+//! `super::chain::check_block` and `AggMode` is off on every network; a
 //! network that turns program aggregation on asks [`verify_proven_frame`]
 //! for the leaves.
 

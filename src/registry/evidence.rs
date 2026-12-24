@@ -227,9 +227,7 @@ impl std::error::Error for EvidenceError {}
 impl SlashingReport {
     /// Builds an [`ProofProvenance::Unverified`] report - the only thing a
     /// public constructor may certify. Consensus-verified reports come from
-    /// `SlashingReport::new_verified` or a cryptographic self-proof
-    /// ([`SlashingReport::promote_self_proven`]), never from a claim
-    /// (CWE-347).
+    /// `SlashingReport::new_verified`, never from a claim (CWE-347).
     pub const fn new(
         offender: Address,
         role: RoleId,

@@ -49,7 +49,7 @@ pub struct PublicMeta {
 
 impl PublicMeta {
     /// The commitment a public NFT's record carries: its author name and tags,
-    /// each length-prefixed, under [`NFT_META_DOMAIN`]. Luminance is a live
+    /// each length-prefixed, under `NFT_META_DOMAIN`. Luminance is a live
     /// score, not part of what the author published.
     #[must_use]
     pub fn commitment(&self) -> [u8; 32] {

@@ -1192,7 +1192,7 @@ pub fn credential_revoke_digest(
 /// The digest a guardian's recovery approval is signed over. Carries the
 /// DID being rotated, the new key, the epoch it takes effect at (a quorum
 /// gathered at 20 must not be replayable at 21 against different methods),
-/// and the chain. The registry counts quorums ([`IdentityRegistry::guardian_recovery`]);
+/// and the chain. The registry counts quorums (`IdentityRegistry::guardian_recovery`);
 /// the transaction door verifies this digest's signatures before calling in.
 #[must_use]
 pub fn recovery_digest(
