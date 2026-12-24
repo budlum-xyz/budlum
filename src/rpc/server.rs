@@ -1858,6 +1858,37 @@ impl RpcServer {
         })
     }
 
+    /// What stands behind a domain, by what can happen to it. The operator
+    /// bond is a deposit for the seat in the table: it comes home when the
+    /// domain retires and no fault takes a part of it. What a contradiction
+    /// takes is the prover bond, and only that opens a bridge window for a
+    /// quorum domain.
+    async fn domain_collateral_json(
+        &self,
+        domain: &crate::domain::ConsensusDomain,
+    ) -> serde_json::Value {
+        let (slashable, ceiling) =
+            self.chain
+                .get_bridge_guard(domain.id)
+                .await
+                .map_or((0, 0), |(record, ceiling, _)| {
+                    let standing = record
+                        .prover_bond
+                        .as_ref()
+                        .filter(|bond| bond.unbonding_epoch.is_none())
+                        .map_or(
+                            0,
+                            crate::cross_domain::external::prover::ProverBond::live_atoms,
+                        );
+                    (standing, ceiling)
+                });
+        serde_json::json!({
+            "operatorBondAtoms": domain.operator_bond.to_string(),
+            "slashableBondAtoms": slashable.to_string(),
+            "bridgeWindowCeilingAtoms": ceiling.to_string(),
+        })
+    }
+
     fn consensus_domain_to_json(d: crate::domain::ConsensusDomain) -> serde_json::Value {
         serde_json::json!({
             "domainId": d.id,
@@ -3394,11 +3425,6 @@ impl BudlumApiServer for RpcServer {
             )
         })?;
         let bucket_root = cert.bucket_root(proof.bucket);
-        let econ = crate::consensus::universal_finality::EconomicSecurityBound::derive(
-            &proof.entry.guarantee,
-            proof.entry.bond_atoms,
-            proof.entry.bond_atoms,
-        );
         // The answer comes from the same door every value move passes: the
         // re-derived certificate, the Sentry's quantum and circuit questions,
         // the event-root floor and the route arithmetic. A per-endpoint
@@ -3426,7 +3452,6 @@ impl BudlumApiServer for RpcServer {
             "guaranteeLabel": proof.entry.guarantee.label(),
             "admitsCrossDomainValue": admits_value,
             "refusalReason": refusal_reason,
-            "corruptionCostAtoms": econ.corruption_cost_atoms.to_string(),
             "safeValueOutflowCeilingAtoms": safe_ceiling.to_string(),
             "entry": proof.entry,
             "proof": proof,
@@ -3544,7 +3569,8 @@ impl BudlumApiServer for RpcServer {
                     None::<()>,
                 ));
             }
-            let circuit_state = watched.map_or("OPEN", |w| w.circuit.label());
+            // The value doors read a domain the Sentry does not watch as clear.
+            let circuit_state = watched.map_or("UNWATCHED", |w| w.circuit.label());
             let accepts_settlement = watched.is_none_or(|w| w.circuit.accepts_settlement());
             return Ok(serde_json::json!({
                 "domainId": id,
@@ -10012,12 +10038,7 @@ impl BudlumApiServer for RpcServer {
                     crate::consensus::universal_finality::compose_cross_domain_route(
                         &guarantee, &hub, &hub,
                     );
-                let economic_security =
-                    crate::consensus::universal_finality::EconomicSecurityBound::derive(
-                        &guarantee,
-                        u128::from(domain.operator_bond),
-                        u128::from(domain.operator_bond),
-                    );
+                let economic_security = self.domain_collateral_json(&domain).await;
                 Ok(serde_json::json!({
                     "domainId": domain.id,
                     "registered": true,
@@ -10059,8 +10080,7 @@ impl BudlumApiServer for RpcServer {
                     "disabledSchemes": disabled_schemes,
                     "universalFinality": serde_json::to_value(guarantee)
                         .unwrap_or(serde_json::Value::Null),
-                    "economicSecurity": serde_json::to_value(economic_security)
-                        .unwrap_or(serde_json::Value::Null),
+                    "economicSecurity": economic_security,
                     "settlementRouteBound": serde_json::to_value(route_bound)
                         .unwrap_or(serde_json::Value::Null),
                 }))

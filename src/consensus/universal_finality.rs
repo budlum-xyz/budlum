@@ -1728,7 +1728,10 @@ pub struct DomainFinalityEntry {
     pub finality_proof_hash: [u8; 32],
     /// Digest of the cryptographic/economic backing anchor (validator set or config hash).
     pub guarantee_backing_hash: [u8; 32],
-    /// Escrowed slashable operator bond backing this domain (in atoms).
+    /// The operator's bond for this domain (in atoms): a deposit that comes
+    /// home when the domain retires. It bounds the value a row admits; the
+    /// collateral a contradiction takes is the prover bond of
+    /// [`crate::cross_domain::economic_guard`], which has a ceiling of its own.
     pub bond_atoms: u128,
     /// Which attestation fields this row actually bound, as a bit set drawn
     /// from [`FinalityBinds::STATE_ROOT`] and friends.
