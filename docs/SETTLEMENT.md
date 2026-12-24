@@ -243,6 +243,25 @@ flag and the archive.
   `ReplaceObject` needs attesters from both lanes; a takedown runs through
   its own two-lane vote gate.
 
+### Swaps that a payment closes
+
+`SwapTx::Open` locks BUD for a counterparty until a secret or a payment on
+another chain closes the swap (`src/settlement/swap.rs`). The opener names the
+payment by where it stands:
+
+- a storage slot and the value it will hold. The slot has to be one that only
+  the payment can write;
+- or an event: the contract that emits it and the hash of its terms. Its
+  payload is `payment_digest(swap id, terms)`, so a payment for another swap
+  closes nothing. `ClaimByFact` carries the event beside its fact.
+
+The side that learns the secret last needs time left to use it. The
+counterparty of a hash lock holds the secret and claims on the hub, so the
+hub lock times out first and the lock on the other chain later, by more than a
+claim there takes. A payment that closes a swap by its fact reaches the hub,
+proven and final, before the timeout: from that height on only the refund
+works.
+
 ### Content facts and mirrors
 
 Three fact kinds come from the hub's own B.U.D. state
