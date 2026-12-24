@@ -377,7 +377,9 @@ pub use faults::{
 };
 
 #[cfg(test)]
-pub(crate) use tests::{hotstuff_fault_test_fixture, sign_hotstuff_equivocation_proof};
+pub(crate) use tests::{
+    hotstuff_evidence_at_height, hotstuff_fault_test_fixture, sign_hotstuff_equivocation_proof,
+};
 
 /// External finality adapter for linear chained BFT (`HotStuff` 3-chain rule).
 pub struct HotStuffThreeChainAdapter {
@@ -870,6 +872,53 @@ mod tests {
             submitter,
         };
         (PinnedHotStuffCommittee { epoch, members }, keys, bundle, ev)
+    }
+
+    /// A finalized 3-chain of the fixture committee whose first block sits at
+    /// `height`.
+    pub fn hotstuff_evidence_at_height(
+        network: &str,
+        epoch: u64,
+        keys: &[KeyPair],
+        height: u64,
+        submitter: Address,
+    ) -> RawConsensusEvidence {
+        let b0 = make_block(network, epoch, height, height, 1, [0x10; 32], 0x21);
+        let b1 = make_block(
+            network,
+            epoch,
+            height + 1,
+            height + 1,
+            2,
+            b0.block_hash,
+            0x31,
+        );
+        let b2 = make_block(
+            network,
+            epoch,
+            height + 2,
+            height + 2,
+            3,
+            b1.block_hash,
+            0x41,
+        );
+        let bundle = HotStuffThreeChainEvidence {
+            prepare_qc: sign_qc(network, &b0, keys, 3),
+            precommit_qc: sign_qc(network, &b1, keys, 3),
+            commit_qc: sign_qc(network, &b2, keys, 3),
+            prepare_block: b0.clone(),
+            precommit_block: b1,
+            commit_block: b2,
+        };
+        RawConsensusEvidence {
+            adapter: AdapterId::from_name(ADAPTER_NAME),
+            evidence_version: EVIDENCE_VERSION,
+            network: network.to_string(),
+            payload: encode_hotstuff_evidence(&bundle).expect("encode"),
+            declared_height: b0.height,
+            declared_root: b0.state_root,
+            submitter,
+        }
     }
 
     pub fn sign_hotstuff_equivocation_proof(

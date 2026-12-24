@@ -1062,12 +1062,6 @@ pub fn verify_commitment_finality_observed(
                 entry.spec,
                 crate::cross_domain::external::AdapterSpec::EthereumSync { .. }
             );
-            let mut policy = entry.policy.clone();
-            policy.now = crate::cross_domain::external::live_policy_clock(
-                policy.now,
-                reg.record.last_accepted_height,
-            )
-            .max(domain.last_committed_height);
             let has_quorum_policy = state
                 .settlement
                 .external_intake
@@ -1075,6 +1069,13 @@ pub fn verify_commitment_finality_observed(
                 .policy_of(&key)
                 .is_some();
             let eval_adapter = entry.spec.build(is_eth_sync.then(bls), None);
+            let policy = crate::cross_domain::external::clocked_policy(
+                &entry.policy,
+                Some(reg),
+                eval_adapter.as_ref(),
+                &evidence,
+                state.current_block_unix_secs,
+            );
             let evaluated = state
                 .settlement
                 .external_intake

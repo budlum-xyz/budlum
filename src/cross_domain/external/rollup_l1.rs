@@ -422,15 +422,24 @@ pub struct RollupDomainEntry {
 impl RollupDomainEntry {
     /// The row at the highest L2 height.
     #[must_use]
-    pub fn latest_row(&self) -> Option<&CertifiedRollupRow> {
+    #[cfg(test)]
+    pub(crate) fn latest_row(&self) -> Option<&CertifiedRollupRow> {
         self.rows_by_l2_height.values().next_back()
+    }
+
+    /// Whether a batch of this rollup has both its finality and its data
+    /// availability. A later batch that still waits does not take that away.
+    #[must_use]
+    pub(crate) const fn has_established_row(&self) -> bool {
+        self.latest_established_l2_height.is_some()
     }
 
     /// Record a verified row.
     ///
     /// A row below the highest established height is refused, and so is a
-    /// different root at a height whose row is established. A pending row may
-    /// be replaced: an optimistic root can be disputed away and proposed again.
+    /// different root or a weaker proof at a height whose row is established.
+    /// A pending row may be replaced: an optimistic root can be disputed away
+    /// and proposed again.
     pub(crate) fn record_verified_row(
         &mut self,
         row: CertifiedRollupRow,
@@ -444,10 +453,19 @@ impl RollupDomainEntry {
             }
         }
         if let Some(existing) = self.rows_by_l2_height.get(&row.l2_height) {
-            if existing.both_established() && existing.state_root != row.state_root {
-                return Err(RollupVerifyError::ConflictingStateRootAtSameHeight {
-                    l2_height: row.l2_height,
-                });
+            if existing.both_established() {
+                if existing.state_root != row.state_root {
+                    return Err(RollupVerifyError::ConflictingStateRootAtSameHeight {
+                        l2_height: row.l2_height,
+                    });
+                }
+                // Anyone may submit a proof, and an older parent block or a
+                // missing data attestation makes the same batch look unsettled.
+                if !row.both_established() {
+                    return Err(RollupVerifyError::AlreadyEstablished {
+                        l2_height: row.l2_height,
+                    });
+                }
             }
         }
         let l2_height = row.l2_height;
@@ -512,6 +530,8 @@ pub enum RollupVerifyError {
     L2HeightRegression { submitted: u64, established: u64 },
     #[error("a different root is already established at L2 height {l2_height}")]
     ConflictingStateRootAtSameHeight { l2_height: u64 },
+    #[error("the batch at L2 height {l2_height} is established; this proof shows less")]
+    AlreadyEstablished { l2_height: u64 },
 }
 
 impl From<AccountProofError> for RollupVerifyError {
@@ -1289,10 +1309,27 @@ pub(crate) mod tests {
             latest_established_l2_height: None,
             rows_by_l2_height: BTreeMap::new(),
         };
+        let pending_row = pending.clone();
         entry.record_verified_row(pending).expect("pending row");
+        assert!(!entry.has_established_row());
         entry
             .record_verified_row(quorum.clone())
             .expect("a pending row may be replaced");
+        // The same root proven at an older parent block, or without its data
+        // attestation, is a weaker row. It takes nothing from the one that
+        // stands.
+        let standing = entry.clone();
+        let (_, weaker) = row_for(0b001, [0xAB; 32]);
+        assert!(entry
+            .record_verified_row(weaker.expect("one prover"))
+            .is_err());
+        assert_eq!(entry, standing);
+        // A later batch that still waits leaves the rollup proven.
+        let mut later = pending_row;
+        later.l2_height = 51;
+        let mut ahead = entry.clone();
+        ahead.record_verified_row(later).expect("a later batch");
+        assert!(ahead.has_established_row());
         let mut conflict = quorum.clone();
         conflict.state_root = [0xFE; 32];
         assert_eq!(

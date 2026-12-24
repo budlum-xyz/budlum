@@ -1664,6 +1664,48 @@ mod tests {
 
     /// The batch time decides how old the evidence is, so whoever submits it
     /// must not be the one who writes it.
+    /// The challenge window runs in block time. The `now` a registrant writes
+    /// into its policy neither ends the window early nor keeps it open.
+    #[test]
+    fn a_registrant_cannot_choose_when_the_challenge_window_ends() {
+        let fx = make_fixture();
+        let fault = sign_fault_leg(&fx, fx.claim.post_state_root, fx.claim.withdrawal_root);
+        let bundle = MultiProverEvidence {
+            claim: fx.claim.clone(),
+            stark_leg: Some(fx.stark.clone()),
+            fault_leg: Some(fault),
+            committee_leg: None,
+        };
+        let evidence = RawConsensusEvidence {
+            adapter: AdapterId::from_name(ADAPTER_NAME),
+            network: NET.into(),
+            evidence_version: EVIDENCE_VERSION,
+            declared_height: fx.claim.batch_index,
+            declared_root: fx.claim.post_state_root,
+            payload: encode_multiprover_evidence(&bundle).unwrap(),
+            submitter: crate::core::address::Address([0x09; 32]),
+        };
+        let adapter = HeterogeneousMultiProverAdapter::new(NET, Some(fx.pinned));
+        for registered_now in [0, u64::MAX] {
+            let registered = VerificationPolicy::proven(registered_now);
+            let at = |block_unix_secs| {
+                let policy = crate::cross_domain::external::clocked_policy(
+                    &registered,
+                    None,
+                    &adapter,
+                    &evidence,
+                    block_unix_secs,
+                );
+                adapter.verify(&evidence, &policy)
+            };
+            assert!(matches!(
+                at(BATCH_TS + 120),
+                Err(AdapterError::ConsensusRule { ref rule }) if rule.contains("challenge period active")
+            ));
+            assert!(at(BATCH_TS + 60 + WINDOW_SECS).is_ok());
+        }
+    }
+
     #[test]
     fn a_batch_cannot_be_dated_anew_by_its_submitter() {
         let mut fx = make_fixture();

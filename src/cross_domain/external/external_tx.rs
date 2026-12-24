@@ -753,6 +753,7 @@ fn submit_evidence(
         return Err(ExternalDomainTxError::SubmitterIsNotSender);
     }
     let key = DomainKey::from_parts(&evidence.adapter, &evidence.network);
+    let block_unix_secs = state.current_block_unix_secs;
     let intake = &mut state.settlement.external_intake;
     let Some(entry) = intake.entries.get(&key) else {
         return Err(ExternalDomainTxError::UnknownDomain);
@@ -762,7 +763,7 @@ fn submit_evidence(
     }
     let bls = bls_for(&entry.spec, ctx);
     let before = intake.clone();
-    let verdict = intake.submit_evidence(evidence, bls);
+    let verdict = intake.submit_evidence_at(evidence, bls, block_unix_secs);
     let recorded_refusal = verdict.is_err() && *intake != before;
     match verdict {
         Ok(attestation) => {
@@ -842,7 +843,7 @@ fn challenge_contradiction(
     let outcome: crate::cross_domain::external::intake::ContradictionSlashOutcome = state
         .settlement
         .external_intake
-        .slash_on_contradiction(evidence, ctx.sender, bls)?;
+        .slash_on_contradiction_at(evidence, ctx.sender, bls, state.current_block_unix_secs)?;
     let slashed = match u64::try_from(outcome.slashed_atoms) {
         Ok(v) => v,
         Err(_) => {
@@ -899,10 +900,12 @@ fn challenge_ancestry(
     }
     let bls = bls_for(&spec, ctx);
     let intake_before = state.settlement.external_intake.clone();
-    let outcome = state
-        .settlement
-        .external_intake
-        .adjudicate_ancestry(evidence, ctx.sender, bls)?;
+    let outcome = state.settlement.external_intake.adjudicate_ancestry_at(
+        evidence,
+        ctx.sender,
+        bls,
+        state.current_block_unix_secs,
+    )?;
     let refuted = outcome;
     let slashed = match u64::try_from(refuted.slashed_atoms) {
         Ok(v) => v,
@@ -1127,7 +1130,7 @@ fn challenge_scheduled_fork(
     let outcome = state
         .settlement
         .external_intake
-        .challenge_scheduled_fork(challenge, bls)?;
+        .challenge_scheduled_fork_at(challenge, bls, state.current_block_unix_secs)?;
     let (Ok(slashed), Ok(reward)) = (
         u64::try_from(outcome.slashed_atoms),
         u64::try_from(outcome.challenger_reward_atoms),

@@ -1232,6 +1232,42 @@ fn an_equal_work_sibling_cannot_slash_the_carrier_of_a_bitcoin_attestation() {
     assert_pow_door_book_untouched(&state, &key, digest_before);
 }
 
+#[test]
+fn a_bitcoin_contradiction_mined_long_after_registration_is_still_judged() {
+    // The registered clock is the day the domain was registered. A header
+    // mined after it is not from the future: the block time says when now is.
+    let accepted = pow_door_fork(5, 1, b"carrier-tip");
+    let mut rival = pow_door_fork(5, 0, b"shared");
+    let parent = sha256d(rival.last().expect("five headers").as_slice());
+    let mined_at = pow_door_policy().now + 30 * 86_400;
+    rival.push(mine_regtest_header(
+        parent,
+        sha256d(b"late-rival"),
+        u32::try_from(mined_at).expect("a Bitcoin timestamp"),
+        crate::cross_domain::external::bitcoin_spv::REGTEST_POW_LIMIT_BITS,
+    ));
+    let (mut state, key) = pow_door_book(&accepted);
+    let digest_before = state.state_digest().expect("digest");
+    let mut judge = |block_unix_secs| {
+        state
+            .slash_on_contradiction_at(
+                &pow_door_evidence(&rival, POW_DOOR_CHALLENGER),
+                Address::from(POW_DOOR_CHALLENGER),
+                None,
+                block_unix_secs,
+            )
+            .expect_err("a tie slashes nobody")
+    };
+    let refusal = judge(mined_at + 600);
+    assert!(
+        matches!(&refusal, IntakeError::InvalidContradiction { reason } if reason.contains("more than")),
+        "the evidence must reach the work comparison: {refusal:?}"
+    );
+    // Before its time the same header is refused as a header.
+    assert!(matches!(judge(mined_at - 86_400), IntakeError::Registry(_)));
+    assert_pow_door_book_untouched(&state, &key, digest_before);
+}
+
 fn a_sibling_pair_cannot_slash_the_carrier_of_a_bitcoin_attestation_by_ancestry() {
     // The carrier attested a six-header chain. A rival fork off the fifth
     // block reaches height 7, so its header at height 6 is a sibling of the
