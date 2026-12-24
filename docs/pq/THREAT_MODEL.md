@@ -72,7 +72,8 @@ binds only within one proof.
 - FN-DSA has a reserved scheme id and is closed. It opens only when four conditions hold, and it is never described as a
   final standard before then.
 - No pairing-based SNARK (Groth16, KZG-based PLONK, anything over BN254) is on a verification path. Those names stay
-  only as labels for external networks.
+  only as labels for external networks. The EVM worker answers Ethereum's own pairing precompiles to a guest contract;
+  what the guest concludes from them is the guest's, and no rule of the chain reads it as a proof.
 
 ## 6. What this model does not claim
 
