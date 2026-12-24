@@ -15,7 +15,9 @@
 //!    satisfy `sha256d(header) <= target` in big-endian 256-bit order, reach at
 //!    least `required_depth` parent confirmations on top of the anchor block,
 //!    and accumulate `sum(floor((2^256 - 1) / (target + 1))) >=
-//!    pinned.min_cumulative_work`.
+//!    pinned.min_cumulative_work`. Headers above the anchor block bury it; they
+//!    do not vouch for the auxiliary block, so without a `PoP` committee the
+//!    attestation reports the anchor block's work as its backing.
 //! 2. **Coinbase inclusion with CVE-2012-2459 refusal**: the parent coinbase
 //!    must sit at Merkle index `0` (`coinbase_index == 0`), carry bounded
 //!    depth (`<= 32`), reject self-paired duplicate siblings (`sib == acc`),
@@ -1135,6 +1137,7 @@ impl AuxPowPopAdapter {
         let mut expected_prev = pinned.trusted_parent_hash;
         let mut carrier_parent_hash = [0u8; 32];
         let mut carrier_merkle_root = [0u8; 32];
+        let mut carrier_work = U256Limbs::ZERO;
         let mut cumulative_work = U256Limbs::ZERO;
 
         for (idx, hdr) in decoded.parent_headers.iter().enumerate() {
@@ -1186,6 +1189,7 @@ impl AuxPowPopAdapter {
             let block_work = U256Limbs::from_be(&work_from_target(&target_bytes));
             cumulative_work = cumulative_work.saturating_add(block_work);
             if idx == 0 {
+                carrier_work = block_work;
                 carrier_parent_hash = raw_hash;
                 carrier_merkle_root.copy_from_slice(mr_slice);
             }
@@ -1273,8 +1277,12 @@ impl AuxPowPopAdapter {
                     return Err(AdapterError::UnslashableBacking);
                 }
                 (
+                    // A parent miner may commit to any auxiliary block it likes,
+                    // and honest miners then build on top without reading it.
+                    // Forging this attestation costs the carrier block alone,
+                    // so the headers above it are not counted as its backing.
                     SecurityBacking::Work {
-                        difficulty_bits: cumulative_work.bit_len(),
+                        difficulty_bits: carrier_work.bit_len(),
                     },
                     None,
                 )
@@ -1916,9 +1924,18 @@ mod tests {
         let att = adapter
             .verify(&raw, &work_policy)
             .expect("work-only AuxPoW verifies when slashability is not required");
-        assert!(
-            matches!(att.security, SecurityBacking::Work { .. }),
-            "the non-PoP path must report Work backing, not a bonded signature set"
+        // Six easy headers, but only the first one vouches for the auxiliary
+        // block: the backing is the work of that header, not of all six.
+        let one_header = U256Limbs::from_be(&work_from_target(
+            &expand_compact_bits(EASY_BITS).expect("fixture bits"),
+        ))
+        .bit_len();
+        assert_eq!(
+            att.security,
+            SecurityBacking::Work {
+                difficulty_bits: one_header
+            },
+            "the non-PoP path must report the carrier's own work"
         );
     }
     fn build_no_committee_fixture(
