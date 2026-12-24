@@ -2293,6 +2293,8 @@ fn scenario_bns(backend: &Backend<'_>, wallets: &Wallets) -> Result<String, Stri
         &wallets.bob_file,
         "--offer-id",
         &offer_id.to_string(),
+        "--price-atoms",
+        PRICE_ATOMS,
     ])?;
     let owner = wait_for(60, || {
         call("bud_bnsResolve", &format!("[\"{NAME}\"]"))
