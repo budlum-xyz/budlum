@@ -19,7 +19,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::bud::party::archive::PartyArchive;
 use crate::bud::party::chain::{open_link, LinkCodec};
 use crate::bud::party::session::{
-    check_parties, session_id, PartyKind, PartySession, SessionSecret,
+    check_parties, session_id, PartyKind, PartySession, SenderKey, SessionSecret,
 };
 use crate::bud::party::store::{session_of, PartyKv, PartyStore, SessionState};
 use crate::bud::party::wire::{DeclineReason, PartyRequest, PartyResponse, RejectReason};
@@ -203,7 +203,8 @@ pub struct PartyService {
     state: Mutex<PartyState>,
     chain: ChainHandle,
     net: mpsc::Sender<NodeCommand>,
-    delivering: tokio::sync::Mutex<()>,
+    /// One delivery at a time to each party.
+    delivering: Mutex<BTreeMap<Address, Arc<tokio::sync::Mutex<()>>>>,
     metrics: Option<Arc<crate::core::metrics::Metrics>>,
 }
 
@@ -278,7 +279,7 @@ impl PartyService {
             }),
             chain,
             net,
-            delivering: tokio::sync::Mutex::new(()),
+            delivering: Mutex::new(BTreeMap::new()),
             metrics: None,
         })
     }
@@ -530,36 +531,51 @@ impl PartyService {
             return Ok(None);
         };
         let me = *st.store.me();
+        // A link that does not open stops its own sender's chain, not the
+        // others': one party must not silence the rest of the session.
+        let mut broken = None;
         for sender in stored.parties.iter().filter(|p| **p != me) {
-            let Some(head) = st.store.head(id, sender) else {
-                continue;
-            };
-            let from = st.store.cursor(id, sender);
-            let key = secret.sender_key(id, sender);
-            let mut content = Vec::new();
-            let mut seq = from;
-            while seq < head.objects {
-                let link = st
-                    .store
-                    .link(id, sender, seq)
-                    .ok_or_else(|| String::from("a stored link is missing"))?;
-                let body = open_link(&link, &key, seq).map_err(store_err)?;
-                let (flag, data) = body
-                    .split_first()
-                    .ok_or_else(|| String::from("an empty link"))?;
-                content.extend_from_slice(data);
-                if *flag == PART_LAST {
-                    st.store
-                        .set_cursor(id, sender, seq + 1)
-                        .map_err(store_err)?;
-                    return Ok(Some(PartyMessage {
-                        sender: *sender,
-                        first_seq: from,
-                        last_seq: seq,
-                        content,
-                    }));
-                }
-                seq += 1;
+            match Self::next_of(&mut st, id, sender, &secret.sender_key(id, sender)) {
+                Ok(None) => {}
+                Ok(found) => return Ok(found),
+                Err(e) => broken = Some(e),
+            }
+        }
+        broken.map_or(Ok(None), Err)
+    }
+
+    /// The next whole message of `sender` in session `id`, if it is there.
+    fn next_of(
+        st: &mut PartyState,
+        id: &[u8; 32],
+        sender: &Address,
+        key: &SenderKey,
+    ) -> Result<Option<PartyMessage>, String> {
+        let Some(head) = st.store.head(id, sender) else {
+            return Ok(None);
+        };
+        let from = st.store.cursor(id, sender);
+        let mut content = Vec::new();
+        for seq in from..head.objects {
+            let link = st
+                .store
+                .link(id, sender, seq)
+                .ok_or_else(|| String::from("a stored link is missing"))?;
+            let body = open_link(&link, key, seq).map_err(store_err)?;
+            let (flag, data) = body
+                .split_first()
+                .ok_or_else(|| String::from("an empty link"))?;
+            content.extend_from_slice(data);
+            if *flag == PART_LAST {
+                st.store
+                    .set_cursor(id, sender, seq + 1)
+                    .map_err(store_err)?;
+                return Ok(Some(PartyMessage {
+                    sender: *sender,
+                    first_seq: from,
+                    last_seq: seq,
+                    content,
+                }));
             }
         }
         Ok(None)
@@ -574,8 +590,15 @@ impl PartyService {
     /// As [`Self::next`].
     pub fn next_segments(&self, id: &[u8; 32], max: u32) -> Result<Vec<PartyMessage>, String> {
         let mut all = Vec::new();
-        while let Some(m) = self.next(id)? {
-            all.push(m);
+        loop {
+            match self.next(id) {
+                Ok(Some(m)) => all.push(m),
+                Ok(None) => break,
+                // What was read is read: it is handed over now, and the
+                // error comes back with the next call.
+                Err(_) if !all.is_empty() => break,
+                Err(e) => return Err(e),
+            }
         }
         let max = usize::try_from(max.max(1)).unwrap_or(usize::MAX);
         if all.len() <= max {
@@ -917,43 +940,52 @@ impl PartyService {
     }
 
     /// Run one round of delivery: every hello still to be taken, then every
-    /// link still to be delivered, to each party not in backoff.
+    /// link still to be delivered, to each party not in backoff. The parties
+    /// are served side by side: one that answers slowly, or not at all,
+    /// holds up its own links alone.
     pub async fn deliver(&self) {
-        let _one = self.delivering.lock().await;
         self.flush_calls();
-        let hellos = self.lock().store.hellos();
-        for (id, to) in hellos {
-            if self.in_backoff(&to) {
-                continue;
-            }
-            match self.hello(&id, &to).await {
-                Ok(()) => self.succeeded(&to),
-                Err(_) => self.failed(&to),
-            }
-        }
-        let (me, sessions) = {
+        let targets: std::collections::BTreeSet<Address> = {
             let st = self.lock();
-            (*st.store.me(), st.store.sessions())
+            let me = *st.store.me();
+            let hellos = st.store.hellos().into_iter().map(|(_, to)| to);
+            let parties = st.store.sessions().into_iter();
+            parties
+                .filter_map(|id| st.store.session(&id))
+                .flat_map(|s| s.parties)
+                .filter(|p| *p != me)
+                .chain(hellos)
+                .collect()
         };
-        let mut targets: Vec<Address> = Vec::new();
-        {
-            let st = self.lock();
-            for id in &sessions {
-                if let Some(s) = st.store.session(id) {
-                    targets.extend(s.parties.into_iter().filter(|p| *p != me));
-                }
+        futures::future::join_all(targets.iter().map(|to| self.deliver_to(to))).await;
+    }
+
+    /// The part of a delivery round that concerns `to`.
+    async fn deliver_to(&self, to: &Address) {
+        let turn = {
+            let mut turns = self
+                .delivering
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(turns.entry(*to).or_default())
+        };
+        let _one = turn.lock().await;
+        let hellos = self.lock().store.hellos();
+        for (id, _) in hellos.iter().filter(|(_, party)| party == to) {
+            if self.in_backoff(to) {
+                return;
+            }
+            match self.hello(id, to).await {
+                Ok(()) => self.succeeded(to),
+                Err(_) => self.failed(to),
             }
         }
-        targets.sort_unstable();
-        targets.dedup();
-        for to in targets {
-            if self.in_backoff(&to) {
-                continue;
-            }
-            match self.push_pending(&to).await {
-                Ok(()) => self.succeeded(&to),
-                Err(_) => self.failed(&to),
-            }
+        if self.in_backoff(to) {
+            return;
+        }
+        match self.push_pending(to).await {
+            Ok(()) => self.succeeded(to),
+            Err(_) => self.failed(to),
         }
     }
 
@@ -1899,6 +1931,98 @@ pub(crate) mod tests {
         assert_eq!(a.party.export(&id).unwrap(), b.party.export(&id).unwrap());
         // A closed call takes no more segments.
         assert!(a.party.push_segment(&id, b"late").await.is_err());
+    }
+
+    /// The service of validator `i` with the way out to the network in the
+    /// test's hand.
+    fn bare(i: u8, ids: &[u8]) -> (Arc<PartyService>, mpsc::Receiver<NodeCommand>) {
+        let (net, commands) = mpsc::channel(16);
+        let service = PartyService::new(
+            Box::new(SharedKv::default()),
+            addr(i),
+            &[i; 32],
+            &PartyConfig::default(),
+            chain_with(ids),
+            net,
+        )
+        .unwrap();
+        (Arc::new(service), commands)
+    }
+
+    /// A party that never answered held the one delivery round, and with it
+    /// every hello and every link to every other party.
+    #[tokio::test]
+    async fn a_party_that_does_not_answer_holds_up_nobody_else() {
+        let (service, mut commands) = bare(3, &[1, 2, 3]);
+        let opening = {
+            let service = Arc::clone(&service);
+            tokio::spawn(async move { service.open(&[addr(1), addr(2)], PartyKind::Message).await })
+        };
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            let command = tokio::time::timeout(Duration::from_secs(20), commands.recv())
+                .await
+                .expect("the second party is asked while the first says nothing");
+            let Some(NodeCommand::PartyRequest {
+                peer_id, response, ..
+            }) = command
+            else {
+                panic!("a party request");
+            };
+            held.push((peer_id, response));
+        }
+        assert_ne!(held[0].0, held[1].0);
+        opening.abort();
+    }
+
+    /// One party's link that does not open made every read of the session an
+    /// error, so it silenced the others.
+    #[tokio::test]
+    async fn a_link_that_does_not_open_silences_its_sender_alone() {
+        let ids = [1, 2, 3];
+        let (reader, _commands) = bare(3, &ids);
+        let parties: Vec<Address> = ids.iter().map(|i| addr(*i)).collect();
+        let dir = DirectoryMap(ids.iter().map(|i| (addr(*i), peer_key(*i))).collect());
+        let session = PartySession::new(parties, [5; 32], PartyKind::Message, 8, &dir).unwrap();
+        let id = *session.id();
+        let secret = SessionSecret::from_bytes([7; 32]);
+        reader
+            .lock()
+            .store
+            .open(&session, &addr(2), Some(&secret))
+            .unwrap();
+        // Party 1 seals under a secret of its own; party 2 under the shared one.
+        for (i, sealed_under) in [(1u8, [8u8; 32]), (2, [7; 32])] {
+            let mut theirs = PartyStore::new(MemoryKv::default(), addr(i), [i; 32], 1 << 30);
+            theirs
+                .open(
+                    &session,
+                    &addr(2),
+                    Some(&SessionSecret::from_bytes(sealed_under)),
+                )
+                .unwrap();
+            for n in 0..2u8 {
+                let (seq, _) = theirs
+                    .send(&id, &[PART_LAST, i, n], LinkCodec::Raw, [n; 32])
+                    .unwrap();
+                let link = theirs.link(&id, &addr(i), seq).unwrap();
+                assert!(matches!(
+                    reader
+                        .lock()
+                        .store
+                        .accept_push(&addr(i), &id, &addr(i), seq, &link),
+                    PartyResponse::Receipt { .. }
+                ));
+            }
+        }
+        let first = reader.next(&id).unwrap().expect("party 2 is heard");
+        assert_eq!((first.sender, first.content), (addr(2), vec![2, 0]));
+        let rest = reader.next_segments(&id, 8).unwrap();
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].content, vec![2, 1]);
+        // Nothing else is left, and the broken chain is still named.
+        assert!(reader.next(&id).is_err());
+        assert!(reader.next_segments(&id, 8).is_err());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

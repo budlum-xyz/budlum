@@ -234,11 +234,14 @@ impl<K: PartyKv> PartyStore<K> {
         Ok(())
     }
 
-    /// Set the session secret a capsule brought.
+    /// Set the session secret a capsule brought. The first one stays: every
+    /// stored link is sealed under it, and an opener that could send another
+    /// would take the whole session away from the party that kept it.
     ///
     /// # Errors
     ///
-    /// [`PartyError::Store`] for an unknown session.
+    /// [`PartyError::Store`] for an unknown session, or one that holds
+    /// another secret.
     pub fn set_secret(
         &mut self,
         session_id: &[u8; 32],
@@ -247,8 +250,15 @@ impl<K: PartyKv> PartyStore<K> {
         let mut stored = self
             .session(session_id)
             .ok_or(PartyError::Store("no such session"))?;
-        stored.secret = Some(xor(secret.as_bytes(), &mask(&self.store_key, session_id)));
-        self.put_session(session_id, &stored)
+        let masked = xor(secret.as_bytes(), &mask(&self.store_key, session_id));
+        match stored.secret {
+            Some(held) if held == masked => Ok(()),
+            Some(_) => Err(PartyError::Store("the session has another secret")),
+            None => {
+                stored.secret = Some(masked);
+                self.put_session(session_id, &stored)
+            }
+        }
     }
 
     fn put_session(&mut self, id: &[u8; 32], s: &StoredSession) -> Result<(), PartyError> {
@@ -771,6 +781,16 @@ mod tests {
         let mut outsider = PartyStore::new(MemoryKv::default(), [3u8; 32], [12; 32], 1 << 30);
         assert!(outsider.open(&s, &a, Some(&secret)).is_err());
         assert!(!outsider.holds(&id));
+    }
+
+    #[test]
+    fn a_second_secret_does_not_replace_the_first() {
+        let (_, mut sb, s, secret) = pair(1 << 30);
+        assert!(sb.set_secret(s.id(), &secret).is_ok());
+        assert!(sb
+            .set_secret(s.id(), &SessionSecret::from_bytes([9; 32]))
+            .is_err());
+        assert_eq!(sb.secret(s.id()).unwrap().as_bytes(), secret.as_bytes());
     }
 
     #[test]

@@ -21,6 +21,8 @@ pub mod content_gate;
 pub mod data_rights;
 /// The seller-offer economy and the registry the chain state holds.
 pub mod offers;
+
+mod rows;
 /// The optimistic sale and the board-released sale.
 pub mod sale;
 
@@ -31,6 +33,7 @@ pub use data_rights::{
     SaleAuthorization, SaleAuthorizationId, POLLEN_AI_INPUT_REF_PREFIX,
 };
 pub use offers::{DataOffer, MarketplaceRegistry, PollenPurchaseReceipt};
+pub use rows::{pick_rows, MarketRows};
 
 use std::collections::{BTreeMap, BTreeSet};
 

@@ -489,6 +489,9 @@ struct PolicyKeyState {
     era_start: u64,
     /// Whether the tree's handover leaf is spent.
     handover_signed: bool,
+    /// Whether the chain is known to hold the account's policy: another
+    /// sender's transaction may open it while the account's nonce is zero.
+    opened: bool,
 }
 
 impl PolicyKey {
@@ -517,6 +520,7 @@ impl PolicyKey {
                 signer: account.signer,
                 next_leaf,
                 handover_signed: false,
+                opened: false,
             }),
             key_file,
         }
@@ -666,7 +670,11 @@ impl PolicyKey {
     pub fn sign(&self, tx: &mut crate::core::transaction::Transaction) -> Result<(), String> {
         // The account's first transaction opens its policy: only the device
         // that opened the account can carry the opening.
-        let opening = tx.nonce == 0;
+        // An account whose policy somebody else's transaction opened (a
+        // sponsored envelope, a root change) carries none, or the chain
+        // refuses it as already open.
+        let mut state = self.state()?;
+        let opening = tx.nonce == 0 && !state.opened;
         if opening && !self.opener {
             return Err(
                 "this device joined an account that has not sent its first transaction; \
@@ -674,7 +682,6 @@ impl PolicyKey {
                     .into(),
             );
         }
-        let mut state = self.state()?;
         let handover = self.is_own_handover(tx, &state)?;
         let leaf = if handover {
             // The handover leaf signs once, recorded before it signs.
@@ -710,13 +717,13 @@ impl PolicyKey {
         tx: &mut crate::core::transaction::Transaction,
         session_id: u32,
     ) -> Result<(), String> {
-        if tx.nonce == 0 {
+        let mut state = self.state()?;
+        if tx.nonce == 0 && !state.opened {
             return Err("the account's first transaction opens its policy: sign it in full".into());
         }
         if crate::account_abstraction::auth_policy::session_class(&tx.tx_type).is_none() {
             return Err("this transaction type is never carried by a session".into());
         }
-        let mut state = self.state()?;
         let leaf = self.spend_leaf(&mut state)?;
         tx.from = self.address;
         tx.sign_v10_session(&mut state.signer, leaf, session_id)
