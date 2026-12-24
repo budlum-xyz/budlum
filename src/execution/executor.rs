@@ -2671,7 +2671,7 @@ impl Executor {
                 }
                 for (key, evicted_offer) in reclaim {
                     if let Some(id) = evicted_offer {
-                        state.marketplace.offers.remove(&id);
+                        state.marketplace.remove_offer(id);
                     }
                     state
                         .release_pool_deposit_row(&key)
@@ -2700,7 +2700,7 @@ impl Executor {
                 ) {
                     // Same-breath unwind: a listing that could not lock its
                     // deposit must not stay live rent-free.
-                    state.marketplace.offers.remove(&id);
+                    state.marketplace.remove_offer(id);
                     return Err(BudlumError::validation("offer_pool_deposit", e));
                 }
                 let sender = state.get_or_create(&tx.from);
@@ -3253,6 +3253,7 @@ impl Executor {
                     ));
                 }
                 let height = state.current_block_height;
+                state.marketplace.forget_ended_at(height);
                 let deposit = state.marketplace.sale_authorization_deposit(height);
                 let id = state
                     .marketplace
@@ -3299,6 +3300,7 @@ impl Executor {
                         "AccessGrant must stand on a live B.U.D. grant row",
                     ));
                 }
+                state.marketplace.forget_ended_at(height);
                 let deposit = state.marketplace.access_grant_deposit(height);
                 let id = state
                     .marketplace

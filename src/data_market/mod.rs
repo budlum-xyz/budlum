@@ -19,6 +19,7 @@ mod assets;
 pub mod content_gate;
 /// Data assets, access grants, sale authorizations and AI input references.
 pub mod data_rights;
+mod index;
 /// The seller-offer economy and the registry the chain state holds.
 pub mod offers;
 

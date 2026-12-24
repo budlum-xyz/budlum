@@ -320,17 +320,20 @@ pub struct MarketplaceRegistry {
     /// class where its existence could be confirmed without payment.
     #[serde(default)]
     pub protected_content: crate::data_market::content_gate::ProtectedContent,
+    /// Who holds which rows. Derived from the tables above.
+    #[serde(skip)]
+    pub(super) index: super::index::MarketIndex,
 }
 
 /// Whether `grant` can still authorize a read at height `now`.
-fn grant_can_read(grant: &AccessGrant, now: u64) -> bool {
+pub(super) fn grant_can_read(grant: &AccessGrant, now: u64) -> bool {
     grant.status == super::data_rights::AccessGrantStatus::Active
         && now <= grant.expires_at_block
         && grant.reads_used < grant.max_reads
 }
 
 /// Whether `authorization` can still sell a grant at height `now`.
-const fn authorization_can_sell(authorization: &SaleAuthorization, now: u64) -> bool {
+pub(super) const fn authorization_can_sell(authorization: &SaleAuthorization, now: u64) -> bool {
     now <= authorization.expires_at_block && authorization.grants_issued < authorization.max_grants
 }
 
@@ -347,16 +350,12 @@ impl MarketplaceRegistry {
 
     /// The deposit of the next sale authorization at height `now`.
     pub(crate) fn sale_authorization_deposit(&self, now: u64) -> u64 {
-        let live = self.sale_authorizations.values();
-        let live = live.filter(|row| authorization_can_sell(row, now)).count();
-        crowding_floor(live, MAX_SALE_AUTHORIZATIONS)
+        crowding_floor(self.live_sales(now), MAX_SALE_AUTHORIZATIONS)
     }
 
     /// The deposit of the next access grant at height `now`.
     pub(crate) fn access_grant_deposit(&self, now: u64) -> u64 {
-        let live = self.access_grants.values();
-        let live = live.filter(|row| grant_can_read(row, now)).count();
-        crowding_floor(live, MAX_ACCESS_GRANTS)
+        crowding_floor(self.live_grants(now), MAX_ACCESS_GRANTS)
     }
 
     /// Whether the sale authorization `id` still holds its place at `now`.
@@ -441,11 +440,8 @@ impl MarketplaceRegistry {
                 "Price {price} exceeds maximum supply ceiling ({MAX_DATA_OFFER_PRICE})"
             ));
         }
-        let seller_live = self
-            .offers
-            .values()
-            .filter(|offer| offer.active && offer.seller == seller)
-            .count();
+        self.index_mut();
+        let seller_live = self.active_offers_of(seller);
         if seller_live >= MAX_DATA_OFFERS_PER_SELLER {
             return Err(format!(
                 "seller reached maximum active data offers ({MAX_DATA_OFFERS_PER_SELLER})"
@@ -466,10 +462,8 @@ impl MarketplaceRegistry {
                 }
             }
         }
-        for asset in self.data_assets.values() {
-            if asset.manifest_id.names_same_bytes(&cid) && asset.owner != seller {
-                return Err("Content is registered as another account's data asset".into());
-            }
+        if self.registered_by_another(cid.digest, seller) {
+            return Err("Content is registered as another account's data asset".into());
         }
         if self.offers.len() >= MAX_OFFERS {
             self.offers.retain(|_, o| o.active);
@@ -514,6 +508,7 @@ impl MarketplaceRegistry {
             created_at_block: current_block,
         };
         self.offers.insert(id, offer);
+        self.reindex_offer(id);
         self.next_offer_id = next_offer_id;
         Ok(id)
     }
@@ -529,6 +524,7 @@ impl MarketplaceRegistry {
             return Err("Not the seller".into());
         }
         offer.active = false;
+        self.reindex_offer(id);
         Ok(())
     }
 
@@ -552,11 +548,8 @@ impl MarketplaceRegistry {
         if self.data_assets.contains_key(&asset.asset_id) {
             return Err("DataAsset already registered".into());
         }
-        let owner_active = self
-            .data_assets
-            .values()
-            .filter(|existing| existing.is_active() && existing.owner == asset.owner)
-            .count();
+        self.index_mut();
+        let owner_active = self.active_assets_of(asset.owner);
         if owner_active >= MAX_DATA_ASSETS_PER_OWNER {
             return Err(format!(
                 "owner reached maximum active data assets ({MAX_DATA_ASSETS_PER_OWNER})"
@@ -567,6 +560,7 @@ impl MarketplaceRegistry {
         }
         let id = asset.asset_id;
         self.data_assets.insert(id, asset);
+        self.reindex_asset(id);
         Ok(id)
     }
 
@@ -588,6 +582,7 @@ impl MarketplaceRegistry {
             return Err("Only DataAsset owner can revoke".into());
         }
         asset.status = DataAssetStatus::Revoked;
+        self.reindex_asset(*asset_id);
         Ok(())
     }
 
@@ -666,6 +661,7 @@ impl MarketplaceRegistry {
         self.check_dao_grant_duration_ceiling(grant.issued_at_block, grant.expires_at_block)?;
         let id = grant.grant_id;
         self.access_grants.insert(id, grant);
+        self.reindex_grant(id);
         Ok(id)
     }
 
@@ -676,22 +672,19 @@ impl MarketplaceRegistry {
     /// and a full table drops those rows before it refuses: they would
     /// otherwise hold the shared table for good.
     fn check_access_grant_capacity(&mut self, owner: &Address, now: u64) -> Result<(), String> {
-        let is_live = |grant: &AccessGrant| grant_can_read(grant, now);
-        let owner_live = self
-            .access_grants
-            .values()
-            .filter(|existing| existing.owner == *owner && is_live(existing))
-            .count();
+        self.index_mut();
+        let owner_live = self.live_grants_of(*owner, now);
         if owner_live >= MAX_ACCESS_GRANTS_PER_OWNER {
             return Err(format!(
                 "owner reached maximum active access grants ({MAX_ACCESS_GRANTS_PER_OWNER})"
             ));
         }
         if self.access_grants.len() >= MAX_ACCESS_GRANTS {
-            self.access_grants.retain(|_, grant| is_live(grant));
-            if self.access_grants.len() >= MAX_ACCESS_GRANTS {
+            if self.live_grants(now) >= MAX_ACCESS_GRANTS {
                 return Err("access grant registry is full".into());
             }
+            self.access_grants
+                .retain(|_, grant| grant_can_read(grant, now));
         }
         Ok(())
     }
@@ -765,6 +758,7 @@ impl MarketplaceRegistry {
             return Err("Only AccessGrant owner can revoke".into());
         }
         grant.status = super::AccessGrantStatus::Revoked;
+        self.reindex_grant(*grant_id);
         Ok(())
     }
 
@@ -858,26 +852,23 @@ impl MarketplaceRegistry {
         }
         // An expired authorization can sell nothing, so it takes no seller
         // slot, and a full table drops such rows before it refuses.
-        let is_live = |existing: &SaleAuthorization| authorization_can_sell(existing, now);
-        let seller_live = self
-            .sale_authorizations
-            .values()
-            .filter(|existing| existing.seller == authorization.seller && is_live(existing))
-            .count();
+        self.index_mut();
+        let seller_live = self.live_sales_of(authorization.seller, now);
         if seller_live >= MAX_SALE_AUTHORIZATIONS_PER_SELLER {
             return Err(format!(
                 "seller reached maximum active sale authorizations ({MAX_SALE_AUTHORIZATIONS_PER_SELLER})"
             ));
         }
         if self.sale_authorizations.len() >= MAX_SALE_AUTHORIZATIONS {
-            self.sale_authorizations
-                .retain(|_, existing| is_live(existing));
-            if self.sale_authorizations.len() >= MAX_SALE_AUTHORIZATIONS {
+            if self.live_sales(now) >= MAX_SALE_AUTHORIZATIONS {
                 return Err("sale authorization registry is full".into());
             }
+            self.sale_authorizations
+                .retain(|_, existing| authorization_can_sell(existing, now));
         }
         let id = authorization.authorization_id;
         self.sale_authorizations.insert(id, authorization);
+        self.reindex_sale(id);
         Ok(id)
     }
 
@@ -1019,6 +1010,8 @@ impl MarketplaceRegistry {
             .record_issued_grant()?;
         let grant_id = grant.grant_id;
         self.access_grants.insert(grant_id, grant);
+        self.reindex_grant(grant_id);
+        self.reindex_sale(authorization_id);
         self.purchase_receipts
             .insert(receipt.receipt_id, receipt.clone());
         Ok((grant_id, receipt))
@@ -1227,7 +1220,9 @@ impl MarketplaceRegistry {
         if !grant.is_active_for(requester, current_block) {
             return Err("AccessGrant cannot be consumed".into());
         }
-        grant.record_read()
+        grant.record_read()?;
+        self.reindex_grant(*grant_id);
+        Ok(())
     }
 
     #[must_use]
@@ -1336,13 +1331,8 @@ impl MarketplaceRegistry {
         }
         // One seller cannot hold the shared table: the per-seller ceiling
         // counts its live rows before the global one is even consulted.
-        let live_rows = self
-            .name_offers
-            .values()
-            .filter(|offer| {
-                offer.seller == seller && offer.active && current_epoch < offer.expires_at_epoch
-            })
-            .count();
+        self.forget_ended_name_offers(current_epoch);
+        let live_rows = self.live_name_offers_of(seller, current_epoch);
         if live_rows >= MAX_NAME_OFFERS_PER_SELLER {
             return Err(format!(
                 "Name offer seller reached {MAX_NAME_OFFERS_PER_SELLER} live listings"
@@ -1362,11 +1352,11 @@ impl MarketplaceRegistry {
         }
 
         if self.name_offers.len() >= MAX_OFFERS {
-            self.name_offers
-                .retain(|_, o| o.active && current_epoch < o.expires_at_epoch);
-            if self.name_offers.len() >= MAX_OFFERS {
+            if self.live_name_offers(current_epoch) >= MAX_OFFERS {
                 return Err(format!("Name offer table full (max {MAX_OFFERS})"));
             }
+            self.name_offers
+                .retain(|_, o| o.active && current_epoch < o.expires_at_epoch);
         }
 
         let id = self.next_name_offer_id;
@@ -1391,6 +1381,7 @@ impl MarketplaceRegistry {
                 active: true,
             },
         );
+        self.reindex_name_offer(id);
         Ok(id)
     }
 
@@ -1411,6 +1402,7 @@ impl MarketplaceRegistry {
             return Err("Only the seller can cancel this name offer".into());
         }
         offer.active = false;
+        self.reindex_name_offer(offer_id);
         Ok(())
     }
 
@@ -1428,16 +1420,19 @@ impl MarketplaceRegistry {
             return Err("Name offer is already closed".into());
         }
         offer.active = false;
+        self.reindex_name_offer(offer_id);
         Ok(())
     }
 
     /// Close any open `Resale` listings for `name` (e.g. when `name` is
     /// transferred directly or purchased via another listing).
     pub fn invalidate_resale_offers_for_name(&mut self, name: &str) {
-        for offer in self.name_offers.values_mut() {
-            if offer.active && offer.kind == OfferKind::Resale && offer.name == name {
+        self.index_mut();
+        for id in self.resales_of(name) {
+            if let Some(offer) = self.name_offers.get_mut(&id) {
                 offer.active = false;
             }
+            self.reindex_name_offer(id);
         }
     }
 
@@ -2584,6 +2579,7 @@ mod tests {
             id[..8].copy_from_slice(&(n as u64).to_le_bytes());
             reg.sale_authorizations.insert(AssetId(id), filler.clone());
         }
+        reg.forget_index();
         reg.create_sale_authorization_by_seller(sale(slots + 2, 1, 90), 21)
             .unwrap();
         assert_eq!(reg.sale_authorizations.len(), 2);
@@ -2609,6 +2605,7 @@ mod tests {
             id[..8].copy_from_slice(&(n as u64).to_le_bytes());
             reg.access_grants.insert(AssetId(id), filler.clone());
         }
+        reg.forget_index();
         assert!(reg.create_access_grant_by_owner(grant(2, 20, 90)).is_err());
         reg.create_access_grant_by_owner(grant(2, 21, 90)).unwrap();
         assert_eq!(reg.access_grants.len(), 1);
