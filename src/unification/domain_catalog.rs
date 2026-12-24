@@ -319,7 +319,7 @@ impl UniversalDomainCatalog {
         }
 
         // 3. Rollups settling on a registered parent: output composition only
-        //    once a row has both its finality and its data availability.
+        //    once a batch has both its finality and its data availability.
         for (key, rollup) in &state.settlement.external_intake.rollup_domains {
             let mut candidate =
                 u32::from_le_bytes([key.0[0], key.0[1], key.0[2], key.0[3]]) | 0x8000_0000;
@@ -331,10 +331,7 @@ impl UniversalDomainCatalog {
                 capabilities.insert(DomainCapability::UniversalPayment);
                 capabilities.insert(DomainCapability::CrossDomainLiquidation);
             }
-            if rollup
-                .latest_row()
-                .is_some_and(|row| row.both_established())
-            {
+            if rollup.has_established_row() {
                 capabilities.insert(DomainCapability::OutputComposition);
             }
             let network = rollup.spec.rollup_network.as_str();

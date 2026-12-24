@@ -798,6 +798,12 @@ impl ExternalFinalityAdapter for DataAvailabilityAdapter {
         self.descriptor.clone()
     }
 
+    /// A block may hold several blobs of the pinned namespace, and the
+    /// submitter picks one. Only another data square contradicts.
+    fn contradicts(&self, accepted: &FinalityAttestation, second: &FinalityAttestation) -> bool {
+        accepted.attested_block_hash != second.attested_block_hash
+    }
+
     fn has_pinned_trust_anchor(&self) -> bool {
         self.pinned.is_some()
     }
@@ -1890,6 +1896,13 @@ mod tests {
         assert_eq!(att.state_root, [0xAB; 32]);
         assert_eq!(att.attested_tx_root, Some([0xAB; 32]));
         assert_eq!(att.attested_event_root, None);
+        // A second blob of one data square is no lie about the first.
+        let mut other_blob = att.clone();
+        other_blob.state_root = [0xAC; 32];
+        other_blob.attested_tx_root = Some([0xAC; 32]);
+        assert!(!adapter.contradicts(&att, &other_blob));
+        other_blob.attested_block_hash = Some([0xAD; 32]);
+        assert!(adapter.contradicts(&att, &other_blob));
         assert_eq!(facts.count(ObservedScheme::Proof(AssumptionClass::Hash)), 1);
         assert_eq!(facts.count(ObservedScheme::Scheme(SchemeId::ED25519)), 1);
         assert_eq!(

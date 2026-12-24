@@ -242,7 +242,7 @@ pub use hotstuff::{
     HotStuffThreeChainAdapter, HotStuffTimeoutCertificate, HotStuffTimeoutVote, HotStuffValidator,
     HotStuffVoteSig, PinnedHotStuffCommittee,
 };
-pub(crate) use intake::live_policy_clock;
+pub(crate) use intake::clocked_policy;
 pub use intake::{
     AdapterSpec, ContradictionSlashOutcome, IntakeEntry, IntakeError, IntakeState,
     PendingForkSchedule, RegistrationRequest, ScheduledForkChallenge,

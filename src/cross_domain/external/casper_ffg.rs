@@ -775,7 +775,8 @@ impl CasperFfgAdapter {
             domain: DomainKey::from_parts(&self.descriptor.id, &evidence.network),
             height: parsed.source_epoch,
             state_root: parsed.source_root,
-            finalized_at: parsed.source_epoch,
+            // The source checkpoint became final when the target was justified.
+            finalized_at: parsed.target_epoch,
             time_unit: TimeUnit::Epoch,
             security: SecurityBacking::SignatureSet {
                 scheme,

@@ -129,10 +129,10 @@ pub const ADAPTER_VERSION: u32 = 1;
 
 /// The prefix of every message this adapter verifies. Split from the body so
 /// the two never share a preimage by accident.
-pub const PRAOS_VOTE_TAG: &[u8] = b"BDLM_OUROBOROS_PRAOS_VOTE_V1";
+pub const PRAOS_VOTE_TAG: &[u8] = b"BDLM_OUROBOROS_PRAOS_VOTE_V2";
 
 /// The prefix of the Mithril certificate message.
-pub const MITHRIL_CERT_TAG: &[u8] = b"BDLM_MITHRIL_CERT_V1";
+pub const MITHRIL_CERT_TAG: &[u8] = b"BDLM_MITHRIL_CERT_V2";
 
 /// The prefix of a Praos equivocation digest.
 pub const EQUIVOCATION_TAG: &[u8] = b"BDLM_OUROBOROS_PRAOS_EQUIVOCATION_V1";
@@ -340,18 +340,29 @@ pub fn max_threshold_for(stake: u128, total: u128) -> Result<u128, AdapterError>
         .map(|scaled| scaled / 1_000_000)
 }
 
-/// The message the Praos slot proof signs: the producer commits to the slot,
-/// the block height, the state root and the VRF number it claims.
+/// Append the chain a message is signed for. An operator that reuses its key
+/// on a test network must not have certified the main one by doing so.
+fn push_scope(message: &mut Vec<u8>, network: &str, chain_id: u64) {
+    message.extend_from_slice(&(network.len() as u64).to_le_bytes());
+    message.extend_from_slice(network.as_bytes());
+    message.extend_from_slice(&chain_id.to_le_bytes());
+}
+
+/// The message the Praos slot proof signs: the producer commits to the chain,
+/// the slot, the block height, the state root and the VRF number it claims.
 #[must_use]
 pub fn praos_vote_message(
+    network: &str,
+    chain_id: u64,
     producer: &[u8; ED25519_PUBLIC_KEY_LEN],
     slot: u64,
     height: u64,
     state_root: &[u8; 32],
     vrf_output: u64,
 ) -> Vec<u8> {
-    let mut message = Vec::with_capacity(PRAOS_VOTE_TAG.len() + 32 + 8 * 3 + 32);
+    let mut message = Vec::with_capacity(PRAOS_VOTE_TAG.len() + network.len() + 8 * 5 + 64);
     message.extend_from_slice(PRAOS_VOTE_TAG);
+    push_scope(&mut message, network, chain_id);
     message.extend_from_slice(producer);
     message.extend_from_slice(&slot.to_le_bytes());
     message.extend_from_slice(&height.to_le_bytes());
@@ -360,12 +371,19 @@ pub fn praos_vote_message(
     message
 }
 
-/// The message a Mithril certificate signs: the certified height, the state
-/// root, and the epoch whose stake distribution certified it.
+/// The message a Mithril certificate signs: the chain, the certified height,
+/// the state root, and the epoch whose stake distribution certified it.
 #[must_use]
-pub fn mithril_certificate_message(epoch: u64, height: u64, state_root: &[u8; 32]) -> Vec<u8> {
-    let mut message = Vec::with_capacity(MITHRIL_CERT_TAG.len() + 8 * 2 + 32);
+pub fn mithril_certificate_message(
+    network: &str,
+    chain_id: u64,
+    epoch: u64,
+    height: u64,
+    state_root: &[u8; 32],
+) -> Vec<u8> {
+    let mut message = Vec::with_capacity(MITHRIL_CERT_TAG.len() + network.len() + 8 * 4 + 32);
     message.extend_from_slice(MITHRIL_CERT_TAG);
+    push_scope(&mut message, network, chain_id);
     message.extend_from_slice(&epoch.to_le_bytes());
     message.extend_from_slice(&height.to_le_bytes());
     message.extend_from_slice(state_root);
@@ -515,8 +533,14 @@ impl MithrilEvidence {
 
     /// The certificate message every signer signed.
     #[must_use]
-    pub fn certificate_message(&self) -> Vec<u8> {
-        mithril_certificate_message(self.epoch, self.height, &self.state_root)
+    pub fn certificate_message(&self, network: &str) -> Vec<u8> {
+        mithril_certificate_message(
+            network,
+            self.chain_id,
+            self.epoch,
+            self.height,
+            &self.state_root,
+        )
     }
 }
 
@@ -830,6 +854,8 @@ impl OuroborosMithrilAdapter {
             )));
         }
         let message = praos_vote_message(
+            &self.network,
+            decoded.chain_id,
             &proof.producer,
             proof.slot,
             decoded.height,
@@ -858,7 +884,7 @@ impl OuroborosMithrilAdapter {
         decoded: &MithrilEvidence,
         stake: &EpochStake,
     ) -> Result<u128, AdapterError> {
-        let message = decoded.certificate_message();
+        let message = decoded.certificate_message(&self.network);
         let mut signed_stake: u128 = 0;
         let mut seen: Vec<[u8; ED25519_PUBLIC_KEY_LEN]> =
             Vec::with_capacity(decoded.signatures.len());
@@ -1052,14 +1078,20 @@ pub fn producer_address(public_key: &[u8; ED25519_PUBLIC_KEY_LEN]) -> Address {
 /// slot it already holds; the pair is what a slasher checks.
 #[must_use]
 pub fn proof_of_equivocation(
+    network: &str,
     first: &MithrilEvidence,
     second: &MithrilEvidence,
 ) -> Option<PraosEquivocationProof> {
     let producer = first.slot_proof.producer;
-    if second.slot_proof.producer != producer || second.slot_proof.slot != first.slot_proof.slot {
+    if second.chain_id != first.chain_id
+        || second.slot_proof.producer != producer
+        || second.slot_proof.slot != first.slot_proof.slot
+    {
         return None;
     }
     let first_message = praos_vote_message(
+        network,
+        first.chain_id,
         &producer,
         first.slot_proof.slot,
         first.height,
@@ -1067,6 +1099,8 @@ pub fn proof_of_equivocation(
         first.slot_proof.vrf_output,
     );
     let second_message = praos_vote_message(
+        network,
+        second.chain_id,
         &producer,
         second.slot_proof.slot,
         second.height,
@@ -1155,15 +1189,22 @@ pub(crate) mod tests {
     /// A certificate signed by four of six equal signers: two thirds of the
     /// stake, 4e18 of 6e18.
     pub(crate) fn golden_evidence() -> RawConsensusEvidence {
-        let message = mithril_certificate_message(EPOCH, HEIGHT, &STATE_ROOT);
+        let message = mithril_certificate_message(NETWORK, CHAIN_ID, EPOCH, HEIGHT, &STATE_ROOT);
         let signatures = (1u8..=4)
             .map(|seed| sign_certificate(seed, &message))
             .collect();
         let producer_seed: u8 = 1;
         let producer = public_of(producer_seed);
         let vrf_output = 1_000_000u64;
-        let slot_message =
-            praos_vote_message(&producer, 92_113_004, HEIGHT, &STATE_ROOT, vrf_output);
+        let slot_message = praos_vote_message(
+            NETWORK,
+            CHAIN_ID,
+            &producer,
+            92_113_004,
+            HEIGHT,
+            &STATE_ROOT,
+            vrf_output,
+        );
         let payload = MithrilEvidence {
             chain_id: CHAIN_ID,
             epoch: EPOCH,
@@ -1395,7 +1436,7 @@ pub(crate) mod tests {
     #[test]
     fn a_repeated_signer_is_refused_rather_than_counted_twice() {
         let base = decoded(&golden_evidence());
-        let message = base.certificate_message();
+        let message = base.certificate_message(NETWORK);
         let repeated = sign_certificate(1, &message);
         let evidence = with_payload(&base, |copy| {
             copy.signatures = vec![repeated; 6];
@@ -1414,7 +1455,7 @@ pub(crate) mod tests {
     #[test]
     fn a_signature_by_an_unregistered_key_is_refused() {
         let base = decoded(&golden_evidence());
-        let message = base.certificate_message();
+        let message = base.certificate_message(NETWORK);
         let evidence = with_payload(&base, |copy| {
             copy.signatures.push(sign_certificate(42, &message));
         });
@@ -1469,6 +1510,8 @@ pub(crate) mod tests {
                 copy.slot_proof.vrf_output = output;
                 // Re-sign so only the lottery comparison can refuse.
                 let message = praos_vote_message(
+                    NETWORK,
+                    CHAIN_ID,
                     &copy.slot_proof.producer,
                     copy.slot_proof.slot,
                     copy.height,
@@ -1519,6 +1562,8 @@ pub(crate) mod tests {
         let evidence = with_payload(&base, |copy| {
             copy.slot_proof.producer = stranger_key;
             let message = praos_vote_message(
+                NETWORK,
+                CHAIN_ID,
                 &stranger_key,
                 copy.slot_proof.slot,
                 copy.height,
@@ -1541,7 +1586,8 @@ pub(crate) mod tests {
     #[test]
     fn a_certificate_for_an_unpinned_epoch_is_refused() {
         let base = decoded(&golden_evidence());
-        let message = mithril_certificate_message(EPOCH + 1, HEIGHT, &STATE_ROOT);
+        let message =
+            mithril_certificate_message(NETWORK, CHAIN_ID, EPOCH + 1, HEIGHT, &STATE_ROOT);
         let evidence = with_payload(&base, |copy| {
             copy.epoch = EPOCH + 1;
             copy.signatures = (1u8..=4)
@@ -1579,6 +1625,8 @@ pub(crate) mod tests {
         second.height = HEIGHT + 1;
         second.state_root = [0x52; 32];
         let message = praos_vote_message(
+            NETWORK,
+            CHAIN_ID,
             &second.slot_proof.producer,
             second.slot_proof.slot,
             second.height,
@@ -1587,21 +1635,21 @@ pub(crate) mod tests {
         );
         second.slot_proof.signature = PraosSlotProof::signature_field(keypair(1).sign(&message));
 
-        let proof =
-            proof_of_equivocation(&first, &second).expect("one producer, one slot, two blocks");
+        let proof = proof_of_equivocation(NETWORK, &first, &second)
+            .expect("one producer, one slot, two blocks");
         assert_eq!(proof.first_height, HEIGHT);
         assert_eq!(proof.second_height, HEIGHT + 1);
         proof.check().expect("the proof holds");
         // A proof that names one block twice is not a proof.
-        assert!(proof_of_equivocation(&first, &first).is_none());
+        assert!(proof_of_equivocation(NETWORK, &first, &first).is_none());
         // Nor is a pair by two different producers.
         let mut other_producer = second.clone();
         other_producer.slot_proof.producer = public_of(2);
-        assert!(proof_of_equivocation(&first, &other_producer).is_none());
+        assert!(proof_of_equivocation(NETWORK, &first, &other_producer).is_none());
         // Nor a pair in two different slots.
         let mut later_slot = second;
         later_slot.slot_proof.slot += 1;
-        assert!(proof_of_equivocation(&first, &later_slot).is_none());
+        assert!(proof_of_equivocation(NETWORK, &first, &later_slot).is_none());
         // And a tampered proof no longer holds together.
         let mut tampered = proof;
         tampered.second_message[PRAOS_VOTE_TAG.len()] ^= 0xFF;
@@ -1685,6 +1733,28 @@ pub(crate) mod tests {
         assert!(matches!(
             MithrilEvidence::decode(&extended),
             Err(AdapterError::Malformed { .. })
+        ));
+    }
+
+    /// A certificate signed for one network or chain does not certify another
+    /// one that happens to list the same keys.
+    #[test]
+    fn a_certificate_does_not_travel_between_chains() {
+        let golden = golden_evidence();
+        let mut preprod = golden.clone();
+        preprod.network = "cardano-preprod".to_string();
+        let elsewhere = OuroborosMithrilAdapter::new("cardano-preprod", CHAIN_ID)
+            .with_epoch_stake(stake_distribution(EPOCH));
+        assert!(matches!(
+            elsewhere.verify(&preprod, &policy()),
+            Err(AdapterError::Crypto { .. })
+        ));
+        let relabelled = with_payload(&decoded(&golden), |copy| copy.chain_id = CHAIN_ID + 1);
+        let other_chain = OuroborosMithrilAdapter::new(NETWORK, CHAIN_ID + 1)
+            .with_epoch_stake(stake_distribution(EPOCH));
+        assert!(matches!(
+            other_chain.verify(&relabelled, &policy()),
+            Err(AdapterError::Crypto { .. })
         ));
     }
 

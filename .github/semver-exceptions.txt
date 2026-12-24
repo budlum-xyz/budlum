@@ -105,7 +105,6 @@ partial_ord_enum_variants_reordered | PR #255: ProtoTransactionType variants aft
 # PR #270 (signature and finality directive): deliberate pre-genesis breaks,
 # measured in Semver Check job 158065102605 on `9f3c75a3`. Approval: the
 # owner's directive and the "Owner approvals" section of PR #270.
-enum_discriminants_undefined_variant_fields | PR #270: `TxAuthority::InlineBehind(&Transaction)` checks a new account's second pool transaction against the policy its waiting opening creates; the enum was never cast to a number | PR #270 owner approval
 inherent_method_const_removed | PR #270: `LdfParams::lane_a_window`, `LaneKey::scheme_id` and `LaneKey::leaf_map` read the BUDL-2 row and the chain's row, which are not const | PR #270 owner approval
 method_no_longer_has_receiver | PR #270: `LdfParams::lane_a_window(chain_id)` is the chain's lane A row (one block per slot in production), not a field of one parameter set | PR #270 owner approval
 partial_ord_enum_struct_variant_fields_reordered | PR #270: `LaneKey::Budl` carries the BUDL-2 signer parameter `P` before its root; every hash call binds it, and no ordering of keys is consensus-relevant | PR #270 owner approval

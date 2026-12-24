@@ -1612,32 +1612,61 @@ impl PinnedExternalAnchor {
 /// recent accepted tip in the adapter's [`TimeUnit`], never lower than the
 /// stored registration value (the same high-water-mark rule as the EVM relay's
 /// policy clock).
-#[must_use]
-///
-/// Convenience: crate-visible so the intake policy reads one clock
-/// definition; the policy refresh in this file is its caller today.
-pub(crate) fn live_policy_clock(stored_now: u64, last_accepted_tip: Option<u64>) -> u64 {
+fn live_policy_clock(stored_now: u64, last_accepted_tip: Option<u64>) -> u64 {
     last_accepted_tip.map_or(stored_now, |tip| tip.max(stored_now))
 }
 
-/// The domain's accepted clock tip in `time_unit`: for `TimeUnit::UnixSeconds`
-/// domains (`BitcoinSpv`, `Tendermint`), `VerificationPolicy::now` and
-/// `FinalityAttestation::finalized_at` are Unix-epoch seconds while
-/// `record.last_accepted_height` is a block height, so the accepted clock is
-/// the maximum `finalized_at` across accepted `UnixSeconds` attestations.
+/// The domain's accepted clock tip in `time_unit`: the highest `finalized_at`
+/// an accepted attestation carries in that unit.
+///
+/// `record.last_accepted_height` is a block height. It is not a clock for a
+/// domain that counts time in seconds, epochs or rounds.
 fn accepted_policy_clock_tip(
     reg: &crate::cross_domain::external::registry::DomainRegistration,
     time_unit: TimeUnit,
 ) -> Option<u64> {
-    if time_unit == TimeUnit::UnixSeconds {
-        reg.attestations
-            .values()
-            .filter(|a| a.time_unit == TimeUnit::UnixSeconds)
-            .map(|a| a.finalized_at)
-            .max()
-    } else {
-        reg.record.last_accepted_height
+    reg.attestations
+        .values()
+        .filter(|a| a.time_unit == time_unit)
+        .map(|a| a.finalized_at)
+        .max()
+}
+
+/// The policy one piece of evidence is judged under: the registered policy
+/// with its clock replaced by one the registrant does not choose.
+///
+/// - A domain that counts Unix seconds is read against the block's own time.
+///   A challenge window, a trusting period and a future-drift bound then run
+///   in real time. The registered `now` stands in only when there is no block
+///   (`block_unix_secs` is zero).
+/// - Any other unit has no clock on this chain. The clock is the newest
+///   finality known in that unit, and evidence that verifies is itself such
+///   knowledge: it can be too old, never from the future.
+pub(crate) fn clocked_policy(
+    registered: &VerificationPolicy,
+    reg: Option<&crate::cross_domain::external::registry::DomainRegistration>,
+    adapter: &dyn ExternalFinalityAdapter,
+    evidence: &RawConsensusEvidence,
+    block_unix_secs: u64,
+) -> VerificationPolicy {
+    let time_unit = adapter.descriptor().time_unit;
+    let mut policy = registered.clone();
+    if time_unit == TimeUnit::UnixSeconds && block_unix_secs > 0 {
+        policy.now = block_unix_secs;
+        return policy;
     }
+    policy.now = live_policy_clock(
+        policy.now,
+        reg.and_then(|reg| accepted_policy_clock_tip(reg, time_unit)),
+    );
+    if time_unit != TimeUnit::UnixSeconds && policy.max_age > 0 {
+        let mut ageless = policy.clone();
+        ageless.max_age = 0;
+        if let Ok(own) = adapter.verify(evidence, &ageless) {
+            policy.now = policy.now.max(own.finalized_at);
+        }
+    }
+    policy
 }
 
 /// What went wrong at the intake boundary, as distinct from inside the
@@ -3307,10 +3336,23 @@ impl IntakeState {
     /// round as answers rather than returned - a refusal there is a vote,
     /// not an error - and only round-boundary problems ([`RoundError`])
     /// surface.
+    ///
+    /// Convenience: the door outside a block. A transaction takes the
+    /// crate's own `submit_evidence_at`, which carries the block time.
     pub fn submit_evidence(
         &mut self,
         evidence: &RawConsensusEvidence,
         bls: Option<Box<dyn BlsVerifier>>,
+    ) -> Result<FinalityAttestation, IntakeError> {
+        self.submit_evidence_at(evidence, bls, 0)
+    }
+
+    /// [`Self::submit_evidence`] inside a block whose time is `block_unix_secs`.
+    pub(crate) fn submit_evidence_at(
+        &mut self,
+        evidence: &RawConsensusEvidence,
+        bls: Option<Box<dyn BlsVerifier>>,
+        block_unix_secs: u64,
     ) -> Result<FinalityAttestation, IntakeError> {
         let key = DomainKey::from_parts(&evidence.adapter, &evidence.network);
         let Some(entry) = self.entries.get(&key) else {
@@ -3327,22 +3369,12 @@ impl IntakeState {
             return Err(IntakeError::CommitteeNotPinned);
         }
         let adapter = entry.spec.build(bls, None);
-        // `now` is the live clock, not the
-        // registration timestamp. A policy stored `now` forever, so
-        // `max_age` was measured against a frozen instant and newer evidence
-        // saturated the age subtraction to 0 - freshness was dead in
-        // practice. The deterministic clock Budlum has is the domain's own
-        // accepted tip: every node replays the same acceptances, so every
-        // node measures age against the same height. Until the domain has an
-        // accepted attestation the stored value stays (registration-time
-        // admission used it deliberately).
-        let mut policy = entry.policy.clone();
-        let time_unit = adapter.descriptor().time_unit;
-        policy.now = live_policy_clock(
-            policy.now,
-            self.registry
-                .domain(&key)
-                .and_then(|reg| accepted_policy_clock_tip(reg, time_unit)),
+        let policy = clocked_policy(
+            &entry.policy,
+            self.registry.domain(&key),
+            adapter.as_ref(),
+            evidence,
+            block_unix_secs,
         );
         if self.quorum.policy_of(&key).is_some() {
             // When the round takes the answer without deciding yet, refuse with a
@@ -3403,11 +3435,28 @@ impl IntakeState {
     /// # Errors
     ///
     /// Returns [`IntakeError`] leaving `self` unchanged if any check fails.
+    ///
+    /// Convenience: the door outside a block. A transaction takes the
+    /// crate's own `slash_on_contradiction_at`, which carries the block time.
     pub fn slash_on_contradiction(
         &mut self,
         contradicting: &RawConsensusEvidence,
         challenger: Address,
         bls: Option<Box<dyn BlsVerifier>>,
+    ) -> Result<ContradictionSlashOutcome, IntakeError> {
+        self.slash_on_contradiction_at(contradicting, challenger, bls, 0)
+    }
+
+    /// [`Self::slash_on_contradiction`] inside a block whose time is
+    /// `block_unix_secs`. Read against the time of registration, a chain that
+    /// went on past it would look like it came from the future, and a false
+    /// attestation could not be answered.
+    pub(crate) fn slash_on_contradiction_at(
+        &mut self,
+        contradicting: &RawConsensusEvidence,
+        challenger: Address,
+        bls: Option<Box<dyn BlsVerifier>>,
+        block_unix_secs: u64,
     ) -> Result<ContradictionSlashOutcome, IntakeError> {
         if contradicting.submitter != challenger {
             return Err(IntakeError::InvalidContradiction {
@@ -3466,6 +3515,13 @@ impl IntakeState {
         let mut challenge_policy = entry.policy.clone();
         challenge_policy.max_age = 0;
         challenge_policy.require_declared_match = true;
+        let challenge_policy = clocked_policy(
+            &challenge_policy,
+            Some(reg),
+            adapter.as_ref(),
+            contradicting,
+            block_unix_secs,
+        );
         let verified = adapter
             .verify(contradicting, &challenge_policy)
             .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
@@ -3480,9 +3536,9 @@ impl IntakeState {
                     .to_string(),
             });
         }
-        if verified.commits_same_roots(&existing) {
+        if !adapter.contradicts(&existing, &verified) {
             return Err(IntakeError::InvalidContradiction {
-                reason: "challenge attestation commits identical state_root and attested sub-roots"
+                reason: "challenge attestation can be true together with the accepted one"
                     .to_string(),
             });
         }
@@ -3574,11 +3630,26 @@ impl IntakeState {
     /// [`IntakeError::SelfChallengeForbidden`], [`IntakeError::CommitteeNotPinned`],
     /// [`IntakeError::MissingBlsVerifier`], a registry or adapter refusal, or
     /// [`IntakeError::InvalidContradiction`] naming the rule the witness failed.
+    ///
+    /// Convenience: the door outside a block. A transaction takes the
+    /// crate's own `adjudicate_ancestry_at`, which carries the block time.
     pub fn adjudicate_ancestry(
         &mut self,
         successor: &RawConsensusEvidence,
         challenger: Address,
         bls: Option<Box<dyn BlsVerifier>>,
+    ) -> Result<ContradictionSlashOutcome, IntakeError> {
+        self.adjudicate_ancestry_at(successor, challenger, bls, 0)
+    }
+
+    /// [`Self::adjudicate_ancestry`] inside a block whose time is
+    /// `block_unix_secs`.
+    pub(crate) fn adjudicate_ancestry_at(
+        &mut self,
+        successor: &RawConsensusEvidence,
+        challenger: Address,
+        bls: Option<Box<dyn BlsVerifier>>,
+        block_unix_secs: u64,
     ) -> Result<ContradictionSlashOutcome, IntakeError> {
         if successor.submitter != challenger {
             return Err(IntakeError::InvalidContradiction {
@@ -3610,6 +3681,13 @@ impl IntakeState {
         let mut challenge_policy = policy;
         challenge_policy.max_age = 0;
         challenge_policy.require_declared_match = true;
+        let challenge_policy = clocked_policy(
+            &challenge_policy,
+            Some(reg),
+            adapter.as_ref(),
+            successor,
+            block_unix_secs,
+        );
         let verified = adapter
             .verify(successor, &challenge_policy)
             .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
@@ -4118,10 +4196,24 @@ impl IntakeState {
     /// No pending fork, a closed window, a challenge by the proposer, evidence
     /// of another domain or version, evidence at or below the sunset height,
     /// or evidence the adapter refuses. A refusal leaves `self` unchanged.
+    ///
+    /// Convenience: the door outside a block. A transaction takes the
+    /// crate's own `challenge_scheduled_fork_at`, which carries the block time.
     pub fn challenge_scheduled_fork(
         &mut self,
         challenge: &ScheduledForkChallenge,
         bls: Option<Box<dyn BlsVerifier>>,
+    ) -> Result<ContradictionSlashOutcome, IntakeError> {
+        self.challenge_scheduled_fork_at(challenge, bls, 0)
+    }
+
+    /// [`Self::challenge_scheduled_fork`] inside a block whose time is
+    /// `block_unix_secs`.
+    pub(crate) fn challenge_scheduled_fork_at(
+        &mut self,
+        challenge: &ScheduledForkChallenge,
+        bls: Option<Box<dyn BlsVerifier>>,
+        block_unix_secs: u64,
     ) -> Result<ContradictionSlashOutcome, IntakeError> {
         let evidence = &challenge.refuting_evidence;
         if evidence.submitter != challenge.challenger {
@@ -4183,6 +4275,13 @@ impl IntakeState {
         let mut challenge_policy = entry.policy.clone();
         challenge_policy.max_age = 0;
         challenge_policy.require_declared_match = true;
+        let challenge_policy = clocked_policy(
+            &challenge_policy,
+            Some(reg),
+            adapter.as_ref(),
+            evidence,
+            block_unix_secs,
+        );
         let verified = adapter
             .verify(evidence, &challenge_policy)
             .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
@@ -7671,6 +7770,68 @@ mod tests {
             1
         );
         a_work_challenge_must_carry_strictly_more_difficulty_than_the_accepted_attestation();
+    }
+
+    /// A domain that refuses old evidence keeps moving: a new height is never
+    /// "from the future", because the domain's own finality is the only clock
+    /// it has. Evidence older than `max_age` is still refused.
+    #[test]
+    fn a_domain_with_a_freshness_rule_accepts_its_next_height() {
+        use crate::cross_domain::external::hotstuff::{
+            hotstuff_evidence_at_height, hotstuff_fault_test_fixture,
+        };
+        use crate::cross_domain::external::spec::AdapterError;
+
+        let net = "aptos-hotstuff-fresh";
+        let mut intake = IntakeState::new();
+        intake.on_block_committed(50);
+        let (committee, keys, golden) = hotstuff_fault_test_fixture(net, 7, addr(1));
+        intake.pin_hotstuff_committee(net, committee.clone());
+        let spec = AdapterSpec::HotStuffQc {
+            network: net.to_string(),
+            committee: Some(committee),
+        };
+        let mut policy = VerificationPolicy::strict(1_000);
+        policy.max_age = 10;
+        intake
+            .register_domain(
+                RegistrationRequest {
+                    spec: spec.clone(),
+                    policy,
+                    economics: IntakeState::conservative_economics(1_000),
+                    versions: versions_for(&spec),
+                    golden,
+                    bond_atoms: economics_bond(),
+                    poster: addr(1),
+                },
+                None,
+            )
+            .expect("register hotstuff");
+        for height in [1_001, 1_040] {
+            let accepted = intake
+                .submit_evidence(
+                    &hotstuff_evidence_at_height(net, 7, &keys, height, addr(1)),
+                    None,
+                )
+                .expect("the next height is accepted");
+            assert_eq!(accepted.height, height);
+        }
+        let late = intake
+            .submit_evidence(
+                &hotstuff_evidence_at_height(net, 7, &keys, 1_020, addr(1)),
+                None,
+            )
+            .expect_err("twenty heights behind the tip is stale");
+        assert!(
+            matches!(
+                late,
+                IntakeError::Registry(RegistryError::Adapter(AdapterError::Stale {
+                    age: 20,
+                    max_age: 10
+                }))
+            ),
+            "unexpected refusal: {late:?}"
+        );
     }
 
     #[test]
