@@ -2178,8 +2178,8 @@ impl Executor {
                 // An empty folder stays a folder in new hands, and only the
                 // new holder can close it: its deposit goes along.
                 state
-                    .move_pool_deposit_row(&AccountState::vault_folder_row(id), &to)
-                    .map_err(|e| BudlumError::validation("vault_pool_deposit", e))?;
+                    .move_pool_deposit_row(&AccountState::nft_folder_row(id), &to)
+                    .map_err(|e| BudlumError::validation("folder_pool_deposit", e))?;
 
                 if has_bud_ref {
                     state
@@ -2261,8 +2261,8 @@ impl Executor {
                             BudlumError::validation("vault_close_failed", e.to_string())
                         })?;
                         state
-                            .release_pool_deposit_row(&AccountState::vault_folder_row(id))
-                            .map_err(|e| BudlumError::validation("vault_pool_deposit", e))?;
+                            .release_pool_deposit_row(&AccountState::nft_folder_row(id))
+                            .map_err(|e| BudlumError::validation("folder_pool_deposit", e))?;
                     }
                 }
 
@@ -4214,14 +4214,15 @@ impl Executor {
                 // deposit while it stands (`tokenomics::pool_deposit`).
                 // Asked before the folder is written.
                 let folder_deposit = crate::tokenomics::pool_deposit::policy_of(
-                    crate::tokenomics::pool_deposit::SharedPool::VaultFolder,
+                    crate::tokenomics::pool_deposit::SharedPool::NftFolder,
                 )
                 .deposit;
-                if matches!(vault_tx, crate::socialfi::VaultTx::RegisterFolder { .. })
+                let (opened, closed) = vault_tx.opened_and_closed();
+                if opened.is_some()
                     && state.spendable_balance(&tx.from) < folder_deposit.saturating_add(tx.fee)
                 {
                     return Err(BudlumError::validation(
-                        "vault_pool_deposit",
+                        "folder_pool_deposit",
                         format!(
                             "a folder locks a deposit of {folder_deposit}, and the spendable balance does not cover it and the fee"
                         ),
@@ -4234,20 +4235,16 @@ impl Executor {
                     vault_tx.clone(),
                 )
                 .map_err(|e| BudlumError::validation("vault_tx_failed", e.to_string()))?;
-                match vault_tx {
-                    crate::socialfi::VaultTx::RegisterFolder { folder } => state
-                        .lock_pool_deposit_row(
-                            &AccountState::vault_folder_row(*folder),
-                            &tx.from,
-                            folder_deposit,
-                        )
-                        .map_err(|e| BudlumError::validation("vault_pool_deposit", e))?,
-                    crate::socialfi::VaultTx::CloseFolder { folder } => {
-                        state
-                            .release_pool_deposit_row(&AccountState::vault_folder_row(*folder))
-                            .map_err(|e| BudlumError::validation("vault_pool_deposit", e))?;
-                    }
-                    _ => {}
+                if let Some(folder) = opened {
+                    let row = AccountState::nft_folder_row(folder);
+                    state
+                        .lock_pool_deposit_row(&row, &tx.from, folder_deposit)
+                        .map_err(|e| BudlumError::validation("folder_pool_deposit", e))?;
+                }
+                if let Some(folder) = closed {
+                    state
+                        .release_pool_deposit_row(&AccountState::nft_folder_row(folder))
+                        .map_err(|e| BudlumError::validation("folder_pool_deposit", e))?;
                 }
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
@@ -4938,7 +4935,7 @@ impl Executor {
                         // The burn door's folder checks never ran on this
                         // path: a listing of the deleted token would lock
                         // its folder, or a folder it was, for good.
-                        state.forget_vault_token(id);
+                        state.forget_folder_token(id);
                     }
                 }
 

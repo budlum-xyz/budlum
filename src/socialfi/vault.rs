@@ -100,13 +100,25 @@ pub struct VaultRegistry {
     members: BTreeMap<u64, Vec<u64>>,
 }
 
+impl VaultTx {
+    /// The folder this opens, whose row then locks a deposit, and the folder
+    /// it closes, whose deposit then comes back.
+    pub(crate) const fn opened_and_closed(&self) -> (Option<u64>, Option<u64>) {
+        match self {
+            Self::RegisterFolder { folder } => (Some(*folder), None),
+            Self::CloseFolder { folder } => (None, Some(*folder)),
+            _ => (None, None),
+        }
+    }
+}
+
 impl VaultRegistry {
     /// Most members one folder can hold. It bounds the membership scans.
     pub const MAX_MEMBERS_PER_FOLDER: usize = 1_000;
 
     /// Most folders the registry can hold. With the member cap it bounds the
     /// scan in `referenced_by`. The table is one for every owner, so each row
-    /// locks a deposit (`SharedPool::VaultFolder`) until the folder closes.
+    /// locks a deposit (`SharedPool::NftFolder`) until the folder closes.
     pub const MAX_FOLDERS: usize = 100_000;
 
     #[must_use]
@@ -404,14 +416,13 @@ pub enum VaultTx {
 /// exhaustive, which is the point - a new variant has to declare its ids here
 /// or it does not compile.
 fn ids_named_by(tx: &VaultTx) -> ([u64; 3], usize) {
+    use VaultTx::{AddMember, CloseFolder, ExtractMember, MoveMember, RegisterFolder};
     match tx {
-        VaultTx::RegisterFolder { folder } | VaultTx::CloseFolder { folder } => {
-            ([*folder, 0, 0], 1)
-        }
-        VaultTx::AddMember { folder, member } | VaultTx::ExtractMember { folder, member } => {
+        RegisterFolder { folder } | CloseFolder { folder } => ([*folder, 0, 0], 1),
+        AddMember { folder, member } | ExtractMember { folder, member } => {
             ([*folder, *member, 0], 2)
         }
-        VaultTx::MoveMember { from, to, member } => ([*from, *to, *member], 3),
+        MoveMember { from, to, member } => ([*from, *to, *member], 3),
     }
 }
 

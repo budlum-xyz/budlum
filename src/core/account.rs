@@ -4181,7 +4181,7 @@ impl AccountState {
                 // checks never ran on this path, so the token's listings
                 // go with it instead of locking their folders for good.
                 if self.nft_registry.burn(id, &holder).is_ok() {
-                    self.forget_vault_token(id);
+                    self.forget_folder_token(id);
                 }
             }
         }
@@ -5965,19 +5965,19 @@ impl AccountState {
         Ok(())
     }
 
-    /// The deposit row of vault folder `id`.
-    pub(crate) fn vault_folder_row(id: u64) -> String {
-        format!("vault-folder:{id}")
+    /// The deposit row of NFT folder `id`.
+    pub(crate) fn nft_folder_row(id: u64) -> String {
+        format!("nft-folder:{id}")
     }
 
     /// Drops a deleted token from the vault: its listings, the folder it may
     /// have been, and that folder's deposit, which goes back to who locked
     /// it. The epoch step calls this, so it refuses nothing; a release that
     /// cannot be booked leaves the row, and the money, where they stand.
-    pub(crate) fn forget_vault_token(&mut self, id: u64) {
+    pub(crate) fn forget_folder_token(&mut self, id: u64) {
         self.vault.forget_token(id);
-        if let Err(error) = self.release_pool_deposit_row(&Self::vault_folder_row(id)) {
-            tracing::error!(%error, id, "vault folder deposit not released");
+        if let Err(error) = self.release_pool_deposit_row(&Self::nft_folder_row(id)) {
+            tracing::error!(%error, id, "NFT folder deposit not released");
         }
     }
 

@@ -83,7 +83,7 @@ fn nft_data_tx(from: Address, data: Vec<u8>, tx_type: TransactionType, nonce: u6
 
 /// What one folder row locks.
 fn deposit() -> u64 {
-    policy_of(SharedPool::VaultFolder).deposit
+    policy_of(SharedPool::NftFolder).deposit
 }
 
 /// Both halves of the refusal: the code is what the assertions below read
@@ -332,7 +332,7 @@ fn a_folder_locks_a_deposit_that_every_end_of_it_returns() {
 
     // Deleted from outside, as the epoch step does it.
     apply(&mut state, register(alice, ids[2], 6)).unwrap();
-    state.forget_vault_token(ids[2]);
+    state.forget_folder_token(ids[2]);
     assert_eq!(state.get_balance(&alice), full - 7 - deposit());
 
     assert!(state.vault.is_empty());
@@ -346,7 +346,7 @@ fn a_folder_nobody_can_back_is_not_registered() {
     let spare = state.get_balance(&alice) - deposit();
     state.get_or_create(&alice).balance -= spare;
     let err = apply(&mut state, register(alice, ids[0], 0)).expect_err("the fee is missing");
-    assert!(err.contains("vault_pool_deposit"), "{err}");
+    assert!(err.contains("folder_pool_deposit"), "{err}");
     assert_eq!(state.get_balance(&alice), deposit(), "and nothing moved");
     assert!(state.vault.is_empty());
 }
