@@ -4994,9 +4994,10 @@ impl AccountState {
 
     /// Carry out a passed decision to lower the quantum curve alarm. Below
     /// Isolate the external domains the alarm isolated move to `Faulted`, so
-    /// their operators may readmit them through the ordinary door; nothing is
-    /// reopened by the lift itself.
-    fn lift_quantum_alarm(&mut self, to_level: u8) -> Result<(), String> {
+    /// their operators may readmit them through the ordinary door. The lift
+    /// itself reopens the lane of foreign accounts to the level it names, and
+    /// nothing else.
+    pub(crate) fn lift_quantum_alarm(&mut self, to_level: u8) -> Result<(), String> {
         let Some(level) = crate::security::quantum_canary::AlarmLevel::from_code(to_level) else {
             return Err(format!(
                 "LiftQuantumAlarm: level byte {to_level} names no level"
@@ -5013,6 +5014,7 @@ impl AccountState {
                 } else {
                     0
                 };
+                crate::security::alarm_effects::sync_foreign_lane(self);
                 tracing::info!(
                     "Executing Governance: quantum alarm lowered to {}; {released} isolated domain(s) await readmission",
                     level.name()

@@ -4114,6 +4114,21 @@ impl Executor {
                     )),
                     _ => None,
                 };
+                // A binding rests on the remote key's classical signature
+                // alone. Under the alarm nobody can tell its owner from who
+                // broke the curve, and a binding taken stays taken.
+                if matches!(
+                    identity_tx,
+                    crate::registry::identity::IdentityTx::BindAccount { .. }
+                ) && !crate::security::alarm_effects::registration_open(
+                    state.settlement.quantum.alarm(),
+                    crate::crypto::scheme::SchemeId::ED25519,
+                ) {
+                    return Err(BudlumError::validation(
+                        "account_binding_alarm",
+                        "the quantum alarm takes no new binding of a classical account",
+                    ));
+                }
                 // A registration into a full registry retires the dead
                 // records to make room. Their rows close inside the
                 // registry, which holds no money, so their deposits come
@@ -5692,11 +5707,13 @@ impl Executor {
             transactions,
             block_producer,
             &ClaimSettlement::default(),
+            |_, _| Ok(()),
         )
     }
 
     /// Apply the transactions of a block whose claim fees are `claims`
-    /// (aggregation layer).
+    /// (aggregation layer). `check` is asked about each one that runs, on the
+    /// state it is about to run on.
     ///
     /// A transaction whose fee does not cover the claims it pays for fails:
     /// it is not executed and pays nothing. The claim fee of every other
@@ -5707,14 +5724,22 @@ impl Executor {
         transactions: &[Transaction],
         block_producer: Option<&Address>,
         claims: &ClaimSettlement,
+        check: impl Fn(&AccountState, &Transaction) -> Result<(), String>,
     ) -> BudlumResult<()> {
         Self::check_block_contract_gas(transactions)?;
         for (at, tx) in transactions.iter().enumerate() {
             if claims.failed.get(at).copied().unwrap_or(false) {
                 continue;
             }
+            check(state, tx).map_err(|e| {
+                BudlumError::validation(
+                    "block_transaction_invalid",
+                    format!("Invalid transaction at index {at}: {e}"),
+                )
+            })?;
             Self::check_block_transaction_nonce(state, tx)?;
-            Self::apply_transaction_checked(state, tx)?;
+            Self::apply_transaction_checked(state, tx)
+                .inspect_err(|e| tracing::debug!("transaction {at} of a block refused: {e}"))?;
         }
         Self::finalize_block_with_claims(state, transactions, block_producer, claims)
     }
