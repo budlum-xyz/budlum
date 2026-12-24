@@ -287,7 +287,7 @@ pub struct PerceptionRequest {
     pub content_id: ContentId,
     /// What kind of reading this is.
     pub kind: PerceptionKind,
-    /// How much, in the unit of [`PerceptionKind::perception_unit`].
+    /// How much, in the unit of `PerceptionKind::perception_unit`.
     pub declared_units: u32,
 }
 
