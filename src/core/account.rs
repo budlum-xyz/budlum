@@ -4168,6 +4168,11 @@ impl AccountState {
             &self.current_block_entropy,
             &epoch.to_le_bytes(),
         ]);
+        // Sales settle on the reports and grants that stand before anything
+        // expires; the listings of what expires close in the next epoch.
+        for flow in self.bud.sweep_sales(epoch) {
+            self.pay_from_sale_escrow(flow);
+        }
         let registry = &mut self.bud;
         registry.expire(epoch);
         registry.begin_epoch(epoch, selection_seed, challenge_seed, directory);
@@ -4192,6 +4197,28 @@ impl AccountState {
             bud.object(object)
                 .is_some_and(super::super::bud::registry::ObjectEntry::custody_stands)
         });
+    }
+
+    /// Pay out what the epoch step settled in the sale book. The escrow holds
+    /// every deposit it owes, so a refusal is a broken invariant: it is logged
+    /// and the money stays in escrow, for the boundary cannot refuse.
+    fn pay_from_sale_escrow(&mut self, flow: crate::data_market::sale::SaleFlow) {
+        let escrow = Address::from(crate::data_market::sale::escrow_account());
+        for (to, atoms) in flow.payouts {
+            if atoms == 0 {
+                continue;
+            }
+            let Some(left) = self.get_balance(&escrow).checked_sub(atoms) else {
+                tracing::error!(atoms, "sale escrow holds less than it owes");
+                continue;
+            };
+            self.get_or_create(&escrow).balance = left;
+            self.dirty_accounts.insert(escrow);
+            if let Err(error) = self.try_add_balance(&Address::from(to), atoms) {
+                tracing::error!(%error, "sale payout not booked");
+                self.get_or_create(&escrow).balance = left.saturating_add(atoms);
+            }
+        }
     }
 
     /// Install the custody directory built from the validator set, as
