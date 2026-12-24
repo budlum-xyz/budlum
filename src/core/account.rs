@@ -1884,7 +1884,7 @@ impl AccountState {
 
     /// Bond into a permissionless application role at
     /// the registration floor. This is the production registration path for
-    /// the verifier family (`VERIFIER/MASTER_VERIFIER`, `AI_VERIFIER`, ATTESTER,
+    /// the verifier family (`VERIFIER`, `AI_VERIFIER`, `ATTESTER`,
     /// `CONTENT_VALIDATOR`) - `RoleIds` that had none, leaving the ATTESTER
     /// authority check in the storage-attestation path permanently at zero
     /// stake.

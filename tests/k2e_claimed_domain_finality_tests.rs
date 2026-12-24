@@ -188,9 +188,12 @@ fn k2e_claimed_domain_finality_certifies_proven_row_only_with_verified_claim_pro
     let mut state = AccountState::new();
     let relayer = Address::from([0x22; 32]);
     must(
-        state
-            .registry
-            .register_relayer(relayer, budlum_core::registry::MIN_REGISTRATION_STAKE, 0),
+        state.registry.register(
+            relayer,
+            budlum_core::registry::roles::RELAYER,
+            budlum_core::registry::RegistryParams::default().min_stake,
+            0,
+        ),
         "register relayer",
     );
     let agg_floor = budlum_core::core::chain_config::Network::Devnet

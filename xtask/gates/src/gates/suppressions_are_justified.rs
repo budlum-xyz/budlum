@@ -189,18 +189,6 @@ const BUDGETS: &[Budget] = &[
         reason: "an integration test or bench whose helpers sit outside a `#[test]` body, so `allow-unwrap-in-tests` in clippy.toml does not reach them; a panic here fails the test run, which is the reporting channel a test is supposed to use",
     },
     Budget {
-        file: "benches/domain_throughput.rs",
-        lint: "clippy::unwrap_used",
-        count: 1,
-        reason: "a benchmark harness where a panic aborts the measurement and nothing else; criterion has no error channel to return into",
-    },
-    Budget {
-        file: "benches/domain_throughput.rs",
-        lint: "clippy::expect_used",
-        count: 1,
-        reason: "a benchmark harness where a panic aborts the measurement and nothing else; criterion has no error channel to return into",
-    },
-    Budget {
         file: "benches/micro/sig_verify.rs",
         lint: "clippy::unwrap_used",
         count: 1,

@@ -544,7 +544,7 @@ impl BridgeState {
     }
 
     /// WIRING: called by the door of the same name in
-    /// `src/cross_domain/bridge_tx.rs`, and by `benches/domain_throughput.rs`.
+    /// `src/cross_domain/bridge_tx.rs`; public for `fuzz/fuzz_targets/relayer_escrow.rs`.
     pub fn register_asset(
         &mut self,
         asset_id: AssetId,

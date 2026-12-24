@@ -4,7 +4,7 @@
 //! All four v1 application domains from one primitive, as required by
 //! Decision (2026-07-22):
 //!
-//! 1. education domain master verifier → `MASTER_VERIFIER` (`RoleId` 2, alias of `VERIFIER`)
+//! 1. education domain master verifier → `VERIFIER` (`RoleId` 2)
 //! 2. `SocialFi` content validator → `CONTENT_VALIDATOR` (`RoleId` 9)
 //! 3. Permissionless relayer → `RELAYER` (`RoleId` 3)
 //! 4. Supply-chain attester → `ATTESTER` (`RoleId` 7)
@@ -35,7 +35,7 @@ fn d4_single_registry_serves_all_four_domains() {
     let mut reg = PermissionlessRegistry::new();
 
     // Four distinct v1 domains registered on the SAME registry primitive.
-    reg.register_master_verifier(addr(1), MIN_REGISTRATION_STAKE, 0)
+    reg.register_verifier(addr(1), MIN_REGISTRATION_STAKE, 0)
         .expect("master verifier (education domain) registration");
     reg.register_content_validator(addr(2), MIN_REGISTRATION_STAKE, 0)
         .expect("content validator (SocialFi) registration");
@@ -48,7 +48,7 @@ fn d4_single_registry_serves_all_four_domains() {
     reg.register_ai_operator(addr(5), MIN_REGISTRATION_STAKE, 0)
         .expect("ai_inference operator registration");
 
-    assert!(reg.is_active_master_verifier(&addr(1)));
+    assert!(reg.is_active(&addr(1), roles::VERIFIER));
     assert!(reg.is_active_content_validator(&addr(2)));
     assert!(reg.is_active_relayer(&addr(3)));
     assert!(reg.is_active_attester(&addr(4)));
@@ -65,30 +65,16 @@ fn d4_same_account_holds_all_four_domains() {
     let mut reg = PermissionlessRegistry::new();
     let a = addr(42);
 
-    reg.register_master_verifier(a, 10_000, 0).unwrap();
+    reg.register_verifier(a, 10_000, 0).unwrap();
     reg.register_content_validator(a, 2_000, 0).unwrap();
     reg.register_relayer(a, MIN_REGISTRATION_STAKE, 0).unwrap();
     reg.register_attester(a, 5_000, 0).unwrap();
 
-    assert!(reg.is_active_master_verifier(&a));
+    assert!(reg.is_active(&a, roles::VERIFIER));
     assert!(reg.is_active_content_validator(&a));
     assert!(reg.is_active_relayer(&a));
     assert!(reg.is_active_attester(&a));
     assert_eq!(reg.len(), 4);
-}
-
-/// `MASTER_VERIFIER` (`RoleId` 2) is a true alias of `VERIFIER` - education domain master
-/// Verifiers ARE generic verifiers in the unified registry.
-#[test]
-fn d4_master_verifier_is_verifier_alias() {
-    let mut reg = PermissionlessRegistry::new();
-    reg.register_master_verifier(addr(11), MIN_REGISTRATION_STAKE, 0)
-        .unwrap();
-
-    assert!(reg.is_active_master_verifier(&addr(11)));
-    assert!(reg.is_active(&addr(11), roles::VERIFIER));
-    assert_eq!(roles::MASTER_VERIFIER, roles::VERIFIER);
-    assert_eq!(roles::MASTER_VERIFIER.value(), 2);
 }
 
 /// Relayer domain gate: the primitive the production `submit_relay_proof` path
@@ -138,8 +124,7 @@ fn d4_cross_role_slash_jails_all_four_domains() {
     let a = addr(77);
 
     reg.register_validator(a, 10_000, 0).unwrap();
-    reg.register_master_verifier(a, MIN_REGISTRATION_STAKE, 0)
-        .unwrap();
+    reg.register_verifier(a, MIN_REGISTRATION_STAKE, 0).unwrap();
     reg.register_content_validator(a, 2_000, 0).unwrap();
     reg.register_relayer(a, MIN_REGISTRATION_STAKE, 0).unwrap();
     reg.register_attester(a, 5_000, 0).unwrap();
@@ -155,7 +140,7 @@ fn d4_cross_role_slash_jails_all_four_domains() {
 
     // Every domain role the account held is now jailed.
     assert!(!reg.is_active(&a, roles::VALIDATOR));
-    assert!(!reg.is_active_master_verifier(&a));
+    assert!(!reg.is_active(&a, roles::VERIFIER));
     assert!(!reg.is_active_content_validator(&a));
     assert!(!reg.is_active_relayer(&a));
     assert!(!reg.is_active_attester(&a));

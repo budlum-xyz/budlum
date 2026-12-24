@@ -266,9 +266,10 @@ fn next_test_attr(src: &str, from: usize) -> Option<(usize, usize)> {
         .min()
 }
 
-/// Paths (relative to the scan root) of the files that a test-only
-/// `mod name;` declaration in `rel` pulls in. A directory is returned with
-/// a trailing slash and covers everything below it.
+/// Paths (relative to the scan root) of the files that are test code by what
+/// `rel` says: those a test-only `mod name;` declaration in it pulls in, and
+/// `rel` itself under an inner `#![cfg(test)]`. A directory is returned with a
+/// trailing slash and covers everything below it.
 fn test_module_paths(rel: &str, src: &str) -> Vec<String> {
     let (dir, file) = rel.rsplit_once('/').unwrap_or(("", rel));
     let stem = file.strip_suffix(".rs").unwrap_or(file);
@@ -278,6 +279,9 @@ fn test_module_paths(rel: &str, src: &str) -> Vec<String> {
         format!("{dir}/{stem}")
     };
     let mut found = Vec::new();
+    if src.lines().any(|line| line.trim_end() == "#![cfg(test)]") {
+        found.push(rel.to_string());
+    }
     let mut i = 0usize;
     while let Some((_, after)) = next_test_attr(src, i) {
         i = after;
@@ -1688,8 +1692,8 @@ fn not_a_caller_canaries(clean: &Path, tmp: &Path) -> Result<(), String> {
         ));
     }
 
-    // A file pulled in by `#[cfg(test)] mod x;` is test code, and so is a
-    // block under `#[cfg(all(test, ...))]`.
+    // A file pulled in by `#[cfg(test)] mod x;` is test code, and so is one
+    // that opens with `#![cfg(test)]` and a block under `#[cfg(all(test, ...))]`.
     for (label, files) in [
         (
             "testfile",
@@ -1699,6 +1703,16 @@ fn not_a_caller_canaries(clean: &Path, tmp: &Path) -> Result<(), String> {
                 (
                     "src/idle_tests.rs",
                     "fn t() -> u32 { crate::idle::only_a_test_file_calls() }\n",
+                ),
+            ],
+        ),
+        (
+            "innercfg",
+            vec![
+                ("src/idle.rs", "pub fn only_a_marked_file_calls() -> u32 { 2 }\n"),
+                (
+                    "src/marked.rs",
+                    "//! Tests.\n#![cfg(test)]\nfn t() -> u32 { crate::idle::only_a_marked_file_calls() }\n",
                 ),
             ],
         ),

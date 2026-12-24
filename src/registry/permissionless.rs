@@ -23,14 +23,9 @@ use crate::tokenomics::pool_deposit::crowding_floor;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Default minimum stake required to register for a role.
-///
-/// NOTE: this is only the *default* used by [`PermissionlessRegistry::new`].
-/// The effective floor is a governance/config parameter
-/// ([`RegistryParams::min_stake`]) - this constant must not be treated as a
-/// Hard rule. It is a *stake floor*, not a permission check: anyone meeting it
-/// Can join.
-pub const MIN_REGISTRATION_STAKE: u64 = 1_000;
+/// The stake floor [`RegistryParams::default`] starts with. The floor in force
+/// is the governed [`RegistryParams::min_stake`].
+pub(crate) const MIN_REGISTRATION_STAKE: u64 = 1_000;
 
 /// How many slashing records the live registry keeps.
 ///
@@ -633,16 +628,8 @@ impl PermissionlessRegistry {
         )
     }
 
-    /// Registers a relayer bond.
-    ///
-    /// Convenience: integration tests and the registry benchmark open a relayer
-    /// with it; the bond of a transaction arrives through
-    /// [`Self::upsert_stake`].
-    ///
-    /// # Errors
-    ///
-    /// Whatever [`Self::register`] refuses.
-    pub fn register_relayer(
+    #[cfg(test)]
+    pub(crate) fn register_relayer(
         &mut self,
         account: Address,
         stake: u64,
@@ -2224,25 +2211,6 @@ impl PermissionlessRegistry {
 /// roles by their role ids.
 #[cfg(test)]
 impl PermissionlessRegistry {
-    /// Education domain master verifier - alias to VERIFIER (`RoleId` 2)
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub(crate) fn register_master_verifier(
-        &mut self,
-        account: Address,
-        stake: u64,
-        current_epoch: u64,
-    ) -> Result<(), RegistryError> {
-        self.register(
-            account,
-            crate::registry::role::roles::MASTER_VERIFIER,
-            stake,
-            current_epoch,
-        )
-    }
-
     /// `SocialFi` content validator (`RoleId` 9)
     ///
     /// # Errors
@@ -2276,10 +2244,6 @@ impl PermissionlessRegistry {
                 role: crate::registry::role::roles::ATTESTER,
             })
         }
-    }
-
-    pub(crate) fn is_active_master_verifier(&self, account: &Address) -> bool {
-        self.is_active(account, crate::registry::role::roles::MASTER_VERIFIER)
     }
 
     pub(crate) fn is_active_ai_operator(&self, account: &Address) -> bool {
@@ -2943,15 +2907,6 @@ mod tests {
     }
 
     // New roles tests
-
-    #[test]
-    fn d4_master_verifier_alias_registers_and_is_active() {
-        let mut reg = PermissionlessRegistry::new();
-        reg.register_master_verifier(addr(10), MIN_REGISTRATION_STAKE, 0)
-            .unwrap();
-        assert!(reg.is_active_master_verifier(&addr(10)));
-        assert!(reg.is_active(&addr(10), roles::VERIFIER)); // alias
-    }
 
     /// A member on the way out takes no work assignment but stays slashable.
     ///

@@ -15,21 +15,11 @@ license = "LicenseRef-PolyForm-Shield-1.0.0"
 # account policy and is part of every build.
 default = []
 p2p-mdns = ["libp2p/mdns"]
-# F2 research line (2026-09-19 decisions, workspace ARASTIRMA doc): the
-# Budlum-BUDL reference implementation. Non-default on purpose: the anchor's
-# production `BudlumBudlReserved` slot stays fail-closed until the four
-# promotion-bar items land; nothing in the default build links this crate.
-# Declared and never enabled: `[[bench]] domain_throughput` gates on it, so a
-# plain `cargo test`/`cargo bench` leaves the benchmark out of `--all-targets`
-# and it only builds when somebody turns this on by hand. Cargo warns about a
-# required-features entry with no matching feature, and this is the declaration
-# that silences the warning without making the bench part of any normal build.
 # The native aggregation backend: the proof of a claim frame is the list of
 # its objects. It saves no bytes and does not bind the aggregator of a
 # segment, so it is for devnet builds and tests only. It is never a default
 # feature, and the `agg-native-backend-is-devnet-only` gate keeps it so.
 agg-native-backend = []
-__bench_domain_throughput_disabled = []
 
 [dependencies]
 sha2 = "0.11"
@@ -202,7 +192,6 @@ tempfile = "3.10"
 proptest = "1.5"
 tokio = { version = "1", features = ["full", "test-util"] }
 hex = "0.4"
-criterion = { version = "0.8", features = ["html_reports"] }
 # ThreadSanitizer reports a race it observed. loom proves the absence of one
 # by running every interleaving the memory model permits, which is the
 # difference between "we did not hit a deadlock" and "a deadlock cannot
@@ -356,13 +345,6 @@ harness = false
 [[bench]]
 name = "mldsa_leg_trace"
 path = "benches/pq/mldsa_leg_trace.rs"
-harness = false
-
-# Domain throughput/latency benchmarks (criterion.rs)
-[[bench]]
-name = "domain_throughput"
-path = "benches/domain_throughput.rs"
-required-features = ["__bench_domain_throughput_disabled"]
 harness = false
 
 # `cfg(loom)` is set by RUSTFLAGS in the loom job, not by a Cargo feature, so
