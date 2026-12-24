@@ -523,6 +523,55 @@ impl PoaMembershipRegistry {
         Ok(())
     }
 
+    /// The applicant takes back an application nobody decided. The record goes
+    /// and with it the place it held. The new dossier of a revoked account
+    /// stays: its record is the revocation.
+    ///
+    /// # Errors
+    ///
+    /// No pending application of `account` stands in `domain`.
+    pub(crate) fn withdraw(
+        &mut self,
+        domain: DomainId,
+        account: Address,
+    ) -> Result<(), PoaMembershipError> {
+        let member = self
+            .members
+            .get(&(domain, account))
+            .ok_or(PoaMembershipError::NotFound { account, domain })?;
+        if member.status != MembershipStatus::Pending {
+            return Err(PoaMembershipError::InvalidTransition {
+                from: member.status,
+            });
+        }
+        self.members.remove(&(domain, account));
+        Ok(())
+    }
+
+    /// What the table of `domain` asks of its latest application for crowding.
+    /// A rejected record makes room for the next one, so it counts for none.
+    #[must_use]
+    pub(crate) fn crowding_floor(&self, domain: DomainId) -> u64 {
+        let standing = self
+            .members_of(domain)
+            .into_iter()
+            .filter(|member| member.status != MembershipStatus::Rejected)
+            .count();
+        // The application the deposit is for already stands in the table.
+        crate::tokenomics::pool_deposit::crowding_floor(
+            standing.saturating_sub(1),
+            MAX_POA_MEMBERS_PER_DOMAIN,
+        )
+    }
+
+    /// Whether an application of `account` that takes a place in the table of
+    /// `domain` waits for a decision.
+    #[must_use]
+    pub(crate) fn awaits_decision(&self, domain: DomainId, account: &Address) -> bool {
+        self.get(domain, account)
+            .is_some_and(|member| member.status == MembershipStatus::Pending)
+    }
+
     /// Step 2: an authorized admin approves a pending application. This is the
     /// Permission gate that has NO analogue in the permissionless registry.
     ///

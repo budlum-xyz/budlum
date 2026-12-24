@@ -554,7 +554,10 @@ with `bud tx submit --tx-type-file <file>`, the file holding the
 `TransactionType` as JSON. `bud domain poa-onboarding --id <domain>`
 (`bud_getPoaOnboarding`) reads a domain's admins, membership records, frozen
 accounts and the audit trails of both; the chain holds KYC commitments, not
-dossiers.
+dossiers. An application locks a deposit of 1 BUD, more once the domain's
+member table is past half full. It returns when an admin
+decides the application, when the applicant takes it back
+(`bud domain poa withdraw`), or when the domain leaves the registry.
 
 ## 11. Resource measurement (open)
 

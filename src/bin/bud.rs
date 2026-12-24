@@ -8279,7 +8279,7 @@ mod rpc_auth_tests {
         let kp = KeyPair::generate().unwrap();
         let applicant = Address::from(kp.public_key_bytes());
         let mut state = AccountState::new();
-        state.add_balance(&applicant, 1_000_000);
+        state.add_balance(&applicant, 2_000_000);
         state.poa_onboarding.add_admin(4, Address::from([0x61; 32]));
         let fee = state.base_fee.max(1);
         let mut tx = Transaction::new_with_chain_id(

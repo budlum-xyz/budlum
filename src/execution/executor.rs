@@ -4270,8 +4270,8 @@ impl Executor {
             TransactionType::PoaOnboarding(poa_tx) => {
                 // One arm delegating to the one body
                 // (`poa_onboarding::execute_poa_onboarding_tx`) that holds
-                // every authority rule. Admission writes commit state; they
-                // never move value:
+                // every authority rule. The transaction carries no value; the
+                // deposit behind a waiting application is the applicant's own:
                 if tx.amount != 0 {
                     return Err(BudlumError::validation(
                         "poa_onboarding_amount_must_be_zero",
@@ -4285,6 +4285,11 @@ impl Executor {
                     state.current_block_height,
                 )
                 .map_err(|e| BudlumError::validation("poa_onboarding_tx_failed", e.to_string()))?;
+                if let Some((domain, applicant)) = poa_tx.application_of(&tx.from) {
+                    state
+                        .settle_application_deposit(domain, &applicant, tx.fee)
+                        .map_err(|e| BudlumError::validation("poa_application_deposit", e))?;
+                }
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
                     BudlumError::validation("balance_underflow", "balance underflow")

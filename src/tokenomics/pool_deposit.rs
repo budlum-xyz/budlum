@@ -46,6 +46,8 @@ pub enum SharedPool {
     PrivacyNote,
     /// NFT folders: one table for every owner, a row per folder NFT.
     NftFolder,
+    /// Applications to a `PoA` domain nobody decided yet.
+    MembershipApplication,
 }
 
 /// How a locked deposit comes back - the type IS the policy.
@@ -160,7 +162,7 @@ pub const fn policy_of(pool: SharedPool) -> PoolDepositPolicy {
             class: PoolDepositClass::ShieldedBalance,
             deposit: 10 * POOL_DEPOSIT_ATOM,
         },
-        SharedPool::NftFolder => PoolDepositPolicy {
+        SharedPool::NftFolder | SharedPool::MembershipApplication => PoolDepositPolicy {
             class: PoolDepositClass::OwnerRefundable {
                 ttl_blocks: crate::registry::params::MAX_DURATION,
             },
@@ -240,6 +242,7 @@ mod tests {
             SharedPool::IssuedCredential,
             SharedPool::ContentOffer,
             SharedPool::NftFolder,
+            SharedPool::MembershipApplication,
         ] {
             match policy_of(pool).class {
                 PoolDepositClass::OwnerRefundable { ttl_blocks } => {
@@ -357,6 +360,7 @@ mod tests {
             SharedPool::ContentOffer,
             SharedPool::PrivacyNote,
             SharedPool::NftFolder,
+            SharedPool::MembershipApplication,
         ] {
             let p = policy_of(pool);
             assert!(p.deposit > 0, "{pool:?} locks nothing");

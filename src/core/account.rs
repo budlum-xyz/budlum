@@ -6005,6 +6005,79 @@ impl AccountState {
         format!("content-offer:{id}")
     }
 
+    /// What the deposit rows of the applications to `PoA` domain `domain`
+    /// start with.
+    fn application_rows(domain: crate::domain::types::DomainId) -> String {
+        format!("poa-application:{domain}:")
+    }
+
+    /// The deposit row of the application of `applicant` to `PoA` domain
+    /// `domain`.
+    pub(crate) fn application_row(
+        domain: crate::domain::types::DomainId,
+        applicant: &Address,
+    ) -> String {
+        format!(
+            "{}{}",
+            Self::application_rows(domain),
+            hex::encode(applicant.as_bytes())
+        )
+    }
+
+    /// Locks a deposit behind an application that waits for a decision, and
+    /// gives it back once it does not. Every account may apply to every
+    /// permissioned domain, so without one a few thousand fees closed a
+    /// domain's membership table to everybody else.
+    ///
+    /// # Errors
+    ///
+    /// The applicant's spendable balance does not cover the deposit and `fee`,
+    /// or the escrow does not hold what the row says.
+    pub(crate) fn settle_application_deposit(
+        &mut self,
+        domain: crate::domain::types::DomainId,
+        applicant: &Address,
+        fee: u64,
+    ) -> Result<(), String> {
+        use crate::tokenomics::pool_deposit::{policy_of, SharedPool};
+        let row = Self::application_row(domain, applicant);
+        if !self
+            .poa_onboarding
+            .registry()
+            .awaits_decision(domain, applicant)
+        {
+            return self.release_pool_deposit_row(&row).map(|_| ());
+        }
+        let deposit = policy_of(SharedPool::MembershipApplication)
+            .deposit
+            .max(self.poa_onboarding.registry().crowding_floor(domain));
+        if self.spendable_balance(applicant) < deposit.saturating_add(fee) {
+            return Err(format!(
+                "an application locks a deposit of {deposit} until it is decided or withdrawn, and the spendable balance does not cover it and the fee"
+            ));
+        }
+        self.lock_pool_deposit_row(&row, applicant, deposit)
+    }
+
+    /// Gives back the deposit of every application to `domain`, whose records
+    /// are gone. It refuses nothing: a release that cannot be booked leaves the
+    /// row, and the money, where they stand.
+    pub(crate) fn release_application_deposits(&mut self, domain: crate::domain::types::DomainId) {
+        let prefix = Self::application_rows(domain);
+        let rows: Vec<String> = self
+            .pool_deposit_rows
+            .iter_from(&prefix)
+            .map(|(key, _)| key)
+            .take_while(|key| key.starts_with(&prefix))
+            .cloned()
+            .collect();
+        for row in rows {
+            if let Err(error) = self.release_pool_deposit_row(&row) {
+                tracing::error!(%error, row, "PoA application deposit not released");
+            }
+        }
+    }
+
     /// The deposit row of NFT folder `id`.
     pub(crate) fn nft_folder_row(id: u64) -> String {
         format!("nft-folder:{id}")

@@ -58,7 +58,8 @@ pub(super) enum PoaAction {
     },
     /// Apply for membership with the commitment to your dossier. The account
     /// that signs is the one that becomes a member: an authority applies with
-    /// `--quorum-keys`.
+    /// `--quorum-keys`. The application locks a deposit until it is decided or
+    /// withdrawn: 1 BUD, more once the domain's table is past half full.
     Apply {
         #[command(flatten)]
         signer: DoorSigner,
@@ -69,6 +70,15 @@ pub(super) enum PoaAction {
         /// final: commit to the dossier with a random salt.
         #[arg(long, required = true)]
         kyc_commitment: String,
+    },
+    /// Take your own application back before it is decided. The deposit it
+    /// locked returns with it.
+    Withdraw {
+        #[command(flatten)]
+        signer: DoorSigner,
+        /// The settlement domain id.
+        #[arg(long, required = true)]
+        domain: u32,
     },
     /// Approve an application.
     Approve {
@@ -158,6 +168,9 @@ fn write_of(action: &PoaAction) -> Result<Option<(&DoorSigner, PoAOnboardingTx)>
                 kyc_commitment: commitment(kyc_commitment)?,
             };
             (signer, apply)
+        }
+        PoaAction::Withdraw { signer, domain } => {
+            (signer, PoAOnboardingTx::Withdraw { domain: *domain })
         }
         PoaAction::Approve {
             signer,
@@ -297,6 +310,10 @@ mod tests {
                 domain: 7,
                 kyc_commitment: [0x22; 32]
             })
+        );
+        assert_eq!(
+            write(&format!("withdraw {key}")),
+            Ok(PoAOnboardingTx::Withdraw { domain: 7 })
         );
         assert_eq!(
             write(&format!("approve {key} --member {member} --valid-for 9")),

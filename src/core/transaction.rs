@@ -3030,6 +3030,10 @@ fn encode_poa_onboarding_tx(
             put_fixed(out, kyc_commitment);
             put_u64(out, *validity_horizon);
         }
+        T::Withdraw { domain } => {
+            put_u8(out, 7);
+            put_u32(out, *domain);
+        }
     }
 }
 

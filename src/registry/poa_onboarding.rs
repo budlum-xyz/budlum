@@ -106,6 +106,8 @@ pub enum OnboardingDecision {
     /// By [`PoAOnboarding::whitelist`] the first time the expiry is observed so
     /// The audit trail explains *why* a formerly-active member vanished.
     KycExpired { applicant: Address, at_block: u64 },
+    /// The candidate took a pending application back.
+    Withdrawn { applicant: Address },
 }
 
 /// This type is exposed for the callers of `PoaDomainRecord::audit`.
@@ -322,7 +324,7 @@ impl PoAOnboarding {
                         return Err("PoA onboarding audit records invalid expiry horizon");
                     }
                 }
-                OnboardingDecision::KycExpired { .. } => {}
+                OnboardingDecision::KycExpired { .. } | OnboardingDecision::Withdrawn { .. } => {}
             }
         }
         Ok(())
@@ -446,6 +448,27 @@ impl PoAOnboarding {
                 applicant,
                 kyc_commitment,
             },
+        });
+        Ok(())
+    }
+
+    /// The candidate takes a pending application back.
+    ///
+    /// # Errors
+    ///
+    /// See [`PoaMembershipRegistry::withdraw`].
+    fn withdraw(
+        &mut self,
+        domain: DomainId,
+        applicant: Address,
+        at_block: u64,
+    ) -> Result<(), PoaMembershipError> {
+        self.registry.withdraw(domain, applicant)?;
+        self.push_audit(OnboardingEvent {
+            domain,
+            at_block,
+            actor: applicant,
+            decision: OnboardingDecision::Withdrawn { applicant },
         });
         Ok(())
     }
@@ -693,6 +716,10 @@ impl PoAOnboarding {
                     hasher.update(applicant.as_bytes());
                     hasher.update(at_block.to_le_bytes());
                 }
+                OnboardingDecision::Withdrawn { applicant } => {
+                    hasher.update([7u8]);
+                    hasher.update(applicant.as_bytes());
+                }
             }
         }
         hasher.update((self.logged_expiry.len() as u64).to_le_bytes());
@@ -881,6 +908,29 @@ pub enum PoAOnboardingTx {
         kyc_commitment: KycCommitment,
         validity_horizon: u64,
     },
+    /// A candidate takes its own pending application back, and the deposit
+    /// behind it. It needs nobody's consent, so an admin that decides nothing
+    /// holds no money. APPENDED (tag `7`).
+    Withdraw { domain: DomainId },
+}
+
+impl PoAOnboardingTx {
+    /// Whose application of which domain this operation opens or closes, when
+    /// `sender` sends it.
+    pub(crate) const fn application_of(&self, sender: &Address) -> Option<(DomainId, Address)> {
+        match self {
+            Self::SubmitApplication { domain, .. } | Self::Withdraw { domain } => {
+                Some((*domain, *sender))
+            }
+            Self::Approve { domain, member, .. } | Self::Reject { domain, member, .. } => {
+                Some((*domain, *member))
+            }
+            Self::AddAdmin { .. }
+            | Self::RemoveAdmin { .. }
+            | Self::Revoke { .. }
+            | Self::RenewKyc { .. } => None,
+        }
+    }
 }
 
 /// Run one `PoA` admission operation with the authority the SENDER actually
@@ -977,6 +1027,7 @@ pub fn execute_poa_onboarding_tx(
             at_block,
             validity_horizon,
         ),
+        PoAOnboardingTx::Withdraw { domain } => state.withdraw(domain, *sender, at_block),
     }
 }
 

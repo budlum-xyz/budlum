@@ -688,6 +688,7 @@ fn remove_domain(state: &mut AccountState, domain_id: DomainId) -> Result<(), St
         .record_domain_departure(domain_id, height, |id| domains.get(id).is_some());
     state.external_roots.remove(&domain_id);
     state.poa_onboarding.forget_domain(domain_id);
+    state.release_application_deposits(domain_id);
     state.poa_admitted.remove(&domain_id);
     state.bridge_state.consensus_sentry.forget_domain(
         &crate::cross_domain::external::sentry::ConsensusSentry::domain_key_for_id(domain_id),
@@ -5011,8 +5012,6 @@ mod tests {
         let boss = operator(&ended);
         register_funded(&mut state, &ended);
         register_funded(&mut state, &pow(332));
-        let committed = state.total_bud_committed();
-        let left = state.get_balance(&boss);
 
         state.current_block_height = 7;
         for id in [331, 332] {
@@ -5028,7 +5027,18 @@ mod tests {
             state.external_roots.insert(id, [0x7F; 32]);
             state.poa_onboarding.add_admin(id, boss);
             state.poa_admitted.insert(id, BTreeSet::from([boss]));
+            state.add_balance(&boss, crate::tokenomics::BUD_UNIT);
+            state
+                .poa_onboarding
+                .submit_application(id, boss, [0x7C; 32], 7)
+                .expect("an application");
+            state
+                .settle_application_deposit(id, &boss, 0)
+                .expect("its deposit");
         }
+        let applied = state.total_pool_deposit_supply();
+        let left = state.get_balance(&boss);
+        let committed = state.total_bud_committed();
         let retire = SettlementTx::RetireDomain { domain_id: 331 };
 
         // Not a stranger, and not before the window after the last commitment.
@@ -5047,7 +5057,12 @@ mod tests {
 
         state.current_block_height = due;
         execute_settlement_tx(&mut state, &ctx(boss), &retire).expect("the domain retires");
-        assert_eq!(state.get_balance(&boss), left + MIN_DOMAIN_OPERATOR_BOND);
+        // The bond, and the deposit of the application to 331 alone.
+        assert_eq!(state.total_pool_deposit_supply(), applied / 2);
+        assert_eq!(
+            u128::from(state.get_balance(&boss)),
+            u128::from(left + MIN_DOMAIN_OPERATOR_BOND) + applied / 2
+        );
         assert_eq!(state.total_bud_committed(), committed);
 
         let waiting =
