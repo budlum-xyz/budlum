@@ -106,6 +106,14 @@ impl ContentId {
         }
     }
 
+    /// Whether both ids name the same bytes. The digest alone decides: the
+    /// length and the rule next to it are what a record says, and a record
+    /// that says another length still names the bytes of its digest.
+    #[must_use]
+    pub(crate) fn names_same_bytes(&self, other: &Self) -> bool {
+        self.digest == other.digest
+    }
+
     /// The 32-byte digest of the id.
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; 32] {

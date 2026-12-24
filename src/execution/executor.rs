@@ -1382,6 +1382,7 @@ impl Executor {
                             .validate_ai_declared_asset(
                                 req.input_ref.as_slice(),
                                 &perception.asset_id,
+                                &perception.content_id,
                                 &tx.from,
                             )
                             .map_err(|e| BudlumError::validation("ai_data_access_denied", e))?;
@@ -2884,6 +2885,7 @@ impl Executor {
                         .validate_ai_declared_asset(
                             req.input_ref.as_slice(),
                             &perception.asset_id,
+                            &perception.content_id,
                             &tx.from,
                         )
                         .map_err(|e| BudlumError::validation("ai_data_access_denied", e))?;

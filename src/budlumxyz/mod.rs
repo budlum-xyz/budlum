@@ -264,10 +264,11 @@ impl BudlumxyzRegistry {
     pub fn root(&self) -> [u8; 32] {
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
-        // V3: the app map and the governor set carry their counts and a
+        // V4: the whole manifest id is committed, its kind and length with
+        // the digest. V3: the app map and the governor set carry their counts and a
         // boundary between the two sections, so an app row cannot be read
         // as a governor entry or the other way round.
-        hasher.update(b"BDLM_HUB_REGISTRY_V3");
+        hasher.update(b"BDLM_HUB_REGISTRY_V4");
         hasher.update(self.next_app_id.to_le_bytes());
         hasher.update((self.apps.len() as u64).to_le_bytes());
         for (id, app) in &self.apps {
@@ -296,7 +297,7 @@ impl BudlumxyzRegistry {
             match app.manifest_id {
                 Some(manifest_id) => {
                     hasher.update([1u8]);
-                    hasher.update(manifest_id.digest);
+                    hasher.update(manifest_id.canonical_bytes());
                 }
                 None => hasher.update([0u8]),
             }

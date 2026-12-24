@@ -2325,7 +2325,9 @@ mod rpc_tests {
         let listed_owner = alice;
         let listed_asset = DataAsset::new(
             listed_owner,
-            crate::bud::ContentId::from_public_digest([0x77u8; 32], 0),
+            // The length a real listing carries: the guards below look
+            // content up by a digest alone.
+            crate::bud::ContentId::from_public_digest([0x77u8; 32], 4096),
             [0x66; 32],
             false,
         );
@@ -2338,7 +2340,7 @@ mod rpc_tests {
             .marketplace
             .protected_content
             .bind(
-                crate::bud::ContentId::from_public_digest([0x77u8; 32], 0),
+                crate::bud::ContentId::from_public_digest([0x77u8; 32], 4096),
                 listed_asset_id,
                 listed_owner,
                 listed_owner,
