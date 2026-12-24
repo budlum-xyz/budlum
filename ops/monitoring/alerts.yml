@@ -186,6 +186,19 @@ groups:
         annotations:
           summary: "{{ $value }} lane B leaves left on {{ $labels.node }}"
 
+      - alert: BudlumLaneAHcleLow
+        # Every block a validator leads opens one link of its HCLE chain, and
+        # its node registers the next chain by itself at 65,536 links (three
+        # epochs before that one counts). Below that something kept it from
+        # registering. A validator without a link leads no block. -1 is a node
+        # without a validator.
+        expr: budlum_lane_a_hcle_links_left >= 0 and budlum_lane_a_hcle_links_left < 60000
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} blocks left in the HCLE chain of {{ $labels.node }}"
+
       - alert: BudlumLaneBHcleLow
         # A lock its member leads opens one link of the member's HCLE chain.
         # A member without a link leads no lock.

@@ -1183,9 +1183,14 @@ async fn async_main() {
             } else {
                 None
             };
-            // HCLE Chain: the seed comes from the file the environment
-            // names, else from the key file; never from the config or a log.
-            let hcle_chain =
+            // HCLE chains: those of the key file's lane seed, which the
+            // consensus-key registration names, and those of the seed file
+            // the environment names; never a seed from the config or a log. A
+            // validator that moves to a seed file needs both for the epochs
+            // until its registration counts.
+            let chain_id = config.network.chain_id().0;
+            let file_chains = keys.as_ref().and_then(|k| k.hcle_chains(chain_id).ok());
+            let seed_chains =
                 std::env::var(budlum_core::consensus::hash_chain_election::HCLE_SEED_FILE_ENV)
                     .ok()
                     .filter(|path| !path.is_empty())
@@ -1195,35 +1200,23 @@ async fn async_main() {
                             .map(|signer| signer.address())
                             .or_else(|| keys.as_ref().map(ValidatorKeys::address))?
                             .0;
-                        let built = budlum_core::consensus::hash_chain_election::read_seed_file(
+                        match budlum_core::consensus::hash_chain_election::read_seed_file(
                             std::path::Path::new(&path),
-                        )
-                        .and_then(|seed| {
-                            budlum_core::consensus::hash_chain_election::chain_for_network(
-                                address,
-                                seed,
-                                config.network.chain_id().0,
-                            )
-                            .map_err(|e| format!("{e:?}"))
-                        });
-                        match built {
-                            Ok(chain) => Some(chain),
-                            // The chain of another seed is not the one the
-                            // validator registered: a node on it would win no
-                            // slot while its stake counts.
+                        ) {
+                            Ok(seed) => Some(
+                                budlum_core::consensus::hash_chain_election::HcleChains::new(
+                                    address,
+                                    seed.into(),
+                                    chain_id,
+                                ),
+                            ),
+                            // A node that ignored the file would win no slot
+                            // while its stake counts.
                             Err(e) => {
-                                eprintln!(
-                                    "CRITICAL: HCLE Chain not loaded: {e}; refusing to start"
-                                );
+                                eprintln!("CRITICAL: HCLE seed not loaded: {e}; refusing to start");
                                 std::process::exit(1);
                             }
                         }
-                    })
-                    // Without a seed file the chain comes from the key file's
-                    // lane seed: the one the consensus-key registration names.
-                    .or_else(|| {
-                        keys.as_ref()
-                            .and_then(|k| k.hcle_chain(config.network.chain_id().0).ok())
                     });
             // The lane A signer is ready before the node starts, built on
             // its own thread beside the work-lane key load. Its tree comes
@@ -1232,20 +1225,19 @@ async fn async_main() {
             // stored. A node that met that cost at its first checkpoint did
             // so holding the chain, with every other task of the node waiting
             // on it.
-            let lane_a_chain_id = config.network.chain_id().0;
             let lane_a_derivation = keys.clone().map(|k| {
                 tracing::info!("Building the lane A signer before the node starts");
-                std::thread::spawn(move || k.lane_signer(lane_a_chain_id))
+                std::thread::spawn(move || k.lane_signer(chain_id))
             });
             let engine = if let Some(signer) = hsm_signer {
                 PoSEngine::with_signer(pos_config, keys, signer)
             } else {
                 PoSEngine::new(pos_config, keys)
             };
-            let engine = match hcle_chain {
-                Some(chain) => engine.with_hcle_chain(chain),
-                None => engine,
-            };
+            let engine = [file_chains, seed_chains]
+                .into_iter()
+                .flatten()
+                .fold(engine, PoSEngine::with_hcle_chains);
             // What this validator key signed is written down before it signs.
             // A devnet key seals no block and is nobody's stake.
             let engine = match &config.validator_key_file {

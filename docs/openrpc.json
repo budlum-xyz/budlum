@@ -2177,7 +2177,7 @@
       "x-listener": "public"
     },
     {
-      "description": "The facts the chain holds about one validator: bond, delegation,\ncommission, jail and slash record, missed epochs and suspension, lane\nkeys. No score.",
+      "description": "The facts the chain holds about one validator: bond, delegation,\ncommission, jail and slash record, missed epochs and suspension, lane\nkeys, and the HCLE chain in force and the one that waits. No score.",
       "name": "bud_validatorProfile",
       "paramStructure": "by-position",
       "params": [
@@ -2194,7 +2194,7 @@
         "name": "result",
         "schema": {}
       },
-      "summary": "The facts the chain holds about one validator: bond, delegation, commission, jail and slash record, missed epochs and suspension, lane keys.",
+      "summary": "The facts the chain holds about one validator: bond, delegation, commission, jail and slash record, missed epochs and suspension, lane keys, and the HCLE chain in force and the one that waits.",
       "x-effect": "read",
       "x-listener": "public"
     },

@@ -14,43 +14,45 @@
 //! opens `c` for validator A does not open it for validator B, and A's published
 //! reveal gives B no eligibility value of its own.
 //!
-//! This module is the standalone part: the chain, the checkpoints, reveal
-//! checking, eligibility output and epoch randomness. Block and registry
-//! wiring is a separate consensus commit.
+//! A chain ends: a full one opens a million blocks of its validator, months
+//! of them on a small network. The next chain takes over three epochs after
+//! its registration, and one seed holds many chains ([`HcleChains`]), so a
+//! node registers the next one by itself and needs no new secret and no
+//! restart.
 
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Links in a full chain (`L = 2^20`).
 pub const HCLE_CHAIN_LENGTH: u64 = 1 << 20;
 /// One stored link per this many positions (32 KiB for a full chain).
-/// WIRING: consensus surface kept public for the QC, HCLE and handoff wiring; production callers land with it.
-pub const HCLE_CHECKPOINT_INTERVAL: u64 = 1024;
-/// A validator registers a new chain once fewer links than this remain.
-/// WIRING: consensus surface kept public for the QC, HCLE and handoff wiring; production callers land with it.
-pub const HCLE_EXHAUSTION_FLOOR: u64 = 1 << 16;
+const HCLE_CHECKPOINT_INTERVAL: u64 = 1024;
+/// A validator registers its next chain once this part of a chain is left: a
+/// sixteenth, 65,536 blocks of its own in production.
+const HCLE_LOW_WATER_DIVISOR: u64 = 16;
+/// How many chains one seed holds, one after another: eight million blocks of
+/// one validator in production, a quarter of a million on a devnet.
+const HCLE_CHAINS_PER_SEED: u32 = 8;
+const HCLE_DEV_CHAINS_PER_SEED: u32 = 64;
 /// Epochs between a registration and the first proposal it can open.
-/// WIRING: consensus surface kept public for the QC, HCLE and handoff wiring; production callers land with it.
-pub const HCLE_ACTIVATION_DELAY_EPOCHS: u64 = 3;
+const HCLE_ACTIVATION_DELAY_EPOCHS: u64 = 3;
 /// Links in the chain of a development or test key set. Mainnet registrations
 /// carry [`HCLE_CHAIN_LENGTH`]; a full chain costs a million hashes to build.
-/// WIRING: consensus surface kept public for the QC, HCLE and handoff wiring; production callers land with it.
-pub const HCLE_DEV_CHAIN_LENGTH: u64 = 1 << 12;
+const HCLE_DEV_CHAIN_LENGTH: u64 = 1 << 12;
 /// Checkpoint interval of a development chain.
-/// WIRING: consensus surface kept public for the QC, HCLE and handoff wiring; production callers land with it.
-pub const HCLE_DEV_CHECKPOINT_INTERVAL: u64 = 1 << 6;
+const HCLE_DEV_CHECKPOINT_INTERVAL: u64 = 1 << 6;
 
 const LINK_TAG: &[u8] = b"BDLM_HCLE_LINK_V1";
 const ELIG_TAG: &[u8] = b"BDLM_HCLE_ELIG_V1";
 const EPOCH_TAG: &[u8] = b"BDLM_HCLE_EPOCH_V1";
+const NEXT_SEED_TAG: &[u8] = b"BDLM_HCLE_NEXT_CHAIN_SEED_V1";
 
 /// One link of the chain.
 pub type Link = [u8; 32];
 
 /// The identity a chain is bound to: the validator address bytes.
-/// WIRING: consensus surface kept public for the QC, HCLE and handoff wiring; production callers land with it.
-pub type ValidatorId = [u8; 32];
+type ValidatorId = [u8; 32];
 
 fn absorb(hasher: &mut Sha3_256, field: &[u8]) {
     hasher.update((field.len() as u64).to_le_bytes());
@@ -58,9 +60,7 @@ fn absorb(hasher: &mut Sha3_256, field: &[u8]) {
 }
 
 /// `x_{j+1}` from `x_j`, for one validator.
-#[must_use]
-/// WIRING: consensus surface kept public for the QC, HCLE and handoff wiring; production callers land with it.
-pub fn next_link(validator: &ValidatorId, x: &Link) -> Link {
+fn next_link(validator: &ValidatorId, x: &Link) -> Link {
     let mut hasher = Sha3_256::new();
     absorb(&mut hasher, LINK_TAG);
     absorb(&mut hasher, validator);
@@ -69,9 +69,7 @@ pub fn next_link(validator: &ValidatorId, x: &Link) -> Link {
 }
 
 /// Whether `reveal` is the preimage of `commitment` for this validator.
-#[must_use]
-/// WIRING: consensus surface kept public for the QC, HCLE and handoff wiring; production callers land with it.
-pub fn reveal_matches(validator: &ValidatorId, commitment: &Link, reveal: &Link) -> bool {
+fn reveal_matches(validator: &ValidatorId, commitment: &Link, reveal: &Link) -> bool {
     next_link(validator, reveal) == *commitment
 }
 
@@ -112,7 +110,6 @@ pub fn epoch_randomness(chain_id: u64, epoch: u64, reveals: &[Link]) -> [u8; 32]
 
 /// Why a chain could not be built or advanced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-/// WIRING: consensus surface kept public for the QC, HCLE and handoff wiring; production callers land with it.
 pub enum HcleError {
     /// The length is zero, above [`HCLE_CHAIN_LENGTH`], or not a multiple of
     /// the checkpoint interval.
@@ -127,17 +124,17 @@ pub enum HcleError {
     NotActive,
     /// A replacement is bound to a different validator identity.
     WrongValidator,
+    /// The registered commitment is no link of the chains a node holds.
+    NotHeld,
 }
 
 /// The secret side: a validator's chain with its checkpoints.
-pub struct HcleChain {
+pub(crate) struct HcleChain {
     validator: ValidatorId,
     length: u64,
     interval: u64,
     /// `checkpoints[k] = x_{k * interval}`, up to and including `x_L`.
     checkpoints: Vec<Link>,
-    /// Reveals made so far. The registered commitment is `x_{L - spent}`.
-    spent: u64,
 }
 
 impl HcleChain {
@@ -147,7 +144,7 @@ impl HcleChain {
     ///
     /// Never for the fixed parameters; the signature matches
     /// [`Self::with_parameters`].
-    pub fn new(validator: ValidatorId, seed: Link) -> Result<Self, HcleError> {
+    fn new(validator: ValidatorId, seed: Link) -> Result<Self, HcleError> {
         Self::with_parameters(validator, seed, HCLE_CHAIN_LENGTH, HCLE_CHECKPOINT_INTERVAL)
     }
 
@@ -157,8 +154,7 @@ impl HcleChain {
     /// # Errors
     ///
     /// Never for the fixed parameters.
-    /// WIRING: consensus surface kept public for the QC, HCLE and handoff wiring; production callers land with it.
-    pub fn new_dev(validator: ValidatorId, seed: Link) -> Result<Self, HcleError> {
+    fn new_dev(validator: ValidatorId, seed: Link) -> Result<Self, HcleError> {
         Self::with_parameters(
             validator,
             seed,
@@ -174,8 +170,7 @@ impl HcleChain {
     ///
     /// [`HcleError::BadLength`] unless `0 < length <= HCLE_CHAIN_LENGTH`,
     /// `interval > 0` and `interval` divides `length`.
-    /// WIRING: consensus surface kept public for the QC, HCLE and handoff wiring; production callers land with it.
-    pub fn with_parameters(
+    pub(crate) fn with_parameters(
         validator: ValidatorId,
         seed: Link,
         length: u64,
@@ -203,41 +198,13 @@ impl HcleChain {
             length,
             interval,
             checkpoints,
-            spent: 0,
         })
     }
 
-    /// The commitment currently registered: `x_{L - spent}`.
+    /// The commitment the chain is registered with: its head, `x_L`.
     #[must_use]
-    pub fn commitment(&self) -> Link {
-        self.link_at(self.length - self.spent)
-    }
-
-    /// Links not yet revealed.
-    #[must_use]
-    pub fn remaining(&self) -> u64 {
-        self.length - self.spent
-    }
-
-    /// Whether the validator should register a new chain.
-    #[must_use]
-    /// Test fixture: rotation is decided by the chain registration path.
-    #[cfg(test)]
-    pub(crate) fn needs_rotation(&self) -> bool {
-        self.remaining() < HCLE_EXHAUSTION_FLOOR.min(self.length)
-    }
-
-    /// The reveal for the next proposal: the preimage of the commitment.
-    ///
-    /// # Errors
-    ///
-    /// [`HcleError::Exhausted`] when no link is left.
-    /// WIRING: the reveal tick calls this through the health and authority loop - the production caller lands with the hcle wiring.
-    pub fn next_reveal(&self) -> Result<Link, HcleError> {
-        if self.spent >= self.length {
-            return Err(HcleError::Exhausted);
-        }
-        Ok(self.link_at(self.length - self.spent - 1))
+    pub(crate) fn commitment(&self) -> Link {
+        self.link_at(self.length)
     }
 
     /// The reveal that opens the commitment `x_remaining`, that is `x_{remaining - 1}`.
@@ -250,7 +217,7 @@ impl HcleChain {
     ///
     /// [`HcleError::Exhausted`] when `remaining` is zero and
     /// [`HcleError::BadLength`] when it is above the chain length.
-    pub fn reveal_for_remaining(&self, remaining: u64) -> Result<Link, HcleError> {
+    pub(crate) fn reveal_for_remaining(&self, remaining: u64) -> Result<Link, HcleError> {
         if remaining == 0 {
             return Err(HcleError::Exhausted);
         }
@@ -260,23 +227,16 @@ impl HcleChain {
         Ok(self.link_at(remaining - 1))
     }
 
-    /// Links in this chain.
-    #[must_use]
-    pub const fn length(&self) -> u64 {
-        self.length
+    /// The reveal of the first block a chain opens.
+    #[cfg(test)]
+    pub(crate) fn first_reveal(&self) -> Link {
+        self.link_at(self.length - 1)
     }
 
-    /// Records that the reveal of a canonical block was accepted.
-    ///
-    /// # Errors
-    ///
-    /// [`HcleError::Exhausted`] when no link is left.
-    pub fn advance(&mut self) -> Result<(), HcleError> {
-        if self.spent >= self.length {
-            return Err(HcleError::Exhausted);
-        }
-        self.spent += 1;
-        Ok(())
+    /// Links in this chain.
+    #[must_use]
+    pub(crate) const fn length(&self) -> u64 {
+        self.length
     }
 
     /// `x_j`, recomputed from the nearest checkpoint below it.
@@ -304,14 +264,147 @@ impl std::fmt::Debug for HcleChain {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HcleChain")
             .field("length", &self.length)
-            .field("spent", &self.spent)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The chains one seed holds, one after another: chain 0 starts at the seed,
+/// chain `n` at a seed derived from it and `n`.
+///
+/// A node opens the chain the state names, whichever of its chains that is, so
+/// a rotation needs no restart: the old chain opens the blocks of the three
+/// epochs before the new one counts, and the new one the blocks after.
+pub struct HcleChains {
+    validator: ValidatorId,
+    chain_id: u64,
+    seed: Zeroizing<Link>,
+    /// The two chains used last, the latest at the end: the one in force and
+    /// the one after it.
+    held: Vec<(u32, HcleChain)>,
+    /// The last commitment no chain held, so a node that asks at every block
+    /// does not hash every chain each time.
+    absent: Option<HcleCommitment>,
+}
+
+impl HcleChains {
+    /// The chains of `validator` under `seed` on `chain_id`. A chain is built
+    /// when it is first asked for.
+    #[must_use]
+    pub const fn new(validator: ValidatorId, seed: Zeroizing<Link>, chain_id: u64) -> Self {
+        Self {
+            validator,
+            chain_id,
+            seed,
+            held: Vec::new(),
+            absent: None,
+        }
+    }
+
+    /// How many chains the seed holds.
+    fn count(&self) -> u32 {
+        if chain_length_for_network(self.chain_id) == HCLE_CHAIN_LENGTH {
+            HCLE_CHAINS_PER_SEED
+        } else {
+            HCLE_DEV_CHAINS_PER_SEED
+        }
+    }
+
+    /// Chain `number`; `None` past the last one.
+    fn hold(&mut self, number: u32) -> Option<&HcleChain> {
+        if number >= self.count() {
+            return None;
+        }
+        let entry = match self.held.iter().position(|(held, _)| *held == number) {
+            Some(at) => self.held.remove(at),
+            None => {
+                let mut seed = if number == 0 {
+                    *self.seed
+                } else {
+                    let mut hasher = Sha3_256::new();
+                    absorb(&mut hasher, NEXT_SEED_TAG);
+                    absorb(&mut hasher, self.seed.as_slice());
+                    absorb(&mut hasher, &number.to_le_bytes());
+                    hasher.finalize().into()
+                };
+                let built = chain_for_network(self.validator, seed, self.chain_id);
+                seed.zeroize();
+                (number, built.ok()?)
+            }
+        };
+        self.held.push(entry);
+        if self.held.len() > 2 {
+            self.held.remove(0);
+        }
+        self.held.last().map(|(_, chain)| chain)
+    }
+
+    /// What chain `number` is registered with: its head and its length.
+    /// `None` past the last chain of the seed.
+    pub fn registration(&mut self, number: u32) -> Option<(Link, u64)> {
+        self.hold(number)
+            .map(|chain| (chain.commitment(), chain.length()))
+    }
+
+    /// The number of the chain `registered` is a link of; `None` when it is
+    /// one of another seed or another validator.
+    pub fn find(&mut self, registered: &HcleCommitment) -> Option<u32> {
+        if registered.validator != self.validator || self.absent == Some(*registered) {
+            return None;
+        }
+        // Chains are used in order: the one held last, then the ones after it.
+        let first = self.held.last().map_or(0, |(number, _)| *number);
+        let count = self.count();
+        for step in 0..count {
+            let number = first.saturating_add(step) % count;
+            let at = registered.remaining;
+            let holds = self.hold(number).is_some_and(|chain| {
+                at <= chain.length && chain.link_at(at) == registered.commitment
+            });
+            if holds {
+                return Some(number);
+            }
+        }
+        self.absent = Some(*registered);
+        None
+    }
+
+    /// The reveal that opens `registered`.
+    ///
+    /// # Errors
+    ///
+    /// [`HcleError::NotHeld`] when it is no link of these chains and
+    /// [`HcleError::Exhausted`] when it is the last link of one.
+    pub fn reveal_for(&mut self, registered: &HcleCommitment) -> Result<Link, HcleError> {
+        let number = self.find(registered).ok_or(HcleError::NotHeld)?;
+        self.hold(number)
+            .ok_or(HcleError::NotHeld)?
+            .reveal_for_remaining(registered.remaining)
+    }
+
+    /// The registration that follows the chain `registered` is a link of: the
+    /// first chain of the seed when it is a link of none.
+    pub fn registration_after(
+        &mut self,
+        registered: Option<&HcleCommitment>,
+    ) -> Option<(Link, u64)> {
+        let number = registered
+            .and_then(|registered| self.find(registered))
+            .map_or(0, |number| number.saturating_add(1));
+        self.registration(number)
+    }
+}
+
+impl std::fmt::Debug for HcleChains {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HcleChains")
+            .field("validator", &self.validator)
+            .field("held", &self.held)
             .finish_non_exhaustive()
     }
 }
 
 /// The chain side: one validator's registered commitment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-/// WIRING: consensus surface kept public for the QC, HCLE and handoff wiring; production callers land with it.
 pub struct HcleCommitment {
     validator: ValidatorId,
     commitment: Link,
@@ -338,6 +431,16 @@ impl HcleCommitment {
             commitment,
             remaining: length,
         })
+    }
+
+    /// The registered chain a node's answer names, at the link it names.
+    #[must_use]
+    pub const fn at(validator: ValidatorId, commitment: Link, remaining: u64) -> Self {
+        Self {
+            validator,
+            commitment,
+            remaining,
+        }
     }
 
     /// The commitment the next reveal must hash to.
@@ -481,6 +584,36 @@ impl HcleRegistration {
         self.active.as_ref()
     }
 
+    /// The chain that waits for its first epoch after `epoch`, and that epoch.
+    #[must_use]
+    pub fn waiting(&self, epoch: u64) -> Option<(&HcleCommitment, u64)> {
+        self.pending
+            .as_ref()
+            .filter(|pending| epoch < pending.activation_epoch)
+            .map(|pending| (&pending.chain, pending.activation_epoch))
+    }
+
+    /// The links the newest registered chain still opens.
+    #[must_use]
+    pub fn links_left(&self, epoch: u64) -> Option<u64> {
+        self.waiting(epoch)
+            .map(|(chain, _)| chain)
+            .or_else(|| self.at_epoch(epoch))
+            .map(HcleCommitment::remaining)
+    }
+
+    /// The chain in force at `epoch` when it is about to run out and nothing
+    /// waits to replace it: the time to register the next one.
+    #[must_use]
+    pub fn running_out(&self, chain_id: u64, epoch: u64) -> Option<&HcleCommitment> {
+        if self.waiting(epoch).is_some() {
+            return None;
+        }
+        let low_water = chain_length_for_network(chain_id) / HCLE_LOW_WATER_DIVISOR;
+        self.at_epoch(epoch)
+            .filter(|in_force| in_force.remaining <= low_water)
+    }
+
     /// Apply a reveal only after a block becomes canonical. A failed reveal
     /// must not activate a pending rotation or consume a link.
     ///
@@ -558,7 +691,7 @@ pub fn chain_length_for_network(chain_id: u64) -> u64 {
 /// # Errors
 ///
 /// Never for the fixed parameters.
-pub fn chain_for_network(
+pub(crate) fn chain_for_network(
     validator: ValidatorId,
     seed: Link,
     chain_id: u64,
@@ -639,14 +772,14 @@ mod tests {
     #[test]
     fn valid_reveal_opens_the_commitment() {
         let chain = short();
-        let reveal = chain.next_reveal().unwrap();
+        let reveal = chain.first_reveal();
         assert!(reveal_matches(&A, &chain.commitment(), &reveal));
     }
 
     #[test]
     fn wrong_preimage_is_refused() {
         let chain = short();
-        let mut reveal = chain.next_reveal().unwrap();
+        let mut reveal = chain.first_reveal();
         reveal[0] ^= 1;
         assert!(!reveal_matches(&A, &chain.commitment(), &reveal));
         let registered = HcleCommitment::register(A, chain.commitment(), 16).unwrap();
@@ -656,7 +789,7 @@ mod tests {
     #[test]
     fn one_valid_reveal_per_commitment() {
         let chain = short();
-        let valid = chain.next_reveal().unwrap();
+        let valid = chain.first_reveal();
         for byte in 0..=255u8 {
             let guess = [byte; 32];
             if guess != valid {
@@ -667,14 +800,13 @@ mod tests {
 
     #[test]
     fn commitment_follows_the_reveals() {
-        let mut chain = short();
+        let chain = short();
         let mut registered = HcleCommitment::register(A, chain.commitment(), 16).unwrap();
-        for step in 0..16u64 {
-            assert_eq!(registered.commitment(), &chain.commitment(), "step {step}");
-            let reveal = chain.next_reveal().unwrap();
+        for left in (0..16u64).rev() {
+            let reveal = chain.reveal_for_remaining(registered.remaining()).unwrap();
             assert_eq!(registered.apply(&reveal), Ok(true));
-            chain.advance().unwrap();
-            assert_eq!(registered.remaining(), 15 - step);
+            assert_eq!(registered.remaining(), left);
+            assert_eq!(registered.commitment(), &chain.link_at(left));
         }
         // The last reveal was the seed itself.
         assert_eq!(registered.commitment(), &SEED);
@@ -691,28 +823,105 @@ mod tests {
 
     #[test]
     fn exhausted_chain_is_not_eligible() {
-        let mut chain = HcleChain::with_parameters(A, SEED, 4, 2).unwrap();
+        let chain = HcleChain::with_parameters(A, SEED, 4, 2).unwrap();
         let mut registered = HcleCommitment::register(A, chain.commitment(), 4).unwrap();
-        for _ in 0..4 {
-            let reveal = chain.next_reveal().unwrap();
+        for left in (1..=4).rev() {
+            let reveal = chain.reveal_for_remaining(left).unwrap();
             assert_eq!(registered.apply(&reveal), Ok(true));
-            chain.advance().unwrap();
         }
-        assert_eq!(chain.next_reveal(), Err(HcleError::Exhausted));
-        assert_eq!(chain.advance(), Err(HcleError::Exhausted));
+        assert_eq!(
+            chain.reveal_for_remaining(registered.remaining()),
+            Err(HcleError::Exhausted)
+        );
         assert!(!registered.is_eligible());
         assert!(!registered.accepts(&SEED));
         assert_eq!(registered.apply(&SEED), Err(HcleError::Exhausted));
     }
 
+    /// The last sixteenth of a chain is the time to register the next, until
+    /// a next one waits; and once that one counts, its own length does.
     #[test]
-    fn rotation_is_signalled_below_the_floor() {
-        let mut chain = HcleChain::with_parameters(A, SEED, 8, 4).unwrap();
-        assert!(!chain.needs_rotation());
-        for _ in 0..8 {
-            chain.advance().unwrap();
+    fn a_chain_runs_out_in_its_last_sixteenth_until_the_next_one_waits() {
+        const DEVNET: u64 = 45_262;
+        let floor = HCLE_DEV_CHAIN_LENGTH / 16;
+        let registered = |left| HcleRegistration::genesis(A, [left as u8; 32], left).unwrap();
+        assert!(registered(floor + 1).running_out(DEVNET, 9).is_none());
+        assert!(registered(floor).running_out(DEVNET, 9).is_some());
+        assert_eq!(registered(floor).links_left(9), Some(floor));
+        let mut rotating = registered(floor);
+        rotating
+            .register(A, [9; 32], HCLE_DEV_CHAIN_LENGTH, 9)
+            .unwrap();
+        for epoch in 9..9 + HCLE_ACTIVATION_DELAY_EPOCHS {
+            assert!(rotating.waiting(epoch).is_some());
+            assert!(rotating.running_out(DEVNET, epoch).is_none());
+            assert_eq!(rotating.at_epoch(epoch).unwrap().remaining(), floor);
+            assert_eq!(rotating.links_left(epoch), Some(HCLE_DEV_CHAIN_LENGTH));
         }
-        assert!(chain.needs_rotation());
+        let counts = 9 + HCLE_ACTIVATION_DELAY_EPOCHS;
+        assert!(rotating.waiting(counts).is_none());
+        assert!(rotating.running_out(DEVNET, counts).is_none());
+        assert_eq!(rotating.links_left(counts), Some(HCLE_DEV_CHAIN_LENGTH));
+        // Production: a sixteenth of a million is more blocks than the three
+        // epochs before a chain counts, whoever leads them.
+        for chain_id in [45_261, 45_260] {
+            let network = crate::core::chain_config::Network::from_chain_id(chain_id).unwrap();
+            let epochs = HCLE_ACTIVATION_DELAY_EPOCHS * network.consensus_params().epoch_len;
+            assert!(chain_length_for_network(chain_id) / HCLE_LOW_WATER_DIVISOR > 10 * epochs);
+        }
+        assert!(HcleRegistration::default().running_out(DEVNET, 1).is_none());
+        assert!(HcleRegistration::default().links_left(1).is_none());
+    }
+
+    /// One seed holds the chain a validator uses and every one it registers
+    /// after it, and tells which of them the state names.
+    #[test]
+    fn the_chains_of_a_seed_follow_each_other() {
+        const DEVNET: u64 = 45_262;
+        let mut chains = HcleChains::new(A, SEED.into(), DEVNET);
+        let first = chain_for_network(A, SEED, DEVNET).unwrap();
+        assert_eq!(
+            chains.registration_after(None),
+            Some((first.commitment(), HCLE_DEV_CHAIN_LENGTH)),
+            "chain 0 starts at the seed itself"
+        );
+        let mut heads = std::collections::BTreeSet::new();
+        for number in 0..HCLE_DEV_CHAINS_PER_SEED {
+            let (head, length) = chains.registration(number).unwrap();
+            assert!(heads.insert(head), "chain {number} repeats a head");
+            let registered = HcleCommitment::register(A, head, length).unwrap();
+            assert_eq!(chains.find(&registered), Some(number));
+            assert!(registered.accepts(&chains.reveal_for(&registered).unwrap()));
+            assert_eq!(
+                chains.registration_after(Some(&registered)),
+                chains.registration(number + 1)
+            );
+        }
+        assert!(chains.registration(HCLE_DEV_CHAINS_PER_SEED).is_none());
+
+        // Deep in a chain, and at its end: the next one still follows.
+        let deep = HcleCommitment::register(A, first.link_at(300), 300).unwrap();
+        assert_eq!(chains.reveal_for(&deep), Ok(first.link_at(299)));
+        let spent = HcleCommitment::at(A, SEED, 0);
+        assert_eq!(chains.reveal_for(&spent), Err(HcleError::Exhausted));
+        assert_eq!(
+            chains.registration_after(Some(&spent)),
+            chains.registration(1)
+        );
+
+        // A link at another place, of another validator or of another seed.
+        for foreign in [
+            HcleCommitment::register(A, first.link_at(300), 301).unwrap(),
+            HcleCommitment::register(B, first.commitment(), HCLE_DEV_CHAIN_LENGTH).unwrap(),
+            HcleCommitment::register(A, [3; 32], 16).unwrap(),
+            HcleCommitment::register(A, first.commitment(), HCLE_CHAIN_LENGTH).unwrap(),
+        ] {
+            assert_eq!(chains.find(&foreign), None);
+            assert_eq!(chains.reveal_for(&foreign), Err(HcleError::NotHeld));
+        }
+        assert_eq!(chains.find(&deep), Some(0));
+        let shown = format!("{chains:?}");
+        assert!(!shown.contains("[7, 7"), "the seed is not printed: {shown}");
     }
 
     #[test]
@@ -753,7 +962,7 @@ mod tests {
         // is not the reveal.
         let chain = short();
         let r = [2u8; 32];
-        let with_reveal = eligibility_output(&A, &chain.next_reveal().unwrap(), &r, 7, 5);
+        let with_reveal = eligibility_output(&A, &chain.first_reveal(), &r, 7, 5);
         let with_commitment = eligibility_output(&A, &chain.commitment(), &r, 7, 5);
         assert_ne!(with_reveal, with_commitment);
     }
@@ -796,7 +1005,7 @@ mod tests {
     #[test]
     fn another_validator_cannot_reuse_a_registered_commitment() {
         let chain = short();
-        let reveal = chain.next_reveal().unwrap();
+        let reveal = chain.first_reveal();
         // B registers A's commitment verbatim.
         let copied = HcleCommitment::register(B, chain.commitment(), 16).unwrap();
         assert!(
@@ -810,7 +1019,7 @@ mod tests {
     #[test]
     fn published_reveal_gives_no_eligibility_to_another_validator() {
         let chain = short();
-        let reveal = chain.next_reveal().unwrap();
+        let reveal = chain.first_reveal();
         let r = [2u8; 32];
         assert_ne!(
             eligibility_output(&A, &reveal, &r, 7, 5),
@@ -823,10 +1032,6 @@ mod tests {
         let chain = HcleChain::new_dev(A, SEED).unwrap();
         assert_eq!(chain.length(), HCLE_DEV_CHAIN_LENGTH);
         assert_eq!(chain.checkpoints.len(), 65);
-        assert_eq!(
-            chain.reveal_for_remaining(chain.length()),
-            chain.next_reveal()
-        );
     }
 
     #[test]
@@ -854,12 +1059,12 @@ mod tests {
         for epoch in 5..8 {
             assert!(registration.at_epoch(epoch).is_none());
             assert_eq!(
-                registration.apply(epoch, &first.next_reveal().unwrap()),
+                registration.apply(epoch, &first.first_reveal()),
                 Err(HcleError::NotActive)
             );
         }
         assert_eq!(registration.at_epoch(8).unwrap().remaining(), 4);
-        let first_reveal = first.next_reveal().unwrap();
+        let first_reveal = first.first_reveal();
         assert_eq!(registration.apply(8, &first_reveal), Ok(true));
         let before_rotation = registration.clone();
         assert_eq!(
@@ -883,10 +1088,7 @@ mod tests {
             Ok(false)
         );
         assert_eq!(registration, before);
-        assert_eq!(
-            registration.apply(11, &second.next_reveal().unwrap()),
-            Ok(true)
-        );
+        assert_eq!(registration.apply(11, &second.first_reveal()), Ok(true));
         assert_eq!(registration.at_epoch(11).unwrap().remaining(), 3);
     }
 
@@ -929,7 +1131,7 @@ mod tests {
         );
         assert_eq!(registration, before);
         assert_eq!(
-            registration.apply(3, &chain.next_reveal().unwrap()),
+            registration.apply(3, &chain.first_reveal()),
             Err(HcleError::NotActive)
         );
         assert_eq!(registration, before);

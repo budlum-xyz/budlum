@@ -70,17 +70,17 @@ fn chain_with(
     let hcle = WorkHcleChain::new(MEMBER, [0x52; 32], 16);
     // The validator leads its lane A slots with the HCLE chain of its keys,
     // registered at genesis so that it is active from the first block.
-    let slot_chain = || keys.hcle_chain(DEV).expect("the validator's HCLE chain");
+    let slot_chains = || keys.hcle_chains(DEV).expect("the validator's HCLE chains");
     let engine = match role {
         Role::Leader => PoSEngine::new(PoSConfig::default(), Some(keys.clone()))
             .with_lane_b_signer(MEMBER, signer, hcle)
-            .with_hcle_chain(slot_chain()),
+            .with_hcle_chains(slot_chains()),
         Role::ProducerOnly => {
-            PoSEngine::new(PoSConfig::default(), Some(keys.clone())).with_hcle_chain(slot_chain())
+            PoSEngine::new(PoSConfig::default(), Some(keys.clone())).with_hcle_chains(slot_chains())
         }
         Role::KeyFile(key) => PoSEngine::new(PoSConfig::default(), Some(keys.clone()))
             .with_work_lane_key(*key)
-            .with_hcle_chain(slot_chain()),
+            .with_hcle_chains(slot_chains()),
         Role::WorkerOnly => {
             PoSEngine::new(PoSConfig::default(), None).with_lane_b_signer(MEMBER, signer, hcle)
         }
@@ -461,6 +461,90 @@ fn a_validator_hands_its_lane_a_key_over_before_the_era_ends() {
     assert_eq!(next.era_start(), first.era_end());
     assert!(next.same_signer(&first), "the same lane seed and parameter");
     assert_eq!(key_of(&follower), first);
+}
+
+/// Leave the validator of `keys` with the last `left` links of its first HCLE
+/// chain.
+fn with_hcle_links(node: &mut Blockchain, keys: &ValidatorKeys, left: u64) {
+    let chain = keys.hcle_chain(DEV).expect("the validator's HCLE chain");
+    // The reveal of `left + 1` is the head the last `left` links hang on.
+    let head = chain.reveal_for_remaining(left + 1).expect("a link");
+    let validator = node.state.validators.get_mut(&keys.address()).unwrap();
+    validator.hcle = Some(
+        crate::consensus::hash_chain_election::HcleRegistration::genesis(
+            keys.address().0,
+            head,
+            left,
+        )
+        .expect("a shortened chain registers"),
+    );
+}
+
+/// The chains of a genesis have one length and end together. A validator whose
+/// chain ran out leads no slot, a new one counts three epochs after it is
+/// registered, and nothing registered one or said that it was time: a set of
+/// equal validators stopped producing within hours of each other.
+#[test]
+fn a_validator_registers_its_next_hcle_chain_before_the_last_link() {
+    let keys = ValidatorKeys::generate().unwrap();
+    let (mut leader, producer) = chain(&keys, true);
+    let (mut follower, _) = chain(&keys, false);
+    let low_water = crate::consensus::hash_chain_election::chain_length_for_network(DEV) / 16;
+    // Too few links for the blocks below: without a next chain they end.
+    let left = 40;
+    assert!(left < low_water);
+    for node in [&mut leader, &mut follower] {
+        with_hcle_links(node, &keys, left);
+        // The work lane is not in question here, and its fixture key signs
+        // sixteen blocks only.
+        let settlement = &mut node.state.settlement;
+        settlement.work_lane.members.clear();
+        settlement.ldf.committee_seats.clear();
+        settlement.ldf.committee = committee_set(&settlement.work_lane.lane_set(), &[]);
+    }
+    let mut chains = keys.hcle_chains(DEV).unwrap();
+    let (second, length) = chains.registration(1).unwrap();
+    let mut sent = Vec::new();
+    for height in 1..=2 * left {
+        let block = leader
+            .produce_block(producer)
+            .unwrap_or_else(|| panic!("no block at height {height}: the HCLE chain ran out"));
+        sent.extend(block.transactions.iter().filter_map(|tx| match tx.tx_type {
+            crate::core::transaction::TransactionType::RegisterHcle { commitment, length } => {
+                Some((commitment, length))
+            }
+            _ => None,
+        }));
+        follower
+            .validate_and_add_block(block)
+            .unwrap_or_else(|e| panic!("follower refused block {height}: {e}"));
+    }
+    assert_eq!(
+        sent,
+        vec![(second, length)],
+        "one registration, of the next chain"
+    );
+    let state = &follower.state;
+    let registered = state.validators[&producer].hcle.as_ref().unwrap();
+    let in_force = registered.at_epoch(state.epoch_index).unwrap();
+    assert_eq!(chains.find(in_force), Some(1), "the second chain leads now");
+    assert!(registered.waiting(state.epoch_index).is_none());
+}
+
+/// A validator whose account cannot pay for the registration leads until the
+/// last link and then stops.
+#[test]
+fn a_validator_without_a_next_hcle_chain_stops_at_the_last_link() {
+    let keys = ValidatorKeys::generate().unwrap();
+    let (mut leader, producer) = chain(&keys, true);
+    with_hcle_links(&mut leader, &keys, 3);
+    leader.state.accounts.get_mut(&producer).unwrap().balance = 0;
+    for height in 1..=3u64 {
+        assert!(leader.produce_block(producer).is_some(), "block {height}");
+    }
+    assert!(leader.produce_block(producer).is_none());
+    let registered = leader.state.validators[&producer].hcle.as_ref().unwrap();
+    assert_eq!(registered.links_left(leader.state.epoch_index), Some(0));
 }
 
 /// Lane A is dead on this chain: the fallback comes in the next slot.

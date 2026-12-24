@@ -568,16 +568,19 @@ enum ValidatorAction {
         #[arg(long, value_parser = parse_positive_fee)]
         fee: Option<u64>,
     },
-    /// Register this validator's HCLE Chain (`RegisterHcle`). The node
-    /// must run with the same seed file in `BUDLUM_HCLE_SEED_FILE`; the
-    /// chain becomes its leader-election proof three epochs later.
+    /// Register this validator's next HCLE chain (`RegisterHcle`): the one
+    /// its blocks open three epochs later. A node with the key file does this
+    /// by itself before a chain runs out; the command is for a node that
+    /// cannot, and for moving to a seed file.
     Hcle {
         /// The key set `bud validator init` wrote.
         #[arg(long, required = true)]
         key_file: std::path::PathBuf,
-        /// The HCLE seed: 64 hex characters, mode 0600.
-        #[arg(long, required = true)]
-        seed_file: std::path::PathBuf,
+        /// Take the chain of this seed (64 hex characters, mode 0600) instead
+        /// of the key set's own. The node has to run with the same file in
+        /// `BUDLUM_HCLE_SEED_FILE` before the chain counts.
+        #[arg(long)]
+        seed_file: Option<std::path::PathBuf>,
         /// Fee (base units; defaults to the network base fee).
         #[arg(long, value_parser = parse_positive_fee)]
         fee: Option<u64>,
@@ -3024,7 +3027,7 @@ fn run_validator_join(
     if era_start > 0 {
         eprintln!("deriving the lane A key of the era from slot {era_start}...");
     }
-    let registration = keys
+    let mut registration = keys
         .consensus_key_registration(chain_id, era_start)
         .map_err(|e| format!("consensus keys: {e}"))?;
     let from = keys.address().to_hex();
@@ -3045,6 +3048,10 @@ fn run_validator_join(
     // RbfFeeTooLow. The stake is awaited here, so what follows is built on the
     // state it leaves.
     wait_for_inclusion(rpc_url, &from, &staked, staking_nonce)?;
+    // A key set that sat before spent links of its chain in public.
+    let mut chains = keys.hcle_chains(chain_id).map_err(|e| e.to_string())?;
+    (registration.hcle_commitment, registration.hcle_length) =
+        validator_cli::next_hcle(rpc_url, &keys, &mut chains)?;
     let registered = send_signed(
         rpc_url,
         &keys,
@@ -3092,44 +3099,6 @@ fn wait_for_inclusion(
     Err(format!(
         "transaction {tx_hash} was not included within 60 s"
     ))
-}
-
-/// `bud validator hcle`: build the chain the node will open and register
-/// its top link.
-fn run_validator_hcle(
-    rpc_url: &str,
-    key_file: &std::path::Path,
-    seed_file: &std::path::Path,
-    fee: Option<u64>,
-) -> Result<(), String> {
-    check_key_file_mode(key_file)?;
-    check_key_file_mode(seed_file)?;
-    let keys = budlum_core::crypto::primitives::ValidatorKeys::load(key_file)
-        .map_err(|e| format!("cannot load {}: {e}", key_file.display()))?;
-    let seed = budlum_core::consensus::hash_chain_election::read_seed_file(seed_file)?;
-    let chain_id = node_chain_id(rpc_url)?;
-    let chain = budlum_core::consensus::hash_chain_election::chain_for_network(
-        keys.address().0,
-        seed,
-        chain_id,
-    )
-    .map_err(|e| format!("HCLE chain: {e:?}"))?;
-    let sent = send_signed(
-        rpc_url,
-        &keys,
-        0,
-        fee,
-        TransactionType::RegisterHcle {
-            commitment: chain.commitment(),
-            length: chain.length(),
-        },
-    )?;
-    println!("HCLE registration sent: {sent}");
-    println!(
-        "the chain ({} links) is the leader-election proof three epochs after it lands",
-        chain.length()
-    );
-    Ok(())
 }
 
 /// `bud validator handover`: register the lane A key of the era starting at
@@ -6508,7 +6477,7 @@ fn main() {
                 key_file,
                 seed_file,
                 fee,
-            }) => run_validator_hcle(&cli.rpc_url, key_file, seed_file, *fee),
+            }) => validator_cli::register_hcle(&cli.rpc_url, key_file, seed_file.as_deref(), *fee),
             Some(ValidatorAction::Handover {
                 key_file,
                 era_start,

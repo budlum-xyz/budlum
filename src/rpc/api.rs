@@ -774,7 +774,7 @@ pub(crate) trait BudlumApi {
 
     /// The facts the chain holds about one validator: bond, delegation,
     /// commission, jail and slash record, missed epochs and suspension, lane
-    /// keys. No score.
+    /// keys, and the HCLE chain in force and the one that waits. No score.
     #[method(name = "bud_validatorProfile")]
     async fn validator_profile(
         &self,

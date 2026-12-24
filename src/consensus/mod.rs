@@ -538,6 +538,15 @@ pub trait ConsensusEngine: Send + Sync {
     ) -> Result<(), String> {
         Err("no account key on this node".into())
     }
+    /// What this node's validator registers after the HCLE chain `in_force`:
+    /// the head and the length of the next chain of its seed. `None` when the
+    /// node does not hold `in_force`, or holds none after it.
+    fn next_hcle_registration(
+        &self,
+        _in_force: &crate::consensus::hash_chain_election::HcleCommitment,
+    ) -> Option<([u8; 32], u64)> {
+        None
+    }
     /// The HCLE reveal that opens this node's work-lane chain head `head`,
     /// for a lock it leads. `None` when the node holds no work-lane chain or
     /// `head` is not a link of it.

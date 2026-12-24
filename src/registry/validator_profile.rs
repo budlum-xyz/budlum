@@ -124,6 +124,8 @@ pub fn validator_profile(state: &AccountState, address: &Address) -> Option<serd
         })
         .collect();
     let ldf = &state.settlement.ldf;
+    let epoch = state.epoch_index;
+    let hcle = validator.hcle.as_ref();
     Some(serde_json::json!({
         "address": hex0x(address),
         "stake": validator.stake,
@@ -155,6 +157,19 @@ pub fn validator_profile(state: &AccountState, address: &Address) -> Option<serd
         "laneStandby": ldf.lane_a_standby.get(&address.0).map(lane_key),
         "nextLaneKey": ldf.lane_a_next.get(&address.0).map(lane_key),
         "nextLaneStandby": ldf.lane_a_next_standby.get(&address.0).map(lane_key),
+        // Each block the validator leads opens one link of the chain in force.
+        // The next chain counts from its own epoch.
+        "hcle": hcle.and_then(|chains| chains.at_epoch(epoch)).map(|chain| serde_json::json!({
+            "commitment": format!("0x{}", hex::encode(chain.commitment())),
+            "linksLeft": chain.remaining(),
+        })),
+        "nextHcle": hcle.and_then(|chains| chains.waiting(epoch)).map(|(chain, from)| {
+            serde_json::json!({
+                "commitment": format!("0x{}", hex::encode(chain.commitment())),
+                "linksLeft": chain.remaining(),
+                "fromEpoch": from,
+            })
+        }),
         "lastProposedBlock": validator.last_proposed_block,
         "declaredRegion": serde_json::Value::Null,
         "declaredHardwareTier": serde_json::Value::Null,
