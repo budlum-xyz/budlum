@@ -2397,7 +2397,7 @@ mod tests {
 
     /// The key of a registered validator, and the key it announced for its next
     /// era, are held against everybody but itself. A row that never reached the
-    /// validator floor holds nothing against anybody.
+    /// validator floor blocks nobody.
     #[test]
     fn a_lane_a_key_is_held_against_everybody_but_its_owner() {
         let mut state = AccountState::new();
