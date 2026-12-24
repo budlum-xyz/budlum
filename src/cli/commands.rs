@@ -51,6 +51,7 @@ pub fn check_engine_matches_network(network: Network, engine: ConsensusType) -> 
     }
 }
 
+/// This type is exposed for the callers of `NodeConfig::privacy`.
 #[derive(Debug, Clone, Copy, PartialEq, clap::ValueEnum, Default)]
 pub enum PrivacyLevel {
     #[default]
@@ -556,7 +557,7 @@ impl Default for NodeConfig {
 // Any unknown field will throw a deserialization error.
 #[derive(Debug, serde::Deserialize, Default, Clone)]
 #[serde(deny_unknown_fields)]
-pub struct FileConfig {
+pub(crate) struct FileConfig {
     pub network: Option<NetworkSection>,
     pub node: Option<NodeSection>,
     pub storage: Option<StorageSection>,
@@ -566,7 +567,6 @@ pub struct FileConfig {
     pub validator: Option<ValidatorSection>,
     pub features: Option<FeaturesSection>,
     pub consensus: Option<ConsensusSection>, // for integration of other sections
-    pub compat: Option<CompatSection>,
     pub custody: Option<CustodySection>,
     pub party: Option<crate::network::party::PartyConfig>,
 }
@@ -585,44 +585,9 @@ pub struct CustodySection {
     pub enabled: Option<bool>,
 }
 
-/// Ecosystem compatibility RPC gateway sections (`[compat.*]`).
 #[derive(Debug, serde::Deserialize, Default, Clone)]
 #[serde(deny_unknown_fields)]
-/// Convenience: CLI config deserialization surface for compatibility RPC gateways.
-pub struct CompatSection {
-    pub ethereum: Option<CompatEthereumSection>,
-    pub solana: Option<CompatGatewayListenerSection>,
-    pub aptos: Option<CompatGatewayListenerSection>,
-    pub cosmos: Option<CompatGatewayListenerSection>,
-}
-
-/// `[compat.ethereum]` TOML configuration (`127.0.0.1:18547`).
-#[derive(Debug, serde::Deserialize, Default, Clone)]
-#[serde(deny_unknown_fields)]
-/// Convenience: parsed by `FileConfig` and consumed by `EthRpcConfig::from_section`.
-pub struct CompatEthereumSection {
-    pub enabled: Option<bool>,
-    pub listener: Option<String>,
-    pub operator_listener: Option<String>,
-    pub max_filters: Option<usize>,
-    pub max_filters_per_peer: Option<usize>,
-    pub filter_ttl_secs: Option<u64>,
-    pub max_subscriptions: Option<usize>,
-}
-
-/// Listener configuration for `[compat.solana]`, `[compat.aptos]`, and `[compat.cosmos]`.
-#[derive(Debug, serde::Deserialize, Default, Clone)]
-#[serde(deny_unknown_fields)]
-/// Convenience: CLI config deserialization surface for Solana, Aptos, and Cosmos gateways.
-pub struct CompatGatewayListenerSection {
-    pub enabled: Option<bool>,
-    pub listener: Option<String>,
-    pub rest_listener: Option<String>,
-}
-
-#[derive(Debug, serde::Deserialize, Default, Clone)]
-#[serde(deny_unknown_fields)]
-pub struct NetworkSection {
+pub(crate) struct NetworkSection {
     pub profile: Option<String>,
     pub chain_id: Option<u64>,
     pub genesis_file: Option<String>,
@@ -632,7 +597,7 @@ pub struct NetworkSection {
 
 #[derive(Debug, serde::Deserialize, Default, Clone)]
 #[serde(deny_unknown_fields)]
-pub struct NodeSection {
+pub(crate) struct NodeSection {
     pub role: Option<String>, // validator | sentry | seed | rpc | archive | relayer
     /// Alias: full | archive. `archive` normalizes to role=archive;
     /// `full` is compatible with validator/sentry/seed/rpc but not archive.
@@ -642,7 +607,7 @@ pub struct NodeSection {
 
 #[derive(Debug, serde::Deserialize, Default, Clone)]
 #[serde(deny_unknown_fields)]
-pub struct StorageSection {
+pub(crate) struct StorageSection {
     pub data_dir: Option<String>,
     pub snapshot_dir: Option<String>,
     pub backup_dir: Option<String>,
@@ -654,7 +619,7 @@ pub struct StorageSection {
 
 #[derive(Debug, serde::Deserialize, Default, Clone)]
 #[serde(deny_unknown_fields)]
-pub struct P2pSection {
+pub(crate) struct P2pSection {
     pub identity_file: Option<String>,
     pub bootnodes: Option<Vec<String>>,
     /// Archive bootnodes that serve witnesses (`/budlum/witness/1.0.0`).
@@ -679,7 +644,7 @@ pub struct P2pSection {
 
 #[derive(Debug, serde::Deserialize, Default, Clone)]
 #[serde(deny_unknown_fields)]
-pub struct RpcSection {
+pub(crate) struct RpcSection {
     pub public_listener: Option<String>,
     pub operator_listener: Option<String>,
     pub trusted_proxies: Option<Vec<String>>,
@@ -698,14 +663,14 @@ pub struct RpcSection {
 
 #[derive(Debug, serde::Deserialize, Default, Clone)]
 #[serde(deny_unknown_fields)]
-pub struct MetricsSection {
+pub(crate) struct MetricsSection {
     pub listener: Option<String>,
     pub port: Option<u16>, // backwards-compatibility
 }
 
 #[derive(Debug, serde::Deserialize, Default, Clone)]
 #[serde(deny_unknown_fields)]
-pub struct ValidatorSection {
+pub(crate) struct ValidatorSection {
     pub signer: Option<SignerSection>,
     pub key_file: Option<String>, // backwards-compatibility
     pub backend: Option<String>,  // backwards-compatibility
@@ -715,7 +680,7 @@ pub struct ValidatorSection {
 
 #[derive(Debug, serde::Deserialize, Default, Clone)]
 #[serde(deny_unknown_fields)]
-pub struct SignerSection {
+pub(crate) struct SignerSection {
     pub backend: Option<String>, // local | softhsm | pkcs11
     pub pkcs11: Option<Pkcs11Section>,
     pub hsm_socket_path: Option<String>,
@@ -723,7 +688,7 @@ pub struct SignerSection {
 
 #[derive(Debug, serde::Deserialize, Default, Clone)]
 #[serde(deny_unknown_fields)]
-pub struct Pkcs11Section {
+pub(crate) struct Pkcs11Section {
     pub module_path: Option<String>,
     pub slot_id: Option<u64>,
     /// Label of the token; see `Config::pkcs11_token_label`.
@@ -744,7 +709,7 @@ pub struct Pkcs11Section {
 
 #[derive(Debug, serde::Deserialize, Default, Clone)]
 #[serde(deny_unknown_fields)]
-pub struct FeaturesSection {
+pub(crate) struct FeaturesSection {
     pub pruning: Option<bool>,
     /// Legacy configuration field. Testnet keeps `VerifyMerkle` closed until
     /// its opening gate passes; this value does not activate the opcode.
@@ -757,7 +722,7 @@ pub struct FeaturesSection {
 
 #[derive(Debug, serde::Deserialize, Default, Clone)]
 #[serde(deny_unknown_fields)]
-pub struct ConsensusSection {
+pub(crate) struct ConsensusSection {
     #[serde(rename = "type")]
     pub consensus_type: Option<String>,
     pub min_stake: Option<u64>,
@@ -768,7 +733,7 @@ pub struct ConsensusSection {
 // If V2 config parsing fails due to unknown fields, we try legacy config only if it does not contain strict section markers.
 #[derive(Debug, serde::Deserialize, Default)]
 #[serde(deny_unknown_fields)]
-pub struct LegacyFileConfig {
+pub(crate) struct LegacyFileConfig {
     pub network: Option<String>,
     pub consensus: Option<String>,
     pub difficulty: Option<usize>,
@@ -1741,7 +1706,7 @@ impl NodeConfig {
     /// # Errors
     ///
     /// Returns an error if the operation fails.
-    pub fn load_validators(&self) -> Result<Vec<String>, String> {
+    pub(crate) fn load_validators(&self) -> Result<Vec<String>, String> {
         let path = Path::new(&self.validators_file);
         if !path.exists() {
             println!(" Validators file not found: {}", self.validators_file);
@@ -2328,20 +2293,34 @@ mod persona_config_tests {
     use super::{FileConfig, NodeConfig};
     use clap::Parser as _;
 
+    /// Every node profile the repository ships loads with the node's own
+    /// strict reader. `config/mainnet.toml` named a key the reader refuses, so
+    /// no node could start from it.
     #[test]
-    fn persona_configs_parse_as_strict_v2() {
-        for path in [
-            "config/personas/user-devnet.toml",
-            "config/personas/developer.toml",
-            "config/personas/enterprise-poa.toml",
-            "config/archive.toml",
-        ] {
-            let content =
-                std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
-            let fc: FileConfig =
-                toml::from_str(&content).unwrap_or_else(|e| panic!("parse {path}: {e}"));
-            assert!(fc.network.is_some(), "{path} needs [network]");
-            assert!(fc.node.is_some(), "{path} needs [node]");
+    fn every_shipped_profile_parses_as_strict_v2() {
+        let mut profiles = Vec::new();
+        for dir in ["config", "config/personas"] {
+            for entry in std::fs::read_dir(dir).expect("the config directory") {
+                let path = entry.expect("a directory entry").path();
+                // The Sepolia deployment record is not a node profile.
+                if path.extension().is_some_and(|ext| ext == "toml")
+                    && !path.ends_with("testnet-ethereum.toml")
+                {
+                    profiles.push(path);
+                }
+            }
+        }
+        for profile in ["mainnet", "testnet", "devnet", "archive", "sentry"] {
+            let path = std::path::PathBuf::from(format!("config/{profile}.toml"));
+            assert!(profiles.contains(&path), "{} is gone", path.display());
+        }
+        for path in profiles {
+            let content = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            let fc: FileConfig = toml::from_str(&content)
+                .unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
+            assert!(fc.network.is_some(), "{} needs [network]", path.display());
+            assert!(fc.node.is_some(), "{} needs [node]", path.display());
         }
     }
 
@@ -2372,6 +2351,19 @@ mod persona_config_tests {
             let error = toml::from_str::<FileConfig>(&config)
                 .expect_err("removed feature keys must not parse");
             assert!(error.to_string().contains(key), "unexpected error: {error}");
+        }
+    }
+
+    /// `[compat.*]` parsed and was read by nobody: a file could say
+    /// `enabled = true` for a listener the node never opens, or `false` for one
+    /// it does.
+    #[test]
+    fn a_compat_section_that_sets_nothing_is_refused() {
+        for gateway in ["ethereum", "solana", "aptos", "cosmos"] {
+            let config = format!("[compat.{gateway}]\nenabled = true\n");
+            let error = toml::from_str::<FileConfig>(&config)
+                .expect_err("a section no code reads must not parse");
+            assert!(error.to_string().contains("compat"), "{error}");
         }
     }
 
