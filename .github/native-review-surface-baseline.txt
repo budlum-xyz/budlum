@@ -45,7 +45,6 @@ manifest	budzero/bud-proof/Cargo.toml
 manifest	budzero/bud-pul/Cargo.toml
 manifest	budzero/bud-state/Cargo.toml
 manifest	budzero/bud-vm/Cargo.toml
-manifest	budzero/verifier-registry/Cargo.toml
 manifest	contracts/object-layer/cosmwasm/Cargo.toml
 manifest	contracts/object-layer/svm/Cargo.toml
 manifest	crates/ai-inference/Cargo.toml

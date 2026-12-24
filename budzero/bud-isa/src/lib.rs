@@ -177,6 +177,7 @@ impl MainnetActivation {
     }
 }
 
+/// This type is exposed for the callers of `Instruction::decode_for_mainnet`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodeError {
     InvalidOpcode(u8),
@@ -314,6 +315,10 @@ impl Instruction {
         })
     }
 
+    /// Decodes under `profile`.
+    ///
+    /// Convenience: exposed for the tests of the VM, which run the testing
+    /// profile.
     pub fn decode_for_profile(val: u64, profile: IsaProfile) -> Result<Self, DecodeError> {
         let inst = Self::decode_any(val)?;
         if inst.opcode.is_experimental() && profile == IsaProfile::Production {

@@ -520,7 +520,7 @@ where
 // TODO(upstream p3-uni-stark 0.7.0): group some arguments to remove the
 // `allow`? Inherited from the fork parent; cosmetic.
 #[allow(clippy::too_many_arguments)]
-pub fn quotient_values<SC, A, Mat>(
+fn quotient_values<SC, A, Mat>(
     air: &A,
     public_values: &[Val<SC>],
     layout: AirLayout,

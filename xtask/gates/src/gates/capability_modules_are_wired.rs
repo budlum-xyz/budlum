@@ -1220,8 +1220,8 @@ fn measure(root: &Path) -> Result<Outcome, String> {
 /// read, what it was waiting for was measured, and the answer was written
 /// into the module rather than into this list:
 ///
-/// - `bud-state/src/note.rs` is the zkVM-side twin of the spent-nullifier
-///   set. The chain's set, `L1NoteRegistry`, is the one in production and
+/// - `bud-state/src/note.rs` was the zkVM-side twin of the spent-nullifier
+///   set, and is gone. The chain's set, `L1NoteRegistry`, is the one in production and
 ///   mixes into the state root. What is missing is not a call but an opcode:
 ///   `NullifierCheck` derives a nullifier and compares it to the claimed one,
 ///   and asks no set whether it was already spent.

@@ -28,8 +28,7 @@ const MAX_ALARM_LOG_ENTRIES: usize = 4096;
 /// Stored detail is truncated to this many characters.
 const MAX_ALARM_DETAIL_LEN: usize = 256;
 
-/// Why a proof alarmed. Mirrors the relay's alarm codes in a form the
-/// verifier-registry can store without depending on the proof crate.
+/// Why a proof alarmed. Mirrors the relay's alarm codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AlarmKind {
     NonCanonicalProgram,

@@ -59,8 +59,7 @@ impl std::fmt::Display for RoleId {
 ///
 /// Unified stake-based registry for v1 - master verifiers (education domain),
 /// `SocialFi` content validator, relayer, supply-chain attester all share the
-/// Same primitive. `RoleIds` 1-8 are pinned from budzero/verifier-registry crate
-/// For consistency; 9 is new for `SocialFi` content validator.
+/// Same primitive. The numbers are part of the state and never change.
 pub mod roles {
     use super::RoleId;
 

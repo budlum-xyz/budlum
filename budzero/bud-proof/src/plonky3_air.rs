@@ -153,7 +153,7 @@ pub const POSEIDON_FULL_ROUNDS: usize = 8;
 /// for the same reason as `POSEIDON_FULL_ROUNDS`; the runnable total
 /// in-tree is `POSEIDON_ROUNDS`.
 pub const POSEIDON_PARTIAL_ROUNDS: usize = 22;
-pub const POSEIDON_HALF_FULL: usize = POSEIDON_FULL_ROUNDS / 2;
+const POSEIDON_HALF_FULL: usize = POSEIDON_FULL_ROUNDS / 2;
 
 /// Number of S-box lanes in round `r`: all twelve in a full round, one in a
 /// partial round.
