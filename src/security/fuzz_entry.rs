@@ -378,3 +378,136 @@ pub fn network_message_decode(data: &[u8]) {
         }
     }
 }
+
+/// The records a stranger hands over outside the gossip envelope: account
+/// signatures and policy openings, lane keys and LDF certificates, grant rows
+/// and capsules, the two contract-call envelopes, and the addresses a person
+/// pastes. The first byte chooses the reader.
+///
+/// Properties: no panic; what a signature, a digest or a file name stands on
+/// has one encoding, the one its writer makes; an address that was read prints
+/// as text that reads back to the same address.
+///
+/// WIRING: called by `fuzz/fuzz_targets/record_decode.rs` and by
+/// `src/tests/fuzz_entry_seeds.rs`.
+pub fn record_decode(data: &[u8]) {
+    let Some((&selector, bytes)) = data.split_first() else {
+        return;
+    };
+    if let Some(again) = record_encoding(selector, bytes) {
+        assert_eq!(again, bytes, "record {selector} has a second encoding");
+    } else if let Ok(text) = std::str::from_utf8(bytes) {
+        pasted_text_decode(text);
+    }
+}
+
+/// The encoding of the record `bytes` read as, `None` when they do not read.
+pub(crate) fn record_encoding(selector: u8, bytes: &[u8]) -> Option<Vec<u8>> {
+    use crate::bud::grants::{Capsule, GrantRow};
+    use crate::consensus::ldf::certificate::LdfCertificate;
+    use crate::consensus::ldf::sig::LaneKey;
+    use crate::crypto::auth_policy::{PolicyOpening, PolicyWitness, WitnessLayout};
+    use crate::execution::coordinator::stateful_contract::StatefulContractEnvelope;
+    use crate::execution::coordinator::UelTx;
+    match selector {
+        0 => PolicyOpening::decode(bytes).ok().map(|v| v.encode()),
+        1 => {
+            // A witness is read under the layout its policy asks for; both
+            // legs and two devices is the largest one.
+            let layout = WitnessLayout {
+                classical: true,
+                lattice: 48,
+                lattice_key: 16,
+                devices: 2,
+            };
+            let device = |tag: u32| (tag < 4).then_some(24);
+            PolicyWitness::decode(bytes, &layout, &device)
+                .ok()
+                .map(|v| v.encode())
+        }
+        2 => LaneKey::from_bytes(bytes).ok().map(|v| v.to_bytes()),
+        3 => LdfCertificate::from_wire(bytes, 64)
+            .ok()
+            .and_then(|v| v.to_wire().ok()),
+        4 => GrantRow::from_bytes(bytes)
+            .ok()
+            .map(|v| v.to_bytes().to_vec()),
+        5 => Capsule::from_bytes(bytes).ok().map(|v| v.to_bytes()),
+        6 => UelTx::decode(bytes).ok().map(|v| uel_encoding(&v)),
+        7 => StatefulContractEnvelope::decode(bytes)
+            .ok()
+            .map(|v| v.encode()),
+        _ => None,
+    }
+}
+
+/// The envelope `UelTx::decode` reads `tx` from. Senders build it in their own
+/// clients, so the chain has no writer of its own to compare with.
+pub(crate) fn uel_encoding(tx: &crate::execution::coordinator::UelTx) -> Vec<u8> {
+    use crate::execution::coordinator::{UelAction, UEL_TX_WIRE_MAGIC};
+    let mut out = UEL_TX_WIRE_MAGIC.to_vec();
+    let list = |out: &mut Vec<u8>, bytes: &[u8]| {
+        out.extend(u32::try_from(bytes.len()).unwrap_or(u32::MAX).to_le_bytes());
+        out.extend_from_slice(bytes);
+    };
+    out.extend(tx.tx_hash);
+    out.extend(tx.sender.as_bytes());
+    out.extend(tx.nonce.to_le_bytes());
+    out.push(tx.ee.0);
+    match &tx.action {
+        UelAction::Deploy { code, salt } => {
+            out.push(0);
+            list(&mut out, code);
+            out.extend(salt);
+        }
+        UelAction::Call { target, input } => {
+            out.push(1);
+            list(&mut out, target);
+            list(&mut out, input);
+        }
+    }
+    out.extend(tx.value_attos.to_le_bytes());
+    out.extend(tx.gas_limit_bgu.to_le_bytes());
+    out.extend(tx.max_fee_per_bgu_attos.to_le_bytes());
+    out.extend(tx.max_priority_fee_per_bgu_attos.to_le_bytes());
+    list(&mut out, &tx.auth.policy_keys);
+    list(&mut out, &tx.auth.signature);
+    out
+}
+
+/// Every reader of pasted text, on one text.
+fn pasted_text_decode(text: &str) {
+    use crate::unification::interop::AccountId;
+    use crate::unification::payment_router::UniversalPaymentRequestUri;
+    use crate::unification::storage_fabric::UniversalContentUri;
+    if let Ok(request) = UniversalPaymentRequestUri::decode_canonical(text) {
+        assert_eq!(request.encode_canonical().ok().as_deref(), Some(text));
+    }
+    if let Ok(account) = AccountId::parse(text) {
+        assert_eq!(account.to_string(), text, "an account id has one text");
+        let _ = account.address_bytes();
+    }
+    if let Ok(uri) = UniversalContentUri::parse(text) {
+        let canonical = uri.canonical_string();
+        assert_eq!(
+            UniversalContentUri::parse(&canonical),
+            Ok(uri),
+            "{canonical}"
+        );
+    }
+    if let Ok(link) = crate::bud::embed::EmbeddedLink::parse(text) {
+        assert_eq!(
+            crate::bud::embed::EmbeddedLink::from_bytes(&link.to_bytes()),
+            Ok(link)
+        );
+    }
+    let host = crate::web_gateway::host::parse_host(text, "budlum.site");
+    assert_eq!(
+        host,
+        crate::web_gateway::host::parse_host(&text.to_ascii_lowercase(), "budlum.site"),
+        "a host name has no case"
+    );
+    let _ = crate::web_gateway::object_views::parse_object_view(text);
+    let _ = crate::web_gateway::content_path::parse_bud_path(text);
+    let _ = crate::web_gateway::manifest::SiteManifest::from_json_bytes(text.as_bytes());
+}

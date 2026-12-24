@@ -23,6 +23,7 @@
 | `budl_compile_then_run` | Compile plus execute, the compiler and the VM on the same input | Present |
 | `vm_execute` | BudZero VM execution over a random program, panic/DoS check | Present |
 | `reputation` | The reputation accounting path, no panic and no overflow | Present |
+| `record_decode` | Account witnesses, policy openings, lane keys, certificates, grants, contract envelopes and pasted addresses: one encoding each | Present |
 
 ## Running
 

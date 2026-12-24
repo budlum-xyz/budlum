@@ -408,6 +408,123 @@ fn the_network_codecs_have_seeds_and_accept_only_their_own_encoding() {
     assert!(accepted > 0, "no gossip seed reaches the accepting branch");
 }
 
+#[test]
+fn every_record_reader_has_a_seed_it_reads_and_one_encoding() {
+    use crate::bud::grants::{Capsule, GrantPolicy, GrantRow};
+    use crate::consensus::ldf::certificate::tests::{certify, lanes, subject};
+    use crate::crypto::auth_policy::{DeviceSignature, Mode, PolicyWitness};
+    use crate::execution::coordinator::stateful_contract::StatefulContractEnvelope;
+    use crate::execution::coordinator::{UelAction, UelTx, UelTxAuth};
+    use budlum_uel_abi::EeId;
+
+    let target = "record_decode";
+    let sender = Address::from([0x21; 32]);
+    let uel = |action| {
+        UelTx {
+            tx_hash: [1; 32],
+            sender,
+            nonce: 0,
+            ee: EeId::BUDZERO,
+            action,
+            value_attos: 7,
+            gas_limit_bgu: 9,
+            max_fee_per_bgu_attos: 3,
+            max_priority_fee_per_bgu_attos: 1,
+            auth: UelTxAuth::default(),
+        }
+        .signed_with_seed(4000, &[7; 32])
+        .unwrap()
+    };
+    let call = uel(UelAction::Call {
+        target: vec![2; 32],
+        input: vec![3; 5],
+    });
+    let deploy = uel(UelAction::Deploy {
+        code: vec![4; 16],
+        salt: [5; 32],
+    });
+    let witness = PolicyWitness {
+        mode: Mode::Full,
+        classical: Some([6; 64]),
+        lattice: Some(vec![7; 48]),
+        lattice_key: Some(vec![8; 16]),
+        devices: [0, 3]
+            .map(|tag| DeviceSignature {
+                tag,
+                signature: vec![9; 24],
+            })
+            .to_vec(),
+    };
+    let mut held = lanes(1);
+    let first = held.sa[0].0;
+    let member = held.a.get(&first).unwrap();
+    let key = member.keys().next().unwrap().to_bytes();
+    let at = subject(&held, 10, 1);
+    let certificate = certify(&mut held, at, 1, 1);
+    let grant = GrantRow {
+        grant_tag: [1; 32],
+        revoke_lock: [2; 32],
+        capsule: [3; 32],
+        expires_at_epoch: 4,
+        policy: GrantPolicy(1),
+        reserved: 0,
+    };
+    let capsule = Capsule::Direct {
+        key_package: [
+            vec![0x64, 0x7a, 0, 1, 0, 3],
+            vec![5; crate::crypto::hpke::HPKE_ENCAPPED_KEY_LEN + 64 + 16],
+        ]
+        .concat(),
+    };
+    let stateful = StatefulContractEnvelope::Call {
+        contract: sender,
+        declared_slots: vec![1, 2],
+        call_inputs: vec![(1, 3)],
+        gas_limit: 4,
+    };
+    let records = [
+        ("opening", 0, call.auth.policy_keys.clone()),
+        ("witness", 1, witness.encode()),
+        ("lane-key", 2, key),
+        ("certificate", 3, certificate.to_wire().unwrap()),
+        ("grant", 4, grant.to_bytes().to_vec()),
+        ("capsule", 5, capsule.to_bytes()),
+        ("uel-call", 6, fuzz_entry::uel_encoding(&call)),
+        ("uel-deploy", 6, fuzz_entry::uel_encoding(&deploy)),
+        ("stateful-call", 7, stateful.encode()),
+    ];
+    for (name, selector, record) in records {
+        let mut input = vec![selector];
+        input.extend(record);
+        let bytes = seed(target, name, &input);
+        assert_eq!(
+            fuzz_entry::record_encoding(selector, &bytes[1..]).as_deref(),
+            Some(&bytes[1..]),
+            "{name}"
+        );
+        replay(fuzz_entry::record_decode, &bytes, 2_000);
+    }
+    let pay = format!(
+        "budlum:pay/v1?amount=5&asset={0}&deadline=9&domain=1&invoice={0}&recipient={0}",
+        "ab".repeat(32)
+    );
+    for (name, text) in [
+        ("pay-request", pay.as_str()),
+        (
+            "account-id",
+            "eip155:1:0x00112233445566778899aabbccddeeff00112233",
+        ),
+        ("content-uri", "BNS://Shop.Alice.bud/a/b.html"),
+        ("host", "shop.alice.budlum.site:443"),
+        ("site", r#"{"version":1,"routes":[]}"#),
+    ] {
+        let mut input = vec![0xff];
+        input.extend(text.as_bytes());
+        let bytes = seed(target, name, &input);
+        replay(fuzz_entry::record_decode, &bytes, 4_000);
+    }
+}
+
 /// Both lane verifiers start from signatures they accept.
 #[test]
 fn the_lane_verifiers_have_seeds_they_accept() {
