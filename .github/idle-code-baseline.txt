@@ -293,7 +293,6 @@ src/core/account.rs	fn	total_bud_committed
 src/core/account.rs	fn	total_registry_role_bonded_supply
 src/core/account.rs	fn	total_staked_supply
 src/core/account.rs	fn	total_unbonding_supply
-src/core/account.rs	fn	with_storage
 src/core/chain_config.rs	const	EPOCH_LEN
 src/core/chain_config.rs	struct	ConsensusParams
 src/core/constitution.rs	enum	ConstitutionParameterKey
