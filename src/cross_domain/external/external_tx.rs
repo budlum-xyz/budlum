@@ -268,6 +268,11 @@ pub enum ObjectiveFaultProof {
     /// or certified a square whose rows and columns disagree, for an
     /// `AdapterSpec::DataAvailability` domain. APPENDED (tag `13`).
     DataAvailabilityFault(Box<crate::cross_domain::external::da_sampling::DaFaultProof>),
+    /// One validator that voted for two blocks in one round, for an
+    /// `AdapterSpec::AptosJolteonBft` domain. APPENDED (tag `14`).
+    JolteonEquivocation(
+        Box<crate::cross_domain::external::aptos_jolteon_bft::JolteonEquivocationProof>,
+    ),
 }
 
 /// What the executor hands the door: the signer, the chain, the fee the
@@ -1334,6 +1339,9 @@ fn submit_fault_proof(
         ObjectiveFaultProof::DataAvailabilityFault(proof) => {
             intake.adjudicate_da_fault(domain, proof).map(|_| ())
         }
+        ObjectiveFaultProof::JolteonEquivocation(proof) => intake
+            .adjudicate_jolteon_equivocation(domain, proof)
+            .map(|_| ()),
     }
     .map_err(ExternalDomainTxError::from)?;
     let digest = last_fault_digest(state, domain);
@@ -3513,6 +3521,56 @@ mod tests {
                 .expect_err("the fact of a refuted chain");
             submit(&mut state, fault).expect_err("a fault is judged once");
         }
+    }
+
+    #[test]
+    fn submit_fault_proof_freezes_a_jolteon_domain_once() {
+        use crate::cross_domain::external::aptos_jolteon_bft::tests::{card, two_votes};
+
+        let (poster, challenger) = (addr(43), addr(44));
+        let card = card();
+        let mut state = AccountState::new();
+        state.settlement.external_intake.on_block_committed(50);
+        state.add_balance(&poster, 50_000_000);
+        for anchor in card
+            .spec
+            .governance_anchors()
+            .expect("the card pins its epoch")
+        {
+            state
+                .settlement
+                .external_intake
+                .install_pinned_anchor(card.spec.network(), anchor);
+        }
+        let key = register_fault_test_domain(
+            &mut state,
+            card.spec.clone(),
+            &card.policy,
+            IntakeState::conservative_economics(1_000),
+            card.golden.clone(),
+            poster,
+        );
+        let fact = with_a_bound_domain(&mut state, 92, &key);
+        let submit = |state: &mut AccountState, proof| {
+            let tx = ExternalDomainTx::SubmitFaultProof {
+                domain: key,
+                proof: ObjectiveFaultProof::JolteonEquivocation(Box::new(proof)),
+            };
+            execute_external_domain_tx(state, &ctx(challenger), &tx).map(|_| tx)
+        };
+
+        submit(&mut state, two_votes(4, 1, 1)).expect_err("one vote convicts nobody");
+        assert_fault_domain_state(&state, &key, DomainState::Admitted);
+
+        let fresh = state.clone();
+        let tx = submit(&mut state, two_votes(4, 1, 2)).expect("the validator is convicted");
+        exam_fault(&fresh, &tx);
+        assert_fault_domain_state(&state, &key, DomainState::Faulted);
+        state
+            .settlement
+            .usable_fact(&fact, 5)
+            .expect_err("the fact of a refuted chain");
+        submit(&mut state, two_votes(4, 1, 2)).expect_err("a fault is judged once");
     }
 
     #[test]

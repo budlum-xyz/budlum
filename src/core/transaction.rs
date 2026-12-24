@@ -5451,6 +5451,42 @@ fn encode_objective_fault_proof(
             put_u8(out, 13);
             encode_da_fault(proof, out);
         }
+        ObjectiveFaultProof::JolteonEquivocation(proof) => {
+            put_u8(out, 14);
+            encode_jolteon_equivocation(proof, out);
+        }
+    }
+}
+
+fn encode_jolteon_equivocation(
+    proof: &crate::cross_domain::external::aptos_jolteon_bft::JolteonEquivocationProof,
+    out: &mut Vec<u8>,
+) {
+    use crate::cross_domain::external::aptos_jolteon_bft::{
+        JolteonEquivocationProof, JolteonValidatorSig,
+    };
+    let JolteonEquivocationProof {
+        epoch,
+        round,
+        first_target,
+        second_target,
+        first_sig,
+        second_sig,
+    } = proof;
+    put_u64(out, *epoch);
+    put_u64(out, *round);
+    for ((block_hash, state_root), sig) in [(first_target, first_sig), (second_target, second_sig)]
+    {
+        let JolteonValidatorSig {
+            signer_pubkey,
+            ed25519_sig,
+            pq_sig,
+        } = sig;
+        put_fixed(out, block_hash);
+        put_fixed(out, state_root);
+        put_fixed(out, signer_pubkey);
+        put_bytes(out, ed25519_sig);
+        put_bytes(out, pq_sig);
     }
 }
 
@@ -9426,15 +9462,19 @@ mod signing_bytes_tests {
         );
     }
 
-    /// Every byte of a data-availability fault that decodes to another proof
-    /// signs as another transaction.
+    /// Every byte of a committee fault that decodes to another proof signs as
+    /// another transaction.
     #[test]
-    fn a_data_availability_fault_is_signed_to_the_last_byte() {
+    fn a_committee_fault_is_signed_to_the_last_byte() {
+        use crate::cross_domain::external::aptos_jolteon_bft::tests::two_votes;
         use crate::cross_domain::external::da_sampling::tests::{split_square, two_roots};
         use crate::cross_domain::external::ObjectiveFaultProof;
 
-        for proof in [two_roots(&[0, 2], &[1, 2]), split_square(&[0, 1, 2])] {
-            let proof = ObjectiveFaultProof::DataAvailabilityFault(Box::new(proof));
+        for proof in [
+            ObjectiveFaultProof::DataAvailabilityFault(Box::new(two_roots(&[0, 2], &[1, 2]))),
+            ObjectiveFaultProof::DataAvailabilityFault(Box::new(split_square(&[0, 1, 2]))),
+            ObjectiveFaultProof::JolteonEquivocation(Box::new(two_votes(4, 1, 2))),
+        ] {
             let signed = |proof: &ObjectiveFaultProof| {
                 let mut out = Vec::new();
                 encode_objective_fault_proof(proof, &mut out);

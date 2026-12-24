@@ -5226,6 +5226,46 @@ impl IntakeState {
         Ok(offender)
     }
 
+    /// Convicts a validator of the pinned `Jolteon` epoch of `key` on `proof`
+    /// and freezes the domain (`ExternalDomainTx::SubmitFaultProof`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IntakeError`] if `key` is unknown, not serving, not an
+    /// `AptosJolteonBft` domain, unpinned, or `proof` convicts nobody.
+    pub fn adjudicate_jolteon_equivocation(
+        &mut self,
+        key: &DomainKey,
+        proof: &crate::cross_domain::external::aptos_jolteon_bft::JolteonEquivocationProof,
+    ) -> Result<([u8; 32], u64), IntakeError> {
+        use crate::cross_domain::external::aptos_jolteon_bft::{
+            verify_jolteon_equivocation, APTOS_JOLTEON_ADAPTER_NAME,
+        };
+        let (entry, expected_name) = self.serving_entry(key)?;
+        let AdapterSpec::AptosJolteonBft { network, pinned } = &entry.spec else {
+            return Err(IntakeError::Registry(RegistryError::DescriptorMismatch {
+                expected: expected_name.to_string(),
+                found: APTOS_JOLTEON_ADAPTER_NAME.to_string(),
+            }));
+        };
+        let Some(pinned) = pinned else {
+            return Err(IntakeError::CommitteeNotPinned);
+        };
+        let (offender, power) = verify_jolteon_equivocation(network, pinned, proof)
+            .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
+        self.freeze_on_fault(
+            key,
+            &format!(
+                "Jolteon validator {} voted twice in epoch {} round {}",
+                hex::encode(offender),
+                proof.epoch,
+                proof.round
+            ),
+            &format!("voting_power={power}"),
+        )?;
+        Ok((offender, power))
+    }
+
     /// Convicts the pinned data-availability committee of `key` on `proof` and
     /// freezes the domain (`ExternalDomainTx::SubmitFaultProof`).
     ///

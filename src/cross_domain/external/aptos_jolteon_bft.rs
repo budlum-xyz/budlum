@@ -230,7 +230,7 @@ pub struct JolteonTwoChainEvidence {
 
 /// Accountable double-vote evidence proving a validator signed two conflicting blocks in one `(epoch, round)`.
 ///
-/// WIRING: verified by [`verify_jolteon_equivocation`] for external prover/validator slashing.
+/// Carried by `ObjectiveFaultProof::JolteonEquivocation`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JolteonEquivocationProof {
     /// Epoch in which double-signing occurred.
@@ -248,8 +248,6 @@ pub struct JolteonEquivocationProof {
 }
 
 /// Domain-separated vote signing digest for a Jolteon QC.
-///
-/// WIRING: used by [`AptosJolteonAdapter`] and [`verify_jolteon_equivocation`].
 #[must_use]
 pub fn jolteon_vote_sign_bytes(
     network: &str,
@@ -271,8 +269,6 @@ pub fn jolteon_vote_sign_bytes(
 }
 
 /// Domain-separated timeout signing digest for a [`JolteonTimeoutCert`].
-///
-/// WIRING: used by [`AptosJolteonAdapter`] when verifying skipped-round TCs.
 #[must_use]
 pub fn jolteon_tc_sign_bytes(
     network: &str,
@@ -515,9 +511,10 @@ fn verify_jolteon_bundle_chain(
     Ok((s0.min(s1), pq0 && pq1 && tc_pq))
 }
 
-/// Verifies accountable `Jolteon` double-vote slashing evidence and returns `(offender_pubkey, slashed_voting_power)`.
-///
-/// WIRING: exposed for external consensus equivocation slashers and dispute resolvers.
+/// Verifies accountable `Jolteon` double-vote evidence and returns the
+/// offender's key and voting power. An honest validator votes once in a round,
+/// so two votes of one round for different targets are a fault whatever the
+/// blocks hold.
 ///
 /// # Errors
 ///
@@ -1052,7 +1049,7 @@ pub(crate) mod tests {
 
     #[test]
     fn aptos_jolteon_refuses_unjustified_round_skip_and_slashes_equivocation() {
-        let (signers, epoch_state, adapter, mut ev) = sample_adapter_with_round_skip_tc();
+        let (signers, _, adapter, mut ev) = sample_adapter_with_round_skip_tc();
         let mut bundle = decode_jolteon_evidence(&ev.payload).unwrap();
         bundle.round_skip_tc = None;
         ev.payload = encode_jolteon_evidence(&bundle).unwrap();
@@ -1121,33 +1118,6 @@ pub(crate) mod tests {
             "Jolteon round-skip block with parent_round < tc.highest_qc_round must be refused"
         );
 
-        // Double-vote slashing proof in (epoch = 4, round = 12).
-        let t1 = ([0xA1; 32], [0xB1; 32]);
-        let t2 = ([0xA2; 32], [0xB2; 32]);
-        let m1 = jolteon_vote_sign_bytes("aptos-mainnet", 4, 12, &t1.0, &t1.1);
-        let m2 = jolteon_vote_sign_bytes("aptos-mainnet", 4, 12, &t2.0, &t2.1);
-        let s = &signers[0];
-        let eq_proof = JolteonEquivocationProof {
-            epoch: 4,
-            round: 12,
-            first_target: t1,
-            second_target: t2,
-            first_sig: JolteonValidatorSig {
-                signer_pubkey: s.ed_pk,
-                ed25519_sig: s.ed.sign(&m1).to_vec(),
-                pq_sig: Vec::new(),
-            },
-            second_sig: JolteonValidatorSig {
-                signer_pubkey: s.ed_pk,
-                ed25519_sig: s.ed.sign(&m2).to_vec(),
-                pq_sig: Vec::new(),
-            },
-        };
-        let (offender, power) =
-            verify_jolteon_equivocation("aptos-mainnet", &epoch_state, &eq_proof).unwrap();
-        assert_eq!(offender, s.ed_pk);
-        assert_eq!(power, 100);
-
         // Honest disclosure: bare external Jolteon stake without a local Budlum
         // confiscation bond reports slashable=false and refuses require_slashable=true.
         let (_, _, clean_adapter, clean_ev) = sample_adapter_with_round_skip_tc();
@@ -1185,6 +1155,69 @@ pub(crate) mod tests {
             &evidence,
             bundle.ordered_block.parent_hash,
         );
+    }
+
+    /// Two votes of the card's first validator in `(epoch, 12)`: for the
+    /// blocks tagged `first` and `second`.
+    pub(crate) fn two_votes(epoch: u64, first: u8, second: u8) -> JolteonEquivocationProof {
+        let (signers, _) = make_signers();
+        let signer = &signers[0];
+        let vote = |tag: u8| {
+            let target = ([tag; 32], [tag ^ 0x80; 32]);
+            let digest = jolteon_vote_sign_bytes("aptos-mainnet", epoch, 12, &target.0, &target.1);
+            let sig = JolteonValidatorSig {
+                signer_pubkey: signer.ed_pk,
+                ed25519_sig: signer.ed.sign(&digest).to_vec(),
+                pq_sig: Vec::new(),
+            };
+            (target, sig)
+        };
+        let ((first_target, first_sig), (second_target, second_sig)) = (vote(first), vote(second));
+        JolteonEquivocationProof {
+            epoch,
+            round: 12,
+            first_target,
+            second_target,
+            first_sig,
+            second_sig,
+        }
+    }
+
+    #[test]
+    fn only_two_votes_of_one_member_in_one_round_are_a_fault() {
+        let (signers, pinned) = make_signers();
+        let judge = |network: &str, proof: &JolteonEquivocationProof| {
+            verify_jolteon_equivocation(network, &pinned, proof)
+        };
+        let fault = two_votes(4, 1, 2);
+        assert_eq!(
+            judge("aptos-mainnet", &fault).expect("two votes of round 12"),
+            (signers[0].ed_pk, 100)
+        );
+
+        let mut other_round = fault.clone();
+        other_round.round = 13;
+        let mut two_members = fault.clone();
+        two_members.second_sig.signer_pubkey = signers[1].ed_pk;
+        let mut outsider = fault.clone();
+        outsider.first_sig.signer_pubkey = [9; 32];
+        outsider.second_sig.signer_pubkey = [9; 32];
+        let mut co_signed = fault.clone();
+        co_signed.first_sig.pq_sig = vec![1];
+        let mut unsigned = fault.clone();
+        unsigned.second_target.1 = [0; 32];
+        for (what, proof) in [
+            ("one vote twice", two_votes(4, 1, 1)),
+            ("another epoch", two_votes(5, 1, 2)),
+            ("votes of another round", other_round),
+            ("two members", two_members),
+            ("no member", outsider),
+            ("a second encoding", co_signed),
+            ("a target nobody signed", unsigned),
+        ] {
+            judge("aptos-mainnet", &proof).expect_err(what);
+        }
+        judge("aptos-testnet", &fault).expect_err("votes of another network");
     }
 
     /// The family's row of the shared adapter card.
