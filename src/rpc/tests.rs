@@ -5085,7 +5085,15 @@ mod rpc_tests {
             .unwrap();
         };
 
-        let mut local_bc = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
+        let local_dir = tempfile::tempdir().unwrap();
+        let local_store =
+            crate::persistence::db::Storage::new(local_dir.path().to_str().unwrap()).unwrap();
+        let mut local_bc = Blockchain::new(
+            Arc::new(PoWEngine::new(0)),
+            Some(local_store.clone()),
+            45262,
+            None,
+        );
         init_bc(&mut local_bc);
         let mut remote_bc = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
         init_bc(&mut remote_bc);
@@ -5168,6 +5176,9 @@ mod rpc_tests {
             .expect("bns_resolve_content must succeed");
         assert_eq!(res["bytes"], format!("0x{}", hex::encode(payload)));
         assert_eq!(res["view_error"], serde_json::Value::Null);
+        // The shares are other holders': the reader's node keeps them in its
+        // bounded cache and never on its disk.
+        assert!(local_store.list_bud_symbol_objects().unwrap().is_empty());
 
         local_task.abort();
         remote_task.abort();

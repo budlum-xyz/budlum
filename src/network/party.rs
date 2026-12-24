@@ -46,6 +46,12 @@ const PART_LAST: u8 = 1;
 /// The hellos one peer may open in a minute.
 const HELLOS_PER_MINUTE: u32 = 30;
 
+/// How many peers' rates are remembered at once, and how many of pushes.
+const MAX_BUCKETS: usize = 4_096;
+
+/// How long a push bucket takes to fill: it holds two seconds of its rate.
+const PUSH_BUCKET_FILLS: Duration = Duration::from_secs(2);
+
 /// The open sessions one opener may hold at this node.
 const MAX_SESSIONS_PER_OPENER: usize = 256;
 
@@ -140,6 +146,31 @@ impl Bucket {
         self.tokens -= n;
         true
     }
+}
+
+/// The bucket of `key`, full when it is new. The table stays bounded: a peer
+/// id costs nothing to make, so buckets that have filled up again are dropped
+/// first, and then the one left alone the longest.
+fn bucket<K: Ord + Copy>(
+    table: &mut BTreeMap<K, Bucket>,
+    key: K,
+    cap: u64,
+    fills: Duration,
+    now: Instant,
+) -> &mut Bucket {
+    if table.len() >= MAX_BUCKETS && !table.contains_key(&key) {
+        table.retain(|_, b| now.saturating_duration_since(b.at) < fills);
+        if table.len() >= MAX_BUCKETS {
+            let oldest = table.iter().min_by_key(|(_, b)| b.at).map(|(k, _)| *k);
+            if let Some(oldest) = oldest {
+                table.remove(&oldest);
+            }
+        }
+    }
+    table.entry(key).or_insert(Bucket {
+        tokens: cap,
+        at: now,
+    })
 }
 
 /// A validator directory read once for one decision.
@@ -1113,10 +1144,7 @@ impl PartyService {
                 if rate > 0 {
                     let cap = rate.saturating_mul(2).max(MAX_LINK_BYTES);
                     let now = Instant::now();
-                    let bucket = st.pushes.entry((peer, id)).or_insert(Bucket {
-                        tokens: cap,
-                        at: now,
-                    });
+                    let bucket = bucket(&mut st.pushes, (peer, id), cap, PUSH_BUCKET_FILLS, now);
                     if !bucket.take(object.len() as u64, rate, 1_000, cap, now) {
                         return PartyResponse::Reject {
                             reason: RejectReason::RateLimited,
@@ -1182,10 +1210,7 @@ impl PartyService {
             let mut st = self.lock();
             let now = Instant::now();
             let per_min = u64::from(HELLOS_PER_MINUTE);
-            let bucket = st.hellos.entry(peer).or_insert(Bucket {
-                tokens: per_min,
-                at: now,
-            });
+            let bucket = bucket(&mut st.hellos, peer, per_min, Duration::from_mins(1), now);
             if !bucket.take(1, per_min, 60_000, per_min, now) {
                 return decline(DeclineReason::RateLimited);
             }
@@ -1493,6 +1518,25 @@ pub(crate) mod tests {
         // The third validator, connected to both, stores none of it.
         assert!(!c.party.holds(&id));
         assert_eq!(kc.party_keys(), 0);
+    }
+
+    /// Peer ids are free, so a table with one entry each must not grow with
+    /// them; a peer that spent its rate just now keeps its entry.
+    #[test]
+    fn rate_buckets_stay_bounded_and_keep_the_recent_ones() {
+        let mut table = BTreeMap::new();
+        let (start, fills) = (Instant::now(), Duration::from_mins(1));
+        for key in 0..MAX_BUCKETS {
+            assert!(bucket(&mut table, key, 1, fills, start).take(1, 1, 60_000, 1, start));
+        }
+        let later = start + Duration::from_secs(1);
+        assert!(bucket(&mut table, MAX_BUCKETS, 1, fills, later).take(1, 1, 60_000, 1, later));
+        assert_eq!(table.len(), MAX_BUCKETS);
+        let spent = bucket(&mut table, MAX_BUCKETS, 1, fills, later);
+        assert!(!spent.take(1, 1, 60_000, 1, later), "still spent");
+        let filled = start + fills;
+        bucket(&mut table, MAX_BUCKETS + 1, 1, fills, filled);
+        assert_eq!(table.len(), 2, "the filled ones are gone");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

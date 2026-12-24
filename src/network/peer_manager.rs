@@ -88,6 +88,24 @@ const TX_UNIT_BYTES: usize = 8 * 1024;
 pub(crate) const TX_UNITS_PER_SEC: f64 = 20.0;
 pub(crate) const TX_UNITS_BURST: f64 = 100.0;
 
+/// The finality votes, certificates, attestations and locks a peer may
+/// forward for others in one second, and at once.
+///
+/// Every seat sends a few at a checkpoint, all in the same moment, and a node
+/// with one peer hears all of them from it. A vote dropped here is not
+/// delivered again within the round: gossipsub holds its bytes for a duplicate.
+const RELAYED_BALLOTS_PER_SEC: f64 = 16.0;
+const RELAYED_BALLOTS_BURST: f64 = 256.0;
+/// The same for a peer's own: a prevote and a precommit repeated every two
+/// seconds, a lock over each block and an attestation at each checkpoint, with
+/// room for as much again. Past it the peer is charged and at last banned.
+const OWN_BALLOTS_PER_SEC: f64 = 4.0;
+const OWN_BALLOTS_BURST: f64 = 40.0;
+/// What a forwarded ballot costs on top when the chain refuses it. A useful
+/// one arrives once; without the surcharge the wide budget would pay for
+/// signature checks that lead nowhere.
+const REFUSED_BALLOT_SURCHARGE: f64 = 4.0;
+
 /// What a transaction frame of `bytes` costs of the transaction budget.
 pub(crate) fn transaction_units(bytes: usize) -> f64 {
     f64::from(u32::try_from(bytes.div_ceil(TX_UNIT_BYTES).max(1)).unwrap_or(u32::MAX))
@@ -112,6 +130,8 @@ struct TokenBuckets {
     aux_last_refill: Instant,
     tx_tokens: f64,
     vote_tokens: f64,
+    votes_per_sec: f64,
+    votes_burst: f64,
     blob_tokens: f64,
     agg_frame_tokens: f64,
 }
@@ -122,13 +142,25 @@ impl Default for TokenBuckets {
             rate_last_refill: Instant::now(),
             aux_last_refill: Instant::now(),
             tx_tokens: TX_UNITS_BURST,
-            vote_tokens: 10.0,
+            vote_tokens: OWN_BALLOTS_BURST / 2.0,
+            votes_per_sec: OWN_BALLOTS_PER_SEC,
+            votes_burst: OWN_BALLOTS_BURST,
             blob_tokens: 5.0,
             agg_frame_tokens: 10.0,
         }
     }
 }
 impl TokenBuckets {
+    /// The budgets of what a peer forwards.
+    fn relayed() -> Self {
+        Self {
+            vote_tokens: RELAYED_BALLOTS_BURST,
+            votes_per_sec: RELAYED_BALLOTS_PER_SEC,
+            votes_burst: RELAYED_BALLOTS_BURST,
+            ..Self::default()
+        }
+    }
+
     /// Refill the transaction, vote, blob and frame buckets. The general
     /// bucket is refilled by `consume_rate`, so its clock is not shared with
     /// these.
@@ -138,7 +170,7 @@ impl TokenBuckets {
 
         self.tx_tokens = (self.tx_tokens + elapsed * TX_UNITS_PER_SEC).min(TX_UNITS_BURST);
 
-        self.vote_tokens = (self.vote_tokens + elapsed * 2.0).min(20.0);
+        self.vote_tokens = (self.vote_tokens + elapsed * self.votes_per_sec).min(self.votes_burst);
 
         self.blob_tokens = (self.blob_tokens + elapsed * 0.5).min(10.0);
 
@@ -163,7 +195,7 @@ impl TokenBuckets {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct PeerScore {
     pub score: i32,
     pub banned_until: Option<Instant>,
@@ -192,6 +224,27 @@ pub struct PeerScore {
     /// sync data in between; the next rest is that much longer.
     pub sync_rests: u32,
 }
+impl Default for PeerScore {
+    fn default() -> Self {
+        Self {
+            score: 0,
+            banned_until: None,
+            ban_expires_unix: None,
+            invalid_blocks: 0,
+            invalid_txs: 0,
+            valid_contributions: 0,
+            last_seen: None,
+            last_valid_at: None,
+            own: TokenBuckets::default(),
+            relayed: TokenBuckets::relayed(),
+            handshaked: false,
+            unanswered_sync_strikes: 0,
+            sync_rest_until: None,
+            sync_rests: 0,
+        }
+    }
+}
+
 impl PeerScore {
     #[must_use]
     pub fn new() -> Self {
@@ -731,7 +784,8 @@ impl PeerManager {
         false
     }
 
-    pub fn check_vote_rate_limit(&mut self, peer_id: &PeerId) -> bool {
+    #[cfg(test)]
+    pub(crate) fn check_vote_rate_limit(&mut self, peer_id: &PeerId) -> bool {
         self.check_vote_rate_limit_from(peer_id, true)
     }
 
@@ -767,7 +821,20 @@ impl PeerManager {
         }
     }
 
-    pub fn check_blob_rate_limit(&mut self, peer_id: &PeerId) -> bool {
+    /// Charge a forwarded ballot the chain refused its surcharge. A ballot
+    /// of the peer's own is held to the narrow budget already.
+    pub(crate) fn charge_refused_ballot(&mut self, peer_id: &PeerId, authored_by_peer: bool) {
+        if authored_by_peer || self.protected_peers.contains(peer_id) {
+            return;
+        }
+        if let Some(score) = self.peers.get_mut(peer_id) {
+            let left = score.relayed.vote_tokens - REFUSED_BALLOT_SURCHARGE;
+            score.relayed.vote_tokens = left.max(-RELAYED_BALLOTS_BURST);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn check_blob_rate_limit(&mut self, peer_id: &PeerId) -> bool {
         self.check_blob_rate_limit_from(peer_id, true)
     }
 
@@ -1257,6 +1324,26 @@ mod tests {
         assert!(manager.check_vote_rate_limit(&peer));
         assert!(manager.check_vote_rate_limit(&peer));
     }
+    /// One peer may be the only way a node hears a whole validator set vote.
+    #[test]
+    fn one_relay_carries_the_votes_of_a_whole_set() {
+        let mut manager = PeerManager::new();
+        let relay = test_peer_id();
+        for _ in 0..200 {
+            assert!(manager.check_vote_rate_limit_from(&relay, false));
+        }
+        assert_eq!(manager.get_score(&relay), 0);
+        // Votes that lead nowhere spend the budget five times as fast.
+        let waster = test_peer_id();
+        let mut taken = 0;
+        while manager.check_vote_rate_limit_from(&waster, false) {
+            manager.charge_refused_ballot(&waster, false);
+            taken += 1;
+            assert!(taken <= 60, "the surcharge bounds refused votes");
+        }
+        assert!(!manager.is_banned(&waster));
+    }
+
     #[test]
     fn test_new_peer_has_zero_score() {
         let manager = PeerManager::new();

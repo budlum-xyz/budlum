@@ -12127,6 +12127,10 @@ impl Blockchain {
         {
             return Err("Rejecting precommit: signature is not a BLS signature".into());
         }
+        // An early precommit is kept before its lane half can be checked.
+        if vote.lane_sig.len() > crate::consensus::ldf::wire::MAX_LANE_SIGNATURE_BYTES {
+            return Err("Rejecting precommit: lane A signature is too long".into());
+        }
         // Chain binding; see `handle_prevote`.
         if vote.chain_id != self.chain_id {
             return Err(format!(

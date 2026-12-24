@@ -2548,6 +2548,15 @@ impl Node {
             .report_message_validation_result(id, source, verdict);
     }
 
+    /// Let the same bytes be processed again when they are delivered again:
+    /// what refused them now is this node's state, not their content.
+    fn forget_gossip(&self, data: &[u8]) {
+        self.gossip_dedup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .forget(data);
+    }
+
     /// The duties of this node's work-lane key, when it holds one: attest the
     /// open checkpoint, bridge a pending deep lock and lock the tip. In that
     /// order: the key signs no earlier slot once it signed a later one, and the
@@ -5810,6 +5819,8 @@ impl Node {
                                         gossip_authored,
                                         message.data.len(),
                                     )
+                                } else if NetworkMessage::wire_is_ballot(&message.data) {
+                                    pm.check_vote_rate_limit_from(&peer_id, gossip_authored)
                                 } else {
                                     pm.check_rate_limit_from(&peer_id, gossip_authored)
                                 }
@@ -5872,10 +5883,7 @@ impl Node {
                                     peer_id,
                                     message.data.len()
                                 );
-                                self.gossip_dedup
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .forget(&message.data);
+                                self.forget_gossip(&message.data);
                                 self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
                                 continue;
                             }
@@ -5897,10 +5905,7 @@ impl Node {
                                         // content: an honest copy must stay new, and a
                                         // frame racing ahead of `/sync` HandshakeAck must
                                         // be ignored rather than graylisting the peer.
-                                        self.gossip_dedup
-                                            .lock()
-                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                            .forget(&message.data);
+                                        self.forget_gossip(&message.data);
                                         self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
                                         continue;
                                     }
@@ -6109,6 +6114,11 @@ impl Node {
                                                 if blame {
                                                     let mut pm = self.peer_manager_lock();
                                                     pm.report_invalid_tx(&peer_id);
+                                                } else {
+                                                    // The node that took it offers the same
+                                                    // bytes again, and this pool may have
+                                                    // room or the nonce before it by then.
+                                                    self.forget_gossip(&message.data);
                                                 }
                                                 self.report_gossip(
                                                     &id,
@@ -6548,20 +6558,6 @@ impl Node {
                                     }
 
                                     NetworkMessage::Prevote { epoch, checkpoint_height, checkpoint_hash, voter_id, sig_bls, auth_sig } => {
-                                        let authored = handshake_origin_matches_peer(peer_id, message.source);
-                                        let rate_limit_ok = {
-                                            let mut pm = self.peer_manager_lock();
-                                            if authored {
-                                                pm.check_vote_rate_limit(&peer_id)
-                                            } else {
-                                                pm.check_vote_rate_limit_from(&peer_id, false)
-                                            }
-                                        };
-                                        if !rate_limit_ok {
-                                            warn!("Peer {peer_id} exceeded vote rate limit or lock error. Ignoring Prevote.");
-                                            self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
-                                            continue;
-                                        }
                                         info!("Prevote from {}: epoch={}, height={}, hash={}..., voter={}",
                                             peer_id, epoch, checkpoint_height, log_prefix(&checkpoint_hash, 16), voter_id);
 
@@ -6599,6 +6595,8 @@ impl Node {
                                             }
                                             Err(e) => {
                                                 warn!("Prevote from {peer_id} rejected: {e}");
+                                                self.peer_manager_lock()
+                                                    .charge_refused_ballot(&peer_id, gossip_authored);
                                                 if refusal_is_round_scope(&e) {
                                                     // Round-scope refusals are raised before
                                                     // membership and BLS verification, so
@@ -6723,20 +6721,6 @@ impl Node {
                                     }
 
                                     NetworkMessage::Precommit { epoch, checkpoint_height, checkpoint_hash, voter_id, sig_bls, auth_sig, lane_sig } => {
-                                        let authored = handshake_origin_matches_peer(peer_id, message.source);
-                                        let rate_limit_ok = {
-                                            let mut pm = self.peer_manager_lock();
-                                            if authored {
-                                                pm.check_vote_rate_limit(&peer_id)
-                                            } else {
-                                                pm.check_vote_rate_limit_from(&peer_id, false)
-                                            }
-                                        };
-                                        if !rate_limit_ok {
-                                            warn!("Peer {peer_id} exceeded vote rate limit or lock error. Ignoring Precommit.");
-                                            self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
-                                            continue;
-                                        }
                                         info!("Precommit from {}: epoch={}, height={}, hash={}..., voter={}",
                                             peer_id, epoch, checkpoint_height, log_prefix(&checkpoint_hash, 16), voter_id);
 
@@ -6806,6 +6790,8 @@ impl Node {
                                             }
                                             Err(e) => {
                                                 warn!("Precommit from {peer_id} rejected: {e}");
+                                                self.peer_manager_lock()
+                                                    .charge_refused_ballot(&peer_id, gossip_authored);
                                                 if refusal_is_a_missing_lane_half(&e) {
                                                     self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
                                                     continue;
@@ -6936,20 +6922,6 @@ impl Node {
                                         scheme_id,
                                         seat_table_version,
                                     } => {
-                                        let authored = handshake_origin_matches_peer(peer_id, message.source);
-                                        let rate_limit_ok = {
-                                            let mut pm = self.peer_manager_lock();
-                                            if authored {
-                                                pm.check_vote_rate_limit(&peer_id)
-                                            } else {
-                                                pm.check_vote_rate_limit_from(&peer_id, false)
-                                            }
-                                        };
-                                        if !rate_limit_ok {
-                                            warn!("Peer {peer_id} exceeded vote rate limit or lock error. Ignoring FinalityCert.");
-                                            self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
-                                            continue;
-                                        }
                                         if scheme_id
                                             != crate::chain::finality::BLS_SCHEME_RFC9380_V1
                                         {
@@ -7007,6 +6979,8 @@ impl Node {
                                             }
                                             Err(e) => {
                                                 warn!("Failed to apply FinalityCert from {peer_id}: {e}");
+                                                self.peer_manager_lock()
+                                                    .charge_refused_ballot(&peer_id, gossip_authored);
                                                 if e.contains("Missing verified LDF certificate") {
                                                     warn!(
                                                         "Missing verified LDF certificate for FinalityCert from {peer_id}; requesting over /sync for epoch={epoch}, height={checkpoint_height}"
@@ -7100,20 +7074,6 @@ impl Node {
                                     }
 
                                     NetworkMessage::BlockLock(lock) => {
-                                        let authored = handshake_origin_matches_peer(peer_id, message.source);
-                                        let rate_limit_ok = {
-                                            let mut pm = self.peer_manager_lock();
-                                            if authored {
-                                                pm.check_blob_rate_limit(&peer_id)
-                                            } else {
-                                                pm.check_blob_rate_limit_from(&peer_id, false)
-                                            }
-                                        };
-                                        if !rate_limit_ok {
-                                            warn!("Peer {peer_id} exceeded the attestation rate limit; ignoring BlockLock.");
-                                            self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
-                                            continue;
-                                        }
                                         match self.chain.handle_block_lock(lock).await {
                                             Ok(true) => {
                                                 self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Accept);
@@ -7123,6 +7083,8 @@ impl Node {
                                             }
                                             Err(e) => {
                                                 tracing::debug!("block lock from {peer_id} refused: {e}");
+                                                self.peer_manager_lock()
+                                                    .charge_refused_ballot(&peer_id, gossip_authored);
                                                 self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Reject);
                                             }
                                         }
@@ -7130,20 +7092,6 @@ impl Node {
                                     }
 
                                     NetworkMessage::LdfAttestation(att) => {
-                                        let authored = handshake_origin_matches_peer(peer_id, message.source);
-                                        let rate_limit_ok = {
-                                            let mut pm = self.peer_manager_lock();
-                                            if authored {
-                                                pm.check_blob_rate_limit(&peer_id)
-                                            } else {
-                                                pm.check_blob_rate_limit_from(&peer_id, false)
-                                            }
-                                        };
-                                        if !rate_limit_ok {
-                                            warn!("Peer {peer_id} exceeded the attestation rate limit; ignoring LdfAttestation.");
-                                            self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
-                                            continue;
-                                        }
                                         // The chain says which attestations come too
                                         // late. This node's own finality does not: a
                                         // deep lock bridge is always over a final
@@ -7161,11 +7109,18 @@ impl Node {
                                                 // certificate on the chain: a view, not
                                                 // misbehaviour.
                                                 tracing::debug!("LdfAttestation from {peer_id} not taken: {e}");
+                                                self.peer_manager_lock()
+                                                    .charge_refused_ballot(&peer_id, gossip_authored);
+                                                // Its author offers the same bytes again;
+                                                // by then this node may have the block.
+                                                self.forget_gossip(&message.data);
                                                 self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
                                                 continue;
                                             }
                                             Err(e) => {
                                                 warn!("LdfAttestation from {peer_id} refused: {e}");
+                                                self.peer_manager_lock()
+                                                    .charge_refused_ballot(&peer_id, gossip_authored);
                                                 self.peer_manager_lock().report_bad_behavior(&peer_id);
                                                 self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Reject);
                                                 continue;
@@ -8288,8 +8243,10 @@ impl Node {
                                         sender,
                                     }) = self.bud_symbol_requests.remove(&request_id)
                                     else {
-                                        warn!("Unsolicited B.U.D. symbol response from {peer}");
-                                        self.peer_manager_lock().report_bad_behavior(&peer);
+                                        // libp2p hands over only answers to requests
+                                        // this node sent: the caller gave up, and the
+                                        // peer answered late, not out of turn.
+                                        tracing::debug!("Late B.U.D. symbol answer from {peer}");
                                         continue;
                                     };
                                     if asked != peer {
@@ -8375,7 +8332,10 @@ impl Node {
                                     let Some(PendingPartyRequest { peer_id, sender }) =
                                         self.bud_party_requests.remove(&request_id)
                                     else {
-                                        self.peer_manager_lock().report_bad_behavior(&peer);
+                                        // libp2p hands over only answers to requests
+                                        // this node sent: the caller gave up, and the
+                                        // peer answered late, not out of turn.
+                                        tracing::debug!("Late B.U.D. party answer from {peer}");
                                         continue;
                                     };
                                     if peer_id != peer {
