@@ -210,9 +210,12 @@ fn k4j_oj4_frozen_domain_suspends_intent_expiry_and_extends_solver_grace_without
     state.current_block_height = 10;
     state.get_or_create(&owner).balance = 10_000;
     must(
-        state
-            .registry
-            .register_relayer(solver, budlum_core::registry::MIN_REGISTRATION_STAKE, 0),
+        state.registry.register(
+            solver,
+            budlum_core::registry::roles::RELAYER,
+            budlum_core::registry::RegistryParams::default().min_stake,
+            0,
+        ),
         "register solver",
     );
     must(

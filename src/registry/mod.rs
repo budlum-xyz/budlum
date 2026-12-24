@@ -69,9 +69,11 @@ pub use handover::{
     ChurnRunSummary, ChurnSimulator, HandoverCoordinator, RecoveryMode, CUSTODY_READ_TIMEOUT_MS,
 };
 pub use params::{ApplicationFeeSplit, RegistryParams};
+#[cfg(test)]
+pub use permissionless::MIN_REGISTRATION_STAKE;
 pub use permissionless::{
     MemberStatus, PermissionlessRegistry, Registration, RegistryError, SlashOutcome,
-    SlashingCondition, MIN_REGISTRATION_STAKE,
+    SlashingCondition,
 };
 pub use poa_compliance::{ComplianceDomainKind, PoaComplianceError, PoaComplianceRegistry};
 pub use poa_membership::{
