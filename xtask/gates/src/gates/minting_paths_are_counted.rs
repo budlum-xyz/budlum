@@ -174,8 +174,7 @@ const TRANSFER_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
         1,
         "one in `apply_bridge_sweep_to_state`: the refund of an expired lock \
          to its owner, the amount the lock debited. It puts back money this \
-         ledger already took and creates no supply. The bridge mint paths use \
-         `try_mint_balance` and are not on this list.",
+         ledger already took and creates no supply.",
     ),
     (
         "src/execution/executor.rs",
@@ -244,12 +243,13 @@ const TRANSFER_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/cross_domain/bridge_tx.rs",
-        2,
-        "the verified-burn unlock returns the owner the burned amount the lock \
-         debited from the owner less the relayer fee the mint paid out of the \
-         arriving asset, and the relay unlock of a burned bridge transfer \
-         returns the owner share recorded on burn (the relayer cut was \
-         already paid at mint).",
+        3,
+        "two in `mint_from_verified_event`: the recipient's share and the \
+         relayer's fee are the amount the lock debited from its owner, split \
+         by `split_bridge_fee`; one in `unlock_from_verified_event`: the owner \
+         gets the units the burn debited from their holder. The bridge row \
+         holds the units in between, and `held_units` counts them in \
+         `total_bud_committed` the whole time.",
     ),
     (
         "src/tokenomics/reward_pool.rs",

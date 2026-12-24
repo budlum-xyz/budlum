@@ -155,6 +155,10 @@ mod asset_id_serde {
     }
 }
 
+/// Where the units of a transfer are.
+///
+/// exposed for `bud_getBridgeTransfer`, whose row carries it as
+/// [`BridgeTransfer::status`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum BridgeStatus {
     Active { domain: DomainId },
@@ -182,7 +186,7 @@ pub struct BridgeTransfer {
     pub status: BridgeStatus,
     pub source_event_hash: Hash32,
     /// (security audit) height at which this lock expires.
-    /// `BridgeState::sweep_expired_locks(current_height)` returns
+    /// `BridgeState::sweep_expired_locks_with_fee` returns
     /// `Locked` transfers to `Active` once `current_height >= expiry_height`,
     /// Preventing permanent `DoS` via a forgotten/abandoned lock.
     #[serde(default)]
@@ -760,6 +764,24 @@ impl BridgeState {
         total
     }
 
+    /// Every unit the bridge holds: what a lock took from its owner until the
+    /// mint pays it out, and what a burn took from its holder until the
+    /// unlock or the expiry pays it back. They are in no balance and still
+    /// belong to someone, so the committed supply counts them. Saturates
+    /// upward like the rest of that count.
+    #[must_use]
+    pub(crate) fn held_units(&self) -> u128 {
+        self.transfers.values().fold(0u128, |held, transfer| {
+            held.saturating_add(u128::from(match transfer.status {
+                BridgeStatus::Locked { .. } => transfer.amount.get(),
+                BridgeStatus::Burned { .. } => transfer.burned_amount,
+                BridgeStatus::Active { .. }
+                | BridgeStatus::Minted { .. }
+                | BridgeStatus::Unlocked { .. } => 0,
+            }))
+        })
+    }
+
     /// Performs the requested operation.
     ///
     /// # Errors
@@ -1208,7 +1230,7 @@ impl BridgeState {
     /// step takes the nonce back itself (`ReplayNonceStore::take_back`).
     /// Replaces "clone the whole `BridgeState`
     /// and restore it" as the rollback of a refused registration.
-    pub fn unwind_lock(&mut self, message_id: &MessageId) {
+    pub(crate) fn unwind_lock(&mut self, message_id: &MessageId) {
         if let Some(transfer) = self.transfers.remove(message_id) {
             if transfer.expiry_height > 0 {
                 if let Some(bucket) = self.expiry_queue.get_mut(&transfer.expiry_height) {
@@ -1228,7 +1250,7 @@ impl BridgeState {
     /// Same rollback contract as [`Self::unwind_lock`] - the balance debit,
     /// if any, belongs to the caller's ledger and is untouched here, and the
     /// replay nonce stays advanced.
-    pub fn unwind_burn(
+    fn unwind_burn(
         &mut self,
         message_id: &MessageId,
         previous_status: BridgeStatus,
@@ -1253,15 +1275,6 @@ impl BridgeState {
                 }
             }
         }
-    }
-
-    /// Sweep expired locks and unrelayed burns, returning `(holder, amount)` pairs
-    /// for balance refund.
-    ///
-    /// WIRING: standalone zero-fee wrapper delegating to `sweep_expired_locks_with_fee`.
-    pub fn sweep_expired_locks(&mut self, current_height: u64) -> Vec<(Address, Bud)> {
-        self.sweep_expired_locks_with_fee(current_height, 0, 0)
-            .unwrap_or_default()
     }
 
     /// Fee-aware sweep used by consensus block execution: expired `Locked` rows
@@ -1424,6 +1437,15 @@ fn status_with_domain(tag: &[u8], domain: DomainId) -> Vec<u8> {
     let mut out = tag.to_vec();
     out.extend_from_slice(&domain.to_le_bytes());
     out
+}
+
+#[cfg(test)]
+impl BridgeState {
+    /// [`Self::sweep_expired_locks_with_fee`] without a fee.
+    pub(crate) fn sweep_expired_locks(&mut self, current_height: u64) -> Vec<(Address, Bud)> {
+        self.sweep_expired_locks_with_fee(current_height, 0, 0)
+            .expect("no fee, no refusal")
+    }
 }
 
 #[cfg(test)]
@@ -1822,9 +1844,8 @@ mod tests {
 /// rejected; the transaction type `BridgeBurn` reaches the same body through
 /// the executor instead, and this is that body.
 ///
-/// Everything here is state-only. Persistence and the universal-relayer
-/// enqueue are node-local and stay outside consensus (see
-/// `Blockchain::drain_pending_bridge_burns`).
+/// The relay request is part of the same step: the relayer's queue is in the
+/// state root, and a domain's block carries what the queue names.
 ///
 /// # Errors
 ///
@@ -1916,6 +1937,14 @@ pub fn apply_burn_to_state(
     burner_account.balance = burner_account.balance.saturating_sub(amount);
     state.mark_dirty(&burner);
     state.bridge_state.record_burn_debit(&burn.message_id, held);
+    if let Some(message) = &event.message {
+        crate::cross_domain::bridge_tx::enqueue_bridge_relay(
+            state,
+            &event,
+            message,
+            current_height,
+        );
+    }
     Ok(event)
 }
 

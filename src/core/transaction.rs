@@ -761,7 +761,7 @@ pub enum TransactionType {
     /// A bridge write, applied in block: an
     /// asset registration, a lock, a mint or an unlock against a verified
     /// domain event, a burn, or a relay proof. The sender is `tx.from`: the
-    /// home domain's operator, the owner, a bonded RELAYER carrier, or the
+    /// home domain's operator, the owner, the carrier of a proof, or the
     /// transfer's recipient. Replaces the operator RPCs that wrote the bridge
     /// state, the relayer ledger and balances outside a block. (Written
     /// without naming types: the signing gate reads the enum body's

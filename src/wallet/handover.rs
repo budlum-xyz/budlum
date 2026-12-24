@@ -145,10 +145,11 @@ impl SigningKey {
     /// that cannot be read or written.
     pub fn catch_up(&self, listed: &ListedDevices) -> Result<(), String> {
         let Self::Policy(key) = self;
-        // Without a policy the account never sent a transaction.
+        // Without a policy nothing opened the account yet.
         if listed.devices.is_empty() {
             return Ok(());
         }
+        key.state()?.opened = true;
         let current = key.device();
         let seen = match listed.devices.get(&key.device_index) {
             Some(listed) if listed.digest == current.digest() => listed.next_leaf,
@@ -633,6 +634,25 @@ mod tests {
         assert_eq!(key.handover_due(), Ok(false));
         assert_eq!(key.signatures_left(), Ok(last - 1));
         hub.send(&key, TransactionType::Transfer);
+    }
+
+    /// Another sender's transaction may open an account's policy (a sponsored
+    /// envelope, a root change) and leaves its nonce at zero. The wallet sent
+    /// the opening keys with nonce zero all the same, and the chain refused
+    /// every transaction of the account as already open.
+    #[test]
+    fn an_account_opened_by_another_sender_still_sends_its_first_transaction() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (path, password) = key_file(dir.path(), 0);
+        let mut hub = Hub::new();
+        let key = ServiceKey::open(&path, Some(&password)).expect("opens");
+        hub.send(&key, TransactionType::Transfer);
+        hub.1 = 0;
+        let key = ServiceKey::open(&path, Some(&password)).expect("opens");
+        key.catch_up(&hub.listed(&key.address())).expect("listed");
+        let tx = hub.send(&key, TransactionType::Transfer);
+        assert_eq!(tx.nonce, 0);
+        assert!(tx.signer_public_key.is_empty());
     }
 
     /// A backup of the key file brings back the keys, not the leaves spent

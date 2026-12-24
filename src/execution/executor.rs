@@ -536,6 +536,7 @@ impl Executor {
         // budget. Every leg is checked again here, so no admission path can
         // leave a witness unchecked.
         let mut policy_authority = None;
+        let mut session_charge = None;
         if tx.auth_claim.is_none()
             && tx.signature_version == crate::core::transaction::SIGNATURE_VERSION_V10
         {
@@ -545,6 +546,13 @@ impl Executor {
             let authorized = tx
                 .authorize_policy(&mut state.auth_policies, &schemes, height, restrict)
                 .map_err(|e| BudlumError::validation("auth_policy", e))?;
+            if let crate::account_abstraction::auth_policy::Authority::Policy {
+                session: Some(id),
+                ..
+            } = authorized.authority
+            {
+                session_charge = Some((id, authorized.spend, state.get_balance(&tx.from)));
+            }
             policy_authority = Some(authorized.authority);
         }
 
@@ -5232,7 +5240,7 @@ impl Executor {
                     )
                     .map_err(|e| BudlumError::validation("bridge_burn_failed", e))?;
                 }
-                let event = crate::cross_domain::bridge::apply_burn_to_state(
+                crate::cross_domain::bridge::apply_burn_to_state(
                     state,
                     &crate::cross_domain::bridge::BridgeBurnParams {
                         message_id: burn.message_id,
@@ -5245,9 +5253,6 @@ impl Executor {
                     holder,
                 )
                 .map_err(|e| BudlumError::validation("bridge_burn_failed", e))?;
-                // The relay request is node-local work, so it is handed to the
-                // chain after the block rather than written from here.
-                state.pending_bridge_burns.push(event);
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
                     BudlumError::validation("balance_underflow", "balance underflow")
@@ -5516,6 +5521,16 @@ impl Executor {
                 })?;
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
             }
+        }
+
+        // A session pays for all its transaction took from the account, also
+        // for a price or an escrow the header does not state.
+        if let Some((id, paid, before)) = session_charge {
+            let taken = before.saturating_sub(state.get_balance(&tx.from));
+            state
+                .auth_policies
+                .charge_session(&tx.from, id, taken, paid)
+                .map_err(|e| BudlumError::validation("auth_policy", e.to_string()))?;
         }
 
         Ok(())

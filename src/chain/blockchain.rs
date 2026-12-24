@@ -3385,8 +3385,9 @@ impl Blockchain {
         Ok(header)
     }
 
-    /// The height of the block this chain would apply next: the height the
-    /// bridge door bodies run at (harness and `drain_pending_bridge_burns`).
+    /// Test harness only: the height of the block this chain would apply next,
+    /// which the bridge door bodies run at.
+    #[cfg(test)]
     fn harness_height(&self) -> u64 {
         u64::try_from(self.chain.len()).unwrap_or(u64::MAX)
     }
@@ -3592,6 +3593,7 @@ impl Blockchain {
                 event,
                 proof: proof.clone(),
             },
+            Address::zero(),
             height,
         )
     }
@@ -3668,40 +3670,6 @@ impl Blockchain {
 
     fn build_validator_snapshot(&self, epoch: u64) -> ValidatorSetSnapshot {
         Self::build_validator_snapshot_from_state(epoch, &self.state, self.chain_id)
-    }
-
-    /// Enqueue the relay requests of the bridge burns this block applied.
-    ///
-    /// The burn itself is already committed: the executor wrote
-    /// `bridge_state` and moved the units inside the block, so nothing here
-    /// decides a write. What is left is the universal-relayer enqueue, which
-    /// lives in node-local bookkeeping with its own persistence, not in the
-    /// state root. The executor leaves the event in `pending_bridge_burns` and
-    /// this drains it once the block is applied.
-    ///
-    /// Runs on every node that applies the block, so two nodes with the same
-    /// chain produce the same relay queue; a replayed block regenerates the
-    /// list from the same transactions.
-    ///
-    /// WIRING: called from `produce_block` and `validate_and_add_block` right
-    /// after `self.state` becomes the committed state, and from the bridge
-    /// suite that asserts the drain moves nothing twice.
-    pub fn drain_pending_bridge_burns(&mut self) -> usize {
-        let height = self.harness_height();
-        Self::drain_pending_bridge_burns_in_state(&mut self.state, height)
-    }
-
-    fn drain_pending_bridge_burns_in_state(state: &mut AccountState, height: u64) -> usize {
-        let pending = std::mem::take(&mut state.pending_bridge_burns);
-        let count = pending.len();
-        for event in pending {
-            if let Some(message) = event.message.clone() {
-                crate::cross_domain::bridge_tx::enqueue_bridge_relay(
-                    state, &event, &message, height,
-                );
-            }
-        }
-        count
     }
 
     /// The full registration record of one external domain - economics,
@@ -3889,7 +3857,7 @@ impl Blockchain {
         relayer: Address,
         proof: &MerkleProof,
         source_domain: DomainId,
-    ) -> Result<crate::cross_domain::CrossDomainMessage, String> {
+    ) -> Result<(), String> {
         self.state
             .registry
             .ensure_active_relayer(&relayer)
@@ -8728,11 +8696,6 @@ impl Blockchain {
         // B.U.D. change of the block and before the state root.
         crate::settlement::content_facts::record_deletions(&mut next_state, block.index);
         next_state.settlement.on_block_end(block.index);
-        // Enqueue bridge-burn relay requests inside the `(state, block) -> state`
-        // transition before `calculate_state_root` runs: `enqueue_bridge_relay`
-        // writes `state.bridge_relayer`, which is folded into the state root, so
-        // draining after the commit diverged live and replayed state roots.
-        Self::drain_pending_bridge_burns_in_state(&mut next_state, block.index);
         next_state
             .settlement
             .ldf
@@ -8744,7 +8707,10 @@ impl Blockchain {
         Ok((next_state, unfrozen))
     }
 
-    fn apply_bridge_sweep_to_state(
+    /// Pay the expired locks and burns back, as every applied block does.
+    ///
+    /// exposed for the conservation test of `cross_domain::bridge_tx`.
+    pub(crate) fn apply_bridge_sweep_to_state(
         state: &mut AccountState,
         current_height: u64,
     ) -> Result<Vec<(Address, crate::core::money::Bud)>, String> {
@@ -9367,9 +9333,6 @@ impl Blockchain {
         // Dead cross-domain message rows are pruned inside `apply_block_effects`
         // (before `state_root` is computed) so replay and validation stay exact.
         self.flush_quarantine_ledger();
-        // Bridge burns this block applied: the relay requests are node-local
-        // and are enqueued after the commit, like the boost share above.
-        self.drain_pending_bridge_burns();
 
         self.record_validator_snapshot(self.state.epoch_index);
 
@@ -10010,10 +9973,6 @@ impl Blockchain {
         // BEFORE `calculate_state_root`, so every replay path reproduces them.
         // The relayer sweep runs at block end inside the state transition
         // (`SettlementRegistries::on_block_end`).
-        // Bridge burns applied by this block: their relay requests are a
-        // node-local queue and are enqueued here, after the commit. Nothing
-        // about the burn itself waits for this drain.
-        self.drain_pending_bridge_burns();
 
         self.record_validator_snapshot(self.state.epoch_index);
         self.mempool.set_min_fee(self.state.base_fee);
@@ -13891,12 +13850,8 @@ impl Blockchain {
         suspended.len()
     }
 
-    /// The relay enqueue the lock and burn doors run.
-    ///
-    /// WIRING: `drain_pending_bridge_burns` calls it after every applied
-    /// block, and the bridge suite calls it directly. It used to be
-    /// `cfg(test)` only, which left the drain path calling a method that did
-    /// not exist in a release build.
+    /// Test harness only: the relay enqueue the lock and burn doors run.
+    #[cfg(test)]
     pub(crate) fn enqueue_bridge_relay(
         &mut self,
         source_event: crate::cross_domain::DomainEvent,
@@ -14723,80 +14678,6 @@ mod tests {
         assert_eq!(bc.chain.len(), 1);
         assert_eq!(bc.state.get_balance(&marker), 0);
         assert_eq!(bc.finalized_height, 0);
-    }
-
-    /// A relay whose fee or mint step fails after the ledger step
-    /// must not stay consumed. The supply cap refuses the mint here.
-    #[test]
-    fn failed_relay_mint_restores_the_relayer_ledger() {
-        use crate::cross_domain::event_tree::DomainEventTree;
-        use crate::domain::plugin::default_domain;
-        use crate::domain::ConsensusKind;
-
-        let mut bc = Blockchain::new(
-            Arc::new(crate::consensus::pow::PoWEngine::new(0)),
-            None,
-            45262,
-            None,
-        );
-        let mut domains = Vec::new();
-        for id in [1u32, 2u32] {
-            let mut d = default_domain(id, ConsensusKind::PoW, 45262, "pow-header-chain-v1", 1);
-            d.bridge_enabled = true;
-            domains.push(d.clone());
-            bc.register_consensus_domain(d).unwrap();
-        }
-        let asset_id = crate::cross_domain::AssetId(crate::core::hash::hash_fields_bytes(&[b"A"]));
-        bc.register_bridge_asset(asset_id, 1).unwrap();
-        let owner = Address::from([0xAA; 32]);
-        let recipient = Address::from([0xBB; 32]);
-        let relayer = Address::from([0xCC; 32]);
-        bc.state.add_balance(&relayer, 100_000_000);
-        let epoch = bc.state.epoch_index;
-        bc.state
-            .registry
-            .register_relayer(relayer, 50_000_000, epoch)
-            .unwrap();
-        bc.state.add_balance(&owner, 1000);
-        let (_transfer, lock_event) = bc
-            .lock_bridge_transfer(1, 2, 10, 0, asset_id, owner, recipient, 100, 1000)
-            .unwrap();
-        let message = lock_event.message.clone().unwrap();
-        let message_id = message.message_id;
-        bc.enqueue_bridge_relay(lock_event.clone(), &message);
-        let mut tree = DomainEventTree::new();
-        tree.push(lock_event);
-        let mut block = Block::new(10, bc.last_block().hash.clone(), vec![]);
-        block.state_root = "22".repeat(32);
-        block.tx_root = block.calculate_tx_root();
-        block.hash = block.calculate_hash();
-        let commitment = crate::domain::DomainCommitment::from_block(
-            &domains[0],
-            &block,
-            tree.root(),
-            [0u8; 32],
-            0,
-        )
-        .unwrap();
-        bc.submit_domain_commitment(commitment).unwrap();
-
-        // Fill the supply cap so the mint cannot fit.
-        let headroom = bc.state.supply_capacity_remaining();
-        bc.state.get_or_create(&recipient).balance += headroom;
-        let proof = tree.proof(0).unwrap();
-        assert!(bc
-            .submit_relay_proof(message_id, relayer, &proof, 1)
-            .is_err());
-        assert!(!bc.state.settlement.relayer.is_relayed(&message_id));
-        assert_eq!(bc.pending_relay_count(), 1);
-        assert!(matches!(
-            bc.state
-                .bridge_state
-                .get_transfer(&message_id)
-                .unwrap()
-                .status,
-            crate::cross_domain::bridge::BridgeStatus::Locked { .. }
-        ));
     }
 
     /// Decode helper for the window tests.
@@ -18008,29 +17889,7 @@ mod bond_and_reorg_tests {
             initial_total
         );
 
-        // 3a. Verify zero-expiry burn is NOT cancelled by stale lock expiry bucket at height 50.
-        state
-            .bridge_state
-            .burn_with_event(mid, 2, 20, 0, 0, [0x77; 20])
-            .unwrap();
-        state.get_or_create(&recipient).balance -= held.get();
-        Blockchain::apply_bridge_sweep_to_state(&mut state, 60).unwrap();
-        assert_eq!(
-            state.bridge_state.transfer(&mid).unwrap().status,
-            crate::cross_domain::bridge::BridgeStatus::Burned { domain: 2 },
-            "zero-expiry burn must not be swept by stale lock bucket"
-        );
-        assert_eq!(state.get_balance(&recipient), 0);
-
-        // Unwind zero-expiry burn back to Minted to test timed burn expiry conservation.
-        state.bridge_state.unwind_burn(
-            &mid,
-            crate::cross_domain::bridge::BridgeStatus::Minted { domain: 2 },
-            0,
-        );
-        state.get_or_create(&recipient).balance += held.get();
-
-        // 3b. Timed burn expiring at height 200 debits `held` on burn and restores exact `held` on sweep.
+        // 3. A burn expiring at height 200 debits `held` on burn and restores exact `held` on sweep.
         state
             .bridge_state
             .burn_with_event(mid, 2, 70, 0, 200, [0u8; 20])

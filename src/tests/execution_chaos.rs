@@ -34,11 +34,10 @@ const STEPS: usize = 6_000;
 /// How many transactions make an epoch here.
 const EPOCH: usize = 60;
 
-/// Everything the chain ever issued, in attoBUD, wherever it is now. A
-/// locked bridge transfer has left the accounts for the other side.
+/// Everything the chain ever issued, in attoBUD, wherever it is now.
 fn books(state: &AccountState) -> u128 {
-    let outside = u128::from(state.burned_total) + state.bridge_state.locked_amount_total();
-    state.total_bud_committed_attos() + outside * u128::from(ATTOS_PER_ATOM)
+    let burned = u128::from(state.burned_total) * u128::from(ATTOS_PER_ATOM);
+    state.total_bud_committed_attos() + burned
 }
 
 fn nonces(state: &AccountState) -> BTreeMap<Address, u64> {

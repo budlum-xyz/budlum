@@ -1,18 +1,11 @@
-//! Universal Relayer - permissionless cross-domain relay orchestrator.
+//! The relay queue: the bridge events that wait for a carrier, and who carried
+//! the ones that came.
 //!
-//! Architecture:
-//! - Any account with the RELAYER role (staked via `PermissionlessRegistry`) can
-//!   relay cross-domain messages. That check is the chain's
-//!   (`Blockchain::submit_relayed_cross_domain_message` calls `ensure_active_relayer` before this
-//!   module sees the submission); `process_relay` itself does not know the
-//!   registry and does not re-check the caller.
-//! - The relayer watches for bridge lock/burn events on the source domain and
-//!   Submits proofs to the target domain.
-//! - Slashing: if a relayer submits an invalid proof or fails to relay within
-//!   The expiry window, they can be slashed via the standard evidence path.
-//!
-//! Trust model: permissionless + economic security (stake + slashing).
-//! No whitelist, no admin gate, no team-gated "official relayer" role.
+//! A lock or a burn puts its event in the queue. The event's domain takes it
+//! into a block, and any account may then prove that block's event to the hub
+//! through a bridge door ([`crate::cross_domain::bridge_tx`]). The door proves
+//! the event, moves its value and tells the queue; nothing here moves value or
+//! checks a proof.
 
 use crate::core::address::Address;
 use crate::core::hash::hash_fields_bytes;
@@ -22,59 +15,7 @@ use crate::domain::types::{DomainId, Hash32};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Errors specific to the Universal Relayer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RelayerError {
-    /// The message was already relayed (replay protection).
-    AlreadyRelayed(MessageId),
-    /// The proof failed verification.
-    InvalidProof(String),
-    /// The relay exceeded the transfer's expiry window.
-    Expired {
-        message_id: MessageId,
-        expiry: u64,
-        current_height: u64,
-    },
-    /// The source domain does not match the transfer's source.
-    SourceDomainMismatch { expected: DomainId, got: DomainId },
-    /// Generic relay error.
-    Other(String),
-}
-
-impl std::fmt::Display for RelayerError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::AlreadyRelayed(id) => {
-                write!(f, "message {} already relayed", hex::encode(id))
-            }
-            Self::InvalidProof(reason) => {
-                write!(f, "invalid relay proof: {reason}")
-            }
-            Self::Expired {
-                message_id,
-                expiry,
-                current_height,
-            } => {
-                write!(
-                    f,
-                    "relay expired: message {}, expiry={}, current={}",
-                    hex::encode(message_id),
-                    expiry,
-                    current_height
-                )
-            }
-            Self::SourceDomainMismatch { expected, got } => {
-                write!(f, "source domain mismatch: expected {expected}, got {got}")
-            }
-            Self::Other(msg) => write!(f, "relay error: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for RelayerError {}
-
-/// Tracks which messages have been relayed and by whom.
-/// Used for replay protection and slashing evidence.
+/// Tracks which messages have been carried, and by whom.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct RelayLedger {
     /// `Message_id` -> (`relayer_address`, `relay_height`, `proof_hash`)
@@ -93,32 +34,6 @@ impl RelayLedger {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Record a relay. Returns Err if already relayed (replay).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn record(
-        &mut self,
-        message_id: MessageId,
-        relayer: Address,
-        height: u64,
-        proof_hash: Hash32,
-    ) -> Result<(), RelayerError> {
-        if self.relayed.contains_key(&message_id) {
-            return Err(RelayerError::AlreadyRelayed(message_id));
-        }
-        self.relayed.insert(
-            message_id,
-            RelayRecord {
-                relayer,
-                relay_height: height,
-                proof_hash,
-            },
-        );
-        Ok(())
     }
 
     #[must_use]
@@ -144,14 +59,11 @@ impl RelayLedger {
 
     /// Drop records of relays that completed at or before `cutoff`.
     ///
-    /// The ledger is replay protection for `process_relay`, and a relay can
-    /// only be replayed while its pending entry exists. A pending entry is
-    /// gone once the relay completed (removed on success) or once it was
-    /// swept as expired, so a record older than the longest expiry window
-    /// plus the finality depth protects nothing and only makes
-    /// [`Self::root`] hash one more leaf per block for the life of the
-    /// chain. Called from the same deterministic sweep on every node, so
-    /// the root stays consensus-equal.
+    /// A record says who carried an event and protects nothing: the bridge
+    /// row is what a second proof of the event fails on. Kept for ever it
+    /// would only make [`Self::root`] hash one more leaf per block. Called
+    /// from the same deterministic sweep on every node, so the root stays
+    /// consensus-equal.
     fn drop_records_through(&mut self, cutoff: u64) {
         self.relayed.retain(|_, rec| rec.relay_height > cutoff);
     }
@@ -191,14 +103,8 @@ const RELAY_RETENTION_BLOCKS: u64 = 10 * crate::cross_domain::nonce::FINALITY_PR
 /// WIRING: cross-domain surface - the relayer/bridge doors that read it land with their wiring.
 pub struct RelayerConfig {}
 
-/// The Universal Relayer orchestrator.
-///
-/// Ties the bridge state machine to the relay ledger. Processes lock/burn
-/// Events from the source domain and validates relay submissions on the
-/// Target domain.
-///
-/// Permissionless: any staked RELAYER role holder can submit relays.
-/// Slashing: invalid proofs or missed deadlines trigger economic penalties.
+/// The bridge events that wait for a carrier, and the ledger of those that
+/// were carried. Part of the settlement state root.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UniversalRelayer {
     pub config: RelayerConfig,
@@ -250,15 +156,15 @@ impl UniversalRelayer {
         source_event: DomainEvent,
         message: &CrossDomainMessage,
         created_height: u64,
-    ) -> Result<(), RelayerError> {
+    ) -> Result<(), String> {
         // The event and the message must be the SAME
         // relay. Storing one while keying the other let a pending row hold
         // an event whose message was never the one being relayed.
         if source_event.message.as_ref() != Some(message) {
-            return Err(RelayerError::Other(format!(
+            return Err(format!(
                 "source event does not carry the enqueued message {}",
                 hex::encode(message.message_id)
-            )));
+            ));
         }
         let relay = PendingRelay {
             message_id: message.message_id,
@@ -272,115 +178,28 @@ impl UniversalRelayer {
         Ok(())
     }
 
-    /// Process a relay submission from a relayer.
+    /// `carrier` proved the event of `message_id` and its value moved at hub
+    /// height `height`: the event leaves the queue and the ledger remembers
+    /// its carrier. Every bridge door that moves value calls this, so an event
+    /// carried through one door does not wait for another one.
     ///
-    /// Checks, in this order:
-    /// 1. the message has not been relayed already (replay protection);
-    /// 2. a pending relay exists for it;
-    /// 3. the relay has not expired;
-    /// 4. `source_domain`, the domain whose committed event root the caller
-    ///    looked up, is the domain the pending relay was enqueued from;
-    /// 5. the Merkle proof verifies against `event_tree_root` and its leaf
-    ///    is the pending source event's hash;
-    /// 6. the message inside the event still hashes to its own id.
-    ///
-    /// The caller's identity is not checked here; see the module docs. On
-    /// success the relay is recorded and the verified cross-domain message is
-    /// returned for the target domain's bridge to process (mint/unlock).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn process_relay(
+    /// An event that is not in the queue leaves no record: its row was swept,
+    /// long after its expiry.
+    pub fn note_carried(
         &mut self,
-        message_id: MessageId,
-        relayer: Address,
-        proof: &MerkleProof,
-        source_domain: DomainId,
-        event_tree_root: Hash32,
-        current_height: u64,
-    ) -> Result<CrossDomainMessage, RelayerError> {
-        // 1. Replay check
-        if self.ledger.is_relayed(&message_id) {
-            return Err(RelayerError::AlreadyRelayed(message_id));
+        message_id: &MessageId,
+        carrier: Address,
+        proof_hash: Hash32,
+        height: u64,
+    ) {
+        if self.pending.remove(message_id).is_some() {
+            let record = RelayRecord {
+                relayer: carrier,
+                relay_height: height,
+                proof_hash,
+            };
+            self.ledger.relayed.insert(*message_id, record);
         }
-
-        let pending = self
-            .pending
-            .get(&message_id)
-            .ok_or_else(|| {
-                RelayerError::Other(format!(
-                    "no pending relay for message {}",
-                    hex::encode(message_id)
-                ))
-            })?
-            .clone();
-
-        // 2. Expiry check
-        // The boundary is exclusive - at
-        // `current_height == expiry_height` the sweep is already legal
-        // (the expiry queue pops at `..=height`), so the relay must NOT be.
-        // Two nodes ordering the pair differently could otherwise split
-        // the outcome across the network.
-        if pending.expiry_height > 0 && current_height >= pending.expiry_height {
-            return Err(RelayerError::Expired {
-                message_id,
-                expiry: pending.expiry_height,
-                current_height,
-            });
-        }
-
-        // 3. Source domain. The event root the caller hands in was looked up
-        //    for `source_domain`; a root from another domain's commitment is
-        //    a real root over the wrong tree, and the leaf check below would
-        //    only catch it if the trees happened to differ at that leaf.
-        if pending.source_domain != source_domain {
-            return Err(RelayerError::SourceDomainMismatch {
-                expected: pending.source_domain,
-                got: source_domain,
-            });
-        }
-
-        // 4. Proof verification
-        if !proof.verify(event_tree_root) {
-            return Err(RelayerError::InvalidProof(
-                "Merkle proof does not verify against event tree root".into(),
-            ));
-        }
-
-        // Verify the proof leaf matches the source event hash
-        let expected_leaf = pending.source_event.leaf_hash();
-        if proof.leaf != expected_leaf {
-            return Err(RelayerError::InvalidProof(
-                "proof leaf does not match source event hash".into(),
-            ));
-        }
-
-        // 5. Message integrity. Both checks run before anything is written,
-        //    so a refusal leaves the ledger and the pending entry untouched
-        //    and the relay can be tried again.
-        let message = pending.source_event.message.ok_or_else(|| {
-            RelayerError::Other("source event has no cross-domain message".into())
-        })?;
-        if !message.verify_id() {
-            return Err(RelayerError::InvalidProof(
-                "Relayed message ID does not match computed ID (tamper check)".into(),
-            ));
-        }
-
-        // 6. Record the relay
-        // Use checked serialization - if proof cannot
-        // Serialize, reject the relay rather than recording a bogus proof_hash.
-        let proof_bytes = bincode::serialize(proof)
-            .map_err(|e| RelayerError::Other(format!("proof serialization failed: {e}")))?;
-        let proof_hash = hash_fields_bytes(&[b"BDLM_RELAY_PROOF_HASH_V1", &proof_bytes]);
-        self.ledger
-            .record(message_id, relayer, current_height, proof_hash)?;
-
-        // Remove from pending
-        self.pending.remove(&message_id);
-
-        Ok(message)
     }
 
     /// Get a pending relay by message ID.
@@ -415,32 +234,18 @@ impl UniversalRelayer {
         self.ledger.len()
     }
 
-    /// Get expired relays that should be slashed.
-    #[must_use]
-    pub fn expired_relays(&self, current_height: u64) -> Vec<&PendingRelay> {
-        self.pending
-            .values()
-            .filter(|r| r.expiry_height > 0 && current_height >= r.expiry_height)
-            .collect()
-    }
-
     /// Height-keyed retention for both maps, run once per applied block.
     ///
-    /// Before this, `pending` lost an entry only on a successful relay, so
-    /// an expired relay (which `process_relay` refuses for good) stayed
-    /// forever; `relayed` had no removal path at all, and [`Self::ledger_root`]
-    /// hashed every record ever written on every call. The bridge already
-    /// sweeps its own rows on a height key; this is the same discipline.
+    /// The bridge sweeps its own rows on a height key; this is the same
+    /// discipline.
     ///
     /// Two windows, both measured in blocks past the point at which the
     /// entry stopped mattering:
     ///
     /// * a pending relay whose expiry is more than
-    ///   `RELAY_RETENTION_BLOCKS` behind `current_height` is dropped. It
-    ///   was refused as expired the whole time, and the window leaves the
-    ///   slashing path [`Self::expired_relays`] time to observe it;
+    ///   `RELAY_RETENTION_BLOCKS` behind `current_height` is dropped. The
+    ///   doors refused it as expired the whole time;
     /// * a ledger record older than `RELAY_RETENTION_BLOCKS` is dropped.
-    ///   Replay of that relay needs its pending entry, which is long gone.
     ///
     /// Relays without an expiry (`expiry_height == 0`) are kept: nothing
     /// says they stopped mattering.
@@ -494,10 +299,20 @@ impl UniversalRelayer {
     }
 }
 
+/// What the ledger keeps of the proof a carrier brought.
+///
+/// # Errors
+///
+/// A proof that does not serialize.
+pub(crate) fn proof_hash(proof: &MerkleProof) -> Result<Hash32, String> {
+    let bytes =
+        bincode::serialize(proof).map_err(|e| format!("proof serialization failed: {e}"))?;
+    Ok(hash_fields_bytes(&[b"BDLM_RELAY_PROOF_HASH_V1", &bytes]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cross_domain::event_tree::DomainEventTree;
     use crate::cross_domain::message::{CrossDomainMessageParams, MessageKind};
 
     fn make_event_and_message(
@@ -530,165 +345,8 @@ mod tests {
         (event, message)
     }
 
-    #[test]
-    fn relay_basic_flow() {
-        let mut relayer = UniversalRelayer::new(RelayerConfig::default());
-        let (event, message) = make_event_and_message(1, 2, 10);
-
-        // Enqueue
-        relayer.enqueue_relay(event.clone(), &message, 10).unwrap();
-        assert_eq!(relayer.pending_count(), 1);
-
-        // Build event tree and proof
-        let mut tree = DomainEventTree::new();
-        tree.push(event);
-        let root = tree.root();
-        let proof = tree.proof(0).unwrap();
-
-        // Process relay
-        let relayer_addr = Address::from([0xAA; 32]);
-        let result = relayer.process_relay(
-            message.message_id,
-            relayer_addr,
-            &proof,
-            message.source_domain,
-            root,
-            15,
-        );
-        assert!(result.is_ok());
-        let relayed_msg = result.unwrap();
-        assert_eq!(relayed_msg.message_id, message.message_id);
-        assert!(relayer.is_relayed(&message.message_id));
-        assert_eq!(relayer.pending_count(), 0);
-    }
-
-    #[test]
-    fn relay_rejects_replay() {
-        let mut relayer = UniversalRelayer::new(RelayerConfig::default());
-        let (event, message) = make_event_and_message(1, 2, 10);
-
-        relayer.enqueue_relay(event.clone(), &message, 10).unwrap();
-
-        let mut tree = DomainEventTree::new();
-        tree.push(event);
-        let root = tree.root();
-        let proof = tree.proof(0).unwrap();
-        let relayer_addr = Address::from([0xAA; 32]);
-
-        // First relay succeeds
-        relayer
-            .process_relay(
-                message.message_id,
-                relayer_addr,
-                &proof,
-                message.source_domain,
-                root,
-                15,
-            )
-            .unwrap();
-
-        // Replay rejected
-        let err = relayer
-            .process_relay(
-                message.message_id,
-                relayer_addr,
-                &proof,
-                message.source_domain,
-                root,
-                16,
-            )
-            .unwrap_err();
-        assert!(matches!(err, RelayerError::AlreadyRelayed(_)));
-    }
-
-    #[test]
-    fn relay_rejects_expired() {
-        let mut relayer = UniversalRelayer::new(RelayerConfig::default());
-        let (event, message) = make_event_and_message(1, 2, 10);
-
-        relayer.enqueue_relay(event.clone(), &message, 10).unwrap();
-
-        let mut tree = DomainEventTree::new();
-        tree.push(event);
-        let root = tree.root();
-        let proof = tree.proof(0).unwrap();
-        let relayer_addr = Address::from([0xAA; 32]);
-
-        // Relay after expiry (expiry = 10 + 100 = 110)
-        let err = relayer
-            .process_relay(
-                message.message_id,
-                relayer_addr,
-                &proof,
-                message.source_domain,
-                root,
-                111,
-            )
-            .unwrap_err();
-        assert!(matches!(err, RelayerError::Expired { .. }));
-    }
-
-    #[test]
-    fn relay_rejects_invalid_proof() {
-        let mut relayer = UniversalRelayer::new(RelayerConfig::default());
-        let (event, message) = make_event_and_message(1, 2, 10);
-
-        relayer.enqueue_relay(event, &message, 10).unwrap();
-
-        let relayer_addr = Address::from([0xAA; 32]);
-        let bad_proof = MerkleProof {
-            leaf: hash(b"bad leaf"),
-            index: 0,
-            siblings: Vec::new(),
-        };
-        let root = hash(b"bad root");
-
-        let err = relayer
-            .process_relay(
-                message.message_id,
-                relayer_addr,
-                &bad_proof,
-                message.source_domain,
-                root,
-                15,
-            )
-            .unwrap_err();
-        assert!(matches!(err, RelayerError::InvalidProof(_)));
-    }
-
-    #[test]
-    fn expired_relays_detection() {
-        let mut relayer = UniversalRelayer::new(RelayerConfig::default());
-        let (event, message) = make_event_and_message(1, 2, 10);
-
-        relayer.enqueue_relay(event, &message, 10).unwrap();
-
-        // Not expired at height 50
-        assert_eq!(relayer.expired_relays(50).len(), 0);
-
-        // Expired at height 111 (expiry = 110)
-        assert_eq!(relayer.expired_relays(111).len(), 1);
-    }
-
-    #[test]
-    fn relay_ledger_root_is_deterministic() {
-        let mut ledger = RelayLedger::new();
-        let msg_id = hash(b"msg1");
-        let relayer = Address::from([0xAA; 32]);
-        ledger.record(msg_id, relayer, 100, hash(b"proof")).unwrap();
-
-        let root1 = ledger.root();
-        let root2 = ledger.root();
-        assert_eq!(root1, root2);
-    }
-
     fn hash(label: &[u8]) -> Hash32 {
         crate::core::hash::hash_fields_bytes(&[label])
-    }
-
-    #[test]
-    fn relay_config_defaults_are_reasonable() {
-        let _ = RelayerConfig::default();
     }
 
     #[test]
@@ -702,92 +360,34 @@ mod tests {
     }
 
     #[test]
-    fn relay_ledger_get_record_returns_none_for_unknown() {
-        let ledger = RelayLedger::new();
-        assert!(ledger.get_record(&hash(b"unknown")).is_none());
-    }
-
-    #[test]
-    fn relay_ledger_root_changes_with_different_relayers() {
-        let mut ledger = RelayLedger::new();
-        let msg_id = hash(b"msg1");
-        let relayer1 = Address::from([0xAA; 32]);
-        let relayer2 = Address::from([0xBB; 32]);
-
-        ledger
-            .record(msg_id, relayer1, 100, hash(b"proof"))
-            .unwrap();
-        let root1 = ledger.root();
-
-        let mut ledger2 = RelayLedger::new();
-        ledger2
-            .record(msg_id, relayer2, 100, hash(b"proof"))
-            .unwrap();
-        let root2 = ledger2.root();
-
-        assert_ne!(root1, root2);
-    }
-
-    #[test]
     fn universal_relayer_new_has_empty_state() {
         let relayer = UniversalRelayer::new(RelayerConfig::default());
         assert_eq!(relayer.pending_count(), 0);
         assert!(!relayer.is_relayed(&hash(b"anything")));
-        assert_eq!(relayer.expired_relays(1000).len(), 0);
     }
 
+    /// An event is carried once, the ledger commits its carrier, and an event
+    /// nobody queued leaves no record.
     #[test]
-    fn process_relay_fails_for_unknown_message() {
-        let mut relayer = UniversalRelayer::new(RelayerConfig::default());
-        let proof = MerkleProof {
-            leaf: hash(b"test"),
-            index: 0,
-            siblings: vec![],
-        };
-        let err = relayer
-            .process_relay(
-                hash(b"unknown"),
-                Address::from([0xAA; 32]),
-                &proof,
-                1,
-                hash(b"root"),
-                100,
-            )
-            .unwrap_err();
-        assert!(matches!(err, RelayerError::Other(_)));
-    }
-
-    /// The event root the caller looked up has to be the pending relay's
-    /// source domain. A valid root over another domain's tree is refused by
-    /// name, before the proof is walked.
-    #[test]
-    fn relay_rejects_a_root_from_another_source_domain() {
-        let mut relayer = UniversalRelayer::new(RelayerConfig::default());
+    fn a_carried_event_leaves_the_queue_for_the_ledger() {
         let (event, message) = make_event_and_message(1, 2, 10);
-        let mut tree = DomainEventTree::default();
-        tree.push(event.clone());
-        let root = tree.root();
-        let proof = tree.proof(0).unwrap();
-        relayer.enqueue_relay(event, &message, 10).unwrap();
-
-        let err = relayer
-            .process_relay(
-                message.message_id,
-                Address::from([0xAA; 32]),
-                &proof,
-                3,
-                root,
-                15,
-            )
-            .unwrap_err();
-        assert_eq!(
-            err,
-            RelayerError::SourceDomainMismatch {
-                expected: 1,
-                got: 3
-            }
-        );
-        assert!(!relayer.is_relayed(&message.message_id));
+        let id = message.message_id;
+        let mut roots = std::collections::BTreeSet::new();
+        for carrier in [0xAA, 0xBB] {
+            let mut relayer = UniversalRelayer::default();
+            roots.insert(relayer.ledger_root());
+            relayer.enqueue_relay(event.clone(), &message, 10).unwrap();
+            let carrier = Address::from([carrier; 32]);
+            relayer.note_carried(&id, carrier, hash(b"proof"), 15);
+            assert_eq!(relayer.pending_count(), 0);
+            assert_eq!(relayer.ledger.get_record(&id).unwrap().relayer, carrier);
+            roots.insert(relayer.ledger_root());
+            relayer.note_carried(&id, Address::from([1; 32]), hash(b"again"), 16);
+            relayer.note_carried(&hash(b"unknown"), carrier, hash(b"proof"), 16);
+            assert_eq!(relayer.relayed_count(), 1);
+            assert_eq!(relayer.ledger.get_record(&id).unwrap().relay_height, 15);
+        }
+        assert_eq!(roots.len(), 3, "the empty ledger and one per carrier");
     }
 
     /// Retention: an expired pending relay and an old ledger record are
@@ -800,14 +400,8 @@ mod tests {
 
         // One relay that completes at height 15.
         let (event_a, message_a) = make_event_and_message(1, 2, 10);
-        let mut tree = DomainEventTree::default();
-        tree.push(event_a.clone());
-        let root = tree.root();
-        let proof = tree.proof(0).unwrap();
         relayer.enqueue_relay(event_a, &message_a, 10).unwrap();
-        relayer
-            .process_relay(message_a.message_id, relayer_addr, &proof, 1, root, 15)
-            .unwrap();
+        relayer.note_carried(&message_a.message_id, relayer_addr, hash(b"proof"), 15);
         assert!(relayer.is_relayed(&message_a.message_id));
 
         // One relay that is never relayed and expires at 120 (a different
@@ -842,119 +436,5 @@ mod tests {
         assert_eq!(relayer.pending_count(), 1, "the relay with no expiry stays");
         assert!(relayer.pending_relay(&message_c.message_id).is_some());
         assert!(relayer.pending_relay(&message_b.message_id).is_none());
-    }
-
-    /// A relay refused after the proof checks leaves no half state.
-    #[test]
-    fn a_refused_relay_leaves_no_ledger_record_and_keeps_the_pending_entry() {
-        let mut relayer = UniversalRelayer::new(RelayerConfig::default());
-        let (mut event, mut message) = make_event_and_message(1, 2, 10);
-        // The enqueue demands the event and the message be the same relay, so
-        // the tamper is applied to both: the id no longer hashes from the
-        // fields, which only the late integrity check can see.
-        message.nonce = 99;
-        event.message = Some(message.clone());
-        relayer.enqueue_relay(event.clone(), &message, 10).unwrap();
-        let mut tree = DomainEventTree::new();
-        tree.push(event);
-        let root = tree.root();
-        let proof = tree.proof(0).unwrap();
-
-        let first = relayer.process_relay(
-            message.message_id,
-            Address::from([0xAA; 32]),
-            &proof,
-            1,
-            root,
-            15,
-        );
-        assert!(matches!(first, Err(RelayerError::InvalidProof(_))));
-        assert!(!relayer.is_relayed(&message.message_id));
-        assert_eq!(relayer.pending_count(), 1);
-        // A retry gets the same refusal, not AlreadyRelayed.
-        let second = relayer.process_relay(
-            message.message_id,
-            Address::from([0xAA; 32]),
-            &proof,
-            1,
-            root,
-            16,
-        );
-        assert!(matches!(second, Err(RelayerError::InvalidProof(_))));
-    }
-
-    /// At the expiry height itself the relay is already
-    /// refused - the sweep is legal there (`..=height`), so the boundary must
-    /// not belong to both sides.
-    #[test]
-    fn relay_is_refused_at_the_expiry_height_itself() {
-        let mut relayer = UniversalRelayer::new(RelayerConfig::default());
-        // height 10 -> expiry 110.
-        let (event, message) = make_event_and_message(1, 2, 10);
-        relayer.enqueue_relay(event, &message, 10).unwrap();
-        let err = relayer
-            .process_relay(
-                message.message_id,
-                Address::from([0xAA; 32]),
-                &MerkleProof {
-                    leaf: [0u8; 32],
-                    index: 0,
-                    siblings: Vec::new(),
-                },
-                1,
-                [0u8; 32],
-                110,
-            )
-            .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                RelayerError::Expired {
-                    current_height: 110,
-                    ..
-                }
-            ),
-            "got: {err}"
-        );
-    }
-
-    /// A relay that fails mid-way leaves NO half-state -
-    /// nothing in the ledger, the pending row untouched.
-    #[test]
-    fn neg_half_relay_leaves_no_half_state() {
-        let mut relayer = UniversalRelayer::new(RelayerConfig::default());
-        let (event, message) = make_event_and_message(1, 2, 10);
-        relayer.enqueue_relay(event.clone(), &message, 10).unwrap();
-        let mut tree = DomainEventTree::new();
-        tree.push(event);
-        let proof = tree.proof(0).unwrap();
-
-        // Wrong root: the proof does not verify against it.
-        let err = relayer
-            .process_relay(
-                message.message_id,
-                Address::from([0xAA; 32]),
-                &proof,
-                1,
-                [0xFF; 32],
-                15,
-            )
-            .unwrap_err();
-        assert!(!relayer.ledger.is_relayed(&message.message_id));
-        assert_eq!(relayer.pending_count(), 1, "got: {err}");
-
-        // And the honest attempt still works afterwards: the failure did
-        // not burn the replay slot.
-        let root = tree.root();
-        let ok = relayer.process_relay(
-            message.message_id,
-            Address::from([0xAA; 32]),
-            &proof,
-            1,
-            root,
-            15,
-        );
-        assert!(ok.is_ok());
-        assert!(relayer.ledger.is_relayed(&message.message_id));
     }
 }
