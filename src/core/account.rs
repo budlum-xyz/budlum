@@ -4212,12 +4212,14 @@ impl AccountState {
                 tracing::error!(atoms, "sale escrow holds less than it owes");
                 continue;
             };
-            self.get_or_create(&escrow).balance = left;
-            self.dirty_accounts.insert(escrow);
+            // Nobody holds the escrow's key, so it is never its own payee and
+            // `left` is still right after the credit.
             if let Err(error) = self.try_add_balance(&Address::from(to), atoms) {
                 tracing::error!(%error, "sale payout not booked");
-                self.get_or_create(&escrow).balance = left.saturating_add(atoms);
+                continue;
             }
+            self.get_or_create(&escrow).balance = left;
+            self.dirty_accounts.insert(escrow);
         }
     }
 
