@@ -3,8 +3,6 @@ pragma solidity ^0.8.24;
 
 import {Harness} from "./Harness.sol";
 import {BudlumBls} from "../lib/BudlumBls.sol";
-import {BudlumHash} from "../lib/BudlumHash.sol";
-import {BudlumStateReader} from "../lib/BudlumStateReader.sol";
 import {BudlumRemoteAccountFactory} from "../app_binding/BudlumRemoteAccountFactory.sol";
 import {FinalityMode, IBudlumFinality} from "../external-domain/BudlumFinalityVerifier.sol";
 
@@ -40,7 +38,7 @@ contract MockFinalityForReader is IBudlumFinality {
     }
 }
 
-contract BudlumBlsStateReaderTest is Harness {
+contract BudlumBlsTest is Harness {
     bytes internal constant MODULUS =
         hex"1a0111ea397fe69a4b1ba7b6434bacd764774b84f38512bf6730d2a0f6b0f6241eabfffeb153ffffb9feffffffffaaab";
 
@@ -76,36 +74,6 @@ contract BudlumBlsStateReaderTest is Harness {
             compressedX[48 + i] = MODULUS[i];
         }
         assertTrue(!BudlumBls.g2Matches(compressedX, uncompressedX), "X_c0 equal to field modulus must be rejected");
-    }
-
-    function test_state_reader_rejects_classical_only_and_codeless_finality() public {
-        MockFinalityForReader finality = new MockFinalityForReader();
-        bytes32 account = bytes32(uint256(0x11));
-        bytes32 assetId = bytes32(uint256(0x22));
-        uint128 amount = 500;
-        uint64 nonce = 3;
-        bytes32 leaf = BudlumHash.balanceLeaf(account, assetId, amount, nonce);
-        bytes32[] memory emptySiblings = new bytes32[](0);
-        (bool okRoot, bytes32 root) = BudlumHash.rootFromProof(leaf, 0, emptySiblings);
-        assertTrue(okRoot, "single-leaf root derivation must succeed");
-
-        // ClassicalOnly must never satisfy state reader inclusion checks without hybrid PQ settlement.
-        finality.setHeight(42, root, true, FinalityMode.ClassicalOnly);
-        bool classicalAccepted =
-            BudlumStateReader.verifyBalance(finality, 42, account, assetId, amount, nonce, 0, emptySiblings);
-        assertTrue(!classicalAccepted, "classical-only mode must not be accepted as hybrid finality");
-
-        // Codeless non-zero finality address must return false rather than reverting on empty returndata.
-        bool codelessAccepted = BudlumStateReader.verifyBalance(
-            IBudlumFinality(address(0xBEEF)), 42, account, assetId, amount, nonce, 0, emptySiblings
-        );
-        assertTrue(!codelessAccepted, "codeless finality address must fail closed with false");
-
-        // Hybrid finality at the same root succeeds.
-        finality.setHeight(42, root, true, FinalityMode.Hybrid);
-        bool hybridAccepted =
-            BudlumStateReader.verifyBalance(finality, 42, account, assetId, amount, nonce, 0, emptySiblings);
-        assertTrue(hybridAccepted, "hybrid finality with valid root must succeed");
     }
 
     function test_remote_account_factory_reverts_with_typed_error_on_duplicate_deploy() public {

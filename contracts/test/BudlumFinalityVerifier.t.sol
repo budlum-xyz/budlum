@@ -6,7 +6,6 @@ import {BudlumFinalityVerifier, FinalityMode} from "../external-domain/BudlumFin
 import {BudlumHash} from "../lib/BudlumHash.sol";
 import {BudlumObjectLayerFinality, IBudlumHeaderFinality, ProofFormat} from "../object-layer/BudlumFinalityVerifier.sol";
 import {IBudlumFinality} from "../external-domain/BudlumFinalityVerifier.sol";
-import {BudlumStateReader} from "../lib/BudlumStateReader.sol";
 import {BudlumSettlementEndpoint, IBudlumObjectLayerFinality} from "../object-layer/BudlumSettlementEndpoint.sol";
 
 /// Test tokens: both mutations must roll back when the endpoint refuses custody.
@@ -261,103 +260,5 @@ contract BudlumFinalityVerifierTest is Harness {
         assertEq(objectLayer.rootAtHeight(88), expectedRoot, "object layer rootAtHeight");
         assertEq(objectLayer.latestFinalHeight(), 88, "object layer latestFinalHeight");
         assertTrue(objectLayer.finalityModeAtHeight(88) == FinalityMode.Hybrid, "object layer finalityModeAtHeight");
-    }
-
-    function _fourFactLeaves() internal pure returns (bytes32[4] memory leaves, bytes32[2] memory nodes, bytes32 root) {
-        leaves[0] = BudlumHash.balanceLeaf(bytes32(uint256(1)), bytes32(uint256(2)), uint128(500), uint64(3));
-        leaves[1] = BudlumHash.bridgeBurnLeaf(
-            bytes32(uint256(10)), uint32(1), uint32(2), bytes32(uint256(20)), uint128(250), bytes32(uint256(30))
-        );
-        leaves[2] = BudlumHash.appBindingPaymentLeaf(
-            bytes32(uint256(40)), bytes32(uint256(41)), bytes32(uint256(42)), bytes32(uint256(43)), uint128(77)
-        );
-        leaves[3] = BudlumHash.crossDomainMessageLeaf(
-            bytes32(uint256(50)), uint32(2), uint32(3), uint64(9), bytes32(uint256(51))
-        );
-        nodes[0] = BudlumHash.merkleNode(leaves[0], leaves[1]);
-        nodes[1] = BudlumHash.merkleNode(leaves[2], leaves[3]);
-        root = BudlumHash.merkleNode(nodes[0], nodes[1]);
-    }
-
-    function test_state_reader_verifies_four_state_facts_and_rejects_tamper() public {
-        SeededFinalityVerifier seeded = new SeededFinalityVerifier();
-        (bytes32[4] memory leaves, bytes32[2] memory nodes, bytes32 treeRoot) = _fourFactLeaves();
-        seeded.seedWithMode(77, treeRoot, FinalityMode.Hybrid);
-        IBudlumFinality fin = IBudlumFinality(address(seeded));
-
-        bytes32[] memory proof = new bytes32[](2);
-        proof[0] = leaves[1];
-        proof[1] = nodes[1];
-        assertTrue(
-            BudlumStateReader.verifyBalance(
-                fin, 77, bytes32(uint256(1)), bytes32(uint256(2)), uint128(500), uint64(3), 0, proof
-            ),
-            "balance inclusion must verify"
-        );
-        assertTrue(
-            !BudlumStateReader.verifyBalance(
-                fin, 78, bytes32(uint256(1)), bytes32(uint256(2)), uint128(500), uint64(3), 0, proof
-            ),
-            "unfinalized height must fail"
-        );
-
-        proof[0] = leaves[0];
-        proof[1] = nodes[1];
-        assertTrue(
-            BudlumStateReader.verifyBridgeBurn(
-                fin,
-                77,
-                bytes32(uint256(10)),
-                uint32(1),
-                uint32(2),
-                bytes32(uint256(20)),
-                uint128(250),
-                bytes32(uint256(30)),
-                1,
-                proof
-            ),
-            "bridge burn inclusion must verify"
-        );
-        assertTrue(
-            !BudlumStateReader.verifyBridgeBurn(
-                fin,
-                77,
-                bytes32(uint256(10)),
-                uint32(1),
-                uint32(2),
-                bytes32(uint256(20)),
-                uint128(251),
-                bytes32(uint256(30)),
-                1,
-                proof
-            ),
-            "tampered burn amount must fail"
-        );
-
-        proof[0] = leaves[3];
-        proof[1] = nodes[0];
-        assertTrue(
-            BudlumStateReader.verifyAppBindingPayment(
-                fin,
-                77,
-                bytes32(uint256(40)),
-                bytes32(uint256(41)),
-                bytes32(uint256(42)),
-                bytes32(uint256(43)),
-                uint128(77),
-                2,
-                proof
-            ),
-            "app-binding payment inclusion must verify"
-        );
-
-        proof[0] = leaves[2];
-        proof[1] = nodes[0];
-        assertTrue(
-            BudlumStateReader.verifyCrossDomainMessage(
-                fin, 77, bytes32(uint256(50)), uint32(2), uint32(3), uint64(9), bytes32(uint256(51)), 3, proof
-            ),
-            "cross-domain message inclusion must verify"
-        );
     }
 }

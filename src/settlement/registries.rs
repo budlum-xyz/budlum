@@ -209,14 +209,35 @@ impl SettlementRegistries {
         self.proof_parts.sweep(height);
     }
 
-    /// Whether `domain` is quarantined: frozen. The hub is never.
+    /// Whether `domain` is quarantined: frozen, or the external chain it
+    /// reads is out of service. The hub is never.
     #[must_use]
     pub fn domain_frozen(&self, domain: u32) -> bool {
         domain != crate::consensus::universal_finality::co_finality::HUB_DOMAIN
+            && self.domains.get(domain).is_some_and(|d| {
+                d.status == crate::domain::DomainStatus::Frozen || self.external_chain_stopped(d)
+            })
+    }
+
+    /// Whether `domain` reads an external chain the intake took out of
+    /// service: its provers dispute one height, or the quantum alarm isolated
+    /// it. It ends when the intake readmits the chain. A proven contradiction
+    /// freezes the domain itself, and that ends by governance alone.
+    fn external_chain_stopped(&self, domain: &crate::domain::ConsensusDomain) -> bool {
+        use crate::cross_domain::external::{
+            DomainKey, DomainState, EXTERNAL_DOMAIN_FINALITY_ADAPTER,
+        };
+        domain.finality_adapter == EXTERNAL_DOMAIN_FINALITY_ADAPTER
             && self
-                .domains
-                .get(domain)
-                .is_some_and(|d| d.status == crate::domain::DomainStatus::Frozen)
+                .external_intake
+                .registry
+                .domain(&DomainKey(domain.config_hash))
+                .is_some_and(|chain| {
+                    matches!(
+                        chain.record.state,
+                        DomainState::Faulted | DomainState::QuantumIsolated
+                    )
+                })
     }
 
     /// Whether hub height `height` is LDF-final: always on a chain whose
@@ -544,6 +565,11 @@ impl SettlementRegistries {
                 DomainStatus::Retired => FinalityVerdict::Pending {
                     reason: FinalityPendingReason::RuleNotSatisfied,
                 },
+                DomainStatus::Active if self.external_chain_stopped(&domain) => {
+                    FinalityVerdict::Pending {
+                        reason: FinalityPendingReason::RuleNotSatisfied,
+                    }
+                }
                 DomainStatus::Active => match latest_commitment {
                     Some(c) if c.state_root != [0u8; 32] => {
                         if !guarantee.attestation.binds_every_commitment() {

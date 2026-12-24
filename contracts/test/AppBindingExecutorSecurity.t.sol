@@ -3,7 +3,6 @@ pragma solidity ^0.8.24;
 
 import {Harness} from "./Harness.sol";
 import {AppBindingExecutor, BudlumAppBindingClaimer} from "../app_binding/AppBindingExecutor.sol";
-import {BudlumHash} from "../lib/BudlumHash.sol";
 
 contract ReturnBombTarget {
     uint256 private constant BOMB_BYTES = 262_144;
@@ -28,26 +27,6 @@ contract ClaimOutboundHarness is BudlumAppBindingClaimer {
 
     function rawEmit(bytes memory kind, bytes32 recipient, bytes32 correlationId, bytes32 payloadHash) external {
         _emitOutbound(kind, recipient, correlationId, payloadHash);
-    }
-}
-
-contract HashHarness {
-    function sentinelValue() external pure returns (bytes32) {
-        bytes[] memory fields = new bytes[](1);
-        fields[0] = "BDLM_MERKLE_ODD_SENTINEL_V1";
-        return BudlumHash.hashFields(fields);
-    }
-
-    function node(bytes32 left, bytes32 right) external pure returns (bytes32) {
-        return BudlumHash.merkleNode(left, right);
-    }
-
-    function verify(bytes32 finalizedRoot, bytes32 leaf, uint256 index, bytes32[] memory siblings)
-        external
-        pure
-        returns (bool)
-    {
-        return BudlumHash.verifyLeafAgainstRoot(finalizedRoot, leaf, index, siblings);
     }
 }
 
@@ -123,18 +102,5 @@ contract AppBindingExecutorSecurityTest is Harness {
 
         vm.expectRevert();
         h.rawEmit("budlum/test/v1", bytes32(0), bytes32(uint256(1)), bytes32(0));
-    }
-
-    function test_budlum_hash_rejects_sentinel_leaf_and_zero_sibling() public {
-        HashHarness h = new HashHarness();
-        bytes32 sentinel = h.sentinelValue();
-        bytes32[] memory empty = new bytes32[](0);
-        assertTrue(!h.verify(sentinel, sentinel, 0, empty), "odd-promote sentinel must never verify as a leaf");
-
-        bytes32 leaf = keccak256("real-leaf");
-        bytes32[] memory zeroSib = new bytes32[](1);
-        zeroSib[0] = bytes32(0);
-        bytes32 forgedRoot = h.node(leaf, bytes32(0));
-        assertTrue(!h.verify(forgedRoot, leaf, 0, zeroSib), "all-zero sibling must be rejected");
     }
 }

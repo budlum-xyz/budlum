@@ -117,9 +117,19 @@ A frozen domain does not serve. `bud_getExternalDomainProfile` keeps
 `lastBacking` as the record of what was once checked, and derives the
 guarantee it reports from the backing in force, which is none once the
 domain is faulted, isolated or retired: such a domain reports no fault
-tolerance and a closed value outflow. The bridge guard of every settlement
-domain bound to it is frozen by the same proof, and a lock toward it returns
-to its owner at the lock's own expiry.
+tolerance and a closed value outflow.
+
+A settlement domain that reads the chain stops with it, in the same
+transaction, at every door that moves value: no mint, no unlock, and no fact it
+vouched for closes a swap or prepares a bundle. How it comes back depends on
+what stopped it:
+
+| What happened | What the settlement domain does | What opens it again |
+|---|---|---|
+| A contradiction or a fault was proven (`ChallengeContradiction`, `ChallengeAncestry`, `SubmitFaultProof`) | it is `Frozen` and its bridge ceiling is closed for good | governance (`UnfreezeConsensusDomain`) for the domain; bridged value needs a new domain |
+| Its provers dispute one height, or the quantum alarm isolated it | it stays `Active`, its facts are quarantined and its certificate row is pending | `Readmit` of the external chain |
+
+A lock toward a stopped domain returns to its owner at the lock's own expiry.
 
 While the quantum alarm stands at Isolate, only a domain that has shown a <!-- claim:L-ALARM-01 -->
 hash-based scheme serves. The rule holds for as long as the alarm stands, not

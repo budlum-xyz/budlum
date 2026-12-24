@@ -289,7 +289,6 @@ fn finality_verifier_contracts_carry_no_privileged_admin_or_owner_doors() {
         "external-domain/BudlumFinalityVerifier.sol",
         "object-layer/BudlumFinalityVerifier.sol",
         "lib/BudlumHash.sol",
-        "lib/BudlumStateReader.sol",
     ];
     let forbidden = [
         "onlyOwner",

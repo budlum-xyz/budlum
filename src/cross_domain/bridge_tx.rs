@@ -2965,6 +2965,97 @@ mod tests {
         }
     }
 
+    /// A freeze counts from its place in the block. The value that moved in
+    /// front of it stands, and behind it no door moves any: not the carrier of
+    /// a lock that is already sealed, not a new lock out of the domain or into
+    /// it, not a fact the domain vouched for.
+    #[test]
+    fn a_freeze_in_the_middle_of_a_block_stops_every_value_door_behind_it() {
+        use crate::settlement::domains::{accept_commitment, CommitmentOutcome};
+        type Contradiction = fn(&mut crate::domain::types::DomainCommitment);
+        let rival: Contradiction = |tip| {
+            tip.domain_block_hash = [0xEE; 32];
+            tip.state_root = [0xEF; 32];
+        };
+        let broken_parent: Contradiction = |tip| {
+            tip.domain_height += 1;
+            tip.domain_block_hash = [0xEE; 32];
+            tip.parent_domain_block_hash = [0xED; 32];
+        };
+        let owner = Address::from([0x71; 32]);
+        let carrier = Address::from([0x73; 32]);
+        for contradiction in [rival, broken_parent] {
+            let mut state = value_domains();
+            let at_home_in_2 = AssetId([0xA2; 32]);
+            register_asset(&mut state, at_home_in_2, 2).unwrap();
+            state.add_balance(&owner, 5_000);
+            let locks = [0, 1].map(|event_index| {
+                let request = LockRequest {
+                    event_index,
+                    ..lock_request(1_000)
+                };
+                lock(&mut state, owner, &request, FEE, 1).unwrap().1
+            });
+            let sealed = seal_block(&mut state, 1, 5, 4, &locks);
+            let mut tip = state
+                .settlement
+                .commitments
+                .find_by_height(1, 5)
+                .unwrap()
+                .clone();
+            contradiction(&mut tip);
+            let fact = crate::settlement::binding_proof::lock_event_fact_id(1, 5, 0);
+            let out_of = |source_domain, target_domain, asset_id| {
+                BridgeTx::Lock(LockRequest {
+                    source_domain,
+                    target_domain,
+                    asset_id,
+                    source_height: 9,
+                    ..lock_request(500)
+                })
+            };
+            let mint = |event: &ProvenBridgeEvent| BridgeTx::Mint(Box::new(event.clone()));
+
+            // One block, transaction by transaction.
+            let block = state.clone();
+            execute_bridge_tx(&mut state, &ctx(carrier), &mint(&sealed[0])).unwrap();
+            assert!(state.settlement.facts.get(&fact).is_some());
+            assert!(matches!(
+                accept_commitment(&mut state, tip.clone()).unwrap(),
+                CommitmentOutcome::Frozen(_)
+            ));
+            let frozen = (state.bridge_state.root(), state.total_bud_committed());
+            let behind = [
+                (carrier, mint(&sealed[1])),
+                (carrier, relay_of(&sealed[1])),
+                (owner, out_of(1, 2, ASSET)),
+                (owner, out_of(2, 1, at_home_in_2)),
+            ];
+            for (sender, door) in &behind {
+                // Each of them goes through while the domain is whole.
+                execute_bridge_tx(&mut block.clone(), &ctx(*sender), door).unwrap();
+                execute_bridge_tx(&mut state, &ctx(*sender), door).unwrap_err();
+            }
+            assert!(state.settlement.usable_fact(&fact, 5).is_err());
+            assert_eq!(
+                (state.bridge_state.root(), state.total_bud_committed()),
+                frozen
+            );
+
+            // The same block with the contradiction in front.
+            let mut state = block;
+            accept_commitment(&mut state, tip).unwrap();
+            for door in [mint(&sealed[0]), relay_of(&sealed[0])] {
+                execute_bridge_tx(&mut state, &ctx(carrier), &door).unwrap_err();
+            }
+            // Nothing is lost: what no carrier can move goes home at its end.
+            let before = state.get_balance(&owner);
+            crate::chain::blockchain::Blockchain::apply_bridge_sweep_to_state(&mut state, 500)
+                .unwrap();
+            assert_eq!(state.get_balance(&owner), before + 2_000);
+        }
+    }
+
     /// Whichever door carries the lock, its value moves once, its fact is
     /// used up, and the event leaves the queue with its carrier's name.
     #[test]

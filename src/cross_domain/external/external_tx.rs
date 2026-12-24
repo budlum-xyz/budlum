@@ -804,9 +804,12 @@ fn settlement_domains_bound_to(state: &AccountState, key: &DomainKey) -> Vec<u32
         .collect()
 }
 
-/// The intake proved a contradiction under `key` and slashed its carrier:
-/// the bridge guard stops the window of every settlement domain bound to the
-/// key, so no value routes on a finality shown false.
+/// The finality `key` stands for was shown false: a carried claim was
+/// contradicted, or the chain's own signers were caught at an offence. Every
+/// settlement domain bound to the key freezes in this transaction, as a
+/// native domain does that contradicts itself: no value routes on it, and the
+/// facts it vouched for close no swap and prepare no bundle. Governance opens
+/// it again.
 fn freeze_bound_domains(state: &mut AccountState, key: &DomainKey, digest: [u8; 32]) {
     let height = state.current_block_height;
     for domain_id in settlement_domains_bound_to(state, key) {
@@ -814,7 +817,29 @@ fn freeze_bound_domains(state: &mut AccountState, key: &DomainKey, digest: [u8; 
             .bridge_state
             .economic_guard
             .freeze_from_intake_contradiction(domain_id, digest, height);
+        let _ = crate::settlement::domains::freeze_domain(
+            state,
+            domain_id,
+            format!(
+                "the finality of its external chain was refuted: {}",
+                hex::encode(digest)
+            ),
+        );
     }
+}
+
+/// The digest of the offence the registry recorded last under `key`.
+fn last_fault_digest(state: &AccountState, key: &DomainKey) -> [u8; 32] {
+    let registry = &state.settlement.external_intake.registry;
+    let offence = registry
+        .domain(key)
+        .and_then(|reg| reg.record.history.last())
+        .map_or("", |event| event.reason.as_str());
+    crate::core::hash::hash_fields_bytes(&[
+        b"BDLM_EXTERNAL_FAULT_V1",
+        key.as_bytes(),
+        offence.as_bytes(),
+    ])
 }
 
 fn challenge_contradiction(
@@ -1302,7 +1327,10 @@ fn submit_fault_proof(
             .adjudicate_avalanche_warp_contradiction(domain, proof)
             .map(|_| ()),
     }
-    .map_err(ExternalDomainTxError::from)
+    .map_err(ExternalDomainTxError::from)?;
+    let digest = last_fault_digest(state, domain);
+    freeze_bound_domains(state, domain, digest);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2023,6 +2051,46 @@ mod tests {
             record(&state).status
         );
         assert_eq!(effective_ceiling_atoms(&record(&state)), 0);
+        assert!(
+            state.settlement.domain_frozen(91),
+            "no fact of it stands either"
+        );
+    }
+
+    /// A chain out of service without a proof against it (its provers dispute
+    /// one height, or the alarm isolated it) carries nothing while that lasts,
+    /// and what it vouched for before stands again once it is readmitted.
+    #[test]
+    fn a_stopped_chain_carries_nothing_until_it_serves_again() {
+        use crate::settlement::finality_gate::{enforce_domain_not_refuted, ValueGate};
+
+        for (state_of_chain, serves) in [
+            (DomainState::Active, true),
+            (DomainState::Faulted, false),
+            (DomainState::QuantumIsolated, false),
+            (DomainState::Active, true),
+        ] {
+            let (mut state, key, _) = registered();
+            let fact = with_a_bound_domain(&mut state, 91, &key);
+            state
+                .settlement
+                .external_intake
+                .registry
+                .domain_mut(&key)
+                .expect("the registered chain")
+                .record
+                .state = state_of_chain;
+            assert_eq!(state.settlement.usable_fact(&fact, 5).is_ok(), serves);
+            assert_eq!(
+                state.settlement.consume_fact(&fact, 5).is_ok(),
+                serves,
+                "{state_of_chain:?}"
+            );
+            // The domain has no commitment yet, so its certificate row is
+            // open; a stopped chain closes it.
+            let gate = enforce_domain_not_refuted(&state.settlement, 5, ValueGate::BridgeMint, 91);
+            assert_eq!(gate.is_ok(), serves, "{state_of_chain:?}: {gate:?}");
+        }
     }
 
     #[test]
@@ -2598,6 +2666,59 @@ mod tests {
         DomainKey::from_parts(&adapter_id, &net)
     }
 
+    /// Register settlement domain `id` over the external chain `key`, price
+    /// it, and record a fact of it.
+    fn with_a_bound_domain(
+        state: &mut AccountState,
+        id: u32,
+        key: &DomainKey,
+    ) -> crate::settlement::registries::FactId {
+        use crate::cross_domain::economic_guard::DomainCeilingPolicy;
+        use crate::settlement::registries::{Fact, FactKind};
+
+        let mut domain = crate::domain::plugin::default_domain(
+            id,
+            crate::domain::ConsensusKind::Custom("external".into()),
+            9_000 + u64::from(id),
+            crate::cross_domain::external::EXTERNAL_DOMAIN_FINALITY_ADAPTER,
+            1,
+        );
+        domain.plugin_code_hash = Some([7; 32]);
+        domain.config_hash = *key.as_bytes();
+        let guarantee =
+            crate::consensus::universal_finality::FinalityGuarantee::for_domain(&domain);
+        state
+            .settlement
+            .domains
+            .register(domain)
+            .expect("a new domain");
+        let policy = DomainCeilingPolicy {
+            window_blocks: 100,
+            ..DomainCeilingPolicy::default()
+        };
+        state
+            .bridge_state
+            .economic_guard
+            .configure_domain(id, policy, None)
+            .expect("a valid policy");
+        let fact = Fact {
+            domain: id,
+            height: 3,
+            kind: FactKind::Event,
+            subject: [0x5B; 32],
+            value_hash: [0x5C; 32],
+            finality_ref: [0x5D; 32],
+            guarantee,
+        };
+        let recorded = fact.id();
+        state
+            .settlement
+            .facts
+            .record(fact, addr(9), 4, None)
+            .expect("a new fact");
+        recorded
+    }
+
     fn assert_fault_domain_state(state: &AccountState, key: &DomainKey, expected: DomainState) {
         assert_eq!(
             state
@@ -3024,6 +3145,11 @@ mod tests {
         assert_fault_domain_state(&state, &key, DomainState::Admitted);
         assert_eq!(state.get_balance(&challenger), before);
 
+        // A settlement domain reads this chain and a priced window hangs on
+        // it, and a fact of it was accepted.
+        let fact = with_a_bound_domain(&mut state, 91, &key);
+        assert!(state.settlement.usable_fact(&fact, 5).is_ok());
+
         // The pinned provider's equivocation freezes the domain.
         let proof = test_support::equivocation_proof(&pin, test_support::PINNED_SEED);
         execute_external_domain_tx(
@@ -3036,6 +3162,17 @@ mod tests {
         )
         .expect("babylon SubmitFaultProof freezes serving domain");
         assert_fault_domain_state(&state, &key, DomainState::Faulted);
+        // In the same transaction everything that rests on the chain stops.
+        let refused = state.settlement.usable_fact(&fact, 5).unwrap_err();
+        assert!(
+            refused.to_string().contains("quarantined"),
+            "the fact of a refuted chain: {refused}"
+        );
+        assert!(state
+            .bridge_state
+            .economic_guard
+            .ensure_domain_not_frozen(91)
+            .is_err());
 
         // Replay against a frozen domain is refused, not silently accepted.
         assert!(execute_external_domain_tx(

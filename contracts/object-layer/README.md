@@ -39,7 +39,7 @@ Common rules, every family:
 - `accept_header` takes a Budlum checkpoint only when the verifier says it is
   final, and restarts the silence clock.
 - `release` and `escape` need an opening of the object-layer root in an
-  accepted Budlum header (global header V9). Until that step
+  accepted Budlum header (global header V12). Until that step
   lands they refuse, and **no endpoint may be deployed**: custody would have
   no exit.
 

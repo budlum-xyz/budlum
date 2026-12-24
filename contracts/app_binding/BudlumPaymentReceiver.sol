@@ -20,7 +20,7 @@ struct AppBindingPayment {
     bytes targetReceiver;
 }
 
-/// @notice A Budlum checkpoint header (`GlobalBlockHeader`, V9).
+/// @notice A Budlum checkpoint header (`GlobalBlockHeader`, V12).
 struct GlobalHeader {
     uint16 version;
     uint64 globalHeight;
@@ -34,8 +34,6 @@ struct GlobalHeader {
     bytes32 replayNonceRoot;
     bytes proposer;
     bytes32 settlementFinalityRoot;
-    bool hasStorageRoot;
-    bytes32 storageRoot;
     bool hasAiRoot;
     bytes32 aiRoot;
     bool hasIdentityRoot;
@@ -52,6 +50,21 @@ struct GlobalHeader {
     bool hasProofRoot;
     bytes32 proofRoot;
     uint64 provenHeight;
+    bool hasUlpDomainsRoot;
+    bytes32 ulpDomainsRoot;
+    bool hasFinalityCertificateRoot;
+    bytes32 finalityCertificateRoot;
+    bytes32 budRoot;
+    bytes32 moduleTreeRoot;
+    bytes32 ldfRoot;
+    bytes32 prevLdfRoot;
+    uint64 finalHeight;
+    uint32 finalityPolicyId;
+    bytes32 laneSetRootA;
+    bytes32 laneSetRootB;
+    bytes32 deepLockDigest;
+    bytes32 echoRoot;
+    bytes32 sidecarHash;
 }
 
 /// @notice Everything `bud_appBindingPaymentProof` returns, in EVM form.
@@ -70,8 +83,10 @@ struct PaymentProof {
 abstract contract BudlumPaymentReceiver {
     uint256 private constant PAYMENT_LEAF_FIELDS = 13;
     uint256 private constant OPENING_TRIPLE_FIELDS = 3;
-    uint256 private constant HEADER_V9_FIELDS = 23;
-    uint256 private constant U128_BYTE_LEN = 16;
+    uint256 private constant HEADER_FIELDS = 35;
+    /// `GLOBAL_HEADER_VERSION` in src/consensus/global_block.rs: the one header
+    /// layout this contract hashes.
+    uint16 private constant HEADER_VERSION = 12;
     uint256 private constant EVM_ADDRESS_BYTE_LEN = 20;
     uint256 private constant BITS_PER_BYTE = 8;
     uint64 private constant MAX_PAYMENT_WINDOW_BLOCKS = 1e4;
@@ -128,7 +143,7 @@ abstract contract BudlumPaymentReceiver {
         if (proof.payment.paymentId == bytes32(0)) {
             return "payment id";
         }
-        if (proof.header.version == 0) {
+        if (proof.header.version != HEADER_VERSION) {
             return "header version";
         }
         if (proof.header.checkpointHeight == 0 || proof.stateRootBody == bytes32(0)) {
@@ -227,14 +242,15 @@ abstract contract BudlumPaymentReceiver {
         return BudlumHash.hashFields(fields);
     }
 
+    /// @notice `GlobalBlockHeader::calculate_hash_bytes`.
     function headerHash(GlobalHeader calldata h) public pure returns (bytes32) {
-        bytes[] memory fields = new bytes[](HEADER_V9_FIELDS);
-        fields[0] = "BDLM_GLOBAL_BLOCK_V9";
+        bytes[] memory fields = new bytes[](HEADER_FIELDS);
+        fields[0] = "BDLM_GLOBAL_BLOCK_V12";
         fields[1] = _le16(h.version);
         fields[2] = BudlumHash.le64(h.globalHeight);
         fields[3] = bytes.concat(h.previousGlobalHash);
         fields[4] = BudlumHash.le64(h.chainId);
-        fields[5] = _le128(h.timestampMs);
+        fields[5] = BudlumHash.le128(h.timestampMs);
         fields[6] = bytes.concat(h.domainRegistryRoot);
         fields[7] = bytes.concat(h.domainCommitmentRoot);
         fields[8] = bytes.concat(h.messageRoot);
@@ -242,16 +258,28 @@ abstract contract BudlumPaymentReceiver {
         fields[10] = bytes.concat(h.replayNonceRoot);
         fields[11] = h.proposer;
         fields[12] = bytes.concat(h.settlementFinalityRoot);
-        fields[13] = _tagged(h.hasStorageRoot, h.storageRoot);
-        fields[14] = _tagged(h.hasAiRoot, h.aiRoot);
-        fields[15] = _tagged(h.hasIdentityRoot, h.identityRoot);
-        fields[16] = BudlumHash.le64(h.checkpointHeight);
-        fields[17] = _tagged(h.hasExternalIntakeRoot, h.externalIntakeRoot);
-        fields[18] = _tagged(h.hasAppBindingRoot, h.appBindingRoot);
-        fields[19] = _tagged(h.hasDelegationRoot, h.delegationRoot);
-        fields[20] = _tagged(h.hasObjectLayerRoot, h.objectLayerRoot);
-        fields[21] = _tagged(h.hasProofRoot, h.proofRoot);
-        fields[22] = BudlumHash.le64(h.provenHeight);
+        fields[13] = _tagged(h.hasAiRoot, h.aiRoot);
+        fields[14] = _tagged(h.hasIdentityRoot, h.identityRoot);
+        fields[15] = BudlumHash.le64(h.checkpointHeight);
+        fields[16] = _tagged(h.hasExternalIntakeRoot, h.externalIntakeRoot);
+        fields[17] = _tagged(h.hasAppBindingRoot, h.appBindingRoot);
+        fields[18] = _tagged(h.hasDelegationRoot, h.delegationRoot);
+        fields[19] = _tagged(h.hasObjectLayerRoot, h.objectLayerRoot);
+        fields[20] = _tagged(h.hasProofRoot, h.proofRoot);
+        fields[21] = BudlumHash.le64(h.provenHeight);
+        fields[22] = _tagged(h.hasUlpDomainsRoot, h.ulpDomainsRoot);
+        fields[23] = _tagged(h.hasFinalityCertificateRoot, h.finalityCertificateRoot);
+        fields[24] = bytes.concat(h.budRoot);
+        fields[25] = bytes.concat(h.moduleTreeRoot);
+        fields[26] = bytes.concat(h.ldfRoot);
+        fields[27] = bytes.concat(h.prevLdfRoot);
+        fields[28] = BudlumHash.le64(h.finalHeight);
+        fields[29] = BudlumHash.le32(h.finalityPolicyId);
+        fields[30] = bytes.concat(h.laneSetRootA);
+        fields[31] = bytes.concat(h.laneSetRootB);
+        fields[32] = bytes.concat(h.deepLockDigest);
+        fields[33] = bytes.concat(h.echoRoot);
+        fields[34] = bytes.concat(h.sidecarHash);
         return BudlumHash.hashFields(fields);
     }
 
@@ -261,12 +289,5 @@ abstract contract BudlumPaymentReceiver {
 
     function _le16(uint16 value) private pure returns (bytes memory) {
         return bytes.concat(bytes1(uint8(value)), bytes1(uint8(value >> BITS_PER_BYTE)));
-    }
-
-    function _le128(uint128 value) private pure returns (bytes memory out) {
-        out = new bytes(U128_BYTE_LEN);
-        for (uint256 i = 0; i < U128_BYTE_LEN; i++) {
-            out[i] = bytes1(uint8(value >> (BITS_PER_BYTE * i)));
-        }
     }
 }
