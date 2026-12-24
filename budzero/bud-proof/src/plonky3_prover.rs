@@ -427,35 +427,18 @@ pub fn verify_bud_air_algebra_u64(
             program.len()
         ));
     }
-    let activation = bud_isa::MainnetActivation::default();
-    for word in program {
-        if let Ok(instruction) = bud_isa::Instruction::decode_any(*word) {
-            if !activation.allows(instruction.opcode) {
-                return Err(format!("opcode {:?} is not activated", instruction.opcode));
-            }
-        }
-    }
-    let mut hasher = Keccak::v256();
-    for &inst in program {
-        hasher.update(&inst.to_le_bytes());
-    }
-    let mut expected_hash = [0u8; 32];
-    hasher.finalize(&mut expected_hash);
-    if expected_hash != expected_inputs.program_hash {
-        return Err("program hash does not match expected_inputs".into());
-    }
+    // The rules the AIR relies on and cannot state itself: without them this
+    // door would accept a statement the whole verifier refuses.
+    let num_rows = Plonky3Adapter::statement_rows(
+        expected_inputs,
+        program,
+        bud_isa::MainnetActivation::default(),
+        false,
+    )
+    .map_err(|e| format!("statement refused: {e:?}"))?;
     let expected_pvs = bud_air_public_values_u64(expected_inputs);
     if public_values != expected_pvs.as_slice() {
         return Err("public values do not match expected_inputs".into());
-    }
-    let num_rows = usize::try_from(expected_inputs.trace_len)
-        .ok()
-        .and_then(bud_air_rows)
-        .ok_or_else(|| "trace length exceeds verifier limit".to_string())?;
-    if num_rows > MAX_PROVER_WITNESS_ROWS {
-        return Err(format!(
-            "trace matrix rows {num_rows} exceed verifier limit {MAX_PROVER_WITNESS_ROWS}"
-        ));
     }
     let trace_len = usize::try_from(expected_inputs.trace_len)
         .map_err(|_| "trace_len overflows usize".to_string())?;
