@@ -35,7 +35,7 @@ use crate::core::account::AccountState;
 use crate::core::address::Address;
 use crate::cross_domain::external::ethereum::BlsVerifier;
 use crate::cross_domain::external::intake::{
-    AdapterSpec, IntakeError, RegistrationRequest, ScheduledForkChallenge,
+    AdapterSpec, IntakeError, IntakeState, RegistrationRequest, ScheduledForkChallenge,
 };
 use crate::cross_domain::external::quorum::QuorumPolicy;
 use crate::cross_domain::external::spec::{DomainKey, RawConsensusEvidence};
@@ -706,11 +706,9 @@ fn register(
     }
     let bond = fundable_bond(state, ctx, request.bond_atoms)?;
     let bls = bls_for(&request.spec, ctx);
-    let observer_adapter = request
-        .spec
-        .build(bls_for(&request.spec, ctx), Some(request.golden.clone()));
-    let (_, observed_crypto) =
-        crate::cross_domain::external::admit_observed(observer_adapter.as_ref(), &request.policy);
+    let intake = &state.settlement.external_intake;
+    intake.check_registration(request, bls.as_deref())?;
+    let (admission, observed_crypto) = IntakeState::examine(request, bls)?;
     // Under the alarm at Isolate only a domain that has shown a hash-based
     // scheme may enter service: the question the isolation sweep asks.
     // Refused before the bond moves, so the refusal writes nothing.
@@ -726,7 +724,7 @@ fn register(
     let key = match state
         .settlement
         .external_intake
-        .register_domain(request.clone(), bls)
+        .seat_examined(request.clone(), admission)
     {
         Ok(k) => k,
         Err(e) => {
@@ -1337,7 +1335,6 @@ fn submit_fault_proof(
 mod tests {
     use super::*;
     use crate::cross_domain::external::ethereum::{layout, PinnedCommittee};
-    use crate::cross_domain::external::intake::IntakeState;
     use crate::cross_domain::external::spec::VerificationPolicy;
     use crate::cross_domain::external::versioning::VersionPolicy;
     use crate::cross_domain::external::DomainState;

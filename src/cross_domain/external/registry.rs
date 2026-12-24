@@ -245,6 +245,53 @@ impl ExternalDomainRegistry {
         self.domains.is_empty()
     }
 
+    /// What a new domain owes besides a passed exam: a name nobody holds, a
+    /// version policy that fits the adapter and the sample, and the bond.
+    /// Asked before the exam, which costs a verification per probe.
+    pub(crate) fn check_seat(
+        &self,
+        network: &str,
+        descriptor: &AdapterDescriptor,
+        economics: &DomainEconomics,
+        versions: &VersionPolicy,
+        evidence_version: u32,
+        bond_atoms: u128,
+    ) -> Result<DomainKey, RegistryError> {
+        if network.is_empty() {
+            return Err(RegistryError::EmptyNetwork);
+        }
+        if versions.adapter != descriptor.id {
+            return Err(RegistryError::DescriptorMismatch {
+                expected: hex(&descriptor.id.0),
+                found: hex(&versions.adapter.0),
+            });
+        }
+        if !versions.is_consistent() {
+            return Err(RegistryError::InvalidVersionPolicy);
+        }
+        if !descriptor
+            .accepted_evidence_versions
+            .contains(&evidence_version)
+            || versions.window(evidence_version).is_none()
+        {
+            return Err(RegistryError::AdmissionEvidenceVersionMismatch {
+                version: evidence_version,
+            });
+        }
+        let required = economics.required_bond_atoms();
+        if bond_atoms < required {
+            return Err(RegistryError::InsufficientBond {
+                posted: bond_atoms,
+                required,
+            });
+        }
+        let domain = DomainKey::from_parts(&descriptor.id, network);
+        if self.domains.contains_key(&domain) {
+            return Err(RegistryError::AlreadyRegistered(hex(domain.as_bytes())));
+        }
+        Ok(domain)
+    }
+
     /// Registers a domain. Permissionless: the only requirements are a bond
     /// that covers the declared ceiling and an admission report that passed.
     ///
@@ -266,9 +313,6 @@ impl ExternalDomainRegistry {
         bond_atoms: u128,
         poster: Address,
     ) -> Result<DomainKey, RegistryError> {
-        if network.is_empty() {
-            return Err(RegistryError::EmptyNetwork);
-        }
         if !admission.admitted
             || !admission.golden_verified
             || admission.total() == 0
@@ -281,42 +325,20 @@ impl ExternalDomainRegistry {
                 total: admission.total(),
             });
         }
-        if versions.adapter != descriptor.id {
-            return Err(RegistryError::DescriptorMismatch {
-                expected: hex(&descriptor.id.0),
-                found: hex(&versions.adapter.0),
-            });
-        }
-        if !versions.is_consistent() {
-            return Err(RegistryError::InvalidVersionPolicy);
-        }
         if admission.adapter_version != descriptor.adapter_version {
             return Err(RegistryError::AdmissionAdapterVersionMismatch {
                 expected: descriptor.adapter_version,
                 found: admission.adapter_version,
             });
         }
-        if !descriptor
-            .accepted_evidence_versions
-            .contains(&admission.evidence_version)
-            || versions.window(admission.evidence_version).is_none()
-        {
-            return Err(RegistryError::AdmissionEvidenceVersionMismatch {
-                version: admission.evidence_version,
-            });
-        }
-        let required = economics.required_bond_atoms();
-        if bond_atoms < required {
-            return Err(RegistryError::InsufficientBond {
-                posted: bond_atoms,
-                required,
-            });
-        }
-
-        let domain = DomainKey::from_parts(&descriptor.id, network);
-        if self.domains.contains_key(&domain) {
-            return Err(RegistryError::AlreadyRegistered(hex(domain.as_bytes())));
-        }
+        let domain = self.check_seat(
+            network,
+            &descriptor,
+            &economics,
+            &versions,
+            admission.evidence_version,
+            bond_atoms,
+        )?;
 
         let record = DomainRecord {
             domain,

@@ -48,7 +48,7 @@ use crate::cross_domain::external::quorum::{
     DisputeBehavior, LowParticipantsBehavior, QuorumPolicy,
 };
 use crate::cross_domain::external::registry::{ExternalDomainRegistry, RegistryError};
-use crate::cross_domain::external::selftest::{admit, AdmissionReport};
+use crate::cross_domain::external::selftest::{admit, admit_observed, AdmissionReport};
 use crate::cross_domain::external::spec::{
     AdapterDescriptor, DomainKey, ExternalFinalityAdapter, FinalityAttestation,
     RawConsensusEvidence, SecurityBacking, TimeUnit, VerificationPolicy,
@@ -3017,27 +3017,39 @@ impl IntakeState {
         request: RegistrationRequest,
         bls: Option<Box<dyn BlsVerifier>>,
     ) -> Result<DomainKey, IntakeError> {
+        self.check_registration(&request, bls.as_deref())?;
+        let (admission, _) = Self::examine(&request, bls)?;
+        self.seat_examined(request, admission)
+    }
+
+    /// Everything that refuses a registration without looking at its
+    /// evidence. The exam costs a verification per probe and a refused
+    /// transaction pays nothing, so it is asked first.
+    pub(crate) fn check_registration(
+        &self,
+        request: &RegistrationRequest,
+        bls: Option<&dyn BlsVerifier>,
+    ) -> Result<(), IntakeError> {
         let RegistrationRequest {
             spec,
-            policy,
             economics,
             versions,
             bond_atoms,
-            poster,
             golden,
+            ..
         } = request;
         if matches!(spec, AdapterSpec::EthereumSync { .. }) && bls.is_none() {
             return Err(IntakeError::MissingBlsVerifier);
         }
         if matches!(spec, AdapterSpec::EthereumSync { .. })
-            && bls.as_ref().is_some_and(|v| v.sync_committee_closed())
+            && bls.is_some_and(BlsVerifier::sync_committee_closed)
         {
             return Err(IntakeError::CommitteeNotPinned);
         }
         // EthereumSync admission requires a consensus/governance-pinned sync
         // committee for the target network; a permissionless registrant may not
         // supply its own aggregate key and certify its own Ethereum finality.
-        if let AdapterSpec::EthereumSync { network, committee } = &spec {
+        if let AdapterSpec::EthereumSync { network, committee } = spec {
             let Some(pinned) = self.pinned_ethereum_committees.get(network) else {
                 return Err(IntakeError::CommitteeNotPinned);
             };
@@ -3055,7 +3067,7 @@ impl IntakeState {
             program_hash,
             chain_id,
             ..
-        } = &spec
+        } = spec
         {
             if program_hash.is_none() || chain_id.is_none() {
                 return Err(IntakeError::CommitteeNotPinned);
@@ -3069,7 +3081,7 @@ impl IntakeState {
         }
         // BitcoinSpv admission requires a governance-pinned checkpoint for `network`
         // so a permissionless registrant cannot install a low-work regtest anchor.
-        if let AdapterSpec::BitcoinSpv { network, anchor } = &spec {
+        if let AdapterSpec::BitcoinSpv { network, anchor } = spec {
             let Some(pinned) = self.pinned_bitcoin_anchors.get(network) else {
                 return Err(IntakeError::CommitteeNotPinned);
             };
@@ -3084,7 +3096,7 @@ impl IntakeState {
             network,
             chain_id,
             validator_set_hash,
-        } = &spec
+        } = spec
         {
             if chain_id.trim().is_empty() {
                 return Err(IntakeError::CommitteeNotPinned);
@@ -3101,7 +3113,7 @@ impl IntakeState {
         }
         // DataAvailability admission requires a governance-pinned namespace and
         // slashable attestation committee for `network`.
-        if let AdapterSpec::DataAvailability { network, committee } = &spec {
+        if let AdapterSpec::DataAvailability { network, committee } = spec {
             let Some(pinned) = self.pinned_da_committees.get(network) else {
                 return Err(IntakeError::CommitteeNotPinned);
             };
@@ -3110,7 +3122,7 @@ impl IntakeState {
             }
         }
         // HotStuffQc admission requires a governance-pinned epoch validator set.
-        if let AdapterSpec::HotStuffQc { network, committee } = &spec {
+        if let AdapterSpec::HotStuffQc { network, committee } = spec {
             let Some(pinned) = self.pinned_hotstuff_committees.get(network) else {
                 return Err(IntakeError::CommitteeNotPinned);
             };
@@ -3119,7 +3131,7 @@ impl IntakeState {
             }
         }
         // DagCertificate admission requires a governance-pinned round-DAG committee.
-        if let AdapterSpec::DagCertificate { network, committee } = &spec {
+        if let AdapterSpec::DagCertificate { network, committee } = spec {
             let Some(pinned) = self.pinned_dag_committees.get(network) else {
                 return Err(IntakeError::CommitteeNotPinned);
             };
@@ -3128,7 +3140,7 @@ impl IntakeState {
             }
         }
         // CasperFfg admission requires a governance-pinned epoch committee.
-        if let AdapterSpec::CasperFfg { network, committee } = &spec {
+        if let AdapterSpec::CasperFfg { network, committee } = spec {
             let Some(pinned) = self.pinned_casper_ffg_committees.get(network) else {
                 return Err(IntakeError::CommitteeNotPinned);
             };
@@ -3137,7 +3149,7 @@ impl IntakeState {
             }
         }
         // MysticetiDag admission requires a governance-pinned epoch committee.
-        if let AdapterSpec::MysticetiDag { network, committee } = &spec {
+        if let AdapterSpec::MysticetiDag { network, committee } = spec {
             let Some(pinned) = self.pinned_mysticeti_committees.get(network) else {
                 return Err(IntakeError::CommitteeNotPinned);
             };
@@ -3146,7 +3158,7 @@ impl IntakeState {
             }
         }
         // BitVmCovenant admission requires a governance-pinned PoW + program anchor.
-        if let AdapterSpec::BitVmCovenant { network, anchor } = &spec {
+        if let AdapterSpec::BitVmCovenant { network, anchor } = spec {
             let Some(pinned) = self.pinned_bitvm_anchors.get(network) else {
                 return Err(IntakeError::CommitteeNotPinned);
             };
@@ -3157,7 +3169,7 @@ impl IntakeState {
         // BabylonEots admission requires a governance-pinned epoch-key table and
         // Bitcoin weak-subjectivity anchor for `network`; a permissionless
         // registrant cannot announce its own EOTS keys and certify finality.
-        if let AdapterSpec::BabylonEots { network, pinned } = &spec {
+        if let AdapterSpec::BabylonEots { network, pinned } = spec {
             let Some(installed) = self.pinned_babylon_eots_anchors.get(network) else {
                 return Err(IntakeError::CommitteeNotPinned);
             };
@@ -3169,7 +3181,7 @@ impl IntakeState {
         // KMZ `(m, k)` set for `network`, and the spec must carry exactly that
         // pin: a registrant may not bring its own genesis and certify the
         // superblock proof against it.
-        if let AdapterSpec::NipopowSuperblock { network, genesis } = &spec {
+        if let AdapterSpec::NipopowSuperblock { network, genesis } = spec {
             let Some(installed) = self.pinned_nipopow_genesis.get(network) else {
                 return Err(IntakeError::CommitteeNotPinned);
             };
@@ -3182,7 +3194,7 @@ impl IntakeState {
         // by the spec: a registrant that could choose its own checkpoint could
         // start the DAG wherever it liked, and one that could widen `k` would
         // be choosing how much parallelism its own coloring must survive.
-        if let AdapterSpec::Ghostdag { network, anchor } = &spec {
+        if let AdapterSpec::Ghostdag { network, anchor } = spec {
             let Some(installed) = self.pinned_ghostdag_anchors.get(network) else {
                 return Err(IntakeError::CommitteeNotPinned);
             };
@@ -3195,7 +3207,7 @@ impl IntakeState {
         // ACS certificate is a theorem about whoever signed it, so a
         // registrant that could bring its own validator table would be
         // certifying its own quorum.
-        if let AdapterSpec::HoneyBadgerBft { network, committee } = &spec {
+        if let AdapterSpec::HoneyBadgerBft { network, committee } = spec {
             let Some(installed) = self.pinned_honeybadger_committees.get(network) else {
                 return Err(IntakeError::CommitteeNotPinned);
             };
@@ -3210,7 +3222,7 @@ impl IntakeState {
         if let AdapterSpec::OuroborosMithril {
             network,
             pinned: Some(pin),
-        } = &spec
+        } = spec
         {
             let all_installed = pin
                 .epochs
@@ -3225,7 +3237,7 @@ impl IntakeState {
         if let AdapterSpec::PolkadotGrandpa {
             network,
             pinned: Some(pin),
-        } = &spec
+        } = spec
         {
             if self.pinned_grandpa_sets.get(network) != Some(pin) {
                 return Err(IntakeError::CommitteeNotPinned);
@@ -3235,7 +3247,7 @@ impl IntakeState {
         if let AdapterSpec::AvalancheWarp {
             network,
             pinned: Some(pin),
-        } = &spec
+        } = spec
         {
             if self.pinned_avalanche_subnets.get(network) != Some(pin) {
                 return Err(IntakeError::CommitteeNotPinned);
@@ -3245,7 +3257,7 @@ impl IntakeState {
         // these variants carries its governance anchor in the spec itself, and
         // an omitted anchor is the closed admission state refused at the door.
         if matches!(
-            &spec,
+            spec,
             AdapterSpec::SolanaTowerBft { pinned: None, .. }
                 | AdapterSpec::PoSpaceVdf { pinned: None, .. }
                 | AdapterSpec::AptosJolteonBft { pinned: None, .. }
@@ -3279,20 +3291,56 @@ impl IntakeState {
         // framework checks the bond amount; whether the fee/penalty shape
         // rewards honesty is a question only the intake asks, because the
         // framework cannot know the chain's stance on it.
-        if !honesty_is_cheaper_across_the_range(&economics) {
+        if !honesty_is_cheaper_across_the_range(economics) {
             return Err(IntakeError::DishonestEconomics);
         }
-        let adapter = spec.build(bls, Some(golden.clone()));
-        let admission = admit(adapter.as_ref(), &policy);
+        // A name already taken, a version policy that does not fit, a bond
+        // too small: the registry's own refusals, ahead of the exam.
+        self.registry.check_seat(
+            spec.network(),
+            &spec.build(None, None).descriptor(),
+            economics,
+            versions,
+            golden.evidence_version,
+            *bond_atoms,
+        )?;
+        Ok(())
+    }
+
+    /// The admission exam of `request`, once, with what it observed.
+    pub(crate) fn examine(
+        request: &RegistrationRequest,
+        bls: Option<Box<dyn BlsVerifier>>,
+    ) -> Result<(AdmissionReport, crate::crypto::facts::CryptoFacts), IntakeError> {
+        let adapter = request.spec.build(bls, Some(request.golden.clone()));
+        let (admission, observed) = admit_observed(adapter.as_ref(), &request.policy);
         if !admission.admitted {
             return Err(admission_refused(
                 adapter.as_ref(),
-                &golden,
-                &policy,
+                &request.golden,
+                &request.policy,
                 &admission,
             ));
         }
-        let descriptor = adapter.descriptor();
+        Ok((admission, observed))
+    }
+
+    /// Seat a domain whose exam passed.
+    pub(crate) fn seat_examined(
+        &mut self,
+        request: RegistrationRequest,
+        admission: AdmissionReport,
+    ) -> Result<DomainKey, IntakeError> {
+        let RegistrationRequest {
+            spec,
+            policy,
+            economics,
+            versions,
+            bond_atoms,
+            poster,
+            golden,
+        } = request;
+        let descriptor = spec.build(None, Some(golden.clone())).descriptor();
         // The spec variant, not the adapter's own descriptor, decides which
         // family is admitted: a drifted descriptor naming another family
         // would have the finality policy price the wrong risk.

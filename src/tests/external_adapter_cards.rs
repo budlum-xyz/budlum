@@ -541,6 +541,33 @@ fn every_family_takes_its_seat_and_attests_by_transaction() {
     }
 }
 
+/// A registration that cannot stand is refused before its evidence is read:
+/// the exam costs a verification per probe, and a refused transaction pays
+/// nothing.
+#[test]
+fn a_registration_without_a_seat_never_reaches_the_exam() {
+    let card = simplex_bft::tests::card();
+    let (mut state, _) = seat(&card);
+    let mut request = request_for(&card);
+    // A sample the exam would refuse, under a name that is taken, then with
+    // a bond too small, then with an anchor governance did not pin.
+    request.golden.payload.clear();
+    let mut answer = |request: &RegistrationRequest| {
+        let register = ExternalDomainTx::Register(Box::new(request.clone()));
+        execute_external_domain_tx(&mut state, &door(POSTER), &register)
+            .expect_err("no seat")
+            .to_string()
+    };
+    let taken = answer(&request);
+    assert!(taken.contains("already registered"), "{taken}");
+    request.bond_atoms = 1;
+    let small = answer(&request);
+    assert!(small.contains("bond"), "{small}");
+    request.spec = spec_on(&request.spec, "another");
+    let unpinned = answer(&request);
+    assert!(unpinned.contains("pinned"), "{unpinned}");
+}
+
 /// A registration travels in one transaction with its golden sample inside.
 /// The families whose evidence is a validity proof do not fit one, so no
 /// public network can seat them until evidence travels in parts.
@@ -657,6 +684,21 @@ fn a_closed_family_attests_nothing() {
 /// The bonded registrant of every seated card.
 const POSTER: Address = Address([0xA7; 32]);
 
+fn request_for(card: &Card) -> RegistrationRequest {
+    let economics = IntakeState::conservative_economics(1_000);
+    let mut golden = card.golden.clone();
+    golden.submitter = POSTER;
+    RegistrationRequest {
+        spec: card.spec.clone(),
+        policy: card.policy.clone(),
+        economics,
+        versions: VersionPolicy::single(golden.adapter, golden.evidence_version, 0),
+        golden,
+        bond_atoms: economics.required_bond_atoms(),
+        poster: POSTER,
+    }
+}
+
 /// The family of `card`, registered by its poster's transaction under an
 /// anchor governance pinned. Returns the hub state and the domain's key.
 pub(crate) fn seat(card: &Card) -> (AccountState, DomainKey) {
@@ -665,24 +707,8 @@ pub(crate) fn seat(card: &Card) -> (AccountState, DomainKey) {
     state.current_block_unix_secs = card.policy.now;
     state.add_balance(&POSTER, 100_000_000);
     let key = DomainKey::from_parts(&card.golden.adapter, card.spec.network());
-    let descriptor = card
-        .spec
-        .build(None, Some(card.golden.clone()))
-        .descriptor();
-    let economics = IntakeState::conservative_economics(1_000);
-    let mut golden = card.golden.clone();
-    golden.submitter = POSTER;
-    let request = RegistrationRequest {
-        spec: card.spec.clone(),
-        policy: card.policy.clone(),
-        economics,
-        versions: VersionPolicy::single(descriptor.id, golden.evidence_version, 0),
-        golden,
-        bond_atoms: economics.required_bond_atoms(),
-        poster: POSTER,
-    };
     let ctx = door(POSTER);
-    let register = ExternalDomainTx::Register(Box::new(request));
+    let register = ExternalDomainTx::Register(Box::new(request_for(card)));
     let unpinned = execute_external_domain_tx(&mut state, &ctx, &register);
     assert!(
         unpinned.is_err(),
