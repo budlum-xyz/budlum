@@ -58,13 +58,20 @@ impl<K: Ord + Clone + Default, V: Clone> ChunkMap<K, V> {
     }
 
     #[must_use]
-    pub fn contains_key(&self, key: &K) -> bool {
+    pub fn contains_key<Q: Ord + ?Sized>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+    {
         self.get(key).is_some()
     }
 
     /// The row behind `key`, to write to. An absent one copies nothing.
-    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
-        let (_, chunk) = self.chunks.range_mut(..=key).next_back()?;
+    pub fn get_mut<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        K: Borrow<Q>,
+    {
+        let up_to = (Bound::Unbounded, Bound::Included(key));
+        let (_, chunk) = self.chunks.range_mut::<Q, _>(up_to).next_back()?;
         if !chunk.contains_key(key) {
             return None;
         }
@@ -91,15 +98,19 @@ impl<K: Ord + Clone + Default, V: Clone> ChunkMap<K, V> {
         before
     }
 
-    pub fn remove(&mut self, key: &K) -> Option<V> {
-        let (start, chunk) = self.chunks.range_mut(..=key).next_back()?;
+    pub fn remove<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+    {
+        let up_to = (Bound::Unbounded, Bound::Included(key));
+        let (start, chunk) = self.chunks.range_mut::<Q, _>(up_to).next_back()?;
         if !chunk.contains_key(key) {
             return None;
         }
         let removed = Arc::make_mut(chunk).remove(key);
         if chunk.is_empty() {
             let start = start.clone();
-            self.chunks.remove(&start);
+            self.chunks.remove::<K>(&start);
         }
         self.len -= 1;
         removed
@@ -109,8 +120,19 @@ impl<K: Ord + Clone + Default, V: Clone> ChunkMap<K, V> {
         self.chunks.values().flat_map(|chunk| chunk.iter())
     }
 
+    pub fn keys(&self) -> impl Iterator<Item = &K> {
+        self.iter().map(|(key, _)| key)
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &V> {
+        self.iter().map(|(_, value)| value)
+    }
+
     /// The rows from `key` on, in key order.
-    pub(crate) fn iter_from<'a>(&'a self, key: &'a K) -> impl Iterator<Item = (&'a K, &'a V)> {
+    pub(crate) fn iter_from<'a, 'k>(
+        &'a self,
+        key: &'k K,
+    ) -> impl Iterator<Item = (&'a K, &'a V)> + use<'a, 'k, K, V> {
         let (_, chunk) = self.chunks.range(..=key).next_back().unzip();
         let rest = (Bound::Excluded(key), Bound::Unbounded);
         chunk
@@ -178,6 +200,17 @@ impl<K: Ord + Clone + Default + Sync + Send, V: Clone + Sync + Send> ChunkMap<K,
             .par_iter()
             .flat_map_iter(|chunk| chunk.iter().map(|(k, v)| of(k, v)))
             .collect()
+    }
+}
+
+#[cfg(test)]
+impl<K: Ord + Clone + Default + Borrow<Q>, V: Clone, Q: Ord + ?Sized> std::ops::Index<&Q>
+    for ChunkMap<K, V>
+{
+    type Output = V;
+
+    fn index(&self, key: &Q) -> &V {
+        self.get(key).expect("the key has a row")
     }
 }
 
