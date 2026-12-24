@@ -23,8 +23,10 @@
 //!   no proof. Whoever carries the effect out therefore settles it before
 //!   that height, the same way a swap is claimed before its timeout.
 //!
-//! Either fact is used up. Anyone may present it; the payee is fixed by the
-//! message.
+//! Anyone may present either fact; the payee is fixed by the message. A
+//! message settles once because it leaves the book, and its slot belongs to it
+//! alone, so the fact is not used up: a fact somebody else used up first, in a
+//! swap that names the same slot, still settles it.
 //!
 //! A message is taken only for a domain that can prove it in: the external
 //! chain its canonical id names, with a finality that attests its state
@@ -349,8 +351,7 @@ pub fn execute_outbox_tx(
             let message = in_flight(state, *target, *sequence)?;
             let expected = slot_value_hash(&message.digest());
             check_inbox_fact(state, &message, fact, expected)?;
-            settle(state, &message, message.beneficiary)?;
-            use_up(state, fact)
+            settle(state, &message, message.beneficiary)
         }
         OutboxTx::RefundByAbsence {
             target,
@@ -366,8 +367,7 @@ pub fn execute_outbox_tx(
                     message.deadline_target_height
                 )));
             }
-            settle(state, &message, message.sender)?;
-            use_up(state, fact)
+            settle(state, &message, message.sender)
         }
         OutboxTx::Refund { target, sequence } => {
             let message = in_flight(state, *target, *sequence)?;
@@ -400,9 +400,8 @@ fn in_flight(
 }
 
 /// Check that `fact` is a live storage fact of the message's inbox slot
-/// with `value_hash`, recorded in a hub checkpoint that is LDF-final (a
-/// single-use fact is not consumed before); returns the target height it
-/// stands at.
+/// with `value_hash`, recorded in a hub checkpoint that is LDF-final (no
+/// value moves on it before); returns the target height it stands at.
 fn check_inbox_fact(
     state: &AccountState,
     message: &OutboundMessage,
@@ -425,15 +424,6 @@ fn check_inbox_fact(
     crate::settlement::hub_gate::admit_fact_consumption(state, record)
         .map_err(|e| refused(format!("the inbox slot fact waits for hub finality: {e}")))?;
     Ok(record.fact.height)
-}
-
-/// One fact settles one message.
-fn use_up(state: &mut AccountState, fact: &FactId) -> Result<(), SettlementTxError> {
-    let height = state.current_block_height;
-    state
-        .settlement
-        .consume_fact(fact, height)
-        .map_err(|e| refused(e.to_string()))
 }
 
 /// Pay the message's value to `payee` and take it out of flight.
@@ -588,6 +578,9 @@ mod tests {
         );
         assert!(not_yet.is_err());
         let delivered = slot_fact(&mut state, 1_060, &message.digest());
+        // The sender may use the fact up elsewhere; the solver is paid all the
+        // same.
+        state.settlement.consume_fact(&delivered, 50).unwrap();
         execute_outbox_tx(
             &mut state,
             &ctx(Address::from([5u8; 32])),
@@ -637,7 +630,14 @@ mod tests {
         .unwrap();
         assert_eq!(state.get_balance(&alice), 100);
         assert_eq!(state.get_balance(&solver), 0);
-        assert!(state.settlement.facts.get(&late).unwrap().consumed);
+        // The message left the book: the same fact settles nothing again.
+        let again = OutboxTx::RefundByAbsence {
+            target: ETHEREUM,
+            sequence: 0,
+            fact: late,
+        };
+        assert!(execute_outbox_tx(&mut state, &ctx(alice), &again).is_err());
+        assert_eq!(state.get_balance(&alice), 100);
     }
 
     /// The escrow of a message has an exit that asks the target for nothing:
