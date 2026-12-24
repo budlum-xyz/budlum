@@ -4809,6 +4809,10 @@ impl AccountState {
                 if let Err(reason) = self.poa_admin_write_allowed(*domain_id) {
                     return Err(format!("PoaAddAdmin domain {domain_id}: {reason}"));
                 }
+                self.poa_onboarding
+                    .registry()
+                    .check_new_admin(*domain_id, admin)
+                    .map_err(|reason| format!("PoaAddAdmin domain {domain_id}: {reason}"))?;
                 self.poa_onboarding.add_admin(*domain_id, *admin);
                 tracing::info!("Executing Governance: PoA domain {domain_id} admin {admin} added");
             }
@@ -4822,6 +4826,10 @@ impl AccountState {
                 if let Err(reason) = self.poa_admin_write_allowed(*domain_id) {
                     return Err(format!("PoaRemoveAdmin domain {domain_id}: {reason}"));
                 }
+                self.poa_onboarding
+                    .registry()
+                    .check_admin_leaves(*domain_id, admin)
+                    .map_err(|reason| format!("PoaRemoveAdmin domain {domain_id}: {reason}"))?;
                 self.poa_onboarding
                     .registry_mut()
                     .force_remove_admin(*domain_id, *admin);
@@ -5429,6 +5437,23 @@ impl AccountState {
         }
         self.external_roots.insert(domain_id, root);
         true
+    }
+
+    /// The anchored root of `domain_id`, for a door that takes the root as the
+    /// domain's word: none while the domain is frozen or retired. A domain
+    /// that contradicted itself vouches for nothing, its last root included,
+    /// and the row stays for the day governance opens the domain again.
+    #[must_use]
+    pub fn finalized_external_root(
+        &self,
+        domain_id: crate::domain::types::DomainId,
+    ) -> Option<&crate::domain::types::Hash32> {
+        let vouches = self
+            .settlement
+            .domains
+            .get(domain_id)
+            .is_none_or(crate::domain::types::ConsensusDomain::is_active);
+        self.external_roots.get(&domain_id).filter(|_| vouches)
     }
 
     pub fn add_balance(&mut self, public_key: &Address, amount: u64) {
@@ -8745,6 +8770,67 @@ mod tests {
         );
         assert!(state.execute_proposal(&late).is_err());
         assert!(!state.poa_onboarding.registry().is_admin(20, &other));
+    }
+
+    /// Without an admin nobody is admitted or refused, so every key of the
+    /// registered set counts again, one the admin revoked for theft included.
+    /// Governance that replaces a lost admin therefore seats the next one
+    /// first; a domain that revoked nobody may give its admission up. A
+    /// decision that would change nothing is refused, not recorded as applied.
+    #[test]
+    fn governance_never_brings_a_revoked_authority_back() {
+        use crate::core::governance::{Proposal, ProposalType};
+        let [lost, next, member] = [1u8, 2, 3].map(test_addr_from_byte);
+        let mut state = AccountState::new();
+        let domain_id = 20;
+        state
+            .settlement
+            .domains
+            .register(crate::domain::plugin::default_domain(
+                domain_id,
+                crate::domain::ConsensusKind::PoA,
+                7_020,
+                "adapter",
+                0,
+            ))
+            .expect("registers");
+        let decide = |state: &mut AccountState, p_type| {
+            state.execute_proposal(&Proposal::new(1, lost, p_type, 0, 10))
+        };
+        let add = |admin| ProposalType::PoaAddAdmin { domain_id, admin };
+        let remove = |admin| ProposalType::PoaRemoveAdmin { domain_id, admin };
+        decide(&mut state, add(lost)).expect("the first admin");
+        decide(&mut state, add(lost)).expect_err("is an admin already");
+        decide(&mut state, remove(next)).expect_err("is no admin");
+
+        let gate = &mut state.poa_onboarding;
+        gate.submit_application(domain_id, member, [1; 32], 0)
+            .expect("applies");
+        gate.approve(domain_id, lost, member, 0, 100)
+            .expect("admits");
+        gate.revoke(domain_id, lost, member, 1, "the key was stolen")
+            .expect("revokes");
+        assert_eq!(state.poa_admission(domain_id), Some(BTreeSet::new()));
+
+        let refused = decide(&mut state, remove(lost)).expect_err("would admit the thief");
+        assert!(refused.contains("revoked"), "{refused}");
+        assert_eq!(state.poa_admission(domain_id), Some(BTreeSet::new()));
+        decide(&mut state, add(next)).expect("the next admin");
+        decide(&mut state, remove(lost)).expect("the lost one leaves");
+        assert_eq!(
+            state.poa_onboarding.registry().admins_of(domain_id),
+            vec![next]
+        );
+        assert_eq!(state.poa_admission(domain_id), Some(BTreeSet::new()));
+
+        // Nobody is revoked once the member is admitted again: the domain may
+        // drop its admission gate, and its registered set counts as a whole.
+        state
+            .poa_onboarding
+            .approve(domain_id, next, member, 2, 100)
+            .expect("a new key and a new dossier");
+        decide(&mut state, remove(next)).expect("gives its admission up");
+        assert_eq!(state.poa_admission(domain_id), None);
     }
 
     /// A passed governance slash takes the stake in the unbonding queue and

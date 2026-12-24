@@ -292,6 +292,54 @@ impl PoaMembershipRegistry {
         Ok(())
     }
 
+    /// Whether governance may seat `admin`: a name that is seated already, or
+    /// one more than the tables hold, would be a decision without an effect.
+    ///
+    /// # Errors
+    ///
+    /// The reason `admin` is not seated.
+    pub(crate) fn check_new_admin(&self, domain: DomainId, admin: &Address) -> Result<(), String> {
+        if self.is_admin(domain, admin) {
+            return Err(format!("{admin} is an admin already"));
+        }
+        if !self.can_add_admin(domain, admin) {
+            return Err("the admin table is full".into());
+        }
+        Ok(())
+    }
+
+    /// Whether governance may unseat `admin`. The last admin of a domain that
+    /// revoked somebody stays until the next one sits: without an admin the
+    /// domain has no admission gate, and the revoked key would count again.
+    ///
+    /// # Errors
+    ///
+    /// The reason `admin` stays.
+    pub(crate) fn check_admin_leaves(
+        &self,
+        domain: DomainId,
+        admin: &Address,
+    ) -> Result<(), String> {
+        if !self.is_admin(domain, admin) {
+            return Err(format!("{admin} is no admin of the domain"));
+        }
+        if self.domain_admin_count(domain) > 1 {
+            return Ok(());
+        }
+        match self
+            .members_of(domain)
+            .into_iter()
+            .find(|member| member.status == MembershipStatus::Revoked)
+        {
+            Some(member) => Err(format!(
+                "the last admin leaves a domain that revoked {}, whose key would count again: \
+                 seat the next admin first",
+                member.account
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// The governance override for [`Self::remove_admin`]: may take the last
     /// admin too. Only the governance execution arm calls this, where the
     /// decision to unpermission the domain is recorded as a proposal.
