@@ -54,7 +54,7 @@ fn relayed_message(sender: Address, nonce: u64) -> CrossDomainMessage {
         sender,
         recipient: addr(0xEE),
         payload_hash: [9u8; 32],
-        kind: MessageKind::BridgeLock,
+        kind: MessageKind::Custom(b"relayed".to_vec()),
         expiry_height: 100,
     })
     .with_source_quantum_class(Some(crate::crypto::facts::QuantumClass::Classical))
@@ -275,7 +275,7 @@ fn unobserved_classical_domain_is_gated_under_quantum_alarm() {
             sender: relayer,
             recipient: addr(0xEE),
             payload_hash: [7u8; 32],
-            kind: MessageKind::BridgeLock,
+            kind: MessageKind::Custom(b"relayed".to_vec()),
             expiry_height: 200,
         })
         .with_source_quantum_class(class)

@@ -287,8 +287,10 @@ pub(crate) trait BudlumApi {
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
     /// The hub messages waiting for an in-tree domain (mandatory inclusion):
-    /// each id with the hub height it becomes due at, and the list the
-    /// domain's next block takes in. The domain producer reads it, as its
+    /// each id with the hub height it becomes due at, whether the next block
+    /// has to take it in and whether it has expired, and the list the
+    /// domain's next block takes in. `mandatory` is false for a domain whose
+    /// proof cannot show such a list. The domain producer reads it, as its
     /// hub light client would, before it seals a block.
     #[method(name = "bud_getPendingDeliveries")]
     async fn get_pending_deliveries(

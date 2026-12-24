@@ -1661,7 +1661,9 @@ impl EthereumSyncAdapter {
             });
         }
         if policy.max_age > 0 {
-            let age = policy.now.saturating_sub(update.finalized.beacon.slot);
+            let age = policy
+                .now
+                .saturating_sub(epoch_of_slot(update.finalized.beacon.slot));
             if age > policy.max_age {
                 return Err(AdapterError::Stale {
                     age,
@@ -1954,7 +1956,9 @@ impl crate::cross_domain::external::spec::ExternalFinalityAdapter for EthereumSy
             });
         }
         if policy.max_age > 0 {
-            let age = policy.now.saturating_sub(update.finalized_slot);
+            let age = policy
+                .now
+                .saturating_sub(epoch_of_slot(update.finalized_slot));
             if age > policy.max_age {
                 return Err(AdapterError::Stale {
                     age,

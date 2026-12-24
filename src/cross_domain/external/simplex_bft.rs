@@ -291,7 +291,8 @@ pub enum SimplexSlashingProof {
 pub struct VerifiedSimplexSlash {
     /// Canonical domain-separated digest of the proven safety fault.
     pub evidence_digest: Hash32,
-    /// Reported block height of the safety violation.
+    /// Block height the submitter names. The votes sign the view, not the
+    /// height, so nothing here is keyed by it.
     pub fault_height: u64,
     /// Sorted unique Ed25519 keys of proven equivocating validators.
     pub offenders: Vec<[u8; 32]>,
@@ -678,7 +679,6 @@ pub fn verify_simplex_slashing(
             }
             let epoch_le = epoch.to_le_bytes();
             let view_le = view.to_le_bytes();
-            let height_le = height.to_le_bytes();
             let (lo_block, hi_block) = if block_digest_a <= block_digest_b {
                 (block_digest_a, block_digest_b)
             } else {
@@ -693,7 +693,6 @@ pub fn verify_simplex_slashing(
             fields.push(network.as_bytes());
             fields.push(&epoch_le);
             fields.push(&view_le);
-            fields.push(&height_le);
             fields.push(lo_block);
             fields.push(hi_block);
             fields.push(&count_le);
@@ -745,7 +744,6 @@ pub fn verify_simplex_slashing(
             }
             let epoch_le = epoch.to_le_bytes();
             let view_le = view.to_le_bytes();
-            let height_le = height.to_le_bytes();
             let count_le = u64::try_from(offenders.len())
                 .unwrap_or(u64::MAX)
                 .to_le_bytes();
@@ -755,7 +753,6 @@ pub fn verify_simplex_slashing(
             fields.push(network.as_bytes());
             fields.push(&epoch_le);
             fields.push(&view_le);
-            fields.push(&height_le);
             fields.push(block_digest);
             fields.push(&count_le);
             for pk in &offenders {

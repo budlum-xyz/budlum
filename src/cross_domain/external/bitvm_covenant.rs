@@ -1033,6 +1033,14 @@ impl ExternalFinalityAdapter for BitVmCovenantAdapter {
         self.anchor.is_some()
     }
 
+    /// One Bitcoin block may hold two claims the operator signed, and headers
+    /// piled on top of it bury both alike. Such a pair speaks against the
+    /// operator, not against the prover who carried one of them; a false claim
+    /// is answered by [`verify_disprove_script`].
+    fn contradicts(&self, accepted: &FinalityAttestation, second: &FinalityAttestation) -> bool {
+        accepted.attested_block_hash != second.attested_block_hash
+    }
+
     fn verify(
         &self,
         evidence: &RawConsensusEvidence,
@@ -1274,6 +1282,12 @@ mod tests {
         assert_eq!(att.state_root, bundle.claim.state_root);
         assert_eq!(att.attested_tx_root, Some(bundle.claim.tx_root));
         assert_eq!(att.attested_event_root, Some(bundle.claim.event_root));
+        // A second claim out of the same block does not make this one a lie.
+        let mut second = att.clone();
+        second.state_root = [0xD1; 32];
+        assert!(!adapter.contradicts(&att, &second));
+        second.attested_block_hash = Some([0xD2; 32]);
+        assert!(adapter.contradicts(&att, &second));
         assert!(obs
             .observed()
             .iter()

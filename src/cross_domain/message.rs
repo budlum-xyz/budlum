@@ -28,6 +28,12 @@ impl MessageKind {
         }
     }
 
+    /// Whether the kind is one the hub's bridge writes for its own transfers.
+    #[must_use]
+    pub const fn is_bridge(&self) -> bool {
+        !matches!(self, Self::Custom(_))
+    }
+
     #[must_use]
     pub fn as_bytes(&self) -> Vec<u8> {
         match self {
@@ -161,6 +167,23 @@ impl CrossDomainMessage {
         message.correlation_id = Some(correlation_id);
         message.message_id = message.calculate_message_id();
         message
+    }
+
+    /// Whether someone else than the bridge may bring this message in. The
+    /// bridge's kinds say that units moved, and the message root commits them:
+    /// only the bridge writes them, with the units.
+    ///
+    /// # Errors
+    ///
+    /// A kind of the bridge.
+    pub(crate) fn check_carried(&self) -> Result<(), String> {
+        if self.kind.is_bridge() {
+            return Err(format!(
+                "a {} message is the bridge's own; a carried message has a custom kind",
+                self.kind.name()
+            ));
+        }
+        Ok(())
     }
 
     /// Whether the hub may register this message at hub height `height`: the

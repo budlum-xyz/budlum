@@ -143,6 +143,7 @@ pub fn validate_domain_block_with_plugin(
         chain.chain_id,
         domain_id,
         &[],
+        echo.map(|echo| echo.checkpoint_height),
     )
     .map_err(|e| format!("domain {domain_id} block refused: {e}"))?;
     let mut commitment = plugin.extract_commitment(block, ctx).map_err(|e| {

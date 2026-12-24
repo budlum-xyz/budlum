@@ -248,6 +248,9 @@ fn deliver_message(
         .message
         .clone()
         .ok_or_else(|| SettlementTxError::Refused("the event carries no message".into()))?;
+    message
+        .check_carried()
+        .map_err(SettlementTxError::Refused)?;
     if delivery.event.domain_id != delivery.domain_id || message.source_domain != delivery.domain_id
     {
         return Err(SettlementTxError::Refused(
@@ -330,11 +333,20 @@ fn deliver_message(
     let height = state.current_block_height;
     let target = message.target_domain;
     let id = message.message_id;
+    let expires = message.expiry_height;
     crate::cross_domain::bridge_tx::register_bridge_message(state, message, height)
         .map_err(SettlementTxError::Refused)?;
     // An in-tree target takes the message in by its own block rule.
-    if state.settlement.domains.get(target).is_some() {
-        state.settlement.delivery.enqueue(target, id, height);
+    if state
+        .settlement
+        .domains
+        .get(target)
+        .is_some_and(crate::settlement::delivery::takes_deliveries)
+    {
+        state
+            .settlement
+            .delivery
+            .enqueue(target, id, height, expires);
     }
     state.note_useful_carriage();
     Ok(())
@@ -1062,12 +1074,6 @@ pub fn verify_commitment_finality_observed(
                 entry.spec,
                 crate::cross_domain::external::AdapterSpec::EthereumSync { .. }
             );
-            let mut policy = entry.policy.clone();
-            policy.now = crate::cross_domain::external::live_policy_clock(
-                policy.now,
-                reg.record.last_accepted_height,
-            )
-            .max(domain.last_committed_height);
             let has_quorum_policy = state
                 .settlement
                 .external_intake
@@ -1075,6 +1081,13 @@ pub fn verify_commitment_finality_observed(
                 .policy_of(&key)
                 .is_some();
             let eval_adapter = entry.spec.build(is_eth_sync.then(bls), None);
+            let policy = crate::cross_domain::external::clocked_policy(
+                &entry.policy,
+                Some(reg),
+                eval_adapter.as_ref(),
+                &evidence,
+                state.current_block_unix_secs,
+            );
             let evaluated = state
                 .settlement
                 .external_intake
@@ -2562,6 +2575,10 @@ pub fn execute_settlement_tx(
                 ctx.chain_id,
                 payload.commitment.domain_id,
                 &payload.commitment.delivered,
+                payload
+                    .commitment
+                    .hub_echo
+                    .map(|echo| echo.checkpoint_height),
             )
             .map_err(|e| SettlementTxError::Refused(e.to_string()))?;
             crate::settlement::delivery::check_delivery_binding(
@@ -4524,6 +4541,18 @@ mod tests {
                 proof: tree.proof(0).expect("proof"),
             }))
         };
+        // Only the bridge writes the bridge's kinds: the message root commits
+        // them, and they say that units moved.
+        let mut posing = event.clone();
+        if let Some(message) = posing.message.as_mut() {
+            message.kind = MessageKind::BridgeLock;
+        }
+        let refused = execute_settlement_tx(&mut state, &ctx(relayer), &delivery(posing))
+            .expect_err("a domain writes no bridge message");
+        assert!(
+            refused.to_string().contains("the bridge's own"),
+            "{refused}"
+        );
         let mut forged = event.clone();
         forged.emitter = Address::from([0x99; 32]);
         assert!(execute_settlement_tx(&mut state, &ctx(relayer), &delivery(forged)).is_err());
@@ -4531,16 +4560,51 @@ mod tests {
         execute_settlement_tx(&mut state, &ctx(relayer), &delivery(event.clone())).unwrap();
         assert!(state.message_registry.get(&message.message_id).is_some());
         assert_ne!(state.message_registry.root(), root_before);
+        let waiting = crate::settlement::delivery::pending_deliveries_json(
+            &state,
+            ctx(relayer).chain_id,
+            102,
+        );
+        let id = format!("0x{}", hex::encode(message.message_id));
+        assert_eq!(waiting["nextBlockDelivers"], serde_json::json!([id]));
+        assert_eq!(waiting["mandatory"], true);
         assert!(
             execute_settlement_tx(&mut state, &ctx(relayer), &delivery(event)).is_err(),
             "a message is delivered once"
         );
     }
 
+    /// A domain whose proof binds no block header cannot show that it took a
+    /// message in. One message used to close it for good: due, it had to be
+    /// named, and a named one was refused as not bound.
+    #[test]
+    fn a_domain_that_cannot_show_a_list_is_not_asked_for_one() {
+        use crate::settlement::delivery::takes_deliveries;
+        for (kind, takes) in [
+            (ConsensusKind::PoW, true),
+            (ConsensusKind::PoS, true),
+            (ConsensusKind::Bft, true),
+            (ConsensusKind::PoA, true),
+            (ConsensusKind::Zk, false),
+            (ConsensusKind::Dag, false),
+            (ConsensusKind::Poh, false),
+            (ConsensusKind::Pospace, false),
+            (ConsensusKind::AiInference, false),
+            (ConsensusKind::Custom("tendermint".into()), false),
+        ] {
+            let mut domain = pow(105);
+            domain.kind = kind.clone();
+            assert_eq!(takes_deliveries(&domain), takes, "{kind:?}");
+        }
+        let mut spv = pow(105);
+        spv.finality_adapter = crate::domain::types::BITCOIN_SPV_ADAPTER.into();
+        assert!(!takes_deliveries(&spv));
+    }
+
     /// Mandatory inclusion is checked where the domain block enters the hub:
-    /// a commitment whose block leaves out a message past its deadline is
-    /// refused before its proof is even read, and naming it lets the
-    /// commitment through to the proof check.
+    /// a commitment whose block leaves out a message that was due when the
+    /// block before it landed is refused before its proof is even read, and
+    /// naming it lets the commitment through to the proof check.
     #[test]
     fn a_domain_block_that_omits_a_due_message_is_refused() {
         let mut state = AccountState::new();
@@ -4553,10 +4617,13 @@ mod tests {
         )
         .unwrap();
         let due_id = [0x7D; 32];
-        state.settlement.delivery.enqueue(103, due_id, 1);
+        state.settlement.delivery.enqueue(103, due_id, 1, 2_000_000);
         state.current_block_height = 1_000_000;
+        let first = block(1, &"00".repeat(32), 0x71);
+        accept_verified_commitment(&mut state, commitment(&domain, &first, 0))
+            .expect("the first block advances the domain");
 
-        let mut committed = commitment(&domain, &block(1, &"00".repeat(32), 0x71), 0);
+        let mut committed = commitment(&domain, &block(2, &first.hash, 0x72), 0);
         let submit = |committed: &DomainCommitment| {
             SettlementTx::SubmitCommitment(Box::new(VerifiedDomainCommitment {
                 commitment: committed.clone(),
@@ -4786,6 +4853,7 @@ mod tests {
     #[test]
     fn a_used_domain_retires_and_its_bond_comes_home() {
         use crate::domain::registry::DOMAIN_INACTIVITY_RETIREMENT_BLOCKS;
+        use crate::settlement::delivery::pending_deliveries_json;
         let mut state = AccountState::new();
         let ended = pow(331);
         let boss = operator(&ended);
@@ -4799,7 +4867,7 @@ mod tests {
             let first = block(1, &"00".repeat(32), 0x71);
             accept_verified_commitment(&mut state, commitment(&pow(id), &first, 0))
                 .expect("the first block advances the domain");
-            state.settlement.delivery.enqueue(id, [0x7D; 32], 7);
+            state.settlement.delivery.enqueue(id, [0x7D; 32], 7, 100);
             state
                 .settlement
                 .domain_data
@@ -4830,6 +4898,8 @@ mod tests {
         assert_eq!(state.get_balance(&boss), left + MIN_DOMAIN_OPERATOR_BOND);
         assert_eq!(state.total_bud_committed(), committed);
 
+        let waiting =
+            |id| pending_deliveries_json(&state, ctx(boss).chain_id, id)["waiting"].clone();
         // 332 stands with every row, 331 is gone with all of its own.
         for (id, stands) in [(331, false), (332, true)] {
             let settlement = &state.settlement;
@@ -4837,7 +4907,7 @@ mod tests {
                 settlement.domains.get(id).is_some(),
                 settlement.commitments.find_by_height(id, 1).is_some(),
                 settlement.commitments.accepted_height(id, 1, 0).is_some(),
-                !settlement.delivery.waiting(id, 1).is_empty(),
+                waiting(id) != serde_json::json!([]),
                 settlement.domain_data.get(id).is_some(),
                 state.external_roots.contains_key(&id),
                 state.poa_is_permissioned(id),

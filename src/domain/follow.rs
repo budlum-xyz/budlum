@@ -32,7 +32,7 @@ use crate::domain::types::{
     ConsensusDomain, ConsensusKind, Hash32, HubEcho, VerifiedDomainCommitment,
     POW_HEADER_CHAIN_ADAPTER,
 };
-use crate::settlement::delivery::{delivered_root, MAX_DELIVERIES_PER_COMMITMENT};
+use crate::settlement::delivery::{delivered_root, WaitingList};
 
 /// A hub checkpoint whose LDF certificate the producer checked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,98 +180,6 @@ impl HubDomain {
     }
 }
 
-/// How long before its due height a message counts as due: the block still has
-/// to be signed and carried, and the hub asks again when it lands.
-const DUE_LEAD_CHECKPOINTS: u64 = 2;
-
-/// The hub messages that wait for a domain, oldest first, as
-/// `bud_getPendingDeliveries` answers, each with whether the domain's next
-/// block has to take it in.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct WaitingMessages(Vec<(MessageId, bool)>);
-
-impl WaitingMessages {
-    /// Read the answer of `bud_getPendingDeliveries` of the hub
-    /// `hub_chain_id`.
-    ///
-    /// # Errors
-    ///
-    /// An answer without a height or a message list, or an entry that names no
-    /// message.
-    pub fn from_json(answer: &serde_json::Value, hub_chain_id: u64) -> Result<Self, String> {
-        let lead = DUE_LEAD_CHECKPOINTS
-            .saturating_mul(LdfParams::for_chain(hub_chain_id).checkpoint_blocks);
-        let lands_by = answer
-            .get("hubHeight")
-            .and_then(serde_json::Value::as_u64)
-            .ok_or("the hub answered no height")?
-            .saturating_add(lead);
-        let entries = answer
-            .get("waiting")
-            .and_then(serde_json::Value::as_array)
-            .ok_or("the hub answered no list of waiting messages")?;
-        entries
-            .iter()
-            .map(|entry| {
-                let id = entry
-                    .get("messageId")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|text| hex::decode(text.trim_start_matches("0x")).ok())
-                    .and_then(|bytes| MessageId::try_from(bytes.as_slice()).ok())
-                    .ok_or("a waiting message has no id")?;
-                let due_at = entry
-                    .get("dueAt")
-                    .and_then(serde_json::Value::as_u64)
-                    .ok_or("a waiting message does not say when it is due")?;
-                Ok((id, due_at <= lands_by))
-            })
-            .collect::<Result<_, String>>()
-            .map(Self)
-    }
-
-    /// What the next block takes in, leaving out `named`, the messages blocks
-    /// on their way already take in.
-    #[must_use]
-    pub fn next(&self, named: &BTreeSet<MessageId>) -> Vec<MessageId> {
-        self.0
-            .iter()
-            .map(|(id, _)| *id)
-            .filter(|id| !named.contains(id))
-            .take(MAX_DELIVERIES_PER_COMMITMENT)
-            .collect()
-    }
-
-    /// Check that the hub takes a block with the list `delivered` when it lands:
-    /// every message waits, none is named twice and none that falls due by
-    /// then is missing.
-    ///
-    /// # Errors
-    ///
-    /// The first message that breaks the rule.
-    pub fn check(&self, delivered: &[MessageId]) -> Result<(), String> {
-        let named: BTreeSet<&MessageId> = delivered.iter().collect();
-        if named.len() != delivered.len() || delivered.len() > MAX_DELIVERIES_PER_COMMITMENT {
-            return Err("the block's message list is too long or names a message twice".into());
-        }
-        let waiting: BTreeSet<&MessageId> = self.0.iter().map(|(id, _)| id).collect();
-        if let Some(id) = named.difference(&waiting).next() {
-            return Err(format!(
-                "the block takes in {}, which does not wait for the domain",
-                hex::encode(id)
-            ));
-        }
-        self.0
-            .iter()
-            .find(|(id, due)| *due && !named.contains(id))
-            .map_or(Ok(()), |(id, _)| {
-                Err(format!(
-                    "the block leaves out {}, which is due",
-                    hex::encode(id)
-                ))
-            })
-    }
-}
-
 /// The state root of a block that runs nothing but the echo: the block's
 /// place in the domain and what it took over from the hub.
 fn echo_state_root(domain: u32, height: u64, parent: &Hash32, echo: Option<&HubEcho>) -> Hash32 {
@@ -355,7 +263,7 @@ pub fn quorum_block(
 #[derive(Debug, Clone, Copy)]
 pub struct SignerView<'a> {
     /// The hub messages that wait for the domain.
-    pub waiting: &'a WaitingMessages,
+    pub waiting: &'a WaitingList,
     /// The bridge events the hub recorded for the block.
     pub recorded: &'a EventList,
     /// The messages the signer's operator wants the domain to send.
@@ -395,7 +303,9 @@ pub fn check_quorum_block(
     if proposed.timestamp_ms > now_ms.saturating_add(MAX_CLOCK_LEAD_MS) {
         return Err("the block's time is more than ten minutes ahead of this clock".into());
     }
-    view.waiting.check(&proposed.delivered)?;
+    view.waiting
+        .check(domain.id, &proposed.delivered, Some(checkpoint.height))
+        .map_err(|e| e.to_string())?;
     let events = BlockEvents::check(
         view.recorded,
         checkpoint.height,
@@ -629,12 +539,15 @@ impl WorkChain {
     /// chain has to be mined again ([`Self::abandon`]).
     pub fn next_commitment(
         &self,
-        waiting: &WaitingMessages,
+        waiting: &WaitingList,
     ) -> Result<Option<VerifiedDomainCommitment>, String> {
         let Some((block, depth)) = self.ready() else {
             return Ok(None);
         };
-        waiting.check(&block.delivered)?;
+        let echoed = block.hub_echo.map(|echo| echo.checkpoint_height);
+        waiting
+            .check(self.domain.id, &block.delivered, echoed)
+            .map_err(|e| e.to_string())?;
         let headers = self
             .blocks
             .iter()
@@ -663,6 +576,7 @@ mod tests {
     use crate::domain::finality_adapter::empty_event_root;
     use crate::domain::plugin::default_domain;
     use crate::domain::types::PoWDomainParameters;
+    use crate::settlement::delivery::Waiting;
     use crate::settlement::domains::{execute_settlement_tx, SettlementTx, SettlementTxContext};
 
     const HUB: u64 = 45_261;
@@ -730,11 +644,10 @@ mod tests {
         .map_err(|e| e.to_string())
     }
 
-    fn waiting(state: &AccountState) -> WaitingMessages {
-        WaitingMessages::from_json(
-            &crate::settlement::delivery::pending_deliveries_json(state, HUB, 1),
-            HUB,
-        )
+    fn waiting(state: &AccountState) -> WaitingList {
+        WaitingList::from_json(&crate::settlement::delivery::pending_deliveries_json(
+            state, HUB, 1,
+        ))
         .unwrap()
     }
 
@@ -819,15 +732,15 @@ mod tests {
     }
 
     /// A message queued for the domain goes into the next echo block, once,
-    /// and a chain mined before the producer went away is not carried past a
-    /// message that fell due meanwhile.
+    /// and of a chain mined without it the hub takes no block after one that
+    /// landed past its due height.
     #[test]
     fn a_work_chain_takes_in_each_waiting_message_once() {
         let mut state = hub();
-        state.settlement.delivery.enqueue(1, [5; 32], 1);
+        state.settlement.delivery.enqueue(1, [5; 32], 1, 1_000_000);
         let mut chain = WorkChain::at(record(&state), HUB).unwrap();
         let mut away = chain.clone();
-        for _ in 0..6 {
+        for _ in 0..7 {
             away.mine(None, Vec::new(), empty_event_root(), 1).unwrap();
         }
         assert!(
@@ -846,25 +759,36 @@ mod tests {
             chain.mine(None, Vec::new(), empty_event_root(), 1).unwrap();
         }
 
-        // Queued at 1, due at 41: the block that leaves it out is refused two
-        // checkpoints earlier, because it would land too late.
-        state.current_block_height = 30;
-        assert!(away.next_commitment(&waiting(&state)).unwrap().is_some());
-        state.current_block_height = 31;
+        // Queued at 1, due at 41. The first block was built before that and
+        // lands long after; the one behind it has to take the message in.
+        let mut other = state.clone();
+        other.current_block_height = 500;
+        let built = away.next_commitment(&waiting(&other)).unwrap().unwrap();
+        submit(&mut other, 500, built).unwrap();
+        away.follow(record(&other));
         assert!(away
-            .next_commitment(&waiting(&state))
+            .next_commitment(&waiting(&other))
             .unwrap_err()
-            .contains("due"));
+            .contains("overdue"));
         assert_eq!(away.abandon(), 6);
         let built = chain.next_commitment(&waiting(&state)).unwrap().unwrap();
         submit(&mut state, 41, built).unwrap();
-        assert_eq!(waiting(&state), WaitingMessages::default());
+        assert!(waiting(&state).messages.is_empty());
     }
 
     #[test]
     fn a_co_signer_rebuilds_the_block_it_signs() {
         let poa = domain(4, ConsensusKind::PoA, "poa-authority-quorum");
-        let list = WaitingMessages(vec![([1; 32], true), ([2; 32], false)]);
+        let message = |id, required| Waiting {
+            id,
+            due_at: 41,
+            required,
+            expired: false,
+        };
+        let list = WaitingList {
+            height: 50,
+            messages: vec![message([1; 32], true), message([2; 32], false)],
+        };
         let now = 1_800_000_000_000;
         let good = quorum_block(&poa, &checkpoint(10), &[[1; 32]], &no_events(), now).unwrap();
         let check = |block: &QuorumBlockSpec| {
@@ -903,7 +827,7 @@ mod tests {
         let other = quorum_block(&poa, &checkpoint(15), &[[1; 32]], &no_events(), now).unwrap();
         assert!(check(&other).is_err());
         let short = quorum_block(&poa, &checkpoint(10), &[], &no_events(), now).unwrap();
-        assert!(check(&short).unwrap_err().contains("due"));
+        assert!(check(&short).unwrap_err().contains("overdue"));
         let extra = quorum_block(
             &poa,
             &checkpoint(10),
@@ -912,7 +836,7 @@ mod tests {
             now,
         )
         .unwrap();
-        assert!(check(&extra).unwrap_err().contains("does not wait"));
+        assert!(check(&extra).unwrap_err().contains("queued no such message"));
         assert!(quorum_block(
             &domain(1, ConsensusKind::PoW, POW_HEADER_CHAIN_ADAPTER),
             &checkpoint(10),
@@ -1029,10 +953,9 @@ mod tests {
             &SettlementTx::DeliverMessage(Box::new(delivery)),
         )
         .unwrap();
-        let queued = WaitingMessages::from_json(
-            &crate::settlement::delivery::pending_deliveries_json(&state, HUB, 4),
-            HUB,
-        )
+        let queued = WaitingList::from_json(&crate::settlement::delivery::pending_deliveries_json(
+            &state, HUB, 4,
+        ))
         .unwrap();
         assert_eq!(queued.next(&BTreeSet::new()), vec![id]);
     }

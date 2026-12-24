@@ -81,9 +81,9 @@ pub const MAINNET_GUARD_CHAIN_ID: u64 = 45_260;
 /// WIRING: checked by [`BridgeEconomicGuard::for_chain_id`] and
 /// [`crate::cross_domain::bridge_tx::enable_chain_economic_guard_mode`].
 pub const TESTNET_GUARD_CHAIN_ID: u64 = 45_261;
-/// Hard fail-closed upper bound on stored contradiction and per-offender replay
-/// entries. Entries are never evicted (FIFO/LRU eviction would reopen historical
-/// slashing replays); once full, governance snapshot pruning is required.
+/// Upper bound on stored contradiction and per-offender replay entries. Entries
+/// leave only with their epoch. Once full, evidence that would only add an
+/// entry is refused; evidence that freezes a domain or takes a bond is not.
 ///
 /// WIRING: enforced prior to insertion inside
 /// [`BridgeEconomicGuard::submit_contradiction`].
@@ -2363,19 +2363,17 @@ impl BridgeEconomicGuard {
                     &domain_id.to_le_bytes(),
                     &res.evidence_digest,
                 ]);
+                // `height` is not in the signed votes: keyed by it, one fault
+                // would count again for every height a submitter writes down.
                 let locus = match proof.as_ref() {
-                    SimplexSlashingProof::DoubleNotarize {
-                        epoch,
-                        view,
-                        height,
-                        ..
-                    } => hash_fields_bytes(&[
-                        b"BDLM_ECON_GUARD_OFFENDER_V1",
-                        &[1u8],
-                        &epoch.to_le_bytes(),
-                        &view.to_le_bytes(),
-                        &height.to_le_bytes(),
-                    ]),
+                    SimplexSlashingProof::DoubleNotarize { epoch, view, .. } => {
+                        hash_fields_bytes(&[
+                            b"BDLM_ECON_GUARD_OFFENDER_V1",
+                            &[1u8],
+                            &epoch.to_le_bytes(),
+                            &view.to_le_bytes(),
+                        ])
+                    }
                     SimplexSlashingProof::FinalizeAndSkip { epoch, view, .. } => {
                         hash_fields_bytes(&[
                             b"BDLM_ECON_GUARD_OFFENDER_V1",
@@ -2524,6 +2522,10 @@ impl BridgeEconomicGuard {
         if self.consumed_evidence.contains(&evidence_digest) {
             return Err(EconomicGuardError::DuplicateEvidence(evidence_digest));
         }
+        // Evidence that freezes a domain or takes its bond acts at most twice
+        // per domain, so it is taken even when the ledger is full: whoever
+        // fills the ledger must not buy silence for a real contradiction.
+        let mut decisive = true;
         if let Some(existing) = self.domains.get(&domain_id) {
             if let DomainGuardStatus::FrozenByContradiction {
                 evidence_digest: frozen_digest,
@@ -2539,6 +2541,7 @@ impl BridgeEconomicGuard {
                     .prover_bond
                     .as_ref()
                     .is_some_and(|b| b.live_atoms() > 0);
+                decisive = bond_live;
                 // On a frozen domain, evidence that takes nothing (no live
                 // bond, no external weight not yet slashed) only grows the
                 // replay ledger.
@@ -2547,12 +2550,13 @@ impl BridgeEconomicGuard {
                 }
             }
         }
-        if self.consumed_evidence.len().saturating_add(1) > MAX_GUARD_REPLAY_ENTRIES
-            || self
-                .slashed_offenders
-                .len()
-                .saturating_add(new_offender_keys.len())
-                > MAX_GUARD_REPLAY_ENTRIES
+        if !decisive
+            && (self.consumed_evidence.len().saturating_add(1) > MAX_GUARD_REPLAY_ENTRIES
+                || self
+                    .slashed_offenders
+                    .len()
+                    .saturating_add(new_offender_keys.len())
+                    > MAX_GUARD_REPLAY_ENTRIES)
         {
             return Err(EconomicGuardError::ReplayLedgerFull {
                 capacity: MAX_GUARD_REPLAY_ENTRIES,
@@ -3802,7 +3806,8 @@ mod tests {
                     proof: Box::new(SimplexSlashingProof::DoubleNotarize {
                         epoch: 4,
                         view: 25,
-                        height: 25,
+                        // The height is the submitter's word, not a signed one.
+                        height: 26,
                         block_digest_a: [0x62; 32],
                         sigs_a: vec![sx_second],
                         block_digest_b: [0x61; 32],
@@ -4037,6 +4042,15 @@ mod tests {
             state_root_b: root_b,
             ed25519_sig_b: ed_kp.sign(&stmt_b).to_vec(),
         };
+
+        // A full table does not shield a domain whose first contradiction it is.
+        let mut full = guard.clone();
+        full.submit_contradiction(domain_id, &evidence, Address::from([0x77; 32]), 10)
+            .expect("the first contradiction of a domain is always heard");
+        assert!(matches!(
+            full.record(domain_id).expect("record").status,
+            DomainGuardStatus::FrozenByContradiction { .. }
+        ));
 
         // In epoch 0 the table is full, but once we cross the retention window
         // into epoch 5, expired epoch-0 entries are deterministically pruned

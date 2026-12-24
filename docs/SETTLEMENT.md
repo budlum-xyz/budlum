@@ -151,18 +151,48 @@ when a hold begins. `bud_getDomainHealth` names the holds of a domain in
 
 ### Mandatory inclusion (in-tree domains)
 
-A hub message for a registered domain enters the delivery queue
-(`settlement::delivery`) with the hub height it arrived at. The domain's
-blocks name the messages they take in (`DomainCommitment::delivered`); the
-block header commits the list's root through its hub echo
-(`HubEcho::delivered_root`), so the domain's finality proof binds the list.
+A message one domain sends another (`SettlementTx::DeliverMessage`) enters the
+target's delivery queue (`settlement::delivery`) with the hub height it
+arrived at. The domain's blocks name the messages they take in
+(`DomainCommitment::delivered`); the block header commits the list's root
+through its hub echo (`HubEcho::delivered_root`), so the domain's finality
+proof binds the list. The header is the hub's own (`EchoOpening::BlockHeader`,
+or `PowHeader` for a work domain).
+
 A message still queued `DELIVERY_DEADLINE_CHECKPOINTS` (8) checkpoints after
-it arrived is due: a block of the target domain that leaves it out is invalid
-under the domain's own rules (`check_domain_block_delivery`) and its
-commitment is refused at the hub. Non-delivery is therefore impossible for an
-in-tree domain. The domain producer reads the queue through its hub light
-client or `bud_getPendingDeliveries`, which also returns the root its next
-echo commits. The queue is part of the settlement root.
+it arrived is due. The first block after one that landed past the due height
+has to take it in: a block that leaves it out is invalid under the domain's
+own rules (`check_domain_block_delivery`) and its commitment is refused at the
+hub. A domain passes no message over while it lives.
+
+What a block owes is settled when the block before it lands and does not grow
+while the block is on its way, because its signers sign one block per height:
+
+- a list holds at most 256 messages, and a full one is complete when it takes
+  the oldest;
+- a message past its expiry is owed no more, and a block that names it anyway
+  is good. A sender who wants inclusion to be mandatory gives the message an
+  expiry past its due height;
+- the queue forgets a message together with the message registry, 10,000 blocks
+  after its expiry.
+
+The rule covers the domains whose proof binds such a header: PoW
+(`pow-header-chain-v1`), PoS, BFT and PoA. A message for any other domain is
+registered and proven from the message root; nothing makes that domain take it
+in, and `bud_getPendingDeliveries` answers `"mandatory": false`. A PoS, BFT or
+PoA domain whose block hash is not the hash of the hub's block header cannot
+show a list, so it stops at its first due message until that expires. Run
+such a chain behind an external adapter instead.
+
+The domain producer reads the queue through its hub light client or
+`bud_getPendingDeliveries`, which also returns the root its next echo commits.
+The queue is part of the settlement root.
+
+The message registry holds 65,536 live messages. Half of them are the
+bridge's own; the messages domains send share the other half, and a domain
+that holds fewer than 16 always has room. One sender holds at most 256 from
+one source domain. A message a domain sends has a custom kind: the bridge's
+kinds say that units moved, and only the bridge writes them.
 
 ### External echoes
 

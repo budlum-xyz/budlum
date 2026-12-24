@@ -32,8 +32,7 @@ use budlum_core::cross_domain::hub_events::EventList;
 use budlum_core::crypto::facts::QuantumClass;
 use budlum_core::crypto::scheme::SchemeStatusRegistry;
 use budlum_core::domain::follow::{
-    check_quorum_block, quorum_block, FinalCheckpoint, HubDomain, SignerView, WaitingMessages,
-    WorkChain,
+    check_quorum_block, quorum_block, FinalCheckpoint, HubDomain, SignerView, WorkChain,
 };
 use budlum_core::domain::outbox::{BlockEvents, Source};
 use budlum_core::domain::producer::{
@@ -45,6 +44,7 @@ use budlum_core::domain::quorum_keys::{
     poa_signers, DomainQuorumRecord, QuorumKeys,
 };
 use budlum_core::domain::{ConsensusDomain, ConsensusKind, VerifiedDomainCommitment};
+use budlum_core::settlement::delivery::WaitingList;
 use serde_json::{json, Value};
 
 use super::outbox_dir::{Committed, OutboxDir};
@@ -192,12 +192,11 @@ impl Hub<'_> {
         Ok(())
     }
 
-    async fn waiting(&self) -> Result<WaitingMessages, String> {
-        WaitingMessages::from_json(
+    async fn waiting(&self) -> Result<WaitingList, String> {
+        WaitingList::from_json(
             &self
                 .call("bud_getPendingDeliveries", json!([self.domain]))
                 .await?,
-            self.chain_id,
         )
     }
 

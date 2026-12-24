@@ -4,7 +4,7 @@
 //!
 //! # The failure this closes
 //!
-//! `validate_transaction_with_context` required exactly one thing of a fee:
+//! `validate_transaction_behind` required exactly one thing of a fee:
 //! `if tx.fee < self.base_fee { reject }`. `tx.amount` appeared twice in that
 //! function, in the overflow guard and in the balance check, and nowhere in
 //! pricing. Someone moving one base unit and someone moving a quadrillion
@@ -276,7 +276,7 @@ fn check_fee_shape(params_code: &str, problems: &mut Vec<String>, checked: &mut 
 fn check_validation_path(account_code: &str, problems: &mut Vec<String>, checked: &mut usize) {
     // The validation path must actually apply it.
     *checked += 1;
-    if let Some(body) = body_of(account_code, "validate_transaction_with_context") {
+    if let Some(body) = body_of_plain(account_code, "validate_transaction_behind") {
         // Directly, or through `required_fee`, the one function that prices
         // every type (and that `bud_estimateGas` answers with), as long as
         // that function itself applies the rate.
@@ -286,7 +286,7 @@ fn check_validation_path(account_code: &str, problems: &mut Vec<String>, checked
                 .is_some_and(|f| f.contains("required_transfer_fee"));
         if !direct && !delegated {
             problems.push(String::from(
-                "`validate_transaction_with_context` does not call \
+                "`validate_transaction_behind` does not call \
                  `required_transfer_fee`. The rate exists and nothing enforces it, \
                  which reads as a working proportional fee to anyone grepping for \
                  one.",
@@ -294,7 +294,7 @@ fn check_validation_path(account_code: &str, problems: &mut Vec<String>, checked
         }
     } else {
         problems.push(String::from(
-            "cannot find `validate_transaction_with_context`. If it was renamed, \
+            "cannot find `validate_transaction_behind`. If it was renamed, \
              update this gate in the same commit so the fee check stays watched.",
         ));
     }
@@ -513,7 +513,7 @@ fn check_fixture(mode: &str, expect_ok: bool, label: &str) -> Result<(), String>
         format!(
             "impl AccountState {{\n\
              {pricer}\
-             \x20   pub fn validate_transaction_with_context(&self) -> Result<(), String> {{\n\
+             \x20   pub(crate) fn validate_transaction_behind(&self) -> Result<(), String> {{\n\
              \x20       let required = {apply_line};\n\
              \x20       Ok(())\n\
              \x20   }}\n\
@@ -551,7 +551,7 @@ fn check_fixture(mode: &str, expect_ok: bool, label: &str) -> Result<(), String>
     }
 }
 
-/// The fixture's fee line in `validate_transaction_with_context`, and the
+/// The fixture's fee line in `validate_transaction_behind`, and the
 /// shared `required_fee` pricer it may call through.
 fn validation_fixture(mode: &str) -> (&'static str, &'static str) {
     let apply_line = match mode {
