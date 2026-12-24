@@ -525,6 +525,8 @@ pub const HCLE_SEED_FILE_ENV: &str = "BUDLUM_HCLE_SEED_FILE";
 /// An unreadable file or anything that is not 32 hex-encoded bytes. The
 /// message never carries the file's content.
 pub fn read_seed_file(path: &std::path::Path) -> Result<Link, String> {
+    crate::crypto::key_file::require_owner_only(path)
+        .map_err(|e| format!("the HCLE seed file: {e}"))?;
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read the HCLE seed file {}: {e}", path.display()))?;
     let bytes = hex::decode(text.trim())
@@ -578,6 +580,20 @@ mod tests {
 
     fn short() -> HcleChain {
         HcleChain::with_parameters(A, SEED, 16, 4).unwrap()
+    }
+
+    /// The seed elects its validator: a file others can read is refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_seed_file_others_can_read_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hcle.seed");
+        std::fs::write(&path, "07".repeat(32)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(read_seed_file(&path).unwrap_err().contains("chmod 600"));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_seed_file(&path), Ok([7; 32]));
     }
 
     #[test]
