@@ -99,7 +99,7 @@ pub enum CounterPayment {
 /// The payload of the event that pays the swap `id` under `terms`. It names
 /// the swap, so a payment made for something else closes nothing.
 #[must_use]
-pub fn payment_digest(id: &SwapId, terms: &[u8; 32]) -> [u8; 32] {
+fn payment_digest(id: &SwapId, terms: &[u8; 32]) -> [u8; 32] {
     hash_fields_bytes(&[b"BDLM_SWAP_PAYMENT_V1", id, terms])
 }
 
