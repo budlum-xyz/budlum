@@ -1878,7 +1878,7 @@ fn bns_expiry_index_tracks_renewal_prune_and_rebuild() {
     let grace_end_before = reg.names()["keep.bud"].expires_at + crate::bns::GRACE_PERIOD;
     assert!(reg
         .expired_by_grace_end
-        .contains(&(grace_end_before, "keep.bud".to_string())));
+        .contains_key(&(grace_end_before, "keep.bud".to_string())));
 
     // Renewal moves the row.
     reg.renew("keep.bud", &owner, 0, duration).unwrap();
@@ -1886,7 +1886,7 @@ fn bns_expiry_index_tracks_renewal_prune_and_rebuild() {
     assert!(grace_end_after > grace_end_before);
     assert!(
         !reg.expired_by_grace_end
-            .contains(&(grace_end_before, "keep.bud".to_string())),
+            .contains_key(&(grace_end_before, "keep.bud".to_string())),
         "the stale row is gone"
     );
     assert_eq!(reg.expired_by_grace_end.len(), 1, "one name, one row");
@@ -1904,7 +1904,7 @@ fn bns_expiry_index_tracks_renewal_prune_and_rebuild() {
     // and the derived rebuild is idempotent.
     reg.register_primary_sale(&seller, "again.bud".into(), owner, 0, duration)
         .unwrap();
-    reg.expired_by_grace_end.clear();
+    reg.expired_by_grace_end = Default::default();
     assert!(reg.expired_by_grace_end.is_empty());
     reg.rebuild_expiry_index();
     assert_eq!(reg.expired_by_grace_end.len(), 1);
@@ -1932,7 +1932,7 @@ fn bns_expiry_index_is_not_committed_to_the_root() {
     .unwrap();
 
     let root_with_index = reg.root();
-    reg.expired_by_grace_end.clear();
+    reg.expired_by_grace_end = Default::default();
     assert_eq!(
         reg.root(),
         root_with_index,
