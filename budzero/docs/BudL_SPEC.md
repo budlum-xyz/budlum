@@ -94,6 +94,17 @@ member_access := expr '.' ident
 > rejects a program that uses those names, and says why.
 
 > [!NOTE]
+> A witness field, a storage field, a mapping key, a mapping value and an
+> `emit` argument are **one word** each: `u64`, `bool` or `field`. The compiler
+> refuses a struct there (its value is a heap address of one run) and an
+> `Address` or a `Hash32` (four words; declare four `u64` fields). A `bool`
+> witness is held to 0 or 1 before `main` runs, because the prover writes it.
+
+> [!NOTE]
+> Structs, the `Digest4` of `hash4` included, cannot be compared with `==` or
+> `!=`. Compare their fields.
+
+> [!NOTE]
 > `Address` and `Hash32` are **opaque**: they can do nothing beyond `==`,
 > assignment and being a hash input. A VM register is 8 bytes and these values
 > are 32 bytes; allowing arithmetic would operate on one of four limbs and

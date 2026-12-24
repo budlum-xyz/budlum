@@ -953,6 +953,29 @@ pub enum Quorum {
     OverOneThird,
 }
 
+impl Quorum {
+    /// Whether `signed` out of `total` reaches this quorum. `total` is `None`
+    /// when the weights do not fit: no share of such a set is known, so
+    /// nothing reaches it. Divides instead of multiplying, because a product
+    /// that saturates would let a third of a very heavy set pass for two.
+    #[must_use]
+    pub(crate) fn reached(self, signed: u128, total: Option<u128>) -> bool {
+        let Some(total) = total.filter(|t| *t > 0) else {
+            return false;
+        };
+        match self {
+            // ceil(2t / 3) = t - floor(t / 3)
+            Self::TwoThirds => signed >= total - total / 3,
+            Self::OverOneThird => signed > total / 3,
+        }
+    }
+}
+
+/// The sum of the weights, or `None` when it does not fit.
+pub(crate) fn total_weight(mut weights: impl Iterator<Item = u128>) -> Option<u128> {
+    weights.try_fold(0u128, u128::checked_add)
+}
+
 /// The slot whose finality leaf a lane signature spends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignedAt {
@@ -993,9 +1016,7 @@ pub fn verify_lane(
     quorum: Quorum,
     disabled_schemes: &[u16],
 ) -> Result<(), LdfVerifyError> {
-    let total = set
-        .iter()
-        .fold(0u128, |acc, m| acc.saturating_add(m.weight));
+    let total = total_weight(set.iter().map(|m| m.weight));
     let mut seen: Vec<[u8; 32]> = Vec::with_capacity(signatures.len());
     let mut signed = 0u128;
     for s in signatures {
@@ -1029,11 +1050,7 @@ pub fn verify_lane(
         }
         signed = signed.saturating_add(member.weight);
     }
-    let reached = match quorum {
-        Quorum::TwoThirds => total > 0 && signed.saturating_mul(3) >= total.saturating_mul(2),
-        Quorum::OverOneThird => total > 0 && signed.saturating_mul(3) > total,
-    };
-    if reached {
+    if quorum.reached(signed, total) {
         Ok(())
     } else {
         Err(LdfVerifyError::NoQuorum)
@@ -1324,6 +1341,31 @@ fn anchored_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_quorum_is_the_same_share_at_every_weight() {
+        for total in 1u128..200 {
+            for signed in 0..=total {
+                assert_eq!(
+                    Quorum::TwoThirds.reached(signed, Some(total)),
+                    signed * 3 >= total * 2
+                );
+                assert_eq!(
+                    Quorum::OverOneThird.reached(signed, Some(total)),
+                    signed * 3 > total
+                );
+            }
+        }
+        // A third of the heaviest set is not two thirds of it.
+        let third = u128::MAX / 3;
+        assert!(!Quorum::TwoThirds.reached(third + 1, Some(u128::MAX)));
+        assert!(Quorum::TwoThirds.reached(third * 2, Some(u128::MAX)));
+        assert!(!Quorum::OverOneThird.reached(third, Some(u128::MAX)));
+        assert!(!Quorum::TwoThirds.reached(0, Some(0)));
+        // Weights that do not fit have no known share.
+        assert_eq!(total_weight([u128::MAX, 1].into_iter()), None);
+        assert!(!Quorum::OverOneThird.reached(u128::MAX, None));
+    }
 
     #[test]
     fn the_keyed_root_matches_its_definition() {

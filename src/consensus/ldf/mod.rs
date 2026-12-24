@@ -530,11 +530,9 @@ impl LdfState {
         );
         self.lane_a_leaves
             .extend(verified.budl_epochs.iter().copied());
-        let interval = params::LdfParams::for_chain(cert.subject.chain_id).deep_lock_interval;
         // One-lane mode takes no deep lock: the canonical anchors, kept with
         // their ledger positions, stand in its place until the return.
-        if interval > 0
-            && cert.subject.height.is_multiple_of(interval)
+        if params::LdfParams::for_chain(cert.subject.chain_id).is_deep_lock(cert.subject.height)
             && !self.succession.one_lane_mode()
         {
             let (lane_a, committee) = self.sets_at(cert.subject.height);
@@ -2606,6 +2604,8 @@ mod tests {
         };
         let d1 = s.apply_certificate(&c1, &mut w, P).unwrap();
         assert_eq!(s.final_height, 4);
+        // A checkpoint between two deep lock heights asks for no deep lock.
+        assert!(s.pending_deep_lock.is_none());
         assert!(w.members.values().filter(|m| m.last_leaf.is_some()).count() == 2);
         // A certificate that does not chain to the last one is refused.
         let broken = {

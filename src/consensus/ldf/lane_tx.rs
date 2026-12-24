@@ -2395,6 +2395,50 @@ mod tests {
         state.validators.insert(who, v);
     }
 
+    /// The key of a registered validator, and the key it announced for its next
+    /// era, are held against everybody but itself. A row that never reached the
+    /// validator floor blocks nobody.
+    #[test]
+    fn a_lane_a_key_is_held_against_everybody_but_its_owner() {
+        let mut state = AccountState::new();
+        let (owner, other) = (Address([4; 32]), Address([5; 32]));
+        let (current, next) = (test_lane_a_key(4, 1, 0), test_lane_a_key(6, 1, 8));
+        lane_a_validator(&mut state, owner, &current);
+        assert!(!lane_a_key_held_elsewhere(&state, &other, &current));
+        let stake = state.registry.params().min_stake;
+        state.registry.register_validator(owner, stake, 0).unwrap();
+        assert!(lane_a_key_held_elsewhere(&state, &other, &current));
+        assert!(!lane_a_key_held_elsewhere(&state, &owner, &current));
+
+        assert!(!lane_a_key_held_elsewhere(&state, &other, &next));
+        state
+            .settlement
+            .ldf
+            .lane_a_next
+            .insert(owner.0, next.clone());
+        assert!(lane_a_key_held_elsewhere(&state, &other, &next));
+        assert!(!lane_a_key_held_elsewhere(&state, &owner, &next));
+        let unrelated = test_lane_a_key(7, 1, 0);
+        assert!(!lane_a_key_held_elsewhere(&state, &other, &unrelated));
+    }
+
+    /// The tree of a work key signs one era. Announced for an earlier era while
+    /// it already waits for a later one, it would open the same leaves twice.
+    #[test]
+    fn a_work_tree_is_not_taken_for_a_second_era() {
+        let mut state = AccountState::new();
+        let who = Address([4; 32]);
+        register(&mut state, who, 4);
+        let later = work_key(0x44, 16).key().era_end();
+        apply(&mut state, &ctx(who, 0), &next_era(0x44, 16)).unwrap();
+        apply(&mut state, &ctx(who, 0), &next_era(0x45, later)).unwrap();
+        assert_eq!(
+            apply(&mut state, &ctx(who, 0), &next_era(0x45, 16)),
+            Err(LaneTxError::Handover("the next key serves another era"))
+        );
+        assert_eq!(apply(&mut state, &ctx(who, 0), &next_era(0x46, 16)), Ok(()));
+    }
+
     /// The next era's key is taken for a start the current one still reaches,
     /// signs from the first set whose checkpoints it covers, and replaces the
     /// registered key at its first slot.

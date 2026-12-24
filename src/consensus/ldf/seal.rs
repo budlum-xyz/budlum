@@ -299,6 +299,13 @@ mod tests {
         assert!(crate::consensus::pos::slashing_evidence_is_valid(
             &evidence(&a, &b)
         ));
+        // An honest producer seals every height once: the seals of two heights
+        // are no offence, nor is one block shown twice.
+        let mut honest = LaneSigner::budl_test([1; 32], 1).unwrap();
+        let mut next = block_at(5, 0);
+        seal(&mut next, &mut honest);
+        assert!(!seals_prove_double_sign(&evidence(&a, &next), &ldf));
+        assert!(!seals_prove_double_sign(&evidence(&a, &a), &ldf));
         // A seal of another key does not.
         let mut stranger = LaneSigner::budl_test([2; 32], 1).unwrap();
         seal(&mut b, &mut stranger);
