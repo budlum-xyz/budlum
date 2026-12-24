@@ -499,9 +499,20 @@ pub fn verify_item_symbol(
 /// `(holder, object, segment, esi)` (kept outside consensus `AccountState`).
 #[derive(Debug, Default, Clone)]
 pub struct BudSymbolStore {
-    slots: BTreeMap<(Address, ObjectKey, u64), BTreeMap<u32, VerifiedSymbolItem>>,
+    slots: BTreeMap<CacheKey, BTreeMap<u32, VerifiedSymbolItem>>,
+    /// The slots in the order they were last written, oldest first: the one
+    /// a full cache gives up. Dropping the lowest key instead kept the holders
+    /// with high addresses for good and lost a share of a low one the moment
+    /// it was written, so an object of theirs could not be read at all.
+    written: BTreeMap<u64, CacheKey>,
+    /// The place of each slot in `written`.
+    turns: BTreeMap<CacheKey, u64>,
+    next_turn: u64,
     total_items: usize,
 }
+
+/// Whose symbols a slot keeps: holder, object, segment.
+type CacheKey = (Address, ObjectKey, u64);
 
 /// Check a batch of items a holder is handed for `segment` of `object`
 /// without keeping it: the batch is `1..=MAX_SYMBOLS_PER_REQUEST` items with
@@ -557,7 +568,9 @@ impl BudSymbolStore {
         items: &[VerifiedSymbolItem],
     ) -> Result<Vec<VerifiedSymbolItem>, SymbolProtocolError> {
         let live_key = verify_batch(registry, holder, object, segment, items)?;
-        let slot = self.slots.entry((*holder, live_key, segment)).or_default();
+        let key = (*holder, live_key, segment);
+        self.touch(key);
+        let slot = self.slots.entry(key).or_default();
         for item in items {
             if slot.insert(item.symbol.esi, item.clone()).is_none() {
                 self.total_items = self.total_items.saturating_add(1);
@@ -566,14 +579,40 @@ impl BudSymbolStore {
         if self.total_items > MAX_CACHED_SYMBOL_ITEMS {
             let _ = self.prune_unregistered(registry);
         }
-        while self.total_items > MAX_CACHED_SYMBOL_ITEMS {
-            let Some((_, removed)) = self.slots.pop_first() else {
-                self.total_items = 0;
+        self.evict_to(MAX_CACHED_SYMBOL_ITEMS);
+        Ok(items.to_vec())
+    }
+
+    /// Make `key` the slot written last.
+    fn touch(&mut self, key: CacheKey) {
+        if let Some(turn) = self.turns.insert(key, self.next_turn) {
+            self.written.remove(&turn);
+        }
+        self.written.insert(self.next_turn, key);
+        self.next_turn = self.next_turn.saturating_add(1);
+    }
+
+    /// Drop the slots written longest ago until at most `max` items are
+    /// left. The slot written last stays: it is the share being read.
+    fn evict_to(&mut self, max: usize) {
+        while self.total_items > max && self.written.len() > 1 {
+            let Some((_, key)) = self.written.pop_first() else {
                 break;
             };
-            self.total_items = self.total_items.saturating_sub(removed.len());
+            self.forget(&key);
         }
-        Ok(items.to_vec())
+    }
+
+    /// Remove one slot; whether it was there.
+    fn forget(&mut self, key: &CacheKey) -> bool {
+        if let Some(turn) = self.turns.remove(key) {
+            self.written.remove(&turn);
+        }
+        let Some(removed) = self.slots.remove(key) else {
+            return false;
+        };
+        self.total_items = self.total_items.saturating_sub(removed.len());
+        true
     }
 
     /// The ESIs of `first_esi ..= last_esi` cached for `(holder, object,
@@ -644,8 +683,7 @@ impl BudSymbolStore {
             .collect();
         let mut removed_objects = BTreeSet::new();
         for key in stale_keys {
-            if let Some(removed) = self.slots.remove(&key) {
-                self.total_items = self.total_items.saturating_sub(removed.len());
+            if self.forget(&key) {
                 removed_objects.insert(key.1);
             }
         }
@@ -660,6 +698,56 @@ mod tests {
     use super::super::limits::{BudLimits, Profile};
     use super::super::pipeline::prepare_public_upload;
     use super::*;
+
+    /// A full cache gives up what was written longest ago. It gave up the
+    /// lowest holder address, so a share of such a holder was dropped by its
+    /// own insertion and its object never became readable.
+    #[test]
+    fn a_full_cache_gives_up_the_oldest_share_and_keeps_the_newest() {
+        let symbol = |esi: u32| VerifiedSymbolItem {
+            symbol: Symbol {
+                segment: 0,
+                esi,
+                data: vec![0u8; 4],
+            },
+            proof: super::super::custody::CustodyProof {
+                segment: 0,
+                esi,
+                position: u64::from(esi),
+                sub_block: 0,
+                bytes: [0u8; super::super::custody::SUB_BLOCK],
+                symbol_path: Vec::new(),
+                root_path: Vec::new(),
+                segment_root: [0u8; 32],
+                segment_path: Vec::new(),
+            },
+        };
+        let mut store = BudSymbolStore::default();
+        let mut write = |holder: u8, max: usize| {
+            let key = ([holder; 32], [7u8; 32], 0u64);
+            store.touch(key);
+            let slot = store.slots.entry(key).or_default();
+            for esi in 0..4 {
+                if slot.insert(esi, symbol(esi)).is_none() {
+                    store.total_items += 1;
+                }
+            }
+            store.evict_to(max);
+            store.slots.keys().map(|k| k.0[0]).collect::<Vec<_>>()
+        };
+        assert_eq!(write(9, 8), vec![9]);
+        assert_eq!(write(8, 8), vec![8, 9]);
+        // The lowest address, written last, stays; the oldest goes.
+        assert_eq!(write(1, 8), vec![1, 8]);
+        // A slot written again is young again.
+        assert_eq!(write(8, 8), vec![1, 8]);
+        assert_eq!(write(5, 8), vec![5, 8]);
+        // One share larger than the bound is still kept, alone.
+        assert_eq!(write(2, 3), vec![2]);
+        assert_eq!(store.total_items, 4);
+        assert_eq!(store.written.len(), store.slots.len());
+        assert_eq!(store.turns.len(), store.slots.len());
+    }
 
     /// A holder's share of the widest segment is pushed within one second's
     /// custody budget, and that budget is per peer. The general message

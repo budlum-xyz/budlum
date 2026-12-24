@@ -38,6 +38,12 @@ const MAX_BUNDLE_TXS: usize = 16;
 const MAX_PROPOSALS_PER_READ: usize = 100;
 
 /// Retrieval challenges establish only that an operator responded for the
+/// The largest JSON-RPC answer: the largest paid decode in hex, and room for
+/// its envelope. Under the library's 10 MiB a paid read of more than 5 MiB
+/// spent its receipt and answered an oversized-response error.
+const MAX_RPC_RESPONSE_BYTES: u32 =
+    2 * crate::bud::content_gateway::MAX_GATEWAY_CONTENT_BYTES as u32 + 64 * 1024;
+
 /// Upper bound accepted for `max_request_body_size`. A limit large enough to
 /// Exhaust node memory is not a limit; anything above this is treated as a
 /// Misconfiguration rather than silently honoured.
@@ -1145,7 +1151,11 @@ impl RpcServer {
                 if refusal.contains("InsufficientNetworkSymbols")
                     || refusal.contains("SegmentMissing") =>
             {
-                self.hydrate_bud_object_from_peers(object).await;
+                self.hydrate_bud_object_from_peers(
+                    object,
+                    crate::bud::content_gateway::MAX_GATEWAY_CONTENT_BYTES,
+                )
+                .await;
                 self.chain
                     .bud_rpc(method, request)
                     .await
@@ -1292,6 +1302,7 @@ impl RpcServer {
         // oversized batches are rejected wholesale instead of partially
         // executed (jsonrpsee drops the whole batch at `Limit`).
         config = config
+            .max_response_body_size(MAX_RPC_RESPONSE_BYTES)
             .max_subscriptions_per_connection(MAX_SUBSCRIPTIONS_PER_CONNECTION)
             .set_message_buffer_capacity(64)
             .set_batch_request_config(BatchRequestConfig::Limit(100))
@@ -2593,6 +2604,7 @@ fn bud_refusal(refusal: String) -> ErrorObjectOwned {
         "SealedFallbackForbidden",
         "UnpaidFallbackView",
         "UnknownObject",
+        "TooLargeToDecode",
         "not UTF-8 text",
     ];
     let invalid = refusal.starts_with("missing")
@@ -2750,7 +2762,11 @@ impl RpcServer {
         }
         let mut cursor = first_esi;
         let mut remaining = symbols;
-        while remaining > 0 {
+        // A holder that is gone is left after two refusals in a row: each
+        // one may take the whole request deadline, and the other holders
+        // are still to be asked inside the caller's.
+        let mut refusals = 0u8;
+        while remaining > 0 && refusals < 2 {
             let chunk = remaining.min(crate::bud::symbol_protocol::MAX_SYMBOLS_PER_REQUEST);
             let local_complete = matches!(
                 self.chain
@@ -2759,7 +2775,7 @@ impl RpcServer {
                 Ok(Ok(page)) if u32::try_from(page.items.len()).ok() == Some(chunk)
             );
             if !local_complete {
-                if let Ok(items) = self
+                let fetched = self
                     .node
                     .bud_fetch_symbols(
                         peer_id,
@@ -2775,14 +2791,22 @@ impl RpcServer {
                         symbol_size,
                         roots.clone(),
                     )
-                    .await
-                {
-                    if !items.is_empty() {
-                        let _ = self
-                            .chain
-                            .bud_store_verified_symbols(holder, target_key, seg, items, true)
-                            .await;
+                    .await;
+                match fetched {
+                    Ok(items) => {
+                        refusals = 0;
+                        // Another holder's share: it stays in the bounded
+                        // cache. Written to disk it stayed until the object
+                        // died, so reads by strangers filled the disk of a
+                        // node that holds none of it.
+                        if !items.is_empty() {
+                            let _ = self
+                                .chain
+                                .bud_store_verified_symbols(holder, target_key, seg, items, false)
+                                .await;
+                        }
                     }
+                    Err(_) => refusals = refusals.saturating_add(1),
                 }
             }
             remaining -= chunk;
@@ -2793,8 +2817,21 @@ impl RpcServer {
         }
     }
 
-    async fn hydrate_bud_object_from_peers(&self, object: [u8; 32]) {
+    /// Pull every share of `object` this node lacks, for a decode here. A
+    /// target a node does not decode for this caller (more than
+    /// `max_content` bytes) is not pulled either.
+    async fn hydrate_bud_object_from_peers(&self, object: [u8; 32], max_content: usize) {
         for target_key in self.bud_hydration_targets(object).await {
+            let takes = self
+                .chain
+                .bud_object_record(target_key)
+                .await
+                .is_some_and(|record| {
+                    crate::bud::view::decode_ceiling(&record, max_content as u64).is_ok()
+                });
+            if !takes {
+                continue;
+            }
             self.hydrate_bud_target_from_peers(target_key, None).await;
         }
     }
@@ -5672,10 +5709,15 @@ impl BudlumApiServer for RpcServer {
         // object from the symbols it can reach; `view_error` says why.
         let mut content_view = self.chain.bns_resolve_content(name.clone()).await;
         if !needs_grant {
-            if let Some((ref content, Err(_))) = content_view {
-                if content.content_id.kind == crate::bud::content_id::ContentIdKind::Public {
-                    self.hydrate_bud_object_from_peers(content.object_commitment)
-                        .await;
+            if let Some((ref content, Err(ref reason))) = content_view {
+                if reason.contains("InsufficientNetworkSymbols")
+                    && content.content_id.kind == crate::bud::content_id::ContentIdKind::Public
+                {
+                    self.hydrate_bud_object_from_peers(
+                        content.object_commitment,
+                        crate::bud::content_gateway::MAX_FREE_VIEW_BYTES,
+                    )
+                    .await;
                     content_view = self.chain.bns_resolve_content(name.clone()).await;
                 }
             }

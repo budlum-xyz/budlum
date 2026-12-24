@@ -1121,8 +1121,8 @@ or refused request answers `-32602`; any other refusal `-32000`.
 | `bud_storageResolveLink` | an Embedded Link (32 hex digits or its 24-character Base45 text): the live public object it names, its content digest and lengths, and whether it fits a Single Frame |
 | `bud_storageGetSale` | a Polen sale (`sale`), a listing (`listing`) or an object's listing and `sale_lock_until` (`object`): price, key digest, mode, bond and reservation; a sale's stage, deadline and masked key |
 | `bud_storageGetSymbols` | proven symbols of one segment, each with its custody proof |
-| `bud_storageGetContent` | a paid public decode, refused for sealed objects |
-| `bud_storageGetText` | a line range of public text, at most 10 000 lines |
+| `bud_storageGetContent` | a paid public decode, refused for sealed objects and for content over 10 MiB, which is read through its symbols |
+| `bud_storageGetText` | a line range of public text of at most 10 MiB, at most 10 000 lines |
 | `bud_storagePrepareBurn`, `bud_storagePrepareRenew` | unsigned transaction bodies for the wallet to sign |
 
 Writes are ordinary signed transactions (`BudTx`). Shares reach their holders

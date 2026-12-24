@@ -1083,8 +1083,13 @@ impl BudRpcService {
                     .ok_or_else(|| String::from("unknown object"))?;
                 let cref = ContentRef::new(entry.record.content_id, object, None)
                     .map_err(|e| format!("{e:?}"))?;
-                let bundle = BudContentGateway::fetch_symbol_bundle(registry, &cref, network)
-                    .map_err(|e| format!("{e:?}"))?;
+                let bundle = BudContentGateway::fetch_symbol_bundle(
+                    registry,
+                    &cref,
+                    network,
+                    super::content_gateway::MAX_GATEWAY_CONTENT_BYTES as u64,
+                )
+                .map_err(|e| format!("{e:?}"))?;
                 Ok(json!({
                     "object": hex::encode(bundle.record.commitment),
                     "symbol_count": bundle.symbols.len(),
