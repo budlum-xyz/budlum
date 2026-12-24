@@ -10,7 +10,8 @@
 //! entry to the state root a deep lock's LDF certificate signs:
 //!
 //! ```text
-//! entry -> notary batch root -> notary_v1 module root -> module_tree_root
+//! entry -> notary batch root (Merkle root and batch size)
+//!       -> notary_v1 module root -> module_tree_root
 //!       -> state root (accounts root, module_tree_root, header summary)
 //!       -> deep lock certificate subject, signed by 2/3 of both lanes
 //! ```
@@ -169,7 +170,9 @@ pub enum NotaryError {
 pub struct NotaryAnchorRecord {
     /// The height of the block that anchored the batch.
     pub height: u64,
-    /// How many entries the batch holds.
+    /// How many entries the anchoring transaction said the batch holds. Any
+    /// account may anchor a root it has seen, so this is its word only: the
+    /// batch root itself commits the size a proof is judged by.
     pub entry_count: u64,
 }
 
@@ -372,11 +375,6 @@ pub fn verify_notary_proof_offline(
         &proof.notary_root,
         MAX_NOTARY_MERKLE_DEPTH,
     )?;
-    if proof.entry.leaf_count != proof.anchor.entry_count {
-        return Err(NotaryError::InvalidMerkleProof(
-            "batch size disagrees with the anchored entry count",
-        ));
-    }
     if entry.height > proof.anchor.height {
         return Err(NotaryError::EntryAfterAnchor {
             entry_height: entry.height,
@@ -424,6 +422,20 @@ pub fn verify_notary_proof_offline(
         deep_lock_height: subject.height,
         deep_lock_digest: proof.deep_lock.digest(),
     })
+}
+
+/// The root a batch is anchored under: its Merkle root bound to its size.
+///
+/// The size used to stand only next to the root, in a field the anchoring
+/// transaction filled in. Whoever saw the transaction first could anchor the
+/// same root with another size; a root is anchored once, so the batch could
+/// never be proven again.
+fn batch_root(merkle_root: &[u8; 32], leaf_count: u64) -> [u8; 32] {
+    let mut hasher = Sha3_256::new();
+    hasher.update(b"BDLM_NOTARY_BATCH_V1");
+    hasher.update(leaf_count.to_le_bytes());
+    hasher.update(merkle_root);
+    hasher.finalize().into()
 }
 
 /// Bijective SHA3-256 Merkle inclusion verifier for notary batches.
@@ -496,7 +508,7 @@ fn verify_sha3_merkle_inclusion(
             "inclusion path stopped before reaching the Merkle root",
         ));
     }
-    if !bool::from(current.ct_eq(expected_root)) {
+    if !bool::from(batch_root(&current, leaf_count).ct_eq(expected_root)) {
         return Err(NotaryError::InvalidMerkleProof(
             "reconstructed Merkle root does not match commitment",
         ));
@@ -523,7 +535,6 @@ fn build_notary_inclusion_proof(
         entry.validate()?;
         leaves.push(entry.leaf_digest());
     }
-    let root = merkle_root(&leaves, combine_sha3, promote_sha3);
     let siblings = merkle_proof(&leaves, entry_index, combine_sha3, promote_sha3).ok_or(
         NotaryError::IndexOutOfRange {
             index: entry_index,
@@ -546,6 +557,10 @@ fn build_notary_inclusion_proof(
             index: entry_index,
             count: entries.len(),
         })?;
+    let root = batch_root(
+        &merkle_root(&leaves, combine_sha3, promote_sha3),
+        leaf_count,
+    );
     Ok((
         root,
         NotaryInclusionProof {
@@ -585,6 +600,20 @@ mod tests {
                     MAX_NOTARY_MERKLE_DEPTH,
                 )
                 .unwrap();
+                // The root commits the size: no other count proves under it.
+                for count in 1..=16u64 {
+                    if count != p.leaf_count {
+                        assert!(verify_sha3_merkle_inclusion(
+                            p.entry.leaf_digest(),
+                            p.leaf_index,
+                            count,
+                            &p.siblings,
+                            &batch.root,
+                            MAX_NOTARY_MERKLE_DEPTH,
+                        )
+                        .is_err());
+                    }
+                }
             }
         }
         assert_eq!(build_notary_batch(&[]), Err(NotaryError::EmptyBatch));
