@@ -1107,7 +1107,7 @@ mod tests {
     #[test]
     fn a_name_outside_ascii_does_not_hide_a_forbidden_path() {
         let (root, base, _) = repository_where_the_head_declares_itself("unicode");
-        let name = "docs/sürüm_PLAN.md";
+        let name = "docs/\u{e9}t\u{e9}_PLAN.md";
         std::fs::create_dir_all(root.join("docs")).expect("docs");
         std::fs::write(root.join(name), "x\n").expect("a planning document");
         run_git(&root, &["add", "-A"]);
