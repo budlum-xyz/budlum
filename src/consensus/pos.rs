@@ -1164,8 +1164,12 @@ impl PoSEngine {
                             let mut remaining = crate::consensus::MAX_BLOCK_SIZE
                                 .saturating_sub(BLOCK_HEADER_JSON_ALLOWANCE)
                                 .saturating_sub(
-                                    serde_json::to_vec(&block.transactions)
-                                        .map_or(usize::MAX, |bytes| bytes.len()),
+                                    serde_json::to_vec(&(
+                                        &block.transactions,
+                                        &block.slashing_reports,
+                                        &block.claim_frame,
+                                    ))
+                                    .map_or(usize::MAX, |bytes| bytes.len()),
                                 );
                             let mut taken = Vec::new();
                             let mut used = 0usize;

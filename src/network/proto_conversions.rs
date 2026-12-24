@@ -911,7 +911,15 @@ impl From<&Transaction> for pb::ProtoTransaction {
 ///
 /// A message when no peer can decode the transaction, or decodes another one.
 pub fn check_wire_form(tx: &Transaction) -> Result<(), String> {
-    match Transaction::try_from(pb::ProtoTransaction::from(tx)) {
+    use prost::Message;
+    let wire = pb::ProtoTransaction::from(tx);
+    let size = wire.encoded_len();
+    if size > crate::network::protocol::MAX_TX_SIZE {
+        return Err(format!(
+            "no peer takes the transaction: it encodes to {size} bytes"
+        ));
+    }
+    match Transaction::try_from(wire) {
         Ok(received) if received == *tx => Ok(()),
         Ok(_) => {
             Err("the transaction is not in its wire form: a peer would read another one".into())
