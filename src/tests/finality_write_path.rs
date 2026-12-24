@@ -11,7 +11,7 @@ use crate::chain::blockchain::Blockchain;
 use crate::consensus::pow::PoWEngine;
 use crate::consensus::universal_finality::FinalityBinds;
 use crate::core::address::Address;
-use crate::domain::plugin::default_domain;
+use crate::domain::default_domain;
 use crate::domain::types::{ConsensusKind, POW_HEADER_CHAIN_ADAPTER};
 use crate::settlement::finality_gate::{check_certificate_value_gate, ValueGate, ValueGateRefusal};
 use std::sync::Arc;

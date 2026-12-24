@@ -4168,6 +4168,11 @@ impl AccountState {
             &self.current_block_entropy,
             &epoch.to_le_bytes(),
         ]);
+        // Sales settle on the reports and grants that stand before anything
+        // expires; the listings of what expires close in the next epoch.
+        for flow in self.bud.sweep_sales(epoch) {
+            self.pay_from_sale_escrow(flow);
+        }
         let registry = &mut self.bud;
         registry.expire(epoch);
         registry.begin_epoch(epoch, selection_seed, challenge_seed, directory);
@@ -4192,6 +4197,30 @@ impl AccountState {
             bud.object(object)
                 .is_some_and(super::super::bud::registry::ObjectEntry::custody_stands)
         });
+    }
+
+    /// Pay out what the epoch step settled in the sale book. The escrow holds
+    /// every deposit it owes, so a refusal is a broken invariant: it is logged
+    /// and the money stays in escrow, for the boundary cannot refuse.
+    fn pay_from_sale_escrow(&mut self, flow: crate::data_market::sale::SaleFlow) {
+        let escrow = Address::from(crate::data_market::sale::escrow_account());
+        for (to, atoms) in flow.payouts {
+            if atoms == 0 {
+                continue;
+            }
+            let Some(left) = self.get_balance(&escrow).checked_sub(atoms) else {
+                tracing::error!(atoms, "sale escrow holds less than it owes");
+                continue;
+            };
+            // Nobody holds the escrow's key, so it is never its own payee and
+            // `left` is still right after the credit.
+            if let Err(error) = self.try_add_balance(&Address::from(to), atoms) {
+                tracing::error!(%error, "sale payout not booked");
+                continue;
+            }
+            self.get_or_create(&escrow).balance = left;
+            self.dirty_accounts.insert(escrow);
+        }
     }
 
     /// Install the custody directory built from the validator set, as
@@ -4405,6 +4434,7 @@ impl AccountState {
 
         self.settlement.quantum.prune(self.current_block_height);
         self.release_ended_canary_deposits();
+        self.release_ended_market_deposits();
 
         // B13: drop the names whose grace window closed at or before this
         // epoch, before anything below reads the registry. The epoch boundary
@@ -5981,6 +6011,67 @@ impl AccountState {
         self.vault.forget_token(id);
         if let Err(error) = self.release_pool_deposit_row(&Self::nft_folder_row(id)) {
             tracing::error!(%error, id, "NFT folder deposit not released");
+        }
+    }
+
+    /// What the deposit row of a data-market sale authorization starts with.
+    const SALE_AUTHORIZATION_ROW: &'static str = "sale-authorization:";
+    /// What the deposit row of a data-market access grant starts with.
+    const ACCESS_GRANT_ROW: &'static str = "access-grant:";
+
+    /// The deposit row of data asset `id`. It stays as long as the binding of
+    /// the content does, which is for good.
+    pub(crate) fn data_asset_row(id: &crate::data_market::AssetId) -> String {
+        format!("data-asset:{}", hex::encode(id.0))
+    }
+
+    /// The deposit row of sale authorization `id`.
+    pub(crate) fn sale_authorization_row(id: &crate::data_market::AssetId) -> String {
+        format!("{}{}", Self::SALE_AUTHORIZATION_ROW, hex::encode(id.0))
+    }
+
+    /// The deposit row of access grant `id`.
+    pub(crate) fn access_grant_row(id: &crate::data_market::AssetId) -> String {
+        format!("{}{}", Self::ACCESS_GRANT_ROW, hex::encode(id.0))
+    }
+
+    /// The deposit rows under `prefix` whose id no longer `holds` its place.
+    fn ended_deposit_rows(
+        &self,
+        prefix: &str,
+        holds: impl Fn(&crate::data_market::AssetId) -> bool,
+    ) -> Vec<String> {
+        self.pool_deposit_rows
+            .range(prefix.to_string()..)
+            .map(|(key, _)| key)
+            .take_while(|key| key.starts_with(prefix))
+            .filter(|key| {
+                let id = key
+                    .strip_prefix(prefix)
+                    .and_then(|hex| hex::decode(hex).ok())
+                    .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok());
+                !id.is_some_and(|id| holds(&crate::data_market::AssetId(id)))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Gives back the deposit of every sale authorization and access grant
+    /// that can sell or read nothing any more. The epoch step calls it, so it
+    /// refuses nothing.
+    fn release_ended_market_deposits(&mut self) {
+        let now = self.current_block_height;
+        let market = &self.marketplace;
+        let mut ended = self.ended_deposit_rows(Self::SALE_AUTHORIZATION_ROW, |id| {
+            market.holds_sale_authorization(id, now)
+        });
+        ended.extend(self.ended_deposit_rows(Self::ACCESS_GRANT_ROW, |id| {
+            market.holds_access_grant(id, now)
+        }));
+        for key in ended {
+            if let Err(error) = self.release_pool_deposit_row(&key) {
+                tracing::error!(%error, key, "data-market deposit not released");
+            }
         }
     }
 
@@ -8751,7 +8842,7 @@ mod tests {
     #[test]
     fn a_pos_hub_seats_the_first_admin_of_a_registered_poa_domain() {
         use crate::core::governance::{Proposal, ProposalType};
-        use crate::domain::plugin::default_domain;
+        use crate::domain::default_domain;
         use crate::domain::types::DomainStatus;
         use crate::domain::ConsensusKind;
 
@@ -8820,7 +8911,7 @@ mod tests {
         state
             .settlement
             .domains
-            .register(crate::domain::plugin::default_domain(
+            .register(crate::domain::default_domain(
                 domain_id,
                 crate::domain::ConsensusKind::PoA,
                 7_020,

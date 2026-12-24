@@ -5226,6 +5226,45 @@ impl IntakeState {
         Ok(offender)
     }
 
+    /// Convicts the pinned data-availability committee of `key` on `proof` and
+    /// freezes the domain (`ExternalDomainTx::SubmitFaultProof`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IntakeError`] if `key` is unknown, not serving, not a
+    /// `DataAvailability` domain, unpinned, or `proof` convicts nobody.
+    pub fn adjudicate_da_fault(
+        &mut self,
+        key: &DomainKey,
+        proof: &crate::cross_domain::external::da_sampling::DaFaultProof,
+    ) -> Result<crate::cross_domain::external::da_sampling::DaFault, IntakeError> {
+        use crate::cross_domain::external::da_sampling::{
+            adjudicate_da_fault, DaFaultKind, ADAPTER_NAME,
+        };
+        let (entry, expected_name) = self.serving_entry(key)?;
+        let AdapterSpec::DataAvailability { network, committee } = &entry.spec else {
+            return Err(IntakeError::Registry(RegistryError::DescriptorMismatch {
+                expected: expected_name.to_string(),
+                found: ADAPTER_NAME.to_string(),
+            }));
+        };
+        let Some(pinned) = committee else {
+            return Err(IntakeError::CommitteeNotPinned);
+        };
+        let fault = adjudicate_da_fault(network, pinned, proof)
+            .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
+        let offence = match proof.kind {
+            DaFaultKind::HeaderEquivocation { .. } => "DA committee signed two data roots",
+            DaFaultKind::AxisCellMismatch { .. } => "DA committee certified a split square",
+        };
+        self.freeze_on_fault(
+            key,
+            &format!("{offence} at height {}", fault.height),
+            &format!("signers={} weight={}", fault.offenders.len(), fault.weight),
+        )?;
+        Ok(fault)
+    }
+
     /// Verify an objective `PoSpace+VDF` double-signage equivocation proof
     /// against the domain's network and optional pinned attestor key, then
     /// freeze the domain.

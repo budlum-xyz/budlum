@@ -1,4 +1,5 @@
 use crate::core::address::Address;
+#[cfg(test)]
 use crate::core::block::Block;
 use crate::core::hash::hash_fields_bytes;
 use crate::domain::finality_adapter::FinalityProof;
@@ -125,11 +126,15 @@ const fn default_domain_operator_bond() -> u64 {
     crate::domain::registry::MIN_DOMAIN_OPERATOR_BOND
 }
 
-/// Consensus-critical limits for the bounded `PoW` header-chain verifier.
+/// Consensus-critical limits for the bounded `PoW` header-chain verifier: the
+/// type of [`ConsensusDomain::pow_parameters`].
 ///
-/// These parameters are fixed when a domain is registered. In particular,
-/// Difficulty is never accepted from a relayer without checking it against
-/// This range, and the verifier never accepts an unbounded header vector.
+/// These parameters are fixed when a domain is registered. Difficulty is never
+/// accepted from a relayer without checking it against this range, and the
+/// verifier never accepts an unbounded header vector.
+///
+/// exposed for: whoever registers a work domain, as
+/// `tests/pow_reorg_after_settlement_tests.rs` does.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PoWDomainParameters {
     pub min_difficulty_bits: u32,
@@ -221,8 +226,9 @@ pub struct ConsensusDomain {
     /// left this domain completely undefended.
     #[serde(default)]
     pub zk_program_allowlist: Vec<Hash32>,
-    /// The code hash of the custom plugin allowed to execute/validate this domain.
-    /// When kind is `ConsensusKind::Custom(_)`, the plugin must match this committed hash.
+    /// The code hash of the rule a custom domain runs, declared at registration
+    /// and committed in the domain leaf. The hub does not run that code: a
+    /// custom domain is final by the external adapter its record names.
     #[serde(default)]
     pub plugin_code_hash: Option<Hash32>,
     /// The starting state root of this domain, declared at registration.
@@ -441,12 +447,9 @@ pub struct DomainCommitment {
 }
 
 impl DomainCommitment {
-    /// Performs the requested operation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn from_block(
+    /// The commitment of a hub-format `block` a test chain made.
+    #[cfg(test)]
+    pub(crate) fn from_block(
         domain: &ConsensusDomain,
         block: &Block,
         event_root: Hash32,
@@ -550,24 +553,11 @@ impl VerifiedDomainCommitment {
 
 /// Bind a validator-set digest to the domain that registered it.
 ///
-/// This is deliberately *not* [`normalize_hash32`]. That function exists to
-/// carry a foreign chain's own hash through unchanged when it is already 32
-/// bytes, so the same block hash lands on the same value in every field that
-/// mentions it. A validator-set commitment needs the opposite property.
-///
-/// Measured before this existed: both production callers passed
-/// `ValidatorSetSnapshot::compute_hash(..).as_bytes()`, which is a 64-character
-/// hex `String`. `hex::decode` accepted it, produced 32 bytes, and returned
-/// from the first branch - so `tag`, `domain_id` and `scheme` were all
-/// discarded. Two `PoA` domains sharing an authority set therefore had byte-equal
-/// `validator_set_hash` values, and `reject_unregistered_poa_authorities`
-/// compares exactly that field. A quorum assembled for one domain satisfied the
-/// registered-set check on the other.
-///
-/// Hashing unconditionally is what makes the domain id load-bearing. The cost
-/// is one extra hash per comparison; the alternative is a cross-domain replay
-/// on the check that exists to prevent an attacker supplying their own
-/// authority set.
+/// The input is hashed whatever it looks like. A digest that is already 32
+/// bytes, or hex of 32 bytes, was once passed through unchanged, so two `PoA`
+/// domains sharing an authority set had equal `validator_set_hash` values, and
+/// a quorum gathered on one satisfied `reject_unregistered_poa_authorities` on
+/// the other.
 #[must_use]
 pub fn validator_set_commitment(
     tag: &[u8],
@@ -595,11 +585,8 @@ pub fn validator_set_commitment(
 /// That pass-through means `tag`, `domain_id` and `scheme` only take effect
 /// for inputs that are *not* 32 bytes. Do not use this to commit to something
 /// that must be unique per domain - see [`validator_set_commitment`].
-///
-/// # Errors
-///
-/// Returns an error if the operation fails.
-pub fn normalize_hash32(
+#[cfg(test)]
+pub(crate) fn normalize_hash32(
     tag: &[u8],
     domain_id: DomainId,
     scheme: &RootScheme,
@@ -627,6 +614,90 @@ pub fn normalize_hash32(
         &scheme_bytes,
         raw,
     ]))
+}
+
+/// A domain record of `kind` with the defaults a registration starts from: an
+/// active domain, the smallest operator bond, and the bounds its proof-of-work
+/// adapter needs. A registrant and a genesis overwrite what they declare.
+#[must_use]
+pub fn default_domain(
+    id: DomainId,
+    kind: ConsensusKind,
+    domain_chain_id: u64,
+    finality_adapter: impl Into<String>,
+    min_confirmations: u64,
+) -> ConsensusDomain {
+    let kind_bytes = kind.as_bytes();
+    let config_hash: Hash32 = hash_fields_bytes(&[
+        b"BDLM_DOMAIN_CONFIG_V1",
+        &id.to_le_bytes(),
+        &domain_chain_id.to_le_bytes(),
+        &kind_bytes,
+    ]);
+
+    // The id is the operator's address; id 0 stands for address 1, because the
+    // zero address owns nothing.
+    let mut operator = [0u8; 32];
+    for (slot, byte) in operator.iter_mut().zip(id.max(1).to_le_bytes()) {
+        *slot = byte;
+    }
+
+    // PoW domains with the bounded header-chain adapters require
+    // pow_parameters. Only emit defaults when the adapter is a recognized PoW
+    // adapter - short names like "pow" are test-only and must not carry
+    // Pow_parameters (registry rejects "pow_parameters for incompatible
+    // adapter"). The Bitcoin SPV adapter needs its own defaults: its
+    // difficulty bounds count the leading zero bits of `SHA256d` under the
+    // compact target (mainnet-style windows start at 32, regtest-style at 1),
+    // and its chainwork floor is Bitcoin work, not a leading-zero proxy.
+    let adapter_str: String = finality_adapter.into();
+    let pow_parameters = if adapter_str == POW_HEADER_CHAIN_ADAPTER {
+        Some(PoWDomainParameters {
+            min_difficulty_bits: 8,
+            max_difficulty_bits: 120,
+            min_cumulative_work: 6 * (1u128 << 8),
+            max_headers: 4096,
+        })
+    } else if adapter_str == BITCOIN_SPV_ADAPTER {
+        Some(PoWDomainParameters {
+            min_difficulty_bits: 1,
+            max_difficulty_bits: 120,
+            min_cumulative_work: 4,
+            max_headers: 4096,
+        })
+    } else {
+        None
+    };
+    // A PoW domain needs at least one confirmation.
+    let min_confirmations = if pow_parameters.is_some() && min_confirmations == 0 {
+        1
+    } else {
+        min_confirmations
+    };
+
+    ConsensusDomain {
+        id,
+        kind,
+        status: DomainStatus::Active,
+        domain_chain_id,
+        operator: Some(crate::core::address::Address::from(operator)),
+        operator_bond: crate::domain::registry::MIN_DOMAIN_OPERATOR_BOND,
+        config_hash,
+        validator_set_hash: [0u8; 32],
+        finality_adapter: adapter_str,
+        min_confirmations,
+        pow_parameters,
+        // Born closed to zk proofs: programs are added later, explicitly.
+        zk_program_allowlist: Vec::new(),
+        plugin_code_hash: None,
+        genesis_state_root: [0u8; 32],
+        bridge_enabled: true,
+        block_hash_scheme: RootScheme::BudlumBlockV2,
+        state_root_scheme: RootScheme::BudlumBlockV2,
+        tx_root_scheme: RootScheme::BudlumBlockV2,
+        last_committed_height: 0,
+        last_committed_hash: [0u8; 32],
+    }
 }
 
 #[cfg(test)]

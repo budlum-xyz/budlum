@@ -1,4 +1,4 @@
-use crate::chain::block_selection::Selection;
+use crate::chain::block_selection::{RefusalAllowance, Selection, REFUSAL_TIME};
 use crate::chain::finality::{
     FinalityAggregator, FinalityCert, Precommit, Prevote, ValidatorEntry, ValidatorSetSnapshot,
     BLS_VOTE_SIGNATURE_BYTES, MAX_CHECKPOINT_HASH_LEN,
@@ -20,8 +20,10 @@ use crate::cross_domain::{BridgeState, CrossDomainMessageRegistry};
 #[cfg(test)]
 use crate::cross_domain::{DomainEvent, MerkleProof};
 #[cfg(test)]
+use crate::domain::DomainCommitment;
+use crate::domain::DomainId;
+#[cfg(test)]
 use crate::domain::{ConsensusDomain, FinalityProof, Hash32};
-use crate::domain::{DomainCommitment, DomainId, DomainPluginRegistry};
 use crate::execution::executor::Executor;
 use crate::mempool::pool::Mempool;
 use crate::persistence::db::Storage;
@@ -168,13 +170,9 @@ pub(crate) const fn is_garden_domain_id(id: DomainId) -> bool {
 /// Gathered domain commitments a node holds for its next block at most.
 const MAX_PENDING_CARRIAGE: usize = 64;
 
-/// How many executions may be refused while one block is put together. Each
-/// costs a copy of the state, and the transaction pays nothing for it.
-const MAX_REFUSALS_PER_BLOCK: usize = 256;
-
 /// How many transactions `bud_txPrecheck` executes between two blocks. Each
-/// run copies the state and pays nothing; past the limit the answer says that
-/// nothing was executed.
+/// run copies the state and pays nothing; past the limit, or past
+/// [`REFUSAL_TIME`] of runs, the answer says that nothing was executed.
 const MAX_DRY_RUNS_PER_BLOCK: u32 = 64;
 
 /// What the next block would say to a transaction.
@@ -211,7 +209,7 @@ pub struct Blockchain {
     pub consensus: Arc<dyn ConsensusEngine>,
     pub mempool: Mempool,
     /// The dry runs since the block at this height ([`MAX_DRY_RUNS_PER_BLOCK`]).
-    dry_runs: (usize, u32),
+    dry_runs: (usize, u32, std::time::Duration),
     pub storage: Option<Storage>,
     pub state: AccountState,
     pub chain_id: u64,
@@ -303,7 +301,6 @@ pub struct Blockchain {
             crate::domain::Hash32,
         ),
     >,
-    pub plugin_registry: DomainPluginRegistry,
     /// Durable alarm & quarantine ledger. Node-local and persisted
     /// through the storage layer; deliberately not folded into the state root
     /// (see `registry/quarantine_ledger.rs`).
@@ -1576,7 +1573,7 @@ impl Blockchain {
             chain: chain_vec,
             consensus,
             mempool,
-            dry_runs: (0, 0),
+            dry_runs: (0, 0, std::time::Duration::ZERO),
             storage,
             state,
             chain_id,
@@ -1609,7 +1606,6 @@ impl Blockchain {
             client_proofs: crate::chain::client_proofs::ClientProofs::default(),
             global_header_openings,
             app_binding_payment_windows: BTreeMap::new(),
-            plugin_registry: DomainPluginRegistry::new(),
             quarantine_ledger,
             quarantine_dirty: false,
             pending_slashing_evidence: Vec::new(),
@@ -1820,95 +1816,6 @@ impl Blockchain {
             &mut self.state,
             commitment,
         ))
-    }
-
-    /// Fail-closed domain block validation and commitment extraction through
-    /// [`DomainPluginRegistry`]: resolves the registered consensus
-    /// plugin for `domain_id`, checks its consensus kind and finality adapter
-    /// binding against the active domain record, runs the engine's structural
-    /// `validate_domain_block`, and derives the canonical [`DomainCommitment`].
-    ///
-    /// # Errors
-    ///
-    /// Refuses unknown or inactive domains, domains with no registered plugin,
-    /// plugin/domain kind or adapter mismatches, and invalid domain blocks.
-    ///
-    /// WIRING: Live consensus-plugin validation gate pairing `plugin_registry.get`
-    /// with `validate_domain_block` and `extract_commitment`.
-    pub fn validate_and_extract_domain_block(
-        &self,
-        domain_id: DomainId,
-        block: &Block,
-        domain_chain: &[Block],
-        sequence: u64,
-    ) -> Result<DomainCommitment, String> {
-        let domain = self
-            .state
-            .settlement
-            .domains
-            .get(domain_id)
-            .ok_or_else(|| format!("Unknown consensus domain {domain_id}"))?;
-        if !domain.is_active() {
-            return Err(format!("Consensus domain {domain_id} is not active"));
-        }
-        let plugin = self.plugin_registry.get(domain_id).ok_or_else(|| {
-            format!("No consensus plugin registered for domain {domain_id} (refusing fail-closed)")
-        })?;
-        if plugin.kind() != domain.kind {
-            return Err(format!(
-                "Domain {domain_id} plugin kind {:?} mismatches registered domain kind {:?}",
-                plugin.kind(),
-                domain.kind
-            ));
-        }
-        let runtime_adapter = plugin.finality_adapter().adapter_name();
-        if runtime_adapter != domain.finality_adapter {
-            return Err(format!(
-                "Domain {domain_id} plugin adapter {runtime_adapter:?} mismatches domain record {:?}",
-                domain.finality_adapter
-            ));
-        }
-        let ctx = crate::domain::DomainContext {
-            domain,
-            chain: domain_chain,
-            state: &self.state,
-            sequence,
-        };
-        plugin
-            .validate_domain_block(block, ctx.clone())
-            .map_err(|e| e.to_string())?;
-        let echo = block
-            .hub_echo
-            .as_ref()
-            .map(|digest| {
-                crate::settlement::hub_echo::check_domain_block_echo(
-                    digest,
-                    &self.state,
-                    self.chain_id,
-                    &[],
-                )
-            })
-            .transpose()?;
-        // A block of the hub's type carries no delivery list: it takes in
-        // nothing, and is invalid once a hub message for it is due.
-        crate::settlement::delivery::check_domain_block_delivery(
-            &self.state,
-            self.chain_id,
-            domain_id,
-            &[],
-            echo.map(|echo| echo.checkpoint_height),
-        )
-        .map_err(|e| e.to_string())?;
-        let mut commitment = plugin
-            .extract_commitment(block, ctx)
-            .map_err(|e| e.to_string())?;
-        if let Some(echo) = echo {
-            commitment.hub_echo = Some(echo);
-            commitment.echo_opening = Some(crate::domain::types::EchoOpening::BlockHeader(
-                Box::new(crate::core::block::BlockHeader::from_block(block)),
-            ));
-        }
-        Ok(commitment)
     }
 
     /// Test harness only: the body of the `SettlementTx::SubmitCommitment`
@@ -7360,7 +7267,10 @@ impl Blockchain {
 
         // Only what the pool would take is worth a copy of the state.
         let verdict = if reasons.is_empty() && self.take_dry_run() {
-            self.execution_refusal(tx)
+            let started = std::time::Instant::now();
+            let verdict = self.execution_refusal(tx);
+            self.dry_runs.2 = self.dry_runs.2.saturating_add(started.elapsed());
+            verdict
         } else {
             DryRun::Skipped
         };
@@ -7742,7 +7652,7 @@ impl Blockchain {
         let mut selection = Selection::new(temp_state, valid_txs);
         // Why each pending transaction was refused, by its latest attempt.
         let mut refused: BTreeMap<String, String> = BTreeMap::new();
-        let mut refusals: usize = 0;
+        let mut allowance = RefusalAllowance::default();
         // Refused by the state's own check, which is asked once a block.
         let mut unfit = std::collections::HashSet::new();
         let mut progress = true;
@@ -7773,12 +7683,11 @@ impl Blockchain {
         while progress && selection.len() < crate::consensus::MAX_TRANSACTIONS_PER_BLOCK {
             progress = false;
             for tx in &pending_txs {
-                if selection.len() >= crate::consensus::MAX_TRANSACTIONS_PER_BLOCK
-                    || refusals >= MAX_REFUSALS_PER_BLOCK
-                {
+                if selection.len() >= crate::consensus::MAX_TRANSACTIONS_PER_BLOCK {
                     break;
                 }
-                if included.contains(&tx.hash) || unfit.contains(&tx.hash) {
+                if included.contains(&tx.hash) || unfit.contains(&tx.hash) || !allowance.allows(tx)
+                {
                     continue;
                 }
                 if let Err(reason) = selection.state().validate_transaction(tx) {
@@ -7819,6 +7728,7 @@ impl Blockchain {
                 }
                 // Only a transaction that executed leaves a trace in the
                 // selection; a refused one is undone whole.
+                let started = std::time::Instant::now();
                 match selection.execute(tx) {
                     Ok(()) => {
                         contract_gas = gas_with_tx;
@@ -7828,7 +7738,7 @@ impl Blockchain {
                         progress = true;
                     }
                     Err(reason) => {
-                        refusals += 1;
+                        allowance.refused(tx, started.elapsed());
                         refused.insert(tx.hash.clone(), reason);
                     }
                 }
@@ -7856,9 +7766,9 @@ impl Blockchain {
     fn take_dry_run(&mut self) -> bool {
         let height = self.chain.len();
         if self.dry_runs.0 != height {
-            self.dry_runs = (height, 0);
+            self.dry_runs = (height, 0, std::time::Duration::ZERO);
         }
-        if self.dry_runs.1 >= MAX_DRY_RUNS_PER_BLOCK {
+        if self.dry_runs.1 >= MAX_DRY_RUNS_PER_BLOCK || self.dry_runs.2 >= REFUSAL_TIME {
             return false;
         }
         self.dry_runs.1 = self.dry_runs.1.saturating_add(1);
@@ -11729,26 +11639,6 @@ impl Blockchain {
         Ok(())
     }
 
-    /// WIRING: local invalid-vote accounting door without mutating committed
-    /// `AccountState` outside block execution.
-    pub fn note_invalid_vote(&mut self, epoch: u64, voter: Address) {
-        if epoch != self.state.epoch_index {
-            tracing::warn!(
-                epoch,
-                active_epoch = self.state.epoch_index,
-                "Invalid vote does not name the active epoch; not counted"
-            );
-            return;
-        }
-        let params = *self.state.registry.params();
-        if let Some(report) = self
-            .local_invalid_votes
-            .record_invalid_vote(epoch, voter, &params)
-        {
-            self.enqueue_pending_slashing_report(report);
-        }
-    }
-
     fn note_invalid_vote_sample(
         &mut self,
         epoch: u64,
@@ -13653,7 +13543,6 @@ impl Clone for Blockchain {
             client_proofs: self.client_proofs.clone(),
             global_header_openings: self.global_header_openings.clone(),
             app_binding_payment_windows: self.app_binding_payment_windows.clone(),
-            plugin_registry: DomainPluginRegistry::new(),
             quarantine_ledger: self.quarantine_ledger.clone(),
             quarantine_dirty: self.quarantine_dirty,
             pending_slashing_evidence: self.pending_slashing_evidence.clone(),
@@ -14028,7 +13917,7 @@ mod tests {
     /// and a restart replays it from the blocks instead of a side store.
     #[test]
     fn proof_claim_domain_progress_is_consensus_state() {
-        use crate::domain::plugin::default_domain;
+        use crate::domain::default_domain;
         use crate::domain::ConsensusKind;
 
         let mut bc = Blockchain::new(
@@ -14411,30 +14300,11 @@ mod tests {
         assert!(bc.pending_slashing_evidence.is_empty());
     }
 
-    /// An invalid vote that names a far future epoch must not move
-    /// the tracker epoch, or the spam guard is closed for good.
-    #[test]
-    fn invalid_vote_with_a_far_future_epoch_is_not_counted() {
-        let mut bc = Blockchain::new(
-            Arc::new(crate::consensus::pow::PoWEngine::new(0)),
-            None,
-            45262,
-            None,
-        );
-        let victim = Address::from([3u8; 32]);
-        bc.note_invalid_vote(u64::MAX, victim);
-        assert_eq!(bc.local_invalid_votes.current_epoch(), 0);
-        assert_eq!(bc.local_invalid_votes.invalid_count(&victim), 0);
-
-        bc.note_invalid_vote(0, victim);
-        assert_eq!(bc.local_invalid_votes.invalid_count(&victim), 1);
-    }
-
     /// A parent hash mismatch freezes the domain, and the
     /// freeze is consensus state: the state root commits it.
     #[test]
     fn parent_hash_mismatch_freeze_is_consensus_state() {
-        use crate::domain::plugin::default_domain;
+        use crate::domain::default_domain;
         use crate::domain::{ConsensusKind, DomainStatus};
 
         let mut bc = Blockchain::new(
@@ -14477,7 +14347,7 @@ mod tests {
     /// external root anchor to that commitment's state root.
     #[test]
     fn resubmitted_old_commitment_does_not_rewind_the_anchor() {
-        use crate::domain::plugin::default_domain;
+        use crate::domain::default_domain;
         use crate::domain::ConsensusKind;
 
         let mut bc = Blockchain::new(
@@ -16267,31 +16137,6 @@ mod tests {
             .contains("No active finality aggregator"));
     }
 
-    /// A vote naming an epoch far ahead of the chain
-    /// must not count and must not move the tracker - the boundary pinned
-    /// at the door that refuses it.
-    #[test]
-    fn a_vote_from_a_far_future_epoch_must_not_move_the_tracker() {
-        let consensus = Arc::new(PoWEngine::new(0));
-        let mut bc = Blockchain::new(consensus, None, 45262, None);
-        let voter = Address::from([1u8; 32]);
-        let before = bc.local_invalid_votes.current_epoch();
-        bc.note_invalid_vote(u64::MAX, voter);
-        assert_eq!(
-            bc.local_invalid_votes.current_epoch(),
-            before,
-            "a u64::MAX-epoch vote moved the tracker forward"
-        );
-        assert_eq!(
-            bc.local_invalid_votes.invalid_count(&voter),
-            0,
-            "the far-ahead vote was counted anyway"
-        );
-        // The current epoch still counts: the guard is a bound, not a lockout.
-        bc.note_invalid_vote(bc.state.epoch_index, voter);
-        assert_eq!(bc.local_invalid_votes.invalid_count(&voter), 1);
-    }
-
     #[test]
     fn test_handle_precommit_rejects_unknown_voter_before_snapshot_rebuild() {
         let consensus = Arc::new(PoWEngine::new(0));
@@ -17825,7 +17670,7 @@ mod bond_and_reorg_tests {
             justification_hash: [0x22; 32],
         };
         for node in [&mut live, &mut replayer] {
-            let mut frozen = crate::domain::plugin::default_domain(
+            let mut frozen = crate::domain::default_domain(
                 99,
                 crate::domain::ConsensusKind::PoW,
                 999,
@@ -18253,16 +18098,24 @@ mod bond_and_reorg_tests {
         bc.state.epoch_index = 5;
         let offender = Address::from([0x44; 32]);
 
-        bc.note_invalid_vote(1, offender);
-        bc.note_invalid_vote(4, offender);
+        let sample = |epoch| {
+            let vote = crate::chain::finality::checkpoint_signing_message(45262, epoch, 10, "hash");
+            let bad = vec![2u8; 48];
+            let auth = crate::chain::finality::vote_auth_signing_message(&vote, &bad);
+            (auth, vec![3u8; 48], vote, bad)
+        };
+
+        bc.note_invalid_vote_sample(1, offender, sample(1));
+        bc.note_invalid_vote_sample(4, offender, sample(4));
         assert_eq!(bc.local_invalid_votes.invalid_count(&offender), 0);
 
-        bc.note_invalid_vote(5, offender);
-        bc.note_invalid_vote(5, offender);
+        bc.note_invalid_vote_sample(5, offender, sample(5));
+        bc.note_invalid_vote_sample(5, offender, sample(5));
         assert_eq!(bc.local_invalid_votes.current_epoch(), 5);
         assert_eq!(bc.local_invalid_votes.invalid_count(&offender), 2);
 
-        bc.note_invalid_vote(6, offender);
+        bc.note_invalid_vote_sample(6, offender, sample(6));
+        bc.note_invalid_vote_sample(u64::MAX, offender, sample(u64::MAX));
         assert_eq!(bc.local_invalid_votes.current_epoch(), 5);
         assert_eq!(bc.local_invalid_votes.invalid_count(&offender), 2);
     }
@@ -19220,7 +19073,7 @@ mod bond_and_reorg_tests {
         bc.state.add_balance(&carrier, 1_000_000_000);
         let tip = [9u8; 32];
         for id in [77, 78] {
-            let mut domain = crate::domain::plugin::default_domain(
+            let mut domain = crate::domain::default_domain(
                 id,
                 crate::domain::ConsensusKind::PoW,
                 45262,

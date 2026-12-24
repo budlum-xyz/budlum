@@ -12,7 +12,7 @@ mod distributed_settlement_tests {
     }
 
     use crate::core::block::Block;
-    use crate::domain::plugin::default_domain;
+    use crate::domain::default_domain;
     use crate::domain::{ConsensusKind, DomainCommitment};
     use crate::network::node::{Node, NodeClient};
     use crate::persistence::db::Storage;

@@ -27,7 +27,7 @@ mod tests {
         use crate::chain::blockchain::Blockchain;
         use crate::consensus::pow::PoWEngine;
         use crate::core::address::Address;
-        use crate::domain::plugin::default_domain;
+        use crate::domain::default_domain;
         use crate::domain::ConsensusKind;
         use std::sync::Arc;
 

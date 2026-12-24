@@ -1,5 +1,4 @@
 use crate::chain::finality::{FinalityCert, ValidatorSetSnapshot};
-use crate::core::block::Block;
 use crate::crypto::facts::{AssumptionClass, CryptoObserver, ObservedScheme};
 use crate::crypto::scheme::SchemeId;
 use crate::domain::finality_proof_model::{
@@ -160,8 +159,8 @@ pub(crate) fn target_leading_zero_bits(target: &[u8; 32]) -> u32 {
 }
 
 /// Calculate a header hash with the immutable hash scheme registered for the
-/// Source domain. Custom schemes require a domain plugin and are deliberately
-/// Rejected by this generic light client.
+/// source domain. A custom scheme has no hash rule the hub knows, so it is
+/// refused.
 ///
 /// # Errors
 ///
@@ -2577,11 +2576,6 @@ pub fn empty_event_root() -> [u8; 32] {
     crate::core::hash::hash_fields_bytes(&[b"BDLM_EMPTY_DOMAIN_EVENT_ROOT_V1"])
 }
 
-#[must_use]
-pub fn block_finality_proof_hash(_block: &Block) -> [u8; 32] {
-    crate::core::hash::hash_fields_bytes(&[b"BDLM_NO_FINALITY_PROOF_YET_V1"])
-}
-
 // ---------------------------------------------------------------------------
 // DAG-family structural finality.
 //
@@ -3528,7 +3522,7 @@ impl DomainFinalityAdapter for PohFinalityAdapter {
                 &commitment.parent_domain_block_hash,
                 commitment.domain_height,
                 &commitment.domain_block_hash,
-                crate::consensus::poh::PohConfig::default().hashes_per_slot,
+                crate::consensus::poh::HASHES_PER_SLOT,
             )
         {
             return Ok(FinalityStatus::Rejected(
@@ -3654,7 +3648,7 @@ impl DomainFinalityAdapter for PospaceFinalityAdapter {
 mod tests {
     use super::*;
     use crate::chain::finality::FinalityCert;
-    use crate::domain::plugin::default_domain;
+    use crate::domain::default_domain;
     use crate::domain::types::{ConsensusKind, DomainCommitment};
 
     fn commitment(kind: ConsensusKind) -> DomainCommitment {
@@ -3744,7 +3738,7 @@ mod tests {
     }
 
     fn bitcoin_domain(min_confirmations: u64) -> ConsensusDomain {
-        crate::domain::plugin::default_domain(
+        crate::domain::default_domain(
             9,
             ConsensusKind::PoW,
             45262,
@@ -5491,7 +5485,7 @@ mod tests {
 
     #[test]
     fn dag_poh_pospace_adapters_reject_raw_bytes_proof() {
-        let mut dag_domain = crate::domain::plugin::default_domain(
+        let mut dag_domain = crate::domain::default_domain(
             701,
             crate::domain::ConsensusKind::Dag,
             70_101,
@@ -5524,7 +5518,7 @@ mod tests {
             .expect("returns Rejected status");
         assert!(matches!(dag_status, FinalityStatus::Rejected(_)));
 
-        let mut poh_domain = crate::domain::plugin::default_domain(
+        let mut poh_domain = crate::domain::default_domain(
             702,
             crate::domain::ConsensusKind::Poh,
             70_102,
@@ -5540,7 +5534,7 @@ mod tests {
             .expect("returns Rejected status");
         assert!(matches!(poh_status, FinalityStatus::Rejected(_)));
 
-        let mut pospace_domain = crate::domain::plugin::default_domain(
+        let mut pospace_domain = crate::domain::default_domain(
             703,
             crate::domain::ConsensusKind::Pospace,
             70_103,
@@ -6667,7 +6661,7 @@ mod tests {
     fn poh_commitment(parent: [u8; 32], height: u64) -> DomainCommitment {
         // The digest the adapter accepts is derived through the same public
         // door the producers use; the slot budget comes from the default config.
-        let steps = crate::consensus::poh::PohConfig::default().hashes_per_slot;
+        let steps = crate::consensus::poh::HASHES_PER_SLOT;
         let digest = crate::consensus::poh::commitment_digest(&parent, height, steps);
         DomainCommitment {
             domain_id: 702,
@@ -6691,7 +6685,7 @@ mod tests {
     }
 
     fn poh_domain() -> ConsensusDomain {
-        let mut domain = crate::domain::plugin::default_domain(
+        let mut domain = crate::domain::default_domain(
             702,
             crate::domain::ConsensusKind::Poh,
             70_102,
@@ -6771,7 +6765,7 @@ mod tests {
     }
 
     fn pospace_domain() -> ConsensusDomain {
-        let mut domain = crate::domain::plugin::default_domain(
+        let mut domain = crate::domain::default_domain(
             703,
             crate::domain::ConsensusKind::Pospace,
             70_103,

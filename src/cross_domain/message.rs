@@ -644,7 +644,7 @@ mod tests {
         state
             .settlement
             .domains
-            .register(crate::domain::plugin::default_domain(
+            .register(crate::domain::default_domain(
                 2,
                 crate::domain::ConsensusKind::PoW,
                 2000,
@@ -655,7 +655,7 @@ mod tests {
         state
             .settlement
             .domains
-            .register(crate::domain::plugin::default_domain(
+            .register(crate::domain::default_domain(
                 3,
                 crate::domain::ConsensusKind::PoS,
                 3000,
@@ -804,7 +804,7 @@ mod tests {
     #[test]
     fn register_relayed_refuses_disabled_target_and_unbounded_horizon() {
         use crate::crypto::facts::QuantumClass;
-        use crate::domain::plugin::default_domain;
+        use crate::domain::default_domain;
         use crate::domain::ConsensusKind;
 
         let mut state = crate::core::account::AccountState::new();

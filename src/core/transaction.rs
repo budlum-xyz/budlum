@@ -5427,6 +5427,90 @@ fn encode_objective_fault_proof(
             put_fixed(out, second_block_hash);
             encode_avalanche_warp_signature(second_sig, out);
         }
+        ObjectiveFaultProof::DataAvailabilityFault(proof) => {
+            put_u8(out, 13);
+            encode_da_fault(proof, out);
+        }
+    }
+}
+
+fn encode_da_fault(
+    proof: &crate::cross_domain::external::da_sampling::DaFaultProof,
+    out: &mut Vec<u8>,
+) {
+    use crate::cross_domain::external::da_sampling::{
+        DaAttestationSig, DaCellOpening, DaFaultKind, DaFaultProof, DaHeader,
+    };
+    let signed = |header: &DaHeader, signatures: &[DaAttestationSig], out: &mut Vec<u8>| {
+        let DaHeader {
+            height,
+            time_secs,
+            square_size,
+            nmt_roots_root,
+            row_roots_root,
+            col_roots_root,
+            data_root,
+        } = header;
+        put_u64(out, *height);
+        put_u64(out, *time_secs);
+        put_u32(out, u32::from(*square_size));
+        for root in [nmt_roots_root, row_roots_root, col_roots_root, data_root] {
+            put_fixed(out, root);
+        }
+        put_u64(out, signatures.len() as u64);
+        for sig in signatures {
+            let DaAttestationSig {
+                signer_pubkey,
+                ed25519_sig,
+                pq_sig,
+            } = sig;
+            put_fixed(out, signer_pubkey);
+            put_bytes(out, ed25519_sig);
+            put_bytes(out, pq_sig);
+        }
+    };
+    let opening = |cell: &DaCellOpening, out: &mut Vec<u8>| {
+        let DaCellOpening {
+            share_digest,
+            axis_root,
+            share_to_axis_branch,
+            axis_to_header_branch,
+        } = cell;
+        put_fixed(out, share_digest);
+        put_fixed(out, axis_root);
+        for branch in [share_to_axis_branch, axis_to_header_branch] {
+            put_u64(out, branch.len() as u64);
+            for sibling in branch {
+                put_fixed(out, sibling);
+            }
+        }
+    };
+    let DaFaultProof {
+        header,
+        signatures,
+        kind,
+    } = proof;
+    signed(header, signatures, out);
+    match kind {
+        DaFaultKind::HeaderEquivocation {
+            conflicting_header,
+            conflicting_signatures,
+        } => {
+            put_u8(out, 0);
+            signed(conflicting_header, conflicting_signatures, out);
+        }
+        DaFaultKind::AxisCellMismatch {
+            row,
+            col,
+            in_row,
+            in_col,
+        } => {
+            put_u8(out, 1);
+            put_u32(out, u32::from(*row));
+            put_u32(out, u32::from(*col));
+            opening(in_row, out);
+            opening(in_col, out);
+        }
     }
 }
 
@@ -9320,6 +9404,37 @@ mod signing_bytes_tests {
             hashes.len(),
             "every DagEquivocation and TendermintMisbehaviour field must move signing_hash"
         );
+    }
+
+    /// Every byte of a data-availability fault that decodes to another proof
+    /// signs as another transaction.
+    #[test]
+    fn a_data_availability_fault_is_signed_to_the_last_byte() {
+        use crate::cross_domain::external::da_sampling::tests::{split_square, two_roots};
+        use crate::cross_domain::external::ObjectiveFaultProof;
+
+        for proof in [two_roots(&[0, 2], &[1, 2]), split_square(&[0, 1, 2])] {
+            let proof = ObjectiveFaultProof::DataAvailabilityFault(Box::new(proof));
+            let signed = |proof: &ObjectiveFaultProof| {
+                let mut out = Vec::new();
+                encode_objective_fault_proof(proof, &mut out);
+                out
+            };
+            let bytes = bincode::serialize(&proof).expect("a proof encodes");
+            let mut read = 0;
+            for at in 4..bytes.len() {
+                let mut changed = bytes.clone();
+                changed[at] ^= 1;
+                let Ok(other) = crate::network::bounded_bincode::decode_bounded_bincode::<
+                    ObjectiveFaultProof,
+                >(&changed, 1 << 20) else {
+                    continue;
+                };
+                read += 1;
+                assert_ne!(signed(&other), signed(&proof), "byte {at} is not signed");
+            }
+            assert!(read > bytes.len() / 2, "only {read} changed bytes decoded");
+        }
     }
 
     #[test]

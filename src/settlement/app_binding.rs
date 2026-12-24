@@ -1789,7 +1789,7 @@ mod tests {
 
     fn state_with_domain(operator: Address) -> AccountState {
         let mut state = AccountState::new();
-        let mut domain = crate::domain::plugin::default_domain(
+        let mut domain = crate::domain::default_domain(
             DOMAIN,
             crate::domain::ConsensusKind::PoA,
             45262,
@@ -3822,7 +3822,7 @@ mod tests {
         // A permissionless PoW domain outside the canonical chain set must be
         // refused as an AppBinding origin so self-mined PoW roots cannot claim apps.
         let pow_domain_id = 42u32;
-        let mut pow_domain = crate::domain::plugin::default_domain(
+        let mut pow_domain = crate::domain::default_domain(
             pow_domain_id,
             crate::domain::ConsensusKind::PoW,
             45262,
@@ -3850,7 +3850,7 @@ mod tests {
         // Likewise, a permissionlessly registered PoA domain without an
         // onboarded PoA admin must be refused as an AppBinding trust anchor.
         let rogue_poa_id = 43u32;
-        let mut rogue_poa = crate::domain::plugin::default_domain(
+        let mut rogue_poa = crate::domain::default_domain(
             rogue_poa_id,
             crate::domain::ConsensusKind::PoA,
             45262,

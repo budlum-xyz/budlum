@@ -988,7 +988,7 @@ fn base_domain_leaf_hash(domain: &ConsensusDomain) -> Hash32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::plugin::default_domain;
+    use crate::domain::default_domain;
     use crate::domain::types::ConsensusKind;
 
     #[test]

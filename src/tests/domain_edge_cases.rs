@@ -274,13 +274,8 @@ mod tests {
         use crate::domain::ConsensusKind;
 
         let mut bc = setup_chain();
-        let domain = crate::domain::plugin::default_domain(
-            77,
-            ConsensusKind::PoA,
-            4077,
-            "poa-authority-quorum",
-            0,
-        );
+        let domain =
+            crate::domain::default_domain(77, ConsensusKind::PoA, 4077, "poa-authority-quorum", 0);
         let operator = domain
             .operator
             .expect("the default domain carries an operator");

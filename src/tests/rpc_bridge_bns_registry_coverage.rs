@@ -378,7 +378,7 @@ async fn encoding_evm_planner_relayer_and_probe_replay_endpoints_succeed_and_ref
             bc.state
                 .settlement
                 .domains
-                .register(crate::domain::plugin::default_domain(
+                .register(crate::domain::default_domain(
                     id,
                     crate::domain::ConsensusKind::Bft,
                     4_000 + u64::from(id),

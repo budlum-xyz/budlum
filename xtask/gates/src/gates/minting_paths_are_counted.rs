@@ -89,7 +89,7 @@ const DIRECT_BALANCE_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/core/account.rs",
-        10,
+        11,
         "one inside `Account::set_from_total_attos`, the snapshot restore \
          (`from_snapshot_v2`), three unbonding/withdrawal \
          settlements returning staked principal (`withdraw_delegation`, \
@@ -98,7 +98,8 @@ const DIRECT_BALANCE_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
          and the single body line of `try_add_balance`, plus the two sender/ \
          recipient `set_from_total_attos` calls in `transfer_attos_in_unit` \
          where `new_sender_total` and `new_recipient_total` conserve total \
-         attoBUD.",
+         attoBUD, plus the debit of the sale escrow in \
+         `pay_from_sale_escrow`, which only lowers a balance.",
     ),
     (
         "src/execution/coordinator/conformance.rs",
@@ -213,7 +214,7 @@ const TRANSFER_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/core/account.rs",
-        6,
+        7,
         "one is the release of the unbonding queue (money already committed as stake \
          and already counted against the ceiling is returned - not new supply \
          but supply changing category); one is the body of `try_mint_balance` itself, \
@@ -233,7 +234,9 @@ const TRANSFER_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
          of the same owner's balance, capped at what the pool-deposit escrow \
          actually holds, and that escrow counts in `total_bud_committed` the \
          whole time it is held - an occupancy deposit coming home, not new \
-         supply.",
+         supply. The seventh is `pay_from_sale_escrow`: the epoch step pays \
+         out a sale or a listing bond, and the same call takes the same \
+         amount out of the sale escrow account, which has to hold it.",
     ),
     (
         "src/cross_domain/bridge_tx.rs",

@@ -474,6 +474,11 @@ sale locks it until `sale_lock_until` (the answer and dispute windows plus
 key and register it as their own object. `bud_storageGetSale` answers a
 listing, a sale in flight or an object's listing and lock.
 
+The epoch step closes what nobody signed for: a sale whose window passed
+settles as `CloseSale` would, and a listing whose object or board grant ended
+is removed with its bond returned. A book more than half full takes only bonds
+and prices above a least amount, which grows with every further sixteenth.
+
 ## 3. Domain transforms, shared compression context and private deduplication
 
 ### Pure-Rust Decodable Domain Transforms (`crates/bud-codec/src/shared_context.rs`)

@@ -131,7 +131,7 @@ impl BlockHarness {
             _ => "poa-authority-quorum",
         };
         let mut domain =
-            crate::domain::plugin::default_domain(id, kind, CHAIN_ID + u64::from(id), adapter, 0);
+            crate::domain::default_domain(id, kind, CHAIN_ID + u64::from(id), adapter, 0);
         domain.operator = Some(self.sender);
         domain
     }

@@ -926,7 +926,7 @@ mod tests {
     #[test]
     fn refresh_consensus_sentry_indexes_domain_id_key_and_blocks_stalled_domain() {
         use crate::core::account::AccountState;
-        use crate::domain::plugin::default_domain;
+        use crate::domain::default_domain;
         use crate::domain::types::ConsensusKind;
 
         let mut state = AccountState::new();
@@ -982,7 +982,7 @@ mod tests {
     }
 
     fn domain_at(id: u32, height: u64) -> crate::domain::ConsensusDomain {
-        let mut domain = crate::domain::plugin::default_domain(
+        let mut domain = crate::domain::default_domain(
             id,
             crate::domain::types::ConsensusKind::PoS,
             u64::from(id),
@@ -1080,7 +1080,7 @@ mod tests {
 
     #[test]
     fn enforce_domain_not_refuted_rejects_pending_retired_and_unbound_domains() {
-        use crate::domain::plugin::default_domain;
+        use crate::domain::default_domain;
         use crate::domain::types::{ConsensusKind, DomainStatus};
         use crate::settlement::registries::SettlementRegistries;
 
@@ -1118,7 +1118,7 @@ mod tests {
     /// `Refuted`, so every door refuses it, whatever its commitment shows.
     #[test]
     fn a_frozen_domain_cannot_anchor_value() {
-        use crate::domain::plugin::default_domain;
+        use crate::domain::default_domain;
         use crate::domain::types::{ConsensusKind, DomainStatus};
         use crate::settlement::registries::SettlementRegistries;
 

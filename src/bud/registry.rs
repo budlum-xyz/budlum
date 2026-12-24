@@ -4091,6 +4091,37 @@ impl BudRegistry {
             .map_err(RegistryError::Sale)
     }
 
+    /// The epoch step of the sale book: every sale whose window has passed is
+    /// settled as `CloseSale` would, and every listing whose object or board
+    /// grant is gone is closed. Returns what escrow pays out for them.
+    ///
+    /// Both used to stand until somebody signed for them. A sale of one atom is
+    /// not worth its closing fee and a seller whose object ran out has nothing
+    /// left to sell, so the book, which everybody shares, filled for good.
+    pub(crate) fn sweep_sales(&mut self, epoch: u64) -> Vec<SaleFlow> {
+        let mut flows: Vec<SaleFlow> = self
+            .sales
+            .maybe_due(epoch)
+            .iter()
+            .filter_map(|sale| self.close_sale(sale, epoch).ok())
+            .collect();
+        let mut sales = std::mem::take(&mut self.sales);
+        flows.extend(sales.close_ended(|listing| {
+            let object = self.objects.contains_key(&listing.object)
+                && !self.tombstones.contains_key(&listing.object);
+            object
+                && match &listing.mode {
+                    SaleMode::Board { grant_tag } => {
+                        self.active_grant(grant_tag, epoch).is_some()
+                            && !self.consumptions.contains_key(grant_tag)
+                    }
+                    SaleMode::Online { .. } => true,
+                }
+        }));
+        self.sales = sales;
+        flows
+    }
+
     /// Return a grant only while it is live at `current_epoch`.
     #[must_use]
     pub fn active_grant(&self, grant_tag: &[u8; 32], current_epoch: u64) -> Option<&GrantRow> {
@@ -7795,6 +7826,53 @@ mod tests {
         apply(&mut r, addr(1), BudTx::Delist { listing }, 2).unwrap();
         r.transfer_nft_reference(&nft, &addr(1), &addr(2)).unwrap();
         assert_eq!(r.object(&key).unwrap().owner, addr(2));
+    }
+
+    /// Nobody signs for a sale worth less than its closing fee, nor for the
+    /// listing of an object that ran out: the epoch step settles both, and
+    /// every atom in escrow goes back to whom it belongs.
+    #[test]
+    fn the_epoch_step_settles_what_nobody_closes() {
+        use super::super::tx::{apply, BudTx};
+        use crate::core::account::AccountState;
+        use crate::crypto::hpke::{encapsulate_seeded, HpkeKeyPair};
+        use crate::data_market::sale::{escrow_account, sale_id, SALE_ANSWER_EPOCHS};
+        let (mut r, key, nft, sale_key) = sale_fixture();
+        let seller = HpkeKeyPair::from_seed(&[0x61; 32]).unwrap();
+        let listing = list_online(&mut r, (key, nft, sale_key), &seller, (5, 5));
+        let (enc, _) = encapsulate_seeded(seller.public_key(), &[0x71; 32]).unwrap();
+        let sale = sale_id(&listing, &addr(2), &enc, 0);
+        let buy = BudTx::BuySale {
+            listing,
+            encapsulated: enc,
+        };
+        apply(&mut r, addr(2), buy, 2).unwrap();
+
+        let account = crate::core::address::Address::from;
+        let escrow = account(escrow_account());
+        let mut state = AccountState::new();
+        state.add_balance(&escrow, 10);
+        state.bud = r;
+        let held = |state: &AccountState| {
+            [escrow, account(addr(1)), account(addr(2))].map(|who| state.get_balance(&who))
+        };
+        // The seller may still answer in the last epoch of its window.
+        state.step_bud_epoch(2 + SALE_ANSWER_EPOCHS);
+        assert!(state.bud.sales().sale(&sale).is_some());
+        assert_eq!(held(&state), [10, 0, 0]);
+        // It did not: the buyer is refunded and the listing goes on.
+        state.step_bud_epoch(3 + SALE_ANSWER_EPOCHS);
+        assert!(state.bud.sales().sale(&sale).is_none());
+        assert!(state.bud.object(&key).is_some());
+        assert!(state.bud.sales().listing(&listing).is_some());
+        assert_eq!(held(&state), [5, 0, 5]);
+        // The object runs out, and with it what there was to sell.
+        let end = state.bud.object(&key).unwrap().expires_at + 1;
+        state.step_bud_epoch(end);
+        assert!(state.bud.object(&key).is_none());
+        state.step_bud_epoch(end + 1);
+        assert!(state.bud.sales().listing(&listing).is_none());
+        assert_eq!(held(&state), [0, 5, 5]);
     }
 
     #[test]

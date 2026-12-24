@@ -238,7 +238,7 @@ pub fn finality_proof_verify(data: &[u8]) {
     let Some(adapter) = in_tree_adapter(&kind, spv) else {
         return;
     };
-    let domain = crate::domain::plugin::default_domain(
+    let domain = crate::domain::default_domain(
         commitment.domain_id,
         kind,
         domain_chain_id,

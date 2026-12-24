@@ -896,8 +896,7 @@ mod tests {
                 assert_eq!(own, ["Raw"], "{kind:?}");
                 continue;
             };
-            let domain =
-                crate::domain::plugin::default_domain(40, kind, 4_000, adapter.adapter_name(), 1);
+            let domain = crate::domain::default_domain(40, kind, 4_000, adapter.adapter_name(), 1);
             let commitment = commitment_of(&domain);
             for (proof, _) in one_of_each() {
                 let name = variant(&proof);
@@ -941,7 +940,7 @@ mod tests {
                 ConsensusKind::Poh => crate::consensus::poh::commitment_digest(
                     &[7u8; 32],
                     9,
-                    crate::consensus::poh::PohConfig::default().hashes_per_slot,
+                    crate::consensus::poh::HASHES_PER_SLOT,
                 ),
                 ConsensusKind::Pospace => {
                     crate::consensus::pospace::commitment_plot_response(&[7u8; 32], 9, &[2u8; 32])
