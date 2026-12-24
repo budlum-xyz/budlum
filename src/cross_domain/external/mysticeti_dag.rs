@@ -943,7 +943,10 @@ impl MysticetiDagAdapter {
             evidence_digest: evidence.digest(),
             adapter_version: self.descriptor.adapter_version,
             evidence_version: evidence.evidence_version,
-            attested_block_hash: Some(bundle.commitment.block_hash),
+            // The anchor's own digest, which commits to the block hash under it:
+            // it is what the next anchor names as its parent, so an ancestry
+            // witness compares two digests of one kind.
+            attested_block_hash: Some(anchor_digest),
             attested_event_root: Some(bundle.commitment.event_root),
             attested_tx_root: Some(bundle.commitment.tx_root),
         };
@@ -1198,7 +1201,7 @@ mod tests {
         assert_eq!(att.state_root, wave.commitment.state_root);
         assert_eq!(att.attested_tx_root, Some(wave.commitment.tx_root));
         assert_eq!(att.attested_event_root, Some(wave.commitment.event_root));
-        assert_eq!(att.attested_block_hash, Some(wave.commitment.block_hash));
+        assert_eq!(att.attested_block_hash, Some(wave.anchor.digest(NET)));
         assert_eq!(
             att.security.observed_scheme(),
             Some(ObservedScheme::Scheme(SchemeId::ED25519))

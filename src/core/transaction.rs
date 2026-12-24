@@ -5824,6 +5824,7 @@ fn encode_adapter_spec(spec: &crate::cross_domain::external::AdapterSpec, out: &
                 Some(pin) => {
                     let crate::cross_domain::external::pospace_vdf::PinnedPoSpaceAnchor {
                         genesis_challenge,
+                        genesis_height,
                         min_plot_k,
                         min_iterations_per_block,
                         max_iterations_per_block,
@@ -5834,6 +5835,7 @@ fn encode_adapter_spec(spec: &crate::cross_domain::external::AdapterSpec, out: &
                     } = pin;
                     put_u8(out, 1);
                     put_fixed(out, genesis_challenge);
+                    put_u64(out, *genesis_height);
                     put_u8(out, *min_plot_k);
                     put_u64(out, *min_iterations_per_block);
                     put_u64(out, *max_iterations_per_block);

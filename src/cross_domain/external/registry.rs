@@ -1267,14 +1267,22 @@ impl ExternalDomainRegistry {
         // `attestation_provers` so no second prover can replay the contradicted
         // claim under a fresh carrier digest while still letting an honest root
         // claim the freed `(height, version)` slot.
-        let tombstones: Vec<[u8; 32]> = reg
+        // What the withdrawn claim said of its parent goes with it: left
+        // behind, it would go on calling the slot below superseded.
+        let withdrawn: Vec<((u64, u32), [u8; 32])> = reg
             .attestations
-            .values()
-            .filter(|a| a.evidence_digest == evidence_digest)
-            .map(|a| slashed_claim_tombstone(a.height, a.evidence_version, &a.state_root))
+            .iter()
+            .filter(|(_, a)| a.evidence_digest == evidence_digest)
+            .map(|(slot, a)| {
+                (
+                    *slot,
+                    slashed_claim_tombstone(a.height, a.evidence_version, &a.state_root),
+                )
+            })
             .collect();
-        for ts in tombstones {
-            reg.attestation_provers.insert(ts, Address::zero());
+        for (slot, tombstone) in withdrawn {
+            reg.attestation_provers.insert(tombstone, Address::zero());
+            reg.attested_parents.remove(&slot);
         }
         reg.attestations
             .retain(|_, a| a.evidence_digest != evidence_digest);
@@ -2094,6 +2102,9 @@ mod tests {
             let mut next = att;
             next.height += 1;
             next.attested_block_hash = Some([0xB2; 32]);
+            next.evidence_digest = [0xD1; 32];
+            reg.attestation_provers
+                .insert([0xD1; 32], Address::from([7; 32]));
             reg.attestations.insert(next_slot, next);
             reg.attested_parents.insert(next_slot, [0xA1; 32]);
         }
@@ -2115,6 +2126,20 @@ mod tests {
             }
         );
         assert_eq!(reg.contradicted_slots().len(), 1);
+        // A slashed successor stops speaking about the slot below it.
+        let mut slashed = registry.clone();
+        slashed
+            .slash(
+                &key,
+                Address::from([7; 32]),
+                [0xD1; 32],
+                1,
+                Address::from([8; 32]),
+            )
+            .expect("the successor's claim is withdrawn");
+        let after = slashed.domain(&key).expect("domain");
+        assert_eq!(after.slot_status(slot.0, slot.1), SlotStatus::Live);
+        let reg = registry.domain(&key).expect("domain");
         assert_eq!(reg.slot_status(next_slot.0, next_slot.1), SlotStatus::Live);
 
         registry
