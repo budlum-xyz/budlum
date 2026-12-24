@@ -538,12 +538,27 @@ impl ObjectPool {
     }
 
     /// Forget that these claims were proven: their block is final, or their
-    /// frame was abandoned.
+    /// frame was abandoned. The objects are forgotten too: the block may have
+    /// carried the claim for another transaction than the one the object came
+    /// with, and that one has to be able to bring its object again.
     pub fn forget_claims(&mut self, digests: &[Hash32]) {
+        let mut objects = BTreeSet::new();
         for digest in digests {
-            if matches!(self.claims.get(digest), Some(ClaimEntry::Proven(_))) {
+            if let Some(ClaimEntry::Proven(object_id)) = self.claims.get(digest) {
+                objects.insert(*object_id);
                 self.claims.remove(digest);
             }
+        }
+        if !objects.is_empty() {
+            self.seen.retain(|id| !objects.contains(id));
+            self.seen_order.retain(|id| !objects.contains(id));
+        }
+    }
+
+    /// Forget that this object was judged, unless the pool holds it.
+    pub(super) fn forget_object(&mut self, object_id: &Hash32) {
+        if !self.ready.contains_key(object_id) && self.seen.remove(object_id) {
+            self.seen_order.retain(|id| id != object_id);
         }
     }
 
