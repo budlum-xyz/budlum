@@ -971,14 +971,10 @@ pub(crate) fn enforce_classical_message_intake(
 }
 
 /// Who vouches for the sender of a transaction that is being validated.
-#[derive(Debug, Clone, Copy)]
-pub enum TxAuthority<'a> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxAuthority {
     /// The transaction carries its own witness; it is verified here.
     Inline,
-    /// As `Inline`, behind the sender's next transaction, which waits in a
-    /// pool. When that one opens the account's policy, the witness is checked
-    /// against the policy it opens.
-    InlineBehind(&'a Transaction),
     /// The claim that stands for the witness was checked by the caller: the
     /// claim frame of the block, or the object behind the claim.
     ClaimChecked,
@@ -2489,14 +2485,28 @@ impl AccountState {
     /// any other zero-address transaction fails here.
     ///
     /// `authority` says who vouches for the sender: the witness the
-    /// transaction carries, alone or behind one that waits, or a claim frame
-    /// the caller already checked.
+    /// transaction carries, or a claim frame the caller already checked.
     pub fn validate_transaction_with_context(
         &self,
         tx: &Transaction,
         expected_nonce: u64,
         spendable_balance: u64,
-        authority: TxAuthority<'_>,
+        authority: TxAuthority,
+    ) -> Result<(), String> {
+        self.validate_transaction_behind(tx, expected_nonce, spendable_balance, authority, None)
+    }
+
+    /// As `validate_transaction_with_context`, behind `first`: the sender's
+    /// next transaction, which waits in a pool. When that one opens the
+    /// account's policy, the witness of `tx` is checked against the policy it
+    /// opens.
+    pub(crate) fn validate_transaction_behind(
+        &self,
+        tx: &Transaction,
+        expected_nonce: u64,
+        spendable_balance: u64,
+        authority: TxAuthority,
+        first: Option<&Transaction>,
     ) -> Result<(), String> {
         if tx.from == Address::zero() {
             if tx.verify_in(&self.scheme_registry) {
@@ -2585,7 +2595,7 @@ impl AccountState {
                     return Err("claimed transaction carries a witness or a wrong id".into());
                 }
             }
-            TxAuthority::Inline | TxAuthority::InlineBehind(_) => {
+            TxAuthority::Inline => {
                 if self.auth_program_hash(&tx.from).is_some() {
                     return Err("Program account requires an aggregated authorization claim".into());
                 }
@@ -2595,10 +2605,7 @@ impl AccountState {
                 // A V10 witness is complete only against the sender's policy
                 // in state: every live leg, the device leaves, the session.
                 if tx.signature_version == crate::core::transaction::SIGNATURE_VERSION_V10 {
-                    let opened = match authority {
-                        TxAuthority::InlineBehind(first) => self.policies_behind(&tx.from, first),
-                        _ => None,
-                    };
+                    let opened = first.and_then(|first| self.policies_behind(&tx.from, first));
                     tx.check_policy(
                         opened.as_ref().unwrap_or(&self.auth_policies),
                         &self.scheme_registry,

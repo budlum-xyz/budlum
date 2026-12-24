@@ -14,9 +14,9 @@ use crate::core::address::Address;
 use crate::execution::coordinator::alias::ALIAS_NAMESPACE;
 use crate::execution::coordinator::state::{ExecutionState, RootGroup};
 use budlum_uel_abi::{EeId, EeLog, HostError};
-use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Maximum cross-environment `UniversalCall` nesting depth.
 pub const MAX_UNIVERSAL_CALL_DEPTH: usize = 8;
@@ -122,7 +122,8 @@ pub struct TxOverlay {
     gas_limit_bgu: u64,
     gas_used_bgu: u64,
     /// Price of the rows read since the last charge, which the next one pays.
-    unpaid_reads_bgu: Cell<u64>,
+    /// Atomic because reads borrow the overlay shared and the type is `Sync`.
+    unpaid_reads_bgu: AtomicU64,
     next_checkpoint_id: u64,
     checkpoints: Vec<FrameCheckpoint>,
 }
@@ -147,7 +148,7 @@ impl TxOverlay {
             logs: Vec::new(),
             gas_limit_bgu,
             gas_used_bgu: 0,
-            unpaid_reads_bgu: Cell::new(0),
+            unpaid_reads_bgu: AtomicU64::new(0),
             next_checkpoint_id: 1,
             checkpoints: Vec::new(),
         }
@@ -242,7 +243,7 @@ impl TxOverlay {
                 rem = rem.min(limit.saturating_sub(frame.frame_gas_used_bgu));
             }
         }
-        rem.saturating_sub(self.unpaid_reads_bgu.get())
+        rem.saturating_sub(self.unpaid_reads_bgu.load(Ordering::Relaxed))
     }
 
     /// Owes `bgu` for a row the active frame read. A host reads through a
@@ -255,14 +256,15 @@ impl TxOverlay {
         if bgu > self.remaining_bgu() {
             return Err(budlum_uel_abi::OutOfGas);
         }
+        let owed = self.unpaid_reads_bgu.load(Ordering::Relaxed);
         self.unpaid_reads_bgu
-            .set(self.unpaid_reads_bgu.get().saturating_add(bgu));
+            .store(owed.saturating_add(bgu), Ordering::Relaxed);
         Ok(())
     }
 
     /// Charges the reads still owed. [`Self::owe_read`] left room for them.
     pub(crate) fn settle_reads(&mut self) {
-        let owed = self.unpaid_reads_bgu.take();
+        let owed = std::mem::take(self.unpaid_reads_bgu.get_mut());
         let _ = self.charge_bgu(owed);
     }
 
@@ -272,7 +274,7 @@ impl TxOverlay {
     ///
     /// Returns an error if the operation fails.
     pub fn charge_bgu(&mut self, bgu: u64) -> Result<(), budlum_uel_abi::OutOfGas> {
-        let bgu = bgu.saturating_add(self.unpaid_reads_bgu.take());
+        let bgu = bgu.saturating_add(std::mem::take(self.unpaid_reads_bgu.get_mut()));
         let avail = self.remaining_bgu();
         if bgu > avail {
             for frame in &mut self.frames {
@@ -687,6 +689,14 @@ impl StorageDepositQuote {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Both are promises of the public type, and a `Cell` field breaks them
+    /// without an error anywhere in this crate.
+    #[test]
+    fn the_overlay_can_be_shared_between_threads_and_across_an_unwind() {
+        fn shared<T: Sync + std::panic::RefUnwindSafe>() {}
+        shared::<TxOverlay>();
+    }
 
     #[test]
     fn nested_frame_oog_debits_parent_frame_budget_and_burns_on_u64_max() {

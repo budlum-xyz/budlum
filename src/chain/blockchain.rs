@@ -6760,14 +6760,12 @@ impl Blockchain {
         let first = (tx.nonce > next)
             .then(|| self.mempool.sender_transaction(&tx.from, next))
             .flatten();
-        self.state.validate_transaction_with_context(
+        self.state.validate_transaction_behind(
             tx,
             expected_nonce,
             spendable_balance,
-            first.map_or(
-                crate::core::account::TxAuthority::Inline,
-                crate::core::account::TxAuthority::InlineBehind,
-            ),
+            crate::core::account::TxAuthority::Inline,
+            first,
         )?;
         crate::network::proto_conversions::check_wire_form(tx)
     }
@@ -7495,12 +7493,12 @@ impl Blockchain {
         // transaction comes here only when it refers to claims, with the
         // object of one of them.
         let auth_program_hash = self.state.auth_program_hash(&tx.from);
-        let authority = if tx.is_claimed() {
+        let (authority, first) = if tx.is_claimed() {
             if auth_program_hash.is_none() {
                 return Err(ObjectRefusal::NotTheClaimedForm);
             }
             node.check_form_for(&envelope, &tx, auth_program_hash)?;
-            TxAuthority::ClaimChecked
+            (TxAuthority::ClaimChecked, None)
         } else {
             node.check_ref_form(&envelope, &tx)?;
             // The witness is the sender's own to get right: a forged one
@@ -7508,11 +7506,12 @@ impl Blockchain {
             if !tx.verify_in(&self.state.scheme_registry) {
                 return Err(ObjectRefusal::BadWitness);
             }
-            node.waiting(&tx.from, self.state.get_nonce(&tx.from))
-                .filter(|first| first.nonce < tx.nonce)
-                .map_or(TxAuthority::Inline, TxAuthority::InlineBehind)
+            let first = node
+                .waiting(&tx.from, self.state.get_nonce(&tx.from))
+                .filter(|first| first.nonce < tx.nonce);
+            (TxAuthority::Inline, first)
         };
-        let claimed = matches!(authority, TxAuthority::ClaimChecked);
+        let claimed = authority == TxAuthority::ClaimChecked;
         if tx.chain_id != self.chain_id {
             return Err(ObjectRefusal::Transaction(format!(
                 "Invalid Chain ID: expected {}, got {}",
@@ -7537,7 +7536,7 @@ impl Blockchain {
         // Read-only, and ahead of the proof it names: the pool verifies the
         // object right below, and nothing is kept unless that passes.
         self.state
-            .validate_transaction_with_context(&tx, expected_nonce, spendable, authority)
+            .validate_transaction_behind(&tx, expected_nonce, spendable, authority, first)
             .map_err(ObjectRefusal::Transaction)?;
         crate::settlement::domains::check_ingest_garden_domain_reservation(&tx)
             .map_err(ObjectRefusal::Transaction)?;
