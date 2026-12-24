@@ -26,11 +26,17 @@
 //!   replays the same ledger reaches the same tip, whatever fork it is on.
 //! - The **witnessed leak**: the lane that is not the anchor lane melts over
 //!   the checkpoints the latest canonical anchor covers since the section
-//!   start or the last alive mark ([`SuccessionState::witnessed_missed`]).
+//!   start or the last alive mark, and never over more of them than the
+//!   heir's own clock had room for since the first anchor or that mark
+//!   ([`SuccessionState::witnessed_missed`]). The anchor lane alone writes the
+//!   heights, so without the clock a captured lane would name a height one
+//!   whole period ahead and leave the other lane no time to answer.
 //!   Without an anchor nothing melts; the anchor lane never melts.
 //! - An **alive mark** (`0x02`, [`LaneAlive`]) of the silent lane carrying
 //!   more than a third of its live weight at the section start resets the
-//!   witnessed count and so undoes the melt. After death it is void.
+//!   witnessed count and so undoes the melt. It answers any anchor of the
+//!   section above the one the last mark answered, so a new anchor does not
+//!   void a mark on its way. After death it is void.
 //! - **Death**: a silent lane whose witnessed count reaches
 //!   `leak_start + leak_span` is `Dead`. From then on a canonical anchor of
 //!   the surviving lane is a [`SuccessionCertificate`]: the checkpoint and
@@ -74,6 +80,8 @@ const MAX_ENTRY_BYTES: usize = 120_000;
 const MAX_DOOR_TX_BYTES: usize = 16_384;
 /// The most entries one [`HeirSync`] replays.
 const MAX_SYNC_ENTRIES: usize = 64;
+/// Seconds of one slot of the heir's beacon chain.
+const HEIR_SLOT_SECS: u64 = 12;
 /// The most parts one anchor is split into.
 const MAX_ANCHOR_PARTS: u16 = 16;
 /// The ledger's storage slot of `count` (a `uint64` at slot 0).
@@ -462,8 +470,16 @@ pub struct Section {
     /// The tip's digest.
     pub tip_digest: [u8; 32],
     /// The height the witnessed count runs from: the section start or the
-    /// tip at the last alive mark.
+    /// anchor the last alive mark answered.
     pub witness_base: u64,
+    /// The heir's newest finalized slot the chain held when the witnessing
+    /// began: at the first canonical anchor, then at each alive mark. `None`
+    /// before that, and with the fake heir, which has no clock.
+    #[serde(default)]
+    pub witness_since: Option<u64>,
+    /// The heir's finalized slot the newest anchor was read at.
+    #[serde(default)]
+    pub witness_slot: u64,
     /// The live weight of lane A and lane B at the section start.
     pub alive_total: [u128; 2],
     /// The anchor whose parts are arriving.
@@ -563,6 +579,8 @@ impl StateBytes {
             tip_height,
             tip_digest,
             witness_base,
+            witness_since,
+            witness_slot,
             alive_total,
             pending,
         } = section;
@@ -572,6 +590,11 @@ impl StateBytes {
         self.number(*tip_height);
         self.raw(tip_digest);
         self.number(*witness_base);
+        self.flag(witness_since.is_some());
+        if let Some(since) = witness_since {
+            self.number(*since);
+        }
+        self.number(*witness_slot);
         for weight in alive_total {
             self.raw(&weight.to_le_bytes());
         }
@@ -622,7 +645,33 @@ pub struct SuccessionState {
     pub client: super::heir_client::HeirClient,
 }
 
+/// The heir's time a sync is read at, in finalized beacon slots.
+#[derive(Debug, Clone, Copy)]
+struct HeirClock {
+    /// The slot of the root the sync opens against: no entry of the sync is
+    /// younger.
+    read: u64,
+    /// The newest slot the chain holds.
+    newest: u64,
+}
+
 impl SuccessionState {
+    /// The heir's time `sync` is read at. `None` for the fake heir, which a
+    /// development chain alone accepts.
+    fn heir_clock(&self, sync: &HeirSync) -> Option<HeirClock> {
+        if matches!(sync.proof, HeirProof::Fake) {
+            return None;
+        }
+        let newest = self.client.newest()?.slot;
+        let read = self
+            .client
+            .roots
+            .iter()
+            .find(|held| held.state_root == sync.root_ref)
+            .map_or(0, |held| held.slot);
+        Some(HeirClock { read, newest })
+    }
+
     /// The digest the LDF state root folds in.
     #[must_use]
     pub fn digest(&self) -> [u8; 32] {
@@ -729,7 +778,9 @@ impl SuccessionState {
     }
 
     /// The checkpoints the latest canonical anchor witnessed since the
-    /// section start or the last alive mark.
+    /// section start or the last alive mark: those its height covers, and at
+    /// most those that fit into the time the heir's finalized slots show
+    /// between the start of the witnessing and that anchor.
     ///
     /// exposed for: `src/tests/heir_succession.rs`.
     #[must_use]
@@ -738,7 +789,20 @@ impl SuccessionState {
             if s.anchor_lane.is_none() {
                 return 0;
             }
-            s.tip_height.saturating_sub(s.witness_base) / params.checkpoint_blocks.max(1)
+            let covered =
+                s.tip_height.saturating_sub(s.witness_base) / params.checkpoint_blocks.max(1);
+            let Some(since) = s.witness_since else {
+                return covered;
+            };
+            let elapsed = s
+                .witness_slot
+                .saturating_sub(since)
+                .saturating_mul(HEIR_SLOT_SECS);
+            let checkpoint_secs = params
+                .checkpoint_blocks
+                .saturating_mul(params.slot_secs)
+                .max(1);
+            covered.min(elapsed / checkpoint_secs)
         })
     }
 
@@ -811,6 +875,8 @@ impl SuccessionState {
                 tip_height: final_height,
                 tip_digest: last_certificate,
                 witness_base: final_height,
+                witness_since: None,
+                witness_slot: 0,
                 alive_total: [live_a, live_b],
                 pending: None,
             });
@@ -1049,13 +1115,14 @@ impl super::LdfState {
         if acc != sync.acc {
             return Err(SuccessionError::AccMismatch);
         }
+        let clock = self.succession.heir_clock(sync);
         let heir_domain = heir.heir_order.first().copied().unwrap_or_default();
         let outcomes = sync
             .entries
             .iter()
             .zip(cursor.count + 1..)
             .map(|(entry, sequence)| {
-                self.replay_entry(entry, sequence, chain_id, heir_domain, work_lane)
+                self.replay_entry(entry, sequence, chain_id, heir_domain, clock, work_lane)
             })
             .collect();
         self.succession.cursor = HeirCursor {
@@ -1065,12 +1132,34 @@ impl super::LdfState {
         Ok(outcomes)
     }
 
+    /// Replay `entries` as a sync read at the heir's slot `slot`, which is
+    /// also the newest the chain holds, would: the ledger proof is taken as
+    /// checked.
+    #[cfg(test)]
+    pub(crate) fn replay_at_slot(
+        &mut self,
+        entries: &[Vec<u8>],
+        chain_id: u64,
+        slot: u64,
+        work_lane: &mut super::lanes::WorkLaneState,
+    ) -> Vec<EntryOutcome> {
+        let clock = Some(HeirClock {
+            read: slot,
+            newest: slot,
+        });
+        entries
+            .iter()
+            .map(|entry| self.replay_entry(entry, 1, chain_id, 1, clock, work_lane))
+            .collect()
+    }
+
     fn replay_entry(
         &mut self,
         entry: &[u8],
         sequence: u64,
         chain_id: u64,
         heir_domain: u32,
+        clock: Option<HeirClock>,
         work_lane: &mut super::lanes::WorkLaneState,
     ) -> EntryOutcome {
         match entry.split_first() {
@@ -1078,10 +1167,10 @@ impl super::LdfState {
                 let Ok(part) = bincode::deserialize::<AnchorPart>(body) else {
                     return EntryOutcome::Void("the anchor part does not decode");
                 };
-                self.take_anchor_part(part, sequence, chain_id, heir_domain, work_lane)
+                self.take_anchor_part(part, sequence, chain_id, heir_domain, clock, work_lane)
             }
             Some((&ENTRY_ALIVE, body)) => match bincode::deserialize::<LaneAlive>(body) {
-                Ok(alive) => self.take_alive(&alive, chain_id),
+                Ok(alive) => self.take_alive(&alive, chain_id, clock),
                 Err(_) => EntryOutcome::Void("the alive mark does not decode"),
             },
             Some((&ENTRY_DOOR, body)) => {
@@ -1107,6 +1196,7 @@ impl super::LdfState {
         sequence: u64,
         chain_id: u64,
         heir_domain: u32,
+        clock: Option<HeirClock>,
         work_lane: &mut super::lanes::WorkLaneState,
     ) -> EntryOutcome {
         if part.hub_chain_id != chain_id {
@@ -1150,7 +1240,7 @@ impl super::LdfState {
         if half.lane != pending.lane || half.subject.digest() != pending.subject_digest {
             return EntryOutcome::Void("the anchor's parts name another subject");
         }
-        self.take_anchor(&half, sequence, chain_id, heir_domain, work_lane)
+        self.take_anchor(&half, sequence, chain_id, heir_domain, clock, work_lane)
     }
 
     fn take_anchor(
@@ -1159,6 +1249,7 @@ impl super::LdfState {
         sequence: u64,
         chain_id: u64,
         heir_domain: u32,
+        clock: Option<HeirClock>,
         work_lane: &mut super::lanes::WorkLaneState,
     ) -> EntryOutcome {
         let params = LdfParams::for_chain(chain_id);
@@ -1227,6 +1318,10 @@ impl super::LdfState {
         let Some(section) = self.succession.section.as_mut() else {
             return EntryOutcome::Void("no section is open");
         };
+        if let Some(clock) = clock {
+            section.witness_since.get_or_insert(clock.newest);
+            section.witness_slot = section.witness_slot.max(clock.read);
+        }
         section.anchor_lane = Some(lane);
         section.tip_height = height;
         section.tip_digest = digest;
@@ -1323,7 +1418,12 @@ impl super::LdfState {
         outcome
     }
 
-    fn take_alive(&mut self, alive: &LaneAlive, chain_id: u64) -> EntryOutcome {
+    fn take_alive(
+        &mut self,
+        alive: &LaneAlive,
+        chain_id: u64,
+        clock: Option<HeirClock>,
+    ) -> EntryOutcome {
         if alive.hub_chain_id != chain_id {
             return EntryOutcome::Void("the alive mark names another hub chain");
         }
@@ -1336,9 +1436,20 @@ impl super::LdfState {
         if section.anchor_lane != Some(alive.lane.other()) {
             return EntryOutcome::Void("only the silent lane marks itself alive");
         }
-        if alive.anchor_digest != section.tip_digest {
-            return EntryOutcome::Void("the alive mark answers another anchor");
-        }
+        // Any anchor of the section above the last answered one: were it the
+        // tip alone, an anchor lane that writes a new anchor every block of
+        // the heir would void every mark on its way.
+        let Some(answered) = self
+            .succession
+            .anchors
+            .iter()
+            .rev()
+            .take_while(|anchor| anchor.height > section.witness_base)
+            .find(|anchor| anchor.digest == alive.anchor_digest)
+            .map(|anchor| anchor.height)
+        else {
+            return EntryOutcome::Void("the alive mark answers no open anchor of the section");
+        };
         let set = match alive.lane {
             Lane::A => &self.lane_a,
             Lane::B => &self.committee,
@@ -1369,7 +1480,10 @@ impl super::LdfState {
             return EntryOutcome::Void("the alive mark carries a third or less");
         }
         if let Some(section) = self.succession.section.as_mut() {
-            section.witness_base = section.tip_height;
+            section.witness_base = answered;
+            if let Some(clock) = clock {
+                section.witness_since = Some(clock.newest);
+            }
         }
         EntryOutcome::Alive
     }
@@ -1411,6 +1525,8 @@ mod tests {
             tip_height: 25,
             tip_digest: [3; 32],
             witness_base: 15,
+            witness_since: Some(77),
+            witness_slot: 78,
             alive_total: [u128::MAX, 9],
             pending: None,
         });

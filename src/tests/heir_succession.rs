@@ -342,6 +342,57 @@ fn captured_lane_cannot_leak_living_lane() {
     assert!(w.ldf.succession.witnessed_missed(&p) < death_checkpoints());
 }
 
+/// The anchor lane writes the heights, the heir's clock says how much time
+/// they had: one anchor a whole period ahead used to kill the other lane at
+/// once, before it could answer anything.
+#[test]
+fn a_height_ahead_of_the_heir_clock_melts_nothing() {
+    let mut w = world();
+    open(&mut w);
+    let p = params();
+    let period = death_checkpoints();
+    let slots = (period * cp() * p.slot_secs).div_ceil(12);
+    let read = |w: &mut World, half: &HalfCertificate, slot: u64| {
+        let entries = anchor_entries(half);
+        let mut out = w.ldf.replay_at_slot(&entries, CHAIN, slot, &mut w.work);
+        out.pop().unwrap()
+    };
+    let next = |w: &World, height: u64| {
+        let tip = w.ldf.succession.section.as_ref().unwrap().tip_digest;
+        half_a(subject(w, height, tip), 3)
+    };
+    let alive = |outcome| matches!(outcome, EntryOutcome::Anchor { death: false, .. });
+
+    let first = next(&w, (period + 5) * cp());
+    assert!(alive(read(&mut w, &first, 1_000)));
+    assert_eq!(w.ldf.succession.witnessed_missed(&p), 0);
+    let mark = alive_b(&w, 3);
+    let second = next(&w, (period + 6) * cp());
+    assert!(alive(read(&mut w, &second, 1_000 + slots - 1)));
+    assert!(w.ldf.succession.witnessed_missed(&p) > 0);
+
+    // The mark answers the first anchor: the second did not void it.
+    let entry = mark.entry().unwrap();
+    let marked = 1_000 + slots;
+    let mut replay_mark = || {
+        let entries = std::slice::from_ref(&entry);
+        w.ldf.replay_at_slot(entries, CHAIN, marked, &mut w.work)
+    };
+    assert_eq!(replay_mark(), vec![EntryOutcome::Alive]);
+    assert!(
+        matches!(replay_mark()[..], [EntryOutcome::Void(_)]),
+        "a mark counts once"
+    );
+    assert_eq!(w.ldf.succession.witnessed_missed(&p), 0);
+
+    // Heights and clock together: the whole period again, then death.
+    let third = next(&w, (3 * period) * cp());
+    assert!(alive(read(&mut w, &third, marked + slots - 1)));
+    let last = next(&w, (3 * period + 1) * cp());
+    let outcome = read(&mut w, &last, marked + slots);
+    assert!(matches!(outcome, EntryOutcome::Anchor { death: true, .. }));
+}
+
 #[test]
 fn death_after_full_witnessed_period() {
     let mut w = world();
