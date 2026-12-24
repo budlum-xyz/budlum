@@ -986,6 +986,8 @@ impl ExternalFinalityAdapter for MysticetiDagAdapter {
     }
 
     fn attested_parent(&self, evidence: &RawConsensusEvidence) -> Option<[u8; 32]> {
+        self.verify(evidence, &VerificationPolicy::reverification())
+            .ok()?;
         decode_mysticeti_evidence(&evidence.payload)
             .ok()
             .map(|w| w.commitment.parent_anchor_digest)
@@ -1037,7 +1039,7 @@ impl ExternalFinalityAdapter for MysticetiDagAdapter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::{admit, ProbeOutcome};
@@ -1455,5 +1457,20 @@ mod tests {
             blank_adapter.verify(&blank_raw, &wave_policy()),
             Err(AdapterError::ConsensusRule { .. })
         ));
+    }
+
+    /// The family's row of the shared adapter card.
+    pub(crate) fn card() -> crate::tests::external_adapter_cards::Card {
+        let (signers, pinned) = committee_fixture();
+        let (_, golden) = wave_bundle(&signers);
+        let policy = wave_policy();
+        crate::tests::external_adapter_cards::Card {
+            spec: crate::cross_domain::external::intake::AdapterSpec::MysticetiDag {
+                network: golden.network.clone(),
+                committee: Some(pinned),
+            },
+            policy,
+            golden,
+        }
     }
 }

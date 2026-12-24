@@ -741,7 +741,7 @@ impl ExternalFinalityAdapter for HotStuffThreeChainAdapter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit;
@@ -821,8 +821,8 @@ mod tests {
     ) {
         let mut keys = Vec::new();
         let mut members = Vec::new();
-        for _ in 0..4 {
-            let ek = KeyPair::generate().expect("ed25519 keypair");
+        for i in 0..4 {
+            let ek = KeyPair::from_seed(&[0x70 + i; 32]).expect("ed25519 keypair");
             members.push(HotStuffValidator {
                 ed25519_pubkey: ek.public_key_bytes(),
                 voting_weight: 100,
@@ -1184,5 +1184,19 @@ mod tests {
             &golden,
             bundle.prepare_block.parent_hash,
         );
+    }
+
+    /// The family's row of the shared adapter card.
+    pub(crate) fn card() -> crate::tests::external_adapter_cards::Card {
+        let (pinned, _, _, golden) = hotstuff_fixture();
+        let policy = VerificationPolicy::strict(1_010);
+        crate::tests::external_adapter_cards::Card {
+            spec: crate::cross_domain::external::intake::AdapterSpec::HotStuffQc {
+                network: golden.network.clone(),
+                committee: Some(pinned),
+            },
+            policy,
+            golden,
+        }
     }
 }

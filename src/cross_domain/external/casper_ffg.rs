@@ -930,7 +930,7 @@ pub fn encode_ffg_payload(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit;
@@ -1657,5 +1657,20 @@ mod tests {
 
         // 4. Empty/whitespace network must be refused.
         assert!(CasperFfgAdapter::new("   ", &skewed_committee, None).is_err());
+    }
+
+    /// The family's row of the shared adapter card.
+    pub(crate) fn card() -> crate::tests::external_adapter_cards::Card {
+        let (signers, pinned) = signers();
+        let golden = evidence_with(&signers, 3, 3);
+        let policy = policy();
+        crate::tests::external_adapter_cards::Card {
+            spec: crate::cross_domain::external::intake::AdapterSpec::CasperFfg {
+                network: golden.network.clone(),
+                committee: Some(pinned),
+            },
+            policy,
+            golden,
+        }
     }
 }

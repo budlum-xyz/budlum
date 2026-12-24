@@ -18,7 +18,7 @@
 use crate::core::chain_config::Network;
 use crate::core::transaction::TransactionType;
 use crate::cross_domain::external::intake::AdapterSpec;
-use crate::cross_domain::external::spec::{RawConsensusEvidence, VerificationPolicy};
+use crate::cross_domain::external::spec::{DomainKey, RawConsensusEvidence, VerificationPolicy};
 use crate::domain::finality_adapter::{
     AiInferenceFinalityAdapter, BftFinalityAdapter, BitcoinSpvFinalityAdapter, DagFinalityAdapter,
     DomainFinalityAdapter, FinalityProof, FinalityStatus, PoAFinalityAdapter, PoSFinalityAdapter,
@@ -124,8 +124,10 @@ pub fn lms_verify(data: &[u8]) -> bool {
 /// reached from a transaction.
 ///
 /// Properties: building, describing, probing and verifying never panic;
-/// `verify` answers the same twice; evidence that names another adapter id
-/// is refused by every family.
+/// `verify` answers the same twice; an accepted payload proves the height and
+/// root its envelope declares and carries the envelope's own identity, so a
+/// mutated golden is either refused or proves what the golden proved;
+/// evidence that names another adapter id is refused by every family.
 ///
 /// WIRING: called by `fuzz/fuzz_targets/external_adapter_verify.rs` and by
 /// `src/tests/fuzz_entry_seeds.rs`.
@@ -150,12 +152,32 @@ pub fn external_adapter_verify(data: &[u8]) {
     let _ = adapter.fault_probes();
     let _ = adapter.golden_evidence();
 
-    let first = format!("{:?}", adapter.verify(&evidence, &policy));
+    let verdict = adapter.verify(&evidence, &policy);
+    let first = format!("{verdict:?}");
     let second = format!("{:?}", adapter.verify(&evidence, &policy));
     assert_eq!(
         first, second,
         "external adapter verdict is not deterministic"
     );
+    if let Ok(att) = verdict {
+        assert!(
+            !policy.require_declared_match
+                || (att.height, att.state_root)
+                    == (evidence.declared_height, evidence.declared_root),
+            "{} accepted evidence that proves something its envelope does not declare",
+            descriptor.name
+        );
+        assert_eq!(att.adapter, descriptor.id);
+        assert_eq!(
+            att.domain,
+            DomainKey::from_parts(&descriptor.id, &evidence.network)
+        );
+        assert_eq!(att.evidence_digest, evidence.digest());
+        assert_eq!(att.evidence_version, evidence.evidence_version);
+        assert!(descriptor
+            .accepted_evidence_versions
+            .contains(&att.evidence_version));
+    }
 
     let mut foreign = evidence;
     foreign.adapter = descriptor.id;

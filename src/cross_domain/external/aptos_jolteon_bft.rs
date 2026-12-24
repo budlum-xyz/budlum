@@ -665,8 +665,9 @@ impl AptosJolteonAdapter {
         policy: &VerificationPolicy,
     ) -> Result<(FinalityAttestation, bool), AdapterError> {
         if evidence.adapter != self.descriptor.id {
-            return Err(AdapterError::ConsensusRule {
-                rule: "evidence adapter ID does not match AptosJolteonAdapter".into(),
+            return Err(AdapterError::WrongAdapter {
+                expected: self.descriptor.name.clone(),
+                found: hex::encode(evidence.adapter.as_bytes()),
             });
         }
         if evidence.evidence_version != EVIDENCE_VERSION {
@@ -875,7 +876,7 @@ impl ExternalFinalityAdapter for AptosJolteonAdapter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit;
@@ -1184,5 +1185,19 @@ mod tests {
             &evidence,
             bundle.ordered_block.parent_hash,
         );
+    }
+
+    /// The family's row of the shared adapter card.
+    pub(crate) fn card() -> crate::tests::external_adapter_cards::Card {
+        let (_, pinned, _, golden) = sample_adapter_with_round_skip_tc();
+        let policy = VerificationPolicy::strict(0);
+        crate::tests::external_adapter_cards::Card {
+            spec: crate::cross_domain::external::intake::AdapterSpec::AptosJolteonBft {
+                network: golden.network.clone(),
+                pinned: Some(pinned),
+            },
+            policy,
+            golden,
+        }
     }
 }

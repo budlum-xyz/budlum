@@ -107,43 +107,24 @@ fn every_external_adapter_family_has_a_seed_and_the_goldens_verify() {
         replay(fuzz_entry::external_adapter_verify, &bytes, 64);
     }
 
-    // Two families with a signed golden sample in the tree: the seed is the
-    // registration's own spec, policy and golden, and it verifies, so the
-    // fuzzer starts from an accepted input and mutates toward refusals.
-    let mut policy = VerificationPolicy::strict(0);
-    policy.require_slashable = false;
-    let babylon = (
-        AdapterSpec::BabylonEots {
-            network: crate::cross_domain::external::babylon_eots::test_support::NETWORK.to_string(),
-            pinned: Some(crate::cross_domain::external::babylon_eots::test_support::pinned()),
-        },
-        crate::cross_domain::external::babylon_eots::test_support::golden_evidence(),
-    );
-    let cardano = {
-        use crate::cross_domain::external::ouroboros_mithril::tests::{
-            golden_evidence, stake_distribution, CHAIN_ID, EPOCH,
-        };
-        let golden = golden_evidence();
-        (
-            AdapterSpec::OuroborosMithril {
-                network: golden.network.clone(),
-                pinned: Some(
-                    crate::cross_domain::external::ouroboros_mithril::PinnedPraosEpochs {
-                        chain_id: CHAIN_ID,
-                        epochs: vec![stake_distribution(EPOCH)],
-                    },
-                ),
-            },
-            golden,
-        )
-    };
-    for (name, (spec, golden)) in [("golden-babylon", babylon), ("golden-cardano", cardano)] {
-        let adapter = spec.build(None, None);
+    // Every family whose evidence fits a fuzz input also starts from an
+    // accepted one: the registration, policy and golden of its adapter card.
+    for card in crate::tests::external_adapter_cards::cards() {
+        let name = crate::cross_domain::external::intake::variant_table::variant_name(&card.spec);
+        let adapter = card.spec.build(None, None);
         adapter
-            .verify(&golden, &policy)
+            .verify(&card.golden, &card.policy)
             .unwrap_or_else(|e| panic!("{name}: the golden sample must verify: {e:?}"));
-        let header = bincode::serialize(&(&spec, &policy, &golden)).unwrap();
-        let bytes = seed(target, name, &framed(&header, &[]));
+        // The payload travels as the tail, so a mutation lands in it as often
+        // as in the envelope that declares what it proves.
+        let mut envelope = card.golden.clone();
+        let payload = std::mem::take(&mut envelope.payload);
+        let header = bincode::serialize(&(&card.spec, &card.policy, &envelope)).unwrap();
+        let bytes = seed(
+            target,
+            &format!("golden-{name}"),
+            &framed(&header, &payload),
+        );
         replay(fuzz_entry::external_adapter_verify, &bytes, 256);
     }
 }

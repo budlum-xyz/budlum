@@ -38,7 +38,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use crate::crypto::facts::{CryptoObserver, ObservedScheme};
+use crate::crypto::facts::{AssumptionClass, CryptoObserver, ObservedScheme};
 use crate::crypto::primitives::verify_signature;
 use crate::crypto::scheme::SchemeId;
 
@@ -911,6 +911,11 @@ impl HeterogeneousMultiProverAdapter {
                 return Err(AdapterError::DeclarationMismatch { field: "root" });
             }
         }
+        if policy.min_depth > 0 {
+            return Err(AdapterError::Unavailable {
+                reason: "a proven multi-prover batch has zero confirmation depth".into(),
+            });
+        }
         if policy.max_age > 0 {
             let age = policy.now.abs_diff(bundle.claim.batch_timestamp_secs);
             // A batch from the future is no fresher than an old one.
@@ -1043,7 +1048,7 @@ impl ExternalFinalityAdapter for HeterogeneousMultiProverAdapter {
     ) -> Result<FinalityAttestation, AdapterError> {
         let (att, legs) = self.verify_inner(evidence, policy)?;
         if legs.iter().any(|l| l.used_stark) {
-            observer.observe(ObservedScheme::Scheme(SchemeId::BUDZERO_STARK_V2));
+            observer.observe(ObservedScheme::Proof(AssumptionClass::Hash));
         }
         if legs.iter().any(|l| l.used_ed25519) {
             observer.observe(ObservedScheme::Scheme(SchemeId::ED25519));
@@ -1120,7 +1125,7 @@ impl ExternalFinalityAdapter for HeterogeneousMultiProverAdapter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::cross_domain::external::selftest::admit;
     use crate::crypto::facts::CryptoFacts;
@@ -1292,8 +1297,10 @@ mod tests {
 
     fn make_fixture() -> MultiProverFixture {
         let (stark, program_hash, claim) = build_real_stark_leg();
-        let fault_key = KeyPair::generate().unwrap();
-        let committee_keys: Vec<KeyPair> = (0..4).map(|_| KeyPair::generate().unwrap()).collect();
+        let fault_key = KeyPair::from_seed(&[0xE0; 32]).unwrap();
+        let committee_keys: Vec<KeyPair> = (0xE1..=0xE4)
+            .map(|seed| KeyPair::from_seed(&[seed; 32]).unwrap())
+            .collect();
         let measurement = [0x7A; 32];
         let pinned = PinnedMultiProverConfig {
             stark_program_hash: program_hash,
@@ -1397,10 +1404,7 @@ mod tests {
         .expect("a verified attestation has a canonical proof shape");
         assert_eq!(att.state_root, fx.claim.post_state_root);
         assert_eq!(att.attested_event_root, Some(fx.claim.withdrawal_root));
-        assert_eq!(
-            facts.count(ObservedScheme::Scheme(SchemeId::BUDZERO_STARK_V2)),
-            1
-        );
+        assert_eq!(facts.count(ObservedScheme::Proof(AssumptionClass::Hash)), 1);
         assert_eq!(facts.count(ObservedScheme::Scheme(SchemeId::ED25519)), 1);
         // The committee co-signs with Ed25519 alone: the post-quantum
         // co-signature profile is retired, so only the STARK leg is
@@ -1734,5 +1738,43 @@ mod tests {
         dated.fault_leg = None;
         dated.stark_leg = Some(fx.stark.clone());
         assert!(settle(fx.pinned, &dated).is_err());
+    }
+
+    /// The family's row of the shared adapter card.
+    pub(crate) fn card() -> crate::tests::external_adapter_cards::Card {
+        let fx = make_fixture();
+        let committee_leg =
+            sign_committee_leg(&fx, fx.claim.post_state_root, fx.claim.withdrawal_root);
+        let bundle = MultiProverEvidence {
+            claim: fx.claim.clone(),
+            stark_leg: Some(fx.stark.clone()),
+            fault_leg: None,
+            committee_leg: Some(committee_leg),
+        };
+        let golden = RawConsensusEvidence {
+            adapter: AdapterId::from_name(ADAPTER_NAME),
+            network: NET.into(),
+            evidence_version: EVIDENCE_VERSION,
+            declared_height: fx.claim.batch_index,
+            declared_root: fx.claim.post_state_root,
+            payload: encode_multiprover_evidence(&bundle).expect("encodes"),
+            submitter: crate::core::address::Address([0x09; 32]),
+        };
+        let pinned = fx.pinned;
+        let policy = VerificationPolicy {
+            min_depth: 0,
+            require_declared_match: true,
+            max_age: 3_600,
+            now: BATCH_TS + 12,
+            require_slashable: false,
+        };
+        crate::tests::external_adapter_cards::Card {
+            spec: crate::cross_domain::external::intake::AdapterSpec::HeterogeneousMultiProver {
+                network: golden.network.clone(),
+                pinned: Some(pinned),
+            },
+            policy,
+            golden,
+        }
     }
 }

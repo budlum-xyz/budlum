@@ -4,23 +4,23 @@
 //! The vectors are built here from the family model; none is a recorded
 //! mainnet Warp message.
 
-use budlum_core::chain::finality::sign_bls;
-use budlum_core::core::address::Address;
-use budlum_core::cross_domain::external::avalanche_warp::{
+use crate::chain::finality::sign_bls;
+use crate::core::address::Address;
+use crate::cross_domain::external::avalanche_warp::{
     adjudicate_avalanche_warp_contradiction, advance_avalanche_pchain_set,
     avalanche_warp_sign_bytes, compute_avalanche_pchain_set_hash,
     compute_avalanche_warp_block_hash, encode_avalanche_warp_evidence, AvalancheSubnetValidator,
     AvalancheWarpAdapter, AvalancheWarpContradictionProof, AvalancheWarpHeader,
     AvalancheWarpSignature, PinnedAvalancheSubnet, EVIDENCE_VERSION,
 };
-use budlum_core::cross_domain::external::selftest::admit;
-use budlum_core::cross_domain::external::spec::{
+use crate::cross_domain::external::selftest::admit;
+use crate::cross_domain::external::spec::{
     AdapterError, ExternalFinalityAdapter, RawConsensusEvidence, SecurityBacking, TimeUnit,
     VerificationPolicy,
 };
-use budlum_core::crypto::facts::{CryptoObserver, ObservedScheme};
-use budlum_core::crypto::primitives::BlsKeypair;
-use budlum_core::crypto::scheme::SchemeId;
+use crate::crypto::facts::{CryptoObserver, ObservedScheme};
+use crate::crypto::primitives::BlsKeypair;
+use crate::crypto::scheme::SchemeId;
 
 const NET: &str = "avalanche:43114";
 const NETWORK_ID: u32 = 1;
@@ -103,8 +103,25 @@ impl CryptoObserver for Obs {
     }
 }
 
-#[test]
-fn avalanche_warp_verifies_pchain_weighted_bls_quorum_discloses_unslashable_and_passes_selftest() {
+/// The family's row of the shared adapter card.
+pub(crate) fn card() -> crate::tests::external_adapter_cards::Card {
+    let (pinned, _, golden) = quorum_fixture();
+    crate::tests::external_adapter_cards::Card {
+        spec: crate::cross_domain::external::intake::AdapterSpec::AvalancheWarp {
+            network: NET.to_string(),
+            pinned: Some(pinned),
+        },
+        policy: VerificationPolicy::strict(1_750_000_000),
+        golden,
+    }
+}
+
+/// Three validators of one subnet, two of whom sign one header.
+fn quorum_fixture() -> (
+    PinnedAvalancheSubnet,
+    AvalancheWarpHeader,
+    RawConsensusEvidence,
+) {
     let voters = [
         WarpVoter::classical(1, 35),
         WarpVoter::classical(2, 35),
@@ -134,9 +151,8 @@ fn avalanche_warp_verifies_pchain_weighted_bls_quorum_discloses_unslashable_and_
     ];
     let payload = encode_avalanche_warp_evidence(hdr.clone(), sigs).expect("encodes");
 
-    let base = AvalancheWarpAdapter::new(NET, Some(pinned));
     let golden = RawConsensusEvidence {
-        adapter: base.descriptor().id,
+        adapter: AvalancheWarpAdapter::new(NET, None).descriptor().id,
         evidence_version: EVIDENCE_VERSION,
         network: NET.to_string(),
         payload,
@@ -144,6 +160,13 @@ fn avalanche_warp_verifies_pchain_weighted_bls_quorum_discloses_unslashable_and_
         declared_root: hdr.state_root,
         submitter: Address::from([0x12; 32]),
     };
+    (pinned, hdr, golden)
+}
+
+#[test]
+fn avalanche_warp_verifies_pchain_weighted_bls_quorum_discloses_unslashable_and_passes_selftest() {
+    let (pinned, hdr, golden) = quorum_fixture();
+    let base = AvalancheWarpAdapter::new(NET, Some(pinned));
     let adapter = base.with_golden(golden.clone());
 
     let att = adapter
@@ -395,13 +418,13 @@ fn avalanche_warp_rotates_pchain_validators_and_adjudicates_contradiction() {
 
 #[test]
 fn avalanche_warp_intake_lifecycle_pins_rotates_and_faults_on_contradiction() {
-    use budlum_core::cross_domain::external::intake::{
+    use crate::cross_domain::external::intake::{
         AdapterSpec, AnchorFamily, IntakeError, IntakeState, PinnedExternalAnchor,
         RegistrationRequest,
     };
-    use budlum_core::cross_domain::external::profile::DomainState;
-    use budlum_core::cross_domain::external::spec::DomainKey;
-    use budlum_core::cross_domain::external::versioning::VersionPolicy;
+    use crate::cross_domain::external::profile::DomainState;
+    use crate::cross_domain::external::spec::DomainKey;
+    use crate::cross_domain::external::versioning::VersionPolicy;
 
     let voters = [
         WarpVoter::classical(41, 45),

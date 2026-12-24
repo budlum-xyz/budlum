@@ -1300,7 +1300,7 @@ impl ExternalFinalityAdapter for RestakingAvsAdapter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit_observed;
@@ -1664,5 +1664,29 @@ mod tests {
             sigs_b: vec![forged_sig],
         };
         assert!(verify_restaking_slashing(NET, &fx.pinned, &forged_e).is_err());
+    }
+
+    /// The family's row of the shared adapter card.
+    pub(crate) fn card() -> crate::tests::external_adapter_cards::Card {
+        let Fixture {
+            pinned,
+            raw: golden,
+            ..
+        } = build_fixture();
+        let policy = VerificationPolicy {
+            min_depth: 100,
+            require_declared_match: true,
+            max_age: 1_000,
+            now: 500,
+            require_slashable: true,
+        };
+        crate::tests::external_adapter_cards::Card {
+            spec: crate::cross_domain::external::intake::AdapterSpec::RestakingAvs {
+                network: golden.network.clone(),
+                pinned: Some(pinned),
+            },
+            policy,
+            golden,
+        }
     }
 }
