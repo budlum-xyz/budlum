@@ -157,6 +157,46 @@ pub(crate) fn unification_merkle_root(domain_tag: &[u8], leaves: &[Hash32]) -> H
     merkle_root_envelope(domain_tag, leaves.len(), &tree_root)
 }
 
+/// Every level of the tree over `leaves`, the hashed leaves first and the
+/// single top node last. Building it once serves every leaf's proof.
+fn merkle_levels(domain_tag: &[u8], leaves: &[Hash32]) -> Vec<Vec<Hash32>> {
+    let mut level: Vec<Hash32> = leaves
+        .iter()
+        .enumerate()
+        .map(|(i, leaf)| merkle_leaf_hash(domain_tag, i, leaf))
+        .collect();
+    let mut levels = Vec::new();
+    while level.len() > 1 {
+        let next = level
+            .chunks(2)
+            .filter_map(|pair| match pair {
+                [left, right] => Some(merkle_node_hash(domain_tag, left, right)),
+                [lone] => Some(merkle_odd_hash(domain_tag, lone)),
+                _ => None,
+            })
+            .collect();
+        levels.push(std::mem::replace(&mut level, next));
+    }
+    levels.push(level);
+    levels
+}
+
+/// The siblings of `leaf_index` on the way up `levels`.
+fn siblings_in(levels: &[Vec<Hash32>], leaf_index: usize) -> Option<Vec<Hash32>> {
+    levels.first()?.get(leaf_index)?;
+    let mut idx = leaf_index;
+    let mut proof = Vec::new();
+    for level in levels.iter().take(levels.len().saturating_sub(1)) {
+        if idx.is_multiple_of(2) {
+            proof.extend(level.get(idx + 1));
+        } else {
+            proof.push(*level.get(idx - 1)?);
+        }
+        idx /= 2;
+    }
+    Some(proof)
+}
+
 /// Builds a sibling inclusion proof for `leaf_index` in `leaves`.
 #[must_use]
 pub(crate) fn build_merkle_proof(
@@ -164,36 +204,16 @@ pub(crate) fn build_merkle_proof(
     leaves: &[Hash32],
     leaf_index: usize,
 ) -> Option<Vec<Hash32>> {
-    if leaf_index >= leaves.len() {
-        return None;
-    }
-    let mut level: Vec<Hash32> = leaves
-        .iter()
-        .enumerate()
-        .map(|(i, leaf)| merkle_leaf_hash(domain_tag, i, leaf))
-        .collect();
-    let mut idx = leaf_index;
-    let mut proof = Vec::new();
-    while level.len() > 1 {
-        if idx.is_multiple_of(2) {
-            if let Some(&right) = level.get(idx + 1) {
-                proof.push(right);
-            }
-        } else {
-            proof.push(*level.get(idx - 1)?);
-        }
-        let mut next = Vec::with_capacity(level.len().div_ceil(2));
-        for pair in level.chunks(2) {
-            match pair {
-                [left, right] => next.push(merkle_node_hash(domain_tag, left, right)),
-                [lone] => next.push(merkle_odd_hash(domain_tag, lone)),
-                _ => {}
-            }
-        }
-        level = next;
-        idx /= 2;
-    }
-    Some(proof)
+    siblings_in(&merkle_levels(domain_tag, leaves), leaf_index)
+}
+
+/// The sibling inclusion proof of every leaf, in order, from one tree.
+#[must_use]
+pub(crate) fn build_merkle_proofs(domain_tag: &[u8], leaves: &[Hash32]) -> Vec<Vec<Hash32>> {
+    let levels = merkle_levels(domain_tag, leaves);
+    (0..leaves.len())
+        .filter_map(|index| siblings_in(&levels, index))
+        .collect()
 }
 
 /// Verifies a sibling inclusion proof against `root` for `leaf` at `leaf_index`.

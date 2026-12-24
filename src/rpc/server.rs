@@ -2490,6 +2490,24 @@ fn page_list_response<T>(
     offset: Option<usize>,
     limit: Option<usize>,
 ) -> Result<Vec<T>, ErrorObjectOwned> {
+    let (skip, take) = page_bounds(offset, limit)?;
+    Ok(items.drain(skip.min(items.len())..).take(take).collect())
+}
+
+/// One page of a marketplace table, as the chain actor reads it.
+fn market_page(
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<crate::data_market::MarketRows, ErrorObjectOwned> {
+    let (skip, take) = page_bounds(offset, limit)?;
+    Ok(crate::data_market::MarketRows::Slice { skip, take })
+}
+
+/// The rows a page skips and takes.
+fn page_bounds(
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<(usize, usize), ErrorObjectOwned> {
     let take = match limit {
         None => MAX_LIST_RESPONSE_ITEMS,
         Some(0) => {
@@ -2508,8 +2526,7 @@ fn page_list_response<T>(
         }
         Some(n) => n,
     };
-    let skip = offset.unwrap_or(0).min(items.len());
-    Ok(items.drain(skip..).take(take).collect())
+    Ok((offset.unwrap_or(0), take))
 }
 
 fn is_per_ip_rate_limited(
@@ -4543,48 +4560,58 @@ impl BudlumApiServer for RpcServer {
                 None::<()>,
             ));
         };
-        // The same construction the intake uses: rebuild the adapter from
-        // the stored spec, with the stored golden, and run the adapter's own
-        // probes. Nothing here mutates the registry - this is the dry run.
-        let bls = matches!(
-            entry.spec,
-            crate::cross_domain::external::AdapterSpec::EthereumSync { .. }
-        )
-        .then(crate::cross_domain::external::IntakeState::production_bls);
-        let adapter = entry.spec.build(bls, Some(entry.golden.clone()));
-        let golden_verified = adapter.verify(&entry.golden, &entry.policy).is_ok();
-        let probes: Vec<serde_json::Value> = adapter
-            .fault_probes()
-            .iter()
-            .map(|probe| {
-                // The corrupted evidence itself, applied by the same patch
-                // engine the harness uses: its digest lets an operator
-                // replay the exact probe bytes against another node.
-                let corrupted_digest = apply_patch(&entry.golden, &probe.patch)
-                    .ok()
-                    .map(|corrupted| format!("0x{}", hex::encode(corrupted.digest())));
-                let outcome = run_probe(adapter.as_ref(), &entry.golden, probe, &entry.policy);
-                let (verdict, detail) = match &outcome {
-                    ProbeOutcome::Refused { kind } => ("refused", kind.as_str().to_string()),
-                    ProbeOutcome::Accepted => (
-                        "ACCEPTED-CORRUPTION",
-                        "the adapter accepted corrupted evidence".to_string(),
-                    ),
-                    ProbeOutcome::WrongRefusal { got, wanted } => (
-                        "wrong-refusal",
-                        format!("got {}, wanted {}", got.as_str(), wanted.as_str()),
-                    ),
-                    ProbeOutcome::NotApplicable { reason } => ("not-applicable", reason.clone()),
-                };
-                serde_json::json!({
-                    "name": probe.name,
-                    "verdict": verdict,
-                    "detail": detail,
-                    "corruptedEvidenceDigest": corrupted_digest,
-                    "passed": matches!(outcome, ProbeOutcome::Refused { .. }),
+        // Every probe is one more run of the adapter's whole verifier (for a
+        // sync committee, a pairing over its keys): they run on the blocking
+        // pool, where they hold no connection's worker.
+        let (golden_verified, probes) = tokio::task::spawn_blocking(move || {
+            // The same construction the intake uses: rebuild the adapter from
+            // the stored spec, with the stored golden, and run the adapter's own
+            // probes. Nothing here mutates the registry - this is the dry run.
+            let bls = matches!(
+                entry.spec,
+                crate::cross_domain::external::AdapterSpec::EthereumSync { .. }
+            )
+            .then(crate::cross_domain::external::IntakeState::production_bls);
+            let adapter = entry.spec.build(bls, Some(entry.golden.clone()));
+            let golden_verified = adapter.verify(&entry.golden, &entry.policy).is_ok();
+            let probes: Vec<serde_json::Value> = adapter
+                .fault_probes()
+                .iter()
+                .map(|probe| {
+                    // The corrupted evidence itself, applied by the same patch
+                    // engine the harness uses: its digest lets an operator
+                    // replay the exact probe bytes against another node.
+                    let corrupted_digest = apply_patch(&entry.golden, &probe.patch)
+                        .ok()
+                        .map(|corrupted| format!("0x{}", hex::encode(corrupted.digest())));
+                    let outcome = run_probe(adapter.as_ref(), &entry.golden, probe, &entry.policy);
+                    let (verdict, detail) = match &outcome {
+                        ProbeOutcome::Refused { kind } => ("refused", kind.as_str().to_string()),
+                        ProbeOutcome::Accepted => (
+                            "ACCEPTED-CORRUPTION",
+                            "the adapter accepted corrupted evidence".to_string(),
+                        ),
+                        ProbeOutcome::WrongRefusal { got, wanted } => (
+                            "wrong-refusal",
+                            format!("got {}, wanted {}", got.as_str(), wanted.as_str()),
+                        ),
+                        ProbeOutcome::NotApplicable { reason } => {
+                            ("not-applicable", reason.clone())
+                        }
+                    };
+                    serde_json::json!({
+                        "name": probe.name,
+                        "verdict": verdict,
+                        "detail": detail,
+                        "corruptedEvidenceDigest": corrupted_digest,
+                        "passed": matches!(outcome, ProbeOutcome::Refused { .. }),
+                    })
                 })
-            })
-            .collect();
+                .collect();
+            (golden_verified, probes)
+        })
+        .await
+        .map_err(|_| ErrorObjectOwned::owned(-32603, "the probe run was lost", None::<()>))?;
         let passed = probes
             .iter()
             .filter(|p| p["passed"].as_bool().unwrap_or(false))
@@ -5313,7 +5340,10 @@ impl BudlumApiServer for RpcServer {
         let pending_total: u64 = exits
             .iter()
             .fold(0u64, |sum, entry| sum.saturating_add(entry.amount));
-        let positions: Vec<serde_json::Value> = positions
+        // One validator's delegators are not bounded: the totals are over all
+        // of them, the lists over the first page.
+        let (position_count, exit_count) = (positions.len(), exits.len());
+        let positions: Vec<serde_json::Value> = cap_list_response(positions)
             .into_iter()
             .map(|position| {
                 serde_json::json!({
@@ -5323,7 +5353,7 @@ impl BudlumApiServer for RpcServer {
                 })
             })
             .collect();
-        let exits: Vec<serde_json::Value> = exits
+        let exits: Vec<serde_json::Value> = cap_list_response(exits)
             .into_iter()
             .map(|entry| {
                 serde_json::json!({
@@ -5338,6 +5368,8 @@ impl BudlumApiServer for RpcServer {
             "validator": Self::to_0x_hash(validator.to_hex()),
             "activeDelegatedStake": total,
             "pendingDelegationExit": pending_total,
+            "positionCount": position_count,
+            "exitCount": exit_count,
             "positions": positions,
             "exits": exits,
         }))
@@ -5993,9 +6025,9 @@ impl BudlumApiServer for RpcServer {
         let domains = catalog.list();
         let root_bytes = catalog.catalog_root();
         let root = hex::encode(root_bytes);
-        let inclusion_proofs: Vec<crate::unification::UniversalDomainInclusionProof> = domains
-            .iter()
-            .filter_map(|d| catalog.prove_domain_inclusion(d.domain_id))
+        let inclusion_proofs: Vec<crate::unification::UniversalDomainInclusionProof> = catalog
+            .prove_all_domains()
+            .into_iter()
             .filter(|proof| proof.verify(&root_bytes))
             .collect();
         let template_count =
@@ -7795,14 +7827,8 @@ impl BudlumApiServer for RpcServer {
         offset: Option<usize>,
         limit: Option<usize>,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let active: Vec<_> = self
-            .chain
-            .market_get_offers()
-            .await
-            .into_iter()
-            .filter(|offer| offer.active)
-            .collect();
-        let offers = page_list_response(active, offset, limit)?;
+        let (skip, take) = page_bounds(offset, limit)?;
+        let offers = self.chain.market_get_offers(skip, take).await;
         Ok(serde_json::json!(offers))
     }
 
@@ -7914,7 +7940,10 @@ impl BudlumApiServer for RpcServer {
         offset: Option<usize>,
         limit: Option<usize>,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let assets = page_list_response(self.chain.pollen_get_data_assets().await, offset, limit)?;
+        let assets = self
+            .chain
+            .pollen_get_data_assets(market_page(offset, limit)?)
+            .await;
         Ok(serde_json::json!(assets))
     }
 
@@ -7923,8 +7952,10 @@ impl BudlumApiServer for RpcServer {
         offset: Option<usize>,
         limit: Option<usize>,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let grants =
-            page_list_response(self.chain.pollen_get_access_grants().await, offset, limit)?;
+        let grants = self
+            .chain
+            .pollen_get_access_grants(market_page(offset, limit)?)
+            .await;
         Ok(serde_json::json!(grants))
     }
 
@@ -7933,11 +7964,10 @@ impl BudlumApiServer for RpcServer {
         offset: Option<usize>,
         limit: Option<usize>,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let authorizations = page_list_response(
-            self.chain.pollen_get_sale_authorizations().await,
-            offset,
-            limit,
-        )?;
+        let authorizations = self
+            .chain
+            .pollen_get_sale_authorizations(market_page(offset, limit)?)
+            .await;
         Ok(serde_json::json!(authorizations))
     }
 
@@ -7946,11 +7976,10 @@ impl BudlumApiServer for RpcServer {
         offset: Option<usize>,
         limit: Option<usize>,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let receipts = page_list_response(
-            self.chain.pollen_get_purchase_receipts().await,
-            offset,
-            limit,
-        )?;
+        let receipts = self
+            .chain
+            .pollen_get_purchase_receipts(market_page(offset, limit)?)
+            .await;
         Ok(serde_json::json!(receipts))
     }
 
@@ -8094,14 +8123,20 @@ impl BudlumApiServer for RpcServer {
             ErrorObjectOwned::owned(-32602, format!("Invalid grantee address: {e}"), None::<()>)
         })?;
 
-        let authorizations = self.chain.pollen_get_sale_authorizations().await;
+        let authorizations = self
+            .chain
+            .pollen_get_sale_authorizations(crate::data_market::MarketRows::One(authorization_id))
+            .await;
         let authorization = authorizations
             .into_iter()
             .find(|auth| auth.authorization_id == authorization_id)
             .ok_or_else(|| {
                 ErrorObjectOwned::owned(-32602, "SaleAuthorization not found", None::<()>)
             })?;
-        let data_assets = self.chain.pollen_get_data_assets().await;
+        let data_assets = self
+            .chain
+            .pollen_get_data_assets(crate::data_market::MarketRows::One(authorization.asset_id))
+            .await;
         let asset = data_assets
             .into_iter()
             .find(|asset| asset.asset_id == authorization.asset_id)
@@ -8370,9 +8405,12 @@ impl BudlumApiServer for RpcServer {
             } else {
                 None
             };
-            let data_assets = self.chain.pollen_get_data_assets().await;
-            let access_grants = self.chain.pollen_get_access_grants().await;
-            let sale_authorizations = self.chain.pollen_get_sale_authorizations().await;
+            let owner_rows = crate::data_market::MarketRows::Of(
+                resolved.as_ref().map_or_else(Address::zero, |r| r.owner),
+            );
+            let data_assets = self.chain.pollen_get_data_assets(owner_rows).await;
+            let access_grants = self.chain.pollen_get_access_grants(owner_rows).await;
+            let sale_authorizations = self.chain.pollen_get_sale_authorizations(owner_rows).await;
             let mut profile = crate::wallet::identity_profile::build_identity_profile_verified(
                 name,
                 resolved,
@@ -8426,9 +8464,12 @@ impl BudlumApiServer for RpcServer {
             } else {
                 None
             };
-            let data_assets = self.chain.pollen_get_data_assets().await;
-            let access_grants = self.chain.pollen_get_access_grants().await;
-            let sale_authorizations = self.chain.pollen_get_sale_authorizations().await;
+            let owner_rows = crate::data_market::MarketRows::Of(
+                resolved.as_ref().map_or_else(Address::zero, |r| r.owner),
+            );
+            let data_assets = self.chain.pollen_get_data_assets(owner_rows).await;
+            let access_grants = self.chain.pollen_get_access_grants(owner_rows).await;
+            let sale_authorizations = self.chain.pollen_get_sale_authorizations(owner_rows).await;
             let mut profile = crate::wallet::identity_profile::build_identity_profile_verified(
                 name,
                 resolved,
@@ -8469,9 +8510,10 @@ impl BudlumApiServer for RpcServer {
         })?;
         let balance = self.chain.get_balance(&address).await;
         let nonce = self.chain.get_nonce(&address).await;
-        let data_assets = self.chain.pollen_get_data_assets().await;
-        let access_grants = self.chain.pollen_get_access_grants().await;
-        let sale_authorizations = self.chain.pollen_get_sale_authorizations().await;
+        let own = crate::data_market::MarketRows::Of(address);
+        let data_assets = self.chain.pollen_get_data_assets(own).await;
+        let access_grants = self.chain.pollen_get_access_grants(own).await;
+        let sale_authorizations = self.chain.pollen_get_sale_authorizations(own).await;
         let context = crate::explorer_evidence::build_wallet_context(
             address,
             balance,
@@ -9437,7 +9479,9 @@ impl BudlumApiServer for RpcServer {
         };
 
         let payments = self.chain.get_ai_agent_payments(addr, dir).await;
-        let payments_json: Vec<serde_json::Value> = payments
+        // Anyone may pay an agent, so the list is one page; the count is all.
+        let payment_count = payments.len();
+        let payments_json: Vec<serde_json::Value> = cap_list_response(payments)
             .iter()
             .map(|p| {
                 serde_json::json!({
@@ -9457,7 +9501,7 @@ impl BudlumApiServer for RpcServer {
         Ok(serde_json::json!({
             "agent": agent,
             "direction": direction,
-            "payment_count": payments_json.len(),
+            "payment_count": payment_count,
             "payments": payments_json,
         }))
     }

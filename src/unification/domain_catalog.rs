@@ -11,8 +11,8 @@
 use crate::domain::types::{ConsensusKind, DomainId, Hash32};
 use crate::object_layer::family::HomeVmFamily;
 use crate::unification::{
-    build_merkle_proof, hash_domain_fields, unification_merkle_root, validate_safe_label,
-    verify_merkle_proof,
+    build_merkle_proof, build_merkle_proofs, hash_domain_fields, unification_merkle_root,
+    validate_safe_label, verify_merkle_proof,
 };
 use budlum_uel_abi::EeId;
 use serde::{Deserialize, Serialize};
@@ -773,6 +773,32 @@ impl UniversalDomainCatalog {
             siblings,
         })
     }
+
+    /// The inclusion proof of every domain, in catalog order. The tree is
+    /// built once: one [`Self::prove_domain_inclusion`] per domain rebuilds
+    /// it each time, which at the registry's ceiling of 4096 domains is some
+    /// fifty million hashes for one public read.
+    #[must_use]
+    pub fn prove_all_domains(&self) -> Vec<UniversalDomainInclusionProof> {
+        let leaves: Vec<Hash32> = self
+            .domains
+            .values()
+            .map(UniversalDomainRecord::commitment_hash)
+            .collect();
+        build_merkle_proofs(b"BDLM_UNIVERSAL_CATALOG_V1", &leaves)
+            .into_iter()
+            .zip(self.domains.values())
+            .enumerate()
+            .map(
+                |(leaf_index, (siblings, record))| UniversalDomainInclusionProof {
+                    record: record.clone(),
+                    leaf_index,
+                    leaf_count: leaves.len(),
+                    siblings,
+                },
+            )
+            .collect()
+    }
 }
 
 /// Self-contained Merkle inclusion proof against [`UniversalDomainCatalog::catalog_root`].
@@ -1067,5 +1093,30 @@ mod tests {
 
         // Unregistered domain yields None.
         assert!(catalog.prove_domain_inclusion(u32::MAX - 7).is_none());
+    }
+
+    /// One tree answers every domain with the proof its own call gives, for
+    /// counts on both sides of a full level, and none for an empty catalog.
+    #[test]
+    fn the_proofs_of_one_tree_are_the_proofs_of_each_domain() {
+        let full = UniversalDomainCatalog::with_canonical_ecosystems();
+        for count in 0..=full.len().min(9) {
+            let catalog = UniversalDomainCatalog {
+                by_caip2: BTreeMap::new(),
+                domains: full
+                    .domains
+                    .iter()
+                    .take(count)
+                    .map(|(id, record)| (*id, record.clone()))
+                    .collect(),
+            };
+            let root = catalog.catalog_root();
+            let all = catalog.prove_all_domains();
+            assert_eq!(all.len(), count);
+            for (proof, id) in all.iter().zip(catalog.domains.keys()) {
+                assert_eq!(Some(proof), catalog.prove_domain_inclusion(*id).as_ref());
+                assert!(proof.verify(&root), "{count} domains, domain {id}");
+            }
+        }
     }
 }
