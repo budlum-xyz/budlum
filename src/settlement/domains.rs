@@ -52,6 +52,7 @@ use crate::cross_domain::external::BlsVerifier;
 use crate::domain::finality_proof_model::{
     BINDS_EVENT_ROOT, BINDS_PARENT_HASH, BINDS_STATE_ROOT, BINDS_TX_ROOT,
 };
+use crate::domain::sovereign::SovereignTemplateView;
 use crate::domain::{
     hash_finality_proof, BftFinalityAdapter, BitcoinSpvFinalityAdapter, ConsensusDomain,
     ConsensusKind, DagFinalityAdapter, DomainCommitment, DomainFinalityAdapter, DomainId,
@@ -1893,15 +1894,40 @@ pub fn accept_verified_commitment(
 /// # Errors
 ///
 /// The registry's refusal: unknown domain, kind or operator mismatch, or an
-/// invalid template.
+/// invalid template. A template that says the authorities are known by KYC is
+/// also refused while the domain has no admin: nobody admits anybody there and
+/// every registered key counts.
 pub fn register_sovereign_template(
     state: &mut AccountState,
     template: SovereignDomainTemplate,
 ) -> Result<(), String> {
+    if template.requires_kyc && !state.poa_is_permissioned(template.domain_id) {
+        return Err(format!(
+            "domain {} admits nobody by KYC: seat its first admin (PoaAddAdmin) before a \
+             template says so",
+            template.domain_id
+        ));
+    }
     let registries = &mut state.settlement;
     registries
         .sovereign
         .register_template_for_domain(template, &registries.domains)
+}
+
+/// The template of `domain_id` beside what the chain knows of the domain.
+#[must_use]
+pub fn sovereign_template_view(
+    state: &AccountState,
+    domain_id: DomainId,
+) -> Option<SovereignTemplateView> {
+    let template = state.settlement.sovereign.templates.get(&domain_id)?;
+    let domain = state.settlement.domains.get(domain_id)?;
+    Some(SovereignTemplateView {
+        domain_status: domain.status.into(),
+        admission_enforced: state.poa_is_permissioned(domain_id),
+        authority_set_current: template.compliance.authority_set_hash == domain.validator_set_hash,
+        template: template.clone(),
+    })
 }
 
 /// `submission` with the proof its posted parts make.

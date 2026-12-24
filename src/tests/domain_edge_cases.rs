@@ -319,6 +319,7 @@ mod tests {
             evidence,
             DomainLifecycleState::Draft,
         );
+        bc.state.poa_onboarding.add_admin(77, operator);
         let root_before = bc.sovereign_template_root();
         bc.register_sovereign_template(matching)
             .expect("a matching template has to be accepted");

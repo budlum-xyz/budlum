@@ -397,7 +397,7 @@ pub enum ChainCommand {
     GetRelayerIntent([u8; 32], oneshot::Sender<serde_json::Value>),
     GetSovereignTemplate(
         crate::domain::types::DomainId,
-        oneshot::Sender<Option<crate::domain::SovereignDomainTemplate>>,
+        oneshot::Sender<Option<crate::domain::sovereign::SovereignTemplateView>>,
     ),
     ValidateSovereignAuditExport(
         Box<crate::domain::sovereign::AuditExportBundle>,
@@ -2140,7 +2140,7 @@ impl ChainHandle {
     pub async fn get_sovereign_template(
         &self,
         domain_id: crate::domain::types::DomainId,
-    ) -> Option<crate::domain::SovereignDomainTemplate> {
+    ) -> Option<crate::domain::sovereign::SovereignTemplateView> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
@@ -4129,15 +4129,10 @@ impl ChainActor {
                     }));
                 }
                 ChainCommand::GetSovereignTemplate(domain_id, tx) => {
-                    let _ = tx.send(
-                        self.blockchain
-                            .state
-                            .settlement
-                            .sovereign
-                            .templates
-                            .get(&domain_id)
-                            .cloned(),
-                    );
+                    let _ = tx.send(crate::settlement::domains::sovereign_template_view(
+                        &self.blockchain.state,
+                        domain_id,
+                    ));
                 }
                 ChainCommand::GetSovereignAuditRoots(domain_id, (from, to), res_tx) => {
                     let _ = res_tx.send(self.blockchain.sovereign_audit_roots(domain_id, from, to));

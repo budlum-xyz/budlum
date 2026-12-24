@@ -1386,7 +1386,7 @@
       "x-listener": "operator"
     },
     {
-      "description": "Read the state-rooted sovereign template for a consensus domain.",
+      "description": "The sovereign template of a consensus domain, which is its operator's\nword, and beside it what the chain knows: `domain_status`,\n`admission_enforced` (only admitted authorities count) and\n`authority_set_current` (the template names the set the domain runs\nwith).",
       "name": "bud_getSovereignTemplate",
       "paramStructure": "by-position",
       "params": [
@@ -1403,7 +1403,7 @@
         "name": "result",
         "schema": {}
       },
-      "summary": "Read the state-rooted sovereign template for a consensus domain.",
+      "summary": "The sovereign template of a consensus domain, which is its operator's word, and beside it what the chain knows: `domain_status`, `admission_enforced` (only admitted authorities count) and `authority_set_current` (the template names the set the domain runs with).",
       "x-effect": "read",
       "x-listener": "public"
     },
