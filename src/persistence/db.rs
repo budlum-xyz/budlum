@@ -110,7 +110,7 @@ fn decode<T: DeserializeOwned>(value: &[u8]) -> std::io::Result<T> {
 }
 
 /// The last header each producer signed per height, with its signature.
-pub type SeenBlockMap = HashMap<(Address, u64), (BlockHeader, Vec<u8>)>;
+type SeenBlockMap = HashMap<(Address, u64), (BlockHeader, Vec<u8>)>;
 
 /// Everything one block changes in the store, written in one batch.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -607,7 +607,8 @@ impl Storage {
     ///
     /// Propagates `std::io::Error` from the step that failed; its variants name the refused
     /// conditions.
-    pub fn insert_block(&self, block: &Block) -> std::io::Result<()> {
+    #[cfg(test)]
+    pub(crate) fn insert_block(&self, block: &Block) -> std::io::Result<()> {
         let key = block.hash.clone();
         let val = encode(block)?;
         let height_key = format!("HEIGHT:{}", block.index);
@@ -908,6 +909,8 @@ impl Storage {
             Ok(None)
         }
     }
+    /// This function is exposed for the tests in `src/tests/hardening.rs`.
+    ///
     /// # Errors
     ///
     /// Propagates `std::io::Error` from the step that failed; its variants name the refused
@@ -927,7 +930,7 @@ impl Storage {
     ///
     /// Propagates `std::io::Error` from the step that failed; its variants name the refused
     /// conditions.
-    pub fn get_canonical_height(&self) -> std::io::Result<u64> {
+    fn get_canonical_height(&self) -> std::io::Result<u64> {
         if let Some(val) = self.db.get("CANONICAL_HEIGHT")? {
             let s = from_utf8(&val)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -1359,7 +1362,8 @@ impl Storage {
     ///
     /// Propagates `std::io::Error` from the step that failed; its variants name the refused
     /// conditions.
-    pub fn save_canonical_height(&self, height: u64) -> std::io::Result<()> {
+    #[cfg(test)]
+    pub(crate) fn save_canonical_height(&self, height: u64) -> std::io::Result<()> {
         self.db
             .insert("CANONICAL_HEIGHT", height.to_string().as_bytes())?;
         self.db.flush()?;
@@ -1551,7 +1555,8 @@ impl Storage {
     ///
     /// Propagates `std::io::Error` from the step that failed; its variants name the refused
     /// conditions.
-    pub fn save_bridge_state(&self, bridge_state: &BridgeState) -> std::io::Result<()> {
+    #[cfg(test)]
+    pub(crate) fn save_bridge_state(&self, bridge_state: &BridgeState) -> std::io::Result<()> {
         let val = encode(bridge_state)?;
         self.db.insert(b"BRIDGE_STATE", val)?;
         self.db.flush()?;
@@ -1562,7 +1567,8 @@ impl Storage {
     ///
     /// Propagates `std::io::Error` from the step that failed; its variants name the refused
     /// conditions.
-    pub fn load_bridge_state(&self) -> std::io::Result<Option<BridgeState>> {
+    #[cfg(test)]
+    pub(crate) fn load_bridge_state(&self) -> std::io::Result<Option<BridgeState>> {
         if let Some(val) = self.db.get(b"BRIDGE_STATE")? {
             // One shape only. Two shorter shapes used to be accepted here
             // and filled in with empty maps: one without the settled queue,
@@ -1606,7 +1612,8 @@ impl Storage {
     ///
     /// Propagates `std::io::Error` from the step that failed; its variants name the refused
     /// conditions.
-    pub fn save_last_hash(&self, hash: &str) -> std::io::Result<()> {
+    #[cfg(test)]
+    pub(crate) fn save_last_hash(&self, hash: &str) -> std::io::Result<()> {
         self.db.insert("LAST", hash.as_bytes())?;
         self.db.flush()?;
         Ok(())
@@ -1615,7 +1622,7 @@ impl Storage {
     ///
     /// Propagates `std::io::Error` from the step that failed; its variants name the refused
     /// conditions.
-    pub fn get_last_hash(&self) -> std::io::Result<Option<String>> {
+    fn get_last_hash(&self) -> std::io::Result<Option<String>> {
         if let Some(val) = self.db.get("LAST")? {
             let hash = from_utf8(&val)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
@@ -1719,7 +1726,8 @@ impl Storage {
     ///
     /// Propagates `std::io::Error` from the step that failed; its variants name the refused
     /// conditions.
-    pub fn save_tx_index(&self, tx_hash: &str, block_height: u64) -> std::io::Result<()> {
+    #[cfg(test)]
+    pub(crate) fn save_tx_index(&self, tx_hash: &str, block_height: u64) -> std::io::Result<()> {
         let key = format!("TX_IDX:{tx_hash}");
         self.db
             .insert(key.as_bytes(), block_height.to_string().as_bytes())?;
@@ -1750,7 +1758,8 @@ impl Storage {
     ///
     /// Propagates `std::io::Error` from the step that failed; its variants name the refused
     /// conditions.
-    pub fn save_account(&self, pubkey: &Address, account: &Account) -> std::io::Result<()> {
+    #[cfg(test)]
+    pub(crate) fn save_account(&self, pubkey: &Address, account: &Account) -> std::io::Result<()> {
         let key = format!("ACCT:{pubkey}");
         let val = encode(account)?;
         self.db.insert(key.as_bytes(), val)?;
