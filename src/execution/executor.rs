@@ -4114,6 +4114,21 @@ impl Executor {
                     )),
                     _ => None,
                 };
+                // A binding rests on the remote key's classical signature
+                // alone. Under the alarm nobody can tell its owner from who
+                // broke the curve, and a binding taken stays taken.
+                if matches!(
+                    identity_tx,
+                    crate::registry::identity::IdentityTx::BindAccount { .. }
+                ) && !crate::security::alarm_effects::registration_open(
+                    state.settlement.quantum.alarm(),
+                    crate::crypto::scheme::SchemeId::ED25519,
+                ) {
+                    return Err(BudlumError::validation(
+                        "account_binding_alarm",
+                        "the quantum alarm takes no new binding of a classical account",
+                    ));
+                }
                 // A registration into a full registry retires the dead
                 // records to make room. Their rows close inside the
                 // registry, which holds no money, so their deposits come

@@ -1310,7 +1310,14 @@ impl DomainFinalityAdapter for PoSFinalityAdapter {
             FinalityProof::PoS {
                 cert,
                 validator_snapshot,
-            } => verify_pos_cert(domain, commitment, cert, validator_snapshot),
+            } => {
+                if let Some(rejected) =
+                    reject_retired_scheme(registry, SchemeId::BLS12381_MINSIG, "PoS")
+                {
+                    return Ok(rejected);
+                }
+                verify_pos_cert(domain, commitment, cert, validator_snapshot)
+            }
             FinalityProof::PoSPq {
                 cert,
                 validator_snapshot,
@@ -1823,6 +1830,9 @@ impl DomainFinalityAdapter for PoAFinalityAdapter {
         {
             return self.verify_poa_pq(registry, domain, commitment, authorities, signatures);
         }
+        if let Some(rejected) = reject_retired_scheme(registry, SchemeId::ED25519, "PoA") {
+            return Ok(rejected);
+        }
         // PoA finality now verifies REAL ed25519 signatures from the
         // Approved authority set (count-based quorum), instead of trusting a
         // Self-reported signer_count. `domain` and `commitment` are genuinely
@@ -1952,7 +1962,14 @@ impl DomainFinalityAdapter for BftFinalityAdapter {
                 commit_hash,
                 cert,
                 validator_snapshot,
-            } => verify_bft_cert(domain, commitment, commit_hash, cert, validator_snapshot),
+            } => {
+                if let Some(rejected) =
+                    reject_retired_scheme(registry, SchemeId::BLS12381_MINSIG, "BFT")
+                {
+                    return Ok(rejected);
+                }
+                verify_bft_cert(domain, commitment, commit_hash, cert, validator_snapshot)
+            }
             FinalityProof::BftPq {
                 round: _,
                 commit_hash,
@@ -2252,10 +2269,10 @@ impl DomainFinalityAdapter for AttestationQuorumFinality {
                 authorities,
                 signatures,
             } => {
-                if !registry.scheme_verifies(crate::crypto::scheme::SchemeId::ED25519) {
-                    return Ok(FinalityStatus::Rejected(
-                        "Attestation quorum Ed25519 scheme is retired by registry".into(),
-                    ));
+                if let Some(rejected) =
+                    reject_retired_scheme(registry, SchemeId::ED25519, "Attestation quorum")
+                {
+                    return Ok(rejected);
                 }
                 if authorities.is_empty() || signatures.is_empty() {
                     return Ok(FinalityStatus::Rejected(
@@ -2309,10 +2326,10 @@ impl DomainFinalityAdapter for AttestationQuorumFinality {
                 cert,
                 validator_snapshot,
             } => {
-                if !registry.scheme_verifies(crate::crypto::scheme::SchemeId::BLS12381_MINSIG) {
-                    return Ok(FinalityStatus::Rejected(
-                        "Attestation quorum BLS12-381 scheme is retired by registry".into(),
-                    ));
+                if let Some(rejected) =
+                    reject_retired_scheme(registry, SchemeId::BLS12381_MINSIG, "Attestation quorum")
+                {
+                    return Ok(rejected);
                 }
                 // Real PoS verification - same checks as
                 // PosFinalityAdapter (lines 470-525). Previously this branch only
@@ -2395,10 +2412,12 @@ impl DomainFinalityAdapter for AttestationQuorumFinality {
                 cert,
                 validator_snapshot,
             } => {
-                if !registry.scheme_verifies(crate::crypto::scheme::SchemeId::BLS12381_MINSIG) {
-                    return Ok(FinalityStatus::Rejected(
-                        "Attestation quorum BFT BLS12-381 scheme is retired by registry".into(),
-                    ));
+                if let Some(rejected) = reject_retired_scheme(
+                    registry,
+                    SchemeId::BLS12381_MINSIG,
+                    "Attestation quorum BFT",
+                ) {
+                    return Ok(rejected);
                 }
                 // Real BFT verification - same checks as
                 // BftFinalityAdapter (lines 665-730). Previously this branch only
@@ -2896,6 +2915,21 @@ fn dag_family_pq_quorum(
     }
 }
 
+/// Refuse a classical quorum proof whose one signature scheme the chain
+/// disabled: whoever breaks the curve signs for every member.
+fn reject_retired_scheme(
+    registry: &crate::crypto::scheme::SchemeStatusRegistry,
+    scheme: SchemeId,
+    label: &str,
+) -> Option<FinalityStatus> {
+    (!registry.scheme_verifies(scheme)).then(|| {
+        FinalityStatus::Rejected(format!(
+            "{label} proof is signed with {}, a scheme retired by registry",
+            scheme.short_name().unwrap_or("an unknown scheme")
+        ))
+    })
+}
+
 /// The agreement half every classical DAG-family proof shares: distinct registered
 /// authorities, real signatures over one message, two thirds of the set.
 ///
@@ -2910,10 +2944,8 @@ fn dag_family_quorum(
     msg: &[u8],
     label: &str,
 ) -> Result<FinalityStatus, FinalityError> {
-    if !registry.scheme_verifies(crate::crypto::scheme::SchemeId::ED25519) {
-        return Ok(FinalityStatus::Rejected(format!(
-            "{label} classical Ed25519 scheme is retired by registry"
-        )));
+    if let Some(rejected) = reject_retired_scheme(registry, SchemeId::ED25519, label) {
+        return Ok(rejected);
     }
     if authorities.is_empty() {
         return Ok(FinalityStatus::Rejected(format!(
@@ -5093,6 +5125,77 @@ mod tests {
             &mut facts,
         );
         assert_eq!(facts.count(lane), 1);
+    }
+
+    /// A quorum that only a disabled curve signed finalizes nothing, whatever
+    /// adapter reads it. The attestation and DAG families asked the scheme
+    /// registry; `PoS`, BFT and `PoA` did not.
+    #[test]
+    fn a_quorum_signed_with_a_disabled_curve_finalizes_nothing() {
+        use crate::crypto::scheme::{SchemeStatus, TransitionSource};
+        let open = crate::crypto::scheme::SchemeStatusRegistry::genesis();
+        let mut closed = open.clone();
+        for scheme in [SchemeId::ED25519, SchemeId::BLS12381_MINSIG] {
+            for to in [SchemeStatus::Deprecated, SchemeStatus::Disabled] {
+                closed
+                    .transition_scheme(scheme, to, TransitionSource::CanaryAlarm)
+                    .expect("one rung forward");
+            }
+        }
+        let snapshot = snapshot_with_pq_keys(&[true, true, true]);
+        let cert = cert_with_bitmap(&snapshot, vec![0b0000_0111]);
+        let pos = FinalityProof::PoS {
+            cert: cert.clone(),
+            validator_snapshot: snapshot.clone(),
+        };
+        let bft = FinalityProof::Bft {
+            round: 0,
+            commit_hash: [1u8; 32],
+            cert,
+            validator_snapshot: snapshot,
+        };
+        let poa = FinalityProof::PoA {
+            authorities: vec![crate::core::address::Address([1; 32])],
+            signatures: vec![PoAAuthoritySignature {
+                authority: crate::core::address::Address([1; 32]),
+                signature: vec![0; 64],
+            }],
+        };
+        let poa_adapter = PoAFinalityAdapter::default();
+        let bft_adapter = BftFinalityAdapter::default();
+        let cases: [(&dyn DomainFinalityAdapter, ConsensusKind, &FinalityProof); 6] = [
+            (&PoSFinalityAdapter, ConsensusKind::PoS, &pos),
+            (&bft_adapter, ConsensusKind::Bft, &bft),
+            (&poa_adapter, ConsensusKind::PoA, &poa),
+            (
+                &AiInferenceFinalityAdapter,
+                ConsensusKind::AiInference,
+                &pos,
+            ),
+            (
+                &AiInferenceFinalityAdapter,
+                ConsensusKind::AiInference,
+                &bft,
+            ),
+            (
+                &AiInferenceFinalityAdapter,
+                ConsensusKind::AiInference,
+                &poa,
+            ),
+        ];
+        for (adapter, kind, proof) in cases {
+            let domain = default_domain(3, kind, 45262, adapter.adapter_name(), 0);
+            let mut commitment = commitment(domain.kind.clone());
+            commitment.domain_id = domain.id;
+            let retired = |registry| {
+                matches!(
+                    adapter.verify_finality_in(registry, &domain, &commitment, proof),
+                    Ok(FinalityStatus::Rejected(reason)) if reason.contains("retired by registry")
+                )
+            };
+            assert!(!retired(&open), "{} while open", adapter.adapter_name());
+            assert!(retired(&closed), "{} once closed", adapter.adapter_name());
+        }
     }
 
     /// A refused or pending proof reports nothing: a fact is a check that

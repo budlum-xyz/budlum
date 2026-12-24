@@ -6,15 +6,16 @@
 //! settlement and external-domain transaction; `Blockchain::handle_finality_cert`
 //! (`src/chain/blockchain.rs`) reads [`bls_required_for_finality`];
 //! `AccountState::register_relayed_cross_domain_message` reads
-//! [`classical_intake`]. Rules are pinned by this file's tests.
+//! [`classical_intake`]; the lift of an alarm (`AccountState`) calls
+//! `sync_foreign_lane`. Rules are pinned by this file's tests.
 //!
 //! The levels, from the alarm of `quantum_canary` (`BUDLUM.md`, "Canaries"):
 //!
 //! | Level | Effect |
 //! |---|---|
 //! | Watch | a classical-class message waits `CLASSICAL_MESSAGE_WAIT_BLOCKS`; the RPC warns |
-//! | Restrict | a classical-class message is no longer taken; account sessions are suspended; the stamp (aggregation) is off; no new classical key registers |
-//! | Isolate | `ED25519` and `BLS12381_MINSIG` go `Disabled` (the classical leg is a dead leg); classical native domains freeze, classical external domains isolate (an heir resting on BLS loses its eligibility); the BLS half leaves finality |
+//! | Restrict | a classical-class message is no longer taken; account sessions are suspended; the stamp (aggregation) is off; no new classical key registers and no foreign account binds; the lane of foreign accounts takes only moves to a post-quantum account |
+//! | Isolate | `ED25519` and `BLS12381_MINSIG` go `Disabled` (the classical leg is a dead leg); classical native domains freeze, classical external domains isolate (an heir resting on BLS loses its eligibility); the BLS half leaves finality; a V4 transaction is refused; the lane of foreign accounts takes only adoptions |
 //!
 //! A broken signature family is separate from the level: its canary takes
 //! the family's rows along the status ladder to `Disabled` in the same
@@ -206,7 +207,16 @@ pub fn apply_to_state(state: &mut AccountState) -> AlarmEffectReport {
             .registry
             .isolate_classical_domains();
     }
+    sync_foreign_lane(state);
     report
+}
+
+/// Put the lane of foreign (classical) accounts at the level of the alarm:
+/// from Restrict on it takes only moves to a post-quantum account, at Isolate
+/// only an adoption. Runs wherever the level changes, up and down.
+pub(crate) fn sync_foreign_lane(state: &mut AccountState) {
+    state.execution_state.foreign_lane.quantum_alert_level =
+        state.settlement.quantum.alarm().level().into();
 }
 
 /// Freeze the active classical domains, and suspend the relayer intents on
@@ -360,6 +370,29 @@ mod tests {
                 Some(crate::domain::types::DomainStatus::Active)
             );
         }
+    }
+
+    /// The lane of classical foreign accounts closes with the alarm and opens
+    /// again with its lift. Nothing raised it before: the lane stayed open
+    /// while a curve its accounts sign with had fallen.
+    #[test]
+    fn the_foreign_lane_follows_the_alarm_up_and_down() {
+        use crate::execution::coordinator::foreign::QuantumAlertLevel;
+        let lane = |state: &AccountState| state.execution_state.foreign_lane.quantum_alert_level;
+        for (ids, level) in [
+            (&[][..], QuantumAlertLevel::Level0Open),
+            (&[CanaryId::Ecc192][..], QuantumAlertLevel::Level1Advisory),
+            (&[CanaryId::Ecc224][..], QuantumAlertLevel::Level2Restricted),
+            (&[CanaryId::EccK1][..], QuantumAlertLevel::Level3Isolated),
+        ] {
+            let mut state = state_with_alarm(ids);
+            apply_to_state(&mut state);
+            assert_eq!(lane(&state), level);
+        }
+        let mut state = state_with_alarm(&[CanaryId::EccK1]);
+        apply_to_state(&mut state);
+        state.lift_quantum_alarm(AlarmLevel::Watch.code()).unwrap();
+        assert_eq!(lane(&state), QuantumAlertLevel::Level1Advisory);
     }
 
     /// Isolate freezes the classical native domain and leaves the hash-signed one.

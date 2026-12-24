@@ -43,6 +43,48 @@ fn eip191(key: &k256::ecdsa::SigningKey, statement: &str) -> ControlProof {
     ControlProof::Eip191 { signature: bytes }
 }
 
+/// A binding proves the remote side with a classical signature and stays
+/// taken: from Restrict on, a new one is refused, and an old one may still be
+/// revoked.
+#[test]
+fn the_quantum_alarm_takes_no_new_binding() {
+    use crate::security::quantum_canary::{CanaryClaim, CanaryId};
+    let user = Address::from([5u8; 32]);
+    let hub = AccountId::hub(DEFAULT_CHAIN_ID, &user);
+    let bind = |seed: u8, number: u64, nonce: u64| {
+        let key = k256::ecdsa::SigningKey::from_slice(&[seed; 32]).unwrap();
+        let point = key.verifying_key().to_sec1_point(false);
+        let hashed: [u8; 32] = Keccak256::digest(&point.as_bytes()[1..]).into();
+        let account = format!("eip155:8453:0x{}", hex::encode(&hashed[12..]));
+        let parsed = canonical_account(&account).unwrap();
+        let proof = eip191(&key, &binding_statement(&hub, &parsed, number));
+        let inner = IdentityTx::BindAccount {
+            account: account.clone(),
+            remote_account: None,
+            proof,
+        };
+        (account, identity_tx(user, nonce, inner))
+    };
+    let mut state = AccountState::new();
+    state.add_balance(&user, 1_000);
+    let (first, tx) = bind(0x77, 0, 0);
+    apply(&mut state, &tx).unwrap();
+    let claim = CanaryClaim {
+        commit_height: 1,
+        claimer: Address([1; 32]),
+        accepted_height: 2,
+    };
+    state
+        .settlement
+        .quantum
+        .force_solved(CanaryId::Ecc224, claim);
+    let (_, tx) = bind(0x78, 1, 1);
+    let refusal = apply(&mut state.clone(), &tx).expect_err("no new binding");
+    assert!(refusal.contains("quantum alarm"), "{refusal}");
+    let revoke = IdentityTx::UnbindAccount { account: first };
+    apply(&mut state, &identity_tx(user, 1, revoke)).unwrap();
+}
+
 #[test]
 fn an_evm_account_binds_answers_and_is_revoked_through_the_door() {
     let user = Address::from([5u8; 32]);

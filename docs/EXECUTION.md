@@ -118,7 +118,9 @@ STARK proving on every call.
  account. A dual-signed `Adopt` operation (`BDLM_FOREIGN_ADOPT_V1`) sweeps
  foreign holdings into a post-quantum `Address` V3 once and remains open even <!-- claim:L-WALLET-01 -->
  under `QuantumAlertLevel::Isolated`. What is paid to the adopted account later can be
- swept again, to the same `Address` only.
+ swept again, to the same `Address` only. The lane follows the quantum alarm of
+ the chain in the block that raises or lifts it: at Restrict it takes only direct
+ transfers to a post-quantum account and adoptions, at Isolate only adoptions.
 - Universal Call precompile skeleton: `0x000000000000000000000000000000000000B001`
  (`contracts/uel/BudlumUniversal.sol`).
 

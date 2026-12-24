@@ -56,6 +56,18 @@ pub enum QuantumAlertLevel {
     Level3Isolated = 3,
 }
 
+impl From<crate::security::quantum_canary::AlarmLevel> for QuantumAlertLevel {
+    fn from(level: crate::security::quantum_canary::AlarmLevel) -> Self {
+        use crate::security::quantum_canary::AlarmLevel;
+        match level {
+            AlarmLevel::Clear => Self::Level0Open,
+            AlarmLevel::Watch => Self::Level1Advisory,
+            AlarmLevel::Restrict => Self::Level2Restricted,
+            AlarmLevel::Isolate => Self::Level3Isolated,
+        }
+    }
+}
+
 /// Classification of what a foreign transaction intends to do under Quantum Alert rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ForeignIntentKind {
