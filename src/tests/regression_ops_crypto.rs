@@ -310,10 +310,17 @@ fn backup_drill_checks_the_exit_status() {
     assert!(prod.contains("!status.success()"));
 }
 
-/// Every standalone Rust package has its unit tests run by CI.
+/// Every standalone Rust package has its unit tests run by CI. An execution
+/// worker is tested from its committed lockfile: two validators that resolve
+/// other versions could answer one call with two roots.
 #[test]
 fn ci_runs_every_standalone_package_test_suite() {
     let ci = read_repo(".github/workflows/ci.yml");
+    let runs = |flags: &str, pkg: &str| {
+        ci.contains(&format!(
+            "cargo test {flags}--manifest-path {pkg}/Cargo.toml"
+        ))
+    };
     for pkg in [
         "crates/ai-inference",
         "crates/budl",
@@ -322,25 +329,29 @@ fn ci_runs_every_standalone_package_test_suite() {
         "crates/note-packing",
         "crates/uel-abi",
         "crates/wallet-core",
-        "execution/budzero",
-        "execution/cairo",
-        "execution/conformance",
-        "execution/evm",
-        "execution/move",
-        "execution/move-sui",
-        "execution/polkavm",
-        "execution/svm",
-        "execution/wasm",
         "xtask/tools",
     ] {
         assert!(
-            ci.contains(&format!("cargo test --manifest-path {pkg}/Cargo.toml"))
-                || ci.contains(&format!(
-                    "cargo test --release --manifest-path {pkg}/Cargo.toml"
-                )),
+            runs("", pkg) || runs("--release ", pkg),
             "CI does not run the unit tests of {pkg}"
         );
     }
+    let mut workers = 0;
+    for entry in std::fs::read_dir(repo_root().join("execution"))
+        .unwrap()
+        .flatten()
+    {
+        if !entry.path().join("Cargo.toml").is_file() {
+            continue;
+        }
+        let pkg = format!("execution/{}", entry.file_name().to_string_lossy());
+        assert!(
+            runs("--locked ", &pkg) || runs("--release --locked ", &pkg),
+            "CI does not run the unit tests of {pkg} from its lockfile"
+        );
+        workers += 1;
+    }
+    assert!(workers >= 14, "only {workers} execution workers were found");
 }
 
 /// No empty `assert!(true)` gate test remains in the

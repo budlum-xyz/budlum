@@ -135,6 +135,18 @@ fn text<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str)
 }
 
+/// Whether `review` approves the commit `head_sha` and its author belongs to
+/// the repository. The repository is public, so anybody with an account can
+/// send an approving review; and a review that names no commit does not say
+/// what it approved.
+fn review_counts(review: &Value, head_sha: &str) -> bool {
+    let approved = text(review, "state").is_some_and(|s| s.eq_ignore_ascii_case("approved"));
+    let this_commit = text(review, "commit_id").is_some_and(|c| c.eq_ignore_ascii_case(head_sha));
+    let insider = text(review, "author_association")
+        .is_some_and(|a| matches!(a, "OWNER" | "MEMBER" | "COLLABORATOR"));
+    approved && this_commit && insider
+}
+
 fn extract_approvers(root: &Value, pr: &Value, head_sha: &str) -> Vec<String> {
     let mut approvers: Vec<String> = Vec::new();
     let mut push_unique = |login: &str| {
@@ -144,10 +156,7 @@ fn extract_approvers(root: &Value, pr: &Value, head_sha: &str) -> Vec<String> {
         }
     };
     if let Some(review) = root.get("review") {
-        let approved = text(review, "state").is_some_and(|s| s.eq_ignore_ascii_case("approved"));
-        let commit_matches =
-            text(review, "commit_id").is_none_or(|c| c.eq_ignore_ascii_case(head_sha));
-        if approved && commit_matches {
+        if review_counts(review, head_sha) {
             if let Some(login) = review.get("user").and_then(|u| text(u, "login")) {
                 push_unique(login);
             }
@@ -156,11 +165,7 @@ fn extract_approvers(root: &Value, pr: &Value, head_sha: &str) -> Vec<String> {
     for container in [root, pr] {
         if let Some(items) = container.get("reviews").and_then(Value::as_array) {
             for item in items {
-                let approved =
-                    text(item, "state").is_some_and(|s| s.eq_ignore_ascii_case("approved"));
-                let commit_matches =
-                    text(item, "commit_id").is_none_or(|c| c.eq_ignore_ascii_case(head_sha));
-                if approved && commit_matches {
+                if review_counts(item, head_sha) {
                     if let Some(login) = item
                         .get("user")
                         .and_then(|u| text(u, "login"))
@@ -509,13 +514,15 @@ pub fn changed_paths(root: &Path, req: &MergeRequest) -> Result<Vec<String>, Str
             "--name-only",
             "--diff-filter=d",
             "--no-renames",
+            // Unquoted: git writes a name outside ASCII in quotation marks,
+            // and `"…_PLAN.md"` ends with a mark that no suffix rule names.
+            "-z",
             &req.base_sha,
             &req.head_sha,
         ],
     )?;
     let mut paths: Vec<String> = out
-        .lines()
-        .map(str::trim)
+        .split('\0')
         .filter(|l| !l.is_empty())
         .map(str::to_owned)
         .collect();
@@ -1069,6 +1076,55 @@ mod tests {
 
         let short = payload.replace(&"a".repeat(40).to_uppercase(), "abc");
         assert!(read_payload(&short).is_err(), "a short sha must be refused");
+    }
+
+    #[test]
+    fn only_a_member_who_read_this_commit_approves() {
+        let head = "b".repeat(40);
+        let of = |review: &str| {
+            let payload = json::parse(&format!(r#"{{"review":{review}}}"#)).expect("json");
+            extract_approvers(&payload, &payload, &head)
+        };
+        let review = |association: &str, commit: &str| {
+            format!(
+                r#"{{"state":"approved","user":{{"login":"r"}},"author_association":"{association}","commit_id":"{commit}"}}"#
+            )
+        };
+        for insider in ["OWNER", "MEMBER", "COLLABORATOR"] {
+            assert_eq!(of(&review(insider, &head)), ["r"], "{insider}");
+        }
+        for stranger in ["NONE", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", ""] {
+            assert!(of(&review(stranger, &head)).is_empty(), "{stranger}");
+        }
+        assert!(of(&review("OWNER", &"a".repeat(40))).is_empty());
+        assert!(
+            of(r#"{"state":"approved","user":{"login":"r"},"author_association":"OWNER"}"#)
+                .is_empty(),
+            "a review that names no commit"
+        );
+    }
+
+    #[test]
+    fn a_name_outside_ascii_does_not_hide_a_forbidden_path() {
+        let (root, base, _) = repository_where_the_head_declares_itself("unicode");
+        let name = "docs/\u{e9}t\u{e9}_PLAN.md";
+        std::fs::create_dir_all(root.join("docs")).expect("docs");
+        std::fs::write(root.join(name), "x\n").expect("a planning document");
+        run_git(&root, &["add", "-A"]);
+        run_git(&root, &["commit", "-q", "-m", "plan"]);
+        let mut request = req("main");
+        request.base_sha = base;
+        request.head_sha = git(&root, &["rev-parse", "HEAD"])
+            .expect("head sha")
+            .trim()
+            .to_owned();
+        let changed = changed_paths(&root, &request).expect("the diff");
+        assert!(changed.iter().any(|path| path == name), "{changed:?}");
+        let rule = [String::from("*_PLAN.md")];
+        assert!(changed
+            .iter()
+            .any(|path| is_forbidden(path, &rule).is_some()));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
