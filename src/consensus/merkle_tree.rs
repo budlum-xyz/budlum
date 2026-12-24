@@ -92,7 +92,7 @@ pub fn odd_promotion_sentinel() -> [u8; 32] {
 /// `merkle_sibling_index_is_in_bounds` proves the result is always inside the
 /// layer under that precondition.
 #[must_use]
-pub fn merkle_sibling_index(index: usize, layer_len: usize) -> usize {
+pub(crate) fn merkle_sibling_index(index: usize, layer_len: usize) -> usize {
     if index.is_multiple_of(2) {
         (index + 1).min(layer_len.saturating_sub(1))
     } else {
@@ -207,7 +207,8 @@ pub fn merkle_proof(
 /// an odd node the right child. This is load-bearing for any non-commutative combine, which is why the Kani
 /// harness uses a deliberately non-commutative abstract combine.
 #[must_use]
-pub fn merkle_rebuild_root(
+#[cfg(test)]
+pub(crate) fn merkle_rebuild_root(
     leaves: &[[u8; 32]],
     leaf_index: usize,
     combine: fn(&[u8; 32], &[u8; 32]) -> [u8; 32],

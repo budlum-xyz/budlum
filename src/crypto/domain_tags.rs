@@ -33,6 +33,8 @@
 pub use super::ctx::{EXTRAS as PQ_CTX_EXTRAS, TABLE as PQ_CTX_TABLE};
 
 /// Every domain-separation tag used across the workspace, sorted and unique.
+/// This table is exposed for the `domain-tags` gate, which reads it against the
+/// tags the sources use.
 pub const DOMAIN_TAGS: &[&str] = &[
     "BDLM_ACCOUNT_BINDINGS_V1",
     "BDLM_ADDR_V5",
@@ -71,7 +73,6 @@ pub const DOMAIN_TAGS: &[&str] = &[
     "BDLM_AI_EXEC_PROOFS",
     "BDLM_AI_EXEC_PROOF_V3",
     "BDLM_AI_FULLY_VERIFIED_PROOFS",
-    "BDLM_AI_GUEST_PROGRAM_V1",
     "BDLM_AI_INPUT_V1",
     "BDLM_AI_LOTTERY_V1",
     "BDLM_AI_MLP_WEIGHTS_V1",
@@ -854,7 +855,6 @@ pub(crate) const BUDLUM_PREFIXED_DOMAIN_TAGS: &[&str] = &[
     "BUDLUM_HCLE_SEED_FILE",
     "BUDLUM_HSM_CONSENSUS_KEY_BINDING_V1",
     "BUDLUM_ID_ISSUE_CONSENT_V3",
-    "BUDLUM_MLDSA87_SEED_V1",
     "BUDLUM_PASSKEY_WALLET_V1",
     "BUDLUM_PKCS11_32_MODULE",
     "BUDLUM_PKCS11_32_PIN",
@@ -867,7 +867,6 @@ pub(crate) const BUDLUM_PREFIXED_DOMAIN_TAGS: &[&str] = &[
     "BUDLUM_PRIVATE_TRANSFER_AUTH_V1",
     "BUDLUM_PRIVATE_TRANSFER_V1",
     "BUDLUM_VOTE_AUTH_V3",
-    "BUDLUM_WALLET_RECOVERY_PROPOSAL_V3",
 ];
 
 /// Strings that pass the `BUDLUM_` prefix and character-set filter but are NOT

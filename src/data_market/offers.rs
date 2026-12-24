@@ -1096,66 +1096,6 @@ impl MarketplaceRegistry {
             .map_err(|e| e.to_string())
     }
 
-    /// Whether `reader` may read the bytes behind `manifest_id` right now.
-    ///
-    /// This is the storage layer's question, answered with Polen's rules.
-    /// Unlisted content is free, which is the common case. Listed content
-    /// needs a grant that is live *for this reader* and covers *this asset*,
-    /// and both halves are checked against the same `AccessGrant` state the
-    /// AI path uses, rather than a second copy that could drift from it.
-    ///
-    /// # Errors
-    ///
-    /// A string describing which condition failed, so a gateway can tell a
-    /// caller whether to buy access or to renew it.
-    pub fn authorize_content_read(
-        &self,
-        manifest_id: &ContentId,
-        reader: &Address,
-        grant_id: Option<&GrantId>,
-        current_block: u64,
-    ) -> Result<(), String> {
-        let Some(required) = self.protected_content.asset_for(manifest_id) else {
-            return Ok(());
-        };
-        let Some(grant_id) = grant_id else {
-            return Err(format!(
-                "content {manifest_id} is sold as Pollen asset {} and needs an access grant",
-                hex::encode(required.0)
-            ));
-        };
-        let grant = self
-            .access_grants
-            .get(grant_id)
-            .ok_or("access denied: AccessGrant not found")?;
-        // The asset check comes before the liveness check on purpose: a
-        // reader presenting a valid grant for the wrong asset should be told
-        // it is the wrong asset, not that their grant expired.
-        if grant.asset_id != required {
-            return Err(format!(
-                "access denied: grant covers asset {} but the content belongs to {}",
-                hex::encode(grant.asset_id.0),
-                hex::encode(required.0)
-            ));
-        }
-        let asset = self
-            .data_assets
-            .get(&required)
-            .ok_or("access denied: DataAsset not found")?;
-        if !asset.is_active() {
-            return Err("access denied: DataAsset revoked".into());
-        }
-        if grant.owner != asset.owner {
-            return Err("access denied: grant owner mismatch".into());
-        }
-        if !grant.is_active_for(reader, current_block) {
-            return Err(
-                "access denied: AccessGrant inactive, expired, exhausted, or wrong grantee".into(),
-            );
-        }
-        Ok(())
-    }
-
     /// Refuse to let sold content enter the deduplicated public class.
     ///
     /// Called on the declaration path. Deduplication keys on content, so a
@@ -2154,41 +2094,6 @@ mod tests {
     }
 
     #[test]
-    fn bound_content_needs_a_live_grant_for_the_reader() {
-        let mut registry = MarketplaceRegistry::new();
-        let manifest = ContentId::public(b"asset");
-        let asset = DataAsset::new(addr(1), manifest, [1u8; 32], true);
-        let asset_id = registry.register_data_asset(asset.clone()).unwrap();
-        registry
-            .bind_content_to_asset(manifest, asset_id, addr(1))
-            .unwrap();
-        let grant_id = registry
-            .create_access_grant(signed_grant(&asset, addr(2), 1))
-            .unwrap();
-        let free = ContentId::public(b"free content");
-        assert!(registry
-            .authorize_content_read(&free, &addr(3), None, 15)
-            .is_ok());
-        assert!(registry
-            .authorize_content_read(&manifest, &addr(2), None, 15)
-            .is_err());
-        assert!(registry
-            .authorize_content_read(&manifest, &addr(2), Some(&grant_id), 15)
-            .is_ok());
-        assert!(registry
-            .authorize_content_read(&manifest, &addr(3), Some(&grant_id), 15)
-            .is_err());
-        assert!(registry
-            .authorize_content_read(&manifest, &addr(2), Some(&grant_id), 25)
-            .is_err());
-        registry.revoke_data_asset(&asset_id, &addr(1)).unwrap();
-        let err = registry
-            .authorize_content_read(&manifest, &addr(2), Some(&grant_id), 15)
-            .unwrap_err();
-        assert!(err.contains("revoked"), "{err}");
-    }
-
-    #[test]
     fn declared_foreign_asset_without_reference_is_denied() {
         let mut registry = MarketplaceRegistry::new();
         let asset = DataAsset::new(addr(1), ContentId::public(b"asset"), [1u8; 32], true);
@@ -2279,10 +2184,12 @@ mod tests {
         reg.bind_content_to_asset(manifest_id, asset_id, seller)
             .unwrap();
 
-        // Reading protected content without a grant is refused.
-        assert!(reg
-            .authorize_content_read(&manifest_id, &buyer, None, 12)
-            .is_err());
+        let read = |reg: &MarketplaceRegistry, reader: &Address, grant_id, block| {
+            let reference = AiDataInputRef { asset_id, grant_id };
+            reg.validate_ai_read_ref(&reference.encode(), reader, block)
+        };
+        // Naming the asset without a grant is refused.
+        assert!(read(&reg, &buyer, crate::data_market::AssetId([0; 32]), 12).is_err());
 
         // Seller authorizes bounded sale; buyer purchases an AccessGrant.
         let auth = signed_sale_authorization(&asset);
@@ -2295,15 +2202,9 @@ mod tests {
         assert_eq!(reg.data_assets.get(&asset_id).unwrap().owner, seller);
 
         // Stranger cannot read with buyer's grant; buyer can read within window.
-        assert!(reg
-            .authorize_content_read(&manifest_id, &stranger, Some(&grant_id), 12)
-            .is_err());
-        assert!(reg
-            .authorize_content_read(&manifest_id, &buyer, Some(&grant_id), 12)
-            .is_ok());
-        assert!(reg
-            .authorize_content_read(&manifest_id, &buyer, Some(&grant_id), 25)
-            .is_err());
+        assert!(read(&reg, &stranger, grant_id, 12).is_err());
+        assert_eq!(read(&reg, &buyer, grant_id, 12), Ok(Some(grant_id)));
+        assert!(read(&reg, &buyer, grant_id, 25).is_err());
     }
 
     #[test]

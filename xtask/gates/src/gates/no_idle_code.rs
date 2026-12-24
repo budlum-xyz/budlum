@@ -70,6 +70,13 @@
 //! nothing, and a private import of a function or a type rescues nothing
 //! either, because those are named at every use and the text shows it.
 //!
+//! An item of restricted visibility (`pub(crate)`, `pub(super)`) is not part of
+//! the public surface, and rustc's `dead_code` lint already proves, for the
+//! build without tests, that something live reaches it. Such an item is widened
+//! for the tests of another module, so a use in its own file counts: what this
+//! gate still refuses is one nothing but tests names. A plain `pub` item gets
+//! no such answer, because rustc has to assume an outside caller.
+//!
 //! # What is out of scope
 //!
 //! * `tests/`, `benches/`, `fuzz/`, `examples/` - not production.
@@ -184,6 +191,8 @@ struct Item {
     file: String,
     kind: &'static str,
     name: String,
+    /// Declared `pub(crate)`, `pub(super)` or `pub(in ...)`.
+    restricted: bool,
 }
 
 impl Item {
@@ -680,7 +689,8 @@ fn definitions_in(path: &str, scrubbed: &str) -> Vec<Item> {
         let mut rest = &scrubbed[at + 3..];
         // Skip a visibility restriction: pub(crate), pub(super), pub(in ...)
         let rest_trimmed = rest.trim_start();
-        if rest_trimmed.starts_with('(') {
+        let restricted = rest_trimmed.starts_with('(');
+        if restricted {
             let Some(close) = rest_trimmed.find(')') else {
                 continue;
             };
@@ -730,6 +740,7 @@ fn definitions_in(path: &str, scrubbed: &str) -> Vec<Item> {
                     file: path.to_string(),
                     kind: "const",
                     name,
+                    restricted,
                 });
             }
             continue;
@@ -752,6 +763,7 @@ fn definitions_in(path: &str, scrubbed: &str) -> Vec<Item> {
             file: path.to_string(),
             kind,
             name,
+            restricted,
         });
     }
     out
@@ -774,6 +786,14 @@ fn identifiers_in(scrubbed: &str) -> BTreeSet<String> {
         }
     }
     out
+}
+
+/// How often a scrubbed file names `name`, its declarations included.
+fn mentions_of(scrubbed: &str, name: &str) -> usize {
+    scrubbed
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|word| *word == name)
+        .count()
 }
 
 /// `pub const NAME: T` reaches the caller with `const ` already eaten as a
@@ -1027,6 +1047,15 @@ fn scan(root: &Path) -> Scan {
         })
         .collect();
 
+    // A restricted item its own file uses: every mention beyond the
+    // declarations of that name in the file is a use.
+    let used_at_home = |item: &Item, declared: usize| {
+        item.restricted
+            && scrubbed
+                .get(&item.file)
+                .is_some_and(|s| mentions_of(s, &item.name) > declared)
+    };
+
     let mut idle = Vec::new();
     let mut ambiguous = 0usize;
     let mut unreached_ambiguous = Vec::new();
@@ -1041,7 +1070,10 @@ fn scan(root: &Path) -> Scan {
                 .iter()
                 .any(|(rel, ids)| !owners.contains(*rel) && ids.contains(name));
             if !mentioned {
-                unreached_ambiguous.extend(items.iter().cloned());
+                unreached_ambiguous.extend(items.iter().filter_map(|item| {
+                    let declared = items.iter().filter(|i| i.file == item.file).count();
+                    (!used_at_home(item, declared)).then(|| item.clone())
+                }));
             }
             continue;
         }
@@ -1053,7 +1085,7 @@ fn scan(root: &Path) -> Scan {
             && imports
                 .iter()
                 .any(|(rel, imp)| *rel != item.file && imp.private_names.contains(name));
-        if !reached && !imported_trait {
+        if !reached && !imported_trait && !used_at_home(item, 1) {
             idle.push(item.clone());
         }
     }
@@ -1793,6 +1825,37 @@ const WIRING_CANARIES: &[WiringCanary] = &[
         )],
         accepted: true,
         failure: "a pub(crate) item with a WIRING: note above it was reported idle",
+    },
+    // A crate-visible item its own file calls is live: rustc proves it, and
+    // the wider visibility serves the tests of another module.
+    WiringCanary {
+        tag: "restricted_used_at_home",
+        files: &[(
+            "src/at_home.rs",
+            "pub(crate) fn at_home_helper() -> u32 { 11 }\nfn at_home_caller() -> u32 { at_home_helper() }\n",
+        )],
+        accepted: true,
+        failure: "a pub(crate) item its own file calls was reported idle",
+    },
+    // The same item with nothing but a test naming it does no work.
+    WiringCanary {
+        tag: "restricted_used_by_tests",
+        files: &[(
+            "src/tested.rs",
+            "pub(crate) fn only_tested() -> u32 { 12 }\n#[cfg(test)]\nmod tests {\n    fn t() { super::only_tested(); }\n}\n",
+        )],
+        accepted: false,
+        failure: "a pub(crate) item only its tests name passed",
+    },
+    // A plain pub item gets no credit for a use in its own file.
+    WiringCanary {
+        tag: "public_used_at_home",
+        files: &[(
+            "src/public_home.rs",
+            "pub fn public_home_helper() -> u32 { 13 }\nfn public_home_caller() -> u32 { public_home_helper() }\n",
+        )],
+        accepted: false,
+        failure: "a pub item only its own file uses passed",
     },
     // A module-header WIRING: note settles the whole staged file.
     WiringCanary {

@@ -32,6 +32,8 @@ pub(crate) const GAS_PER_DEGREE_BIT: u64 = 1000;
 /// version, so a second copy here could only disagree with it.
 pub(crate) const MIN_PROOF_FORMAT_VERSION: u32 = bud_proof::adapter::PROOF_FORMAT_VERSION;
 
+/// This type is exposed for the callers of `ProofVerifier::verify`.
+///
 /// Errors during proof verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProofVerifyError {
@@ -91,6 +93,8 @@ impl std::fmt::Display for ProofVerifyError {
 
 impl std::error::Error for ProofVerifyError {}
 
+/// This type is exposed for the callers of `ProofVerifier::verify`.
+///
 /// Result of a successful proof verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedProof {

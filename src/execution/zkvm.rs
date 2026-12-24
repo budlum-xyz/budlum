@@ -81,6 +81,7 @@ const _: () = assert!(
     "MAX_CONTRACT_TRACE_STEPS must stay within MAX_PROVER_WITNESS_ROWS"
 );
 
+/// This type is exposed for the callers of `ZkVmExecutor::execute_bytecode_vm_only`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZkVmReceipt {
     pub gas_used: u64,

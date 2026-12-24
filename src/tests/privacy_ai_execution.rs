@@ -1,7 +1,7 @@
 //! Private transfer submit + AI execution guest skeleton tests.
 
 use crate::ai::execution::guest::build_fixed_point_mlp_guest;
-use crate::ai::execution::{input_commitment, program_hash_from_words, FixedPointMlpSpec};
+use crate::ai::execution::{input_commitment, stark_program_hash_from_words, FixedPointMlpSpec};
 use crate::core::account::AccountState;
 use crate::core::address::Address;
 #[cfg(test)]
@@ -315,8 +315,8 @@ fn ai_mlp_guest_program_hash_stable() {
     };
     let ic = input_commitment(&[1, 2]);
     let w = build_fixed_point_mlp_guest(&spec, &ic).unwrap();
-    let h1 = program_hash_from_words(&w);
-    let h2 = program_hash_from_words(&w);
+    let h1 = stark_program_hash_from_words(&w);
+    let h2 = stark_program_hash_from_words(&w);
     assert_eq!(h1, h2);
     assert_ne!(h1, [0u8; 32]);
 
@@ -327,7 +327,7 @@ fn ai_mlp_guest_program_hash_stable() {
         biases: vec![0, 0, 0],
     };
     let w_other = build_fixed_point_mlp_guest(&other, &ic).unwrap();
-    assert_ne!(h1, program_hash_from_words(&w_other));
+    assert_ne!(h1, stark_program_hash_from_words(&w_other));
 }
 
 #[test]

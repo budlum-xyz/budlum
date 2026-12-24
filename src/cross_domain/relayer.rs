@@ -15,6 +15,8 @@ use crate::domain::types::{DomainId, Hash32};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// This type is exposed for the callers of `UniversalRelayer::ledger`.
+///
 /// Tracks which messages have been carried, and by whom.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct RelayLedger {
@@ -23,6 +25,7 @@ pub struct RelayLedger {
     relayed: BTreeMap<MessageId, RelayRecord>,
 }
 
+/// This type is exposed for the callers of `RelayLedger::get_record`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RelayRecord {
     pub relayer: Address,

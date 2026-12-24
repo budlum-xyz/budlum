@@ -534,7 +534,7 @@ impl ProofTask {
     /// # Errors
     ///
     /// Returns an error if the operation fails.
-    pub fn assign(
+    pub(crate) fn assign(
         &mut self,
         prover: Address,
         prover_stake: u64,
@@ -627,6 +627,8 @@ pub struct ProofReceipt {
     pub status: ReceiptStatus,
 }
 
+/// This type is exposed for the callers of `ProofReceipt::status`.
+///
 /// The status of a receipt.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ReceiptStatus {

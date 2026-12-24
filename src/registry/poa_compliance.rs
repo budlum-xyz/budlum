@@ -28,6 +28,7 @@ pub enum ComplianceDomainKind {
     PoA,
 }
 
+/// This type is exposed for the callers of `ComplianceAuditEvent::action`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ComplianceAction {
     AccountFrozen = 1,
@@ -60,6 +61,7 @@ pub struct ComplianceAuditEvent {
 const MAX_POA_COMPLIANCE_ENTRIES_PER_DOMAIN: usize = 4_096;
 const MAX_POA_COMPLIANCE_ENTRIES_GLOBAL: usize = 65_536;
 
+/// This type is exposed for the callers of `PoaComplianceRegistry::check_freeze_room`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PoaComplianceError {
     PermissionlessDomainForbidden,

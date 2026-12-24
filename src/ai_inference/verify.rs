@@ -33,10 +33,8 @@
 //! - **Serialization differs:** `ProofEnvelope` is decoded here with `bincode`,
 //!   while the production path uses `postcard`. The same byte string does not
 //!   decode under both.
-//! - **`program_hash` differs:** production uses
-//!   `stark_program_hash_from_words` (untagged Keccak-256), whereas
-//!   `program_hash_from_words` (SHA3-256 with the `BDLM_AI_GUEST_PROGRAM_V1`
-//!   tag) is only a registry identity. Confusing the two makes verification
+//! - **`program_hash` is the production one:** `stark_program_hash_from_words`
+//!   (untagged Keccak-256). A tagged hash of the same words makes verification
 //!   fail every time.
 //! - **`build_public_inputs` is not safe for consensus:** it writes state roots
 //!   and digests as zero. It holds only for this file's tests; the transaction

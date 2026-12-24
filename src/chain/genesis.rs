@@ -45,6 +45,8 @@ fn pow_difficulty_floor(chain_id: u64, bridge_enabled: bool) -> Option<u32> {
     }
 }
 
+/// This type is exposed for the callers of `GenesisConfig::bootstrap_domains`.
+///
 /// The domain configuration bootstrapped at genesis.
 /// Serialisation-safe (serde); it starts with placeholder addresses and the
 /// launch ceremony replaces them.
@@ -635,6 +637,7 @@ impl GenesisConfig {
         }
     }
 
+    /// This builder is exposed for the aggregation devnet test (`tests/aggregation/agg_devnet.rs`).
     #[must_use]
     pub fn with_allocation(mut self, address: Address, amount: u64) -> Self {
         self.allocations.push((address, amount));
@@ -1901,6 +1904,8 @@ fn network_bud_params(network: Network) -> crate::bud::params::BudParams {
 /// - Block reward: 50 BUD
 /// - Validator APY: 5%
 /// - Metabolic burn: 1% of tx fees
+///
+/// This template is exposed for `examples/print_genesis_hash.rs`.
 #[must_use]
 pub fn mainnet_genesis() -> GenesisConfig {
     let tokenomics = mainnet_tokenomics();
@@ -2008,6 +2013,8 @@ fn mainnet_genesis_with(tokenomics: crate::tokenomics::TokenomicsParams) -> Gene
 /// testnet-genesis`) fills both from the operators' public records and
 /// writes the launch file. A node refuses the template itself, which has no
 /// validators.
+///
+/// This template is exposed for `examples/print_genesis_hash.rs`.
 #[must_use]
 pub fn testnet_genesis() -> GenesisConfig {
     let tokenomics = testnet_tokenomics();
@@ -2063,6 +2070,7 @@ pub const fn testnet_tokenomics() -> crate::tokenomics::TokenomicsParams {
     params
 }
 
+/// This template is exposed for `examples/print_genesis_hash.rs`.
 #[must_use]
 pub fn devnet_genesis() -> GenesisConfig {
     GenesisConfig {

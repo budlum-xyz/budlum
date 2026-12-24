@@ -1,9 +1,7 @@
 //! Regression and security tests for mempool authorization caching, duty-lane
-//! replacement and size bounds, multi-lane nonce ordering, and cross-shard
-//! transfer guards (`src/mempool/`, `src/sharding/mod.rs`).
+//! replacement and size bounds, and multi-lane nonce ordering (`src/mempool/`).
 
 use budlum_core::bud::tx::BudTx;
-use budlum_core::core::account::AccountState;
 use budlum_core::core::transaction::{Transaction, TransactionType, DEFAULT_CHAIN_ID};
 use budlum_core::core::Address;
 use budlum_core::crypto::primitives::KeyPair;
@@ -11,7 +9,6 @@ use budlum_core::crypto::scheme::SchemeStatusRegistry;
 use budlum_core::mempool::duty_lane::DutyRefusal;
 use budlum_core::mempool::lanes::{LaneEntry, LaneKind, LaneReplayRule, MultiLaneMempool};
 use budlum_core::mempool::pool::{Mempool, MempoolConfig, MempoolError};
-use budlum_core::sharding::{apply_cross_shard_transfer, MAX_SHARDS};
 
 fn signed_transfer(kp: &KeyPair, to: Address, amount: u64, fee: u64, nonce: u64) -> Transaction {
     let from = Address::from(kp.public_key_bytes());
@@ -181,56 +178,6 @@ fn multi_lane_selection_preserves_per_sender_nonce_order_under_inverted_tips() {
         single[0].tx_hash, nonce_0.tx_hash,
         "cannot pick nonce 1 without nonce 0 under tight BGU budget"
     );
-}
-
-/// `sharding/mod.rs`: `apply_cross_shard_transfer` must fail closed
-/// on a zero-address sender (`Address::zero()`) and on out-of-range shard
-/// counts (`num_shards < 2` or `num_shards > MAX_SHARDS`) without mutating state.
-#[test]
-fn cross_shard_transfer_rejects_zero_sender_and_invalid_num_shards() {
-    let mut state = AccountState::new();
-    let zero = Address::zero();
-    let alice = Address::from([0x02; 32]);
-    let bob = Address::from([0x03; 32]);
-    state.get_or_create(&zero).balance = 1_000;
-    state.get_or_create(&alice).balance = 1_000;
-
-    // Zero-address sender must be rejected fail-closed.
-    let from_zero = Transaction::new_with_chain_id(
-        zero,
-        bob,
-        100,
-        10,
-        0,
-        Vec::new(),
-        DEFAULT_CHAIN_ID,
-        TransactionType::Transfer,
-    );
-    assert!(
-        apply_cross_shard_transfer(&mut state, &from_zero, 4).is_err(),
-        "zero-address sender must be refused by apply_cross_shard_transfer"
-    );
-    assert_eq!(state.get_balance(&zero), 1_000);
-    assert_eq!(state.get_balance(&bob), 0);
-
-    // Out-of-range `num_shards > MAX_SHARDS` must be refused instead of silently
-    // clamping to `MAX_SHARDS`.
-    let valid_tx = Transaction::new_with_chain_id(
-        alice,
-        bob,
-        100,
-        10,
-        0,
-        Vec::new(),
-        DEFAULT_CHAIN_ID,
-        TransactionType::Transfer,
-    );
-    assert!(
-        apply_cross_shard_transfer(&mut state, &valid_tx, MAX_SHARDS + 1).is_err(),
-        "num_shards > MAX_SHARDS must fail closed instead of silently clamping"
-    );
-    assert_eq!(state.get_balance(&alice), 1_000);
-    assert_eq!(state.get_balance(&bob), 0);
 }
 
 /// Positive regression: a validator replacing an existing pending duty batch

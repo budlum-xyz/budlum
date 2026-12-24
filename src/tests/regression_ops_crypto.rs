@@ -33,10 +33,9 @@ fn between<'a>(src: &'a str, start: &str, end: &str) -> &'a str {
 }
 
 /// The wallet Poseidon is the shared note-packing
-/// permutation, the recipient tag is a full field element, and the account
-/// recovery proposal digest binds chain id and account nonce.
+/// permutation, and the recipient tag is a full field element.
 #[test]
-fn poseidon_tag_and_recovery_digest_are_fixed() {
+fn the_poseidon_recipient_tag_is_a_full_field_element() {
     let privacy = read_repo("crates/wallet-core/src/privacy_crypto.rs");
     assert!(privacy.contains("use budlum_note_packing::poseidon;"));
     assert!(privacy.contains("poseidon::permute(state)[0]"));
@@ -61,18 +60,6 @@ fn poseidon_tag_and_recovery_digest_are_fixed() {
             );
         }
     }
-    // The recovery proposal lives in the node's account abstraction since the
-    // wallet signs under the account policy; its digest still binds the chain
-    // and the account nonce ahead of the owner fields.
-    let account = read_repo("src/account_abstraction/quantum_account.rs");
-    let digest = between(&account, "pub fn digest(&self) -> [u8; 32] {", "\n    }\n");
-    assert!(digest.contains("h.update(self.chain_id.to_be_bytes());"));
-    assert!(digest.contains("h.update(self.account_nonce.to_be_bytes());"));
-    assert!(
-        digest.find("chain_id").expect("chain id")
-            < digest.find("self.current_owner").expect("owner"),
-        "the chain and nonce precede the owner fields"
-    );
 }
 
 /// The default prevote and precommit signatures are

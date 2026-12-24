@@ -43,6 +43,7 @@ impl AiExecutionModelClass {
     }
 }
 
+/// This type is exposed for the callers of `AiExecutionModelClass::limits`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelClassLimits {
     pub max_width: usize,

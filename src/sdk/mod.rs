@@ -79,6 +79,7 @@ pub struct BudlumToml {
     pub project: ProjectSection,
 }
 
+/// This type is exposed for the callers of `BudlumToml::project`.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectSection {
@@ -180,6 +181,8 @@ impl BudlumToml {
     }
 }
 
+/// This type is exposed for the callers of `BudlumToml::load`.
+///
 /// Errors related to `budlum.toml`.
 #[derive(Debug)]
 pub enum BudlumTomlError {

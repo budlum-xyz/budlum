@@ -155,12 +155,6 @@ const DIRECT_BALANCE_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
          each paid strictly out of funds previously escrowed into \
          `state.proof_market`.",
     ),
-    (
-        "src/sharding/mod.rs",
-        1,
-        "one shard transfer `receiver.balance = receiver.balance.checked_add(tx.amount)` \
-         immediately following `sender.balance.checked_sub(total_cost)`.",
-    ),
 ];
 
 /// The expected `try_add_balance` call count and why each of them is a

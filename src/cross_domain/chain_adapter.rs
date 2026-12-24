@@ -291,12 +291,6 @@ impl AdapterRegistry {
             .map(std::convert::AsRef::as_ref)
     }
 
-    /// Check if a chain is supported.
-    #[must_use]
-    pub fn supports(&self, chain: &ExternalChain) -> bool {
-        self.get(chain).is_some()
-    }
-
     /// List all supported chains.
     #[must_use]
     pub fn supported_chains(&self) -> Vec<ExternalChain> {
@@ -469,13 +463,13 @@ pub mod test_adapter {
     #[test]
     fn adapter_registry_basic() {
         let mut registry = AdapterRegistry::new();
-        assert!(!registry.supports(&ExternalChain::Ethereum));
+        assert!(registry.get(&ExternalChain::Ethereum).is_none());
 
         registry
             .register(Box::new(StubAdapter::new(ExternalChain::Ethereum)))
             .expect("stub adapter must be fit to relay");
-        assert!(registry.supports(&ExternalChain::Ethereum));
-        assert!(!registry.supports(&ExternalChain::Solana));
+        assert!(registry.get(&ExternalChain::Ethereum).is_some());
+        assert!(registry.get(&ExternalChain::Solana).is_none());
 
         let chains = registry.supported_chains();
         assert_eq!(chains.len(), 1);
@@ -524,8 +518,8 @@ pub mod test_adapter {
 fn adapter_registry_empty_supported_chains() {
     let registry = AdapterRegistry::new();
     assert!(registry.supported_chains().is_empty());
-    assert!(!registry.supports(&ExternalChain::Ethereum));
-    assert!(!registry.supports(&ExternalChain::Solana));
+    assert!(registry.get(&ExternalChain::Ethereum).is_none());
+    assert!(registry.get(&ExternalChain::Solana).is_none());
 }
 
 #[test]
@@ -540,9 +534,9 @@ fn adapter_registry_multiple_adapters() {
         .register(Box::new(StubAdapter::new(ExternalChain::Solana)))
         .expect("stub adapter must be fit to relay");
 
-    assert!(registry.supports(&ExternalChain::Ethereum));
-    assert!(registry.supports(&ExternalChain::Solana));
-    assert!(!registry.supports(&ExternalChain::Bitcoin));
+    assert!(registry.get(&ExternalChain::Ethereum).is_some());
+    assert!(registry.get(&ExternalChain::Solana).is_some());
+    assert!(registry.get(&ExternalChain::Bitcoin).is_none());
 
     let chains = registry.supported_chains();
     assert_eq!(chains.len(), 2);

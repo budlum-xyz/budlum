@@ -888,6 +888,8 @@ impl SchemeRegistrySnapshot {
     }
 }
 
+/// This type is exposed for the callers of `StateSnapshotV2::verify_authentic`.
+///
 /// C4 manifest authenticity error (loader quarantine class).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SnapshotAuthError {
@@ -935,6 +937,8 @@ impl std::fmt::Display for SnapshotAuthError {
 
 impl std::error::Error for SnapshotAuthError {}
 
+/// This type is exposed for the callers of `StateSnapshotV2::tokenomics_burn`.
+///
 /// Atomic tokenomics-burn restore block. These three
 /// Values are ALWAYS captured and restored together to avoid double-burning.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1627,7 +1631,8 @@ impl StateSnapshotV2 {
     /// final field set, and `snapshot_hash` refreshed to match, so that the
     /// bytes that were signed and the bytes that will be verified are the
     /// same bytes.
-    pub fn sign_manifest(
+    #[cfg(test)]
+    pub(crate) fn sign_manifest(
         &mut self,
         secret_key: &ed25519_dalek::SigningKey,
         signer_pubkey: [u8; 32],

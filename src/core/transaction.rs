@@ -1219,6 +1219,7 @@ impl Transaction {
         tx.hash = tx.calculate_hash();
         tx
     }
+    /// This constructor is exposed for the aggregation devnet test (`tests/aggregation/agg_devnet.rs`).
     #[must_use]
     pub fn new_with_fee(
         from: Address,
