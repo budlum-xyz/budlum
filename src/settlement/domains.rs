@@ -4560,8 +4560,14 @@ mod tests {
         execute_settlement_tx(&mut state, &ctx(relayer), &delivery(event.clone())).unwrap();
         assert!(state.message_registry.get(&message.message_id).is_some());
         assert_ne!(state.message_registry.root(), root_before);
-        let waiting = crate::settlement::delivery::waiting_for(&state, ctx(relayer).chain_id, 102);
-        assert_eq!(waiting.next(&BTreeSet::new()), vec![message.message_id]);
+        let waiting = crate::settlement::delivery::pending_deliveries_json(
+            &state,
+            ctx(relayer).chain_id,
+            102,
+        );
+        let id = format!("0x{}", hex::encode(message.message_id));
+        assert_eq!(waiting["nextBlockDelivers"], serde_json::json!([id]));
+        assert_eq!(waiting["mandatory"], true);
         assert!(
             execute_settlement_tx(&mut state, &ctx(relayer), &delivery(event)).is_err(),
             "a message is delivered once"
@@ -4847,7 +4853,7 @@ mod tests {
     #[test]
     fn a_used_domain_retires_and_its_bond_comes_home() {
         use crate::domain::registry::DOMAIN_INACTIVITY_RETIREMENT_BLOCKS;
-        use crate::settlement::delivery::waiting_for;
+        use crate::settlement::delivery::pending_deliveries_json;
         let mut state = AccountState::new();
         let ended = pow(331);
         let boss = operator(&ended);
@@ -4892,6 +4898,8 @@ mod tests {
         assert_eq!(state.get_balance(&boss), left + MIN_DOMAIN_OPERATOR_BOND);
         assert_eq!(state.total_bud_committed(), committed);
 
+        let waiting =
+            |id| pending_deliveries_json(&state, ctx(boss).chain_id, id)["waiting"].clone();
         // 332 stands with every row, 331 is gone with all of its own.
         for (id, stands) in [(331, false), (332, true)] {
             let settlement = &state.settlement;
@@ -4899,9 +4907,7 @@ mod tests {
                 settlement.domains.get(id).is_some(),
                 settlement.commitments.find_by_height(id, 1).is_some(),
                 settlement.commitments.accepted_height(id, 1, 0).is_some(),
-                !waiting_for(&state, ctx(boss).chain_id, id)
-                    .messages
-                    .is_empty(),
+                waiting(id) != serde_json::json!([]),
                 settlement.domain_data.get(id).is_some(),
                 state.external_roots.contains_key(&id),
                 state.poa_is_permissioned(id),

@@ -276,7 +276,7 @@ fn check_fee_shape(params_code: &str, problems: &mut Vec<String>, checked: &mut 
 fn check_validation_path(account_code: &str, problems: &mut Vec<String>, checked: &mut usize) {
     // The validation path must actually apply it.
     *checked += 1;
-    if let Some(body) = body_of(account_code, "validate_transaction_behind") {
+    if let Some(body) = body_of_plain(account_code, "validate_transaction_behind") {
         // Directly, or through `required_fee`, the one function that prices
         // every type (and that `bud_estimateGas` answers with), as long as
         // that function itself applies the rate.
