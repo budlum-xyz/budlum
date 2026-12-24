@@ -1,10 +1,8 @@
 use crate::chain::finality::FinalityCert;
 use crate::consensus::global_block::GlobalBlockHeader;
-use crate::core::account::Account;
 use crate::core::address::Address;
 use crate::core::block::{Block, BlockHeader};
 use crate::core::transaction::Transaction;
-use crate::cross_domain::BridgeState;
 use serde::{de::DeserializeOwned, Serialize};
 use sled::Db;
 use std::collections::HashMap;
@@ -110,7 +108,7 @@ fn decode<T: DeserializeOwned>(value: &[u8]) -> std::io::Result<T> {
 }
 
 /// The last header each producer signed per height, with its signature.
-pub type SeenBlockMap = HashMap<(Address, u64), (BlockHeader, Vec<u8>)>;
+type SeenBlockMap = HashMap<(Address, u64), (BlockHeader, Vec<u8>)>;
 
 /// Everything one block changes in the store, written in one batch.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -119,12 +117,6 @@ pub struct DurableCommitBatch {
     pub state_root: String,
     pub finality_cert: Option<FinalityCert>,
     pub global_headers: Vec<GlobalBlockHeader>,
-    pub bridge_state: Option<BridgeState>,
-    /// The account rows to write: the ones the block changed, or all of them
-    /// when what the store holds is not known to be the parent state.
-    pub accounts: Vec<(Address, Account)>,
-    /// The accounts the parent state had and this one does not.
-    pub removed_accounts: Vec<Address>,
 }
 
 #[derive(Debug)]
@@ -217,8 +209,6 @@ const BUD_SYMBOL_KEY_LEN: usize = BUD_SYMBOL_OBJECT_END + 32 + 8 + 4;
 /// disk each slot. The index answers from rows that carry no symbol bytes.
 const BUD_ESI_PREFIX: &[u8; 8] = b"BUD_ESI:";
 const _: () = assert!(BUD_ESI_PREFIX.len() == BUD_SYMBOL_PREFIX.len());
-/// The bridge state as of one height, for the rollback of the next one.
-const BRIDGE_CHECKPOINT_PREFIX: &[u8] = b"BRIDGE_STATE_AT:";
 /// The height through which stored blocks are headers only.
 const BODIES_PRUNED_THROUGH: &[u8] = b"BODIES_PRUNED_THROUGH";
 /// Blocks one atomic step of a body prune rewrites.
@@ -237,7 +227,6 @@ impl Storage {
         storage.apply_migrations()?;
         storage.recover_interrupted_commit()?;
         storage.count_lost_blocks()?;
-        storage.drop_unreachable_bridge_checkpoints()?;
         storage.backfill_bud_esi_index()?;
         Ok(storage)
     }
@@ -293,37 +282,6 @@ impl Storage {
         if let Err(error) = std::fs::write(&self.tip_note, height.to_string()) {
             tracing::warn!("cannot write {}: {error}", self.tip_note.display());
         }
-    }
-
-    /// Drop the bridge checkpoints no rollback can reach.
-    ///
-    /// A rollback restores the state of the height below the interrupted one,
-    /// so the tip and its parent are the only two it can ask for. Each commit
-    /// used to add one more full copy of the bridge state and nothing removed
-    /// the older ones.
-    fn drop_unreachable_bridge_checkpoints(&self) -> std::io::Result<()> {
-        let tip = match self.get_last_hash()? {
-            Some(hash) => self.get_block(&hash)?,
-            None => None,
-        };
-        // Without a tip there is nothing to measure the rows against.
-        let Some(tip) = tip else {
-            return Ok(());
-        };
-        let reachable = tip.index.saturating_sub(1)..=tip.index;
-        let mut batch = sled::Batch::default();
-        for key in self.db.scan_prefix(BRIDGE_CHECKPOINT_PREFIX).keys() {
-            let key = key?;
-            let height = key
-                .strip_prefix(BRIDGE_CHECKPOINT_PREFIX)
-                .and_then(|digits| from_utf8(digits).ok())
-                .and_then(|digits| digits.parse::<u64>().ok());
-            if height.is_some_and(|height| !reachable.contains(&height)) {
-                batch.remove(key);
-            }
-        }
-        self.db.apply_batch(batch)?;
-        Ok(())
     }
 
     /// Approximate on-disk size of the sled database, for the
@@ -603,51 +561,6 @@ impl Storage {
         }
         Ok(())
     }
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn insert_block(&self, block: &Block) -> std::io::Result<()> {
-        let key = block.hash.clone();
-        let val = encode(block)?;
-        let height_key = format!("HEIGHT:{}", block.index);
-        let mut batch = sled::Batch::default();
-        batch.insert(key.as_bytes(), val.as_slice());
-        batch.insert(height_key.as_bytes(), block.hash.as_bytes());
-        self.db.apply_batch(batch)?;
-        self.db.flush()?;
-        Ok(())
-    }
-
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn commit_block(&self, block: &Block, state_root: &str) -> std::io::Result<()> {
-        let mut batch = sled::Batch::default();
-
-        let block_bytes = encode(block)?;
-        batch.insert(block.hash.as_bytes(), block_bytes.as_slice());
-
-        let height_key = format!("HEIGHT:{}", block.index);
-        batch.insert(height_key.as_bytes(), block.hash.as_bytes());
-
-        batch.insert(b"LAST", block.hash.as_bytes());
-
-        let state_key = format!("STATE_ROOT:{}", block.index);
-        batch.insert(state_key.as_bytes(), state_root.as_bytes());
-
-        batch.insert(b"CANONICAL_HEIGHT", block.index.to_string().as_bytes());
-
-        for tx in &block.transactions {
-            let tx_idx_key = format!("TX_IDX:{}", tx.hash);
-            batch.insert(tx_idx_key.as_bytes(), block.index.to_string().as_bytes());
-        }
-
-        self.db.apply_batch(batch)?;
-        self.db.flush()?;
-        Ok(())
-    }
 
     /// # Errors
     ///
@@ -704,23 +617,7 @@ impl Storage {
                 batch.remove(b"CANONICAL_HEIGHT");
             }
 
-            // 4. Roll bridge state back to the previous durable tip.
-            // Durable commits store BRIDGE_STATE_AT:{h}. On interrupt at H we
-            // must not leave a newer BRIDGE_STATE than the restored tip (H-1).
-            batch.remove(format!("BRIDGE_STATE_AT:{height}").as_bytes());
-            if height > 0 {
-                let prev = height - 1;
-                let prev_key = format!("BRIDGE_STATE_AT:{prev}");
-                if let Some(prev_bridge) = self.db.get(prev_key.as_bytes())? {
-                    batch.insert(b"BRIDGE_STATE", prev_bridge);
-                } else {
-                    batch.remove(b"BRIDGE_STATE");
-                }
-            } else {
-                batch.remove(b"BRIDGE_STATE");
-            }
-
-            // 5. Remove the IN_PROGRESS_HEIGHT marker
+            // 4. Remove the IN_PROGRESS_HEIGHT marker
             batch.remove(b"IN_PROGRESS_HEIGHT");
 
             // Apply rollback batch atomically
@@ -737,8 +634,8 @@ impl Storage {
     /// The marker lets recovery delete a half written new height. The batch is
     /// atomic, so a commit that replaces a height that already holds a block
     /// leaves either the old rows or the new ones. A marker there would make
-    /// recovery delete the old, committed block, drop the tip to `height - 1`
-    /// and leave the account rows of `height` behind.
+    /// recovery delete the old, committed block and drop the tip to
+    /// `height - 1`.
     fn needs_progress_marker(&self, height: u64) -> std::io::Result<bool> {
         let height_key = format!("HEIGHT:{height}");
         Ok(self.db.get(height_key.as_bytes())?.is_none())
@@ -759,7 +656,7 @@ impl Storage {
         }
 
         let mut b = sled::Batch::default();
-        self.stage_commit(&mut b, batch)?;
+        Self::stage_commit(&mut b, batch)?;
         // The marker goes in the same batch that makes the height complete.
         b.remove(b"IN_PROGRESS_HEIGHT");
 
@@ -793,13 +690,12 @@ impl Storage {
         let mut batch = sled::Batch::default();
         for block in orphaned {
             self.stage_block_removal(&mut batch, block.index)?;
-            batch.remove(format!("BRIDGE_STATE_AT:{}", block.index).as_bytes());
         }
         // The removals come first: a row both forks own is written again.
         for block in adopted {
             Self::stage_block(&mut batch, block, &block.state_root)?;
         }
-        self.stage_commit(&mut batch, tip)?;
+        Self::stage_commit(&mut batch, tip)?;
         // A lower tip is noted first: a stop between the two writes would
         // read as a loss otherwise.
         let height = tip.block.index;
@@ -829,8 +725,9 @@ impl Storage {
     }
 
     /// Stage every row a commit writes: the block, the tip markers, the
-    /// certificate, the checkpoint headers, the bridge state and the accounts.
-    fn stage_commit(&self, b: &mut sled::Batch, batch: &DurableCommitBatch) -> std::io::Result<()> {
+    /// certificate and the checkpoint headers. The state itself is not in the
+    /// store: a start takes it from a snapshot file and replays the rest.
+    fn stage_commit(b: &mut sled::Batch, batch: &DurableCommitBatch) -> std::io::Result<()> {
         // 1. Block, height mapping, state root and transaction indexes
         Self::stage_block(b, &batch.block, &batch.state_root)?;
 
@@ -864,35 +761,6 @@ impl Storage {
             );
         }
 
-        // 5. Bridge state. Every durable height gets a snapshot: a commit
-        // that carries no new bridge state carries the live one forward, so
-        // that a rollback from the next height finds the state that was valid
-        // here. Without it, an interrupted commit at H+1 read the missing
-        // `BRIDGE_STATE_AT:H` as "no bridge state" and deleted the live
-        // `BRIDGE_STATE` that a commit at H had never touched. The snapshot
-        // two heights down is out of reach of any rollback and leaves.
-        let at = format!("BRIDGE_STATE_AT:{}", batch.block.index);
-        if let Some(ref bridge_state) = batch.bridge_state {
-            let val = encode(bridge_state)?;
-            b.insert(b"BRIDGE_STATE", val.as_slice());
-            b.insert(at.as_bytes(), val.as_slice());
-        } else if let Some(live) = self.db.get(b"BRIDGE_STATE")? {
-            b.insert(at.as_bytes(), live);
-        }
-        if let Some(unreachable) = batch.block.index.checked_sub(2) {
-            b.remove(format!("BRIDGE_STATE_AT:{unreachable}").as_bytes());
-        }
-
-        // 6. Accounts: the rows this block changed, and the ones it removed.
-        for (pubkey, account) in &batch.accounts {
-            let key = format!("ACCT:{pubkey}");
-            let val = encode(account)?;
-            b.insert(key.as_bytes(), val.as_slice());
-        }
-        for pubkey in &batch.removed_accounts {
-            b.remove(format!("ACCT:{pubkey}").as_bytes());
-        }
-
         Ok(())
     }
 
@@ -912,7 +780,7 @@ impl Storage {
     ///
     /// Propagates `std::io::Error` from the step that failed; its variants name the refused
     /// conditions.
-    pub fn get_block_by_height(&self, height: u64) -> std::io::Result<Option<Block>> {
+    fn get_block_by_height(&self, height: u64) -> std::io::Result<Option<Block>> {
         let height_key = format!("HEIGHT:{height}");
         if let Some(hash_bytes) = self.db.get(height_key.as_bytes())? {
             let hash = from_utf8(&hash_bytes)
@@ -927,7 +795,7 @@ impl Storage {
     ///
     /// Propagates `std::io::Error` from the step that failed; its variants name the refused
     /// conditions.
-    pub fn get_canonical_height(&self) -> std::io::Result<u64> {
+    fn get_canonical_height(&self) -> std::io::Result<u64> {
         if let Some(val) = self.db.get("CANONICAL_HEIGHT")? {
             let s = from_utf8(&val)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -1355,16 +1223,6 @@ impl Storage {
         self.db.flush()?;
         Ok(())
     }
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn save_canonical_height(&self, height: u64) -> std::io::Result<()> {
-        self.db
-            .insert("CANONICAL_HEIGHT", height.to_string().as_bytes())?;
-        self.db.flush()?;
-        Ok(())
-    }
 
     pub(crate) fn save_round_price_sightings(
         &self,
@@ -1551,46 +1409,6 @@ impl Storage {
     ///
     /// Propagates `std::io::Error` from the step that failed; its variants name the refused
     /// conditions.
-    pub fn save_bridge_state(&self, bridge_state: &BridgeState) -> std::io::Result<()> {
-        let val = encode(bridge_state)?;
-        self.db.insert(b"BRIDGE_STATE", val)?;
-        self.db.flush()?;
-        Ok(())
-    }
-
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn load_bridge_state(&self) -> std::io::Result<Option<BridgeState>> {
-        if let Some(val) = self.db.get(b"BRIDGE_STATE")? {
-            // One shape only. Two shorter shapes used to be accepted here
-            // and filled in with empty maps: one without the settled queue,
-            // one without the replay heights as well. Both maps feed a
-            // committed root (`bridge_state_root`, `replay_nonce_root`), so
-            // a node that loaded a shorter row committed roots its peers
-            // could not reproduce. A row this shape does not decode is
-            // reported, not repaired.
-            let decoded = decode::<BridgeState>(&val).map_err(|error| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "BRIDGE_STATE row does not decode as the current BridgeState shape; \
-                         a row from an older build cannot be loaded without changing the \
-                         committed bridge and replay roots, so it is refused: {error}"
-                    ),
-                )
-            })?;
-            Ok(Some(decoded))
-        } else {
-            Ok(None)
-        }
-    }
-
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
     pub fn get_state_root(&self, height: u64) -> std::io::Result<Option<String>> {
         let key = format!("STATE_ROOT:{height}");
         if let Some(val) = self.db.get(key.as_bytes())? {
@@ -1606,16 +1424,7 @@ impl Storage {
     ///
     /// Propagates `std::io::Error` from the step that failed; its variants name the refused
     /// conditions.
-    pub fn save_last_hash(&self, hash: &str) -> std::io::Result<()> {
-        self.db.insert("LAST", hash.as_bytes())?;
-        self.db.flush()?;
-        Ok(())
-    }
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn get_last_hash(&self) -> std::io::Result<Option<String>> {
+    fn get_last_hash(&self) -> std::io::Result<Option<String>> {
         if let Some(val) = self.db.get("LAST")? {
             let hash = from_utf8(&val)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
@@ -1719,16 +1528,6 @@ impl Storage {
     ///
     /// Propagates `std::io::Error` from the step that failed; its variants name the refused
     /// conditions.
-    pub fn save_tx_index(&self, tx_hash: &str, block_height: u64) -> std::io::Result<()> {
-        let key = format!("TX_IDX:{tx_hash}");
-        self.db
-            .insert(key.as_bytes(), block_height.to_string().as_bytes())?;
-        Ok(())
-    }
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
     pub fn get_tx_block_height(&self, tx_hash: &str) -> std::io::Result<Option<u64>> {
         let key = format!("TX_IDX:{tx_hash}");
         if let Some(val) = self.db.get(key.as_bytes())? {
@@ -1745,36 +1544,6 @@ impl Storage {
         } else {
             Ok(None)
         }
-    }
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn save_account(&self, pubkey: &Address, account: &Account) -> std::io::Result<()> {
-        let key = format!("ACCT:{pubkey}");
-        let val = encode(account)?;
-        self.db.insert(key.as_bytes(), val)?;
-        Ok(())
-    }
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn load_all_accounts(
-        &self,
-    ) -> std::io::Result<std::collections::HashMap<Address, Account>> {
-        let mut accounts = std::collections::HashMap::new();
-        for item in self.db.scan_prefix(b"ACCT:") {
-            let (key, val) = item?;
-            let key_str = from_utf8(&key)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            let pubkey_str = key_str.strip_prefix("ACCT:").unwrap_or(key_str);
-            let pubkey = Address::from_hex(pubkey_str)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            let account: Account = decode(&val)?;
-            accounts.insert(pubkey, account);
-        }
-        Ok(accounts)
     }
     /// # Errors
     ///
@@ -2354,15 +2123,114 @@ impl crate::bud::party::store::PartyKv for Storage {
     }
 }
 
+/// Single rows, written outside a commit: what a test needs to build a store.
+#[cfg(test)]
+impl Storage {
+    pub(crate) fn insert_block(&self, block: &Block) -> std::io::Result<()> {
+        let key = block.hash.clone();
+        let val = encode(block)?;
+        let height_key = format!("HEIGHT:{}", block.index);
+        let mut batch = sled::Batch::default();
+        batch.insert(key.as_bytes(), val.as_slice());
+        batch.insert(height_key.as_bytes(), block.hash.as_bytes());
+        self.db.apply_batch(batch)?;
+        self.db.flush()?;
+        Ok(())
+    }
+
+    pub(crate) fn commit_block(&self, block: &Block, state_root: &str) -> std::io::Result<()> {
+        let mut batch = sled::Batch::default();
+
+        let block_bytes = encode(block)?;
+        batch.insert(block.hash.as_bytes(), block_bytes.as_slice());
+
+        let height_key = format!("HEIGHT:{}", block.index);
+        batch.insert(height_key.as_bytes(), block.hash.as_bytes());
+
+        batch.insert(b"LAST", block.hash.as_bytes());
+
+        let state_key = format!("STATE_ROOT:{}", block.index);
+        batch.insert(state_key.as_bytes(), state_root.as_bytes());
+
+        batch.insert(b"CANONICAL_HEIGHT", block.index.to_string().as_bytes());
+
+        for tx in &block.transactions {
+            let tx_idx_key = format!("TX_IDX:{}", tx.hash);
+            batch.insert(tx_idx_key.as_bytes(), block.index.to_string().as_bytes());
+        }
+
+        self.db.apply_batch(batch)?;
+        self.db.flush()?;
+        Ok(())
+    }
+
+    pub(crate) fn save_canonical_height(&self, height: u64) -> std::io::Result<()> {
+        self.db
+            .insert("CANONICAL_HEIGHT", height.to_string().as_bytes())?;
+        self.db.flush()?;
+        Ok(())
+    }
+
+    pub(crate) fn save_last_hash(&self, hash: &str) -> std::io::Result<()> {
+        self.db.insert("LAST", hash.as_bytes())?;
+        self.db.flush()?;
+        Ok(())
+    }
+
+    pub(crate) fn save_tx_index(&self, tx_hash: &str, block_height: u64) -> std::io::Result<()> {
+        let key = format!("TX_IDX:{tx_hash}");
+        self.db
+            .insert(key.as_bytes(), block_height.to_string().as_bytes())?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::account::Account;
     use crate::core::address::Address;
     use crate::core::block::Block;
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::{Path, PathBuf};
     use tempfile::tempdir;
+
+    #[test]
+    fn test_db_repair_index() {
+        use crate::core::block::Block;
+        use crate::persistence::db::Storage;
+
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("test_repair.db");
+        let storage = Storage::new(db_path.to_str().unwrap()).unwrap();
+
+        // Create a linked chain: the repair walk reaches genesis.
+        let genesis = Block::genesis();
+        storage.commit_block(&genesis, "state_root_0").unwrap();
+        let mut block = Block::new(1, genesis.hash, vec![]);
+        block.hash = block.calculate_hash();
+        storage.commit_block(&block, "state_root_1").unwrap();
+
+        // Verify we can read it
+        assert!(storage.get_block_by_height(1).unwrap().is_some());
+
+        // Corrupt the height index by removing it
+        let height_key = "HEIGHT:1".to_string();
+        storage.db().remove(height_key.as_bytes()).unwrap();
+        storage.db().flush().unwrap();
+
+        // Verify reading by height returns None now
+        assert!(storage.get_block_by_height(1).unwrap().is_none());
+
+        // Repair the index
+        storage.repair_index().unwrap();
+
+        // Verify reading by height works again
+        assert!(storage.get_block_by_height(1).unwrap().is_some());
+        assert_eq!(
+            storage.get_block_by_height(1).unwrap().unwrap().hash,
+            block.hash
+        );
+    }
 
     /// A member without a next or a standby key is the common one. Its optional
     /// keys were left out of the row, a row says nothing about what it leaves
@@ -2539,21 +2407,15 @@ mod tests {
         // 1. Create a storage instance
         let storage = Storage::new(path).unwrap();
 
-        // 2. Form a block and some accounts
+        // 2. Form a block
         let mut block = Block::new(1, "0".repeat(64), vec![]);
         block.hash = block.calculate_hash();
-
-        let addr = Address::from_hex(&"01".repeat(32)).unwrap();
-        let account = Account::with_balance(addr, 500);
 
         let batch = DurableCommitBatch {
             block: block.clone(),
             state_root: "dummy_state_root".to_string(),
             finality_cert: None,
             global_headers: vec![],
-            bridge_state: None,
-            accounts: vec![(addr, account)],
-            removed_accounts: vec![],
         };
 
         // 3. Commit it!
@@ -2563,27 +2425,7 @@ mod tests {
         let loaded_block = storage.get_block_by_height(1).unwrap().unwrap();
         assert_eq!(loaded_block.hash, block.hash);
 
-        let accounts = storage.load_all_accounts().unwrap();
-        assert_eq!(accounts.get(&addr).unwrap().balance, 500);
-
-        // 5a. Durable tip-1 bridge snapshot (as commit_durable_batch would write).
-        use crate::cross_domain::{AssetId, BridgeState};
-        let mut bridge_h1 = BridgeState::new();
-        let asset = AssetId([0x11u8; 32]);
-        bridge_h1.register_asset(asset, 1).unwrap();
-        let bridge_h1_root = bridge_h1.root();
-        let bridge_h1_bytes = encode(&bridge_h1).unwrap();
-        storage
-            .db
-            .insert(b"BRIDGE_STATE", bridge_h1_bytes.as_slice())
-            .unwrap();
-        storage
-            .db
-            .insert(b"BRIDGE_STATE_AT:1", bridge_h1_bytes.as_slice())
-            .unwrap();
-
-        // 5b. Simulate an interrupted commit at height 2 with a poisoned
-        // bridge state, so the rollback has something to undo.
+        // 5. Simulate an interrupted commit at height 2.
         storage.db.insert(b"IN_PROGRESS_HEIGHT", b"2").unwrap();
         let mut block2 = Block::new(2, block.hash.clone(), vec![]);
         block2.hash = block2.calculate_hash();
@@ -2598,20 +2440,6 @@ mod tests {
         storage.db.insert(b"STATE_ROOT:2", b"half_state").unwrap();
         storage.db.insert(b"LAST", block2.hash.as_bytes()).unwrap();
         storage.db.insert(b"CANONICAL_HEIGHT", b"2").unwrap();
-        let mut bridge_poison = BridgeState::new();
-        let poison_asset = AssetId([0xFFu8; 32]);
-        bridge_poison.register_asset(poison_asset, 9).unwrap();
-        let poison_root = bridge_poison.root();
-        assert_ne!(bridge_h1_root, poison_root);
-        let poison_bytes = encode(&bridge_poison).unwrap();
-        storage
-            .db
-            .insert(b"BRIDGE_STATE", poison_bytes.as_slice())
-            .unwrap();
-        storage
-            .db
-            .insert(b"BRIDGE_STATE_AT:2", poison_bytes.as_slice())
-            .unwrap();
         storage.db.flush().unwrap();
 
         // Drop the first storage handle to release the file lock
@@ -2625,117 +2453,6 @@ mod tests {
         assert!(storage2.get_block_by_height(2).unwrap().is_none());
         assert_eq!(storage2.get_canonical_height().unwrap(), 1);
         assert_eq!(storage2.get_last_hash().unwrap().unwrap(), block.hash);
-        // Live BRIDGE_STATE must match tip-1 snapshot, not poison.
-        let restored = storage2
-            .load_bridge_state()
-            .unwrap()
-            .expect("bridge state restored");
-        assert_eq!(
-            restored.root(),
-            bridge_h1_root,
-            "bridge must roll back to tip-1 after interrupted H=2"
-        );
-        assert!(storage2.db.get(b"BRIDGE_STATE_AT:2").unwrap().is_none());
-    }
-
-    /// An account with no authorization program must survive the exact write
-    /// and read pair the durable commit uses. `bincode` is not self describing,
-    /// so a `skip_serializing_if` on `Account::auth_program_hash` wrote a
-    /// shorter row than the decoder expects and every persisted account failed
-    /// to load with `unexpected end of file`. Reverting the attribute makes this
-    /// test fail at the decode step, not at the assertion.
-    #[test]
-    fn a_program_free_account_survives_the_durable_encode_decode_pair() {
-        let dir = tempdir().unwrap();
-        let storage = Storage::new(dir.path().to_str().unwrap()).unwrap();
-        let addr = Address::from_hex(&"02".repeat(32)).unwrap();
-        let account = Account::with_balance(addr, 42);
-
-        storage.save_account(&addr, &account).unwrap();
-        let loaded = storage.load_all_accounts().unwrap();
-        let stored = loaded.get(&addr).expect("account row decodes");
-        assert_eq!(stored.balance, 42);
-        assert_eq!(stored.nonce, 0);
-        assert_eq!(stored.frac_attos, 0);
-        assert_eq!(stored.auth_program_hash, None);
-    }
-
-    /// The program-authorized shape round trips through the same path, so the
-    /// fix is not a "drop the field" answer: both `Some` and `None` decode.
-    #[test]
-    fn a_program_authorized_account_survives_the_durable_encode_decode_pair() {
-        let dir = tempdir().unwrap();
-        let storage = Storage::new(dir.path().to_str().unwrap()).unwrap();
-        let addr = Address::from_hex(&"03".repeat(32)).unwrap();
-        let program = [0x5Au8; 32];
-        let account = Account::with_auth_program(addr, 7, program);
-
-        storage.save_account(&addr, &account).unwrap();
-        let loaded = storage.load_all_accounts().unwrap();
-        let stored = loaded.get(&addr).expect("account row decodes");
-        assert_eq!(stored.balance, 7);
-        assert_eq!(stored.auth_program_hash, Some(program));
-    }
-
-    /// A commit that carries no bridge state still leaves a snapshot at its
-    /// height, so a rollback from the next height restores the live state
-    /// instead of deleting it. Measured before the fix: commit H=1 with
-    /// bridge state, commit H=2 with `None`, interrupt at H=3, and the
-    /// recovery removed `BRIDGE_STATE` outright.
-    #[test]
-    fn a_commit_without_bridge_state_carries_the_live_snapshot_forward() {
-        use crate::cross_domain::{AssetId, BridgeState};
-        let dir = tempdir().unwrap();
-        let path = dir.path().to_str().unwrap();
-        let storage = Storage::new(path).unwrap();
-
-        let mut block1 = Block::new(1, "0".repeat(64), vec![]);
-        block1.hash = block1.calculate_hash();
-        let mut bridge = BridgeState::new();
-        bridge.register_asset(AssetId([0x22u8; 32]), 1).unwrap();
-        let root = bridge.root();
-        storage
-            .commit_durable_batch(&DurableCommitBatch {
-                block: block1.clone(),
-                state_root: "s1".into(),
-                finality_cert: None,
-                global_headers: vec![],
-                bridge_state: Some(bridge),
-                accounts: vec![],
-                removed_accounts: vec![],
-            })
-            .unwrap();
-
-        let mut block2 = Block::new(2, block1.hash, vec![]);
-        block2.hash = block2.calculate_hash();
-        storage
-            .commit_durable_batch(&DurableCommitBatch {
-                block: block2,
-                state_root: "s2".into(),
-                finality_cert: None,
-                global_headers: vec![],
-                bridge_state: None,
-                accounts: vec![],
-                removed_accounts: vec![],
-            })
-            .unwrap();
-        assert!(
-            storage.db.get(b"BRIDGE_STATE_AT:2").unwrap().is_some(),
-            "height 2 carries the live snapshot forward"
-        );
-
-        // Interrupt at height 3 with nothing else written.
-        storage.db.insert(b"IN_PROGRESS_HEIGHT", b"3").unwrap();
-        storage.db.flush().unwrap();
-        drop(storage);
-
-        let storage2 = Storage::new(path).unwrap();
-        let restored = storage2
-            .load_bridge_state()
-            .unwrap()
-            .expect("the bridge state valid at height 2 survives the rollback");
-        assert_eq!(restored.root(), root);
-        assert_eq!(storage2.get_canonical_height().unwrap(), 2);
     }
 
     /// Present-but-unreadable height markers are errors, not height 0.
@@ -3043,9 +2760,6 @@ mod tests {
             state_root: "root".to_string(),
             finality_cert: None,
             global_headers: vec![],
-            bridge_state: None,
-            accounts: vec![],
-            removed_accounts: vec![],
         };
         storage.commit_durable_batch(&batch).unwrap();
         assert!(!storage.needs_progress_marker(1).unwrap());
@@ -3268,16 +2982,13 @@ mod tests {
         assert!(storage.load_chain().is_err());
     }
 
-    /// The batch a commit of `block` on an unchanged state writes.
-    fn plain_batch(block: &Block, bridge: &BridgeState) -> DurableCommitBatch {
+    /// The batch a commit of `block` writes.
+    fn plain_batch(block: &Block) -> DurableCommitBatch {
         DurableCommitBatch {
             block: block.clone(),
             state_root: "root".to_string(),
             finality_cert: None,
             global_headers: vec![],
-            bridge_state: Some(bridge.clone()),
-            accounts: vec![],
-            removed_accounts: vec![],
         }
     }
 
@@ -3290,13 +3001,12 @@ mod tests {
     }
 
     /// One write takes the orphaned blocks out with every row they own and
-    /// puts the new ones in, down to the transaction index and the accounts.
+    /// puts the new ones in, down to the transaction index.
     #[test]
     fn commit_reorg_replaces_the_suffix_and_every_row_it_owns() {
         let dir = tempdir().unwrap();
         let path = dir.path().to_str().unwrap();
         let storage = Storage::new(path).unwrap();
-        let bridge = BridgeState::new();
         let from = Address::from([1u8; 32]);
         let to = Address::from([2u8; 32]);
         let gone = Transaction::new(from, to, 5, vec![]);
@@ -3308,19 +3018,13 @@ mod tests {
         let old_b = child_of(&old_a, 1, vec![]);
         let old_c = child_of(&old_b, 1, vec![]);
         for block in [&genesis, &shared, &old_a, &old_b, &old_c] {
-            storage
-                .commit_durable_batch(&plain_batch(block, &bridge))
-                .unwrap();
+            storage.commit_durable_batch(&plain_batch(block)).unwrap();
         }
-        let left = Account::with_balance(from, 9);
-        storage.save_account(&from, &left).unwrap();
 
         // The new fork is one block shorter and carries `moved` one higher.
         let new_a = child_of(&shared, 2, vec![]);
         let new_b = child_of(&new_a, 2, vec![moved.clone()]);
-        let mut tip = plain_batch(&new_b, &bridge);
-        tip.accounts = vec![(to, Account::with_balance(to, 4))];
-        tip.removed_accounts = vec![from];
+        let tip = plain_batch(&new_b);
         storage
             .commit_reorg(
                 &[old_a.clone(), old_b.clone(), old_c.clone()],
@@ -3347,14 +3051,11 @@ mod tests {
         for block in [&old_a, &old_b, &old_c] {
             assert!(storage.get_block(&block.hash).unwrap().is_none());
         }
-        for row in ["HEIGHT:4", "STATE_ROOT:4", "BRIDGE_STATE_AT:4"] {
+        for row in ["HEIGHT:4", "STATE_ROOT:4"] {
             assert!(storage.db.get(row).unwrap().is_none(), "{row} stayed");
         }
         assert_eq!(storage.get_tx_block_height(&gone.hash).unwrap(), None);
         assert_eq!(storage.get_tx_block_height(&moved.hash).unwrap(), Some(3));
-        let rows = storage.load_all_accounts().unwrap();
-        assert_eq!(rows.keys().collect::<Vec<_>>(), vec![&to]);
-        assert!(storage.db.get(b"BRIDGE_STATE_AT:3").unwrap().is_some());
     }
 
     /// The files of a stopped store.
@@ -3450,7 +3151,6 @@ mod tests {
     #[test]
     fn a_stop_at_any_point_of_a_write_leaves_all_of_it_or_none() {
         let dir = tempdir().unwrap();
-        let bridge = BridgeState::new();
         let [from, to] = [1u8, 2].map(|byte| Address::from([byte; 32]));
         let genesis = Block::genesis();
         let mut blocks = vec![genesis];
@@ -3461,30 +3161,22 @@ mod tests {
             let parent = blocks.last().unwrap();
             blocks.push(child_of(parent, 1, txs));
         }
-        let with_accounts = |block: &Block| {
-            let mut batch = plain_batch(block, &bridge);
-            batch.accounts = [from, to]
-                .map(|who| (who, Account::with_balance(who, block.index + 1)))
-                .to_vec();
-            batch
-        };
         {
             let storage = Storage::new(dir.path().to_str().unwrap()).unwrap();
             for block in &blocks[..3] {
-                storage.commit_durable_batch(&with_accounts(block)).unwrap();
+                storage.commit_durable_batch(&plain_batch(block)).unwrap();
             }
         }
         for block in &blocks[3..] {
             let (old, new) = stop_at_every_point(dir.path(), |storage| {
-                storage.commit_durable_batch(&with_accounts(block)).unwrap();
+                storage.commit_durable_batch(&plain_batch(block)).unwrap();
             });
             assert!(old > 10 && new > 0, "{old} before, {new} after");
         }
 
         let fork = child_of(&blocks[2], 2, vec![Transaction::new(from, to, 99, vec![])]);
         let tip = child_of(&fork, 2, vec![]);
-        let mut batch = plain_batch(&tip, &bridge);
-        batch.removed_accounts = vec![from];
+        let batch = plain_batch(&tip);
         let (old, new) = stop_at_every_point(dir.path(), |storage| {
             storage
                 .commit_reorg(&blocks[3..], std::slice::from_ref(&fork), &batch)
@@ -3512,15 +3204,12 @@ mod tests {
     #[test]
     fn a_rotten_bit_never_loads_as_another_chain() {
         let dir = tempdir().unwrap();
-        let bridge = BridgeState::new();
         let mut hashes = Vec::new();
         {
             let storage = Storage::new(dir.path().to_str().unwrap()).unwrap();
             let mut block = Block::genesis();
             for nonce in 0..6 {
-                storage
-                    .commit_durable_batch(&plain_batch(&block, &bridge))
-                    .unwrap();
+                storage.commit_durable_batch(&plain_batch(&block)).unwrap();
                 hashes.push(block.hash.clone());
                 block = child_of(&block, nonce, vec![]);
             }
@@ -3571,60 +3260,6 @@ mod tests {
             shorter > 100 && whole > 0,
             "{refused} refused, {shorter} shorter, {whole} whole"
         );
-    }
-
-    /// Heights that still have a bridge checkpoint, in order.
-    fn bridge_checkpoints(storage: &Storage) -> Vec<u64> {
-        let mut heights: Vec<u64> = storage
-            .db
-            .scan_prefix(super::BRIDGE_CHECKPOINT_PREFIX)
-            .keys()
-            .map(|key| {
-                let key = key.unwrap();
-                let digits = key.strip_prefix(super::BRIDGE_CHECKPOINT_PREFIX).unwrap();
-                from_utf8(digits).unwrap().parse().unwrap()
-            })
-            .collect();
-        heights.sort_unstable();
-        heights
-    }
-
-    /// The store keeps the two bridge checkpoints a rollback can ask for. It
-    /// used to keep a full copy of the bridge state for every block.
-    #[test]
-    fn bridge_checkpoints_do_not_grow_with_the_chain() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().to_str().unwrap();
-        let storage = Storage::new(path).unwrap();
-        let bridge = BridgeState::new();
-        let mut parent = Block::genesis();
-        for _ in 0..12 {
-            storage
-                .commit_durable_batch(&plain_batch(&parent, &bridge))
-                .unwrap();
-            assert!(bridge_checkpoints(&storage).len() <= 2);
-            parent = child_of(&parent, 0, vec![]);
-        }
-        assert_eq!(bridge_checkpoints(&storage), vec![10, 11]);
-
-        // A store written by an older build is cleaned when it is opened, and
-        // a checkpoint of a fork above the tip goes too.
-        for height in [3u64, 7, 40] {
-            let row = format!("BRIDGE_STATE_AT:{height}");
-            storage.db.insert(row.as_bytes(), b"old").unwrap();
-        }
-        storage.db.flush().unwrap();
-        drop(storage);
-        let storage = Storage::new(path).unwrap();
-        assert_eq!(bridge_checkpoints(&storage), vec![10, 11]);
-
-        // The one that is left is the one a rollback restores.
-        storage.db.insert(b"IN_PROGRESS_HEIGHT", b"12").unwrap();
-        storage.db.flush().unwrap();
-        drop(storage);
-        let storage = Storage::new(path).unwrap();
-        let restored = storage.load_bridge_state().unwrap().expect("kept");
-        assert_eq!(restored.root(), bridge.root());
     }
 
     /// The audit after a repair reads the whole chain again. The repair left

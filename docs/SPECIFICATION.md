@@ -145,11 +145,9 @@ Both consensus backends are injected into `PoSEngine` and `PoAEngine` via `with_
 
 ### 4.3 Storage Architecture
 
-The node keeps its chain in one store (`src/persistence/db.rs`), a `sled` database.
+The node keeps its chain in one store (`src/persistence/db.rs`), a `sled` database. The state is not in it: a start takes the newest snapshot file and replays the blocks above it (5.2).
 
 - **Prefixes**:
-  - `ACCT:<addr>`: Account data. A commit writes the rows its block changed.
-  - `BRIDGE_STATE_AT:<height>`: Bridge state of the tip and of its parent, for the rollback of an interrupted commit.
   - `BLOCK:<hash>`: Full block data; on a pruned node, the header alone for old blocks.
   - `BODIES_PRUNED_THROUGH`: The height through which a pruned node holds only headers. Absent on a node that never pruned.
   - `LDF_CERT:<height>`: LDF certificates (both lanes) of checkpoints.

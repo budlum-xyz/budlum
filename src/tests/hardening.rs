@@ -98,44 +98,6 @@ mod hardening_tests {
         assert_eq!(config.metrics_port, 7070);
     }
 
-    #[test]
-    fn test_db_repair_index() {
-        use crate::core::block::Block;
-        use crate::persistence::db::Storage;
-
-        let dir = tempdir().unwrap();
-        let db_path = dir.path().join("test_repair.db");
-        let storage = Storage::new(db_path.to_str().unwrap()).unwrap();
-
-        // Create a linked chain: the repair walk reaches genesis.
-        let genesis = Block::genesis();
-        storage.commit_block(&genesis, "state_root_0").unwrap();
-        let mut block = Block::new(1, genesis.hash, vec![]);
-        block.hash = block.calculate_hash();
-        storage.commit_block(&block, "state_root_1").unwrap();
-
-        // Verify we can read it
-        assert!(storage.get_block_by_height(1).unwrap().is_some());
-
-        // Corrupt the height index by removing it
-        let height_key = "HEIGHT:1".to_string();
-        storage.db().remove(height_key.as_bytes()).unwrap();
-        storage.db().flush().unwrap();
-
-        // Verify reading by height returns None now
-        assert!(storage.get_block_by_height(1).unwrap().is_none());
-
-        // Repair the index
-        storage.repair_index().unwrap();
-
-        // Verify reading by height works again
-        assert!(storage.get_block_by_height(1).unwrap().is_some());
-        assert_eq!(
-            storage.get_block_by_height(1).unwrap().unwrap().hash,
-            block.hash
-        );
-    }
-
     // === SECURITY TESTS ===
 
     /// The production call of the BLS `PoP`.
