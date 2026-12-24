@@ -540,14 +540,21 @@ impl QuorumRounds {
     /// Sweeps rounds older than [`ROUND_RETENTION_BLOCKS`]. Called from the
     /// same block-commit hook that drives the registry clock.
     ///
-    /// A `Disputed` round is evidence - who disputed
-    /// what - and the challenge game can resolve it far later than the
-    /// retention window. Sweeping it erased the record while the domain
-    /// stayed Faulted. Disputed rounds are kept until they resolve.
+    /// A `Disputed` round is evidence of why its domain is faulted, so it
+    /// stays for as long as the domain does ([`Self::close_disputes`]).
     pub fn sweep(&mut self, local_height: u64) {
         self.rounds.retain(|_, round| {
             matches!(round.state, RoundState::Disputed)
                 || local_height.saturating_sub(round.opened_at) <= ROUND_RETENTION_BLOCKS
+        });
+    }
+
+    /// Drop the disputed rounds of a domain that is no longer faulted: it was
+    /// readmitted or retired. The history of the domain keeps the reason, and
+    /// a readmitted domain may answer for the disputed height again.
+    pub(crate) fn close_disputes(&mut self, domain: &DomainKey) {
+        self.rounds.retain(|key, round| {
+            key.domain != *domain || !matches!(round.state, RoundState::Disputed)
         });
     }
 
