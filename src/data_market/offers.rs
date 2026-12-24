@@ -7,6 +7,7 @@
 
 use crate::bud::ContentId;
 use crate::core::address::Address;
+use crate::tokenomics::pool_deposit::crowding_floor;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -321,6 +322,58 @@ pub struct MarketplaceRegistry {
     pub protected_content: crate::data_market::content_gate::ProtectedContent,
 }
 
+/// Whether `grant` can still authorize a read at height `now`.
+fn grant_can_read(grant: &AccessGrant, now: u64) -> bool {
+    grant.status == super::data_rights::AccessGrantStatus::Active
+        && now <= grant.expires_at_block
+        && grant.reads_used < grant.max_reads
+}
+
+/// Whether `authorization` can still sell a grant at height `now`.
+const fn authorization_can_sell(authorization: &SaleAuthorization, now: u64) -> bool {
+    now <= authorization.expires_at_block && authorization.grants_issued < authorization.max_grants
+}
+
+/// What a new row must lock while the shared tables are crowded. The ceilings
+/// per owner count one account, and accounts are free: rows that live as long
+/// as their writer likes closed a whole table for the base fee of each.
+impl MarketplaceRegistry {
+    /// The deposit of the next data asset. It never comes back: the content
+    /// stays bound to its asset for good, so the row never frees its place.
+    pub(crate) fn data_asset_deposit(&self) -> u64 {
+        let rows = self.data_assets.len().max(self.protected_content.len());
+        crowding_floor(rows, MAX_DATA_ASSETS.min(MAX_PROTECTED_CONTENT))
+    }
+
+    /// The deposit of the next sale authorization at height `now`.
+    pub(crate) fn sale_authorization_deposit(&self, now: u64) -> u64 {
+        let live = self.sale_authorizations.values();
+        let live = live.filter(|row| authorization_can_sell(row, now)).count();
+        crowding_floor(live, MAX_SALE_AUTHORIZATIONS)
+    }
+
+    /// The deposit of the next access grant at height `now`.
+    pub(crate) fn access_grant_deposit(&self, now: u64) -> u64 {
+        let live = self.access_grants.values();
+        let live = live.filter(|row| grant_can_read(row, now)).count();
+        crowding_floor(live, MAX_ACCESS_GRANTS)
+    }
+
+    /// Whether the sale authorization `id` still holds its place at `now`.
+    pub(crate) fn holds_sale_authorization(&self, id: &SaleAuthorizationId, now: u64) -> bool {
+        self.sale_authorizations
+            .get(id)
+            .is_some_and(|row| authorization_can_sell(row, now))
+    }
+
+    /// Whether the access grant `id` still holds its place at `now`.
+    pub(crate) fn holds_access_grant(&self, id: &GrantId, now: u64) -> bool {
+        self.access_grants
+            .get(id)
+            .is_some_and(|row| grant_can_read(row, now))
+    }
+}
+
 impl MarketplaceRegistry {
     #[must_use]
     pub fn new() -> Self {
@@ -623,11 +676,7 @@ impl MarketplaceRegistry {
     /// and a full table drops those rows before it refuses: they would
     /// otherwise hold the shared table for good.
     fn check_access_grant_capacity(&mut self, owner: &Address, now: u64) -> Result<(), String> {
-        let is_live = |grant: &AccessGrant| {
-            grant.status == super::data_rights::AccessGrantStatus::Active
-                && now <= grant.expires_at_block
-                && grant.reads_used < grant.max_reads
-        };
+        let is_live = |grant: &AccessGrant| grant_can_read(grant, now);
         let owner_live = self
             .access_grants
             .values()
@@ -809,9 +858,7 @@ impl MarketplaceRegistry {
         }
         // An expired authorization can sell nothing, so it takes no seller
         // slot, and a full table drops such rows before it refuses.
-        let is_live = |existing: &SaleAuthorization| {
-            now <= existing.expires_at_block && existing.grants_issued < existing.max_grants
-        };
+        let is_live = |existing: &SaleAuthorization| authorization_can_sell(existing, now);
         let seller_live = self
             .sale_authorizations
             .values()

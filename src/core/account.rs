@@ -4434,6 +4434,7 @@ impl AccountState {
 
         self.settlement.quantum.prune(self.current_block_height);
         self.release_ended_canary_deposits();
+        self.release_ended_market_deposits();
 
         // B13: drop the names whose grace window closed at or before this
         // epoch, before anything below reads the registry. The epoch boundary
@@ -6010,6 +6011,67 @@ impl AccountState {
         self.vault.forget_token(id);
         if let Err(error) = self.release_pool_deposit_row(&Self::nft_folder_row(id)) {
             tracing::error!(%error, id, "NFT folder deposit not released");
+        }
+    }
+
+    /// What the deposit row of a data-market sale authorization starts with.
+    const SALE_AUTHORIZATION_ROW: &'static str = "sale-authorization:";
+    /// What the deposit row of a data-market access grant starts with.
+    const ACCESS_GRANT_ROW: &'static str = "access-grant:";
+
+    /// The deposit row of data asset `id`. It stays as long as the binding of
+    /// the content does, which is for good.
+    pub(crate) fn data_asset_row(id: &crate::data_market::AssetId) -> String {
+        format!("data-asset:{}", hex::encode(id.0))
+    }
+
+    /// The deposit row of sale authorization `id`.
+    pub(crate) fn sale_authorization_row(id: &crate::data_market::AssetId) -> String {
+        format!("{}{}", Self::SALE_AUTHORIZATION_ROW, hex::encode(id.0))
+    }
+
+    /// The deposit row of access grant `id`.
+    pub(crate) fn access_grant_row(id: &crate::data_market::AssetId) -> String {
+        format!("{}{}", Self::ACCESS_GRANT_ROW, hex::encode(id.0))
+    }
+
+    /// The deposit rows under `prefix` whose id no longer `holds` its place.
+    fn ended_deposit_rows(
+        &self,
+        prefix: &str,
+        holds: impl Fn(&crate::data_market::AssetId) -> bool,
+    ) -> Vec<String> {
+        self.pool_deposit_rows
+            .range(prefix.to_string()..)
+            .map(|(key, _)| key)
+            .take_while(|key| key.starts_with(prefix))
+            .filter(|key| {
+                let id = key
+                    .strip_prefix(prefix)
+                    .and_then(|hex| hex::decode(hex).ok())
+                    .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok());
+                !id.is_some_and(|id| holds(&crate::data_market::AssetId(id)))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Gives back the deposit of every sale authorization and access grant
+    /// that can sell or read nothing any more. The epoch step calls it, so it
+    /// refuses nothing.
+    fn release_ended_market_deposits(&mut self) {
+        let now = self.current_block_height;
+        let market = &self.marketplace;
+        let mut ended = self.ended_deposit_rows(Self::SALE_AUTHORIZATION_ROW, |id| {
+            market.holds_sale_authorization(id, now)
+        });
+        ended.extend(self.ended_deposit_rows(Self::ACCESS_GRANT_ROW, |id| {
+            market.holds_access_grant(id, now)
+        }));
+        for key in ended {
+            if let Err(error) = self.release_pool_deposit_row(&key) {
+                tracing::error!(%error, key, "data-market deposit not released");
+            }
         }
     }
 

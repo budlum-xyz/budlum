@@ -591,3 +591,74 @@ fn revoking_the_bud_grant_row_closes_the_ai_read() {
         .unwrap_err();
     assert_eq!(err.code(), "ai_data_access_denied");
 }
+
+/// Rows of other accounts that live as long as their writer likes close no
+/// table for the price of a base fee each: past half full a row locks a
+/// deposit, and it comes back once the row can sell or read nothing.
+#[test]
+fn a_crowded_market_table_asks_for_a_deposit() {
+    use crate::data_market::offers::{MAX_ACCESS_GRANTS, MAX_DATA_ASSETS, MAX_SALE_AUTHORIZATIONS};
+    let deposit = crate::tokenomics::pool_deposit::crowding_floor(1, 2);
+    let start = 10 * crate::tokenomics::BUD_UNIT;
+    let owner = addr(1);
+    let mut state = AccountState::new();
+    state.add_balance(&owner, start);
+    let id = |n: usize| {
+        let mut id = [0xD5; 32];
+        id[..8].copy_from_slice(&(n as u64).to_be_bytes());
+        crate::data_market::AssetId(id)
+    };
+    let mut nonce = 0;
+    let mut send = |state: &mut AccountState, tx_type: TransactionType| {
+        let before = state.get_balance(&owner);
+        let done = Executor::apply_transaction_checked(state, &pollen_tx(owner, tx_type, nonce));
+        done.expect("the owner pays");
+        nonce += 1;
+        // What it cost beside the fee.
+        before - 1 - state.get_balance(&owner)
+    };
+
+    let content = registered_plaintext_content(&mut state, owner, 0x44);
+    let asset = DataAsset::new(owner, content, [0x44; 32], true);
+    let other = DataAsset::new(addr(8), ContentId::public(b"other"), [1; 32], true);
+    for n in 0..MAX_DATA_ASSETS / 2 {
+        state.marketplace.data_assets.insert(id(n), other.clone());
+    }
+    let register = TransactionType::PollenRegisterDataAsset(asset.clone());
+    assert_eq!(send(&mut state, register), deposit);
+
+    let authorization = signed_sale_authorization(&asset);
+    let authorize = TransactionType::PollenAuthorizeSale(authorization.clone());
+    let mut quiet = state.clone();
+    let rows = &mut state.marketplace.sale_authorizations;
+    rows.extend((0..MAX_SALE_AUTHORIZATIONS / 2).map(|n| (id(n), authorization.clone())));
+    rows.values_mut().for_each(|row| row.seller = addr(8));
+    assert_eq!(send(&mut state, authorize.clone()), deposit);
+    // In a quiet table the same row locks nothing.
+    let held = quiet.total_pool_deposit_supply();
+    Executor::apply_transaction_checked(&mut quiet, &pollen_tx(owner, authorize, 1)).unwrap();
+    assert_eq!(quiet.total_pool_deposit_supply(), held);
+
+    let tag = live_bud_row(&mut state, owner, &content);
+    let grant = signed_grant_on(&asset, addr(2), 1, tag);
+    let rows = &mut state.marketplace.access_grants;
+    rows.extend((0..MAX_ACCESS_GRANTS / 2).map(|n| (id(n), grant.clone())));
+    rows.values_mut().for_each(|row| row.owner = addr(8));
+    let access = TransactionType::PollenGrantAccess(grant.clone());
+    assert_eq!(send(&mut state, access), deposit);
+
+    // All three stand: the epoch step returns nothing.
+    assert_eq!(state.total_pool_deposit_supply(), u128::from(3 * deposit));
+    state.advance_epoch(0, DEFAULT_CHAIN_ID);
+    assert_eq!(state.total_pool_deposit_supply(), u128::from(3 * deposit));
+    // The grant is revoked, then the authorization runs out. The asset keeps
+    // its deposit: its content stays bound to it for good.
+    let revoke = TransactionType::PollenRevokeGrant(grant.grant_id);
+    assert_eq!(send(&mut state, revoke), 0);
+    state.advance_epoch(0, DEFAULT_CHAIN_ID);
+    assert_eq!(state.total_pool_deposit_supply(), u128::from(2 * deposit));
+    state.current_block_height = authorization.expires_at_block + 1;
+    state.advance_epoch(0, DEFAULT_CHAIN_ID);
+    assert_eq!(state.total_pool_deposit_supply(), u128::from(deposit));
+    assert_eq!(state.get_balance(&owner), start - 4 - deposit);
+}
