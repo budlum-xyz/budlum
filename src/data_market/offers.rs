@@ -445,10 +445,7 @@ impl MarketplaceRegistry {
             return Err("Content is registered as another account's data asset".into());
         }
         if self.offers.len() >= MAX_OFFERS {
-            self.offers.retain(|_, o| o.active);
-            if self.offers.len() >= MAX_OFFERS {
-                return Err("offer registry is full".into());
-            }
+            return Err("offer registry is full".into());
         }
         let id = self.next_offer_id;
         // Third instance of the same shape, after `NftRegistry::mint` and
@@ -1727,7 +1724,7 @@ mod tests {
     }
 
     #[test]
-    fn offer_registry_is_capped_and_prunes_closed_offers() {
+    fn offer_registry_is_capped_and_a_closed_offer_gives_its_place_back() {
         let mut registry = MarketplaceRegistry::new();
         for i in 0..MAX_OFFERS as u64 {
             registry.offers.insert(
@@ -1746,7 +1743,14 @@ mod tests {
         assert!(registry
             .create_offer(addr(2), ContentId::public(b"y"), 5, 7)
             .is_err());
+        // The closed offer still holds its place, and the deposit behind it,
+        // until the sweep of a new listing takes both.
         registry.close_offer(0, &addr(1)).unwrap();
+        assert!(registry
+            .create_offer(addr(2), ContentId::public(b"y"), 5, 7)
+            .is_err());
+        assert_eq!(registry.ended_offers(0, 16), [0]);
+        registry.remove_offer(0);
         registry
             .create_offer(addr(2), ContentId::public(b"y"), 5, 7)
             .unwrap();

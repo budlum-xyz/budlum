@@ -2609,48 +2609,29 @@ impl Executor {
                     ));
                 };
                 // The TTL sweep: before a new listing may occupy a slot, up
-                // to 16 rows whose occupancy ended give their deposits back.
-                // A row comes back when its offer is gone or closed (the
-                // registry prunes closed offers lazily, so the refund rides
-                // the next listing), or when a live row outlived the table's
-                // TTL - and that eviction asks `ttl_sweep_permitted` first,
-                // so the day this registry's root stops being a flat row
-                // walk, the sweep stops with it. A pre-field row carries
-                // `created_at_block == 0`: its age is unknown, and a wrong
-                // eviction is not fail-closed, so it is never TTL-swept.
-                let offer_row_prefix = "content-offer:";
-                let mut reclaim: Vec<(String, Option<u64>)> = Vec::new();
-                for (key, _) in state.pool_deposit_rows.range(offer_row_prefix.to_string()..) {
-                    if !key.starts_with(offer_row_prefix) || reclaim.len() == 16 {
-                        break;
-                    }
-                    let Ok(id) = key[offer_row_prefix.len()..].parse::<u64>() else {
-                        continue;
-                    };
-                    match state.marketplace.get_offer(id) {
-                        None => reclaim.push((key.clone(), None)),
-                        Some(offer) if !offer.active => reclaim.push((key.clone(), Some(id))),
-                        Some(offer)
-                            if offer.created_at_block != 0
-                                && current_block.saturating_sub(offer.created_at_block)
-                                    > ttl_blocks
-                                && crate::tokenomics::pool_deposit::ttl_sweep_permitted(
-                                    policy.class,
-                                    crate::tokenomics::pool_deposit::RegistryRootShape::FlatRowSet,
-                                    crate::tokenomics::pool_deposit::RowLiveness::Live,
-                                ) =>
-                        {
-                            reclaim.push((key.clone(), Some(id)));
-                        }
-                        Some(_) => {}
-                    }
-                }
-                for (key, evicted_offer) in reclaim {
-                    if let Some(id) = evicted_offer {
-                        state.marketplace.remove_offer(id);
-                    }
+                // to 16 rows whose occupancy ended give their deposits back:
+                // closed offers, and live ones that outlived the table's TTL.
+                // That eviction asks `ttl_sweep_permitted` first, so the day
+                // this registry's root stops being a flat row walk, the sweep
+                // stops with it. An offer of unknown age
+                // (`created_at_block == 0`) is never taken for an old one: a
+                // wrong eviction is not fail-closed. The market names the
+                // rows; going through all of them for every listing made a
+                // block of listings take minutes in a large table.
+                let may_evict = crate::tokenomics::pool_deposit::ttl_sweep_permitted(
+                    policy.class,
+                    crate::tokenomics::pool_deposit::RegistryRootShape::FlatRowSet,
+                    crate::tokenomics::pool_deposit::RowLiveness::Live,
+                );
+                let made_before = if may_evict {
+                    current_block.saturating_sub(ttl_blocks)
+                } else {
+                    0
+                };
+                for id in state.marketplace.ended_offers(made_before, 16) {
+                    state.marketplace.remove_offer(id);
                     state
-                        .release_pool_deposit_row(&key)
+                        .release_pool_deposit_row(&AccountState::content_offer_row(id))
                         .map_err(|e| BudlumError::validation("offer_pool_deposit", e))?;
                 }
                 let full_cost = policy.deposit.checked_add(tx.fee).ok_or_else(|| {
@@ -2670,7 +2651,7 @@ impl Executor {
                     .create_offer(tx.from, *cid, *price, current_block)
                     .map_err(|e| BudlumError::validation("offer_invalid", e))?;
                 if let Err(e) = state.lock_pool_deposit_row(
-                    &format!("{offer_row_prefix}{id}"),
+                    &AccountState::content_offer_row(id),
                     &tx.from,
                     policy.deposit,
                 ) {
