@@ -1847,7 +1847,14 @@ impl AccountState {
             | roles::VERIFIER
             | roles::AI_VERIFIER
             | roles::ATTESTER
-            | roles::CONTENT_VALIDATOR => Ok(()),
+            | roles::CONTENT_VALIDATOR
+            // Every role `bond_role` takes a bond for has to be listed here:
+            // the last three were not, and their bonds could never come
+            // back. Id 10 is the one sponsors bonded under before it was
+            // left to the work lane, whose own bonds live in that lane.
+            | roles::WORK_VALIDATOR
+            | crate::education_domain::ROLE_INDUSTRY_SPONSOR
+            | crate::education_domain::ROLE_RESEARCH_CONTRIBUTOR => Ok(()),
             roles::VALIDATOR => Err(
                 "validator stake unwinds through Unstake and the unbonding queue, not this path"
                     .to_string(),
@@ -1965,6 +1972,40 @@ impl AccountState {
         account.balance -= amount;
         self.dirty_accounts.insert(*address);
         Ok(amount)
+    }
+
+    /// Whether the account holds a RoleId(8) bond that can start to leave.
+    /// A slashed operator has no authority left, but what the slash did not
+    /// take is still its own, as it is for every other role.
+    pub(crate) fn ai_bond_can_leave(&self, address: &Address) -> bool {
+        self.registry
+            .get(address, roles::AI_OPERATOR)
+            .is_some_and(|registration| {
+                registration.stake > 0
+                    && matches!(
+                        registration.status,
+                        crate::registry::MemberStatus::Active
+                            | crate::registry::MemberStatus::Slashed
+                    )
+            })
+    }
+
+    /// Bring the inference registry's own ledger in line with the RoleId(8)
+    /// bond after a slash that swept every role of `address`. Without it a
+    /// slashed operator kept answering for the deepest tier the layer serves,
+    /// with a stake it no longer had.
+    fn realign_ai_seat(&mut self, address: &Address) {
+        if !self.ai_registry.is_staked_verifier(address) {
+            return;
+        }
+        match self.registry.get(address, roles::AI_OPERATOR) {
+            Some(registration) if registration.is_active() => {
+                self.ai_registry
+                    .verifier_stakes
+                    .insert(*address, registration.stake);
+            }
+            _ => self.ai_registry.unseat_operator(address),
+        }
     }
 
     pub fn begin_ai_operator_unbonding(&mut self, address: &Address) -> Result<u64, String> {
@@ -3119,8 +3160,8 @@ impl AccountState {
                             .into(),
                     );
                 }
-                if !self.registry.is_active(&tx.from, roles::AI_OPERATOR) {
-                    return Err("AI inference layer operator is not active".into());
+                if !self.ai_bond_can_leave(&tx.from) {
+                    return Err("AI inference layer operator holds no bond that can leave".into());
                 }
                 if self
                     .ai_registry
@@ -3438,6 +3479,7 @@ impl AccountState {
         // Stake moved off this validator inside its window is still this
         // validator's to answer for.
         penalty = penalty.saturating_add(self.slash_redelegated_stake(address, slash_ratio_fixed));
+        self.realign_ai_seat(address);
 
         Some(penalty)
     }
@@ -3521,6 +3563,7 @@ impl AccountState {
         let outcome = self
             .registry
             .slash_from_report_at_epoch(report, self.epoch_index)?;
+        self.realign_ai_seat(&report.offender);
         if report.role == roles::VALIDATOR && !already_slashed {
             let ratio = self.registry.params().slash_ratio(report.condition());
             let mut cut_total = 0u64;
@@ -4677,6 +4720,7 @@ impl AccountState {
                             crate::core::chain_config::FIXED_POINT_SCALE,
                         );
                     }
+                    self.realign_ai_seat(address);
                     self.slash_redelegated_stake(
                         address,
                         crate::core::chain_config::FIXED_POINT_SCALE,
@@ -8179,6 +8223,51 @@ mod tests {
         assert_eq!(state.supply_capacity_remaining(), headroom_before);
     }
 
+    /// A consensus slash sweeps every bond of the account. The operator loses
+    /// its seat with it, and what the slash left can still be withdrawn.
+    #[test]
+    fn a_swept_ai_operator_loses_its_seat_and_keeps_the_rest_of_its_bond() {
+        use crate::core::transaction::{Transaction, TransactionType, DEFAULT_CHAIN_ID};
+        let operator = test_addr_from_byte(25u8);
+        let mut state = AccountState::new();
+        state.add_balance(&operator, 5_000);
+        state.add_validator(operator, 1_000);
+        state
+            .bond_ai_operator(&operator, 2_000, DEFAULT_CHAIN_ID)
+            .expect("bonds");
+        state
+            .slash_validator(
+                &operator,
+                crate::core::chain_config::FIXED_POINT_SCALE / 4,
+                "double sign",
+            )
+            .expect("a known validator is slashed");
+        assert!(!state.ai_registry.is_staked_verifier(&operator));
+
+        let mut unbond = Transaction::new_with_chain_id(
+            operator,
+            Address::zero(),
+            0,
+            1,
+            0,
+            Vec::new(),
+            DEFAULT_CHAIN_ID,
+            TransactionType::AiOperatorUnbond,
+        );
+        unbond.fee = state.required_fee(&unbond);
+        unbond.max_fee = 0;
+        unbond.auth_claim = Some([7; 32]);
+        unbond.hash = unbond.calculate_hash();
+        state
+            .validate_transaction_with_context(&unbond, 0, 3_000, TxAuthority::ClaimChecked)
+            .expect("the rest of the bond may leave");
+        let release = state
+            .begin_ai_operator_unbonding(&operator)
+            .expect("starts to leave");
+        state.epoch_index = release;
+        assert_eq!(state.withdraw_ai_operator(&operator, 0), Ok(1_500));
+    }
+
     #[test]
     fn burned_supply_does_not_reopen_mint_headroom() {
         let a = test_addr_from_byte(21u8);
@@ -8681,6 +8770,19 @@ mod tests {
         gate.revoke(domain_id, lost, member, 1, "the key was stolen")
             .expect("revokes");
         assert_eq!(state.poa_admission(domain_id), Some(BTreeSet::new()));
+
+        // Whoever holds the stolen key may apply, and stays revoked: neither
+        // the application nor its rejection opens the way out.
+        let gate = &mut state.poa_onboarding;
+        gate.submit_application(domain_id, member, [2; 32], 2)
+            .expect("a new dossier");
+        gate.submit_application(domain_id, member, [3; 32], 2)
+            .expect_err("one dossier at a time");
+        decide(&mut state, remove(lost)).expect_err("a waiting dossier wipes nothing");
+        state
+            .poa_onboarding
+            .reject(domain_id, lost, member, 3, "still the thief")
+            .expect("answers the dossier");
 
         let refused = decide(&mut state, remove(lost)).expect_err("would admit the thief");
         assert!(refused.contains("revoked"), "{refused}");
