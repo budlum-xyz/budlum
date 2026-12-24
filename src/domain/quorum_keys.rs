@@ -682,15 +682,30 @@ impl LaneJournal {
         digest: &Hash32,
     ) -> Result<(), String> {
         let name = format!("authority/{domain}/{authority}");
+        self.reserve_height(name, height, digest)
+    }
+
+    /// Reserve `height` for the BLS signature of a member that has no lane
+    /// key seed. Such a member spends no leaf, so nothing else would stop it
+    /// from signing two blocks at one height.
+    fn reserve_bls(
+        &mut self,
+        public_key: &[u8],
+        height: u64,
+        message: &[u8],
+    ) -> Result<(), String> {
+        self.reserve_height(format!("bls/{}", hex::encode(public_key)), height, message)
+    }
+
+    fn reserve_height(&mut self, name: String, height: u64, message: &[u8]) -> Result<(), String> {
         let at = u32::try_from(height).map_err(|_| "the domain height is out of range")?;
-        let message = journal_digest(digest);
+        let message = journal_digest(message);
         match self.spent.get(&name) {
-            Some(last) if last.leaf > at => Err(format!(
-                "authority {authority} already signed block {} of domain {domain}",
-                last.leaf
-            )),
+            Some(last) if last.leaf > at => {
+                Err(format!("{name} already signed block {}", last.leaf))
+            }
             Some(last) if last.leaf == at && last.message != message => Err(format!(
-                "authority {authority} already signed another block at height {height} of domain {domain}"
+                "{name} already signed another block at height {height}"
             )),
             Some(last) if last.leaf == at => Ok(()),
             _ => self.record(name, at, message),
@@ -818,7 +833,10 @@ pub fn bft_members(
             continue;
         };
         let lane = match keys.lane_seed(seed)? {
-            None => None,
+            None => {
+                journal.reserve_bls(&entry.bls_public_key, height, lane_message)?;
+                None
+            }
             Some(seed) => {
                 let key = LaneKey::from_bytes(&entry.lane_key)
                     .map_err(|e| format!("member {index} lane key: {e:?}"))?;
@@ -1065,6 +1083,34 @@ mod tests {
         domain.id = 9;
         domain.last_committed_height = 0;
         assert_eq!(sign(&domain, 2), Ok(3));
+    }
+
+    /// Without a lane key seed no leaf is spent, and the BLS signature alone
+    /// has to be held to one block per height.
+    #[test]
+    fn a_member_without_a_lane_seed_signs_one_block_per_height() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("bft.keys");
+        let mut set = generate_bft(4, CHAIN, BudlRow::TestFastW8, 1).expect("generates");
+        set.keys.lane_seeds.clear();
+        set.keys.write_new(&file, None).expect("writes");
+        let entries: Vec<_> = set
+            .record
+            .bft_validators
+            .iter()
+            .map(|record| record.entry().expect("hex"))
+            .collect();
+        let sign = |height: u64, message: &[u8]| {
+            bft_members(&file, &entries, &[0, 2], height, message)
+                .map(|(members, _journal)| members.len())
+        };
+        assert_eq!(sign(7, b"one"), Ok(2));
+        assert_eq!(sign(7, b"one"), Ok(2), "the same block signs again");
+        assert!(sign(7, b"two")
+            .expect_err("another block at the height")
+            .contains("already signed another block"));
+        assert!(sign(6, b"one").is_err(), "a height below the last one");
+        assert_eq!(sign(8, b"two"), Ok(2));
     }
 
     #[test]
