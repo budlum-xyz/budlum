@@ -1753,6 +1753,8 @@ pub enum IntakeError {
     },
     #[error(transparent)]
     Rollup(#[from] crate::cross_domain::external::rollup_l1::RollupVerifyError),
+    #[error("the domain was already frozen for this fault: {fault}")]
+    FaultAlreadyJudged { fault: String },
     #[error("only the poster of a rollup domain may retire it")]
     NotTheRollupPoster,
 }
@@ -4688,6 +4690,42 @@ impl IntakeState {
         Ok((entry, reg.record.descriptor.name.as_str()))
     }
 
+    /// Freezes `key` on an objectively proven `fault`, once per fault.
+    ///
+    /// `fault` names the offence itself: who, and at which position of the
+    /// external chain. Nothing the submitter can vary around the same offence
+    /// belongs in it; that goes to `detail`. A proof stays valid forever, so
+    /// without this memory anyone could freeze a readmitted domain again with
+    /// the proof its readmission had already answered. The memory is the
+    /// domain's own state history.
+    fn freeze_on_fault(
+        &mut self,
+        key: &DomainKey,
+        fault: &str,
+        detail: &str,
+    ) -> Result<(), IntakeError> {
+        let Some(reg) = self.registry.domain(key) else {
+            return Err(IntakeError::UnknownDomain);
+        };
+        let judged = reg.record.history.iter().any(|event| {
+            event.to == crate::cross_domain::external::DomainState::Faulted
+                && event
+                    .reason
+                    .strip_prefix(fault)
+                    .is_some_and(|rest| rest.starts_with(" ("))
+        });
+        if judged {
+            return Err(IntakeError::FaultAlreadyJudged {
+                fault: fault.to_string(),
+            });
+        }
+        let local_height = self.registry.height();
+        let _ = self.guard.record_adverse_round(*key, local_height);
+        self.registry
+            .mark_faulted(key, &format!("{fault} ({detail})"))
+            .map_err(IntakeError::Registry)
+    }
+
     /// Verify objective `HotStuff` same-view double-vote equivocation against
     /// the domain's pinned committee and freeze the domain.
     ///
@@ -4718,19 +4756,16 @@ impl IntakeState {
                 network, pinned, proof,
             )
             .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
-        let local_height = self.registry.height();
-        let _ = self.guard.record_adverse_round(*key, local_height);
-        self.registry
-            .mark_faulted(
-                key,
-                &format!(
-                    "HotStuff validator {} equivocated at epoch {} view {} (weight={weight})",
-                    hex::encode(offender),
-                    proof.epoch,
-                    proof.view
-                ),
-            )
-            .map_err(IntakeError::Registry)?;
+        self.freeze_on_fault(
+            key,
+            &format!(
+                "HotStuff validator {} equivocated at epoch {} view {}",
+                hex::encode(offender),
+                proof.epoch,
+                proof.view
+            ),
+            &format!("weight={weight}"),
+        )?;
         Ok((offender, weight))
     }
 
@@ -4771,17 +4806,18 @@ impl IntakeState {
                 network, pinned, evidence,
             )
             .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
-        let local_height = self.registry.height();
-        let _ = self.guard.record_adverse_round(*key, local_height);
-        self.registry
-            .mark_faulted(
-                key,
-                &format!(
-                    "Casper-FFG validator {} equivocated ({kind:?}, stake={weight})",
-                    hex::encode(evidence.vote_a.signer)
-                ),
-            )
-            .map_err(IntakeError::Registry)?;
+        self.freeze_on_fault(
+            key,
+            &format!(
+                "Casper-FFG validator {} equivocated at target epoch {}",
+                hex::encode(evidence.vote_a.signer),
+                evidence
+                    .vote_a
+                    .target_epoch
+                    .max(evidence.vote_b.target_epoch)
+            ),
+            &format!("{kind:?}, stake={weight}"),
+        )?;
         Ok((kind, weight))
     }
 
@@ -4816,17 +4852,14 @@ impl IntakeState {
                 network, pinned, proof,
             )
             .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
-        let local_height = self.registry.height();
-        let _ = self.guard.record_adverse_round(*key, local_height);
-        self.registry
-            .mark_faulted(
-                key,
-                &format!(
-                    "Mysticeti validator {} equivocated at round {round} (stake={weight})",
-                    hex::encode(offender)
-                ),
-            )
-            .map_err(IntakeError::Registry)?;
+        self.freeze_on_fault(
+            key,
+            &format!(
+                "Mysticeti validator {} equivocated at round {round}",
+                hex::encode(offender)
+            ),
+            &format!("stake={weight}"),
+        )?;
         Ok((offender, round, weight))
     }
 
@@ -4861,14 +4894,14 @@ impl IntakeState {
                 network, pinned, proof,
             )
             .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
-        let local_height = self.registry.height();
-        let _ = self.guard.record_adverse_round(*key, local_height);
-        self.registry
-            .mark_faulted(
-                key,
-                &format!("BitVM2 DisproveScript refuted operator claim at chunk {chunk_idx}"),
-            )
-            .map_err(IntakeError::Registry)?;
+        self.freeze_on_fault(
+            key,
+            &format!(
+                "BitVM2 DisproveScript refuted the operator claim over trace {}",
+                hex::encode(proof.claim.trace_merkle_root)
+            ),
+            &format!("chunk={chunk_idx}"),
+        )?;
         Ok((chunk_idx, expected_post, claimed_post))
     }
 
@@ -4904,17 +4937,14 @@ impl IntakeState {
             network, pinned, proof,
         )
         .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
-        let local_height = self.registry.height();
-        let _ = self.guard.record_adverse_round(*key, local_height);
-        self.registry
-            .mark_faulted(
-                key,
-                &format!(
-                    "Bullshark DAG equivocation at epoch {} round {} (slashed_weight={})",
-                    verdict.epoch, verdict.round, verdict.slashed_weight
-                ),
-            )
-            .map_err(IntakeError::Registry)?;
+        self.freeze_on_fault(
+            key,
+            &format!(
+                "Bullshark DAG equivocation at epoch {} round {}",
+                verdict.epoch, verdict.round
+            ),
+            &format!("slashed_weight={}", verdict.slashed_weight),
+        )?;
         Ok(verdict)
     }
 
@@ -4955,18 +4985,15 @@ impl IntakeState {
                     },
                 ))
             })?;
-        let local_height = self.registry.height();
-        let _ = self.guard.record_adverse_round(*key, local_height);
-        self.registry
-            .mark_faulted(
-                key,
-                &format!(
-                    "Babylon EOTS provider {} equivocated (key={})",
-                    hex::encode(proof.provider),
-                    hex::encode(proof.eots_key)
-                ),
-            )
-            .map_err(IntakeError::Registry)?;
+        self.freeze_on_fault(
+            key,
+            &format!(
+                "Babylon EOTS provider {} equivocated under key {}",
+                hex::encode(proof.provider),
+                hex::encode(proof.eots_key)
+            ),
+            "extractable one-time key",
+        )?;
         Ok((proof.provider, 0))
     }
 
@@ -5000,18 +5027,15 @@ impl IntakeState {
         let (offender, weight) =
             crate::cross_domain::external::honeybadger_bft::verify_rbc_equivocation(pinned, proof)
                 .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
-        let local_height = self.registry.height();
-        let _ = self.guard.record_adverse_round(*key, local_height);
-        self.registry
-            .mark_faulted(
-                key,
-                &format!(
-                    "HoneyBadgerBFT validator {} equivocated in ACS epoch {} (weight={weight})",
-                    hex::encode(offender),
-                    proof.acs_epoch
-                ),
-            )
-            .map_err(IntakeError::Registry)?;
+        self.freeze_on_fault(
+            key,
+            &format!(
+                "HoneyBadgerBFT validator {} equivocated in ACS epoch {}",
+                hex::encode(offender),
+                proof.acs_epoch
+            ),
+            &format!("weight={weight}"),
+        )?;
         Ok((offender, weight))
     }
 
@@ -5046,14 +5070,14 @@ impl IntakeState {
                 network, pinned, proof,
             )
             .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
-        let local_height = self.registry.height();
-        let _ = self.guard.record_adverse_round(*key, local_height);
-        self.registry
-            .mark_faulted(
-                key,
-                &format!("NEAR producer {account_id} equivocated ({kind:?}, stake={stake})"),
-            )
-            .map_err(IntakeError::Registry)?;
+        self.freeze_on_fault(
+            key,
+            &format!(
+                "NEAR producer {account_id} equivocated at target height {}",
+                proof.target_a.max(proof.target_b)
+            ),
+            &format!("{kind:?}, stake={stake}"),
+        )?;
         Ok((account_id, stake))
     }
 
@@ -5089,20 +5113,16 @@ impl IntakeState {
                 network, pinned, proof,
             )
             .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
-        let local_height = self.registry.height();
-        let _ = self.guard.record_adverse_round(*key, local_height);
-        self.registry
-            .mark_faulted(
-                key,
-                &format!(
-                    "GRANDPA authority {} double-precommitted at set_id {} round {} (weight={})",
-                    hex::encode(slashed.authority_pubkey),
-                    slashed.set_id,
-                    slashed.round,
-                    slashed.slashed_weight
-                ),
-            )
-            .map_err(IntakeError::Registry)?;
+        self.freeze_on_fault(
+            key,
+            &format!(
+                "GRANDPA authority {} double-precommitted at set_id {} round {}",
+                hex::encode(slashed.authority_pubkey),
+                slashed.set_id,
+                slashed.round
+            ),
+            &format!("weight={}", slashed.slashed_weight),
+        )?;
         Ok(slashed)
     }
 
@@ -5142,19 +5162,15 @@ impl IntakeState {
                 network, pinned, proof,
             )
             .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
-        let local_height = self.registry.height();
-        let _ = self.guard.record_adverse_round(*key, local_height);
-        self.registry
-            .mark_faulted(
-                key,
-                &format!(
-                    "Avalanche validator {} signed two Warp block hashes at height {} (weight={})",
-                    hex::encode(offender.node_id),
-                    offender.height,
-                    offender.offending_weight
-                ),
-            )
-            .map_err(IntakeError::Registry)?;
+        self.freeze_on_fault(
+            key,
+            &format!(
+                "Avalanche validator {} signed two Warp block hashes at height {}",
+                hex::encode(offender.node_id),
+                offender.height
+            ),
+            &format!("weight={}", offender.offending_weight),
+        )?;
         Ok(offender)
     }
 
@@ -5203,19 +5219,16 @@ impl IntakeState {
                 network, first, second,
             )
             .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
-        let local_height = self.registry.height();
-        let _ = self.guard.record_adverse_round(*key, local_height);
-        self.registry
-            .mark_faulted(
-                key,
-                &format!(
-                    "PoSpace+VDF attestor {} double-signed sub-slot {} signage {}",
-                    hex::encode(verified.offender_key_digest),
-                    verified.sub_slot,
-                    verified.signage_index
-                ),
-            )
-            .map_err(IntakeError::Registry)?;
+        self.freeze_on_fault(
+            key,
+            &format!(
+                "PoSpace+VDF attestor {} double-signed sub-slot {} signage {}",
+                hex::encode(verified.offender_key_digest),
+                verified.sub_slot,
+                verified.signage_index
+            ),
+            "pinned attestor",
+        )?;
         Ok(verified.offender_key_digest)
     }
 
@@ -5292,17 +5305,14 @@ impl IntakeState {
             &trusted, params, evidence, now_secs,
         )
         .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
-        let local_height = self.registry.height();
-        let _ = self.guard.record_adverse_round(*key, local_height);
-        self.registry
-            .mark_faulted(
-                key,
-                &format!(
-                    "Tendermint/CometBFT {:?} at height {} (culprit_power={})",
-                    verdict.kind, verdict.header_1_height, verdict.culprit_trusted_power
-                ),
-            )
-            .map_err(IntakeError::Registry)?;
+        self.freeze_on_fault(
+            key,
+            &format!(
+                "Tendermint/CometBFT {:?} at height {}",
+                verdict.kind, verdict.header_1_height
+            ),
+            &format!("culprit_power={}", verdict.culprit_trusted_power),
+        )?;
         Ok(verdict)
     }
 }

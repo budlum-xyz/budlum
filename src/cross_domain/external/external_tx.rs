@@ -2535,6 +2535,37 @@ mod tests {
         assert!(
             execute_external_domain_tx(state, &ctx(challenger), &bad_tx(hs_proof.clone())).is_err()
         );
+
+        // The operator answers the freeze. The answered proof is spent, and
+        // so is a second pair of votes at the same position.
+        let readmit = |state: &mut AccountState, height: u64| {
+            state.settlement.external_intake.on_block_committed(height);
+            execute_external_domain_tx(
+                state,
+                &ctx(poster),
+                &ExternalDomainTx::Readmit {
+                    domain: hs_key,
+                    reason: "the validator was removed".to_string(),
+                },
+            )
+            .expect("readmit");
+            assert_fault_domain_state(state, &hs_key, DomainState::Admitted);
+        };
+        readmit(state, 10_000);
+        let same_view =
+            sign_hotstuff_equivocation_proof(hs_net, 7, 45, [0xA1; 32], [0xC3; 32], hs_ed);
+        for spent in [hs_proof.clone(), same_view] {
+            let refused = execute_external_domain_tx(state, &ctx(challenger), &bad_tx(spent))
+                .expect_err("one fault freezes once");
+            assert!(refused.to_string().contains("already frozen"), "{refused}");
+            assert_fault_domain_state(state, &hs_key, DomainState::Admitted);
+        }
+        // View 4 shares a prefix with view 45 and is another fault.
+        let new_fault =
+            sign_hotstuff_equivocation_proof(hs_net, 7, 4, [0xA1; 32], [0xB2; 32], hs_ed);
+        execute_external_domain_tx(state, &ctx(challenger), &bad_tx(new_fault))
+            .expect("a new fault freezes again");
+        assert_fault_domain_state(state, &hs_key, DomainState::Faulted);
         (hs_key, hs_proof)
     }
 
