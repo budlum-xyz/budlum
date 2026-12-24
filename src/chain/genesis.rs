@@ -2700,8 +2700,8 @@ mod tests {
     /// registry's parameters became part of the genesis state. It moved again
     /// when the hub, marketplace and protected-content roots began to cover the
     /// whole content id (`BDLM_HUB_REGISTRY_V4`,
-    /// `BDLM_MARKETPLACE_REGISTRY_V3`, `BDLM_POLLEN_PROTECTED_CONTENT_V2`):
-    /// with the three old tags the previous pin comes out unchanged.
+    /// `BDLM_MARKETPLACE_REGISTRY_V3` and the protected-content tag): with the
+    /// three old tags the previous pin comes out unchanged.
     #[test]
     fn devnet_genesis_hash_matches_the_docker_smoke_pin() {
         let block = devnet_genesis().build_genesis_block();
