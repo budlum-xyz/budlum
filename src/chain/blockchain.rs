@@ -1292,7 +1292,7 @@ impl Blockchain {
                 for (pubkey, account) in &state.accounts {
                     accounts_to_save.push((*pubkey, account.clone()));
                 }
-                let batch = crate::persistence::traits::DurableCommitBatch {
+                let batch = crate::persistence::db::DurableCommitBatch {
                     block: genesis.clone(),
                     state_root: genesis.state_root.clone(),
                     finality_cert: None,
@@ -8257,7 +8257,7 @@ impl Blockchain {
             let mut archive = self.global_headers.clone();
             let global_headers =
                 Self::reconcile_global_header_archive(&mut archive, committed_state);
-            let batch = crate::persistence::traits::DurableCommitBatch {
+            let batch = crate::persistence::db::DurableCommitBatch {
                 block: block.clone(),
                 state_root: block.state_root.clone(),
                 finality_cert,
@@ -8300,7 +8300,7 @@ impl Blockchain {
         // No certificate rides along: the pending ones were collected for the
         // chain that leaves. The header archive is reconciled by the caller,
         // and a start reconciles it again from the replayed state.
-        let batch = crate::persistence::traits::DurableCommitBatch {
+        let batch = crate::persistence::db::DurableCommitBatch {
             block: tip.clone(),
             state_root: tip.state_root.clone(),
             finality_cert: None,
@@ -10986,7 +10986,6 @@ impl Blockchain {
         let reconciled_headers =
             Self::reconcile_global_header_archive(&mut self.global_headers, &self.state);
         if let Some(ref store) = self.storage {
-            use crate::persistence::traits::BlockchainStorage as _;
             let prune_from = reconciled_headers
                 .first()
                 .map_or(self.global_headers.len() as u64, |h| h.global_height);

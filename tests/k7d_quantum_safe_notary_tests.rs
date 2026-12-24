@@ -118,14 +118,17 @@ struct Fixture {
 /// deep lock at height `INTERVAL * 2` that `a` lane A and `b` lane B members
 /// sign. `pick` selects the entry the proof is for.
 fn fixture(count: u8, pick: usize, a: usize, b: usize) -> Fixture {
+    fixture_anchored_as(count, u64::from(count), pick, a, b)
+}
+
+/// The same, where the anchoring transaction says the batch holds `said`
+/// entries.
+fn fixture_anchored_as(count: u8, said: u64, pick: usize, a: usize, b: usize) -> Fixture {
     let mut lanes = lanes(3);
     let batch = must(build_notary_batch(&entries(count, 5)), "batch builds");
     let mut state = AccountState::new();
     must(
-        state
-            .settlement
-            .notary
-            .anchor(batch.root, u64::from(count), 7),
+        state.settlement.notary.anchor(batch.root, said, 7),
         "the batch root anchors",
     );
     let (anchor, registry_proof, module, opening) = must(
@@ -192,6 +195,32 @@ fn a_notarised_digest_verifies_offline_to_the_deep_lock() {
         assert_eq!(verified.anchored_height, 7);
         assert_eq!(verified.deep_lock_height, INTERVAL * 2);
         assert_eq!(verified.deep_lock_digest, f.proof.deep_lock.digest());
+    }
+}
+
+/// A stranger who sees the root first can only timestamp it earlier: the size
+/// they put next to it does not stop the batch from proving.
+#[test]
+fn a_root_anchored_by_a_stranger_with_another_size_still_proves() {
+    for said in [1, 4, u64::MAX] {
+        let f = fixture_anchored_as(5, said, 2, 2, 2);
+        let digest = f.proof.entry.entry.document_digest;
+        must(
+            verify_notary_proof_offline(
+                &f.proof,
+                Some(digest),
+                &trusted(&f),
+                FINALITY_POLICY_ID,
+                INTERVAL,
+            ),
+            "the batch still proves",
+        );
+        let mut resized = f.proof.clone();
+        resized.entry.leaf_count = said;
+        assert!(matches!(
+            verify_notary_proof_offline(&resized, None, &trusted(&f), FINALITY_POLICY_ID, INTERVAL),
+            Err(NotaryError::InvalidMerkleProof(_))
+        ));
     }
 }
 

@@ -145,30 +145,44 @@ Both consensus backends are injected into `PoSEngine` and `PoAEngine` via `with_
 
 ### 4.3 Storage Architecture
 
-Budlum uses a trait-based storage abstraction (`BlockchainStorage`) currently implemented via `sled`.
+The node keeps its chain in one store (`src/persistence/db.rs`), a `sled` database.
 
 - **Prefixes**:
   - `ACCT:<addr>`: Account data. A commit writes the rows its block changed.
   - `BRIDGE_STATE_AT:<height>`: Bridge state of the tip and of its parent, for the rollback of an interrupted commit.
   - `BLOCK:<hash>`: Full block data; on a pruned node, the header alone for old blocks.
   - `BODIES_PRUNED_THROUGH`: The height through which a pruned node holds only headers. Absent on a node that never pruned.
-  - `DOMAIN:<id>`: Domain configuration and state.
-  - `DOMAIN_COMMITMENT:<id>:<height>:<seq>`: Archived commitments.
   - `LDF_CERT:<height>`: LDF certificates (both lanes) of checkpoints.
   - `FINALITY_CERT:<height>`: Finality certificates.
   - `GLOBAL_HEADER:<height>`: Global settlement headers.
 
 ---
 
-## 5. State Snapshot V2 (v0.3)
+## 5. State Snapshot V2
 
 ### 5.1 Format
-`StateSnapshotV2` (`schema_version = 2`) captures:
-- Chain identity, balances, nonces, validators (with BLS/PQ keys)
-- Consensus metadata: epoch index, base fee, block reward
-- Cross-domain roots: bridge, message, settlement, global header summary
-- Unbonding queue and verified finality certificates
-- SHA3-256 integrity hash
+
+A V2 snapshot file (`StateSnapshotV2`, `src/chain/snapshot.rs`) is the whole
+consensus state at one height, under a digest and a schema version. The version
+in force is `CURRENT_STATE_SNAPSHOT_SCHEMA_VERSION`; a file outside the
+supported range is refused.
+
+Every leaf of the state root has one of these sources after a restore:
+
+| Leaf | Source |
+|---|---|
+| accounts tree | carried: balances, nonces, sub-atom balances, program hashes; the tree is rebuilt |
+| `consensus_v1` | carried: validators, unbonding queue, epoch, base fee, token parameters, burn and vesting records |
+| `bridge_v1`, `message_v1` | recomputed from the carried bridge state and message registry; the root fields of the file are not trusted |
+| `settlement_window_v1` | carried |
+| `domain_unfreeze_v1`, `domain_tip_reset_v1` | empty: a block fills and drains both queues before its root is taken |
+| every other leaf | recomputed from its registry, which the file carries whole |
+
+The indexes the registries keep for lookups (name expiry, alias owners, message
+tallies) are not in the file; each is rebuilt from its rows. A new field of the
+state does not compile until it is given one of these sources
+(`every_state_field_has_a_snapshot_decision`), and a restored state whose root
+differs from the root its block committed does not start the node.
 
 ### 5.2 Restore
 - `AccountState::from_snapshot_v2()` preserves all consensus metadata for replay equivalence.
