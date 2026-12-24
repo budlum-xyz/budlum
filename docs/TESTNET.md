@@ -121,8 +121,8 @@ and the indexer speak plain HTTP on loopback. The explorer API contract is
    chain. `docs/IDENTITY.md` has the commands.
 10. **Back a bridged domain.** On the public testnet a bridge flow from an
     external domain is refused until governance installs a ceiling for it.
-    A prover backs that ceiling with `bud --rpc-url http://127.0.0.1:18545
-    --signing-chain-id 45261 bridge post-bond --key-file
+    The domain's operator backs that ceiling with `bud --rpc-url
+    http://127.0.0.1:18545 --signing-chain-id 45261 bridge post-bond --key-file
     ./secrets/wallet.json --domain <id> --bond-bud <amount>` and pins the
     key its state statements are signed with by `bud ... bridge pin-prover
     --domain <id> --prover-ed25519-pubkey 0x<32 bytes>`. Anyone holding two
@@ -131,6 +131,10 @@ and the indexer speak plain HTTP on loopback. The explorer API contract is
     --state-root-a 0x<32> --ed25519-sig-a <hex> --state-root-b 0x<32>
     --ed25519-sig-b <hex>`: the node checks both signatures, slashes the
     bond, pays the sender the finder's share and freezes the domain.
+    The bond comes back in two steps: `bud ... bridge unbond-prover
+    --domain <id>`, from which moment it backs no transfer but still answers
+    for a double root, and `bud ... bridge withdraw-bond --domain <id>` once
+    the unbonding window has passed (1,152 epochs, about two days).
 
 ## What is open
 
