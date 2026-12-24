@@ -244,7 +244,7 @@ const MAX_MERKLE_PROOF_DEPTH: usize = 64;
 /// The root a verifier rebuilds from a proof alone: `leaf`, its index, and
 /// the sibling list (with [`odd_promotion_sentinel`] marking a promoted
 /// step), walked with the same ordering rule as
-/// [`merkle_rebuild_root`].
+/// `merkle_rebuild_root`.
 ///
 /// This is the verifying half of [`merkle_proof`]: a verifier that holds no
 /// leaves at all reconstructs the root from exactly what the prover sent.

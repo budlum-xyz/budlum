@@ -5448,7 +5448,7 @@ impl AccountState {
     /// What is checked is not this call's amount but the **total** commitment
     /// after the call. Individually, small mints each look reasonable; it is the
     /// total that crosses the cap. The denominator is
-    /// [`Self::total_bud_committed`]: liquid balances, stake, the unbonding
+    /// `Self::total_bud_committed`: liquid balances, stake, the unbonding
     /// queue and role bonds. Leaving any one of them out would read a bond as a
     /// supply burn and open room for a mint that should not exist.
     ///
