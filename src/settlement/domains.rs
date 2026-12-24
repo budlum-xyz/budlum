@@ -3984,6 +3984,10 @@ fn execute_proof_market_tx(
             // hash: return the reserved reward to its creator and leave the
             // assigned prover's bond available to the slashing path.
             if let ProverAnswer::False(reason) = judge_prover_answer(state, ctx, proof)? {
+                // The market bounds the text it takes, and the adapter's can
+                // quote the proof: a long one must not turn the failure into
+                // a refusal that leaves the bond alone.
+                tracing::info!(prover = %ctx.sender, "domain proof verification failed: {reason}");
                 let creator = task.creator;
                 let reward = task.reward;
                 let balance = state.get_balance(&creator);
@@ -3994,10 +3998,7 @@ fn execute_proof_market_tx(
                 }
                 let (rooted_creator, refunded) = state
                     .proof_market
-                    .fail_task(
-                        *task_id,
-                        format!("domain proof verification failed: {reason}"),
-                    )
+                    .fail_task(*task_id, "domain proof verification failed".into())
                     .map_err(SettlementTxError::Refused)?;
                 debug_assert_eq!(rooted_creator, creator);
                 debug_assert_eq!(refunded, reward);

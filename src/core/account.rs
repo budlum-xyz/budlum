@@ -3831,6 +3831,15 @@ impl AccountState {
                     ));
                 }
             }
+            ValidatorTx::Leave => {
+                if tx.amount != 0 {
+                    return Err(refuse(
+                        "validator_tx_shape",
+                        "this validator transaction moves no value",
+                    ));
+                }
+                self.validator_directory.check_leave(&tx.from)?;
+            }
             ValidatorTx::Resume => {
                 if tx.amount != 0 {
                     return Err(refuse(
