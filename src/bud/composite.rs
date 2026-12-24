@@ -611,13 +611,15 @@ impl<'v, V: BaseViewer> SpooledBases<'v, V> {
             hex::encode(key.get(..8).unwrap_or_default()),
             std::process::id()
         ));
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)
-            .map_err(|e| fail(e.to_string()))?;
+        // A sealed base is opened content here: only this account reads it.
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path).map_err(|e| fail(e.to_string()))?;
         let viewed = {
             let mut writer = std::io::BufWriter::new(&mut file);
             let viewed = self.viewer.view(&key, content_key.as_ref(), &mut writer);
