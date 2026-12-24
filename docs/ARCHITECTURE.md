@@ -3168,6 +3168,7 @@ real events or live state:
 | `p2p_sync_requests` | inbound `/sync` accept and outbound `send_request` |
 | `peer_connection_quality` | mean gossip score on connect/disconnect |
 | `storage_db_size_bytes` | `Storage::size_on_disk` on chain metric emit |
+| `storage_lost_blocks` | `Storage::lost_blocks`, counted when the store opens |
 | `bridge_amount_locked` | sum of `BridgeStatus::Locked` amounts |
 | `bridge_transfers_total` | successful bridge mint |
 | `bns_names_registered` | committed `BnsRegister` transactions |

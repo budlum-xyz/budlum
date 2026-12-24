@@ -9,6 +9,7 @@ use crate::domain::{ConsensusDomain, DomainCommitment};
 use crate::persistence::traits::{BlockchainStorage, DurableCommitBatch, SeenBlockMap};
 use serde::{de::DeserializeOwned, Serialize};
 use sled::Db;
+use std::path::PathBuf;
 use std::str::from_utf8;
 use tracing::info;
 
@@ -166,12 +167,26 @@ fn decode<T: DeserializeOwned>(value: &[u8]) -> std::io::Result<T> {
 #[derive(Debug)]
 pub struct Storage {
     db: Db,
+    /// Where [`TIP_NOTE`] lies.
+    tip_note: PathBuf,
+    /// Blocks an earlier run committed and this one did not find.
+    lost_blocks: u64,
 }
+
+/// The height of the last commit, in a file beside sled's own.
+///
+/// sled reads its log up to the first record that fails its checksum. After a
+/// power cut that record is the unfinished end. When the disk damaged an older
+/// one, everything behind it is gone too, and sled says nothing: the store
+/// opens with a shorter chain, or with none. The note tells the two apart.
+const TIP_NOTE: &str = "tip_height";
 
 impl Clone for Storage {
     fn clone(&self) -> Self {
         Self {
             db: self.db.clone(),
+            tip_note: self.tip_note.clone(),
+            lost_blocks: self.lost_blocks,
         }
     }
 }
@@ -255,12 +270,66 @@ impl Storage {
     /// conditions.
     pub fn new(path: &str) -> std::io::Result<Self> {
         let db = sled_open_with_retry(path)?;
-        let storage = Self { db };
+        let mut storage = Self::over(db, std::path::Path::new(path));
         storage.apply_migrations()?;
         storage.recover_interrupted_commit()?;
+        storage.count_lost_blocks()?;
         storage.drop_unreachable_bridge_checkpoints()?;
         storage.backfill_bud_esi_index()?;
         Ok(storage)
+    }
+
+    fn over(db: Db, path: &std::path::Path) -> Self {
+        Self {
+            db,
+            tip_note: path.join(TIP_NOTE),
+            lost_blocks: 0,
+        }
+    }
+
+    /// Compare the tip with the one the last run noted. The blocks left are
+    /// sound and the node fetches the others from its peers, so a loss does
+    /// not stop the start. It is the disk that needs a look.
+    fn count_lost_blocks(&mut self) -> std::io::Result<()> {
+        let noted = std::fs::read_to_string(&self.tip_note)
+            .ok()
+            .and_then(|note| note.parse::<u64>().ok());
+        let Some(noted) = noted else {
+            return Ok(());
+        };
+        let held = match self.get_last_hash()? {
+            Some(hash) => self.get_block(&hash)?.map(|block| block.index),
+            None => None,
+        };
+        // Heights start at 0, so a tip at `h` stands for `h + 1` blocks.
+        let blocks = |tip: Option<u64>| tip.map_or(0, |height| height.saturating_add(1));
+        self.lost_blocks = blocks(Some(noted)).saturating_sub(blocks(held));
+        if self.lost_blocks > 0 {
+            tracing::error!(
+                "the database lost its last {} blocks: the last run committed height {noted}, \
+                 and it now ends at {}. Records of it no longer read back, so check the disk. \
+                 The node fetches the blocks again from its peers",
+                self.lost_blocks,
+                held.map_or_else(|| "nothing".to_string(), |height| height.to_string()),
+            );
+        }
+        Ok(())
+    }
+
+    /// Blocks an earlier run committed and this one did not find, for the
+    /// `storage_lost_blocks` gauge.
+    #[must_use]
+    pub const fn lost_blocks(&self) -> u64 {
+        self.lost_blocks
+    }
+
+    /// Note `height` as the tip, after its commit is on the disk. The note
+    /// itself waits for no disk: one that is old or torn hides a loss and
+    /// never reports one that did not happen.
+    fn note_tip(&self, height: u64) {
+        if let Err(error) = std::fs::write(&self.tip_note, height.to_string()) {
+            tracing::warn!("cannot write {}: {error}", self.tip_note.display());
+        }
     }
 
     /// Drop the bridge checkpoints no rollback can reach.
@@ -558,7 +627,7 @@ impl Storage {
             // Reopen races with it and flakes (tur13_5, 2026-07-18). The
             // Semantics are unchanged - the checks run on the freshly
             // Restored data exactly as `Storage::new` would run them.
-            let restored = Self { db };
+            let restored = Self::over(db, target_db_path);
             restored.apply_migrations()?;
             restored.recover_interrupted_commit()?;
             let errors = restored.check_integrity().map_err(std::io::Error::other)?;
@@ -734,6 +803,7 @@ impl Storage {
         // Apply batch atomically and flush
         self.db.apply_batch(b)?;
         self.db.flush()?;
+        self.note_tip(batch.block.index);
 
         Ok(())
     }
@@ -767,8 +837,15 @@ impl Storage {
             Self::stage_block(&mut batch, block, &block.state_root)?;
         }
         self.stage_commit(&mut batch, tip)?;
+        // A lower tip is noted first: a stop between the two writes would
+        // read as a loss otherwise.
+        let height = tip.block.index;
+        if orphaned.iter().any(|block| block.index > height) {
+            self.note_tip(height);
+        }
         self.db.apply_batch(batch)?;
         self.db.flush()?;
+        self.note_tip(height);
         Ok(())
     }
 
@@ -2776,6 +2853,8 @@ mod tests {
     use crate::core::account::Account;
     use crate::core::address::Address;
     use crate::core::block::Block;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::{Path, PathBuf};
     use tempfile::tempdir;
 
     /// A member without a next or a standby key is the common one. Its optional
@@ -3745,6 +3824,7 @@ mod tests {
         drop(storage);
 
         let storage = Storage::new(path).unwrap();
+        assert_eq!(storage.lost_blocks(), 0, "a shorter fork is no loss");
         let hashes: Vec<String> = storage
             .load_chain()
             .unwrap()
@@ -3768,6 +3848,222 @@ mod tests {
         let rows = storage.load_all_accounts().unwrap();
         assert_eq!(rows.keys().collect::<Vec<_>>(), vec![&to]);
         assert!(storage.db.get(b"BRIDGE_STATE_AT:3").unwrap().is_some());
+    }
+
+    /// The files of a stopped store.
+    fn files_of(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut files = BTreeMap::new();
+        let mut folders = vec![dir.to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else {
+                    let name = path.strip_prefix(dir).unwrap().to_path_buf();
+                    files.insert(name, std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        files
+    }
+
+    /// Every row of a store.
+    fn rows_of(storage: &Storage) -> BTreeMap<Vec<u8>, Vec<u8>> {
+        storage
+            .db
+            .iter()
+            .map(|row| row.map(|(key, value)| (key.to_vec(), value.to_vec())))
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// Do `write` on a store and stop the machine at every point of it: the
+    /// log is written front to back, so the disk holds the new bytes up to a
+    /// cut and the old ones behind it. Returns how many cuts came back as the
+    /// store before the write and how many as the one after it. No cut comes
+    /// back as anything else, and none that lies further back loses the write
+    /// again.
+    fn stop_at_every_point(dir: &Path, write: impl FnOnce(&Storage)) -> (usize, usize) {
+        let open = |dir: &Path| Storage::new(dir.to_str().unwrap()).unwrap();
+        let old_rows = rows_of(&open(dir));
+        let old = files_of(dir);
+        {
+            let storage = open(dir);
+            write(&storage);
+        }
+        let new = files_of(dir);
+        let new_rows = rows_of(&open(dir));
+        assert_ne!(old_rows, new_rows);
+
+        let log = Path::new("db");
+        let (before, after) = (&old[log], &new[log]);
+        let was = |at: usize| before.get(at).copied().unwrap_or(0);
+        let changed: Vec<usize> = (0..after.len())
+            .filter(|at| after[*at] != was(*at))
+            .collect();
+        // Every edge of a changed run, and points spread over the inside.
+        let step = (changed.len() / 40).max(1);
+        let cuts: BTreeSet<usize> = changed
+            .iter()
+            .enumerate()
+            .filter(|(nth, at)| nth % step == 0 || *nth == 0 || changed[nth - 1] + 1 != **at)
+            .map(|(_, at)| *at)
+            .chain([after.len()])
+            .collect();
+        let (mut kept_old, mut kept_new) = (0, 0);
+        for cut in cuts {
+            let torn = tempdir().unwrap();
+            for (name, bytes) in &old {
+                let path = torn.path().join(name);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, bytes).unwrap();
+            }
+            let image: Vec<u8> = (0..after.len())
+                .map(|at| if at < cut { after[at] } else { was(at) })
+                .collect();
+            std::fs::write(torn.path().join(log), image).unwrap();
+            let storage = open(torn.path());
+            let rows = rows_of(&storage);
+            if rows == new_rows {
+                kept_new += 1;
+            } else {
+                assert!(rows == old_rows, "half a write came back at byte {cut}");
+                assert_eq!(kept_new, 0, "the write was lost again at byte {cut}");
+                kept_old += 1;
+            }
+            assert!(storage.check_integrity().unwrap().is_empty(), "byte {cut}");
+            assert_eq!(storage.lost_blocks(), 0, "byte {cut}: a stop is no loss");
+        }
+        (kept_old, kept_new)
+    }
+
+    /// A node that stops at any point of a write starts with all of it or none
+    /// of it: the commit of a block, and the replacement of a fork.
+    #[test]
+    fn a_stop_at_any_point_of_a_write_leaves_all_of_it_or_none() {
+        let dir = tempdir().unwrap();
+        let bridge = BridgeState::new();
+        let [from, to] = [1u8, 2].map(|byte| Address::from([byte; 32]));
+        let genesis = Block::genesis();
+        let mut blocks = vec![genesis];
+        for height in 1..=4u64 {
+            let txs = (0..3)
+                .map(|n| Transaction::new(from, to, height * 10 + n, vec![7; 200]))
+                .collect();
+            let parent = blocks.last().unwrap();
+            blocks.push(child_of(parent, 1, txs));
+        }
+        let with_accounts = |block: &Block| {
+            let mut batch = plain_batch(block, &bridge);
+            batch.accounts = [from, to]
+                .map(|who| (who, Account::with_balance(who, block.index + 1)))
+                .to_vec();
+            batch
+        };
+        {
+            let storage = Storage::new(dir.path().to_str().unwrap()).unwrap();
+            for block in &blocks[..3] {
+                storage.commit_durable_batch(&with_accounts(block)).unwrap();
+            }
+        }
+        for block in &blocks[3..] {
+            let (old, new) = stop_at_every_point(dir.path(), |storage| {
+                storage.commit_durable_batch(&with_accounts(block)).unwrap();
+            });
+            assert!(old > 10 && new > 0, "{old} before, {new} after");
+        }
+
+        let fork = child_of(&blocks[2], 2, vec![Transaction::new(from, to, 99, vec![])]);
+        let tip = child_of(&fork, 2, vec![]);
+        let mut batch = plain_batch(&tip, &bridge);
+        batch.removed_accounts = vec![from];
+        let (old, new) = stop_at_every_point(dir.path(), |storage| {
+            storage
+                .commit_reorg(&blocks[3..], std::slice::from_ref(&fork), &batch)
+                .unwrap();
+        });
+        assert!(old > 10 && new > 0, "{old} before, {new} after");
+    }
+
+    /// The check above sees a write that is not one write.
+    #[test]
+    #[should_panic(expected = "half a write came back")]
+    fn two_writes_are_told_from_one() {
+        let dir = tempdir().unwrap();
+        stop_at_every_point(dir.path(), |storage| {
+            for row in [b"ONE", b"TWO"] {
+                storage.db.insert(row, vec![7u8; 64]).unwrap();
+                storage.db.flush().unwrap();
+            }
+        });
+    }
+
+    /// A bit that rots on the disk never changes a block. The store refuses to
+    /// open, the chain refuses to load, or it loads as far as it is whole, and
+    /// then the store tells how many blocks are gone.
+    #[test]
+    fn a_rotten_bit_never_loads_as_another_chain() {
+        let dir = tempdir().unwrap();
+        let bridge = BridgeState::new();
+        let mut hashes = Vec::new();
+        {
+            let storage = Storage::new(dir.path().to_str().unwrap()).unwrap();
+            let mut block = Block::genesis();
+            for nonce in 0..6 {
+                storage
+                    .commit_durable_batch(&plain_batch(&block, &bridge))
+                    .unwrap();
+                hashes.push(block.hash.clone());
+                block = child_of(&block, nonce, vec![]);
+            }
+        }
+        let files = files_of(dir.path());
+        let used = files[Path::new("db")]
+            .iter()
+            .rposition(|byte| *byte != 0)
+            .unwrap();
+        let (mut refused, mut shorter, mut whole) = (0, 0, 0);
+        for at in (0..160).map(|nth| Some(used * nth / 160)).chain([None]) {
+            let rotten = tempdir().unwrap();
+            for (name, bytes) in &files {
+                let mut bytes = bytes.clone();
+                if let Some(at) = at.filter(|_| name == Path::new("db")) {
+                    bytes[at] ^= 0x10;
+                }
+                std::fs::write(rotten.path().join(name), bytes).unwrap();
+            }
+            // sled answers some damage with a panic, which ends the node.
+            let loaded = std::panic::catch_unwind(|| {
+                let storage = Storage::new(rotten.path().to_str().unwrap())?;
+                Ok::<_, std::io::Error>((storage.load_chain()?, storage.lost_blocks()))
+            });
+            match loaded {
+                Ok(Ok((chain, lost))) => {
+                    let found: Vec<&String> = chain.iter().map(|block| &block.hash).collect();
+                    assert!(
+                        found.len() <= hashes.len()
+                            && found.iter().zip(&hashes).all(|(a, b)| *a == b),
+                        "byte {at:?} loads another chain"
+                    );
+                    assert_eq!(
+                        lost,
+                        (hashes.len() - found.len()) as u64,
+                        "byte {at:?}: the loss is not told"
+                    );
+                    if found.len() == hashes.len() {
+                        whole += 1;
+                    } else {
+                        shorter += 1;
+                    }
+                }
+                Ok(Err(_)) | Err(_) => refused += 1,
+            }
+        }
+        assert!(
+            shorter > 100 && whole > 0,
+            "{refused} refused, {shorter} shorter, {whole} whole"
+        );
     }
 
     /// Heights that still have a bridge checkpoint, in order.

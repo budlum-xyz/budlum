@@ -1958,6 +1958,7 @@ mod integration_tests {
             "budlum_mempool_sender_count",
             "budlum_bridge_amount_locked",
             "budlum_storage_db_size_bytes",
+            "budlum_storage_lost_blocks",
             "budlum_p2p_peers_connected",
             "budlum_p2p_gossip_duplicates",
             "budlum_p2p_sync_requests",
