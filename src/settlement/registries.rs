@@ -205,6 +205,7 @@ impl SettlementRegistries {
         // proves them again.
         self.facts.expire(height);
         self.bundles.prune(height);
+        crate::settlement::bundle::decide_overdue(self, height);
         self.proof_parts.sweep(height);
     }
 
