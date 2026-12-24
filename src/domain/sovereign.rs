@@ -333,7 +333,7 @@ impl SovereignDomainRegistry {
     ///
     /// # Why this is a separate entry point
     ///
-    /// [`register_template`](Self::register_template) verifies that a template
+    /// `register_template` verifies that a template
     /// is consistent **within itself**: `PoA` requires KYC, and the identity is
     /// recomputed from the fields. It does not look at which domain the
     /// `domain_id` actually points to, which left two of the template's claims
@@ -351,7 +351,7 @@ impl SovereignDomainRegistry {
     ///
     /// When the domain is not registered, when its consensus kind does not
     /// match the template's, or when the operator differs. Also every error
-    /// [`register_template`](Self::register_template) returns.
+    /// `register_template` returns.
     pub fn register_template_for_domain(
         &mut self,
         template: SovereignDomainTemplate,

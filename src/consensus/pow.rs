@@ -13,7 +13,7 @@ const MINE_CHUNK: u64 = 10_000;
 /// A 256-bit unsigned integer, carrying exactly the three operations
 /// accumulated proof-of-work needs: `2^n`, addition, and comparison.
 ///
-/// Chainwork does not fit 128 bits (see [`PoWEngine::accumulated_work`]), and
+/// Chainwork does not fit 128 bits (see `PoWEngine::accumulated_work`), and
 /// pulling in a bignum crate to add four numbers would be a dependency, an
 /// audit obligation and a supply-chain entry for arithmetic that is a dozen
 /// lines. Stored as four little-endian 64-bit limbs; `Ord` is derived over the

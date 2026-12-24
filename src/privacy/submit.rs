@@ -10,7 +10,7 @@ pub(crate) const MAX_PRIVATE_IO: usize = 16;
 
 /// Maximum per-note and aggregate value allowed in confidential transfer proofs (`2^59 - 1`).
 ///
-/// Bounding every value strictly below `2^59` keeps sums of up to [`MAX_PRIVATE_IO`]
+/// Bounding every value strictly below `2^59` keeps sums of up to `MAX_PRIVATE_IO`
 /// notes plus fee strictly below the Goldilocks prime `2^64 - 2^32 + 1`, ruling out
 /// modular wrap-around value creation.
 ///

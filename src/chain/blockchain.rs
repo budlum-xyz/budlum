@@ -2245,7 +2245,7 @@ impl Blockchain {
         self.apply_poa_compliance_request(domain_id, admin, address, reason_hash, false)
     }
 
-    /// The reverse of [`Self::freeze_poa_account`],
+    /// The reverse of `Self::freeze_poa_account`,
     /// with the same authority rules.
     ///
     /// WIRING: the direct-API half of the `PoA` compliance door, twin of

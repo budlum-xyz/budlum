@@ -38,7 +38,7 @@ pub(crate) const MIN_SEED_ENTROPY_BYTES: usize = 32;
 /// The condition seed derivation refuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeedError {
-    /// The input is shorter than [`MIN_SEED_ENTROPY_BYTES`] bytes.
+    /// The input is shorter than `MIN_SEED_ENTROPY_BYTES` bytes.
     InsufficientEntropy { given: usize, required: usize },
 }
 
@@ -180,7 +180,7 @@ impl QuantumAccount {
     ///
     /// # Errors
     ///
-    /// If the input is shorter than [`MIN_SEED_ENTROPY_BYTES`] bytes
+    /// If the input is shorter than `MIN_SEED_ENTROPY_BYTES` bytes
     /// [`SeedError::InsufficientEntropy`].
     pub fn seed_from_entropy(entropy: &[u8]) -> Result<[u8; 32], SeedError> {
         if entropy.len() < MIN_SEED_ENTROPY_BYTES {

@@ -145,7 +145,7 @@ impl CrossDomainMessageRegistry {
     /// A message past `expiry_height + retention` can never again be
     /// consumed (mint/unlock refuse expired messages), so keeping it buys
     /// nothing - every door refuses to register it again
-    /// ([`CrossDomainMessage::check_live_at`]). A row is dropped on its expiry
+    /// (`CrossDomainMessage::check_live_at`). A row is dropped on its expiry
     /// alone: its source height counts another chain's blocks. Returns the
     /// drop count.
     pub fn prune_expired(&mut self, current_height: u64, retention_blocks: u64) -> usize {
