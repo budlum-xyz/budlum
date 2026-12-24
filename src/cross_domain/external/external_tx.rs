@@ -160,9 +160,12 @@ pub enum CommitteeRotationProof {
     /// Multi-hop ICS-07 Tendermint bisection rotation
     /// (`IntakeState::rotate_tendermint_anchor_bisection`).
     TendermintBisection {
-        trusted: Box<crate::cross_domain::external::tendermint::TrustedTendermintState>,
-        light_params: crate::cross_domain::external::tendermint::TendermintLightParams,
+        /// A commit the pinned set signed inside the trusting period: the
+        /// one source of the height, the time and the next set the steps
+        /// start from.
+        anchor_commit: Box<crate::cross_domain::external::tendermint::TendermintCommitEvidence>,
         steps: Vec<crate::cross_domain::external::tendermint::TendermintCommitEvidence>,
+        trusting_period_secs: u64,
     },
     /// GRANDPA scheduled authority-set change: a justification by the pinned
     /// set finalizing a header that commits to `next_authorities`, plus a
@@ -1219,16 +1222,16 @@ fn rotate_committee(
         (
             AdapterSpec::TendermintCommit { network, .. },
             CommitteeRotationProof::TendermintBisection {
-                trusted,
-                light_params,
+                anchor_commit,
                 steps,
+                trusting_period_secs,
             },
         ) => {
             intake.rotate_tendermint_anchor_bisection(
                 network,
-                trusted,
-                *light_params,
+                anchor_commit,
                 steps,
+                *trusting_period_secs,
                 now_unix_secs,
             )?;
             Ok(())

@@ -148,7 +148,7 @@ const NANOS_PER_SECOND: u32 = 1_000_000_000;
 
 /// Maximum future skew accepted between a commit's timestamp and `policy.now`
 /// when freshness enforcement (`policy.max_age != 0`) is active (2 hours).
-const MAX_FUTURE_SECONDS: u64 = 7_200;
+pub(crate) const MAX_FUTURE_SECONDS: u64 = 7_200;
 
 /// Maximum divergence allowed between the envelope's `commit_time` and the
 /// voting-power-weighted median of the verified precommit vote timestamps.

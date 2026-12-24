@@ -1898,27 +1898,10 @@ impl IntakeState {
     /// and [`Self::rotate_tendermint_anchor_bisection`].
     pub const MAX_TENDERMINT_TRUSTING_PERIOD_SECS: u64 = 14 * 24 * 60 * 60;
 
-    /// Advance a pinned Tendermint light-client anchor across a validator-set
-    /// rotation using two-phase cryptographic anchor authentication (`>= 2/3 + 1`
-    /// pinned-set commit over `anchor_commit` followed by `ICS-07` skipping or
-    /// adjacent commit verification + atomic domain-entry synchronization).
-    ///
-    /// Because [`crate::cross_domain::external::tendermint::PinnedTendermintAnchor`]
-    /// persists `(chain_id, validator_set_hash)` without `next_validators_hash`
-    /// or anchor timestamps, accepting an unsigned caller-built checkpoint would
-    /// let an attacker supply a forged `next_validators_hash` at `height + 1`
-    /// with zero honest signatures or set `trusting_period_secs = u64::MAX`.
-    /// Every trusted header field (`height`, `commit_time`, `next_validators_hash`)
-    /// is therefore derived exclusively from the verified `anchor_commit`.
-    ///
-    /// # Errors
-    ///
-    /// Refuses unpinned networks, chain-id or validator-set mismatches,
-    /// out-of-range or expired trusting periods, forged `anchor_commit`s,
-    /// insufficient trusted overlap, rollback below finalized domain tips, or
-    /// forged `RFC-6962` header proofs.
-    ///
-    /// WIRING: Light-client Tendermint validator-set rotation advancing `pinned_tendermint_anchors`.
+    /// The staking unbonding of a `CometBFT` chain the trusting window above
+    /// stays under.
+    const TENDERMINT_UNBONDING_PERIOD_SECS: u64 = 21 * 24 * 60 * 60;
+
     /// Permissionlessly advance a pinned Ethereum sync committee to the next
     /// sequential period using an SSZ Merkle branch (`rotate_committee_with_ssz_branch`)
     /// proving the incoming 512-member BLS12-381 G1 roster opens both the
@@ -1968,6 +1951,27 @@ impl IntakeState {
         Ok(updated)
     }
 
+    /// Advance a pinned Tendermint light-client anchor across a validator-set
+    /// rotation using two-phase cryptographic anchor authentication (`>= 2/3 + 1`
+    /// pinned-set commit over `anchor_commit` followed by `ICS-07` skipping or
+    /// adjacent commit verification + atomic domain-entry synchronization).
+    ///
+    /// Because [`crate::cross_domain::external::tendermint::PinnedTendermintAnchor`]
+    /// persists `(chain_id, validator_set_hash)` without `next_validators_hash`
+    /// or anchor timestamps, accepting an unsigned caller-built checkpoint would
+    /// let an attacker supply a forged `next_validators_hash` at `height + 1`
+    /// with zero honest signatures or set `trusting_period_secs = u64::MAX`.
+    /// Every trusted header field (`height`, `commit_time`, `next_validators_hash`)
+    /// is therefore derived exclusively from the verified `anchor_commit`.
+    ///
+    /// # Errors
+    ///
+    /// Refuses unpinned networks, chain-id or validator-set mismatches,
+    /// out-of-range or expired trusting periods, forged `anchor_commit`s,
+    /// insufficient trusted overlap, rollback below finalized domain tips, or
+    /// forged `RFC-6962` header proofs.
+    ///
+    /// WIRING: Light-client Tendermint validator-set rotation advancing `pinned_tendermint_anchors`.
     pub fn rotate_tendermint_anchor(
         &mut self,
         network: &str,
@@ -1981,16 +1985,8 @@ impl IntakeState {
         now_unix_secs: u64,
     ) -> Result<crate::cross_domain::external::tendermint::VerifiedTendermintSkip, IntakeError>
     {
-        let Some(pinned) = self.pinned_tendermint_anchors.get(network).cloned() else {
-            return Err(IntakeError::CommitteeNotPinned);
-        };
-        Self::validate_tendermint_trusting_period(trusting_period_secs)?;
-        if pinned.chain_id != anchor_commit.chain_id {
-            return Err(IntakeError::CommitteeNotPinned);
-        }
-        let derived_trusted = Self::authenticate_tendermint_anchor_commit(
+        let (pinned, derived_trusted) = self.trusted_tendermint_start(
             network,
-            &pinned,
             anchor_commit,
             trusting_period_secs,
             now_unix_secs,
@@ -2012,72 +2008,46 @@ impl IntakeState {
     /// target quorum + `RFC-6962` header binding), accepting validator turnover
     /// no single direct skip would accept.
     ///
+    /// The walk starts where [`Self::rotate_tendermint_anchor`] starts: at a
+    /// commit two thirds of the pinned set signed inside the trusting period.
+    /// A hop asks one third of the set only, which is safe while that set can
+    /// still be punished, so the age of the set is never the submitter's word.
+    ///
     /// # Errors
     ///
     /// Refuses unpinned networks and chain-id or validator-set pin mismatches
-    /// with [`IntakeError::CommitteeNotPinned`]; refuses unauthenticated
-    /// `next_validators_hash` values that diverge from the pinned set; refuses
-    /// out-of-bounds or mismatched light params; refuses rollback below
-    /// finalized domain tips; and refuses empty, oversized, or invalid step
-    /// lists while leaving state bit-identical.
+    /// with [`IntakeError::CommitteeNotPinned`]; refuses an anchor commit
+    /// without the pinned set's quorum or older than the trusting period;
+    /// refuses rollback below finalized domain tips; and refuses empty,
+    /// oversized, or invalid step lists while leaving state bit-identical.
     ///
     /// WIRING: the production door of `tendermint_bisection::verify_bisection`
     /// (the multi-step ICS-07 surface), advancing `pinned_tendermint_anchors`.
     pub fn rotate_tendermint_anchor_bisection(
         &mut self,
         network: &str,
-        trusted: &crate::cross_domain::external::tendermint::TrustedTendermintState,
-        light_params: crate::cross_domain::external::tendermint::TendermintLightParams,
+        anchor_commit: &crate::cross_domain::external::tendermint::TendermintCommitEvidence,
         steps: &[crate::cross_domain::external::tendermint::TendermintCommitEvidence],
+        trusting_period_secs: u64,
         now_unix_secs: u64,
     ) -> Result<crate::cross_domain::external::tendermint::VerifiedTendermintSkip, IntakeError>
     {
-        use subtle::ConstantTimeEq;
-
-        let Some(pinned) = self.pinned_tendermint_anchors.get(network).cloned() else {
-            return Err(IntakeError::CommitteeNotPinned);
-        };
-        if pinned.chain_id != trusted.chain_id {
-            return Err(IntakeError::CommitteeNotPinned);
-        }
-        let trusted_hash = crate::cross_domain::external::tendermint::validator_set_commitment(
-            &trusted.validators,
-        );
-        if !bool::from(trusted_hash.ct_eq(&pinned.validator_set_hash)) {
-            return Err(IntakeError::CommitteeNotPinned);
-        }
-        if trusted.next_validators_hash != [0u8; 32]
-            && !bool::from(
-                trusted
-                    .next_validators_hash
-                    .ct_eq(&pinned.validator_set_hash),
-            )
-        {
-            return Err(IntakeError::Registry(RegistryError::Adapter(
-                crate::cross_domain::external::spec::AdapterError::ConsensusRule {
-                    rule: "unauthenticated checkpoint next_validators_hash diverges from pinned validator set; supply a signed anchor commit via rotate_tendermint_anchor".to_string(),
-                },
-            )));
-        }
-        if light_params.trusting_period_secs != trusted.trusting_period_secs {
-            return Err(IntakeError::Registry(RegistryError::Adapter(
-                crate::cross_domain::external::spec::AdapterError::ConsensusRule {
-                    rule: format!(
-                        "rotation light params must equal the checkpoint trusting period: \
-                         {} != {}",
-                        light_params.trusting_period_secs, trusted.trusting_period_secs
-                    ),
-                },
-            )));
-        }
-        Self::validate_tendermint_trusting_period(light_params.trusting_period_secs)?;
-        let anchor_root =
-            crate::cross_domain::external::tendermint::validator_set_hash(&trusted.validators);
+        let (pinned, trusted) = self.trusted_tendermint_start(
+            network,
+            anchor_commit,
+            trusting_period_secs,
+            now_unix_secs,
+        )?;
         let mut client = crate::cross_domain::external::tendermint::TendermintLightClient::new(
-            trusted.clone(),
-            anchor_root,
-            [0u8; 32],
-            light_params,
+            trusted,
+            anchor_commit.block_hash,
+            anchor_commit.app_hash,
+            crate::cross_domain::external::tendermint::TendermintLightParams {
+                trusting_period_secs,
+                unbonding_period_secs: Self::TENDERMINT_UNBONDING_PERIOD_SECS,
+                max_clock_drift_secs: crate::cross_domain::external::tendermint::MAX_FUTURE_SECONDS,
+                max_height_drift: crate::cross_domain::external::tendermint::MAX_HEIGHT_DRIFT,
+            },
         )
         .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
         let tip = client
@@ -2085,6 +2055,38 @@ impl IntakeState {
             .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
         self.commit_rotated_tendermint_anchor(network, &pinned.chain_id, &tip, steps.last())?;
         Ok(tip)
+    }
+
+    /// The pin of `network` and the light-client state a rotation starts
+    /// from, read from a commit that pin's set signed and from nothing else.
+    fn trusted_tendermint_start(
+        &self,
+        network: &str,
+        anchor_commit: &crate::cross_domain::external::tendermint::TendermintCommitEvidence,
+        trusting_period_secs: u64,
+        now_unix_secs: u64,
+    ) -> Result<
+        (
+            crate::cross_domain::external::tendermint::PinnedTendermintAnchor,
+            crate::cross_domain::external::tendermint::TrustedTendermintState,
+        ),
+        IntakeError,
+    > {
+        let Some(pinned) = self.pinned_tendermint_anchors.get(network).cloned() else {
+            return Err(IntakeError::CommitteeNotPinned);
+        };
+        Self::validate_tendermint_trusting_period(trusting_period_secs)?;
+        if pinned.chain_id != anchor_commit.chain_id {
+            return Err(IntakeError::CommitteeNotPinned);
+        }
+        let trusted = Self::authenticate_tendermint_anchor_commit(
+            network,
+            &pinned,
+            anchor_commit,
+            trusting_period_secs,
+            now_unix_secs,
+        )?;
+        Ok((pinned, trusted))
     }
 
     fn validate_tendermint_trusting_period(trusting_period_secs: u64) -> Result<(), IntakeError> {
@@ -8136,8 +8138,7 @@ mod tests {
     fn assert_tendermint_anchor_rotation_doors() {
         use crate::cross_domain::external::spec::AdapterError;
         use crate::cross_domain::external::tendermint::{
-            validator_set_commitment, PinnedTendermintAnchor, TendermintLightParams,
-            TrustedTendermintState,
+            validator_set_commitment, PinnedTendermintAnchor,
         };
         use ed25519_dalek::SigningKey;
 
@@ -8219,32 +8220,17 @@ mod tests {
             Err(IntakeError::CommitteeNotPinned)
         ));
 
-        // 2. Bisection rotation must also refuse an unsigned `next_validators_hash`
-        //    that diverges from the pinned validator set (zero-signature hijack).
-        let forged_trusted = TrustedTendermintState {
-            chain_id: "noble-1".to_string(),
-            height: 100,
-            time_secs: 1_700_000_000,
-            trusting_period_secs: 86_400,
-            validators: honest_vals,
-            next_validators_hash: attacker_hash,
-        };
-        let bisection_params = TendermintLightParams {
-            trusting_period_secs: 86_400,
-            unbonding_period_secs: 172_800,
-            max_clock_drift_secs: 5,
-            max_height_drift: 100_000,
-        };
+        // 2. The bisection door reads the same signed commit.
         assert!(matches!(
             intake.rotate_tendermint_anchor_bisection(
                 "noble-testnet",
-                &forged_trusted,
-                bisection_params,
+                &tampered_anchor,
                 std::slice::from_ref(&attacker_h101),
+                86_400,
                 1_700_000_020,
             ),
             Err(IntakeError::Registry(RegistryError::Adapter(
-                AdapterError::ConsensusRule { .. }
+                AdapterError::Crypto { .. }
             )))
         ));
 
