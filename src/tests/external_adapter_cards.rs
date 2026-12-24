@@ -754,12 +754,11 @@ fn only_a_validity_proof_is_too_large_for_the_doors() {
 /// are the places that mean something else by a three.
 #[test]
 fn no_family_does_its_own_quorum_arithmetic() {
-    const OTHER_THREES: [(&str, usize); 5] = [
+    const OTHER_THREES: [(&str, usize); 4] = [
         // The sync-committee rule of the Ethereum spec, at least two thirds
         // of a constant 512.
         ("ethereum.rs", 1),
         // Reports whether a third of the committee was slashed.
-        ("da_sampling.rs", 1),
         ("dag_bft.rs", 1),
         // The trusting period, two thirds of the unbonding time.
         ("tendermint.rs", 1),
