@@ -1,40 +1,16 @@
+use crate::chain::finality::FinalityCert;
 use crate::consensus::global_block::GlobalBlockHeader;
 use crate::core::account::Account;
 use crate::core::address::Address;
-use crate::core::block::Block;
+use crate::core::block::{Block, BlockHeader};
 use crate::core::transaction::Transaction;
-use crate::cross_domain::message::CrossDomainMessage;
 use crate::cross_domain::BridgeState;
-use crate::domain::{ConsensusDomain, DomainCommitment};
-use crate::persistence::traits::{BlockchainStorage, DurableCommitBatch, SeenBlockMap};
 use serde::{de::DeserializeOwned, Serialize};
 use sled::Db;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::str::from_utf8;
 use tracing::info;
-
-/// On-disk `ConsensusDomain` shape used appended
-/// `pow_parameters`. Bincode is positional, so serde defaults alone cannot
-/// Recover an older record that ends before the new field.
-#[derive(serde::Deserialize)]
-struct LegacyConsensusDomainV1 {
-    id: crate::domain::DomainId,
-    kind: crate::domain::ConsensusKind,
-    status: crate::domain::DomainStatus,
-    domain_chain_id: u64,
-    operator: Option<Address>,
-    operator_bond: u64,
-    config_hash: crate::domain::Hash32,
-    validator_set_hash: crate::domain::Hash32,
-    finality_adapter: String,
-    min_confirmations: u64,
-    bridge_enabled: bool,
-    block_hash_scheme: crate::domain::types::RootScheme,
-    state_root_scheme: crate::domain::types::RootScheme,
-    tx_root_scheme: crate::domain::types::RootScheme,
-    last_committed_height: u64,
-    last_committed_hash: crate::domain::Hash32,
-}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct DatabaseBackupV1 {
@@ -111,37 +87,6 @@ fn decode_database_backup(bytes: &[u8]) -> std::io::Result<DatabaseBackupV1> {
     Ok(backup)
 }
 
-impl From<LegacyConsensusDomainV1> for ConsensusDomain {
-    fn from(domain: LegacyConsensusDomainV1) -> Self {
-        Self {
-            id: domain.id,
-            kind: domain.kind,
-            status: domain.status,
-            domain_chain_id: domain.domain_chain_id,
-            operator: domain.operator,
-            operator_bond: domain.operator_bond,
-            config_hash: domain.config_hash,
-            validator_set_hash: domain.validator_set_hash,
-            finality_adapter: domain.finality_adapter,
-            min_confirmations: domain.min_confirmations,
-            bridge_enabled: domain.bridge_enabled,
-            block_hash_scheme: domain.block_hash_scheme,
-            state_root_scheme: domain.state_root_scheme,
-            tx_root_scheme: domain.tx_root_scheme,
-            last_committed_height: domain.last_committed_height,
-            last_committed_hash: domain.last_committed_hash,
-            pow_parameters: None,
-            // The migrated legacy record had no such field, so which programs
-            // this domain permits is unknown. An unknown
-            // Allow = no allowance: the list is left empty, and the domain cannot
-            // be advanced by zk until a program list is given.
-            zk_program_allowlist: Vec::new(),
-            plugin_code_hash: None,
-            genesis_state_root: [0u8; 32],
-        }
-    }
-}
-
 fn encode<T: Serialize>(value: &T) -> std::io::Result<Vec<u8>> {
     bincode::serialize(value)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
@@ -162,6 +107,24 @@ fn encode<T: Serialize>(value: &T) -> std::io::Result<Vec<u8>> {
 fn decode<T: DeserializeOwned>(value: &[u8]) -> std::io::Result<T> {
     bincode::deserialize(value)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
+}
+
+/// The last header each producer signed per height, with its signature.
+pub type SeenBlockMap = HashMap<(Address, u64), (BlockHeader, Vec<u8>)>;
+
+/// Everything one block changes in the store, written in one batch.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct DurableCommitBatch {
+    pub block: Block,
+    pub state_root: String,
+    pub finality_cert: Option<FinalityCert>,
+    pub global_headers: Vec<GlobalBlockHeader>,
+    pub bridge_state: Option<BridgeState>,
+    /// The account rows to write: the ones the block changed, or all of them
+    /// when what the store holds is not known to be the parent state.
+    pub accounts: Vec<(Address, Account)>,
+    /// The accounts the parent state had and this one does not.
+    pub removed_accounts: Vec<Address>,
 }
 
 #[derive(Debug)]
@@ -1419,112 +1382,6 @@ impl Storage {
             None => Ok(Vec::new()),
         }
     }
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn save_state_root(&self, height: u64, state_root: &str) -> std::io::Result<()> {
-        let key = format!("STATE_ROOT:{height}");
-        self.db.insert(key.as_bytes(), state_root.as_bytes())?;
-        self.db.flush()?;
-        Ok(())
-    }
-
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn save_consensus_domain(&self, domain: &ConsensusDomain) -> std::io::Result<()> {
-        let key = format!("DOMAIN:{}", domain.id);
-        let val = encode(domain)?;
-        self.db.insert(key.as_bytes(), val)?;
-        self.db.flush()?;
-        Ok(())
-    }
-
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn load_consensus_domains(&self) -> std::io::Result<Vec<ConsensusDomain>> {
-        let mut domains: Vec<ConsensusDomain> = Vec::new();
-        for item in self.db.scan_prefix(b"DOMAIN:") {
-            let (_key, val) = item?;
-            let domain = decode::<ConsensusDomain>(&val).or_else(|_| {
-                bincode::deserialize::<LegacyConsensusDomainV1>(&val)
-                    .map(ConsensusDomain::from)
-                    .map_err(|error| {
-                        std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
-                    })
-            })?;
-            domains.push(domain);
-        }
-        domains.sort_by_key(|domain| domain.id);
-        Ok(domains)
-    }
-
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn save_domain_commitment(&self, commitment: &DomainCommitment) -> std::io::Result<()> {
-        let key = format!(
-            "DOMAIN_COMMITMENT:{}:{}:{}",
-            commitment.domain_id, commitment.domain_height, commitment.sequence
-        );
-        let val = encode(commitment)?;
-        self.db.insert(key.as_bytes(), val)?;
-        self.db.flush()?;
-        Ok(())
-    }
-
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn save_domain_commitment_batch(
-        &self,
-        commitment: &DomainCommitment,
-        domains: &[ConsensusDomain],
-    ) -> std::io::Result<()> {
-        let commitment_key = format!(
-            "DOMAIN_COMMITMENT:{}:{}:{}",
-            commitment.domain_id, commitment.domain_height, commitment.sequence
-        );
-        let commitment_val = encode(commitment)?;
-        let mut batch = sled::Batch::default();
-        batch.insert(commitment_key.as_bytes(), commitment_val.as_slice());
-
-        for domain in domains {
-            let domain_key = format!("DOMAIN:{}", domain.id);
-            let domain_val = encode(domain)?;
-            batch.insert(domain_key.as_bytes(), domain_val.as_slice());
-        }
-
-        self.db.apply_batch(batch)?;
-        self.db.flush()?;
-        Ok(())
-    }
-
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn load_domain_commitments(&self) -> std::io::Result<Vec<DomainCommitment>> {
-        let mut commitments: Vec<DomainCommitment> = Vec::new();
-        for item in self.db.scan_prefix(b"DOMAIN_COMMITMENT:") {
-            let (_key, val) = item?;
-            commitments.push(decode(&val)?);
-        }
-        commitments.sort_by_key(|commitment| {
-            (
-                commitment.domain_id,
-                commitment.domain_height,
-                commitment.sequence,
-            )
-        });
-        Ok(commitments)
-    }
 
     /// # Errors
     ///
@@ -1547,6 +1404,41 @@ impl Storage {
         );
         self.db.apply_batch(batch)?;
         self.db.flush()?;
+        Ok(())
+    }
+
+    /// Remove persisted global headers with `global_height >= from_height` when
+    /// a chain reorganization replaces or truncates uncommitted checkpoint
+    /// headers.
+    ///
+    /// # Errors
+    ///
+    /// Propagates `std::io::Error` from the underlying store.
+    pub fn prune_global_headers_from(&self, from_height: u64) -> std::io::Result<()> {
+        let mut batch = sled::Batch::default();
+        let mut removed_any = false;
+        let mut max_kept: Option<u64> = None;
+        for item in self.db.scan_prefix(b"GLOBAL_HEADER:") {
+            let (key, val) = item?;
+            let header: GlobalBlockHeader = decode(&val)?;
+            if header.global_height >= from_height {
+                let hash_key = format!("GLOBAL_HEADER_HASH:{}", header.calculate_hash());
+                batch.remove(key.as_ref());
+                batch.remove(hash_key.as_bytes());
+                removed_any = true;
+            } else {
+                max_kept =
+                    Some(max_kept.map_or(header.global_height, |m| m.max(header.global_height)));
+            }
+        }
+        if removed_any {
+            match max_kept {
+                Some(h) => batch.insert(b"LAST_GLOBAL_HEIGHT", h.to_string().as_bytes()),
+                None => batch.remove(b"LAST_GLOBAL_HEIGHT"),
+            }
+            self.db.apply_batch(batch)?;
+            self.db.flush()?;
+        }
         Ok(())
     }
 
@@ -1693,118 +1585,6 @@ impl Storage {
         } else {
             Ok(None)
         }
-    }
-
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn save_universal_relayer(
-        &self,
-        relayer: &crate::cross_domain::relayer::UniversalRelayer,
-    ) -> std::io::Result<()> {
-        let val = encode(relayer)?;
-        self.db.insert(b"UNIVERSAL_RELAYER", val)?;
-        self.db.flush()?;
-        Ok(())
-    }
-
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn load_universal_relayer(
-        &self,
-    ) -> std::io::Result<Option<crate::cross_domain::relayer::UniversalRelayer>> {
-        if let Some(val) = self.db.get(b"UNIVERSAL_RELAYER")? {
-            let decoded = decode(&val)?;
-            Ok(Some(decoded))
-        } else {
-            Ok(None)
-        }
-    }
-
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn save_external_intake(
-        &self,
-        intake: &crate::cross_domain::external::IntakeState,
-    ) -> std::io::Result<()> {
-        let val = encode(intake)?;
-        self.db.insert(b"EXTERNAL_INTAKE", val)?;
-        self.db.flush()?;
-        Ok(())
-    }
-
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn load_external_intake(
-        &self,
-    ) -> std::io::Result<Option<crate::cross_domain::external::IntakeState>> {
-        if let Some(val) = self.db.get(b"EXTERNAL_INTAKE")? {
-            let decoded = decode(&val)?;
-            Ok(Some(decoded))
-        } else {
-            Ok(None)
-        }
-    }
-
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn save_proof_claim_registry(
-        &self,
-        registry: &crate::prover::ProofClaimRegistry,
-    ) -> std::io::Result<()> {
-        let val = encode(registry)?;
-        self.db.insert(b"PROOF_CLAIM_REGISTRY", val)?;
-        self.db.flush()?;
-        Ok(())
-    }
-
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn load_proof_claim_registry(
-        &self,
-    ) -> std::io::Result<Option<crate::prover::ProofClaimRegistry>> {
-        if let Some(val) = self.db.get(b"PROOF_CLAIM_REGISTRY")? {
-            let decoded = decode(&val)?;
-            Ok(Some(decoded))
-        } else {
-            Ok(None)
-        }
-    }
-
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn save_cross_domain_message(&self, message: &CrossDomainMessage) -> std::io::Result<()> {
-        let key = format!("XDOMAIN_MSG:{}", hex::encode(message.message_id));
-        let val = encode(message)?;
-        self.db.insert(key.as_bytes(), val)?;
-        self.db.flush()?;
-        Ok(())
-    }
-
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn load_cross_domain_messages(&self) -> std::io::Result<Vec<CrossDomainMessage>> {
-        let mut messages: Vec<CrossDomainMessage> = Vec::new();
-        for item in self.db.scan_prefix(b"XDOMAIN_MSG:") {
-            let (_key, val) = item?;
-            messages.push(decode(&val)?);
-        }
-        Ok(messages)
     }
 
     /// # Errors
@@ -2543,279 +2323,6 @@ impl Storage {
             next_start = end_prefix;
         }
         Ok(out)
-    }
-}
-
-impl BlockchainStorage for Storage {
-    fn insert_block(&self, block: &Block) -> std::io::Result<()> {
-        Self::insert_block(self, block)
-    }
-
-    fn commit_block(&self, block: &Block, state_root: &str) -> std::io::Result<()> {
-        Self::commit_block(self, block, state_root)
-    }
-
-    fn get_block(&self, hash: &str) -> std::io::Result<Option<Block>> {
-        Self::get_block(self, hash)
-    }
-
-    fn get_block_by_height(&self, height: u64) -> std::io::Result<Option<Block>> {
-        Self::get_block_by_height(self, height)
-    }
-
-    fn get_canonical_height(&self) -> std::io::Result<u64> {
-        Self::get_canonical_height(self)
-    }
-
-    fn save_canonical_height(&self, height: u64) -> std::io::Result<()> {
-        Self::save_canonical_height(self, height)
-    }
-
-    fn save_state_root(&self, height: u64, state_root: &str) -> std::io::Result<()> {
-        Self::save_state_root(self, height, state_root)
-    }
-
-    fn get_state_root(&self, height: u64) -> std::io::Result<Option<String>> {
-        Self::get_state_root(self, height)
-    }
-
-    fn save_last_hash(&self, hash: &str) -> std::io::Result<()> {
-        Self::save_last_hash(self, hash)
-    }
-
-    fn get_last_hash(&self) -> std::io::Result<Option<String>> {
-        Self::get_last_hash(self)
-    }
-
-    fn load_chain(&self) -> std::io::Result<Vec<Block>> {
-        Self::load_chain(self)
-    }
-
-    fn save_ldf_certificate(
-        &self,
-        height: u64,
-        cert: &crate::consensus::ldf::certificate::LdfCertificate,
-    ) -> std::io::Result<()> {
-        Self::save_ldf_certificate(self, height, cert)
-    }
-
-    fn get_ldf_certificate(
-        &self,
-        height: u64,
-    ) -> std::io::Result<Option<crate::consensus::ldf::certificate::LdfCertificate>> {
-        Self::get_ldf_certificate(self, height)
-    }
-
-    fn delete_ldf_certificate(&self, height: u64) -> std::io::Result<()> {
-        Self::delete_ldf_certificate(self, height)
-    }
-
-    fn save_finality_cert(
-        &self,
-        height: u64,
-        cert: &crate::chain::finality::FinalityCert,
-    ) -> std::io::Result<()> {
-        Self::save_finality_cert(self, height, cert)
-    }
-
-    fn get_finality_cert(
-        &self,
-        height: u64,
-    ) -> std::io::Result<Option<crate::chain::finality::FinalityCert>> {
-        Self::get_finality_cert(self, height)
-    }
-
-    fn delete_finality_cert(&self, height: u64) -> std::io::Result<()> {
-        Self::delete_finality_cert(self, height)
-    }
-
-    fn save_consensus_domain(&self, domain: &ConsensusDomain) -> std::io::Result<()> {
-        Self::save_consensus_domain(self, domain)
-    }
-
-    fn load_consensus_domains(&self) -> std::io::Result<Vec<ConsensusDomain>> {
-        Self::load_consensus_domains(self)
-    }
-
-    fn save_domain_commitment(&self, commitment: &DomainCommitment) -> std::io::Result<()> {
-        Self::save_domain_commitment(self, commitment)
-    }
-
-    fn save_domain_commitment_batch(
-        &self,
-        commitment: &DomainCommitment,
-        domains: &[ConsensusDomain],
-    ) -> std::io::Result<()> {
-        Self::save_domain_commitment_batch(self, commitment, domains)
-    }
-
-    fn load_domain_commitments(&self) -> std::io::Result<Vec<DomainCommitment>> {
-        Self::load_domain_commitments(self)
-    }
-
-    fn save_global_header(&self, header: &GlobalBlockHeader) -> std::io::Result<()> {
-        Self::save_global_header(self, header)
-    }
-
-    fn get_global_header(&self, height: u64) -> std::io::Result<Option<GlobalBlockHeader>> {
-        Self::get_global_header(self, height)
-    }
-
-    fn load_global_headers(&self) -> std::io::Result<Vec<GlobalBlockHeader>> {
-        Self::load_global_headers(self)
-    }
-
-    fn prune_global_headers_from(&self, from_height: u64) -> std::io::Result<()> {
-        let mut batch = sled::Batch::default();
-        let mut removed_any = false;
-        let mut max_kept: Option<u64> = None;
-        for item in self.db.scan_prefix(b"GLOBAL_HEADER:") {
-            let (key, val) = item?;
-            let header: GlobalBlockHeader = decode(&val)?;
-            if header.global_height >= from_height {
-                let hash_key = format!("GLOBAL_HEADER_HASH:{}", header.calculate_hash());
-                batch.remove(key.as_ref());
-                batch.remove(hash_key.as_bytes());
-                removed_any = true;
-            } else {
-                max_kept =
-                    Some(max_kept.map_or(header.global_height, |m| m.max(header.global_height)));
-            }
-        }
-        if removed_any {
-            match max_kept {
-                Some(h) => batch.insert(b"LAST_GLOBAL_HEIGHT", h.to_string().as_bytes()),
-                None => batch.remove(b"LAST_GLOBAL_HEIGHT"),
-            }
-            self.db.apply_batch(batch)?;
-            self.db.flush()?;
-        }
-        Ok(())
-    }
-
-    fn save_bridge_state(&self, bridge_state: &BridgeState) -> std::io::Result<()> {
-        Self::save_bridge_state(self, bridge_state)
-    }
-
-    fn load_bridge_state(&self) -> std::io::Result<Option<BridgeState>> {
-        Self::load_bridge_state(self)
-    }
-
-    fn save_universal_relayer(
-        &self,
-        relayer: &crate::cross_domain::relayer::UniversalRelayer,
-    ) -> std::io::Result<()> {
-        Self::save_universal_relayer(self, relayer)
-    }
-
-    fn load_universal_relayer(
-        &self,
-    ) -> std::io::Result<Option<crate::cross_domain::relayer::UniversalRelayer>> {
-        Self::load_universal_relayer(self)
-    }
-
-    fn save_proof_claim_registry(
-        &self,
-        registry: &crate::prover::ProofClaimRegistry,
-    ) -> std::io::Result<()> {
-        Self::save_proof_claim_registry(self, registry)
-    }
-
-    fn load_proof_claim_registry(
-        &self,
-    ) -> std::io::Result<Option<crate::prover::ProofClaimRegistry>> {
-        Self::load_proof_claim_registry(self)
-    }
-
-    fn save_quarantine_ledger(
-        &self,
-        ledger: &crate::registry::QuarantineLedger,
-    ) -> std::io::Result<()> {
-        Self::save_quarantine_ledger(self, ledger)
-    }
-
-    fn save_external_intake(
-        &self,
-        intake: &crate::cross_domain::external::IntakeState,
-    ) -> std::io::Result<()> {
-        Self::save_external_intake(self, intake)
-    }
-
-    fn load_external_intake(
-        &self,
-    ) -> std::io::Result<Option<crate::cross_domain::external::IntakeState>> {
-        Self::load_external_intake(self)
-    }
-
-    fn load_quarantine_ledger(&self) -> std::io::Result<Option<crate::registry::QuarantineLedger>> {
-        Self::load_quarantine_ledger(self)
-    }
-
-    fn save_cross_domain_message(&self, message: &CrossDomainMessage) -> std::io::Result<()> {
-        Self::save_cross_domain_message(self, message)
-    }
-
-    fn load_cross_domain_messages(&self) -> std::io::Result<Vec<CrossDomainMessage>> {
-        Self::load_cross_domain_messages(self)
-    }
-
-    fn save_tx_index(&self, tx_hash: &str, block_height: u64) -> std::io::Result<()> {
-        Self::save_tx_index(self, tx_hash, block_height)
-    }
-
-    fn get_tx_block_height(&self, tx_hash: &str) -> std::io::Result<Option<u64>> {
-        Self::get_tx_block_height(self, tx_hash)
-    }
-
-    fn save_account(&self, pubkey: &Address, account: &Account) -> std::io::Result<()> {
-        Self::save_account(self, pubkey, account)
-    }
-
-    fn load_all_accounts(&self) -> std::io::Result<std::collections::HashMap<Address, Account>> {
-        Self::load_all_accounts(self)
-    }
-
-    fn save_mempool_tx(&self, tx: &Transaction) -> std::io::Result<()> {
-        Self::save_mempool_tx(self, tx)
-    }
-
-    fn remove_mempool_tx(&self, tx_hash: &str) -> std::io::Result<()> {
-        Self::remove_mempool_tx(self, tx_hash)
-    }
-
-    fn load_mempool_txs(&self) -> std::io::Result<Vec<Transaction>> {
-        Self::load_mempool_txs(self)
-    }
-
-    fn save_checkpoint(
-        &self,
-        checkpoint: &crate::consensus::pos::Checkpoint,
-    ) -> std::io::Result<()> {
-        Self::save_checkpoint(self, checkpoint)
-    }
-
-    fn load_checkpoints(&self) -> std::io::Result<Vec<crate::consensus::pos::Checkpoint>> {
-        Self::load_checkpoints(self)
-    }
-
-    fn save_seen_block(
-        &self,
-        header: &crate::core::block::BlockHeader,
-        sig: &[u8],
-    ) -> std::io::Result<()> {
-        Self::save_seen_block(self, header, sig)
-    }
-
-    fn load_all_seen_blocks(&self) -> std::io::Result<SeenBlockMap> {
-        Self::load_all_seen_blocks(self)
-    }
-
-    fn flush_batch(&self) -> std::io::Result<usize> {
-        Self::flush_batch(self)
-    }
-
-    fn commit_durable_batch(&self, batch: &DurableCommitBatch) -> std::io::Result<()> {
-        Self::commit_durable_batch(self, batch)
     }
 }
 
