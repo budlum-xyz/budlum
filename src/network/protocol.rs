@@ -7,8 +7,20 @@ pub const MAX_MESSAGE_SIZE: usize = 10 * 1024 * 1024;
 ///
 /// Not the same bound as `consensus::MAX_BLOCK_SIZE` (`1_000_000` over JSON),
 /// which is stricter in both value and encoding. See that constant for the
-/// comparison and for why this one must stay the looser of the two.
+/// comparison and for why this one must stay the looser of the two. Neither
+/// counts the LDF certificate, which has a bound of its own.
 pub const MAX_BLOCK_SIZE: usize = 1024 * 1024;
+/// The largest LDF certificate a block carries, in its own wire form.
+///
+/// Consensus bounds it apart from the block (`Consensus::validate_block_size`),
+/// so the wire has to as well: a few hundred lane signatures are more than
+/// [`MAX_BLOCK_SIZE`] on their own, and a checkpoint certificate the wire
+/// refuses is a block no peer can follow.
+const MAX_BLOCK_CERTIFICATE_SIZE: usize = crate::consensus::ldf::wire::ldf_certificate_max_bytes(
+    crate::consensus::MAX_BLOCK_LDF_ATTESTATIONS,
+);
+/// One block with the largest certificate travels in one frame.
+const _: () = assert!(MAX_BLOCK_SIZE + MAX_BLOCK_CERTIFICATE_SIZE + 1024 <= MAX_MESSAGE_SIZE);
 pub const MAX_TX_SIZE: usize = crate::consensus::budget::MAX_TX_BYTES;
 /// Maximum number of full blocks returned in one range-sync response.
 ///
@@ -394,11 +406,7 @@ impl NetworkMessage {
     pub fn validate_block_size(block: &Block) -> Result<(), MessageError> {
         use prost::Message;
         let proto_block = crate::network::proto_conversions::pb::ProtoBlock::from(block);
-        let size = proto_block.encoded_len();
-        if size > MAX_BLOCK_SIZE {
-            return Err(MessageError::TooLarge(size));
-        }
-        Ok(())
+        check_block_wire_size(proto_block.encoded_len(), proto_block.ldf_certificate.len())
     }
 
     /// Performs the requested operation.
@@ -868,14 +876,26 @@ fn scan_proto_transaction(
     Ok(())
 }
 
+/// The two bounds of an encoded block: its LDF certificate, and the rest.
+fn check_block_wire_size(encoded: usize, certificate: usize) -> Result<(), MessageError> {
+    if certificate > MAX_BLOCK_CERTIFICATE_SIZE
+        || encoded.saturating_sub(certificate) > MAX_BLOCK_SIZE
+    {
+        return Err(MessageError::TooLarge(encoded));
+    }
+    Ok(())
+}
+
 fn scan_proto_block(
     mut slice: &[u8],
     frame_evidence_total: &mut usize,
     frame_item_budget: &mut usize,
 ) -> Result<(), MessageError> {
-    if slice.len() > MAX_BLOCK_SIZE {
-        return Err(MessageError::TooLarge(slice.len()));
+    let encoded = slice.len();
+    if encoded > MAX_BLOCK_SIZE.saturating_add(MAX_BLOCK_CERTIFICATE_SIZE) {
+        return Err(MessageError::TooLarge(encoded));
     }
+    let mut certificate = 0usize;
     let mut evidence_count = 0usize;
     let mut report_count = 0usize;
     let mut tx_count = 0usize;
@@ -922,10 +942,11 @@ fn scan_proto_block(
                     ));
                 }
             }
+            30 => certificate = take_len_delimited(&mut slice, wire_type)?.len(),
             _ => skip_wire_field(&mut slice, wire_type)?,
         }
     }
-    Ok(())
+    check_block_wire_size(encoded, certificate)
 }
 
 fn scan_header_batch(
@@ -1273,6 +1294,68 @@ mod tests {
         let small: Vec<Block> = blocks.into_iter().take(2).collect();
         let message = NetworkMessage::Blocks(small);
         assert_eq!(message.to_bytes(), message.to_batch_bytes());
+    }
+
+    /// Consensus bounds the certificate of a checkpoint block apart from the
+    /// block. The wire counted both against one mebibyte, which some 350 lane
+    /// signatures fill: from that many validators on, no peer could take the
+    /// block that carries the certificate, and the chain stopped there.
+    #[test]
+    fn a_block_travels_with_a_certificate_larger_than_the_block_bound() {
+        use crate::consensus::global_block::LaneSetRoots;
+        use crate::consensus::ldf::certificate::{
+            CheckpointSubject, LaneAttestation, LdfCertificate,
+        };
+        let certificate = |members: usize| {
+            let attestation = |member: usize| LaneAttestation {
+                member: crate::core::hash::hash_fields_bytes(&[&member.to_be_bytes()]),
+                signature: vec![7; crate::consensus::ldf::wire::MAX_LANE_SIGNATURE_BYTES],
+            };
+            LdfCertificate {
+                subject: CheckpointSubject {
+                    chain_id: 45262,
+                    height: 1,
+                    block_hash: [1; 32],
+                    lock_hash: [2; 32],
+                    state_root: [3; 32],
+                    prev_certificate: [0; 32],
+                    lane_set_roots: LaneSetRoots {
+                        lane_a: [4; 32],
+                        lane_b: [5; 32],
+                    },
+                    policy_id: 1,
+                },
+                lane_a: (0..members).map(attestation).collect(),
+                lane_b: Vec::new(),
+            }
+        };
+        let mut block = Block::new(2, "0".repeat(64), vec![]);
+        block.ldf_certificate = Some(Box::new(certificate(
+            crate::consensus::MAX_BLOCK_LDF_ATTESTATIONS,
+        )));
+        NetworkMessage::validate_block_size(&block).expect("the certificate has its own bound");
+        for message in [
+            NetworkMessage::Block(Box::new(block.clone())),
+            NetworkMessage::Blocks(vec![block.clone()]),
+        ] {
+            let bytes = message.to_batch_bytes();
+            assert!(bytes.len() > 8 * MAX_BLOCK_SIZE && bytes.len() <= MAX_MESSAGE_SIZE);
+            assert!(NetworkMessage::from_bytes_validated(&bytes).is_ok());
+        }
+
+        // The room is the certificate's alone: neither side borrows from it.
+        block.ldf_certificate = Some(Box::new(certificate(
+            crate::consensus::MAX_BLOCK_LDF_ATTESTATIONS + 8,
+        )));
+        assert!(NetworkMessage::validate_block_size(&block).is_err());
+        block.ldf_certificate = Some(Box::new(certificate(1)));
+        block.domain_witness = vec![0; MAX_BLOCK_SIZE];
+        assert!(NetworkMessage::validate_block_size(&block).is_err());
+        let bytes = NetworkMessage::Block(Box::new(block)).to_bytes();
+        assert!(matches!(
+            NetworkMessage::from_bytes_validated(&bytes),
+            Err(MessageError::TooLarge(_))
+        ));
     }
 
     /// The transport bound must stay looser than the consensus bound.

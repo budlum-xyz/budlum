@@ -693,10 +693,14 @@ pub enum ChainCommand {
         limit: usize,
         response: oneshot::Sender<Vec<crate::socialfi::types::Nft>>,
     },
+    /// `take` open offers after the first `skip`.
     MarketGetOffers {
+        skip: usize,
+        take: usize,
         response: oneshot::Sender<Vec<crate::data_market::DataOffer>>,
     },
     PollenGetDataAssets {
+        rows: crate::data_market::MarketRows,
         response: oneshot::Sender<Vec<crate::data_market::DataAsset>>,
     },
     /// Which Pollen asset sells the bytes behind a manifest, if any.
@@ -710,12 +714,15 @@ pub enum ChainCommand {
         response: oneshot::Sender<Option<crate::data_market::AssetId>>,
     },
     PollenGetAccessGrants {
+        rows: crate::data_market::MarketRows,
         response: oneshot::Sender<Vec<crate::data_market::AccessGrant>>,
     },
     PollenGetSaleAuthorizations {
+        rows: crate::data_market::MarketRows,
         response: oneshot::Sender<Vec<crate::data_market::SaleAuthorization>>,
     },
     PollenGetPurchaseReceipts {
+        rows: crate::data_market::MarketRows,
         response: oneshot::Sender<Vec<crate::data_market::PollenPurchaseReceipt>>,
     },
     PollenGetEncryptionPolicies {
@@ -3069,11 +3076,19 @@ impl ChainHandle {
         rx.await.unwrap_or_default()
     }
 
-    pub async fn market_get_offers(&self) -> Vec<crate::data_market::DataOffer> {
+    pub async fn market_get_offers(
+        &self,
+        skip: usize,
+        take: usize,
+    ) -> Vec<crate::data_market::DataOffer> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
-            .send(ChainCommand::MarketGetOffers { response: tx })
+            .send(ChainCommand::MarketGetOffers {
+                skip,
+                take,
+                response: tx,
+            })
             .await;
         rx.await.unwrap_or_default()
     }
@@ -3100,31 +3115,38 @@ impl ChainHandle {
             .unwrap_or_else(|_| Some(crate::data_market::AssetId::zero()))
     }
 
-    pub async fn pollen_get_data_assets(&self) -> Vec<crate::data_market::DataAsset> {
+    pub async fn pollen_get_data_assets(
+        &self,
+        rows: crate::data_market::MarketRows,
+    ) -> Vec<crate::data_market::DataAsset> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
-            .send(ChainCommand::PollenGetDataAssets { response: tx })
+            .send(ChainCommand::PollenGetDataAssets { rows, response: tx })
             .await;
         rx.await.unwrap_or_default()
     }
 
-    pub async fn pollen_get_access_grants(&self) -> Vec<crate::data_market::AccessGrant> {
+    pub async fn pollen_get_access_grants(
+        &self,
+        rows: crate::data_market::MarketRows,
+    ) -> Vec<crate::data_market::AccessGrant> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
-            .send(ChainCommand::PollenGetAccessGrants { response: tx })
+            .send(ChainCommand::PollenGetAccessGrants { rows, response: tx })
             .await;
         rx.await.unwrap_or_default()
     }
 
     pub async fn pollen_get_sale_authorizations(
         &self,
+        rows: crate::data_market::MarketRows,
     ) -> Vec<crate::data_market::SaleAuthorization> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
-            .send(ChainCommand::PollenGetSaleAuthorizations { response: tx })
+            .send(ChainCommand::PollenGetSaleAuthorizations { rows, response: tx })
             .await;
         rx.await.unwrap_or_default()
     }
@@ -3142,11 +3164,12 @@ impl ChainHandle {
 
     pub async fn pollen_get_purchase_receipts(
         &self,
+        rows: crate::data_market::MarketRows,
     ) -> Vec<crate::data_market::PollenPurchaseReceipt> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
-            .send(ChainCommand::PollenGetPurchaseReceipts { response: tx })
+            .send(ChainCommand::PollenGetPurchaseReceipts { rows, response: tx })
             .await;
         rx.await.unwrap_or_default()
     }
@@ -4702,16 +4725,17 @@ impl ChainActor {
                         .collect();
                     let _ = response.send(nfts);
                 }
-                ChainCommand::MarketGetOffers { response } => {
-                    let offers: Vec<_> = self
-                        .blockchain
-                        .state
-                        .marketplace
-                        .offers
-                        .values()
-                        .cloned()
-                        .collect();
-                    let _ = response.send(offers);
+                ChainCommand::MarketGetOffers {
+                    skip,
+                    take,
+                    response,
+                } => {
+                    let _ = response.send(
+                        self.blockchain
+                            .state
+                            .marketplace
+                            .open_offer_page(skip, take),
+                    );
                 }
                 ChainCommand::PollenAssetForContent {
                     manifest_id,
@@ -4725,38 +4749,20 @@ impl ChainActor {
                         .asset_for(&manifest_id);
                     let _ = response.send(asset);
                 }
-                ChainCommand::PollenGetDataAssets { response } => {
-                    let assets: Vec<_> = self
-                        .blockchain
-                        .state
-                        .marketplace
-                        .data_assets
-                        .values()
-                        .cloned()
-                        .collect();
-                    let _ = response.send(assets);
+                ChainCommand::PollenGetDataAssets { rows, response } => {
+                    let _ = response.send(self.blockchain.state.marketplace.data_asset_rows(&rows));
                 }
-                ChainCommand::PollenGetAccessGrants { response } => {
-                    let grants: Vec<_> = self
-                        .blockchain
-                        .state
-                        .marketplace
-                        .access_grants
-                        .values()
-                        .cloned()
-                        .collect();
-                    let _ = response.send(grants);
+                ChainCommand::PollenGetAccessGrants { rows, response } => {
+                    let _ =
+                        response.send(self.blockchain.state.marketplace.access_grant_rows(&rows));
                 }
-                ChainCommand::PollenGetSaleAuthorizations { response } => {
-                    let authorizations: Vec<_> = self
-                        .blockchain
-                        .state
-                        .marketplace
-                        .sale_authorizations
-                        .values()
-                        .cloned()
-                        .collect();
-                    let _ = response.send(authorizations);
+                ChainCommand::PollenGetSaleAuthorizations { rows, response } => {
+                    let _ = response.send(
+                        self.blockchain
+                            .state
+                            .marketplace
+                            .sale_authorization_rows(&rows),
+                    );
                 }
                 ChainCommand::PollenGetEncryptionPolicies { response } => {
                     let policies: Vec<_> = self
@@ -4769,16 +4775,12 @@ impl ChainActor {
                         .collect();
                     let _ = response.send(policies);
                 }
-                ChainCommand::PollenGetPurchaseReceipts { response } => {
-                    let receipts: Vec<_> = self
-                        .blockchain
-                        .state
-                        .marketplace
-                        .purchase_receipts
-                        .values()
-                        .cloned()
-                        .collect();
-                    let _ = response.send(receipts);
+                ChainCommand::PollenGetPurchaseReceipts { rows, response } => {
+                    let _ = response.send(crate::data_market::pick_rows(
+                        &self.blockchain.state.marketplace.purchase_receipts,
+                        &rows,
+                        |r, who| r.seller == *who || r.buyer == *who || r.grantee == *who,
+                    ));
                 }
                 ChainCommand::HubGetAppBindingApps { response } => {
                     let mut apps: Vec<_> = self

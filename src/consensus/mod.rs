@@ -284,6 +284,9 @@ fn round_affordable_from_anchor(anchor_ms: u128, now_ms: u128) -> u64 {
 /// consensus would reject - but it is a property of the current numbers, not
 /// of the design, and nothing was recording it.
 ///
+/// Neither counts the LDF certificate a checkpoint block carries: both sides
+/// bound it by [`MAX_BLOCK_LDF_ATTESTATIONS`].
+///
 /// If either value moves, keep `protocol::MAX_BLOCK_SIZE` (protobuf) at or
 /// above this one (JSON), or gossip starts admitting blocks every validator
 /// then refuses.
