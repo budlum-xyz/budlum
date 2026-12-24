@@ -1607,6 +1607,10 @@ enum BnsAction {
         signer: V5Signer,
         #[arg(long, required = true)]
         offer_id: u64,
+        /// The price you agreed to, in atoms. The purchase is signed for this
+        /// amount and no other, whatever the node says the offer costs.
+        #[arg(long, required = true)]
+        price_atoms: u64,
     },
     /// Cancel an active `.bud` marketplace offer owned by the wallet.
     CancelOffer {
@@ -1621,7 +1625,7 @@ enum BnsAction {
         signer: V5Signer,
         #[arg(long, required = true)]
         name: String,
-        /// Additional registration length in blocks.
+        /// Additional registration length in epochs.
         #[arg(long, required = true)]
         duration: u64,
     },
@@ -5079,17 +5083,34 @@ fn run_bns_create_offer(
     )
 }
 
-fn run_bns_buy(rpc_url: &str, signer: &V5Signer, offer_id: u64) -> Result<(), String> {
+/// The price to sign for: the one the buyer named. An offer id says nothing
+/// about its price, so a node could show a cheap offer and quote a dear one.
+fn agreed_price(prepared: &serde_json::Value, offer_id: u64, agreed: u64) -> Result<u64, String> {
+    let asked = prepared
+        .get("price_atoms")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or("bud_bnsPrepareBuyName returned no price_atoms")?;
+    if asked != agreed {
+        return Err(format!(
+            "offer {offer_id} costs {asked} atoms, not the {agreed} of --price-atoms: nothing signed"
+        ));
+    }
+    Ok(agreed)
+}
+
+fn run_bns_buy(
+    rpc_url: &str,
+    signer: &V5Signer,
+    offer_id: u64,
+    price_atoms: u64,
+) -> Result<(), String> {
     let key = open_wallet(signer)?;
     let prepared = rpc_call(
         rpc_url,
         "bud_bnsPrepareBuyName",
         serde_json::json!([key.address().to_hex(), offer_id]),
     )?;
-    let price_atoms = prepared
-        .get("price_atoms")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| "bud_bnsPrepareBuyName returned no price_atoms".to_string())?;
+    let price_atoms = agreed_price(&prepared, offer_id, price_atoms)?;
     let data = bincode::serialize(&offer_id).map_err(|e| e.to_string())?;
     send_bns(
         rpc_url,
@@ -5132,6 +5153,7 @@ fn run_bns_renew(
         serde_json::json!([name, key.address().to_hex(), duration]),
     )?;
     let cost = quoted_cost(&prepared, "bud_bnsPrepareRenew")?;
+    println!("renewal of {name} for {duration} epochs: {cost} atoms");
     let data = bincode::serialize(&(name.to_string(), duration)).map_err(|e| e.to_string())?;
     send_bns(rpc_url, signer, &key, TransactionType::BnsRenew, cost, data)
 }
@@ -6766,7 +6788,11 @@ fn main() {
                 kind,
                 *expires_at_epoch,
             ),
-            BnsAction::Buy { signer, offer_id } => run_bns_buy(&cli.rpc_url, signer, *offer_id),
+            BnsAction::Buy {
+                signer,
+                offer_id,
+                price_atoms,
+            } => run_bns_buy(&cli.rpc_url, signer, *offer_id, *price_atoms),
             BnsAction::CancelOffer { signer, offer_id } => {
                 run_bns_cancel_offer(&cli.rpc_url, signer, *offer_id)
             }
@@ -7261,6 +7287,16 @@ mod tests {
 
     /// A work floor past 64 bits reaches the node digit for digit: a
     /// `serde_json::Value` cannot hold it.
+    #[test]
+    fn a_purchase_is_signed_only_for_the_price_the_buyer_named() {
+        let prepared = |price: serde_json::Value| serde_json::json!({ "price_atoms": price });
+        assert_eq!(agreed_price(&prepared(500.into()), 7, 500), Ok(500));
+        assert!(agreed_price(&prepared(501.into()), 7, 500).is_err());
+        assert!(agreed_price(&prepared(499.into()), 7, 500).is_err());
+        assert!(agreed_price(&prepared("500".into()), 7, 500).is_err());
+        assert!(agreed_price(&serde_json::json!({}), 7, 500).is_err());
+    }
+
     #[test]
     fn a_transaction_with_a_wide_number_is_sent_digit_for_digit() {
         use budlum_core::cross_domain::external::external_tx::ExternalDomainTx;

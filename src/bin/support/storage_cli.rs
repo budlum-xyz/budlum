@@ -1808,6 +1808,40 @@ impl Drop for TempFile {
     }
 }
 
+/// The most objects open inside one another in one view. The chain admits maps
+/// three deep over plain content, or a derivative over its base; the rest is
+/// room.
+const MAX_VIEW_NESTING: u8 = 8;
+
+/// How many objects a view is inside of. A node's record, or a container
+/// lying beside a played one, can name an object as its own base, and the
+/// check of the base's content comes only after the base was viewed.
+#[derive(Clone, Default)]
+struct Nesting(std::rc::Rc<std::cell::Cell<u8>>);
+
+/// One object open in a [`Nesting`], closed when dropped.
+struct Nested(Nesting);
+
+impl Nesting {
+    fn enter(&self) -> Result<Nested, String> {
+        let open = self.0.get();
+        if open >= MAX_VIEW_NESTING {
+            return Err(format!(
+                "more than {MAX_VIEW_NESTING} objects stand on one another: no chain admits that"
+            ));
+        }
+        self.0.set(open + 1);
+        Ok(Nested(self.clone()))
+    }
+}
+
+impl Drop for Nested {
+    fn drop(&mut self) {
+        let open = &self.0 .0;
+        open.set(open.get().saturating_sub(1));
+    }
+}
+
 /// One invocation: the wallet, its Data Root, the node and the nonce run.
 struct Session {
     rpc: String,
@@ -1824,6 +1858,8 @@ struct Session {
     /// The directory a played container sits in: a base's container there
     /// is read before the network.
     local: std::cell::RefCell<Option<PathBuf>>,
+    /// The objects the view in progress is inside of.
+    nesting: Nesting,
     /// The pace every `bud_storage*` call and push of this run keeps.
     pace: Pace,
 }
@@ -1847,6 +1883,7 @@ impl Session {
             wait: Duration::from_secs(wait_secs),
             limits: std::cell::OnceCell::new(),
             local: std::cell::RefCell::new(None),
+            nesting: Nesting::default(),
             pace: Pace::new(CALLS_PER_SEC),
         })
     }
@@ -2223,6 +2260,7 @@ impl Session {
         key: Option<&ContentKey>,
         out: &mut dyn Write,
     ) -> Result<u64, String> {
+        let _nested = self.nesting.enter()?;
         let (record, seg) = self.record_of(object)?;
         // A container beside a played one is read before the network.
         if let Some((file, guard)) = qr::local_object(self, object, &record)? {
