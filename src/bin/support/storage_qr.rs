@@ -453,7 +453,7 @@ impl FrameSource {
 }
 
 /// Open a spool file readable by this user alone.
-fn open_spool(path: &Path) -> Result<File, String> {
+pub(super) fn open_spool(path: &Path) -> Result<File, String> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(true);
     #[cfg(unix)]
