@@ -270,6 +270,7 @@ pub mod caddy_edges_match_the_services;
 #[cfg(test)]
 pub mod compose_topology_matches_services;
 #[cfg(test)]
+pub mod random_history;
 pub mod readiness_metrics;
 #[cfg(test)]
 pub mod scrape_topology_covers_the_rules;
