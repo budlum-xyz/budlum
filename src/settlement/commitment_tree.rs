@@ -1,5 +1,10 @@
 use crate::core::hash::hash_fields_bytes;
 use crate::domain::types::Hash32;
+use rayon::prelude::*;
+use std::borrow::Cow;
+
+/// A level this wide is hashed on every core.
+const PARALLEL_LEVEL: usize = 4_096;
 
 /// Tagged node hash: the settlement binding of the shared tree primitive's
 /// binary combine. The tag cannot collide with a leaf domain or the
@@ -26,7 +31,17 @@ pub fn merkle_root(leaves: &[Hash32]) -> Hash32 {
     if leaves.is_empty() {
         return hash_fields_bytes(&[b"BDLM_EMPTY_MERKLE_ROOT_V1"]);
     }
-    crate::consensus::merkle_tree::merkle_root(leaves, merkle_node_hash, merkle_odd_promote_hash)
+    // The wide levels on every core; Miri does not follow rayon's threads.
+    let mut level = Cow::Borrowed(leaves);
+    while level.len() >= PARALLEL_LEVEL && !cfg!(miri) {
+        let above = level.par_chunks(2).map(|pair| match pair {
+            [left, right] => merkle_node_hash(left, right),
+            [tail] => merkle_odd_promote_hash(tail),
+            _ => unreachable!("chunks(2) yields one or two items"),
+        });
+        level = Cow::Owned(above.collect());
+    }
+    crate::consensus::merkle_tree::merkle_root(&level, merkle_node_hash, merkle_odd_promote_hash)
 }
 
 #[cfg(test)]
@@ -39,6 +54,21 @@ mod tests {
         let b = hash_fields_bytes(&[b"b"]);
         assert_eq!(merkle_root(&[a, b]), merkle_root(&[a, b]));
         assert_ne!(merkle_root(&[a, b]), merkle_root(&[b, a]));
+    }
+
+    #[test]
+    fn a_wide_tree_has_the_root_of_the_shared_shape() {
+        for width in [4_095u64, 4_096, 4_097, 8_193, 9_999] {
+            let leaves: Vec<Hash32> = (0..width)
+                .map(|n| hash_fields_bytes(&[&n.to_le_bytes()]))
+                .collect();
+            let plain = crate::consensus::merkle_tree::merkle_root(
+                &leaves,
+                merkle_node_hash,
+                merkle_odd_promote_hash,
+            );
+            assert_eq!(merkle_root(&leaves), plain, "{width} leaves");
+        }
     }
 
     /// Cross-language known answer: contracts/test/BudlumHash.t.sol opens two

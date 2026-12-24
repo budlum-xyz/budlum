@@ -23,9 +23,9 @@ use crate::tokenomics::pool_deposit::crowding_floor;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// The stake floor of [`RegistryParams::default`], for tests.
-#[cfg(test)]
-pub const MIN_REGISTRATION_STAKE: u64 = 1_000;
+/// The stake floor [`RegistryParams::default`] starts with. The floor in force
+/// is the governed [`RegistryParams::min_stake`].
+pub(crate) const MIN_REGISTRATION_STAKE: u64 = 1_000;
 
 /// How many slashing records the live registry keeps.
 ///
@@ -700,21 +700,6 @@ impl PermissionlessRegistry {
         )
     }
 
-    #[cfg(test)]
-    pub(crate) fn register_content_validator(
-        &mut self,
-        account: Address,
-        stake: u64,
-        current_epoch: u64,
-    ) -> Result<(), RegistryError> {
-        self.register(
-            account,
-            crate::registry::role::roles::CONTENT_VALIDATOR,
-            stake,
-            current_epoch,
-        )
-    }
-
     pub fn upsert_stake(
         &mut self,
         account: Address,
@@ -1172,30 +1157,6 @@ impl PermissionlessRegistry {
 
     pub fn is_active_attester(&self, account: &Address) -> bool {
         self.get(account, crate::registry::role::roles::ATTESTER)
-            .is_some_and(Registration::has_role_authority)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn ensure_active_attester(&self, account: &Address) -> Result<(), RegistryError> {
-        if self.is_active_attester(account) {
-            Ok(())
-        } else {
-            Err(RegistryError::NotActive {
-                account: *account,
-                role: crate::registry::role::roles::ATTESTER,
-            })
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_active_ai_operator(&self, account: &Address) -> bool {
-        self.get(account, crate::registry::role::roles::AI_OPERATOR)
-            .is_some_and(Registration::has_role_authority)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_active_content_validator(&self, account: &Address) -> bool {
-        self.get(account, crate::registry::role::roles::CONTENT_VALIDATOR)
             .is_some_and(Registration::has_role_authority)
     }
 
@@ -2243,6 +2204,56 @@ impl PermissionlessRegistry {
             section!(b"redelegations", self.redelegations.iter());
         }
         hasher.finalize().into()
+    }
+}
+
+/// Names of single roles that only tests ask for. The chain reaches these
+/// roles by their role ids.
+#[cfg(test)]
+impl PermissionlessRegistry {
+    /// `SocialFi` content validator (`RoleId` 9)
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub(crate) fn register_content_validator(
+        &mut self,
+        account: Address,
+        stake: u64,
+        current_epoch: u64,
+    ) -> Result<(), RegistryError> {
+        self.register(
+            account,
+            crate::registry::role::roles::CONTENT_VALIDATOR,
+            stake,
+            current_epoch,
+        )
+    }
+
+    /// Performs the requested operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub(crate) fn ensure_active_attester(&self, account: &Address) -> Result<(), RegistryError> {
+        if self.is_active_attester(account) {
+            Ok(())
+        } else {
+            Err(RegistryError::NotActive {
+                account: *account,
+                role: crate::registry::role::roles::ATTESTER,
+            })
+        }
+    }
+
+    pub(crate) fn is_active_ai_operator(&self, account: &Address) -> bool {
+        self.get(account, crate::registry::role::roles::AI_OPERATOR)
+            .is_some_and(Registration::has_role_authority)
+    }
+
+    pub(crate) fn is_active_content_validator(&self, account: &Address) -> bool {
+        self.get(account, crate::registry::role::roles::CONTENT_VALIDATOR)
+            .is_some_and(Registration::has_role_authority)
     }
 }
 

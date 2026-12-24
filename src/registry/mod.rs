@@ -70,7 +70,7 @@ pub use handover::{
 };
 pub use params::{ApplicationFeeSplit, RegistryParams};
 #[cfg(test)]
-pub use permissionless::MIN_REGISTRATION_STAKE;
+pub(crate) use permissionless::MIN_REGISTRATION_STAKE;
 pub use permissionless::{
     MemberStatus, PermissionlessRegistry, Registration, RegistryError, SlashOutcome,
     SlashingCondition,

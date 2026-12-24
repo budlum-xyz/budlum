@@ -6,6 +6,7 @@
 //! so the answers are kept here. All of it is derived from the tables: serde
 //! skips it, and the first write after a load builds it again.
 
+use super::offers::DataOffer;
 use super::{AccessGrant, AssetId, DataAsset, MarketplaceRegistry, SaleAuthorization};
 use crate::bns::{NameOffer, OfferKind};
 use crate::core::address::Address;
@@ -75,6 +76,10 @@ pub(super) struct MarketIndex {
     contents: ChunkMap<([u8; 32], AssetId), Address>,
     /// Active offers by seller.
     offers: ChunkMap<(Address, u64), ()>,
+    /// Active offers by the height they were made at, where it is known.
+    offers_by_age: ChunkMap<(u64, u64), ()>,
+    /// Closed offers that still stand in the table.
+    closed_offers: ChunkMap<u64, ()>,
     /// Active resale listings by name.
     resales: ChunkMap<(String, u64), ()>,
 }
@@ -126,9 +131,7 @@ impl MarketplaceRegistry {
             index.note_sale(*id, sale);
         }
         for (id, offer) in &self.offers {
-            if offer.active {
-                index.offers.insert((offer.seller, *id), ());
-            }
+            index.note_offer(*id, offer);
         }
         for (id, offer) in &self.name_offers {
             index.note_name_offer(*id, offer);
@@ -229,12 +232,7 @@ impl MarketplaceRegistry {
     pub(super) fn reindex_offer(&mut self, id: u64) {
         self.index_mut();
         if let Some(offer) = self.offers.get(&id) {
-            let row = (offer.seller, id);
-            if offer.active {
-                self.index.offers.insert(row, ());
-            } else {
-                self.index.offers.remove(&row);
-            }
+            self.index.note_offer(id, offer);
         }
     }
 
@@ -242,8 +240,18 @@ impl MarketplaceRegistry {
     pub(crate) fn remove_offer(&mut self, id: u64) {
         self.index_mut();
         if let Some(offer) = self.offers.remove(&id) {
-            self.index.offers.remove(&(offer.seller, id));
+            self.index.forget_offer(id, &offer);
         }
+    }
+
+    /// At most `most` offers whose place in the table is over: the closed
+    /// ones, then those made before the height `made_before`, oldest first.
+    pub(crate) fn ended_offers(&mut self, made_before: u64, most: usize) -> Vec<u64> {
+        let index = self.index_mut();
+        let closed = index.closed_offers.keys().copied();
+        let aged = index.offers_by_age.keys();
+        let aged = aged.take_while(|(made, _)| *made < made_before);
+        closed.chain(aged.map(|(_, id)| *id)).take(most).collect()
     }
 
     /// Forget what ended before the height `now`, the one the chain is at.
@@ -262,6 +270,25 @@ impl MarketplaceRegistry {
 }
 
 impl MarketIndex {
+    fn note_offer(&mut self, id: u64, offer: &DataOffer) {
+        self.forget_offer(id, offer);
+        if !offer.active {
+            self.closed_offers.insert(id, ());
+            return;
+        }
+        self.offers.insert((offer.seller, id), ());
+        // An offer of unknown age is never taken for an old one.
+        if offer.created_at_block != 0 {
+            self.offers_by_age.insert((offer.created_at_block, id), ());
+        }
+    }
+
+    fn forget_offer(&mut self, id: u64, offer: &DataOffer) {
+        self.offers.remove(&(offer.seller, id));
+        self.offers_by_age.remove(&(offer.created_at_block, id));
+        self.closed_offers.remove(&id);
+    }
+
     fn note_asset(&mut self, id: AssetId, asset: &DataAsset) {
         let row = (asset.owner, id);
         if asset.is_active() {
@@ -344,6 +371,12 @@ mod tests {
                 let own = offers.filter(|o| o.seller == a && o.active).count();
                 assert_eq!(m.active_offers_of(a), own, "step {step}");
             }
+            let mut ended = m.clone().ended_offers(now.saturating_sub(9), usize::MAX);
+            ended.sort_unstable();
+            let over = m.offers.values();
+            let over = over.filter(|o| !o.active || o.created_at_block + 9 < now);
+            let over: Vec<u64> = over.map(|o| o.id).collect();
+            assert_eq!(ended, over, "step {step}");
         }
     }
 
@@ -356,7 +389,7 @@ mod tests {
             (seed >> 33) % below
         };
         let mut ids: [Vec<AssetId>; 3] = Default::default();
-        let mut resales = 0;
+        let (mut resales, mut longest) = (0, 0);
         for step in 0..600u64 {
             let now = step / 4 + 1;
             market.forget_ended_at(now);
@@ -420,6 +453,7 @@ mod tests {
                     let id = draw(market.next_offer_id + 1);
                     let _ = market.close_offer(id, &owner);
                     market.remove_offer(draw(market.next_offer_id + 1));
+                    longest = longest.max(market.ended_offers(now, 100).len());
                 }
                 8 => {
                     let offer = CreateNameOffer {
@@ -451,5 +485,6 @@ mod tests {
         let sizes = ids.map(|rows| rows.len());
         assert!(sizes.iter().all(|rows| *rows > 10), "{sizes:?}");
         assert!(resales > 5 && revoked.count() > 2, "{resales}");
+        assert!(longest > 5, "{longest}");
     }
 }

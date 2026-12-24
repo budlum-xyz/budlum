@@ -1,5 +1,7 @@
 use crate::core::address::Address;
+use crate::core::chunk_map::ChunkMap;
 use crate::core::hash::hash_fields_bytes;
+use crate::core::shared::Shared;
 use crate::cross_domain::message::{CrossDomainMessage, MessageId, MessageKind};
 use crate::domain::types::{DomainId, Hash32};
 use serde::{Deserialize, Serialize};
@@ -110,8 +112,8 @@ impl Tally {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(from = "RegistryRows")]
 pub struct CrossDomainMessageRegistry {
-    #[serde(with = "crate::core::map_keys")]
-    messages: BTreeMap<MessageId, CrossDomainMessage>,
+    #[serde(with = "crate::core::map_keys::chunked")]
+    messages: ChunkMap<MessageId, Shared<CrossDomainMessage>>,
     /// Derived from the messages, never stored.
     #[serde(skip)]
     tally: Tally,
@@ -120,14 +122,14 @@ pub struct CrossDomainMessageRegistry {
 /// The stored form of the registry.
 #[derive(Deserialize)]
 struct RegistryRows {
-    #[serde(with = "crate::core::map_keys")]
-    messages: BTreeMap<MessageId, CrossDomainMessage>,
+    #[serde(with = "crate::core::map_keys::chunked")]
+    messages: ChunkMap<MessageId, Shared<CrossDomainMessage>>,
 }
 
 impl From<RegistryRows> for CrossDomainMessageRegistry {
     fn from(rows: RegistryRows) -> Self {
         Self {
-            tally: Tally::of(rows.messages.values()),
+            tally: Tally::of(rows.messages.values().map(|message| &**message)),
             messages: rows.messages,
         }
     }
@@ -149,14 +151,19 @@ impl CrossDomainMessageRegistry {
     /// alone: its source height counts another chain's blocks. Returns the
     /// drop count.
     pub fn prune_expired(&mut self, current_height: u64, retention_blocks: u64) -> usize {
-        let before = self.messages.len();
-        self.messages
-            .retain(|_, m| m.expiry_height.saturating_add(retention_blocks) > current_height);
-        let dropped = before - self.messages.len();
-        if dropped > 0 {
-            self.tally = Tally::of(self.messages.values());
+        let over: Vec<MessageId> = self
+            .messages
+            .iter()
+            .filter(|(_, m)| m.expiry_height.saturating_add(retention_blocks) <= current_height)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &over {
+            self.messages.remove(id);
         }
-        dropped
+        if !over.is_empty() {
+            self.tally = Tally::of(self.messages());
+        }
+        over.len()
     }
 
     /// Performs the requested operation.
@@ -203,7 +210,7 @@ impl CrossDomainMessageRegistry {
         }
         self.tally.check_room(&message)?;
         self.tally.add(&message);
-        self.messages.insert(message.message_id, message);
+        self.messages.insert(message.message_id, message.into());
         Ok(())
     }
 
@@ -218,7 +225,7 @@ impl CrossDomainMessageRegistry {
 
     #[must_use]
     pub fn get(&self, message_id: &MessageId) -> Option<&CrossDomainMessage> {
-        self.messages.get(message_id)
+        self.messages.get(message_id).map(|message| &**message)
     }
 
     #[must_use]
@@ -232,15 +239,15 @@ impl CrossDomainMessageRegistry {
     }
 
     pub fn messages(&self) -> impl Iterator<Item = &CrossDomainMessage> {
-        self.messages.values()
+        self.messages.values().map(|message| &**message)
     }
 
     #[must_use]
     pub fn root(&self) -> Hash32 {
-        let leaves: Vec<Hash32> = self
-            .messages
-            .values()
-            .map(|msg| {
+        // The leaf of a message is kept with it, so a block hashes only the
+        // messages it brought.
+        let leaves = self.messages.par_map(|_, held| {
+            held.root_of(|msg| {
                 let kind = msg.kind.as_bytes();
                 let mut corr_tag = Vec::with_capacity(33);
                 match msg.correlation_id {
@@ -274,7 +281,7 @@ impl CrossDomainMessageRegistry {
                     &[qclass_tag],
                 ])
             })
-            .collect();
+        });
         crate::settlement::commitment_tree::merkle_root(&leaves)
     }
 }

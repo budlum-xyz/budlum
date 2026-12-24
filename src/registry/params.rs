@@ -528,7 +528,7 @@ impl Default for RegistryParams {
             // Aligned with `PoSConfig::min_stake` and `ConsensusParams.min_stake`
             // (1000) so the registry and the validator set share one stake
             // Floor and never disagree.
-            min_stake: 1_000,
+            min_stake: crate::registry::permissionless::MIN_REGISTRATION_STAKE,
             // The testnet window; a genesis sets its own network's
             // ([`Self::for_chain`]).
             unbonding_epochs: crate::core::chain_config::Network::Testnet

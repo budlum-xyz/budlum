@@ -3,6 +3,7 @@
 use crate::consensus::pos::SlashingEvidence;
 use crate::core::account_map::AccountMap;
 use crate::core::address::Address;
+use crate::core::chunk_map::ChunkMap;
 use crate::core::shared::Shared;
 
 #[cfg(test)]
@@ -736,14 +737,14 @@ pub struct AccountState {
     /// `external_bond_escrow` on purpose: slashing reads only the bond
     /// escrow, so a pool deposit is unslashable at the type level, and a
     /// bond door bug can never pay out of deposits (or the reverse).
-    pub pool_deposit_escrow: BTreeMap<Address, u64>,
+    pub pool_deposit_escrow: Shared<ChunkMap<Address, u64>>,
     /// Row-level deposit records for pools whose rows close one at a time
     /// (identity records, issued credentials, content offers): each entry
     /// remembers who locked how much behind which row, so a refund can only
     /// ever return what that exact row locked, exactly once. Pools whose
     /// rows roll over symmetrically (the note pool) use only the aggregate
     /// ledger above.
-    pub pool_deposit_rows: BTreeMap<String, (Address, u64)>,
+    pub pool_deposit_rows: Shared<ChunkMap<String, (Address, u64)>>,
     /// Account policies: the keys every policy-signed transaction is held
     /// to, and each device's leaf counter. Rooted (`auth_policy_v1`) and
     /// snapshotted (schema 18).
@@ -998,8 +999,8 @@ impl AccountState {
             budlumxyz: crate::budlumxyz::BudlumxyzRegistry::new().into(),
             external_roots: BTreeMap::new(),
             external_bond_escrow: BTreeMap::new(),
-            pool_deposit_escrow: BTreeMap::new(),
-            pool_deposit_rows: BTreeMap::new(),
+            pool_deposit_escrow: Shared::default(),
+            pool_deposit_rows: Shared::default(),
             auth_policies: crate::account_abstraction::auth_policy::AuthPolicyRegistry::default()
                 .into(),
             settlement: crate::settlement::SettlementRegistries::new(),
@@ -5882,7 +5883,7 @@ impl AccountState {
         let account = self.get_or_create(owner);
         account.balance = balance - amount;
         self.dirty_accounts.insert(*owner);
-        *self.pool_deposit_escrow.entry(*owner).or_insert(0) += amount;
+        *self.pool_deposit_escrow.get_or_insert_with(owner, || 0) += amount;
         Ok(())
     }
 
@@ -5931,7 +5932,7 @@ impl AccountState {
         } else if let Some(v) = self.pool_deposit_escrow.get_mut(from) {
             *v = held - amount;
         }
-        *self.pool_deposit_escrow.entry(*to).or_insert(0) += amount;
+        *self.pool_deposit_escrow.get_or_insert_with(to, || 0) += amount;
         amount
     }
 
@@ -5999,6 +6000,11 @@ impl AccountState {
         }
     }
 
+    /// The deposit row of data offer `id`.
+    pub(crate) fn content_offer_row(id: u64) -> String {
+        format!("content-offer:{id}")
+    }
+
     /// The deposit row of NFT folder `id`.
     pub(crate) fn nft_folder_row(id: u64) -> String {
         format!("nft-folder:{id}")
@@ -6063,7 +6069,7 @@ impl AccountState {
         holds: impl Fn(&crate::data_market::AssetId) -> bool,
     ) -> Vec<String> {
         self.pool_deposit_rows
-            .range(prefix.to_string()..)
+            .iter_from(&prefix.to_string())
             .map(|(key, _)| key)
             .take_while(|key| key.starts_with(prefix))
             .filter(|key| {
@@ -6118,7 +6124,7 @@ impl AccountState {
     pub(crate) fn release_ended_canary_deposits(&mut self) {
         let ended: Vec<String> = self
             .pool_deposit_rows
-            .range(Self::CANARY_ROW.to_string()..)
+            .iter_from(&Self::CANARY_ROW.to_string())
             .take_while(|(key, _)| key.starts_with(Self::CANARY_ROW))
             .filter(|(key, (owner, _))| {
                 let commitment = key
@@ -6987,17 +6993,13 @@ impl AccountState {
         );
         tree.insert(
             "pool_deposit_escrow_v1",
-            encoded(
-                b"pool_deposit_escrow_v1",
-                bin(bincode::serialize(&self.pool_deposit_escrow)),
-            ),
+            self.pool_deposit_escrow
+                .root_of(|rows| encoded(b"pool_deposit_escrow_v1", bin(bincode::serialize(rows)))),
         );
         tree.insert(
             "pool_deposit_rows_v1",
-            encoded(
-                b"pool_deposit_rows_v1",
-                bin(bincode::serialize(&self.pool_deposit_rows)),
-            ),
+            self.pool_deposit_rows
+                .root_of(|rows| encoded(b"pool_deposit_rows_v1", bin(bincode::serialize(rows)))),
         );
         tree.insert("settlement_v1", self.settlement.root());
         tree.insert("ldf_v1", self.settlement.ldf.root());

@@ -2,7 +2,7 @@
 # The binary embeds this file; the scanned tree must carry the same
 # bytes and hash to the same digest. Re-measure in the same change:
 #   cargo run --release --manifest-path xtask/gates/Cargo.toml -- gate-source-provenance --print-baseline
-digest: 1a5eb273dec57d37e3b18ea349764d16750532772f7421221f8145f1af671cb4
+digest: 8157775a86d278faff20205fe214b43435123623bc9a86f7fca280f63cc28f06
 files: 193
 Cargo.lock	2c1e2b56880550632a91e9d793aa7b7d9265311b12a7146159ff68c434ce7bee
 Cargo.toml	57fec6fa2ed265f1ff40dcabd14a53866a6f199525861d51dcf68a11f0c5a407
@@ -22,7 +22,7 @@ src/gates/bit_decompositions.rs	486806cd51827584eecfd502e441ddc52e275651d1f2d0ba
 src/gates/bns_gate.rs	194015c5b5e4d48c3faf50550a47bf78fb2a8f13c37524a53a19ca24a2292aa1
 src/gates/bns_names_are_safe_in_an_address_bar.rs	99b78ce77e822e2f7b9cbfb3d5f3d081e3cdbad277ac8b28288c05be71301986
 src/gates/bounded_state_tables_have_owner_share.rs	644a693620432d58463ef2dbf0d966524c83e68b2dca0dacb9c12d63ee89d084
-src/gates/bridge_dual_tree.rs	bbe96da25e3f6cf8448790fa47fadf9e5cbd76c59a2855cb6e3b08d93f5f0761
+src/gates/bridge_dual_tree.rs	f6ac7ee4f9a0d8913550fe923bb000490bec1e5e1a767f5d809827287bad7b9c
 src/gates/bud_codec_and_replace.rs	f0e59f080705dde93cbbc2eb17403f39fa694ae8b328014ab1d859d0a9d4049d
 src/gates/bud_custody_proofs.rs	6797bab8ba8424b4191443d87324ab17154ec6c24e9dc6bce987aa0fe91f525c
 src/gates/bud_custody_rewards.rs	38c2775fa494840e052e66d9b6402ec307f12594c347543f829b55ef12af5e89

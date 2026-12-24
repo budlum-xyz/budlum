@@ -1,7 +1,7 @@
 use crate::core::address::Address;
+use crate::core::chunk_map::ChunkMap;
 use crate::domain::types::DomainId;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 /// Minimum blocks before a settled bridge row can be dropped.
 ///
@@ -48,16 +48,16 @@ const MAX_PROCESSED_CHANNELS: usize = 65_536;
 /// of the same sender forever.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ReplayNonceStore {
-    #[serde(with = "crate::core::map_keys")]
-    outbound_nonces: BTreeMap<(DomainId, DomainId, Address), u64>,
+    #[serde(with = "crate::core::map_keys::chunked")]
+    outbound_nonces: ChunkMap<(DomainId, DomainId, Address), u64>,
     /// The highest processed message nonce per direction and sender, with
     /// the block height at which the mark was last advanced. The height is
     /// committed in [`ReplayNonceStore::root`], so two nodes that process
     /// the same message at different heights carry different roots - the
     /// mark moves inside block execution, and until it does the height is
     /// part of the honest record.
-    #[serde(with = "crate::core::map_keys")]
-    processed_high_water: BTreeMap<(DomainId, DomainId, Address), (u64, u64)>,
+    #[serde(with = "crate::core::map_keys::chunked")]
+    processed_high_water: ChunkMap<(DomainId, DomainId, Address), (u64, u64)>,
 }
 
 /// There is no reader for the store shape that ended after
@@ -74,10 +74,7 @@ pub struct ReplayNonceStore {
 impl ReplayNonceStore {
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            outbound_nonces: BTreeMap::new(),
-            processed_high_water: BTreeMap::new(),
-        }
+        Self::default()
     }
 
     pub fn next_nonce(
@@ -247,16 +244,26 @@ impl ReplayNonceStore {
     /// A mark past half of [`MAX_NONCE_GAP`] stays: a channel without a mark
     /// may only begin inside the gap, and its next nonce would be outside.
     pub(crate) fn drop_outlived(&mut self, current_height: u64, lifetime: u64) {
-        self.processed_high_water.retain(|_, (high_water, height)| {
-            *high_water > MAX_NONCE_GAP / 2 || height.saturating_add(lifetime) >= current_height
-        });
+        // Only the rows that go are written: a pass that drops none leaves the
+        // table shared with every copy of the state.
+        let outlived: Vec<_> = self
+            .processed_high_water
+            .iter()
+            .filter(|(_, (high_water, height))| {
+                *high_water <= MAX_NONCE_GAP / 2 && height.saturating_add(lifetime) < current_height
+            })
+            .map(|(channel, _)| *channel)
+            .collect();
+        for channel in outlived {
+            self.processed_high_water.remove(&channel);
+        }
     }
 
     #[must_use]
     pub fn root(&self) -> [u8; 32] {
         let mut leaves = Vec::new();
 
-        for ((source, target, sender), nonce) in &self.outbound_nonces {
+        for ((source, target, sender), nonce) in self.outbound_nonces.iter() {
             leaves.push(crate::core::hash::hash_fields_bytes(&[
                 b"BDLM_NONCE_LEAF_V1",
                 &source.to_le_bytes(),
@@ -266,7 +273,7 @@ impl ReplayNonceStore {
             ]));
         }
 
-        for ((source, target, sender), (high_water, height)) in &self.processed_high_water {
+        for ((source, target, sender), (high_water, height)) in self.processed_high_water.iter() {
             leaves.push(crate::core::hash::hash_fields_bytes(&[
                 b"BDLM_PROCESSED_HIGH_WATER_LEAF_V1",
                 &source.to_le_bytes(),
@@ -289,11 +296,17 @@ impl ReplayNonceStore {
     pub(crate) fn processed_count(&self) -> usize {
         self.processed_high_water.len()
     }
+
+    pub(crate) fn processed_chunks_apart(&self, other: &Self) -> usize {
+        self.processed_high_water
+            .chunks_apart(&other.processed_high_water)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     fn sender(byte: u8) -> Address {
         Address::from([byte; 32])

@@ -1,6 +1,8 @@
 use crate::core::address::Address;
+use crate::core::chunk_map::ChunkMap;
 use crate::core::hash::hash_fields_bytes;
 use crate::core::money::Bud;
+use crate::core::shared::Shared;
 use crate::cross_domain::event_tree::{DomainEvent, DomainEventKind};
 use crate::cross_domain::message::{
     CrossDomainMessage, CrossDomainMessageParams, MessageId, MessageKind,
@@ -8,7 +10,6 @@ use crate::cross_domain::message::{
 use crate::cross_domain::nonce::ReplayNonceStore;
 use crate::domain::types::{DomainId, Hash32};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 // Fix (2026-07-18): `AssetId` used to be an alias for `Hash32` (= [u8;32]),
 // which serde_json CANNOT serialise as an object key (the R3 anti-pattern; it
@@ -233,6 +234,74 @@ impl std::fmt::Display for BridgeError {
 
 impl std::error::Error for BridgeError {}
 
+/// The leaf of one transfer row in [`BridgeState::root`].
+fn transfer_leaf(transfer: &BridgeTransfer) -> Hash32 {
+    let recipient_eth = match &transfer.recipient_eth {
+        Some(destination) => {
+            let mut tagged = Vec::with_capacity(21);
+            tagged.push(1);
+            tagged.extend_from_slice(destination);
+            tagged
+        }
+        None => vec![0u8],
+    };
+    hash_fields_bytes(&[
+        b"BDLM_BRIDGE_TRANSFER_V1",
+        &transfer.message_id,
+        transfer.asset_id.as_ref(),
+        &transfer.source_domain.to_le_bytes(),
+        &transfer.target_domain.to_le_bytes(),
+        &transfer.owner.0,
+        &transfer.recipient.0,
+        &transfer.amount.get().to_le_bytes(),
+        &status_bytes(&transfer.status),
+        &transfer.source_event_hash,
+        &transfer.expiry_height.to_le_bytes(),
+        &transfer.burned_amount.to_le_bytes(),
+        recipient_eth.as_slice(),
+        // Delivery is the one fact that decides whether the expiry sweep may
+        // refund the row, so it is committed: a node that delivered and a
+        // node that did not must not agree on the bridge root while
+        // disagreeing about who is owed the money.
+        &transfer.delivered_height.unwrap_or(u64::MAX).to_le_bytes(),
+        // The position of a retired field no transfer ever wrote. It stays,
+        // so the leaf of an unchanged transfer does not move.
+        &u64::MAX.to_le_bytes(),
+    ])
+}
+
+/// Message ids by the hub height something happens to them at.
+type HeightQueue = ChunkMap<u64, Shared<Vec<MessageId>>>;
+
+/// Put `message_id` at the end of the ids of `height`.
+fn enqueue(queue: &mut HeightQueue, height: u64, message_id: MessageId) {
+    queue
+        .get_or_insert_with(&height, Shared::default)
+        .push(message_id);
+}
+
+/// Take the ids of every height up to and with `last` out of `queue`, in
+/// order.
+fn take_due(queue: &mut HeightQueue, last: u64) -> Vec<(u64, Shared<Vec<MessageId>>)> {
+    let heights = queue.keys().copied().take_while(|height| *height <= last);
+    let heights: Vec<u64> = heights.collect();
+    let due = heights.into_iter().map(|height| {
+        let ids = queue.remove(&height).unwrap_or_default();
+        (height, ids)
+    });
+    due.collect()
+}
+
+/// One leaf per height of `queue`, under `domain`. What is kept with the ids
+/// is the hash of the ids alone; the height joins it here.
+fn queue_leaves(queue: &HeightQueue, domain: &[u8]) -> Vec<Hash32> {
+    queue.par_map(|height, held| {
+        let ids =
+            held.root_of(|ids| hash_fields_bytes(&[b"BDLM_BRIDGE_QUEUE_IDS_V1", &ids.concat()]));
+        hash_fields_bytes(&[domain, &height.to_le_bytes(), &ids])
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct BridgeState {
     /// The home domain of each registered asset, `Active` for as long as the
@@ -241,12 +310,12 @@ pub struct BridgeState {
     /// when this row followed the last transfer instead, a lock of one unit
     /// closed the asset to everybody else, for good once it was minted and
     /// never burned.
-    asset_locations: BTreeMap<AssetId, BridgeStatus>,
-    #[serde(with = "crate::core::map_keys")]
-    transfers: BTreeMap<MessageId, BridgeTransfer>,
+    asset_locations: ChunkMap<AssetId, BridgeStatus>,
+    #[serde(with = "crate::core::map_keys::chunked")]
+    transfers: ChunkMap<MessageId, Shared<BridgeTransfer>>,
     /// Expiry queue: `expiry_height` -> `[message_id]`
     /// Fix O(N) sweep `DoS` by indexing by height.
-    expiry_queue: BTreeMap<u64, Vec<MessageId>>,
+    expiry_queue: ChunkMap<u64, Shared<Vec<MessageId>>>,
     pub replay: ReplayNonceStore,
     /// Adaptive escrow ceiling and permissionless contradiction slashing guard.
     #[serde(default)]
@@ -272,7 +341,7 @@ pub struct BridgeState {
     /// reason: no network has launched, so there is no old row to be loyal
     /// to, and a node that pruned on a different schedule than its peers
     /// would have split from them at the first retention cutoff.
-    settled_queue: BTreeMap<u64, Vec<MessageId>>,
+    settled_queue: ChunkMap<u64, Shared<Vec<MessageId>>>,
 }
 
 /// Blocks a settled transfer row stays readable after it reached a terminal
@@ -424,15 +493,7 @@ pub fn check_burn_matches_lock_domain(
 impl BridgeState {
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            asset_locations: BTreeMap::new(),
-            transfers: BTreeMap::new(),
-            expiry_queue: BTreeMap::new(),
-            settled_queue: BTreeMap::new(),
-            replay: ReplayNonceStore::new(),
-            economic_guard: super::economic_guard::BridgeEconomicGuard::new(),
-            consensus_sentry: super::external::sentry::ConsensusSentry::new(),
-        }
+        Self::default()
     }
 
     /// How many transfer rows this state holds, terminal or not.
@@ -460,7 +521,7 @@ impl BridgeState {
     #[must_use]
     pub(crate) fn named_domains(&self) -> std::collections::BTreeSet<DomainId> {
         let mut named = std::collections::BTreeSet::new();
-        for (asset, status) in &self.asset_locations {
+        for (asset, status) in self.asset_locations.iter() {
             let (BridgeStatus::Active { domain }
             | BridgeStatus::Locked { domain }
             | BridgeStatus::Minted { domain }
@@ -479,10 +540,7 @@ impl BridgeState {
     /// Record that `message_id` reached a terminal status at `height`, so
     /// the sweep can drop its row after [`SETTLED_RETENTION_BLOCKS`].
     fn mark_settled(&mut self, message_id: MessageId, height: u64) {
-        self.settled_queue
-            .entry(height)
-            .or_default()
-            .push(message_id);
+        enqueue(&mut self.settled_queue, height, message_id);
     }
 
     /// WIRING: called by the door of the same name in
@@ -607,12 +665,10 @@ impl BridgeState {
             delivered_height: None,
         };
 
-        self.transfers.insert(transfer.message_id, transfer.clone());
+        self.transfers
+            .insert(transfer.message_id, transfer.clone().into());
         if expiry_height > 0 {
-            self.expiry_queue
-                .entry(expiry_height)
-                .or_default()
-                .push(transfer.message_id);
+            enqueue(&mut self.expiry_queue, expiry_height, transfer.message_id);
         }
         Ok((transfer, event))
     }
@@ -764,7 +820,7 @@ impl BridgeState {
 
     #[must_use]
     pub fn get_transfer(&self, message_id: &MessageId) -> Option<&BridgeTransfer> {
-        self.transfers.get(message_id)
+        self.transfer(message_id)
     }
 
     /// Sum of amounts on transfers still in [`BridgeStatus::Locked`].
@@ -884,10 +940,7 @@ impl BridgeState {
         // unrelayed burn must return to Minted.
         transfer.expiry_height = expiry_height;
         if expiry_height > 0 {
-            self.expiry_queue
-                .entry(expiry_height)
-                .or_default()
-                .push(message_id);
+            enqueue(&mut self.expiry_queue, expiry_height, message_id);
         }
         Ok(event)
     }
@@ -1030,67 +1083,22 @@ impl BridgeState {
                 hash_fields_bytes(&[b"BDLM_BRIDGE_ASSET_LEAF_V1", asset_id.as_ref(), &status])
             })
             .collect();
-        for (msg_id, transfer) in &self.transfers {
-            let status = status_bytes(&transfer.status);
-            let recipient_eth = match &transfer.recipient_eth {
-                Some(destination) => {
-                    let mut tagged = Vec::with_capacity(21);
-                    tagged.push(1);
-                    tagged.extend_from_slice(destination);
-                    tagged
-                }
-                None => vec![0u8],
-            };
-            leaves.push(hash_fields_bytes(&[
-                b"BDLM_BRIDGE_TRANSFER_V1",
-                msg_id,
-                transfer.asset_id.as_ref(),
-                &transfer.source_domain.to_le_bytes(),
-                &transfer.target_domain.to_le_bytes(),
-                &transfer.owner.0,
-                &transfer.recipient.0,
-                &transfer.amount.get().to_le_bytes(),
-                &status,
-                &transfer.source_event_hash,
-                &transfer.expiry_height.to_le_bytes(),
-                &transfer.burned_amount.to_le_bytes(),
-                recipient_eth.as_slice(),
-                // Delivery is the one fact that decides whether the expiry
-                // sweep may refund the row, so it is committed: a node that
-                // delivered and a node that did not must not agree on the
-                // bridge root while disagreeing about who is owed the money.
-                &transfer.delivered_height.unwrap_or(u64::MAX).to_le_bytes(),
-                // The position of a retired field no transfer ever wrote. It
-                // stays, so the leaf of an unchanged transfer does not move.
-                &u64::MAX.to_le_bytes(),
-            ]));
-        }
+        // The leaf of a row is kept with the row, so a block hashes only the
+        // rows it touched however many there are.
+        leaves.extend(
+            self.transfers
+                .par_map(|_, held| held.root_of(transfer_leaf)),
+        );
         // The settled queue decides when a transfer leaf above disappears,
         // so it is part of what the root commits to: two nodes with equal
         // rows and unequal queues would agree now and disagree at the
         // retention cutoff.
-        for (height, message_ids) in &self.settled_queue {
-            for message_id in message_ids {
-                leaves.push(hash_fields_bytes(&[
-                    b"BDLM_BRIDGE_SETTLED_V1",
-                    &height.to_le_bytes(),
-                    message_id,
-                ]));
-            }
-        }
+        leaves.extend(queue_leaves(&self.settled_queue, b"BDLM_BRIDGE_SETTLED_V2"));
         // The expiry queue decides the height at which `sweep_expired_locks`
         // turns a `Locked` row back to `Active`, so it is committed for the
         // same reason: a loaded state whose queue lost or gained an entry
         // has the same rows as its peers and a different root at expiry.
-        for (height, message_ids) in &self.expiry_queue {
-            for message_id in message_ids {
-                leaves.push(hash_fields_bytes(&[
-                    b"BDLM_BRIDGE_EXPIRY_V1",
-                    &height.to_le_bytes(),
-                    message_id,
-                ]));
-            }
-        }
+        leaves.extend(queue_leaves(&self.expiry_queue, b"BDLM_BRIDGE_EXPIRY_V2"));
         if !self.economic_guard.is_empty() {
             leaves.push(hash_fields_bytes(&[
                 b"BDLM_ECON_GUARD_ROOT_V1",
@@ -1120,7 +1128,7 @@ impl BridgeState {
 
     #[must_use]
     pub fn transfer(&self, message_id: &MessageId) -> Option<&BridgeTransfer> {
-        self.transfers.get(message_id)
+        self.transfers.get(message_id).map(|transfer| &**transfer)
     }
 
     /// Verify every binding field of a `BridgeBurn` message against its stored
@@ -1147,8 +1155,7 @@ impl BridgeState {
             ));
         }
         let transfer = self
-            .transfers
-            .get(transfer_id)
+            .transfer(transfer_id)
             .ok_or_else(|| BridgeError("Unknown bridge transfer".into()))?;
         if transfer.target_domain != message.source_domain {
             return Err(BridgeError("Bridge burn source domain mismatch".into()));
@@ -1302,51 +1309,43 @@ impl BridgeState {
     ) -> Result<Vec<(Address, Bud)>, BridgeError> {
         let mut released = Vec::new();
 
-        // O(log N) sweep using the expiry queue.
-        let heights: Vec<u64> = self
-            .expiry_queue
-            .range(..=current_height)
-            .map(|(&h, _)| h)
-            .collect();
-
-        for h in heights {
-            if let Some(mids) = self.expiry_queue.remove(&h) {
-                for mid in mids {
-                    if let Some(t) = self.transfers.get_mut(&mid) {
-                        match t.status.clone() {
-                            // Only release if it's still Locked (might have been minted/burned already)
-                            BridgeStatus::Locked { domain } => {
-                                t.status = BridgeStatus::Active { domain };
-                                released.push((t.owner, t.amount));
-                                self.mark_settled(mid, current_height);
-                            }
-                            // A burn whose message expired unrelayed goes back to
-                            // Minted so the holder can burn again, returning the
-                            // exact units recorded when the burn took them rather
-                            // than re-deriving from live fee parameters.
-                            // `expiry_height == 0` means "no expiry", so stale lock
-                            // buckets never cancel a zero-expiry burn.
-                            //
-                            // The delivery signal is the guard that keeps the
-                            // refund from being a second payout: a burn whose
-                            // message reached the source domain has already paid
-                            // `owner` through `unlock`, and refunding `recipient`
-                            // here would pay the same bridged units twice.
-                            BridgeStatus::Burned { domain }
-                                if t.expiry_height > 0
-                                    && t.expiry_height <= h
-                                    && t.delivered_height.is_none() =>
-                            {
-                                let _ = (fee_ppm, min_fee);
-                                let returned = Bud::new(t.burned_amount);
-                                t.status = BridgeStatus::Minted { domain };
-                                t.expiry_height = 0;
-                                t.recipient_eth = None;
-                                t.burned_amount = 0;
-                                released.push((t.recipient, returned));
-                            }
-                            _ => {}
+        // The expiry queue names the rows; the table is not walked.
+        for (h, mids) in take_due(&mut self.expiry_queue, current_height) {
+            for mid in mids.iter().copied() {
+                if let Some(t) = self.transfers.get_mut(&mid) {
+                    match t.status.clone() {
+                        // Only release if it's still Locked (might have been minted/burned already)
+                        BridgeStatus::Locked { domain } => {
+                            t.status = BridgeStatus::Active { domain };
+                            released.push((t.owner, t.amount));
+                            self.mark_settled(mid, current_height);
                         }
+                        // A burn whose message expired unrelayed goes back to
+                        // Minted so the holder can burn again, returning the
+                        // exact units recorded when the burn took them rather
+                        // than re-deriving from live fee parameters.
+                        // `expiry_height == 0` means "no expiry", so stale lock
+                        // buckets never cancel a zero-expiry burn.
+                        //
+                        // The delivery signal is the guard that keeps the
+                        // refund from being a second payout: a burn whose
+                        // message reached the source domain has already paid
+                        // `owner` through `unlock`, and refunding `recipient`
+                        // here would pay the same bridged units twice.
+                        BridgeStatus::Burned { domain }
+                            if t.expiry_height > 0
+                                && t.expiry_height <= h
+                                && t.delivered_height.is_none() =>
+                        {
+                            let _ = (fee_ppm, min_fee);
+                            let returned = Bud::new(t.burned_amount);
+                            t.status = BridgeStatus::Minted { domain };
+                            t.expiry_height = 0;
+                            t.recipient_eth = None;
+                            t.burned_amount = 0;
+                            released.push((t.recipient, returned));
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1368,26 +1367,19 @@ impl BridgeState {
     /// consensus-equal.
     fn drop_settled_rows(&mut self, current_height: u64) {
         let cutoff = current_height.saturating_sub(SETTLED_RETENTION_BLOCKS);
-        let due: Vec<u64> = self
-            .settled_queue
-            .range(..=cutoff)
-            .map(|(&h, _)| h)
-            .collect();
-        for h in due {
-            if let Some(mids) = self.settled_queue.remove(&h) {
-                for mid in mids {
-                    // Only a terminal row is dropped. A row re-listed here
-                    // that somehow moved again stays; the queue is a hint,
-                    // the status is the fact.
-                    let terminal = self.transfers.get(&mid).is_some_and(|t| {
-                        matches!(
-                            t.status,
-                            BridgeStatus::Unlocked { .. } | BridgeStatus::Active { .. }
-                        )
-                    });
-                    if terminal {
-                        self.transfers.remove(&mid);
-                    }
+        for (_, mids) in take_due(&mut self.settled_queue, cutoff) {
+            for mid in mids.iter() {
+                // Only a terminal row is dropped. A row re-listed here
+                // that somehow moved again stays; the queue is a hint,
+                // the status is the fact.
+                let terminal = self.transfers.get(mid).is_some_and(|t| {
+                    matches!(
+                        t.status,
+                        BridgeStatus::Unlocked { .. } | BridgeStatus::Active { .. }
+                    )
+                });
+                if terminal {
+                    self.transfers.remove(mid);
                 }
             }
         }
@@ -1778,7 +1770,7 @@ mod tests {
         // zero `u64` length, so strip those eight bytes from a state whose
         // queue is empty and the result is what the older build wrote.
         let mut forgot_the_queue = bridge.clone();
-        forgot_the_queue.settled_queue.clear();
+        forgot_the_queue.settled_queue = HeightQueue::default();
         let current = bincode::serialize(&forgot_the_queue).unwrap();
         let empty_map = 0u64.to_le_bytes();
         assert!(current.ends_with(&empty_map));
@@ -1804,6 +1796,56 @@ mod tests {
     /// again. Two states with the same rows and different queues agreed on
     /// the root until that height and disagreed from it on; the queue is
     /// hashed with its own tag so the disagreement is visible at once.
+    /// The leaves kept with the rows are those of the rows as they stand, and
+    /// a copy of the state shares every row nobody wrote.
+    #[test]
+    fn a_block_hashes_and_copies_only_the_transfers_it_touches() {
+        let (mut bridge, asset) = (BridgeState::new(), AssetId([1; 32]));
+        bridge.register_asset(asset, 1).unwrap();
+        let lock = |bridge: &mut BridgeState, n: u64| {
+            let mut owner = [0u8; 32];
+            owner[..8].copy_from_slice(&n.to_le_bytes());
+            let (owner, expiry) = (Address(owner), 100 + n % 7);
+            let (transfer, event) = bridge
+                .lock(1, 2, 5, 0, asset, owner, owner, 1 + n, expiry)
+                .unwrap();
+            (transfer.message_id, event.message.unwrap())
+        };
+        // A state read back has none of the leaves this one kept.
+        let same_root = |bridge: &BridgeState| {
+            let bytes = bincode::serialize(bridge).unwrap();
+            let read: BridgeState = bincode::deserialize(&bytes).unwrap();
+            assert_eq!(bridge.root(), read.root());
+            bridge.root()
+        };
+        let sent: Vec<_> = (0..5_000).map(|n| lock(&mut bridge, n)).collect();
+        let mut roots = std::collections::BTreeSet::from([same_root(&bridge)]);
+
+        let before = bridge.clone();
+        let (id, message) = &sent[1_234];
+        bridge.mint(message, 10).unwrap();
+        assert!(roots.insert(same_root(&bridge)));
+        assert_eq!(before.transfers.chunks_apart(&bridge.transfers), 1);
+        assert_eq!(before.expiry_queue.chunks_apart(&bridge.expiry_queue), 0);
+        bridge.burn_with_event(*id, 2, 6, 0, 103, [7; 20]).unwrap();
+        assert!(roots.insert(same_root(&bridge)));
+        bridge.unlock(*id, 2, 50).unwrap();
+        assert!(roots.insert(same_root(&bridge)));
+
+        // What an empty pass finds nothing in, it leaves shared.
+        let before = bridge.clone();
+        assert!(bridge
+            .sweep_expired_locks_with_fee(99, 0, 0)
+            .unwrap()
+            .is_empty());
+        assert_eq!(before.transfers.chunks_apart(&bridge.transfers), 0);
+        assert_eq!(before.replay.processed_chunks_apart(&bridge.replay), 0);
+        let refunds = bridge.sweep_expired_locks_with_fee(103, 0, 0).unwrap();
+        let due = (0..5_000u64).filter(|n| *n != 1_234 && n % 7 <= 3);
+        assert_eq!(refunds.len(), due.count());
+        assert!(roots.insert(same_root(&bridge)));
+    }
+
     #[test]
     fn expiry_queue_is_committed_in_the_root() {
         let mut bridge = BridgeState::new();
@@ -1815,7 +1857,7 @@ mod tests {
             .unwrap();
 
         let mut forgot_the_queue = bridge.clone();
-        forgot_the_queue.expiry_queue.clear();
+        forgot_the_queue.expiry_queue = HeightQueue::default();
         assert_eq!(forgot_the_queue.transfers, bridge.transfers);
         assert_ne!(
             forgot_the_queue.root(),

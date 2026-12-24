@@ -261,20 +261,63 @@ where
     Key: MapKey + Serialize,
     Value: Serialize,
 {
+    write_rows(map.len(), map.iter(), serializer)
+}
+
+fn write_rows<'a, S, Key, Value>(
+    len: usize,
+    rows: impl Iterator<Item = (&'a Key, &'a Value)>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+    Key: MapKey + Serialize + 'a,
+    Value: Serialize + 'a,
+{
     if serializer.is_human_readable() {
-        let mut out = serializer.serialize_map(Some(map.len()))?;
-        for (key, value) in map {
+        let mut out = serializer.serialize_map(Some(len))?;
+        for (key, value) in rows {
             out.serialize_entry(&key.to_key_string(), value)?;
         }
         out.end()
     } else {
         // A sequence of pairs is what the derived map encoding writes in
         // bincode and postcard: a length, then each entry in order.
-        let mut out = serializer.serialize_seq(Some(map.len()))?;
-        for entry in map {
+        let mut out = serializer.serialize_seq(Some(len))?;
+        for entry in rows {
             out.serialize_element(&entry)?;
         }
         out.end()
+    }
+}
+
+/// The same encoding for a [`ChunkMap`](crate::core::chunk_map::ChunkMap).
+pub(crate) mod chunked {
+    use super::{write_rows, MapKey};
+    use crate::core::chunk_map::ChunkMap;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(crate) fn serialize<S, Key, Value>(
+        map: &ChunkMap<Key, Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+        Key: MapKey + Clone + Default + Serialize,
+        Value: Clone + Serialize,
+    {
+        write_rows(map.len(), map.iter(), serializer)
+    }
+
+    pub(crate) fn deserialize<'de, D, Key, Value>(
+        deserializer: D,
+    ) -> Result<ChunkMap<Key, Value>, D::Error>
+    where
+        D: Deserializer<'de>,
+        Key: MapKey + Clone + Default + Deserialize<'de>,
+        Value: Clone + Deserialize<'de>,
+    {
+        super::deserialize(deserializer).map(|rows| rows.into_iter().collect())
     }
 }
 
