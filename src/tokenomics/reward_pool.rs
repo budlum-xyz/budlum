@@ -400,8 +400,16 @@ pub fn pay_epoch(
             // account, so a delegator cannot be paid twice and the payout is an
             // explicit, signed transaction. One merge for the whole validator,
             // not one table insert per position.
+            // Rows wait for their claim as long as their owner likes, so the
+            // table can be full: then the shares go to the balances.
             if let Ok(credited) = state.registry.credit_claimable_rewards(address, &shares) {
                 paid = paid.saturating_add(credited);
+            } else {
+                for (delegator, share) in shares {
+                    if state.try_add_balance(&delegator, share).is_ok() {
+                        paid = paid.saturating_add(share);
+                    }
+                }
             }
         }
     }
@@ -695,6 +703,45 @@ mod tests {
         );
         assert_eq!(state.get_balance(&delegator), 36);
         assert_eq!(state.get_balance(&pool), 660);
+    }
+
+    /// Rewards nobody claims fill the table, and the delegators of a whole
+    /// validator went unpaid for it. Without a place their shares go straight
+    /// to their balances.
+    #[test]
+    fn a_full_claim_table_costs_no_delegator_its_reward() {
+        let (validator, delegator) = (addr(1), addr(2));
+        let mut state = crate::core::account::AccountState::new();
+        state.add_validator(validator, 1_000);
+        state.add_balance(&delegator, 100);
+        state
+            .delegate_to_validator(&delegator, &validator, 100)
+            .unwrap();
+        let unclaimed: Vec<(Address, u64)> = (0..crate::registry::permissionless::MAX_DELEGATIONS)
+            .map(|n| {
+                let mut who = [0xD7; 32];
+                who[..8].copy_from_slice(&(n as u64).to_be_bytes());
+                (Address::from(who), 1)
+            })
+            .collect();
+        state
+            .registry
+            .credit_claimable_rewards(addr(9), &unclaimed)
+            .unwrap();
+        state.epoch_index = 1;
+        state.add_balance(&reward_pool_account(), 1_100);
+        let schedule = RewardPoolSchedule {
+            validation_reward_pool: 1_100,
+            validation_pool_epochs: 1,
+            treasury_pool: 0,
+            reward_pool_start_epoch: 1,
+        };
+        let committed = state.total_bud_committed();
+        assert_eq!(pay_epoch(&mut state, &schedule, 1, TEST_CHAIN_ID), 440);
+        assert_eq!(state.get_balance(&validator), 400);
+        assert_eq!(state.get_balance(&delegator), 40);
+        assert_eq!(state.registry.claimable_reward(delegator, validator), 0);
+        assert_eq!(state.total_bud_committed(), committed);
     }
 
     /// A delegator's reward leaves the pool at the epoch close and reaches a
