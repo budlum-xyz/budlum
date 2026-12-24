@@ -1731,6 +1731,7 @@ impl AccountState {
         if message.sender != *signer {
             return Err("relayed message sender is not the transaction signer".into());
         }
+        message.check_carried()?;
         if !message.sender_public_key.is_empty() || !message.sender_signature.is_empty() {
             return Err(
                 "relayed message carries a sender envelope; the transaction signature \

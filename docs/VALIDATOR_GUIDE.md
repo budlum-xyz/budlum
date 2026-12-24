@@ -142,10 +142,11 @@ refuses its key from then on, so joining again needs a fresh `bud work init`.
 
 `budlum-domain-producer` produces the blocks of an in-tree domain (PoW, BFT,
 PoA). Each block carries the echo of the newest final hub checkpoint
-(`HubEcho`) and every hub message older than the delivery deadline (8
-checkpoints): a block that takes in hub messages without an echo, or whose
-echo commits another delivery list, is refused, and a domain block that
-leaves out an overdue hub message is invalid. Write an echo only for a
+(`HubEcho`) and takes in the hub messages that wait for the domain, the oldest
+256 of them: a block that takes in hub messages without an echo, or whose echo
+commits another delivery list, is refused. So is one that leaves out a message
+that was due (8 checkpoints after it arrived) when the block before it landed.
+A signed block stays good however long it takes to land. Write an echo only for a
 checkpoint whose LDF certificate you verified yourself. The hub checks every
 echo against its own LDF window: an echo that names another certificate or
 another block for a checkpoint the hub recorded freezes the domain (a work
