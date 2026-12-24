@@ -71,21 +71,6 @@ impl ConsensusKind {
             Self::Custom(name) => format!("custom:{name}").into_bytes(),
         }
     }
-
-    /// Convenience: is this a DAG domain?
-    pub const fn is_dag(&self) -> bool {
-        matches!(self, Self::Dag)
-    }
-
-    /// Convenience: is this a `PoH` domain?
-    pub const fn is_poh(&self) -> bool {
-        matches!(self, Self::Poh)
-    }
-
-    /// Convenience: is this a `PoSpace` domain?
-    pub const fn is_pospace(&self) -> bool {
-        matches!(self, Self::Pospace)
-    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

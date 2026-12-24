@@ -183,7 +183,7 @@ pub fn unwrap_static_universal_input(input: &[u8]) -> (bool, &[u8]) {
 
 /// 4-byte Solidity selector for `call(uint8,bytes,bytes,uint256,uint64)`.
 #[must_use]
-pub fn evm_universal_call_selector() -> [u8; 4] {
+pub(crate) fn evm_universal_call_selector() -> [u8; 4] {
     let digest: [u8; 32] = Keccak256::digest(b"call(uint8,bytes,bytes,uint256,uint64)").into();
     let [b0, b1, b2, b3, ..] = digest;
     [b0, b1, b2, b3]
@@ -191,7 +191,7 @@ pub fn evm_universal_call_selector() -> [u8; 4] {
 
 /// 4-byte Solidity selector for `staticCall(uint8,bytes,bytes,uint64)`.
 #[must_use]
-pub fn evm_universal_static_call_selector() -> [u8; 4] {
+fn evm_universal_static_call_selector() -> [u8; 4] {
     let digest: [u8; 32] = Keccak256::digest(b"staticCall(uint8,bytes,bytes,uint64)").into();
     let [b0, b1, b2, b3, ..] = digest;
     [b0, b1, b2, b3]
@@ -199,7 +199,7 @@ pub fn evm_universal_static_call_selector() -> [u8; 4] {
 
 /// `topic0 = keccak256("UniversalCallExecuted(uint8,bytes,bool)")`.
 #[must_use]
-pub fn universal_call_executed_topic0() -> [u8; 32] {
+pub(crate) fn universal_call_executed_topic0() -> [u8; 32] {
     Keccak256::digest(b"UniversalCallExecuted(uint8,bytes,bool)").into()
 }
 

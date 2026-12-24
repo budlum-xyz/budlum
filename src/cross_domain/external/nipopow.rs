@@ -51,31 +51,31 @@ pub const ADAPTER_VERSION: u32 = 1;
 pub const EVIDENCE_VERSION: u32 = 1;
 
 /// Eight-byte wire magic prefixing canonical `NipopowEvidence` payloads.
-pub const NIPOPOW_MAGIC: &[u8; 8] = b"BDLMNP01";
+const NIPOPOW_MAGIC: &[u8; 8] = b"BDLMNP01";
 
 /// Domain-separation tag for canonical `NipopowHeader` double-SHA-256 hashing.
-pub const DOMAIN_NIPOPOW_HEADER: &[u8] = b"BDLM_NIPOPOW_HEADER_V1";
+const DOMAIN_NIPOPOW_HEADER: &[u8] = b"BDLM_NIPOPOW_HEADER_V1";
 
 /// Domain-separation tag for authenticated interlink Merkle leaves.
-pub const DOMAIN_NIPOPOW_INTERLINK_LEAF: &[u8] = b"BDLM_NIPOPOW_INTERLINK_LEAF_V1";
+const DOMAIN_NIPOPOW_INTERLINK_LEAF: &[u8] = b"BDLM_NIPOPOW_INTERLINK_LEAF_V1";
 
 /// Domain-separation tag for authenticated interlink Merkle inner nodes.
-pub const DOMAIN_NIPOPOW_INTERLINK_NODE: &[u8] = b"BDLM_NIPOPOW_INTERLINK_NODE_V1";
+const DOMAIN_NIPOPOW_INTERLINK_NODE: &[u8] = b"BDLM_NIPOPOW_INTERLINK_NODE_V1";
 
 /// Hard upper bound on serialized `NIPoPoW` evidence size (512 KiB).
-pub const MAX_NIPOPOW_PAYLOAD_BYTES: usize = 512 * 1024;
+const MAX_NIPOPOW_PAYLOAD_BYTES: usize = 512 * 1024;
 
 /// Maximum superchain prefix headers accepted per proof (`DoS` bound).
-pub const MAX_PREFIX_HEADERS: usize = 512;
+const MAX_PREFIX_HEADERS: usize = 512;
 
 /// Maximum contiguous suffix headers accepted per proof (`DoS` bound).
-pub const MAX_SUFFIX_HEADERS: usize = 128;
+const MAX_SUFFIX_HEADERS: usize = 128;
 
 /// Maximum Merkle sibling depth accepted for an interlink pointer proof.
-pub const MAX_INTERLINK_PROOF_DEPTH: usize = 16;
+const MAX_INTERLINK_PROOF_DEPTH: usize = 16;
 
 /// Maximum superblock level representable over a 256-bit digest.
-pub const MAX_SUPERBLOCK_LEVEL: u8 = 255;
+const MAX_SUPERBLOCK_LEVEL: u8 = 255;
 
 fn update_lp(h: &mut Sha256, bytes: &[u8]) {
     let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
@@ -132,10 +132,8 @@ pub fn superblock_level(block_id: &[u8; 32], target: &[u8; 32]) -> Option<u8> {
 }
 
 /// Compute the domain-separated interlink Merkle leaf for `(level, target_hash)`.
-///
-/// Convenience: exposed for `NIPoPoW` interlink tree construction.
 #[must_use]
-pub fn interlink_leaf_hash(level: u8, target_hash: &[u8; 32]) -> [u8; 32] {
+pub(crate) fn interlink_leaf_hash(level: u8, target_hash: &[u8; 32]) -> [u8; 32] {
     let mut h = Sha256::new();
     update_lp(&mut h, DOMAIN_NIPOPOW_INTERLINK_LEAF);
     h.update([level]);
@@ -144,10 +142,8 @@ pub fn interlink_leaf_hash(level: u8, target_hash: &[u8; 32]) -> [u8; 32] {
 }
 
 /// Combine two interlink Merkle sibling hashes under canonical domain separation.
-///
-/// Convenience: exposed for `NIPoPoW` interlink tree construction.
 #[must_use]
-pub fn interlink_node_hash(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+pub(crate) fn interlink_node_hash(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     let mut h = Sha256::new();
     update_lp(&mut h, DOMAIN_NIPOPOW_INTERLINK_NODE);
     h.update(left);
@@ -165,10 +161,8 @@ pub struct InterlinkMerkleStep {
 }
 
 /// Verify that `(level, ancestor_hash)` is committed inside `interlink_root`.
-///
-/// Convenience: exposed for standalone interlink proof verification.
 #[must_use]
-pub fn verify_interlink_inclusion(
+fn verify_interlink_inclusion(
     level: u8,
     ancestor_hash: &[u8; 32],
     proof: &[InterlinkMerkleStep],
@@ -212,10 +206,8 @@ pub struct NipopowHeader {
 impl NipopowHeader {
     /// Deterministically compute the canonical double-SHA-256 `PoW` identifier
     /// bound to `network`.
-    ///
-    /// Convenience: exposed for header mining and verification helpers.
     #[must_use]
-    pub fn compute_id(&self, network: &str) -> [u8; 32] {
+    pub(crate) fn compute_id(&self, network: &str) -> [u8; 32] {
         let first = crate::core::hash::hash_fields_bytes(&[
             DOMAIN_NIPOPOW_HEADER,
             network.as_bytes(),
@@ -327,10 +319,8 @@ fn decode_nipopow_evidence(payload: &[u8]) -> Result<NipopowEvidence, AdapterErr
 /// Compute the KMZ best-level superblock work score `max_{mu >= min_level} (|pi_mu| * 2^mu)`
 /// over non-genesis superblock levels achieving `|pi_mu| >= m`. Returns `None` if no
 /// level meets the `m`-superblock threshold.
-///
-/// Convenience: exposed for competing `NIPoPoW` fork comparison.
 #[must_use]
-pub fn best_superchain_score(
+pub(crate) fn best_superchain_score(
     non_genesis_levels: &[u8],
     min_superblocks_m: u32,
     min_level: u8,

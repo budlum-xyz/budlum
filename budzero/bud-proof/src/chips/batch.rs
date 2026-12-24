@@ -8,31 +8,23 @@
 //! * [`absorb_states`]: the Keccak-f inputs of the sponge over the encoded
 //!   batch (rate 136 bytes, pad10*1 with the Keccak domain byte), which the
 //!   Keccak chip proves;
-//! * [`prove_batch`] / [`verify_batch`]: the chip proof of those
-//!   permutations together with the statements it was made for.
+//! * [`prove_bound_batch`] / [`verify_bound_batch`]: the chip proof of those
+//!   permutations, bound to the statements it was made for: every absorbed
+//!   state and every output is a public value of the proof.
 //!
-//! What this does not yet do, and so what no claim may rest on: the chip AIR
-//! exposes no public inputs, so nothing inside the proof binds the sponge
-//! inputs to the statements, and the ML-DSA verification is not part of the
-//! trace. Because a chip proof of one batch of permutations therefore verifies
-//! beside *any* statement list, [`verify_batch`] refuses every batch instead
-//! of accepting one it cannot bind - a verifier that says yes to whatever it is
-//! handed is worse than one that says nothing. Both gaps are the remaining
-//! work, and the refusal is lifted with the binding.
+//! What this does not do, and so what no claim may rest on: the ML-DSA
+//! verification is not part of the trace. A batch proof says which statements
+//! were hashed and to what, not that their signatures verify.
 
 use crate::chips::keccak::{
-    prove_bound_keccak_f, prove_keccak_f, verify_bound_keccak_f, verify_keccak_f, BoundKeccakProof,
-    KeccakChipError,
+    prove_bound_keccak_f, verify_bound_keccak_f, BoundKeccakProof, KeccakChipError,
 };
-use crate::plonky3_prover::ChipProof;
 
 /// The Keccak-256 rate in bytes.
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub const RATE_BYTES: usize = 136;
 
 /// One proven transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub struct BatchStatement {
     pub txid: [u8; 32],
     pub from_address: [u8; 32],
@@ -58,9 +50,7 @@ impl BatchStatement {
 }
 
 /// The encoded batch: the statement count, then every statement.
-#[must_use]
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
-pub fn encode_batch(statements: &[BatchStatement]) -> Vec<u8> {
+fn encode_batch(statements: &[BatchStatement]) -> Vec<u8> {
     let mut out = (statements.len() as u64).to_le_bytes().to_vec();
     for statement in statements {
         out.extend_from_slice(&statement.encode());
@@ -94,7 +84,6 @@ pub fn pad_rate_blocks(bytes: &[u8]) -> Vec<[u64; 17]> {
 
 /// The Keccak-f input state of every absorption of the sponge over `bytes`.
 #[must_use]
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub fn absorb_states(bytes: &[u8]) -> Vec<[u64; 25]> {
     let blocks = pad_rate_blocks(bytes);
     let mut state = [0u64; 25];
@@ -170,59 +159,12 @@ pub fn keccak_f(a: &mut [u64; 25]) {
     }
 }
 
-/// A batch proof: the statements and the chip proof over their sponge.
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
-pub struct BatchProof {
-    pub statements: Vec<BatchStatement>,
-    pub keccak: ChipProof,
-}
-
-/// Prove the sponge of a batch with the Keccak chip.
-///
-/// # Errors
-///
-/// An empty batch or a chip refusal.
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
-pub fn prove_batch(statements: Vec<BatchStatement>) -> Result<BatchProof, KeccakChipError> {
-    if statements.is_empty() {
-        return Err(KeccakChipError::Empty);
-    }
-    let inputs = absorb_states(&encode_batch(&statements));
-    let keccak = prove_keccak_f(&inputs)?;
-    Ok(BatchProof { statements, keccak })
-}
-
-/// Verify a batch proof.
-///
-/// # Errors
-///
-/// An empty batch, a chip proof that does not verify, or - always, until the
-/// statement binding exists - the unbound-proof refusal.
-///
-/// # Why it refuses
-///
-/// The chip AIR exposes no public inputs and the trace is the whole proof, so
-/// the verification says only "some batch of permutations was run". It does not
-/// say which, and nothing in it is tied to `proof.statements`: a valid chip
-/// proof produced for unrelated inputs, or replayed from an earlier batch,
-/// verifies beside any statement list. The previous version verified the chip
-/// proof and returned `Ok`, which certified statements that were never proven -
-/// on a stamp-verification path that is exactly a forged sigagg stamp. Fail-closed
-/// until the AIR binds the sponge inputs of the batch.
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
-pub fn verify_batch(proof: &BatchProof) -> Result<(), KeccakChipError> {
-    if proof.statements.is_empty() {
-        return Err(KeccakChipError::Empty);
-    }
-    verify_keccak_f(&proof.keccak)?;
-    Err(KeccakChipError::UnboundProof)
-}
-
 /// A cryptographically bound batch proof: the statements, each sponge
 /// permutation's output state, and the [`BoundKeccakProof`] certifying that
 /// every absorbed state maps to its output under `Keccak-f[1600]`.
 #[derive(Clone)]
-/// WIRING: called by Phase 3 recursive batch proving and verification.
+/// WIRING: library - `examples/sigagg_measure.rs` measures its cost; the stamp
+/// that would carry it stays closed until its gate is recorded.
 pub struct BoundBatchProof {
     pub statements: Vec<BatchStatement>,
     pub outputs: Vec<[u64; 25]>,
@@ -235,7 +177,8 @@ pub struct BoundBatchProof {
 /// # Errors
 ///
 /// Refuses an empty batch or a chip-proving failure.
-/// WIRING: called by Phase 3 recursive batch proving and verification.
+/// WIRING: library - `examples/sigagg_measure.rs` measures its cost; the stamp
+/// that would carry it stays closed until its gate is recorded.
 pub fn prove_bound_batch(
     statements: Vec<BatchStatement>,
 ) -> Result<BoundBatchProof, KeccakChipError> {
@@ -260,7 +203,8 @@ pub fn prove_bound_batch(
 ///
 /// Refuses empty batches, mismatched output counts, replayed proofs for other
 /// statements, tampered intermediate states, or invalid STARK proofs.
-/// WIRING: called by Phase 3 recursive batch proving and verification.
+/// WIRING: library - `examples/sigagg_measure.rs` measures its cost; the stamp
+/// that would carry it stays closed until its gate is recorded.
 pub fn verify_bound_batch(proof: &BoundBatchProof) -> Result<[u8; 32], KeccakChipError> {
     if proof.statements.is_empty() {
         return Err(KeccakChipError::Empty);
@@ -309,46 +253,6 @@ mod tests {
             from_address: [seed.wrapping_add(1); 32],
             suite_id: u16::from(seed),
         }
-    }
-
-    /// The prover produces the chip proof of the batch's sponge; the verifier
-    /// refuses it, because nothing binds that proof to these statements.
-    ///
-    /// The previous test asserted `verify_batch(&proof).is_ok()` and so locked
-    /// the gap in: it is the only reason nothing caught a verifier that accepted
-    /// arbitrary statement lists.
-    #[test]
-    fn a_batch_proves_but_the_unbound_proof_is_refused() {
-        let statement = statement(1);
-        assert_eq!(
-            absorb_states(&encode_batch(std::slice::from_ref(&statement))).len(),
-            1
-        );
-        let proof = prove_batch(vec![statement]).expect("proves");
-        assert_eq!(verify_batch(&proof), Err(KeccakChipError::UnboundProof));
-        assert!(prove_batch(Vec::new()).is_err());
-    }
-
-    /// A chip proof is not a statement: the same proof verifies beside any
-    /// statement list, and it is refused beside every one of them.
-    #[test]
-    fn a_proof_from_another_batch_does_not_verify_these_statements() {
-        let honest = prove_batch(vec![statement(1)]).expect("proves");
-        let replayed = BatchProof {
-            statements: vec![statement(9)],
-            keccak: honest.keccak.clone(),
-        };
-        assert_eq!(verify_batch(&replayed), Err(KeccakChipError::UnboundProof));
-
-        let honest_again = BatchProof {
-            statements: vec![statement(1)],
-            keccak: honest.keccak,
-        };
-        assert_eq!(
-            verify_batch(&honest_again),
-            Err(KeccakChipError::UnboundProof),
-            "the honest batch is refused too: the refusal is not a statement check"
-        );
     }
 
     fn keccak256_reference(bytes: &[u8]) -> [u8; 32] {

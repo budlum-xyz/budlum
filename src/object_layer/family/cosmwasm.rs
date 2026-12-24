@@ -29,15 +29,15 @@ use crate::object_layer::ids::DepartureId;
 use crate::object_layer::rule::TemplateId;
 use std::collections::BTreeMap;
 
-pub const ARRIVE_EVENT: &str = "wasm-budlum/object-layer/arrive/v1";
-pub const HOME_CALL_EVENT: &str = "wasm-budlum/object-layer/call/v1";
-pub const RELEASED_EVENT: &str = "wasm-budlum/object-layer/released/v1";
-pub const ESCAPED_EVENT: &str = "wasm-budlum/object-layer/escaped/v1";
-pub const CONTRACT_ADDRESS_ATTRIBUTE: &str = "_contract_address";
-pub const UPGRADE_AUTHORITY_FIELD: &str = "cosmwasm.contract.admin";
+pub(crate) const ARRIVE_EVENT: &str = "wasm-budlum/object-layer/arrive/v1";
+pub(crate) const HOME_CALL_EVENT: &str = "wasm-budlum/object-layer/call/v1";
+pub(crate) const RELEASED_EVENT: &str = "wasm-budlum/object-layer/released/v1";
+pub(crate) const ESCAPED_EVENT: &str = "wasm-budlum/object-layer/escaped/v1";
+pub(crate) const CONTRACT_ADDRESS_ATTRIBUTE: &str = "_contract_address";
+pub(crate) const UPGRADE_AUTHORITY_FIELD: &str = "cosmwasm.contract.admin";
 
 /// CW721 does not bound `token_id`; the endpoint does.
-pub const MAX_TOKEN_ID_BYTES: usize = 256;
+const MAX_TOKEN_ID_BYTES: usize = 256;
 
 const ENDPOINT_PATH: &str = "contracts/object-layer/cosmwasm/src/contract.rs";
 const VERIFIER_PATH: &str = "contracts/object-layer/cosmwasm/src/verifier.rs";

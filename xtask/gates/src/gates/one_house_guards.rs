@@ -55,7 +55,7 @@ const FAMILIES: &[Family] = &[
         siblings: &[Sibling {
             name: "bridge-mint-body",
             file: "src/cross_domain/bridge_tx.rs",
-            start: "pub fn mint_from_verified_event(",
+            start: "fn mint_from_verified_event(",
         }],
         guards: &[
             Guard {
@@ -95,7 +95,7 @@ const FAMILIES: &[Family] = &[
         siblings: &[Sibling {
             name: "bridge-unlock-body",
             file: "src/cross_domain/bridge_tx.rs",
-            start: "pub fn unlock_from_verified_event(",
+            start: "fn unlock_from_verified_event(",
         }],
         guards: &[
             Guard {

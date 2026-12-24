@@ -4,9 +4,11 @@
 //! 1. `src/registry/handover.rs` implements all Instant Task Handover
 //!    deadlines (`SEAT_ABSENCE_HANDOVER_CHECKPOINTS = 2`, `CUSTODY_READ_TIMEOUT_MS = 2_000`,
 //!    share ack handover at the ack deadline, 20-block repair duty handover, next-block presence
-//!    aggregate fallback) and the 40-block disaster recovery mode
-//!    (`FINALITY_STALL_RECOVERY_BLOCKS = 40`, `budlum_finality_stalled`).
-//! 2. `src/core/metrics.rs` registers `"budlum_finality_stalled"`.
+//!    aggregate fallback).
+//! 2. The stall reading the node acts on: `src/validators/handover.rs` calls
+//!    finality stalled after eight checkpoint intervals (40 blocks on testnet),
+//!    `src/chain/blockchain.rs` writes the answer to the gauge, and
+//!    `src/core/metrics.rs` registers `"budlum_finality_stalled"`.
 //! 3. `tests/churn/main.rs` exercises all seven churn scenarios.
 
 use std::fs;
@@ -24,7 +26,6 @@ pub fn run(root: &Path) -> Result<String, String> {
         "R-03",
         "SEAT_ABSENCE_HANDOVER_CHECKPOINTS: u64 = 2",
         "CUSTODY_READ_TIMEOUT_MS: u64 = 2_000",
-        "FINALITY_STALL_RECOVERY_BLOCKS: u64 = 40",
         "pub fn proposer_for_round",
         "pub fn record_checkpoint_participation",
         "pub fn handover_unacked_share",
@@ -36,6 +37,20 @@ pub fn run(root: &Path) -> Result<String, String> {
             return Err(format!(
                 "src/registry/handover.rs missing required token `{token}`"
             ));
+        }
+    }
+
+    for (file, token) in [
+        (
+            "src/validators/handover.rs",
+            "FINALITY_STALL_CHECKPOINTS: u64 = 8",
+        ),
+        ("src/chain/blockchain.rs", ".finality_stalled.set("),
+    ] {
+        let source =
+            fs::read_to_string(root.join(file)).map_err(|e| format!("missing {file}: {e}"))?;
+        if !source.contains(token) {
+            return Err(format!("{file} missing required token `{token}`"));
         }
     }
 
@@ -71,14 +86,15 @@ pub fn self_test() -> Result<String, String> {
     ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("src/registry")).map_err(|e| e.to_string())?;
-    fs::create_dir_all(dir.join("src/core")).map_err(|e| e.to_string())?;
+    for folder in ["src/core", "src/validators", "src/chain"] {
+        fs::create_dir_all(dir.join(folder)).map_err(|e| e.to_string())?;
+    }
     fs::create_dir_all(dir.join("tests/churn")).map_err(|e| e.to_string())?;
 
     let valid_handover = r"
 //! R-03 documented.
 pub const SEAT_ABSENCE_HANDOVER_CHECKPOINTS: u64 = 2;
 pub const CUSTODY_READ_TIMEOUT_MS: u64 = 2_000;
-pub const FINALITY_STALL_RECOVERY_BLOCKS: u64 = 40;
 pub fn proposer_for_round() {}
 pub fn record_checkpoint_participation() {}
 pub fn handover_unacked_share() {}
@@ -86,6 +102,8 @@ pub fn handover_repair_duty() {}
 pub fn flush_pending_presence_aggregates() {}
 pub fn sync_finality_stalled() {}
 ";
+    let valid_stall = "pub(crate) const FINALITY_STALL_CHECKPOINTS: u64 = 8;";
+    let valid_chain = "fn stall(m: &Metrics) { m.finality_stalled.set(1); }";
     let valid_metrics = r#"pub const M: &str = "budlum_finality_stalled";"#;
     let valid_churn = r"
 fn proposer_round_handover() {}
@@ -98,18 +116,31 @@ fn finality_stall_enters_recovery_mode() {}
 ";
     fs::write(dir.join("src/registry/handover.rs"), valid_handover).map_err(|e| e.to_string())?;
     fs::write(dir.join("src/core/metrics.rs"), valid_metrics).map_err(|e| e.to_string())?;
+    fs::write(dir.join("src/validators/handover.rs"), valid_stall).map_err(|e| e.to_string())?;
+    fs::write(dir.join("src/chain/blockchain.rs"), valid_chain).map_err(|e| e.to_string())?;
     fs::write(dir.join("tests/churn/main.rs"), valid_churn).map_err(|e| e.to_string())?;
     run(&dir)?;
 
-    let bad = valid_handover.replace(
-        "FINALITY_STALL_RECOVERY_BLOCKS: u64 = 40",
-        "FINALITY_STALL_RECOVERY_BLOCKS: u64 = 10",
-    );
-    fs::write(dir.join("src/registry/handover.rs"), bad).map_err(|e| e.to_string())?;
-    let res = run(&dir);
-    let _ = fs::remove_dir_all(&dir);
-    if res.is_ok() {
-        return Err("handover-and-recovery accepted wrong stall threshold".to_owned());
+    for (file, good, bad) in [
+        (
+            "src/validators/handover.rs",
+            valid_stall,
+            "pub(crate) const FINALITY_STALL_CHECKPOINTS: u64 = 2;",
+        ),
+        (
+            "src/chain/blockchain.rs",
+            valid_chain,
+            "fn stall(_: &Metrics) {}",
+        ),
+    ] {
+        fs::write(dir.join(file), bad).map_err(|e| e.to_string())?;
+        let accepted = run(&dir).is_ok();
+        fs::write(dir.join(file), good).map_err(|e| e.to_string())?;
+        if accepted {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(format!("handover-and-recovery accepted a wrong {file}"));
+        }
     }
+    let _ = fs::remove_dir_all(&dir);
     Ok("handover-and-recovery self-test OK".to_owned())
 }

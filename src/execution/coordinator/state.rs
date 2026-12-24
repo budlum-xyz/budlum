@@ -454,7 +454,7 @@ impl ExecutionState {
 
     /// Computes the sparse 256-bit binary Merkle root of one `RootGroup`.
     #[must_use]
-    pub fn group_root(&self, group: RootGroup) -> [u8; 32] {
+    fn group_root(&self, group: RootGroup) -> [u8; 32] {
         self.namespaces.root(group)
     }
 

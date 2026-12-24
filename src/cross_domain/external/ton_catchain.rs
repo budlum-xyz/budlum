@@ -342,11 +342,8 @@ fn shard_prefixes_overlap(a: u64, b: u64) -> Result<bool, AdapterError> {
 }
 
 /// Compute the canonical validator-list commitment for a TON key-block cycle.
-///
-/// WIRING: shared between [`TonCatchainAdapter`] and
-/// [`verify_ton_catchain_equivocation`].
 #[must_use]
-pub fn compute_validator_list_hash(
+pub(crate) fn compute_validator_list_hash(
     utime_since: u64,
     utime_until: u64,
     validators: &[TonValidator],
@@ -390,11 +387,8 @@ fn key_block_rotation_sign_bytes(
 }
 
 /// Compute the canonical TON Masterchain Catchain commit signing digest.
-///
-/// WIRING: shared between [`TonCatchainAdapter`] and
-/// [`verify_ton_catchain_equivocation`].
 #[must_use]
-pub fn catchain_commit_sign_bytes(
+pub(crate) fn catchain_commit_sign_bytes(
     network: &str,
     catchain_seqno: u64,
     validator_list_hash: &Hash32,

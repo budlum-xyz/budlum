@@ -18,8 +18,6 @@ pub struct DomainCommitmentRegistry {
     seen_blocks: BTreeSet<(DomainId, u64, Hash32)>,
     #[serde(default, with = "crate::core::map_keys")]
     accepted_at_height: BTreeMap<(DomainId, u64, u64), u64>,
-    #[serde(default)]
-    unavailable_quarantined: BTreeSet<(DomainId, u64, Hash32)>,
 }
 
 impl DomainCommitmentRegistry {
@@ -29,7 +27,6 @@ impl DomainCommitmentRegistry {
             commitments: BTreeMap::new(),
             seen_blocks: BTreeSet::new(),
             accepted_at_height: BTreeMap::new(),
-            unavailable_quarantined: BTreeSet::new(),
         }
     }
 
@@ -67,13 +64,6 @@ impl DomainCommitmentRegistry {
             return Err(format!(
                 "Duplicate commitment for domain={}, height={}, sequence={}",
                 commitment.domain_id, commitment.domain_height, commitment.sequence
-            ));
-        }
-
-        if self.unavailable_quarantined.contains(&block_key) {
-            return Err(format!(
-                "Commitment quarantined for unavailable DA payload: domain={}, height={}",
-                commitment.domain_id, commitment.domain_height
             ));
         }
 
@@ -188,36 +178,6 @@ impl DomainCommitmentRegistry {
         Some(commitment)
     }
 
-    /// Quarantine a stored commitment whose underlying data-availability payload
-    /// proved unavailable after submission, removing it from active lookup
-    /// queues and blocking re-admission of the same `(domain_id, height, block_hash)`.
-    ///
-    /// WIRING: DA-availability quarantine control alongside [`Self::remove`].
-    pub fn quarantine_unavailable_commitment(
-        &mut self,
-        domain_id: DomainId,
-        domain_height: u64,
-        sequence: u64,
-    ) -> Option<DomainCommitment> {
-        let removed = self.remove(domain_id, domain_height, sequence)?;
-        self.unavailable_quarantined
-            .insert((domain_id, domain_height, removed.domain_block_hash));
-        Some(removed)
-    }
-
-    /// Return `true` if `(domain_id, domain_height, domain_block_hash)` was
-    /// quarantined for unavailable DA payload.
-    #[must_use]
-    pub fn is_quarantined(
-        &self,
-        domain_id: DomainId,
-        domain_height: u64,
-        domain_block_hash: Hash32,
-    ) -> bool {
-        self.unavailable_quarantined
-            .contains(&(domain_id, domain_height, domain_block_hash))
-    }
-
     /// Count queued commitments for `domain_id` strictly above `committed_height`.
     ///
     /// WIRING: Checked by `settlement::domains::accept_commitment` before
@@ -297,14 +257,12 @@ impl DomainCommitmentRegistry {
     }
 
     /// Drop every row of `domain_id`: its commitments, their block markers and
-    /// acceptance heights, and its quarantined blocks. For a domain that left
-    /// the registry; its id is never given out again.
+    /// acceptance heights. For a domain that left the registry; its id is
+    /// never given out again.
     pub fn forget_domain(&mut self, domain_id: DomainId) {
         self.commitments.retain(|key, _| key.0 != domain_id);
         self.accepted_at_height.retain(|key, _| key.0 != domain_id);
         self.seen_blocks.retain(|key| key.0 != domain_id);
-        self.unavailable_quarantined
-            .retain(|key| key.0 != domain_id);
     }
 
     /// Compute the canonical content-addressed SHA3-256 locator digest for a
@@ -374,22 +332,12 @@ impl DomainCommitmentRegistry {
     }
 
     /// The leaves of [`Self::root`]: every commitment's leaf hash in key
-    /// order, then a tagged leaf per quarantined unavailable block.
+    /// order.
     fn leaves(&self) -> Vec<Hash32> {
-        let mut leaves: Vec<Hash32> = self
-            .commitments
+        self.commitments
             .values()
             .map(DomainCommitment::leaf_hash)
-            .collect();
-        for (domain_id, domain_height, block_hash) in &self.unavailable_quarantined {
-            let mut h = Sha3_256::new();
-            h.update(b"BDLM_DA_QUARANTINE_LEAF_V1");
-            h.update(domain_id.to_le_bytes());
-            h.update(domain_height.to_le_bytes());
-            h.update(block_hash);
-            leaves.push(h.finalize().into());
-        }
-        leaves
+            .collect()
     }
 }
 
@@ -591,28 +539,5 @@ mod tests {
         assert!(registry.get(1, 12, 2).is_none());
         assert!(registry.get(1, 13, 3).is_none());
         assert!(registry.get(1, 11, 1).is_some());
-    }
-
-    #[test]
-    fn quarantine_unavailable_commitment_drops_row_and_blocks_readmission() {
-        let mut registry = DomainCommitmentRegistry::new();
-        let com = commitment(0, [0x44; 32]);
-        registry.insert(com).unwrap();
-        assert_eq!(registry.len(), 1);
-
-        let removed = registry
-            .quarantine_unavailable_commitment(1, 10, 0)
-            .expect("present commitment should be quarantined");
-        assert_eq!(removed.domain_block_hash, [0x44; 32]);
-        assert!(registry.is_empty());
-        assert!(registry.is_quarantined(1, 10, [0x44; 32]));
-
-        // Same block hash cannot be re-inserted under a new sequence number.
-        let mut retry = commitment(1, [0x44; 32]);
-        retry.sequence = 1;
-        let err = registry
-            .insert(retry)
-            .expect_err("quarantined unavailable commitment must remain blocked");
-        assert!(err.contains("quarantined"), "unexpected err: {err}");
     }
 }

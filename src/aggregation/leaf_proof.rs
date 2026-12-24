@@ -160,7 +160,7 @@ fn claim_of(domain: DomainId, leaf: &ProgramLeaf) -> Option<Claim> {
 /// # Errors
 ///
 /// [`LeafError`] naming the first claim that is not proven.
-pub fn verify_leaves(
+pub(crate) fn verify_leaves(
     domain: DomainId,
     claims: &[Claim],
     proof: &LeafProof,

@@ -5,8 +5,8 @@
 //! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use crate::ai::types::{
-    AiAgentPayment, AiAgentPaymentReceipt, AiAgentPaymentSettlement, AiAgentReputation,
-    AiCallbackEvent, AiDisputeStatusInfo, AiExecutionProof, AiInferenceOutcome, AiInferenceRequest,
+    AiAgentPayment, AiAgentPaymentSettlement, AiAgentReputation, AiCallbackEvent,
+    AiDisputeStatusInfo, AiExecutionProof, AiInferenceOutcome, AiInferenceRequest,
     AiInferenceResult, AiModelId, AiModelSpec, AiPaymentEscrowStatus, AiRequestId, AiVerifierQos,
     AiVerifierStakeInfo, BoundedBytes,
 };
@@ -65,9 +65,7 @@ pub(crate) const DEFAULT_OPERATOR_CEILING: EffortTier = EffortTier::BASELINE;
 pub(crate) const MAX_CALLBACK_EVENTS_PER_ADDRESS: usize = 256;
 
 /// Maximum distinct verifier result submissions stored per pending request (`DoS` bound).
-///
-/// Convenience: exposed for AI registry capacity checks.
-pub const MAX_RESULTS_PER_REQUEST: usize = 64;
+const MAX_RESULTS_PER_REQUEST: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AiRegistry {
@@ -1300,7 +1298,7 @@ impl AiRegistry {
 
     /// Get verifier's staked amount.
     #[must_use]
-    pub fn verifier_stake(&self, verifier: &Address) -> u64 {
+    pub(crate) fn verifier_stake(&self, verifier: &Address) -> u64 {
         self.verifier_stakes.get(verifier).copied().unwrap_or(0)
     }
 
@@ -1625,7 +1623,7 @@ impl AiRegistry {
     /// `execution_proofs` holding a structurally sound one: a payer that asked
     /// for a verified proof must not be settled against envelope-shaped bytes.
     #[must_use]
-    pub fn has_verified_execution_proof(
+    pub(crate) fn has_verified_execution_proof(
         &self,
         request_id: &AiRequestId,
         verifier: &Address,
@@ -1902,20 +1900,6 @@ impl AiRegistry {
         let id = payment.payment_id;
         let receipt = AiAgentPaymentSettlement::from_payment(&payment, settled_at_block, status);
         self.settled_agent_payments.insert(id, receipt);
-    }
-
-    /// Return the portable accountability receipt for a settled agent payment.
-    ///
-    /// Convenience: exposed for the RPC/CLI read path. The receipt writer is
-    /// wired; this is the matching reader and has no in-tree caller yet.
-    #[must_use]
-    pub fn get_agent_payment_receipt(
-        &self,
-        payment_id: &[u8; 32],
-    ) -> Option<AiAgentPaymentReceipt> {
-        self.settled_agent_payments
-            .get(payment_id)
-            .map(AiAgentPaymentSettlement::accountability_receipt)
     }
 
     /// The $BUD the layer holds in escrow: the `max_fee` of every request

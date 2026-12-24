@@ -2,7 +2,7 @@
 //! supporting `CosmJS` `SigningCosmWasmClient`.
 //! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
-use crate::core::account::{AccountState, ATTOS_PER_ATOM};
+use crate::core::account::AccountState;
 use crate::execution::coordinator::foreign::cosmos::BUDLUM_COSMOS_CHAIN_ID;
 use crate::execution::coordinator::foreign::ForeignTx;
 use crate::execution::coordinator::state::{NS_WASM_CODE, NS_WASM_CONTRACT, NS_WASM_STORE};
@@ -23,7 +23,7 @@ const fn row(name: &'static str, effect: CompatEffect) -> CompatMethodClass {
 }
 
 /// Complete `CometBFT` JSON-RPC method table (all 12 methods).
-pub const COMETBFT_RPC_METHODS: &[CompatMethodClass] = &[
+pub(crate) const COMETBFT_RPC_METHODS: &[CompatMethodClass] = &[
     row("status", CompatEffect::Read),
     row("abci_info", CompatEffect::Read),
     row("abci_query", CompatEffect::Read),
@@ -239,7 +239,6 @@ impl CosmosCompatGateway {
 }
 
 fn execute_abci_query(path: &str, data: &[u8], state: &AccountState) -> Vec<u8> {
-    let _ = ATTOS_PER_ATOM;
     match path {
         "/cosmwasm.wasm.v1.Query/RawContractState" => state
             .execution_state

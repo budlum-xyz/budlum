@@ -38,7 +38,7 @@ pub struct AggScheme {
 /// verify; a claim for one of them alone would let that one domain stand for
 /// the account. The table stays so a future scheme that is a whole account
 /// signature on its own can be listed with its object size and verifier.
-pub const AGG_SCHEMES: &[AggScheme] = &[];
+pub(crate) const AGG_SCHEMES: &[AggScheme] = &[];
 
 /// The registry entry of `id`, if its signatures may be claimed.
 #[must_use]

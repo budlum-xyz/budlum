@@ -71,7 +71,7 @@ impl MoveRuntimeConfig {
     /// # Errors
     ///
     /// Returns an error if the operation fails.
-    pub fn ensure_sequential(&self) -> Result<(), String> {
+    fn ensure_sequential(&self) -> Result<(), String> {
         if self.block_stm_parallel {
             return Err(String::from(
                 "Move Block-STM parallel execution is disabled; sequential mode is required",

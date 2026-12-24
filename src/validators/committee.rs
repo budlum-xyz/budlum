@@ -31,12 +31,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// The ceiling on the committee size, `S_max`.
 /// TESTNET-DEFAULT: governance replaces this once measured.
-pub const COMMITTEE_MAX_SEATS: usize = 128;
+pub(crate) const COMMITTEE_MAX_SEATS: usize = 128;
 /// The seats drawn per eligible validator before the ceiling binds: `S = min(S_max, 4 * |E|)`.
-pub const SEATS_PER_VALIDATOR: usize = 4;
+const SEATS_PER_VALIDATOR: usize = 4;
 /// The length of each seat's standby list, `R`.
 /// TESTNET-DEFAULT: governance replaces this once measured.
-pub const SEAT_STANDBY_DEPTH: usize = 3;
+pub(crate) const SEAT_STANDBY_DEPTH: usize = 3;
 
 const SEAT_TIE_TAG: &[u8] = b"BDLM_SEAT_TIE_V1";
 const SEAT_STANDBY_TAG: &[u8] = b"BDLM_SEAT_STANDBY_V1";
@@ -199,7 +199,7 @@ impl SeatParticipation {
 /// 7.5.1). A mass departure moves to the standbys over several checkpoints
 /// instead of reshaping the whole committee at once.
 #[must_use]
-pub fn handover_limit(seat_count: usize) -> usize {
+pub(crate) fn handover_limit(seat_count: usize) -> usize {
     seat_count.div_ceil(10)
 }
 
@@ -347,7 +347,7 @@ impl CommitteeTable {
 
     /// The total number of seats, occupied or not.
     #[must_use]
-    pub fn seat_count(&self) -> usize {
+    pub(crate) fn seat_count(&self) -> usize {
         self.seats.len()
     }
 
@@ -382,7 +382,7 @@ impl CommitteeTable {
 
     /// The seat indices held by `owner`, in ascending order.
     #[must_use]
-    pub fn seats_of(&self, owner: &Address) -> Vec<usize> {
+    pub(crate) fn seats_of(&self, owner: &Address) -> Vec<usize> {
         self.seats
             .iter()
             .enumerate()

@@ -1447,10 +1447,8 @@ fn heir_is_eligible(state: &AccountState, chain_id: u64) -> bool {
 
 /// `root` when the heir is eligible and the light client holds it as one of
 /// the heir's finalized state roots.
-///
-/// exposed for: the alarm tests in `src/security/alarm_effects.rs`.
 #[must_use]
-pub fn eligible_heir_root(
+pub(crate) fn eligible_heir_root(
     state: &AccountState,
     chain_id: u64,
     root: &[u8; 32],

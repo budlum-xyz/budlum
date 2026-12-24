@@ -19,7 +19,7 @@ use sha3::{Digest, Sha3_256};
 pub const BUDLUM_APTOS_CHAIN_ID: u8 = 205;
 
 /// Maximum serialized Aptos `SignedTransaction` byte length (`128 KiB`).
-pub const MAX_APTOS_TRANSACTION_BYTES: usize = 128 * 1024;
+const MAX_APTOS_TRANSACTION_BYTES: usize = 128 * 1024;
 
 /// Pinned Aptos authentication-key scheme bytes in `aptos-types` (`Scheme` enum).
 ///
@@ -38,13 +38,13 @@ pub const MAX_APTOS_TRANSACTION_BYTES: usize = 128 * 1024;
 ///
 /// `0xBD` (`MOVE_ALIAS_SCHEME_BYTE`) is outside this table so no Aptos account
 /// authentication key can collide with a native Budlum Move alias.
-pub const PINNED_APTOS_SCHEME_BYTES: &[u8] = &[
+pub(crate) const PINNED_APTOS_SCHEME_BYTES: &[u8] = &[
     0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0xFA, 0xFB, 0xFC, 0xFD, 0xFE, 0xFF,
 ];
 
 /// Returns `true` if `scheme` is used by the pinned Aptos authentication-key table.
 #[must_use]
-pub fn is_aptos_auth_scheme_byte(scheme: u8) -> bool {
+fn is_aptos_auth_scheme_byte(scheme: u8) -> bool {
     PINNED_APTOS_SCHEME_BYTES.contains(&scheme)
 }
 
@@ -203,7 +203,7 @@ pub fn aptos_ed25519_address(pubkey: &[u8; 32]) -> [u8; 32] {
 
 /// Derives an Aptos `SingleKey` secp256k1 account address `SHA3-256(0x01 || pk65 || 0x02)`.
 #[must_use]
-pub fn aptos_singlekey_secp256k1_address(uncompressed_pk65: &[u8; 65]) -> [u8; 32] {
+fn aptos_singlekey_secp256k1_address(uncompressed_pk65: &[u8; 65]) -> [u8; 32] {
     let mut h = Sha3_256::new();
     h.update([0x01]);
     h.update(uncompressed_pk65);

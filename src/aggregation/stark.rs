@@ -62,7 +62,7 @@ pub fn agg_tick_program_hash() -> Hash32 {
 
 /// Canonical `BudZKVM` program hash of `AggMerge` bound to [`agg_tick_program_hash`].
 #[must_use]
-pub fn agg_merge_program_hash() -> Hash32 {
+pub(crate) fn agg_merge_program_hash() -> Hash32 {
     *MERGE_PROGRAM_HASH.get_or_init(|| {
         let tick_hash = agg_tick_program_hash();
         match agg_merge(&tick_hash) {
@@ -75,7 +75,7 @@ pub fn agg_merge_program_hash() -> Hash32 {
 /// Returns whether `program_hash` belongs to the Phase 3 recursive allowlist
 /// `{agg_tick_program_hash(), agg_merge_program_hash()}`.
 #[must_use]
-pub fn is_allowed_agg_program(program_hash: &Hash32) -> bool {
+pub(crate) fn is_allowed_agg_program(program_hash: &Hash32) -> bool {
     *program_hash == agg_tick_program_hash() || *program_hash == agg_merge_program_hash()
 }
 

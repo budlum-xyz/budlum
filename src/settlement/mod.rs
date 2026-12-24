@@ -21,12 +21,9 @@ pub mod swap;
 pub use commitment_tree::merkle_root;
 pub use liquidation_proof::{
     build_reserve_inclusion_proof, build_reserve_state_root, execute_liquidation,
-    execute_proven_cross_domain_liquidation, prove_position_health, reserve_observation_leaf,
-    AmmReserveSnapshot, CollateralLegSpec, CrossDomainLiquidationParams, CrossDomainSeizureLeg,
-    LiquidationError, LiquidationOutcome, LiquidationPosition, ProofCarryingHealth,
-    ProvenLiquidationResult, ProvenReserveObservation, LIQUIDATION_PENALTY_BPS, LIQ_BONUS_MAX_BPS,
-    LIQ_CLOSE_FACTOR_MAX_BPS, LIQ_RESERVE_LEAF_TAG, MAX_BATCH_SIZE, MAX_OBSERVATIONS,
-    MAX_TWAP_EPOCHS, MIN_TWAP_EPOCHS,
+    execute_proven_cross_domain_liquidation, AmmReserveSnapshot, CollateralLegSpec,
+    CrossDomainLiquidationParams, CrossDomainSeizureLeg, LiquidationError, LiquidationOutcome,
+    LiquidationPosition, ProofCarryingHealth, ProvenLiquidationResult, ProvenReserveObservation,
 };
 pub use proof_market::{
     ProofMarketState, ProofMarketTx, ProofReceipt, ProofTask, ProofTaskKind, ProofTaskStatus,

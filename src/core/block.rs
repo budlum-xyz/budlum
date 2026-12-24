@@ -703,15 +703,13 @@ impl Block {
     /// Whether the block's witnesses were pruned: every transaction's
     /// witness, or the signature of the lock it carries, is gone and the
     /// body is complete. Such a block is admitted only where this node
-    /// pruned it, or inside a segment that a finality certificate and its QC
-    /// end.
+    /// pruned it itself: in the replay of its own chain.
     #[must_use]
     pub fn witness_is_stripped(&self) -> bool {
         // A claimed transaction never carries a witness: its authority is the
         // block's claim frame. It says nothing about pruning, so a complete
-        // block of claimed transactions is not a pruned block, and the
-        // pruned-segment door (which skips transaction validation and applies
-        // the retention policy) must not take it for one.
+        // block of claimed transactions is not a pruned block, and the replay
+        // of a node's own chain must not take it for one.
         let mut signed = self
             .transactions
             .iter()

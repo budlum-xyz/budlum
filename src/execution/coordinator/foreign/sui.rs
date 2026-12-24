@@ -20,9 +20,7 @@ use crate::execution::coordinator::assets::BUDLUM_TESTNET_CHAIN_ID;
 pub const PROPOSED_SUI_ACTIVATION_HEIGHT: u64 = 0;
 
 /// Sui `Ed25519` signature scheme flag byte (`0x00`).
-///
-/// Convenience: used by Sui address derivation and signature parsers.
-pub const SUI_ED25519_FLAG: u8 = 0x00;
+pub(crate) const SUI_ED25519_FLAG: u8 = 0x00;
 
 /// Sui `TransactionData` intent prefix (`IntentScope::TransactionData = 0`, `V0 = 0`, `Sui = 0`).
 const SUI_TX_INTENT_PREFIX: [u8; 3] = [0x00, 0x00, 0x00];
@@ -89,10 +87,8 @@ fn blake2b_g(v: &mut [u64; 16], a: usize, b: usize, c: usize, d: usize, x: u64, 
 }
 
 /// Pure-Rust RFC 7693 unkeyed `BLAKE2b-256` (`32`-byte output).
-///
-/// Convenience: used by Sui address derivation, intent-message digests, and RPC object IDs.
 #[must_use]
-pub fn blake2b_256(data: &[u8]) -> [u8; 32] {
+pub(crate) fn blake2b_256(data: &[u8]) -> [u8; 32] {
     let mut h = BLAKE2B_IV;
     if let Some(h0) = h.first_mut() {
         *h0 ^= 0x0101_0020;
@@ -190,10 +186,8 @@ pub fn blake2b_256(data: &[u8]) -> [u8; 32] {
 
 /// Derive a 32-byte Sui address from an `Ed25519` public key:
 /// `BLAKE2b-256(0x00 || pubkey32)`.
-///
-/// Convenience: shared by Sui foreign-envelope recovery and wallet fixtures.
 #[must_use]
-pub fn sui_address_from_ed25519_pubkey(pubkey: &[u8; 32]) -> [u8; 32] {
+pub(crate) fn sui_address_from_ed25519_pubkey(pubkey: &[u8; 32]) -> [u8; 32] {
     let mut preimage = [0u8; 33];
     if let Some((flag_slot, rest)) = preimage.split_at_mut_checked(1) {
         if let Some(b0) = flag_slot.first_mut() {
@@ -206,10 +200,8 @@ pub fn sui_address_from_ed25519_pubkey(pubkey: &[u8; 32]) -> [u8; 32] {
 
 /// Compute the 32-byte Sui `IntentMessage` digest signed by `Ed25519` wallets:
 /// `BLAKE2b-256([0x00, 0x00, 0x00] || tx_data_bytes)`.
-///
-/// Convenience: shared by Sui foreign-envelope verification and test fixtures.
 #[must_use]
-pub fn sui_transaction_signing_digest(tx_data_bytes: &[u8]) -> [u8; 32] {
+pub(crate) fn sui_transaction_signing_digest(tx_data_bytes: &[u8]) -> [u8; 32] {
     let mut intent = Vec::with_capacity(3 + tx_data_bytes.len());
     intent.extend_from_slice(&SUI_TX_INTENT_PREFIX);
     intent.extend_from_slice(tx_data_bytes);
@@ -348,9 +340,9 @@ impl std::error::Error for SuiEnvelopeError {}
 /// Maximum raw JSON envelope byte length for `Foreign::Sui` (`256 KiB`).
 pub const MAX_SUI_ENVELOPE_BYTES: usize = 256 * 1024;
 /// Maximum inner serialized `SuiTransactionData` byte length (`128 KiB`).
-pub const MAX_SUI_TX_DATA_BYTES: usize = 128 * 1024;
+const MAX_SUI_TX_DATA_BYTES: usize = 128 * 1024;
 /// Maximum inner `ptb_json` byte length (`64 KiB`).
-pub const MAX_SUI_PTB_JSON_BYTES: usize = 64 * 1024;
+const MAX_SUI_PTB_JSON_BYTES: usize = 64 * 1024;
 
 pub fn decode_and_recover_sui_tx(
     raw_envelope: &[u8],

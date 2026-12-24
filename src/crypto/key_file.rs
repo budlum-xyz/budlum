@@ -111,12 +111,9 @@ pub fn write_durable_owner_only(path: &Path, bytes: &[u8]) -> Result<(), std::io
     Ok(())
 }
 
-/// The mode a key file is allowed to have: owner read/write, nothing else.
-pub const KEY_FILE_MODE: u32 = 0o600;
-
 /// The bits of a key file's mode that may be set. Anything outside this mask is
 /// access for a group member or for any other user on the host.
-pub const KEY_FILE_FORBIDDEN_MASK: u32 = 0o077;
+const KEY_FILE_FORBIDDEN_MASK: u32 = 0o077;
 
 /// Refuse to read a key file that is readable or writable by anyone but its
 /// owner.

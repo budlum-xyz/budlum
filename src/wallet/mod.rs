@@ -58,8 +58,7 @@ pub fn execution_refusal(verdict: &serde_json::Value) -> Option<&str> {
 mod bip39_wordlist;
 
 /// Words in a mnemonic: 256 bits of entropy and an 8-bit checksum.
-/// exposed for: wallet surface - the grant/reveal doors' readers land with the custody path.
-pub const MNEMONIC_WORDS: usize = 24;
+pub(crate) const MNEMONIC_WORDS: usize = 24;
 /// PBKDF2 iterations for a new key file (OWASP 2023 figure for SHA-256).
 pub const DEFAULT_KDF_ITERATIONS: u32 = 600_000;
 /// Maximum PBKDF2 iteration count. Values above this are a

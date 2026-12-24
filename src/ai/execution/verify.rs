@@ -203,12 +203,10 @@ pub fn expected_initial_state_root_for_proof(
 /// a prover from running the genuine guest on one input, keeping the valid
 /// STARK, and substituting an arbitrary `AiInferenceResult::output_ref`.
 ///
-/// Convenience: exposed for AI execution-proof verifiers and callers.
-///
 /// # Errors
 ///
 /// Returns an error if `output_dim == 0` or `output_ref.len() != output_dim * 4`.
-pub fn expected_mlp_output_event_digest(
+fn expected_mlp_output_event_digest(
     output_ref: &[u8],
     output_dim: usize,
 ) -> Result<[u8; 32], String> {
@@ -907,9 +905,10 @@ mod stark_path_e2e {
     /// proof's public input). The honest proof passes the same check.
     #[test]
     fn ai_execution_proof_refuses_other_weights() {
+        use crate::ai::execution::guest::encode_input_limbs;
         use crate::ai::execution::{
-            encode_input_limbs, expected_initial_state_root_for_proof, guest::prove_mlp_inference,
-            matmul_program_hash, weights_digest, FixedPointMlpSpec,
+            expected_initial_state_root_for_proof, guest::prove_mlp_inference, matmul_program_hash,
+            weights_digest, FixedPointMlpSpec,
         };
         use crate::ai::types::{
             canonical_input_commitment, AiExecutionWeights, AiInferenceRequest, AiModelId,
@@ -1187,9 +1186,11 @@ mod stark_path_e2e {
 
     #[test]
     fn full_verifier_rejects_forged_result_output_and_trailing_envelope_bytes() {
+        use crate::ai::execution::guest::encode_input_limbs;
+        use crate::ai::execution::guest::encode_output_limbs;
         use crate::ai::execution::{
-            encode_input_limbs, encode_output_limbs, guest::prove_mlp_inference,
-            guest_program_for_model, matmul_program_hash, weights_digest, FixedPointMlpSpec,
+            guest::prove_mlp_inference, guest_program_for_model, matmul_program_hash,
+            weights_digest, FixedPointMlpSpec,
         };
         use crate::ai::types::{
             canonical_input_commitment, canonical_output_commitment, AiModelId, AiRequestId,

@@ -189,10 +189,8 @@ impl DagVoterVertex {
 }
 
 /// Complete Bullshark round-DAG finality bundle committing `anchor`.
-///
-/// WIRING: Wire body verified by [`BullsharkDagAdapter`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DagWaveCommitEvidence {
+pub(crate) struct DagWaveCommitEvidence {
     pub anchor: DagAnchorVertex,
     pub causal_parents: Vec<DagCausalParent>,
     pub anchor_cert_sigs: Vec<DagBftSig>,
@@ -885,10 +883,7 @@ fn canonical_committee_map(
 ///
 /// Returns [`AdapterError::ConsensusRule`] when `network` is empty, `round` is
 /// odd or `< 2`, or `pinned` is malformed.
-///
-/// WIRING: Enforced by [`BullsharkDagAdapter`] to guarantee unique anchor
-/// finality per wave round.
-pub fn elect_dag_wave_leader(
+pub(crate) fn elect_dag_wave_leader(
     network: &str,
     pinned: &PinnedDagCommittee,
     round: u64,

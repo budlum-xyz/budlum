@@ -14,7 +14,7 @@ use crate::crypto::secp256k1_recover::{recover_address, RecoverError};
 use serde::{Deserialize, Serialize};
 
 /// Maximum RLP proof nodes accepted per transaction or receipt trie walk.
-pub const MAX_PROOF_NODES: usize = 64;
+pub(crate) const MAX_PROOF_NODES: usize = 64;
 
 /// Source-chain evidence proving who holds migration authority for `contract`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -340,7 +340,7 @@ fn uint_bytes(value: u64) -> Vec<u8> {
 
 /// Yellow Paper direct `CREATE` address derivation.
 #[must_use]
-pub fn create_address(deployer: &[u8; 20], nonce: u64) -> [u8; 20] {
+pub(crate) fn create_address(deployer: &[u8; 20], nonce: u64) -> [u8; 20] {
     let encoded = rlp::encode(&Item::List(vec![
         Item::String(deployer.to_vec()),
         Item::String(uint_bytes(nonce)),

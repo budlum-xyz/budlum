@@ -107,7 +107,7 @@ pub const FINALITY_GUARDRAILS: [ConstitutionParameterKey; 15] = [
 
 /// Every hard guardrail: the six sovereignty rules, then the fifteen
 /// finality rules.
-pub const HARD_GUARDRAILS: [ConstitutionParameterKey; 21] = [
+pub(crate) const HARD_GUARDRAILS: [ConstitutionParameterKey; 21] = [
     ConstitutionParameterKey::AiReadRequiresPollenGrant,
     ConstitutionParameterKey::NoGovernanceReadOverride,
     ConstitutionParameterKey::PermissionlessCoreNoAdminWhitelist,

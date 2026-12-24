@@ -56,19 +56,9 @@ pub enum QuantumAlertLevel {
     Level3Isolated = 3,
 }
 
-impl QuantumAlertLevel {
-    /// Returns `true` when wallets and explorers must surface the advisory banner.
-    ///
-    /// exposed for: wallet and explorer quantum-alert banners.
-    #[must_use]
-    pub const fn requires_wallet_warning(self) -> bool {
-        !matches!(self, Self::Level0Open)
-    }
-}
-
 /// Classification of what a foreign transaction intends to do under Quantum Alert rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ForeignIntentKind {
+pub(crate) enum ForeignIntentKind {
     /// General contract call, deployment, or classical-to-classical transfer.
     GeneralExecution,
     /// Pure value transfer from the foreign account's own balance to a PQ native account.
@@ -146,7 +136,7 @@ pub struct AdoptForeignAccountTx {
 
 /// Canonical digest signed by both the foreign key and the target account's policy.
 #[must_use]
-pub fn adopt_signing_digest(
+pub(crate) fn adopt_signing_digest(
     scheme: ForeignScheme,
     local_id: &[u8],
     native_pq_target: &Address,
@@ -1309,10 +1299,8 @@ fn verify_classical_adopt_proof(
 pub const MAX_HOME_KEY_STIPEND_PQ_CEILING_ATTOS: u128 = 1_000_000_000_000_000_000;
 
 /// Domain-separated signing digest for a `UOL-K1` home-key stipend call.
-///
-/// exposed for: `UOL-K1` classical-key stipend authorization.
 #[must_use]
-pub fn home_key_stipend_digest(
+pub(crate) fn home_key_stipend_digest(
     chain_id: u64,
     domain: u32,
     home_address: &[u8],

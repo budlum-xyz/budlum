@@ -59,25 +59,25 @@ pub const ADAPTER_VERSION: u32 = 1;
 pub const EVIDENCE_VERSION: u32 = 1;
 
 /// Eight-byte wire magic for serialized `MultiProverEvidence`.
-pub const MULTIPROVER_MAGIC: &[u8; 8] = b"BDLMMP01";
+const MULTIPROVER_MAGIC: &[u8; 8] = b"BDLMMP01";
 
 /// Domain tag for canonical batch state-transition commitments.
-pub const DOMAIN_MULTIPROVER_BATCH: &[u8] = b"BDLM_MULTIPROVER_BATCH_V1";
+const DOMAIN_MULTIPROVER_BATCH: &[u8] = b"BDLM_MULTIPROVER_BATCH_V1";
 
 /// Domain tag for bonded fault-proposer transition claims.
-pub const DOMAIN_MULTIPROVER_FAULT: &[u8] = b"BDLM_MULTIPROVER_FAULT_V1";
+const DOMAIN_MULTIPROVER_FAULT: &[u8] = b"BDLM_MULTIPROVER_FAULT_V1";
 
 /// Domain tag for attested re-execution committee votes.
-pub const DOMAIN_MULTIPROVER_COMMITTEE: &[u8] = b"BDLM_MULTIPROVER_COMMITTEE_V1";
+const DOMAIN_MULTIPROVER_COMMITTEE: &[u8] = b"BDLM_MULTIPROVER_COMMITTEE_V1";
 
 /// Hard ceiling on serialized `MultiProverEvidence` bytes (2 MiB, covers STARK).
-pub const MAX_MULTIPROVER_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
+const MAX_MULTIPROVER_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
 
 /// Maximum independent committee members allowed in a pinned quorum.
-pub const MAX_MULTIPROVER_COMMITTEE: usize = 128;
+const MAX_MULTIPROVER_COMMITTEE: usize = 128;
 
 /// Required minimum distinct agreeing proof families (`2` of `3`).
-pub const REQUIRED_PROVER_FAMILIES: usize = 2;
+const REQUIRED_PROVER_FAMILIES: usize = 2;
 /// The families a batch can be proved by: STARK, fault proof, committee.
 const PROVER_FAMILIES: u128 = 3;
 
@@ -342,10 +342,8 @@ pub struct MultiProverDisagreement {
 }
 
 /// Domain-separated signing preimage for `FaultWindowLeg`.
-///
-/// Convenience: exposed for fault-proposer signing tools and tests.
 #[must_use]
-pub fn fault_claim_sign_bytes(
+pub(crate) fn fault_claim_sign_bytes(
     network: &str,
     claim: &RollupBatchClaim,
     post_state_root: &[u8; 32],
@@ -368,10 +366,8 @@ pub fn fault_claim_sign_bytes(
 }
 
 /// Domain-separated signing preimage for `AttestedCommitteeLeg` votes.
-///
-/// Convenience: exposed for independent re-execution committee signers.
 #[must_use]
-pub fn committee_vote_sign_bytes(
+pub(crate) fn committee_vote_sign_bytes(
     network: &str,
     claim: &RollupBatchClaim,
     post_state_root: &[u8; 32],

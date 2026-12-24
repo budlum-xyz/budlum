@@ -23,14 +23,14 @@ pub const MAX_UNIVERSAL_DOMAINS: usize = crate::domain::registry::MAX_REGISTERED
 const _: () = assert!(MAX_UNIVERSAL_DOMAINS == crate::domain::registry::MAX_REGISTERED_DOMAINS);
 
 /// Maximum capabilities declared by a single domain record.
-pub const MAX_DOMAIN_CAPABILITIES: usize = 16;
+const MAX_DOMAIN_CAPABILITIES: usize = 16;
 
 /// The execution environment a registered domain exposes through its active
 /// object-layer charter. Derived from on-chain state, never self-declared: a
 /// domain whose charter is retired loses its execution environment in the same
 /// block, exactly like its `ObjectLayerCustody` capability.
 #[must_use]
-pub const fn execution_env_for_family(family: HomeVmFamily) -> EeId {
+pub(crate) const fn execution_env_for_family(family: HomeVmFamily) -> EeId {
     match family {
         HomeVmFamily::Evm => EeId::EVM,
         HomeVmFamily::CosmWasm => EeId::WASM,

@@ -44,16 +44,16 @@ use super::spec::{
 pub const MYSTICETI_DAG_ADAPTER_NAME: &str = "mysticeti-uncertified-dag-v1";
 
 /// Domain-separation tag for signed Mysticeti `DAG` vertices.
-pub const MYSTICETI_VERTEX_TAG: &[u8] = b"BDLM_MYSTICETI_VERTEX_V1";
+pub(crate) const MYSTICETI_VERTEX_TAG: &[u8] = b"BDLM_MYSTICETI_VERTEX_V1";
 
 /// Domain-separation tag for [`MysticetiAnchorCommitment`] digests.
-pub const MYSTICETI_COMMITMENT_TAG: &[u8] = b"BDLM_MYSTICETI_ANCHOR_V1";
+pub(crate) const MYSTICETI_COMMITMENT_TAG: &[u8] = b"BDLM_MYSTICETI_ANCHOR_V1";
 
 const ADAPTER_VERSION: u32 = 1;
 /// Canonical wire version for Mysticeti three-round wave bundles.
-pub const MYSTICETI_EVIDENCE_VERSION: u32 = 1;
+pub(crate) const MYSTICETI_EVIDENCE_VERSION: u32 = 1;
 /// Three-round direct commit wave (`r`, `r + 1`, `r + 2`).
-pub const MYSTICETI_WAVE_ROUNDS: u64 = 3;
+pub(crate) const MYSTICETI_WAVE_ROUNDS: u64 = 3;
 const PAYLOAD_MAGIC: &[u8; 8] = b"BDLMMy01";
 const MAX_PAYLOAD_BYTES: usize = 512 * 1024;
 const MAX_COMMITTEE_MEMBERS: usize = 1024;
@@ -522,7 +522,9 @@ pub fn encode_mysticeti_evidence(ev: &MysticetiWaveEvidence) -> Vec<u8> {
 ///
 /// Returns [`AdapterError`] on bad magic, unsupported version, oversized sets,
 /// trailing bytes, or truncated reads.
-pub fn decode_mysticeti_evidence(payload: &[u8]) -> Result<MysticetiWaveEvidence, AdapterError> {
+pub(crate) fn decode_mysticeti_evidence(
+    payload: &[u8],
+) -> Result<MysticetiWaveEvidence, AdapterError> {
     if payload.len() > MAX_PAYLOAD_BYTES {
         return Err(AdapterError::Malformed {
             offset: 0,

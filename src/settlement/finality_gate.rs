@@ -16,8 +16,36 @@ use crate::consensus::universal_finality::{
     FinalityBucket, FinalityGuarantee, FinalityPendingReason, FinalityVerdict,
     GlobalFinalityCertificate, JoinWork, RouteFinalityBound,
 };
-use crate::cross_domain::external::phase_a_dual::{classify_root_proof_status, RootProofStatus};
 use crate::settlement::registries::SettlementRegistries;
+
+/// How many blocks the aggregate proof may lag the tip before a header reads
+/// `DelayExceeded`.
+const MAX_BATCH_PROOF_DELAY_BLOCKS: u64 = 8;
+
+/// Where a block stands against the height the aggregate proof covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootProofStatus {
+    /// Covered by an anchored aggregate proof (`block_height <= proven_height`).
+    Proven,
+    /// Not proven yet, within `MAX_BATCH_PROOF_DELAY_BLOCKS`.
+    PendingProof { blocks_behind: u64 },
+    /// The proof lags further than `MAX_BATCH_PROOF_DELAY_BLOCKS`.
+    DelayExceeded { blocks_behind: u64 },
+}
+
+/// Classify `block_height` against `proven_height`.
+#[must_use]
+pub const fn classify_root_proof_status(block_height: u64, proven_height: u64) -> RootProofStatus {
+    if block_height <= proven_height {
+        return RootProofStatus::Proven;
+    }
+    let lag = block_height - proven_height;
+    if lag <= MAX_BATCH_PROOF_DELAY_BLOCKS {
+        RootProofStatus::PendingProof { blocks_behind: lag }
+    } else {
+        RootProofStatus::DelayExceeded { blocks_behind: lag }
+    }
+}
 
 /// Minimum batch-proof liveness level required by a value gate.
 ///
@@ -465,9 +493,7 @@ pub fn check_certificate_value_gate(
 /// Returns [`ValueGateRefusal::RequiredBindMissing`] naming both bit sets when
 /// the row is present and under-bound, and [`ValueGateRefusal::DomainMissing`]
 /// when it is absent.
-/// WIRING: production path is `check_certificate_value_gate` (CLI `bud` and the
-/// RPC value gate call it; this helper is the binds half of that door).
-pub fn enforce_required_binds(
+pub(crate) fn enforce_required_binds(
     cert: &GlobalFinalityCertificate,
     domain_id: u32,
     required_binds: FinalityBinds,
@@ -508,9 +534,7 @@ pub fn enforce_required_binds(
 ///
 /// Returns [`ValueGateRefusal::QuantumPostureUnfit`] when the alarm is active and
 /// the watched domain's posture does not `survive_crqc`.
-/// WIRING: production path is `check_certificate_value_gate` (CLI `bud` and the
-/// RPC value gate call it; this helper is the posture half of that door).
-pub fn enforce_quantum_posture(
+pub(crate) fn enforce_quantum_posture(
     sentry: &crate::cross_domain::external::sentry::ConsensusSentry,
     domain_id: u32,
 ) -> Result<(), ValueGateRefusal> {

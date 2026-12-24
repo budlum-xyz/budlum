@@ -27,12 +27,10 @@ use std::time::Duration;
 /// How often a feed looks for new blocks.
 const POLL: Duration = Duration::from_secs(1);
 /// The most blocks a feed sends per poll.
-/// exposed for: the RPC surface - method handlers land with the subscription wiring.
 pub const MAX_BLOCKS_PER_TICK: u64 = 64;
 
 /// How many of the newest finalized heads a feed watches for a grade change.
-/// exposed for: the RPC surface - the subscription tests read the bound.
-pub const REGRADE_WINDOW: usize = 16;
+const REGRADE_WINDOW: usize = 16;
 
 /// `item` with the block's finality status under `finality`, when the item
 /// is a block object and there is a status.

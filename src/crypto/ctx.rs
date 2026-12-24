@@ -61,8 +61,7 @@ pub const POA_V2: &[u8] = b"BDLM/POA/V2";
 /// Storage deal and channel.
 pub const STORAGE_V2: &[u8] = b"BDLM/STORAGE/V2";
 /// Pollen.
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-pub const POLLEN_V2: &[u8] = b"BDLM/POLLEN/V2";
+const POLLEN_V2: &[u8] = b"BDLM/POLLEN/V2";
 /// Identity registry.
 pub const IDENTITY_V2: &[u8] = b"BDLM/IDENTITY/V2";
 /// Peer identity.
@@ -73,15 +72,13 @@ const PEER_V1: &[u8] = b"BDLM/PEER/V1";
 /// key; the slot is reused, so the table indices do not move.
 const RECOVERY_V1: &[u8] = b"BDLM/RECOVERY/V1";
 /// HCLE commitment record.
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-pub const HCLE_V1: &[u8] = b"BDLM/HCLE/V1";
+const HCLE_V1: &[u8] = b"BDLM/HCLE/V1";
 /// Canary proof.
 pub const CANARY_V1: &[u8] = b"BDLM/CANARY/V1";
 /// Retired with the reseal certificate. Kept for the frozen table indices.
 const RESEAL_V1: &[u8] = b"BDLM/RESEAL/V1";
 /// Release signature.
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-pub const RELEASE_V1: &[u8] = b"BDLM/RELEASE/V1";
+const RELEASE_V1: &[u8] = b"BDLM/RELEASE/V1";
 
 /// V5 user transaction (ML-DSA-87 alone). Devnet only: `TxV7` replaces it.
 pub const TX_V5: &[u8] = b"BDLM/TX/V5";
@@ -118,9 +115,6 @@ pub const APB_LEVEL_V1: &[u8] = b"BDLM/APB_LEVEL/V1";
 /// Universal Execution Layer transaction envelope (`UelTx`), signed by the
 /// sender's account policy.
 pub const UEL_TX_V1: &[u8] = b"BDLM/UEL_TX/V1";
-/// A buyer's account-policy signature over a Data Market purchase
-/// (`data_market::PurchaseAuthorization`).
-pub const DATA_PURCHASE_V1: &[u8] = b"BDLM/DATA_PURCHASE/V1";
 
 /// Aggregator ownership attestation over a segment's `tick_pi`.
 const AGG_SEGMENT_V1: &[u8] = b"BDLM/AGG_SEGMENT/V1";
@@ -156,7 +150,7 @@ const REMOVED: &[&[u8]] = &[b"BDLM/TX/V9", b"BDLM/AUTH_POLICY/V1", SEAL_V1, BLOC
 /// own: it is one part of an AND signature, either of an account policy
 /// ([`ACCOUNT_POLICY`]) or of a proof-of-authority domain's authority pair
 /// with Ed25519 ([`POA_V2`]).
-pub const ML_DSA_87_AND_ROLES: [&[u8]; 10] = [
+pub const ML_DSA_87_AND_ROLES: [&[u8]; 9] = [
     TX_V10,
     AUTH_POLICY_V2,
     KEY_BINDING_V1,
@@ -165,7 +159,6 @@ pub const ML_DSA_87_AND_ROLES: [&[u8]; 10] = [
     IDENTITY_ADDR_LINK_V1,
     IDENTITY_V2,
     OFFLINE_VOUCHER_V1,
-    DATA_PURCHASE_V1,
     POA_V2,
 ];
 
@@ -174,10 +167,9 @@ pub const ML_DSA_87_AND_ROLES: [&[u8]; 10] = [
 /// itself to its owner), and the statements an account owner makes off the
 /// transaction path (adopting a foreign account, linking an address to an
 /// identity, a subject's consent to a credential or a guardian's approval of
-/// a DID recovery, an offline spend voucher, a Data Market purchase). The
-/// context is bound into every domain's signature, so a signature under one
+/// a DID recovery, an offline spend voucher). The context is bound into every domain's signature, so a signature under one
 /// is never a signature under another.
-pub const ACCOUNT_POLICY: [&[u8]; 9] = [
+pub const ACCOUNT_POLICY: [&[u8]; 8] = [
     TX_V10,
     AUTH_POLICY_V2,
     KEY_BINDING_V1,
@@ -186,7 +178,6 @@ pub const ACCOUNT_POLICY: [&[u8]; 9] = [
     IDENTITY_ADDR_LINK_V1,
     IDENTITY_V2,
     OFFLINE_VOUCHER_V1,
-    DATA_PURCHASE_V1,
 ];
 
 /// This constant is exposed for the tests in `src/crypto/primitives.rs` and for library users through the re-export in `src/crypto/domain_tags.rs`.
@@ -217,7 +208,8 @@ pub const TABLE: &[&[u8]] = &[
 
 /// Registered extras for signing surfaces that exist today and have no row in
 /// table.
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
+///
+/// WIRING: `src/crypto/domain_tags.rs` lists it as `PQ_CTX_EXTRAS`.
 pub const EXTRAS: &[&[u8]] = &[
     TX_V5,
     TX_V6,
@@ -230,7 +222,6 @@ pub const EXTRAS: &[&[u8]] = &[
     ADOPT_FOREIGN_V1,
     APB_LEVEL_V1,
     UEL_TX_V1,
-    DATA_PURCHASE_V1,
     AGG_SEGMENT_V1,
     IDENTITY_ADDR_LINK_V1,
     OFFLINE_VOUCHER_V1,

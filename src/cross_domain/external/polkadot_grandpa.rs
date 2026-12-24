@@ -220,7 +220,7 @@ struct GrandpaJustificationWire {
 ///
 /// Public: exposed for relayers, justification builders, and header verification.
 #[must_use]
-pub fn compute_grandpa_header_hash(
+pub(crate) fn compute_grandpa_header_hash(
     network: &str,
     number: u64,
     parent_hash: &Hash32,
@@ -259,7 +259,7 @@ pub fn compute_grandpa_header_hash(
 ///
 /// Public: exposed for GRANDPA precommit signing and equivocation verification.
 #[must_use]
-pub fn grandpa_precommit_sign_bytes(
+pub(crate) fn grandpa_precommit_sign_bytes(
     network: &str,
     set_id: u64,
     round: u64,
@@ -328,7 +328,7 @@ fn parse_authority_table(
 ///
 /// Returns [`AdapterError::ConsensusRule`] if `authorities` violates set bounds,
 /// uniqueness, or non-zero weight rules.
-pub fn compute_grandpa_authority_set_hash(
+pub(crate) fn compute_grandpa_authority_set_hash(
     set_id: u64,
     authorities: &[GrandpaAuthority],
 ) -> Result<Hash32, AdapterError> {

@@ -285,12 +285,6 @@ const BUDGETS: &[Budget] = &[
         reason: "the governance-pinned inline family specs are one data table, a spec literal per family; splitting it would scatter the pins a reviewer compares side by side",
     },
     Budget {
-        file: "src/registry/mobile_runtime.rs",
-        lint: "clippy::cast_possible_truncation",
-        count: 2,
-        reason: "two `const` thresholds read from the validator class table, whose hours are far below u32::MAX; `u32::try_from` is not usable in a const item",
-    },
-    Budget {
         file: "src/cross_domain/bridge.rs",
         lint: "clippy::too_many_arguments",
         count: 1,

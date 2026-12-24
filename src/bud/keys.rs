@@ -51,9 +51,6 @@ const KEYPKG_INFO_TAG: &[u8] = b"BDLM_BUD_KEYPKG_INFO_V1";
 pub const KEYPKG_PLAINTEXT_LEN: usize = 64;
 
 /// Errors sealing or opening key packages and the client dedup backup.
-///
-/// Convenience: the error of `seal_key_package` and `open_key_package`, which
-/// `src/bud/grants.rs` calls.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyPkgBudError {
     /// HPKE X-Wing envelope error.

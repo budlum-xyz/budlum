@@ -15,7 +15,6 @@ pub mod account_abstraction;
 pub mod aggregation;
 pub mod ai;
 pub mod ai_inference;
-pub mod bat3;
 pub mod bns;
 pub mod bud;
 pub mod budlumxyz;

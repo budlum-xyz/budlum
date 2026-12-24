@@ -277,9 +277,6 @@ pub struct Mempool {
     /// bundle admission, so ordinary admission pays nothing for it.
     journal: Option<BundleJournal>,
 
-    /// Per-envelope UEL and duty lanes with isolated entry/byte budgets.
-    lanes: crate::mempool::lanes::MultiLaneMempool,
-
     /// Transactions that had to make room for another sender's since the
     /// start.
     evicted: u64,
@@ -388,7 +385,6 @@ impl Mempool {
             authority_cache: crate::mempool::authority_cache::AuthorityCache::default(),
             duty_validators: std::collections::HashSet::new(),
             journal: None,
-            lanes: crate::mempool::lanes::MultiLaneMempool::new(1024, 16 * 1024 * 1024),
             evicted: 0,
             expired: 0,
         }
@@ -399,44 +395,6 @@ impl Mempool {
     #[must_use]
     pub(crate) const fn dropped(&self) -> (u64, u64) {
         (self.evicted, self.expired)
-    }
-
-    /// Enqueues a typed UEL or duty envelope into its isolated lane.
-    ///
-    /// exposed for: compatibility RPC gateways and duty gossip.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn enqueue_lane_envelope(
-        &mut self,
-        entry: crate::mempool::lanes::LaneEntry,
-    ) -> Result<(), MempoolError> {
-        let now_unix_s = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        self.lanes
-            .admit(entry, now_unix_s)
-            .map_err(|e| MempoolError::InvalidTransaction(format!("{e:?}")))
-    }
-
-    /// Selects ready UEL and duty envelopes across all lanes up to `block_bgu_limit`.
-    ///
-    /// exposed for: proposer block assembly.
-    #[must_use]
-    pub fn select_lane_envelopes(
-        &self,
-        block_bgu_limit: u64,
-    ) -> Vec<crate::mempool::lanes::LaneEntry> {
-        self.lanes.select_for_block(0, block_bgu_limit)
-    }
-
-    /// Number of queued entries in `lane`.
-    ///
-    /// exposed for: operator metrics and compatibility RPC status.
-    #[must_use]
-    pub fn lane_len(&self, lane: crate::mempool::lanes::LaneKind) -> usize {
-        self.lanes.lane_len(lane)
     }
 
     /// Adopt the chain-state scheme registry for admission checks.

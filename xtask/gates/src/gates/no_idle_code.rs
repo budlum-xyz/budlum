@@ -39,6 +39,12 @@
 //! belongs to whoever reviews the diff: prose is visible, and an unwired
 //! item without the note is still the finding.
 //!
+//! A note names a door outside production code, so there has to be one: a note
+//! settles nothing for an item that no test, fuzz target, example, contract
+//! crate, tool, page or phone app names either. Such an item has never run. An
+//! item handed to a macro (`#[wasm_bindgen]`, `#[rpc]`) is left to its note,
+//! because the outside calls the name the macro makes.
+//!
 //! # What counts as a reference
 //!
 //! Any mention of the name in another production `.rs` file, after the file
@@ -77,6 +83,13 @@
 //! gate still refuses is one nothing but tests names. A plain `pub` item gets
 //! no such answer, because rustc has to assume an outside caller.
 //!
+//! A type is also reached through the signature it stands in: `let row =
+//! table.first();` uses the row's type and names it nowhere. Such a type cannot
+//! be narrowed either, because `private_interfaces` refuses it in a public
+//! signature. So a type a public function, constant, trait or a public field of
+//! a live type names in the same file is settled, and the item that carries it
+//! answers for itself. Types that only carry one another settle nothing.
+//!
 //! # What is out of scope
 //!
 //! * `tests/`, `benches/`, `fuzz/`, `examples/` - not production.
@@ -110,6 +123,27 @@ const SKIP_DIRS: &[&str] = &[
 
 /// The recorded set of items that were already idle.
 const BASELINE_PATH: &str = ".github/idle-code-baseline.txt";
+
+/// Every root whose code can be the door a note speaks of.
+const NAMING_ROOTS: &[&str] = &[
+    "src",
+    "budzero",
+    "crates",
+    "bud",
+    "tests",
+    "benches",
+    "examples",
+    "fuzz",
+    "mobile",
+    "execution",
+    "contracts",
+    "browser-extension",
+    "xtask",
+];
+
+/// The languages a caller outside production Rust code is written in: Rust, a
+/// web page or script, and the phone apps.
+const CALLER_EXTENSIONS: &[&str] = &["rs", "js", "mjs", "html", "kt", "swift"];
 
 /// Names that are reached from outside the tree and can never be proven idle
 /// by reading it.
@@ -822,6 +856,21 @@ fn bare_const_name(rest: &str) -> Option<String> {
 struct Exempt {
     module: bool,
     names: BTreeSet<String>,
+    /// Items under an attribute whose macro makes the name callers use.
+    generated: BTreeSet<String>,
+}
+
+/// Attributes that generate the name an outside caller uses.
+const GENERATING_ATTRS: &[&str] = &["#[wasm_bindgen", "#[rpc("];
+
+/// Whether an attribute directly above line `at` hands the item to a macro.
+fn is_generated(lines: &[&str], at: usize) -> bool {
+    lines[..at]
+        .iter()
+        .rev()
+        .map(|line| line.trim_start())
+        .take_while(|line| line.starts_with("#[") || line.starts_with("//"))
+        .any(|line| GENERATING_ATTRS.iter().any(|attr| line.starts_with(attr)))
 }
 
 /// True when the line carries an exemption token followed by some text. A bare
@@ -860,6 +909,7 @@ fn exemptions_in(text: &str, rel: &str, root: &Path) -> Exempt {
         break;
     }
     let mut names = BTreeSet::new();
+    let mut generated = BTreeSet::new();
     for (i, line) in lines.iter().enumerate() {
         let t = line.trim_start();
         // `pub(crate)` is a declaration the scan reports, so the reader has
@@ -904,6 +954,9 @@ fn exemptions_in(text: &str, rel: &str, root: &Path) -> Exempt {
         {
             continue;
         }
+        if is_generated(&lines, i) {
+            generated.insert(ident.clone());
+        }
         let from = i.saturating_sub(EXEMPT_LOOKBACK);
         // The note belongs to the nearest declaration below it: another `pub`
         // line between the note and this item ends its reach.
@@ -924,7 +977,267 @@ fn exemptions_in(text: &str, rel: &str, root: &Path) -> Exempt {
             names.insert(ident);
         }
     }
-    Exempt { module, names }
+    Exempt {
+        module,
+        names,
+        generated,
+    }
+}
+
+/// The words a declaration of an item starts with. A name behind one of them
+/// is being defined, not used.
+const DECLARING: &[&str] = &[
+    "fn", "struct", "enum", "trait", "type", "const", "static", "mod", "union",
+];
+
+/// Every identifier of a scrubbed file that stands somewhere else than in its
+/// own declaration.
+fn names_used_in(scrubbed: &str, out: &mut BTreeSet<String>) {
+    let mut previous = "";
+    for word in scrubbed.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+        if word.is_empty() {
+            continue;
+        }
+        if !DECLARING.contains(&previous) {
+            out.insert(word.to_string());
+        }
+        previous = word;
+    }
+}
+
+/// Every name some code of the repository uses, tests included. A re-export is
+/// a declaration of intent here as well and names nothing.
+fn names_used_anywhere(root: &Path) -> BTreeSet<String> {
+    let mut files = Vec::new();
+    for dir in NAMING_ROOTS {
+        walk_callers(&root.join(dir), &mut files);
+    }
+    let mut out = BTreeSet::new();
+    for path in files {
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if path.extension().is_some_and(|ext| ext == "rs") {
+            let code = strip_use_statements(&strip_comments_and_strings(&text));
+            names_used_in(&code, &mut out);
+        } else {
+            out.extend(identifiers_in(&text));
+        }
+    }
+    out
+}
+
+/// One place of a file's public surface that names types: the public type
+/// whose field or variant it is, or [`None`] when it answers for itself.
+struct Signature {
+    carrier: Option<String>,
+    names: BTreeSet<String>,
+}
+
+/// The end of the text from `from` up to the first of `stops` outside every
+/// bracket.
+fn signature_end(code: &str, from: usize, stops: &[u8]) -> usize {
+    let bytes = code.as_bytes();
+    let mut depth = 0i32;
+    let mut at = from;
+    while at < bytes.len() {
+        let c = bytes[at];
+        if depth == 0 && stops.contains(&c) {
+            break;
+        }
+        match c {
+            b'(' | b'[' | b'<' => depth += 1,
+            // The arrow of a return type closes nothing.
+            b'>' if at > 0 && bytes[at - 1] == b'-' => {}
+            b')' | b']' | b'>' => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    at
+}
+
+/// The matching `}` of the `{` at `open`.
+fn block_end(code: &str, open: usize) -> usize {
+    let mut depth = 0i32;
+    for (at, c) in code.bytes().enumerate().skip(open) {
+        match c {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return at;
+                }
+            }
+            _ => {}
+        }
+    }
+    code.len()
+}
+
+/// Where a word stands in `code`, as a whole word.
+fn word_positions(code: &str, word: &str) -> Vec<usize> {
+    let is_word = |c: Option<&u8>| c.is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_');
+    let bytes = code.as_bytes();
+    code.match_indices(word)
+        .map(|(at, _)| at)
+        .filter(|&at| {
+            !is_word(at.checked_sub(1).and_then(|before| bytes.get(before)))
+                && !is_word(bytes.get(at + word.len()))
+        })
+        .collect()
+}
+
+/// The public signatures of one scrubbed file.
+fn signatures_in(code: &str) -> Vec<Signature> {
+    let mut out = Vec::new();
+    let mut add = |carrier: Option<&str>, text: &str| {
+        out.push(Signature {
+            carrier: carrier.map(str::to_string),
+            names: identifiers_in(text),
+        });
+    };
+    for at in word_positions(code, "pub") {
+        let rest = code[at + 3..].trim_start();
+        if rest.starts_with('(') {
+            continue;
+        }
+        let from = code.len() - rest.len();
+        let head = rest
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .find(|word| !["async", "unsafe", "extern", "C", ""].contains(word))
+            .unwrap_or("");
+        let name = |keyword: &str| {
+            rest[keyword.len()..]
+                .trim_start()
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .next()
+                .unwrap_or("")
+                .to_string()
+        };
+        match head {
+            "fn" | "const" | "static" => {
+                add(None, &code[from..signature_end(code, from, b"{;=")]);
+            }
+            "type" => add(
+                Some(&name("type")),
+                &code[from..signature_end(code, from, b";")],
+            ),
+            "trait" => {
+                let open = signature_end(code, from, b"{;");
+                add(Some(&name("trait")), &code[from..block_end(code, open)]);
+            }
+            "enum" => {
+                let open = signature_end(code, from, b"{;");
+                add(Some(&name("enum")), &code[open..block_end(code, open)]);
+            }
+            "struct" => {
+                let carrier = name("struct");
+                let start = from + "struct".len();
+                let open = code[start..]
+                    .find(['{', '(', ';'])
+                    .map_or(code.len(), |found| start + found);
+                let end = match code.as_bytes().get(open) {
+                    Some(b'{') => block_end(code, open),
+                    Some(b'(') => signature_end(code, open + 1, b";"),
+                    _ => open,
+                };
+                let body = &code[open..end];
+                for field in word_positions(body, "pub") {
+                    if !body[field + 3..].trim_start().starts_with('(') {
+                        let stop = signature_end(body, field, b",}");
+                        add(Some(&carrier), &body[field..stop]);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // An associated type of a trait impl is as public as the trait.
+    for at in word_positions(code, "type") {
+        if inside_trait_impl(code, at) {
+            add(None, &code[at..signature_end(code, at, b";")]);
+        }
+    }
+    out
+}
+
+/// The idle types a public signature of their own file carries, directly or
+/// through the public fields of a type that is itself live or carried.
+fn carried_types(idle: &[&Item], scrubbed: &BTreeMap<String, String>) -> BTreeSet<String> {
+    let mut carried = BTreeSet::new();
+    let mut by_file: BTreeMap<&str, Vec<&Item>> = BTreeMap::new();
+    for item in idle {
+        if ["struct", "enum", "trait", "type"].contains(&item.kind) {
+            by_file.entry(&item.file).or_default().push(item);
+        }
+    }
+    for (file, items) in by_file {
+        let Some(code) = scrubbed.get(file) else {
+            continue;
+        };
+        let mut open: BTreeSet<&str> = items.iter().map(|item| item.name.as_str()).collect();
+        let signatures = signatures_in(code);
+        loop {
+            let settled: Vec<&str> = open
+                .iter()
+                .copied()
+                .filter(|name| {
+                    signatures.iter().any(|signature| {
+                        signature.names.contains(*name)
+                            && signature
+                                .carrier
+                                .as_deref()
+                                .is_none_or(|carrier| !open.contains(carrier))
+                    })
+                })
+                .collect();
+            if settled.is_empty() {
+                break;
+            }
+            for name in settled {
+                open.remove(name);
+            }
+        }
+        carried.extend(
+            items
+                .iter()
+                .filter(|item| !open.contains(item.name.as_str()))
+                .map(|item| item.key()),
+        );
+    }
+    carried
+}
+
+/// Every source file under `root` that can call, tests and fuzz targets
+/// included.
+fn walk_callers(root: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in rd.filter_map(Result::ok) {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if kind.is_dir() {
+            if !["target", ".git", "node_modules", "corpus"].contains(&name.as_ref()) {
+                walk_callers(&entry.path(), out);
+            }
+        } else if kind.is_file()
+            && name
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| CALLER_EXTENSIONS.contains(&ext))
+        {
+            out.push(entry.path());
+        }
+    }
 }
 
 fn walk_rs(root: &Path, out: &mut Vec<PathBuf>) {
@@ -973,6 +1286,9 @@ struct Scan {
     /// out of the failure set but counted, so the note is a map, not an
     /// eraser.
     exempt_keys: BTreeSet<String>,
+    /// Item keys of idle items whose note settles nothing, because no code of
+    /// the repository names them.
+    unnamed_keys: BTreeSet<String>,
 }
 
 fn read_sources(root: &Path) -> Vec<(String, String)> {
@@ -999,6 +1315,31 @@ fn read_sources(root: &Path) -> Vec<(String, String)> {
     sources
 }
 
+/// The noted items a note settles, and those it does not because no code
+/// names them.
+fn settle_notes<'a>(
+    root: &Path,
+    noted: impl Iterator<Item = &'a Item>,
+    exemptions: &BTreeMap<String, Exempt>,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let named = names_used_anywhere(root);
+    let mut settled = BTreeSet::new();
+    let mut unnamed = BTreeSet::new();
+    for item in noted {
+        let Some(ex) = exemptions.get(&item.file) else {
+            continue;
+        };
+        if ex.module || ex.names.contains(&item.name) {
+            if named.contains(&item.name) || ex.generated.contains(&item.name) {
+                settled.insert(item.key());
+            } else {
+                unnamed.insert(item.key());
+            }
+        }
+    }
+    (settled, unnamed)
+}
+
 fn scan(root: &Path) -> Scan {
     let sources = read_sources(root);
     let test_only: Vec<String> = sources
@@ -1010,13 +1351,10 @@ fn scan(root: &Path) -> Scan {
     let mut imports: BTreeMap<String, Imports> = BTreeMap::new();
     let mut exemptions: BTreeMap<String, Exempt> = BTreeMap::new();
     for (rel, text) in sources {
-        if test_only.iter().any(|t| {
-            if t.ends_with('/') {
-                rel.starts_with(t.as_str())
-            } else {
-                rel == *t
-            }
-        }) {
+        if test_only
+            .iter()
+            .any(|t| rel == *t || (t.ends_with('/') && rel.starts_with(t.as_str())))
+        {
             continue;
         }
         let prose_free = strip_comments_and_strings(&strip_cfg_test(&text));
@@ -1089,23 +1427,29 @@ fn scan(root: &Path) -> Scan {
             idle.push(item.clone());
         }
     }
+    let carried = carried_types(
+        &idle
+            .iter()
+            .chain(unreached_ambiguous.iter())
+            .collect::<Vec<_>>(),
+        &scrubbed,
+    );
+    idle.retain(|item| !carried.contains(&item.key()));
+    unreached_ambiguous.retain(|item| !carried.contains(&item.key()));
     idle.sort();
     unreached_ambiguous.sort();
-    let mut exempt_keys = BTreeSet::new();
-    for item in idle.iter().chain(unreached_ambiguous.iter()) {
-        let Some(ex) = exemptions.get(&item.file) else {
-            continue;
-        };
-        if ex.module || ex.names.contains(&item.name) {
-            exempt_keys.insert(item.key());
-        }
-    }
+    let (exempt_keys, unnamed_keys) = settle_notes(
+        root,
+        idle.iter().chain(unreached_ambiguous.iter()),
+        &exemptions,
+    );
     Scan {
         idle,
         total_items,
         ambiguous,
         unreached_ambiguous,
         exempt_keys,
+        unnamed_keys,
     }
 }
 
@@ -1175,7 +1519,12 @@ pub fn run(root: &Path) -> Result<String, String> {
         let n = new_idle.len();
         let mut msg = format!("{n} newly idle public item(s):\n");
         for item in new_idle.iter().take(report_limit()) {
-            let _ = writeln!(msg, "  {}: pub {} {}", item.file, item.kind, item.name);
+            let why = if scan_result.unnamed_keys.contains(&item.key()) {
+                " (noted, and no test, tool or crate names it)"
+            } else {
+                ""
+            };
+            let _ = writeln!(msg, "  {}: pub {} {}{why}", item.file, item.kind, item.name);
         }
         if n > report_limit() {
             let _ = writeln!(msg, "  ... and {} more", n - report_limit());
@@ -1808,7 +2157,7 @@ const WIRING_CANARIES: &[WiringCanary] = &[
         tag: "wiring_item",
         files: &[(
             "src/staged.rs",
-            "/// WIRING: driven by the health layer when that slice lands.\npub fn staged_helper() -> u32 { 8 }\n",
+            "/// WIRING: driven by the health layer when that slice lands.\npub fn staged_helper() -> u32 { 8 }\n#[cfg(test)]\nmod tests {\n    fn t() { super::staged_helper(); }\n}\n",
         )],
         accepted: true,
         failure: "an item with a WIRING: note above it was reported idle",
@@ -1821,10 +2170,77 @@ const WIRING_CANARIES: &[WiringCanary] = &[
         tag: "wiring_crate_item",
         files: &[(
             "src/staged_crate.rs",
-            "/// WIRING: called from the policy refresh beside it today.\npub(crate) fn staged_crate_helper() -> u32 { 10 }\n",
+            "/// WIRING: called from the policy refresh beside it today.\npub(crate) fn staged_crate_helper() -> u32 { 10 }\n#[cfg(test)]\nmod tests {\n    fn t() { super::staged_crate_helper(); }\n}\n",
         )],
         accepted: true,
         failure: "a pub(crate) item with a WIRING: note above it was reported idle",
+    },
+    // A note over an item nothing names, not even a test, is a promise about
+    // code that has never run.
+    WiringCanary {
+        tag: "wiring_unnamed",
+        files: &[(
+            "src/unnamed.rs",
+            "/// WIRING: driven by the health layer when that slice lands.\npub fn never_run_helper() -> u32 { 8 }\n",
+        )],
+        accepted: false,
+        failure: "a WIRING: note settled an item no code names",
+    },
+    // A page that calls the item is a caller like a test.
+    WiringCanary {
+        tag: "wiring_named_by_a_page",
+        files: &[
+            (
+                "src/for_a_page.rs",
+                "/// WIRING: called by the wallet page.\npub fn page_helper() -> u32 { 8 }\n",
+            ),
+            ("crates/web/index.html", "<script>page_helper()</script>\n"),
+        ],
+        accepted: true,
+        failure: "a noted item a web page calls was reported idle",
+    },
+    // The outside calls the name a macro makes, so the note is enough.
+    WiringCanary {
+        tag: "wiring_generated",
+        files: &[(
+            "src/generated_name.rs",
+            "/// WIRING: called from JavaScript as `other`.\n#[wasm_bindgen(js_name = other)]\npub fn exported_helper() -> u32 { 8 }\n",
+        )],
+        accepted: true,
+        failure: "a noted item exported by a macro was reported idle",
+    },
+    // A type a public signature of its own file names is used through it.
+    WiringCanary {
+        tag: "type_in_a_signature",
+        files: &[
+            (
+                "src/carried.rs",
+                "pub struct CarriedRow { pub inner: CarriedInner }\npub enum CarriedInner { One }\npub fn carried_first() -> Option<CarriedRow> { None }\n",
+            ),
+            ("src/carrier.rs", "fn c() -> bool { crate::carried::carried_first().is_some() }\n"),
+        ],
+        accepted: true,
+        failure: "a type that stands in a public signature was reported idle",
+    },
+    // Types that only carry one another are used by nobody.
+    WiringCanary {
+        tag: "types_carrying_each_other",
+        files: &[(
+            "src/ring.rs",
+            "pub struct RingRow { pub inner: Vec<RingInner> }\npub enum RingInner { One(Box<RingRow>) }\n",
+        )],
+        accepted: false,
+        failure: "two types that only name each other passed",
+    },
+    // A name in a body or in a private field is no signature.
+    WiringCanary {
+        tag: "type_in_a_body",
+        files: &[(
+            "src/body.rs",
+            "pub struct BodyOnly;\nstruct Holder { inner: BodyOnly }\nfn body_only() { let _ = Holder { inner: BodyOnly }; }\n",
+        )],
+        accepted: false,
+        failure: "a pub type only private code of its file names passed",
     },
     // A crate-visible item its own file calls is live: rustc proves it, and
     // the wider visibility serves the tests of another module.
@@ -1862,7 +2278,7 @@ const WIRING_CANARIES: &[WiringCanary] = &[
         tag: "wiring_module",
         files: &[(
             "src/staged_mod.rs",
-            "//! A staged slice, waiting on its door.\n//!\n//! WIRING: the intake quorum slice is the production caller.\n\npub fn staged_whole_module() -> u32 { 9 }\n",
+            "//! A staged slice, waiting on its door.\n//!\n//! WIRING: the intake quorum slice is the production caller.\n\npub fn staged_whole_module() -> u32 { 9 }\n#[cfg(test)]\nmod tests {\n    fn t() { super::staged_whole_module(); }\n}\n",
         )],
         accepted: true,
         failure: "a module-header WIRING: note did not settle the module",
@@ -1925,7 +2341,7 @@ const WIRING_CANARIES: &[WiringCanary] = &[
         files: &[
             (
                 "src/bud/real_note.rs",
-                "/// Convenience: called from `src/bud/real_caller.rs`.\npub fn real_door() -> u32 { 7 }\n",
+                "/// Convenience: called from `src/bud/real_caller.rs`.\npub fn real_door() -> u32 { 7 }\n#[cfg(test)]\nmod tests {\n    fn t() { super::real_door(); }\n}\n",
             ),
             ("src/bud/real_caller.rs", "fn calls_nothing_public() -> u32 { 8 }\n"),
         ],
@@ -1939,7 +2355,7 @@ const WIRING_CANARIES: &[WiringCanary] = &[
         files: &[
             (
                 "src/bud/wrapped_note.rs",
-                "/// Convenience: what the door returns, which\n/// `src/bud/wrapped_caller.rs` reads.\npub fn wrapped_door() -> u32 { 9 }\n",
+                "/// Convenience: what the door returns, which\n/// `src/bud/wrapped_caller.rs` reads.\npub fn wrapped_door() -> u32 { 9 }\n#[cfg(test)]\nmod tests {\n    fn t() { super::wrapped_door(); }\n}\n",
             ),
             ("src/bud/wrapped_caller.rs", "fn reads_nothing_public() -> u32 { 10 }\n"),
         ],
@@ -2080,7 +2496,8 @@ pub fn self_test() -> Result<String, String> {
          re-exported or commented one FAILs, a privately imported trait PASSes and a re-exported \
          or test-imported one FAILs, baseline exempts, stale baseline FAILs, an unmentioned \
          ambiguous name FAILs, a mentioned one PASSes, empty tree FAILs, a WIRING: note \
-         PASSes at item and module level, an expired or foreign note FAILs).",
+         PASSes at item and module level, an expired or foreign note and one over an item no \
+         code names FAIL, a type in a public signature PASSes and a ring of types FAILs).",
     ))
 }
 

@@ -357,7 +357,7 @@ impl ObjectLayerTx {
                 registry.challenge(ctx.signer, *class, ctx.height)?;
             }
             Self::Rebut { class } => {
-                registry.rebut(ctx.signer, *class, ctx.height)?;
+                registry.rebut(ctx.signer, *class)?;
             }
             Self::GuestPlace {
                 class,

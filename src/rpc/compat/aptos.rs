@@ -828,7 +828,7 @@ impl AptosCompatGateway {
         }
     }
 
-    pub fn handle_rest(
+    pub(crate) fn handle_rest(
         &mut self,
         method: &str,
         path: &str,

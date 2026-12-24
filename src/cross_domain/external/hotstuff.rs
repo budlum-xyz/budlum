@@ -279,8 +279,7 @@ fn verify_single_qc(
 }
 
 /// Domain-separation tag for HotStuff/Jolteon pacemaker timeout votes.
-/// WIRING: exposed for external `HotStuff` pacemaker timeout signers and verifiers.
-pub const DOMAIN_HOTSTUFF_TIMEOUT: &[u8] = b"BDLM_HOTSTUFF_TIMEOUT_V1";
+const DOMAIN_HOTSTUFF_TIMEOUT: &[u8] = b"BDLM_HOTSTUFF_TIMEOUT_V1";
 
 /// Canonical timeout-vote signing digest binding `(network, epoch, view, high_qc_view)`.
 ///

@@ -167,7 +167,7 @@ pub fn merge_pi(left: &Hash32, right: &Hash32) -> Hash32 {
 
 /// `attestations_hash = H("BDLM_AGG_SEGMENT_AUTH_V1" || count_be || (pk_i || sig_i)*)`.
 #[must_use]
-pub fn attestations_hash(segments: &[Segment]) -> Hash32 {
+fn attestations_hash(segments: &[Segment]) -> Hash32 {
     attestations_digest(segments.iter().map(|seg| {
         (
             seg.attestation.public_key.as_slice(),
@@ -225,7 +225,7 @@ pub fn verify_segment_attestations(
 ///
 /// [`FrameError::BadShape`] when the shape is not exactly one merge tree that
 /// uses every segment once, in order.
-pub fn fold_shape(
+pub(crate) fn fold_shape(
     domain: DomainId,
     segments: &[Segment],
     shape: &[u8],

@@ -280,7 +280,7 @@ enum Command {
         #[arg(long, required = true)]
         address: String,
     },
-    /// Run deterministic multi-VM conformance, BGU calibration, and B.U.D. subsystem self-checks.
+    /// Run the deterministic conformance vectors of every VM and the BGU calibration.
     Conformance {
         /// Optional BGU calibration sample count (default 20).
         #[arg(long, default_value_t = 20)]
@@ -327,11 +327,6 @@ enum Command {
     Notary {
         #[command(subcommand)]
         action: NotaryAction,
-    },
-    /// Universal cross-domain event bus helper commands.
-    EventBus {
-        #[command(subcommand)]
-        action: EventBusAction,
     },
     /// Compare a solver quote against proven AMM reserve TWAP (non-binding advisory).
     QuoteCheck {
@@ -416,35 +411,6 @@ enum GovernanceAction {
         /// The proposal id.
         #[arg(long, required = true)]
         id: u64,
-    },
-}
-
-#[derive(Subcommand)]
-enum EventBusAction {
-    /// Validate and print the deterministic subscription id and EVM topic0 for
-    /// a cross-domain event subscription.
-    SubscriptionId {
-        /// Source domain emitting the watched event.
-        #[arg(long, required = true)]
-        source_domain: u32,
-        /// Target domain hosting the callback contract.
-        #[arg(long, required = true)]
-        target_domain: u32,
-        /// Subscriber address (hex, optional `0x`).
-        #[arg(long, required = true)]
-        subscriber: String,
-        /// Callback contract address (hex, optional `0x`).
-        #[arg(long, required = true)]
-        callback: String,
-        /// Source contract emitter address (hex, optional `0x`).
-        #[arg(long, required = true)]
-        emitter: String,
-        /// Canonical EVM event signature (for example `Transfer(address,address,uint256)`).
-        #[arg(long, required = true)]
-        signature: String,
-        /// Maximum allowed deliveries (`0` = unlimited).
-        #[arg(long, default_value_t = 0)]
-        max_deliveries: u64,
     },
 }
 
@@ -6987,7 +6953,6 @@ fn main() {
         Command::Bridge { action } => bridge_cli::run(&cli.rpc_url, action),
         Command::Identity { action } => identity_cli::run(&cli.rpc_url, action),
         Command::Governance { action } => run_governance(&cli.rpc_url, action),
-        Command::EventBus { action } => run_event_bus(action),
         Command::QuoteCheck {
             observations,
             quoted_price_scaled,
@@ -7040,56 +7005,6 @@ fn run_quote_check(
         .map_err(|e| format!("failed to serialize advisory: {e}"))?;
     println!("{out}");
     Ok(())
-}
-
-fn run_event_bus(action: &EventBusAction) -> Result<(), String> {
-    use budlum_core::cross_domain::event_bus::{
-        evm_event_topic0, EventSubscriptionRequest, EventTopicFilter, UniversalEventBus,
-    };
-
-    match action {
-        EventBusAction::SubscriptionId {
-            source_domain,
-            target_domain,
-            subscriber,
-            callback,
-            emitter,
-            signature,
-            max_deliveries,
-        } => {
-            let sub_addr = Address(parse_hex32_str(subscriber, "subscriber")?);
-            let cb_addr = Address(parse_hex32_str(callback, "callback")?);
-            let emit_addr = Address(parse_hex32_str(emitter, "emitter")?);
-            let topic0 = evm_event_topic0(signature);
-            let filter = EventTopicFilter::evm_event(emit_addr, signature);
-            let req = EventSubscriptionRequest {
-                source_domain: *source_domain,
-                target_domain: *target_domain,
-                subscriber: sub_addr,
-                callback_contract: cb_addr,
-                filter,
-                max_deliveries: *max_deliveries,
-            };
-            let mut bus = UniversalEventBus::new();
-            let sub_id = bus
-                .subscribe(req)
-                .map_err(|e| format!("invalid event-bus subscription: {e}"))?;
-            let active = bus.get_subscription(sub_id).is_some_and(|s| s.active);
-            let delivered = bus.is_delivered(sub_id);
-            bus.cancel_subscription(sub_id, sub_addr)
-                .map_err(|e| format!("subscription lifecycle check failed: {e}"))?;
-            println!(
-                "{{\"subscription_id\":\"0x{}\",\"topic0\":\"0x{}\",\"source_domain\":{},\"target_domain\":{},\"active_on_open\":{},\"delivered\":{}}}",
-                hex::encode(sub_id),
-                hex::encode(topic0),
-                source_domain,
-                target_domain,
-                active,
-                delivered
-            );
-            Ok(())
-        }
-    }
 }
 
 fn run_notary(action: &NotaryAction) -> Result<(), String> {
@@ -7204,57 +7119,6 @@ fn run_cli_conformance(samples: usize) -> Result<(), String> {
     let mv = run_move_conformance()?;
     let bz = run_budzero_conformance()?;
     let (ns_per_bgu, _sched) = calibrate_bgu_schedule(samples)?;
-
-    // Verify stateful platform registries & B.U.D. subsystems on testnet (45261).
-    let qa_reg = budlum_core::account_abstraction::registry::QuantumAccountRegistry::new();
-    let _qa_ok = qa_reg.is_registered(&[0u8; 32]);
-
-    let dm_reg = budlum_core::data_market::DataMarketRegistry::new();
-    let _dm_none = dm_reg.listing(&[0u8; 32]);
-
-    let edu_reg = budlum_core::education_domain::EducationDomainRegistry::new();
-    let _edu_none = edu_reg.artifact(&[0u8; 32]);
-
-    let mut obj_metrics = budlum_core::object_layer::metrics::ObjectLayerMetrics::new();
-    obj_metrics.entry(0).note_composite(1);
-
-    let proposer = budlum_core::registry::handover::HandoverCoordinator::proposer_for_round(
-        &[Address::from([1u8; 32])],
-        1,
-        0,
-    );
-    if proposer.is_none() {
-        return Err(String::from("handover proposer derivation failed"));
-    }
-
-    let android_pol =
-        budlum_core::registry::mobile_runtime::MobileValidatorPolicy::android_default();
-    let ios_pol =
-        budlum_core::registry::mobile_runtime::MobileValidatorPolicy::ios_opportunistic_default();
-    let android_win = budlum_core::registry::mobile_runtime::MobileValidatorClass::AndroidMobile
-        .audit_window_hours();
-    let android_bps = android_pol.custody_reward_bps();
-    let duty_ok = android_pol.permits_active_duty(
-        true,
-        true,
-        100,
-        false,
-        budlum_core::registry::mobile_runtime::DeviceThermalLevel::None,
-    ) && (ios_pol.class.audit_window_hours() >= android_win)
-        && android_bps > 0;
-    if !duty_ok {
-        return Err(String::from("mobile runtime policy self-check failed"));
-    }
-
-    let reh_samples = budlum_core::registry::rehearsal::analyze_mobile_field_logs("")
-        .map_err(|e| format!("{e:?}"))?;
-    let _ = reh_samples.device_count;
-
-    let nft_id = budlum_core::socialfi::nft_folders::derive_bud_nft_id(1);
-    let folders = budlum_core::socialfi::nft_folders::NftFolderRegistry::new();
-    let _ = (nft_id, folders.folder(0));
-
-    let _ = budlum_core::execution::zkvm::four_words_to_address([0, 0, 0, 0]);
 
     println!(
         "{{\"evm_passed\":{},\"wasm_passed\":{},\"svm_passed\":{},\"move_passed\":{},\"budzero_passed\":{},\"ns_per_bgu\":{}}}",

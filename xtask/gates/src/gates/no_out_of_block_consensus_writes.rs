@@ -15,11 +15,10 @@
 //!   1. It never writes `self.blockchain.state` directly: no `&mut` borrow,
 //!      no assignment, and every method it calls on the state is a read.
 //!   2. Every `Blockchain` method it calls is classified in [`CALLS`]: a
-//!      read, node-local work outside the state root, a block path (the
-//!      functions that apply blocks) or snapshot sync. There is no
-//!      class for a consensus write, so the set of out-of-block consensus
-//!      writes is empty and cannot grow; a new call fails here until a
-//!      reviewer classifies it.
+//!      read, node-local work outside the state root, or a block path (the
+//!      functions that apply blocks). There is no class for a consensus
+//!      write, so the set of out-of-block consensus writes is empty and cannot
+//!      grow; a new call fails here until a reviewer classifies it.
 //!   3. A method classified as a read or as node-local does not write
 //!      `self.state` in its own body.
 
@@ -37,11 +36,9 @@ enum Class {
     /// Applies a block: production, validation, reorg. The state transition
     /// itself.
     BlockPath,
-    /// Replaces the state with a verified snapshot.
-    Sync,
 }
 
-use Class::{BlockPath, NodeLocal, Read, Sync};
+use Class::{BlockPath, NodeLocal, Read};
 
 /// Every `Blockchain` method the chain actor's production code calls.
 const CALLS: &[(&str, Class)] = &[
@@ -108,7 +105,6 @@ const CALLS: &[(&str, Class)] = &[
     ("get_state_snapshot", Read),
     ("get_transaction_by_hash", Read),
     ("app_binding_payment_proof", Read),
-    ("import_pruned_segment", Sync),
     ("pq_sealed_heights", Read),
     ("pq_stage_observation", NodeLocal),
     ("quantum_view", Read),

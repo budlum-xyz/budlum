@@ -9,9 +9,8 @@ here.
 - **Maturity:** live (the NFT registry plus the boost economy).
 - **Code location:** `src/socialfi/`, with `mod.rs` (`NftRegistry`) and
   `types.rs` (`Nft`).
-- **Test count:** 13 unit tests in `src/socialfi/mod.rs`, 5 in
-  `src/socialfi/nft_folders.rs` and 13 in `src/socialfi/vault.rs`. They run
-  inside the core suite; there is no separate module gate.
+- **Test count:** 13 unit tests in `src/socialfi/mod.rs` and 13 in
+  `src/socialfi/nft_folders.rs`. They run inside the core suite; there is no separate module gate.
 - **Snapshot:** `StateSnapshotV2.nft_registry: Option<NftRegistry>` (inside the
   GAP-2 digest).
 

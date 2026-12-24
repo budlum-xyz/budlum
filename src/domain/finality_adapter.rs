@@ -771,16 +771,8 @@ pub struct PoAAuthoritySignature {
 /// signature made under `_V1`-`_V4` (each of which lacked some of these
 /// fields) does not verify here, so no pre-fix attestation can be replayed
 /// against the chain- and commitment-metadata-bound verifier.
-///
-/// WIRING: library for production as of the Garden application-layer
-/// removal. Its one non-test production caller reached this function only
-/// through the Garden RPC surface's commitment-submission path, which is
-/// gone; every remaining call site is a test. This is core `PoA`
-/// commitment-signing infrastructure, not Garden-specific, so it stays for
-/// the next bridgeless `PoA` domain feature that submits commitments
-/// in production.
 #[must_use]
-pub fn poa_commit_signing_message(
+pub(crate) fn poa_commit_signing_message(
     chain_id: u64,
     domain_id: DomainId,
     commitment: &DomainCommitment,
@@ -1691,13 +1683,10 @@ impl PoAFinalityAdapter {
 /// matter, and duplicates must be removed by the caller before hashing,
 /// otherwise a proof could pad its list to change the digest.
 ///
-/// exposed for: the classical proof tests of `src/tests`, which register their
-/// domains with it.
-///
 /// # Errors
 ///
 /// Returns an error if the operation fails.
-pub fn poa_authority_set_hash(
+pub(crate) fn poa_authority_set_hash(
     domain: &ConsensusDomain,
     authorities: &[crate::core::address::Address],
 ) -> Result<Hash32, FinalityError> {
@@ -2641,9 +2630,8 @@ pub fn dag_anchor_hash(
 /// The digest a DAG authority signs: the anchor-bearing header followed by the
 /// full commitment binding message, so every field a `PoA` authority covers is
 /// covered here as well.
-/// Convenience: exposed for external DAG domain authorities signing proofs.
 #[must_use]
-pub fn dag_commit_signing_message(
+pub(crate) fn dag_commit_signing_message(
     chain_id: u64,
     domain_id: DomainId,
     round: u64,
@@ -2690,9 +2678,8 @@ pub fn poh_next_tick(previous: &Hash32) -> Hash32 {
 }
 
 /// The digest a `PoH` authority signs: the ladder root plus the commitment.
-/// Convenience: exposed for external `PoH` domain authorities signing proofs.
 #[must_use]
-pub fn poh_commit_signing_message(
+pub(crate) fn poh_commit_signing_message(
     chain_id: u64,
     domain_id: DomainId,
     root: Hash32,
@@ -2744,9 +2731,8 @@ pub fn pospace_quality(plot_id: &Hash32, challenge: &Hash32) -> Hash32 {
 }
 
 /// The digest a `PoSpace` authority signs.
-/// Convenience: exposed for external `PoSpace` domain authorities signing proofs.
 #[must_use]
-pub fn pospace_commit_signing_message(
+pub(crate) fn pospace_commit_signing_message(
     chain_id: u64,
     domain_id: DomainId,
     plot_id: Hash32,

@@ -12,7 +12,6 @@ const DENOMINATOR: u128 = 2;
 
 /// The outcome of the rule for one batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub enum ArchiveDecision {
     /// Produce a Pul-Full aggregate for the batch.
     ProduceFull,

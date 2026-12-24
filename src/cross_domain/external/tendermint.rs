@@ -127,10 +127,10 @@ pub const REQUIRED_DEPTH: u64 = 1;
 
 /// A bound on the validator set size, so a payload cannot make the verifier
 /// iterate an unbounded list.
-pub const MAX_VALIDATORS: usize = 10_000;
+const MAX_VALIDATORS: usize = 10_000;
 
 /// A bound on the number of commit signatures, for the same reason.
-pub const MAX_SIGNATURES: usize = 10_000;
+const MAX_SIGNATURES: usize = 10_000;
 
 /// Ed25519 public keys are 32 bytes on the wire, signatures 64.
 pub const PUBLIC_KEY_LEN: usize = 32;
@@ -138,7 +138,7 @@ pub const SIGNATURE_LEN: usize = 64;
 
 /// Tendermint validator addresses are the first 20 bytes of
 /// `SHA256(public_key)`.
-pub const ADDRESS_LEN: usize = 20;
+pub(crate) const ADDRESS_LEN: usize = 20;
 
 /// `SignedMsgType.SIGNED_MSG_TYPE_PRECOMMIT`, the only vote type a commit
 /// carries.
@@ -620,7 +620,7 @@ impl TendermintCommitEvidence {
 
     /// Total voting power of the supplied set.
     #[must_use]
-    pub fn total_voting_power(&self) -> u128 {
+    fn total_voting_power(&self) -> u128 {
         self.validators
             .iter()
             .map(|v| u128::from(v.voting_power))
@@ -680,7 +680,7 @@ impl TendermintCommitEvidence {
     /// The canonical vote bytes for one signature: exactly what the validator
     /// signed, re-encoded from the header fields.
     #[must_use]
-    pub fn canonical_vote_bytes(&self, signature: &TendermintSignature) -> Vec<u8> {
+    pub(crate) fn canonical_vote_bytes(&self, signature: &TendermintSignature) -> Vec<u8> {
         vote_sign_bytes(
             &self.chain_id,
             self.height,
@@ -705,7 +705,7 @@ pub const fn quorum_threshold(total_voting_power: u128) -> u128 {
 /// tokenomics allocation helper: the dead-API gate counts names rather than
 /// paths, and two same-named functions hide whichever of them is dead.
 #[must_use]
-pub fn validator_address_of(public_key: &[u8; PUBLIC_KEY_LEN]) -> [u8; ADDRESS_LEN] {
+pub(crate) fn validator_address_of(public_key: &[u8; PUBLIC_KEY_LEN]) -> [u8; ADDRESS_LEN] {
     let digest = Sha256::digest(public_key);
     let mut address = [0u8; ADDRESS_LEN];
     for (dst, src) in address.iter_mut().zip(digest.iter()) {
@@ -717,11 +717,11 @@ pub fn validator_address_of(public_key: &[u8; PUBLIC_KEY_LEN]) -> [u8; ADDRESS_L
 /// Maximum RFC-6962 Merkle branch depth accepted for `CometBFT` header proofs.
 const MAX_RFC6962_DEPTH: usize = 32;
 /// `CometBFT` `Header` field index of `next_validators_hash` (0-based across 14 fields).
-pub const COMETBFT_HEADER_NEXT_VALIDATORS_INDEX: usize = 8;
+pub(crate) const COMETBFT_HEADER_NEXT_VALIDATORS_INDEX: usize = 8;
 /// `CometBFT` `Header` field index of `app_hash` (0-based across 14 fields).
-pub const COMETBFT_HEADER_APP_HASH_INDEX: usize = 10;
+pub(crate) const COMETBFT_HEADER_APP_HASH_INDEX: usize = 10;
 /// Total canonical leaf count of a `CometBFT` `Header` RFC-6962 Merkle tree.
-pub const COMETBFT_HEADER_TOTAL_LEAVES: usize = 14;
+const COMETBFT_HEADER_TOTAL_LEAVES: usize = 14;
 
 /// RFC-6962 binary Merkle inclusion proof used by `CometBFT` `Header.Hash()` and IBC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -794,13 +794,8 @@ fn rfc6962_root_from_aunts(
 ///
 /// Proves `CometBFT` header fields (such as `AppHash` or `NextValidatorsHash`)
 /// inside the validator-signed `block_hash`.
-/// WIRING: Tendermint/IBC header-field verification consumed by [`verify_skipping_commit`].
 #[must_use]
-pub fn verify_rfc6962_inclusion(
-    leaf: &[u8],
-    proof: &Rfc6962Proof,
-    expected_root: &[u8; 32],
-) -> bool {
+fn verify_rfc6962_inclusion(leaf: &[u8], proof: &Rfc6962Proof, expected_root: &[u8; 32]) -> bool {
     if *expected_root == [0u8; 32] {
         return false;
     }
@@ -838,9 +833,8 @@ const MAX_STORED_CONSENSUS_STATES: usize = 256;
 /// Forward is unbounded at the raw anchor floor (while ICS-07 light-client and
 /// era-pinned transitions additionally enforce strict forward drift bounds via
 /// `height_within_forward_drift`); backward is bounded by [`MAX_HEIGHT_DRIFT`].
-/// WIRING: pinned-era drift guard consumed by [`TendermintFinalityAdapter::verify`] and intake callers.
 #[must_use]
-pub const fn height_within_pinned_era(pinned_height: u64, height: u64) -> bool {
+pub(crate) const fn height_within_pinned_era(pinned_height: u64, height: u64) -> bool {
     height.saturating_add(MAX_HEIGHT_DRIFT) >= pinned_height
 }
 
@@ -1763,10 +1757,8 @@ impl TendermintLightClient {
     }
 
     /// Return the current latest trusted light-client state.
-    ///
-    /// Convenience: kept for the CLI and relayer bisection planners.
-    #[must_use]
-    pub const fn latest_trusted(&self) -> &TrustedTendermintState {
+    #[cfg(test)]
+    pub(crate) const fn latest_trusted(&self) -> &TrustedTendermintState {
         &self.latest_trusted
     }
 
@@ -2556,7 +2548,7 @@ impl ExternalFinalityAdapter for TendermintFinalityAdapter {
 
 /// Whether a Tendermint commit's backing is slashable on the target chain.
 /// It is: equivocation at one height is provable from two signed commits.
-pub const BACKING_SLASHABLE: bool = true;
+const BACKING_SLASHABLE: bool = true;
 
 #[cfg(test)]
 pub(crate) mod tests {

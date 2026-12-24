@@ -18,7 +18,7 @@ use crate::core::address::Address;
 use crate::core::hash::hash_fields_bytes;
 
 /// Domain tag committing a BNS B.U.D. content binding.
-pub const DOMAIN_BNS_BINDING: &[u8] = b"BDLM_BUD_BNS_BINDING_V1";
+const DOMAIN_BNS_BINDING: &[u8] = b"BDLM_BUD_BNS_BINDING_V1";
 
 /// Errors returned by BNS B.U.D. content binding and resolution.
 #[derive(Debug, Clone, PartialEq, Eq)]

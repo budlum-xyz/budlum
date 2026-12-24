@@ -9,11 +9,13 @@
 //! and never shuts a stranger out. The global ceiling stays as the last line
 //! of defence, not the budget.
 //!
-//! The scan is syntactic and deliberately coarse: a production file that
-//! declares a `pub const MAX_*: usize` of at least [`MIN_CEILING`] and inserts
-//! into a map or set is a table file; it passes when the same file names an
-//! owner share or a deposit. Tables that are not transaction-grown state
-//! (node-local buffers, per-proof size bounds, protocol-written rings) are
+//! The scan is syntactic and deliberately coarse. A production file is a table
+//! file when it declares a `const MAX_*: usize` of at least [`MIN_CEILING`],
+//! whatever its visibility, that does not end in a unit of size, when one of
+//! its types holds a map or a set, and when it inserts into one. It passes when
+//! it names an owner share or a deposit, or when it evicts: a table that drops
+//! its oldest row turns nobody away. Tables that are not transaction-grown state
+//! (node-local buffers, per-proof size bounds, protocol-written rows) are
 //! listed in `.github/bounded-state-tables-baseline.txt`, each with a reason.
 //! The baseline is a ratchet: a file outside it fails, a listed file that no
 //! longer looks like an unshared table fails until its line is removed, and a
@@ -29,6 +31,10 @@ pub const BASELINE: &str = ".github/bounded-state-tables-baseline.txt";
 
 /// Ceilings below this are per-message size bounds, not pools.
 const MIN_CEILING: u64 = 1_000;
+
+/// The unit at the end of a ceiling on how large one thing may be. Such a
+/// ceiling counts no rows.
+const SIZE_UNITS: &[&str] = &["_BYTES", "_WORDS", "_LEN", "_SIDE", "_PAGES"];
 
 /// A scan that saw fewer production files than this is vacuous.
 const VACUITY_FLOOR: usize = 100;
@@ -117,8 +123,9 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
             continue;
         };
         if kind.is_dir() {
-            // Integration-style unit test trees are not production state.
-            if name != "tests" {
+            // Integration-style unit test trees are not production state, and
+            // no program under `bin` holds any.
+            if name != "tests" && name != "bin" {
                 walk(&path, out);
             }
         } else if kind.is_file() && name != "tests.rs" && is_rust_source(&path) {
@@ -144,21 +151,29 @@ fn production_body(text: &str) -> &str {
         .map_or(text, |at| &text[..at])
 }
 
-/// `pub const MAX_X: usize = 65_536;` on one line, with the literal parsed.
+/// `const MAX_X: usize = 65_536;` on one line with any visibility, with the
+/// literal parsed. How far a constant is visible says nothing about the table
+/// it bounds.
 fn declared_ceilings(body: &str) -> Vec<u64> {
     let mut out = Vec::new();
     for line in body.lines() {
         let line = line.trim_start();
-        let rest = if let Some(r) = line.strip_prefix("pub(crate) const MAX_") {
-            r
-        } else if let Some(r) = line.strip_prefix("pub const MAX_") {
-            r
-        } else {
+        let item = match line.strip_prefix("pub") {
+            Some(rest) => match rest.strip_prefix('(').and_then(|r| r.split_once(')')) {
+                Some((_, rest)) => rest.trim_start(),
+                None => rest.trim_start(),
+            },
+            None => line,
+        };
+        let Some(rest) = item.strip_prefix("const MAX_") else {
             continue;
         };
         let Some(colon) = rest.find(':') else {
             continue;
         };
+        if SIZE_UNITS.iter().any(|unit| rest[..colon].ends_with(unit)) {
+            continue;
+        }
         let after = rest[colon + 1..].trim_start();
         let Some(after) = after.strip_prefix("usize") else {
             continue;
@@ -199,9 +214,39 @@ fn has_word_bond(body: &str) -> bool {
     false
 }
 
+/// Whether a type of the file holds a map or a set. A collection that only
+/// lives inside a function is gone when the function returns.
+fn holds_a_table(body: &str) -> bool {
+    const TABLES: &[&str] = &["BTreeMap<", "BTreeSet<", "HashMap<", "HashSet<"];
+    let mut in_type = false;
+    for line in body.lines() {
+        if line.starts_with('}') {
+            in_type = false;
+        } else if line.contains("struct ") && line.ends_with('{') {
+            in_type = true;
+        } else if in_type
+            && !line.trim_start().starts_with("//")
+            && TABLES.iter().any(|table| line.contains(table))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the file takes the oldest row out of a collection.
+fn evicts(body: &str) -> bool {
+    ["pop_front()", "pop_first()", "remove(0)", "evict"]
+        .iter()
+        .any(|token| {
+            body.lines()
+                .any(|line| !line.trim_start().starts_with("//") && line.contains(token))
+        })
+}
+
 fn is_unshared_table(body: &str) -> bool {
     let is_pool = declared_ceilings(body).iter().any(|v| *v >= MIN_CEILING);
-    if !is_pool || !body.contains(".insert(") {
+    if !is_pool || !body.contains(".insert(") || !holds_a_table(body) || evicts(body) {
         return false;
     }
     let shared = has_owner_ceiling(body) || OWNER_SHARE_TOKENS.iter().any(|t| body.contains(t));
@@ -303,6 +348,29 @@ pub fn run(root: &Path) -> Result<String, String> {
     ))
 }
 
+/// A file whose one table stands under the ceilings of `head`.
+fn pool(head: &str) -> String {
+    format!(
+        "{head}\nstruct Table {{\n    rows: BTreeMap<u8, u8>,\n}}\nfn add(t: &mut Table) {{ t.rows.insert(1, 1); }}\n"
+    )
+}
+
+/// Files the gate has nothing against: a shared table, a priced one, one below
+/// the ceiling the gate starts at, a byte bound, and a test's own table.
+const CLEAN: &[(&str, &str)] = &[
+    (
+        "src/shared.rs",
+        "pub const MAX_ROWS: usize = 10_000;\npub const MAX_ROWS_PER_OWNER: usize = 16;",
+    ),
+    (
+        "src/priced.rs",
+        "pub const MAX_ROWS: usize = 10_000;\n// escrow locks max_fee",
+    ),
+    ("src/small.rs", "pub const MAX_BYTES: usize = 512;"),
+    ("src/page.rs", "pub const MAX_PAGE_BYTES: usize = 10_000;"),
+    ("src/tests/pool.rs", "pub const MAX_ROWS: usize = 10_000;"),
+];
+
 /// The canary.
 ///
 /// # Errors
@@ -321,34 +389,44 @@ pub fn self_test() -> Result<String, String> {
         for i in 0..VACUITY_FLOOR {
             put(&format!("src/filler_{i}.rs"), "pub fn f() {}\n")?;
         }
+        for (name, head) in CLEAN {
+            put(name, &pool(head))?;
+        }
         put(
-            "src/shared.rs",
-            "pub const MAX_ROWS: usize = 10_000;\npub const MAX_ROWS_PER_OWNER: usize = 16;\nfn add(m: &mut std::collections::BTreeMap<u8, u8>) { m.insert(1, 1); }\n",
+            "src/ring.rs",
+            &pool("const MAX_ROWS: usize = 10_000;")
+                .replace("t.rows.insert", "t.rows.pop_first(); t.rows.insert"),
         )?;
         put(
-            "src/priced.rs",
-            "pub const MAX_ROWS: usize = 10_000;\n// escrow locks max_fee\nfn add(m: &mut std::collections::BTreeMap<u8, u8>) { m.insert(1, 1); }\n",
-        )?;
-        put(
-            "src/small.rs",
-            "pub const MAX_BYTES: usize = 512;\nfn add(m: &mut std::collections::BTreeMap<u8, u8>) { m.insert(1, 1); }\n",
-        )?;
-        put(
-            "src/tests/pool.rs",
-            "pub const MAX_ROWS: usize = 10_000;\nfn add(m: &mut std::collections::BTreeMap<u8, u8>) { m.insert(1, 1); }\n",
+            "src/local.rs",
+            "const MAX_ROWS: usize = 10_000;\nfn distinct() { let mut m = BTreeSet::new(); m.insert(1); }\n",
         )?;
         put(BASELINE, "# none\n")?;
         run(&dir).map_err(|e| format!("canary: a clean tree failed: {e}"))?;
         put(
             "src/pool.rs",
-            "pub const MAX_ROWS: usize = 10_000;\nfn add(m: &mut std::collections::BTreeMap<u8, u8>) { m.insert(1, 1); }\n#[cfg(test)]\nmod tests { const MAX_ROWS_PER_OWNER: usize = 1; }\n",
+            &(pool("pub const MAX_ROWS: usize = 10_000;")
+                + "#[cfg(test)]\nmod tests { const MAX_ROWS_PER_OWNER: usize = 1; }\n"),
         )?;
         if run(&dir).is_ok() {
             return Err(String::from("canary: an unshared pool passed"));
         }
+        for visibility in ["", "pub(crate) ", "pub(super) "] {
+            put(
+                "src/pool.rs",
+                &pool(&format!("{visibility}const MAX_ROWS: usize = 10_000;")),
+            )?;
+            if run(&dir).is_ok() {
+                return Err(format!(
+                    "canary: a pool behind a `{visibility}const` ceiling passed"
+                ));
+            }
+        }
         put(
             "src/pool.rs",
-            "pub const MAX_ROWS: usize = 10_000;\npub const MAX_MEMBERS_PER_ROW: usize = 16;\nfn add(m: &mut std::collections::BTreeMap<u8, u8>) { m.insert(1, 1); }\n",
+            &pool(
+                "pub const MAX_ROWS: usize = 10_000;\npub const MAX_MEMBERS_PER_ROW: usize = 16;",
+            ),
         )?;
         if run(&dir).is_ok() {
             return Err(String::from(
@@ -368,7 +446,7 @@ pub fn self_test() -> Result<String, String> {
         run(&dir).map_err(|e| format!("canary: a baselined pool failed: {e}"))?;
         put(
             "src/pool.rs",
-            "pub const MAX_ROWS: usize = 10_000;\npub const MAX_ROWS_PER_OWNER: usize = 16;\nfn add(m: &mut std::collections::BTreeMap<u8, u8>) { m.insert(1, 1); }\n",
+            &pool("pub const MAX_ROWS: usize = 10_000;\npub const MAX_ROWS_PER_OWNER: usize = 16;"),
         )?;
         if run(&dir).is_ok() {
             return Err(String::from("canary: a stale baseline line passed"));
@@ -386,6 +464,6 @@ pub fn self_test() -> Result<String, String> {
     let _ = fs::remove_dir_all(&dir);
     result?;
     Ok(String::from(
-        "bounded-state-tables canary OK: an unshared pool failed, a shared one and a priced one passed, a reasonless and a stale baseline line failed, the vacuity floor fired.",
+        "bounded-state-tables canary OK: an unshared pool failed whatever the visibility of its ceiling, a shared one, a priced one and an evicting one passed, a reasonless and a stale baseline line failed, the vacuity floor fired.",
     ))
 }

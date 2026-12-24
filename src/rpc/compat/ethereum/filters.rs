@@ -23,16 +23,16 @@
 use std::collections::BTreeMap;
 
 /// The node-wide ceiling on admitted filters.
-pub const MAX_FILTERS_TOTAL: usize = 128;
+pub(crate) const MAX_FILTERS_TOTAL: usize = 128;
 
 /// The ceiling for one peer. One wallet needs a handful of filters.
-pub const MAX_FILTERS_PER_PEER: usize = 8;
+pub(crate) const MAX_FILTERS_PER_PEER: usize = 8;
 
 /// A filter with no read for this many seconds is dropped.
-pub const FILTER_IDLE_TTL_SECS: u64 = 300;
+pub(crate) const FILTER_IDLE_TTL_SECS: u64 = 300;
 
 /// The ceiling on the serialized filter object one record holds.
-pub const MAX_FILTER_SPEC_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_FILTER_SPEC_BYTES: usize = 16 * 1024;
 
 /// The two filter shapes the gateway serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,7 +163,7 @@ impl FilterPool {
 
     /// The number of live records owned by one peer.
     #[must_use]
-    pub fn peer_len(&self, peer: &str) -> usize {
+    pub(crate) fn peer_len(&self, peer: &str) -> usize {
         self.entries
             .values()
             .filter(|entry| entry.peer == peer)

@@ -1079,10 +1079,10 @@ fn adopt_escape_record_v1_and_challenge_rebut_forgery_paths() {
         Err(Refusal::ChallengeAlreadyOpen)
     );
     assert_eq!(
-        w.reg.rebut(bob_addr, record_class, 60),
+        w.reg.rebut(bob_addr, record_class),
         Err(Refusal::NotAuthorized)
     );
-    w.reg.rebut(alice_addr, record_class, 60).unwrap();
+    w.reg.rebut(alice_addr, record_class).unwrap();
 
     w.reg.challenge(bob_addr, record_class, 100).unwrap();
     assert_eq!(
@@ -1093,13 +1093,7 @@ fn adopt_escape_record_v1_and_challenge_rebut_forgery_paths() {
         ),
         Ok(ClassStatus::Frozen(FreezeReason::UnrebuttedChallenge))
     );
-    w.reg
-        .rebut(
-            alice_addr,
-            record_class,
-            105 + crate::object_layer::DEFAULT_CHALLENGE_WINDOW_BLOCKS,
-        )
-        .unwrap();
+    w.reg.rebut(alice_addr, record_class).unwrap();
     assert_eq!(
         w.reg.classes.get(&record_class).unwrap().status,
         ClassStatus::Active

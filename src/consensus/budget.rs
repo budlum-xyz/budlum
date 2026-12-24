@@ -17,8 +17,7 @@ pub const WITNESS_BUDGET_BYTES: usize = 2_000_000;
 
 /// The annex budget in bytes: the raw signatures of the stamped transactions,
 /// which the lean block replaces with a proof and the annex keeps.
-/// WIRING: read through `BlockBudget`, which the block door in `chain::blockchain` charges.
-pub const ANNEX_BUDGET_BYTES: usize = 4_000_000;
+pub(crate) const ANNEX_BUDGET_BYTES: usize = 4_000_000;
 
 /// The most stamped transactions one block carries (the annex budget over
 /// the raw witness of one stamped transaction, rounded down).

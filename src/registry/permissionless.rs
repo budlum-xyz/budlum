@@ -57,12 +57,7 @@ pub(crate) const MAX_SLASHING_HISTORY: usize = 4096;
 /// present are ever read; older epochs read as no commission, which pays the
 /// delegator rather than the validator. Changing this value is a consensus
 /// change: the retained window is part of the registry root.
-///
-/// exposed for: a client that reconstructs the registry read path (the
-/// explorer and the indexer both replay `ValidatorCommission` rows) needs the
-/// same bound to know when an epoch stops having a rate; the constant is the
-/// published half of the rule `validator_commission_ppm_at` applies.
-pub const MAX_COMMISSION_RATE_HISTORY: usize = 64;
+const MAX_COMMISSION_RATE_HISTORY: usize = 64;
 
 /// Reasons a registered member can be slashed. Explicitly enumerated so the
 /// Economic-security surface is auditable.
@@ -276,7 +271,6 @@ pub struct SlashOutcome {
 }
 
 /// Maximum active delegation positions and pending exits retained in live state.
-/// WIRING: registry surface - the delegation door that reads it lands with its wiring.
 pub const MAX_DELEGATIONS: usize = 100_000;
 
 /// Most rows the active positions and the exits under way take together. A
@@ -348,8 +342,7 @@ impl Redelegation {
 /// not been claimed yet. Consensus state: the entry moves value that already
 /// left the reward pool, so every node has to agree on it exactly.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-/// WIRING: registry surface - the delegation door that reads it lands with its wiring.
-pub struct ClaimableReward {
+pub(crate) struct ClaimableReward {
     pub delegator: Address,
     pub validator: Address,
     pub amount: u64,

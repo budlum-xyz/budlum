@@ -13,9 +13,7 @@ pub(crate) const MAX_PRIVATE_IO: usize = 16;
 /// Bounding every value strictly below `2^59` keeps sums of up to `MAX_PRIVATE_IO`
 /// notes plus fee strictly below the Goldilocks prime `2^64 - 2^32 + 1`, ruling out
 /// modular wrap-around value creation.
-///
-/// Convenience: exposed for confidential transfer range checks.
-pub const MAX_CONFIDENTIAL_VALUE: u64 = (1u64 << 59) - 1;
+pub(crate) const MAX_CONFIDENTIAL_VALUE: u64 = (1u64 << 59) - 1;
 
 /// Pack a 32-byte digest into four canonical Goldilocks field elements without
 /// dropping upper bytes: each 64-bit limb is reduced into `[0, p)` and combined

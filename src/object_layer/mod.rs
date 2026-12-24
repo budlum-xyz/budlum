@@ -13,7 +13,6 @@
 //! | [`charter`] | Domain charter and its admission |
 //! | [`rule`] | Class rules, templates, interfaces, conditions |
 //! | [`registry`] | The state: classes, placements, departures, home calls |
-//! | [`metrics`] | Derived duration rings and counters, never consensus-hashed |
 //! | [`tx`] | `ObjectLayerTx` and the activation gate |
 //! | [`family`] | Everything family-specific, behind `FamilyProfile` |
 //!
@@ -40,7 +39,6 @@
 pub mod charter;
 pub mod family;
 pub mod ids;
-pub mod metrics;
 pub mod pairs;
 pub mod registry;
 pub mod rule;
@@ -51,11 +49,9 @@ pub use charter::{
 };
 pub use family::{profile_for, AssetKind, FamilyProfile, HomeVmFamily};
 pub use ids::{validate_caip19, AssetClassId, AssetId, DepartureId, DependencyId, HomeIdentity};
-pub use metrics::{DomainMetrics, ObjectLayerMetrics, Ring, Series};
 pub use registry::{
     ChallengeRecord, HomeSliceProof, Location, ObjectLayerParams, ObjectLayerRegistry, Refusal,
-    TentativeDependency, DEFAULT_MIN_CLASS_BOND, MAX_HOME_STIPEND_ATTOS,
-    MAX_HOME_STIPEND_TOTAL_ATTOS,
+    TentativeDependency, MAX_HOME_STIPEND_ATTOS,
 };
 pub use rule::{ClassRule, Holder, TemplateId};
 pub use tx::{

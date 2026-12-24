@@ -98,11 +98,6 @@ pub struct CrossDomainMessage {
     pub source_quantum_class: Option<QuantumClass>,
 }
 
-/// The envelope version: the tag the message id is hashed under. Version 3
-/// added `source_quantum_class`.
-/// WIRING: cross-domain surface - the relayer/bridge doors that read it land with their wiring.
-pub const MESSAGE_ENVELOPE_VERSION: u8 = 3;
-
 /// The byte a class takes in the id and in the signed relay preimage:
 /// `0` for no class, `1` classical, `3` hash. `2` named the retired lattice
 /// class and is refused.
@@ -154,7 +149,6 @@ impl CrossDomainMessage {
     /// The message with the source domain's quantum class set and the id
     /// recomputed over it.
     #[must_use]
-    /// WIRING: cross-domain surface - the relayer/bridge doors that read it land with their wiring.
     pub fn with_source_quantum_class(mut self, class: Option<QuantumClass>) -> Self {
         self.source_quantum_class = class;
         self.message_id = self.calculate_message_id();
@@ -223,10 +217,9 @@ impl CrossDomainMessage {
     /// account key. The V4 derivation makes the key
     /// bytes the address itself, so the envelope is self-identifying.
     ///
-    /// WIRING: exposed for the sender side of the relayed-message door:
-    /// whoever originates a message signs the envelope here before the
-    /// chain verifies it; in-tree origination is chain-built, so tests
-    /// pin this half.
+    /// WIRING: library - the writer half of the envelope, for a relayer that
+    /// carries a message of its own. The chain only verifies it
+    /// (`register_relayed_on_state`).
     pub fn sign_sender_ed25519(&mut self, keypair: &crate::crypto::primitives::KeyPair) {
         self.sender_public_key = keypair.public_key_bytes().to_vec();
         self.sender_signature = keypair.sign(&self.message_id).to_vec();
@@ -243,19 +236,12 @@ impl CrossDomainMessage {
     ///
     /// A message naming what failed: missing envelope, a signer that is
     /// not the sender, or a signature that does not open.
-    /// WIRING: called by `register_relayed_on_state`, the body of the
-    /// `CrossDomainMessage` transaction, and by the relayer suite that asserts
-    /// an unsigned or wrongly signed message is refused.
-    /// Convenience: kept for the CLI and stateless tests; relayed chain ingress
-    /// calls [`Self::verify_sender_signature_in`].
     #[cfg(test)]
     pub fn verify_sender_signature(&self) -> Result<(), String> {
         self.verify_sender_signature_in(&crate::crypto::scheme::SchemeStatusRegistry::genesis())
     }
 
-    /// WIRING: wired into `register_relayed_on_state` so relayed cross-domain
-    /// messages consult the chain's live `SchemeStatusRegistry`.
-    pub fn verify_sender_signature_in(
+    pub(crate) fn verify_sender_signature_in(
         &self,
         scheme_registry: &crate::crypto::scheme::SchemeStatusRegistry,
     ) -> Result<(), String> {
@@ -588,7 +574,6 @@ mod tests {
             None,
             "the retired lattice code is refused"
         );
-        assert_eq!(MESSAGE_ENVELOPE_VERSION, 3);
     }
 
     /// A `None` correlation and a present one are

@@ -50,7 +50,7 @@ impl FromStr for NodeMode {
 pub const PRUNED_NODE_RETENTION_BLOCKS: u64 = 1_000;
 
 /// Minimum finalized checkpoint retention window for pruned full nodes.
-pub const MIN_PRUNING_RETENTION_BLOCKS: u64 = 64;
+pub(crate) const MIN_PRUNING_RETENTION_BLOCKS: u64 = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PruningPolicy {

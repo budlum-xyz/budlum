@@ -15,22 +15,6 @@ use serde::{Deserialize, Serialize};
 /// Parts-per-million denominator. A rate equal to this is 100%.
 pub const PPM_DENOMINATOR: u64 = 1_000_000;
 
-/// How many epochs a liveness offender stays jailed.
-///
-/// A liveness offence is absence, and absence is what a healthy validator
-/// looks like during a partition, a disk failure or a datacentre reboot.
-/// Making that permanent punishes an outage the way it punishes abandonment,
-/// so the penalty carries a term: stake is cut once, the validator is barred
-/// for this many epochs, and `AccountState::advance_epoch` then releases it.
-///
-/// A constant rather than a `RegistryParams` field on purpose. That struct is
-/// serialised into the state root, so adding to it changes the shape every
-/// stored snapshot was written with, which is a migration rather than a fix.
-/// The number was already hardcoded in `AccountState::slash_validator`; this
-/// gives the two slashing sites one place to read it from without touching a
-/// consensus-critical layout.
-pub const LIVENESS_JAIL_EPOCHS: u64 = 7;
-
 /// Reserved `.bud` labels and `budlum.xyz` infrastructure subdomains.
 ///
 /// Shared between BNS consensus validation and the HTTP gateway: none of these

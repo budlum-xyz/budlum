@@ -2756,7 +2756,7 @@ impl BudRegistry {
     ///
     /// Returns [`RegistryError`] if ownership verification, tombstone, pending
     /// replacement, sealed ownership, duplicate binding, or reference-cap checks fail.
-    pub fn can_bind_nft(
+    pub(crate) fn can_bind_nft(
         &self,
         nft: NftId,
         holder: Address,
@@ -3718,7 +3718,7 @@ impl BudRegistry {
     ///
     /// Returns [`RegistryError`] if the NFT, object, signer, tag, grant row or
     /// capsule is invalid.
-    pub fn validate_view_grant(
+    pub(crate) fn validate_view_grant(
         &self,
         nft: &NftId,
         grant_nonce: &[u8; 32],

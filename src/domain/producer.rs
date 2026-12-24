@@ -24,7 +24,6 @@ use serde::{Deserialize, Serialize};
 
 /// The content of one domain block: what its header commits to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-/// WIRING: domain surface - the producer/registry doors that read it land with their wiring.
 pub struct PowBlockContent {
     pub state_root: Hash32,
     pub tx_root: Hash32,
@@ -72,8 +71,7 @@ pub struct PowChainSpec {
 
 /// The nonce search bound: past it the difficulty is not one a producer can
 /// meet, and the search refuses instead of spinning.
-/// WIRING: domain surface - the producer/registry doors that read it land with their wiring.
-pub const MAX_NONCE_ATTEMPTS: u64 = 1 << 32;
+const MAX_NONCE_ATTEMPTS: u64 = 1 << 32;
 
 /// Mine `header` until its hash meets its own `difficulty_bits` under the
 /// domain's hash scheme. Returns the header with its nonce and its hash.
@@ -82,7 +80,6 @@ pub const MAX_NONCE_ATTEMPTS: u64 = 1 << 32;
 ///
 /// The domain's hash scheme is not one the light client implements, or no
 /// nonce within [`MAX_NONCE_ATTEMPTS`] meets the difficulty.
-/// WIRING: domain surface - the producer/registry doors that read it land with their wiring.
 pub fn mine_pow_header(
     domain: &ConsensusDomain,
     mut header: PoWHeader,
@@ -790,7 +787,8 @@ fn pospace_commitment_block_hash(spec: &QuorumBlockSpec) -> Hash32 {
 ///
 /// Whatever [`build_bft_commitment`] refuses with.
 ///
-/// WIRING: domain surface - the producer door that reads it lands with its wiring.
+/// WIRING: library - for the producer of such a domain, which runs outside
+/// this tree. The hub only checks the certificate (`src/domain/finality_adapter.rs`).
 pub fn build_poh_certificate_commitment(
     spec: &QuorumBlockSpec,
     hashes_per_slot: u64,
@@ -823,7 +821,8 @@ pub fn build_poh_certificate_commitment(
 ///
 /// Whatever [`build_bft_commitment`] refuses with.
 ///
-/// WIRING: domain surface - the producer door that reads it lands with its wiring.
+/// WIRING: library - for the producer of such a domain, which runs outside
+/// this tree. The hub only checks the certificate (`src/domain/finality_adapter.rs`).
 pub fn build_pospace_certificate_commitment(
     spec: &QuorumBlockSpec,
     chain_id: u64,

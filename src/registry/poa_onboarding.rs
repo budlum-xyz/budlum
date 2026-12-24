@@ -73,7 +73,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const MAX_KYC_VALIDITY_HORIZON: u64 = 2 * 365 * 24 * 60 * 60 * 5;
 
 /// Maximum onboarding audit trail entries retained in consensus memory.
-pub const MAX_POA_ONBOARDING_AUDIT_EVENTS: usize = 10_000;
+pub(crate) const MAX_POA_ONBOARDING_AUDIT_EVENTS: usize = 10_000;
 
 /// Maximum UTF-8 byte length of a rejection or revocation reason recorded on chain.
 pub const MAX_POA_DECISION_REASON_BYTES: usize = 512;
@@ -621,7 +621,7 @@ impl PoAOnboarding {
     /// # Errors
     ///
     /// Returns an error if the operation fails.
-    pub fn remove_admin(
+    pub(crate) fn remove_admin(
         &mut self,
         domain: DomainId,
         admin: Address,

@@ -88,10 +88,10 @@ pub const MAX_PAYLOAD_BYTES: usize = 512 * 1024;
 pub const MAX_VOTES: usize = 2;
 
 /// A BIP340 Schnorr signature is 64 bytes.
-pub const SCHNORR_SIGNATURE_LEN: usize = 64;
+pub(crate) const SCHNORR_SIGNATURE_LEN: usize = 64;
 
 /// An x-only secp256k1 public key is 32 bytes.
-pub const SCHNORR_PUBLIC_KEY_LEN: usize = 32;
+pub(crate) const SCHNORR_PUBLIC_KEY_LEN: usize = 32;
 
 /// The adapter's canonical name. Single source of truth for both the
 /// [`AdapterId`] a registration names and the descriptor's `name`, so a
@@ -101,7 +101,7 @@ pub const EOTS_ADAPTER_NAME: &str = "babylon-eots-restaking-finality";
 /// The adapter id, derived from its name so anybody can check that a
 /// registration means what it says.
 #[must_use]
-pub fn eots_adapter_id() -> AdapterId {
+pub(crate) fn eots_adapter_id() -> AdapterId {
     AdapterId::from_name(EOTS_ADAPTER_NAME)
 }
 
@@ -114,14 +114,14 @@ pub const ADAPTER_VERSION: u32 = 1;
 
 /// `BDLM_*` domain tag prefixed to every epoch-vote message. A signature made
 /// for any other protocol under the same key does not verify here.
-pub const EPOCH_VOTE_TAG: &[u8] = b"BDLM_BABYLON_EOTS_VOTE_V2";
+pub(crate) const EPOCH_VOTE_TAG: &[u8] = b"BDLM_BABYLON_EOTS_VOTE_V2";
 
 /// The one length an epoch-vote message has: the tag, six 32-byte fields and
 /// four 8-byte numbers.
 const EPOCH_VOTE_MESSAGE_LEN: usize = EPOCH_VOTE_TAG.len() + 32 * 6 + 8 * 4;
 
 /// `BDLM_*` domain tag prefixed to the equivocation digest.
-pub const EQUIVOCATION_TAG: &[u8] = b"BDLM_BABYLON_EOTS_EQUIVOCATION_V1";
+pub(crate) const EQUIVOCATION_TAG: &[u8] = b"BDLM_BABYLON_EOTS_EQUIVOCATION_V1";
 
 /// The Bitcoin checkpoint an epoch vote covers.
 ///
@@ -209,7 +209,7 @@ fn network_digest(network: &str) -> [u8; 32] {
 /// Every field is fixed width, so no field boundary can be shifted and no two
 /// distinct votes produce the same message.
 #[must_use]
-pub fn epoch_vote_message(network: &str, vote: &EotsVote) -> Vec<u8> {
+pub(crate) fn epoch_vote_message(network: &str, vote: &EotsVote) -> Vec<u8> {
     let mut message = Vec::with_capacity(EPOCH_VOTE_MESSAGE_LEN);
     message.extend_from_slice(EPOCH_VOTE_TAG);
     message.extend_from_slice(&network_digest(network));
@@ -232,7 +232,7 @@ pub fn epoch_vote_message(network: &str, vote: &EotsVote) -> Vec<u8> {
 /// A reason naming which check failed: a key that is not a curve point, a
 /// signature that is not a well-formed BIP340 signature, or a signature that
 /// does not verify. Never a silent acceptance.
-pub fn verify_schnorr(
+fn verify_schnorr(
     message: &[u8],
     signature: &[u8],
     x_only: &[u8; SCHNORR_PUBLIC_KEY_LEN],
@@ -284,7 +284,7 @@ pub struct EotsEquivocationProof {
 impl EotsEquivocationProof {
     /// Recompute the digest from the proof's own fields.
     #[must_use]
-    pub fn recomputed_digest(&self) -> [u8; 32] {
+    pub(crate) fn recomputed_digest(&self) -> [u8; 32] {
         let mut acc = Vec::with_capacity(512);
         acc.extend_from_slice(EQUIVOCATION_TAG);
         acc.extend_from_slice(&self.provider);
@@ -311,7 +311,7 @@ impl EotsEquivocationProof {
     /// Whether the two signed messages differ. Two identical messages are one
     /// claim, not equivocation.
     #[must_use]
-    pub fn messages_differ(&self) -> bool {
+    pub(crate) fn messages_differ(&self) -> bool {
         self.first_message != self.second_message
     }
 
@@ -464,18 +464,6 @@ pub struct BtcWeakSubjectivityAnchor {
     pub tip_block_hash: [u8; 32],
     pub tip_height: u64,
     pub required_confirmations: u64,
-}
-
-impl BtcWeakSubjectivityAnchor {
-    /// The lowest Bitcoin height a vote's checkpoint may name and still be
-    /// buried by this anchor.
-    ///
-    /// WIRING: the admission report prints this bound beside the anchor, and
-    /// the registry's rejection reason quotes it.
-    #[must_use]
-    pub const fn minimum_checkpoint_height(&self) -> u64 {
-        self.tip_height.saturating_sub(self.required_confirmations)
-    }
 }
 
 /// What shipping a default depth would mean, said once.
@@ -678,21 +666,15 @@ impl BabylonEotsAdapter {
     }
 
     /// Pin the EOTS key announced for `epoch`.
-    ///
-    /// WIRING: the registration pins the announcement table from the domain
-    /// record; no production line builds one yet.
     #[must_use]
-    pub fn with_epoch_key(mut self, epoch: u64, key: EotsPublicKey) -> Self {
+    pub(crate) fn with_epoch_key(mut self, epoch: u64, key: EotsPublicKey) -> Self {
         self.epoch_keys.push((epoch, key));
         self
     }
 
     /// Pin the Bitcoin weak-subjectivity anchor.
-    ///
-    /// WIRING: the registration pins the anchor from the domain record; no
-    /// production line builds one yet.
     #[must_use]
-    pub const fn with_anchor(mut self, anchor: BtcWeakSubjectivityAnchor) -> Self {
+    pub(crate) const fn with_anchor(mut self, anchor: BtcWeakSubjectivityAnchor) -> Self {
         self.anchor = Some(anchor);
         self
     }
@@ -713,11 +695,8 @@ impl BabylonEotsAdapter {
     }
 
     /// The EOTS key announced for `epoch`, if any.
-    ///
-    /// WIRING: read by the registry when it records which provider vouched for
-    /// an epoch, and by `verify_evidence` below.
     #[must_use]
-    pub fn announced_key(&self, epoch: u64) -> Option<EotsPublicKey> {
+    fn announced_key(&self, epoch: u64) -> Option<EotsPublicKey> {
         self.epoch_keys
             .iter()
             .find(|(announced, _)| *announced == epoch)
@@ -731,7 +710,7 @@ impl BabylonEotsAdapter {
     /// classical-only claim". The mapping lives here, in one place, instead of
     /// being re-inferred at every call site.
     #[must_use]
-    pub const fn requires_post_quantum(policy: &VerificationPolicy) -> bool {
+    const fn requires_post_quantum(policy: &VerificationPolicy) -> bool {
         policy.require_slashable
     }
 
@@ -743,7 +722,7 @@ impl BabylonEotsAdapter {
     /// # Errors
     ///
     /// Any [`AdapterError`]; every branch refuses rather than approximates.
-    pub fn verify_evidence(
+    pub(crate) fn verify_evidence(
         &self,
         evidence: &RawConsensusEvidence,
         policy: &VerificationPolicy,
@@ -1104,7 +1083,7 @@ pub struct PinnedBabylonEots {
 /// Largest epoch-key table a registration may carry. A table is governance
 /// data, not a free-form blob; an unbounded one is a vector a hostile
 /// registration could use to inflate the domain record.
-pub const MAX_PINNED_EPOCHS: usize = 4096;
+const MAX_PINNED_EPOCHS: usize = 4096;
 
 impl PinnedBabylonEots {
     /// Check the pin's shape. Every field must be well-formed for the pin to
@@ -1167,7 +1146,7 @@ impl PinnedBabylonEots {
 
     /// The EOTS key announced for `epoch`, if the table names it.
     #[must_use]
-    pub fn epoch_key(&self, epoch: u64) -> Option<&EotsPublicKey> {
+    fn epoch_key(&self, epoch: u64) -> Option<&EotsPublicKey> {
         self.epoch_keys
             .iter()
             .find(|(announced, _)| *announced == epoch)

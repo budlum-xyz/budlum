@@ -42,7 +42,6 @@ use crate::settlement::app_binding::{execute_app_binding_tx, AppBindingTx};
 use crate::settlement::domains::{
     execute_settlement_tx, submit_zk_proof, SettlementTx, SettlementTxContext,
 };
-use crate::settlement::proof_market::{ProofReceipt, ReceiptStatus};
 use crate::settlement::shared_security::{execute_shared_security_tx, SharedSecurityTx};
 use crate::tokenomics::VestingSchedule;
 use bud_isa::{Instruction, Opcode};
@@ -1080,20 +1079,6 @@ fn finality_adapters_reject_cross_domain_commitment_and_empty_authorities() {
         )
         .expect("empty PoA authority set must not panic");
     assert!(matches!(poa_empty, FinalityStatus::Rejected(_)));
-}
-
-/// A `Paid` proof-market receipt is terminal and cannot be
-/// overwritten to `Revoked`.
-#[test]
-fn proof_market_paid_receipt_cannot_be_revoked() {
-    let mut receipt = ProofReceipt::new([0xAA; 32], addr(0x71), 5, [0xCC; 32], 1_000);
-    receipt.mark_paid().expect("pending -> paid");
-    assert_eq!(receipt.status, ReceiptStatus::Paid);
-    let err = receipt
-        .revoke("attempt to overwrite paid status".to_string())
-        .expect_err("Paid -> Revoked must be refused");
-    assert!(err.contains("Paid"), "unexpected error: {err}");
-    assert_eq!(receipt.status, ReceiptStatus::Paid);
 }
 
 /// `ExternalDomainRegistry::readmit` refuses a 0-probe or

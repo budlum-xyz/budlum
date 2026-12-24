@@ -100,10 +100,8 @@ impl RestakedOperator {
     /// Effective uniquely attributable slashable weight after shared-consumer
     /// haircut (`floor(raw_stake / shared_avs_count)`). Returns `0` when
     /// `shared_avs_count == 0`.
-    ///
-    /// WIRING: consumed by [`RestakingAvsAdapter`] quorum and slashing checks.
     #[must_use]
-    pub const fn haircut_stake(&self) -> u64 {
+    const fn haircut_stake(&self) -> u64 {
         if self.shared_avs_count == 0 {
             0
         } else {
@@ -342,7 +340,7 @@ pub struct VerifiedRestakingSlash {
 
 /// Compute canonical native-quorum vote signing bytes.
 #[must_use]
-pub fn native_vote_sign_bytes(
+pub(crate) fn native_vote_sign_bytes(
     network: &str,
     epoch: u64,
     height: u64,
@@ -359,7 +357,7 @@ pub fn native_vote_sign_bytes(
 
 /// Compute canonical restaked-operator quorum signing bytes.
 #[must_use]
-pub fn restake_vote_sign_bytes(
+pub(crate) fn restake_vote_sign_bytes(
     network: &str,
     epoch: u64,
     height: u64,
@@ -378,7 +376,7 @@ pub fn restake_vote_sign_bytes(
 
 /// Compute canonical EOTS finality-provider signing bytes.
 #[must_use]
-pub fn eots_vote_sign_bytes(
+pub(crate) fn eots_vote_sign_bytes(
     network: &str,
     epoch: u64,
     height: u64,
@@ -397,12 +395,12 @@ pub fn eots_vote_sign_bytes(
 
 /// Encode a [`RestakingAvsEvidence`] bundle with its 8-byte magic header.
 ///
-/// WIRING: used by relayers and [`crate::cross_domain::economic_guard`] tests
-/// to construct canonical `restaking-avs-v1` payloads.
-///
 /// # Errors
 ///
 /// Returns an error if serialization fails or exceeds the payload size ceiling.
+///
+/// Convenience: the writer half of the evidence format, for a relayer outside
+/// this tree. The chain only reads it.
 pub fn encode_restaking_evidence(bundle: &RestakingAvsEvidence) -> Result<Vec<u8>, AdapterError> {
     let body = bincode::serialize(bundle).map_err(|e| AdapterError::Malformed {
         offset: 0,

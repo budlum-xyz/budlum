@@ -165,7 +165,7 @@ pub fn derive_move_alias(addr: &Address) -> [u8; 32] {
 
 /// Deterministic 32-byte `BudZero` alias of an account (`addr32` itself).
 #[must_use]
-pub const fn derive_budzero_alias(addr: &Address) -> [u8; 32] {
+const fn derive_budzero_alias(addr: &Address) -> [u8; 32] {
     addr.0
 }
 

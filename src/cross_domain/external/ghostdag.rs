@@ -72,19 +72,19 @@ use super::spec::{
 };
 
 /// Canonical adapter identifier registered in [`AdapterDescriptor`].
-pub const GHOSTDAG_ADAPTER_NAME: &str = "ghostdag-pow-v1";
+pub(crate) const GHOSTDAG_ADAPTER_NAME: &str = "ghostdag-pow-v1";
 /// Adapter implementation version.
-pub const GHOSTDAG_ADAPTER_VERSION: u32 = 1;
+const GHOSTDAG_ADAPTER_VERSION: u32 = 1;
 /// Wire schema version for [`GhostdagEvidence`].
-pub const GHOSTDAG_EVIDENCE_VERSION: u32 = 1;
+pub(crate) const GHOSTDAG_EVIDENCE_VERSION: u32 = 1;
 /// Maximum DAG vertices (including index 0 = pinned anchor) per evidence window.
-pub const MAX_GHOSTDAG_WINDOW_VERTICES: usize = 128;
+const MAX_GHOSTDAG_WINDOW_VERTICES: usize = 128;
 /// Maximum non-anchor headers accepted in one [`GhostdagEvidence`] payload.
-pub const MAX_GHOSTDAG_HEADERS: usize = MAX_GHOSTDAG_WINDOW_VERTICES - 1;
+const MAX_GHOSTDAG_HEADERS: usize = MAX_GHOSTDAG_WINDOW_VERTICES - 1;
 /// Maximum direct parents permitted on a single blockDAG header.
-pub const MAX_GHOSTDAG_PARENTS: u8 = 16;
+const MAX_GHOSTDAG_PARENTS: u8 = 16;
 /// Maximum PHANTOM-GHOSTDAG anticone parameter `k` verified in-window.
-pub const MAX_GHOSTDAG_K: u8 = 64;
+const MAX_GHOSTDAG_K: u8 = 64;
 
 const PAYLOAD_MAGIC: &[u8; 8] = b"GHDAGV01";
 const MAX_GHOSTDAG_PAYLOAD_BYTES: usize = 256 * 1024;
@@ -443,10 +443,8 @@ impl GhostdagHeader {
     /// Computes the domain-separated `SHA-256d` Proof-of-Work hash committing
     /// to every consensus header field (including parent set, GHOSTDAG blue
     /// commitments, DAA score, compact target, timestamp, roots, and nonce).
-    ///
-    /// Convenience: exposed for external relayers and blockDAG evidence builders.
     #[must_use]
-    pub fn compute_pow_hash(&self, network: &str) -> Hash32 {
+    pub(crate) fn compute_pow_hash(&self, network: &str) -> Hash32 {
         let mut parent_buf = Vec::with_capacity(self.parents.len().saturating_mul(32));
         for p in &self.parents {
             parent_buf.extend_from_slice(p);

@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-pub const MAX_PASSPORT_EVIDENCE_ITEMS: usize = 64;
+pub(crate) const MAX_PASSPORT_EVIDENCE_ITEMS: usize = 64;
 
 /// Performs the requested operation.
 ///
@@ -128,7 +128,7 @@ pub struct IdentitySocialSummary {
 
 impl IdentitySocialSummary {
     #[must_use]
-    pub fn from_records(records: &BTreeMap<String, String>) -> Self {
+    fn from_records(records: &BTreeMap<String, String>) -> Self {
         Self {
             avatar: records.get("avatar").cloned(),
             bio: records.get("bio").cloned(),
@@ -212,7 +212,7 @@ impl DwebPassportProfile {
     /// # Errors
     ///
     /// Returns an error if the operation fails.
-    pub fn validate_public(&self) -> Result<(), String> {
+    pub(crate) fn validate_public(&self) -> Result<(), String> {
         validate_passport_name(&self.name)?;
         if let Some(primary) = &self.primary_name {
             if !BnsRegistry::is_valid_name(primary) {
@@ -268,7 +268,10 @@ impl PassportProofBundle {
     /// # Errors
     ///
     /// Returns an error if the operation fails.
-    pub fn validate_against_profile(&self, profile: &DwebPassportProfile) -> Result<(), String> {
+    pub(crate) fn validate_against_profile(
+        &self,
+        profile: &DwebPassportProfile,
+    ) -> Result<(), String> {
         profile.validate_public()?;
         validate_passport_name(&self.name)?;
         if self.name != profile.name || self.exists != profile.exists || self.owner != profile.owner
@@ -324,7 +327,7 @@ fn warning_hash(warning: &Option<String>) -> Option<[u8; 32]> {
 }
 
 #[must_use]
-pub fn build_passport_proof_bundle(
+pub(crate) fn build_passport_proof_bundle(
     profile: &DwebPassportProfile,
     generated_at_block: u64,
 ) -> PassportProofBundle {
@@ -846,13 +849,13 @@ fn evaluate_bns_evidence(
 /// Registered PQ-hybrid signing context for identity-to-address ownership
 /// binding. The signing facade refuses any context outside the registry, so
 /// the binding digest keeps its own domain tag below.
-pub const IDENTITY_ADDR_LINK_CTX: &[u8] = crate::crypto::ctx::IDENTITY_ADDR_LINK_V1;
+pub(crate) const IDENTITY_ADDR_LINK_CTX: &[u8] = crate::crypto::ctx::IDENTITY_ADDR_LINK_V1;
 
 /// Domain separation tag of the ownership binding digest.
 const IDENTITY_ADDR_LINK_TAG: &[u8] = b"BDLM_IDENTITY_ADDR_LINK_V1";
 
 /// Domain separation tag for external-domain identity / attestation Merkle proofs.
-pub const IDENTITY_EXT_ATTEST_TAG: &[u8] = b"BDLM_IDENTITY_EXT_ATTEST_V1";
+const IDENTITY_EXT_ATTEST_TAG: &[u8] = b"BDLM_IDENTITY_EXT_ATTEST_V1";
 
 /// Claim that a Budlum identity (`subject_name`, e.g. `alice.bud`) controls an
 /// address or holds an attestation on `target_domain`.
@@ -913,10 +916,8 @@ pub enum AccountOwnershipProof {
 
 /// Compute the deterministic Merkle leaf anchoring an external-domain identity
 /// or attestation claim inside `domain_id`'s finalized state root.
-///
-/// Convenience: shared by external-domain attestation provers and profile verifiers.
 #[must_use]
-pub fn external_attestation_leaf(
+pub(crate) fn external_attestation_leaf(
     claim: &LinkedAccountClaim,
     attestation_digest: &[u8; 32],
 ) -> [u8; 32] {

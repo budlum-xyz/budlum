@@ -30,11 +30,11 @@ use crate::object_layer::ids::DepartureId;
 use crate::object_layer::rule::TemplateId;
 use sha2::{Digest, Sha256};
 
-pub const ARRIVE_EVENT: &str = "ArriveEvent";
-pub const HOME_CALL_EVENT: &str = "HomeCallEvent";
-pub const RELEASED_EVENT: &str = "ReleasedEvent";
-pub const ESCAPED_EVENT: &str = "EscapedEvent";
-pub const UPGRADE_AUTHORITY_FIELD: &str = "bpf_upgradeable_loader.upgrade_authority";
+pub(crate) const ARRIVE_EVENT: &str = "ArriveEvent";
+pub(crate) const HOME_CALL_EVENT: &str = "HomeCallEvent";
+pub(crate) const RELEASED_EVENT: &str = "ReleasedEvent";
+pub(crate) const ESCAPED_EVENT: &str = "EscapedEvent";
+pub(crate) const UPGRADE_AUTHORITY_FIELD: &str = "bpf_upgradeable_loader.upgrade_authority";
 
 /// Largest home-call list the endpoint program accepts (Solana transaction
 /// size bounds it far lower; the cap keeps the decoder honest).
@@ -50,7 +50,7 @@ pub struct SvmFamily;
 
 /// The Anchor event discriminator.
 #[must_use]
-pub fn discriminator(event: &str) -> [u8; 8] {
+pub(crate) fn discriminator(event: &str) -> [u8; 8] {
     let digest = Sha256::digest(format!("event:{event}").as_bytes());
     let mut out = [0u8; 8];
     for (o, d) in out.iter_mut().zip(digest.iter()) {

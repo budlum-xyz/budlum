@@ -68,11 +68,11 @@ pub const ADAPTER_VERSION: u32 = 1;
 /// Accepted wire evidence format version.
 pub const EVIDENCE_VERSION: u32 = 1;
 /// Hard ceiling on serialized `StarkRollupEvidence` bytes (4 MiB, covers STARK + diffs).
-pub const MAX_STARK_ROLLUP_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
+const MAX_STARK_ROLLUP_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum canonical storage-slot state diffs carried in one batch envelope.
-pub const MAX_ROLLUP_STATE_DIFFS: usize = 4_096;
+const MAX_ROLLUP_STATE_DIFFS: usize = 4_096;
 /// Maximum L1 forced-inclusion transactions dequeued in one batch envelope.
-pub const MAX_FORCED_INCLUSIONS_PER_BATCH: usize = 512;
+const MAX_FORCED_INCLUSIONS_PER_BATCH: usize = 512;
 
 const PAYLOAD_MAGIC: &[u8; 8] = b"STKRUP01";
 const TAG_ROLLUP_BATCH: &[u8] = b"BDLM_STARK_ROLLUP_BATCH_V1";
@@ -136,30 +136,6 @@ impl PinnedStarkRollupConfig {
             });
         }
         Ok(())
-    }
-
-    /// Computes a domain-separated, length-prefixed SHA3-256 commitment over
-    /// every pinned rollup anchor parameter for cross-module guard, intake,
-    /// and sentry pin verification.
-    ///
-    /// WIRING: exposed for `BridgeEconomicGuard`, `IntakeState`, and sentry pin binding.
-    #[must_use]
-    pub fn canonical_pin_digest(&self) -> Hash32 {
-        let chain_id = self.chain_id.to_le_bytes();
-        let trusted_batch = self.trusted_batch_number.to_le_bytes();
-        let max_lag = self.max_forced_inclusion_lag_batches.to_le_bytes();
-        let require_canonical = [u8::from(self.require_canonical_program)];
-        crate::core::hash::hash_fields_bytes(&[
-            b"BDLM_STARK_ROLLUP_PIN_V1",
-            self.network_id.as_bytes(),
-            &chain_id,
-            &self.pinned_program_hash,
-            &trusted_batch,
-            &self.trusted_state_root,
-            &self.expected_forced_queue_head,
-            &max_lag,
-            &require_canonical,
-        ])
     }
 }
 
@@ -241,10 +217,8 @@ fn update_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
 
 /// Computes the canonical `BDLM_STARK_ROLLUP_DIFF_V1` commitment over strictly
 /// ordered, non-no-op state diffs.
-///
-/// Convenience: exposed for rollup provers and DA reconstruction verifiers.
 #[must_use]
-pub fn compute_state_diff_root(diffs: &[ContractStateDiff]) -> Hash32 {
+pub(crate) fn compute_state_diff_root(diffs: &[ContractStateDiff]) -> Hash32 {
     let mut h = Sha256::new();
     h.update(TAG_ROLLUP_DIFF);
     let len = u64::try_from(diffs.len()).unwrap_or(u64::MAX);
@@ -259,10 +233,11 @@ pub fn compute_state_diff_root(diffs: &[ContractStateDiff]) -> Hash32 {
 }
 
 /// Advances the rolling L1 forced-inclusion queue head across `entries`.
-///
-/// Convenience: exposed for rollup sequencers and forced-exit verifiers.
 #[must_use]
-pub fn compute_forced_queue_head(prev_head: &Hash32, entries: &[ForcedInclusionEntry]) -> Hash32 {
+pub(crate) fn compute_forced_queue_head(
+    prev_head: &Hash32,
+    entries: &[ForcedInclusionEntry],
+) -> Hash32 {
     let mut head = *prev_head;
     for entry in entries {
         let mut h = Sha256::new();
@@ -305,10 +280,8 @@ pub fn batch_binding_sender_words(binding: &Hash32) -> [u64; 4] {
 
 /// Computes the canonical `BDLM_STARK_ROLLUP_BATCH_V1` commitment over batch
 /// roots, L1 DA blobs, forced-inclusion progression, and withdrawals.
-///
-/// Convenience: exposed for rollup batch provers and cross-domain verifiers.
 #[must_use]
-pub fn compute_batch_da_binding(header: &StarkRollupBatchHeader) -> Hash32 {
+pub(crate) fn compute_batch_da_binding(header: &StarkRollupBatchHeader) -> Hash32 {
     let mut h = Sha256::new();
     h.update(TAG_ROLLUP_BATCH);
     h.update(header.chain_id.to_le_bytes());
@@ -364,7 +337,7 @@ pub fn encode_stark_rollup_evidence(ev: &StarkRollupEvidence) -> Result<Vec<u8>,
 ///
 /// Returns [`AdapterError::Malformed`] on truncation, oversize, bad magic,
 /// malformed/trailing bytes, or invalid STARK envelope shape.
-pub fn decode_stark_rollup_evidence(payload: &[u8]) -> Result<StarkRollupEvidence, AdapterError> {
+fn decode_stark_rollup_evidence(payload: &[u8]) -> Result<StarkRollupEvidence, AdapterError> {
     if payload.len() < PAYLOAD_MAGIC.len() {
         return Err(AdapterError::Malformed {
             offset: 0,

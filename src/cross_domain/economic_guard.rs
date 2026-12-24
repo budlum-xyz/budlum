@@ -71,47 +71,28 @@ use subtle::ConstantTimeEq;
 
 /// Canonical Budlum mainnet chain identifier where strict economic-guard domain
 /// registration is mandatory.
-///
-/// WIRING: checked by [`BridgeEconomicGuard::for_chain_id`] and
-/// [`crate::cross_domain::bridge_tx::enable_chain_economic_guard_mode`].
-pub const MAINNET_GUARD_CHAIN_ID: u64 = 45_260;
+pub(crate) const MAINNET_GUARD_CHAIN_ID: u64 = 45_260;
 /// Canonical Budlum public testnet chain identifier where strict economic-guard
 /// domain registration is mandatory.
-///
-/// WIRING: checked by [`BridgeEconomicGuard::for_chain_id`] and
-/// [`crate::cross_domain::bridge_tx::enable_chain_economic_guard_mode`].
-pub const TESTNET_GUARD_CHAIN_ID: u64 = 45_261;
+pub(crate) const TESTNET_GUARD_CHAIN_ID: u64 = 45_261;
 /// Upper bound on stored contradiction and per-offender replay entries. Entries
 /// leave only with their epoch. Once full, evidence that would only add an
 /// entry is refused; evidence that freezes a domain or takes a bond is not.
-///
-/// WIRING: enforced prior to insertion inside
-/// [`BridgeEconomicGuard::submit_contradiction`].
-pub const MAX_GUARD_REPLAY_ENTRIES: usize = 65_536;
+pub(crate) const MAX_GUARD_REPLAY_ENTRIES: usize = 65_536;
 
 /// Number of Budlum blocks per replay-pruning epoch for contradiction evidence.
-///
-/// WIRING: enforced by [`BridgeEconomicGuard::prune_expired_replay_entries`] and [`BridgeEconomicGuard::submit_contradiction`].
-pub const GUARD_REPLAY_EPOCH_BLOCKS: u64 = 1_000;
+pub(crate) const GUARD_REPLAY_EPOCH_BLOCKS: u64 = 1_000;
 
 /// Number of recent replay epochs retained before expired contradiction replay
 /// entries are deterministically pruned at epoch boundaries.
-///
-/// WIRING: enforced by [`BridgeEconomicGuard::prune_expired_replay_entries`].
-pub const GUARD_REPLAY_RETENTION_EPOCHS: u64 = 4;
+pub(crate) const GUARD_REPLAY_RETENTION_EPOCHS: u64 = 4;
 
 /// Default Byzantine corruption haircut on slashable validator stake (`33.33%`).
-///
-/// WIRING: default protocol constant for [`DomainCeilingPolicy`].
-pub const DEFAULT_STAKE_HAIRCUT_BPS: u64 = 3_333;
+const DEFAULT_STAKE_HAIRCUT_BPS: u64 = 3_333;
 /// Default haircut on directly slashable prover bond collateral (`90.00%`).
-///
-/// WIRING: default protocol constant for [`DomainCeilingPolicy`].
-pub const DEFAULT_BOND_HAIRCUT_BPS: u64 = 9_000;
+const DEFAULT_BOND_HAIRCUT_BPS: u64 = 9_000;
 /// Default challenger reward fraction taken out of a slashed prover bond (`10.00%`).
-///
-/// WIRING: default protocol constant for [`DomainCeilingPolicy`].
-pub const DEFAULT_FINDER_REWARD_BPS: u64 = 1_000;
+const DEFAULT_FINDER_REWARD_BPS: u64 = 1_000;
 
 /// Hard protocol ceiling on the contradiction finder reward.
 ///
@@ -119,15 +100,9 @@ pub const DEFAULT_FINDER_REWARD_BPS: u64 = 1_000;
 /// share lets a slashed prover reclaim its own bond through a second
 /// address. Capped at 20%, at least 80% of every slashed bond burns no
 /// matter who reports the contradiction.
-///
-/// WIRING: enforced by the policy check that runs before a guard is built,
-/// so a policy above the ceiling is refused at construction rather than
-/// when the reward is paid out.
-pub const MAX_FINDER_REWARD_BPS: u64 = 2_000;
+pub(crate) const MAX_FINDER_REWARD_BPS: u64 = 2_000;
 /// Default rolling flow-accounting window length in blocks.
-///
-/// WIRING: default protocol constant for [`DomainCeilingPolicy`].
-pub const DEFAULT_GUARD_WINDOW_BLOCKS: u64 = 7_200;
+const DEFAULT_GUARD_WINDOW_BLOCKS: u64 = 7_200;
 
 /// Admin-keyless circuit-breaker state for a guarded domain.
 ///
@@ -339,11 +314,8 @@ impl GuardedExternalAdapter {
 
     /// Canonical domain-separated SHA3-256 commitment binding the adapter kind,
     /// external network name, and pinned committee digest.
-    ///
-    /// WIRING: compared in constant time before any external backing update,
-    /// circuit-breaker freeze, or prover bond slash.
     #[must_use]
-    pub fn canonical_pin_digest(&self) -> Hash32 {
+    pub(crate) fn canonical_pin_digest(&self) -> Hash32 {
         let inner = match self {
             Self::RestakingAvs { pinned, .. } => pinned.canonical_pin_digest(),
             Self::AuxPowPop { pinned, .. } => pinned.canonical_pin_digest(),
@@ -590,11 +562,8 @@ impl std::fmt::Display for EconomicGuardError {
 impl std::error::Error for EconomicGuardError {}
 
 /// Canonical signing preimage for a prover state-root statement.
-///
-/// WIRING: signed by bonded bridge provers and verified inside
-/// [`BridgeEconomicGuard::submit_contradiction`].
 #[must_use]
-pub fn contradiction_statement_bytes(
+pub(crate) fn contradiction_statement_bytes(
     domain_id: DomainId,
     domain_height: u64,
     state_root: &Hash32,
@@ -914,10 +883,8 @@ pub fn effective_ceiling_atoms(record: &DomainEconomicRecord) -> u128 {
 /// against. Its ceiling was zero whatever stood behind it, so a bank's domain
 /// could be given a ceiling and never move an atom, and units minted on it
 /// had no way back.
-///
-/// WIRING: enforced by [`BridgeEconomicGuard::check_and_record_flow_with_certificate`] on every bridge mint and unlock.
 #[must_use]
-pub fn effective_ceiling_from_certificate_row(
+pub(crate) fn effective_ceiling_from_certificate_row(
     record: &DomainEconomicRecord,
     entry: &crate::consensus::universal_finality::DomainFinalityEntry,
 ) -> u128 {
@@ -1510,9 +1477,7 @@ impl BridgeEconomicGuard {
     /// `current_epoch - GUARD_REPLAY_RETENTION_EPOCHS`, advancing the monotonic
     /// replay horizon so pruned evidence can never be replayed and a table-fill
     /// attack in an earlier epoch cannot block fresh contradiction proofs.
-    ///
-    /// WIRING: invoked automatically by [`BridgeEconomicGuard::submit_contradiction`].
-    pub fn prune_expired_replay_entries(&mut self, current_height: u64) -> usize {
+    fn prune_expired_replay_entries(&mut self, current_height: u64) -> usize {
         let current_epoch = current_height / GUARD_REPLAY_EPOCH_BLOCKS;
         let cutoff = current_epoch.saturating_sub(GUARD_REPLAY_RETENTION_EPOCHS);
         if cutoff <= self.replay_pruned_before_epoch {
@@ -1554,10 +1519,8 @@ impl BridgeEconomicGuard {
     }
 
     /// Return the earliest replay epoch still accepted by this guard.
-    ///
-    /// WIRING: inspected alongside [`BridgeEconomicGuard::submit_contradiction`] epoch-horizon enforcement.
-    #[must_use]
-    pub const fn replay_pruned_before_epoch(&self) -> u64 {
+    #[cfg(test)]
+    pub(crate) const fn replay_pruned_before_epoch(&self) -> u64 {
         self.replay_pruned_before_epoch
     }
 

@@ -1019,11 +1019,8 @@ fn an_honest_voucher_settles_offline_and_an_expired_or_zero_identity_one_is_refu
 }
 
 #[test]
-fn canonical_payment_request_uri_roundtrips_and_refund_registry_blocks_double_refund() {
-    use crate::unification::payment_router::{
-        universal_asset_id, DomainTokenBalance, PaymentRail, RefundIntent, RefundRegistry,
-        UniversalPaymentIntent, UniversalPaymentRequestUri, UniversalPaymentRouter,
-    };
+fn canonical_payment_request_uri_roundtrips() {
+    use crate::unification::payment_router::{universal_asset_id, UniversalPaymentRequestUri};
 
     let req = UniversalPaymentRequestUri {
         version: 1,
@@ -1043,48 +1040,6 @@ fn canonical_payment_request_uri_roundtrips_and_refund_registry_blocks_double_re
     // Non-canonical query ordering or unknown keys must fail closed.
     assert!(UniversalPaymentRequestUri::decode_canonical("budlum:pay/v2?amount=1").is_err());
     assert!(UniversalPaymentRequestUri::decode_canonical(&format!("{encoded}&evil=1")).is_err());
-
-    let intent = UniversalPaymentIntent {
-        payer_id: [0x56; 32],
-        merchant_id: [0x12; 32],
-        nonce: 1,
-        target_domain: 1,
-        target_asset_id: universal_asset_id(1, b"USDC"),
-        target_amount: 25_000_000,
-        max_slippage_bps: 100,
-        deadline_unix_secs: 1_800_000_000,
-        invoice_hash: [0x34; 32],
-        rail: PaymentRail::OnChain,
-    };
-    let balances = vec![DomainTokenBalance {
-        domain_id: 1,
-        asset_id: intent.target_asset_id,
-        symbol: String::from("USDC"),
-        available_amount: intent.target_amount,
-    }];
-    let receipt = UniversalPaymentRouter::quote_payment(&intent, &balances, &[], 1_700_000_000)
-        .expect("canonical receipt");
-    let refund = RefundIntent {
-        original_intent_id: receipt.intent_id,
-        original_receipt_hash: receipt.receipt_hash,
-        merchant_id: [0x12; 32],
-        refund_recipient: [0x88; 32],
-        refund_amount: 25_000_000,
-        reason_code: 1,
-    };
-
-    let mut registry = RefundRegistry::default();
-    let mut over_refund = refund.clone();
-    over_refund.refund_amount = 25_000_001;
-    assert!(registry.record_refund(&receipt, &over_refund).is_err());
-
-    let rid = registry
-        .record_refund(&receipt, &refund)
-        .expect("first refund accepted");
-    assert_eq!(rid, refund.refund_id());
-
-    // Second refund against the same settled payment receipt must be rejected.
-    assert!(registry.record_refund(&receipt, &refund).is_err());
 }
 
 #[test]

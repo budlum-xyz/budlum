@@ -41,12 +41,11 @@ fn the_poseidon_recipient_tag_is_a_full_field_element() {
     assert!(privacy.contains("poseidon::permute(state)[0]"));
     assert!(privacy.contains("assert_eq!(poseidon::FULL_ROUNDS, 8);"));
     // The recipient tag is a full field element wherever the wallet builds a
-    // commitment: the note commitment takes it as `u64` and the address
-    // derivation returns one, never a narrower integer.
+    // commitment: the note commitment takes it as `u64`, never a narrower
+    // integer.
     assert!(privacy.contains(
         "pub fn privacy_commit(amount: u64, blinding: u64, recipient_tag: u64) -> u64 {"
     ));
-    assert!(privacy.contains("pub fn address_to_recipient_tag(addr: &[u8; 32]) -> u64 {"));
     for file in
         std::fs::read_dir(repo_root().join("crates/wallet-core/src")).expect("wallet-core src")
     {

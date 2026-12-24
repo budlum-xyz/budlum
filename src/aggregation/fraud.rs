@@ -47,7 +47,9 @@
 //! `slash_conflicting_segment_attestation`, `ContradictingSegmentEvidence`,
 //! `SegmentChallengeBook`, `SegmentChallengeRequest`, `RespondChallengeRequest`,
 //! `ChallengeOutcome`, `UnbackedSegmentChallenge`, `SegmentFraudReason`, and
-//! `SegmentFraudReport` provide the watchtower and consensus fraud-proof doors.
+//! `SegmentFraudReport` are library code for a watchtower and a fraud-proof
+//! transaction. Neither exists: the aggregation layer is closed on every
+//! launch network.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 

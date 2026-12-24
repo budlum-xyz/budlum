@@ -67,7 +67,7 @@ const ADAPTER_VERSION: u32 = 1;
 const EVIDENCE_VERSION: u32 = 1;
 const PAYLOAD_MAGIC: &[u8; 8] = b"BDLMAUX1";
 /// Canonical merged-mining coinbase marker (`0xFA, 0xBE, b'm', b'm'`).
-pub const AUXPOW_COINBASE_MAGIC: [u8; 4] = [0xFA, 0xBE, 0x6D, 0x6D];
+pub(crate) const AUXPOW_COINBASE_MAGIC: [u8; 4] = [0xFA, 0xBE, 0x6D, 0x6D];
 const DEFAULT_REQUIRED_CONFIRMATIONS: u64 = 6;
 const MAX_AUXPOW_PAYLOAD_BYTES: usize = 512 * 1024;
 const PARENT_HEADER_LEN: usize = 80;
@@ -265,7 +265,7 @@ pub struct VerifiedPopSlash {
 
 /// Deterministic merged-mining LCG slot derivation for `(chain_id, nonce, depth)`.
 #[must_use]
-pub const fn expected_auxpow_slot(chain_id: u32, nonce: u32, tree_depth: u32) -> u32 {
+pub(crate) const fn expected_auxpow_slot(chain_id: u32, nonce: u32, tree_depth: u32) -> u32 {
     if tree_depth == 0 || tree_depth >= 31 {
         return 0;
     }
@@ -282,7 +282,7 @@ pub const fn expected_auxpow_slot(chain_id: u32, nonce: u32, tree_depth: u32) ->
 /// # Errors
 ///
 /// Returns [`AdapterError::ConsensusRule`] on zero, negative, or overflowing `bits`.
-pub fn expand_compact_bits(bits: u32) -> Result<U256Bytes, AdapterError> {
+pub(crate) fn expand_compact_bits(bits: u32) -> Result<U256Bytes, AdapterError> {
     let exponent = (bits >> 24) as usize;
     let mantissa = bits & 0x00ff_ffff;
     if mantissa == 0 {
@@ -504,10 +504,8 @@ const fn u64_from_be_slice(s: &[u8]) -> u64 {
 
 /// Compute exact 256-bit block work `floor(2^256 / (target + 1))` via the
 /// overflow-free identity `floor(~target / (target + 1)) + 1`.
-///
-/// WIRING: invoked by `AuxPowPopAdapter` header-chain verification.
 #[must_use]
-pub const fn work_from_target(target: &U256Bytes) -> U256Bytes {
+pub(crate) const fn work_from_target(target: &U256Bytes) -> U256Bytes {
     let t = U256Limbs::from_be(target);
     let Some(denom) = t.checked_add(U256Limbs::ONE) else {
         return U256Limbs::ONE.to_be();
@@ -520,7 +518,7 @@ pub const fn work_from_target(target: &U256Bytes) -> U256Bytes {
 
 /// Canonical signing root for bonded `PoP` anchor co-signatures.
 #[must_use]
-pub fn pop_anchor_sign_bytes(
+pub(crate) fn pop_anchor_sign_bytes(
     network: &str,
     aux_chain_id: u32,
     aux_height: u64,
@@ -539,13 +537,13 @@ pub fn pop_anchor_sign_bytes(
 
 /// Encode an [`AuxPowPopEvidence`] bundle prefixed with its 8-byte magic tag.
 ///
-/// WIRING: used by `AuxPoW` relayers and [`crate::cross_domain::economic_guard`]
-/// verification tests.
-///
 /// # Errors
 ///
 /// Returns [`AdapterError::Malformed`] when serialization fails or overflows
 /// the payload ceiling.
+///
+/// Convenience: the writer half of the evidence format, for a relayer outside
+/// this tree. The chain only reads it.
 pub fn encode_auxpow_evidence(bundle: &AuxPowPopEvidence) -> Result<Vec<u8>, AdapterError> {
     let body = bincode::serialize(bundle).map_err(|e| AdapterError::Malformed {
         offset: 0,

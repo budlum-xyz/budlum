@@ -248,6 +248,52 @@ fn finality_the_operator_and_an_archive_node_hold_bodies_back() {
     assert_eq!(chain.bodies_pruned_through(), 0);
 }
 
+/// A block whose witnesses this node pruned is whole for the node, which
+/// remembers that it checked them, and forged for everybody else. A peer that
+/// was offered one refused it and counted it against the node.
+#[test]
+fn a_node_offers_no_block_whose_witnesses_it_pruned() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let key = KeyPair::generate().expect("key");
+    let owner = Address::from(key.public_key_bytes());
+    let mut chain = open(dir.path(), owner, None);
+    grow(&mut chain, &key);
+    // A second transfer above every state a replay can start from.
+    let paid = TIP + 1;
+    let mut tx =
+        Transaction::new_with_fee(owner, Address::from([0x44; 32]), 10, 100_000, 1, Vec::new());
+    tx.sign(&key);
+    chain.mempool.add_transaction(tx).expect("pooled");
+    for _ in 0..3 {
+        chain
+            .produce_block(Address::from([7; 32]))
+            .expect("a block follows");
+    }
+    assert_eq!(chain.servable_blocks(paid - 2, 5).len(), 5);
+    drop(chain);
+
+    let store = open_store(dir.path());
+    assert!(store.prune_block_witnesses(paid).expect("pruned"));
+    drop(store);
+
+    let mut chain = open(dir.path(), owner, None);
+    assert!(at(&chain, paid).witness_is_stripped());
+    assert!(chain.is_valid(), "the node's own replay takes its block");
+    let offered = chain.servable_blocks(paid - 2, 5);
+    assert_eq!(offered.last().map(|block| block.index), Some(paid - 1));
+    assert_eq!(chain.servable_blocks(paid + 1, 5).len(), 2);
+
+    // What the node remembers is the body it checked, not the height.
+    let height = usize::try_from(paid).expect("small");
+    let tx = chain.chain[height]
+        .transactions
+        .iter_mut()
+        .find(|tx| tx.amount == 10)
+        .expect("the transfer");
+    tx.amount += 1;
+    assert!(!chain.is_valid());
+}
+
 /// A header is not a block a peer can use: the answer ends before it.
 #[test]
 fn a_pruned_node_serves_no_block_it_holds_only_the_header_of() {

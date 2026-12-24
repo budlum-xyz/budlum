@@ -23,25 +23,25 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Hard ceiling on steps combined into one [`UnifiedOutputBundle`].
-pub const MAX_COMPOSITION_STEPS: usize = 32;
+const MAX_COMPOSITION_STEPS: usize = 32;
 
 /// Hard ceiling on cross-step bindings inside one [`OutputCompositionPlan`].
-pub const MAX_COMPOSITION_BINDINGS: usize = 128;
+const MAX_COMPOSITION_BINDINGS: usize = 128;
 
 /// Maximum return payload size accepted for a single normalized output (64 KiB).
-pub const MAX_OUTPUT_RETURN_BYTES: usize = 64 * 1024;
+const MAX_OUTPUT_RETURN_BYTES: usize = 64 * 1024;
 
 /// Maximum normalized events accepted per execution step.
-pub const MAX_OUTPUT_EVENTS: usize = 128;
+const MAX_OUTPUT_EVENTS: usize = 128;
 
 /// Maximum normalized state effects accepted per execution step.
-pub const MAX_OUTPUT_EFFECTS: usize = 128;
+const MAX_OUTPUT_EFFECTS: usize = 128;
 
 /// Maximum typed values attached to a single normalized output.
-pub const MAX_OUTPUT_TYPED_VALUES: usize = 64;
+const MAX_OUTPUT_TYPED_VALUES: usize = 64;
 
 /// Maximum total serialized byte budget across all steps in one bundle (512 KiB).
-pub const MAX_COMPOSITION_BUNDLE_BYTES: usize = 512 * 1024;
+const MAX_COMPOSITION_BUNDLE_BYTES: usize = 512 * 1024;
 
 /// Source programming language that produced a machine execution output.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -489,7 +489,7 @@ impl NormalizedMachineOutput {
 
     /// Deterministic SHA3-256 artifact commitment over every field.
     #[must_use]
-    pub fn artifact_hash(&self) -> Hash32 {
+    pub(crate) fn artifact_hash(&self) -> Hash32 {
         let domain_bytes = self.domain_id.to_le_bytes();
         let ee_meta = [self.ee_id, u8::from(self.succeeded)];
         let gas_bytes = self.gas_used_bgu.to_le_bytes();
@@ -608,14 +608,14 @@ pub struct UnifiedOutputBundle {
 impl UnifiedOutputBundle {
     /// Produces a Merkle inclusion proof for `step_index` in `execution_order`.
     #[must_use]
-    pub fn proof_for_step(&self, step_index: usize) -> Option<Vec<Hash32>> {
+    pub(crate) fn proof_for_step(&self, step_index: usize) -> Option<Vec<Hash32>> {
         build_merkle_proof(b"BDLM_UNIFIED_STEPS_V1", &self.step_hashes, step_index)
     }
 
     /// Verifies that `output` is included at `step_index` in a bundle with
     /// `steps_merkle_root` and `step_count` total steps.
     #[must_use]
-    pub fn verify_step_proof(
+    pub(crate) fn verify_step_proof(
         steps_merkle_root: &Hash32,
         step_index: usize,
         step_count: usize,
@@ -1089,7 +1089,7 @@ fn extract_selector_value(
 }
 
 /// Domain separation tag for external-domain step receipt Merkle proofs.
-pub const EXTERNAL_STEP_RECEIPT_TAG: &[u8] = b"BDLM_EXTERNAL_STEP_RECEIPT_V1";
+pub(crate) const EXTERNAL_STEP_RECEIPT_TAG: &[u8] = b"BDLM_EXTERNAL_STEP_RECEIPT_V1";
 
 /// Explicit atomicity classification for a receipt-attested cross-VM composition.
 ///

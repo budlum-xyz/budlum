@@ -25,4 +25,4 @@ pub use mainnet_policy::{
     MainnetKeyRole, MainnetSchemeViolation, MainnetValidatorKeyConfig,
 };
 
-pub use pkcs11::{HsmPqKey, Pkcs11Signer, Pkcs11VendorCapabilities};
+pub use pkcs11::{Pkcs11Signer, Pkcs11VendorCapabilities};

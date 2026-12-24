@@ -395,10 +395,8 @@ fn standby_seed(seed: &[u8; 32]) -> [u8; 32] {
 }
 
 /// The HCLE seed derived from `seed`.
-///
-/// exposed for: the ceremony fixtures in `src/chain/genesis_ceremony.rs`.
 #[must_use]
-pub fn hcle_seed(seed: &[u8; 32]) -> [u8; 32] {
+pub(crate) fn hcle_seed(seed: &[u8; 32]) -> [u8; 32] {
     hash_fields_bytes(&[b"BDLM_WORK_HCLE_SEED_V1", seed])
 }
 

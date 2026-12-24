@@ -44,16 +44,16 @@ use crate::crypto::facts::QuantumClass;
 use crate::settlement::domains::CommitmentAttestation;
 
 /// Shortest optimistic challenge window a rollup may declare, in seconds.
-pub const MIN_ROLLUP_CHALLENGE_WINDOW_SECS: u64 = 3_600;
+pub(crate) const MIN_ROLLUP_CHALLENGE_WINDOW_SECS: u64 = 3_600;
 
 /// Longest rollup network identifier, in bytes.
-pub const MAX_ROLLUP_NETWORK_BYTES: usize = 64;
+const MAX_ROLLUP_NETWORK_BYTES: usize = 64;
 
 /// Most provers an on-chain attestation bitmap may describe.
-pub const MAX_ROLLUP_PROVERS: u8 = 32;
+const MAX_ROLLUP_PROVERS: u8 = 32;
 
 /// Rows kept per rollup; the lowest L2 heights are dropped first.
-pub const MAX_ROLLUP_ROWS: usize = 256;
+const MAX_ROLLUP_ROWS: usize = 256;
 
 /// Ethereum's slot length since the merge.
 const ETHEREUM_SECONDS_PER_SLOT: u64 = 12;
@@ -382,7 +382,7 @@ pub struct CertifiedRollupRow {
 impl CertifiedRollupRow {
     /// Both the finality and the data-availability verdict are established.
     #[must_use]
-    pub const fn both_established(&self) -> bool {
+    pub(crate) const fn both_established(&self) -> bool {
         self.finality_verdict.is_established() && self.da_verdict.is_established()
     }
 

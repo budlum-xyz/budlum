@@ -61,7 +61,6 @@ impl ReplaceableSpan {
 /// # Errors
 ///
 /// The reason the raw proofs must stay.
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub fn confirm(
     verifier: &TreeVerifier,
     windows: &[Vec<WindowStatement>],

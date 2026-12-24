@@ -28,13 +28,13 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 /// Domain-separation tag for an individual `SentryAlert` digest.
-pub const DOMAIN_SENTRY_EVENT: &[u8] = b"BDLM_SENTRY_EVENT_V1";
+const DOMAIN_SENTRY_EVENT: &[u8] = b"BDLM_SENTRY_EVENT_V1";
 
 /// Domain-separation tag for `ConsensusSentry::state_root`.
 pub const DOMAIN_SENTRY_AUDIT_ROOT: &[u8] = b"BDLM_SENTRY_AUDIT_ROOT_V2";
 
 /// Domain-separation tag for `TestnetLaunchVerdict::commitment`.
-pub const DOMAIN_SENTRY_LAUNCH_VERDICT: &[u8] = b"BDLM_SENTRY_LAUNCH_VERDICT_V1";
+const DOMAIN_SENTRY_LAUNCH_VERDICT: &[u8] = b"BDLM_SENTRY_LAUNCH_VERDICT_V1";
 
 /// Maximum watched domains of one key family before fail-closed refusal.
 ///
@@ -50,29 +50,29 @@ const _: () = assert!(MAX_SENTRY_DOMAINS == crate::domain::registry::MAX_REGISTE
 const EXTERNAL_KEY_PREFIX: &str = "ext:";
 
 /// Maximum retained alerts in the bounded on-chain ring log.
-pub const MAX_SENTRY_EVENTS: usize = 4_096;
+const MAX_SENTRY_EVENTS: usize = 4_096;
 
 /// Maximum identifier byte length accepted for a domain key.
-pub const MAX_DOMAIN_ID_LEN: usize = 128;
+pub(crate) const MAX_DOMAIN_ID_LEN: usize = 128;
 
 /// Default maximum shared-security restaking share per domain (30.0000% = `300_000` ppm),
 /// preserving a strict safety margin below the 1/3 BFT corruption threshold.
-pub const DEFAULT_MAX_RESTAKE_SHARE_PPM: u32 = 300_000;
+pub(crate) const DEFAULT_MAX_RESTAKE_SHARE_PPM: u32 = 300_000;
 
 /// Hard classical BFT adversarial corruption ceiling (33.3333% = `333_333` ppm).
-pub const BFT_CORRUPTION_CEILING_PPM: u32 = 333_333;
+pub(crate) const BFT_CORRUPTION_CEILING_PPM: u32 = 333_333;
 
 /// One hundred percent in parts per million.
-pub const FULL_SCALE_PPM: u32 = 1_000_000;
+const FULL_SCALE_PPM: u32 = 1_000_000;
 
 /// Canonical Budlum Testnet EVM chain identifier.
-pub const CANONICAL_TESTNET_EVM_CHAIN_ID: u64 = 45_261;
+pub(crate) const CANONICAL_TESTNET_EVM_CHAIN_ID: u64 = 45_261;
 
 /// Canonical Budlum Testnet Aptos chain identifier.
-pub const CANONICAL_TESTNET_APTOS_CHAIN_ID: u8 = 205;
+pub(crate) const CANONICAL_TESTNET_APTOS_CHAIN_ID: u8 = 205;
 
 /// Canonical Budlum Testnet Cosmos chain identifier.
-pub const CANONICAL_TESTNET_COSMOS_CHAIN_ID: &str = "budlum-testnet-1";
+pub(crate) const CANONICAL_TESTNET_COSMOS_CHAIN_ID: &str = "budlum-testnet-1";
 
 fn update_lp(hasher: &mut Sha256, bytes: &[u8]) {
     let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
@@ -1220,7 +1220,7 @@ impl ConsensusSentry {
     ///
     /// An unknown domain, a zero anchor root, a cooldown that still runs, or a
     /// classical domain under the quantum alarm.
-    pub fn recover_after_governance_cooldown(
+    pub(crate) fn recover_after_governance_cooldown(
         &mut self,
         domain_id: &str,
         now_secs: u64,

@@ -7553,7 +7553,7 @@ impl BudlumApiServer for RpcServer {
     async fn social_get_post(&self, id: u64) -> Result<serde_json::Value, ErrorObjectOwned> {
         if let Some(nft) = self.chain.nft_get(id).await {
             let author_bud_name = self.chain.bns_reverse_resolve(nft.owner).await;
-            let bud_nft_id = crate::socialfi::nft_folders::derive_bud_nft_id(nft.id);
+            let bud_nft_id = crate::socialfi::derive_bud_nft_id(nft.id);
             let bud = self
                 .chain
                 .bud(crate::bud::registry::BudQuery::Nft(bud_nft_id))
@@ -7597,7 +7597,7 @@ impl BudlumApiServer for RpcServer {
         let author_bud_name = self.chain.bns_reverse_resolve(addr).await;
         let bud_nft_ids: Vec<[u8; 32]> = page
             .iter()
-            .map(|nft| crate::socialfi::nft_folders::derive_bud_nft_id(nft.id))
+            .map(|nft| crate::socialfi::derive_bud_nft_id(nft.id))
             .collect();
         let bud_bindings = self
             .chain
@@ -7637,7 +7637,7 @@ impl BudlumApiServer for RpcServer {
         }
         let bud_nft_ids: Vec<[u8; 32]> = nfts
             .iter()
-            .map(|nft| crate::socialfi::nft_folders::derive_bud_nft_id(nft.id))
+            .map(|nft| crate::socialfi::derive_bud_nft_id(nft.id))
             .collect();
         let bud_bindings = self
             .chain

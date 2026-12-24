@@ -221,10 +221,8 @@ impl HalfCertificate {
 }
 
 /// One part of an anchor entry.
-///
-/// exposed for: the parts `HalfCertificate` splits an anchor into.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AnchorPart {
+pub(crate) struct AnchorPart {
     /// The hub chain the anchor is for.
     pub hub_chain_id: u64,
     /// The lane that signed.
@@ -416,8 +414,6 @@ impl std::fmt::Display for SuccessionError {
 impl std::error::Error for SuccessionError {}
 
 /// What one entry did.
-///
-/// exposed for: what a replay reports for each entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EntryOutcome {
     /// A part of an anchor still waiting for the rest.
@@ -796,10 +792,8 @@ impl SuccessionState {
     /// section start or the last alive mark: those its height covers, and at
     /// most those that fit into the time the heir's finalized slots show
     /// between the start of the witnessing and that anchor.
-    ///
-    /// exposed for: `src/tests/heir_succession.rs`.
     #[must_use]
-    pub fn witnessed_missed(&self, params: &LdfParams) -> u64 {
+    pub(crate) fn witnessed_missed(&self, params: &LdfParams) -> u64 {
         self.section.as_ref().map_or(0, |s| {
             if s.anchor_lane.is_none() {
                 return 0;
@@ -871,10 +865,7 @@ impl SuccessionState {
 
     /// Open a section at a missed checkpoint, from the last full
     /// certificate; a missed checkpoint also breaks a joint run.
-    ///
-    /// exposed for: `src/tests/heir_succession.rs`; the chain opens a section
-    /// through `LdfState::open_section_if_witnessed`.
-    pub fn on_missed(
+    pub(crate) fn on_missed(
         &mut self,
         final_height: u64,
         last_certificate: [u8; 32],

@@ -2219,7 +2219,7 @@ mod rpc_tests {
         };
         use crate::bud::view::MIN_PAID_VIEW_FEE_ATOMS;
         use crate::consensus::pow::PoWEngine;
-        use crate::socialfi::nft_folders::derive_bud_nft_id;
+        use crate::socialfi::derive_bud_nft_id;
 
         let profile = Profile {
             id: 0,
@@ -2826,7 +2826,7 @@ mod rpc_tests {
         use crate::bud::view::MIN_PAID_VIEW_FEE_ATOMS;
         use crate::consensus::pow::PoWEngine;
         use crate::crypto::hpke::HpkeKeyPair;
-        use crate::socialfi::nft_folders::derive_bud_nft_id;
+        use crate::socialfi::derive_bud_nft_id;
 
         let profile = Profile {
             id: 0,
@@ -5311,7 +5311,7 @@ mod rpc_tests {
                 .state
                 .settlement
                 .domains
-                .restore_persisted(make_domain(id, kind.clone(), adapter, last_h))
+                .register(make_domain(id, kind.clone(), adapter, last_h))
                 .expect("register consensus domain");
             if last_h > 0 {
                 blockchain

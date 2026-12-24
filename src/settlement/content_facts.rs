@@ -256,7 +256,7 @@ fn hub_fact(kind: FactKind, subject: ObjectKey, value_hash: [u8; 32], height: u6
 
 /// The `ContentRecord` fact of a live object at `height`.
 #[must_use]
-pub fn content_record_fact(record: &ContentRecord, height: u64) -> Fact {
+pub(crate) fn content_record_fact(record: &ContentRecord, height: u64) -> Fact {
     hub_fact(
         FactKind::ContentRecord,
         record.commitment,
@@ -267,7 +267,7 @@ pub fn content_record_fact(record: &ContentRecord, height: u64) -> Fact {
 
 /// The `ContentCustody` fact of a live object at `height`.
 #[must_use]
-pub fn custody_fact(record: &CustodyRecord, height: u64) -> Fact {
+pub(crate) fn custody_fact(record: &CustodyRecord, height: u64) -> Fact {
     hub_fact(
         FactKind::ContentCustody,
         record.commitment,
@@ -278,7 +278,7 @@ pub fn custody_fact(record: &CustodyRecord, height: u64) -> Fact {
 
 /// The `Deletion` fact of a deleted object at `height`.
 #[must_use]
-pub fn deletion_fact(record: &DeletionRecord, height: u64) -> Fact {
+pub(crate) fn deletion_fact(record: &DeletionRecord, height: u64) -> Fact {
     hub_fact(
         FactKind::Deletion,
         record.commitment,
@@ -358,7 +358,7 @@ impl MirrorRegistry {
 
     /// The mirrors of `object`.
     #[must_use]
-    pub fn mirrors_of(&self, object: &ObjectKey) -> Vec<Mirror> {
+    pub(crate) fn mirrors_of(&self, object: &ObjectKey) -> Vec<Mirror> {
         self.mirrors
             .get(object)
             .map(|set| set.iter().copied().collect())
@@ -398,7 +398,11 @@ impl MirrorRegistry {
     /// # Errors
     ///
     /// [`MirrorError::Unknown`].
-    pub fn unregister(&mut self, object: &ObjectKey, mirror: &Mirror) -> Result<(), MirrorError> {
+    pub(crate) fn unregister(
+        &mut self,
+        object: &ObjectKey,
+        mirror: &Mirror,
+    ) -> Result<(), MirrorError> {
         let set = self.mirrors.get_mut(object).ok_or(MirrorError::Unknown)?;
         if !set.remove(mirror) {
             return Err(MirrorError::Unknown);
@@ -411,7 +415,12 @@ impl MirrorRegistry {
 
     /// `object` was deleted: write one notice per registered mirror and
     /// forget the mirrors. Returns how many notices were written.
-    pub fn on_deletion(&mut self, object: &ObjectKey, deletion_fact: FactId, height: u64) -> usize {
+    pub(crate) fn on_deletion(
+        &mut self,
+        object: &ObjectKey,
+        deletion_fact: FactId,
+        height: u64,
+    ) -> usize {
         let Some(set) = self.mirrors.remove(object) else {
             return 0;
         };
@@ -557,7 +566,12 @@ impl DomainDataRegistry {
     /// A custody proof of `object` at hub height `height`: set the flag of
     /// every domain whose data it holds when the custody stands, clear it
     /// otherwise. Returns how many domains it touched.
-    pub fn on_custody_proof(&mut self, object: &ObjectKey, healthy: bool, height: u64) -> usize {
+    pub(crate) fn on_custody_proof(
+        &mut self,
+        object: &ObjectKey,
+        healthy: bool,
+        height: u64,
+    ) -> usize {
         let mut touched = 0usize;
         for data in self.bindings.values_mut().filter(|d| d.object == *object) {
             data.custody_proven_at = healthy.then_some(height);

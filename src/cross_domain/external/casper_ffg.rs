@@ -59,11 +59,11 @@ use super::spec::{
 pub const CASPER_FFG_ADAPTER_NAME: &str = "casper-ffg-epoch-finality-v1";
 
 /// Vote digest domain-separation tag.
-pub const CASPER_FFG_VOTE_TAG: &[u8] = b"BDLM_CASPER_FFG_V1";
+pub(crate) const CASPER_FFG_VOTE_TAG: &[u8] = b"BDLM_CASPER_FFG_V1";
 
 const ADAPTER_VERSION: u32 = 1;
 /// Canonical wire version for Casper FFG checkpoint finality payloads.
-pub const FFG_EVIDENCE_VERSION: u32 = 1;
+pub(crate) const FFG_EVIDENCE_VERSION: u32 = 1;
 /// Two adjacent justified checkpoints, so the adapter always reports depth `2`.
 const FINALITY_DEPTH: u64 = 2;
 const PAYLOAD_MAGIC: &[u8; 8] = b"BDLMCF01";
@@ -163,7 +163,7 @@ impl PinnedFfgCommittee {
 
     /// Smallest stake strictly exceeding two thirds: `floor(2 * total / 3) + 1`.
     #[must_use]
-    pub fn threshold_stake(&self) -> u128 {
+    pub(crate) fn threshold_stake(&self) -> u128 {
         crate::consensus::quorum_math::strict_two_thirds_threshold(self.total_stake())
     }
 }
@@ -885,7 +885,8 @@ impl ExternalFinalityAdapter for CasperFfgAdapter {
 
 /// Encode a canonical Casper FFG two-epoch finality payload.
 ///
-/// WIRING: wire encoder for `CasperFfgAdapter` payloads used by `intake.rs` and tests.
+/// Convenience: the writer half of the evidence format, for a relayer outside
+/// this tree. The chain only reads it.
 #[must_use]
 pub fn encode_ffg_payload(
     source_epoch: u64,
