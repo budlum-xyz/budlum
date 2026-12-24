@@ -1663,8 +1663,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_built_bitcoin_spv_commitment_finalizes() {
+    fn bitcoin_spec() -> BitcoinSpvChainSpec {
         let mut domain = crate::domain::plugin::default_domain(
             3,
             crate::domain::ConsensusKind::PoW,
@@ -1678,8 +1677,8 @@ mod tests {
             min_cumulative_work: 4,
             max_headers: 8,
         });
-        let spec = BitcoinSpvChainSpec {
-            domain: domain.clone(),
+        BitcoinSpvChainSpec {
+            domain,
             parent_hash: [0x11; 32],
             height: 1,
             sequence: 0,
@@ -1698,14 +1697,19 @@ mod tests {
                     bits: 0x207f_ffff,
                 },
             ],
-        };
+        }
+    }
+
+    #[test]
+    fn a_built_bitcoin_spv_commitment_finalizes() {
+        let spec = bitcoin_spec();
         let built = build_bitcoin_spv_commitment(&spec).expect("bitcoin spv commitment builds");
         assert!(matches!(
             built.proof,
             FinalityProof::BitcoinSpv { ref headers } if headers.len() == 2
         ));
         let status = crate::domain::finality_adapter::BitcoinSpvFinalityAdapter
-            .verify_finality(&domain, &built.commitment, &built.proof)
+            .verify_finality(&spec.domain, &built.commitment, &built.proof)
             .expect("adapter runs");
         assert_eq!(status, FinalityStatus::Finalized);
     }
@@ -1819,6 +1823,135 @@ mod tests {
             )
             .expect("pospace adapter");
         assert_eq!(pospace_status, FinalityStatus::Finalized);
+    }
+
+    /// What the builders make, under the adapter that takes it.
+    type Built = (
+        &'static str,
+        Box<dyn DomainFinalityAdapter>,
+        crate::domain::ConsensusDomain,
+        VerifiedDomainCommitment,
+    );
+
+    /// One finalized block of every kind a producer signs for.
+    fn one_of_every_kind() -> Vec<Built> {
+        use crate::domain::finality_adapter as adapters;
+        use crate::domain::ConsensusKind;
+        let schemes = SchemeStatusRegistry::genesis();
+        let (keypairs, authorities) = authority_quorum(3);
+        let quorum = &keypairs[..2];
+        let seated = |kind: ConsensusKind, adapter: &str| {
+            let mut spec = quorum_spec(kind, adapter);
+            spec.domain.validator_set_hash =
+                adapters::poa_pq_authority_set_hash(&spec.domain, &authorities).expect("set hash");
+            spec
+        };
+        let work = spec(2);
+        let bitcoin = bitcoin_spec();
+        let poa = seated(ConsensusKind::PoA, "poa-authority-quorum");
+        let dag = seated(ConsensusKind::Dag, "dag-tip-vote-v1");
+        let poh = seated(ConsensusKind::Poh, "poh-hash-chain-v1");
+        let mut pospace = seated(ConsensusKind::Pospace, "pospace-plot-v1");
+        mine_pospace_block_hash(&mut pospace, &authorities[0].authority).expect("a plot");
+        let mut members = bft_members(4);
+        let mut bft = quorum_spec(ConsensusKind::Bft, "bft-quorum-commit");
+        pin_validator_set(&mut bft, &members);
+        let work_built = build_pow_commitment(&work).expect("work");
+        let bitcoin_built = build_bitcoin_spv_commitment(&bitcoin).expect("bitcoin");
+        let poa_built = poa_commitment(&poa, &authorities, quorum).expect("poa");
+        let dag_built = build_dag_commitment(&schemes, &dag, 7, &authorities, quorum).expect("dag");
+        let poh_built =
+            build_poh_commitment(&schemes, &poh, [0x42; 32], 8, &authorities, quorum).expect("poh");
+        let pospace_built =
+            build_pospace_commitment(&schemes, &pospace, 0, &authorities, quorum).expect("pospace");
+        let bft_built =
+            build_bft_commitment(&bft, 45_262, 1, 0, &mut members, &[0, 1, 2]).expect("bft");
+        vec![
+            (
+                "PoW",
+                Box::new(PoWHeaderChainFinalityAdapter),
+                work.domain,
+                work_built,
+            ),
+            (
+                "Bitcoin",
+                Box::new(adapters::BitcoinSpvFinalityAdapter),
+                bitcoin.domain,
+                bitcoin_built,
+            ),
+            (
+                "PoA",
+                Box::new(adapters::PoAFinalityAdapter::default()),
+                poa.domain,
+                poa_built,
+            ),
+            (
+                "Dag",
+                Box::new(adapters::DagFinalityAdapter),
+                dag.domain,
+                dag_built,
+            ),
+            (
+                "Poh",
+                Box::new(adapters::PohFinalityAdapter),
+                poh.domain,
+                poh_built,
+            ),
+            (
+                "Pospace",
+                Box::new(adapters::PospaceFinalityAdapter),
+                pospace.domain,
+                pospace_built,
+            ),
+            (
+                "Bft",
+                Box::new(adapters::BftFinalityAdapter::default()),
+                bft.domain,
+                bft_built,
+            ),
+        ]
+    }
+
+    /// The bytes a builder makes are the bytes its adapter reads: a proof
+    /// with one bit changed anywhere does not finalize the block. The last
+    /// header of a work chain is the exception by nature: nothing is built on
+    /// it, so a changed one that still meets its target is another mined
+    /// header.
+    #[test]
+    fn no_byte_of_a_built_proof_is_loose() {
+        let mut loose = Vec::new();
+        for (kind, adapter, domain, built) in one_of_every_kind() {
+            let verdict = |proof: &FinalityProof| {
+                adapter
+                    .verify_finality(&domain, &built.commitment, proof)
+                    .ok()
+            };
+            assert_eq!(
+                verdict(&built.proof),
+                Some(FinalityStatus::Finalized),
+                "{kind}"
+            );
+            let bytes = bincode::serialize(&built.proof).expect("a proof encodes");
+            let step = bytes.len().div_ceil(600);
+            for at in (0..bytes.len()).step_by(step).chain([bytes.len() - 1]) {
+                for bit in [0x01u8, 0x80] {
+                    let mut changed = bytes.clone();
+                    changed[at] ^= bit;
+                    let Ok(proof) = crate::network::bounded_bincode::decode_bounded_bincode::<
+                        FinalityProof,
+                    >(
+                        &changed, crate::network::protocol::MAX_TX_SIZE
+                    ) else {
+                        continue;
+                    };
+                    let last_header = matches!(kind, "PoW" | "Bitcoin") && at >= bytes.len() / 2;
+                    if verdict(&proof) == Some(FinalityStatus::Finalized) && !last_header {
+                        loose.push(format!("{kind} byte {at} of {}", bytes.len()));
+                    }
+                }
+            }
+        }
+        assert!(loose.is_empty(), "{} loose: {loose:#?}", loose.len());
     }
 
     #[test]

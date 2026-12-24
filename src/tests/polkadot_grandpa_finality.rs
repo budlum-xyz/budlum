@@ -2,6 +2,7 @@
 //! justification, scheduled authority-set rotation, and equivocation adapter.
 
 use crate::core::address::Address;
+use crate::cross_domain::external::external_tx::ObjectiveFaultProof;
 use crate::cross_domain::external::polkadot_grandpa::{
     adjudicate_grandpa_equivocation, advance_grandpa_authority_set,
     compute_grandpa_authority_set_hash, compute_grandpa_header_hash,
@@ -725,6 +726,12 @@ fn grandpa_intake_lifecycle_pins_rotates_and_faults_on_equivocation() {
     assert!(intake
         .adjudicate_grandpa_equivocation(&key, &old_eq)
         .is_err());
+    crate::tests::external_adapter_cards::fault_exam(
+        &intake,
+        &key,
+        &ObjectiveFaultProof::GrandpaEquivocation(Box::new(eq.clone())),
+        0,
+    );
     let slashed = intake
         .adjudicate_grandpa_equivocation(&key, &eq)
         .expect("a verified GRANDPA equivocation faults the domain");

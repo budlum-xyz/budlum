@@ -5127,26 +5127,13 @@ fn encode_committee_rotation_proof(
             put_u64(out, *trusting_period_secs);
         }
         CommitteeRotationProof::TendermintBisection {
-            trusted,
-            light_params,
+            anchor_commit,
             steps,
+            trusting_period_secs,
         } => {
             put_u8(out, 2);
-            put_string(out, &trusted.chain_id);
-            put_u64(out, trusted.height);
-            put_u64(out, trusted.time_secs);
-            put_u64(out, trusted.trusting_period_secs);
-            put_u64(out, trusted.validators.len() as u64);
-            for v in &trusted.validators {
-                put_fixed(out, &v.address);
-                put_fixed(out, &v.public_key);
-                put_u64(out, v.voting_power);
-            }
-            put_fixed(out, &trusted.next_validators_hash);
-            put_u64(out, light_params.trusting_period_secs);
-            put_u64(out, light_params.unbonding_period_secs);
-            put_u64(out, light_params.max_clock_drift_secs);
-            put_u64(out, light_params.max_height_drift);
+            encode_tendermint_commit_evidence(anchor_commit, out);
+            put_u64(out, *trusting_period_secs);
             put_u64(out, steps.len() as u64);
             for step in steps {
                 encode_tendermint_commit_evidence(step, out);

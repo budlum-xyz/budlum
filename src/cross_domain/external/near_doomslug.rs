@@ -382,32 +382,6 @@ fn validate_bp_table(
     Ok((by_key, total_stake))
 }
 
-/// Overflow-free strict `signed_stake * 3 > total_stake * 2` check across `u128`.
-const fn min_two_thirds_stake(total_stake: u128) -> Option<u128> {
-    if total_stake == 0 {
-        return None;
-    }
-    let q = total_stake / 3;
-    let r = total_stake % 3;
-    match q.checked_mul(2) {
-        Some(v) => match v.checked_add((r * 2) / 3) {
-            Some(floor_val) => floor_val.checked_add(1),
-            None => None,
-        },
-        None => None,
-    }
-}
-
-const fn exceeds_two_thirds(signed_stake: u128, total_stake: u128) -> bool {
-    if total_stake == 0 || signed_stake > total_stake {
-        return false;
-    }
-    match min_two_thirds_stake(total_stake) {
-        Some(req) => signed_stake >= req,
-        None => false,
-    }
-}
-
 fn verify_doomslug_bundle(
     network: &str,
     pinned: &PinnedNearEpoch,
@@ -590,7 +564,7 @@ fn verify_doomslug_bundle(
                 })?;
     }
 
-    if !exceeds_two_thirds(signed_stake, total_stake) {
+    if !crate::consensus::quorum_math::has_strict_two_thirds(signed_stake, total_stake) {
         return Err(AdapterError::ConsensusRule {
             rule: format!(
                 "NEAR approvals_after_next stake {signed_stake}/{total_stake} does not exceed 2/3"
@@ -598,7 +572,7 @@ fn verify_doomslug_bundle(
         });
     }
 
-    let required_stake = min_two_thirds_stake(total_stake).unwrap_or(1);
+    let required_stake = crate::consensus::quorum_math::strict_two_thirds_threshold(total_stake);
     let shift = 128u32
         .saturating_sub(total_stake.leading_zeros())
         .saturating_sub(64);
@@ -1024,6 +998,7 @@ impl ExternalFinalityAdapter for NearDoomslugAdapter {
 pub(crate) mod tests {
     use super::*;
     use crate::core::address::Address;
+    use crate::cross_domain::external::external_tx::ObjectiveFaultProof;
     use crate::cross_domain::external::selftest;
     use crate::crypto::primitives::KeyPair;
 
@@ -1394,6 +1369,20 @@ pub(crate) mod tests {
         };
         let (acct2, stake2, kind2) =
             verify_near_approval_slash(NET, &fx.pinned, &surround_proof).expect("surround slash");
+        let (mut state, key) = crate::tests::external_adapter_cards::seat(&card());
+        for proof in [&double_proof, &surround_proof] {
+            crate::tests::external_adapter_cards::fault_exam(
+                &state.settlement.external_intake,
+                &key,
+                &ObjectiveFaultProof::NearDoomslugSlash(Box::new(proof.clone())),
+                0,
+            );
+        }
+        state
+            .settlement
+            .external_intake
+            .adjudicate_near_doomslug_slash(&key, &double_proof)
+            .expect("a double approval freezes the domain");
         assert_eq!(acct2, "bp2.poolv1.near");
         assert_eq!(stake2, 250);
         assert_eq!(kind2, NearSlashKind::SurroundApproval);

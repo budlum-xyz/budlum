@@ -500,22 +500,6 @@ pub fn justification_round(payload: &[u8]) -> Option<u64> {
     read_le_u64(payload, 16).ok()
 }
 
-/// Overflow-free minimum weight strictly exceeding `2/3` of `total_weight`:
-/// `floor((2 * total_weight) / 3) + 1`.
-fn min_strict_two_thirds_weight(total_weight: u128) -> Option<u128> {
-    if total_weight == 0 {
-        return None;
-    }
-    let q = total_weight / 3;
-    let r = total_weight % 3;
-    let floor_two_thirds = if r == 2 {
-        q.checked_mul(2)?.checked_add(1)?
-    } else {
-        q.checked_mul(2)?
-    };
-    floor_two_thirds.checked_add(1)
-}
-
 fn authenticate_header(network: &str, hdr: &GrandpaHeader, role: &str) -> Result<(), AdapterError> {
     if bool::from(hdr.state_root.ct_eq(&[0u8; 32])) {
         return Err(AdapterError::ConsensusRule {
@@ -744,11 +728,8 @@ fn evaluate_grandpa_justification(
             })?;
     }
 
-    let required_weight =
-        min_strict_two_thirds_weight(total_weight).ok_or_else(|| AdapterError::ConsensusRule {
-            rule: "GRANDPA total authority weight cannot compute strict 2/3 threshold".into(),
-        })?;
-    if signed_weight < required_weight {
+    let required_weight = crate::consensus::quorum_math::strict_two_thirds_threshold(total_weight);
+    if total_weight == 0 || signed_weight < required_weight {
         return Err(AdapterError::ConsensusRule {
             rule: format!(
                 "GRANDPA signed weight {signed_weight}/{total_weight} below required {required_weight}"

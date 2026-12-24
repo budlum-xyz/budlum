@@ -231,6 +231,13 @@ Every external verifier family carries a wire class
   consensus rules. Its guarantee is a model of the family, not the real
   network's finality, and must not be presented as such.
 
+A registration carries its golden sample inside one transaction, and so does
+every later piece of evidence, so evidence above 160 KiB has no way onto the
+chain. That closes the three families whose evidence is a BudZKVM proof
+(`StarkValidityRollup`, `HeterogeneousMultiProver`, `MinaSuccinctRecursive`,
+about 900,000 bytes each) on every network. A chain that proves its rule takes
+the road of section 7, whose proofs travel in parts.
+
 A family moves to `network` only in the change that adds its vectors; the
 test `network_wire_class_requires_three_mainnet_vectors` refuses a `network`
 class with fewer than three.

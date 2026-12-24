@@ -148,7 +148,7 @@ const NANOS_PER_SECOND: u32 = 1_000_000_000;
 
 /// Maximum future skew accepted between a commit's timestamp and `policy.now`
 /// when freshness enforcement (`policy.max_age != 0`) is active (2 hours).
-const MAX_FUTURE_SECONDS: u64 = 7_200;
+pub(crate) const MAX_FUTURE_SECONDS: u64 = 7_200;
 
 /// Maximum divergence allowed between the envelope's `commit_time` and the
 /// voting-power-weighted median of the verified precommit vote timestamps.
@@ -1189,7 +1189,9 @@ fn verify_skipping_commit_bounded(
         false
     };
 
-    if !is_committed_adjacent && checked.trusted_overlap.saturating_mul(3) <= trusted_total {
+    if !is_committed_adjacent
+        && !crate::consensus::quorum_math::exceeds_one_third(checked.trusted_overlap, trusted_total)
+    {
         return Err(rule(format!(
             "skipping trust level failed: trusted overlap {}/{trusted_total} does not exceed 1/3",
             checked.trusted_overlap
@@ -1360,7 +1362,9 @@ fn check_trust_for_misbehaviour(
             checked.set_hash.as_slice(),
             trusted.next_validators_hash.as_slice(),
         ));
-    if !is_committed_adjacent && checked.trusted_overlap.saturating_mul(3) <= trusted_total {
+    if !is_committed_adjacent
+        && !crate::consensus::quorum_math::exceeds_one_third(checked.trusted_overlap, trusted_total)
+    {
         return Err(rule(
             "misbehaviour header lacks > 1/3 trusted voting-power backing",
         ));
@@ -1535,7 +1539,7 @@ pub fn verify_tendermint_misbehaviour(
                 "header matches trusted next_validators_hash and is not lunatic",
             ));
         }
-        if c1.trusted_overlap.saturating_mul(3) <= trusted_total {
+        if !crate::consensus::quorum_math::exceeds_one_third(c1.trusted_overlap, trusted_total) {
             return Err(rule(
                 "lunatic header lacks > 1/3 trusted voting-power signatures",
             ));
