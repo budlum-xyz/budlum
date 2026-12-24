@@ -19,7 +19,6 @@ use crate::cross_domain::BridgeState;
 use crate::registry::evidence::{DoubleSignKind, SlashingProof, SlashingReport};
 use crate::registry::permissionless::SlashingRecord;
 use crate::registry::role::{roles, RoleId};
-#[cfg(not(miri))]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
