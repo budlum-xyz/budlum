@@ -1177,7 +1177,7 @@ impl AccountState {
             identity: snapshot.identity.clone().unwrap_or_default(),
             vault: snapshot.vault.clone().unwrap_or_default(),
             quantum_accounts: snapshot.quantum_accounts.clone().unwrap_or_default(),
-            // `verify_authentic` refuses a registry that does not restore, so
+            // `verify` refuses a registry that does not restore, so
             // reaching the fallback means the snapshot carried none.
             scheme_registry: snapshot
                 .scheme_registry

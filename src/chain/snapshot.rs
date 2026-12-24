@@ -1,7 +1,6 @@
 use crate::chain::finality::FinalityCert;
 use crate::core::account::AccountState;
 use crate::core::address::Address;
-use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 /// The V1 snapshot file: balances and nonces, no registry. Nothing writes one
@@ -831,34 +830,7 @@ pub struct StateSnapshotV2 {
     #[serde(default)]
     pub account_auth_programs: Option<BTreeMap<Address, [u8; 32]>>,
 
-    // --- C4 (P2): manifest signature (schema-4 wire). ---
-    // RFC_GAP1 section 7: Ed25519 single signature + trust list + AllowUnsigned transition.
-    // `#[serde(default)]` -> legacy schema-3 snapshots (no field) load as None.
-    /// Ed25519 public key of the party signing the snapshot (from the trust list). None =
-    /// `AllowUnsigned` (devnet / legacy-import transition window).
-    #[serde(default)]
-    pub manifest_signer: Option<[u8; 32]>,
-    /// `sign(calculate_digest)` Ed25519 signature (64 bytes). None = `AllowUnsigned`.
-    #[serde(default)]
-    pub manifest_signature: Option<Vec<u8>>,
-    /// Trust policy: `AllowUnsigned` (devnet/transition) | `RequireSigned` (production).
-    /// Default `AllowUnsigned` -> backward compatible (legacy snapshots load).
-    #[serde(default)]
-    pub trust_policy: SnapshotTrustPolicy,
-
     pub snapshot_hash: String,
-}
-
-/// C4 trust policy (`RFC_GAP1` section 7.1: C-hybrid Task-1 trust model).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum SnapshotTrustPolicy {
-    /// Signature optional: OK if the digest matches (devnet / legacy-import window).
-    /// Compile warning in a mainnet build (`RequireSigned` in production).
-    #[default]
-    AllowUnsigned,
-    /// Signature REQUIRED: `manifest_signer` in the trust list + Ed25519 verify must pass.
-    /// Unsigned/corrupt snapshot -> `verify_authentic` Err -> loader quarantine.
-    RequireSigned,
 }
 
 /// The scheme registry as a snapshot stores it: `(identifier, status byte)`
@@ -887,55 +859,6 @@ impl SchemeRegistrySnapshot {
         crate::crypto::scheme::SchemeStatusRegistry::from_entries(&self.schemes)
     }
 }
-
-/// This type is exposed for the callers of `StateSnapshotV2::verify_authentic`.
-///
-/// C4 manifest authenticity error (loader quarantine class).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SnapshotAuthError {
-    DigestMismatch,
-    /// The scheme registry entries do not restore to a registry (an unknown
-    /// row or status byte): refused, never repaired to genesis.
-    SchemeRegistryInvalid,
-    MissingSigner,
-    MissingSignature,
-    SignerNotTrusted,
-    /// `RequireSigned` but the caller named nobody to trust.
-    NoTrustList,
-    InvalidSignerKey,
-    InvalidSignatureLength,
-    SignatureInvalid,
-}
-
-impl std::fmt::Display for SnapshotAuthError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::DigestMismatch => write!(f, "snapshot digest mismatch"),
-            Self::SchemeRegistryInvalid => {
-                write!(
-                    f,
-                    "snapshot scheme registry entries are not a valid registry"
-                )
-            }
-            Self::MissingSigner => write!(f, "RequireSigned: manifest_signer missing"),
-            Self::MissingSignature => {
-                write!(f, "RequireSigned: manifest_signature missing")
-            }
-            Self::SignerNotTrusted => write!(f, "manifest signer not in trust list"),
-            Self::NoTrustList => {
-                write!(
-                    f,
-                    "RequireSigned: no trust list was supplied to check the signer against"
-                )
-            }
-            Self::InvalidSignerKey => write!(f, "invalid signer pubkey"),
-            Self::InvalidSignatureLength => write!(f, "invalid signature length"),
-            Self::SignatureInvalid => write!(f, "signature verification failed"),
-        }
-    }
-}
-
-impl std::error::Error for SnapshotAuthError {}
 
 /// This type is exposed for the callers of `StateSnapshotV2::tokenomics_burn`.
 ///
@@ -1083,11 +1006,6 @@ impl StateSnapshotV2 {
             registry: Some(account_state.registry.clone()),
             liveness: Some(account_state.liveness.clone()),
             invalid_votes: Some(account_state.invalid_votes.clone()),
-            // C4: default AllowUnsigned (devnet). Production loader signer
-            // injects it and sets trust_policy=RequireSigned.
-            manifest_signer: None,
-            manifest_signature: None,
-            trust_policy: SnapshotTrustPolicy::AllowUnsigned,
             snapshot_hash: String::new(),
         };
         snapshot.snapshot_hash = snapshot.calculate_hash();
@@ -1222,23 +1140,10 @@ impl StateSnapshotV2 {
             // silent one; it does not make it acceptable, because the node
             // has already served requests against the restored state by then.
             hash_opt_serializable(&mut hasher, &self.note_registry);
-            // The policy that decides whether a signature is required at all.
-            //
-            // `verify_authentic` reads this field to choose between accepting
-            // an unsigned snapshot and demanding a trusted signer. Outside
-            // the digest, it was the one field an attacker most wanted to
-            // edit: flip `RequireSigned` to `AllowUnsigned` on a snapshot
-            // whose digest already matches, and `verify_authentic` returns
-            // `Ok(())` at the first match arm without ever looking at
-            // `manifest_signer` or `manifest_signature`. The signature
-            // requirement could be removed by the party it was meant to
-            // constrain.
-            //
-            // `manifest_signer`, `manifest_signature` and `snapshot_hash`
-            // stay out, and must: the first two are the signature over this
-            // digest and the third is the digest, so including any of them
-            // is a definition that cannot be satisfied.
-            hash_serializable(&mut hasher, &self.trust_policy);
+            // Snapshots once carried a signature policy here, and every file
+            // written held its first variant. The position keeps that value,
+            // so the digests of those files stay what they were.
+            hash_serializable(&mut hasher, &0u32);
             hash_opt_serializable(&mut hasher, &self.bridge_state);
             hash_opt_serializable(&mut hasher, &self.message_registry);
             hash_opt_serializable(&mut hasher, &self.external_roots);
@@ -1423,77 +1328,18 @@ impl StateSnapshotV2 {
         true
     }
 
+    /// Whether the snapshot is whole: its fields fit its schema, its scheme
+    /// registry restores, and its digest is its own. Whose state it is, the
+    /// chain says: a start and a prune take a snapshot only when its block is
+    /// on the node's chain and the restored state has that block's root.
     pub fn verify(&self) -> bool {
         self.bud_payload_is_bound()
+            && self
+                .scheme_registry
+                .as_ref()
+                .is_none_or(|registry| registry.restore().is_ok())
             && self.fields_match_schema()
             && self.snapshot_hash == self.calculate_hash()
-    }
-
-    /// C4: manifest authenticity verification (`RFC_GAP1` section 7.1, Task-1).
-    ///
-    /// - `AllowUnsigned` -> OK if `verify` (digest) passes (missing signer/sig accepted).
-    /// - `RequireSigned` -> `manifest_signer` set + a valid `manifest_signature`
-    ///   Ed25519(`calculate_digest`, signer) + the signer must be in the trust list.
-    ///
-    /// `trust_list` = None accepts any signer, for tests and devnet; in production
-    /// The loader supplies the trust list from config (genesis bundle + CLI override).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn verify_authentic(
-        &self,
-        trust_list: Option<&[[u8; 32]]>,
-    ) -> Result<(), SnapshotAuthError> {
-        if !self.verify() {
-            return Err(SnapshotAuthError::DigestMismatch);
-        }
-        if let Some(registry) = &self.scheme_registry {
-            registry
-                .restore()
-                .map_err(|_| SnapshotAuthError::SchemeRegistryInvalid)?;
-        }
-        match self.trust_policy {
-            SnapshotTrustPolicy::AllowUnsigned => Ok(()),
-            SnapshotTrustPolicy::RequireSigned => {
-                let signer = self
-                    .manifest_signer
-                    .ok_or(SnapshotAuthError::MissingSigner)?;
-                let sig = self
-                    .manifest_signature
-                    .as_ref()
-                    .ok_or(SnapshotAuthError::MissingSignature)?;
-                // A `RequireSigned` manifest with nobody named to trust is not
-                // "signed by someone we trust", it is "signed by anyone": a
-                // key generated a second ago clears it. Both production
-                // callers pass a list (`Blockchain` at :310 and :4771), so
-                // this is the shape of the API rather than a live hole - but
-                // the honest answer to "is this signer trusted?" is not "yes"
-                // when nobody said who to trust. The signer and signature
-                // checks stay above this: an unsigned manifest is still
-                // reported as missing, not as untrusted.
-                let Some(list) = trust_list else {
-                    return Err(SnapshotAuthError::NoTrustList);
-                };
-                if !list.iter().any(|pk| pk == &signer) {
-                    return Err(SnapshotAuthError::SignerNotTrusted);
-                }
-                // Ed25519 verify (ed25519-dalek; crypto crate reuse).
-                // `verify_strict` rejects weak (low-order) public keys, which
-                // `verify()` would accept; a weak key forges signatures for
-                // almost any message (hardening research #44).
-                let vk = VerifyingKey::from_bytes(&signer)
-                    .map_err(|_| SnapshotAuthError::InvalidSignerKey)?;
-                let sig_arr: [u8; 64] = sig
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| SnapshotAuthError::InvalidSignatureLength)?;
-                let signature = Signature::from_bytes(&sig_arr);
-                let digest = self.calculate_digest();
-                vk.verify_strict(&digest, &signature)
-                    .map_err(|_| SnapshotAuthError::SignatureInvalid)
-            }
-        }
     }
 
     /// Fallible serialization for the durable snapshot-production path:
@@ -1550,7 +1396,7 @@ impl StateSnapshotV2 {
         if self.schema_version < CURRENT_STATE_SNAPSHOT_SCHEMA_VERSION {
             notes.push(
                 format!(
-                    "snapshot below current schema accepted through serde defaults; rewritten to schema-{CURRENT_STATE_SNAPSHOT_SCHEMA_VERSION} with GAP-2/identity digest + AllowUnsigned (C6 legacy-import)"
+                    "snapshot below current schema accepted through serde defaults; rewritten to schema-{CURRENT_STATE_SNAPSHOT_SCHEMA_VERSION} and its digest"
                 ),
             );
         } else {
@@ -1592,10 +1438,8 @@ impl StateSnapshotV2 {
                 snapshot.schema_version
             ));
         }
-        // C6 legacy import (RFC_GAP1 section 7.3, AllowUnsigned transition window):
-        // Schema<4 snapshots arrived with the old digest; the new code recomputes
-        // the schema-4 snapshot_hash + AllowUnsigned (devnet transition).
-        // A RequireSigned production loader expects a signature (sign_manifest).
+        // An older snapshot arrives with the digest of its own schema, checked
+        // above; it goes on under the current one.
         if snapshot.schema_version < CURRENT_STATE_SNAPSHOT_SCHEMA_VERSION {
             // Older schemas never authenticated a B.U.D. registry. `verify()`
             // above refuses nonempty copies; only a provably empty historical
@@ -1618,36 +1462,6 @@ impl StateSnapshotV2 {
             snapshot.snapshot_hash = snapshot.calculate_hash();
         }
         Ok(snapshot)
-    }
-
-    /// C4: sign the snapshot (production loader / HSM signer).
-    ///
-    /// Order matters here, and it is the reason this function is not three
-    /// lines. `trust_policy` is inside the digest, so setting it after
-    /// signing would sign one digest and leave the struct describing a
-    /// different one: `verify_authentic` would then fail at `verify()` with
-    /// `DigestMismatch` before it ever checked the signature it was handed.
-    /// The policy is therefore committed first, the digest computed over the
-    /// final field set, and `snapshot_hash` refreshed to match, so that the
-    /// bytes that were signed and the bytes that will be verified are the
-    /// same bytes.
-    #[cfg(test)]
-    pub(crate) fn sign_manifest(
-        &mut self,
-        secret_key: &ed25519_dalek::SigningKey,
-        signer_pubkey: [u8; 32],
-    ) {
-        use ed25519_dalek::Signer;
-        self.trust_policy = SnapshotTrustPolicy::RequireSigned;
-        let digest = self.calculate_digest();
-        let signature = secret_key.sign(&digest).to_bytes();
-        self.manifest_signer = Some(signer_pubkey);
-        self.manifest_signature = Some(signature.to_vec());
-        // `manifest_signer`, `manifest_signature` and `snapshot_hash` are all
-        // outside the digest, so assigning them does not invalidate what was
-        // just signed. `trust_policy` is inside it, which is why the stored
-        // hash has to be recomputed after the policy moved.
-        self.snapshot_hash = hex::encode(digest);
     }
 }
 
@@ -1683,12 +1497,8 @@ impl PruningManager {
 impl StateSnapshotV2 {
     /// Recompute `snapshot_hash` over the current field set.
     ///
-    /// Exists for fixtures that mutate a hashed field by hand. `trust_policy`
-    /// is inside the digest, so a test that flips it and then calls
-    /// `verify_authentic` gets `DigestMismatch` and never reaches the check
-    /// it meant to exercise. Production code has no reason to call this: the
-    /// hash is written once at construction and again by `sign_manifest`,
-    /// which is the only writer that moves a hashed field.
+    /// Exists for fixtures that mutate a hashed field by hand. Production code
+    /// has no reason to call this: the hash is written once at construction.
     pub(crate) fn reseal_after_manual_edit(&mut self) {
         self.snapshot_hash = self.calculate_hash();
     }
@@ -2624,24 +2434,6 @@ mod tests {
     }
 
     #[test]
-    fn test_gap1_allow_unsigned_ok() {
-        let account_state = AccountState::new();
-        let snapshot = StateSnapshotV2::from_state(
-            &account_state,
-            StateSnapshotV2Params {
-                height: 1,
-                block_hash: "h".into(),
-                genesis_hash: "g".into(),
-                chain_id: 1,
-                finalized_height: 0,
-                finalized_hash: "f".into(),
-                finality_certificates: vec![],
-            },
-        );
-        assert!(snapshot.verify_authentic(None).is_ok());
-    }
-
-    #[test]
     fn bud_schema14_digest_binds_registry_and_refuses_legacy_unbound_state() {
         let mut snapshot = StateSnapshotV2::from_state(&AccountState::new(), legacy_params(1));
         assert_eq!(
@@ -2695,222 +2487,47 @@ mod tests {
         assert!(migrated.verify());
     }
 
-    /// `RequireSigned` with no trust list to compare against means "signed by
-    /// Anyone who can sign": a key generated a second ago clears it. A
-    /// Signature proves the manifest was signed, never that the signer is one
-    /// We trust, so the honest answer to "is this signer trusted?" is not
-    /// "yes" when nobody said who to trust.
+    /// Snapshots written before the signature policy was dropped name it, and
+    /// their digest covers its value. They read as before.
     #[test]
-    fn test_require_signed_without_a_trust_list_is_refused() {
-        use ed25519_dalek::SigningKey;
-        let account_state = AccountState::new();
-        let mut snapshot = StateSnapshotV2::from_state(
-            &account_state,
-            StateSnapshotV2Params {
-                height: 1,
-                block_hash: "h".into(),
-                genesis_hash: "g".into(),
-                chain_id: 1,
-                finalized_height: 0,
-                finalized_hash: "f".into(),
-                finality_certificates: vec![],
-            },
-        );
-        snapshot.trust_policy = SnapshotTrustPolicy::RequireSigned;
-        snapshot.snapshot_hash = snapshot.calculate_hash();
-
-        let signing_key = SigningKey::from_bytes(&[2u8; 32]);
-        let verifying_key = ed25519_dalek::VerifyingKey::from(&signing_key);
-        let mut pk = [0u8; 32];
-        pk.copy_from_slice(verifying_key.as_bytes());
-        snapshot.sign_manifest(&signing_key, pk);
-
-        // The same signature still clears a list that names the key.
-        assert!(snapshot.verify_authentic(Some(&[pk])).is_ok());
+    fn a_file_that_names_the_old_signature_policy_reads_as_before() {
+        let snapshot = StateSnapshotV2::from_state(&AccountState::new(), legacy_params(1));
+        let mut file = serde_json::to_value(&snapshot).expect("a snapshot is JSON");
+        file["manifest_signer"] = serde_json::Value::Null;
+        file["manifest_signature"] = serde_json::Value::Null;
+        file["trust_policy"] = serde_json::Value::from("AllowUnsigned");
+        let read = StateSnapshotV2::from_bytes(&serde_json::to_vec(&file).expect("bytes"))
+            .expect("an older file reads");
+        assert_eq!(read.snapshot_hash, snapshot.snapshot_hash);
+        // The digest holds the bytes of the variant every file carries.
+        #[derive(serde::Serialize)]
+        enum Former {
+            AllowUnsigned,
+            RequireSigned,
+        }
+        let bytes = |policy: &Former| bincode::serialize(policy).expect("bytes");
         assert_eq!(
-            snapshot.verify_authentic(None).unwrap_err(),
-            SnapshotAuthError::NoTrustList,
-            "a RequireSigned manifest must not be cleared by an arbitrary key"
+            bytes(&Former::AllowUnsigned),
+            bincode::serialize(&0u32).expect("bytes")
         );
+        assert_ne!(bytes(&Former::RequireSigned), bytes(&Former::AllowUnsigned));
     }
 
+    /// A scheme registry that restores to nothing would start the node on the
+    /// genesis registry, with every disabled scheme open again.
     #[test]
-    fn test_gap1_require_signed_sign_verify_roundtrip() {
-        use ed25519_dalek::SigningKey;
-        let account_state = AccountState::new();
-        let mut snapshot = StateSnapshotV2::from_state(
-            &account_state,
-            StateSnapshotV2Params {
-                height: 1,
-                block_hash: "h".into(),
-                genesis_hash: "g".into(),
-                chain_id: 1,
-                finalized_height: 0,
-                finalized_hash: "f".into(),
-                finality_certificates: vec![],
-            },
-        );
-        snapshot.trust_policy = SnapshotTrustPolicy::RequireSigned;
-        // The policy is inside the digest, so moving it invalidates the hash
-        // the fixture was built with. Refresh it, or `verify_authentic`
-        // returns DigestMismatch and never reaches the signer check this test
-        // is about.
-        snapshot.snapshot_hash = snapshot.calculate_hash();
-        assert_eq!(
-            snapshot.verify_authentic(None).unwrap_err(),
-            SnapshotAuthError::MissingSigner
-        );
-        let signing_key = SigningKey::from_bytes(&[1u8; 32]);
-        let verifying_key = ed25519_dalek::VerifyingKey::from(&signing_key);
-        let mut pk = [0u8; 32];
-        pk.copy_from_slice(verifying_key.as_bytes());
-        snapshot.sign_manifest(&signing_key, pk);
-        assert!(snapshot.verify_authentic(Some(&[pk])).is_ok());
-        assert_eq!(
-            snapshot.verify_authentic(Some(&[[99u8; 32]])).unwrap_err(),
-            SnapshotAuthError::SignerNotTrusted
-        );
-    }
-
-    #[test]
-    fn test_gap1_forged_signature_rejected() {
-        use ed25519_dalek::{Signer, SigningKey};
-        let account_state = AccountState::new();
-        let mut snapshot = StateSnapshotV2::from_state(
-            &account_state,
-            StateSnapshotV2Params {
-                height: 1,
-                block_hash: "h".into(),
-                genesis_hash: "g".into(),
-                chain_id: 1,
-                finalized_height: 0,
-                finalized_hash: "f".into(),
-                finality_certificates: vec![],
-            },
-        );
-        let wrong_key = SigningKey::from_bytes(&[2u8; 32]);
-        let wrong_vk = ed25519_dalek::VerifyingKey::from(&wrong_key);
-        let mut wrong_pk = [0u8; 32];
-        wrong_pk.copy_from_slice(wrong_vk.as_bytes());
-        let wrong_sig = wrong_key.sign(b"wrong-message").to_bytes();
-        snapshot.manifest_signer = Some(wrong_pk);
-        snapshot.manifest_signature = Some(wrong_sig.to_vec());
-        snapshot.trust_policy = SnapshotTrustPolicy::RequireSigned;
-        // Same reason as above: the digest covers the policy, so the fixture
-        // has to be self-consistent before a signature can be the thing that
-        // fails.
-        snapshot.snapshot_hash = snapshot.calculate_hash();
-        assert_eq!(
-            snapshot.verify_authentic(Some(&[wrong_pk])).unwrap_err(),
-            SnapshotAuthError::SignatureInvalid
-        );
-    }
-
-    /// Signing must leave the snapshot self-consistent.
-    ///
-    /// This pins the failure mode that appeared the moment `trust_policy`
-    /// entered the digest. `sign_manifest` computed the digest, signed it,
-    /// and only then set the policy: the signature was over one field set
-    /// and `snapshot_hash` described another. `verify_authentic` calls
-    /// `verify()` first, so it returned `DigestMismatch` and never reached
-    /// the signature it had been given, which reads from the outside as a
-    /// corrupt snapshot rather than a broken signer.
-    ///
-    /// The general shape is worth naming, because the next field added to
-    /// the digest will hit it again: any writer that mutates a hashed field
-    /// after hashing has signed something that no longer exists. The
-    /// assertion below is deliberately about the round trip rather than
-    /// about field order, so it keeps holding whatever else joins the digest.
-    #[test]
-    fn signing_leaves_the_digest_consistent_with_what_was_signed() {
-        use ed25519_dalek::SigningKey;
-        let account_state = AccountState::new();
-        let mut snapshot = StateSnapshotV2::from_state(
-            &account_state,
-            StateSnapshotV2Params {
-                height: 1,
-                block_hash: "h".into(),
-                genesis_hash: "g".into(),
-                chain_id: 1,
-                finalized_height: 0,
-                finalized_hash: "f".into(),
-                finality_certificates: vec![],
-            },
-        );
-        let signing_key = SigningKey::from_bytes(&[3u8; 32]);
-        let pk = signing_key.verifying_key().to_bytes();
-        snapshot.sign_manifest(&signing_key, pk);
-
-        assert!(
-            snapshot.verify(),
-            "sign_manifest moved a hashed field, so the stored hash must be \
-             refreshed; otherwise the snapshot reports itself corrupt"
-        );
-        assert_eq!(
-            snapshot.trust_policy,
-            SnapshotTrustPolicy::RequireSigned,
-            "signing a manifest is what makes the signature mandatory"
-        );
-        assert!(
-            snapshot.verify_authentic(Some(&[pk])).is_ok(),
-            "the bytes that were signed and the bytes that get verified must \
-             be the same bytes"
-        );
-
-        // The canary: the digest still has to cover the policy. If this
-        // stops failing, the field left the digest and the downgrade attack
-        // is open again.
-        snapshot.trust_policy = SnapshotTrustPolicy::AllowUnsigned;
-        assert!(
-            !snapshot.verify(),
-            "trust_policy must stay inside the digest"
-        );
-    }
-
-    /// Downgrading the trust policy must break the digest.
-    ///
-    /// `verify_authentic` reads `trust_policy` to decide whether a signature
-    /// is required at all, and the field was not hashed into
-    /// `calculate_digest`. Flipping `RequireSigned` to `AllowUnsigned` on a
-    /// snapshot whose digest already matched made `verify_authentic` return
-    /// `Ok(())` at the first match arm, without ever reading
-    /// `manifest_signer` or `manifest_signature`. The requirement could be
-    /// removed by exactly the party it existed to constrain.
-    #[test]
-    fn a_downgraded_trust_policy_no_longer_verifies() {
-        let account_state = AccountState::new();
-        let mut snapshot = StateSnapshotV2::from_state(
-            &account_state,
-            StateSnapshotV2Params {
-                height: 1,
-                block_hash: "h".into(),
-                genesis_hash: "g".into(),
-                chain_id: 1,
-                finalized_height: 0,
-                finalized_hash: "f".into(),
-                finality_certificates: vec![],
-            },
-        );
-        snapshot.trust_policy = SnapshotTrustPolicy::RequireSigned;
-        snapshot.snapshot_hash = snapshot.calculate_hash();
-        assert!(
-            snapshot.verify(),
-            "the fixture must be self-consistent, or the negative proves nothing"
-        );
-
-        // The attack: keep every byte, weaken only the policy.
-        snapshot.trust_policy = SnapshotTrustPolicy::AllowUnsigned;
-        assert!(
-            !snapshot.verify(),
-            "the policy that decides whether a signature is needed must be \
-             inside the digest it protects, or an unsigned snapshot can be \
-             passed off as one that was never required to be signed"
-        );
-        assert_eq!(
-            snapshot.verify_authentic(None).unwrap_err(),
-            SnapshotAuthError::DigestMismatch,
-            "the downgrade must be refused before the policy is consulted"
-        );
+    fn a_snapshot_whose_scheme_registry_does_not_restore_is_refused() {
+        let mut snapshot = StateSnapshotV2::from_state(&AccountState::new(), legacy_params(1));
+        assert!(snapshot.verify());
+        snapshot
+            .scheme_registry
+            .as_mut()
+            .expect("a current snapshot carries the registry")
+            .schemes
+            .pop();
+        snapshot.reseal_after_manual_edit();
+        assert!(!snapshot.verify());
+        assert!(StateSnapshotV2::from_bytes(&snapshot.to_bytes()).is_err());
     }
 
     /// Dropping a spent nullifier must break the digest.
@@ -2986,37 +2603,6 @@ mod tests {
         );
     }
 
-    /// The signature fields stay outside, and must.
-    ///
-    /// Guarding the fix from the obvious overcorrection. `manifest_signature`
-    /// and `manifest_signer` are the signature over this digest, and
-    /// `snapshot_hash` is the digest; hashing any of them defines a value
-    /// that cannot be computed.
-    #[test]
-    fn the_signature_over_the_digest_is_not_inside_it() {
-        let account_state = AccountState::new();
-        let mut snapshot = StateSnapshotV2::from_state(
-            &account_state,
-            StateSnapshotV2Params {
-                height: 1,
-                block_hash: "h".into(),
-                genesis_hash: "g".into(),
-                chain_id: 1,
-                finalized_height: 0,
-                finalized_hash: "f".into(),
-                finality_certificates: vec![],
-            },
-        );
-        let before = snapshot.calculate_digest();
-
-        snapshot.manifest_signer = Some([3u8; 32]);
-        snapshot.manifest_signature = Some(vec![9u8; 64]);
-        assert_eq!(
-            snapshot.calculate_digest(),
-            before,
-            "signing a snapshot must not change the digest that was signed"
-        );
-    }
     // --- Debt G: real legacy-blob migration tests (schema 2 -> 4 and 3 -> 4) ---
     //
     // The migration tests so far took a schema-4 production and rewound the version
@@ -3084,14 +2670,8 @@ mod tests {
         "external_roots",
         "external_bond_escrow",
         "proof_market",
-        "manifest_signer",
-        "manifest_signature",
-        "trust_policy",
         "poa_onboarding",
     ];
-
-    /// Only the keys of the schema-4 change.
-    const SCHEMA4_ONLY_KEYS: &[&str] = &["manifest_signer", "manifest_signature", "trust_policy"];
 
     /// `PoA` admission records: a field added with `#[serde(default)]`.
     ///
@@ -3289,9 +2869,6 @@ mod tests {
             "external_bond_escrow",
             "proof_market",
             // the schema-4 wave
-            "manifest_signer",
-            "manifest_signature",
-            "trust_policy",
             // admission records (a serde-default field with no version bump)
             "poa_onboarding",
             // compliance ledger (schema-7 bump: default-filled AND digested)
@@ -3428,12 +3005,9 @@ mod tests {
                 && restored.proof_market.is_none()
                 && restored.identity.is_none()
                 && restored.vault.is_none()
-                && restored.settlement.is_none()
-                && restored.manifest_signer.is_none()
-                && restored.manifest_signature.is_none(),
+                && restored.settlement.is_none(),
             "a field never present in the blob came back as data; that is not loss, it is fabrication"
         );
-        assert_eq!(restored.trust_policy, SnapshotTrustPolicy::AllowUnsigned);
         assert_eq!(
             restored.burned_total, 0,
             "the schema-9 burned total was fabricated from a blob that never carried it"
@@ -3498,7 +3072,6 @@ mod tests {
         let blob = as_legacy_blob(
             &full,
             &[
-                SCHEMA4_ONLY_KEYS,
                 SCHEMA5_KEYS,
                 SCHEMA6_KEYS,
                 SCHEMA9_KEYS,
@@ -3519,7 +3092,6 @@ mod tests {
         let obj = value.as_object().unwrap();
         assert_eq!(obj.get("schema_version").unwrap().as_u64().unwrap(), 3);
         for key in &[
-            SCHEMA4_ONLY_KEYS,
             SCHEMA5_KEYS,
             SCHEMA6_KEYS,
             SCHEMA9_KEYS,
@@ -3584,10 +3156,6 @@ mod tests {
             "proof_market",
         ]);
         assert_fields_preserved(&full, &restored, &preserved);
-        // The v4 wave falls back to its defaults.
-        assert!(restored.manifest_signer.is_none());
-        assert!(restored.manifest_signature.is_none());
-        assert_eq!(restored.trust_policy, SnapshotTrustPolicy::AllowUnsigned);
         assert!(restored.verify());
         // On chain: when the state is restored the data must still be there.
         let rebuilt = AccountState::from_snapshot_v2(&restored);
