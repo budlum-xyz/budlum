@@ -35,7 +35,6 @@ const VACUITY_FLOOR: usize = 100;
 
 /// Tokens that show the file bounds what one owner may hold.
 const OWNER_SHARE_TOKENS: &[&str] = &[
-    "_PER_",
     "per_owner",
     "per_sender",
     "per_account",
@@ -62,6 +61,39 @@ const OWNER_SHARE_TOKENS: &[&str] = &[
     "by_owner",
     "for_sender",
 ];
+
+/// Who a `*_PER_*` ceiling may bound to count as an owner share. A ceiling per
+/// folder or per vertex bounds the row, not who opens rows: `MAX_FOLDERS` once
+/// passed this gate on the strength of `MAX_MEMBERS_PER_FOLDER`.
+const OWNER_WORDS: &[&str] = &[
+    "OWNER",
+    "SENDER",
+    "SELLER",
+    "ACCOUNT",
+    "SUBJECT",
+    "ISSUER",
+    "OPERATOR",
+    "PEER",
+    "DOMAIN",
+    "ADDRESS",
+    "CONTROLLER",
+    "OPENER",
+    "DEVELOPER",
+    "CREATOR",
+    "PROVER",
+    "CLAIMER",
+    "MIGRATOR",
+    "SOURCE",
+    "VALIDATOR",
+];
+
+/// A constant named `*_PER_<owner word>`.
+fn has_owner_ceiling(body: &str) -> bool {
+    body.split("_PER_").skip(1).any(|rest| {
+        let word: String = rest.chars().take_while(char::is_ascii_uppercase).collect();
+        OWNER_WORDS.contains(&word.as_str())
+    })
+}
 
 /// Tokens that show the row is priced.
 const DEPOSIT_TOKENS: &[&str] = &[
@@ -172,7 +204,7 @@ fn is_unshared_table(body: &str) -> bool {
     if !is_pool || !body.contains(".insert(") {
         return false;
     }
-    let shared = OWNER_SHARE_TOKENS.iter().any(|t| body.contains(t));
+    let shared = has_owner_ceiling(body) || OWNER_SHARE_TOKENS.iter().any(|t| body.contains(t));
     let priced = DEPOSIT_TOKENS.iter().any(|t| body.contains(t)) || has_word_bond(body);
     !(shared || priced)
 }
@@ -313,6 +345,15 @@ pub fn self_test() -> Result<String, String> {
         )?;
         if run(&dir).is_ok() {
             return Err(String::from("canary: an unshared pool passed"));
+        }
+        put(
+            "src/pool.rs",
+            "pub const MAX_ROWS: usize = 10_000;\npub const MAX_MEMBERS_PER_ROW: usize = 16;\nfn add(m: &mut std::collections::BTreeMap<u8, u8>) { m.insert(1, 1); }\n",
+        )?;
+        if run(&dir).is_ok() {
+            return Err(String::from(
+                "canary: a ceiling on what one row holds passed as an owner share",
+            ));
         }
         put(BASELINE, "src/pool.rs\n")?;
         if run(&dir).is_ok() {

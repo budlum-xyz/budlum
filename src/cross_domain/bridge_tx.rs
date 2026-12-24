@@ -333,6 +333,11 @@ pub(crate) fn ensure_burn_event(
     burn: &crate::cross_domain::bridge::BridgeBurnParams,
 ) -> Result<(), String> {
     ensure_event_index_free(state, burn.domain, burn.domain_height, burn.event_index)?;
+    // A burn sends a message too: the dust somebody bridged over months must
+    // not leave in one block and shut the way out behind it.
+    if let Some(transfer) = state.bridge_state.get_transfer(&burn.message_id) {
+        ensure_room_is_paid(transfer.amount.get(), state.message_registry.bridge_floor())?;
+    }
     if burn.recipient_eth != [0; 20] {
         return Err("a bridge burn names no Ethereum recipient: no contract pays one, and the units are released on the hub".into());
     }
@@ -341,6 +346,21 @@ pub(crate) fn ensure_burn_event(
             "a bridge burn needs an expiry height: without one, units no unlock releases are gone"
                 .into(),
         );
+    }
+    Ok(())
+}
+
+/// Refuse a transfer too small for the room it takes in a crowded table.
+///
+/// The bridge's tables are shared, addresses are free and a lock may be a few
+/// atoms, so the fees of 32,768 dust locks once closed the bridge to everybody
+/// for 100,000 blocks. The amount stays the sender's own; only the least one
+/// rises while the table fills.
+fn ensure_room_is_paid(amount: u64, floor: u64) -> Result<(), String> {
+    if amount < floor {
+        return Err(format!(
+            "The bridge is crowded: it takes transfers of at least {floor} atoms until it empties, and this one is {amount}"
+        ));
     }
     Ok(())
 }
@@ -400,6 +420,13 @@ pub fn lock(
             params.expiry_height
         ));
     }
+    ensure_room_is_paid(
+        params.amount,
+        state
+            .bridge_state
+            .lock_floor()
+            .max(state.message_registry.bridge_floor()),
+    )?;
     // The owner is debited, so the balance is checked before the transfer
     // row exists: a refusal after the insert would leave a lock that never
     // debited anyone, and the expiry sweep would refund units never locked.
@@ -2780,6 +2807,86 @@ mod tests {
                 .is_err()
         );
         assert_eq!(roots(&state), before);
+    }
+
+    /// Dust locks of throwaway accounts took every row of the message
+    /// registry and closed the bridge. Once half of them are taken a transfer
+    /// must be worth its row; what expires brings the small ones back.
+    #[test]
+    fn dust_does_not_crowd_the_bridge_shut() {
+        use crate::cross_domain::message::CrossDomainMessageParams;
+        let (mut state, _) = bridged();
+        let owner = Address::from([0x51; 32]);
+        let recipient = Address::from([0x22; 32]);
+        for account in [owner, recipient] {
+            state.add_balance(&account, crate::tokenomics::BUD_UNIT);
+        }
+        let (small, event) = lock(&mut state, owner, &lock_request(1_000), FEE, 5).unwrap();
+        state.bridge_state.mint(&event.message.unwrap(), 5).unwrap();
+        for n in 0u64..16_383 {
+            let mut sender = [0xD0; 32];
+            sender[..8].copy_from_slice(&n.to_le_bytes());
+            let message = CrossDomainMessage::new(CrossDomainMessageParams {
+                source_domain: 1,
+                target_domain: 2,
+                source_height: 5,
+                event_index: 0,
+                nonce: 0,
+                sender: Address::from(sender),
+                recipient,
+                payload_hash: [9; 32],
+                kind: MessageKind::BridgeLock,
+                expiry_height: 400,
+            });
+            register_bridge_message(&mut state, message, 5).unwrap();
+        }
+        let at = |event_index, amount| LockRequest {
+            event_index,
+            ..lock_request(amount)
+        };
+        let before = (state.bridge_state.root(), state.get_balance(&owner));
+        let refused = lock(&mut state, owner, &at(1, 9_999), FEE, 5).unwrap_err();
+        assert!(refused.contains("crowded"), "{refused}");
+        assert_eq!(
+            (state.bridge_state.root(), state.get_balance(&owner)),
+            before
+        );
+        lock(&mut state, owner, &at(1, 10_000), FEE, 5).expect("a transfer worth its row");
+
+        let burn = BurnRequest {
+            message_id: small.message_id,
+            domain: 2,
+            domain_height: 9,
+            event_index: 0,
+            expiry_height: 1_000_000,
+            recipient_eth: [0; 20],
+        };
+        let refused = burn_with_event(
+            &mut state,
+            &BurnRequest {
+                expiry_height: 400,
+                ..burn.clone()
+            },
+            FEE,
+            5,
+        )
+        .unwrap_err();
+        assert!(refused.contains("crowded"), "{refused}");
+
+        let later = 400 + crate::cross_domain::message_registry::MESSAGE_RETENTION_BLOCKS;
+        state
+            .message_registry
+            .prune_expired(later, later.saturating_sub(400));
+        let fresh = LockRequest {
+            expiry_height: later + 100,
+            ..at(2, 1_000)
+        };
+        lock(&mut state, owner, &fresh, FEE, later).expect("small transfers are back");
+        let burn = BurnRequest {
+            expiry_height: later + 100,
+            ..burn
+        };
+        burn_with_event(&mut state, &burn, FEE, later).expect("and so is the way out");
     }
 
     /// Two transfers that name one event of one block could not both be
