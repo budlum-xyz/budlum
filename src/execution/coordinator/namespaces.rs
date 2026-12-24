@@ -25,6 +25,8 @@ const PARALLEL_FROM: usize = 32;
 
 /// The value of a row, shared between copies: a chunk of rows is copied
 /// without the contract codes in it.
+///
+/// exposed for: readers of [`Rows`], which hands it out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowValue(Arc<Vec<u8>>);
 
