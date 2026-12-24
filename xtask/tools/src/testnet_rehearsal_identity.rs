@@ -387,6 +387,8 @@ fn register_to_recovery(office: &mut Office<'_, '_, '_>) -> Result<String, Strin
 const SOLANA: &str = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
 const CUSTOMER: Signer = Signer::Wallet("customer");
 const NAME: &str = "rehearsal-customer.bud";
+/// The price of [`NAME`], in atoms: what the offer asks and the buyer agrees to.
+const PRICE_ATOMS: &str = "1000";
 const WEB: &str = "customer.example";
 
 /// `openssl <args>`: the holder of an account on another chain has tools of
@@ -511,7 +513,7 @@ fn name(world: &mut World<'_, '_>, customer: &str) -> Result<String, String> {
         "--name",
         NAME,
         "--price-atoms",
-        "1000",
+        PRICE_ATOMS,
         "--duration",
         "1000",
         "--kind",
@@ -530,9 +532,16 @@ fn name(world: &mut World<'_, '_>, customer: &str) -> Result<String, String> {
     })
     .ok_or("the offer did not appear within 60 s")?
     .to_string();
-    world
-        .backend
-        .bud(&["bns", "buy", "--key-file", &buyer, "--offer-id", &offer])?;
+    world.backend.bud(&[
+        "bns",
+        "buy",
+        "--key-file",
+        &buyer,
+        "--offer-id",
+        &offer,
+        "--price-atoms",
+        PRICE_ATOMS,
+    ])?;
     let resolves = || {
         let owner = call("bud_bnsResolve", &format!("[\"{NAME}\"]"))?;
         (owner.as_str()?.trim_start_matches("0x") == customer.trim_start_matches("0x"))
