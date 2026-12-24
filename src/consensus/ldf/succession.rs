@@ -41,7 +41,12 @@
 //!   `leak_start + leak_span` is `Dead`. From then on a canonical anchor of
 //!   the surviving lane is a [`SuccessionCertificate`]: the checkpoint and
 //!   its ancestors are final on two healthy legs, the surviving lane and the
-//!   heir's canonical anchor (guardrail 2).
+//!   heir's canonical anchor (guardrail 2). A fork replays the anchors of
+//!   another one too, so a chain takes the finality only when it holds the
+//!   certified block at that height ([`LdfState::settle_successions`]).
+//!
+//! [`LdfState::settle_successions`]: super::LdfState::settle_successions
+//!
 //! - The **door** (`0x03`): a lane, validator, key registration or stake
 //!   transaction the heir carries. The chain must execute it when the
 //!   cursor passes it, so a captured surviving lane cannot keep honest
@@ -425,7 +430,8 @@ pub enum EntryOutcome {
         height: u64,
         /// It made the silent lane dead.
         death: bool,
-        /// It is a succession certificate.
+        /// It is a succession certificate: final on the chain that holds the
+        /// block it names.
         succession: bool,
         /// It is a return certificate.
         returned: bool,
@@ -512,6 +518,8 @@ pub struct SuccessionCertificate {
     pub half: [u8; 32],
     /// The checkpoint height.
     pub height: u64,
+    /// The checkpoint block it certifies.
+    pub block_hash: [u8; 32],
     /// The heir's domain.
     pub heir: u32,
     /// The anchor's ledger position.
@@ -634,8 +642,12 @@ pub struct SuccessionState {
     pub joint_last: u64,
     /// Every canonical anchor.
     pub anchors: Vec<CanonicalAnchor>,
-    /// Every succession certificate.
+    /// Every succession certificate this chain took finality from.
     pub successions: Vec<SuccessionCertificate>,
+    /// Succession certificates of checkpoints this chain has not been matched
+    /// with yet, in anchor order.
+    #[serde(default)]
+    pub waiting: Vec<SuccessionCertificate>,
     /// Every return certificate.
     pub returns: Vec<ReturnCertificate>,
     /// Door entries the cursor passed, waiting for the block to execute
@@ -690,6 +702,7 @@ impl SuccessionState {
             joint_last,
             anchors,
             successions,
+            waiting,
             returns,
             door_queue,
             client:
@@ -723,18 +736,22 @@ impl SuccessionState {
             out.lane(*lane);
             out.number(*sequence);
         }
-        out.length(successions.len());
-        for SuccessionCertificate {
-            half,
-            height,
-            heir,
-            sequence,
-        } in successions
-        {
-            out.raw(half);
-            out.number(*height);
-            out.raw(&heir.to_le_bytes());
-            out.number(*sequence);
+        for certificates in [successions, waiting] {
+            out.length(certificates.len());
+            for SuccessionCertificate {
+                half,
+                height,
+                block_hash,
+                heir,
+                sequence,
+            } in certificates
+            {
+                out.raw(half);
+                out.number(*height);
+                out.raw(block_hash);
+                out.raw(&heir.to_le_bytes());
+                out.number(*sequence);
+            }
         }
         out.length(returns.len());
         for ReturnCertificate {
@@ -1376,18 +1393,13 @@ impl super::LdfState {
                 .is_ok()
                     && height > self.final_height
                 {
-                    self.succession.successions.push(SuccessionCertificate {
+                    self.succession.waiting.push(SuccessionCertificate {
                         half: digest,
                         height,
+                        block_hash: half.subject.block_hash,
                         heir: heir_domain,
                         sequence,
                     });
-                    self.certificates.insert(height, digest);
-                    self.final_height = height;
-                    self.last_certificate = digest;
-                    while self.certificates.len() > super::LDF_WINDOW {
-                        self.certificates.pop_first();
-                    }
                     outcome = EntryOutcome::Anchor {
                         height,
                         death: false,
@@ -1416,6 +1428,45 @@ impl super::LdfState {
             }
         }
         outcome
+    }
+
+    /// Take the finality of the waiting succession certificates whose
+    /// checkpoint lies below the block at `height`: the ones that name the
+    /// block this chain holds there. One that names another block certifies
+    /// another fork and is dropped here; one above this chain waits.
+    pub(super) fn settle_successions(
+        &mut self,
+        height: u64,
+        checkpoint_hash: impl Fn(u64) -> Option<[u8; 32]>,
+    ) {
+        if self.succession.waiting.is_empty() {
+            return;
+        }
+        let (due, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.succession.waiting)
+            .into_iter()
+            .partition(|certificate| certificate.height < height);
+        self.succession.waiting = waiting;
+        for certificate in due {
+            if certificate.height <= self.final_height {
+                continue;
+            }
+            if checkpoint_hash(certificate.height) != Some(certificate.block_hash) {
+                tracing::warn!(
+                    height = certificate.height,
+                    block = %hex::encode(certificate.block_hash),
+                    "a succession certificate names a block this chain does not hold"
+                );
+                continue;
+            }
+            self.certificates
+                .insert(certificate.height, certificate.half);
+            self.final_height = certificate.height;
+            self.last_certificate = certificate.half;
+            self.succession.successions.push(certificate);
+        }
+        while self.certificates.len() > super::LDF_WINDOW {
+            self.certificates.pop_first();
+        }
     }
 
     fn take_alive(
@@ -1550,9 +1601,11 @@ mod tests {
         state.successions = vec![SuccessionCertificate {
             half: [7; 32],
             height: 20,
+            block_hash: [8; 32],
             heir: 3,
             sequence: 4,
         }];
+        state.waiting = state.successions.clone();
         state.returns = vec![ReturnCertificate {
             anchor: [8; 32],
             from: 40,
