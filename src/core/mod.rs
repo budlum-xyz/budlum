@@ -5,6 +5,7 @@ pub mod account_map;
 pub mod block;
 pub mod bounded_read;
 pub mod chain_config;
+pub mod chunk_map;
 pub mod constitution;
 pub mod encoding;
 pub mod governance;

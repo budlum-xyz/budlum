@@ -1,34 +1,20 @@
-//! The account table of the state: a sorted map whose copies share what
-//! neither of them wrote.
+//! The account table of the state.
 //!
-//! Anybody opens an account for the price of a transfer, and a block is built
-//! and checked on several copies of the state. The table is therefore cut into
-//! chunks behind shared pointers: a copy of the map counts pointers, and a
-//! write copies the one chunk its account is in. Order, contents and bytes are
-//! those of a `BTreeMap`.
+//! Anybody opens an account for the price of a transfer, so the table is a
+//! [`ChunkMap`]: a copy of the state shares the accounts it does not write.
 
-use std::collections::{BTreeMap, HashSet};
-use std::sync::Arc;
+use std::collections::HashSet;
 
-use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::core::account::Account;
 use crate::core::address::Address;
-
-/// The most accounts one chunk holds; a fuller one is cut in two halves.
-/// Addresses are free to choose, so the cut follows the accounts there are and
-/// not a prefix somebody could crowd.
-const CHUNK: usize = 256;
-
-type Chunk = BTreeMap<Address, Account>;
+use crate::core::chunk_map::ChunkMap;
 
 /// Accounts by address, in address order.
 #[derive(Clone, Default)]
 pub struct AccountMap {
-    /// Chunks by a lower bound of their addresses. None is empty.
-    chunks: BTreeMap<Address, Arc<Chunk>>,
-    len: usize,
+    rows: ChunkMap<Address, Account>,
     /// What was written since [`Self::take_changes`].
     changes: Changes,
 }
@@ -56,80 +42,54 @@ impl AccountMap {
 
     #[must_use]
     pub const fn len(&self) -> usize {
-        self.len
+        self.rows.len()
     }
 
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.len == 0
+        self.rows.is_empty()
     }
 
     #[must_use]
     pub fn get(&self, address: &Address) -> Option<&Account> {
-        let (_, chunk) = self.chunks.range(..=*address).next_back()?;
-        chunk.get(address)
+        self.rows.get(address)
     }
 
     #[must_use]
     pub fn contains_key(&self, address: &Address) -> bool {
-        self.get(address).is_some()
+        self.rows.contains_key(address)
     }
 
-    /// The account behind `address`, to write to. An absent one copies
-    /// nothing.
+    /// The account behind `address`, to write to.
     pub fn get_mut(&mut self, address: &Address) -> Option<&mut Account> {
-        let (_, chunk) = self.chunks.range_mut(..=*address).next_back()?;
-        if !chunk.contains_key(address) {
-            return None;
-        }
+        let account = self.rows.get_mut(address)?;
         self.changes.written.insert(*address);
-        Arc::make_mut(chunk).get_mut(address)
+        Some(account)
     }
 
     /// The account behind `address`, opened empty if there is none.
     pub fn get_or_open(&mut self, address: &Address) -> &mut Account {
-        let opened = !self.contains_key(address);
         self.changes.written.insert(*address);
-        if opened {
-            self.changes.reshaped = true;
-            self.len += 1;
-            self.make_room(address);
-        }
-        Arc::make_mut(self.chunk_for(address))
-            .entry(*address)
-            .or_insert_with(|| Account::new(*address))
+        self.changes.reshaped |= !self.contains_key(address);
+        self.rows
+            .get_or_insert_with(address, || Account::new(*address))
     }
 
     pub fn insert(&mut self, address: Address, account: Account) -> Option<Account> {
-        if !self.contains_key(&address) {
-            self.make_room(&address);
-        }
-        let before = Arc::make_mut(self.chunk_for(&address)).insert(address, account);
+        let before = self.rows.insert(address, account);
         self.changes.written.insert(address);
-        if before.is_none() {
-            self.changes.reshaped = true;
-            self.len += 1;
-        }
+        self.changes.reshaped |= before.is_none();
         before
     }
 
     pub fn remove(&mut self, address: &Address) -> Option<Account> {
-        let (start, chunk) = self.chunks.range_mut(..=*address).next_back()?;
-        if !chunk.contains_key(address) {
-            return None;
-        }
-        let start = *start;
-        let removed = Arc::make_mut(chunk).remove(address);
-        if chunk.is_empty() {
-            self.chunks.remove(&start);
-        }
-        self.changes.reshaped = true;
-        self.len -= 1;
+        let removed = self.rows.remove(address);
+        self.changes.reshaped |= removed.is_some();
         removed
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&Address, &Account)> {
-        self.chunks.values().flat_map(|chunk| chunk.iter())
+        self.rows.iter()
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &Address> {
@@ -142,39 +102,7 @@ impl AccountMap {
 
     /// `of` over every account, in address order, on every core.
     pub(crate) fn par_map<R: Send>(&self, of: impl Fn(&Address, &Account) -> R + Sync) -> Vec<R> {
-        // Miri does not follow the thread pool.
-        if cfg!(miri) {
-            return self.iter().map(|(k, v)| of(k, v)).collect();
-        }
-        let chunks: Vec<&Arc<Chunk>> = self.chunks.values().collect();
-        chunks
-            .par_iter()
-            .flat_map_iter(|chunk| chunk.iter().map(|(address, account)| of(address, account)))
-            .collect()
-    }
-
-    /// The chunk an account of this address belongs in. The one below the
-    /// first lower bound is the first chunk's own: it is opened at zero.
-    fn chunk_for(&mut self, address: &Address) -> &mut Arc<Chunk> {
-        let start = self
-            .chunks
-            .range(..=*address)
-            .next_back()
-            .map_or_else(Address::zero, |(start, _)| *start);
-        self.chunks.entry(start).or_default()
-    }
-
-    /// Cut the chunk a new account goes into when it is full.
-    fn make_room(&mut self, address: &Address) {
-        let chunk = self.chunk_for(address);
-        if chunk.len() < CHUNK {
-            return;
-        }
-        let Some(middle) = chunk.keys().nth(CHUNK / 2).copied() else {
-            return;
-        };
-        let upper = Arc::make_mut(chunk).split_off(&middle);
-        self.chunks.insert(middle, Arc::new(upper));
+        self.rows.par_map(of)
     }
 }
 
@@ -190,7 +118,7 @@ impl FromIterator<(Address, Account)> for AccountMap {
 
 impl PartialEq for AccountMap {
     fn eq(&self, other: &Self) -> bool {
-        self.len == other.len && self.iter().eq(other.iter())
+        self.rows == other.rows
     }
 }
 
@@ -198,31 +126,32 @@ impl Eq for AccountMap {}
 
 impl std::fmt::Debug for AccountMap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_map().entries(self.iter()).finish()
+        self.rows.fmt(f)
     }
 }
 
 impl Serialize for AccountMap {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap as _;
-        let mut map = serializer.serialize_map(Some(self.len))?;
-        for (address, account) in self.iter() {
-            map.serialize_entry(address, account)?;
-        }
-        map.end()
+        self.rows.serialize(serializer)
     }
 }
 
 impl<'de> Deserialize<'de> for AccountMap {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        BTreeMap::<Address, Account>::deserialize(deserializer)
-            .map(|accounts| accounts.into_iter().collect())
+        ChunkMap::deserialize(deserializer).map(|rows| Self {
+            rows,
+            changes: Changes {
+                reshaped: true,
+                written: HashSet::new(),
+            },
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     fn at(n: u64) -> Address {
         let mut bytes = [0u8; 32];
@@ -267,11 +196,8 @@ mod tests {
             assert_eq!(map.get(&who), plain.get(&who));
         }
         assert!(map.iter().eq(plain.iter()));
-        assert!(map
-            .chunks
-            .values()
-            .all(|chunk| !chunk.is_empty() && chunk.len() <= CHUNK));
-        assert!(map.chunks.len() > 2);
+        let sizes = map.rows.chunk_sizes();
+        assert!(sizes.len() > 2 && sizes.iter().all(|size| (1..=256).contains(size)));
         assert_eq!(
             map.par_map(|who, account| (*who, account.nonce)),
             plain.iter().map(|(k, v)| (*k, v.nonce)).collect::<Vec<_>>()
@@ -286,12 +212,7 @@ mod tests {
         let map: AccountMap = (0..5_000).map(|n| (at(n), Account::new(at(n)))).collect();
         let mut written = map.clone();
         written.get_or_open(&at(3)).balance = 9;
-        let parted = map
-            .chunks
-            .iter()
-            .filter(|(start, chunk)| !Arc::ptr_eq(chunk, &written.chunks[*start]))
-            .count();
-        assert_eq!(parted, 1);
+        assert_eq!(map.rows.chunks_apart(&written.rows), 1);
         assert_eq!(map.get(&at(3)).unwrap().balance, 0);
         assert_eq!(written.get(&at(3)).unwrap().balance, 9);
     }

@@ -3505,7 +3505,7 @@ mod tests {
             }),
             ("execution_state.namespaces", |s| {
                 let state = s.execution_state.as_mut().expect("carried");
-                state.namespaces.clear();
+                state.namespaces = Default::default();
             }),
             ("account_frac_attos", |s| {
                 let rows = s.account_frac_attos.as_mut().expect("carried");
