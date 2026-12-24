@@ -1291,6 +1291,11 @@ impl FinalityGuarantee {
     /// same operation across an arbitrary domain set: a caller that can compose
     /// a route must be able to compose the identical lattice by hand and get the
     /// identical guarantee.
+    ///
+    /// The axes meet one by one, and whether value may move is no axis: it is
+    /// asked of every leg, never of the meet. Deep work met with a quorum that
+    /// has nothing at stake reads as deep work, which alone would move value,
+    /// although the quorum behind it would not.
     #[must_use]
     pub fn meet(&self, other: &Self) -> Self {
         Self {

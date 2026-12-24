@@ -297,9 +297,19 @@ flag and the archive.
   only after the hub checkpoint that recorded it is LDF-final; a
   `Deletion` fact reports `sharesReleasable` once its checkpoint is final;
   `bud_appBindingPaymentProof` answers only from an LDF-final checkpoint,
-  and for 100 000 BUD or more from one with a `DualFamily` grade; a
+  and a bridge unlock waits for one; a
   `ReplaceObject` needs attesters from both lanes; a takedown runs through
   its own two-lane vote gate.
+
+- **High-value releases.** From 100,000 BUD on, a bridge unlock and a payment
+  proof also wait for a `DualFamily` grade: a genesis echo domain of the work
+  or the authority family confirmed the checkpoint that recorded what they
+  rest on, or a later one. An amount in parts is measured whole: an unlock
+  with everything its domain moved in the same window of the bridge guard, a
+  payment with the others of its application that no echoed checkpoint covers
+  yet. While no such echo domain is live the hub's own finality is enough,
+  and in one-lane mode no unlock leaves at all. A burn whose unlock did not
+  come before its expiry is refunded.
 
 ### Swaps that a payment closes
 

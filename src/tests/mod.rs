@@ -11,6 +11,7 @@ pub mod body_pruning;
 #[cfg(test)]
 pub mod bridge_lifecycle;
 #[cfg(test)]
+pub mod canary_commit_door;
 pub mod conformance_locks;
 #[cfg(test)]
 pub mod finality_write_path;

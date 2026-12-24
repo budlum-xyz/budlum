@@ -333,6 +333,11 @@ pub(crate) fn ensure_burn_event(
     burn: &crate::cross_domain::bridge::BridgeBurnParams,
 ) -> Result<(), String> {
     ensure_event_index_free(state, burn.domain, burn.domain_height, burn.event_index)?;
+    // A burn sends a message too: the dust somebody bridged over months must
+    // not leave in one block and shut the way out behind it.
+    if let Some(transfer) = state.bridge_state.get_transfer(&burn.message_id) {
+        ensure_room_is_paid(transfer.amount.get(), state.message_registry.bridge_floor())?;
+    }
     if burn.recipient_eth != [0; 20] {
         return Err("a bridge burn names no Ethereum recipient: no contract pays one, and the units are released on the hub".into());
     }
@@ -341,6 +346,21 @@ pub(crate) fn ensure_burn_event(
             "a bridge burn needs an expiry height: without one, units no unlock releases are gone"
                 .into(),
         );
+    }
+    Ok(())
+}
+
+/// Refuse a transfer too small for the room it takes in a crowded table.
+///
+/// The bridge's tables are shared, addresses are free and a lock may be a few
+/// atoms, so the fees of 32,768 dust locks once closed the bridge to everybody
+/// for 100,000 blocks. The amount stays the sender's own; only the least one
+/// rises while the table fills.
+fn ensure_room_is_paid(amount: u64, floor: u64) -> Result<(), String> {
+    if amount < floor {
+        return Err(format!(
+            "The bridge is crowded: it takes transfers of at least {floor} atoms until it empties, and this one is {amount}"
+        ));
     }
     Ok(())
 }
@@ -400,6 +420,13 @@ pub fn lock(
             params.expiry_height
         ));
     }
+    ensure_room_is_paid(
+        params.amount,
+        state
+            .bridge_state
+            .lock_floor()
+            .max(state.message_registry.bridge_floor()),
+    )?;
     // The owner is debited, so the balance is checked before the transfer
     // row exists: a refusal after the insert would leave a lock that never
     // debited anyone, and the expiry sweep would refund units never locked.
@@ -901,13 +928,6 @@ pub fn unlock_from_verified_event(
             proven.height, domain.last_committed_height
         ));
     }
-    // Releasing value back to a holder on the hub creates spendable value
-    // from the other side's burn: the same gate as a mint.
-    ensure_source_commitment_final(
-        state,
-        crate::consensus::universal_finality::GatedAction::BridgeMint,
-        proven,
-    )?;
 
     let verified = verify_domain_event_proof(
         state,
@@ -955,8 +975,21 @@ pub fn unlock_from_verified_event(
     if transfer.burned_amount == 0 {
         return Err("Bridge burn recorded no debit for this transfer".into());
     }
+    // The bridge lets go of what it holds: a release. Measured with
+    // everything the domain moved in this window, so that an amount in parts
+    // waits for what the whole of it waits for.
+    let moved = state
+        .bridge_state
+        .economic_guard
+        .window_flow(proven.domain, height)
+        .saturating_add(u128::from(transfer.amount.get()));
     let returned = transfer.burned_amount;
     let owner = transfer.owner;
+    ensure_source_commitment_final(
+        state,
+        crate::consensus::universal_finality::GatedAction::release_of(moved),
+        proven,
+    )?;
     state
         .get_balance(&owner)
         .checked_add(returned)
@@ -2184,6 +2217,126 @@ mod tests {
         assert_eq!(state.get_balance(&owner), 9_000 + FEE + minted_balance);
     }
 
+    /// A state whose bridge holds two burned transfers of `amounts` from
+    /// domain 1, burned on domain 2 and sealed there; the hub recorded the
+    /// burns at height 25 under a certificate, and only checkpoint 20 is
+    /// echoed by an authority domain.
+    fn sealed_burns(amounts: [u64; 2]) -> (AccountState, Vec<ProvenBridgeEvent>) {
+        use crate::consensus::universal_finality::{FinalityFamily, FinalityGuarantee};
+        let mut state = value_domains();
+        for domain in [1, 2] {
+            // What a window moves is bounded by half of this.
+            let row = state.settlement.domains.get_mut(domain).unwrap();
+            row.operator_bond = 1 << 40;
+        }
+        let owner = Address::from([0x71; 32]);
+        let recipient = lock_request(1).recipient;
+        let carrier = Address::from([0x73; 32]);
+        state.add_balance(&owner, amounts[0] + amounts[1] + 2 * FEE);
+        state.add_balance(&recipient, 2 * FEE);
+        let locks = [0u32, 1].map(|event_index| {
+            let request = LockRequest {
+                event_index,
+                ..lock_request(amounts[usize::try_from(event_index).unwrap()])
+            };
+            lock(&mut state, owner, &request, FEE, 1).unwrap().1
+        });
+        let sealed = seal_block(&mut state, 1, 5, 4, &locks);
+        let burns = [0u32, 1].map(|event_index| {
+            let lock = &sealed[usize::try_from(event_index).unwrap()];
+            let mint = BridgeTx::Mint(Box::new(lock.clone()));
+            execute_bridge_tx(&mut state, &ctx(carrier), &mint).unwrap();
+            let request = BurnRequest {
+                message_id: lock.event.message.as_ref().unwrap().message_id,
+                domain: 2,
+                domain_height: 6,
+                event_index,
+                expiry_height: 600,
+                recipient_eth: [0; 20],
+            };
+            burn_with_event(&mut state, &request, FEE, 2).unwrap()
+        });
+        let sealed = seal_block(&mut state, 2, 6, 25, &burns);
+        let ldf = &mut state.settlement.ldf;
+        ldf.committee_seats = vec![crate::consensus::ldf::lanes::CommitteeSeat {
+            seat: 0,
+            member: [7; 32],
+        }];
+        for checkpoint in [20, 30] {
+            ldf.record_certificate(checkpoint, [7; 32]).unwrap();
+            ldf.checkpoint_hashes.insert(checkpoint, [6; 32]);
+        }
+        let echo = crate::consensus::ldf::echo::EchoAttestation {
+            checkpoint: 20,
+            checkpoint_hash: [6; 32],
+            certificate_digest: [7; 32],
+            domain_id: 4,
+            family: FinalityFamily::Authority,
+            domain_height: 1,
+            commitment_digest: [5; 32],
+            domain_finality_digest: [8; 32],
+            confirmations: 0,
+            guarantee: FinalityGuarantee::settlement_hub(),
+        };
+        ldf.record_echo_attestation(&echo, &std::collections::BTreeMap::new());
+        (state, sealed)
+    }
+
+    /// The module contract's `final_dual_family` of the bridge: from the bar
+    /// on an unlock waits for an echo of another family, and an amount in two
+    /// parts waits with its second part.
+    #[test]
+    fn a_high_value_unlock_waits_for_an_echo_of_another_family() {
+        use crate::consensus::universal_finality::co_finality::HIGH_VALUE_RELEASE_ATOMS as BAR;
+        let carrier = Address::from([0x73; 32]);
+        let at_30 = BridgeTxContext {
+            height: 30,
+            ..ctx(carrier)
+        };
+        let unlock = |event: &ProvenBridgeEvent| BridgeTx::Unlock(Box::new(event.clone()));
+        let raised = |state: &AccountState| {
+            let mut echoed = state.clone();
+            let mut echo = echoed.settlement.ldf.echoes[&(20, 4)].clone();
+            echo.checkpoint = 30;
+            let signers = std::collections::BTreeMap::new();
+            echoed
+                .settlement
+                .ldf
+                .record_echo_attestation(&echo, &signers);
+            echoed
+        };
+        // (amounts, whether the first and the second unlock wait).
+        for (amounts, first, second) in [
+            ([1_000, 1_000], false, false),
+            ([BAR - 1, 1_000], false, true),
+            ([BAR, 1_000], true, false),
+        ] {
+            let (mut state, burns) = sealed_burns(amounts);
+            for (burn, waits) in burns.iter().zip([first, second]) {
+                let refused = execute_bridge_tx(&mut state.clone(), &at_30, &unlock(burn));
+                if waits {
+                    let refused = refused
+                        .expect_err("no echo covers the burn yet")
+                        .to_string();
+                    assert!(refused.contains("is below DualFamily"), "{refused}");
+                    execute_bridge_tx(&mut state.clone(), &at_30, &relay_of(burn))
+                        .expect_err("the relay door asks for the same");
+                    execute_bridge_tx(&mut raised(&state), &at_30, &unlock(burn)).unwrap();
+                } else {
+                    refused.unwrap();
+                    execute_bridge_tx(&mut state, &at_30, &unlock(burn)).unwrap();
+                }
+            }
+        }
+        // One lane alone lets no unlock out, whatever its size.
+        let (mut state, burns) = sealed_burns([1_000, 1_000]);
+        state.settlement.ldf.succession.dead = Some(crate::consensus::ldf::sig::Lane::B);
+        let refused = execute_bridge_tx(&mut state, &at_30, &unlock(&burns[0]))
+            .expect_err("an exit waits for the second lane")
+            .to_string();
+        assert!(refused.contains("return to two lanes"), "{refused}");
+    }
+
     #[test]
     fn bridge_value_doors_enforce_quantum_alarm_intake_ladder() {
         use crate::crypto::facts::{CryptoFacts, ObservedScheme};
@@ -2654,6 +2807,86 @@ mod tests {
                 .is_err()
         );
         assert_eq!(roots(&state), before);
+    }
+
+    /// Dust locks of throwaway accounts took every row of the message
+    /// registry and closed the bridge. Once half of them are taken a transfer
+    /// must be worth its row; what expires brings the small ones back.
+    #[test]
+    fn dust_does_not_crowd_the_bridge_shut() {
+        use crate::cross_domain::message::CrossDomainMessageParams;
+        let (mut state, _) = bridged();
+        let owner = Address::from([0x51; 32]);
+        let recipient = Address::from([0x22; 32]);
+        for account in [owner, recipient] {
+            state.add_balance(&account, crate::tokenomics::BUD_UNIT);
+        }
+        let (small, event) = lock(&mut state, owner, &lock_request(1_000), FEE, 5).unwrap();
+        state.bridge_state.mint(&event.message.unwrap(), 5).unwrap();
+        for n in 0u64..16_383 {
+            let mut sender = [0xD0; 32];
+            sender[..8].copy_from_slice(&n.to_le_bytes());
+            let message = CrossDomainMessage::new(CrossDomainMessageParams {
+                source_domain: 1,
+                target_domain: 2,
+                source_height: 5,
+                event_index: 0,
+                nonce: 0,
+                sender: Address::from(sender),
+                recipient,
+                payload_hash: [9; 32],
+                kind: MessageKind::BridgeLock,
+                expiry_height: 400,
+            });
+            register_bridge_message(&mut state, message, 5).unwrap();
+        }
+        let at = |event_index, amount| LockRequest {
+            event_index,
+            ..lock_request(amount)
+        };
+        let before = (state.bridge_state.root(), state.get_balance(&owner));
+        let refused = lock(&mut state, owner, &at(1, 9_999), FEE, 5).unwrap_err();
+        assert!(refused.contains("crowded"), "{refused}");
+        assert_eq!(
+            (state.bridge_state.root(), state.get_balance(&owner)),
+            before
+        );
+        lock(&mut state, owner, &at(1, 10_000), FEE, 5).expect("a transfer worth its row");
+
+        let burn = BurnRequest {
+            message_id: small.message_id,
+            domain: 2,
+            domain_height: 9,
+            event_index: 0,
+            expiry_height: 1_000_000,
+            recipient_eth: [0; 20],
+        };
+        let refused = burn_with_event(
+            &mut state,
+            &BurnRequest {
+                expiry_height: 400,
+                ..burn.clone()
+            },
+            FEE,
+            5,
+        )
+        .unwrap_err();
+        assert!(refused.contains("crowded"), "{refused}");
+
+        let later = 400 + crate::cross_domain::message_registry::MESSAGE_RETENTION_BLOCKS;
+        state
+            .message_registry
+            .prune_expired(later, later.saturating_sub(400));
+        let fresh = LockRequest {
+            expiry_height: later + 100,
+            ..at(2, 1_000)
+        };
+        lock(&mut state, owner, &fresh, FEE, later).expect("small transfers are back");
+        let burn = BurnRequest {
+            expiry_height: later + 100,
+            ..burn
+        };
+        burn_with_event(&mut state, &burn, FEE, later).expect("and so is the way out");
     }
 
     /// Two transfers that name one event of one block could not both be

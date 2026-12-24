@@ -944,7 +944,7 @@
       "x-listener": "public"
     },
     {
-      "description": "Prove an `AppBinding` payment against the latest checkpoint header whose\npayment window holds it. An application checks the\nresult with `settlement::app_binding::verify_app_binding_payment` and a finalized\ncheckpoint it trusts. `null` when no recent header covers the payment, or\nnone whose checkpoint is LDF-final (with a `DualFamily` grade for a\npayment of 100 000 BUD or more).",
+      "description": "Prove an `AppBinding` payment against the latest checkpoint header whose\npayment window holds it. An application checks the\nresult with `settlement::app_binding::verify_app_binding_payment` and a finalized\ncheckpoint it trusts. `null` when no recent header covers the payment, or\nnone whose checkpoint is LDF-final (with a `DualFamily` grade from\n100 000 BUD on, counted with the application's other payments that no\nsuch checkpoint covers yet).",
       "name": "bud_appBindingPaymentProof",
       "paramStructure": "by-position",
       "params": [

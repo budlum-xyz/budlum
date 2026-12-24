@@ -175,12 +175,7 @@ impl EchoHub {
 
     pub fn grade(&self, checkpoint: u64) -> FinalityGrade {
         let hub = self.0.lock().unwrap();
-        hub.state
-            .settlement
-            .ldf
-            .co_finality(checkpoint)
-            .unwrap()
-            .grade
+        hub.state.settlement.co_finality(checkpoint).unwrap().grade
     }
 
     /// The echo domains recorded for `checkpoint`.

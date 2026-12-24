@@ -1032,6 +1032,18 @@ impl RelayerPolicyRegistry {
         if self.intents.len() >= MAX_RELAYER_INTENTS {
             return Err("RelayerPolicyRegistry intent limit exceeded".into());
         }
+        // The table is one for every owner and a row stands for days, so a
+        // crowded one asks a fee worth the slot: with one atom each, ten
+        // thousand rows shut the market for the price of their base fees.
+        let floor = crate::tokenomics::pool_deposit::crowding_floor(
+            self.intents.len(),
+            MAX_RELAYER_INTENTS,
+        );
+        if intent.max_fee < floor {
+            return Err(format!(
+                "RelayerPolicyRegistry is crowded: an intent must offer at least {floor} atoms"
+            ));
+        }
         let id = intent.intent_id;
         self.intents.insert(id, intent);
         Ok(id)
@@ -1913,6 +1925,40 @@ mod tests {
             with_deadline(u64::MAX).validate(&policy, current).is_err(),
             "an intent that never expires is refused"
         );
+    }
+
+    #[test]
+    fn dust_intents_do_not_crowd_the_market_shut() {
+        let owner = addr(1);
+        let mut policy = make_policy(owner);
+        policy.spending_cap = u64::MAX;
+        let offer = |nonce: u64, max_fee: u64| {
+            let mut intent = intent(owner, &policy);
+            intent.replay_nonce = nonce;
+            intent.max_fee = max_fee;
+            intent.intent_id = intent.calculate_id();
+            intent
+        };
+        let mut registry = RelayerPolicyRegistry::default();
+        // The rows go in directly: only the count matters, and each door call
+        // sweeps the whole table.
+        for nonce in 0..(MAX_RELAYER_INTENTS as u64 / 2) - 1 {
+            let intent = offer(nonce, 1);
+            registry.intents.insert(intent.intent_id, intent);
+        }
+        registry
+            .submit_intent(offer(1 << 40, 1), &policy, 10)
+            .expect("a table less than half full asks nothing");
+        let floor = crate::tokenomics::pool_deposit::crowding_floor(1, 2);
+        let held = registry.intents.len();
+        let refused = registry
+            .submit_intent(offer(1 << 41, floor - 1), &policy, 10)
+            .unwrap_err();
+        assert!(refused.contains("crowded"), "{refused}");
+        assert_eq!(registry.intents.len(), held);
+        registry
+            .submit_intent(offer(1 << 41, floor), &policy, 10)
+            .expect("whoever pays for the room still gets in");
     }
 
     #[test]

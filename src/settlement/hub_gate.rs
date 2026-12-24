@@ -6,14 +6,16 @@
 //! destroyed only once the checkpoint that carried its evidence is final, a
 //! passed governance proposal executes only once the checkpoint that tallied
 //! it is final. This module reads what the gate needs from the state: the
-//! LDF `final_height`, the grade of the certified checkpoint holding the
-//! recorded height, and whether any echo domain is live.
+//! LDF `final_height`, the grade the certified checkpoints over the recorded
+//! height have reached, and whether an echo that raises a grade is live.
 //!
 //! A chain whose work lane seats no committee has no LDF at all (a chain
 //! still bringing its lanes up). There the LDF requirement is open, as it is
 //! for the work-lane slash executor; a chain with both lanes waits for LDF.
 
-use crate::consensus::universal_finality::{FinalityGrade, GateContext, GateRefusal, GatedAction};
+use crate::consensus::universal_finality::{
+    FinalityFamily, FinalityGrade, GateContext, GateRefusal, GatedAction,
+};
 use crate::core::account::AccountState;
 
 /// Whether the chain runs LDF: the work lane seats a committee.
@@ -29,11 +31,11 @@ pub fn is_final(state: &AccountState, height: u64) -> bool {
     state.settlement.hub_final(height)
 }
 
-/// This function is exposed for the tests in `src/tests/quarantine.rs`.
-///
-/// The grade of the certified checkpoint that holds hub height `height`:
-/// the first certified checkpoint at or above it. `Dual` until echoes add
-/// to it.
+/// The grade hub height `height` has reached: the best one among the
+/// certified checkpoints at or above it, because an echo confirms the chain
+/// under the checkpoint it names. An echo domain slower than the checkpoints
+/// skips some, and what those recorded is confirmed by the next one it names.
+/// `Dual` until echoes add to it.
 #[must_use]
 pub fn grade_at(state: &AccountState, height: u64) -> FinalityGrade {
     let settlement = &state.settlement;
@@ -56,9 +58,30 @@ pub fn grade_at(state: &AccountState, height: u64) -> FinalityGrade {
         .ldf
         .checkpoint_hashes
         .range(height..)
-        .next()
-        .and_then(|(checkpoint, _)| settlement.co_finality(*checkpoint))
-        .map_or(FinalityGrade::Dual, |record| record.grade)
+        .filter_map(|(checkpoint, _)| settlement.co_finality(*checkpoint))
+        .map(|record| record.grade)
+        .max()
+        .unwrap_or(FinalityGrade::Dual)
+}
+
+/// The newest certified checkpoint whose own grade is `DualFamily` or better:
+/// what a height above it recorded still rests on the hub alone. Zero before
+/// the first.
+#[must_use]
+pub fn echoed_height(state: &AccountState) -> u64 {
+    let settlement = &state.settlement;
+    settlement
+        .ldf
+        .checkpoint_hashes
+        .keys()
+        .rev()
+        .find(|checkpoint| {
+            settlement
+                .co_finality(**checkpoint)
+                .is_some_and(|record| record.grade >= FinalityGrade::DualFamily)
+        })
+        .copied()
+        .unwrap_or(0)
 }
 
 /// What `bud_getLaneStatus` reports: the grade of the newest final height,
@@ -147,8 +170,10 @@ pub fn lane_status(state: &AccountState, chain_id: u64, height: u64) -> LaneStat
     }
 }
 
-/// Whether any echo domain attested one of the last `stale` certified
-/// checkpoints.
+/// Whether an echo domain that can give a `DualFamily` grade attested one of
+/// the last `stale` certified checkpoints. A stake-quorum echo is a leg of its
+/// own but no other family: while only that one is live, a wait for the grade
+/// would never end.
 #[must_use]
 pub fn echo_live(state: &AccountState, stale: u64) -> bool {
     let ldf = &state.settlement.ldf;
@@ -156,9 +181,12 @@ pub fn echo_live(state: &AccountState, stale: u64) -> bool {
     let Some(oldest) = ldf.checkpoint_hashes.keys().rev().take(window).next_back() else {
         return false;
     };
-    ldf.echoes
-        .range((*oldest, 0)..)
-        .any(|((_, domain), _)| !state.settlement.domain_frozen(*domain))
+    ldf.echoes.range((*oldest, 0)..).any(|((_, domain), echo)| {
+        matches!(
+            echo.family,
+            FinalityFamily::Work | FinalityFamily::Authority
+        ) && !state.settlement.domain_frozen(*domain)
+    })
 }
 
 /// What the gate knows about hub height `recorded_height`. The vote and
@@ -279,6 +307,75 @@ mod tests {
             admit(&state, GatedAction::BridgeMint, 11),
             Err(GateRefusal::NotFinal)
         );
+    }
+
+    /// The state above with certificates at 10, 20 and 30 and the echoes of
+    /// `echoes` (checkpoint, domain, family).
+    fn echoed_by(echoes: &[(u64, u32, FinalityFamily)]) -> AccountState {
+        use crate::consensus::universal_finality::FinalityGuarantee;
+        let mut state = with_ldf();
+        let ldf = &mut state.settlement.ldf;
+        for checkpoint in [10, 20, 30] {
+            ldf.record_certificate(checkpoint, [7; 32]).unwrap();
+            ldf.checkpoint_hashes.insert(checkpoint, [6; 32]);
+        }
+        for (checkpoint, domain_id, family) in echoes {
+            let echo = crate::consensus::ldf::echo::EchoAttestation {
+                checkpoint: *checkpoint,
+                checkpoint_hash: [6; 32],
+                certificate_digest: [7; 32],
+                domain_id: *domain_id,
+                family: *family,
+                domain_height: 1,
+                commitment_digest: [5; 32],
+                domain_finality_digest: [8; 32],
+                confirmations: 6,
+                guarantee: FinalityGuarantee::settlement_hub(),
+            };
+            ldf.record_echo_attestation(&echo, &std::collections::BTreeMap::new());
+        }
+        state
+    }
+
+    /// An echo confirms the chain under the checkpoint it names, and nothing
+    /// above it.
+    #[test]
+    fn a_later_echo_grades_everything_under_it() {
+        let state = echoed_by(&[(20, 4, FinalityFamily::Authority)]);
+        for (height, grade) in [
+            (1, FinalityGrade::DualFamily),
+            (10, FinalityGrade::DualFamily),
+            (20, FinalityGrade::DualFamily),
+            (21, FinalityGrade::Dual),
+            (30, FinalityGrade::Dual),
+        ] {
+            assert_eq!(grade_at(&state, height), grade, "{height}");
+        }
+        assert_eq!(echoed_height(&state), 20);
+        let bar =
+            u128::from(crate::consensus::universal_finality::co_finality::HIGH_VALUE_RELEASE_ATOMS);
+        assert!(admit(&state, GatedAction::release_of(bar), 20).is_ok());
+        assert!(matches!(
+            admit(&state, GatedAction::release_of(bar), 21),
+            Err(GateRefusal::GradeTooLow { .. })
+        ));
+        assert!(admit(&state, GatedAction::release_of(bar - 1), 21).is_ok());
+    }
+
+    /// While only a stake-quorum domain echoes, no checkpoint can reach
+    /// `DualFamily`: a release that asked for it would never come.
+    #[test]
+    fn an_echo_that_raises_no_grade_holds_no_release() {
+        let release = GatedAction::BridgeRelease { high_value: true };
+        let state = echoed_by(&[(30, 3, FinalityFamily::StakeQuorum)]);
+        assert!(!echo_live(&state, 8));
+        assert_eq!(echoed_height(&state), 0);
+        assert!(admit(&state, release, 30).is_ok());
+        for family in [FinalityFamily::Work, FinalityFamily::Authority] {
+            let state = echoed_by(&[(20, 1, family)]);
+            assert!(echo_live(&state, 8));
+            assert!(admit(&state, release, 30).is_err(), "{family:?}");
+        }
     }
 
     #[test]

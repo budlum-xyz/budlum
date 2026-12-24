@@ -7,7 +7,7 @@ Budlum, the Consensus of Consensuses.
 From SWIFT to mBridge, from Bitcoin to Ethereum, from PoW to PoA, every financial system, every blockchain and every consensus meets in a single provable ground.
 
 [![CI](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml/badge.svg?branch=consensus-of-consensuses&event=push)](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml?query=branch%3Aconsensus-of-consensuses+event%3Apush)
-[![Tests](https://img.shields.io/badge/tests-6813%20lib-blue)](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml?query=branch%3Aconsensus-of-consensuses+event%3Apush)
+[![Tests](https://img.shields.io/badge/tests-6832%20lib-blue)](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml?query=branch%3Aconsensus-of-consensuses+event%3Apush)
 [![Rust](https://img.shields.io/badge/rust-1.97.1-orange?logo=rust)](rust-toolchain.toml)
 [![License](https://img.shields.io/badge/license-PolyForm%20Shield%201.0.0-blue)](LICENSE.md)
 
@@ -133,8 +133,9 @@ lane returns. If lane A proposes nothing for a minute, the lock leaders propose
 in its place.
 
 Operations that create or release value, delete data or release keys take
-effect only at `final`. High-value releases to other chains also ask for an
-echo from a different consensus family.
+effect only at `final`. Releases of 100,000 BUD or more (a bridge unlock, a
+payment proof for another chain) also ask for an echo from a different
+consensus family; what leaves together is counted together.
 
 Every hour (1,200 blocks on testnet) a **deep lock** keeps the hash signatures
 of both lanes permanently, and each deep lock must be signed by more than a
