@@ -7,7 +7,7 @@ Tek kanıt. Tüm ağlar.
 SWIFT'ten mBridge'e, Bitcoin'den Ethereum'a, PoW'den PoA'ya kadar her finans sistemi, her blokzincir ve her konsensüs tek bir kanıtlanabilir zeminde buluşuyor.
 
 [![CI](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml/badge.svg?branch=consensus-of-consensuses&event=push)](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml?query=branch%3Aconsensus-of-consensuses+event%3Apush)
-[![Tests](https://img.shields.io/badge/tests-6771%20lib-blue)](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml?query=branch%3Aconsensus-of-consensuses+event%3Apush)
+[![Tests](https://img.shields.io/badge/tests-6775%20lib-blue)](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml?query=branch%3Aconsensus-of-consensuses+event%3Apush)
 [![Rust](https://img.shields.io/badge/rust-1.97.1-orange?logo=rust)](rust-toolchain.toml)
 [![License](https://img.shields.io/badge/license-PolyForm%20Shield%201.0.0-blue)](LICENSE.md)
 

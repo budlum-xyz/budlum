@@ -465,10 +465,10 @@ impl DataAsset {
     #[must_use]
     pub fn calculate_leaf(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
-        hasher.update(b"BDLM_POLLEN_DATA_ASSET_LEAF_V1");
+        hasher.update(b"BDLM_POLLEN_DATA_ASSET_LEAF_V2");
         hasher.update(self.asset_id.0);
         hasher.update(self.owner.as_bytes());
-        hasher.update(self.manifest_id.digest);
+        hasher.update(self.manifest_id.canonical_bytes());
         hasher.update(self.metadata_commitment);
         hasher.update([u8::from(self.encrypted)]);
         hasher.update([match self.status {

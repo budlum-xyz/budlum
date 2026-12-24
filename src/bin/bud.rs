@@ -274,7 +274,7 @@ enum Command {
         #[command(subcommand)]
         action: FinalityAction,
     },
-    /// Show deterministic cross-VM aliases (EVM / Solana / Aptos) for a Budlum address.
+    /// Show deterministic cross-VM aliases (EVM, WASM, Solana, Move) for a Budlum address.
     Alias {
         /// Budlum 32-byte hex address (`0x` optional).
         #[arg(long, required = true)]
@@ -7193,20 +7193,16 @@ fn run_cli_alias(raw_address: &str) -> Result<(), String> {
         .strip_prefix("0x")
         .unwrap_or(raw_address.trim());
     let addr = Address::from_hex(hex_str).map_err(|e| format!("invalid address: {e}"))?;
-    let aliases = budlum_core::cli::bud_storage_commands::cli_alias_show(addr);
-    let default_fee =
-        budlum_core::cli::bud_storage_commands::resolve_cli_fee_default(45261, None, None)
-            .map_err(|e| format!("{e:?}"))?;
-    let (_pow_nonce, _pow_digest) =
-        budlum_core::cli::bud_storage_commands::solve_faucet_pow(&addr, &[0x45; 32], 1, 64)
-            .map_err(|e| format!("{e:?}"))?;
+    let aliases = budlum_core::cli::bud_storage_commands::cli_alias_show(addr)?;
     println!(
-        "{{\"budlum\":\"0x{}\",\"evm\":\"0x{}\",\"solana\":\"0x{}\",\"aptos\":\"0x{}\",\"default_testnet_fee_atoms\":{}}}",
-        addr.to_hex(),
-        hex::encode(aliases.evm_address),
-        hex::encode(aliases.svm_address),
-        hex::encode(aliases.move_address),
-        default_fee
+        "{}",
+        serde_json::json!({
+            "budlum": format!("0x{}", addr.to_hex()),
+            "evm": format!("0x{}", hex::encode(aliases.evm_address)),
+            "wasm": aliases.wasm_address,
+            "solana": budlum_core::object_layer::family::encoding::base58_encode(&aliases.svm_address),
+            "move": format!("0x{}", hex::encode(aliases.move_address)),
+        })
     );
     Ok(())
 }
