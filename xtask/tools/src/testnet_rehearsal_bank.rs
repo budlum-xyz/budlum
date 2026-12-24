@@ -196,11 +196,43 @@ pub(super) fn admits(world: &mut World<'_, '_>) -> Result<String, String> {
             admitted(BANK_DOMAIN)
         ));
     }
+    // The bank states what its domain is, and nobody states it in its name.
+    world.refused(PARTNER, &statement("enterprise-poa"), "operator")?;
+    world.door(BANK, &statement("enterprise-poa"))?;
     let height = grows(world, BANK_PRODUCED, 3)?;
     Ok(format!(
         "no block in 45 s with nobody admitted; {AUTHORITIES} applications approved by the admin \
-         governance named, and by nobody else; block {height} is on the hub"
+         governance named, and by nobody else; the bank's template stands; block {height} is on \
+         the hub"
     ))
+}
+
+/// The hashes the bank's template commits to: its policy, the law it answers
+/// to and its audit evidence. The papers stay with the bank.
+const PAPERS: [&str; 3] = [
+    "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+    "a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3",
+];
+
+/// The command that registers the template of the bank's domain.
+const fn statement(class: &str) -> [&str; 14] {
+    [
+        "domain",
+        "template",
+        "register",
+        "--domain",
+        BANK_DOMAIN,
+        "--class",
+        class,
+        "--requires-kyc",
+        "--policy-hash",
+        PAPERS[0],
+        "--jurisdiction-hash",
+        PAPERS[1],
+        "--audit-commitment",
+        PAPERS[2],
+    ]
 }
 
 /// Hub blocks a membership holds: a day.
@@ -620,31 +652,25 @@ pub(super) fn freezes(world: &mut World<'_, '_>) -> Result<String, String> {
     ))
 }
 
-/// The bank states what its domain is, and an auditor holds the statement and
-/// a stretch of blocks against the chain.
+/// An auditor holds the bank's statement and a stretch of its blocks against
+/// the chain, which still says that the domain is frozen.
 pub(super) fn audited(world: &mut World<'_, '_>) -> Result<String, String> {
-    let (policy, jurisdiction, evidence) = ("a1".repeat(32), "a2".repeat(32), "a3".repeat(32));
-    let statement = |class: &'static str| {
-        [
-            "domain",
-            "template",
-            "register",
-            "--domain",
-            BANK_DOMAIN,
-            "--class",
-            class,
-            "--requires-kyc",
-            "--policy-hash",
-            &policy,
-            "--jurisdiction-hash",
-            &jurisdiction,
-            "--audit-commitment",
-            &evidence,
-        ]
+    world.refused(BANK, &statement("cbdc"), "only an active domain")?;
+    let shown = world
+        .backend
+        .bud(&["domain", "template", "show", "--domain", BANK_DOMAIN])?;
+    let known = json::parse(&shown)?;
+    let says = |field: &str| {
+        known
+            .get(field)
+            .map(ToString::to_string)
+            .unwrap_or_default()
     };
-    // Nobody states it in the bank's name.
-    world.refused(PARTNER, &statement("enterprise-poa"), "operator")?;
-    world.door(BANK, &statement("enterprise-poa"))?;
+    if [says("lifecycle"), says("domain_status")] != ["\"Active\"", "\"Frozen\""]
+        || [says("admission_enforced"), says("authority_set_current")] != ["true", "true"]
+    {
+        return Err(format!("the template of a frozen domain reads: {shown}"));
+    }
     let tip = domain_tip(BANK_DOMAIN).ok_or("the hub names no tip of the bank's domain")?;
     let out = world.paper("audit.json")?;
     let last = tip.to_string();
@@ -691,8 +717,8 @@ pub(super) fn audited(world: &mut World<'_, '_>) -> Result<String, String> {
         other => return Err(format!("an export of other blocks: {other:?}")),
     }
     Ok(format!(
-        "the export of blocks 1 to {tip} matches the chain, one that claims other blocks does \
-         not, and nobody but the operator states what the domain is"
+        "beside the bank's template stands that its domain is frozen; the export of blocks 1 to \
+         {tip} matches the chain, and one that claims other blocks does not"
     ))
 }
 

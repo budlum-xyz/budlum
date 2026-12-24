@@ -125,6 +125,7 @@ pub struct Metrics {
     /// key.
     pub lane_b_hcle_links_left: IntGauge,
     pub storage_db_size_bytes: IntGauge,
+    pub storage_lost_blocks: IntGauge,
     pub storage_write_seconds: Histogram,
     pub storage_read_seconds: Histogram,
     pub settlement_commitments_total: IntCounter,
@@ -590,6 +591,10 @@ impl Metrics {
         let storage_db_size_bytes = IntGauge::new(
             "budlum_storage_db_size_bytes",
             "Approximate storage size in bytes",
+        )?;
+        let storage_lost_blocks = IntGauge::new(
+            "budlum_storage_lost_blocks",
+            "Blocks the last run committed and this start did not find in the database",
         )?;
         let storage_write_seconds = Histogram::with_opts(HistogramOpts::new(
             "budlum_storage_write_seconds",
@@ -1120,6 +1125,7 @@ impl Metrics {
         registry.register(Box::new(lane_b_eras_ahead.clone()))?;
         registry.register(Box::new(lane_b_hcle_links_left.clone()))?;
         registry.register(Box::new(storage_db_size_bytes.clone()))?;
+        registry.register(Box::new(storage_lost_blocks.clone()))?;
         registry.register(Box::new(storage_write_seconds.clone()))?;
         registry.register(Box::new(storage_read_seconds.clone()))?;
         registry.register(Box::new(settlement_commitments_total.clone()))?;
@@ -1290,6 +1296,7 @@ impl Metrics {
             lane_b_eras_ahead,
             lane_b_hcle_links_left,
             storage_db_size_bytes,
+            storage_lost_blocks,
             storage_write_seconds,
             storage_read_seconds,
             settlement_commitments_total,
@@ -1508,6 +1515,7 @@ mod tests {
             "budlum_poa_admitted_authorities",
             "budlum_poa_compliance_frozen_accounts",
             "budlum_storage_db_size_bytes",
+            "budlum_storage_lost_blocks",
             "budlum_p2p_peers_connected",
             "budlum_p2p_gossip_duplicates",
             "budlum_p2p_sync_requests",

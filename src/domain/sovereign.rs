@@ -169,6 +169,24 @@ pub struct SovereignDomainTemplate {
     pub lifecycle: DomainLifecycleState,
 }
 
+/// A template with what the chain knows about the claims in it.
+///
+/// The template is the operator's word on the day it was registered. A domain
+/// that froze since still reads `Active` in it, so a reader gets the state of
+/// the domain beside the claim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SovereignTemplateView {
+    #[serde(flatten)]
+    pub template: SovereignDomainTemplate,
+    /// Where the domain stands now.
+    pub domain_status: DomainLifecycleState,
+    /// Whether the domain counts admitted authorities only. `requires_kyc` in
+    /// a template is a claim; this is the rule the chain runs.
+    pub admission_enforced: bool,
+    /// Whether the template names the authority set the domain runs with.
+    pub authority_set_current: bool,
+}
+
 impl SovereignDomainTemplate {
     #[must_use]
     pub fn new(
@@ -333,7 +351,7 @@ impl SovereignDomainRegistry {
     ///
     /// # Why this is a separate entry point
     ///
-    /// [`register_template`](Self::register_template) verifies that a template
+    /// `register_template` verifies that a template
     /// is consistent **within itself**: `PoA` requires KYC, and the identity is
     /// recomputed from the fields. It does not look at which domain the
     /// `domain_id` actually points to, which left two of the template's claims
@@ -345,13 +363,15 @@ impl SovereignDomainRegistry {
     /// KYC'd" while the chain kept running permissionless. Each is valid on its
     /// own, and together they lie. The same holds for `operator`: the operator
     /// a template points at has to be the domain's real operator, or an audit
-    /// document could be written in the name of somebody else's domain.
+    /// document could be written in the name of somebody else's domain. And
+    /// for `lifecycle`: a template is a draft, or it says of the domain what
+    /// the chain says of it.
     ///
     /// # Errors
     ///
-    /// When the domain is not registered, when its consensus kind does not
-    /// match the template's, or when the operator differs. Also every error
-    /// [`register_template`](Self::register_template) returns.
+    /// When the domain is not registered or not active, when its consensus
+    /// kind does not match the template's, or when the operator or the
+    /// lifecycle differs. Also every error `register_template` returns.
     pub fn register_template_for_domain(
         &mut self,
         template: SovereignDomainTemplate,
@@ -375,14 +395,31 @@ impl SovereignDomainRegistry {
                 template.domain_id
             ));
         }
+        if !domain.is_active() {
+            return Err(format!(
+                "domain {} is {:?}: only an active domain takes a template",
+                template.domain_id, domain.status
+            ));
+        }
+        if template.lifecycle != DomainLifecycleState::Draft
+            && template.lifecycle != domain.status.into()
+        {
+            return Err(format!(
+                "SovereignDomainTemplate says {:?} of domain {}, which is {:?}",
+                template.lifecycle, template.domain_id, domain.status
+            ));
+        }
         self.register_template(template)
     }
 
-    /// Performs the requested operation.
+    /// Hold `template`, in the place of the one the domain had: a bank whose
+    /// policy, authority set or audit commitment changed presents itself anew.
+    /// The blocks keep every earlier one, and an audit export names the
+    /// template that stands.
     ///
     /// # Errors
     ///
-    /// Returns an error if the operation fails.
+    /// An invalid template, a full table, or the template that already stands.
     pub(crate) fn register_template(
         &mut self,
         template: SovereignDomainTemplate,
@@ -393,8 +430,11 @@ impl SovereignDomainRegistry {
         {
             return Err("SovereignDomainRegistry template limit exceeded".into());
         }
-        if self.templates.contains_key(&template.domain_id) {
-            return Err("SovereignDomainRegistry domain already registered".into());
+        if self.templates.get(&template.domain_id) == Some(&template) {
+            return Err(format!(
+                "domain {} already presents itself with this template",
+                template.domain_id
+            ));
         }
         self.templates.insert(template.domain_id, template);
         Ok(())
@@ -567,6 +607,59 @@ mod tests {
             )
             .expect_err("a foreign operator must be refused");
         assert!(err.contains("operator"), "{err}");
+    }
+
+    /// A template is a draft or says of the domain what the chain says of it,
+    /// and only an active domain takes one. Its operator may put a changed one
+    /// in the place of the old.
+    #[test]
+    fn a_template_says_of_its_domain_what_the_chain_says() {
+        let (mut domains, operator) =
+            domain_registry_with(7, ConsensusKind::PoA, "poa-authority-quorum");
+        let mut sovereign = SovereignDomainRegistry::new();
+        let template = |lifecycle, audit: u8| {
+            SovereignDomainTemplate::new(
+                7,
+                SovereignDomainClass::Cbdc,
+                ConsensusKind::PoA,
+                operator,
+                true,
+                ComplianceEvidence {
+                    audit_commitment: [audit; 32],
+                    ..evidence()
+                },
+                lifecycle,
+            )
+        };
+        for claim in [DomainLifecycleState::Frozen, DomainLifecycleState::Retired] {
+            let err = sovereign
+                .register_template_for_domain(template(claim, 4), &domains)
+                .expect_err("the domain is active");
+            assert!(err.contains("which is Active"), "{err}");
+        }
+        for claim in [DomainLifecycleState::Draft, DomainLifecycleState::Active] {
+            let said = template(claim, 4);
+            sovereign
+                .register_template_for_domain(said.clone(), &domains)
+                .expect("a new template");
+            assert_eq!(sovereign.templates[&7], said);
+            let err = sovereign
+                .register_template_for_domain(said, &domains)
+                .expect_err("the same words again change nothing");
+            assert!(err.contains("already presents itself"), "{err}");
+        }
+
+        domains
+            .set_status(7, crate::domain::DomainStatus::Frozen)
+            .unwrap();
+        let root = sovereign.root();
+        for claim in [DomainLifecycleState::Draft, DomainLifecycleState::Active] {
+            let err = sovereign
+                .register_template_for_domain(template(claim, 5), &domains)
+                .expect_err("a frozen domain presents nothing new");
+            assert!(err.contains("only an active domain"), "{err}");
+        }
+        assert_eq!(sovereign.root(), root);
     }
 
     /// A template must not be written for an unregistered domain.

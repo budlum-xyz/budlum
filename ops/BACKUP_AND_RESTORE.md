@@ -8,7 +8,7 @@ database directory.
 
 | Path | Written by | On by default | In the backup |
 |---|---|---|---|
-| `<storage.data_dir>` (sled) | `src/storage/db.rs` | yes | yes, the `.budbak` file is a full dump of it |
+| `<storage.data_dir>` (sled) | `src/persistence/db.rs` | yes | yes, the `.budbak` file is a full dump of it. `tip_height` in the same directory is a note of the last commit; a restore starts a new one |
 | `./data/<network>/vote-history.json` | `src/network/node.rs::save_vote_history` | **yes, every network** | **no**: copy it, and see below |
 | `/home/budlum/data/validator<seat>/vote-history.json` | local two-seat testnet (`ops/testnet-local-validator.py`) | **yes, one file per seat** | **no**: back up and restore each seat separately |
 | `<validator key file>.next_leaf` | `src/consensus/ldf/leaf_mark.rs` | testnet validators | **no**, and never bring back an old copy: it holds the next leaf the key may sign. After a restore on the same machine it is still beside the key file, and it is newer than the database |

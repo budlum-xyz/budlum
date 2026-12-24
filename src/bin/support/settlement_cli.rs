@@ -44,8 +44,6 @@ pub(super) enum Class {
 pub(super) enum Lifecycle {
     Draft,
     Active,
-    Frozen,
-    Retired,
 }
 
 /// What a template states. The operator, the consensus kind and the authority
@@ -77,22 +75,24 @@ pub(super) struct TemplateArgs {
     /// hash the chain holds for the domain.
     #[arg(long)]
     authority_set_hash: Option<String>,
-    /// Where the domain stands in its life.
+    /// `active` for a domain in service, `draft` for one being set up.
     #[arg(long, value_enum, default_value_t = Lifecycle::Active)]
     lifecycle: Lifecycle,
 }
 
 #[derive(clap::Subcommand, Debug, Clone)]
 pub(super) enum TemplateAction {
-    /// Save the template of a domain you operate
-    /// (`SettlementTx::RegisterSovereignTemplate`).
+    /// Save the template of a domain you operate, or put a new one in the
+    /// place of the old (`SettlementTx::RegisterSovereignTemplate`). A `PoA`
+    /// domain needs its first admin before it.
     Register {
         #[command(flatten)]
         signer: Box<DoorSigner>,
         #[command(flatten)]
         template: Box<TemplateArgs>,
     },
-    /// The template the chain holds (`bud_getSovereignTemplate`).
+    /// The template the chain holds, and what the chain knows of the domain
+    /// (`bud_getSovereignTemplate`).
     Show {
         /// The settlement domain id.
         #[arg(long, required = true)]
@@ -328,8 +328,6 @@ fn template_of(
     let lifecycle = match args.lifecycle {
         Lifecycle::Draft => DomainLifecycleState::Draft,
         Lifecycle::Active => DomainLifecycleState::Active,
-        Lifecycle::Frozen => DomainLifecycleState::Frozen,
-        Lifecycle::Retired => DomainLifecycleState::Retired,
     };
     let template = SovereignDomainTemplate::new(
         record.id,

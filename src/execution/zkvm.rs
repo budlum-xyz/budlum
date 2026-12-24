@@ -436,7 +436,7 @@ fn run_contract(
 /// Programs whose inputs live in memory (the AI matmul guest, for example)
 /// need that memory written before the first instruction executes. `setup`
 /// receives the VM's memory buffer and must populate it; everything else
-/// matches [`prove_bytecode`].
+/// matches a run without one.
 ///
 /// The initial memory image is *not* bound by the current public inputs, so a
 /// proof produced here attests that *some* memory image drove the trace, not

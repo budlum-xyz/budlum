@@ -40,9 +40,9 @@ commit nor name another set.
 A `PoA` domain with an admin is permissioned: of its registered authorities
 only the admitted ones count, and only while their KYC horizon runs. The first
 admin comes from a governance proposal (`PoaAddAdmin`) or from the genesis;
-later ones from an admin too (`bud poa add-admin`). An account applies for
+later ones from an admin too (`bud domain poa add-admin`). An account applies for
 itself with the hash of its dossier, an admin approves, rejects, revokes or
-renews (`bud poa`), and `bud poa show` reads admins, members and the trail of
+renews (`bud domain poa`), and `bud domain poa show` reads admins, members and the trail of
 decisions. The chain never holds the dossier.
 
 A revocation counts from its place in the block. A commitment in front of it

@@ -247,6 +247,15 @@ groups:
         annotations:
           summary: "Less than 10% disk left on {{ $labels.instance }}"
 
+      - alert: BudlumDatabaseLostBlocks
+        # Set at the start of the node and gone after the next one: the store
+        # opened with a lower tip than the one the last run committed.
+        expr: budlum_storage_lost_blocks > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "The database of {{ $labels.node }} opened {{ $value }} blocks short"
+
   # Public-service alerts use metrics registered by the node or faucet. Add
   # each alert with its exporter; the metric-reference test reads every
   # expression and refuses a name missing from both source inventories.

@@ -78,7 +78,7 @@ pub enum MptError {
     InvalidNodeRef,
     /// The path does not match (leaf/extension path mismatch).
     PathMismatch,
-    /// Trie descent exceeded [`MAX_WALK_DEPTH`].
+    /// Trie descent exceeded `MAX_WALK_DEPTH`.
     ///
     /// Reached when a proof's nodes do not make progress, an empty-path
     /// extension leaves the remaining nibbles unchanged, so a cycle among

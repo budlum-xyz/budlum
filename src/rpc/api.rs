@@ -517,7 +517,11 @@ pub(crate) trait BudlumApi {
         template: crate::domain::SovereignDomainTemplate,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// Read the state-rooted sovereign template for a consensus domain.
+    /// The sovereign template of a consensus domain, which is its operator's
+    /// word, and beside it what the chain knows: `domain_status`,
+    /// `admission_enforced` (only admitted authorities count) and
+    /// `authority_set_current` (the template names the set the domain runs
+    /// with).
     #[method(name = "bud_getSovereignTemplate")]
     async fn get_sovereign_template(
         &self,

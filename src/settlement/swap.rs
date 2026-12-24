@@ -85,7 +85,7 @@ pub enum CounterPayment {
         value_hash: [u8; 32],
     },
     /// `emitter` emits an event of `domain` whose payload is
-    /// [`payment_digest`] of this swap and `terms`.
+    /// `payment_digest` of this swap and `terms`.
     Event {
         /// The domain the payment happens in.
         domain: DomainId,

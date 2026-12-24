@@ -541,7 +541,7 @@ impl QuorumRounds {
     /// same block-commit hook that drives the registry clock.
     ///
     /// A `Disputed` round is evidence of why its domain is faulted, so it
-    /// stays for as long as the domain does ([`Self::close_disputes`]).
+    /// stays for as long as the domain does (`Self::close_disputes`).
     pub fn sweep(&mut self, local_height: u64) {
         self.rounds.retain(|_, round| {
             matches!(round.state, RoundState::Disputed)

@@ -361,7 +361,7 @@ pub struct CrossDomainMessageParams {
 ///
 /// The message's own refusals: an id that does not match its fields, a message
 /// addressed to its own source domain, one that is not live
-/// ([`CrossDomainMessage::check_live_at`]), and the registry's duplicate and
+/// (`CrossDomainMessage::check_live_at`), and the registry's duplicate and
 /// size limits.
 pub fn register_cross_domain_on_state(
     state: &mut crate::core::account::AccountState,

@@ -784,6 +784,8 @@ impl Blockchain {
                 i64::try_from(self.state.registry.delegation_unbonding_count()).unwrap_or(i64::MAX),
             );
             if let Some(ref store) = self.storage {
+                m.storage_lost_blocks
+                    .set(i64::try_from(store.lost_blocks()).unwrap_or(i64::MAX));
                 if let Ok(bytes) = store.size_on_disk() {
                     m.storage_db_size_bytes
                         .set(i64::try_from(bytes).unwrap_or(i64::MAX));
@@ -2243,7 +2245,7 @@ impl Blockchain {
         self.apply_poa_compliance_request(domain_id, admin, address, reason_hash, false)
     }
 
-    /// The reverse of [`Self::freeze_poa_account`],
+    /// The reverse of `Self::freeze_poa_account`,
     /// with the same authority rules.
     ///
     /// WIRING: the direct-API half of the `PoA` compliance door, twin of

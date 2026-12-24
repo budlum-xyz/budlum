@@ -469,7 +469,7 @@ impl EvmChainAdapter {
         verify_evm_receipt(proof, self.trusted_checkpoint.as_ref())
     }
 
-    /// [`Self::verify_deposit`], naming the schemes the proven deposit rests
+    /// `Self::verify_deposit`, naming the schemes the proven deposit rests
     /// on.
     ///
     /// A deposit that verified is a receipt in a chain whose transactions are
@@ -482,7 +482,7 @@ impl EvmChainAdapter {
     ///
     /// # Errors
     ///
-    /// Whatever [`Self::verify_deposit`] refuses with; nothing is observed
+    /// Whatever `Self::verify_deposit` refuses with; nothing is observed
     /// then.
     pub fn verify_deposit_observed(
         &self,
