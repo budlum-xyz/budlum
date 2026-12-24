@@ -643,7 +643,7 @@ mod tests {
     /// A state in which domain 3 is an outside chain and `alice` holds 100.
     fn with_a_payment_domain(alice: Address) -> AccountState {
         let mut state = funded(alice, 100);
-        let domain = crate::domain::plugin::default_domain(
+        let domain = crate::domain::default_domain(
             3,
             crate::domain::types::ConsensusKind::PoW,
             DEV,

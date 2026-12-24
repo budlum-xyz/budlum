@@ -23,10 +23,10 @@ mod settlement_prod_tests {
     use crate::cross_domain::{
         CrossDomainMessage, DomainEvent, DomainEventKind, DomainEventTree, MessageKind,
     };
+    use crate::domain::default_domain;
     use crate::domain::finality_adapter::{
         hash_finality_proof, hash_pow_header, leading_zero_bits, FinalityProof, PoWHeader,
     };
-    use crate::domain::plugin::default_domain;
     use crate::domain::{
         ConsensusKind, DomainCommitment, DomainStatus, PoWDomainParameters,
         POW_HEADER_CHAIN_ADAPTER,
@@ -1821,36 +1821,6 @@ mod settlement_prod_tests {
         assert_eq!(window.len(), 50);
     }
 
-    /// A plugin cannot be replaced without a record.
-    ///
-    /// The test used to expect `get(1).is_none()` after `remove`, which
-    /// **verified** that a plugin could be removed without a trace. A plugin is
-    /// the code that writes the finality decision of a Custom domain; changing
-    /// it is a consensus change, and a consensus change has to be visible.
-    #[test]
-    fn plugin_registry_prevents_duplicate_and_records_replacement() {
-        use crate::domain::{DomainPluginRegistry, PoWDomainPlugin};
-
-        let mut reg = DomainPluginRegistry::new();
-        let engine = Arc::new(PoWEngine::new(0));
-        let p1 = Arc::new(PoWDomainPlugin::new(engine.clone()));
-        let p2 = Arc::new(PoWDomainPlugin::new(engine));
-        reg.register(1, p1).unwrap();
-        assert!(reg.register(1, p2.clone()).is_err());
-        assert!(reg.get(1).is_some());
-
-        // Replacement is possible, but it leaves a trace.
-        let record = reg
-            .replace(1, p2)
-            .expect("the replacement has to be accepted");
-        assert_eq!(record.domain_id, 1);
-        assert_eq!(reg.replacements().len(), 1);
-        assert!(
-            reg.get(1).is_some(),
-            "the plugin is still there after the replacement"
-        );
-    }
-
     #[test]
     fn message_registry_rejects_tampered_message_id() {
         use crate::cross_domain::CrossDomainMessageRegistry;
@@ -2127,8 +2097,8 @@ mod zk_finality_real_proof {
     use crate::core::address::Address;
     use crate::cross_domain::message::{CrossDomainMessage, CrossDomainMessageParams};
     use crate::cross_domain::MessageKind;
+    use crate::domain::default_domain;
     use crate::domain::finality_adapter::{hash_finality_proof, FinalityProof};
-    use crate::domain::plugin::default_domain;
     use crate::domain::{ConsensusKind, DomainCommitment};
     use crate::execution::zkvm::{prove_bytecode, DEFAULT_CONTRACT_GAS_LIMIT};
     use crate::prover::ZkProofSubmission;

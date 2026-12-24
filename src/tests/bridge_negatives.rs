@@ -13,7 +13,7 @@ use crate::core::address::Address;
 use crate::core::hash::hash_fields_bytes;
 use crate::cross_domain::event_tree::{DomainEvent, DomainEventKind, DomainEventTree};
 use crate::cross_domain::message::{CrossDomainMessage, CrossDomainMessageParams, MessageKind};
-use crate::domain::plugin::default_domain;
+use crate::domain::default_domain;
 use crate::domain::types::{DomainId, Hash32};
 use crate::domain::{ConsensusDomain, ConsensusKind};
 use crate::persistence::db::Storage;

@@ -1386,7 +1386,7 @@ mod tests {
     }
 
     fn spec(blocks: usize) -> PowChainSpec {
-        let mut domain = crate::domain::plugin::default_domain(
+        let mut domain = crate::domain::default_domain(
             7,
             crate::domain::ConsensusKind::PoW,
             45_262,
@@ -1461,7 +1461,7 @@ mod tests {
 
     fn quorum_spec(kind: crate::domain::ConsensusKind, adapter: &str) -> QuorumBlockSpec {
         QuorumBlockSpec {
-            domain: crate::domain::plugin::default_domain(8, kind, 45_262, adapter, 0),
+            domain: crate::domain::default_domain(8, kind, 45_262, adapter, 0),
             height: 5,
             block_hash: [0x21; 32],
             parent_hash: [0x20; 32],
@@ -1544,7 +1544,7 @@ mod tests {
         let mut spec = quorum_spec(crate::domain::ConsensusKind::Poh, "poh-hash-chain-v1");
         let mut members = bft_members(4);
         pin_validator_set(&mut spec, &members);
-        let hashes_per_slot = crate::consensus::poh::PohConfig::default().hashes_per_slot;
+        let hashes_per_slot = crate::consensus::poh::HASHES_PER_SLOT;
         let built = build_poh_certificate_commitment(
             &spec,
             hashes_per_slot,
@@ -1664,7 +1664,7 @@ mod tests {
     }
 
     fn bitcoin_spec() -> BitcoinSpvChainSpec {
-        let mut domain = crate::domain::plugin::default_domain(
+        let mut domain = crate::domain::default_domain(
             3,
             crate::domain::ConsensusKind::PoW,
             0,

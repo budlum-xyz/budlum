@@ -1259,7 +1259,7 @@ fn default_min_class_bond_and_charter_home_proof_enforced() {
 fn settlement_charter_requires_domain_operator_and_refresh_requires_state_proof() {
     use crate::core::hash::hash_fields_bytes;
     use crate::cross_domain::event_tree::MerkleProof;
-    use crate::domain::plugin::default_domain;
+    use crate::domain::default_domain;
     use crate::domain::types::ConsensusKind;
     use crate::settlement::commitment_tree::merkle_root;
 

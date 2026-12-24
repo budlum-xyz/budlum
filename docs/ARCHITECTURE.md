@@ -2638,8 +2638,10 @@ same way:
 2. **A limit that measures but is not itself measured.** `step_budget` bound how many steps a
    generation request could spend. The budget itself was free across the `u32` range: a request
    declaring close to four billion steps could make **every validator that recorded it** do that work.
-3. **A limit refused in one step and free in two.** The plugin registry refused re-registration. Next
-   to it sat `remove`, and `remove` + `register` did exactly what was refused - without a trace.
+3. **A limit refused in one step and free in two.** A table of node-local consensus plugins refused
+   re-registration. Next to it sat `remove`, and `remove` + `register` did exactly what was refused -
+   without a trace. (The table is gone: no block ever asked a plugin anything. A domain's proof is
+   checked in the block that carries its commitment, by the adapter its record names.)
 
 What the three share: someone reading the code sees a limit. In all three there is no limit. And that
 is worse than having no limit at all, because a missing limit waits to be written; a limit that
@@ -2720,10 +2722,6 @@ The same principle in two places: if there is a way to accept something, there m
 was written as `Vec::new()` at construction and no other code touched it. There could never be anything behind
 the door. Now there is `allow_zk_program` and `revoke_zk_program`. Revocation is not retroactive: proofs
 accepted before the withdrawal stay valid, the chain's history is not rewritten.
-
-For plugins the same principle inverted: replacement was **not** prevented, because a faulty plugin must be
-replaceable. What is prevented is replacement happening unseen. `replace` writes the old and new adapter names
-into a trail and the trail accumulates - a deleted trail makes the trail itself meaningless.
 
 ## 78. Where the computed thing arrives
 

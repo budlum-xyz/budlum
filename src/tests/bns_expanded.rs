@@ -2146,7 +2146,7 @@ fn bns_set_storage_refuses_an_unknown_root_a_stranger_and_an_expired_name() {
     frozen
         .settlement
         .domains
-        .register(crate::domain::plugin::default_domain(
+        .register(crate::domain::default_domain(
             domain,
             crate::domain::ConsensusKind::PoA,
             7_007,

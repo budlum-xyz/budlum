@@ -13,9 +13,9 @@ use crate::core::address::Address;
 use crate::core::chain_config::Network;
 use crate::core::transaction::{Transaction, TransactionType};
 use crate::crypto::scheme::{SchemeId, SchemeStatus, SchemeStatusRegistry, TransitionSource};
+use crate::domain::default_domain;
 use crate::domain::finality_adapter::{domain_checkpoint_lane_message, PoAAuthorityKey};
 use crate::domain::follow::HubDomain;
-use crate::domain::plugin::default_domain;
 use crate::domain::producer::{
     combine_bft_commitment, combine_poa_commitment, sign_bft_share, sign_poa_shares,
     QuorumBlockSpec,

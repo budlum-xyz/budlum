@@ -165,7 +165,7 @@ fn application_contract_fee_is_split_between_recipient_and_producer() {
     let sender = Address::from([0x11u8; 32]);
     let producer = Address::from([0x33u8; 32]);
     state.add_balance(&sender, 1_000_000);
-    let mut origin_domain = crate::domain::plugin::default_domain(
+    let mut origin_domain = crate::domain::default_domain(
         7,
         crate::domain::ConsensusKind::PoA,
         45262,

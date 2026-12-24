@@ -744,7 +744,7 @@ mod rpc_tests {
     /// every read of the domain list.
     #[tokio::test]
     async fn a_work_floor_wider_than_a_json_number_reads_back() {
-        let mut domain = crate::domain::plugin::default_domain(
+        let mut domain = crate::domain::default_domain(
             7,
             crate::domain::ConsensusKind::PoW,
             45262,
@@ -818,7 +818,7 @@ mod rpc_tests {
 
     #[tokio::test]
     async fn test_rpc_settlement_methods() {
-        let domain = crate::domain::plugin::default_domain(
+        let domain = crate::domain::default_domain(
             1,
             crate::domain::ConsensusKind::PoW,
             45262,
@@ -905,7 +905,7 @@ mod rpc_tests {
         assert_eq!(guard["status"]["state"], "active");
         assert!(server.get_bridge_guard(77).await.is_err());
 
-        let poa_domain = crate::domain::plugin::default_domain(
+        let poa_domain = crate::domain::default_domain(
             2,
             crate::domain::ConsensusKind::PoA,
             1338,
@@ -2048,7 +2048,7 @@ mod rpc_tests {
             .submit_application(4, applicant, [7u8; 32], 0)
             .unwrap();
         blockchain
-            .register_consensus_domain(crate::domain::plugin::default_domain(
+            .register_consensus_domain(crate::domain::default_domain(
                 4,
                 crate::domain::ConsensusKind::PoA,
                 45262,

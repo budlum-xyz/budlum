@@ -157,8 +157,9 @@ settlement transactions in its own block (see `docs/SETTLEMENT.md`,
 Equivocation or a parent mismatch freezes the domain in the block; a
 governance unfreeze is applied in a later block. A PoW domain whose bridge is
 off is the exception: the rival is refused and the domain goes on, because
-anybody can mine one (`docs/SETTLEMENT.md`, "Reorg rule"). Custom plugin
-domains that cannot be verified in a block are refused.
+anybody can mine one (`docs/SETTLEMENT.md`, "Reorg rule"). A custom
+domain is accepted only with the `external-domain-finality-v1` adapter: a
+rule that only one node's own code can decide is refused.
 
 The registered set hash names the signers of a quorum domain. The set changes
 only through `SettlementTx::ChangeSignerSet`: a quorum of the current set signs

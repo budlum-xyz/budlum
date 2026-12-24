@@ -412,7 +412,7 @@ mod tests {
     }
 
     fn domain(program: &PowChainProgram, headers: &[[u8; HEADER_BYTES]]) -> ConsensusDomain {
-        let mut domain = crate::domain::plugin::default_domain(
+        let mut domain = crate::domain::default_domain(
             91,
             ConsensusKind::Zk,
             8_332,

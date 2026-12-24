@@ -14,7 +14,7 @@ use crate::core::transaction::{Transaction, TransactionType};
 use crate::cross_domain::message::{CrossDomainMessage, CrossDomainMessageParams};
 use crate::cross_domain::MessageKind;
 use crate::crypto::primitives::KeyPair;
-use crate::domain::plugin::default_domain;
+use crate::domain::default_domain;
 use crate::domain::ConsensusKind;
 use crate::execution::zkvm::{prove_transition, ProvenTransition, DEFAULT_CONTRACT_GAS_LIMIT};
 use crate::network::protocol::NetworkMessage;

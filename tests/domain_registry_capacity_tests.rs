@@ -4,7 +4,7 @@
 
 use budlum_core::core::account::AccountState;
 use budlum_core::core::address::Address;
-use budlum_core::domain::plugin::default_domain;
+use budlum_core::domain::default_domain;
 use budlum_core::domain::registry::{
     ConsensusDomainRegistry, DOMAIN_INACTIVITY_RETIREMENT_BLOCKS, MAX_ACTIVE_DOMAINS_PER_OPERATOR,
 };

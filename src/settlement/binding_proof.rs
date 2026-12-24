@@ -530,7 +530,7 @@ mod tests {
     use super::*;
     use crate::core::address::Address;
     use crate::cross_domain::{DomainEvent, DomainEventKind, DomainEventTree};
-    use crate::domain::plugin::default_domain;
+    use crate::domain::default_domain;
     use crate::domain::types::{ConsensusKind, DomainCommitment};
 
     const DEV: u64 = 45_262;

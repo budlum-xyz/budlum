@@ -7,7 +7,7 @@ use crate::core::address::Address;
 use crate::core::transaction::{Transaction, TransactionType, DEFAULT_CHAIN_ID};
 use crate::cross_domain::event_tree::DomainEventTree;
 use crate::cross_domain::{DomainEvent, DomainEventKind};
-use crate::domain::plugin::default_domain;
+use crate::domain::default_domain;
 use crate::domain::types::{ConsensusKind, DomainCommitment};
 use crate::execution::executor::Executor;
 use crate::settlement::binding_proof::{

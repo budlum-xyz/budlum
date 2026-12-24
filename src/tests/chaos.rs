@@ -229,7 +229,7 @@ mod chaos_tests {
     #[test]
     fn test_chaos_global_header_tracks_domain_commitment_root() {
         use crate::core::block::Block;
-        use crate::domain::plugin::default_domain;
+        use crate::domain::default_domain;
         use crate::domain::{ConsensusKind, DomainCommitment};
 
         let consensus = Arc::new(PoWEngine::new(0));
@@ -290,7 +290,7 @@ mod chaos_tests {
     #[test]
     fn test_chaos_mixed_consensus_rejects_unknown_duplicate_and_wrong_kind_commitments() {
         use crate::core::block::Block;
-        use crate::domain::plugin::default_domain;
+        use crate::domain::default_domain;
         use crate::domain::{ConsensusKind, DomainCommitment};
 
         let consensus = Arc::new(PoWEngine::new(0));
@@ -337,7 +337,7 @@ mod chaos_tests {
     #[test]
     fn test_chaos_global_roots_are_stable_for_same_multiconsensus_inputs() {
         use crate::core::block::Block;
-        use crate::domain::plugin::default_domain;
+        use crate::domain::default_domain;
         use crate::domain::{ConsensusKind, DomainCommitment};
 
         fn fill(order: &[u32]) -> Blockchain {
@@ -395,7 +395,7 @@ mod chaos_tests {
         use crate::cross_domain::{
             CrossDomainMessage, DomainEvent, DomainEventKind, DomainEventTree, MessageKind,
         };
-        use crate::domain::plugin::default_domain;
+        use crate::domain::default_domain;
         use crate::domain::{ConsensusKind, DomainCommitment};
 
         let consensus = Arc::new(PoWEngine::new(0));
@@ -460,8 +460,8 @@ mod chaos_tests {
 
     #[test]
     fn test_chaos_verified_submission_rejects_wrong_proof_type_for_each_domain() {
+        use crate::domain::default_domain;
         use crate::domain::finality_adapter::{hash_finality_proof, FinalityProof};
-        use crate::domain::plugin::default_domain;
         use crate::domain::{ConsensusKind, DomainCommitment};
 
         let consensus = Arc::new(PoWEngine::new(0));
@@ -536,8 +536,8 @@ mod chaos_tests {
         use crate::cross_domain::message::{
             CrossDomainMessage, CrossDomainMessageParams, MessageKind,
         };
+        use crate::domain::default_domain;
         use crate::domain::finality_adapter::{hash_finality_proof, FinalityProof};
-        use crate::domain::plugin::default_domain;
         use crate::domain::{ConsensusKind, DomainCommitment};
 
         let consensus_settlement = Arc::new(PoWEngine::new(0));
@@ -680,7 +680,7 @@ mod chaos_tests {
         use crate::core::block::Block;
         use crate::core::hash::hash_fields_bytes;
         use crate::cross_domain::{AssetId, DomainEventTree};
-        use crate::domain::plugin::default_domain;
+        use crate::domain::default_domain;
         use crate::domain::{ConsensusKind, DomainCommitment};
 
         let consensus_settlement = Arc::new(PoWEngine::new(0));

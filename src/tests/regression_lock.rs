@@ -26,10 +26,10 @@
 
 #[cfg(test)]
 mod zk_finality_fail_open_regression {
+    use crate::domain::default_domain;
     use crate::domain::finality_adapter::{
         DomainFinalityAdapter, FinalityProof, FinalityStatus, ZkFinalityAdapter,
     };
-    use crate::domain::plugin::default_domain;
     use crate::domain::types::{ConsensusKind, DomainCommitment, Hash32};
 
     /// ZK domain + commitment helper functions.

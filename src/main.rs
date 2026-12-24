@@ -2,20 +2,13 @@ use budlum_core::chain::blockchain::Blockchain;
 use budlum_core::chain::chain_actor::ChainActor;
 use budlum_core::chain::snapshot::PruningManager;
 use budlum_core::cli::{ConsensusType, NodeConfig};
-use budlum_core::consensus::dag::{DAGConfig, DagEngine};
 use budlum_core::consensus::poa::{PoAConfig, PoAEngine};
-use budlum_core::consensus::poh::{PohConfig, PohEngine};
 use budlum_core::consensus::pos::{PoSConfig, PoSEngine};
-use budlum_core::consensus::pospace::{PoSpaceConfig, PoSpaceEngine};
 use budlum_core::consensus::pow::PoWEngine;
 use budlum_core::consensus::ConsensusEngine;
 use budlum_core::core::address::Address;
 use budlum_core::crypto::primitives::{KeyPair, ValidatorKeys};
 use budlum_core::crypto::signer::ConsensusSigner;
-use budlum_core::domain::{
-    BftDomainPlugin, ConsensusKind, DagDomainPlugin, PoADomainPlugin, PoSDomainPlugin,
-    PoWDomainPlugin, PohDomainPlugin, PospaceDomainPlugin,
-};
 use budlum_core::network::node::Node;
 use budlum_core::network::protocol::NetworkMessage;
 use budlum_core::persistence::db::Storage;
@@ -1480,108 +1473,17 @@ async fn async_main() {
     // (`GenesisConfig::initial_state`): BFT domains start active, PoA domains
     // start frozen until domain-local validator state exists, and only a
     // block changes either. Startup reads them; it no longer rewrites them.
-    let bootstrap_domains = blockchain.state.settlement.domains.domains();
-    for domain in bootstrap_domains {
-        if domain.kind == ConsensusKind::Bft {
-            tracing::info!(
-                "BFT bootstrap domain {} ({:?}) - BFT finality adapter engaged",
-                domain.id,
-                domain.status
-            );
-            continue;
-        }
-        if domain.kind == ConsensusKind::PoA {
-            tracing::info!(
-                "PoA bootstrap domain {} registered with status {:?}; admission and finality are state-rooted",
-                domain.id,
-                domain.status
-            );
-        }
-
-        let plugin_engine: Arc<dyn ConsensusEngine> = match &domain.kind {
-            ConsensusKind::PoW => {
-                if consensus_type == ConsensusType::PoW {
-                    consensus.clone()
-                } else {
-                    Arc::new(PoWEngine::calibrated(
-                        config.difficulty,
-                        config.network.slot_ms(),
-                    ))
-                }
-            }
-            ConsensusKind::PoS => {
-                if consensus_type == ConsensusType::PoS {
-                    consensus.clone()
-                } else {
-                    Arc::new(PoSEngine::new(
-                        PoSConfig {
-                            min_stake: config.min_stake,
-                            epoch_length: network_params.epoch_len,
-                        },
-                        None,
-                    ))
-                }
-            }
-            ConsensusKind::PoA => {
-                if consensus_type == ConsensusType::PoA {
-                    consensus.clone()
-                } else {
-                    Arc::new(PoAEngine::new(
-                        PoAConfig {
-                            validators_file: Some(config.validators_file.clone()),
-                            domain: domain.id,
-                            ..Default::default()
-                        },
-                        None,
-                    ))
-                }
-            }
-            ConsensusKind::Dag => Arc::new(DagEngine::new(DAGConfig::default())),
-            ConsensusKind::Poh => Arc::new(PohEngine::new(PohConfig::default())),
-            ConsensusKind::Pospace => Arc::new(PoSpaceEngine::new(PoSpaceConfig::default())),
-            _ => continue,
-        };
-
-        let plugin: std::sync::Arc<dyn budlum_core::domain::ConsensusDomainPlugin> = match &domain
-            .kind
-        {
-            ConsensusKind::PoW => {
-                // A PoW domain registered under the Bitcoin SPV adapter must
-                // get a plugin that verifies Bitcoin's chainwork, not the
-                // bounded header-chain client; the fork of the two is per
-                // `domain.finality_adapter`, the same field the settlement
-                // dispatch checks.
-                if domain.finality_adapter == budlum_core::domain::BITCOIN_SPV_ADAPTER {
-                    std::sync::Arc::new(PoWDomainPlugin::new_bitcoin_spv(plugin_engine))
-                } else {
-                    std::sync::Arc::new(PoWDomainPlugin::new(plugin_engine))
-                }
-            }
-            ConsensusKind::PoS => std::sync::Arc::new(PoSDomainPlugin::new(plugin_engine)),
-            ConsensusKind::PoA => std::sync::Arc::new(PoADomainPlugin::new(plugin_engine)),
-            ConsensusKind::Bft => std::sync::Arc::new(BftDomainPlugin::new(plugin_engine)),
-            ConsensusKind::Dag => std::sync::Arc::new(DagDomainPlugin::new(plugin_engine)),
-            ConsensusKind::Poh => std::sync::Arc::new(PohDomainPlugin::new(plugin_engine)),
-            ConsensusKind::Pospace => std::sync::Arc::new(PospaceDomainPlugin::new(plugin_engine)),
-            _ => continue,
-        };
-        if let Err(e) = blockchain.plugin_registry.register(domain.id, plugin) {
-            // A domain with no plugin is a domain whose block rules nothing
-            // enforces; continuing to serve it plugin-less is never the
-            // safer option. Registration failure is fatal at bootstrap, not
-            // a log line someone has to notice.
-            eprintln!(
-                "Fatal: plugin registration failed for domain {}: {e}; refusing to start a \
-                 node that cannot validate a registered domain",
-                domain.id
-            );
-            std::process::exit(1);
-        }
+    // What a domain finalizes is checked in the block that carries its
+    // commitment, by the finality adapter its record names.
+    for domain in blockchain.state.settlement.domains.domains() {
+        tracing::info!(
+            domain = domain.id,
+            kind = ?domain.kind,
+            status = ?domain.status,
+            adapter = %domain.finality_adapter,
+            "Settlement domain"
+        );
     }
-    tracing::info!(
-        registered_plugins = blockchain.plugin_registry.domain_ids().len(),
-        "Domain consensus plugin registry initialized"
-    );
 
     for validator in &poa_validators {
         // A restart must not reset a stored authority to stake 1, active and

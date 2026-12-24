@@ -264,6 +264,10 @@ pub enum ObjectiveFaultProof {
     AvalancheWarpContradiction(
         Box<crate::cross_domain::external::avalanche_warp::AvalancheWarpContradictionProof>,
     ),
+    /// A data-availability committee that signed two data roots at one height,
+    /// or certified a square whose rows and columns disagree, for an
+    /// `AdapterSpec::DataAvailability` domain. APPENDED (tag `13`).
+    DataAvailabilityFault(Box<crate::cross_domain::external::da_sampling::DaFaultProof>),
 }
 
 /// What the executor hands the door: the signer, the chain, the fee the
@@ -1327,6 +1331,9 @@ fn submit_fault_proof(
         ObjectiveFaultProof::AvalancheWarpContradiction(proof) => intake
             .adjudicate_avalanche_warp_contradiction(domain, proof)
             .map(|_| ()),
+        ObjectiveFaultProof::DataAvailabilityFault(proof) => {
+            intake.adjudicate_da_fault(domain, proof).map(|_| ())
+        }
     }
     .map_err(ExternalDomainTxError::from)?;
     let digest = last_fault_digest(state, domain);
@@ -2225,7 +2232,7 @@ mod tests {
         use crate::domain::ConsensusKind;
 
         let (mut state, key, poster) = registered();
-        let mut domain = crate::domain::plugin::default_domain(
+        let mut domain = crate::domain::default_domain(
             91,
             ConsensusKind::Custom("external".into()),
             9_191,
@@ -2944,7 +2951,7 @@ mod tests {
         use crate::cross_domain::economic_guard::DomainCeilingPolicy;
         use crate::settlement::registries::{Fact, FactKind};
 
-        let mut domain = crate::domain::plugin::default_domain(
+        let mut domain = crate::domain::default_domain(
             id,
             crate::domain::ConsensusKind::Custom("external".into()),
             9_000 + u64::from(id),
@@ -3449,6 +3456,63 @@ mod tests {
             },
         )
         .is_err());
+    }
+
+    #[test]
+    fn submit_fault_proof_freezes_a_data_availability_domain_once_per_offence() {
+        use crate::cross_domain::external::da_sampling::tests::{card, split_square, two_roots};
+
+        let (poster, challenger) = (addr(41), addr(42));
+        let card = card();
+        let AdapterSpec::DataAvailability {
+            network,
+            committee: Some(committee),
+        } = &card.spec
+        else {
+            panic!("the card names the data-availability family");
+        };
+        let mut fresh = AccountState::new();
+        fresh.settlement.external_intake.on_block_committed(50);
+        fresh.add_balance(&poster, 50_000_000);
+        fresh
+            .settlement
+            .external_intake
+            .pin_da_committee(network.clone(), committee.clone());
+        let key = register_fault_test_domain(
+            &mut fresh,
+            card.spec.clone(),
+            &card.policy,
+            IntakeState::conservative_economics(1_000),
+            card.golden.clone(),
+            poster,
+        );
+        let submit = |state: &mut AccountState, proof| {
+            let tx = ExternalDomainTx::SubmitFaultProof {
+                domain: key,
+                proof: ObjectiveFaultProof::DataAvailabilityFault(Box::new(proof)),
+            };
+            execute_external_domain_tx(state, &ctx(challenger), &tx).map(|_| tx)
+        };
+
+        // What convicts nobody leaves the domain serving.
+        for innocent in [two_roots(&[0], &[1]), split_square(&[0, 1])] {
+            let mut state = fresh.clone();
+            submit(&mut state, innocent).expect_err("a proof that convicts nobody");
+            assert_fault_domain_state(&state, &key, DomainState::Admitted);
+        }
+
+        for fault in [two_roots(&[2], &[2]), split_square(&[0, 1, 2])] {
+            let mut state = fresh.clone();
+            let fact = with_a_bound_domain(&mut state, 91, &key);
+            let tx = submit(&mut state, fault.clone()).expect("the committee is convicted");
+            exam_fault(&fresh, &tx);
+            assert_fault_domain_state(&state, &key, DomainState::Faulted);
+            state
+                .settlement
+                .usable_fact(&fact, 5)
+                .expect_err("the fact of a refuted chain");
+            submit(&mut state, fault).expect_err("a fault is judged once");
+        }
     }
 
     #[test]
