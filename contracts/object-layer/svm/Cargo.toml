@@ -14,7 +14,7 @@ custom-heap = []
 custom-panic = []
 
 [dependencies]
-solana-program = "2"
+solana-program = "6"
 borsh = { version = "1", features = ["derive"] }
 
 [lints.rust]

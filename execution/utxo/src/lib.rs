@@ -353,7 +353,7 @@ fn eval_script(
                     let Ok(key) = VerifyingKey::from_sec1_bytes(pk_bytes) else {
                         return Err(b"invalid multisig pubkey".to_vec());
                     };
-                    let canonical = key.to_encoded_point(true).as_bytes().to_vec();
+                    let canonical = key.to_sec1_point(true).as_bytes().to_vec();
                     if !canonical_unique.insert(canonical) {
                         return Err(b"duplicate multisig pubkey".to_vec());
                     }
@@ -370,7 +370,7 @@ fn eval_script(
                     };
                     // Reject malleable high-S signatures so each signer has a
                     // single canonical witness representation.
-                    if signature.normalize_s().is_some() {
+                    if signature.normalize_s() != signature {
                         continue;
                     }
                     let mut matched = false;
@@ -905,7 +905,7 @@ mod tests {
         };
         let pubkey = signing_key
             .verifying_key()
-            .to_encoded_point(true)
+            .to_sec1_point(true)
             .as_bytes()
             .to_vec();
         let lock = UtxoLockScript {
@@ -956,29 +956,38 @@ mod tests {
 
         // The formerly public hash commitment is not an ECDSA signature.
         let fake_sig = Sha256::digest(b"attacker chosen").to_vec();
-        let Ok(fake_witness) = serde_json::to_vec(&UtxoSpendWitness {
-            unlock_ops: vec![ScriptOp::PushBytes(fake_sig)],
-            recipient,
-        }) else {
-            panic!("fake witness");
+        // The same signature with its `s` on the high half solves the same
+        // equation: a second witness for one spend, and refused as one.
+        let (r, low_s) = (signature.r(), signature.normalize_s().s());
+        let Ok(high) = Signature::from_scalars(r, -*low_s) else {
+            panic!("high s");
         };
-        let Ok(fake_spend) = worker.execute(
-            &ctx(2),
-            &EeCall {
-                kind: EeCallKind::Call,
-                caller: caller.clone(),
-                target: target.clone(),
-                value: budlum_uel_abi::BudAmount(0),
-                input: fake_witness,
-                gas_limit: 100_000,
-                depth: 0,
-                tx_hash: spend_tx,
-            },
-            &mut host,
-        ) else {
-            panic!("fake spend");
-        };
-        assert_eq!(fake_spend.status, OutcomeStatus::Revert);
+        assert_ne!(high.normalize_s(), high);
+        for (name, refused) in [("fake", fake_sig), ("high s", high.to_bytes().to_vec())] {
+            let Ok(witness) = serde_json::to_vec(&UtxoSpendWitness {
+                unlock_ops: vec![ScriptOp::PushBytes(refused)],
+                recipient,
+            }) else {
+                panic!("{name} witness");
+            };
+            let Ok(spend) = worker.execute(
+                &ctx(2),
+                &EeCall {
+                    kind: EeCallKind::Call,
+                    caller: caller.clone(),
+                    target: target.clone(),
+                    value: budlum_uel_abi::BudAmount(0),
+                    input: witness,
+                    gas_limit: 100_000,
+                    depth: 0,
+                    tx_hash: spend_tx,
+                },
+                &mut host,
+            ) else {
+                panic!("{name} spend");
+            };
+            assert_eq!(spend.status, OutcomeStatus::Revert, "{name}");
+        }
 
         let Ok(valid_witness) = serde_json::to_vec(&UtxoSpendWitness {
             unlock_ops: vec![ScriptOp::PushBytes(signature.to_bytes().to_vec())],
@@ -1015,12 +1024,12 @@ mod tests {
         };
         let compressed_pk = signing_key
             .verifying_key()
-            .to_encoded_point(true)
+            .to_sec1_point(true)
             .as_bytes()
             .to_vec();
         let uncompressed_pk = signing_key
             .verifying_key()
-            .to_encoded_point(false)
+            .to_sec1_point(false)
             .as_bytes()
             .to_vec();
         assert_ne!(compressed_pk, uncompressed_pk);
@@ -1068,7 +1077,7 @@ mod tests {
         let Ok(raw_sig): Result<Signature, _> = signing_key.sign_prehash(&sighash) else {
             panic!("sign");
         };
-        let sig_bytes = raw_sig.normalize_s().unwrap_or(raw_sig).to_bytes().to_vec();
+        let sig_bytes = raw_sig.normalize_s().to_bytes().to_vec();
         let Ok(witness) = serde_json::to_vec(&UtxoSpendWitness {
             unlock_ops: vec![
                 ScriptOp::PushBytes(sig_bytes.clone()),
@@ -1334,12 +1343,7 @@ mod tests {
             let Ok(sk) = SigningKey::from_bytes((&sk_bytes).into()) else {
                 panic!("signing key");
             };
-            pubkeys.push(
-                sk.verifying_key()
-                    .to_encoded_point(true)
-                    .as_bytes()
-                    .to_vec(),
-            );
+            pubkeys.push(sk.verifying_key().to_sec1_point(true).as_bytes().to_vec());
         }
         let lock = UtxoLockScript {
             witness_ops: Vec::new(),

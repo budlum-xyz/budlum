@@ -666,15 +666,19 @@ mod tests {
     fn waiver_must_name_a_crate_that_is_still_locked() {
         // advisory id -> the crate the entry exists for. Update both the toml
         // and this table when a waiver is added or retired.
-        const WAIVERS: [(&str, &str); 6] = [
+        const WAIVERS: [(&str, &str); 10] = [
             ("RUSTSEC-2025-0141", "bincode"),
             ("RUSTSEC-2025-0057", "fxhash"),
             ("RUSTSEC-2024-0384", "instant"),
             ("RUSTSEC-2024-0436", "paste"),
             ("RUSTSEC-2026-0173", "proc-macro-error2"),
             ("RUSTSEC-2026-0374", "basic-toml"),
+            ("RUSTSEC-2026-0387", "crypto-bigint"),
+            ("RUSTSEC-2026-0620", "curve25519-dalek"),
+            ("RUSTSEC-2024-0388", "derivative"),
+            ("RUSTSEC-2026-0543", "chrono"),
         ];
-        let locks: [(&str, &str); 18] = [
+        let locks: [(&str, &str); 20] = [
             ("Cargo.lock", include_str!("../../Cargo.lock")),
             (
                 "budzero/Cargo.lock",
@@ -711,6 +715,14 @@ mod tests {
             (
                 "crates/wallet-core/Cargo.lock",
                 include_str!("../../crates/wallet-core/Cargo.lock"),
+            ),
+            (
+                "contracts/object-layer/cosmwasm/Cargo.lock",
+                include_str!("../../contracts/object-layer/cosmwasm/Cargo.lock"),
+            ),
+            (
+                "execution/conformance/Cargo.lock",
+                include_str!("../../execution/conformance/Cargo.lock"),
             ),
             ("fuzz/Cargo.lock", include_str!("../../fuzz/Cargo.lock")),
             ("kani/Cargo.lock", include_str!("../../kani/Cargo.lock")),
@@ -757,16 +769,20 @@ mod tests {
     }
 
     /// The other direction of the lock above: every `[[IgnoredVulns]]` id in any
-    /// of the three `osv-scanner.toml` files must appear in the table of
+    /// of the four `osv-scanner.toml` files must appear in the table of
     /// `waiver_must_name_a_crate_that_is_still_locked`. A waiver added to a toml
     /// but forgotten there would otherwise pass unread while OSV still honours it
     /// at scan time. `[[PackageOverrides]]` rows are deliberately not covered:
     /// those are name+version pinned and OSV lapses them on their own
     /// `effectiveUntil`.
     #[test]
-    fn every_ignored_advisory_in_the_three_tomls_has_a_waiver_row() {
-        const TOMLS: [(&str, &str); 3] = [
+    fn every_ignored_advisory_in_the_four_tomls_has_a_waiver_row() {
+        const TOMLS: [(&str, &str); 4] = [
             ("osv-scanner.toml", include_str!("../../osv-scanner.toml")),
+            (
+                "execution/osv-scanner.toml",
+                include_str!("../../execution/osv-scanner.toml"),
+            ),
             (
                 "budzero/osv-scanner.toml",
                 include_str!("../../budzero/osv-scanner.toml"),
@@ -776,13 +792,17 @@ mod tests {
                 include_str!("../../fuzz/osv-scanner.toml"),
             ),
         ];
-        const KNOWN: [&str; 6] = [
+        const KNOWN: [&str; 10] = [
             "RUSTSEC-2025-0141",
             "RUSTSEC-2025-0057",
             "RUSTSEC-2024-0384",
             "RUSTSEC-2024-0436",
             "RUSTSEC-2026-0173",
             "RUSTSEC-2026-0374",
+            "RUSTSEC-2026-0387",
+            "RUSTSEC-2026-0620",
+            "RUSTSEC-2024-0388",
+            "RUSTSEC-2026-0543",
         ];
         let mut ignored: Vec<String> = Vec::new();
         for (_, toml) in TOMLS {
@@ -801,7 +821,7 @@ mod tests {
         }
         assert!(
             !ignored.is_empty(),
-            "no IgnoredVulns id parsed from the three tomls"
+            "no IgnoredVulns id parsed from the four tomls"
         );
         for id in &ignored {
             assert!(
