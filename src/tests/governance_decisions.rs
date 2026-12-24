@@ -10,7 +10,7 @@ use crate::core::account::{AccountState, PendingDomainTipReset, PendingDomainUnf
 use crate::core::address::Address;
 use crate::core::governance::{Proposal, ProposalStatus, ProposalType};
 use crate::core::transaction::DEFAULT_CHAIN_ID;
-use crate::domain::plugin::default_domain;
+use crate::domain::default_domain;
 use crate::domain::types::{Hash32, POW_HEADER_CHAIN_ADAPTER};
 use crate::domain::{ConsensusDomain, ConsensusKind, DomainCommitment, DomainStatus};
 use crate::execution::executor::Executor;

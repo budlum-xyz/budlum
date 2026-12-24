@@ -1068,7 +1068,7 @@ fn non_evm_migration_kit_8_12_3_wasm_svm_and_move() {
         state
             .settlement
             .domains
-            .register(crate::domain::plugin::default_domain(
+            .register(crate::domain::default_domain(
                 domain_id,
                 crate::domain::types::ConsensusKind::PoS,
                 chain_id_val,
@@ -1082,7 +1082,7 @@ fn non_evm_migration_kit_8_12_3_wasm_svm_and_move() {
     state
         .settlement
         .domains
-        .register(crate::domain::plugin::default_domain(
+        .register(crate::domain::default_domain(
             11,
             crate::domain::types::ConsensusKind::PoA,
             99_011,

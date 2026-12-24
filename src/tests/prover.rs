@@ -36,7 +36,7 @@ fn fresh_chain() -> Blockchain {
 /// the domain must have explicitly allowed that program. The allowlist
 /// is born empty, so registration alone is not enough.
 fn register_domain_allowing(bc: &mut Blockchain, id: u32, program: &[u64]) {
-    let mut domain = crate::domain::plugin::default_domain(
+    let mut domain = crate::domain::default_domain(
         id,
         crate::domain::ConsensusKind::Zk,
         45262 + u64::from(id),
@@ -594,7 +594,7 @@ fn a_domain_with_an_empty_allowlist_accepts_no_proof() {
     let mut bc = fresh_chain();
     let (proof, pi, program) = real_proof();
 
-    let domain = crate::domain::plugin::default_domain(
+    let domain = crate::domain::default_domain(
         2,
         crate::domain::ConsensusKind::Zk,
         45264,
@@ -844,7 +844,7 @@ fn spending_exactly_the_declared_limit_is_allowed() {
 #[test]
 fn zk_chained_transition_from_another_root_is_refused() {
     let (chained_prog, chained_hash) = crate::prover::build_chained_zk_transition_program();
-    let mut domain = crate::domain::plugin::default_domain(
+    let mut domain = crate::domain::default_domain(
         11,
         crate::domain::ConsensusKind::Zk,
         45262 + 11,
@@ -878,7 +878,7 @@ fn zk_chained_transition_from_another_root_is_refused() {
 fn zk_domain_first_claim_must_match_genesis_state_root_and_reject_unanchored_advance() {
     let mut bc = fresh_chain();
     let (proof, pi, program) = real_proof();
-    let mut domain = crate::domain::plugin::default_domain(
+    let mut domain = crate::domain::default_domain(
         9,
         crate::domain::ConsensusKind::Zk,
         45262 + 9,
@@ -985,7 +985,7 @@ fn zk_domain_first_claim_must_match_genesis_state_root_and_reject_unanchored_adv
     assert!(re_advance.is_ok(), "{re_advance:?}");
 
     // Non-zero genesis_state_root remains restartable after resetting to height 0.
-    let mut nonzero = crate::domain::plugin::default_domain(
+    let mut nonzero = crate::domain::default_domain(
         11,
         crate::domain::ConsensusKind::Zk,
         45262 + 11,
@@ -1122,7 +1122,7 @@ fn zk_domain_advances_1000_consecutive_32b_chained_transitions_and_rejects_prove
     // Register ZK domain 9 with a full 32-byte non-zero genesis_state_root
     // (including non-zero upper 16 bytes) via the canonical registration validator.
     let genesis_root = [0xA5u8; 32];
-    let mut dom = crate::domain::plugin::default_domain(
+    let mut dom = crate::domain::default_domain(
         9,
         crate::domain::ConsensusKind::Zk,
         9009,

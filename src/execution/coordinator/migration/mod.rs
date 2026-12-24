@@ -1342,7 +1342,7 @@ mod tests {
         state
             .settlement
             .domains
-            .register(crate::domain::plugin::default_domain(
+            .register(crate::domain::default_domain(
                 domain,
                 crate::domain::types::ConsensusKind::PoS,
                 chain_id,

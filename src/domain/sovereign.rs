@@ -512,8 +512,7 @@ mod tests {
         kind: ConsensusKind,
         adapter: &str,
     ) -> (crate::domain::registry::ConsensusDomainRegistry, Address) {
-        let domain =
-            crate::domain::plugin::default_domain(id, kind, 4000 + u64::from(id), adapter, 0);
+        let domain = crate::domain::default_domain(id, kind, 4000 + u64::from(id), adapter, 0);
         let operator = domain
             .operator
             .expect("a default domain carries an operator");

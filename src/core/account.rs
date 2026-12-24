@@ -8710,7 +8710,7 @@ mod tests {
     #[test]
     fn a_pos_hub_seats_the_first_admin_of_a_registered_poa_domain() {
         use crate::core::governance::{Proposal, ProposalType};
-        use crate::domain::plugin::default_domain;
+        use crate::domain::default_domain;
         use crate::domain::types::DomainStatus;
         use crate::domain::ConsensusKind;
 
@@ -8779,7 +8779,7 @@ mod tests {
         state
             .settlement
             .domains
-            .register(crate::domain::plugin::default_domain(
+            .register(crate::domain::default_domain(
                 domain_id,
                 crate::domain::ConsensusKind::PoA,
                 7_020,

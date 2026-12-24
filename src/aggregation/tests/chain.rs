@@ -720,7 +720,7 @@ fn a_reserved_domain_number_is_refused_on_every_road_into_a_block() {
     // the test device has room for a few signatures only.
     let registration = |id: u32, refs: Vec<Hash32>| {
         let mut sender = wallet(1);
-        let mut domain = crate::domain::plugin::default_domain(
+        let mut domain = crate::domain::default_domain(
             id,
             crate::domain::ConsensusKind::PoW,
             CHAIN + 100,

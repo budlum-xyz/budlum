@@ -1658,7 +1658,7 @@ fn pin_prover(
 mod tests {
     use super::*;
     use crate::cross_domain::bridge::BridgeStatus;
-    use crate::domain::plugin::default_domain;
+    use crate::domain::default_domain;
     use crate::domain::ConsensusKind;
 
     const FEE: u64 = 3;
@@ -2344,7 +2344,7 @@ mod tests {
         use crate::security::quantum_canary::{CanaryClaim, CanaryId};
 
         let mut state = AccountState::new();
-        let mut dom = crate::domain::plugin::default_domain(
+        let mut dom = crate::domain::default_domain(
             7,
             crate::domain::ConsensusKind::PoW,
             7007,

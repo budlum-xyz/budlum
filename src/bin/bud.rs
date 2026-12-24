@@ -3410,7 +3410,7 @@ fn run_domain_register_pow(
     min_confirmations: u64,
 ) -> Result<(), String> {
     let key = open_wallet(signer)?;
-    let mut domain = budlum_core::domain::plugin::default_domain(
+    let mut domain = budlum_core::domain::default_domain(
         id,
         budlum_core::domain::ConsensusKind::PoW,
         chain_id,
@@ -3448,7 +3448,7 @@ fn poa_domain(
             keys.len()
         ));
     }
-    let mut domain = budlum_core::domain::plugin::default_domain(
+    let mut domain = budlum_core::domain::default_domain(
         id,
         budlum_core::domain::ConsensusKind::PoA,
         chain_id,
@@ -3484,7 +3484,7 @@ fn bft_domain(
         .iter()
         .map(|validator| validator.verified_entry(chain_id, false))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut domain = budlum_core::domain::plugin::default_domain(
+    let mut domain = budlum_core::domain::default_domain(
         id,
         budlum_core::domain::ConsensusKind::Bft,
         chain_id,

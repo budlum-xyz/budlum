@@ -514,8 +514,7 @@ mod tests {
             ConsensusKind::Bft => "bft-quorum-commit",
             _ => "pos-qc-finality",
         };
-        let mut domain =
-            crate::domain::plugin::default_domain(ETHEREUM, kind, domain_chain_id, adapter, 1);
+        let mut domain = crate::domain::default_domain(ETHEREUM, kind, domain_chain_id, adapter, 1);
         domain.last_committed_height = 1_000;
         crate::settlement::domains::register_domain(&mut state, domain).unwrap();
         state

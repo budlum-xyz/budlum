@@ -1273,7 +1273,7 @@ mod tests {
 
     fn state_with_registrar(operator: Address) -> AccountState {
         let mut state = AccountState::new();
-        let mut domain = crate::domain::plugin::default_domain(
+        let mut domain = crate::domain::default_domain(
             DOMAIN,
             crate::domain::ConsensusKind::PoW,
             45262,
@@ -1470,7 +1470,7 @@ mod tests {
     fn the_door_is_closed_where_the_genesis_flag_is_off() {
         let operator = Address::from([1u8; 32]);
         let mut state = AccountState::new();
-        let mut domain = crate::domain::plugin::default_domain(
+        let mut domain = crate::domain::default_domain(
             DOMAIN,
             crate::domain::ConsensusKind::PoW,
             45262,
@@ -2102,7 +2102,7 @@ mod tests {
 
         // Register Bitcoin domain (id = 2) for Babylon BTC staking.
         let btc_domain_id = crate::core::transaction::ExternalChain::Bitcoin.domain_id();
-        let mut btc_domain = crate::domain::plugin::default_domain(
+        let mut btc_domain = crate::domain::default_domain(
             btc_domain_id,
             crate::domain::ConsensusKind::PoW,
             20_002,
@@ -2190,7 +2190,7 @@ mod tests {
         let dom_op = Address::from([0x41; 32]);
         let carrier = Address::from([0x42; 32]);
         let mut state = AccountState::new();
-        let mut domain = crate::domain::plugin::default_domain(
+        let mut domain = crate::domain::default_domain(
             dom_id,
             crate::domain::ConsensusKind::Custom("tendermint-bft".to_string()),
             777_001,
@@ -2687,7 +2687,7 @@ mod tests {
         let reg_op = Address::from([0x01; 32]);
         let mut state = AccountState::new();
         let ics_domain_id = 77u32;
-        let mut domain = crate::domain::plugin::default_domain(
+        let mut domain = crate::domain::default_domain(
             ics_domain_id,
             crate::domain::ConsensusKind::Bft,
             7700,

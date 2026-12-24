@@ -423,7 +423,7 @@ fn relayer_invalid_proof_is_rejected() {
     assert_eq!(bc.pending_relay_count(), 1);
 }
 
-use crate::domain::plugin::default_domain;
+use crate::domain::default_domain;
 use crate::domain::ConsensusKind;
 
 #[test]

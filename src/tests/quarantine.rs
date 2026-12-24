@@ -7,7 +7,7 @@ use crate::consensus::universal_finality::{FinalityFamily, FinalityGrade, Finali
 use crate::core::account::AccountState;
 use crate::core::address::Address;
 use crate::core::transaction::{Transaction, TransactionType, DEFAULT_CHAIN_ID};
-use crate::domain::plugin::default_domain;
+use crate::domain::default_domain;
 use crate::domain::types::{ConsensusKind, DomainStatus};
 use crate::settlement::binding_proof::{
     apply_attachments, event_subject, fact_json, ProofAttachment,

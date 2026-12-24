@@ -997,12 +997,7 @@ impl BridgeState {
                 .map_err(|e| BridgeError(e.to_string()))?;
         } else {
             self.economic_guard
-                .check_and_record_directional_flow(
-                    source_domain,
-                    super::economic_guard::BridgeFlowDirection::Withdraw,
-                    unlock_flow_atoms,
-                    settled_height,
-                )
+                .check_and_record_flow(source_domain, unlock_flow_atoms, settled_height)
                 .map_err(|e| BridgeError(e.to_string()))?;
         }
         let transfer = self
@@ -2551,13 +2546,8 @@ mod bridge_fee_split {
             .mint(&lock_ev.message.unwrap(), 20)
             .unwrap();
         state.add_balance(&recipient, 2_000);
-        let row = crate::domain::plugin::default_domain(
-            2,
-            crate::domain::ConsensusKind::PoS,
-            1338,
-            "pos",
-            0,
-        );
+        let row =
+            crate::domain::default_domain(2, crate::domain::ConsensusKind::PoS, 1338, "pos", 0);
         state.settlement.domains.register(row).unwrap();
         state.clear_dirty();
 

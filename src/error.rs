@@ -1,5 +1,4 @@
 use crate::cross_domain::BridgeError;
-use crate::domain::DomainError;
 use std::fmt::{Display, Formatter};
 
 #[derive(Debug)]
@@ -78,15 +77,6 @@ impl From<BridgeError> for BudlumError {
     fn from(value: BridgeError) -> Self {
         Self::Bridge {
             code: "bridge_error",
-            message: value.to_string(),
-        }
-    }
-}
-
-impl From<DomainError> for BudlumError {
-    fn from(value: DomainError) -> Self {
-        Self::Settlement {
-            code: "domain_error",
             message: value.to_string(),
         }
     }

@@ -1045,7 +1045,7 @@ mod tests {
         let file = dir.path().join("poa.keys");
         let (keys, _) = generate_poa(3, CHAIN).expect("generates");
         keys.write_new(&file, None).expect("writes");
-        let mut domain = crate::domain::plugin::default_domain(
+        let mut domain = crate::domain::default_domain(
             4,
             crate::domain::types::ConsensusKind::PoA,
             CHAIN,

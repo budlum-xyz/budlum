@@ -3,8 +3,6 @@ pub mod finality_adapter;
 pub mod finality_proof_model;
 pub mod follow;
 pub mod outbox;
-pub mod plugin;
-pub mod plugin_registry;
 pub mod pq_canonical;
 pub mod producer;
 pub mod quorum_keys;
@@ -20,12 +18,6 @@ pub use finality_adapter::{
     PoSFinalityAdapter, PoWHeader, PoWHeaderChainFinalityAdapter, PohFinalityAdapter,
     PospaceFinalityAdapter, ZkFinalityAdapter,
 };
-pub use plugin::{
-    default_domain, BftDomainPlugin, ConsensusDomainPlugin, DagDomainPlugin, DomainContext,
-    DomainError, PoADomainPlugin, PoSDomainPlugin, PoWDomainPlugin, PohDomainPlugin,
-    PospaceDomainPlugin,
-};
-pub use plugin_registry::DomainPluginRegistry;
 pub use pq_canonical::{PqCanonicalSource, SealId, SealKind, SourceError};
 pub use producer::{
     build_bft_commitment, build_bitcoin_spv_commitment, build_dag_commitment, build_poh_commitment,
@@ -39,7 +31,7 @@ pub use sovereign::{
 };
 pub use types::expected_initial_root;
 pub use types::{
-    normalize_hash32, validator_set_commitment, ConsensusDomain, ConsensusKind, DomainCommitment,
+    default_domain, validator_set_commitment, ConsensusDomain, ConsensusKind, DomainCommitment,
     DomainId, DomainStatus, Hash32, PoWDomainParameters, RootScheme, VerifiedDomainCommitment,
     AI_INFERENCE_ADAPTER, BITCOIN_SPV_ADAPTER, POW_HEADER_CHAIN_ADAPTER,
 };

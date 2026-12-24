@@ -2526,7 +2526,7 @@ impl EconomicSecurityBound {
 mod tests {
     use super::*;
     use crate::cross_domain::external::da_sampling::{DaCommitteeMember, PinnedDaCommittee};
-    use crate::domain::plugin::default_domain;
+    use crate::domain::default_domain;
 
     fn hub_guarantee() -> FinalityGuarantee {
         FinalityGuarantee {
@@ -3712,7 +3712,7 @@ mod external_backing_tests {
 
     #[test]
     fn a_raw_finality_proof_carries_no_guarantee() {
-        let mut domain = crate::domain::plugin::default_domain(
+        let mut domain = crate::domain::default_domain(
             99,
             crate::domain::types::ConsensusKind::PoS,
             9_999,

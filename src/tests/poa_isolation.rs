@@ -298,7 +298,7 @@ mod poa_compliance_gate {
     use crate::chain::blockchain::Blockchain;
     use crate::consensus::PoWEngine;
     use crate::core::address::Address;
-    use crate::domain::plugin::default_domain;
+    use crate::domain::default_domain;
     use crate::domain::{ConsensusDomain, ConsensusKind};
     use crate::registry::ComplianceDomainKind;
     use std::sync::Arc;

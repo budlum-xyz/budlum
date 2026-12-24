@@ -82,7 +82,6 @@ const BASELINE: &[&str] = &[
     "src/crypto/primitives.rs",
     "src/project_manifest.rs",
     "src/domain/finality_adapter.rs",
-    "src/domain/plugin.rs",
     "src/execution/executor.rs",
     "src/execution/zkvm.rs",
     "src/light_client/mod.rs",

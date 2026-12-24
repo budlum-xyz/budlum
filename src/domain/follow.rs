@@ -573,8 +573,8 @@ mod tests {
     use crate::core::address::Address;
     use crate::cross_domain::event_tree::{DomainEvent, DomainEventKind};
     use crate::cross_domain::message::{CrossDomainMessage, CrossDomainMessageParams, MessageKind};
+    use crate::domain::default_domain;
     use crate::domain::finality_adapter::empty_event_root;
-    use crate::domain::plugin::default_domain;
     use crate::domain::types::PoWDomainParameters;
     use crate::settlement::delivery::Waiting;
     use crate::settlement::domains::{execute_settlement_tx, SettlementTx, SettlementTxContext};

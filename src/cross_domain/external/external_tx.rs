@@ -2225,7 +2225,7 @@ mod tests {
         use crate::domain::ConsensusKind;
 
         let (mut state, key, poster) = registered();
-        let mut domain = crate::domain::plugin::default_domain(
+        let mut domain = crate::domain::default_domain(
             91,
             ConsensusKind::Custom("external".into()),
             9_191,
@@ -2944,7 +2944,7 @@ mod tests {
         use crate::cross_domain::economic_guard::DomainCeilingPolicy;
         use crate::settlement::registries::{Fact, FactKind};
 
-        let mut domain = crate::domain::plugin::default_domain(
+        let mut domain = crate::domain::default_domain(
             id,
             crate::domain::ConsensusKind::Custom("external".into()),
             9_000 + u64::from(id),

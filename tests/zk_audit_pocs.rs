@@ -9,7 +9,7 @@ use budlum_core::core::account::AccountState;
 use budlum_core::core::address::Address;
 use budlum_core::cross_domain::message::{CrossDomainMessage, CrossDomainMessageParams};
 use budlum_core::cross_domain::MessageKind;
-use budlum_core::domain::plugin::default_domain;
+use budlum_core::domain::default_domain;
 use budlum_core::domain::types::ConsensusKind;
 use budlum_core::prover::{zk_program_hash, ZkProofSubmission};
 use budlum_core::settlement::domains::submit_zk_proof;

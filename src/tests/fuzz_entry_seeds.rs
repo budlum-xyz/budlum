@@ -295,7 +295,7 @@ fn both_transaction_doors_have_seeds_and_refusals_write_nothing() {
     let target = "settlement_door_execute";
     let sender = Address::from([0x5au8; 32]);
     let mut domain =
-        crate::domain::plugin::default_domain(4242, ConsensusKind::Dag, 4242, "dag-tip-vote-v1", 1);
+        crate::domain::default_domain(4242, ConsensusKind::Dag, 4242, "dag-tip-vote-v1", 1);
     domain.operator = Some(sender);
     let register_domain =
         TransactionType::Settlement(SettlementTx::RegisterDomain(Box::new(domain)));

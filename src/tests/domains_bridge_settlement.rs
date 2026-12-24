@@ -30,11 +30,11 @@ use crate::cross_domain::external::versioning::VersionPolicy;
 use crate::cross_domain::external::zkvm_proof::{ZkFinalityEvidence, ZkVmFinalityAdapter};
 use crate::cross_domain::message::{CrossDomainMessage, CrossDomainMessageParams};
 use crate::cross_domain::{AssetId, DomainEvent, DomainEventKind, MerkleProof, MessageKind};
+use crate::domain::default_domain;
 use crate::domain::finality_adapter::{
     BftFinalityAdapter, DomainFinalityAdapter, FinalityProof, FinalityStatus, PoAFinalityAdapter,
     PoSFinalityAdapter, PoWHeaderChainFinalityAdapter,
 };
-use crate::domain::plugin::default_domain;
 use crate::domain::{ConsensusKind, DomainCommitment, Hash32, POW_HEADER_CHAIN_ADAPTER};
 use crate::execution::zkvm::{prove_bytecode, DEFAULT_CONTRACT_GAS_LIMIT};
 use crate::prover::ZkProofSubmission;

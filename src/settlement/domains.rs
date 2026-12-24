@@ -450,10 +450,9 @@ pub fn validate_domain_registration(domain: &ConsensusDomain) -> Result<(), Stri
         ));
     }
 
-    // A Custom domain delegates its finality decision to a plugin, and a
-    // plugin is consensus code. The code hash is the only thing that binds a
-    // Custom domain's rule change to a committed value, so a Custom domain
-    // that declares no hash has no verifiable rule at all.
+    // A Custom domain runs a rule the hub does not know. The code hash is the
+    // only thing that binds that rule to a committed value, so a Custom domain
+    // that declares no hash has no rule anybody can name.
     if matches!(domain.kind, ConsensusKind::Custom(_)) && domain.plugin_code_hash.is_none() {
         return Err(format!(
             "Custom domain {} must declare a plugin_code_hash",
@@ -4125,7 +4124,7 @@ mod tests {
     use super::*;
     use crate::core::block::Block;
     use crate::cross_domain::external::IntakeState;
-    use crate::domain::plugin::default_domain;
+    use crate::domain::default_domain;
     use crate::domain::registry::MIN_DOMAIN_OPERATOR_BOND;
 
     #[test]
@@ -6821,7 +6820,7 @@ mod tests {
             CrossDomainMessage, CrossDomainMessageParams, MessageKind,
         };
         use crate::cross_domain::{DomainEvent, DomainEventKind};
-        use crate::domain::plugin::default_domain;
+        use crate::domain::default_domain;
         use crate::domain::{ConsensusKind, DomainCommitment, POW_HEADER_CHAIN_ADAPTER};
 
         let mut state = AccountState::new();
@@ -7250,7 +7249,7 @@ mod tests {
 
     #[test]
     fn object_layer_refuses_charter_on_domain_with_unbound_authority() {
-        use crate::domain::plugin::default_domain;
+        use crate::domain::default_domain;
         use crate::object_layer::charter::{CharterStatus, CodeProof, DataPolicy, DomainCharter};
         use crate::object_layer::family::HomeVmFamily;
         use crate::object_layer::tx::ObjectLayerTx;
@@ -7404,7 +7403,7 @@ mod tests {
     fn bitcoin_spv_commitment_scrubs_unattested_event_and_state_roots() {
         use crate::cross_domain::event_tree::{DomainEvent, DomainEventTree};
         use crate::cross_domain::DomainEventKind;
-        use crate::domain::plugin::default_domain;
+        use crate::domain::default_domain;
         use crate::domain::types::BITCOIN_SPV_ADAPTER;
         use crate::settlement::proof_verifier::{ProofVerificationError, SettlementProofVerifier};
 
@@ -7474,7 +7473,7 @@ mod tests {
     fn submit_zk_proof_refuses_vesting_locked_fee_and_frozen_or_non_zk_domain() {
         use crate::cross_domain::message::{CrossDomainMessage, CrossDomainMessageParams};
         use crate::cross_domain::MessageKind;
-        use crate::domain::plugin::default_domain;
+        use crate::domain::default_domain;
         use crate::execution::zkvm::{prove_bytecode, DEFAULT_CONTRACT_GAS_LIMIT};
         use crate::prover::{zk_program_hash, ZkProofSubmission};
         use crate::tokenomics::VestingSchedule;

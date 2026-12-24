@@ -440,49 +440,11 @@ fn op_return_data(tx: &[u8]) -> Result<Vec<&[u8]>, String> {
     Ok(data)
 }
 
-/// The domain-side rule (in-tree domains): a domain block that echoes a
-/// checkpoint the hub has no certificate for, or names it with another
-/// block or certificate, is invalid under the domain's own rules. The domain
-/// node runs the hub's light client, here the hub state it validates
-/// against. `delivered` is the list of hub messages the block takes in: the
-/// echo commits its root. Returns the echo the block's digest opens to.
-///
-/// # Errors
-///
-/// The block's echo digest matches no recorded checkpoint of the hub's
-/// window with that delivery list.
-pub fn check_domain_block_echo(
-    digest: &[u8; 32],
-    hub: &AccountState,
-    hub_chain_id: u64,
-    delivered: &[crate::cross_domain::message::MessageId],
-) -> Result<crate::domain::types::HubEcho, String> {
-    let delivered_root = crate::settlement::delivery::delivered_root(delivered);
-    let ldf = &hub.settlement.ldf;
-    ldf.certificates
-        .iter()
-        .rev()
-        .find_map(|(height, certificate)| {
-            let hash = ldf.checkpoint_hashes.get(height)?;
-            let echo = crate::domain::types::HubEcho {
-                hub_chain_id,
-                checkpoint_height: *height,
-                checkpoint_hash: *hash,
-                certificate_digest: *certificate,
-                delivered_root,
-            };
-            (echo.digest() == *digest).then_some(echo)
-        })
-        .ok_or_else(|| {
-            "the block echoes a hub checkpoint without a recorded LDF certificate".to_string()
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::consensus::universal_finality::FinalityGrade;
-    use crate::domain::plugin::default_domain;
+    use crate::domain::default_domain;
     use crate::domain::producer::{build_pow_commitment, PowBlockContent, PowChainSpec};
     use crate::domain::types::{DomainStatus, HubEcho, PoWDomainParameters};
     use crate::domain::VerifiedDomainCommitment;
@@ -601,12 +563,6 @@ mod tests {
             check_delivery_binding(&state, &built.commitment, &built.proof),
             Ok(())
         );
-        // The domain-side rule reconstructs the same echo from the list.
-        assert_eq!(
-            check_domain_block_echo(&bound.digest(), &state, DEV, &list),
-            Ok(bound)
-        );
-        assert!(check_domain_block_echo(&bound.digest(), &state, DEV, &[]).is_err());
         // A carrier that swaps the list is refused.
         let mut swapped = built.clone();
         swapped.commitment.delivered = vec![[6; 32]];
@@ -1019,18 +975,5 @@ mod tests {
         let mut no_inputs = stripped_tx;
         no_inputs[4] = 0;
         assert!(op_return_data(&no_inputs).is_err());
-    }
-
-    #[test]
-    fn a_domain_block_may_echo_only_a_recorded_checkpoint() {
-        let (state, _) = hub();
-        assert_eq!(
-            check_domain_block_echo(&echo().digest(), &state, DEV, &[]),
-            Ok(echo())
-        );
-        let mut unknown = echo();
-        unknown.checkpoint_height = 15;
-        assert!(check_domain_block_echo(&unknown.digest(), &state, DEV, &[]).is_err());
-        assert!(check_domain_block_echo(&echo().digest(), &state, 1, &[]).is_err());
     }
 }
