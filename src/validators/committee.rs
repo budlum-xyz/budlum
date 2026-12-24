@@ -983,4 +983,82 @@ mod tests {
         let real_total: usize = (2..=8u8).map(|i| table.seats_of(&addr(i)).len()).sum();
         assert_eq!(real_total, 27);
     }
+
+    /// The rules the Kani model of the seat cap states, held on the allocator
+    /// itself over drawn weights: no more seats than the table has, none above
+    /// the quarter cap, every seat filled the cap lets anyone fill, and never
+    /// fewer seats for more weight. The same table then loses seats for a run
+    /// of checkpoints, and each handover keeps the cap, the limit and the
+    /// distance of a displaced validator.
+    #[test]
+    fn drawn_committees_keep_the_cap_and_the_order_of_weights() {
+        use rand::{RngExt as _, SeedableRng as _};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0x5EA7);
+        for round in 0..400u64 {
+            let count = rng.random_range(1..=48u8);
+            let members: Vec<(Address, u64)> = (1..=count)
+                .map(|byte| {
+                    let weight = match rng.random_range(0..4u8) {
+                        0 => 1,
+                        1 => rng.random_range(1..1_000),
+                        2 => rng.random_range(1..=1u64 << 40),
+                        _ => u64::MAX,
+                    };
+                    (addr(byte), weight)
+                })
+                .collect();
+            let table = table_of(&members);
+            let (total, cap) = (table.seat_count(), table.seat_count() / 4);
+            let held = |table: &CommitteeTable, address: &Address| table.seats_of(address).len();
+            for (address, weight) in &members {
+                assert!(held(&table, address) <= cap, "round {round}: above the cap");
+                for (other, lighter) in &members {
+                    assert!(
+                        weight < lighter || held(&table, address) >= held(&table, other) || {
+                            weight == lighter && held(&table, address) + 1 == held(&table, other)
+                        },
+                        "round {round}: {weight} holds fewer seats than {lighter}"
+                    );
+                }
+            }
+            assert_eq!(
+                table.active_seats(),
+                total.min(cap * members.len()),
+                "round {round}: a seat nobody was offered"
+            );
+
+            let (mut now, mut lost) = (table, BTreeSet::new());
+            for version in 1..6 {
+                let present: Vec<Address> = members
+                    .iter()
+                    .map(|(address, _)| *address)
+                    .filter(|_| rng.random_bool(0.7))
+                    .collect();
+                let record = SeatParticipation::collect(&now, version, &present);
+                let (next, displaced) = now.hand_over(&record, &record, version, &lost);
+                let moved = (0..total).filter(|i| now.owner_of(*i) != next.owner_of(*i));
+                assert!(moved.count() <= handover_limit(total));
+                assert!(displaced.is_superset(&lost));
+                for (address, _) in &members {
+                    assert!(
+                        held(&next, address) <= cap,
+                        "round {round}: handed above the cap"
+                    );
+                    if lost.contains(address) {
+                        assert!(
+                            held(&next, address) <= held(&now, address),
+                            "a displaced one is back"
+                        );
+                    }
+                    if present.contains(address) {
+                        assert!(
+                            held(&next, address) >= held(&now, address),
+                            "a voter lost a seat"
+                        );
+                    }
+                }
+                (now, lost) = (next, displaced);
+            }
+        }
+    }
 }
