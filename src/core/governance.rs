@@ -100,7 +100,7 @@ const MAX_ACTIVE_PROPOSALS: usize = 100;
 const MAX_ACTIVE_PROPOSALS_PER_PROPOSER: usize = 8;
 
 /// Minimal on-chain governance is parameter-only and whitelist-bound.
-pub const GOVERNANCE_PARAMETER_WHITELIST: &[&str] = &[
+pub(crate) const GOVERNANCE_PARAMETER_WHITELIST: &[&str] = &[
     "min_stake",
     "unbonding_epochs",
     "double_sign_slash_ratio_fixed",

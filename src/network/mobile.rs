@@ -50,6 +50,8 @@ pub enum DeviceType {
     IoT,
 }
 
+/// This type is exposed for the callers of `MobileNodeProfile::battery`.
+///
 /// Battery state.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct BatteryStatus {
@@ -124,6 +126,8 @@ pub enum PowerMode {
     Critical,
 }
 
+/// This type is exposed for the callers of `MobileNodeProfile::network`.
+///
 /// Network state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkStatus {
@@ -139,6 +143,8 @@ pub struct NetworkStatus {
     pub public_ip: bool,
 }
 
+/// This type is exposed for the callers of `NetworkStatus::connection_type`.
+///
 /// The kind of connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConnectionType {
@@ -149,6 +155,8 @@ pub enum ConnectionType {
     Unknown,
 }
 
+/// This type is exposed for the callers of `NetworkStatus::nat_type`.
+///
 /// NAT classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NatType {
@@ -186,6 +194,8 @@ impl NetworkStatus {
     }
 }
 
+/// This type is exposed for the callers of `MobileNodeProfile::storage`.
+///
 /// Storage state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StorageStatus {
@@ -405,6 +415,8 @@ impl ChallengePolicy {
     }
 }
 
+/// This type is exposed for the callers of `MobileNodeProfile::nat_status`.
+///
 /// NAT traversal state.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct NatTraversalStatus {

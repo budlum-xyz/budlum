@@ -35,5 +35,3 @@ src/ai_inference/perception.rs:perception_commitment_tag
 src/ai_inference/query.rs:prepare_ai_overview
 src/ai_inference/social.rs:social_nft_to_data_ref
 src/ai_inference/social.rs:tag_ai_nft
-src/network/peer_manager.rs:get_peer_info
-src/network/peer_manager.rs:get_score

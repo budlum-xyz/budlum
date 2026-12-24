@@ -11,10 +11,9 @@ pub mod verification_layer;
 pub mod verification_level;
 
 pub use execution::{
-    eval_fixed_point_mlp, input_commitment, output_commitment, program_hash_from_words,
-    verify_execution_proof_full, verify_execution_proof_structural,
-    verify_execution_proof_structural_with_model, AiExecutionModelClass, ExecutionVerifyReport,
-    FixedPointMlpSpec,
+    eval_fixed_point_mlp, input_commitment, output_commitment, verify_execution_proof_full,
+    verify_execution_proof_structural, verify_execution_proof_structural_with_model,
+    AiExecutionModelClass, ExecutionVerifyReport, FixedPointMlpSpec,
 };
 pub use registry::AiRegistry;
 

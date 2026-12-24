@@ -5778,7 +5778,7 @@ impl AccountState {
 
     /// Total BUD currently committed on-chain. Saturates upward: a larger
     /// figure only ever shrinks the issuance headroom.
-    pub fn total_bud_committed(&self) -> u128 {
+    pub(crate) fn total_bud_committed(&self) -> u128 {
         self.circulating_supply()
             .saturating_add(self.non_liquid_committed_atoms())
     }

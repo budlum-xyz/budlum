@@ -88,7 +88,7 @@ pub enum DedupResult {
 
 /// Per-peer scoring information.
 #[derive(Debug, Clone)]
-pub struct PeerScore {
+pub(crate) struct PeerScore {
     pub score: f64,
     pub valid_count: u64,
     pub duplicate_count: u64,

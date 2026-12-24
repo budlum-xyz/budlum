@@ -26,7 +26,7 @@
 # signatures, the libp2p identity); the
 # baseline is locked at zero when Phase 3 ends.
 
-unregistered_baseline = 5
+unregistered_baseline = 4
 
 [[entry]]
 path = "src/crypto/auth_policy.rs"

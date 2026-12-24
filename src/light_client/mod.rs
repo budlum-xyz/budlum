@@ -255,16 +255,6 @@ impl fmt::Display for LightClientError {
 
 impl std::error::Error for LightClientError {}
 
-/// The wire requests a transport must issue from the current trust anchor.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LightSyncPlan {
-    /// `GetHeaders { locator, limit }` starting at the trusted block hash.
-    pub headers_locator: Vec<String>,
-    /// The next checkpoint height the light client needs a certificate for.
-    /// `None` when the anchor already sits at or above the target.
-    pub next_checkpoint_height: Option<u64>,
-}
-
 /// A light client holding one trusted validator-set commitment.
 #[derive(Debug, Clone)]
 pub struct LightClient {
@@ -1309,17 +1299,6 @@ impl LightClient {
             liveness,
         )
     }
-
-    /// The wire requests a transport must issue from this anchor: a
-    /// `GetHeaders` locator rooted at the trusted hash, and the next
-    /// checkpoint height a certificate is needed for.
-    #[must_use]
-    pub fn sync_plan(&self, interval: u64, target_height: u64) -> LightSyncPlan {
-        LightSyncPlan {
-            headers_locator: vec![self.trusted.block_hash.clone()],
-            next_checkpoint_height: self.next_checkpoint_height(interval, target_height),
-        }
-    }
 }
 
 /// One sibling link in a [`RemoteStateView`] Merkle inclusion path.
@@ -1943,7 +1922,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_plan_targets_the_next_checkpoint() {
+    fn the_next_checkpoint_is_above_the_anchor() {
         let client = LightClient::new(TrustedCheckpoint {
             height: 4,
             block_hash: "0".repeat(64),
@@ -1954,10 +1933,6 @@ mod tests {
         assert_eq!(client.next_checkpoint_height(10, 50), Some(10));
         assert_eq!(client.next_checkpoint_height(10, 9), None);
         assert_eq!(client.next_checkpoint_height(10, 20), Some(10));
-
-        let plan = client.sync_plan(10, 50);
-        assert_eq!(plan.headers_locator, vec!["0".repeat(64)]);
-        assert_eq!(plan.next_checkpoint_height, Some(10));
 
         let at_checkpoint = LightClient::new(TrustedCheckpoint {
             height: 10,

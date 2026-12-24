@@ -68,9 +68,7 @@ async fn main() {
     // validator - or `produce_block` returns `None` for the whole run and
     // the harness measures an empty chain.
     let producer_addr = Address::from(validator_keys.sig_key.public_key_bytes());
-    blockchain
-        .fund_development_account(&producer_addr)
-        .expect("benchmark runs on a devnet chain");
+    blockchain.state.add_balance(&producer_addr, 1_000_000);
     blockchain.state.validators.clear();
     {
         let bls = validator_keys
@@ -94,23 +92,24 @@ async fn main() {
         validator.active = true;
         blockchain.state.validators.insert(producer_addr, validator);
     }
+
+    // 2. Pre-generate Transactions & Fund Accounts. The balances go into the
+    // state before the actor owns it: a running node has no door that credits
+    // an account outside a block.
+    println!("Generating {sender_count} unique senders and funding them...");
+    let mut keypairs = Vec::new();
+    for _ in 0..sender_count {
+        let kp = KeyPair::generate().unwrap();
+        blockchain
+            .state
+            .add_balance(&Address::from(kp.public_key_bytes()), 1_000_000);
+        keypairs.push(kp);
+    }
     let (chain_actor, chain) = ChainActor::new(blockchain);
 
     tokio::spawn(async move {
         chain_actor.run().await;
     });
-
-    // 2. Pre-generate Transactions & Fund Accounts
-    println!("Generating {sender_count} unique senders and funding them...");
-    let mut keypairs = Vec::new();
-    for _ in 0..sender_count {
-        let kp = KeyPair::generate().unwrap();
-        chain
-            .credit_development_account(&Address::from(kp.public_key_bytes()), 1_000_000)
-            .await
-            .expect("benchmark runs on a devnet chain");
-        keypairs.push(kp);
-    }
 
     println!("Generating {tx_count} transactions...");
     let start_gen = Instant::now();
@@ -223,7 +222,7 @@ async fn main() {
         // The CI vacuity gate keys on an `Avg per` metric line:
         // it is printed only when blocks were actually produced, so an
         // empty run still has no metric to hide behind.
-        println!("Avg per Block:     {:?}", exec_duration / blocks as u32);
+        println!("Avg per Block:     {:?}", exec_duration / blocks);
     } else {
         println!("Avg Block Build:   N/A");
     }

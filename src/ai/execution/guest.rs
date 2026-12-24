@@ -245,31 +245,14 @@ pub fn weights_digest(spec: &FixedPointMlpSpec) -> [u8; 32] {
     h.finalize().into()
 }
 
-pub fn program_hash_from_words(words: &[u64]) -> [u8; 32] {
-    let mut h = Sha3_256::new();
-    h.update(b"BDLM_AI_GUEST_PROGRAM_V1");
-    h.update(MLP_GUEST_VERSION.to_le_bytes());
-    h.update((words.len() as u64).to_le_bytes());
-    for w in words {
-        h.update(w.to_le_bytes());
-    }
-    h.finalize().into()
-}
-
 /// The program hash the STARK actually binds.
 ///
-/// [`program_hash_from_words`] is a *registry* identifier: SHA3-256 over a
-/// domain tag, the guest version and the words, so a model's registration can
-/// name its guest program without colliding with anything else in the tree.
-/// The proof system uses a different one - `ExecutionPublicInputs::program_hash`
-/// is an unlabelled Keccak-256 over the same words
-/// (`crate::execution::zkvm`), and that is the value the AIR is checked
-/// against.
-///
-/// Both are legitimate, and they are not interchangeable. `prove_mlp_inference`
-/// used to put the registry hash in `AiExecutionProof::program_hash` while the
-/// envelope carried the proof-system one, so `verify_execution_proof_stark`
-/// compared the two and failed every time:
+/// `ExecutionPublicInputs::program_hash` is an unlabelled Keccak-256 over the
+/// words (`crate::execution::zkvm`), and that is the value the AIR is checked
+/// against. The registration and the proof both use it: `prove_mlp_inference`
+/// used to put a tagged SHA3-256 of the same words in
+/// `AiExecutionProof::program_hash` while the envelope carried this one, so
+/// `verify_execution_proof_stark` compared the two and failed every time:
 ///
 /// ```text
 /// RESULT: Err("execution proof program_hash != public_inputs.program_hash")
@@ -543,16 +526,6 @@ mod tests {
         let a = input_commitment(&[1, 2]);
         let b = output_commitment(&[1, 2]);
         assert_ne!(a, b);
-    }
-
-    #[test]
-    fn guest_hash_stable() {
-        let spec = tiny_mlp();
-        let ic = input_commitment(&[1, 2]);
-        let w = build_fixed_point_mlp_guest(&spec, &ic).unwrap();
-        let h1 = program_hash_from_words(&w);
-        assert_eq!(h1, program_hash_from_words(&w));
-        assert_ne!(h1, [0u8; 32]);
     }
 
     #[test]
@@ -909,7 +882,8 @@ pub fn field_to_i32(f: u64) -> Result<i32, String> {
     }
 }
 
-/// Word offsets of every region the guest touches.
+/// Word offsets of every region the guest touches. This type is exposed for the
+/// callers of `setup_guest_memory`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GuestMemoryLayout {
     pub input_base: usize,

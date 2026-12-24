@@ -37,6 +37,8 @@ use crate::domain::types::DomainId;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+/// This type is exposed for the callers of `DomainPluginRegistry::replace`.
+///
 /// The record of the moment a plugin was replaced.
 ///
 /// The fields are enough to answer "what happened" after a change: which

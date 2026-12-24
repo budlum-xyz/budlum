@@ -171,6 +171,7 @@ impl RelayerActionKind {
     }
 }
 
+/// This type is exposed for the callers of `Open::policy`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyEnvelope {
     pub owner: Address,
@@ -388,6 +389,7 @@ impl UserIntent {
     }
 }
 
+/// This type is exposed for the callers of `Bid::0`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SolverBid {
     pub intent_id: [u8; 32],
@@ -438,6 +440,7 @@ impl SolverBid {
     }
 }
 
+/// This type is exposed for the callers of `IntentSettlement::status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IntentSettlementStatus {
     Pending,
@@ -446,6 +449,7 @@ pub enum IntentSettlementStatus {
     Slashed,
 }
 
+/// This type is exposed for the callers of `RelayerPolicyRegistry::settlements`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntentSettlement {
     pub intent_id: [u8; 32],

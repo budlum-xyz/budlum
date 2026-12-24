@@ -101,8 +101,15 @@ fn is_rust_source(path: &Path) -> bool {
 }
 
 /// The production half of a file: everything before its first test module.
+///
+/// A test-only item in the middle of a file is not the end of it: cut there,
+/// every table declared below such an item would go unread.
 fn production_body(text: &str) -> &str {
-    text.find("#[cfg(test)]").map_or(text, |at| &text[..at])
+    ["#[cfg(test)]\nmod ", "#[cfg(test)]\npub(crate) mod "]
+        .iter()
+        .filter_map(|opening| text.find(opening))
+        .min()
+        .map_or(text, |at| &text[..at])
 }
 
 /// `pub const MAX_X: usize = 65_536;` on one line, with the literal parsed.

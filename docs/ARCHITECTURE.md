@@ -473,7 +473,7 @@ flowchart TD
     Host --> Output[output limbs i32 vec]
     Model2 --> Guest["build_matmul_guest_program: Load+Mul+Add+ReLU+Poseidon+Halt"]
     Guest --> Bytecode[encoded u64 instructions]
-    Bytecode --> ProgHash2[program_hash_from_words SHA3-256]
+    Bytecode --> ProgHash2[stark_program_hash_from_words Keccak-256]
     Model2 --> Weights[weights_digest SHA3-256]
     Bytecode --> Prove[prove_bytecode -> STARK proof]
     Prove --> Envelope["ProofEnvelope: degree_bits + proof_bytes postcard"]
@@ -689,10 +689,10 @@ flowchart TD
 
   subgraph sg31[Social recovery]
 
-    Guardians["GuardianApproval: threshold + timelock"] --> Proposal[RecoveryProposal]
-    Proposal --> Digest[BDLM_WALLET_RECOVERY_PROPOSAL_V1 domain-separated]
-    Proposal --> Timelock["executable_after = created_block + timelock"]
-    Proposal --> Rotate[rotate_guardian for compromised]
+    Root[Data Root] -->|"DataRoot::guardian_shares(t, n)"| Shares[n guardian shares]
+    Shares -->|any t of them| Rebuild[the Data Root again]
+    Rebuild --> Data[opens the data, never spends]
+    Backup[recovery secret of the account policy] --> Rotate[new account keys]
   end
 ```
 
@@ -710,7 +710,7 @@ flowchart TD
     Guest --> Poseidon[Poseidon commitment over outputs]
     Guest --> Halt[Halt instruction]
     Guest --> Words[Vec u64 encoded instructions]
-    Words --> ProgHash[program_hash_from_words SHA3-256]
+    Words --> ProgHash[stark_program_hash_from_words Keccak-256]
   end
 
   subgraph sg33[bud-vm execution]
@@ -1097,7 +1097,7 @@ flowchart TD
   TEE[TeeRuntime opt-in] -. seal .-> Sign
   Zeroize[Zeroize on drop] -. cleanup .-> Seed
   Zeroize -. cleanup .-> BIP39
-  Recovery[Social recovery guardians] -. restore .-> Seed
+  Shares[t of n guardian shares] -. rebuild .-> Root[Data Root, never the seed]
 ```
 
 ## 28. Governance lifecycle
@@ -1291,7 +1291,7 @@ flowchart TD
   Model[FixedPointMlpSpec] --> Host[Host eval_fixed_point_mlp i32 MAC]
   Host --> Output[Output limbs]
   Model --> Guest[build_matmul_guest_program BudZKVM instructions]
-  Guest --> ProgramHash[program_hash_from_words]
+  Guest --> ProgramHash[stark_program_hash_from_words]
   Model --> Weights[weights_digest SHA3-256]
   Weights --> Bytecode["Guest bytecode: Load + Mul + Add + ReLU + Poseidon + Halt"]
   Bytecode --> Prove[prove_bytecode -> STARK proof]

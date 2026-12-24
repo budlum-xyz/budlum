@@ -62,7 +62,7 @@ the verifier". Three things were missing, and each was a different kind of
 gap.
 
 **The program hash came from two schemes.** `AiExecutionProof::program_hash`
-carried `program_hash_from_words`: SHA3-256 over a domain tag, the guest
+carried a tagged hash: SHA3-256 over a domain tag, the guest
 version and the words, while `ExecutionPublicInputs::program_hash` carried an
 unlabelled Keccak-256 over the same words. `verify_execution_proof_stark`
 compares the two, so it could never succeed. Measured, with everything else

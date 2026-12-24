@@ -9,7 +9,7 @@ use crate::consensus::global_block::GlobalBlockHeader;
 use crate::consensus::ldf::certificate::LdfCertificate;
 use crate::consensus::pos::SlashingEvidence;
 use crate::consensus::ConsensusEngine;
-use crate::core::account::{AccountState, GENESIS_BALANCE};
+use crate::core::account::AccountState;
 use crate::core::address::Address;
 use crate::core::block::Block;
 use crate::core::chain_config::Network;
@@ -3253,7 +3253,7 @@ impl Blockchain {
     /// The state window is preferred over the node-local archive for the same
     /// reason as [`Self::global_header`]: the preview must remain correct when
     /// a node has restored consensus state without its older archive.
-    pub fn build_global_header(&self, proposer: Option<Address>) -> GlobalBlockHeader {
+    pub(crate) fn build_global_header(&self, proposer: Option<Address>) -> GlobalBlockHeader {
         let previous = self
             .state
             .settlement
@@ -9420,7 +9420,7 @@ impl Blockchain {
         Ok(())
     }
 
-    /// Top an account up to [`GENESIS_BALANCE`] on a development chain.
+    /// Top an account up to `GENESIS_BALANCE` on a development chain.
     ///
     /// This is a faucet, and the name hid that. It was called
     /// `init_genesis_account` and it is bound to nothing about genesis: no
@@ -9457,7 +9457,8 @@ impl Blockchain {
     /// Returns an error on every chain id except devnet. The refusal is the
     /// point: fail closed, and let the caller see it rather than silently
     /// doing nothing.
-    pub fn fund_development_account(&mut self, address: &Address) -> Result<(), String> {
+    #[cfg(test)]
+    pub(crate) fn fund_development_account(&mut self, address: &Address) -> Result<(), String> {
         if self.mainnet_chain_id() {
             return Err(format!(
                 "refusing to fund {address}: this is a development faucet and the \
@@ -9476,9 +9477,7 @@ impl Blockchain {
             ));
         }
         let account = self.state.get_or_create(address);
-        if account.balance < GENESIS_BALANCE {
-            account.balance = GENESIS_BALANCE;
-        }
+        account.balance = account.balance.max(crate::core::account::GENESIS_BALANCE);
         Ok(())
     }
 
@@ -9493,7 +9492,8 @@ impl Blockchain {
     ///
     /// Refuses on every chain id except devnet, for the reason given on
     /// [`Self::fund_development_account`].
-    pub fn credit_development_account(
+    #[cfg(test)]
+    pub(crate) fn credit_development_account(
         &mut self,
         address: &Address,
         amount: u64,
@@ -9519,6 +9519,7 @@ impl Blockchain {
     }
 
     /// True when this chain is mainnet, by chain id.
+    #[cfg(test)]
     const fn mainnet_chain_id(&self) -> bool {
         self.chain_id
             == crate::core::chain_config::Network::Mainnet
@@ -9528,6 +9529,7 @@ impl Blockchain {
 
     /// True when this chain is devnet, by chain id. The development credit
     /// paths run here and nowhere else.
+    #[cfg(test)]
     const fn devnet_chain_id(&self) -> bool {
         self.chain_id
             == crate::core::chain_config::Network::Devnet
@@ -10536,6 +10538,7 @@ impl Blockchain {
             .map(|block| block.index)
     }
 
+    /// This method is exposed for the `consensus_state_transition` fuzz target.
     pub fn find_fork_point(&self, other_chain: &[Block]) -> Option<usize> {
         let common_len = self.chain.len().min(other_chain.len());
         for (index, (ours, theirs)) in self.chain.iter().zip(other_chain.iter()).enumerate() {

@@ -45,6 +45,8 @@ pub enum MembershipStatus {
     Rejected,
 }
 
+/// This type is exposed for the callers of `PoaMembershipRegistry::get`.
+///
 /// A KYC-gated membership record for one authorized party in one `PoA` domain.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PoaMember {

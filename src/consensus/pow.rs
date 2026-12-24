@@ -99,6 +99,7 @@ impl PartialOrd for U256 {
         Some(self.cmp(other))
     }
 }
+/// This type is exposed for the callers of `PoWEngine::config`.
 #[derive(Debug, Clone)]
 pub struct PoWConfig {
     pub difficulty: usize,

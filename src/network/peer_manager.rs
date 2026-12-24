@@ -41,7 +41,9 @@ const NEGATIVE_RECORD_TTL: Duration = BAN_DURATION;
 /// After a prune that reclaimed nothing, the table is not scanned again for
 /// this long.
 const EMPTY_PRUNE_BACKOFF: Duration = Duration::from_secs(1);
+/// The best score a peer can hold; exposed for the `reputation` fuzz target.
 pub const MAX_SCORE: i32 = 100;
+/// The worst one, where a ban starts; exposed for the `reputation` fuzz target.
 pub const MIN_SCORE: i32 = BAN_THRESHOLD;
 /// The lowest score a penalty that never bans can leave: halfway to the ban.
 ///
@@ -196,7 +198,7 @@ impl TokenBuckets {
 }
 
 #[derive(Debug, Clone)]
-pub struct PeerScore {
+pub(crate) struct PeerScore {
     pub score: i32,
     pub banned_until: Option<Instant>,
     /// Absolute ban expiry (unix seconds). Survives restart; `banned_until`
@@ -246,10 +248,6 @@ impl Default for PeerScore {
 }
 
 impl PeerScore {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
     #[must_use]
     pub fn is_banned(&self) -> bool {
         if let Some(until) = self.banned_until {
@@ -1014,6 +1012,7 @@ impl PeerManager {
     pub fn is_banned(&self, peer_id: &PeerId) -> bool {
         self.peers.get(peer_id).is_some_and(PeerScore::is_banned)
     }
+    /// The score of a peer, zero for one never seen; exposed for the `reputation` fuzz target.
     #[must_use]
     pub fn get_score(&self, peer_id: &PeerId) -> i32 {
         self.peers.get(peer_id).map_or(0, |s| s.score)
@@ -1029,7 +1028,7 @@ impl PeerManager {
         score.handshaked = status;
     }
     #[must_use]
-    pub fn get_peer_info(&self, peer_id: &PeerId) -> Option<&PeerScore> {
+    pub(crate) fn get_peer_info(&self, peer_id: &PeerId) -> Option<&PeerScore> {
         self.peers.get(peer_id)
     }
     /// Test-only: set ban expiry for a peer (simulates ban TTL expiry).

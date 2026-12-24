@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
+/// This type is exposed for the callers of `FINALITY_GUARDRAILS`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ConstitutionParameterKey {
     /// AI may only read Pollen/B.U.D. data through an explicit owner grant.
@@ -168,6 +169,7 @@ impl ConstitutionParameterKey {
     }
 }
 
+/// This type is exposed for the callers of `ConstitutionParameter::value`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConstitutionValue {
     Bool(bool),

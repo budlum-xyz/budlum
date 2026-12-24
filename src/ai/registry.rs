@@ -1269,7 +1269,7 @@ impl AiRegistry {
     /// closed rather than be silently downgraded to a cheaper answer."
     /// `None` = serviceable.
     #[must_use]
-    pub fn unservable_reason(&self, tier: EffortTier) -> Option<String> {
+    pub(crate) fn unservable_reason(&self, tier: EffortTier) -> Option<String> {
         let ceilings = self.authorized_ceilings();
         // With no authorized operator at all this is a liveness problem, not an
         // admission one: the request will not finalize, but rejecting it is not

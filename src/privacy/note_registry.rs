@@ -119,12 +119,14 @@ impl L1NoteRegistry {
     }
 
     #[must_use]
-    pub fn contains_commitment(&self, c: &NoteHash) -> bool {
+    #[cfg(test)]
+    pub(crate) fn contains_commitment(&self, c: &NoteHash) -> bool {
         self.live_commitments.contains(c)
     }
 
     #[must_use]
-    pub fn is_nullifier_spent(&self, n: &NoteHash) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_nullifier_spent(&self, n: &NoteHash) -> bool {
         self.spent_nullifiers.contains(n)
     }
 

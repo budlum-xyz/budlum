@@ -495,7 +495,8 @@ impl SlashingReport {
     }
 
     /// Attester invalid attestation - supply-chain forged attestation.
-    pub fn consensus_invalid_attester_proof(
+    #[cfg(test)]
+    pub(crate) fn consensus_invalid_attester_proof(
         offender: Address,
         reason: String,
         reporter: Option<Address>,
@@ -505,23 +506,6 @@ impl SlashingReport {
             roles::ATTESTER,
             SlashingProof::Other {
                 tag: "attester_invalid_attestation".into(),
-                data: reason.into_bytes(),
-            },
-            reporter,
-        )
-    }
-
-    /// Content validator invalid validation - `SocialFi` content forgery.
-    pub fn consensus_invalid_content_validation(
-        offender: Address,
-        reason: String,
-        reporter: Option<Address>,
-    ) -> Self {
-        Self::new_verified(
-            offender,
-            roles::CONTENT_VALIDATOR,
-            SlashingProof::Other {
-                tag: "content_validator_malicious".into(),
                 data: reason.into_bytes(),
             },
             reporter,
