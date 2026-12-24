@@ -1804,6 +1804,13 @@ impl Transaction {
             debug!("V4 transaction must not carry a V5 signer_public_key");
             return false;
         }
+        // Ed25519 is the only thing that speaks for such an account. Once the
+        // chain disabled it (its cutoff, or a 256-bit curve that fell), the
+        // signature proves nothing: whoever breaks the curve writes it.
+        if !registry.scheme_verifies(crate::crypto::scheme::SchemeId::ED25519) {
+            debug!("V4 transaction refused: Ed25519 is disabled");
+            return false;
+        }
         match verify_signature(&signing_hash, signature, self.from.as_bytes()) {
             Ok(()) => true,
             Err(e) => {

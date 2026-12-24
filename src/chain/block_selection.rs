@@ -86,8 +86,9 @@ impl Selection {
         self.taken.len()
     }
 
-    pub(super) fn into_taken(self) -> Vec<Transaction> {
-        self.taken
+    /// What was taken, and the state after it.
+    pub(super) fn into_parts(self) -> (Vec<Transaction>, AccountState) {
+        (self.taken, self.state)
     }
 
     /// Execute `tx` and take it. A refused transaction leaves the state and
@@ -181,7 +182,9 @@ mod tests {
             }
         }
         assert_eq!(selection.len(), usize::try_from(accepted).unwrap());
-        assert!(selection.into_taken().iter().all(|tx| tx.nonce % 2 == 0));
+        let (taken, state) = selection.into_parts();
+        assert!(taken.iter().all(|tx| tx.nonce % 2 == 0));
+        assert_eq!(state.get_balance(&Address::from([2; 32])), accepted);
     }
 
     /// Few slow refusals or many quick ones end the search the same way, and

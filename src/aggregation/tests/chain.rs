@@ -830,6 +830,7 @@ fn a_failed_transaction_is_not_executed_and_pays_nothing() {
         std::slice::from_ref(&claimed),
         Some(&producer()),
         &failed,
+        |_, _| Err("a failed transaction is not even checked".into()),
     )
     .expect("the block applies");
     assert_eq!(state.calculate_state_root(), before);
@@ -853,6 +854,7 @@ fn a_claim_fee_above_the_fee_of_its_payer_stops_the_block() {
         std::slice::from_ref(&claimed),
         Some(&producer()),
         &overcharged,
+        |_, _| Ok(()),
     )
     .is_err());
 }
