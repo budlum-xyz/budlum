@@ -209,6 +209,9 @@ const READ_NAMES: &[&str] = &[
     // `LdfState::lane_family_shared` takes `&self`: whether the live lane
     // sets share a signature family at a height, for `bud_getLdfTrust`.
     "lane_family_shared",
+    // `open_offer_page` takes `&self` and clones one page of the open data
+    // offers for the market's RPC answer.
+    "open_offer_page",
 ];
 
 /// Read-only queries reached through an explicit sub-registry. The method
