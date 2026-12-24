@@ -46,7 +46,12 @@ Value crosses chains without a vault (`src/settlement/swap.rs`,
   a two-lane governance action.
 
 A message to an external chain that is never taken in is refunded by an
-absence proof (an empty inbox slot past its deadline), with no keeper.
+absence proof (an empty inbox slot past its deadline), with no keeper. When the
+target proves neither its delivery nor its absence, the sender takes the value
+back without a proof 201,600 hub blocks after the send, so whoever carries the
+effect out settles it before that height. Only the external chain a canonical id
+names takes messages, and only with a finality that attests its state root; no
+launch genesis seats one, so on the public networks a send is refused.
 
 ## Web2 doors
 

@@ -1680,6 +1680,16 @@ pub fn anchor_recognized_chain(id: u32) -> Option<crate::core::transaction::Exte
     ANCHOR_RECOGNIZED_CHAINS.contains(&chain).then_some(chain)
 }
 
+/// Whether `domain` is the external chain its canonical id names: the id is
+/// one the layer anchors for, and the record declares that chain's own chain
+/// id. The canonical ids also seat the hub's echo domains, which declare the
+/// hub's chain id and are no external chain.
+#[must_use]
+pub(crate) fn is_the_chain_it_names(domain: &ConsensusDomain) -> bool {
+    anchor_recognized_chain(domain.id)
+        .is_some_and(|chain| domain.domain_chain_id == chain.canonical_chain_id())
+}
+
 /// Accept a verified commitment and anchor its state root as the domain's
 /// external root, the value the relayer gate reads.
 ///
@@ -1738,21 +1748,17 @@ pub fn accept_verified_commitment(
     // Permissionless PoW domains outside the canonical set also may not write
     // `external_roots`: a registrant chooses its own difficulty floor and could
     // otherwise self-mine arbitrary roots to satisfy AppBinding claims.
-    let may_anchor = match crate::core::transaction::ExternalChain::from_domain_id(domain_id) {
-        Some(chain) => {
-            anchor_recognized_chain(domain_id).is_some()
-                && state
-                    .settlement
-                    .domains
-                    .get(domain_id)
-                    .is_some_and(|domain| domain.domain_chain_id == chain.canonical_chain_id())
-        }
-        None => state
-            .settlement
-            .domains
-            .get(domain_id)
-            .is_some_and(|domain| domain.kind != ConsensusKind::PoW),
-    };
+    let may_anchor = state
+        .settlement
+        .domains
+        .get(domain_id)
+        .is_some_and(|domain| {
+            if crate::core::transaction::ExternalChain::from_domain_id(domain_id).is_some() {
+                is_the_chain_it_names(domain)
+            } else {
+                domain.kind != ConsensusKind::PoW
+            }
+        });
     let outcome = accept_commitment(state, commitment)?;
     // An idempotent resubmission of an old commitment must not move the
     // anchor back to its older state root, and a frozen domain
