@@ -1066,6 +1066,24 @@ impl CanaryBook {
         Ok(())
     }
 
+    /// What the next commit at `height` must lock: nothing until half of the
+    /// book is taken, then ever more. The quota per claimer alone lets 256
+    /// throwaway accounts keep every honest solver out of the bounty.
+    pub(crate) fn commit_deposit(&self, height: u64) -> u64 {
+        let live = self
+            .pending
+            .values()
+            .filter(|committed| height.saturating_sub(**committed) <= CANARY_REVEAL_WINDOW)
+            .count();
+        crate::tokenomics::pool_deposit::crowding_floor(live, MAX_PENDING_COMMITS)
+    }
+
+    /// Whether `claimer` still holds a place in the book under `commitment`.
+    pub(crate) fn holds_commit(&self, claimer: &Address, commitment: [u8; 32]) -> bool {
+        self.pending
+            .contains_key(&(*claimer.as_bytes(), commitment))
+    }
+
     /// Drops commits older than the reveal window.
     /// WIRING: the canary surface - the reveal/bounty doors that consume these belong to the guard-execution path, wiring pending.
     pub fn prune(&mut self, height: u64) {

@@ -272,6 +272,30 @@ impl Executor {
         }
     }
 
+    /// Lock what a crowded data-market table asks for a new row, beside the
+    /// fee. A row whose id was swept and is written again gives back what its
+    /// first life still held.
+    fn lock_market_row(
+        state: &mut AccountState,
+        tx: &Transaction,
+        row: &str,
+        deposit: u64,
+    ) -> Result<(), BudlumError> {
+        let refused = |e| BudlumError::validation("data_market_deposit", e);
+        state.release_pool_deposit_row(row).map_err(refused)?;
+        if deposit == 0 {
+            return Ok(());
+        }
+        if state.spendable_balance(&tx.from) < tx.fee.saturating_add(deposit) {
+            return Err(refused(format!(
+                "the table is crowded: a new row needs its fee and a deposit of {deposit} atoms"
+            )));
+        }
+        state
+            .lock_pool_deposit_row(row, &tx.from, deposit)
+            .map_err(refused)
+    }
+
     fn checked_next_nonce(nonce: u64) -> BudlumResult<u64> {
         nonce.checked_add(1).ok_or_else(|| {
             BudlumError::validation(
@@ -3176,6 +3200,8 @@ impl Executor {
                         ));
                     }
                 }
+                let deposit = state.marketplace.data_asset_deposit();
+                let row = AccountState::data_asset_row(&asset.asset_id);
                 let asset_manifest_id = asset.manifest_id;
                 let asset_owner = asset.owner;
                 let asset_id = state
@@ -3186,6 +3212,7 @@ impl Executor {
                     .marketplace
                     .bind_content_to_asset(asset_manifest_id, asset_id, asset_owner)
                     .map_err(|e| BudlumError::validation("pollen_asset_bind_failed", e))?;
+                Self::lock_market_row(state, tx, &row, deposit)?;
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
                     BudlumError::validation("balance_underflow", "balance underflow")
@@ -3201,10 +3228,13 @@ impl Executor {
                     ));
                 }
                 let height = state.current_block_height;
-                state
+                let deposit = state.marketplace.sale_authorization_deposit(height);
+                let id = state
                     .marketplace
                     .create_sale_authorization_by_seller(authorization, height)
                     .map_err(|e| BudlumError::validation("pollen_sale_authorization_failed", e))?;
+                let row = AccountState::sale_authorization_row(&id);
+                Self::lock_market_row(state, tx, &row, deposit)?;
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
                     BudlumError::validation("balance_underflow", "balance underflow")
@@ -3244,10 +3274,13 @@ impl Executor {
                         "AccessGrant must stand on a live B.U.D. grant row",
                     ));
                 }
-                state
+                let deposit = state.marketplace.access_grant_deposit(height);
+                let id = state
                     .marketplace
                     .create_access_grant_by_owner(grant)
                     .map_err(|e| BudlumError::validation("pollen_grant_failed", e))?;
+                let row = AccountState::access_grant_row(&id);
+                Self::lock_market_row(state, tx, &row, deposit)?;
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
                     BudlumError::validation("balance_underflow", "balance underflow")
@@ -5460,13 +5493,16 @@ impl Executor {
                         "a canary commit requires zero amount, zero recipient and empty data",
                     ));
                 }
-                if state.spendable_balance(&tx.from) < tx.fee {
+                let height = state.current_block_height;
+                let deposit = state.settlement.quantum.commit_deposit(height);
+                if state.spendable_balance(&tx.from) < tx.fee.saturating_add(deposit) {
                     return Err(BudlumError::validation(
                         "insufficient_balance_for_fee",
-                        "insufficient balance for the canary commit fee",
+                        format!(
+                            "a canary commit needs its fee and, in a crowded book, a deposit of {deposit} atoms"
+                        ),
                     ));
                 }
-                let height = state.current_block_height;
                 state
                     .settlement
                     .quantum
@@ -5474,6 +5510,18 @@ impl Executor {
                     .map_err(|e| {
                         BudlumError::validation("canary_commit_refused", format!("{e:?}"))
                     })?;
+                // The commit swept the book, so the places it freed pay back.
+                // A commit made again after its window takes a new row.
+                state.release_ended_canary_deposits();
+                let row = AccountState::canary_commit_row(commitment, &tx.from);
+                state
+                    .release_pool_deposit_row(&row)
+                    .map_err(|e| BudlumError::validation("canary_commit_deposit", e))?;
+                if deposit > 0 {
+                    state
+                        .lock_pool_deposit_row(&row, &tx.from, deposit)
+                        .map_err(|e| BudlumError::validation("canary_commit_deposit", e))?;
+                }
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
                     BudlumError::validation("balance_underflow", "balance underflow")
@@ -5543,6 +5591,7 @@ impl Executor {
                     .map_err(|e| {
                         BudlumError::validation("canary_reveal_refused", format!("{e:?}"))
                     })?;
+                state.release_ended_canary_deposits();
                 if let Some(claim) = claim {
                     tracing::error!(
                         canary = id.name(),

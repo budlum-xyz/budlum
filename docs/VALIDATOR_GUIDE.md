@@ -99,6 +99,12 @@ only from `BUDLUM_WORK_LANE_KEY_FILE`, never from the config or a log.
 The leaves of its tree are kept in `<key file>.*.leaves` like those of the
 lane A key (section 5).
 
+Make a key file for each network. The leaf of a signature follows from its
+height, so one key on two networks signs every leaf twice, which gives its
+one-time keys away and costs the bond. The first network a file is used on is
+written into its `chain` line, and the node and `bud work` refuse it on any
+other.
+
 ### Keep a lane B seat across key eras
 
 A lane B key signs one era of 524,288 slots, about 18 days on the testnet, and

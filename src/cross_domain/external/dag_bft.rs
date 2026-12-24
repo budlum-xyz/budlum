@@ -121,7 +121,7 @@ impl DagCausalParent {
 
 /// Even-round Bullshark wave anchor vertex committing state, tx, and event roots.
 ///
-/// WIRING: Anchor commitment in [`DagWaveCommitEvidence`] and [`DagIndirectWaveCommitProof`].
+/// WIRING: Anchor commitment in [`DagWaveCommitEvidence`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DagAnchorVertex {
     pub epoch: u64,

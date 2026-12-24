@@ -20,8 +20,8 @@ use serde_json::{json, Value};
 
 use super::door_signer::wait_for_receipt;
 use super::{
-    check_key_file_mode, key_password, open_wallet, parse_address, print_rpc_read, rpc_call,
-    send_v5_hash, tip_height, v5_template, V5Signer, WalletKey,
+    check_key_file_mode, key_password, open_wallet, parse_address, print_rpc_read,
+    requested_chain_id, rpc_call, send_v5_hash, tip_height, v5_template, V5Signer, WalletKey,
 };
 
 /// `bud work init`: a fresh LMS seed, the key file and the public record.
@@ -90,6 +90,9 @@ fn load(signer: &V5Signer, work_key_file: &Path) -> Result<(WorkLaneKey, WalletK
             wallet.address().to_hex()
         ));
     }
+    // Before the chain learns the key: one registered on two networks signs
+    // every leaf twice.
+    work_key::tie_to_chain(work_key_file, requested_chain_id()?)?;
     Ok((work, wallet))
 }
 

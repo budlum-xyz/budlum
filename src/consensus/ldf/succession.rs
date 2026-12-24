@@ -43,9 +43,7 @@
 //!   its ancestors are final on two healthy legs, the surviving lane and the
 //!   heir's canonical anchor (guardrail 2). A fork replays the anchors of
 //!   another one too, so a chain takes the finality only when it holds the
-//!   certified block at that height ([`LdfState::settle_successions`]).
-//!
-//! [`LdfState::settle_successions`]: super::LdfState::settle_successions
+//!   certified block at that height (`LdfState::settle_successions`).
 //!
 //! - The **door** (`0x03`): a lane, validator, key registration or stake
 //!   transaction the heir carries. The chain must execute it when the
