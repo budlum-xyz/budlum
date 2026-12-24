@@ -311,7 +311,7 @@ fn registered_plaintext_content(state: &mut AccountState, owner: Address, seed: 
     content_id
 }
 
-fn pollen_tx(from: Address, tx_type: TransactionType, nonce: u64) -> Transaction {
+fn market_tx(from: Address, tx_type: TransactionType, nonce: u64) -> Transaction {
     Transaction::new_with_chain_id(
         from,
         Address::zero(),
@@ -341,7 +341,7 @@ fn tx_backed_pollen_asset_and_grant_unlock_ai_read() {
     let asset_id = asset.asset_id;
     Executor::apply_transaction_checked(
         &mut state,
-        &pollen_tx(
+        &market_tx(
             owner,
             TransactionType::PollenRegisterDataAsset(asset.clone()),
             0,
@@ -353,7 +353,7 @@ fn tx_backed_pollen_asset_and_grant_unlock_ai_read() {
     let unbound = signed_grant(&asset, requester, 1);
     let err = Executor::apply_transaction_checked(
         &mut state,
-        &pollen_tx(owner, TransactionType::PollenGrantAccess(unbound), 1),
+        &market_tx(owner, TransactionType::PollenGrantAccess(unbound), 1),
     )
     .unwrap_err();
     assert_eq!(err.code(), "pollen_grant_without_bud_grant");
@@ -363,7 +363,7 @@ fn tx_backed_pollen_asset_and_grant_unlock_ai_read() {
     let grant_id = grant.grant_id;
     Executor::apply_transaction_checked(
         &mut state,
-        &pollen_tx(owner, TransactionType::PollenGrantAccess(grant), 1),
+        &market_tx(owner, TransactionType::PollenGrantAccess(grant), 1),
     )
     .unwrap();
 
@@ -398,7 +398,7 @@ fn tx_backed_pollen_rejects_non_owner_grant_submission() {
 
     let err = Executor::apply_transaction_checked(
         &mut state,
-        &pollen_tx(requester, TransactionType::PollenGrantAccess(grant), 0),
+        &market_tx(requester, TransactionType::PollenGrantAccess(grant), 0),
     )
     .unwrap_err();
     assert_eq!(err.code(), "pollen_grant_owner_mismatch");
@@ -422,7 +422,7 @@ fn tx_backed_pollen_revoke_asset_blocks_ai_reads() {
 
     Executor::apply_transaction_checked(
         &mut state,
-        &pollen_tx(owner, TransactionType::PollenRevokeDataAsset(asset_id), 0),
+        &market_tx(owner, TransactionType::PollenRevokeDataAsset(asset_id), 0),
     )
     .unwrap();
     let reference = AiDataInputRef { asset_id, grant_id }.encode();
@@ -437,7 +437,7 @@ fn tx_backed_pollen_sale_authorization_registers_and_roundtrips_proto() {
     let owner = addr(1);
     let asset = DataAsset::new(owner, ContentId::public(b"private data"), [0x77; 32], true);
     let authorization = signed_sale_authorization(&asset);
-    let tx = pollen_tx(
+    let tx = market_tx(
         owner,
         TransactionType::PollenAuthorizeSale(authorization.clone()),
         0,
@@ -517,7 +517,7 @@ fn ai_request_after_the_asset_is_revoked_is_refused_by_the_executor() {
         .unwrap();
     Executor::apply_transaction_checked(
         &mut state,
-        &pollen_tx(owner, TransactionType::PollenRevokeDataAsset(asset_id), 0),
+        &market_tx(owner, TransactionType::PollenRevokeDataAsset(asset_id), 0),
     )
     .unwrap();
 
@@ -538,7 +538,7 @@ fn tx_backed_pollen_rejects_a_backdated_or_expired_grant() {
     let asset = DataAsset::new(owner, content_id, [0x66; 32], true);
     Executor::apply_transaction_checked(
         &mut state,
-        &pollen_tx(
+        &market_tx(
             owner,
             TransactionType::PollenRegisterDataAsset(asset.clone()),
             0,
@@ -550,7 +550,7 @@ fn tx_backed_pollen_rejects_a_backdated_or_expired_grant() {
     let grant = signed_grant(&asset, requester, 1);
     let err = Executor::apply_transaction_checked(
         &mut state,
-        &pollen_tx(owner, TransactionType::PollenGrantAccess(grant), 1),
+        &market_tx(owner, TransactionType::PollenGrantAccess(grant), 1),
     )
     .unwrap_err();
     assert_eq!(err.code(), "pollen_grant_window");
@@ -611,7 +611,7 @@ fn a_crowded_market_table_asks_for_a_deposit() {
     let mut nonce = 0;
     let mut send = |state: &mut AccountState, tx_type: TransactionType| {
         let before = state.get_balance(&owner);
-        let done = Executor::apply_transaction_checked(state, &pollen_tx(owner, tx_type, nonce));
+        let done = Executor::apply_transaction_checked(state, &market_tx(owner, tx_type, nonce));
         done.expect("the owner pays");
         nonce += 1;
         // What it cost beside the fee.
@@ -636,7 +636,7 @@ fn a_crowded_market_table_asks_for_a_deposit() {
     assert_eq!(send(&mut state, authorize.clone()), deposit);
     // In a quiet table the same row locks nothing.
     let held = quiet.total_pool_deposit_supply();
-    Executor::apply_transaction_checked(&mut quiet, &pollen_tx(owner, authorize, 1)).unwrap();
+    Executor::apply_transaction_checked(&mut quiet, &market_tx(owner, authorize, 1)).unwrap();
     assert_eq!(quiet.total_pool_deposit_supply(), held);
 
     let tag = live_bud_row(&mut state, owner, &content);
