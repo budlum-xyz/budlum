@@ -6080,6 +6080,20 @@ impl AccountState {
         format!("{}{}", Self::ACCESS_GRANT_ROW, hex::encode(id.0))
     }
 
+    /// What the deposit row of a B.U.D. view grant starts with.
+    const VIEW_GRANT_ROW: &'static str = "view-grant:";
+
+    /// The deposit row of the view grant `tag`.
+    pub(crate) fn view_grant_row(tag: &[u8; 32]) -> String {
+        format!("{}{}", Self::VIEW_GRANT_ROW, hex::encode(tag))
+    }
+
+    /// The deposit row of the catalog pointer `tag`. It stays as long as the
+    /// pointer, which is for good.
+    pub(crate) fn catalog_row(tag: &[u8; 32]) -> String {
+        format!("catalog:{}", hex::encode(tag))
+    }
+
     /// The deposit rows under `prefix` whose id no longer `holds` its place.
     fn ended_deposit_rows(
         &self,
@@ -6102,8 +6116,8 @@ impl AccountState {
     }
 
     /// Gives back the deposit of every sale authorization and access grant
-    /// that can sell or read nothing any more. The epoch step calls it, so it
-    /// refuses nothing.
+    /// that can sell or read nothing any more, and of every view grant past
+    /// its last epoch. The epoch step calls it, so it refuses nothing.
     fn release_ended_market_deposits(&mut self) {
         let now = self.current_block_height;
         let market = &self.marketplace;
@@ -6112,6 +6126,9 @@ impl AccountState {
         });
         ended.extend(self.ended_deposit_rows(Self::ACCESS_GRANT_ROW, |id| {
             market.holds_access_grant(id, now)
+        }));
+        ended.extend(self.ended_deposit_rows(Self::VIEW_GRANT_ROW, |tag| {
+            self.bud.holds_view_grant(&tag.0)
         }));
         for key in ended {
             if let Err(error) = self.release_pool_deposit_row(&key) {

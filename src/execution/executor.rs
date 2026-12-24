@@ -4968,6 +4968,19 @@ impl Executor {
                     BudTx::BindNft { nft, object } => plan_party_promotion(state, &tx.from, nft, object, epoch)?,
                     _ => None,
                 };
+                // A view grant may stand for ever and a catalog pointer does:
+                // past what the tables carry freely each locks a deposit.
+                let lasting_row = match storage_tx.as_ref() {
+                    BudTx::IssueViewGrant { row, .. } => Some((
+                        AccountState::view_grant_row(&row.grant_tag),
+                        state.bud.view_grant_deposit(),
+                    )),
+                    BudTx::SetCatalog { tag, .. } => Some((
+                        AccountState::catalog_row(tag),
+                        state.bud.catalog_deposit(tag),
+                    )),
+                    _ => None,
+                };
                 let applied = crate::bud::tx::apply_with_validators_and_nft_owner(
                     &mut state.bud,
                     *tx.from.as_bytes(),
@@ -5039,6 +5052,11 @@ impl Executor {
                     .ok_or_else(|| {
                         BudlumError::validation("bud_fee_overflow", "storage fee overflow")
                     })?;
+                if let Some((row, deposit)) = lasting_row.filter(|(_, deposit)| *deposit > 0) {
+                    state
+                        .lock_crowded_row(&row, &tx.from, final_debit, deposit)
+                        .map_err(|e| BudlumError::validation("crowded_table_deposit", e))?;
+                }
 
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(final_debit).ok_or_else(|| {

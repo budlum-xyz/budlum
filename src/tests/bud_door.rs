@@ -2410,3 +2410,112 @@ fn the_executor_charges_the_reference_share_and_the_handover_fee() {
     place(&mut state);
     assert_eq!(state.bud.object(&key).unwrap().owner, *bob.as_bytes());
 }
+
+/// A grant may name any last epoch and a catalog pointer never goes, so for a
+/// base fee each they filled the tables every later root hashes. Past the
+/// free rows each locks a deposit, and a grant's comes back when it ended.
+#[cfg(not(miri))]
+#[test]
+fn a_lasting_storage_row_locks_a_deposit_once_the_table_is_large() {
+    use crate::bud::grants::{build_grant, compute_grant_tag, Capsule, GrantPolicy, GrantTerms};
+    use crate::bud::keys::{derive_grant_revoke_secret, derive_object_content_key};
+    use crate::bud::pipeline::prepare_sealed_upload;
+    use crate::crypto::hpke::HpkeKeyPair;
+
+    let deposit = crate::tokenomics::pool_deposit::crowding_floor(1, 2);
+    let owner = Address::from([42u8; 32]);
+    let mut state = AccountState::new();
+    let start = 50_000 + 3 * deposit;
+    state.add_balance(&owner, start);
+    bond_custodians(&mut state, &[60, 61, 62, 63]);
+    let secret = [0x82u8; 32];
+    let content_key = derive_object_content_key(&secret, 1);
+    let limits = BudLimits::default();
+    let up = prepare_sealed_upload(b"a catalog", &content_key, [5; 32], &P, &limits, space());
+    let record = up.unwrap().record;
+    let object = record.commitment;
+    let mut nonce = 0;
+    let mut send = |state: &mut AccountState, inner: BudTx| {
+        let before = state.get_balance(&owner);
+        apply(state, &storage_tx(owner, nonce, 1, 0, inner))?;
+        nonce += 1;
+        // What it cost beside the fee.
+        Ok::<_, String>(before - 1 - state.get_balance(&owner))
+    };
+    let register = BudTx::RegisterObject {
+        record,
+        lifetime_epochs: 20,
+        gateway: None,
+    };
+    send(&mut state, register).unwrap();
+    place(&mut state);
+    for holder in [60u8, 61, 62, 63].map(|id| Address::from([id; 32])) {
+        state.add_balance(&holder, 1_000);
+        let ack = BudTx::CustodyAck { object };
+        apply(&mut state, &storage_tx(holder, 0, 1, 0, ack)).unwrap();
+    }
+    let nft = mint_bud_nft(&mut state, owner, object);
+    send(&mut state, BudTx::BindNft { nft, object }).unwrap();
+
+    let grant = |n: u8| {
+        let nonce = [n; 32];
+        let tag = compute_grant_tag(&nft, &nonce);
+        let revoke_secret = derive_grant_revoke_secret(&secret, &nft, &nonce);
+        let reader = HpkeKeyPair::from_seed(&[0xB4; 32]).unwrap();
+        let capsule = Capsule::direct(reader.public_key(), &tag, &object, &content_key).unwrap();
+        let terms = GrantTerms {
+            revoke_secret: &revoke_secret,
+            capsule: &capsule,
+            policy: GrantPolicy::DIRECT,
+            expires_at_epoch: 18,
+        };
+        let (row, capsule) = build_grant(&nft, &nonce, &terms, 0).unwrap();
+        let issue = BudTx::IssueViewGrant {
+            nft,
+            grant_nonce: nonce,
+            row,
+            capsule,
+        };
+        let revoke = BudTx::RevokeViewGrant {
+            grant_tag: tag,
+            revoke_secret,
+        };
+        (issue, revoke)
+    };
+    let catalog = |n: u8| BudTx::SetCatalog {
+        tag: [n; 32],
+        object,
+    };
+    let held = |state: &AccountState| state.total_pool_deposit_supply();
+    let earlier = held(&state);
+
+    // Quiet tables ask for nothing.
+    assert_eq!(send(&mut state, grant(1).0), Ok(0));
+    assert_eq!(send(&mut state, catalog(1)), Ok(0));
+
+    state.bud.crowd_lasting_rows(1_000);
+    let (issue, revoke) = grant(2);
+    assert_eq!(send(&mut state, issue), Ok(deposit));
+    assert_eq!(send(&mut state, catalog(2)), Ok(deposit));
+    // A pointer that moves takes no new row, and a revoked grant keeps its
+    // place until it would have ended.
+    assert_eq!(send(&mut state, catalog(1)), Ok(0));
+    assert_eq!(send(&mut state, catalog(2)), Ok(0));
+    assert_eq!(send(&mut state, revoke), Ok(0));
+    state.advance_epoch(0, DEFAULT_CHAIN_ID);
+    assert_eq!(held(&state) - earlier, u128::from(2 * deposit));
+
+    // Whoever cannot pay the deposit opens no row.
+    state.get_or_create(&owner).balance = deposit;
+    assert_eq!(
+        send(&mut state, grant(3).0),
+        Err("crowded_table_deposit".to_string())
+    );
+
+    // The grant's last epoch passed: its deposit is back, the catalog's stays.
+    let before = state.get_balance(&owner);
+    state.bud.expire(18);
+    state.advance_epoch(0, DEFAULT_CHAIN_ID);
+    assert_eq!(held(&state) - earlier, u128::from(deposit));
+    assert_eq!(state.get_balance(&owner), before + deposit);
+}

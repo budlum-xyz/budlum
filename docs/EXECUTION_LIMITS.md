@@ -57,6 +57,8 @@ large (`src/tokenomics/pool_deposit.rs`):
 | NFTs | 100,000 | a deposit of 0.01 BUD, back at the burn; four times more per sixteenth past half of 10,000,000 |
 | NFTs of one account | 50,000 | a transfer to it takes the same kind of deposit from the sender, and the NFT carries it along |
 | Notary roots | 32,768 | a deposit from 0.01 BUD until the root retires after 30 days |
+| B.U.D. view grants | 100,000 | a deposit from 0.01 BUD until the last epoch of the grant, revoked or not |
+| B.U.D. catalog pointers | 100,000 | a deposit from 0.01 BUD, for as long as the pointer stands |
 | Apps of the hub | 32,768 | a deposit from 0.01 BUD, for as long as the app stands |
 
 A byte of contract state on the public networks takes a deposit of one atom
