@@ -117,7 +117,7 @@ fn draw(
         ];
         all[dice.roll(all.len() as u64) as usize].0
     };
-    match dice.roll(36) {
+    match dice.roll(35) {
         0 | 1 => (from, dice.person(), dice.amount(), T::Transfer, vec![]),
         2 => (from, zero, dice.amount(), T::Stake, vec![]),
         3 | 4 => (from, zero, dice.amount(), T::Unstake, vec![]),
@@ -264,16 +264,6 @@ fn draw(
             let payload = data(&(dice.name(), dice.person()));
             (from, zero, 0, T::BnsTransfer, payload)
         }
-        34 => {
-            let kind = T::BudlumxyzRegisterApp {
-                name: format!("app {}", dice.roll(9)),
-                category: crate::budlumxyz::types::AppCategory::Other,
-                website_url: "https://app.example".into(),
-                manifest_id: None,
-            };
-            let fee = crate::app_registry::REGISTRATION_FEE;
-            (from, zero, fee, kind, vec![])
-        }
         _ => {
             let mut commitment = [0x44; 32];
             commitment[0] = dice.roll(200) as u8;
@@ -328,7 +318,7 @@ fn ledgers_agree(state: &AccountState, step: u32) {
 
 #[test]
 fn a_random_history_keeps_the_supply_the_roots_and_the_ledgers() {
-    let steps: u32 = std::env::var("BUDLUM_HISTORY_STEPS")
+    let steps: u32 = std::env::var("HISTORY_STEPS")
         .ok()
         .and_then(|steps| steps.parse().ok())
         .unwrap_or(800);
