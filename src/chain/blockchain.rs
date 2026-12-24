@@ -15978,6 +15978,64 @@ mod tests {
         }
     }
 
+    /// Whoever edits the admission records in a snapshot file and seals it
+    /// again opens nothing: the block committed the state root of the true
+    /// records, and the derived set is not read from the file at all.
+    #[test]
+    fn a_startup_snapshot_with_edited_admissions_is_refused() {
+        const BANK: DomainId = 0;
+        let [admin, member, stranger] = [1u8, 2, 3].map(|byte| Address::from([byte; 32]));
+        let records = |horizon| {
+            let mut state = AccountState::new();
+            state.poa_onboarding.add_admin(BANK, admin);
+            state
+                .poa_onboarding
+                .submit_application(BANK, member, [9; 32], 0)
+                .unwrap();
+            state
+                .poa_onboarding
+                .approve(BANK, admin, member, 0, horizon)
+                .unwrap();
+            state
+        };
+        let mut bc = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
+        bc.chain[0].state_root = records(10).calculate_state_root();
+        let hash = bc.chain[0].hash.clone();
+        let read = |state: &AccountState| {
+            let snapshot = crate::chain::snapshot::StateSnapshotV2::from_state(
+                state,
+                crate::chain::snapshot::StateSnapshotV2Params {
+                    height: 0,
+                    block_hash: hash.clone(),
+                    genesis_hash: hash.clone(),
+                    chain_id: 45262,
+                    finalized_height: 0,
+                    finalized_hash: hash.clone(),
+                    finality_certificates: vec![],
+                },
+            );
+            assert!(snapshot.verify(), "the file is sealed again");
+            Blockchain::validate_startup_v2_snapshot(
+                45262,
+                &snapshot,
+                &bc.chain,
+                &bc.genesis_config,
+                bc.consensus.domain_kind(),
+            )
+        };
+        let mut widened = records(10);
+        widened.poa_admitted.insert(BANK, [stranger].into());
+        let restored = read(&widened).expect("the records are the true ones");
+        assert_eq!(restored.poa_admitted_addresses(BANK), [member].into());
+
+        let mut seated = records(10);
+        seated.poa_onboarding.add_admin(BANK, stranger);
+        for edited in [seated, records(1_000)] {
+            let refused = read(&edited).map(drop).expect_err("edited records");
+            assert!(refused.contains("state root mismatch"), "{refused}");
+        }
+    }
+
     /// The round is a function of the finalized height alone, so every node
     /// computes the same number. Taking it from the tip made nodes one block
     /// apart vote at different checkpoints (60 on one node, 82 on the rest)

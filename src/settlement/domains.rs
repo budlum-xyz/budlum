@@ -1664,7 +1664,11 @@ pub fn accept_commitment(
 
 /// Advance a domain through every stored commitment that continues its
 /// committed tip. Each step checks the parent link, then validates and
-/// applies the commitment's nonce writes, then moves the tip. A broken
+/// applies the commitment's nonce writes, then moves the tip and takes the
+/// hub messages the block delivered off the domain's queue. A block that
+/// waited for an earlier one delivers when its turn comes, not when it landed:
+/// its messages would otherwise stay due, and the domain would have to
+/// deliver them a second time or stop. A broken
 /// parent link freezes the domain when its proof binds the parent and
 /// [`rival_freezes`] holds, and drops the commitment otherwise.
 fn apply_pending_commitments(
@@ -1730,6 +1734,7 @@ fn apply_pending_commitments(
             domain.last_committed_height = next_height;
             domain.last_committed_hash = com.domain_block_hash;
         }
+        state.settlement.delivery.take(domain_id, &com.delivered);
         state
             .settlement
             .domains
@@ -1860,20 +1865,24 @@ pub fn accept_verified_commitment(
     if domain_height <= height_before || outcome != CommitmentOutcome::Advanced {
         return Ok(outcome);
     }
-    let committed_height = state
+    if !may_anchor {
+        return Ok(outcome);
+    }
+    // The anchor is the root of the tip. A commitment that closes a gap moves
+    // the tip past itself, to the last of the stored ones behind it.
+    let tip = state
         .settlement
         .domains
         .get(domain_id)
         .map_or(0, |domain| domain.last_committed_height);
-    if committed_height < domain_height {
-        return Ok(outcome);
-    }
-    if !may_anchor {
-        return Ok(outcome);
-    }
-    if !state.anchor_external_root(domain_id, state_root) {
+    let anchored = state
+        .settlement
+        .commitments
+        .find_by_height(domain_id, tip)
+        .is_some_and(|com| state.anchor_external_root(domain_id, com.state_root));
+    if !anchored {
         return Err(format!(
-            "Domain {domain_id} height {domain_height}: anchor write failed after acceptance (invariant broken)"
+            "Domain {domain_id} height {tip}: anchor write failed after acceptance (invariant broken)"
         ));
     }
     Ok(outcome)
@@ -2603,10 +2612,6 @@ pub fn execute_settlement_tx(
             // new.
             if outcome == CommitmentOutcome::Advanced {
                 state.note_useful_carriage();
-                state
-                    .settlement
-                    .delivery
-                    .take(payload.commitment.domain_id, &payload.commitment.delivered);
                 state
                     .settlement
                     .domains
@@ -4708,6 +4713,40 @@ mod tests {
             &SettlementTx::RegisterDomain(Box::new(domain.clone())),
         )
         .expect("a funded registration is accepted");
+    }
+
+    /// Money that has not vested is not the operator's to risk: it neither
+    /// pays the bond at the registration nor leaves afterwards, since the bond
+    /// is out of the account by then.
+    #[test]
+    fn an_operator_bond_is_not_paid_from_unvested_funds() {
+        let mut state = AccountState::new();
+        let domain = pow(303);
+        let op = operator(&domain);
+        let total = MIN_DOMAIN_OPERATOR_BOND + FEE;
+        state.add_balance(&op, total);
+        let schedule = |total| crate::tokenomics::VestingSchedule {
+            total,
+            start_epoch: 0,
+            cliff_epochs: 500,
+            duration_epochs: 1_000,
+        };
+        let register = SettlementTx::RegisterDomain(Box::new(domain));
+        state.team_vesting = Some((op, schedule(1)));
+        let root = state.calculate_state_root();
+        let refused = execute_settlement_tx(&mut state, &ctx(op), &register)
+            .expect_err("one atom short of vested funds");
+        assert!(
+            matches!(refused, SettlementTxError::BondUnfunded { needed, balance }
+                if needed == total && balance == total - 1),
+            "{refused}"
+        );
+        assert_eq!(state.calculate_state_root(), root);
+
+        state.add_balance(&op, 1);
+        execute_settlement_tx(&mut state, &ctx(op), &register).expect("vested funds pay");
+        assert_eq!(state.get_balance(&op), 1 + FEE);
+        assert_eq!(state.spendable_balance(&op), FEE);
     }
 
     /// Reclaiming an idle slot used to delete the record and drop the list of
@@ -7690,6 +7729,95 @@ mod tests {
                 .map(|d| d.last_committed_height),
             Some(3)
         );
+    }
+
+    /// Every order of `items`.
+    fn orders<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+        if items.is_empty() {
+            return vec![Vec::new()];
+        }
+        (0..items.len())
+            .flat_map(|first| {
+                let mut rest = items.to_vec();
+                let head = rest.remove(first);
+                orders(&rest).into_iter().map(move |mut tail| {
+                    tail.insert(0, head.clone());
+                    tail
+                })
+            })
+            .collect()
+    }
+
+    /// A relayer decides in which order the blocks of a domain land. Four
+    /// blocks leave the same domain behind in all 24 orders: the tip, the
+    /// anchored root, the messages taken off the queue, the commitments. One
+    /// that landed early used to keep its messages due for good, and the
+    /// anchor stayed at the block that closed the gap.
+    #[test]
+    fn the_blocks_of_a_domain_leave_one_state_in_every_order() {
+        let domain = default_domain(90, ConsensusKind::PoA, 90_001, "poa-authority-quorum", 1);
+        let mut parent = "00".repeat(32);
+        let blocks: Vec<DomainCommitment> = (1u8..=4)
+            .map(|height| {
+                let blk = block(u64::from(height), &parent, 0x90 + height);
+                parent.clone_from(&blk.hash);
+                let mut com = commitment(&domain, &blk, 0);
+                com.delivered = vec![[height; 32]];
+                com
+            })
+            .collect();
+        for order in orders(&blocks) {
+            let mut state = AccountState::new();
+            register_domain(&mut state, domain.clone()).expect("registers");
+            for com in &blocks {
+                for id in &com.delivered {
+                    state.settlement.delivery.enqueue(90, *id, 0, 1_000);
+                }
+            }
+            for com in &order {
+                accept_verified_commitment(&mut state, com.clone()).expect("a block of the chain");
+            }
+            let heights: Vec<u64> = order.iter().map(|com| com.domain_height).collect();
+            let after = state.settlement.domains.get(90).expect("the domain");
+            assert_eq!(after.last_committed_height, 4, "{heights:?}");
+            assert_eq!(after.status, DomainStatus::Active, "{heights:?}");
+            assert_eq!(
+                state.external_roots.get(&90),
+                Some(&[0x94; 32]),
+                "{heights:?}"
+            );
+            assert!(state.settlement.delivery.is_empty(), "{heights:?}");
+        }
+    }
+
+    /// One of four blocks contradicts another. Whichever order they land in,
+    /// the domain ends frozen and takes nothing after it.
+    #[test]
+    fn a_contradiction_freezes_the_domain_in_every_order() {
+        let domain = default_domain(91, ConsensusKind::PoA, 91_001, "poa-authority-quorum", 1);
+        let one = block(1, &"00".repeat(32), 0xA1);
+        let two = block(2, &one.hash, 0xA2);
+        let rival = block(2, &one.hash, 0xB2);
+        let three = block(3, &two.hash, 0xA3);
+        let four = commitment(&domain, &block(4, &three.hash, 0xA4), 0);
+        let blocks = [&one, &two, &rival, &three].map(|blk| commitment(&domain, blk, 0));
+        for order in orders(&blocks) {
+            let mut state = AccountState::new();
+            register_domain(&mut state, domain.clone()).expect("registers");
+            let mut frozen = false;
+            for com in &order {
+                match accept_verified_commitment(&mut state, com.clone()) {
+                    Ok(CommitmentOutcome::Frozen(_)) => frozen = true,
+                    Ok(_) => assert!(!frozen, "a frozen domain took a block"),
+                    Err(refused) => assert!(frozen, "{refused}"),
+                }
+            }
+            assert!(frozen);
+            let after = state.settlement.domains.get(91).expect("the domain");
+            assert_eq!(after.status, DomainStatus::Frozen);
+            assert_eq!(state.finalized_external_root(91), None);
+            accept_verified_commitment(&mut state, four.clone()).expect_err("frozen");
+        }
     }
 
     #[test]

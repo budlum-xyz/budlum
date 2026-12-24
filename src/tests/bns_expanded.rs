@@ -2141,6 +2141,26 @@ fn bns_set_storage_refuses_an_unknown_root_a_stranger_and_an_expired_name() {
     .unwrap_err();
     assert_eq!(err.code(), "bns_storage_unknown");
 
+    // A frozen domain vouches for nothing, its last root included.
+    let mut frozen = state.clone();
+    frozen
+        .settlement
+        .domains
+        .register(crate::domain::plugin::default_domain(
+            domain,
+            crate::domain::ConsensusKind::PoA,
+            7_007,
+            "adapter",
+            0,
+        ))
+        .unwrap();
+    let mut active = frozen.clone();
+    let bind = set_storage(alice, &key, 0, root, domain);
+    Executor::apply_transaction_checked(&mut active, &bind).unwrap();
+    let _ = crate::settlement::domains::freeze_domain(&mut frozen, domain, "contradiction".into());
+    let err = Executor::apply_transaction_checked(&mut frozen, &bind).unwrap_err();
+    assert_eq!(err.code(), "bns_storage_unknown");
+
     // The right root under the wrong domain is also unknown.
     let err = Executor::apply_transaction_checked(
         &mut state,

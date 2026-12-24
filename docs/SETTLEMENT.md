@@ -35,6 +35,28 @@ admitted authority left. Such a domain does not freeze. It waits until its
 admin admits a second authority, and until then the last one can neither
 commit nor name another set.
 
+## Admission to a permissioned domain
+
+A `PoA` domain with an admin is permissioned: of its registered authorities
+only the admitted ones count, and only while their KYC horizon runs. The first
+admin comes from a governance proposal (`PoaAddAdmin`) or from the genesis;
+later ones from an admin too (`bud poa add-admin`). An account applies for
+itself with the hash of its dossier, an admin approves, rejects, revokes or
+renews (`bud poa`), and `bud poa show` reads admins, members and the trail of
+decisions. The chain never holds the dossier.
+
+A revocation counts from its place in the block. A commitment in front of it
+stands; one behind it that carries the revoked signature is refused, and the
+authorities that remain sign that height without it. Neither order freezes the
+domain.
+
+The last admin cannot leave through the admin door. Governance may replace a
+lost one: `PoaAddAdmin` for the successor first, then `PoaRemoveAdmin`. In the
+other order the second proposal is refused when the domain ever revoked an
+authority that was not admitted again: without an admin there is no admission,
+every registered key counts, and the revoked one would come back. A domain
+that revoked nobody may give its admission up that way.
+
 ## Retiring a domain
 
 `RetireDomain` ends a domain, used or not. Its operator sends it. The door

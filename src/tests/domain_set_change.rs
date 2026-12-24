@@ -318,6 +318,46 @@ fn a_revoked_authority_does_not_spoil_a_set_change() {
     assert!(again.refreshed(hub_view(&state, POA)).is_err());
 }
 
+/// A revocation counts from its place in the block: a commitment in front of
+/// it stands, one behind it that carries the revoked signature is refused.
+/// Neither freezes the domain, and the three that stay finalize the next one.
+#[test]
+fn a_revocation_counts_from_its_place_in_the_block() {
+    let set = PoaSet::new();
+    let admin = Address::from([0xAD; 32]);
+    let revoked = set.authorities()[0].authority;
+    for commitment_first in [true, false] {
+        let mut state = poa_hub(&set);
+        admit(&mut state, &PoaSet::new());
+        let signed = set.build(&domain(&state, POA), 0xA1);
+        let commit = |state: &mut AccountState| {
+            send(
+                state,
+                testnet(),
+                SettlementTx::SubmitCommitment(Box::new(signed.clone())),
+            )
+        };
+        let revoke = |state: &mut AccountState| {
+            let height = state.current_block_height;
+            state
+                .poa_onboarding
+                .revoke(POA, admin, revoked, height, "left")
+                .expect("revokes");
+        };
+        if commitment_first {
+            commit(&mut state).expect("four admitted signatures");
+            revoke(&mut state);
+        } else {
+            revoke(&mut state);
+            let refused = commit(&mut state).expect_err("one signer is revoked");
+            assert!(refused.contains("not admitted"), "{refused}");
+        }
+        let after = domain(&state, POA);
+        assert_eq!(after.last_committed_height, u64::from(commitment_first));
+        assert_eq!(after.status, DomainStatus::Active);
+    }
+}
+
 #[test]
 fn a_set_change_is_no_change_a_second_time() {
     let (a, b) = (PoaSet::new(), PoaSet::new());

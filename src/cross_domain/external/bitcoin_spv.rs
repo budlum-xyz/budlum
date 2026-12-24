@@ -1198,7 +1198,10 @@ impl BitcoinSpvAdapter {
             return Err(AdapterError::UnslashableBacking);
         }
 
-        let work_bits = min_difficulty_bits.max(cumulative_work.log2_floor());
+        // The work a forger has to redo, which is the work above the anchor.
+        // What the chain had done by the anchor is pinned, not proved here.
+        let proven_work = cumulative_work.wrapping_sub(self.anchor_chainwork);
+        let work_bits = min_difficulty_bits.max(proven_work.log2_floor());
         let attestation = FinalityAttestation {
             adapter: self.descriptor.id,
             domain: DomainKey::from_parts(&self.descriptor.id, &self.network),
@@ -1539,6 +1542,18 @@ mod tests {
         );
         assert_eq!(attestation.time_unit, TimeUnit::UnixSeconds);
         assert_eq!(attestation.evidence_digest, evidence.digest());
+
+        // Work the pin says the chain already had is not work this proof shows.
+        let mut rooted = super::BitcoinSpvAdapter::new(&adapter.network, adapter.anchor.clone())
+            .with_anchor_chainwork(ChainWork256::from_be_bytes([0x01; 32]));
+        rooted.anchor_timestamp = adapter.anchor_timestamp;
+        assert_eq!(
+            rooted
+                .verify(&evidence, &policy())
+                .expect("a pin with chainwork verifies the same headers")
+                .security,
+            attestation.security
+        );
 
         // The verified SPV output exposes its canonical proof shape: a
         // work-weighted chain from a pinned checkpoint, counted in
