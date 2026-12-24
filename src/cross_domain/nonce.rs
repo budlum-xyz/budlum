@@ -36,9 +36,10 @@ const MAX_PROCESSED_CHANNELS: usize = 65_536;
 /// Message nonces are assigned sequentially per direction and sender by
 /// [`ReplayNonceStore::next_nonce`], so "this direction already processed
 /// nonce `n`" is exactly "the high water is at or past `n`". One row per
-/// bridging sender bounds the memory by the number of distinct senders, no
-/// eviction ever runs, and a processed nonce stays refused for the life of
-/// the store because the mark only moves forward.
+/// bridging sender bounds the memory by the number of distinct senders. The
+/// mark only moves forward, and it leaves the store
+/// ([`ReplayNonceStore::drop_outlived`]) only when every message it stands
+/// before has expired: no traffic can push a live one out.
 ///
 /// Gap semantics: accepting nonce `n` advances the mark past every
 /// unprocessed `n' < n`, and a delayed pre-gap message is then refused. Its
@@ -203,6 +204,24 @@ impl ReplayNonceStore {
             }
         }
         Ok(())
+    }
+
+    /// Drop the marks that guard nothing any more at `current_height`.
+    ///
+    /// A mark set at height `h` stands before messages numbered at or below
+    /// it, all handed out by then, and a bridge message lives at most
+    /// `lifetime` blocks. Past that every one of them is refused as expired
+    /// and its transfer has left the state the message moves, so the mark is
+    /// memory of something that cannot come back. Kept for ever, the marks of
+    /// `MAX_PROCESSED_CHANNELS` senders closed the mint, and the way back
+    /// out, to everyone who came after them.
+    ///
+    /// A mark past half of [`MAX_NONCE_GAP`] stays: a channel without a mark
+    /// may only begin inside the gap, and its next nonce would be outside.
+    pub(crate) fn drop_outlived(&mut self, current_height: u64, lifetime: u64) {
+        self.processed_high_water.retain(|_, (high_water, height)| {
+            *high_water > MAX_NONCE_GAP / 2 || height.saturating_add(lifetime) >= current_height
+        });
     }
 
     #[must_use]
@@ -414,6 +433,54 @@ mod tests {
             bincode::deserialize::<ReplayNonceStore>(&bytes).is_err(),
             "the current shape must not silently accept the per-message row"
         );
+    }
+
+    /// The table took one row per sender for ever: 65 536 dust transfers
+    /// closed the bridge to every later sender.
+    #[test]
+    fn a_full_table_opens_again_once_its_messages_have_expired() {
+        let numbered = |n: usize| {
+            let mut bytes = [0u8; 32];
+            bytes[..8].copy_from_slice(&n.to_le_bytes());
+            Address::from(bytes)
+        };
+        let mut store = ReplayNonceStore::new();
+        for n in 0..MAX_PROCESSED_CHANNELS {
+            store
+                .mark_processed_at(1, 2, &numbered(n), 0, 10)
+                .expect("room");
+        }
+        let late = numbered(MAX_PROCESSED_CHANNELS);
+        store.drop_outlived(110, 100);
+        store
+            .mark_processed_at(1, 2, &late, 0, 110)
+            .expect_err("every mark still stands before a live message");
+        assert!(store.is_processed(1, 2, &numbered(0), 0));
+
+        store.drop_outlived(111, 100);
+        assert_eq!(store.processed_count(), 0);
+        store
+            .mark_processed_at(1, 2, &late, 0, 111)
+            .expect("the table opened");
+    }
+
+    #[test]
+    fn a_mark_the_next_nonce_needs_is_kept() {
+        let mut store = ReplayNonceStore::new();
+        let (busy, quiet) = (sender(1), sender(2));
+        for nonce in [MAX_NONCE_GAP / 2, MAX_NONCE_GAP] {
+            store.mark_processed_at(1, 2, &busy, nonce, 1).unwrap();
+        }
+        store
+            .mark_processed_at(1, 2, &quiet, MAX_NONCE_GAP / 2, 1)
+            .unwrap();
+        store.drop_outlived(1_000_000, 100);
+        store
+            .mark_processed_at(1, 2, &busy, MAX_NONCE_GAP + 1, 1_000_000)
+            .expect("the channel goes on");
+        store
+            .mark_processed_at(1, 2, &quiet, MAX_NONCE_GAP / 2 + 1, 1_000_000)
+            .expect("the channel goes on");
     }
 
     #[test]
