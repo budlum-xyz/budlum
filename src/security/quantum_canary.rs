@@ -783,7 +783,8 @@ pub struct CanaryClaim {
     pub commit_height: u64,
     /// The claimer of the winning commit.
     pub claimer: Address,
-    /// Height of the block that accepted the reveal.
+    /// Height of the block that accepted the first valid proof and raised
+    /// the alarm.
     pub accepted_height: u64,
 }
 
@@ -1009,7 +1010,10 @@ impl CanaryBook {
                 let claim = CanaryClaim {
                     commit_height,
                     claimer,
-                    accepted_height: height,
+                    // The height the alarm rose at: the book is read back by
+                    // replaying alarms and lifts in height order, so a claim
+                    // credited later must not move its alarm past a lift.
+                    accepted_height: previous.map_or(height, |alarm| alarm.accepted_height),
                 };
                 if previous.is_none() {
                     self.alarm.apply(id, claim);
@@ -1080,7 +1084,8 @@ pub struct SolvedCanaryView {
     pub claimer: String,
     /// Height of the winning commit.
     pub commit_height: u64,
-    /// Height of the block that accepted the reveal.
+    /// Height of the block that accepted the first valid proof and raised
+    /// the alarm.
     pub accepted_height: u64,
 }
 
@@ -1642,6 +1647,34 @@ mod tests {
             book.reveal(500, addr(2), CanaryId::Ecc192, &proof),
             Err(CanaryError::InvalidProof)
         );
+    }
+
+    /// The credited claim took the height of its own reveal, so a book whose
+    /// alarm had been lifted in between replayed the lift before the alarm
+    /// and no longer read back: the node could not start again.
+    #[test]
+    fn a_claim_credited_after_a_lift_keeps_the_book_readable() {
+        let proof = b"p".to_vec();
+        let mut book = CanaryBook::new();
+        book.commit(
+            1000,
+            addr(1),
+            commit_hash(CanaryId::Ecc192, &proof, &addr(1)),
+        )
+        .unwrap();
+        book.reveal_with_verifier(1100, addr(9), CanaryId::Ecc192, &proof, |_, _| true)
+            .unwrap();
+        book.lift(AlarmLevel::Clear, 1150).unwrap();
+        let claim = book
+            .reveal_with_verifier(1200, addr(1), CanaryId::Ecc192, &proof, |_, _| true)
+            .unwrap()
+            .expect("the commitment was mature when the proof became public");
+        assert_eq!(claim.accepted_height, 1100);
+        assert_eq!(book.alarm().level(), AlarmLevel::Clear);
+        let saved = serde_json::to_string(&book).unwrap();
+        let restored: CanaryBook = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.alarm().level(), AlarmLevel::Clear);
+        assert_eq!(restored.state_root(), book.state_root());
     }
 
     #[test]
