@@ -4,8 +4,7 @@ use crate::core::hash::hash_fields_bytes;
 use serde::{Deserialize, Serialize};
 
 /// Domain tag of a public NFT's metadata commitment.
-/// WIRING: exposed for a client recomputing the commitment a record carries.
-pub const NFT_META_DOMAIN: &[u8] = b"BDLM_NFT_META_V1";
+const NFT_META_DOMAIN: &[u8] = b"BDLM_NFT_META_V1";
 
 /// Whether an NFT's metadata is open on chain.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]

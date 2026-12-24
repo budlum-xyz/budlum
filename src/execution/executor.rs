@@ -378,7 +378,7 @@ impl Executor {
     /// signature, checked as at the ingest gate; one that does not decode,
     /// verify or apply is void and leaves no trace, and the next runs. The
     /// chain cannot skip a door entry: the sync that passes it executes it.
-    pub fn execute_door_entries(state: &mut AccountState) {
+    pub(crate) fn execute_door_entries(state: &mut AccountState) {
         let queue = std::mem::take(&mut state.settlement.ldf.succession.door_queue);
         for bytes in queue {
             let Ok(tx) = bincode::deserialize::<Transaction>(&bytes) else {
@@ -395,30 +395,6 @@ impl Executor {
                 *state = next;
             }
         }
-    }
-
-    /// Audit a zero-knowledge `ProofClass::Hiding` + `YK1..YK4` confidential
-    /// transfer witness bundle against `chain_id`.
-    ///
-    /// Convenience: exposed for direct confidential bundle validation callers.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BudlumError`] if privacy transfers are closed on `chain_id`
-    /// or any STARK / predicate proof fails verification.
-    pub fn process_confidential_transfer_bundle(
-        sub: &crate::privacy::PrivateTransferSubmit,
-        bundle: &crate::privacy::ConfidentialTransferProofBundle,
-        chain_id: u64,
-    ) -> BudlumResult<()> {
-        if !privacy_transfers_enabled(chain_id) {
-            return Err(privacy_closed_refusal(
-                chain_id,
-                "private transfers are disabled on this chain",
-            ));
-        }
-        sub.verify_confidential_bundle(bundle, chain_id)
-            .map_err(|e| BudlumError::validation("private_transfer_zk_proof", e))
     }
 
     /// Splits an escrowed AI request fee among the agreeing verifiers.
@@ -2187,7 +2163,7 @@ impl Executor {
                     ));
                 }
 
-                let bud_nft_id = crate::socialfi::nft_folders::derive_bud_nft_id(id);
+                let bud_nft_id = crate::socialfi::derive_bud_nft_id(id);
                 let has_bud_ref = state
                     .bud
                     .can_transfer_nft_reference(&bud_nft_id, &tx.from.0, &to.0)
@@ -2246,7 +2222,7 @@ impl Executor {
                     ));
                 }
 
-                let bud_nft_id = crate::socialfi::nft_folders::derive_bud_nft_id(id);
+                let bud_nft_id = crate::socialfi::derive_bud_nft_id(id);
                 let has_bud_ref = state
                     .bud
                     .can_release_verified_nft_reference(&bud_nft_id, &tx.from.0)
@@ -3635,9 +3611,7 @@ impl Executor {
                 // check one thing: that `output_commitments.len()` equals
                 // `spent_commitments.len()`. That is a count, not an amount -
                 // three 1-atom notes can become three 1,000,000-atom notes and
-                // the registry has no way to see it. `verify_confidential_bundle`
-                // was written for exactly this check; its only caller used to be
-                // `process_confidential_transfer_bundle`, which nothing called.
+                // the registry has no way to see it.
                 let proof_bundle = sub.proof_bundle.as_ref().ok_or_else(no_proof_bundle_refusal)?;
                 sub.verify_confidential_bundle(proof_bundle, tx.chain_id)
                     .map_err(|e| BudlumError::validation("private_transfer_zk_proof", e))?;
@@ -8230,7 +8204,7 @@ mod tests {
         use crate::bud::pipeline::prepare_public_upload;
         use crate::bud::tx::BudTx;
         use crate::core::transaction::{Transaction, TransactionType, DEFAULT_CHAIN_ID};
-        use crate::socialfi::nft_folders::derive_bud_nft_id;
+        use crate::socialfi::derive_bud_nft_id;
 
         let mut state = AccountState::new();
         let alice = Address::from([0xA1; 32]);

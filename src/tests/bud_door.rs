@@ -85,7 +85,61 @@ fn mint_bud_nft(state: &mut AccountState, owner: Address, key: [u8; 32]) -> [u8;
         .nft_registry
         .mint(owner, req, state.epoch_index)
         .expect("mint nft");
-    crate::socialfi::nft_folders::derive_bud_nft_id(id)
+    crate::socialfi::derive_bud_nft_id(id)
+}
+
+#[test]
+fn a_sealed_object_is_minted_only_by_its_owner() {
+    let owner = Address::from([1u8; 32]);
+    let stranger = Address::from([2u8; 32]);
+    let mut state = AccountState::new();
+    state.add_balance(&owner, 10_000);
+    state.add_balance(&stranger, 10_000);
+    bond_custodians(&mut state, &[10, 11, 12, 13]);
+    let up = crate::bud::pipeline::prepare_sealed_upload(
+        &b"a private letter".repeat(20),
+        &crate::bud::content_id::ContentKey([7u8; 32]),
+        [8u8; crate::bud::seal::SEAL_SALT_LEN],
+        &P,
+        &BudLimits::default(),
+        space(),
+    )
+    .unwrap();
+    let key = up.record.commitment;
+    let register = BudTx::RegisterObject {
+        record: up.record,
+        lifetime_epochs: 100,
+        gateway: None,
+    };
+    apply(&mut state, &storage_tx(owner, 0, 1, 0, register)).unwrap();
+    place(&mut state);
+
+    let mint = |from: Address, nonce: u64, object: [u8; 32]| {
+        let meta = crate::socialfi::NftMeta::Sealed {
+            meta_commitment: [0x4d; 32],
+        };
+        let data = crate::socialfi::NftMintData { object, meta };
+        Transaction::new_with_chain_id(
+            from,
+            Address::zero(),
+            0,
+            1,
+            nonce,
+            bincode::serialize(&data).unwrap(),
+            DEFAULT_CHAIN_ID,
+            TransactionType::NftMint,
+        )
+    };
+    for (object, code) in [
+        ([0xEE; 32], "nft_unknown_object"),
+        (key, "nft_sealed_not_owner"),
+    ] {
+        let refused = apply(&mut state, &mint(stranger, 0, object)).expect_err("refused");
+        assert_eq!(refused, code);
+    }
+    assert!(state.nft_registry.nfts.is_empty());
+    apply(&mut state, &mint(owner, 1, key)).expect("the owner mints over their own object");
+    assert_eq!(state.nft_registry.nfts.len(), 1);
 }
 
 #[test]

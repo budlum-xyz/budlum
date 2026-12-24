@@ -262,8 +262,6 @@ pub mod alerts_have_runbook_entries;
 
 // Derived object-layer measurement rings and counters.
 #[cfg(test)]
-pub mod object_layer_metrics;
-
 // Readiness series and the operational surfaces that scrape and alert on them.
 #[cfg(test)]
 pub mod backup_covers_persisted_paths;

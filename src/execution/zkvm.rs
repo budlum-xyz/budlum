@@ -123,19 +123,6 @@ pub fn address_to_four_words(addr: &crate::core::address::Address) -> [u64; 4] {
     out
 }
 
-/// Reconstructs a 32-byte `Address` from its four 64-bit little-endian words.
-#[must_use]
-pub fn four_words_to_address(words: [u64; 4]) -> crate::core::address::Address {
-    let mut out = [0u8; 32];
-    for (idx, w) in words.iter().copied().enumerate() {
-        let start = idx * 8;
-        if let Some(dst) = out.get_mut(start..start + 8) {
-            dst.copy_from_slice(&w.to_le_bytes());
-        }
-    }
-    crate::core::address::Address::from(out)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TxContext {
     pub sender: u64,

@@ -302,7 +302,7 @@ pub struct VerifiedSimplexSlash {
 
 /// Canonical commitment hash over an ordered validator committee for `epoch`.
 #[must_use]
-pub fn simplex_committee_hash(
+pub(crate) fn simplex_committee_hash(
     network: &str,
     epoch: u64,
     validators: &[SimplexValidator],
@@ -335,7 +335,12 @@ pub fn simplex_committee_hash(
 
 /// Canonical signing root for first-round `Notarize(epoch, view, block_digest)`.
 #[must_use]
-pub fn notarize_sign_bytes(network: &str, epoch: u64, view: u64, block_digest: &Hash32) -> Hash32 {
+pub(crate) fn notarize_sign_bytes(
+    network: &str,
+    epoch: u64,
+    view: u64,
+    block_digest: &Hash32,
+) -> Hash32 {
     crate::core::hash::hash_fields_bytes(&[
         b"BDLM_SIMPLEX_NOTARIZE_V1",
         network.as_bytes(),
@@ -347,7 +352,12 @@ pub fn notarize_sign_bytes(network: &str, epoch: u64, view: u64, block_digest: &
 
 /// Canonical signing root for second-round `Finalize(epoch, view, block_digest)`.
 #[must_use]
-pub fn finalize_sign_bytes(network: &str, epoch: u64, view: u64, block_digest: &Hash32) -> Hash32 {
+pub(crate) fn finalize_sign_bytes(
+    network: &str,
+    epoch: u64,
+    view: u64,
+    block_digest: &Hash32,
+) -> Hash32 {
     crate::core::hash::hash_fields_bytes(&[
         b"BDLM_SIMPLEX_FINALIZE_V1",
         network.as_bytes(),
@@ -359,7 +369,7 @@ pub fn finalize_sign_bytes(network: &str, epoch: u64, view: u64, block_digest: &
 
 /// Canonical signing root for stalled-view `Skip(epoch, view)`.
 #[must_use]
-pub fn skip_sign_bytes(network: &str, epoch: u64, view: u64) -> Hash32 {
+pub(crate) fn skip_sign_bytes(network: &str, epoch: u64, view: u64) -> Hash32 {
     crate::core::hash::hash_fields_bytes(&[
         b"BDLM_SIMPLEX_SKIP_V1",
         network.as_bytes(),
@@ -370,7 +380,7 @@ pub fn skip_sign_bytes(network: &str, epoch: u64, view: u64) -> Hash32 {
 
 /// Canonical signing root for `MonadBFT` `NoEndorsementCertificate`.
 #[must_use]
-pub fn nec_sign_bytes(
+pub(crate) fn nec_sign_bytes(
     network: &str,
     epoch: u64,
     from_view: u64,
@@ -389,13 +399,13 @@ pub fn nec_sign_bytes(
 
 /// Encode a [`SimplexBftEvidence`] bundle with its 8-byte magic header.
 ///
-/// WIRING: used by Simplex/`MonadBFT` relayers and
-/// [`crate::cross_domain::economic_guard`] verification tests.
-///
 /// # Errors
 ///
 /// Returns [`AdapterError::Malformed`] when serialization fails or exceeds the
 /// payload byte ceiling.
+///
+/// Convenience: the writer half of the evidence format, for a relayer outside
+/// this tree. The chain only reads it.
 pub fn encode_simplex_evidence(bundle: &SimplexBftEvidence) -> Result<Vec<u8>, AdapterError> {
     let body = bincode::serialize(bundle).map_err(|e| AdapterError::Malformed {
         offset: 0,

@@ -33,35 +33,15 @@ use tracing::{error, info, warn};
 /// success is indistinguishable from an attacker, because the signature makes
 /// the lie authentic. That asymmetry is why every failure path below is a
 /// refusal and not a fallback.
-/// The key a relayer signs result transactions with.
-///
-/// A policy account signs policy transactions (version 9), the only form a
-/// public network admits. A legacy Ed25519 key signs V4, which devnet still
-/// accepts.
-#[derive(Clone)]
-/// exposed for: public surface of this module - production readers land with the wiring change.
-pub enum RelayerKey {
-    /// The Ed25519 key (V4).
-    Legacy(Arc<KeyPair>),
-}
-
-impl RelayerKey {
-    /// Sign `tx` as its sender.
-    fn sign(&self, tx: &mut Transaction) {
-        match self {
-            Self::Legacy(kp) => tx.sign(kp),
-        }
-    }
-}
-
 pub struct RelayerWorker {
     chain: ChainHandle,
     /// Rewards for the relayer are minted in $BUD (Decision 9).
     relayer_address: Address,
     /// Relayer must sign result TXs.
     /// Without a signing key, the worker refuses to submit results
-    /// (fail-closed).
-    relayer_keypair: Option<RelayerKey>,
+    /// (fail-closed). An Ed25519 key signs the V4 form, which only devnet
+    /// admits.
+    relayer_keypair: Option<Arc<KeyPair>>,
     /// Chain adapters that can actually reach the external chains.
     ///
     /// Empty by default: a worker with no adapter can observe relay requests
@@ -258,32 +238,23 @@ impl RelayerWorker {
     /// worker has no way to observe an external chain, so it has nothing
     /// truthful to report.
     ///
-    /// # Off unless the operator says what to point at
+    /// # No node binds one yet
     ///
-    /// This had no caller for a long time, and the reason was configuration:
-    /// `EvmChainAdapter::new` needs the bridge contract address and the
-    /// `Deposit` topic0, and the node carried a field for neither. The
-    /// registry was therefore empty on every deployed node, and
-    /// `build_verified_result` answered `AdapterError::UnsupportedChain` for
-    /// all eight `ExternalChain` variants, Ethereum included.
-    ///
-    /// `--evm-bridge-address` and `--evm-deposit-topic0` now exist, and
-    /// `main.rs` calls this with whatever `NodeConfig::evm_adapter` assembles
-    /// from them. A node that supplies neither still registers nothing and
-    /// still refuses every chain, which is deliberate: there is nothing safe
-    /// to default to. `test_default()` supplies a zero address, and every
-    /// receipt leaf binds to `bridge_address`, so a node defaulting to it
-    /// would advertise Ethereum support while pointing at no contract.
+    /// `main.rs` starts the worker without adapters, so `build_verified_result`
+    /// answers `AdapterError::UnsupportedChain` for every chain. The EVM
+    /// adapter has no broadcast path that ends in a receipt, and there is
+    /// nothing safe to point it at by default: every receipt leaf binds to a
+    /// bridge address, and a zero address names no contract.
     ///
     /// `AdapterRegistry::register` asks each adapter whether it is fit to
     /// relay before accepting it, so the zero-address and zero-confirmation
     /// cases are refused at startup rather than discovered as a mint against
     /// a transaction that never happened.
-    #[must_use]
     ///
-    /// WIRING: the startup seam that hands the worker its adapter
-    /// registry; the relayer binary still starts without adapters, so
-    /// this waits for the operator configuration that builds one.
+    /// WIRING: library - the door for an operator build with a working
+    /// adapter; `src/tests/relayer_worker_locks.rs` holds that the shipped
+    /// node calls it nowhere.
+    #[must_use]
     pub fn with_adapters(mut self, adapters: Arc<AdapterRegistry>) -> Self {
         self.adapters = adapters;
         self
@@ -691,7 +662,7 @@ impl RelayerWorker {
         request: &str,
         user: Address,
         result: &crate::core::transaction::RelayerExternalResult,
-        kp: &RelayerKey,
+        kp: &KeyPair,
     ) -> RelayOutcome {
         // The first result of a pass takes the chain's nonce; every later
         // one in the same pass takes the next number, because the chain
@@ -718,7 +689,7 @@ impl RelayerWorker {
             self.chain.get_chain_id().await,
             TransactionType::RelayerResult(result.clone()),
         );
-        kp.sign(&mut result_tx);
+        result_tx.sign(kp);
         let tx_hash = result_tx.hash.clone();
         match self.chain.add_transaction(result_tx).await {
             Ok(()) => {
@@ -1336,7 +1307,7 @@ impl RelayerWorker {
     /// cryptographically signed before injection into the chain.
     #[must_use]
     pub(crate) fn with_signing_key(mut self, keypair: Arc<KeyPair>) -> Self {
-        self.relayer_keypair = Some(RelayerKey::Legacy(keypair));
+        self.relayer_keypair = Some(keypair);
         self
     }
 }

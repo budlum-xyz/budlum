@@ -258,7 +258,9 @@ fn parse_rpc_result(answer: &str) -> Result<serde_json::Value, String> {
 /// # Errors
 ///
 /// The answer carries an `error`, is malformed JSON, or carries no scalar string/number `result`.
-/// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
+///
+/// Convenience: library - a wallet app reads the transaction hash of
+/// `bud_sendRawTransaction` with it.
 pub fn string_result(answer: &str) -> Result<String, String> {
     match parse_rpc_result(answer)? {
         serde_json::Value::String(s) => Ok(s),
@@ -274,7 +276,9 @@ pub fn string_result(answer: &str) -> Result<String, String> {
 /// # Errors
 ///
 /// As [`string_result`], or a result that is not a non-negative integer.
-/// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
+///
+/// Convenience: the web page reads it through the export of the same name in
+/// `crates/wallet-core/src/lib.rs`.
 pub fn quantity_result(answer: &str) -> Result<u64, String> {
     match parse_rpc_result(answer)? {
         serde_json::Value::Number(n) => n

@@ -42,11 +42,6 @@
 use crate::bud::ContentId;
 use crate::data_market::AssetId;
 
-/// Alias for perception data-asset identifiers.
-///
-/// Convenience: exposed for AI perception request construction across callers.
-pub type DataAssetId = AssetId;
-
 /// The largest text input a model may be asked to read, in bytes.
 ///
 /// UTF-8 bytes rather than characters or tokens: bytes are the only unit both

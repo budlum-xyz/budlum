@@ -21,19 +21,19 @@ use sha3::{Digest, Sha3_256};
 use std::collections::BTreeSet;
 
 /// Maximum number of typed arguments accepted in a single cross-VM call.
-pub const MAX_CROSS_VM_ARGS: usize = 32;
+const MAX_CROSS_VM_ARGS: usize = 32;
 
 /// Maximum length of a single argument's name in bytes.
-pub const MAX_CROSS_VM_ARG_NAME_LEN: usize = 64;
+const MAX_CROSS_VM_ARG_NAME_LEN: usize = 64;
 
 /// Maximum byte length of a single argument payload.
-pub const MAX_CROSS_VM_ARG_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_CROSS_VM_ARG_BYTES: usize = 16 * 1024;
 
 /// Maximum byte length of a target method or entrypoint identifier.
-pub const MAX_CROSS_VM_METHOD_LEN: usize = 128;
+const MAX_CROSS_VM_METHOD_LEN: usize = 128;
 
 /// Maximum encoded target payload size in bytes (64 KiB).
-pub const MAX_CROSS_VM_PAYLOAD_BYTES: usize = 64 * 1024;
+const MAX_CROSS_VM_PAYLOAD_BYTES: usize = 64 * 1024;
 
 /// Target wire layout projected for the destination execution environment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -68,7 +68,7 @@ impl TargetWireEncoding {
 
     /// Stable wire tag string folded into the envelope commitment.
     #[must_use]
-    pub const fn as_tag(self) -> &'static str {
+    const fn as_tag(self) -> &'static str {
         match self {
             Self::EvmAbi32 => "evm_abi32",
             Self::BorshLe => "borsh_le",

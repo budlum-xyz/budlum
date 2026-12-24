@@ -1764,7 +1764,7 @@ pub enum IntakeError {
 ///
 /// Public: exposed for the fork-schedule tests in `external_tx`, which wait the
 /// window out before activation.
-pub const FORK_SCHEDULE_CHALLENGE_WINDOW_BLOCKS: u64 = 64;
+pub(crate) const FORK_SCHEDULE_CHALLENGE_WINDOW_BLOCKS: u64 = 64;
 
 /// A canonical hard-fork activation an adapter definition pins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1857,15 +1857,8 @@ impl IntakeState {
     /// Pins a consensus/governance-authorized Ethereum sync committee for
     /// `network`. Only consensus bootstrap or governance may call this;
     /// permissionless domain registration must match the pinned committee.
-    ///
-    /// WIRING: closed - the production door is a governance action that
-    /// installs the ceremony's committee (the `BnsSetPrimarySellers` shape:
-    /// an in-block `GovernanceAction` arm in `execution::executor`), and until
-    /// it lands the only callers are the test fixtures of this module,
-    /// `external_tx` and `settlement::domains`. Until then an `EthereumSync`
-    /// registration is refused with `CommitteeNotPinned`, which is the
-    /// fail-closed state and not a silent trust of the registrant's key.
-    pub fn pin_ethereum_committee(
+    #[cfg(test)]
+    pub(crate) fn pin_ethereum_committee(
         &mut self,
         network: impl Into<String>,
         committee: crate::cross_domain::external::ethereum::PinnedCommittee,
@@ -1875,14 +1868,18 @@ impl IntakeState {
     }
 
     /// Installs or updates the consensus-pinned Bitcoin SPV checkpoint for `network`.
-    /// WIRING: governance/genesis checkpoint installation surface paired with `register_domain`.
-    pub fn pin_bitcoin_anchor(&mut self, network: impl Into<String>, anchor: PinnedBitcoinAnchor) {
+    #[cfg(test)]
+    pub(crate) fn pin_bitcoin_anchor(
+        &mut self,
+        network: impl Into<String>,
+        anchor: PinnedBitcoinAnchor,
+    ) {
         self.pinned_bitcoin_anchors.insert(network.into(), anchor);
     }
 
     /// Installs or updates the consensus-pinned Tendermint commit anchor for `network`.
-    /// WIRING: governance/genesis validator-set anchor surface paired with `register_domain`.
-    pub fn pin_tendermint_anchor(
+    #[cfg(test)]
+    pub(crate) fn pin_tendermint_anchor(
         &mut self,
         network: impl Into<String>,
         anchor: crate::cross_domain::external::tendermint::PinnedTendermintAnchor,
@@ -2503,8 +2500,8 @@ impl IntakeState {
     }
 
     /// Installs or updates the consensus-pinned modular DA committee for `network`.
-    /// WIRING: governance/genesis DA committee surface paired with `register_domain`.
-    pub fn pin_da_committee(
+    #[cfg(test)]
+    pub(crate) fn pin_da_committee(
         &mut self,
         network: impl Into<String>,
         committee: crate::cross_domain::external::da_sampling::PinnedDaCommittee,
@@ -2513,8 +2510,8 @@ impl IntakeState {
     }
 
     /// Installs or updates the consensus-pinned `HotStuff` epoch committee for `network`.
-    /// WIRING: governance/genesis `HotStuff` validator-set surface paired with `register_domain`.
-    pub fn pin_hotstuff_committee(
+    #[cfg(test)]
+    pub(crate) fn pin_hotstuff_committee(
         &mut self,
         network: impl Into<String>,
         committee: crate::cross_domain::external::hotstuff::PinnedHotStuffCommittee,
@@ -2524,8 +2521,8 @@ impl IntakeState {
     }
 
     /// Installs or updates the consensus-pinned Bullshark DAG-BFT committee for `network`.
-    /// WIRING: governance/genesis DAG-BFT validator-set surface paired with `register_domain`.
-    pub fn pin_dag_committee(
+    #[cfg(test)]
+    pub(crate) fn pin_dag_committee(
         &mut self,
         network: impl Into<String>,
         committee: crate::cross_domain::external::dag_bft::PinnedDagCommittee,
@@ -2534,8 +2531,8 @@ impl IntakeState {
     }
 
     /// Installs or updates the consensus-pinned `Casper-FFG` epoch committee for `network`.
-    /// WIRING: governance/genesis `Casper-FFG` validator-set surface paired with `register_domain`.
-    pub fn pin_casper_ffg_committee(
+    #[cfg(test)]
+    pub(crate) fn pin_casper_ffg_committee(
         &mut self,
         network: impl Into<String>,
         committee: crate::cross_domain::external::casper_ffg::PinnedFfgCommittee,
@@ -2545,8 +2542,8 @@ impl IntakeState {
     }
 
     /// Installs or updates the consensus-pinned `Mysticeti` `DAG` committee for `network`.
-    /// WIRING: governance/genesis `Mysticeti` validator-set surface paired with `register_domain`.
-    pub fn pin_mysticeti_committee(
+    #[cfg(test)]
+    pub(crate) fn pin_mysticeti_committee(
         &mut self,
         network: impl Into<String>,
         committee: crate::cross_domain::external::mysticeti_dag::PinnedMysticetiCommittee,
@@ -2556,8 +2553,8 @@ impl IntakeState {
     }
 
     /// Installs or updates the consensus-pinned `BitVM2` `PoW` covenant anchor for `network`.
-    /// WIRING: governance/genesis `BitVM2` checkpoint & program surface paired with `register_domain`.
-    pub fn pin_bitvm_anchor(
+    #[cfg(test)]
+    pub(crate) fn pin_bitvm_anchor(
         &mut self,
         network: impl Into<String>,
         anchor: crate::cross_domain::external::bitvm_covenant::PinnedBitVmAnchor,
@@ -2568,7 +2565,8 @@ impl IntakeState {
     /// Installs or updates the consensus-pinned Babylon EOTS epoch-key table
     /// for `network`. WIRING: governance/genesis EOTS pin paired with
     /// `register_domain`'s admission and `adjudicate_babylon_eots_equivocation`.
-    pub fn pin_babylon_eots_anchor(
+    #[cfg(test)]
+    pub(crate) fn pin_babylon_eots_anchor(
         &mut self,
         network: impl Into<String>,
         pinned: crate::cross_domain::external::babylon_eots::PinnedBabylonEots,
@@ -2581,7 +2579,8 @@ impl IntakeState {
     /// KMZ parameters for `network`. WIRING: genesis/test initializer; the
     /// production door is `GovernanceAction::PinExternalAnchor` ->
     /// [`Self::install_pinned_anchor`].
-    pub fn pin_nipopow_genesis(
+    #[cfg(test)]
+    pub(crate) fn pin_nipopow_genesis(
         &mut self,
         network: impl Into<String>,
         genesis: crate::cross_domain::external::nipopow::PinnedNipopowGenesis,
@@ -2615,7 +2614,8 @@ impl IntakeState {
     /// and `k`-cluster parameters for `network`. WIRING: genesis/test
     /// initializer; the production door is
     /// `GovernanceAction::PinExternalAnchor` -> [`Self::install_pinned_anchor`].
-    pub fn pin_ghostdag_anchor(
+    #[cfg(test)]
+    pub(crate) fn pin_ghostdag_anchor(
         &mut self,
         network: impl Into<String>,
         anchor: crate::cross_domain::external::ghostdag::PinnedGhostdagAnchor,
@@ -2657,7 +2657,7 @@ impl IntakeState {
     /// Installs the `Ouroboros Praos` stake distribution of `stake.epoch` for
     /// `network`. WIRING: genesis/test initializer; the production door is
     /// `GovernanceAction::PinExternalAnchor` -> [`Self::install_pinned_anchor`].
-    pub fn pin_ouroboros_epoch(
+    pub(crate) fn pin_ouroboros_epoch(
         &mut self,
         network: impl Into<String>,
         stake: crate::cross_domain::external::ouroboros_mithril::EpochStake,
@@ -2697,19 +2697,6 @@ impl IntakeState {
         PinnedExternalAnchor::Ghostdag(anchor.clone()).validate()?;
         self.pinned_ghostdag_anchors.insert(network.into(), anchor);
         Ok(())
-    }
-
-    /// Installs or updates the consensus-pinned `HoneyBadgerBFT` epoch
-    /// committee for `network`. WIRING: genesis/test initializer; the
-    /// production door is `GovernanceAction::PinExternalAnchor` ->
-    /// [`Self::install_pinned_anchor`].
-    pub fn pin_honeybadger_committee(
-        &mut self,
-        network: impl Into<String>,
-        committee: crate::cross_domain::external::honeybadger_bft::PinnedHoneyBadgerCommittee,
-    ) {
-        self.pinned_honeybadger_committees
-            .insert(network.into(), committee);
     }
 
     /// Installs the `HoneyBadgerBFT` committee for `network` only if it is a

@@ -4222,7 +4222,7 @@ mod tests {
 
     #[test]
     fn a_scheduled_fork_waits_out_its_challenge_window_before_it_activates() {
-        use crate::cross_domain::external::FORK_SCHEDULE_CHALLENGE_WINDOW_BLOCKS as WINDOW;
+        use crate::cross_domain::external::intake::FORK_SCHEDULE_CHALLENGE_WINDOW_BLOCKS as WINDOW;
 
         let poster = addr(9);
         let (mut state, key) = registered_for_forks(request(poster), 16, 10);
@@ -4268,7 +4268,7 @@ mod tests {
 
     #[test]
     fn a_refuted_fork_is_cancelled_and_its_proposer_slashed_to_the_challenger() {
-        use crate::cross_domain::external::FORK_SCHEDULE_CHALLENGE_WINDOW_BLOCKS as WINDOW;
+        use crate::cross_domain::external::intake::FORK_SCHEDULE_CHALLENGE_WINDOW_BLOCKS as WINDOW;
 
         let poster = addr(9);
         let challenger = addr(77);
@@ -4351,7 +4351,7 @@ mod tests {
 
     #[test]
     fn a_fork_challenge_after_the_window_is_refused() {
-        use crate::cross_domain::external::FORK_SCHEDULE_CHALLENGE_WINDOW_BLOCKS as WINDOW;
+        use crate::cross_domain::external::intake::FORK_SCHEDULE_CHALLENGE_WINDOW_BLOCKS as WINDOW;
 
         let poster = addr(9);
         let challenger = addr(77);
@@ -4391,7 +4391,7 @@ mod tests {
 
     #[test]
     fn a_pinned_network_fork_cannot_come_early_and_a_bonded_prover_may_queue_it() {
-        use crate::cross_domain::external::FORK_SCHEDULE_CHALLENGE_WINDOW_BLOCKS as WINDOW;
+        use crate::cross_domain::external::intake::FORK_SCHEDULE_CHALLENGE_WINDOW_BLOCKS as WINDOW;
 
         let poster = addr(19);
         let prover = addr(29);

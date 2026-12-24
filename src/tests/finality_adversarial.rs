@@ -11,7 +11,7 @@
 //!
 //! * **1.1 Equivocation:** a vote the same voter casts for a DIFFERENT hash still
 //!   does not count, BUT a `DoubleSign` slashing evidence is now
-//!   PRODUCED and passed through the existing `submit_registry_slashing_report` path,
+//!   PRODUCED and rides in the next block this node produces,
 //!   leading to a real slash (see `equivocation_generates_slashing_evidence`).
 //! * **1.3 Invalid signature:** `add_prevote`/`add_precommit` now verify the individual BLS
 //!   signature AT INGEST (Option A). An invalid signature
@@ -680,7 +680,11 @@ fn equivocation_slashing_record_survives_snapshot_roundtrip() {
     let (honest_bls, honest_pk) = make_test_key(55);
 
     let consensus = Arc::new(PoWEngine::new(0));
-    let mut bc = Blockchain::new(consensus, None, 45262, None);
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = crate::persistence::db::Storage::new(dir.path().to_str().unwrap()).expect("store");
+    let metrics = Arc::new(crate::core::metrics::Metrics::new().expect("metrics"));
+    let mut bc =
+        Blockchain::new(consensus, Some(store), 45262, None).with_metrics(Arc::clone(&metrics));
     bc.state.add_balance(&honest, 10_000);
     bc.state.add_validator(honest, 10_000);
     bc.state.add_validator(equivocator, 10_000);
@@ -738,6 +742,27 @@ fn equivocation_slashing_record_survives_snapshot_roundtrip() {
         SlashingProof::DoubleSign { .. }
     ));
 
+    // The operator reads of it: the counter, and an alarm row that a restart
+    // finds again.
+    assert_eq!(metrics.slashing_events_total.get(), 1);
+    let logged = bc.quarantine_ledger.clone();
+    let row = logged
+        .quarantined_entities
+        .get(equivocator.as_bytes())
+        .expect("the offender is on the ledger");
+    assert!(matches!(
+        row.reason,
+        crate::registry::QuarantineReason::OperatorSlash(_)
+    ));
+    assert_eq!(logged.alarms.len(), 1);
+    assert_eq!(
+        logged.alarms.values().next().unwrap().code,
+        "OPERATOR_SLASH"
+    );
+    let _ = bc.produce_block(honest).expect("a block without a slash");
+    assert_eq!(metrics.slashing_events_total.get(), 1);
+    assert_eq!(bc.quarantine_ledger, logged);
+
     // Take a snapshot -> restore it.
     let params = StateSnapshotV2Params {
         height: cp,
@@ -767,6 +792,14 @@ fn equivocation_slashing_record_survives_snapshot_roundtrip() {
         history_after[0].report.proof,
         SlashingProof::DoubleSign { .. }
     ));
+
+    // A start reads the ledger back from the store. (The balances of this
+    // chain were set by hand, so no replay reaches its state.)
+    let stored = bc
+        .storage
+        .as_ref()
+        .and_then(|store| store.load_quarantine_ledger().expect("readable"));
+    assert_eq!(stored, Some(logged));
 }
 
 // Repeated invalid signatures -> rate-limit based slash

@@ -40,22 +40,22 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Event kind an origin application emits to name its Budlum payout.
-pub const APP_BINDING_CLAIM_KIND: &[u8] = b"budlum/app_binding/claim/v1";
+pub(crate) const APP_BINDING_CLAIM_KIND: &[u8] = b"budlum/app_binding/claim/v1";
 /// Event kind a domain's `app_binding` executor emits after carrying out a call.
-pub const APP_BINDING_FULFILLED_KIND: &[u8] = b"budlum/app_binding/fulfilled/v1";
+pub(crate) const APP_BINDING_FULFILLED_KIND: &[u8] = b"budlum/app_binding/fulfilled/v1";
 /// Upper bound of an origin application, executor or recipient identifier.
-pub const MAX_APP_BINDING_IDENTIFIER_BYTES: usize = 256;
+const MAX_APP_BINDING_IDENTIFIER_BYTES: usize = 256;
 /// Registered applications held in state.
-pub const MAX_APP_BINDING_APPS: usize = 10_000;
+pub(crate) const MAX_APP_BINDING_APPS: usize = 10_000;
 /// Recent payments held in state for payment proofs; older rows leave the
 /// window (an indexer keeps the history).
-pub const APP_BINDING_PAYMENT_WINDOW: usize = 10_000;
+const APP_BINDING_PAYMENT_WINDOW: usize = 10_000;
 /// Open intents held in state.
-pub const MAX_APP_BINDING_OPEN_INTENTS: usize = 10_000;
+const MAX_APP_BINDING_OPEN_INTENTS: usize = 10_000;
 /// Unrefunded intents one sender may hold at once.
-pub const MAX_BINDING_INTENTS_PER_SENDER: usize = 16;
+const MAX_BINDING_INTENTS_PER_SENDER: usize = 16;
 /// Bids one intent may hold.
-pub const MAX_APP_BINDING_BIDS_PER_INTENT: usize = 16;
+const MAX_APP_BINDING_BIDS_PER_INTENT: usize = 16;
 /// Legacy claim messages retained from the pre-watermark replay registry.
 ///
 /// New claims do not add rows: each application now carries a constant-size
@@ -63,10 +63,10 @@ pub const MAX_APP_BINDING_BIDS_PER_INTENT: usize = 16;
 /// tests can reproduce a chain whose old set had reached its ceiling.
 pub const MAX_APP_BINDING_USED_MESSAGES: usize = 100_000;
 /// The farthest deadline an intent may name, in blocks from now.
-pub const MAX_APP_BINDING_INTENT_HORIZON_BLOCKS: u64 = 100_000;
+const MAX_APP_BINDING_INTENT_HORIZON_BLOCKS: u64 = 100_000;
 /// The award must leave a bidder time to act, rather than imposing a
 /// liveness obligation on a bid just as the intent expires.
-pub const MIN_APP_BINDING_AWARD_WINDOW_BLOCKS: u64 = 600;
+const MIN_APP_BINDING_AWARD_WINDOW_BLOCKS: u64 = 600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum AppBindingStatus {
@@ -298,7 +298,7 @@ pub enum AppBindingTx {
 /// The 32-byte message an externally owned application signs (EIP-191
 /// personal sign) to name its Budlum payout.
 #[must_use]
-pub fn eoa_claim_hash(
+pub(crate) fn eoa_claim_hash(
     chain_id: u64,
     app_binding_id: [u8; 32],
     payout: Address,
@@ -537,7 +537,7 @@ pub fn origin_emitter(origin: &[u8]) -> Address {
 
 /// The payload hash of the claim event an application emits.
 #[must_use]
-pub fn claim_payload_hash(app_binding_id: [u8; 32], payout: Address) -> [u8; 32] {
+pub(crate) fn claim_payload_hash(app_binding_id: [u8; 32], payout: Address) -> [u8; 32] {
     hash_fields_bytes(&[
         b"BDLM_APP_BINDING_CLAIM_EVENT_V1",
         &app_binding_id,
@@ -548,7 +548,7 @@ pub fn claim_payload_hash(app_binding_id: [u8; 32], payout: Address) -> [u8; 32]
 /// The payload hash of the fulfilment event the executor emits: the intent,
 /// the target, the call, the value, the beneficiary and the solver.
 #[must_use]
-pub fn fulfilled_payload_hash(
+pub(crate) fn fulfilled_payload_hash(
     intent: &AppBindingIntent,
     origin_app: &[u8],
     solver: Address,
@@ -660,7 +660,7 @@ impl AppBindingRegistry {
 
     /// The application whose mirror account is `mirror`, if any.
     #[must_use]
-    pub fn by_mirror(&self, mirror: &Address) -> Option<&AppBindingApp> {
+    fn by_mirror(&self, mirror: &Address) -> Option<&AppBindingApp> {
         self.apps.values().find(|app| &app.mirror_account == mirror)
     }
 
@@ -750,7 +750,7 @@ impl AppBindingRegistry {
     /// # Errors
     ///
     /// Returns an error if the operation fails.
-    pub fn register_with_authority(
+    fn register_with_authority(
         &mut self,
         domain_key: u32,
         origin_app: Vec<u8>,

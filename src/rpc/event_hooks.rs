@@ -224,11 +224,8 @@ fn mac(secret: &[u8], timestamp: u64, body: &str) -> [u8; 32] {
 }
 
 /// The `Budlum-Signature` value of a delivery of `body` at `timestamp`.
-///
-/// exposed for: a backend or its tests building the header a delivery
-/// carries; the node signs every delivery with it.
 #[must_use]
-pub fn signature_header(secret: &[u8], timestamp: u64, body: &str) -> String {
+pub(crate) fn signature_header(secret: &[u8], timestamp: u64, body: &str) -> String {
     format!(
         "t={timestamp},v1={}",
         hex::encode(mac(secret, timestamp, body))

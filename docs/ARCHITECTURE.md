@@ -317,12 +317,10 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-  subgraph sg4[Wallet-side key derivation]
+  subgraph sg4[Wallet side: the same functions, no key derivation]
 
-    Seed[wallet_seed 32 bytes] --> DS[derive_spend_secret SHA3-256 seed // commitment -> u64]
-    Seed --> DB[derive_blinding SHA3-256 seed // counter -> u64]
-    Seed --> DV[derive_view_key SHA3-256 seed // 0xVIEW -> 32 bytes]
-    Addr[address] --> Tag[address_to_recipient_tag SHA3-256 -> u64]
+    WC[privacy_commit amount blinding recipient_tag] --> Same[bytes of the note-packing crate]
+    WN[privacy_nullifier secret] --> Same
   end
 
   subgraph sg5[PrivacyCommit opcode -0x20]
@@ -637,62 +635,50 @@ stateDiagram-v2
   end note
 ```
 
-## 19. Wallet: complete signing + privacy + TEE pipeline
+## 19. Wallet: from 24 words to a signed transaction
 
 ```mermaid
 flowchart TD
   subgraph sg26[Key derivation]
 
-    Entropy[CSPRNG 16/32 bytes getrandom] --> Mnemonic[BIP39 2048-word English wordlist]
-    Mnemonic --> Checksum[checksum verify: SHA256 first N bits]
-    Mnemonic --> Seed[PBKDF2-HMAC-SHA512 2048 iterations -> 32 bytes]
-    Seed --> SLIP10[SLIP-10 Ed25519 hardened HD m/44'/coin'/account']
-    SLIP10 --> SigningKey[ed25519_dalek SigningKey]
-    SigningKey --> VerifyingKey[VerifyingKey 32 bytes]
-    VerifyingKey --> Address[SHA3-256 -> BudlumAddress]
+    Entropy[CSPRNG 32 bytes] --> Mnemonic[BIP39 24 words, 12 refused]
+    Mnemonic --> Checksum[checksum verified on import]
+    Mnemonic --> Root["RootSecret (BDLM_KDF_ROOT_V1, optional password)"]
+    Root --> Ed[Ed25519 branch]
+    Root --> Mldsa[ML-DSA-87 branch]
+    Root --> Device[per-device hash key branch]
+    Root --> Recovery[recovery branch]
+    Ed --> Policy[account policy]
+    Mldsa --> Policy
+    Device --> Policy
+    Recovery --> Policy
+    Policy --> Address[Address V5]
   end
 
-  subgraph sg27[V4 transaction signing]
+  subgraph sg27[Policy transaction signing]
 
-    Payload[Transaction payload] --> Canonical[canonical_signing_hash V4]
-    Canonical --> Fields["chain_id + nonce + to + amount + fee + data + type"]
-    Fields --> Preimage[SHA3-256 domain-separated preimage]
-    Preimage --> Ed25519Sign[SigningKey.sign preimage]
-    Ed25519Sign --> Signature[ed25519 Signature 64 bytes]
-    Signature --> Tx["Transaction: payload + signature + V4 marker"]
+    Payload[TxV10 body] --> Hash[signing_hash_v10 binds chain id, nonce, fee and body]
+    Hash --> SignEd[Ed25519 signature]
+    Hash --> SignMldsa[ML-DSA-87 signature]
+    Hash --> SignDevice[device hash signature, one leaf each]
+    SignEd --> Tx[signed transaction]
+    SignMldsa --> Tx
+    SignDevice --> Tx
   end
 
-  subgraph sg28[Privacy key derivation]
+  subgraph sg28[Data keys]
 
-    Seed --> SpendSecret[derive_spend_secret seed // commitment -> u64]
-    Seed --> Blinding[derive_blinding seed // counter -> u64]
-    Seed --> ViewKey[derive_view_key seed // 0xVIEW -> 32 bytes]
-    SpendSecret --> Nullifier[Poseidon secret DOMAIN_NULLIFIER]
-    Blinding --> Commit[Poseidon3 amount blinding recipient_tag]
-  end
-
-  subgraph sg29[TEE execution-time confidentiality]
-
-    TeeConfig[TeeBackendKind: None/ClientSgx/ServerNitro]
-    TeeConfig -->|None| NoTee[Plaintext signing path]
-    TeeConfig -->|Sgx/Nitro| TeeRuntime[TeeRuntime.seal_private_intent]
-    TeeRuntime -->|available| Sealed[Sealed intent -> enclave]
-    TeeRuntime -->|unavailable| FailClosed[FAIL-CLOSED: refuse plaintext]
+    Entropy2[the same 32 bytes] --> DataRoot[DataRoot]
+    DataRoot --> Content[content, catalog and vault keys]
+    DataRoot -->|"guardian_shares(t, n)"| Shares[n guardian shares]
+    Shares -->|any t of them| Rebuild[the Data Root again]
+    Rebuild --> Data[opens the data, never spends]
   end
 
   subgraph sg30[Memory safety]
 
-    Drop["Wallet::drop"] --> ZeroizeMnemonic[mnemonic.zeroize]
-    Drop --> ZeroizeSeed[seed.zeroize]
-    Drop --> ZeroizeKey[signing_key zeroize internal]
-  end
-
-  subgraph sg31[Social recovery]
-
-    Root[Data Root] -->|"DataRoot::guardian_shares(t, n)"| Shares[n guardian shares]
-    Shares -->|any t of them| Rebuild[the Data Root again]
-    Rebuild --> Data[opens the data, never spends]
-    Backup[recovery secret of the account policy] --> Rotate[new account keys]
+    Drop[WalletV3 dropped] --> ZeroizeMnemonic[mnemonic wiped]
+    Drop --> ZeroizeRoot[root secret wiped]
   end
 ```
 
@@ -1069,8 +1055,7 @@ flowchart TD
 
 ```mermaid
 flowchart LR
-  Seed[Wallet seed] --> Derive["derive_spend_secret + derive_blinding"]
-  Derive --> Note[PrivateNoteInput / PrivateNoteOutput]
+  Owner[Note owner picks secret and blinding] --> Note[note: amount, blinding, recipient tag]
   Note --> Commit[PrivacyCommit opcode -> Poseidon3]
   Commit --> Reg[L1NoteRegistry live_commitments]
   Note --> Null[NullifierCheck opcode -> Poseidon]
@@ -1078,26 +1063,22 @@ flowchart LR
   Reg --> Transfer[PrivateTransferSubmit tx]
   Transfer --> Verify[SumConservation opcode]
   Transfer --> Apply["apply_transfer: remove commitment + insert nullifier"]
-  ViewKey[View key disclosure] -. selective .-> Audit[Auditor / authority]
-  TEE[TEE opt-in] -. encrypt .-> Note
 ```
 
 ## 27. Wallet-core architecture
 
 ```mermaid
 flowchart TD
-  Entropy[CSPRNG entropy] --> BIP39[BIP39 mnemonic 12/24 words]
-  BIP39 --> Seed[PBKDF2 -> 32-byte seed]
-  Seed --> SLIP10[SLIP-10 Ed25519 HD derivation]
-  SLIP10 --> KeyPair["SigningKey + VerifyingKey"]
-  KeyPair --> Address[SHA3-256 -> BudlumAddress]
-  KeyPair --> Sign[V4 canonical signing]
-  Seed --> Privacy[derive_spend_secret / derive_blinding]
-  Seed --> ViewKey[derive_view_key]
-  TEE[TeeRuntime opt-in] -. seal .-> Sign
-  Zeroize[Zeroize on drop] -. cleanup .-> Seed
-  Zeroize -. cleanup .-> BIP39
-  Shares[t of n guardian shares] -. rebuild .-> Root[Data Root, never the seed]
+  Entropy[CSPRNG entropy, 32 bytes] --> V3[wallet_v3: 24 words and the root secret]
+  V3 --> Policy[crypto::auth_policy: three keys, one message]
+  Policy --> Transfer[transfer: signed_transfer_v10_json]
+  Safety[tx_safety: a stale simulation is not signed] --> Transfer
+  Trust[follow: from a stored trust to a checkpoint] --> Ldf[ldf: dual-lane certificates and deep locks]
+  Ldf --> Bns[bns: a name is proved against a header]
+  Bns --> Transfer
+  Bns --> Bundle[app_bundle: a site is the bundle its name commits to]
+  Entropy --> DataRoot[data_root: data keys and guardian shares]
+  Rpc[rpc: request bodies, feature rpc] -.-> Transfer
 ```
 
 ## 28. Governance lifecycle
@@ -3185,7 +3166,7 @@ real events or live state:
 | `bns_names_registered` | committed `BnsRegister` transactions |
 | `ai_requests_total` | committed `AiInferenceRequest` transactions |
 | `ai_outcomes_finalized` | registry outcome-length delta across apply |
-| `slashing_events_total` | QC fault slash, actionable registry slash, storage bond burn |
+| `slashing_events_total` | rows a committed block added to the slashing record |
 | `settlement_equivocations_detected` | drained finality equivocation reports |
 
 Cumulative getters are not bind points. A counter set from a running total

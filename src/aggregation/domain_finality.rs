@@ -55,7 +55,7 @@ pub const TAG_DOMAIN_TRANSITION_IN: &[u8] = b"BDLM_DOM_TRANS_IN_V1";
 /// Domain tag for the post-state output commitment of a domain transition claim.
 pub const TAG_DOMAIN_TRANSITION_OUT: &[u8] = b"BDLM_DOM_TRANS_OUT_V1";
 /// Domain tag for the in-circuit state-root transition commitment.
-pub const TAG_DOMAIN_TRANSITION_STEP: &[u8] = b"BDLM_DOM_TRANS_STEP_V1";
+pub(crate) const TAG_DOMAIN_TRANSITION_STEP: &[u8] = b"BDLM_DOM_TRANS_STEP_V1";
 
 /// Number of 32-bit little-endian limbs encoding `timestamp_ms: u128`.
 const TIMESTAMP_LIMBS: usize = 4;

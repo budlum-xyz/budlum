@@ -49,10 +49,10 @@ use crate::network::protocol::is_canonical_hash;
 ///
 /// Caps light-client memory against unbounded header-segment downloads between
 /// checkpoint advances while keeping full multi-epoch sync segments admissible.
-pub const MAX_LINKED_HEADERS: usize = 8_192;
+pub(crate) const MAX_LINKED_HEADERS: usize = 8_192;
 
 /// Maximum hop count permitted inside a single [`UniversalLightPacket`].
-pub const MAX_UNIVERSAL_ROUTE_HOPS: usize = 4;
+const MAX_UNIVERSAL_ROUTE_HOPS: usize = 4;
 
 /// Routing safety policy enforced by [`LightClient::verify_multi_hop_light_route`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -282,7 +282,6 @@ pub struct LightClient {
 /// What a light client's verified checkpoints rest on. Shown to the user
 /// beside every answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-/// WIRING: light-client surface - the sync doors that read it land with their wiring.
 pub enum TrustMode {
     /// The two lane majorities: the trusted lane sets' LDF certificates and,
     /// across set changes, the deep lock bridge chain.
@@ -722,14 +721,12 @@ impl LightClient {
     /// carry the root derived from `committee`, every entry must match a member, every signature
     /// must verify, and the quorum is the weight of the verified signers.
     ///
-    /// Convenience: exposed for light-client committee batch callers.
-    ///
     /// # Errors
     ///
     /// Returns [`LightClientError::VerificationFailed`] when the aggregated
     /// batch does not match the committee, carries a signature that does not
     /// verify, or does not meet `required_weight`.
-    pub fn verify_committee_batch<F>(
+    pub(crate) fn verify_committee_batch<F>(
         batch: &bud_proof::sigagg::AggregatedSignatureBatch,
         committee: &[bud_proof::sigagg::CommitteeMember],
         required_weight: u64,
@@ -1236,23 +1233,6 @@ impl LightClient {
         })
     }
 
-    /// Evaluates Phase-A dual finality parity between the native finality path
-    /// and a secondary zkVM proof (`TA8`).
-    ///
-    /// Convenience: exposed for checkpoint dual-finality callers.
-    #[must_use]
-    pub fn evaluate_checkpoint_phase_a(
-        domain_id: crate::domain::types::DomainId,
-        native_result: (bool, crate::domain::types::Hash32),
-        zkvm_result: Option<(bool, crate::domain::types::Hash32)>,
-    ) -> crate::cross_domain::external::phase_a_dual::PhaseAVerdict {
-        crate::cross_domain::external::phase_a_dual::evaluate_phase_a_dual(
-            domain_id,
-            native_result,
-            zkvm_result,
-        )
-    }
-
     /// Classifies a finalized checkpoint height against `proven_height` under
     /// the bounded batch-proof lag rule (`TA5`).
     ///
@@ -1261,11 +1241,8 @@ impl LightClient {
     pub const fn checkpoint_proof_status(
         block_height: u64,
         proven_height: u64,
-    ) -> crate::cross_domain::external::phase_a_dual::RootProofStatus {
-        crate::cross_domain::external::phase_a_dual::classify_root_proof_status(
-            block_height,
-            proven_height,
-        )
+    ) -> crate::settlement::finality_gate::RootProofStatus {
+        crate::settlement::finality_gate::classify_root_proof_status(block_height, proven_height)
     }
 
     /// Evaluates a cross-domain value gate against both the universal finality
@@ -1340,7 +1317,7 @@ impl RemoteStateView {
     /// Canonical commitment binding `remote_domain_id` and `remote_state_root`
     /// into `GlobalBlockHeader::domain_commitment_root`.
     #[must_use]
-    pub fn expected_domain_commitment(
+    pub(crate) fn expected_domain_commitment(
         remote_domain_id: u64,
         remote_state_root: &[u8; 32],
     ) -> [u8; 32] {
@@ -2863,7 +2840,7 @@ mod tests {
         state
             .settlement
             .domains
-            .restore_persisted(dom)
+            .register(dom)
             .expect("register domain");
         let mut facts = CryptoFacts::new();
         facts.record(ObservedScheme::Proof(AssumptionClass::Hash));

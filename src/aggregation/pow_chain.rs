@@ -45,7 +45,7 @@ use crate::cross_domain::external::bitcoin_spv::{sha256d, target_from_bits};
 use crate::domain::types::{ConsensusDomain, DomainCommitment, DomainId, Hash32};
 
 /// Bytes of a header.
-pub const HEADER_BYTES: usize = 80;
+pub(crate) const HEADER_BYTES: usize = 80;
 /// 32-bit words of a header.
 const HEADER_WORDS: u64 = 20;
 /// Words of a header where the parent hash, the Merkle root, the time and

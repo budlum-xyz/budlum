@@ -99,9 +99,7 @@ impl std::fmt::Display for PoaComplianceError {
 impl std::error::Error for PoaComplianceError {}
 
 /// Maximum compliance audit trail entries retained in memory.
-///
-/// Convenience: pub so compliance callers can observe the audit ring cap.
-pub const MAX_POA_COMPLIANCE_AUDIT_EVENTS: usize = 10_000;
+pub(crate) const MAX_POA_COMPLIANCE_AUDIT_EVENTS: usize = 10_000;
 
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct PoaComplianceRegistry {

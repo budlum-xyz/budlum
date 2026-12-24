@@ -24,19 +24,19 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// The longest multiaddress or gateway address a registration may carry.
-pub const MAX_OFFER_ADDRESS_BYTES: usize = 256;
+const MAX_OFFER_ADDRESS_BYTES: usize = 256;
 /// The most relay multiaddresses one registration may carry.
-pub const MAX_RELAY_ADDRESSES: usize = 8;
+const MAX_RELAY_ADDRESSES: usize = 8;
 /// The custody quota ceiling of an iOS opportunistic validator: 8 GiB.
 /// Defined in `budlum-types`, where the phone's quota manager reads the
 /// same constant.
 pub use budlum_types::MOBILE_OPPORTUNISTIC_MAX_QUOTA_BYTES;
 /// Epochs between a request and the moment it takes effect.
-pub const ACTIVATION_DELAY_EPOCHS: u64 = 1;
+const ACTIVATION_DELAY_EPOCHS: u64 = 1;
 /// Compressed BLS12-381 G2 public key length.
-pub const BLS_KEY_LEN: usize = 96;
+pub(crate) const BLS_KEY_LEN: usize = 96;
 /// Compressed BLS12-381 G1 proof-of-possession length.
-pub const BLS_POP_LEN: usize = 48;
+pub(crate) const BLS_POP_LEN: usize = 48;
 
 /// The class of a validator. Defined in `budlum-types` so the mobile
 /// core signs the same class tag this node verifies; re-exported here, so every

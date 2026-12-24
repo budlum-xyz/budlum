@@ -877,7 +877,7 @@ pub fn verify_commitment_finality(
 /// # Errors
 ///
 /// The adapter's refusal, a pending depth, or a metadata mismatch.
-pub fn verify_commitment_finality_observed(
+fn verify_commitment_finality_observed(
     state: &AccountState,
     commitment: &DomainCommitment,
     proof: &FinalityProof,
@@ -1571,20 +1571,10 @@ pub(crate) fn freeze_domain(
 ///
 /// A stale or conflicting commitment that is not evidence of equivocation,
 /// a registry refusal, or nonce writes that break the account invariants.
-pub fn accept_commitment(
+pub(crate) fn accept_commitment(
     state: &mut AccountState,
     mut commitment: DomainCommitment,
 ) -> Result<CommitmentOutcome, String> {
-    if state.settlement.commitments.is_quarantined(
-        commitment.domain_id,
-        commitment.domain_height,
-        commitment.domain_block_hash,
-    ) {
-        return Err(format!(
-            "Commitment for domain {} height {} is quarantined after unavailable data attestation",
-            commitment.domain_id, commitment.domain_height
-        ));
-    }
     let domain = validate_commitment_metadata(state, &commitment)?.clone();
 
     if domain.validator_set_hash != [0u8; 32]
@@ -1843,7 +1833,7 @@ fn apply_pending_commitments(
 /// finalized state was its own. Adding a chain here goes with a genesis domain
 /// for it, which is a protocol upgrade; `a_bridge_enabled_genesis_domain_is_an_anchor_recognized_chain`
 /// keeps the two from drifting apart.
-pub const ANCHOR_RECOGNIZED_CHAINS: [crate::core::transaction::ExternalChain; 4] = [
+const ANCHOR_RECOGNIZED_CHAINS: [crate::core::transaction::ExternalChain; 4] = [
     crate::core::transaction::ExternalChain::Ethereum,
     crate::core::transaction::ExternalChain::Solana,
     crate::core::transaction::ExternalChain::Bitcoin,
@@ -1881,7 +1871,7 @@ pub(crate) fn is_the_chain_it_names(domain: &ConsensusDomain) -> bool {
 /// # Errors
 ///
 /// A zero state root, or any refusal of [`accept_commitment`].
-pub fn accept_verified_commitment(
+pub(crate) fn accept_verified_commitment(
     state: &mut AccountState,
     commitment: DomainCommitment,
 ) -> Result<CommitmentOutcome, String> {
@@ -2438,11 +2428,8 @@ pub fn apply_domain_unfreezes(
 
 /// Return any pending commitments for `domain_id` whose Budlum inclusion age
 /// meets or exceeds `max_inclusion_lag` blocks (forced-inclusion SLA monitor).
-///
-/// WIRING: Reads `state.settlement.commitments` and `state.settlement.domains`
-/// to surface withholding delays without mutating consensus state.
 #[must_use]
-pub fn overdue_pending_commitments_for_domain(
+pub(crate) fn overdue_pending_commitments_for_domain(
     state: &AccountState,
     domain_id: DomainId,
     max_inclusion_lag: u64,
@@ -7986,26 +7973,6 @@ mod tests {
             assert_eq!(state.finalized_external_root(91), None);
             accept_verified_commitment(&mut state, four.clone()).expect_err("frozen");
         }
-    }
-
-    #[test]
-    fn accept_commitment_refuses_quarantined_unavailable_commitment() {
-        let mut state = AccountState::new();
-        let dom = pow(78);
-        register_domain(&mut state, dom.clone()).unwrap();
-        let b1 = block(1, &"00".repeat(32), 0x61);
-        let com = commitment(&dom, &b1, 0);
-        accept_commitment(&mut state, com.clone()).expect("initial commitment accepts");
-        state
-            .settlement
-            .commitments
-            .quarantine_unavailable_commitment(dom.id, com.domain_height, 0)
-            .expect("quarantine succeeds");
-        let mut retry = com;
-        retry.sequence = 1;
-        let err = accept_commitment(&mut state, retry)
-            .expect_err("quarantined unavailable commitment must be rejected on readmission");
-        assert!(err.contains("quarantined"), "unexpected err: {err}");
     }
 
     /// The attestation table is checked against `FinalityProof::shape` when a

@@ -54,7 +54,6 @@ use std::time::Duration;
 
 /// The relayer CLI configuration, permissionless.
 #[derive(Debug, Clone)]
-/// exposed for: public surface of this module - production readers land with the wiring change.
 struct RelayerConfig {
     pub eth_rpc_url: String,
     /// Additional independent Ethereum RPC endpoints for multi-source
@@ -647,7 +646,7 @@ fn print_usage() {
     eprintln!(
         "  - Slashing: the relayer_invalid_proof tag leads to a 100% MaliciousBehaviour slash"
     );
-    eprintln!("  - Challenge: open relayer set + bad relay challenge via bud_submitSlashingReport");
+    eprintln!("  - Challenge: the evidence in a block slashes; no node takes a report over RPC");
 }
 
 /// Validates the config and initialises the Ethereum and Budlum clients.

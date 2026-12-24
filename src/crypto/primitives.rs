@@ -576,7 +576,7 @@ impl ValidatorKeys {
     /// seed under its own domain tag so the key file stays the one secret a
     /// validator keeps. `None` for a key set without a lane seed.
     #[must_use]
-    pub fn hcle_seed(&self) -> Option<Zeroizing<[u8; 32]>> {
+    pub(crate) fn hcle_seed(&self) -> Option<Zeroizing<[u8; 32]>> {
         use sha3::Digest as _;
         let seed = self.lane_seed.as_ref()?;
         // Lane A hashes with the SHAKE/SHA-3 family, so its HCLE seed does too.
@@ -750,14 +750,11 @@ impl ValidatorKeys {
 
     /// Open the sealed key file bytes `bytes` with `password`.
     ///
-    /// exposed for: a caller that holds the password itself instead of
-    /// reading it from the environment ([`ValidatorKeys::load`] does that).
-    ///
     /// # Errors
     ///
     /// Bytes that are not a sealed file, a wrong password, or a sealed key
     /// set of the wrong shape.
-    pub fn load_sealed_bytes(bytes: &[u8], password: &str) -> Result<Self, CryptoError> {
+    pub(crate) fn load_sealed_bytes(bytes: &[u8], password: &str) -> Result<Self, CryptoError> {
         let text = std::str::from_utf8(bytes)
             .map_err(|_| CryptoError::InvalidKey("the sealed key file is not text".into()))?;
         let secret = super::key_file::open(text, password).map_err(CryptoError::InvalidKey)?;

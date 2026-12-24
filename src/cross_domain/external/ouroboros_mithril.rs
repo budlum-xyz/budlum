@@ -74,7 +74,7 @@ use crate::cross_domain::external::spec::{
     VerificationPolicy,
 };
 use crate::crypto::facts::ObservedScheme;
-use crate::crypto::primitives::{verify_signature, KeyPair};
+use crate::crypto::primitives::verify_signature;
 use crate::crypto::scheme::SchemeId;
 use serde::{Deserialize, Serialize};
 
@@ -84,22 +84,13 @@ pub const MAX_PAYLOAD_BYTES: usize = 512 * 1024;
 /// A ceiling on the certificate's signers. Cardano mainnet has run past three
 /// thousand registered pools; a certificate with more entries than this is a
 /// payload shape this adapter does not read.
-pub const MAX_SIGNERS: usize = 4_096;
+pub(crate) const MAX_SIGNERS: usize = 4_096;
 
 /// An Ed25519 public key is 32 bytes.
 pub const ED25519_PUBLIC_KEY_LEN: usize = 32;
 
 /// An Ed25519 signature is 64 bytes.
 pub const ED25519_SIGNATURE_LEN: usize = 64;
-
-/// An Ed25519 secret key's seed is 32 bytes.
-pub const ED25519_SECRET_KEY_LEN: usize = 32;
-
-/// A Mithril certificate's aggregated signature is a BLS12-381 G2 point in
-/// compressed form, 96 bytes. Carried so the certificate's own signature
-/// envelope has a length to check; the `SignedEntity` proof it binds is what
-/// the multi-signature actually attests.
-pub const MITHRIL_AGGREGATE_SIGNATURE_LEN: usize = 96;
 
 /// Note on the wire shape: `serde` derives for `[u8; 32]` and not for the
 /// 64-byte signature arrays, so signatures travel as `Vec<u8>` and
@@ -129,20 +120,20 @@ pub const ADAPTER_VERSION: u32 = 1;
 
 /// The prefix of every message this adapter verifies. Split from the body so
 /// the two never share a preimage by accident.
-pub const PRAOS_VOTE_TAG: &[u8] = b"BDLM_OUROBOROS_PRAOS_VOTE_V2";
+pub(crate) const PRAOS_VOTE_TAG: &[u8] = b"BDLM_OUROBOROS_PRAOS_VOTE_V2";
 
 /// The prefix of the Mithril certificate message.
-pub const MITHRIL_CERT_TAG: &[u8] = b"BDLM_MITHRIL_CERT_V2";
+const MITHRIL_CERT_TAG: &[u8] = b"BDLM_MITHRIL_CERT_V2";
 
 /// The prefix of a Praos equivocation digest.
-pub const EQUIVOCATION_TAG: &[u8] = b"BDLM_OUROBOROS_PRAOS_EQUIVOCATION_V1";
+pub(crate) const EQUIVOCATION_TAG: &[u8] = b"BDLM_OUROBOROS_PRAOS_EQUIVOCATION_V1";
 
 /// How much of the stake a Mithril certificate must carry, as a fraction of
 /// the registered total: two thirds, rounded up. Expressing it as a ratio
 /// keeps the number honest when the total is not divisible by three.
-pub const THRESHOLD_NUMERATOR: u128 = 2;
+const THRESHOLD_NUMERATOR: u128 = 2;
 /// See [`THRESHOLD_NUMERATOR`].
-pub const THRESHOLD_DENOMINATOR: u128 = 3;
+const THRESHOLD_DENOMINATOR: u128 = 3;
 
 /// `ceil(2 * total / 3)`, in checked arithmetic.
 ///
@@ -150,7 +141,7 @@ pub const THRESHOLD_DENOMINATOR: u128 = 3;
 ///
 /// [`AdapterError::ConsensusRule`] when `2 * total` overflows, which a stake
 /// distribution that large would have to be malformed to cause.
-pub fn mithril_threshold(total: u128) -> Result<u128, AdapterError> {
+pub(crate) fn mithril_threshold(total: u128) -> Result<u128, AdapterError> {
     let doubled = total
         .checked_mul(THRESHOLD_NUMERATOR)
         .ok_or_else(|| rule("the registered stake total overflows when doubled"))?;
@@ -163,7 +154,7 @@ pub fn mithril_threshold(total: u128) -> Result<u128, AdapterError> {
 
 /// The adapter id, derived from its name.
 #[must_use]
-pub fn praos_adapter_id() -> AdapterId {
+pub(crate) fn praos_adapter_id() -> AdapterId {
     AdapterId::from_name("cardano-praos-mithril-finality")
 }
 
@@ -309,10 +300,10 @@ impl PraosSlotProof {
 /// the stake cannot claim ten percent of the slots. A number between the
 /// ledger's own threshold and this bound is not told apart here; the
 /// certificate over the block is what a wrong slot has to get past.
-pub const MAX_ACTIVE_SLOT_COEFFICIENT_PPM: u128 = 220_000;
+pub(crate) const MAX_ACTIVE_SLOT_COEFFICIENT_PPM: u128 = 220_000;
 
 /// The lottery space, `2^64`.
-pub const LOTTERY_SPACE: u128 = 1u128 << 64;
+pub(crate) const LOTTERY_SPACE: u128 = 1u128 << 64;
 
 /// The largest threshold a validator holding `stake` out of `total` may be
 /// given, as `floor(stake * 2^64 * f_max / total)`.
@@ -321,7 +312,7 @@ pub const LOTTERY_SPACE: u128 = 1u128 << 64;
 ///
 /// [`AdapterError::ConsensusRule`] for a zero total or an arithmetic
 /// overflow.
-pub fn max_threshold_for(stake: u128, total: u128) -> Result<u128, AdapterError> {
+pub(crate) fn max_threshold_for(stake: u128, total: u128) -> Result<u128, AdapterError> {
     if total == 0 {
         return Err(rule("the registered stake total is zero"));
     }
@@ -351,7 +342,7 @@ fn push_scope(message: &mut Vec<u8>, network: &str, chain_id: u64) {
 /// The message the Praos slot proof signs: the producer commits to the chain,
 /// the slot, the block height, the state root and the VRF number it claims.
 #[must_use]
-pub fn praos_vote_message(
+pub(crate) fn praos_vote_message(
     network: &str,
     chain_id: u64,
     producer: &[u8; ED25519_PUBLIC_KEY_LEN],
@@ -374,7 +365,7 @@ pub fn praos_vote_message(
 /// The message a Mithril certificate signs: the chain, the certified height,
 /// the state root, and the epoch whose stake distribution certified it.
 #[must_use]
-pub fn mithril_certificate_message(
+pub(crate) fn mithril_certificate_message(
     network: &str,
     chain_id: u64,
     epoch: u64,
@@ -525,7 +516,7 @@ impl MithrilEvidence {
 
     /// The certificate message every signer signed.
     #[must_use]
-    pub fn certificate_message(&self, network: &str) -> Vec<u8> {
+    pub(crate) fn certificate_message(&self, network: &str) -> Vec<u8> {
         mithril_certificate_message(
             network,
             self.chain_id,
@@ -556,7 +547,7 @@ pub struct PraosEquivocationProof {
 impl PraosEquivocationProof {
     /// Recompute the digest from the proof's own fields.
     #[must_use]
-    pub fn recomputed_digest(&self) -> [u8; 32] {
+    pub(crate) fn recomputed_digest(&self) -> [u8; 32] {
         let mut acc = Vec::with_capacity(512);
         acc.extend_from_slice(EQUIVOCATION_TAG);
         acc.extend_from_slice(&self.producer);
@@ -673,7 +664,7 @@ impl OuroborosMithrilAdapter {
 
     /// The pinned stake distribution for `epoch`.
     #[must_use]
-    pub fn epoch_stake(&self, epoch: u64) -> Option<&EpochStake> {
+    pub(crate) fn epoch_stake(&self, epoch: u64) -> Option<&EpochStake> {
         self.epochs.iter().find(|entry| entry.epoch == epoch)
     }
 
@@ -682,7 +673,7 @@ impl OuroborosMithrilAdapter {
     /// # Errors
     ///
     /// Any [`AdapterError`].
-    pub fn verify_evidence(
+    pub(crate) fn verify_evidence(
         &self,
         evidence: &RawConsensusEvidence,
         policy: &VerificationPolicy,
@@ -1029,22 +1020,6 @@ fn signature_corruption(golden: &RawConsensusEvidence) -> Option<(usize, u8)> {
     Some((offset, signature.first().copied()? ^ 0x01))
 }
 
-/// The digest a Praos slot proof is identified by.
-///
-/// WIRING: the registry keys its recent-slot table by this digest, which is how
-/// a second block in one slot finds the first.
-#[must_use]
-pub fn slot_proof_digest(decoded: &MithrilEvidence) -> [u8; 32] {
-    crate::core::hash::hash_fields_bytes(&[
-        PRAOS_VOTE_TAG,
-        &decoded.slot_proof.producer,
-        &decoded.slot_proof.slot.to_le_bytes(),
-        &decoded.height.to_le_bytes(),
-        &decoded.state_root,
-        &decoded.slot_proof.vrf_output.to_le_bytes(),
-    ])
-}
-
 /// The address a producer's Ed25519 key maps to.
 #[must_use]
 pub fn producer_address(public_key: &[u8; ED25519_PUBLIC_KEY_LEN]) -> Address {
@@ -1110,21 +1085,6 @@ pub fn proof_of_equivocation(
     Some(proof)
 }
 
-/// A key pair helper for a registration ceremony that already holds seed
-/// material.
-///
-/// WIRING: the registration ceremony builds a signer key pair from the seed it
-/// was handed; no production line in this tree holds a Cardano seed yet.
-///
-/// # Errors
-///
-/// A seed the curve rejects.
-pub fn producer_keypair(seed: &[u8; ED25519_SECRET_KEY_LEN]) -> Result<KeyPair, AdapterError> {
-    KeyPair::from_seed(seed).map_err(|e| AdapterError::Unavailable {
-        reason: format!("the Ed25519 seed is not usable: {e}"),
-    })
-}
-
 fn rule(reason: impl Into<String>) -> AdapterError {
     AdapterError::ConsensusRule {
         rule: reason.into(),
@@ -1135,6 +1095,7 @@ fn rule(reason: impl Into<String>) -> AdapterError {
 pub(crate) mod tests {
     use super::*;
     use crate::cross_domain::external::selftest::{admit, ProbeOutcome};
+    use crate::crypto::primitives::KeyPair;
 
     pub(crate) const CHAIN_ID: u64 = 7_645_382;
     pub(crate) const NETWORK: &str = "cardano-mainnet";

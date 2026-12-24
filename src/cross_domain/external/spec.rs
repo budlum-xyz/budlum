@@ -253,7 +253,6 @@ impl ProofSystem {
     /// What the system's soundness rests on: Groth16 and PLONK on a
     /// pairing over an elliptic curve, the STARK systems on a hash function.
     #[must_use]
-    /// WIRING: cross-domain surface - the relayer/bridge doors that read it land with their wiring.
     pub const fn assumption_class(self) -> AssumptionClass {
         match self {
             Self::Groth16 | Self::Plonk => AssumptionClass::ClassicalPairing,
@@ -349,11 +348,8 @@ impl FinalityAttestation {
     /// sub-roots (`attested_block_hash`, `attested_event_root`,
     /// `attested_tx_root`). Returns `false` if any root or presence flag
     /// diverges.
-    ///
-    /// WIRING: the rule `ExternalFinalityAdapter::contradicts` applies when an
-    /// adapter names none of its own.
     #[must_use]
-    pub fn commits_same_roots(&self, other: &Self) -> bool {
+    pub(crate) fn commits_same_roots(&self, other: &Self) -> bool {
         use subtle::ConstantTimeEq;
         let same_state = self.state_root.ct_eq(&other.state_root);
         let same_block = optional_root_ct_eq(

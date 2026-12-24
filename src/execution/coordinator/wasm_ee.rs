@@ -36,7 +36,7 @@ use sha2::{Digest as _, Sha256};
 use sha3::Keccak256;
 
 /// Maximum WASM linear memory in 64 KiB pages (`1024 * 64 KiB = 64 MiB`).
-pub const MAX_WASM_MEMORY_PAGES: u32 = 1_024;
+const MAX_WASM_MEMORY_PAGES: u32 = 1_024;
 /// Maximum `CosmWasm` module bytecode size (2 MiB).
 pub const MAX_WASM_CODE_BYTES: usize = 2 * 1024 * 1024;
 
@@ -51,7 +51,7 @@ pub const FORBIDDEN_IBC_EXPORTS: &[&str] = &[
 ];
 
 /// Forbidden Cosmos / `CosmWasm` message families refused at runtime.
-pub const FORBIDDEN_COSMOS_SUBMSG_KEYS: &[&str] = &["staking", "distribution", "gov", "ibc"];
+const FORBIDDEN_COSMOS_SUBMSG_KEYS: &[&str] = &["staking", "distribution", "gov", "ibc"];
 
 fn read_leb_u32(buf: &[u8], cur: &mut usize) -> Result<u32, String> {
     let mut result = 0u32;

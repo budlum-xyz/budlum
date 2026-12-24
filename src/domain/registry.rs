@@ -19,10 +19,7 @@ pub const MIN_DOMAIN_OPERATOR_BOND: u64 = 50 * crate::tokenomics::BUD_UNIT;
 
 /// Most zk programs one domain may allow at the same time. Each entry is hashed into the
 /// registry leaf and checked on proof submission.
-///
-/// Convenience: pub so a domain operator can refuse past the same
-/// allowlist bound the registry enforces in this module.
-pub const MAX_ZK_PROGRAMS_PER_DOMAIN: usize = 64;
+pub(crate) const MAX_ZK_PROGRAMS_PER_DOMAIN: usize = 64;
 
 /// The maximum number of domains that may be kept registered.
 ///
@@ -459,44 +456,12 @@ impl ConsensusDomainRegistry {
             .unwrap_or_else(|| crate::crypto::facts::domain_quantum_class(&domain.kind))
     }
 
-    /// Restore a domain loaded back from storage.
-    ///
-    /// Persistence is not registration: a domain that was frozen before a
-    /// restart must come back frozen. Routing the load through `register`
-    /// dropped it at the register-as-Active rule and genesis bootstrap then
-    /// re-registered the same id as Active, so a freeze silently evaporated
-    /// across every restart. Every other registration shape check still
-    /// runs: a malformed stored record is refused here exactly as a
-    /// malformed fresh registration would be.
-    /// WIRING: domain surface - the producer/registry doors that read it land with their wiring.
-    pub fn restore_persisted(&mut self, domain: ConsensusDomain) -> Result<(), String> {
-        self.register_inner(domain, false)
-    }
-
     /// Performs the requested operation.
     ///
     /// # Errors
     ///
     /// Returns an error if the operation fails.
     pub fn register(&mut self, domain: ConsensusDomain) -> Result<(), String> {
-        self.register_inner(domain, true)
-    }
-
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.domains.len()
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.domains.is_empty()
-    }
-
-    fn register_inner(
-        &mut self,
-        domain: ConsensusDomain,
-        require_active: bool,
-    ) -> Result<(), String> {
         if self.domains.contains_key(&domain.id) {
             return Err(format!("Domain {} is already registered", domain.id));
         }
@@ -546,31 +511,27 @@ impl ConsensusDomainRegistry {
         if domain.operator == Some(crate::core::address::Address::zero()) {
             return Err(format!("Domain {} has invalid zero operator", domain.id));
         }
-        if require_active {
-            if let Some(op) = domain.operator {
-                // Count every leaf still occupying `self.domains` (including Retired
-                // leaves awaiting reclamation), because retired leaves still count
-                // against `MAX_REGISTERED_DOMAINS` and per-block root hashing.
-                let held = self
-                    .domains
-                    .values()
-                    .filter(|d| d.operator == Some(op))
-                    .count();
-                if held >= MAX_ACTIVE_DOMAINS_PER_OPERATOR {
-                    return Err(format!(
-                        "Domain {} rejected: operator already holds {held} domains \
+        if let Some(op) = domain.operator {
+            // Count every leaf still occupying `self.domains` (including Retired
+            // leaves awaiting reclamation), because retired leaves still count
+            // against `MAX_REGISTERED_DOMAINS` and per-block root hashing.
+            let held = self
+                .domains
+                .values()
+                .filter(|d| d.operator == Some(op))
+                .count();
+            if held >= MAX_ACTIVE_DOMAINS_PER_OPERATOR {
+                return Err(format!(
+                    "Domain {} rejected: operator already holds {held} domains \
                          (quota {MAX_ACTIVE_DOMAINS_PER_OPERATOR}); reclaim unused slots first",
-                        domain.id
-                    ));
-                }
+                    domain.id
+                ));
             }
         }
         // A new registration starts Active. Frozen and Retired are reached
         // only through `transition_status_checked`; registering straight into
-        // them would skip the lifecycle guard. Restoring persisted
-        // state is the one caller exempt from this, by the argument on
-        // `restore_persisted`.
-        if require_active && domain.status != DomainStatus::Active {
+        // them would skip the lifecycle guard.
+        if domain.status != DomainStatus::Active {
             return Err(format!(
                 "Domain {} must register as Active, not {:?}",
                 domain.id, domain.status
@@ -635,6 +596,16 @@ impl ConsensusDomainRegistry {
     }
 
     #[must_use]
+    pub fn len(&self) -> usize {
+        self.domains.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.domains.is_empty()
+    }
+
+    #[must_use]
     pub fn get(&self, id: DomainId) -> Option<&ConsensusDomain> {
         self.domains.get(&id)
     }
@@ -643,17 +614,16 @@ impl ConsensusDomainRegistry {
         self.domains.get_mut(&id)
     }
 
-    /// Performs the requested operation.
+    /// Set the status of domain `id`, whatever it was.
     ///
     /// # Errors
     ///
-    /// Returns an error if the operation fails.
+    /// The domain is not registered.
     ///
-    /// WIRING: library for production as of the Garden application-layer
-    /// removal. Its one non-test production caller was
-    /// `Blockchain::apply_verified_garden_commitment`'s equivocation freeze,
-    /// which went with the rest of the now-unreachable Garden commitment
-    /// write path; every remaining call site is a test.
+    /// This function is exposed for the tests, one of them
+    /// `tests/k4j_intent_security_and_canary_tests.rs`. A block freezes a domain
+    /// with `crate::settlement::domains::freeze_domain`, which freezes its bridge
+    /// guard too.
     pub fn set_status(&mut self, id: DomainId, status: DomainStatus) -> Result<(), String> {
         let domain = self
             .domains
@@ -1551,10 +1521,10 @@ mod tests {
             ConsensusDomainRegistry::new().root(),
             "a spent id is part of the committed registry"
         );
-        for refused in [reg.register(row.clone()), reg.restore_persisted(row)] {
-            let err = refused.expect_err("a spent id must not name a second domain");
-            assert!(err.contains("never given out again"), "{err}");
-        }
+        let err = reg
+            .register(row)
+            .expect_err("a spent id must not name a second domain");
+        assert!(err.contains("never given out again"), "{err}");
         assert_eq!(reg.root(), root_before, "a refusal changes nothing");
         assert!(reg.get(310).is_none());
     }

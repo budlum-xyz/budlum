@@ -1403,7 +1403,10 @@ impl Blockchain {
                         "Failed to apply block {} during init: {}. Corrupted database, exiting.",
                         block.index, e
                     );
+                    #[cfg(not(test))]
                     std::process::exit(1);
+                    #[cfg(test)]
+                    panic!("Block {} does not apply during init: {e}", block.index);
                 }
             };
             validator_snapshots.insert(
@@ -2090,12 +2093,7 @@ impl Blockchain {
 
     /// The reverse of `Self::freeze_poa_account`,
     /// with the same authority rules.
-    ///
-    /// WIRING: the direct-API half of the `PoA` compliance door, twin of
-    /// `freeze_poa_account`; the governance queue reaches the same code
-    /// through `apply_pending_poa_compliance`, and a direct actor
-    /// caller for this form is still to land.
-    pub fn unfreeze_poa_account(
+    pub(crate) fn unfreeze_poa_account(
         &mut self,
         domain_id: u32,
         admin: crate::core::address::Address,
@@ -2411,10 +2409,7 @@ impl Blockchain {
     }
 
     /// Writes the quarantine ledger if an event tagged it dirty. Called at
-    /// block close, and by the slashing-report path, which runs outside block
-    /// production: without the second call an operator slash would sit only
-    /// in memory until some later block closed, and a restart before that
-    /// loses the quarantine row and its alarm.
+    /// block close.
     fn flush_quarantine_ledger(&mut self) {
         if !self.quarantine_dirty {
             return;
@@ -3060,12 +3055,12 @@ impl Blockchain {
         if Self::ensure_certificate_matches_checkpoint(&ldf, &cert.checkpoint_hash).is_err() {
             return;
         }
-        self.feed_finality(height, &cert.checkpoint_hash, true);
+        self.feed_finality(height, &cert.checkpoint_hash);
     }
 
     /// Record a finality checkpoint whose LDF certificate (and, before the
     /// quantum alarm, BLS certificate) was verified.
-    fn feed_finality(&mut self, height: u64, checkpoint_hash: &str, with_bls: bool) {
+    fn feed_finality(&mut self, height: u64, checkpoint_hash: &str) {
         let (head_height, head_epoch) = self.chain.last().map_or((0, 0), |b| (b.index, b.epoch));
         let stalled = self.recovery_tracker.observe_finality_at_interval(
             head_height,
@@ -3088,7 +3083,6 @@ impl Blockchain {
         else {
             return;
         };
-        let _ = with_bls;
         // Only a checkpoint both lanes certified is canonical: the schemes
         // behind it are the lanes' hash signatures.
         if !self.state.settlement.ldf.certificates.contains_key(&height)
@@ -3719,143 +3713,6 @@ impl Blockchain {
             source_domain,
             height,
         )
-    }
-
-    /// Permissionless entry-point for slashing reports with an
-    /// Anti-spam fee.
-    ///
-    /// * `report.reporter` is the user submitting the report.
-    /// * If `reporter` is `None` (consensus-internal), no fee is charged.
-    /// * The fee (`RegistryParams::slashing_report_fee`) is debited from the
-    ///   Reporter's spendable balance. If the balance is insufficient the
-    ///   Report is rejected WITHOUT a state change.
-    /// * If the report is ACTIONABLE (i.e. `slash_from_report` actually
-    ///   Slashes the offender) the fee is refunded.
-    /// * A report arriving `Unverified` is refused before the fee is charged
-    ///   (CWE-347): this node cannot prove that two signatures in a
-    ///   double-sign proof belong to two blocks at the same height, because
-    ///   it does not hold the rival block. Reports reach the registry as
-    ///   `ConsensusVerified` only through the consensus path, where the
-    ///   aggregator verifies equivocation against the validator snapshot at
-    ///   ingest. So an unprovable report costs nothing and an honest one is
-    ///   not punished for arriving over RPC.
-    /// * If the report is REJECTED after the fee was taken the fee is
-    ///   Burned - the report carries no economic protection, and the
-    ///   Submitter is the only one with skin in the game.
-    /// * If the report targets an account that simply isn't registered
-    ///   (`Ok(None)`), the report is still treated as honest and the fee
-    ///   Is refunded (this matches `is_actionable` semantics).
-    #[cfg(test)]
-    pub fn submit_registry_slashing_report(
-        &mut self,
-        report: crate::registry::evidence::SlashingReport,
-    ) -> Result<Option<crate::registry::permissionless::SlashOutcome>, String> {
-        // An externally submitted report arrives `Unverified`, because the RPC
-        // layer overwrites whatever provenance the caller claimed, and it is
-        // refused here, before the fee is charged.
-        //
-        // The refusal is not the old fee-burning hole. The previous shape
-        // promoted a `DoubleSign` report after checking only that the two
-        // signatures verify under the offender's key. That check is not an
-        // equivocation proof: a validator signs one block per height, so two
-        // signatures over two different hashes are ordinary production unless
-        // both hashes belong to blocks at the same height, and this node does
-        // not hold the rival block a report would need to show that. An
-        // attacker could take two legitimate signed blocks from different
-        // heights, copy their hashes and signatures into a forged report, and
-        // slash an innocent validator. Promotion is therefore disabled: a
-        // report reaches the registry as `ConsensusVerified` only through the
-        // consensus path, where the aggregator verifies both signatures
-        // against the validator snapshot at ingest and records the
-        // equivocation itself.
-        //
-        // A full fix (checking the rival block's own body against the proof's
-        // height) is a wire-format change and is tracked separately; this
-        // refusal closes the slash-any-validator path without one.
-        if report.provenance() == crate::registry::ProofProvenance::Unverified {
-            return Err("unverified slashing reports are refused: this node cannot \
-                 verify that the two hashes in a double-sign proof belong to \
-                 two blocks at the same height, because it does not hold the \
-                 rival block. Reports reach the registry through consensus, \
-                 not this endpoint."
-                .to_string());
-        }
-
-        // The provenance field is a claim, not a proof. A block header
-        // double sign is checked against the offender's own key here, so a
-        // caller cannot slash a validator with made-up hashes or signatures.
-        if matches!(
-            report.proof,
-            crate::registry::evidence::SlashingProof::DoubleSign {
-                kind: crate::registry::evidence::DoubleSignKind::BlockHeader,
-                ..
-            }
-        ) {
-            report.verify_double_sign().map_err(|e| e.to_string())?;
-        }
-
-        let fee = self.state.registry.params().slashing_report_fee;
-        let mut charged_fee = false;
-        if let Some(reporter) = report.reporter {
-            if fee > 0 {
-                // Vesting-locked funds must not pay consensus fees.
-                let spendable = self.state.spendable_balance(&reporter);
-                if spendable < fee {
-                    return Err(format!(
-                        "insufficient spendable balance for slashing report fee: have {}, need {}",
-                        spendable, fee
-                    ));
-                }
-                let account = self.state.get_or_create(&reporter);
-                account.balance = account
-                    .balance
-                    .checked_sub(fee)
-                    .ok_or_else(|| "slashing report fee underflow: balance below fee".to_owned())?;
-                self.state.mark_dirty(&reporter);
-                charged_fee = true;
-            }
-        }
-        // The registry's `slash_from_report` returns:
-        // Ok(Some(_)) - offender was registered and slashed (actionable)
-        // Ok(None) - offender wasn't registered, no-op (still honest)
-        // Err(_) - report was structurally invalid or unverified
-        match self.state.slash_from_report(&report) {
-            Ok(outcome) => {
-                if charged_fee {
-                    // Refund on either actionable or honest-no-op outcome.
-                    if let Some(reporter) = report.reporter {
-                        let account = self.state.get_or_create(&reporter);
-                        account.balance = account.balance.saturating_add(fee);
-                        self.state.mark_dirty(&reporter);
-                    }
-                }
-                // Count only actionable slashes. Ok(None) is an honest no-op
-                // against an unregistered target and is not a slashing event.
-                if outcome.is_some() {
-                    if let Some(ref m) = self.metrics {
-                        m.slashing_events_total.inc();
-                    }
-                    let target = *report.offender.as_bytes();
-                    self.record_quarantine_event(
-                        target,
-                        crate::registry::QuarantineReason::OperatorSlash(format!(
-                            "role {}",
-                            report.role
-                        )),
-                        "OPERATOR_SLASH",
-                        &format!("offender slashed (role {})", report.role),
-                        3,
-                    );
-                    self.flush_quarantine_ledger();
-                }
-                Ok(outcome)
-            }
-            Err(e) => {
-                // Report was invalid (e.g. unverified) → burn the fee. State
-                // Change already done above (fee was debited).
-                Err(e.to_string())
-            }
-        }
     }
 
     fn build_validator_snapshot_from_state(
@@ -6216,13 +6073,11 @@ impl Blockchain {
         })
     }
 
-    /// This function is exposed for the tests in `src/tests/finality_adversarial.rs`.
-    ///
     /// Whether a checkpoint needs its LDF certificate to finalize: always on
     /// testnet and mainnet, and on any chain whose state holds both lane sets.
     /// A devnet without lane sets finalizes on the BLS certificate alone.
     #[must_use]
-    pub fn ldf_required(&self) -> bool {
+    pub(crate) fn ldf_required(&self) -> bool {
         use crate::core::chain_config::Network;
         let ldf = &self.state.settlement.ldf;
         self.chain_id == Network::Mainnet.chain_id().value()
@@ -8224,7 +8079,6 @@ impl Blockchain {
     /// rejects the next block or forks. Every state-rebuild loop
     /// must call this in the same position the live path does - after the
     /// block's committed roots are checked, before the next block applies.
-    /// WIRING: chain surface - the block/snapshot paths that read it land with their wiring.
     pub(crate) fn apply_ai_registry_maintenance(
         state: &mut AccountState,
         block_height: u64,
@@ -8311,8 +8165,8 @@ impl Blockchain {
     /// lane B lock over the parent, if the block carries one. The parent is
     /// the last block of `preceding_chain` when it links to `block`.
     /// The witness section rules of a block: it fits the witness budget,
-    /// and the lock it carries keeps its signature unless the block's
-    /// witnesses were pruned where pruning is trusted (`witness_pruned`). A
+    /// and the lock it carries keeps its signature unless this node pruned
+    /// the block's witnesses itself (`witness_pruned`). A
     /// pruned lock is replayed on its kept leaf and hash, so a block door
     /// that let one through from anywhere else would skip the lock's
     /// signature.
@@ -9137,22 +8991,6 @@ impl Blockchain {
             }
         };
 
-        // The block carried slashing evidence and the state move above
-        // applied it (same-chain only, exactly what apply_system_effects
-        // slashes): one counter step per applied evidence.
-        if let Some(ref m) = self.metrics {
-            if let Some(evidences) = &block.slashing_evidence {
-                let applied = evidences
-                    .iter()
-                    .filter(|e| {
-                        e.header1.chain_id == block.chain_id && e.header2.chain_id == block.chain_id
-                    })
-                    .count() as u64;
-                if applied > 0 {
-                    m.slashing_events_total.inc_by(applied);
-                }
-            }
-        }
         // A checkpoint block carries the participation record for the previous
         // checkpoint: the seats whose precommits this proposer
         // collected. An honest proposer records every vote it saw. It is set
@@ -9211,6 +9049,7 @@ impl Blockchain {
         // committed epoch close suspends absence and never cuts stake.
 
         let frozen_before = Self::frozen_domain_ids(&self.state);
+        let slashed = Self::slashed_between(&self.state, &committed_state);
         self.commit_state(committed_state);
         self.prune_unregistered_bud_symbols();
         // Governance-controlled domain unfreeze (5.C) is applied inside
@@ -9218,6 +9057,7 @@ impl Blockchain {
         // only the node-local quarantine ledger follows here.
         self.release_unfrozen_domains(&unfrozen_domains);
         self.observe_settlement_transition(&frozen_before, &block);
+        self.observe_slashes(&slashed, &block);
         self.observe_committed_global_headers(&block);
         // PoA compliance requests are drained inside `apply_block_effects`
         // BEFORE `calculate_state_root`, so every replay path reproduces them.
@@ -9485,133 +9325,6 @@ impl Blockchain {
                 .value()
     }
 
-    pub fn validate_and_add_block(&mut self, block: Block) -> Result<(), String> {
-        self.validate_and_add_block_with(block, false)
-    }
-
-    /// Sync over a pruned window. `blocks` continue the tip; the last
-    /// one is the checkpoint `cert` finalizes, and `ldf` is the LDF
-    /// certificate of the same checkpoint. Both certificates are verified first, then
-    /// the hash chain from the tip to the checkpoint hash, so every block of
-    /// the segment is bound before any of them is applied. A block that still
-    /// carries its witnesses is validated in full; a block whose witnesses
-    /// were pruned skips the witness root and the signature checks, and is
-    /// still executed and must reach its committed state root.
-    ///
-    /// Returns the number of blocks added.
-    ///
-    /// # Errors
-    ///
-    /// The first refused check; nothing is added past it.
-    /// WIRING: chain surface - the block/snapshot paths that read it land with their wiring.
-    pub fn import_pruned_segment(
-        &mut self,
-        blocks: Vec<Block>,
-        cert: &FinalityCert,
-        ldf: &LdfCertificate,
-    ) -> Result<usize, String> {
-        let last = blocks.last().ok_or("an empty pruned segment")?;
-        if cert.chain_id != self.chain_id {
-            return Err("the segment's certificate is for another chain".into());
-        }
-        if last.index != cert.checkpoint_height || last.hash != cert.checkpoint_hash {
-            return Err("the segment does not end at the certified checkpoint".into());
-        }
-        self.require_checkpoint_epoch(cert.epoch, cert.checkpoint_height, "Segment certificate")?;
-        let snapshot = self.require_validator_snapshot(cert.epoch)?;
-        // Count under the table the round used, so a certificate produced after
-        // an Instant Seat Handover verifies.
-        let committee = self.derive_seat_table_for_checkpoint(
-            cert.epoch,
-            cert.checkpoint_height,
-            &snapshot,
-            Some(blocks.as_slice()),
-        )?;
-        cert.verify_with_committee(&snapshot, &committee)?;
-        if ldf.subject.height != cert.checkpoint_height || ldf.subject.chain_id != self.chain_id {
-            return Err("the segment's LDF certificate names another checkpoint".into());
-        }
-        Self::ensure_certificate_matches_checkpoint(ldf, &cert.checkpoint_hash)?;
-        let policy =
-            crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id).finality_policy_id;
-        ldf.verify_live(
-            &self.state.settlement.ldf.lane_a,
-            &self.state.settlement.ldf.committee,
-            policy,
-            &self.state.settlement.ldf.dead_lane_schemes,
-        )
-        .map_err(|e| format!("the segment's LDF certificate is refused: {e:?}"))?;
-        let mut parent_hash = self
-            .chain
-            .last()
-            .map(|tip| tip.hash.clone())
-            .ok_or("no tip to continue")?;
-        let base_height = self.chain.len() as u64;
-        for (offset, block) in blocks.iter().enumerate() {
-            let height = base_height + offset as u64;
-            if block.index != height
-                || block.previous_hash != parent_hash
-                || block.hash != block.calculate_hash()
-                || block.tx_root != block.calculate_tx_root()
-            {
-                return Err(format!(
-                    "pruned segment is not hash-linked at height {}",
-                    block.index
-                ));
-            }
-            parent_hash = block.hash.clone();
-        }
-        // Verify the policy for the entire segment before mutating the chain.
-        // The certified end is the newest authenticated tip in this segment;
-        // the peer cannot select whether recently finalized witnesses are kept.
-        self.check_pruned_segment_witness_policy(&blocks, cert.checkpoint_height)?;
-        let mut added = 0;
-        for block in blocks {
-            let pruned = block.witness_is_stripped();
-            let index = block.index;
-            self.validate_and_add_block_with(block, pruned)?;
-            if pruned {
-                if let Some(store) = &self.storage {
-                    store
-                        .prune_block_witnesses(index)
-                        .map_err(|e| format!("cannot mark block {index} as pruned: {e}"))?;
-                }
-            }
-            added += 1;
-        }
-        Ok(added)
-    }
-
-    fn check_pruned_segment_witness_policy(
-        &self,
-        blocks: &[Block],
-        certified_tip: u64,
-    ) -> Result<(), String> {
-        use crate::persistence::witness_retention::{
-            may_prune, NodeKind, DEFAULT_RETENTION_BLOCKS,
-        };
-
-        let (kind, retention) = match &self.pruning_manager {
-            Some(pm) if !pm.archive_mode => (
-                NodeKind::Normal,
-                DEFAULT_RETENTION_BLOCKS.max(pm.min_blocks_to_keep),
-            ),
-            // No pruning manager means witness deletion was not enabled.
-            _ => (NodeKind::Archive, DEFAULT_RETENTION_BLOCKS),
-        };
-        for block in blocks {
-            if block.witness_is_stripped()
-                && !may_prune(kind, block.index, certified_tip, certified_tip, retention)
-            {
-                return Err(format!(
-                    "pruned witness at height {} violates local retention policy",
-                    block.index
-                ));
-            }
-        }
-        Ok(())
-    }
-
     /// Prune the witnesses the Pul-Lite rule releases: final,
     /// and at least `retention_blocks` behind the tip. An archive node
     /// (`PruningManager::archive_mode`) and a node without storage prune
@@ -9619,8 +9332,7 @@ impl Blockchain {
     /// one call stays cheap; it is idempotent.
     ///
     /// Returns the heights pruned now.
-    /// WIRING: chain surface - the block/snapshot paths that read it land with their wiring.
-    pub fn prune_released_witnesses(&self, retention_blocks: u64, window: u64) -> Vec<u64> {
+    fn prune_released_witnesses(&self, retention_blocks: u64, window: u64) -> Vec<u64> {
         use crate::persistence::witness_retention::{may_prune, NodeKind};
         let (Some(store), Some(pm)) = (&self.storage, &self.pruning_manager) else {
             return Vec::new();
@@ -9646,11 +9358,7 @@ impl Blockchain {
         pruned
     }
 
-    fn validate_and_add_block_with(
-        &mut self,
-        block: Block,
-        witness_pruned: bool,
-    ) -> Result<(), String> {
+    pub fn validate_and_add_block(&mut self, block: Block) -> Result<(), String> {
         let _consensus_timer = self
             .metrics
             .as_ref()
@@ -9716,10 +9424,10 @@ impl Blockchain {
                 expected_tx_root, block.tx_root
             ));
         }
-        if !witness_pruned && !block.witness_root_is_valid() {
+        if !block.witness_root_is_valid() {
             return Err("witness_root mismatch or missing".into());
         }
-        Self::check_block_witness_section(&block, witness_pruned)?;
+        Self::check_block_witness_section(&block, false)?;
 
         let expected_hash = block.calculate_hash();
         if block.hash != expected_hash {
@@ -9789,9 +9497,7 @@ impl Blockchain {
             if claim_fees.failed.get(i).copied().unwrap_or(false) {
                 continue;
             }
-            // A pruned witness was verified by the validators that finalized
-            // the segment; the state root below still checks the execution.
-            if block.index > 0 && !witness_pruned {
+            if block.index > 0 {
                 let checked = if tx.is_claimed() {
                     temp_state.validate_claimed_transaction(tx)
                 } else {
@@ -9800,14 +9506,6 @@ impl Blockchain {
                 if let Err(e) = checked {
                     return Err(format!("Invalid transaction at index {i}: {e}"));
                 }
-            } else if block.index > 0 && tx.hash != tx.calculate_hash() {
-                // The witness is gone, the body is not: the tx root commits
-                // to the ids alone, so without this a peer serving a pruned
-                // segment could change any body field the state root does
-                // not see (a memo, a payload) under its original id.
-                return Err(format!(
-                    "Invalid transaction at index {i}: the pruned body does not hash to its id"
-                ));
             }
             if let Err(e) = Executor::apply_transaction_checked(&mut temp_state, tx) {
                 return Err(format!("Failed to apply transaction at index {i}: {e}"));
@@ -9821,20 +9519,6 @@ impl Blockchain {
             &self.chain,
             &aggregation,
         )?;
-
-        if let Some(ref m) = self.metrics {
-            if let Some(evidences) = &block.slashing_evidence {
-                let applied = evidences
-                    .iter()
-                    .filter(|e| {
-                        e.header1.chain_id == block.chain_id && e.header2.chain_id == block.chain_id
-                    })
-                    .count() as u64;
-                if applied > 0 {
-                    m.slashing_events_total.inc_by(applied);
-                }
-            }
-        }
 
         if block.index > 0 {
             Self::apply_block_end_roots(&mut commit_state, &block, &self.chain, self.chain_id);
@@ -9858,6 +9542,7 @@ impl Blockchain {
         // Would skip liveness accounting on a sync path.
 
         let frozen_before = Self::frozen_domain_ids(&self.state);
+        let slashed = Self::slashed_between(&self.state, &commit_state);
         self.commit_state(commit_state);
         self.prune_unregistered_bud_symbols();
         // Governance-controlled domain unfreeze (5.C) is applied inside
@@ -9865,6 +9550,7 @@ impl Blockchain {
         // only the node-local quarantine ledger follows here.
         self.release_unfrozen_domains(&unfrozen_domains);
         self.observe_settlement_transition(&frozen_before, &block);
+        self.observe_slashes(&slashed, &block);
         self.observe_committed_global_headers(&block);
         self.flush_quarantine_ledger();
         // PoA compliance requests are drained inside `apply_block_effects`
@@ -10090,9 +9776,19 @@ impl Blockchain {
         let run = held.get(..count).unwrap_or(held);
         let whole = run
             .iter()
-            .position(Block::body_is_pruned)
+            .position(|block| block.body_is_pruned() || self.lost_its_witnesses(block))
             .unwrap_or(run.len());
         run.get(..whole).unwrap_or(run)
+    }
+
+    /// Whether this node pruned the witnesses of a block it holds. A peer
+    /// refuses such a block, so it is not one to serve.
+    fn lost_its_witnesses(&self, block: &Block) -> bool {
+        block.witness_is_stripped()
+            && self
+                .storage
+                .as_ref()
+                .is_some_and(|store| store.is_witness_pruned(block.index).unwrap_or(false))
     }
 
     /// Validate the chain this node holds.
@@ -10676,7 +10372,6 @@ impl Blockchain {
         }
     }
 
-    /// WIRING: chain surface - the block/snapshot paths that read it land with their wiring.
     /// The fork choice between this chain and the one that has the blocks
     /// `adopted` from `fork_point` on. Once lane B locks blocks (either tip
     /// carries a ladder index), the LDF rule decides: a fork that would revert
@@ -11403,7 +11098,7 @@ impl Blockchain {
         self.finalized_hash = cert.checkpoint_hash.clone();
         // Finality was verified above: the LDF certificate and, before the
         // alarm, the BLS certificate.
-        self.feed_finality(cert.checkpoint_height, &cert.checkpoint_hash, bls_required);
+        self.feed_finality(cert.checkpoint_height, &cert.checkpoint_hash);
 
         info!(
             "FINALIZED checkpoint: height={}, hash={}",
@@ -12851,6 +12546,50 @@ impl Blockchain {
             .collect()
     }
 
+    /// The slashes `after` has on record and `before` has not: what one block
+    /// did, whichever door it came through. The record is capped and drops
+    /// its oldest rows, so the new ones are read from its end.
+    fn slashed_between(
+        before: &AccountState,
+        after: &AccountState,
+    ) -> Vec<(Address, crate::registry::RoleId, u64)> {
+        let last = before.registry.slashing_history().last();
+        let mut slashed: Vec<_> = after
+            .registry
+            .slashing_history()
+            .iter()
+            .rev()
+            .take_while(|record| Some(*record) != last)
+            .map(|record| (record.report.offender, record.report.role, record.penalty))
+            .collect();
+        slashed.reverse();
+        slashed
+    }
+
+    /// Put the slashes of a committed block on the alarm log and the counter.
+    fn observe_slashes(
+        &mut self,
+        slashed: &[(Address, crate::registry::RoleId, u64)],
+        block: &Block,
+    ) {
+        for (offender, role, penalty) in slashed {
+            let said = format!(
+                "{} slashed by {penalty} atoms in role {role} in block {}",
+                offender, block.index
+            );
+            self.record_quarantine_event(
+                *offender.as_bytes(),
+                crate::registry::QuarantineReason::OperatorSlash(said.clone()),
+                "OPERATOR_SLASH",
+                &said,
+                3,
+            );
+            if let Some(m) = &self.metrics {
+                m.slashing_events_total.inc();
+            }
+        }
+    }
+
     /// Node-local observation of what a committed block's settlement writes
     /// did. A domain the block froze (an equivocating or parent-breaking
     /// commitment delivered in block) enters the quarantine ledger, and the
@@ -13849,80 +13588,7 @@ mod tests {
     }
 
     #[test]
-    fn pruned_segment_witnesses_obey_the_local_retention_policy() {
-        let mut chain = Blockchain::new(
-            Arc::new(crate::consensus::pow::PoWEngine::new(0)),
-            None,
-            45262,
-            None,
-        );
-        let tx = Transaction::new(Address::from([1; 32]), Address::from([2; 32]), 1, vec![]);
-        let stripped = Block::new(1, "00".repeat(32), vec![tx]);
-        assert!(stripped.witness_is_stripped());
-        let retention = crate::persistence::witness_retention::DEFAULT_RETENTION_BLOCKS + 10;
-        let finalized_tip = 1 + retention;
-        // An unconfigured or archive node never accepts missing witnesses.
-        assert!(chain
-            .check_pruned_segment_witness_policy(std::slice::from_ref(&stripped), finalized_tip)
-            .is_err());
-        chain.pruning_manager = Some(PruningManager::new(retention, 100, String::new()));
-        assert!(chain
-            .check_pruned_segment_witness_policy(std::slice::from_ref(&stripped), finalized_tip - 1)
-            .is_err());
-        assert!(chain
-            .check_pruned_segment_witness_policy(std::slice::from_ref(&stripped), finalized_tip)
-            .is_ok());
-        chain.pruning_manager.as_mut().unwrap().archive_mode = true;
-        assert!(chain
-            .check_pruned_segment_witness_policy(std::slice::from_ref(&stripped), finalized_tip)
-            .is_err());
-        // A block carrying witnesses continues through full validation even on an archive.
-        let mut complete = stripped;
-        complete.transactions[0].signature = Some(vec![1]);
-        assert!(!complete.witness_is_stripped());
-        assert!(chain
-            .check_pruned_segment_witness_policy(&[complete], finalized_tip)
-            .is_ok());
-    }
-
-    /// A pruned block keeps its bodies, and a body is what its id says. The
-    /// tx root, the block hash and the finality certificate cover ids only,
-    /// so a body changed under its id (here a memo the state root never
-    /// sees) passed every other check of a pruned segment.
-    #[test]
-    fn a_pruned_body_changed_under_its_id_is_refused() {
-        let sender = KeyPair::generate().unwrap();
-        let sender_pub = Address::from(sender.public_key_bytes());
-        let recipient = Address::from([7u8; 32]);
-        let mut producer = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
-        let mut follower = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
-        producer.state.add_balance(&sender_pub, 1_000);
-        follower.state.add_balance(&sender_pub, 1_000);
-
-        let mut tx = Transaction::new_with_fee(sender_pub, recipient, 10, 1, 0, b"memo".to_vec());
-        tx.sign(&sender);
-        producer.add_transaction(tx).unwrap();
-        let block = producer.produce_block(Address::from([9u8; 32])).unwrap();
-
-        let mut tampered = block.without_witnesses();
-        tampered.transactions[0].data = b"MEMO".to_vec();
-        assert_eq!(tampered.calculate_tx_root(), block.tx_root);
-        assert_eq!(tampered.calculate_hash(), block.hash);
-        let error = follower
-            .validate_and_add_block_with(tampered, true)
-            .unwrap_err();
-        assert!(error.contains("does not hash to its id"), "got: {error}");
-        assert_eq!(follower.chain.len(), 1);
-
-        follower
-            .validate_and_add_block_with(block.without_witnesses(), true)
-            .unwrap();
-        assert_eq!(follower.last_block().hash, block.hash);
-        assert_eq!(follower.state.get_balance(&recipient), 10);
-    }
-
-    #[test]
-    fn a_lock_without_its_signature_passes_only_a_pruned_block_door() {
+    fn a_lock_without_its_signature_passes_only_where_this_node_pruned_it() {
         use crate::consensus::ldf::lock::BlockLock;
         let lock = BlockLock {
             chain_id: 45_262,
@@ -17518,58 +17184,6 @@ mod bond_and_reorg_tests {
 
         let error = left.try_reorg(candidate).unwrap_err();
         assert!(error.contains("state root mismatch"));
-    }
-
-    /// Security regression test: an externally submitted
-    /// `Unverified` report used to be promoted to `ConsensusVerified` after
-    /// checking only that two signatures verify under the offender's key.
-    /// That is not an equivocation proof: a validator signs one block per
-    /// height, so two signatures over two different hashes are ordinary
-    /// production unless both hashes belong to blocks at the same height, and
-    /// this node does not hold the rival block. Anyone could slash an
-    /// innocent validator with two signed blocks from different heights.
-    /// Promotion is disabled; the report is refused before the fee is
-    /// charged, so the fee-burning hole does not return either.
-    #[test]
-    fn unverified_double_sign_report_is_refused_before_the_fee_is_charged() {
-        let mut bc = Blockchain::new(
-            Arc::new(crate::consensus::PoWEngine::new(0)),
-            None,
-            45262,
-            None,
-        );
-        let offender = Address::from([0x11; 32]);
-        let reporter = Address::from([0x22; 32]);
-        {
-            let account = bc.state.get_or_create(&reporter);
-            account.balance = 1_000;
-        }
-        let report = crate::registry::evidence::SlashingReport::new(
-            offender,
-            crate::registry::roles::VALIDATOR,
-            crate::registry::evidence::SlashingProof::DoubleSign {
-                height: 7,
-                kind: crate::registry::evidence::DoubleSignKind::BlockHeader,
-                epoch: None,
-                block_hash_1: "aa".into(),
-                block_hash_2: "bb".into(),
-                signature_1: vec![1; 64],
-                signature_2: vec![2; 64],
-            },
-            Some(reporter),
-        );
-        let result = bc.submit_registry_slashing_report(report);
-        assert!(result.is_err(), "unverified reports must be refused");
-        let err = result.unwrap_err().to_lowercase();
-        assert!(
-            err.contains("unverified"),
-            "the refusal must name the provenance: {err}"
-        );
-        assert_eq!(
-            bc.state.get_balance(&reporter),
-            1_000,
-            "the fee must not be charged for a refused report"
-        );
     }
 
     #[test]

@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Hard block-wide BGU ceiling.
-pub const BLOCK_BGU_LIMIT: u64 = 60_000_000;
+pub(crate) const BLOCK_BGU_LIMIT: u64 = 60_000_000;
 
 const _: () = assert!(
     MAX_BLOCK_CONTRACT_GAS <= BLOCK_BGU_LIMIT,
@@ -29,24 +29,24 @@ const _: () = assert!(
 );
 
 /// Target block utilization (50% of `BLOCK_BGU_LIMIT`).
-pub const TARGET_BLOCK_BGU: u64 = BLOCK_BGU_LIMIT / 2;
+const TARGET_BLOCK_BGU: u64 = BLOCK_BGU_LIMIT / 2;
 /// Maximum EIP-1559 base-fee step denominator (`1/8` = 12.5%).
-pub const BASE_FEE_MAX_CHANGE_DENOM: u128 = 8;
+pub(crate) const BASE_FEE_MAX_CHANGE_DENOM: u128 = 8;
 /// Genesis floor for UEL base fee: 1,000,000 attoBUD/BGU (`10^-6` atom/BGU).
 pub const MIN_UEL_BASE_FEE_ATTOS: u128 = 1_000_000;
 
 /// Soft per-environment BGU limits within a single block.
-pub const EVM_SOFT_BGU_LIMIT: u64 = 30_000_000;
-pub const WASM_SOFT_BGU_LIMIT: u64 = 24_000_000;
-pub const SVM_SOFT_BGU_LIMIT: u64 = 24_000_000;
-pub const MOVE_SOFT_BGU_LIMIT: u64 = 24_000_000;
+pub(crate) const EVM_SOFT_BGU_LIMIT: u64 = 30_000_000;
+pub(crate) const WASM_SOFT_BGU_LIMIT: u64 = 24_000_000;
+pub(crate) const SVM_SOFT_BGU_LIMIT: u64 = 24_000_000;
+pub(crate) const MOVE_SOFT_BGU_LIMIT: u64 = 24_000_000;
 
 /// Initial native-unit to BGU conversion factor for Move (`1 unit = 100 BGU`).
-pub const MOVE_GAS_TO_BGU: u64 = 100;
+const MOVE_GAS_TO_BGU: u64 = 100;
 
 /// Returns the soft per-block BGU limit for environment `ee`.
 #[must_use]
-pub const fn soft_limit_for_ee(ee: EeId) -> Option<u64> {
+pub(crate) const fn soft_limit_for_ee(ee: EeId) -> Option<u64> {
     match ee {
         EeId::EVM => Some(EVM_SOFT_BGU_LIMIT),
         EeId::WASM

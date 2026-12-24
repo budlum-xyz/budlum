@@ -330,7 +330,7 @@ fn recover_from_sig_parts(
 }
 
 /// Maximum raw Ethereum RLP transaction byte length (`256 KiB`, geth/EIP-2718 ceiling).
-pub const MAX_ETHEREUM_TRANSACTION_BYTES: usize = 256 * 1024;
+const MAX_ETHEREUM_TRANSACTION_BYTES: usize = 256 * 1024;
 
 /// Decodes a raw Ethereum signed transaction and recovers its sender on `expected_chain_id`.
 pub fn decode_ethereum_tx(

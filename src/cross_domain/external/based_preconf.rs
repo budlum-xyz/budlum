@@ -332,11 +332,8 @@ fn proposal_sign_bytes(network: &str, batch_digest: &Hash32) -> Hash32 {
 
 /// Compute canonical preconfirmation-certificate signing digest for
 /// `(network, epoch, l1_slot, l2_sequence, batch_digest)`.
-///
-/// WIRING: shared between [`BasedPreconfAdapter`] and
-/// [`verify_based_preconf_equivocation`].
 #[must_use]
-pub fn preconf_cert_sign_bytes(
+pub(crate) fn preconf_cert_sign_bytes(
     network: &str,
     epoch: u64,
     l1_slot: u64,

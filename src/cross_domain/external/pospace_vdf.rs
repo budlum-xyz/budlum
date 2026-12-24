@@ -61,37 +61,37 @@ use super::spec::{
 /// Canonical adapter identifier registered in [`AdapterDescriptor`].
 pub const POSPACE_VDF_ADAPTER_NAME: &str = "pospace-vdf-v1";
 /// Current adapter implementation version.
-pub const POSPACE_VDF_ADAPTER_VERSION: u32 = 1;
+const POSPACE_VDF_ADAPTER_VERSION: u32 = 1;
 /// Accepted wire evidence schema version.
-pub const POSPACE_VDF_EVIDENCE_VERSION: u32 = 1;
+pub(crate) const POSPACE_VDF_EVIDENCE_VERSION: u32 = 1;
 
 /// Magic header identifying a canonical `PoSpaceVdfEvidence` wire payload.
 const PAYLOAD_MAGIC: &[u8; 8] = b"BDLMPV01";
 /// Hard upper bound on serialized `PoSpaceVdfEvidence` bytes.
 const MAX_POSPACE_PAYLOAD_BYTES: usize = 512 * 1024;
 /// Maximum number of contiguous blocks accepted in one confirmation segment.
-pub const MAX_POSPACE_SEGMENT_BLOCKS: usize = 64;
+const MAX_POSPACE_SEGMENT_BLOCKS: usize = 64;
 /// Hard per-block cap on iterated SHA-256 VDF steps to bound verifier CPU time.
-pub const MAX_VERIFIER_VDF_ITERS: u64 = 65_536;
+const MAX_VERIFIER_VDF_ITERS: u64 = 65_536;
 /// Minimum admissible Proof-of-Space plot parameter `k`.
-pub const MIN_ALLOWED_PLOT_K: u8 = 16;
+const MIN_ALLOWED_PLOT_K: u8 = 16;
 /// Maximum admissible Proof-of-Space plot parameter `k`.
-pub const MAX_ALLOWED_PLOT_K: u8 = 50;
+const MAX_ALLOWED_PLOT_K: u8 = 50;
 /// Signage points per sub-slot (matches Chia's 64 signage points per 10-min sub-slot).
-pub const SIGNAGE_POINTS_PER_SUB_SLOT: u8 = 64;
+const SIGNAGE_POINTS_PER_SUB_SLOT: u8 = 64;
 
 /// Domain tag for signage challenge derivation (external adapter namespace).
-pub const TAG_POSPACE_CHALLENGE: &[u8] = b"BDLM_POSPACE_EXT_CHALLENGE_V1";
+const TAG_POSPACE_CHALLENGE: &[u8] = b"BDLM_POSPACE_EXT_CHALLENGE_V1";
 /// Domain tag for `k`-plot identity commitment (external adapter namespace).
-pub const TAG_POSPACE_PLOT_SEED: &[u8] = b"BDLM_POSPACE_EXT_PLOT_V1";
+const TAG_POSPACE_PLOT_SEED: &[u8] = b"BDLM_POSPACE_EXT_PLOT_V1";
 /// Domain tag for Proof-of-Space quality extraction (external adapter namespace).
-pub const TAG_POSPACE_QUALITY: &[u8] = b"BDLM_POSPACE_EXT_QUALITY_V1";
+const TAG_POSPACE_QUALITY: &[u8] = b"BDLM_POSPACE_EXT_QUALITY_V1";
 /// Domain tag for one sequential SHA-256 VDF step (external adapter namespace).
-pub const TAG_POSPACE_VDF_STEP: &[u8] = b"BDLM_POSPACE_EXT_VDF_V1";
+const TAG_POSPACE_VDF_STEP: &[u8] = b"BDLM_POSPACE_EXT_VDF_V1";
 /// Domain tag for finalized block infusion hash derivation (external adapter namespace).
-pub const TAG_POSPACE_INFUSION: &[u8] = b"BDLM_POSPACE_EXT_INFUSION_V1";
+pub(crate) const TAG_POSPACE_INFUSION: &[u8] = b"BDLM_POSPACE_EXT_INFUSION_V1";
 /// Domain tag for slashable per-signage-point block commitment (external adapter namespace).
-pub const TAG_POSPACE_SIGNAGE: &[u8] = b"BDLM_POSPACE_EXT_SIGNAGE_V1";
+const TAG_POSPACE_SIGNAGE: &[u8] = b"BDLM_POSPACE_EXT_SIGNAGE_V1";
 
 /// Governance-pinned anchor and consensus parameters for a Proof-of-Space + VDF domain.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,7 +164,11 @@ pub struct PoSpaceVdfBlock {
 impl PoSpaceVdfBlock {
     /// Computes the canonical `plot_id` from `(farmer_pubkey_hash, plot_k, plot_nonce)`.
     #[must_use]
-    pub fn derive_plot_id(farmer_pubkey_hash: &Hash32, plot_k: u8, plot_nonce: &Hash32) -> Hash32 {
+    pub(crate) fn derive_plot_id(
+        farmer_pubkey_hash: &Hash32,
+        plot_k: u8,
+        plot_nonce: &Hash32,
+    ) -> Hash32 {
         sha256_tagged(
             TAG_POSPACE_PLOT_SEED,
             &[farmer_pubkey_hash, &[plot_k], plot_nonce],
@@ -173,7 +177,11 @@ impl PoSpaceVdfBlock {
 
     /// Derives the signage challenge from the parent infusion hash, sub-slot, and signage index.
     #[must_use]
-    pub fn derive_challenge(parent_infusion: &Hash32, sub_slot: u64, signage_index: u8) -> Hash32 {
+    pub(crate) fn derive_challenge(
+        parent_infusion: &Hash32,
+        sub_slot: u64,
+        signage_index: u8,
+    ) -> Hash32 {
         sha256_tagged(
             TAG_POSPACE_CHALLENGE,
             &[parent_infusion, &sub_slot.to_le_bytes(), &[signage_index]],
@@ -182,7 +190,7 @@ impl PoSpaceVdfBlock {
 
     /// Derives the Proof-of-Space quality digest from `(plot_id, plot_k, challenge_hash, witness)`.
     #[must_use]
-    pub fn derive_quality(
+    pub(crate) fn derive_quality(
         plot_id: &Hash32,
         plot_k: u8,
         challenge_hash: &Hash32,
@@ -197,7 +205,7 @@ impl PoSpaceVdfBlock {
     /// Computes the finalized block infusion digest committing every consensus,
     /// space-proof, VDF, state, transaction, event, and cumulative-weight field.
     #[must_use]
-    pub fn compute_infusion_hash(&self, network: &str) -> Hash32 {
+    pub(crate) fn compute_infusion_hash(&self, network: &str) -> Hash32 {
         sha256_tagged(
             TAG_POSPACE_INFUSION,
             &[
@@ -284,7 +292,7 @@ fn sha256_tagged(tag: &[u8], parts: &[&[u8]]) -> Hash32 {
 /// Evaluates the pure-hash post-quantum sequential VDF (`iterations` chained
 /// domain-separated `SHA-256` compressions over `(challenge_hash, quality_string)`).
 #[must_use]
-pub fn evaluate_hash_vdf(
+pub(crate) fn evaluate_hash_vdf(
     challenge_hash: &Hash32,
     quality_string: &Hash32,
     iterations: u64,
@@ -302,7 +310,7 @@ pub fn evaluate_hash_vdf(
 
 /// Extracts the canonical 64-bit unsigned quality score from `quality_string`.
 #[must_use]
-pub fn quality_score_u64(quality_string: &Hash32) -> u64 {
+pub(crate) fn quality_score_u64(quality_string: &Hash32) -> u64 {
     quality_string
         .get(0..8)
         .and_then(|s| <[u8; 8]>::try_from(s).ok())
@@ -312,7 +320,7 @@ pub fn quality_score_u64(quality_string: &Hash32) -> u64 {
 /// Exact-integer Proof-of-Space target ceiling `floor(u64::MAX / difficulty)`
 /// boosted monotonically by `1 + (plot_k - MIN_ALLOWED_PLOT_K)` with saturation.
 #[must_use]
-pub const fn quality_target_u64(difficulty: u64, plot_k: u8) -> u64 {
+pub(crate) const fn quality_target_u64(difficulty: u64, plot_k: u8) -> u64 {
     if difficulty == 0 || plot_k < MIN_ALLOWED_PLOT_K {
         return 0;
     }
@@ -323,7 +331,11 @@ pub const fn quality_target_u64(difficulty: u64, plot_k: u8) -> u64 {
 
 /// Exact-integer space-time weight contributed by a single valid block.
 #[must_use]
-pub const fn block_space_time_weight(plot_k: u8, difficulty: u64, vdf_iterations: u64) -> u128 {
+pub(crate) const fn block_space_time_weight(
+    plot_k: u8,
+    difficulty: u64,
+    vdf_iterations: u64,
+) -> u128 {
     let k_weight = plot_k as u128;
     let d_weight = difficulty as u128;
     let i_weight = vdf_iterations as u128;
@@ -343,7 +355,7 @@ fn block_proven_work(plot_k: u8, difficulty: u64, vdf_iterations: u64) -> u128 {
 
 /// Canonical message signed by a farmer/timelord for a single signage point.
 #[must_use]
-pub fn pospace_signage_sign_bytes(
+fn pospace_signage_sign_bytes(
     network: &str,
     sub_slot: u64,
     signage_index: u8,

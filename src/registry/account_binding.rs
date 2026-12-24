@@ -206,7 +206,7 @@ impl AccountBindings {
 
     /// The accounts bound to `hub`.
     #[must_use]
-    pub fn accounts_of(&self, hub: &Address) -> &[AccountBinding] {
+    pub(crate) fn accounts_of(&self, hub: &Address) -> &[AccountBinding] {
         self.bindings.get(hub).map_or(&[], Vec::as_slice)
     }
 
@@ -220,7 +220,7 @@ impl AccountBindings {
 
     /// The number the next binding statement of `hub` carries.
     #[must_use]
-    pub fn nonce_of(&self, hub: &Address) -> u64 {
+    pub(crate) fn nonce_of(&self, hub: &Address) -> u64 {
         self.nonces.get(hub).copied().unwrap_or(0)
     }
 
@@ -328,7 +328,7 @@ pub fn bindings_json(
 /// The accounts `hub` answers for: the hub account itself, then each bound
 /// account, in CAIP-10 and ERC-7930 forms.
 #[must_use]
-pub fn accounts_json(
+pub(crate) fn accounts_json(
     bindings: &AccountBindings,
     chain_id: u64,
     hub: &Address,

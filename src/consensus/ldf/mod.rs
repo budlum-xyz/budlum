@@ -484,8 +484,6 @@ impl LdfState {
         Ok(())
     }
 
-    /// This function is exposed for the tests in `src/tests/ldf_scenarios.rs`.
-    ///
     /// Verify `cert` against the lanes that sign its checkpoint, accept its
     /// LMS leaves in `work_lane`, and record it.
     ///
@@ -494,7 +492,7 @@ impl LdfState {
     /// [`LdfError`] for a certificate that does not verify, names another
     /// certificate before it than the chain held at its checkpoint, reuses an
     /// LMS leaf, conflicts or regresses.
-    pub fn apply_certificate(
+    pub(crate) fn apply_certificate(
         &mut self,
         cert: &LdfCertificate,
         work_lane: &mut WorkLaneState,
@@ -666,10 +664,8 @@ impl LdfState {
         self.succession.leak_view(&params)
     }
 
-    /// This function is exposed for the tests in `src/tests/ldf_scenarios.rs`.
-    ///
     /// Note a checkpoint that passed without a certificate (feeds the leak).
-    pub fn note_missed_checkpoint(&mut self) {
+    pub(crate) fn note_missed_checkpoint(&mut self) {
         self.checkpoints_without_quorum = self.checkpoints_without_quorum.saturating_add(1);
     }
 

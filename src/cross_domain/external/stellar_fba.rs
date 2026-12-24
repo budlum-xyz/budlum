@@ -333,11 +333,8 @@ struct ScpFinalityEvidence {
 }
 
 /// Compute the canonical SCP network identifier hash for `(network, passphrase)`.
-///
-/// WIRING: shared between [`StellarScpAdapter`] and
-/// [`verify_stellar_ballot_equivocation`].
 #[must_use]
-pub fn compute_network_id_hash(network: &str, passphrase: &str) -> Hash32 {
+pub(crate) fn compute_network_id_hash(network: &str, passphrase: &str) -> Hash32 {
     crate::core::hash::hash_fields_bytes(&[
         b"BDLM_SCP_NET_V1",
         network.as_bytes(),
@@ -347,11 +344,8 @@ pub fn compute_network_id_hash(network: &str, passphrase: &str) -> Hash32 {
 
 /// Compute the canonical signing digest for an `SCPStatementExternalize`
 /// envelope.
-///
-/// WIRING: shared between [`StellarScpAdapter`] and
-/// [`verify_stellar_ballot_equivocation`].
 #[must_use]
-pub fn externalize_sign_bytes(
+pub(crate) fn externalize_sign_bytes(
     network_id_hash: &Hash32,
     slot_index: u64,
     commit_counter: u32,

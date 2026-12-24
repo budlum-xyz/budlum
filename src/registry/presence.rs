@@ -13,26 +13,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::chain::finality::{sign_bls, verify_bls_sig};
 use crate::core::address::Address;
 
-/// Gossip topic for validator presence signals.
-pub const PRESENCE_GOSSIP_TOPIC: &str = "/budlum/presence/1";
-
 /// Domain separation tag for validator presence digests (`BDLM_PRESENCE_V1`).
 pub(crate) const PRESENCE_DOMAIN_TAG: &[u8] = b"BDLM_PRESENCE_V1";
 
-/// Full-class presence window length in epochs.
-pub const FULL_PRESENCE_WINDOW_EPOCHS: u64 = 1;
-
-/// Mobile-class presence window length in epochs (4 epochs).
-pub const MOBILE_PRESENCE_WINDOW_EPOCHS: u64 = 4;
-
-/// Offline hours before a Full validator is suspended (1 day).
-pub const FULL_SUSPENSION_HOURS: u64 = 24;
-
 /// Offline hours before an Android Mobile validator is suspended (72 hours).
 pub const MOBILE_SUSPENSION_HOURS: u64 = 72;
-
-/// Offline hours before an iOS opportunistic Mobile validator is suspended (7 days).
-pub const IOS_OPPORTUNISTIC_SUSPENSION_HOURS: u64 = 168;
 
 /// Stake slash ratio in parts-per-million for a presence double-sign (1% = 10,000 PPM).
 pub const PRESENCE_DOUBLE_SIGN_SLASH_PPM: u64 = 10_000;
@@ -185,17 +170,6 @@ impl PresenceGossipInbox {
         }
         self.seen.insert(key, signal);
         Ok(GossipIngestOutcome::Accepted)
-    }
-
-    /// Drain accepted signals for `(window, class)` to build a block [`PresenceAggregate`].
-    /// Convenience: exposed for block proposer aggregate assembly.
-    #[must_use]
-    pub fn signals_for_window(&self, window: u64, class: PresenceClass) -> Vec<PresenceSignal> {
-        self.seen
-            .values()
-            .filter(|s| s.window == window && s.class == class)
-            .cloned()
-            .collect()
     }
 }
 
@@ -517,29 +491,6 @@ impl PresenceTracker {
         }
     }
 
-    /// Synchronize consecutive epoch-miss tracking from [`crate::registry::LivenessTracker`]
-    /// into non-slashing suspension notices.
-    /// Convenience: exposed for epoch-close suspension transition.
-    pub fn sync_liveness_suspensions<F>(
-        &mut self,
-        liveness: &mut crate::registry::liveness::LivenessTracker,
-        epoch: u64,
-        expected: &[Address],
-        participated: F,
-        threshold: u64,
-    ) -> Vec<crate::registry::liveness::SuspensionNotice>
-    where
-        F: FnMut(&Address) -> bool,
-    {
-        let notices = liveness.record_suspension_epoch(epoch, expected, participated, threshold);
-        for notice in &notices {
-            if let Some(st) = self.validators.get_mut(&notice.validator) {
-                st.suspended = true;
-            }
-        }
-        notices
-    }
-
     /// Advance to `current_epoch`: activate pending `ResumeValidator` requests whose
     /// 1-epoch delay has elapsed, and suspend validators exceeding their offline threshold.
     /// Stake is NEVER reduced by suspension.
@@ -686,14 +637,6 @@ impl PresenceTracker {
         let ppm = u128::from(capped).saturating_mul(1_000_000) / u128::from(expected_windows);
         u32::try_from(ppm).unwrap_or(1_000_000)
     }
-
-    /// Reset observed window counters at the end of a reward period.
-    /// Convenience: exposed for reward period rollover.
-    pub fn reset_period_counters(&mut self) {
-        for st in self.validators.values_mut() {
-            st.seen_windows_in_period = 0;
-        }
-    }
 }
 
 fn decode_g1(bytes: &[u8]) -> Result<G1Affine, PresenceError> {
@@ -748,7 +691,6 @@ pub enum PresenceError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::registry::liveness::LivenessTracker;
 
     const CHAIN_ID: u64 = 45_261;
 
@@ -920,23 +862,6 @@ mod tests {
         assert_eq!(slashed, 1_000); // exact 1% of 100,000
         assert_eq!(tracker.state_of(&val).unwrap().stake_atoms, 99_000);
         assert!(tracker.state_of(&val).unwrap().suspended);
-    }
-
-    #[test]
-    fn liveness_report_no_longer_slashes() {
-        let mut liveness = LivenessTracker::new();
-        let v = Address::from([7u8; 32]);
-        assert!(liveness
-            .record_suspension_epoch(1, &[v], |_| false, 3)
-            .is_empty());
-        assert!(liveness
-            .record_suspension_epoch(2, &[v], |_| false, 3)
-            .is_empty());
-        let notices = liveness.record_suspension_epoch(3, &[v], |_| false, 3);
-        assert_eq!(notices.len(), 1);
-        assert_eq!(notices[0].validator, v);
-        assert_eq!(notices[0].missed_epochs, 3);
-        assert_eq!(notices[0].stake_slashed_atoms, 0);
     }
 
     #[test]

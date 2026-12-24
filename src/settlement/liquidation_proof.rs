@@ -22,8 +22,9 @@
 //! 4. **Deterministic**: same inputs always produce the same liquidation
 //!    outcome. No randomness, no external state reads.
 //!
-//! WIRING: used by the settlement domain to process cross-domain
-//! liquidation transactions against positions backed by external collateral.
+//! WIRING: `bud` compares a quote with the proven TWAP through
+//! `evaluate_quote_against_proven_twap`. The liquidation half is library code:
+//! no transaction reaches it, because no lending position lives in the state.
 
 use serde::{Deserialize, Serialize};
 
@@ -31,17 +32,15 @@ use crate::domain::types::Hash32;
 
 /// Minimum TWAP observation epochs. Prevents single-block manipulation
 /// by requiring at least 3 distinct observations.
-pub const MIN_TWAP_EPOCHS: u64 = 3;
-/// Maximum TWAP observation epochs.
-pub const MAX_TWAP_EPOCHS: u64 = 100;
+pub(crate) const MIN_TWAP_EPOCHS: u64 = 3;
 /// Liquidation penalty in basis points (5%).
-pub const LIQUIDATION_PENALTY_BPS: u64 = 500;
+pub(crate) const LIQUIDATION_PENALTY_BPS: u64 = 500;
 /// BPS denominator.
 const BPS_DEN: u64 = 10_000;
 /// Maximum position count in a batch liquidation.
-pub const MAX_BATCH_SIZE: usize = 64;
+pub(crate) const MAX_BATCH_SIZE: usize = 64;
 /// Maximum TWAP observations per position.
-pub const MAX_OBSERVATIONS: usize = 128;
+pub(crate) const MAX_OBSERVATIONS: usize = 128;
 
 /// An AMM reserve snapshot at a specific state root.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -466,13 +465,13 @@ pub fn execute_liquidation(
 
 /// Domain separation tag for AMM reserve Merkle leaves inside a certified domain
 /// state root.
-pub const LIQ_RESERVE_LEAF_TAG: &[u8] = b"BDLM_LIQ_RESERVE_LEAF_V1";
+pub(crate) const LIQ_RESERVE_LEAF_TAG: &[u8] = b"BDLM_LIQ_RESERVE_LEAF_V1";
 
 /// Maximum debt fraction repayable in one liquidation call (50% = 5,000 bps).
-pub const LIQ_CLOSE_FACTOR_MAX_BPS: u64 = 5_000;
+pub(crate) const LIQ_CLOSE_FACTOR_MAX_BPS: u64 = 5_000;
 
 /// Maximum liquidation incentive bonus over debt repaid (15% = 1,500 bps).
-pub const LIQ_BONUS_MAX_BPS: u64 = 1_500;
+pub(crate) const LIQ_BONUS_MAX_BPS: u64 = 1_500;
 
 /// Maximum collateral legs seized across external domains in one liquidation.
 const MAX_COLLATERAL_LEGS: usize = 16;
@@ -489,11 +488,8 @@ pub struct ProvenReserveObservation {
 
 /// Compute the deterministic Merkle leaf committing an AMM reserve observation
 /// inside `domain_id`'s state tree.
-///
-/// Convenience: shared by state-root provers and verifiers building oracle-free
-/// TWAP reserve proofs.
 #[must_use]
-pub fn reserve_observation_leaf(
+pub(crate) fn reserve_observation_leaf(
     domain_id: u32,
     epoch: u64,
     reserve_x: u128,
@@ -621,15 +617,12 @@ pub struct ProvenLiquidationResult {
 /// Derive a [`ProofCarryingHealth`] verdict for `position` after verifying every
 /// [`ProvenReserveObservation`] against `certified_roots` keyed by `(domain_id, epoch)`.
 ///
-/// Convenience: produces an oracle-free, state-root-proven health statement
-/// usable by cross-domain liquidation gates and light verifiers.
-///
 /// # Errors
 ///
 /// Returns [`LiquidationError`] if `position.debt_x == 0`, any observation fails
 /// Merkle proof verification against `certified_roots`, or the TWAP sequence is
 /// malformed.
-pub fn prove_position_health(
+pub(crate) fn prove_position_health(
     position: &LiquidationPosition,
     debt_domain_id: u32,
     certified_roots: &std::collections::BTreeMap<(u32, u64), Hash32>,

@@ -55,7 +55,6 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::crypto::scheme::{SchemeFamily, SchemeId};
 use crate::domain::pq_canonical::SealId;
 
 /// The life stages a node's state can be in. Ordered: an earlier stage can be
@@ -135,117 +134,33 @@ impl StageSnapshot {
     /// Whether the snapshot rests on a post-quantum seal that belongs to its
     /// stage and height.
     #[must_use]
-    pub fn is_pq_sealed(&self) -> bool {
+    pub(crate) fn is_pq_sealed(&self) -> bool {
         self.seal
             .as_ref()
             .is_some_and(|seal| seal.anchors(self.stage, self.height))
     }
 }
 
-/// Material reclassified rather than discarded.
+/// What a node kept across a reversion, in counts.
 ///
-/// Named for the biological process because the distinction it encodes is the
-/// biological one: transdifferentiation does not destroy the cell, it gives it
-/// a different job. The analogue here is that a reversion does not invalidate
-/// a proof that is still about a still-canonical height - it re-files it under
-/// the earlier stage, where re-growth can use it instead of re-deriving it.
-///
-/// The counts are carried as counts, not as the objects, so that this struct
-/// stays small enough to be part of the stage record a node writes.
+/// The source of a snapshot fills it in ([`StageSnapshot::carried`]) and the
+/// reversion only copies it. The node's own snapshots carry zeros: it re-grows
+/// from the canonical chain and re-verifies every proof, so nothing it held
+/// before is reused. A classical proof is counted apart because it could not be
+/// reused in any case: its soundness rests on an assumption a quantum computer
+/// breaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Transdifferentiated {
-    /// Proofs about heights at or below the target stage's height. Still valid,
-    /// because a proof about a canonical height does not become wrong when the
-    /// node above it reverts.
+    /// Proofs about heights at or below the target stage's height.
     pub proofs_reusable: u64,
-    /// Proofs about heights above the target. Not reusable, and the reason is
-    /// worth stating: the heights they attest to are exactly the ones being
-    /// given up.
+    /// Proofs about heights above the target, which are given up.
     pub proofs_discarded: u64,
     /// Registry and domain records re-filed under the earlier stage.
     pub records_refiled: u64,
-    /// Classical-family proofs about heights at or below the target. They are
-    /// not reusable: their soundness rests on an assumption a quantum computer
-    /// breaks, so recovery re-derives them from the post-quantum stage
-    /// instead of trusting them.
+    /// Classical-family proofs about heights at or below the target, to be
+    /// derived again.
     #[serde(default)]
     pub proofs_classical_rederive: u64,
-}
-
-/// The assumption family of a stored proof, as far as reversion cares.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProofFamily {
-    /// Hash, lattice or STARK based: survives the fall of the classical
-    /// families.
-    PostQuantum,
-    /// Elliptic curve or pairing based.
-    Classical,
-}
-
-impl ProofFamily {
-    /// The family of the scheme a proof is signed or proven under. A scheme
-    /// the table does not list is classical: an unknown scheme earns no
-    /// trust.
-    #[must_use]
-    /// WIRING: the scheme-aware repair assessment consumes this - the production caller lands with the state-recovery wiring.
-    pub fn of_scheme(scheme: SchemeId) -> Self {
-        match scheme.info().map(|info| info.family) {
-            Some(
-                SchemeFamily::Lattice
-                | SchemeFamily::Hash
-                | SchemeFamily::LatticeKem
-                | SchemeFamily::Stark,
-            ) => Self::PostQuantum,
-            _ => Self::Classical,
-        }
-    }
-}
-
-impl Transdifferentiated {
-    /// Sort the proofs a node holds for a reversion to `target_height`:
-    /// post-quantum proofs at or below it are reusable, classical ones at or
-    /// below it are marked for re-derivation and never reusable, anything
-    /// above it is discarded.
-    #[must_use]
-    pub fn classify(
-        target_height: u64,
-        proofs: &[(u64, ProofFamily)],
-        records_refiled: u64,
-    ) -> Self {
-        let mut carried = Self {
-            records_refiled,
-            ..Self::default()
-        };
-        for (height, family) in proofs {
-            if *height > target_height {
-                carried.proofs_discarded = carried.proofs_discarded.saturating_add(1);
-                continue;
-            }
-            match family {
-                ProofFamily::PostQuantum => {
-                    carried.proofs_reusable = carried.proofs_reusable.saturating_add(1);
-                }
-                ProofFamily::Classical => {
-                    carried.proofs_classical_rederive =
-                        carried.proofs_classical_rederive.saturating_add(1);
-                }
-            }
-        }
-        carried
-    }
-}
-
-/// Whether a proof may be used directly by the re-growth after a reversion to
-/// `ledger_height`: only a post-quantum proof about a height the ledger still
-/// holds. A classical proof is never used directly.
-#[must_use]
-/// WIRING: the repair verdict consumes this after a reversion - the production caller lands with the state-recovery wiring.
-pub fn proof_usable_after_reversion(
-    family: ProofFamily,
-    proof_height: u64,
-    ledger_height: u64,
-) -> bool {
-    family == ProofFamily::PostQuantum && proof_height <= ledger_height
 }
 
 /// Why a reversion was triggered. Recorded, because a reversion that nobody can
@@ -298,7 +213,7 @@ impl Default for ReversionPolicy {
 /// Hard ceiling for the serialized reversion history. The policy may choose a
 /// smaller budget, but it cannot turn a recovery ledger into an unbounded
 /// memory-growth surface.
-pub const MAX_REVERSION_EVENTS: u32 = 1_024;
+pub(crate) const MAX_REVERSION_EVENTS: u32 = 1_024;
 
 impl ReversionPolicy {
     fn validate(&self) -> Result<(), &'static str> {

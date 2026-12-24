@@ -18,10 +18,7 @@ pub(crate) const GENESIS_TIMESTAMP: u128 = 0;
 /// bridge-enabled `PoW` domain. 2^64 hashes per header is out of reach
 /// for a self-mined forgery; the cumulative minimum scales with the
 /// confirmation depth.
-///
-/// Convenience: pub so the bridge finality side can read the same
-/// mainnet floor the genesis parameters in this file are built with.
-pub const MAINNET_BRIDGE_POW_MIN_DIFFICULTY_BITS: u32 = 64;
+pub(crate) const MAINNET_BRIDGE_POW_MIN_DIFFICULTY_BITS: u32 = 64;
 
 /// Minimum per-header difficulty (leading zero bits) of the public testnet's
 /// `PoW` echo domain while its bridge is off.
@@ -411,7 +408,6 @@ impl GenesisConsensusKeys {
 /// recorded genesis parameter rather than a property of the binary that
 /// happened to build the chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-/// WIRING: chain surface - the block/snapshot paths that read it land with their wiring.
 pub struct GenesisRewardPool {
     /// Whether this chain pays validation rewards from a pre-funded pool.
     pub enabled: bool,
@@ -426,7 +422,6 @@ impl GenesisRewardPool {
 
     /// The flag, off.
     #[must_use]
-    /// WIRING: chain surface - the block/snapshot paths that read it land with their wiring.
     pub const fn disabled() -> Self {
         Self { enabled: false }
     }
@@ -727,10 +722,7 @@ impl GenesisConfig {
     /// # Errors
     ///
     /// Names the total that would be minted and the supply it exceeds.
-    ///
-    /// Convenience: pub so ceremony tooling can run the whole-issuance
-    /// check on its own; in-tree `validate_consensus_ceremony` calls it.
-    pub fn validate_total_issuance(&self) -> Result<(), String> {
+    pub(crate) fn validate_total_issuance(&self) -> Result<(), String> {
         let allocations: u128 = self.allocations.iter().map(|(_, a)| u128::from(*a)).sum();
         let distribution = self
             .bud_tokenomics
@@ -853,12 +845,10 @@ impl GenesisConfig {
     /// schedule yet, and a flag with no schedule would fund
     /// nothing while telling operators the pool is live. Refusing names the
     /// owner instead of failing later as an empty epoch payout.
-    /// WIRING: chain surface - the block/snapshot paths that read it land with their wiring.
-    /// # Errors
     ///
     /// Returns an error when the genesis enables the reward pool on a chain that has no
     /// reward-pool schedule in the binary.
-    pub fn validate_reward_pool_flag(&self) -> Result<(), String> {
+    pub(crate) fn validate_reward_pool_flag(&self) -> Result<(), String> {
         let Some(flag) = self.reward_pool else {
             return Ok(());
         };
@@ -1914,9 +1904,8 @@ pub fn mainnet_genesis() -> GenesisConfig {
 
 /// The mainnet economic parameters: the 100M fixed-supply distribution, the
 /// burns, the team schedule and the reward settings on the mainnet calendar.
-/// WIRING: chain surface - the block/snapshot paths that read it land with their wiring.
 #[must_use]
-pub const fn mainnet_tokenomics() -> crate::tokenomics::TokenomicsParams {
+const fn mainnet_tokenomics() -> crate::tokenomics::TokenomicsParams {
     use crate::core::chain_config::FIXED_POINT_SCALE;
     use crate::tokenomics::bud;
 
@@ -2053,9 +2042,8 @@ pub fn testnet_genesis() -> GenesisConfig {
 /// epochs make a 150 s epoch, so 210 240 epochs are a calendar year. Testnet
 /// block emission remains disabled; the compatibility field is zero.
 /// TESTNET-DEFAULT: every economic value equals the mainnet template's.
-/// WIRING: chain surface - the block/snapshot paths that read it land with their wiring.
 #[must_use]
-pub const fn testnet_tokenomics() -> crate::tokenomics::TokenomicsParams {
+const fn testnet_tokenomics() -> crate::tokenomics::TokenomicsParams {
     const EPOCHS_PER_YEAR: u64 = 210_240;
     let mut params = mainnet_tokenomics();
     params.epochs_per_year = EPOCHS_PER_YEAR;

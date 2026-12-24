@@ -6,7 +6,6 @@
 //! and enforces launch-closure on `45261` until activation.
 //! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
-use budlum_uel_abi::EeId;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -17,12 +16,10 @@ use crate::execution::coordinator::foreign::sui::{decode_and_recover_sui_tx, Sui
 /// `1 MIST = 10^9 attoBUD`.
 const ATTO_PER_MIST: u128 = 1_000_000_000;
 /// Maximum Sui RPC request envelope size (1 MiB).
-pub const MAX_SUI_RPC_REQUEST_BYTES: usize = 1 << 20;
+pub(crate) const MAX_SUI_RPC_REQUEST_BYTES: usize = 1 << 20;
 
 /// Canonical Sui coin type string representing native BUD on Sui RPC.
-///
-/// Convenience: returned by `suix_getBalance` and `suix_getAllBalances`.
-pub const SUI_BUD_COIN_TYPE: &str = "0x2::bud::BUD";
+const SUI_BUD_COIN_TYPE: &str = "0x2::bud::BUD";
 
 /// JSON-RPC 2.0 request envelope for Sui compatibility endpoints.
 #[derive(Debug, Clone, Deserialize)]
@@ -90,7 +87,6 @@ fn parse_sui_hex32(raw: &str) -> Option<[u8; 32]> {
 }
 
 fn mist_balance_of(state: &AccountState, sui_addr: &[u8; 32]) -> u64 {
-    let _ = EeId::MOVE_SUI;
     let addr = derive_foreign_account(ForeignScheme::SuiEd25519, sui_addr);
     let Some(acct) = state.accounts.get(&addr) else {
         return 0;
@@ -125,9 +121,7 @@ pub fn handle_sui_jsonrpc(
 }
 
 /// Handle a read-only or height-gated Sui JSON-RPC 2.0 request.
-///
-/// Convenience: entry point for the Sui compatibility gateway.
-pub fn handle_sui_rpc(
+pub(crate) fn handle_sui_rpc(
     state: &AccountState,
     policy: SuiActivationPolicy,
     req: SuiRpcRequest,

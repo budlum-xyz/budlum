@@ -79,7 +79,6 @@ pub struct EthereumCompatConfig {
     pub max_total_filters: usize,
     pub filter_ttl_secs: u64,
     pub max_log_block_range: u64,
-    pub max_logs_returned: usize,
     pub max_requests_per_window: u32,
 }
 
@@ -92,7 +91,6 @@ impl Default for EthereumCompatConfig {
             max_total_filters: 256,
             filter_ttl_secs: 300,
             max_log_block_range: 2_000,
-            max_logs_returned: 10_000,
             max_requests_per_window: 120,
         }
     }

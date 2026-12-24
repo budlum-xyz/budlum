@@ -22,9 +22,7 @@ pub const PROPOSED_CAIRO_ACTIVATION_HEIGHT: u64 = 0;
 pub const MAX_STARKNET_RPC_REQUEST_BYTES: usize = 1 << 20;
 
 /// Starknet JSON-RPC specification version supported by this gateway.
-///
-/// Convenience: returned by `starknet_specVersion`.
-pub const STARKNET_SPEC_VERSION: &str = "0.7.1";
+const STARKNET_SPEC_VERSION: &str = "0.7.1";
 
 /// Height-gated activation policy for Starknet JSON-RPC.
 ///

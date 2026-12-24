@@ -54,29 +54,29 @@ const _: () = assert!((PROPOSER_ROUND_TIMEOUT_MS as u128) == ROUND_TIMEOUT_MS);
 
 /// Consecutive missed `SeatParticipation` checkpoints before an active finality
 /// seat hands over to the standby Full queue.
-pub const SEAT_MISSED_CHECKPOINTS_FOR_HANDOVER: u32 = 2;
+pub(crate) const SEAT_MISSED_CHECKPOINTS_FOR_HANDOVER: u32 = 2;
 
 /// Divisor capping per-checkpoint seat handovers to `ceil(S / 10)` so seat
 /// turnover stays gradual under correlated jitter.
-pub const SEAT_MAX_HANDOVER_DIVISOR: usize = 10;
+pub(crate) const SEAT_MAX_HANDOVER_DIVISOR: usize = 10;
 
 /// Testnet checkpoint interval in blocks (`I = 5`).
 pub const TESTNET_CHECKPOINT_INTERVAL_BLOCKS: u64 = 5;
 
 /// Unseen Full validator window before its custody shares enter lazy repair
 /// (24 hours).
-pub const FULL_DURABILITY_UNSEEN_HOURS: u64 = 24;
+pub(crate) const FULL_DURABILITY_UNSEEN_HOURS: u64 = 24;
 
 /// Unseen Mobile validator window before its custody shares enter lazy repair
 /// (7 days = 168 hours).
-pub const MOBILE_DURABILITY_UNSEEN_HOURS: u64 = 168;
+pub(crate) const MOBILE_DURABILITY_UNSEEN_HOURS: u64 = 168;
 
 /// Maximum block delay when a proposer omits a ready `PresenceAggregate`
 /// (next block proposer includes it: 1 block).
-pub const PRESENCE_FALLBACK_MAX_BLOCKS: u64 = 1;
+pub(crate) const PRESENCE_FALLBACK_MAX_BLOCKS: u64 = 1;
 
 /// Checkpoint intervals without finality before entering disaster recovery mode.
-pub const FINALITY_STALL_CHECKPOINTS: u64 = 8;
+pub(crate) const FINALITY_STALL_CHECKPOINTS: u64 = 8;
 
 /// Blocks without finality before `budlum_finality_stalled` becomes `1` and the
 /// node enters disaster recovery mode (`8 * 5 = 40` blocks).
@@ -137,7 +137,7 @@ pub struct DutyHandoverSpec {
 }
 
 /// Complete 9-row Instant Duty Handover specification table.
-pub const HANDOVER_TABLE: [DutyHandoverSpec; 9] = [
+pub(crate) const HANDOVER_TABLE: [DutyHandoverSpec; 9] = [
     DutyHandoverSpec {
         duty: DutyKind::BlockProposal,
         bound: HandoverBound::Milliseconds(PROPOSER_ROUND_TIMEOUT_MS),
@@ -431,7 +431,7 @@ impl SeatHandoverTracker {
 
 /// Whether finality lag reaches eight of the supplied checkpoint intervals.
 #[must_use]
-pub const fn is_finality_stalled_at_interval(
+const fn is_finality_stalled_at_interval(
     head_height: u64,
     finalized_height: u64,
     checkpoint_interval: u64,

@@ -8,12 +8,10 @@ pub(crate) mod note_registry;
 pub mod private_transfer_v1;
 mod submit;
 
-pub use note_registry::{is_note_hash, L1NoteRegistry, MAX_LIVE_COMMITMENTS_PER_OWNER};
+pub use note_registry::{is_note_hash, L1NoteRegistry};
 pub use private_transfer_v1::{
-    compute_note_commitment, derive_note_nullifier, derive_output_rho, derive_owner_pk,
-    prove_private_transfer_v1, verify_private_transfer_v1, MerklePathV1, NoteCommitmentTreeV1,
-    OutputNoteDraftV1, PrivateTransferV1Error, PrivateTransferV1Proof,
-    PrivateTransferV1PublicInputs, ShieldedNoteV1, ShieldedPoolV1, SpendWitnessV1,
-    MAX_NOTE_VALUE_V1, MAX_TRANSFER_V1_IO, NOTE_TREE_DEPTH,
+    compute_note_commitment, derive_note_nullifier, derive_owner_pk, prove_private_transfer_v1,
+    MerklePathV1, OutputNoteDraftV1, PrivateTransferV1Error, PrivateTransferV1Proof,
+    PrivateTransferV1PublicInputs, ShieldedNoteV1, SpendWitnessV1,
 };
-pub use submit::{ConfidentialTransferProofBundle, PrivateTransferSubmit, MAX_CONFIDENTIAL_VALUE};
+pub use submit::{ConfidentialTransferProofBundle, PrivateTransferSubmit};

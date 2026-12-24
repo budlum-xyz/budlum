@@ -1,6 +1,6 @@
 //! The executor's vault arm and the folder locks on the two NFT doors.
 //!
-//! The membership semantics behind the arm live in `src/socialfi/vault.rs`
+//! The membership semantics behind the arm live in `src/socialfi/nft_folders.rs`
 //! (registry refusals and the ownership reading, unit-tested there). What
 //! this file pins is what only the block-application path can see: the
 //! frame refusal for a value-carrying vault tx, the accounting epilogue,

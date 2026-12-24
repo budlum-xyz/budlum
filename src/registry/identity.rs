@@ -65,7 +65,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// A [`ConsensusKind::Custom`] label that must be written exactly this way
 /// before a PoA-only write is refused: the gate matches on the constant, not
 /// on a string an operator can mistype into an open door.
-pub const DID_METHOD_NAME: &str = "did:bud";
+pub(crate) const DID_METHOD_NAME: &str = "did:bud";
 
 /// Formats the DID for an address. Lowercase hex over the 32 address bytes,
 /// so a DID survives case-folding in any wallet that stores it as text.
@@ -173,12 +173,12 @@ impl VerificationMethod {
 
 /// Per-record ceiling on verification methods: the registry root re-folds
 /// every method each block, so the vector length is consensus work.
-pub const MAX_IDENTITY_METHODS: usize = 32;
+pub(crate) const MAX_IDENTITY_METHODS: usize = 32;
 /// Per-record ceiling on guardians, same consensus-work argument.
-pub const MAX_IDENTITY_GUARDIANS: usize = 32;
+const MAX_IDENTITY_GUARDIANS: usize = 32;
 /// Per-credential ceiling on committed fields: `root()` re-hashes every
 /// field each block through the registry fold.
-pub const MAX_CREDENTIAL_FIELDS: usize = 64;
+const MAX_CREDENTIAL_FIELDS: usize = 64;
 /// Records the registry holds. A registration into a full registry retires
 /// the dead records (no guardian, no live method, no live credential naming
 /// them) to make room.
@@ -323,12 +323,8 @@ impl IdentityRecord {
         Ok(())
     }
 
-    ///
-    /// WIRING: production entry arrives with the signature-checking doors.
-    /// A method live at `now`; the lookup is by key handle, the same
-    /// `[u8; 32]` a signature envelope carries.
-    #[must_use]
-    pub fn live_method(&self, key_id: &[u8; 32], now: u64) -> Option<&VerificationMethod> {
+    #[cfg(test)]
+    pub(crate) fn live_method(&self, key_id: &[u8; 32], now: u64) -> Option<&VerificationMethod> {
         self.methods
             .iter()
             .find(|m| &m.key_id == key_id && m.is_live_at(now))
@@ -370,7 +366,7 @@ pub fn field_commitment(
 /// the domain tag: the same fields in another order are another root, which
 /// is what lets the read-back check refuse a reordered credential.
 #[must_use]
-pub fn field_pair_hash(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+fn field_pair_hash(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     hash_fields_bytes(&[b"bud-vc-v1-node", left, right])
 }
 
@@ -903,7 +899,7 @@ impl IdentityRegistry {
     /// Quorum shortfalls, unknown DIDs, all-zero replacement keys, exceeding
     /// [`MAX_IDENTITY_METHODS`], and the new key colliding with any live or
     /// previously revoked method on the record.
-    pub fn guardian_recovery(
+    pub(crate) fn guardian_recovery(
         &mut self,
         subject: Address,
         new_key: [u8; 32],
@@ -966,7 +962,7 @@ impl IdentityRegistry {
 
     /// The recovery nonce the next guardian quorum must sign over.
     #[must_use]
-    pub fn recovery_nonce_of(&self, subject: &Address) -> u64 {
+    pub(crate) fn recovery_nonce_of(&self, subject: &Address) -> u64 {
         self.records
             .get(subject)
             .map_or(0, |record| record.recovery_nonce)
@@ -1413,7 +1409,7 @@ pub fn issue_consent_digest(credential: &CredentialCommitment, chain_id: u64) ->
 /// [`IdentityError::BadApproval`] at the first unsound approval, then
 /// whatever [`IdentityRegistry::guardian_recovery`] refuses (unknown DID,
 /// no guardians, quorum short, live key collision).
-pub fn authorize_recovery_in(
+pub(crate) fn authorize_recovery_in(
     check: StatementCheck<'_>,
     registry: &mut IdentityRegistry,
     sender: &Address,
@@ -1460,7 +1456,7 @@ pub fn authorize_recovery_in(
 /// [`IdentityError::BadApproval`] for a consent that does not verify or
 /// names an account that is not a live method of the subject;
 /// [`IdentityError::UnknownSubject`] for a subject with no record.
-pub fn authorize_issue_consent_in(
+fn authorize_issue_consent_in(
     check: StatementCheck<'_>,
     registry: &IdentityRegistry,
     credential: &CredentialCommitment,

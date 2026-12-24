@@ -38,7 +38,6 @@ use p3_matrix::dense::RowMajorMatrix;
 use p3_matrix::Matrix;
 
 /// The Keccak-256 rate in bytes.
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub const RATE_BYTES: usize = 136;
 
 /// The bytes one encoded statement takes.
@@ -106,7 +105,6 @@ mod air_cols {
 
 /// One proven transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub struct WindowStatement {
     pub txid: [u8; 32],
     pub from_address: [u8; 32],
@@ -154,7 +152,6 @@ fn check_batch_bounds(statements: &[WindowStatement]) -> Result<(), KeccakChipEr
 
 /// The encoded batch: the statement count, then every statement.
 #[must_use]
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub fn encode_batch(statements: &[WindowStatement]) -> Vec<u8> {
     let mut out = (statements.len() as u64).to_le_bytes().to_vec();
     for statement in statements {
@@ -165,7 +162,6 @@ pub fn encode_batch(statements: &[WindowStatement]) -> Vec<u8> {
 
 /// The Keccak-f input state of every absorption of the sponge over `bytes`.
 #[must_use]
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub fn absorb_states(bytes: &[u8]) -> Vec<[u64; 25]> {
     let mut padded = bytes.to_vec();
     padded.push(0x01);
@@ -533,7 +529,6 @@ fn build_batch_public_values(
 
 /// A batch proof: the statements and the chip proof over their sponge.
 #[derive(Clone)]
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub struct PulBatchProof {
     pub statements: Vec<WindowStatement>,
     pub keccak: ChipProof,
@@ -544,7 +539,6 @@ pub struct PulBatchProof {
 /// # Errors
 ///
 /// An empty batch, an oversized batch, or a chip refusal.
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub fn prove_batch(statements: Vec<WindowStatement>) -> Result<PulBatchProof, KeccakChipError> {
     let (air, trace, pv) = batch_instance(&statements)?;
     let keccak =
@@ -558,7 +552,6 @@ pub fn prove_batch(statements: Vec<WindowStatement>) -> Result<PulBatchProof, Ke
 ///
 /// Refuses empty or oversized batches, wrong trace heights, any replayed or
 /// mutated statement list, or any invalid STARK proof.
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub fn verify_batch(proof: &PulBatchProof) -> Result<(), KeccakChipError> {
     check_batch_bounds(&proof.statements)?;
     let inputs = absorb_states(&encode_batch(&proof.statements));
@@ -602,7 +595,9 @@ fn refused(error: &RecursionError) -> KeccakChipError {
 /// # Errors
 ///
 /// An empty or oversized batch.
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
+///
+/// WIRING: library - a window proof becomes a child of the recursive aggregate
+/// that is closed on every launch network.
 pub fn batch_child_shape(statements: &[WindowStatement]) -> Result<ChildShape, KeccakChipError> {
     let (air, trace, _) = batch_instance(statements)?;
     let log_rows = trace.height().trailing_zeros() as usize;
@@ -621,7 +616,6 @@ pub fn batch_child_shape(statements: &[WindowStatement]) -> Result<ChildShape, K
 /// # Errors
 ///
 /// An empty or oversized batch.
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub fn batch_child_statement(
     statements: &[WindowStatement],
 ) -> Result<ChildStatement, KeccakChipError> {
@@ -639,7 +633,8 @@ pub fn batch_child_statement(
 /// # Errors
 ///
 /// As [`prove_batch`].
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
+///
+/// WIRING: library - as [`batch_child_shape`].
 pub fn prove_batch_child(statements: &[WindowStatement]) -> Result<Child, KeccakChipError> {
     let (air, trace, public_values) = batch_instance(statements)?;
     prove_open_child(&air, trace, None, public_values).map_err(|e| refused(&e))

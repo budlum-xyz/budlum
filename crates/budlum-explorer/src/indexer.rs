@@ -22,8 +22,7 @@ const MAX_INDEXER_BODY_BYTES: usize = 64 * 1024;
 
 /// One value of a flat JSON object.
 #[derive(Debug, Clone, PartialEq, Eq)]
-/// exposed for: the scanner crate's API surface - its CLI consumers land with the scan rollout.
-pub enum FlatValue {
+enum FlatValue {
     Str(String),
     Bool(bool),
     Num(String),
@@ -36,8 +35,7 @@ pub enum FlatValue {
 ///
 /// Anything that is not one flat object of unique string keys within
 /// [`MAX_INDEXER_BODY_BYTES`].
-/// exposed for: the scanner crate's API surface - its CLI consumers land with the scan rollout.
-pub fn flat_object(text: &str) -> Result<BTreeMap<String, FlatValue>, String> {
+fn flat_object(text: &str) -> Result<BTreeMap<String, FlatValue>, String> {
     if text.len() > MAX_INDEXER_BODY_BYTES {
         return Err(format!(
             "indexer response is {} bytes, above the {MAX_INDEXER_BODY_BYTES} byte ceiling",
@@ -156,8 +154,7 @@ fn hex32(value: Option<&FlatValue>) -> Result<Option<[u8; 32]>, String> {
 /// # Errors
 ///
 /// A `null` answer (the name is not registered) or a malformed one.
-/// exposed for: the scanner crate's API surface - its CLI consumers land with the scan rollout.
-pub fn resolution_from_indexer(text: &str) -> Result<ResolvedName, String> {
+fn resolution_from_indexer(text: &str) -> Result<ResolvedName, String> {
     if text.trim() == "null" {
         return Err("the name is not registered".into());
     }
@@ -206,7 +203,9 @@ pub fn resolution_from_indexer(text: &str) -> Result<ResolvedName, String> {
 
 /// A [`NameResolver`] over the indexer. `get` performs `GET <base><path>`
 /// and returns the body.
-/// exposed for: the scanner crate's API surface - its CLI consumers land with the scan rollout.
+///
+/// Convenience: library - for a reader that asks an indexer because it runs no
+/// node. Its answers carry no proof, and say so.
 pub struct IndexerResolver<F: Fn(&str) -> Result<String, String>> {
     get: F,
 }

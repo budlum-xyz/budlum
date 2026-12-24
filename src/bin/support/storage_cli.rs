@@ -44,7 +44,7 @@ use budlum_core::bud::wallet_data::{
     GrantOrigin,
 };
 use budlum_core::bud::VerifiedSymbolItem;
-use budlum_core::socialfi::nft_folders::derive_bud_nft_id;
+use budlum_core::socialfi::derive_bud_nft_id;
 use budlum_core::socialfi::{NftMeta, NftMintData};
 use serde_json::{json, Value};
 use std::io::{Read, Write};

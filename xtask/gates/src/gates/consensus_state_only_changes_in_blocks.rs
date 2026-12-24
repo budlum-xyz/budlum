@@ -105,7 +105,7 @@ fn check_root_covers_and_nonces_are_block_scoped(
     let apc = slice_of(
         dom,
         "fn apply_pending_commitments",
-        "pub fn accept_verified_commitment(",
+        "fn accept_verified_commitment(",
     )?;
     let val = apc
         .find("validate_commitment_state_updates(state, &com)?")

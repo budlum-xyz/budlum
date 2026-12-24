@@ -15,7 +15,7 @@ pub const SOLANA_UNAVAILABLE: i32 = -32004;
 
 /// Native read or submission door named by a Solana refusal.
 #[must_use]
-pub fn native_door(method: &str) -> Option<&'static str> {
+pub(crate) fn native_door(method: &str) -> Option<&'static str> {
     Some(match method {
         "getGenesisHash" | "getLatestBlockhash" | "isBlockhashValid" | "getBlock" => {
             "bud_getBlockByNumber"
@@ -40,7 +40,7 @@ pub fn native_door(method: &str) -> Option<&'static str> {
 }
 
 #[must_use]
-pub fn owns_method(name: &str) -> bool {
+pub(crate) fn owns_method(name: &str) -> bool {
     SOLANA_METHOD_CLASSES.iter().any(|row| row.name == name) || name.starts_with("solana_")
 }
 
@@ -126,7 +126,7 @@ const fn row(name: &'static str, effect: CompatEffect) -> CompatMethodClass {
 }
 
 /// Complete Solana JSON-RPC method table (25 HTTP + 5 WebSocket).
-pub const SOLANA_METHOD_CLASSES: &[CompatMethodClass] = &[
+pub(crate) const SOLANA_METHOD_CLASSES: &[CompatMethodClass] = &[
     row("getHealth", CompatEffect::Read),
     row("getVersion", CompatEffect::Read),
     row("getGenesisHash", CompatEffect::Refused),

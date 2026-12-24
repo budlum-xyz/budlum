@@ -36,7 +36,7 @@ use crate::crypto::scheme::{SchemeId, SchemeStatus};
 /// Blocks a classical-class message waits at Watch: seven days of one-second
 /// blocks, and longer in days on a chain with a longer slot (three weeks at
 /// three seconds).
-pub const CLASSICAL_MESSAGE_WAIT_BLOCKS: u64 = 7 * 24 * 60 * 60;
+pub(crate) const CLASSICAL_MESSAGE_WAIT_BLOCKS: u64 = 7 * 24 * 60 * 60;
 
 /// What the message door does with a classical-class message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +68,7 @@ pub fn bls_required_for_finality(alarm: &QuantumAlarmState) -> bool {
 }
 
 /// Every BUDL-2 row: what the BUDL-2 canary closes.
-pub const BUDL2_ROWS: [SchemeId; 7] = [
+pub(crate) const BUDL2_ROWS: [SchemeId; 7] = [
     SchemeId::BUDL2_L5_W8,
     SchemeId::BUDL2_L5_DEVICE_W8,
     SchemeId::BUDL2_L3_DEVICE_W8,
@@ -79,7 +79,7 @@ pub const BUDL2_ROWS: [SchemeId; 7] = [
 ];
 
 /// The LMS rows: what the LMS canary closes.
-pub const LMS_ROWS: [SchemeId; 3] = [
+const LMS_ROWS: [SchemeId; 3] = [
     SchemeId::LMS_SHA256_W8,
     SchemeId::LMS_SHA256,
     SchemeId::LMS_SHA256_W8_DEVICE,
@@ -88,7 +88,7 @@ pub const LMS_ROWS: [SchemeId; 3] = [
 /// The signature schemes the alarm takes with it: a broken family's rows,
 /// and at Isolate the classical curves.
 #[must_use]
-pub fn dropped_schemes(alarm: &QuantumAlarmState) -> Vec<SchemeId> {
+pub(crate) fn dropped_schemes(alarm: &QuantumAlarmState) -> Vec<SchemeId> {
     let mut schemes = Vec::new();
     if alarm.has(AlarmKind::LatticeBreak) {
         schemes.push(SchemeId::ML_DSA_87);
@@ -112,7 +112,7 @@ pub fn dropped_schemes(alarm: &QuantumAlarmState) -> Vec<SchemeId> {
 /// The one activation a canary takes: a BUDL-2 break opens the LMS device
 /// row, so devices can register a SHA-256 key, unless LMS is broken too.
 #[must_use]
-pub fn activated_schemes(alarm: &QuantumAlarmState) -> Vec<SchemeId> {
+fn activated_schemes(alarm: &QuantumAlarmState) -> Vec<SchemeId> {
     if alarm.has(AlarmKind::Budl2Break) && !alarm.has(AlarmKind::LmsBreak) {
         vec![SchemeId::LMS_SHA256_W8_DEVICE]
     } else {

@@ -284,9 +284,6 @@ pub struct BridgeBurnTx {
 const BRIDGE_BURN_AUTHORIZATION_TAG: &[u8] = b"BDLM_BRIDGE_BURN_AUTHORIZATION_V1";
 
 impl BridgeBurnTx {
-    /// WIRING: read by `verify_holder_authorization` below, which the executor
-    /// calls on every `BridgeBurn` it applies.
-    ///
     /// What the holder signs: every effect the burn will have, bound to the
     /// chain it happens on.
     ///
@@ -294,7 +291,7 @@ impl BridgeBurnTx {
     /// this value), and neither is an amount: the amount comes from the
     /// transfer row, which the row's own id pins.
     #[must_use]
-    pub fn authorization_hash(&self, chain_id: u64) -> [u8; 32] {
+    pub(crate) fn authorization_hash(&self, chain_id: u64) -> [u8; 32] {
         crate::core::hash::hash_fields_bytes(&[
             BRIDGE_BURN_AUTHORIZATION_TAG,
             &chain_id.to_le_bytes(),
@@ -307,15 +304,15 @@ impl BridgeBurnTx {
         ])
     }
 
-    /// WIRING: the holder side of the door - `src/tests/bridge_lifecycle.rs`
-    /// and any client building a burn of its own.
-    ///
     /// Signs the authorization with the holder's Ed25519 account key.
     ///
     /// The V4 derivation makes the key bytes the address itself, so the
     /// authorization is self-identifying: the executor derives the address from
     /// [`BridgeBurnTx::holder_public_key`] and requires it to be the row's
     /// holder.
+    ///
+    /// WIRING: library - for a client that burns with a legacy Ed25519 key;
+    /// exercised in `src/tests/bridge_lifecycle.rs`.
     pub fn sign_holder_authorization(
         &mut self,
         keypair: &crate::crypto::primitives::KeyPair,
@@ -688,7 +685,7 @@ pub enum TransactionType {
     /// fabrication - the same refusal the domain-freeze path applies in
     /// `chain/blockchain.rs`, applied at the identity door.
     Identity(crate::registry::IdentityTx),
-    /// A folder mutation on the social-fi vault (`src/socialfi/vault.rs`).
+    /// A folder mutation on the social-fi vault (`src/socialfi/nft_folders.rs`).
     ///
     /// Ids only, like the identity door: no owner fields, no folder names -
     /// what a folder is and what it may hold is the business of the nft
@@ -1038,8 +1035,7 @@ const TX_CLAIM_REFS_TAG: &[u8] = b"BDLM_TX_CLAIM_REFS_V1";
 const TX_PROOFS_TAG: &[u8] = b"BDLM_TX_PROOFS_V1";
 
 /// The domain tag of a witness hash.
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-pub const TX_WITNESS_TAG: &[u8] = b"BDLM_TX_WITNESS_V1";
+const TX_WITNESS_TAG: &[u8] = b"BDLM_TX_WITNESS_V1";
 
 impl TxWitness {
     /// The hash of this witness for the transaction `txid`: every field is
@@ -1179,9 +1175,9 @@ impl Transaction {
     /// The zero-recipient constructor remains the compatibility form for
     /// bytecode-only calls. A non-zero `to` is an explicit application identity
     /// and enables the testnet application revenue split at block settlement.
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
     #[must_use]
-    pub fn new_contract_call_to(
+    #[cfg(test)]
+    pub(crate) fn new_contract_call_to(
         from: Address,
         to: Address,
         fee: u64,
@@ -2114,10 +2110,8 @@ impl Transaction {
         self.checked_total_cost().unwrap_or(u64::MAX)
     }
 
-    /// Convenience: checked sum of `amount + fee` for consensus debit paths so
-    /// an overflowing pair is rejected instead of saturating to `u64::MAX`.
     #[must_use]
-    pub const fn checked_total_cost(&self) -> Option<u64> {
+    pub(crate) const fn checked_total_cost(&self) -> Option<u64> {
         self.amount.checked_add(self.fee)
     }
 }

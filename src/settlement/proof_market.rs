@@ -636,8 +636,6 @@ pub enum ReceiptStatus {
     Pending,
     /// Paid: the reward went to the prover.
     Paid,
-    /// Revoked: the proof was found invalid.
-    Revoked { reason: String },
 }
 
 impl ReceiptStatus {
@@ -648,11 +646,6 @@ impl ReceiptStatus {
         match self {
             Self::Pending => vec![0],
             Self::Paid => vec![1],
-            Self::Revoked { reason } => {
-                let mut v = vec![2];
-                v.extend_from_slice(reason.as_bytes());
-                v
-            }
         }
     }
 }
@@ -728,25 +721,6 @@ impl ProofReceipt {
         Ok(())
     }
 
-    /// Marks an unpaid receipt revoked.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn revoke(&mut self, reason: String) -> Result<(), String> {
-        if reason.is_empty() || reason.len() > 256 {
-            return Err("Receipt revoke reason invalid".into());
-        }
-        if matches!(self.status, ReceiptStatus::Paid) {
-            return Err("Paid receipt cannot be revoked".to_string());
-        }
-        if matches!(self.status, ReceiptStatus::Revoked { .. }) {
-            return Err("Receipt is already revoked".to_string());
-        }
-        self.status = ReceiptStatus::Revoked { reason };
-        Ok(())
-    }
-
     /// Is the receipt payable?
     #[must_use]
     pub(crate) fn is_payable(&self) -> bool {
@@ -757,21 +731,6 @@ impl ProofReceipt {
     #[must_use]
     pub(crate) const fn is_paid(&self) -> bool {
         matches!(self.status, ReceiptStatus::Paid)
-    }
-
-    /// Revoked receipts can never be paid and must be clearable.
-    ///
-    /// The epoch-close sweep clears revoked receipts after a verifier has
-    /// settled them; the receipt-submission and payment doors remain
-    /// deliberately separate from funding and assignment.
-    const fn is_revoked(&self) -> bool {
-        matches!(self.status, ReceiptStatus::Revoked { .. })
-    }
-
-    /// Settled means nothing more will happen: paid or revoked.
-    #[must_use]
-    pub fn is_settled(&self) -> bool {
-        self.is_paid() || self.is_revoked()
     }
 }
 
@@ -951,11 +910,8 @@ impl ProofMarketState {
     }
 
     /// The escrow a creator holds.
-    ///
-    /// WIRING: the read an operator surface will expose; the settlement tests
-    /// in `settlement::domains` are the only reader today.
     #[must_use]
-    pub fn escrow_balance(&self, creator: &Address) -> u64 {
+    pub(crate) fn escrow_balance(&self, creator: &Address) -> u64 {
         self.escrowed.get(creator).copied().unwrap_or(0)
     }
 
@@ -1228,7 +1184,7 @@ impl ProofMarketState {
         // back, since `apply_block_checked` propagates with `?`.
         if self.pending_receipts.len() >= MAX_PROOF_MARKET_PENDING_RECEIPTS {
             // Settle what can be settled before refusing; the cap
-            // must not jam forever behind paid or revoked receipts.
+            // must not jam forever behind paid receipts.
             self.prune_paid_receipts();
         }
         if self.pending_receipts.len() >= MAX_PROOF_MARKET_PENDING_RECEIPTS {
@@ -1328,60 +1284,6 @@ impl ProofMarketState {
         let prover = self.pending_receipts[index].prover;
         let reward = self.pay_receipt(index)?;
         Ok((prover, reward))
-    }
-
-    /// Revokes an unpaid pending receipt after fraud/dispute invalidation and
-    /// atomically returns `receipt.reward_claimed` into `creator`'s unassigned
-    /// market escrow so `total_locked_supply` is conserved to the exact atom.
-    ///
-    /// WIRING: settlement dispute handler invokes this after receipt invalidation.
-    /// Convenience: kept for the CLI and settlement dispute handler.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `creator` is zero, `reason` is invalid, the receipt
-    /// is missing/settled, or crediting `creator` escrow overflows `u64::MAX`.
-    pub fn revoke_receipt_for_task(
-        &mut self,
-        task_id: [u8; 32],
-        creator: Address,
-        reason: &str,
-    ) -> Result<u64, String> {
-        if creator == Address::zero() {
-            return Err("ProofMarketState creator cannot be zero".into());
-        }
-        if reason.is_empty() || reason.len() > 256 {
-            return Err("ProofMarketState revoke reason invalid".into());
-        }
-        if let Some((rooted_creator, _)) = self
-            .retired_tasks_by_creator
-            .iter()
-            .find(|(_, tasks)| tasks.iter().any(|(id, _)| *id == task_id))
-        {
-            if *rooted_creator != creator {
-                return Err("ProofMarketState revoke creator does not match task creator".into());
-            }
-        }
-        let receipt = self
-            .pending_receipts
-            .iter_mut()
-            .find(|receipt| receipt.task_id == task_id)
-            .ok_or("ProofMarketState receipt not found")?;
-        if !receipt.is_payable() {
-            return Err("ProofMarketState receipt is already settled".into());
-        }
-        let refund = receipt.reward_claimed;
-        let current = self.escrowed.get(&creator).copied().unwrap_or(0);
-        let updated = current
-            .checked_add(refund)
-            .ok_or_else(|| "ProofMarketState creator escrow refund overflow".to_string())?;
-        receipt.status = ReceiptStatus::Revoked {
-            reason: reason.to_string(),
-        };
-        if refund > 0 {
-            self.escrowed.insert(creator, updated);
-        }
-        Ok(refund)
     }
 
     /// Refunds a task whose deadline has passed. The reward was reserved when
@@ -1502,14 +1404,11 @@ impl ProofMarketState {
         before - self.active_tasks.len()
     }
 
-    /// Prune settled receipts (paid **and** revoked) from `pending_receipts`.
-    ///
-    /// Revoked receipts can never be paid, so keeping them jammed
-    /// the market at `MAX_PROOF_MARKET_PENDING_RECEIPTS` for good. Only
-    /// genuinely unpaid receipts may hold the queue.
+    /// Prune paid receipts from `pending_receipts`: only unpaid ones may hold
+    /// the queue.
     pub(crate) fn prune_paid_receipts(&mut self) -> usize {
         let before = self.pending_receipts.len();
-        self.pending_receipts.retain(|r| !r.is_settled());
+        self.pending_receipts.retain(|r| !r.is_paid());
         before - self.pending_receipts.len()
     }
 
@@ -1552,7 +1451,7 @@ impl ProofMarketState {
             }
         }
         if self.pending_receipts.len() > MAX_PROOF_MARKET_PENDING_RECEIPTS {
-            // Prune only settled (paid or revoked) receipts; NEVER drain
+            // Prune only paid receipts; NEVER drain
             // unpaid `Pending` receipts, which hold live escrowed BUD owed to
             // provers whose proofs already passed verification.
             let pruned = self.prune_paid_receipts();
@@ -1795,14 +1694,6 @@ mod tests {
             .validate_for_task(&task)
             .unwrap_err()
             .contains("verification_hash"));
-    }
-
-    #[test]
-    fn proof_receipt_cannot_revoke_twice_or_with_empty_reason() {
-        let mut receipt = ProofReceipt::new([1u8; 32], test_address(2), 20, [3u8; 32], 5_000);
-        assert!(receipt.revoke(String::new()).is_err());
-        receipt.revoke("bad proof".to_string()).unwrap();
-        assert!(receipt.revoke("again".to_string()).is_err());
     }
 
     #[test]
@@ -2424,23 +2315,6 @@ mod tests {
             .expect("fresh work remains admissible after the real boundary");
     }
 
-    #[test]
-    fn revoked_receipts_are_pruned_so_the_queue_cannot_jam() {
-        let mut market = ProofMarketState::new();
-        let task = sample_task();
-        let id = task.task_id;
-        market.fund_escrow(task.creator, task.reward).unwrap();
-        let epoch = task.created_epoch;
-        market.add_task(task, epoch).unwrap();
-        market.active_tasks[0]
-            .assign(Address::from([9u8; 32]), 1, 1)
-            .unwrap();
-        let mut receipt = ProofReceipt::new(id, Address::from([9u8; 32]), 2, [3u8; 32], 5);
-        receipt.revoke("bad proof".into()).unwrap();
-        market.pending_receipts.push(receipt);
-        assert_eq!(market.prune_paid_receipts(), 1);
-        assert!(market.pending_receipts.is_empty());
-    }
     // ----escrow ----
 
     #[test]
@@ -2890,7 +2764,7 @@ mod tests {
     }
 
     #[test]
-    fn partial_completion_and_dispute_revocation_conserve_total_locked_supply() {
+    fn partial_completion_conserves_total_locked_supply() {
         let creator = test_address(0x61);
         let prover = test_address(0x62);
         let mut market = ProofMarketState::new();
@@ -2909,20 +2783,6 @@ mod tests {
         let receipt = ProofReceipt::new(task_id, prover, 3, [0x72; 32], 450);
         market.complete_task(task_id, receipt, |_| Ok(())).unwrap();
         assert_eq!(market.escrowed.get(&creator).copied(), Some(550));
-        assert_eq!(market.total_locked_supply(), initial_supply);
-
-        // Fraud dispute invalidates the unpaid receipt: remaining 450 returns to creator escrow.
-        let refunded = market
-            .revoke_receipt_for_task(task_id, creator, "invalid proof under dispute")
-            .unwrap();
-        assert_eq!(refunded, 450);
-        assert_eq!(market.escrowed.get(&creator).copied(), Some(1_000));
-        assert_eq!(market.total_locked_supply(), initial_supply);
-
-        // Second revocation is refused so escrow cannot be credited twice.
-        assert!(market
-            .revoke_receipt_for_task(task_id, creator, "duplicate dispute")
-            .is_err());
         assert_eq!(market.total_locked_supply(), initial_supply);
     }
 
@@ -3002,9 +2862,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_tampered_difficulty_u64_stake_saturation_and_wrong_revoke_creator() {
+    fn rejects_tampered_difficulty_and_u64_stake_saturation() {
         let creator = test_address(0x76);
-        let attacker = test_address(0x77);
         let prover = test_address(0x78);
 
         // (a) Unbound difficulty override must fail validate_shape.
@@ -3033,24 +2892,5 @@ mod tests {
             market.assign_task(t3_id, prover, u64::MAX, 1).is_err(),
             "overleveraged prover whose committed stake exceeds u64::MAX must be refused"
         );
-
-        // (c) Dispute revocation must refuse redirecting escrowed funds to a non-creator address.
-        let mut revoke_market = ProofMarketState::new();
-        revoke_market.fund_escrow(creator, 300).unwrap();
-        let rt = ProofTask::new(task_kind(), creator, 1, 20, 300, [0x71; 32], 0);
-        let rt_id = rt.task_id;
-        revoke_market.add_task(rt, 1).unwrap();
-        revoke_market.assign_task(rt_id, prover, 0, 2).unwrap();
-        let receipt = ProofReceipt::new(rt_id, prover, 3, [0x79; 32], 300);
-        revoke_market
-            .complete_task(rt_id, receipt, |_| Ok(()))
-            .unwrap();
-        assert!(
-            revoke_market
-                .revoke_receipt_for_task(rt_id, attacker, "forged dispute recipient")
-                .is_err(),
-            "revoke_receipt_for_task must not credit a different address than the rooted task creator"
-        );
-        assert_eq!(revoke_market.escrow_balance(&attacker), 0);
     }
 }

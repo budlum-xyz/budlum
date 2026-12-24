@@ -30,12 +30,12 @@ use crate::object_layer::family::{
 use crate::object_layer::ids::DepartureId;
 use crate::object_layer::rule::TemplateId;
 
-pub const MODULE: &str = "settlement_endpoint";
-pub const ARRIVE_EVENT: &str = "ArriveEvent";
-pub const HOME_CALL_EVENT: &str = "HomeCallEvent";
-pub const RELEASED_EVENT: &str = "ReleasedEvent";
-pub const ESCAPED_EVENT: &str = "EscapedEvent";
-pub const UPGRADE_AUTHORITY_FIELD: &str = "move.package.upgrade_authority";
+const MODULE: &str = "settlement_endpoint";
+pub(crate) const ARRIVE_EVENT: &str = "ArriveEvent";
+pub(crate) const HOME_CALL_EVENT: &str = "HomeCallEvent";
+pub(crate) const RELEASED_EVENT: &str = "ReleasedEvent";
+pub(crate) const ESCAPED_EVENT: &str = "EscapedEvent";
+pub(crate) const UPGRADE_AUTHORITY_FIELD: &str = "move.package.upgrade_authority";
 
 const ENDPOINT_PATH: &str = "contracts/object-layer/move/sources/settlement_endpoint.move";
 const VERIFIER_PATH: &str = "contracts/object-layer/move/sources/budlum_verifier.move";

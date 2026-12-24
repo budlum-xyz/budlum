@@ -50,13 +50,13 @@ const MAX_NOTARY_LABEL_BYTES: usize = 256;
 const MAX_NOTARY_MERKLE_DEPTH: usize = 32;
 
 /// Domain tag of the notary registry's keyed tree.
-pub const NOTARY_REGISTRY_DOMAIN: &[u8] = b"BDLM_NOTARY_REGISTRY_V1";
+pub(crate) const NOTARY_REGISTRY_DOMAIN: &[u8] = b"BDLM_NOTARY_REGISTRY_V1";
 
 /// The Module Root Tree tag of the notary registry.
 pub const NOTARY_MODULE_TAG: &str = "notary_v1";
 
 /// The most notary batch roots one chain keeps.
-pub const MAX_NOTARY_ROOTS: usize = 1 << 20;
+const MAX_NOTARY_ROOTS: usize = 1 << 20;
 
 /// A single notarized digest entry committed at `height`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,7 +179,7 @@ pub struct NotaryAnchorRecord {
 impl NotaryAnchorRecord {
     /// The value the registry tree holds for the batch root.
     #[must_use]
-    pub fn leaf_value(&self) -> [u8; 32] {
+    pub(crate) fn leaf_value(&self) -> [u8; 32] {
         hash_fields_bytes(&[
             b"BDLM_NOTARY_ANCHOR_V1",
             &self.height.to_le_bytes(),

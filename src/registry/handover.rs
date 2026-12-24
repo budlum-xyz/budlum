@@ -1,21 +1,20 @@
 //! Instant Task Handover, 40-block finality stall disaster
 //! recovery mode, and multi-validator churn simulation.
-//! exposed for consensus proposer rotation, checkpoint seat handover, storage
-//! task schedulers, and the standalone rehearsal harness. The node's live
-//! recovery metric and `PoS` round path use `validators::handover`; this
-//! coordinator remains a separate drill model, not a second chain-state
-//! authority.
+//!
+//! WIRING: library - the in-process drill of `tests/rehearsal/main.rs` drives
+//! it. A drill model, not a second chain-state authority: the node's own stall
+//! reading is `src/validators/handover.rs`, and no block, RPC or network path
+//! calls anything here.
 //!
 //! # Risk R-03
 //!
-//! When more than one third of active seats vanish simultaneously, BFT finality
-//! halts while available-chain block production continues. After
-//! [`FINALITY_STALL_RECOVERY_BLOCKS`] (40 blocks = 8 checkpoint intervals), the
-//! node raises `budlum_finality_stalled = 1` and enters recovery mode. Once one
-//! full epoch elapses in recovery mode, the next epoch's committee is derived
-//! from available-chain [`PresenceTracker`] records. During a network partition
-//! lasting longer than one epoch, both sides of the partition could derive
-//! fork-local recovery committees (Ethereum inactivity-leak risk class).
+//! When more than one third of the seats vanish at once, finality halts while
+//! blocks go on. This model answers after `FINALITY_STALL_CHECKPOINTS` with a
+//! recovery mode, and after one more epoch with a committee derived from
+//! [`PresenceTracker`] records. During a partition longer than an epoch both
+//! sides would derive their own committee and could finalize two histories (the
+//! inactivity-leak risk class). That is why the node does none of it: it raises
+//! `budlum_finality_stalled` and changes no committee and no quorum.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,38 +27,19 @@ use crate::bud::repair::assign_repairer;
 use crate::core::address::Address;
 use crate::core::metrics::Metrics;
 use crate::registry::presence::{PresenceAggregate, PresenceClass, PresenceTracker};
+use crate::validators::handover::FINALITY_STALL_CHECKPOINTS;
 
 /// Consecutive finalized `SeatParticipation` absences triggering seat handover.
-pub const SEAT_ABSENCE_HANDOVER_CHECKPOINTS: u64 = 2;
+pub(crate) const SEAT_ABSENCE_HANDOVER_CHECKPOINTS: u64 = 2;
 
 /// Client custody-share read timeout in milliseconds before switching holder.
 pub const CUSTODY_READ_TIMEOUT_MS: u64 = 2_000;
 
 /// Checkpoint interval in blocks on testnet (5 blocks = 15 seconds).
-pub const CHECKPOINT_INTERVAL_BLOCKS: u64 = 5;
-
-/// Blocks without finality before entering disaster recovery mode (8 checkpoints = 40 blocks).
-pub const FINALITY_STALL_RECOVERY_BLOCKS: u64 = 40;
-
-/// Maximum per-validator seat share cap (`floor(S / 4)`, 25%).
-pub const MAX_VALIDATOR_SEAT_FRACTION_DENOM: usize = 4;
+pub(crate) const CHECKPOINT_INTERVAL_BLOCKS: u64 = 5;
 
 /// Maximum queued omitted presence aggregates retained before evicting oldest.
 const MAX_PENDING_PRESENCE_AGGREGATES: usize = 1_024;
-
-/// Every duty governed by Instant Task Handover.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum HandoverDutyKind {
-    BlockProposal,
-    FinalitySeat,
-    CustodyRead,
-    CustodyDurability,
-    NewShareAssignment,
-    RepairTask,
-    UploadGateway,
-    CircuitRelay,
-    PresenceAggregation,
-}
 
 /// Disaster recovery mode state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,21 +150,6 @@ impl HandoverCoordinator {
         handovers
     }
 
-    /// Row 3 (Custody share read): switch immediately to the next holder once a
-    /// holder exceeds [`CUSTODY_READ_TIMEOUT_MS`] (2,000 ms).
-    /// Convenience: exposed for client-side symbol retrieval failover.
-    #[must_use]
-    pub fn select_read_holder_after_timeout(
-        holders: &[[u8; 32]],
-        timed_out: &BTreeSet<[u8; 32]>,
-        elapsed_ms: u64,
-    ) -> Option<[u8; 32]> {
-        if elapsed_ms < CUSTODY_READ_TIMEOUT_MS {
-            return holders.first().copied();
-        }
-        holders.iter().copied().find(|h| !timed_out.contains(h))
-    }
-
     /// Row 4 (Custody durability): identify shares held by suspended validators so
     /// lazy repair writes replacement symbols to a fresh candidate.
     /// Convenience: exposed for maintenance durability sweep.
@@ -240,26 +205,6 @@ impl HandoverCoordinator {
         elapsed_blocks: u64,
     ) -> Option<[u8; 32]> {
         assign_repairer(object, segment, full_holders, elapsed_blocks)
-    }
-
-    /// Row 7 (Upload gateway): immediate client failover to the next responsive gateway.
-    /// Convenience: exposed for upload client gateway failover.
-    #[must_use]
-    pub fn select_next_upload_gateway(
-        gateways: &[Address],
-        failed: &BTreeSet<Address>,
-    ) -> Option<Address> {
-        gateways.iter().copied().find(|g| !failed.contains(g))
-    }
-
-    /// Row 8 (Circuit relay): immediate mobile validator failover to the next relay offer.
-    /// Convenience: exposed for mobile libp2p relay manager.
-    #[must_use]
-    pub fn select_next_relay_offer(
-        relay_offers: &[Address],
-        dropped: &BTreeSet<Address>,
-    ) -> Option<Address> {
-        relay_offers.iter().copied().find(|r| !dropped.contains(r))
     }
 
     /// Row 9 (Presence aggregation): if the proposer of block `h` omits a
@@ -327,7 +272,7 @@ impl HandoverCoordinator {
         }
         self.latest_height = height;
         self.current_epoch = epoch;
-        let stall_blocks = 8u64.saturating_mul(checkpoint_interval.max(1));
+        let stall_blocks = FINALITY_STALL_CHECKPOINTS.saturating_mul(checkpoint_interval.max(1));
         if let Some(fin) = new_finalized_height {
             if fin <= height {
                 if fin > self.finalized_height {

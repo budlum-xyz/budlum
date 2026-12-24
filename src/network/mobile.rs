@@ -233,14 +233,11 @@ impl StorageStatus {
     }
 }
 
-/// Convenience: Android 15+ 24-hour runtime cap on `dataSync` foreground services (6h).
-pub const ANDROID_15_DATASYNC_LIMIT_MINUTES_PER_24H: u32 = 360;
+const ANDROID_15_DATASYNC_LIMIT_MINUTES_PER_24H: u32 = 360;
 
-/// Convenience: `WorkManager` unmetered fallback period when foreground service stops.
-pub const MOBILE_WORKMANAGER_PERIOD_MINUTES: u32 = 15;
+pub(crate) const MOBILE_WORKMANAGER_PERIOD_MINUTES: u32 = 15;
 
-/// Convenience: free-space floor (2 GiB) triggering `ReleaseShares`.
-pub const MOBILE_LOW_SPACE_RELEASE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub(crate) const MOBILE_LOW_SPACE_RELEASE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Convenience: Android foreground service type modeled for mobile validator duty.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -262,9 +259,8 @@ impl AndroidForegroundKind {
         }
     }
 
-    /// Convenience: only `SpecialUse` sustains 24-hour mobile validator duty.
     #[must_use]
-    pub const fn supports_24h_validator_duty(self) -> bool {
+    const fn supports_24h_validator_duty(self) -> bool {
         matches!(self, Self::SpecialUse)
     }
 }

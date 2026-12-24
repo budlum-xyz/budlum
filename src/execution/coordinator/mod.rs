@@ -63,7 +63,7 @@ use sha2::{Digest, Sha256};
 use std::cell::Cell;
 
 /// Maximum `BudZero` contract bytecode size accepted at deployment (256 KiB).
-pub const MAX_BUDZERO_CODE_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_BUDZERO_CODE_BYTES: usize = 256 * 1024;
 
 /// Typed UEL call payload submitted to the coordinator.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -282,7 +282,7 @@ impl UelTx {
     /// Returns a deterministic rejection reason when authentication is
     /// missing, belongs to another account, reuses a spent leaf, or fails
     /// verification in any live leg.
-    pub fn verify_sender_auth(
+    fn verify_sender_auth(
         &self,
         registry: &crate::crypto::scheme::SchemeStatusRegistry,
         policies: &crate::account_abstraction::auth_policy::AuthPolicyRegistry,
@@ -311,7 +311,7 @@ impl UelTx {
     /// # Errors
     ///
     /// As [`Self::verify_sender_auth`], or a counter at its end.
-    pub fn spend_sender_leaf(
+    fn spend_sender_leaf(
         &self,
         registry: &crate::crypto::scheme::SchemeStatusRegistry,
         policies: &mut crate::account_abstraction::auth_policy::AuthPolicyRegistry,
@@ -554,7 +554,7 @@ impl CallerRegistration {
 /// Stateful `BudZero` execution adapter closing  (deploy, contract address,
 /// and persistent key-value storage in `ee/budzero/{program,storage}`).
 #[derive(Debug, Default, Clone)]
-pub struct StatefulBudZeroEe;
+pub(crate) struct StatefulBudZeroEe;
 
 impl StatefulBudZeroEe {
     /// Creates the stateful `BudZero` execution environment adapter.
@@ -895,11 +895,8 @@ impl ExecutionCoordinator {
     }
 
     /// Engine class answering `ee`, or `None` when no endpoint is registered.
-    ///
-    /// exposed for: node readiness reads and the opening ladder, which must
-    /// publish which environments run on the engine and which on the stand-in.
     #[must_use]
-    pub fn engine_class(&self, ee: EeId) -> Option<EngineClass> {
+    pub(crate) fn engine_class(&self, ee: EeId) -> Option<EngineClass> {
         self.supervisor.engine_class(ee)
     }
 
@@ -919,7 +916,7 @@ impl ExecutionCoordinator {
     /// Exposed so the opening ladder and the rehearsal can ask the same question
     /// of a block before submitting it, instead of discovering it mid-block.
     #[must_use]
-    pub fn first_refused_environment(&self, txs: &[UelTx]) -> Option<EeId> {
+    pub(crate) fn first_refused_environment(&self, txs: &[UelTx]) -> Option<EeId> {
         if !self.require_real_engines {
             return None;
         }
@@ -993,45 +990,6 @@ impl ExecutionCoordinator {
         Ok(outcome)
     }
 
-    /// Executes a block of native Budlum transactions through the deterministic
-    /// cross-tx wave scheduler (`scheduler::execute_block_with_policy`) using
-    /// the testnet Block-STM launch policy.
-    ///
-    /// exposed for: block execution and scheduler callers.
-    #[must_use]
-    pub fn execute_account_block(
-        &self,
-        state: &mut AccountState,
-        txs: &[crate::core::transaction::Transaction],
-        policy: crate::execution::coordinator::scheduler::ParallelSchedulerPolicy,
-    ) -> crate::execution::coordinator::scheduler::BlockExecutionReport {
-        crate::execution::coordinator::scheduler::execute_block_with_policy(state, txs, policy)
-    }
-
-    /// Executes a block of native Budlum transactions using scoped parallel
-    /// wave execution with deterministic conflict fallback (`execute_block_checked`).
-    ///
-    /// exposed for: checked parallel block execution callers.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::error::BudlumError`] if any transaction validation fails
-    /// (leaving `state` unchanged).
-    pub fn execute_account_block_checked(
-        &self,
-        state: &mut AccountState,
-        txs: &[crate::core::transaction::Transaction],
-        block_producer: Option<&Address>,
-        config: &crate::execution::coordinator::scheduler::ParallelExecutionConfig,
-    ) -> crate::error::BudlumResult<crate::execution::coordinator::scheduler::ScheduleReport> {
-        crate::execution::coordinator::scheduler::execute_block_checked(
-            state,
-            txs,
-            block_producer,
-            config,
-        )
-    }
-
     /// Executes `txs` sequentially inside `ctx`, retrying the whole block up to
     /// 3 times on non-deterministic worker death without ever committing partial state.
     pub fn execute_block(
@@ -1045,7 +1003,7 @@ impl ExecutionCoordinator {
             return Err(CoordinatorError::ModelEngineRefused { ee });
         }
         let mut last_transport_err = String::new();
-        for attempt in 1..=MAX_BLOCK_WORKER_RETRIES {
+        for _ in 0..MAX_BLOCK_WORKER_RETRIES {
             let mut candidate = state.clone();
             match self.try_execute_block_once(&mut candidate, ctx, proposer, txs) {
                 Ok(receipts) => {
@@ -1058,9 +1016,6 @@ impl ExecutionCoordinator {
                 Err(AttemptError::Transport(err)) => {
                     last_transport_err = err.to_string();
                     let _ = self.supervisor.restart_all();
-                    if attempt == MAX_BLOCK_WORKER_RETRIES {
-                        self.supervisor.raise_halt_alarm(last_transport_err.clone());
-                    }
                 }
             }
         }

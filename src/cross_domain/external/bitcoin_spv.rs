@@ -303,7 +303,7 @@ impl ChainWork256 {
     /// exposed by [`SecurityBacking::Work`]: e.g. genesis work `0x1_0001_0001`
     /// yields `32` bits.
     #[must_use]
-    pub const fn log2_floor(self) -> u32 {
+    pub(crate) const fn log2_floor(self) -> u32 {
         let [w0, w1, w2, w3] = self.0;
         if w0 != 0 {
             255 - w0.leading_zeros()
@@ -576,7 +576,7 @@ fn meets_target(hash: &[u8; 32], target: &[u8; 32]) -> bool {
 /// Bitcoin protocol difficulty adjustment interval (2016 blocks).
 pub const DIFFICULTY_ADJUSTMENT_INTERVAL: u64 = 2_016;
 /// Bitcoin protocol target epoch timespan (14 days in seconds).
-pub const POW_TARGET_TIMESPAN_SECS: u32 = 14 * 24 * 60 * 60;
+pub(crate) const POW_TARGET_TIMESPAN_SECS: u32 = 14 * 24 * 60 * 60;
 /// Minimum clamped retarget timespan (`POW_TARGET_TIMESPAN_SECS / 4`).
 pub const MIN_ACTUAL_TIMESPAN_SECS: u32 = POW_TARGET_TIMESPAN_SECS / 4;
 /// Maximum clamped retarget timespan (`POW_TARGET_TIMESPAN_SECS * 4`).
@@ -589,12 +589,11 @@ pub const MAINNET_POW_LIMIT_BITS: u32 = 0x1d00_ffff;
 /// WIRING: consumed by [`BitcoinSpvAdapter::verify_chain`] and regtest epoch tests.
 pub const REGTEST_POW_LIMIT_BITS: u32 = 0x207f_ffff;
 /// BIP-113 Median-Time-Past sliding window size (11 prior headers).
-pub const MTP_WINDOW_LEN: usize = 11;
+pub(crate) const MTP_WINDOW_LEN: usize = 11;
 
 /// Compute the BIP-113 Median-Time-Past of up to the last 11 block timestamps.
-/// WIRING: Bitcoin SPV BIP-113 timestamp rule consumed by [`BitcoinSpvAdapter::verify`].
 #[must_use]
-pub fn median_time_past(prior_timestamps: &[u32]) -> Option<u32> {
+pub(crate) fn median_time_past(prior_timestamps: &[u32]) -> Option<u32> {
     if prior_timestamps.is_empty() {
         return None;
     }

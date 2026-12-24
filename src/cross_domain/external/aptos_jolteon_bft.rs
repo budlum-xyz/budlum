@@ -86,7 +86,8 @@ impl PinnedJolteonEpochState {
 
     /// Canonical domain-separated commitment over `(epoch, ordered validators)`.
     ///
-    /// WIRING: committed in `next_epoch_validators_digest` on epoch-boundary blocks.
+    /// Convenience: the writer half of the evidence format, for a relayer outside
+    /// this tree. The chain only reads it.
     #[must_use]
     pub fn epoch_state_digest(&self) -> Hash32 {
         let epoch_le = self.epoch.to_le_bytes();
@@ -249,7 +250,7 @@ pub struct JolteonEquivocationProof {
 
 /// Domain-separated vote signing digest for a Jolteon QC.
 #[must_use]
-pub fn jolteon_vote_sign_bytes(
+pub(crate) fn jolteon_vote_sign_bytes(
     network: &str,
     epoch: u64,
     round: u64,
@@ -270,7 +271,7 @@ pub fn jolteon_vote_sign_bytes(
 
 /// Domain-separated timeout signing digest for a [`JolteonTimeoutCert`].
 #[must_use]
-pub fn jolteon_tc_sign_bytes(
+pub(crate) fn jolteon_tc_sign_bytes(
     network: &str,
     epoch: u64,
     skipped_round: u64,
@@ -290,11 +291,12 @@ pub fn jolteon_tc_sign_bytes(
 
 /// Encodes a [`JolteonTwoChainEvidence`] bundle with its 8-byte `BDLMAJ01` magic header.
 ///
-/// WIRING: exposed for external domain producers and `selftest` golden sample builders.
-///
 /// # Errors
 ///
 /// Returns an error if serialization fails or exceeds `MAX_JOLTEON_PAYLOAD_BYTES`.
+///
+/// Convenience: the writer half of the evidence format, for a relayer outside
+/// this tree. The chain only reads it.
 pub fn encode_jolteon_evidence(bundle: &JolteonTwoChainEvidence) -> Result<Vec<u8>, String> {
     let body = bincode::serialize(bundle).map_err(|e| format!("Jolteon encode failed: {e}"))?;
     let total = PAYLOAD_MAGIC.len().saturating_add(body.len());

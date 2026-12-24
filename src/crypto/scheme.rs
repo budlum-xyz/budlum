@@ -40,15 +40,12 @@ impl SchemeId {
     /// opened only by a protocol decision once FIPS 206 is final, two
     /// independent verifiers agree on the NIST vectors and the wallet signer
     /// is constant time.
-    ///
-    /// exposed for: the policy tests of a second lattice row.
-    pub const FN_DSA_1024: Self = Self(0x0104);
+    pub(crate) const FN_DSA_1024: Self = Self(0x0104);
     /// SLH-DSA-SHAKE-256s, FIPS 205.
     pub const SLH_DSA_SHAKE_256S: Self = Self(0x0203);
     /// SLH-DSA-SHAKE-256f, FIPS 205. Held in reserve; no SHA-2 variant of
     /// SLH-DSA is defined.
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-    pub const SLH_DSA_SHAKE_256F: Self = Self(0x0204);
+    pub(crate) const SLH_DSA_SHAKE_256F: Self = Self(0x0204);
     /// SLH-DSA limited-use parameter set (SP 800-230). Reserved: the root
     /// signature may move here once SP 800-230 is final.
     pub const SLH_DSA_LIMITED: Self = Self(0x0205);
@@ -69,7 +66,6 @@ impl SchemeId {
     /// BUDL-2 level 5, W=16, on the 1024-leaf device tree. Reserved.
     pub const BUDL2_L5_DEVICE: Self = Self(0x0412);
     /// BUDL-2 level 3 (`N = 24`), W=16, on the 2^16-leaf tree. Reserved.
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
     pub const BUDL2_L3: Self = Self(0x0413);
     /// BUDL-2 on the 16-leaf test tree. No network genesis carries a key of
     /// it; devnet and the test battery do.
@@ -91,25 +87,19 @@ impl SchemeId {
     /// key of its own and can never be disabled.
     pub const LDF_SUCCESSION_SEAL: Self = Self(0x0602);
     /// X25519MLKEM768, RFC 10024.
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-    pub const X25519_MLKEM768: Self = Self(0x1001);
+    const X25519_MLKEM768: Self = Self(0x1001);
     /// HPKE KEM MLKEM768-X25519 (code point 0x647a).
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-    pub const HPKE_MLKEM768_X25519: Self = Self(0x1002);
+    const HPKE_MLKEM768_X25519: Self = Self(0x1002);
     /// ML-KEM-1024, FIPS 203.
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-    pub const ML_KEM_1024: Self = Self(0x1003);
+    const ML_KEM_1024: Self = Self(0x1003);
     /// `BudZero` STARK, version 2.
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-    pub const BUDZERO_STARK_V2: Self = Self(0x2001);
+    pub(crate) const BUDZERO_STARK_V2: Self = Self(0x2001);
 
     /// First identifier of the range held for the NIST additional-signature
     /// round-3 candidates.
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-    pub const NIST_ADDITIONAL_FIRST: u16 = 0x0500;
+    const NIST_ADDITIONAL_FIRST: u16 = 0x0500;
     /// Last identifier of that range.
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-    pub const NIST_ADDITIONAL_LAST: u16 = 0x05FF;
+    const NIST_ADDITIONAL_LAST: u16 = 0x05FF;
 
     /// Big-endian wire form. Signed preimages use this, never a length.
     #[must_use]
@@ -148,8 +138,7 @@ impl SchemeId {
 
     /// Whether the identifier is inside the reserved NIST candidate range.
     #[must_use]
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-    pub const fn is_nist_additional(self) -> bool {
+    const fn is_nist_additional(self) -> bool {
         self.0 >= Self::NIST_ADDITIONAL_FIRST && self.0 <= Self::NIST_ADDITIONAL_LAST
     }
 
@@ -240,7 +229,6 @@ impl SchemeStatus {
 
     /// The byte a status travels as in a snapshot and in the registry commitment.
     #[must_use]
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
     pub const fn to_byte(self) -> u8 {
         match self {
             Self::Reserved => 0,
@@ -253,7 +241,6 @@ impl SchemeStatus {
 
     /// The status of a byte, `None` for a byte no status uses.
     #[must_use]
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
     pub const fn from_byte(byte: u8) -> Option<Self> {
         match byte {
             0 => Some(Self::Reserved),
@@ -273,7 +260,6 @@ impl SchemeStatus {
 
     /// Whether new objects of this scheme may be created.
     #[must_use]
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
     pub const fn signs(self) -> bool {
         matches!(self, Self::Active)
     }
@@ -281,7 +267,6 @@ impl SchemeStatus {
 
 /// One row of the scheme table.
 #[derive(Debug, Clone, Copy)]
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
 pub struct SchemeInfo {
     /// Wire identifier.
     pub id: SchemeId,
@@ -302,8 +287,6 @@ pub struct SchemeInfo {
 }
 
 /// The scheme table. Sorted by identifier.
-///
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
 pub const SCHEMES: &[SchemeInfo] = &[
     SchemeInfo {
         id: SchemeId::ED25519,
@@ -625,8 +608,7 @@ impl std::fmt::Display for SchemeError {
 impl std::error::Error for SchemeError {}
 
 /// The domain tag of the registry commitment.
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-pub const REGISTRY_COMMITMENT_TAG: &[u8] = b"BDLM_SCHEME_REGISTRY_V1";
+const REGISTRY_COMMITMENT_TAG: &[u8] = b"BDLM_SCHEME_REGISTRY_V1";
 
 /// The scheme statuses of a chain.
 ///
@@ -778,7 +760,6 @@ impl SchemeStatusRegistry {
 
     /// Whether new objects of this scheme may be created.
     #[must_use]
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
     pub fn scheme_signs(&self, id: SchemeId) -> bool {
         self.scheme_status(id).is_some_and(SchemeStatus::signs)
     }

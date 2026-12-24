@@ -47,11 +47,8 @@ pub const OPEN_PATH: &str = "/open";
 /// `/bud/<commitment>` for an object, `https://<label>.<suffix>/<path>` for
 /// a site. A browser hands a registered link over as `web+bud:` (often
 /// percent-encoded), which reads the same. `None` for anything else.
-///
-/// exposed for: wallets and pages that write the HTTP form of a link
-/// themselves; the gateway reaches it through [`open_redirect`].
 #[must_use]
-pub fn fallback_location(link: &str, suffix: &str) -> Option<String> {
+pub(crate) fn fallback_location(link: &str, suffix: &str) -> Option<String> {
     let link = link.trim();
     let rest = link
         .strip_prefix(BUD_SCHEME)

@@ -10,8 +10,7 @@
 //!   normalizer and cycle-free DAG composer producing one Merkle-verifiable
 //!   bundle from EVM, WASM, SVM, Move, Cairo, UTXO, and `BudZero` outputs.
 //! - [`payment_router`]: Atomic multi-token split-tender payment router (with
-//!   on-chain, POS terminal, and card-network settlement rails) and cross-domain
-//!   collateral liquidation coordinator.
+//!   on-chain, POS terminal, and card-network settlement rails).
 //! - [`abi_bridge`]: Cross-VM and multi-language canonical call envelope bridge
 //!   projecting typed calls across EVM, SVM, Move, `CosmWasm`, UTXO, Cairo, and
 //!   `BudZero` without altering any domain's inner rules.
@@ -46,24 +45,19 @@ pub use output_composer::{
     AttestedOutputBundle, CanonicalValue, CompositionError, LanguageTag, NormalizedEvent,
     NormalizedMachineOutput, NormalizedStateEffect, OutputBinding, OutputComposer,
     OutputCompositionPlan, OutputSelector, StepReceiptAttestation, UnifiedOutputBundle,
-    EXTERNAL_STEP_RECEIPT_TAG,
 };
 pub use payment_router::{
-    universal_asset_id, verify_split_tender_supply_conservation, AssetEquivalenceClass,
-    AssetEquivalenceMember, CollateralAsset, CrossDomainPosition, DeliveredPaymentProof,
-    DomainTokenBalance, FinalizedPaymentProof, GuaranteedPaymentProof, LiquidationError,
-    LiquidationReceipt, LiquidityQuote, PaymentCompletionLevel, PaymentError, PaymentRail,
-    PaymentStatusReport, PreauthorizedSpendAccount, RefundIntent, RefundRegistry,
-    SeizedCollateralLeg, SignedOfflineVoucher, SplitTenderLeg, UniversalLiquidationCoordinator,
-    UniversalPaymentIntent, UniversalPaymentReceipt, UniversalPaymentRequestUri,
-    UniversalPaymentRouter, OFFLINE_VOUCHER_CTX,
+    universal_asset_id, AssetEquivalenceClass, AssetEquivalenceMember, DeliveredPaymentProof,
+    DomainTokenBalance, FinalizedPaymentProof, GuaranteedPaymentProof, LiquidityQuote,
+    PaymentCompletionLevel, PaymentError, PaymentRail, PaymentStatusReport,
+    PreauthorizedSpendAccount, SignedOfflineVoucher, SplitTenderLeg, UniversalPaymentIntent,
+    UniversalPaymentReceipt, UniversalPaymentRequestUri, UniversalPaymentRouter,
 };
 pub use storage_fabric::{
-    build_storage_domain_commitment_root, build_storage_domain_inclusion_proof,
-    storage_domain_commitment_leaf, ReplicaResolution, StorageFabricError, StorageNetworkKind,
-    StoragePaymentRequest, StorageReplica, StorageReplicaProof, UnifiedContentRecord,
-    UnifiedStorageFabric, UniversalContentUri, VerificationStrength, Web3SiteAsset,
-    STORAGE_DOMAIN_COMMITMENT_TAG,
+    build_storage_domain_commitment_root, build_storage_domain_inclusion_proof, ReplicaResolution,
+    StorageFabricError, StorageNetworkKind, StoragePaymentRequest, StorageReplica,
+    StorageReplicaProof, UnifiedContentRecord, UnifiedStorageFabric, UniversalContentUri,
+    VerificationStrength, Web3SiteAsset,
 };
 
 use crate::domain::types::Hash32;

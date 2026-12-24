@@ -32,7 +32,7 @@ use std::collections::BTreeMap;
 pub const BUDLUM_TESTNET_CHAIN_ID: u64 = 45_261;
 
 /// Bytecode magic identifying an immutable UEL pointer contract in EVM, WASM, SVM, or Move.
-pub const POINTER_BYTECODE_PREFIX: &[u8] = b"BDLM_UEL_PTR_BYTECODE_V1";
+pub(crate) const POINTER_BYTECODE_PREFIX: &[u8] = b"BDLM_UEL_PTR_BYTECODE_V1";
 
 /// Canonical stateless SPL Token pointer operations (`EeId::SVM = 0x03`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

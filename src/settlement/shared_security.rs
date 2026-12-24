@@ -50,26 +50,25 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Event kind the registrar contract emits for an allocation change.
 pub const ALLOCATION_KIND: &[u8] = b"budlum/shared_security/allocation/v1";
 /// Restaked validators held in state.
-pub const MAX_RESTAKED_VALIDATORS: usize = 10_000;
+pub(crate) const MAX_RESTAKED_VALIDATORS: usize = 10_000;
 /// Allocation messages remembered for replay protection.
-pub const MAX_USED_ALLOCATION_MESSAGES: usize = 100_000;
+pub(crate) const MAX_USED_ALLOCATION_MESSAGES: usize = 100_000;
 /// Upper bound of a registrar contract identifier.
-pub const MAX_REGISTRAR_BYTES: usize = 32;
+const MAX_REGISTRAR_BYTES: usize = 32;
 /// Length of a compressed BLS12-381 G2 public key, as Budlum registers it.
-pub const BLS_PUBLIC_KEY_BYTES: usize = 96;
+pub(crate) const BLS_PUBLIC_KEY_BYTES: usize = 96;
 /// How many Budlum epochs an attested allocation stays in force.
 ///
 /// Nothing on Budlum re-reads the operator's allocation on the other chain, so
 /// a row is only as true as the event that wrote it. The window is long enough
 /// for a permissionless `reportAllocation` to be carried and anchored, and an
 /// operator that wants its restaked weight re-attests inside it.
-pub const MAX_ALLOCATION_AGE_EPOCHS: u64 = 100;
+pub(crate) const MAX_ALLOCATION_AGE_EPOCHS: u64 = 100;
 /// Maximum `max_restaked_share_ppm` preserving strict `< 1/3` BFT safety.
 ///
 /// Fixed at `333_333` ppm so restaked external collateral never reaches 1/3 of
 /// total voting weight and cannot stall or finalize Budlum without native stake.
-/// WIRING: enforced by [`SharedSecurityParams::respects_bft_safety_cap`].
-pub const MAX_SAFE_BFT_RESTAKED_SHARE_PPM: u32 = 333_333;
+pub(crate) const MAX_SAFE_BFT_RESTAKED_SHARE_PPM: u32 = 333_333;
 /// Parts per million.
 const PPM: u128 = 1_000_000;
 
@@ -94,7 +93,7 @@ impl SharedSecurityParams {
 
     /// `f(units)`, saturating.
     #[must_use]
-    pub fn weight_of_units(&self, units: u64) -> u64 {
+    fn weight_of_units(&self, units: u64) -> u64 {
         let weight = u128::from(units) * u128::from(self.units_to_weight_ppm) / PPM;
         u64::try_from(weight).unwrap_or(u64::MAX)
     }
@@ -102,7 +101,7 @@ impl SharedSecurityParams {
     /// The largest total restaked weight `bud_weight` admits: `R` with
     /// `R / (B + R) <= share`, that is `R <= B * share / (1 - share)`.
     #[must_use]
-    pub fn restaked_cap(&self, bud_weight: u64) -> u64 {
+    pub(crate) fn restaked_cap(&self, bud_weight: u64) -> u64 {
         let share = u128::from(self.max_restaked_share_ppm).min(PPM);
         if share == 0 {
             return 0;
@@ -143,7 +142,7 @@ pub trait SharedSecuritySource {
 
 /// First adapter: `EigenLayer` operator sets settled on Ethereum.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct EigenLayerSource;
+pub(crate) struct EigenLayerSource;
 
 impl SharedSecuritySource for EigenLayerSource {
     fn source(&self) -> RestakeSource {
@@ -152,10 +151,8 @@ impl SharedSecuritySource for EigenLayerSource {
 }
 
 /// Second adapter: `Symbiotic` restaking vaults settled on Ethereum.
-///
-/// WIRING: selected by [`RestakeSource::adapter`].
 #[derive(Debug, Clone, Copy, Default)]
-pub struct SymbioticSource;
+pub(crate) struct SymbioticSource;
 
 impl SharedSecuritySource for SymbioticSource {
     fn source(&self) -> RestakeSource {
@@ -164,10 +161,8 @@ impl SharedSecuritySource for SymbioticSource {
 }
 
 /// Third adapter: `Babylon` finality-provider BTC staking settled on Bitcoin.
-///
-/// WIRING: selected by [`RestakeSource::adapter`].
 #[derive(Debug, Clone, Copy, Default)]
-pub struct BabylonSource;
+pub(crate) struct BabylonSource;
 
 impl SharedSecuritySource for BabylonSource {
     fn source(&self) -> RestakeSource {
@@ -231,7 +226,7 @@ impl RestakeSource {
     /// Canonical collision-free string key identifying `(self, operator)` in
     /// serialized state maps.
     #[must_use]
-    pub fn operator_map_key(self, operator: &[u8; 20]) -> String {
+    fn operator_map_key(self, operator: &[u8; 20]) -> String {
         format!(
             "{}:{}:{}",
             self.tag(),
@@ -256,7 +251,7 @@ impl RestakeSource {
     /// Prevents claiming a high-value restaking source against evidence from an
     /// unrelated self-registered domain.
     #[must_use]
-    pub const fn external_chain(self) -> crate::core::transaction::ExternalChain {
+    pub(crate) const fn external_chain(self) -> crate::core::transaction::ExternalChain {
         match self {
             Self::EigenLayer | Self::Symbiotic => crate::core::transaction::ExternalChain::Ethereum,
             Self::Babylon => crate::core::transaction::ExternalChain::Bitcoin,
@@ -421,7 +416,7 @@ impl SharedSecurityRegistry {
 
     /// Return `true` iff `(source, operator)` has been permanently slashed.
     #[must_use]
-    pub fn is_operator_slashed(&self, source: RestakeSource, operator: &[u8; 20]) -> bool {
+    pub(crate) fn is_operator_slashed(&self, source: RestakeSource, operator: &[u8; 20]) -> bool {
         self.slashed_operators
             .contains_key(&source.operator_map_key(operator))
     }
@@ -483,7 +478,7 @@ pub fn allocation_payload_hash(source: RestakeSource, allocation: &AllocationCla
 
 /// The correlation id of an operator's allocation events.
 #[must_use]
-pub fn operator_correlation(eth_operator: &[u8; 20]) -> [u8; 32] {
+pub(crate) fn operator_correlation(eth_operator: &[u8; 20]) -> [u8; 32] {
     hash_fields_bytes(&[b"BDLM_SHARED_SECURITY_OPERATOR_V1", eth_operator])
 }
 
@@ -1069,7 +1064,7 @@ pub fn execute_tendermint_misbehaviour_slash(
 /// another ICS domain) is a different downside and is left untouched.
 ///
 /// Returns the number of `(source, operator)` quarantine keys newly written.
-pub fn quarantine_correlated_sources(
+pub(crate) fn quarantine_correlated_sources(
     state: &mut AccountState,
     slashed_source: RestakeSource,
     operators: &[[u8; 20]],
@@ -1139,7 +1134,7 @@ pub fn quarantine_correlated_sources(
 }
 
 /// Every restaking source Budlum reads, for chain-correlation reasoning.
-pub const ALL_RESTAKE_SOURCES: [RestakeSource; 3] = [
+const ALL_RESTAKE_SOURCES: [RestakeSource; 3] = [
     RestakeSource::EigenLayer,
     RestakeSource::Symbiotic,
     RestakeSource::Babylon,

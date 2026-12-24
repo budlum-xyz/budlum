@@ -1483,15 +1483,6 @@ pub fn compose_cross_domain_route(
     }
 }
 
-/// Compose the weakest-link [`FinalityGuarantee`] across a domain bundle.
-///
-/// WIRING: `N`-domain atomic bundle finality composer complementing `compose_cross_domain_route`.
-#[must_use]
-pub fn compose_multi_domain_finality(domains: &[FinalityGuarantee]) -> Option<FinalityGuarantee> {
-    let (first, rest) = domains.split_first()?;
-    Some(rest.iter().fold(*first, |acc, next| acc.meet(next)))
-}
-
 /// The set of commitment fields a finality proof actually bound.
 ///
 /// One bit per field of [`CommitmentAttestation`]. The set exists because
@@ -2468,27 +2459,6 @@ impl EconomicSecurityBound {
         Some(Self::derive(conjunction, total, routing_ceiling_atoms))
     }
 
-    /// Derive the weakest-link economic security bound across a multi-domain
-    /// atomic settlement bundle `(guarantee, slashable_bond_atoms, routing_ceiling_atoms)`.
-    /// WIRING: `N`-domain economic outflow conservation surface paired with `compose_multi_domain_finality`.
-    #[must_use]
-    pub fn derive_multi_domain(legs: &[(FinalityGuarantee, u128, u128)]) -> Option<Self> {
-        let (first, rest) = legs.split_first()?;
-        let mut combined = Self::derive(&first.0, first.1, first.2);
-        for (g, bond, ceiling) in rest {
-            let b = Self::derive(g, *bond, *ceiling);
-            combined = Self {
-                slashable_bond_atoms: combined.slashable_bond_atoms.min(b.slashable_bond_atoms),
-                routing_ceiling_atoms: combined.routing_ceiling_atoms.min(b.routing_ceiling_atoms),
-                corruption_cost_atoms: combined.corruption_cost_atoms.min(b.corruption_cost_atoms),
-                safe_value_outflow_ceiling_atoms: combined
-                    .safe_value_outflow_ceiling_atoms
-                    .min(b.safe_value_outflow_ceiling_atoms),
-            };
-        }
-        Some(combined)
-    }
-
     /// Enforce value-outflow conservation: rejects zero-admitted domains,
     /// integer overflow, and any transfer that would push cumulative pending
     /// outflow past `safe_value_outflow_ceiling_atoms`.
@@ -2940,20 +2910,13 @@ mod tests {
 
         let hub = FinalityGuarantee::settlement_hub();
         assert_eq!(g_bv.meet(&hub), hub.meet(&g_bv));
-        assert_eq!(compose_multi_domain_finality(&[]), None);
-        let composed =
-            compose_multi_domain_finality(&[hub, g_bv, g_my]).expect("non-empty composition");
+        let composed = hub.meet(&g_bv).meet(&g_my);
         assert_eq!(
             composed.reversibility,
             FinalityReversibility::ProbabilisticWork { confirmations: 6 }
         );
         assert_eq!(composed.fault_tolerance_bps, BFT_FAULT_TOLERANCE_BPS);
         assert!(!composed.slashable_backing);
-
-        let econ =
-            EconomicSecurityBound::derive_multi_domain(&[(hub, 90_000, 50_000), (g_bv, 0, 20_000)])
-                .expect("econ");
-        assert_eq!(econ.safe_value_outflow_ceiling_atoms, 20_000);
     }
 
     // --- Global certificate composer ---------------------------------------

@@ -77,8 +77,7 @@ impl std::fmt::Display for PrivacyLevel {
 }
 
 /// Archive bootnodes a mainnet node must list.
-/// exposed for: the CLI surface - the commands that read these land with their subcommand wiring.
-pub const MAINNET_MIN_ARCHIVE_BOOTNODES: usize = 5;
+const MAINNET_MIN_ARCHIVE_BOOTNODES: usize = 5;
 
 #[derive(Parser, Debug, Clone)]
 #[command(name = "budlum-core")]
@@ -1643,8 +1642,7 @@ impl NodeConfig {
     /// archive node lists at least [`MAINNET_MIN_ARCHIVE_BOOTNODES`] distinct
     /// archive bootnodes, none of them a ceremony placeholder.
     #[must_use]
-    /// exposed for: the CLI surface - the commands that read these land with their subcommand wiring.
-    pub fn mainnet_archive_bootnode_violation(&self) -> Option<String> {
+    pub(crate) fn mainnet_archive_bootnode_violation(&self) -> Option<String> {
         if self.role == "archive" {
             return None;
         }

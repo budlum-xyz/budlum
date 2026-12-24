@@ -31,7 +31,7 @@ const fn row(
 }
 
 /// Complete Ethereum JSON-RPC method classification table.
-pub const ETH_METHOD_CLASSES: &[CompatMethodClass] = &[
+pub(crate) const ETH_METHOD_CLASSES: &[CompatMethodClass] = &[
     row(
         "web3_clientVersion",
         CompatListener::Public,
@@ -207,7 +207,7 @@ pub struct EthFilterRegistry {
 }
 
 impl EthFilterRegistry {
-    pub fn evict_expired(&mut self, now_secs: u64, ttl_secs: u64) {
+    fn evict_expired(&mut self, now_secs: u64, ttl_secs: u64) {
         self.filters
             .retain(|_, f| now_secs.saturating_sub(f.created_at_secs) < ttl_secs);
     }
@@ -312,7 +312,7 @@ impl EthereumCompatGateway {
 
     /// Rotates the per-peer request-quota window so a long-lived gateway bounds a
     /// burst instead of locking every peer out for the life of the process.
-    pub fn reset_quota_window(&mut self) {
+    fn reset_quota_window(&mut self) {
         self.quotas.reset_window();
     }
 
@@ -541,7 +541,6 @@ impl EthereumCompatGateway {
                         ),
                     );
                 }
-                let _ = self.config.max_logs_returned;
                 JsonRpcResponse::err(
                     id,
                     EE_UNAVAILABLE,

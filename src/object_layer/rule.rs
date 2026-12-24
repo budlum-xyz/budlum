@@ -90,25 +90,6 @@ pub enum Holder {
     Home(HomeIdentity),
 }
 
-/// The standard interfaces.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Interface {
-    Fungible,
-    Unique,
-    Record,
-}
-
-impl TemplateId {
-    #[must_use]
-    pub fn interface(&self) -> Interface {
-        match self {
-            Self::FungibleV1 => Interface::Fungible,
-            Self::UniqueV1 => Interface::Unique,
-            Self::RecordV1 => Interface::Record,
-        }
-    }
-}
-
 /// The closed condition list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Condition {

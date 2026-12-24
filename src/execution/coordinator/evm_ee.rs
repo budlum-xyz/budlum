@@ -41,9 +41,9 @@ use sha3::{Digest, Keccak256};
 use std::collections::BTreeMap;
 
 /// Maximum deployed runtime EVM bytecode size (EIP-170: 24 KiB).
-pub const MAX_EVM_BYTECODE_BYTES: usize = 24_576;
+const MAX_EVM_BYTECODE_BYTES: usize = 24_576;
 /// Maximum initcode size at deployment (EIP-3860: 48 KiB).
-pub const MAX_EVM_INITCODE_BYTES: usize = 49_152;
+const MAX_EVM_INITCODE_BYTES: usize = 49_152;
 /// Maximum EVM call/create nesting depth per EIP-150 (`1024`).
 const MAX_EVM_CALL_DEPTH: u32 = 1_024;
 /// Maximum operand stack depth of one frame, as in the Yellow Paper. A `DUP`
@@ -54,15 +54,15 @@ const MAX_EVM_STACK_WORDS: usize = 1_024;
 /// access). Every such call looks up an account and loads its code.
 const GAS_CALL_ACCOUNT_ACCESS: u64 = 2_600;
 /// Cold `SSTORE` zero-to-nonzero base cost in EVM gas / BGU.
-pub const GAS_SSTORE_SET: u64 = 20_000;
+const GAS_SSTORE_SET: u64 = 20_000;
 /// Warm / nonzero-to-nonzero `SSTORE` reset cost in EVM gas / BGU.
-pub const GAS_SSTORE_RESET: u64 = 2_900;
+const GAS_SSTORE_RESET: u64 = 2_900;
 /// Additional state-growth charge per new persisted byte (`52` key + `32` value = `84` bytes).
 pub const STATE_GROWTH_GAS_PER_BYTE: u64 = 16;
 /// New bytes added to `ee/evm/storage` when a fresh `(addr20 || slot32) -> word32` slot opens.
-pub const EVM_STORAGE_ENTRY_BYTES: u64 = 84;
+pub(crate) const EVM_STORAGE_ENTRY_BYTES: u64 = 84;
 /// Bytecode header for canonical in-tree ERC-20 / ERC-721 home token contracts.
-pub const STD_EVM_TOKEN_PREFIX: &[u8] = b"BDLM_EVM_STD_TOKEN_V1";
+const STD_EVM_TOKEN_PREFIX: &[u8] = b"BDLM_EVM_STD_TOKEN_V1";
 
 /// Metadata for a canonical in-tree ERC-20 or ERC-721 home contract on EVM.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,10 +99,8 @@ pub fn solidity_selector(sig: &str) -> [u8; 4] {
 }
 
 /// Computes an EVM `CREATE` address `keccak256(rlp([sender20, nonce]))[12..32]`.
-///
-/// exposed for: EVM contract deployment helpers and migration verification.
 #[must_use]
-pub fn compute_create_address(sender: &[u8; 20], nonce: u64) -> [u8; 20] {
+fn compute_create_address(sender: &[u8; 20], nonce: u64) -> [u8; 20] {
     let encoded = rlp::encode(&Item::List(vec![
         Item::String(sender.to_vec()),
         Item::String(rlp::encode_uint_bytes(nonce)),
@@ -114,7 +112,7 @@ pub fn compute_create_address(sender: &[u8; 20], nonce: u64) -> [u8; 20] {
 
 /// Computes EVM `CREATE2` address `keccak256(0xff || sender || salt || keccak256(init))[12..32]`.
 #[must_use]
-pub fn compute_create2_address(sender: &[u8; 20], salt: &[u8; 32], init_code: &[u8]) -> [u8; 20] {
+fn compute_create2_address(sender: &[u8; 20], salt: &[u8; 32], init_code: &[u8]) -> [u8; 20] {
     let init_hash: [u8; 32] = Keccak256::digest(init_code).into();
     let mut preimage = Vec::with_capacity(85);
     preimage.push(0xff);
@@ -1671,7 +1669,7 @@ fn invoke_universal_precompile(
 }
 
 /// Hard ceiling on interpreter memory (16 MiB), independent of gas.
-pub const MAX_EVM_MEMORY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_EVM_MEMORY_BYTES: usize = 16 * 1024 * 1024;
 
 /// EVM memory-expansion cost for growing the highest touched word from `old_bytes` to `new_bytes`.
 fn memory_expansion_gas(old_bytes: usize, new_bytes: usize) -> u64 {

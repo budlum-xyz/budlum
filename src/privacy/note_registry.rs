@@ -23,7 +23,7 @@ pub(crate) const MAX_LIVE_COMMITMENTS: usize = 65_536;
 /// Maximum live commitments owned by any single account so one funded
 /// depositor cannot saturate `MAX_LIVE_COMMITMENTS` and refuse all other
 /// accounts' deposits.
-pub const MAX_LIVE_COMMITMENTS_PER_OWNER: usize = 64;
+pub(crate) const MAX_LIVE_COMMITMENTS_PER_OWNER: usize = 64;
 
 /// Slots reserved exclusively for first-time depositors (`owner_live == 0`)
 /// so repeat accounts cannot lock newcomers out of the shielded pool.
@@ -101,7 +101,7 @@ impl L1NoteRegistry {
     /// two must be measured the same way (a test that re-derives the count
     /// by hand can drift from the gate).
     #[must_use]
-    pub fn owner_live_count(&self, owner: &Address) -> usize {
+    pub(crate) fn owner_live_count(&self, owner: &Address) -> usize {
         self.note_owners
             .values()
             .filter(|recorded| *recorded == owner)
@@ -132,13 +132,8 @@ impl L1NoteRegistry {
 
     /// Has this *note* been spent already? The chain-internal
     /// filter (decision A) that stops resurrection.
-    ///
-    /// WIRING: the spent-note half of the double-spend pair, exposed
-    /// for the spend path's precheck; today the resurrection guard in
-    /// `insert_note` is the caller, and the executor asks the nullifier
-    /// half beside it.
     #[must_use]
-    pub fn is_commitment_spent(&self, c: &NoteHash) -> bool {
+    pub(crate) fn is_commitment_spent(&self, c: &NoteHash) -> bool {
         self.spent_commitments.contains(c)
     }
 
@@ -319,7 +314,7 @@ impl L1NoteRegistry {
     /// # Errors
     ///
     /// Returns an error if the operation fails.
-    pub fn apply_transfer_with_proofs(
+    pub(crate) fn apply_transfer_with_proofs(
         &mut self,
         spent_commitments: &[NoteHash],
         nullifiers: &[NoteHash],
@@ -487,9 +482,8 @@ impl L1NoteRegistry {
     }
 
     /// Derive a note commitment binding `owner` and `spend_secret`.
-    /// Convenience: exposed for wallet builders and confidential-transfer ownership tests.
     #[must_use]
-    pub fn derive_commitment(owner: &Address, spend_secret: &NoteHash) -> NoteHash {
+    pub(crate) fn derive_commitment(owner: &Address, spend_secret: &NoteHash) -> NoteHash {
         let mut h = Sha256::new();
         h.update(b"BDLM_NOTE_COMMIT_V2");
         h.update(owner.as_bytes());

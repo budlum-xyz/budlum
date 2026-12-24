@@ -160,30 +160,6 @@ impl BudZeroEe {
     pub const fn new() -> Self {
         Self
     }
-
-    /// Projects a `BudZeroEe` worker [`EeOutcome`] and emitted logs into a canonical `UER-1` receipt.
-    ///
-    /// Convenience: exposed for proof-bound `BudZero` worker hosts and conformance verifiers.
-    #[must_use]
-    pub fn project_uer(
-        ctx: &BlockContext,
-        call: &EeCall,
-        tx_index: u32,
-        outcome: &EeOutcome,
-        logs: &[(EeId, EeLog)],
-        post_execution_root: [u8; 32],
-        zk_trace_commitment: Option<[u8; 32]>,
-    ) -> crate::execution::uer::UniversalExecutionReceipt {
-        crate::execution::uer::UniversalExecutionReceipt::from_ee_outcome(
-            ctx,
-            call,
-            tx_index,
-            outcome,
-            logs,
-            post_execution_root,
-            zk_trace_commitment,
-        )
-    }
 }
 
 impl ExecutionEnvironment for BudZeroEe {

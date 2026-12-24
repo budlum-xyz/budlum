@@ -521,7 +521,7 @@ fn ensure_source_commitment_final(
 /// A closed or unsettled source domain, a proof the verifier refuses, an
 /// event that is not this transfer's lock, or a credit that does not fit its
 /// balance. Every check runs before the bridge state moves.
-pub fn mint_from_verified_event(
+pub(crate) fn mint_from_verified_event(
     state: &mut AccountState,
     proven: &ProvenBridgeEvent,
     relayer: Address,
@@ -887,7 +887,7 @@ pub fn burn_with_event(
 /// A proof the verifier refuses, an event that is not this transfer's
 /// burn, a transfer with no recorded debit, or a balance overflow. Every
 /// check runs before the bridge state moves.
-pub fn unlock_from_verified_event(
+pub(crate) fn unlock_from_verified_event(
     state: &mut AccountState,
     proven: &ProvenBridgeEvent,
     carrier: Address,
@@ -1220,17 +1220,12 @@ fn ensure_domain_class_intake(
 /// Configure or update the adaptive escrow ceiling and optional prover bond
 /// guarding bridge flows for `domain_id`.
 ///
-/// WIRING: production bridge economic-guard configuration entry point paired
-/// with [`crate::cross_domain::bridge::BridgeState::mint`],
-/// [`crate::cross_domain::bridge::BridgeState::unlock`], and
-/// [`report_bridge_contradiction`].
-///
 /// # Errors
 ///
 /// Returns an error string when `policy` violates protocol bounds, when the
 /// new bond names an address other than `caller`, or when a recorded bond
 /// held by someone else would be displaced or released.
-pub fn configure_domain_economic_guard(
+pub(crate) fn configure_domain_economic_guard(
     state: &mut AccountState,
     caller: &Address,
     domain_id: DomainId,
@@ -1308,15 +1303,11 @@ pub fn configure_domain_economic_guard(
 /// guarded bridge domain, freeze its bridge flows without any admin key, slash
 /// its attached prover bond, and credit the challenger's bounded reward.
 ///
-/// WIRING: production bridge prover-fraud slashing entry point closing the
-/// contradiction slash loop over
-/// [`crate::cross_domain::bridge::BridgeState::economic_guard`].
-///
 /// # Errors
 ///
 /// Returns an error string if verification fails, the evidence was already
 /// consumed, or crediting `challenger` would overflow `u64`.
-pub fn report_bridge_contradiction(
+pub(crate) fn report_bridge_contradiction(
     state: &mut AccountState,
     domain_id: DomainId,
     evidence: &crate::cross_domain::economic_guard::ContradictionEvidence,

@@ -424,17 +424,12 @@ impl std::error::Error for ProofError {}
 /// since, so an old claim decides nothing any more. Without this bound one
 /// domain could fill [`MAX_PROOF_CLAIMS`] with proofs of its own and stop
 /// every other zk domain for good.
-///
-/// Convenience: pub so a reader of the claim book knows how far back it goes.
-pub const MAX_PROOF_CLAIMS_PER_DOMAIN: usize = 256;
+pub(crate) const MAX_PROOF_CLAIMS_PER_DOMAIN: usize = 256;
 
 /// Hard capacity of [`ProofClaimRegistry`], over all domains. At the cap a
 /// domain that holds a claim gives up its oldest one for the next, so none
 /// that runs can be stopped by the others; a domain's first claim is refused.
-///
-/// Convenience: pub so a claim submitter can refuse past the same
-/// bound the claim registry enforces in this module.
-pub const MAX_PROOF_CLAIMS: usize = 100_000;
+pub(crate) const MAX_PROOF_CLAIMS: usize = 100_000;
 
 /// Registry of accepted proof claims implementing the "first valid wins" policy.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

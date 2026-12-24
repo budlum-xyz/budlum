@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Maximum cross-environment `UniversalCall` nesting depth.
-pub const MAX_UNIVERSAL_CALL_DEPTH: usize = 8;
+const MAX_UNIVERSAL_CALL_DEPTH: usize = 8;
 
 /// Block-scoped read cache in front of committed `ExecutionState`.
 type ReadCacheMap = BTreeMap<(String, String), Option<Vec<u8>>>;
@@ -60,7 +60,7 @@ impl BlockReadCache {
     }
 
     /// Invalidates every cached `(ns, hex_key)` in `keys`.
-    pub fn invalidate<'a, I>(&self, keys: I)
+    fn invalidate<'a, I>(&self, keys: I)
     where
         I: IntoIterator<Item = &'a (String, String)>,
     {

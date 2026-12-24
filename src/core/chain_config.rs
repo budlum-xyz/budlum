@@ -152,7 +152,7 @@ impl Network {
 
     /// The bond floor of a mobile validator (Android or iOS opportunistic).
     #[must_use]
-    pub const fn min_stake_mobile(&self) -> u64 {
+    pub(crate) const fn min_stake_mobile(&self) -> u64 {
         self.consensus_params().min_stake_mobile
     }
 
@@ -254,7 +254,7 @@ impl Network {
     /// Enabled only on Devnet (`45262`). Public Testnet (`45261`) and Mainnet
     /// (`45260`) remain closed until explicit activation.
     #[must_use]
-    pub const fn app_binding_enabled(&self) -> bool {
+    pub(crate) const fn app_binding_enabled(&self) -> bool {
         matches!(self, Self::Devnet)
     }
 

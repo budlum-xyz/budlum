@@ -467,7 +467,7 @@ impl ExecutionState {
 
     /// Computes the sparse 256-bit binary Merkle root of one `RootGroup`.
     #[must_use]
-    pub fn group_root(&self, group: RootGroup) -> [u8; 32] {
+    fn group_root(&self, group: RootGroup) -> [u8; 32] {
         let mut leaves: BTreeMap<[u8; 32], [u8; 32]> = BTreeMap::new();
         for (ns, bucket) in &self.namespaces {
             if RootGroup::for_namespace(ns) != Some(group) {

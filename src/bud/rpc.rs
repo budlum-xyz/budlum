@@ -957,7 +957,7 @@ impl BudRpcService {
                 .ids_over_object(&crate::core::address::Address(owner), &object)
                 .into_iter()
                 .map(|id| {
-                    let bud_nft = crate::socialfi::nft_folders::derive_bud_nft_id(id);
+                    let bud_nft = crate::socialfi::derive_bud_nft_id(id);
                     json!({
                         "socialfi_id": id,
                         "nft_id": hex::encode(bud_nft),
@@ -983,10 +983,7 @@ impl BudRpcService {
                 let id = n
                     .as_u64()
                     .ok_or_else(|| String::from("invalid `nft`: not a u64"))?;
-                (
-                    crate::socialfi::nft_folders::derive_bud_nft_id(id),
-                    Some(id),
-                )
+                (crate::socialfi::derive_bud_nft_id(id), Some(id))
             }
             Value::String(text) if text.starts_with("0x") || text.len() == 64 => {
                 (parse_hex32(Some(raw), "nft")?, None)
@@ -995,10 +992,7 @@ impl BudRpcService {
                 let id = text
                     .parse::<u64>()
                     .map_err(|e| format!("invalid `nft` (a u64 or 32-byte hex): {e}"))?;
-                (
-                    crate::socialfi::nft_folders::derive_bud_nft_id(id),
-                    Some(id),
-                )
+                (crate::socialfi::derive_bud_nft_id(id), Some(id))
             }
             _ => return Err(String::from("invalid `nft`: a number or a string")),
         };

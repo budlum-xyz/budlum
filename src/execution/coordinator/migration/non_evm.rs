@@ -155,7 +155,7 @@ fn push_uvarint(out: &mut Vec<u8>, mut v: usize) {
 
 /// Computes the ICS-23 SHA-256 leaf hash for `(leaf_prefix, key, value)`.
 #[must_use]
-pub fn compute_ics23_leaf_hash(leaf_prefix: &[u8], key: &[u8], value: &[u8]) -> [u8; 32] {
+pub(crate) fn compute_ics23_leaf_hash(leaf_prefix: &[u8], key: &[u8], value: &[u8]) -> [u8; 32] {
     let val_hash: [u8; 32] = Sha256::digest(value).into();
     let mut preimage = Vec::with_capacity(leaf_prefix.len() + key.len() + 48);
     preimage.extend_from_slice(leaf_prefix);
@@ -167,23 +167,23 @@ pub fn compute_ics23_leaf_hash(leaf_prefix: &[u8], key: &[u8], value: &[u8]) -> 
 }
 
 /// Maximum ICS-23 inner or leaf prefix/suffix length in bytes.
-pub const MAX_ICS23_PREFIX_BYTES: usize = 128;
+pub(crate) const MAX_ICS23_PREFIX_BYTES: usize = 128;
 /// Maximum ICS-23 proven key length in bytes.
-pub const MAX_ICS23_KEY_BYTES: usize = 512;
+pub(crate) const MAX_ICS23_KEY_BYTES: usize = 512;
 /// Maximum ICS-23 proven value length in bytes.
-pub const MAX_ICS23_VALUE_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_ICS23_VALUE_BYTES: usize = 64 * 1024;
 /// Maximum Move resource value size in bytes for migration (`8.12.3`).
-pub const MAX_MOVE_RESOURCE_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_MOVE_RESOURCE_BYTES: usize = 64 * 1024;
 /// Maximum Move module name or resource type tag length in bytes.
-pub const MAX_MOVE_IDENT_BYTES: usize = 256;
+pub(crate) const MAX_MOVE_IDENT_BYTES: usize = 256;
 /// `CosmWasm` `x/wasm` store prefix for contract metadata (`ContractKeyPrefix`).
-pub const WASM_CONTRACT_INFO_PREFIX: u8 = 0x02;
+pub(crate) const WASM_CONTRACT_INFO_PREFIX: u8 = 0x02;
 /// `CosmWasm` `x/wasm` store prefix for contract storage (`ContractStorePrefix`).
-pub const WASM_CONTRACT_STORE_PREFIX: u8 = 0x03;
+pub(crate) const WASM_CONTRACT_STORE_PREFIX: u8 = 0x03;
 
 /// Canonical ICS-23 key for `CosmWasm` contract metadata under `x/wasm`.
 #[must_use]
-pub fn wasm_contract_info_proof_key(contract_address: &str) -> Vec<u8> {
+pub(crate) fn wasm_contract_info_proof_key(contract_address: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(1 + contract_address.len());
     out.push(WASM_CONTRACT_INFO_PREFIX);
     out.extend_from_slice(contract_address.as_bytes());
@@ -192,7 +192,7 @@ pub fn wasm_contract_info_proof_key(contract_address: &str) -> Vec<u8> {
 
 /// Canonical ICS-23 key for one contract-scoped `CosmWasm` storage entry under `x/wasm`.
 #[must_use]
-pub fn wasm_storage_proof_key(contract_address: &str, local_key: &[u8]) -> Vec<u8> {
+pub(crate) fn wasm_storage_proof_key(contract_address: &str, local_key: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(2 + contract_address.len() + local_key.len());
     out.push(WASM_CONTRACT_STORE_PREFIX);
     out.extend_from_slice(contract_address.as_bytes());
@@ -203,7 +203,7 @@ pub fn wasm_storage_proof_key(contract_address: &str, local_key: &[u8]) -> Vec<u
 
 /// Canonical SHA-256 commitment over every `CosmWasm` storage entry in a migration request.
 #[must_use]
-pub fn wasm_storage_entries_hash(entries: &[Ics23ExistenceProof]) -> [u8; 32] {
+pub(crate) fn wasm_storage_entries_hash(entries: &[Ics23ExistenceProof]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(b"BDLM_WASM_MIGRATION_STORAGE_V1");
     h.update((entries.len() as u64).to_le_bytes());
@@ -219,7 +219,7 @@ pub fn wasm_storage_entries_hash(entries: &[Ics23ExistenceProof]) -> [u8; 32] {
 
 /// Canonical SHA3-256 commitment over every Move module/resource entry in a migration request.
 #[must_use]
-pub fn move_entries_hash(entries: &[MoveStateProofEntry]) -> [u8; 32] {
+pub(crate) fn move_entries_hash(entries: &[MoveStateProofEntry]) -> [u8; 32] {
     let mut h = Sha3_256::new();
     h.update(b"BDLM_MOVE_MIGRATION_ENTRIES_V1");
     h.update((entries.len() as u64).to_le_bytes());
@@ -306,7 +306,7 @@ pub fn verify_ics23_existence(
 /// cannot strip or alter migrated storage entries while reusing the creator's
 /// signature.
 #[must_use]
-pub fn wasm_migration_digest(
+pub(crate) fn wasm_migration_digest(
     source: (u64, u32, u64),
     contract_address: &str,
     code_hash: &[u8; 32],
@@ -330,7 +330,7 @@ pub fn wasm_migration_digest(
 
 /// Computes the domain-separated signing digest for a `8.12.3` SVM migration.
 #[must_use]
-pub fn svm_migration_digest(
+pub(crate) fn svm_migration_digest(
     budlum_chain_id: u64,
     source_domain_id: u32,
     source_slot: u64,
@@ -349,7 +349,7 @@ pub fn svm_migration_digest(
 
 /// Computes the SVM account state leaf hash verified under `accounts_root`.
 #[must_use]
-pub fn svm_account_leaf(
+pub(crate) fn svm_account_leaf(
     slot: u64,
     pubkey: &[u8; 32],
     lamports: u64,
@@ -373,7 +373,7 @@ pub fn svm_account_leaf(
 
 /// Folds a binary SHA-256 Merkle proof from `leaf` at `index`.
 #[must_use]
-pub fn fold_sha256_merkle(leaf: [u8; 32], index: usize, siblings: &[[u8; 32]]) -> [u8; 32] {
+pub(crate) fn fold_sha256_merkle(leaf: [u8; 32], index: usize, siblings: &[[u8; 32]]) -> [u8; 32] {
     let mut cur = leaf;
     let mut idx = index;
     for sib in siblings {
@@ -397,7 +397,7 @@ pub fn fold_sha256_merkle(leaf: [u8; 32], index: usize, siblings: &[[u8; 32]]) -
 /// Commits to `entries_hash` so a mempool front-runner cannot strip or alter
 /// migrated Move modules/resources while reusing the account owner's signature.
 #[must_use]
-pub fn move_migration_digest(
+pub(crate) fn move_migration_digest(
     budlum_chain_id: u64,
     source_domain_id: u32,
     source_version: u64,
@@ -418,7 +418,7 @@ pub fn move_migration_digest(
 
 /// Computes the Move state entry leaf hash verified under `state_root`.
 #[must_use]
-pub fn move_state_leaf(state_key: &[u8], value: &[u8]) -> [u8; 32] {
+pub(crate) fn move_state_leaf(state_key: &[u8], value: &[u8]) -> [u8; 32] {
     let val_hash: [u8; 32] = Sha3_256::digest(value).into();
     let mut preimage = Vec::with_capacity(32 + state_key.len() + 32);
     preimage.extend_from_slice(b"BDLM_MOVE_STATE_LEAF_V1");
@@ -429,7 +429,7 @@ pub fn move_state_leaf(state_key: &[u8], value: &[u8]) -> [u8; 32] {
 
 /// Folds a binary SHA3-256 Merkle proof from `leaf` at `index`.
 #[must_use]
-pub fn fold_sha3_merkle(leaf: [u8; 32], index: usize, siblings: &[[u8; 32]]) -> [u8; 32] {
+pub(crate) fn fold_sha3_merkle(leaf: [u8; 32], index: usize, siblings: &[[u8; 32]]) -> [u8; 32] {
     let mut cur = leaf;
     let mut idx = index;
     for sib in siblings {

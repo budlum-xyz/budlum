@@ -77,10 +77,8 @@ impl ParallelSchedulerPolicy {
     }
 
     /// Returns `true` when cross-tx access-set wave scheduling is active.
-    ///
-    /// Convenience: queried by `execute_block_with_policy` and readiness probes.
     #[must_use]
-    pub const fn scheduler_active(&self) -> bool {
+    pub(crate) const fn scheduler_active(&self) -> bool {
         if self.chain_id == budlum_uel_abi::BUDLUM_DEVNET_CHAIN_ID {
             return true;
         }
@@ -167,7 +165,7 @@ impl AccessSet {
 /// block end, outside the per-transaction path. Every other type falls back
 /// to [`AccessSet::global`] until its effects are written out here.
 #[must_use]
-pub fn access_set(tx: &Transaction) -> AccessSet {
+pub(crate) fn access_set(tx: &Transaction) -> AccessSet {
     match tx.tx_type {
         TransactionType::Transfer if tx.from != Address::zero() && tx.authorization.is_none() => {
             let mut writes = BTreeSet::new();
@@ -349,8 +347,7 @@ fn touched_addresses(set: &AccessSet) -> BTreeSet<Address> {
 ///
 /// The resulting `AccountState` is byte-identical to sequential block-order
 /// execution.
-/// WIRING: entry point for the coordinator's parallel block execution path.
-pub fn execute_planned_block(
+pub(crate) fn execute_planned_block(
     state: &mut AccountState,
     txs: &[Transaction],
     block_stm: BlockStmConfig,

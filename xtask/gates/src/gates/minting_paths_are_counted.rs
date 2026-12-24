@@ -70,13 +70,11 @@ const DIRECT_BALANCE_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/chain/blockchain.rs",
-        4,
-        "one slashing-report fee refund (`saturating_add(fee)` returning the \
-         exact `fee` debited at the top of the same block), one expired AI \
-         request `max_fee` refund returning the requester's escrowed fee, and \
-         two devnet-only consensus-refused test faucet helpers (`fund_devnet` \
-         and `credit_devnet`, both hard-gated on `devnet_chain_id()` and \
-         unreachable on mainnet or testnet).",
+        3,
+        "one expired AI request `max_fee` refund returning the requester's \
+         escrowed fee, and two devnet-only consensus-refused test faucet \
+         helpers (`fund_devnet` and `credit_devnet`, both hard-gated on \
+         `devnet_chain_id()` and unreachable on mainnet or testnet).",
     ),
     (
         "src/chain/genesis.rs",

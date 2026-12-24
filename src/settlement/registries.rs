@@ -16,7 +16,6 @@
 use crate::aggregation::domain_finality::ClaimedDomainFinalityAdapter;
 use crate::consensus::global_block::GlobalHeaderWindow;
 use crate::core::hash::hash_fields_bytes;
-use crate::cross_domain::event_bus::UniversalEventBus;
 use crate::cross_domain::external::IntakeState;
 use crate::cross_domain::UniversalRelayer;
 use crate::domain::{ConsensusDomainRegistry, DomainCommitmentRegistry, SovereignDomainRegistry};
@@ -99,10 +98,6 @@ pub struct SettlementRegistries {
     /// Empty: absent from the serialization and from the root.
     #[serde(default, skip_serializing_if = "ObjectLayerRegistry::is_empty")]
     pub object_layer: ObjectLayerRegistry,
-    /// Universal cross-domain event bus: subscriptions and exactly-once
-    /// callback delivery tracking. Empty: absent from serialization and root.
-    #[serde(default, skip_serializing_if = "UniversalEventBus::is_empty")]
-    pub event_bus: UniversalEventBus,
     /// Verified Phase 4 `Claim::Prog` domain-transition finality adapter backing
     /// proven rows in [`Self::universal_finality_certificate`].
     /// Empty: absent from the serialization and from the root.
@@ -363,10 +358,8 @@ impl SettlementRegistries {
     /// The empty intake is decided by the caller (`Self::has_external_intake`):
     /// this function only answers what to put in the field once the intake is
     /// known to hold a record.
-    ///
-    /// This function is exposed for the tests in `src/tests/intake_root_honesty.rs`.
     #[must_use]
-    pub fn intake_root_for_header(digest: Result<[u8; 32], String>) -> Option<[u8; 32]> {
+    pub(crate) fn intake_root_for_header(digest: Result<[u8; 32], String>) -> Option<[u8; 32]> {
         Some(digest.unwrap_or_else(|_| unencodable_marker()))
     }
 
@@ -431,13 +424,6 @@ impl SettlementRegistries {
         if !self.object_layer.is_empty() {
             fields.push(b"BDLM_OBJECT_LAYER_V1");
             fields.push(&object_layer);
-        }
-        // The universal event bus joins only once it holds a subscription or
-        // delivery, keeping pinned roots unchanged on unused chains.
-        let event_bus = self.event_bus.root();
-        if !self.event_bus.is_empty() {
-            fields.push(b"BDLM_UNIVERSAL_EVENT_BUS_V1");
-            fields.push(&event_bus);
         }
         let claimed_domain_finality = self.claimed_domain_finality.root();
         if !self.claimed_domain_finality.is_empty() {
@@ -1264,7 +1250,7 @@ mod tests {
         };
         registries
             .domains
-            .restore_persisted(dom.clone())
+            .register(dom.clone())
             .expect("register active BFT domain");
         // Without a matching DomainCommitment in `commitments`, `ulp_domains_root` stays `None`.
         assert_eq!(registries.ulp_domains_root(), None);
@@ -1374,7 +1360,7 @@ mod tests {
 
         registries
             .domains
-            .restore_persisted(make_domain(
+            .register(make_domain(
                 1,
                 ConsensusKind::AiInference,
                 DomainStatus::Active,
@@ -1409,13 +1395,17 @@ mod tests {
 
         registries
             .domains
-            .restore_persisted(make_domain(2, ConsensusKind::Bft, DomainStatus::Active, 0))
+            .register(make_domain(2, ConsensusKind::Bft, DomainStatus::Active, 0))
             .expect("register domain 2");
 
         registries
             .domains
-            .restore_persisted(make_domain(3, ConsensusKind::Bft, DomainStatus::Frozen, 0))
+            .register(make_domain(3, ConsensusKind::Bft, DomainStatus::Active, 0))
             .expect("register domain 3");
+        registries
+            .domains
+            .set_status(3, DomainStatus::Frozen)
+            .expect("freeze domain 3");
 
         let cert = registries
             .universal_finality_certificate(100)
@@ -1468,7 +1458,7 @@ mod tests {
         let mut registries = SettlementRegistries::new();
         registries
             .domains
-            .restore_persisted(ConsensusDomain {
+            .register(ConsensusDomain {
                 id: 9,
                 kind: ConsensusKind::AiInference,
                 status: DomainStatus::Active,

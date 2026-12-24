@@ -3,7 +3,7 @@
 # Lower it with: BUDLUM_CONCEPT_NAMES_WRITE=1 budlum-gates concept-names
 # The map moves to `absolute` mode once every line is zero.
 Anaç|0|0
-Atlas|6|48
+Atlas|6|31
 Budscan|0|0
 D-Web Passport|8|76
 DeEd|0|0
@@ -22,7 +22,7 @@ Living Threshold|0|0
 Mikoriza|0|0
 Mobile Self|1|2
 PUL|12|66
-Pollen|42|493
+Pollen|42|492
 Regeneration|22|91
 Sera|0|0
 Tarif|5|12

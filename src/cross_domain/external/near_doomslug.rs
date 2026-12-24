@@ -59,9 +59,9 @@ pub const ADAPTER_VERSION: u32 = 1;
 /// Accepted wire evidence version.
 pub const EVIDENCE_VERSION: u32 = 1;
 /// Finality depth of the consecutive `(B, B_1, B_2)` + `approvals_after_next` rule.
-pub const DOOMSLUG_BFT_DEPTH: u64 = 3;
+pub(crate) const DOOMSLUG_BFT_DEPTH: u64 = 3;
 /// Hard ceiling on active block producers per NEAR epoch.
-pub const MAX_NEAR_BLOCK_PRODUCERS: usize = 256;
+const MAX_NEAR_BLOCK_PRODUCERS: usize = 256;
 
 const PAYLOAD_MAGIC: &[u8; 8] = b"NEARDSV1";
 const MAX_NEAR_PAYLOAD_BYTES: usize = 512 * 1024;
@@ -113,7 +113,7 @@ impl PinnedNearEpoch {
 /// Canonical commitment `next_bp_hash` over an ordered NEAR block-producer list,
 /// binding account IDs, Ed25519 keys, `u128` stakes, and PQ key commitments.
 #[must_use]
-pub fn compute_near_bp_hash(producers: &[NearBlockProducer]) -> Hash32 {
+pub(crate) fn compute_near_bp_hash(producers: &[NearBlockProducer]) -> Hash32 {
     let mut parts: Vec<Vec<u8>> = Vec::with_capacity(producers.len().saturating_mul(4) + 2);
     parts.push(BP_SET_TAG.to_vec());
     parts.push((producers.len() as u64).to_le_bytes().to_vec());
@@ -161,7 +161,7 @@ pub struct NearLightHeader {
 impl NearLightHeader {
     /// Derive the canonical NEAR light-client `block_hash` bound to `network`.
     #[must_use]
-    pub fn compute_block_hash(&self, network: &str) -> Hash32 {
+    pub(crate) fn compute_block_hash(&self, network: &str) -> Hash32 {
         let inner_lite = crate::core::hash::hash_fields_bytes(&[
             INNER_LITE_TAG,
             network.as_bytes(),

@@ -124,14 +124,6 @@ pub enum ChainCommand {
     /// Whether the mempool still holds the transaction with this hash.
     MempoolContains(String, oneshot::Sender<bool>),
     HandleFinalityCert(FinalityCert, oneshot::Sender<Result<(), String>>),
-    /// Sync over a pruned window: blocks, the certificate that ends
-    /// them and its LDF certificate.
-    ImportPrunedSegment(
-        Vec<Block>,
-        Box<FinalityCert>,
-        Box<LdfCertificate>,
-        oneshot::Sender<Result<usize, String>>,
-    ),
     HandlePrevote(Prevote, oneshot::Sender<Result<(), String>>),
     HandlePrecommit(
         Precommit,
@@ -1066,28 +1058,6 @@ impl ChainHandle {
             .unwrap_or_else(|_| Err("Actor dropped".to_string()))
     }
 
-    /// WIRING: chain surface - the block/snapshot paths that read it land with their wiring.
-    pub async fn import_pruned_segment(
-        &self,
-        blocks: Vec<Block>,
-        cert: FinalityCert,
-        ldf: LdfCertificate,
-    ) -> Result<usize, String> {
-        let (res_tx, res_rx) = oneshot::channel();
-        let _ = self
-            .tx
-            .send(ChainCommand::ImportPrunedSegment(
-                blocks,
-                Box::new(cert),
-                Box::new(ldf),
-                res_tx,
-            ))
-            .await;
-        res_rx
-            .await
-            .unwrap_or_else(|_| Err("Actor dropped".to_string()))
-    }
-
     pub async fn handle_prevote(&self, vote: Prevote) -> Result<(), String> {
         let (res_tx, res_rx) = oneshot::channel();
         let _ = self
@@ -1375,7 +1345,6 @@ impl ChainHandle {
         rx.await.unwrap_or_default()
     }
 
-    /// WIRING: chain surface - the block/snapshot paths that read it land with their wiring.
     pub async fn try_reorg(&self, fork: Vec<Block>) -> Result<bool, String> {
         let (res_tx, res_rx) = oneshot::channel();
         let _ = self.tx.send(ChainCommand::TryReorg(fork, res_tx)).await;
@@ -3422,10 +3391,6 @@ impl ChainActor {
                 ChainCommand::GetAggregatorState(tx) => {
                     let state = self.blockchain.get_aggregator_state();
                     let _ = tx.send(state);
-                }
-                ChainCommand::ImportPrunedSegment(blocks, cert, ldf, res_tx) => {
-                    let res = self.blockchain.import_pruned_segment(blocks, &cert, &ldf);
-                    let _ = res_tx.send(res);
                 }
                 ChainCommand::HandleFinalityCert(cert, res_tx) => {
                     let res = self.blockchain.handle_finality_cert(cert);

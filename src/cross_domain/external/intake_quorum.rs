@@ -583,10 +583,7 @@ impl QuorumRounds {
 ///
 /// Maps an adapter error to the answer kind the quorum counts: a refusal about
 /// the *claim* participates, while a failure about the *prover or transport* does not.
-///
-/// Convenience: pub so the intake side can refuse against the same
-/// per-domain round cap the quorum enforces in this module.
-pub const MAX_OPEN_ROUNDS_PER_DOMAIN: usize = 64;
+pub(crate) const MAX_OPEN_ROUNDS_PER_DOMAIN: usize = 64;
 
 /// Maximum `Open` rounds one prover may hold in a single domain before its own
 /// solo rounds are recycled, preserving at least half the pool for peers.

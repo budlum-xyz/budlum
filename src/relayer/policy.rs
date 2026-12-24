@@ -43,11 +43,11 @@ const MAX_FREEZE_GRACE_BLOCKS: u64 = 100_800;
 /// Minimum time a new award must leave both the selected solver and the
 /// intent to deliver an anchored proof; operators should use longer windows
 /// when the target chain's finality needs them.
-pub const MIN_RELAYER_AWARD_WINDOW_BLOCKS: u64 = 8;
+pub(crate) const MIN_RELAYER_AWARD_WINDOW_BLOCKS: u64 = 8;
 /// Consensus accepts a bounded Merkle receipt for an external intent. The
 /// bridge result path uses the same ceiling, so an intent cannot smuggle a
 /// larger proof through a different transaction door.
-pub const MAX_RELAYER_INTENT_PROOF_BYTES: u64 = 4 * 1024;
+const MAX_RELAYER_INTENT_PROOF_BYTES: u64 = 4 * 1024;
 
 /// A block-only intent-layer write. The signed transaction sender is the actor:
 /// the intent owner opens, the relayer bids and fulfills, and anyone may expire
@@ -642,7 +642,7 @@ pub struct RelayerPolicyRegistry {
 /// consensus state to bound memory growth (A-F.1 / K4-C O-C.7). Past it the
 /// oldest key leaves. A receipt names the one intent it executed whether or
 /// not its key is still held.
-pub const MAX_CONSUMED_DELIVERY_TRANSFERS: usize = 65_536;
+pub(crate) const MAX_CONSUMED_DELIVERY_TRANSFERS: usize = 65_536;
 
 /// Domain-separated canonical key for an external delivery transfer `(chain, tx_hash)`
 /// used to enforce K4-C O-C.7 (one external transfer cannot close two intents).
@@ -651,7 +651,7 @@ pub const MAX_CONSUMED_DELIVERY_TRANSFERS: usize = 65_536;
 /// hex prefix, and lowercasing ASCII hex digits so `"0xAABB"`, `"0xaabb"`, and
 /// `"aabb"` all collide onto the same single-use key.
 #[must_use]
-pub fn delivery_transfer_key(chain: ExternalChain, tx_hash: &str) -> [u8; 32] {
+fn delivery_transfer_key(chain: ExternalChain, tx_hash: &str) -> [u8; 32] {
     let trimmed = tx_hash.trim();
     let stripped = trimmed
         .strip_prefix("0x")

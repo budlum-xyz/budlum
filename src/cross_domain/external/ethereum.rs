@@ -193,14 +193,11 @@ pub mod layout {
     /// Deneb (`LEN`) or Electra (`LEN_ELECTRA`) beacon finality payload:
     /// 4 x 32B `execution_branch` (`gindex = 25`, 128B) + 17-field
     /// `ExecutionPayloadHeader` (`613`B) = `741` bytes.
-    /// Convenience: exposed for v3 Deneb/Electra execution finality payloads.
-    pub const EXECUTION_TRAILER_LEN: usize = 128 + 613;
+    pub(crate) const EXECUTION_TRAILER_LEN: usize = 128 + 613;
     /// Total v3 Deneb payload length (`752 + 741 = 1493` bytes).
-    /// Convenience: exposed for v3 Deneb execution finality framing.
-    pub const LEN_V3_DENEB: usize = LEN + EXECUTION_TRAILER_LEN;
+    pub(crate) const LEN_V3_DENEB: usize = LEN + EXECUTION_TRAILER_LEN;
     /// Total v3 Electra payload length (`784 + 741 = 1525` bytes).
-    /// Convenience: exposed for v3 Electra execution finality framing.
-    pub const LEN_V3_ELECTRA: usize = LEN_ELECTRA + EXECUTION_TRAILER_LEN;
+    pub(crate) const LEN_V3_ELECTRA: usize = LEN_ELECTRA + EXECUTION_TRAILER_LEN;
 }
 
 /// Parsed v3 Deneb/Electra finality update carrying both the Beacon finality
@@ -217,14 +214,12 @@ pub struct ExecutionSyncCommitteeUpdate {
 /// Encode the fixed-size 721-byte execution trailer (`execution_branch` +
 /// 17-field `ExecutionPayloadHeader`) for evidence format v3.
 ///
-/// Convenience: exposed for Ethereum v3 execution evidence builders.
-///
 /// # Errors
 ///
 /// Returns [`AdapterError::ConsensusRule`] if `execution_payload` fails
 /// consensus validation (`logs_bloom != 256B`, `extra_data > 32B`,
 /// `gas_used > gas_limit`, or zero root/hash).
-pub fn encode_execution_trailer_v3(
+fn encode_execution_trailer_v3(
     execution_branch: &[[u8; 32]; 4],
     payload: &crate::cross_domain::evm::sync_committee::ExecutionPayloadHeader,
 ) -> Result<Vec<u8>, AdapterError> {
@@ -269,13 +264,11 @@ pub fn encode_execution_trailer_v3(
 /// Parse an evidence-format v3 payload (`LEN_V3_DENEB` or `LEN_V3_ELECTRA`)
 /// into its Beacon finality proof and 17-field `ExecutionPayloadHeader`.
 ///
-/// Convenience: exposed for Ethereum v3 execution evidence verification.
-///
 /// # Errors
 ///
 /// Returns [`AdapterError::Malformed`] if any length, gindex, or non-zero
 /// `extra_data` padding rule is violated.
-pub fn parse_execution_update_v3(
+pub(crate) fn parse_execution_update_v3(
     payload: &[u8],
 ) -> Result<ExecutionSyncCommitteeUpdate, AdapterError> {
     let beacon_len = match payload.len() {
@@ -588,7 +581,7 @@ impl SyncCommitteeUpdate {
 
     /// Reconstruct `hash_tree_root(finalized BeaconBlockHeader)`.
     #[must_use]
-    pub fn finalized_header_root(&self) -> [u8; 32] {
+    fn finalized_header_root(&self) -> [u8; 32] {
         crate::cross_domain::evm::sync_committee::beacon_header_hash_tree_root(
             self.finalized_slot,
             self.finalized_proposer_index,
@@ -600,7 +593,7 @@ impl SyncCommitteeUpdate {
 
     /// Reconstruct `hash_tree_root(attested BeaconBlockHeader)`.
     #[must_use]
-    pub fn attested_header_root(&self) -> [u8; 32] {
+    fn attested_header_root(&self) -> [u8; 32] {
         crate::cross_domain::evm::sync_committee::beacon_header_hash_tree_root(
             self.attested_slot,
             self.attested_proposer_index,
@@ -825,7 +818,7 @@ fn read_deneb_32(payload: &[u8], range: std::ops::Range<usize>) -> [u8; 32] {
         .unwrap_or([0u8; 32])
 }
 
-pub fn set_deneb_state_root(payload: &mut [u8], state_root: [u8; 32]) {
+pub(crate) fn set_deneb_state_root(payload: &mut [u8], state_root: [u8; 32]) {
     let finalized_slot = read_deneb_u64(payload, layout::FINALIZED_SLOT);
     let finalized_proposer_index = read_deneb_u64(payload, layout::FINALIZED_PROPOSER_INDEX);
     let finalized_parent_root = read_deneb_32(payload, layout::FINALIZED_PARENT_ROOT);
@@ -937,7 +930,7 @@ impl SszCommitteePin {
 /// slots, the period, the next committee root, the participation bits and
 /// the claimed state root all go under the signature.
 #[must_use]
-pub fn signing_root_v2(update: &SyncCommitteeUpdate) -> [u8; 32] {
+pub(crate) fn signing_root_v2(update: &SyncCommitteeUpdate) -> [u8; 32] {
     let attested_header_root = update.attested_header_root();
     crate::core::hash::hash_fields_bytes(&[
         b"BDLM_ETHSYNC_SIGNING_ROOT_V2",
@@ -957,10 +950,8 @@ pub fn signing_root_v2(update: &SyncCommitteeUpdate) -> [u8; 32] {
 /// Beacon finality proof and the SSZ-proven 17-field `ExecutionPayloadHeader`
 /// (`execution_payload_root`, `state_root`, `receipts_root`, `block_hash`,
 /// `transactions_root`, `block_number`, and `timestamp`).
-///
-/// Convenience: exposed for Ethereum v3 execution light-client signing and checks.
 #[must_use]
-pub fn signing_root_v3(
+pub(crate) fn signing_root_v3(
     update: &ExecutionSyncCommitteeUpdate,
     execution_payload_root: &[u8; 32],
 ) -> [u8; 32] {
@@ -1132,9 +1123,7 @@ pub struct EthereumSyncAdapter {
 /// Returns [`AdapterError::ConsensusRule`] or [`AdapterError::Crypto`] if
 /// `member_pubkeys.len() != 512`, `participation_bits.len() != 64`, any key is
 /// outside G1 or identity, no bits are set, or the sum cancels to identity.
-///
-/// WIRING: Subset sync-committee G1 aggregation consumed by [`EthereumSyncAdapter`].
-pub fn aggregate_sync_committee_subset(
+fn aggregate_sync_committee_subset(
     member_pubkeys: &[[u8; 48]],
     participation_bits: &[u8],
 ) -> Result<([u8; 48], u64), AdapterError> {
@@ -1219,9 +1208,8 @@ impl EthereumSyncAdapter {
     ///
     /// Returns [`AdapterError`] if no committee is pinned, any member key is
     /// invalid, or the full-roster aggregate does not match `committee.aggregate_pubkey`.
-    ///
-    /// WIRING: Subset-bound Altair/Deneb/Electra sync-committee verification entrypoint.
-    pub fn with_member_pubkeys(
+    #[cfg(test)]
+    pub(crate) fn with_member_pubkeys(
         mut self,
         member_pubkeys: Vec<[u8; 48]>,
     ) -> Result<Self, AdapterError> {

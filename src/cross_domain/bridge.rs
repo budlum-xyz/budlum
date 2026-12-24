@@ -485,7 +485,8 @@ impl BridgeState {
             .push(message_id);
     }
 
-    /// WIRING: cross-domain surface - the relayer/bridge doors that read it land with their wiring.
+    /// WIRING: called by the door of the same name in
+    /// `src/cross_domain/bridge_tx.rs`, and by `benches/domain_throughput.rs`.
     pub fn register_asset(
         &mut self,
         asset_id: AssetId,
@@ -1229,13 +1230,6 @@ impl BridgeState {
             .map_err(BridgeError)
     }
 
-    /// Sweep all `Locked` and `Burned` transfers whose `expiry_height` has been
-    /// reached at `current_height`, so an abandoned transfer never keeps the
-    /// units it took. Returns the
-    /// `(address, amount)` list of released refunds for the caller's audit log.
-    ///
-    /// Idempotent: transfers already past `expiry_height` stay `Active`
-    /// Once released; subsequent calls are no-ops.
     /// Undo the last `lock` of `message_id`: removes the
     /// row and its sweep entry. The replay nonce is left
     /// advanced on purpose - a skipped nonce is harmless, an un-consumed one
@@ -1290,9 +1284,12 @@ impl BridgeState {
         }
     }
 
-    /// Fee-aware sweep used by consensus block execution: expired `Locked` rows
-    /// refund gross `t.amount` to `t.owner`, while expired `Burned` rows revert
-    /// to `Minted` and refund the exact net-of-fee burned units to `t.recipient`.
+    /// Sweep all `Locked` and `Burned` transfers whose `expiry_height` has been
+    /// reached at `current_height`, so an abandoned transfer never keeps the
+    /// units it took, and return the released `(address, amount)` refunds.
+    /// Expired `Locked` rows refund gross `t.amount` to `t.owner`, while expired
+    /// `Burned` rows revert to `Minted` and refund the exact net-of-fee burned
+    /// units to `t.recipient`. A row is released once.
     ///
     /// # Errors
     ///
@@ -1412,10 +1409,8 @@ impl BridgeState {
 }
 
 /// Canonical payload commitment for a bridge lock message.
-///
-/// WIRING: computed by [`BridgeState::lock`] and verified by [`BridgeState::mint`].
 #[must_use]
-pub fn bridge_payload_hash(asset_id: AssetId, amount: u64) -> Hash32 {
+fn bridge_payload_hash(asset_id: AssetId, amount: u64) -> Hash32 {
     hash_fields_bytes(&[
         b"BDLM_BRIDGE_PAYLOAD_V1",
         asset_id.as_ref(),
@@ -1426,15 +1421,8 @@ pub fn bridge_payload_hash(asset_id: AssetId, amount: u64) -> Hash32 {
 /// The burn's payload hash: like
 /// [`bridge_payload_hash`] but folding the Ethereum destination, so the
 /// burn commits where the unlock on the other side must land.
-///
-/// WIRING: computed by [`BridgeState::burn_with_event`] and checked by
-/// `BridgeState::verify_burn_message_matches_transfer` on every unlock door.
 #[must_use]
-pub fn bridge_burn_payload_hash(
-    asset_id: AssetId,
-    amount: u64,
-    recipient_eth: &[u8; 20],
-) -> Hash32 {
+fn bridge_burn_payload_hash(asset_id: AssetId, amount: u64, recipient_eth: &[u8; 20]) -> Hash32 {
     hash_fields_bytes(&[
         b"BDLM_BRIDGE_BURN_PAYLOAD_V1",
         asset_id.as_ref(),

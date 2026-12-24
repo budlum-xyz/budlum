@@ -12,11 +12,11 @@ pub mod types;
 
 pub use commitment_registry::DomainCommitmentRegistry;
 pub use finality_adapter::{
-    hash_finality_proof, hash_pow_header, poa_authority_set_hash, AiInferenceFinalityAdapter,
-    BftFinalityAdapter, BitcoinHeader, BitcoinSpvFinalityAdapter, DagFinalityAdapter,
-    DomainFinalityAdapter, FinalityError, FinalityProof, FinalityStatus, PoAFinalityAdapter,
-    PoSFinalityAdapter, PoWHeader, PoWHeaderChainFinalityAdapter, PohFinalityAdapter,
-    PospaceFinalityAdapter, ZkFinalityAdapter,
+    hash_finality_proof, hash_pow_header, AiInferenceFinalityAdapter, BftFinalityAdapter,
+    BitcoinHeader, BitcoinSpvFinalityAdapter, DagFinalityAdapter, DomainFinalityAdapter,
+    FinalityError, FinalityProof, FinalityStatus, PoAFinalityAdapter, PoSFinalityAdapter,
+    PoWHeader, PoWHeaderChainFinalityAdapter, PohFinalityAdapter, PospaceFinalityAdapter,
+    ZkFinalityAdapter,
 };
 pub use pq_canonical::{PqCanonicalSource, SealId, SealKind, SourceError};
 pub use producer::{

@@ -219,7 +219,7 @@ fn k4j_oj4_frozen_domain_suspends_intent_expiry_and_extends_solver_grace_without
         state
             .settlement
             .domains
-            .restore_persisted(make_domain(source_domain, DomainStatus::Active)),
+            .register(make_domain(source_domain, DomainStatus::Active)),
         "register source domain",
     );
     commit_tip(&mut state, source_domain);
@@ -378,7 +378,7 @@ fn k4j_oj5_quantum_canary_alarm_closes_classical_legs_while_pq_legs_continue_set
         state
             .settlement
             .domains
-            .restore_persisted(make_domain(classical_domain, DomainStatus::Active)),
+            .register(make_domain(classical_domain, DomainStatus::Active)),
         "register classical domain",
     );
     commit_tip(&mut state, classical_domain);
@@ -393,7 +393,7 @@ fn k4j_oj5_quantum_canary_alarm_closes_classical_legs_while_pq_legs_continue_set
         state
             .settlement
             .domains
-            .restore_persisted(make_domain(pq_domain, DomainStatus::Active)),
+            .register(make_domain(pq_domain, DomainStatus::Active)),
         "register pq domain",
     );
     commit_tip(&mut state, pq_domain);

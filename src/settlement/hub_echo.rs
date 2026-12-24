@@ -36,7 +36,7 @@ use crate::domain::types::{ConsensusDomain, ConsensusKind, DomainCommitment, Ech
 use crate::settlement::domains::CommitmentAttestation;
 
 /// The tag that opens the data of a Bitcoin echo output, before the digest.
-pub const BITCOIN_ECHO_TAG: &[u8; 8] = b"BDLMECHO";
+pub(crate) const BITCOIN_ECHO_TAG: &[u8; 8] = b"BDLMECHO";
 
 /// The module state key prefix of a Cosmos echo.
 const ICS23_ECHO_KEY_PREFIX: &[u8] = b"hub_echo/";
@@ -340,7 +340,7 @@ fn open_echo(
 /// Solidity `mapping(uint256 => bytes32)` at slot 0, so
 /// `keccak256(abi.encode(checkpoint_height, 0))`.
 #[must_use]
-pub fn evm_echo_slot(checkpoint_height: u64) -> [u8; 32] {
+pub(crate) fn evm_echo_slot(checkpoint_height: u64) -> [u8; 32] {
     let mut preimage = vec![0u8; 24];
     preimage.extend_from_slice(&checkpoint_height.to_be_bytes());
     preimage.extend_from_slice(&[0u8; 32]);
@@ -349,7 +349,7 @@ pub fn evm_echo_slot(checkpoint_height: u64) -> [u8; 32] {
 
 /// The Cosmos module state key of the echo for `checkpoint_height`.
 #[must_use]
-pub fn ics23_echo_key(checkpoint_height: u64) -> Vec<u8> {
+pub(crate) fn ics23_echo_key(checkpoint_height: u64) -> Vec<u8> {
     let mut key = ICS23_ECHO_KEY_PREFIX.to_vec();
     key.extend_from_slice(&checkpoint_height.to_be_bytes());
     key

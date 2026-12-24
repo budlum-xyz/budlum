@@ -985,12 +985,15 @@ fn uol_k1_home_key_stipend_all_four_chains_alert_and_pq_ceiling() {
 #[test]
 fn non_evm_migration_kit_8_12_3_wasm_svm_and_move() {
     use crate::core::chain_config::Network;
-    use crate::execution::coordinator::migration::{
+    use crate::execution::coordinator::migration::non_evm::{
         compute_ics23_leaf_hash, fold_sha256_merkle, fold_sha3_merkle, move_entries_hash,
         move_migration_digest, move_state_leaf, svm_account_leaf, svm_migration_digest,
-        verify_ics23_existence, wasm_contract_info_proof_key, wasm_migration_digest,
-        wasm_storage_entries_hash, wasm_storage_proof_key, Ics23ExistenceProof, Ics23InnerOp,
-        ImportError, MigrationFeeSchedule, MigrationTx, MigrationTxOutcome, MoveMigrationEntryKind,
+        wasm_contract_info_proof_key, wasm_migration_digest, wasm_storage_entries_hash,
+        wasm_storage_proof_key,
+    };
+    use crate::execution::coordinator::migration::{
+        verify_ics23_existence, Ics23ExistenceProof, Ics23InnerOp, ImportError,
+        MigrationFeeSchedule, MigrationTx, MigrationTxOutcome, MoveMigrationEntryKind,
         MoveMigrationRequest, MoveStateProofEntry, SvmMigrationRequest, WasmMigrationRequest,
     };
     use crate::execution::coordinator::move_ee::{FORBIDDEN_MOVE_MODULES, MOVE_BINARY_MAGIC};

@@ -249,8 +249,6 @@ pub fn reward_for_epoch(
 pub const CONSENSUS_SHARE_PPM: u64 = 400_000;
 /// The storage share of one epoch's pool budget, in parts per million.
 pub const STORAGE_SHARE_PPM: u64 = 500_000;
-/// The repair and relay share of one epoch's pool budget, in parts per million.
-pub const REPAIR_SHARE_PPM: u64 = 100_000;
 /// The scale the three shares are expressed in.
 pub const SHARE_SCALE_PPM: u64 = 1_000_000;
 

@@ -70,8 +70,6 @@ pub struct PendingPoaCompliance {
 /// Every `Account.frac_attos` stays strictly below this ceiling; reaching it
 /// carries into `Account.balance`.
 pub const ATTOS_PER_ATOM: u64 = 1_000_000_000_000;
-/// Number of attoBUD in one whole BUD (`10^18`).
-pub const ATTOS_PER_BUD: u128 = 1_000_000_000_000_000_000;
 /// Number of attoBUD in one SVM lamport (`10^-9` BUD).
 pub const ATTOS_PER_LAMPORT: u128 = 1_000_000_000;
 /// Number of attoBUD in one Move octa (`10^-8` BUD).
@@ -115,10 +113,8 @@ impl BudEnvUnit {
     }
 
     /// Smallest attoBUD amount this environment may transfer.
-    ///
-    /// exposed for: the Execution Coordinator (`execution::coordinator`) and UEL unit checks.
     #[must_use]
-    pub const fn quantum_attos(self) -> u128 {
+    pub(crate) const fn quantum_attos(self) -> u128 {
         match self {
             Self::EvmWei => 1,
             Self::SvmLamport => ATTOS_PER_LAMPORT,
@@ -127,29 +123,8 @@ impl BudEnvUnit {
         }
     }
 
-    /// Projects an account's exact attoBUD value into the environment's native unit.
-    ///
-    /// exposed for: the Execution Coordinator (`execution::coordinator`) and UEL RPC gateways.
-    #[must_use]
-    pub const fn visible_balance(self, balance: u64, frac_attos: u64) -> u128 {
-        let clamped_frac = if frac_attos < ATTOS_PER_ATOM {
-            frac_attos
-        } else {
-            ATTOS_PER_ATOM - 1
-        };
-        let total = (balance as u128) * (ATTOS_PER_ATOM as u128) + (clamped_frac as u128);
-        match self {
-            Self::EvmWei => total,
-            Self::SvmLamport => total / ATTOS_PER_LAMPORT,
-            Self::MoveOcta => total / ATTOS_PER_OCTA,
-            Self::WasmUbud | Self::BudZeroAtom => balance as u128,
-        }
-    }
-
     /// Checks that `attos` is an exact multiple of this environment's unit quantum.
-    ///
-    /// exposed for: the Execution Coordinator (`execution::coordinator`) and UEL transfer doors.
-    pub fn check_transfer_quantum(self, attos: u128) -> Result<(), String> {
+    fn check_transfer_quantum(self, attos: u128) -> Result<(), String> {
         let q = self.quantum_attos();
         if !attos.is_multiple_of(q) {
             return Err(format!(
@@ -224,7 +199,7 @@ pub struct ConsensusAccountProof {
 /// shared with `AccountState::hash_account_leaf` for both key and program
 /// accounts while keeping pre-existing hashes unchanged when `None`.
 #[must_use]
-pub fn consensus_account_leaf(
+fn consensus_account_leaf(
     address: &Address,
     balance: u64,
     nonce: u64,
@@ -250,7 +225,7 @@ pub fn consensus_account_leaf(
 /// The consensus accounts internal node hash:
 /// `SHA-256(0x01 || left || right)`.
 #[must_use]
-pub fn consensus_tree_parent(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+fn consensus_tree_parent(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update([0x01]);
@@ -305,7 +280,7 @@ fn consensus_path_verifies(
 impl ConsensusTreeLeaf {
     /// Check this leaf against its own stated fields and `root`.
     #[must_use]
-    pub fn verifies_against(&self, root: &[u8; 32]) -> bool {
+    pub(crate) fn verifies_against(&self, root: &[u8; 32]) -> bool {
         self.leaf_hash
             == consensus_account_leaf(
                 &self.address,
@@ -692,7 +667,7 @@ pub struct AccountState {
     /// revocations. Persisted through the snapshot's schema-5 field; the
     /// state root folds its `root()` only when non-empty, on the bns pattern.
     pub identity: crate::registry::IdentityRegistry,
-    /// Folder memberships over the NFT ids (`socialfi::vault`): the state
+    /// Folder memberships over the NFT ids (`socialfi::nft_folders`): the state
     /// the folders live in, not a copy of the folders' contents. Persisted
     /// through the snapshot's schema-6 field; the state root folds its
     /// `root()` only when non-empty, on the identity pattern.
@@ -1273,10 +1248,7 @@ impl AccountState {
     /// Keep the on-chain validator's bonded stake in lock-step with
     /// Its `PermissionlessRegistry` membership. Called from `add_validator`
     /// And from the `Stake` / `Unstake` transaction paths.
-    ///
-    /// Convenience: pub as the seam the stake paths name; its callers
-    /// today are `add_validator` and the stake/unstake paths in this file.
-    pub fn sync_validator_registration(&mut self, address: &Address) {
+    pub(crate) fn sync_validator_registration(&mut self, address: &Address) {
         let stake = self.validators.get(address).map_or(0, |v| v.stake);
         self.registry.upsert_stake(
             *address,
@@ -1597,7 +1569,6 @@ impl AccountState {
 
     /// Bond `amount` from the account's balance into the Relayer role. The
     /// Bond remains locked but slashable until the relayer begins unbonding.
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
     pub fn bond_relayer(
         &mut self,
         address: &Address,
@@ -1620,7 +1591,6 @@ impl AccountState {
     /// # Errors
     ///
     /// A message naming the rule that refused; the registry is unchanged.
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
     pub fn register_relayed_cross_domain_message(
         &mut self,
         signer: &Address,
@@ -2247,8 +2217,7 @@ impl AccountState {
         signers
     }
 
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-    pub fn get_total_stake(&self) -> u64 {
+    pub(crate) fn get_total_stake(&self) -> u64 {
         let total = self
             .validators
             .values()
@@ -2426,7 +2395,7 @@ impl AccountState {
     ///
     /// `authority` says who vouches for the sender: the witness the
     /// transaction carries, or a claim frame the caller already checked.
-    pub fn validate_transaction_with_context(
+    pub(crate) fn validate_transaction_with_context(
         &self,
         tx: &Transaction,
         expected_nonce: u64,
@@ -4350,7 +4319,7 @@ impl AccountState {
     /// against: lane A is the eligible validator stake, lane B the bonds of
     /// the work-lane members.
     #[must_use]
-    pub fn governance_lane_totals(&self) -> crate::core::governance::LaneTotals {
+    pub(crate) fn governance_lane_totals(&self) -> crate::core::governance::LaneTotals {
         crate::core::governance::LaneTotals {
             lane_a: u128::from(self.get_total_stake()),
             lane_b: self
@@ -5571,10 +5540,8 @@ impl AccountState {
     }
 
     /// Exact liquid supply in attoBUD: `sum(balance * 10^12 + frac_attos)`.
-    ///
-    /// exposed for: the Execution Coordinator (`execution::coordinator`) and economy invariants.
     #[must_use]
-    pub fn circulating_supply_attos(&self) -> u128 {
+    fn circulating_supply_attos(&self) -> u128 {
         let q = u128::from(ATTOS_PER_ATOM);
         self.accounts.values().fold(0u128, |acc, a| {
             let item = u128::from(a.balance)
@@ -5819,11 +5786,7 @@ impl AccountState {
     /// Total $BUD escrowed as external-domain prover bonds. A
     /// bond is not a burn: it must keep counting against the fixed cap or
     /// every bond would open fake minting headroom.
-    ///
-    /// Convenience: the named total `total_bud_committed` folds into
-    /// the supply cap, pub so supply reporting can read the escrowed
-    /// part on its own.
-    pub fn total_external_bonded_supply(&self) -> u128 {
+    pub(crate) fn total_external_bonded_supply(&self) -> u128 {
         self.external_bond_escrow
             .values()
             .fold(0u128, |acc, v| acc + u128::from(*v))
@@ -5894,7 +5857,7 @@ impl AccountState {
     /// balances but are still committed supply, so the conservation
     /// invariant counts them.
     #[must_use]
-    pub fn total_pool_deposit_supply(&self) -> u128 {
+    pub(crate) fn total_pool_deposit_supply(&self) -> u128 {
         self.pool_deposit_escrow
             .values()
             .fold(0u128, |acc, v| acc + u128::from(*v))
@@ -6264,9 +6227,7 @@ impl AccountState {
     /// (capped at the available balance).: If balance < amount, the
     /// Difference is silently clipped and a warning is logged. Callers that
     /// Require exact-burn semantics should check `get_balance` first.
-    /// WIRING: direct balance-burn primitive used by supply-destruction accounting tests
-    /// and reserved for explicit balance-backed burn transactions.
-    pub fn burn_from(&mut self, address: &Address, amount: u64) -> u64 {
+    pub(crate) fn burn_from(&mut self, address: &Address, amount: u64) -> u64 {
         if amount == 0 {
             return 0;
         }
@@ -6419,7 +6380,7 @@ impl AccountState {
     /// Live admitted `PoA` authorities for `domain` at `self.current_block_height`
     /// (administratively approved and within KYC validity horizon).
     #[must_use]
-    pub fn poa_live_admitted(&self, domain: crate::domain::types::DomainId) -> BTreeSet<Address> {
+    fn poa_live_admitted(&self, domain: crate::domain::types::DomainId) -> BTreeSet<Address> {
         self.poa_onboarding
             .live_admitted_members(domain, self.current_block_height)
     }
@@ -6481,7 +6442,7 @@ impl AccountState {
     ///
     /// [`crate::crypto::scheme::SchemeError`] when the cutoff has not been
     /// reached, the step is not one rung forward, or it would activate.
-    pub fn scheme_retire_at_cutoff(
+    fn scheme_retire_at_cutoff(
         &mut self,
         id: crate::crypto::scheme::SchemeId,
         to: crate::crypto::scheme::SchemeStatus,
@@ -6506,7 +6467,7 @@ impl AccountState {
     ///
     /// [`crate::crypto::scheme::SchemeError`] when the step is not one rung
     /// forward or would disable the finality domain.
-    pub fn scheme_step_by_decision(
+    fn scheme_step_by_decision(
         &mut self,
         id: crate::crypto::scheme::SchemeId,
         to: crate::crypto::scheme::SchemeStatus,
@@ -6781,7 +6742,10 @@ impl AccountState {
 
     /// One module's root proven against [`Self::module_tree_root`].
     #[must_use]
-    pub fn prove_module(&self, tag: &str) -> Option<crate::core::module_tree::ModuleInclusion> {
+    pub(crate) fn prove_module(
+        &self,
+        tag: &str,
+    ) -> Option<crate::core::module_tree::ModuleInclusion> {
         let tree = self.module_tree();
         Some(crate::core::module_tree::ModuleInclusion {
             tag: tag.to_string(),
@@ -10299,59 +10263,6 @@ mod supply_and_governance_tests {
     }
 }
 
-/// The quantum-account state doors.
-///
-/// A quantum account enters chain state only through these, so the
-/// replay guard sits on the production path instead of the test tree.
-impl AccountState {
-    /// Register a quantum account against the state's current registry root.
-    ///
-    /// This is the state-level door: the root the caller computed the change
-    /// against is the one this state carries, so a transaction replayed from
-    /// an older state fails here before the account enters. The check lives
-    /// in `QuantumAccountRegistry::register_at_root`, and the refusal is
-    /// `RootMismatch`.
-    ///
-    /// # Errors
-    ///
-    /// Returns the registry error; `RootMismatch` when this state has moved
-    /// since the caller read it.
-    pub fn register_quantum_account_at_root(
-        &mut self,
-        based_on_root: [u8; 32],
-        account: crate::account_abstraction::QuantumAccount,
-    ) -> Result<(), crate::account_abstraction::QuantumAccountRegistryError> {
-        self.quantum_accounts
-            .register_at_root(based_on_root, account)
-    }
-
-    /// Update a registered quantum account against the state's current
-    /// registry root; the change function does not run on a stale root.
-    ///
-    /// # Errors
-    ///
-    /// Returns the registry error; `RootMismatch` when this state has moved
-    /// since the caller read it.
-    pub fn update_quantum_account_at_root<F>(
-        &mut self,
-        address: &[u8; 32],
-        based_on_root: [u8; 32],
-        change: F,
-    ) -> Result<(), crate::account_abstraction::QuantumAccountRegistryError>
-    where
-        F: FnOnce(&mut crate::account_abstraction::QuantumAccount),
-    {
-        self.quantum_accounts
-            .update_at_root(address, based_on_root, change)
-    }
-
-    /// Stamp the current chain epoch on the quantum-account registry. The
-    /// epoch is folded into the registry root, so a state restored under
-    /// another epoch does not read as the current one.
-    pub fn stamp_quantum_account_epoch(&mut self, epoch: u64) {
-        self.quantum_accounts.set_epoch(epoch);
-    }
-}
 #[cfg(test)]
 impl AccountState {
     pub fn credit_account(&mut self, address: &Address, amount: u64) {

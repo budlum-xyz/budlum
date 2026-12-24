@@ -1,40 +1,42 @@
 //! Ceremony rehearsal topology verifier, T-1..T-7 drill pass-criteria evaluator,
-//! and Mobile field-test telemetry analyzer ( & ; Sections 12.5, 17, 18).
-//! exposed for rehearsal harness runners, mobile device field-test analyzers, and CI gates.
+//! and Mobile field-test telemetry analyzer.
+//!
+//! WIRING: library - `tests/rehearsal/main.rs` runs it over the drill and over
+//! the field logs a phone hands in; no node path calls it.
 
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
 /// Minimum Full validators required in a ceremony rehearsal network.
-pub const MIN_REHEARSAL_FULL_VALIDATORS: usize = 8;
+const MIN_REHEARSAL_FULL_VALIDATORS: usize = 8;
 
 /// Minimum distinct cloud regions across Full validators.
-pub const MIN_REHEARSAL_REGIONS: usize = 3;
+const MIN_REHEARSAL_REGIONS: usize = 3;
 
 /// Minimum distinct cloud providers across Full validators.
-pub const MIN_REHEARSAL_PROVIDERS: usize = 2;
+const MIN_REHEARSAL_PROVIDERS: usize = 2;
 
 /// Minimum libp2p circuit-relay v2 nodes.
-pub const MIN_REHEARSAL_RELAYS: usize = 4;
+const MIN_REHEARSAL_RELAYS: usize = 4;
 
 /// Minimum B.U.D. upload gateways.
-pub const MIN_REHEARSAL_GATEWAYS: usize = 2;
+const MIN_REHEARSAL_GATEWAYS: usize = 2;
 
 /// Minimum physical Android phones participating in the rehearsal.
-pub const MIN_REHEARSAL_ANDROID_PHONES: usize = 20;
+const MIN_REHEARSAL_ANDROID_PHONES: usize = 20;
 
 /// Minimum simulated headless Mobile validators.
-pub const MIN_REHEARSAL_SIMULATED_MOBILES: usize = 1_000;
+const MIN_REHEARSAL_SIMULATED_MOBILES: usize = 1_000;
 
 /// Minimum continuous rehearsal duration before chaos drills (`72 hours = 259_200 s`).
 pub const MIN_REHEARSAL_STEADY_SECS: u64 = 72 * 3_600;
 
 /// Maximum finality checkpoint lag permitted during T-2 (`10%` Full crash).
-pub const MAX_T2_FINALITY_LAG_CHECKPOINTS: u64 = 2;
+const MAX_T2_FINALITY_LAG_CHECKPOINTS: u64 = 2;
 
 /// Maximum standby-seat handover delay in checkpoints during T-2.
-pub const MAX_T2_SEAT_HANDOVER_CHECKPOINTS: u64 = 3;
+const MAX_T2_SEAT_HANDOVER_CHECKPOINTS: u64 = 3;
 
 /// Minimum aggregate upload volume in T-5 (`100 GiB`).
 pub const MIN_T5_TOTAL_UPLOAD_BYTES: u64 = 100_u64 << 30;
@@ -44,10 +46,10 @@ pub const MIN_T5_SMALL_OBJECT_COUNT: u64 = 10_000;
 
 /// Maximum daily battery drain in basis points (`5.00% = 500 bps`) allowed on a
 /// Mobile validator in Wi-Fi background duty.
-pub const MAX_MOBILE_DAILY_BATTERY_BPS: u32 = 500;
+const MAX_MOBILE_DAILY_BATTERY_BPS: u32 = 500;
 
 /// Maximum cellular custody-serving bytes permitted when Wi-Fi-only policy is active (`0`).
-pub const MAX_METERED_SERVING_BYTES_DEFAULT: u64 = 0;
+const MAX_METERED_SERVING_BYTES_DEFAULT: u64 = 0;
 
 /// One Full validator placement record in the rehearsal topology.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -282,7 +284,7 @@ pub enum MobileDeviceTier {
 
 /// One structured field-test telemetry sample emitted by an Android Mobile validator.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MobileFieldSample {
+pub(crate) struct MobileFieldSample {
     pub device_id: String,
     pub tier: MobileDeviceTier,
     pub peak_rss_mib: u32,

@@ -1,6 +1,8 @@
 //! Zero-knowledge shielded note transfer protocol (`private_transfer_v1`).
 //!
-//! WIRING: exposed for shielded wallet proving, devnet pool execution, and protocol verification.
+//! WIRING: closed - the `private_transfer` row of the testnet feature matrix.
+//! No transaction carries this proof: the devnet note pool takes a
+//! `ConfidentialTransferProofBundle` (`src/privacy/submit.rs`).
 //!
 //! Public inputs carry strictly `(anchor_root, nullifiers, output_commitments,
 //! fee, context_digest)` plus `chain_id`. No sender account, public key, nonce,

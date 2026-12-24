@@ -44,13 +44,11 @@ use crate::domain::types::{DomainId, Hash32};
 /// Maximum number of external domains aggregated inside a single `ULP-1` circuit.
 pub const MAX_ULP_DOMAINS: usize = 6;
 /// Maximum Merkle path depth accepted for a [`UlpDomainInclusionProof`].
-pub const MAX_ULP_MERKLE_DEPTH: usize = 8;
+const MAX_ULP_MERKLE_DEPTH: usize = 8;
 /// Hard per-domain and per-route settlement outflow ceiling in basis points (25%).
 pub const MAX_ULP_OUTFLOW_BPS: u16 = 2_500;
 /// Highest assigned [`UlpDomainKind`] wire/circuit discriminator (`1..=14`); code 13 is retired.
-///
-/// WIRING: range-checked inside `compile_ulp_program` and [`UlpDomainKind::from_code`].
-pub const MAX_ULP_DOMAIN_KIND_CODE: u8 = 14;
+pub(crate) const MAX_ULP_DOMAIN_KIND_CODE: u8 = 14;
 /// Canonical 32-bit unsigned limb bitmask enforced inside `BudVM`.
 const U32_MASK: u64 = 0xFFFF_FFFF;
 /// Gas ceiling allocated to `BudVM` when proving a `ULP-1` guest trace.
@@ -327,7 +325,7 @@ impl std::error::Error for UlpError {}
 
 /// Single sibling step of an `O(log D)` [`UlpDomainInclusionProof`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UlpMerkleStep {
+pub(crate) struct UlpMerkleStep {
     /// Sibling node digest at this level.
     pub sibling: Hash32,
     /// `true` when `sibling` is the left child (`H(TAG_ULP_NODE, sibling, cur)`).
@@ -507,7 +505,7 @@ fn poseidon_sponge_256(tag: &[u8], limbs: &[u64]) -> Hash32 {
 /// settlement hub chain id, canonical settlement epoch, aggregated domain
 /// count, and finalized hub checkpoint root in `O(1)`.
 #[must_use]
-pub fn ulp_input_hash(
+pub(crate) fn ulp_input_hash(
     hub_chain_id: DomainId,
     settlement_epoch: u64,
     domain_count: u32,
@@ -528,7 +526,7 @@ pub fn ulp_input_hash(
 /// `total_security_weight`, aggregate `all_pq_attested` flag, and exact
 /// `max_outflow_bps` in `O(1)`.
 #[must_use]
-pub fn ulp_output_hash(
+pub(crate) fn ulp_output_hash(
     hub_chain_id: DomainId,
     settlement_epoch: u64,
     domain_count: u32,
@@ -674,8 +672,6 @@ struct DomainCells {
 
 #[derive(Debug, Clone)]
 struct UlpCells {
-    first_cell: u64,
-    total_cells: u64,
     epoch: u64,
     hub_checkpoint_root: u64,
     domains_merkle_root: u64,
@@ -964,8 +960,6 @@ pub fn compile_ulp_program(
         hub_chain_id,
         domain_count,
         cells: UlpCells {
-            first_cell: epoch,
-            total_cells,
             epoch,
             hub_checkpoint_root,
             domains_merkle_root,
@@ -1064,7 +1058,7 @@ pub struct VerifiedUlpHeader {
 ///
 /// Returns [`UlpError`] if empty, larger than [`MAX_ULP_DOMAINS`], containing
 /// duplicate `domain_id` values, or failing per-domain validation.
-pub fn canonicalize_ulp_domains(
+fn canonicalize_ulp_domains(
     snapshots: &[UlpDomainSnapshot],
 ) -> Result<Vec<UlpDomainSnapshot>, UlpError> {
     if snapshots.is_empty() || snapshots.len() > MAX_ULP_DOMAINS {
@@ -1148,8 +1142,6 @@ pub fn prove_universal_light_proof(
 
     // Populate the witness cells, run the guest and prove the run.
     let mut vm = ulp_vm();
-    let _ = compiled.cells.first_cell;
-    let _ = compiled.cells.total_cells;
     write_u64_cells(&mut vm, compiled.cells.epoch, settlement_epoch);
     write_digest_cells(
         &mut vm,

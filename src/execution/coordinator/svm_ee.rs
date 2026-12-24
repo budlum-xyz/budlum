@@ -11,7 +11,6 @@
 //!
 //! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
-use crate::core::account::ATTOS_PER_ATOM;
 use crate::execution::coordinator::alias::is_ed25519_on_curve;
 use crate::execution::coordinator::assets::{
     is_pointer_bytecode_prefixed, resolve_pointer_party_for_home,
@@ -39,13 +38,13 @@ pub const MAX_SBPF_PROGRAM_BYTES: usize = 512 * 1024;
 pub const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 
 /// Built-in System Program ID (`11111111111111111111111111111111`).
-pub const SVM_SYSTEM_PROGRAM_ID: [u8; 32] = [0u8; 32];
+pub(crate) const SVM_SYSTEM_PROGRAM_ID: [u8; 32] = [0u8; 32];
 /// Built-in SPL Token Program ID tag.
-pub const SVM_SPL_TOKEN_PROGRAM_ID: [u8; 32] = [0x06u8; 32];
+pub(crate) const SVM_SPL_TOKEN_PROGRAM_ID: [u8; 32] = [0x06u8; 32];
 /// Built-in SPL Token-2022 Program ID tag.
-pub const SVM_TOKEN_2022_PROGRAM_ID: [u8; 32] = [0x22u8; 32];
+const SVM_TOKEN_2022_PROGRAM_ID: [u8; 32] = [0x22u8; 32];
 /// Built-in Associated Token Account Program ID tag.
-pub const SVM_ATA_PROGRAM_ID: [u8; 32] = [0xA7u8; 32];
+const SVM_ATA_PROGRAM_ID: [u8; 32] = [0xA7u8; 32];
 /// Built-in Memo Program ID tag.
 pub const SVM_MEMO_PROGRAM_ID: [u8; 32] = [0x4Du8; 32];
 /// Built-in BPF Loader Program ID tag.
@@ -82,7 +81,7 @@ impl Default for SvmRuntimeConfig {
 
 impl SvmRuntimeConfig {
     /// Validates that JIT compilation is disabled.
-    pub fn ensure_deterministic(&self) -> Result<(), String> {
+    fn ensure_deterministic(&self) -> Result<(), String> {
         if self.jit_enabled {
             return Err(String::from(
                 "SVM SBPF JIT compilation is forbidden; interpreter mode is mandatory",
@@ -169,7 +168,7 @@ pub enum SvmInstructionEnvelope {
 }
 
 /// Domain tag of the address a mint lives at. The out-of-process SVM worker derives with the same one.
-pub const SVM_SPL_MINT_DOMAIN: &[u8] = b"BDLM_SVM_SPL_MINT_V1";
+const SVM_SPL_MINT_DOMAIN: &[u8] = b"BDLM_SVM_SPL_MINT_V1";
 
 /// The address of the mint that `caller` initializes with `seed`: the first off-curve candidate of
 /// `SHA-256(domain || caller || seed || bump)` for `bump` from 255 down to 0.
@@ -691,12 +690,12 @@ impl SvmEe {
                         Ok(None) => {}
                     }
                 }
-                let (ix, from_pointer_op) = if let Ok(parsed) =
+                let ix = if let Ok(parsed) =
                     serde_json::from_slice::<SvmInstructionEnvelope>(clean_input)
                 {
-                    (parsed, false)
+                    parsed
                 } else if let Ok(ptr_op) = serde_json::from_slice::<SplPointerOp>(clean_input) {
-                    let env = match ptr_op {
+                    match ptr_op {
                         SplPointerOp::Transfer { to, amount } => {
                             let Ok(amt) = u64::try_from(amount) else {
                                 return Ok(EeOutcome {
@@ -751,8 +750,7 @@ impl SvmEe {
                                 delegate,
                             }
                         }
-                    };
-                    (env, true)
+                    }
                 } else {
                     return Ok(EeOutcome {
                         status: OutcomeStatus::Revert,
@@ -1010,7 +1008,6 @@ impl SvmEe {
                                 });
                             }
                         };
-                        let _ = from_pointer_op;
                         if dst_acc.lamports == 0
                             && dst_acc.owner == SVM_SYSTEM_PROGRAM_ID
                             && dst_acc.data.is_empty()
@@ -1399,7 +1396,6 @@ impl ExecutionEnvironment for SvmEe {
                 message: String::from("SBPF program exceeds 512 KiB limit"),
             });
         }
-        let _ = ATTOS_PER_ATOM;
         Ok(CodeInfo {
             code_hash: Sha256::digest(code).into(),
             abi_tag: String::from("sbpf-interp-v1"),

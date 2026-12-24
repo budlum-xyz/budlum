@@ -12,17 +12,19 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub mod nft_folders;
-pub mod vault;
-pub use nft_folders::{
-    derive_bud_nft_id, BudNftCommitment, NftFolder, NftFolderRegistry, SocialFiBudError,
-};
-pub use vault::{execute_vault_tx, VaultError, VaultRegistry, VaultTx};
+pub use nft_folders::{execute_vault_tx, VaultError, VaultRegistry, VaultTx};
+
+/// Domain tag deriving the 32-byte B.U.D. NFT id from a `SocialFi` `u64` id.
+const DOMAIN_SOCIALFI_NFT_ID: &[u8] = b"BDLM_BUD_SOCIALFI_NFT_V1";
+
+/// Derive the canonical 32-byte B.U.D. NFT id of a `SocialFi` `u64` NFT id.
+#[must_use]
+pub fn derive_bud_nft_id(socialfi_id: u64) -> crate::bud::registry::NftId {
+    crate::core::hash::hash_fields_bytes(&[DOMAIN_SOCIALFI_NFT_ID, &socialfi_id.to_le_bytes()])
+}
 
 /// Most NFTs one owner can hold.
-///
-/// Convenience: pub so minting callers can refuse past the same
-/// bound the NFT registry enforces in this module.
-pub const MAX_NFTS_PER_OWNER: usize = 100_000;
+pub(crate) const MAX_NFTS_PER_OWNER: usize = 100_000;
 /// Longest tag in bytes.
 pub const MAX_TAG_BYTES: usize = 64;
 /// Most tags one NFT can carry.
@@ -462,8 +464,7 @@ impl NftRegistry {
     ) -> Option<u64> {
         self.ownership.get(signer)?.iter().copied().find(|id| {
             self.nfts.get(id).is_some_and(|nft| {
-                nft.owner == *signer
-                    && crate::socialfi::nft_folders::derive_bud_nft_id(*id) == *bud_nft_id
+                nft.owner == *signer && crate::socialfi::derive_bud_nft_id(*id) == *bud_nft_id
             })
         })
     }
@@ -482,8 +483,7 @@ impl NftRegistry {
         self.ownership.get(signer).is_some_and(|ids| {
             ids.iter().any(|id| {
                 self.nfts.get(id).is_some_and(|nft| {
-                    nft.owner == *signer
-                        && crate::socialfi::nft_folders::derive_bud_nft_id(*id) == *bud_nft_id
+                    nft.owner == *signer && crate::socialfi::derive_bud_nft_id(*id) == *bud_nft_id
                 })
             })
         })
@@ -502,7 +502,7 @@ impl NftRegistry {
                 self.nfts.get(id).is_some_and(|nft| {
                     nft.owner == *signer
                         && nft.object == *object
-                        && crate::socialfi::nft_folders::derive_bud_nft_id(*id) == *bud_nft_id
+                        && crate::socialfi::derive_bud_nft_id(*id) == *bud_nft_id
                 })
             })
         })

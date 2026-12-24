@@ -52,35 +52,35 @@ use crate::crypto::hpke::{encapsulate_seeded, HPKE_ENCAPPED_KEY_LEN, HPKE_PUBLIC
 use crate::tokenomics::pool_deposit::crowding_floor;
 
 /// Domain tag of a sale key's digest.
-pub const SALE_KEY_TAG: &[u8] = b"bud/sale-key/v1";
+const SALE_KEY_TAG: &[u8] = b"bud/sale-key/v1";
 
 /// Domain tag of the mask a sale's shared secret makes.
-pub const SALE_MASK_TAG: &[u8] = b"bud/sale-mask/v1";
+const SALE_MASK_TAG: &[u8] = b"bud/sale-mask/v1";
 
 /// Domain tag of a sale id.
-pub const SALE_ID_TAG: &[u8] = b"bud/sale-id/v1";
+const SALE_ID_TAG: &[u8] = b"bud/sale-id/v1";
 
 /// Domain tag of a listing id.
-pub const LISTING_ID_TAG: &[u8] = b"bud/sale-listing/v1";
+const LISTING_ID_TAG: &[u8] = b"bud/sale-listing/v1";
 
 /// Domain tag of the sale escrow account.
 const SALE_ESCROW_TAG: &[u8] = b"bud/sale-escrow/v1";
 
 /// Epochs a seller has to answer a sale: four hours at 150-second epochs.
-pub const SALE_ANSWER_EPOCHS: u64 = 96;
+pub(crate) const SALE_ANSWER_EPOCHS: u64 = 96;
 
 /// Epochs a buyer has to dispute a posted key: one day.
-pub const SALE_DISPUTE_EPOCHS: u64 = 576;
+pub(crate) const SALE_DISPUTE_EPOCHS: u64 = 576;
 
 /// Epochs a sold object stays undeletable by its seller after the sale
 /// opens: thirty days.
-pub const SALE_LOCK_EPOCHS: u64 = 17_280;
+pub(crate) const SALE_LOCK_EPOCHS: u64 = 17_280;
 
 /// Open listings the book holds.
-pub const MAX_LISTINGS: usize = 65_536;
+pub(crate) const MAX_LISTINGS: usize = 65_536;
 
 /// Sales in flight the book holds.
-pub const MAX_SALES: usize = 262_144;
+pub(crate) const MAX_SALES: usize = 262_144;
 
 /// The digest a listing names its sale key by, bound to the object.
 #[must_use]

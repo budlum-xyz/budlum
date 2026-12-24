@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 pub const BUDLUM_COSMOS_CHAIN_ID: &str = "budlum-testnet-1";
 
 /// Protobuf `SIGN_MODE_DIRECT` enum constant (`cosmos.tx.signing.v1beta1.SignMode`).
-pub const SIGN_MODE_DIRECT: i32 = 1;
+pub(crate) const SIGN_MODE_DIRECT: i32 = 1;
 
 /// Cosmos `google.protobuf.Any` message wrapper.
 #[derive(Clone, PartialEq, Message)]
@@ -39,14 +39,14 @@ pub struct ProtoCoin {
 }
 
 /// Maximum serialized `cosmos.tx.v1beta1.TxRaw` byte length (`256 KiB`).
-pub const MAX_COSMOS_TX_BYTES: usize = 256 * 1024;
+const MAX_COSMOS_TX_BYTES: usize = 256 * 1024;
 
 /// Maximum messages carried in one Cosmos `TxBody` (`64`).
-pub const MAX_COSMOS_MESSAGES: usize = 64;
+const MAX_COSMOS_MESSAGES: usize = 64;
 
 /// Cosmos `cosmos.bank.v1beta1.MsgSend`.
 #[derive(Clone, PartialEq, Message)]
-pub struct ProtoMsgSend {
+pub(crate) struct ProtoMsgSend {
     #[prost(string, tag = "1")]
     pub from_address: String,
     #[prost(string, tag = "2")]
@@ -75,7 +75,7 @@ pub fn decode_msg_send_recipient(payload: &[u8]) -> Option<String> {
 
 /// Cosmos `cosmos.tx.v1beta1.TxBody`.
 #[derive(Clone, PartialEq, Message)]
-pub struct ProtoTxBody {
+pub(crate) struct ProtoTxBody {
     #[prost(message, repeated, tag = "1")]
     pub messages: Vec<ProtoAny>,
     #[prost(string, tag = "2")]
@@ -159,7 +159,7 @@ pub struct ProtoSignDoc {
 }
 
 /// Permitted Cosmos message type URLs on the UEL WASM Compatibility Lane (8.6.1).
-pub const ALLOWED_COSMOS_MSG_TYPES: &[&str] = &[
+const ALLOWED_COSMOS_MSG_TYPES: &[&str] = &[
     "/cosmwasm.wasm.v1.MsgStoreCode",
     "/cosmwasm.wasm.v1.MsgInstantiateContract",
     "/cosmwasm.wasm.v1.MsgInstantiateContract2",
@@ -220,7 +220,7 @@ impl std::fmt::Display for CosmosEnvelopeError {
 /// Pure-Rust ISO/IEC 10118-3 RIPEMD-160 digest used solely for canonical
 /// 20-byte Cosmos address derivation `RIPEMD160(SHA256(compressed_pubkey))`.
 #[must_use]
-pub fn ripemd160(data: &[u8]) -> [u8; 20] {
+pub(crate) fn ripemd160(data: &[u8]) -> [u8; 20] {
     const RL: [usize; 80] = [
         0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 7, 4, 13, 1, 10, 6, 15, 3, 12, 0, 9,
         5, 2, 14, 11, 8, 3, 10, 14, 4, 9, 15, 8, 1, 2, 7, 0, 6, 13, 11, 5, 12, 1, 9, 11, 10, 0, 8,

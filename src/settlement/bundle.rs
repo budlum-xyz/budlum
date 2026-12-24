@@ -98,7 +98,7 @@ impl BundleSpec {
 
 /// The payload a step's lock event carries on its domain.
 #[must_use]
-pub fn step_lock_digest(bundle: &BundleId, index: u32, step: &BundleStep) -> [u8; 32] {
+pub(crate) fn step_lock_digest(bundle: &BundleId, index: u32, step: &BundleStep) -> [u8; 32] {
     hash_fields_bytes(&[
         b"BDLM_BUNDLE_STEP_LOCK_V1",
         bundle,
@@ -128,7 +128,7 @@ impl Outcome {
 
 /// The value hash of a bundle's decision fact.
 #[must_use]
-pub fn decision_value(bundle: &BundleId, outcome: Outcome) -> [u8; 32] {
+pub(crate) fn decision_value(bundle: &BundleId, outcome: Outcome) -> [u8; 32] {
     hash_fields_bytes(&[b"BDLM_BUNDLE_DECISION_V1", bundle, &[outcome.tag()]])
 }
 

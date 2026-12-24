@@ -425,18 +425,6 @@ impl GlobalBlockHeader {
     pub fn calculate_hash(&self) -> String {
         hex::encode(self.calculate_hash_bytes())
     }
-
-    /// Classify the Phase-A proof status (`Proven`, `PendingProof`, or
-    /// `DelayExceeded` beyond `D = 8` blocks) of this global block header.
-    ///
-    /// Convenience: exposed for header proof-lag inspection callers.
-    #[must_use]
-    pub fn proof_status(&self) -> crate::cross_domain::external::phase_a_dual::RootProofStatus {
-        crate::cross_domain::external::phase_a_dual::classify_root_proof_status(
-            self.global_height,
-            self.proven_height,
-        )
-    }
 }
 
 #[cfg(test)]

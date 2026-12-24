@@ -836,7 +836,6 @@ pub struct StateSnapshotV2 {
 /// The scheme registry as a snapshot stores it: `(identifier, status byte)`
 /// pairs in ascending identifier order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-/// WIRING: chain surface - the block/snapshot paths that read it land with their wiring.
 pub struct SchemeRegistrySnapshot {
     pub schemes: Vec<(u16, u8)>,
 }

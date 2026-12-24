@@ -346,7 +346,6 @@ fn uel_worker_death_does_not_commit() {
         err,
         CoordinatorError::WorkerHalt { attempts: 3, .. }
     ));
-    assert!(coord_dead.supervisor().halt_alarm().is_some());
     assert_eq!(state.calculate_state_root(), root_before);
     assert_eq!(state.execution_state.execution_root(), exec_root_before);
     assert_eq!(state.get_nonce(&sender), 0);

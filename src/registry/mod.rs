@@ -26,7 +26,6 @@ pub mod identity;
 pub mod identity_fill;
 pub mod invalid_vote;
 pub mod liveness;
-pub mod mobile_runtime;
 pub mod params;
 pub mod permissionless;
 pub mod poa_compliance;
@@ -41,11 +40,10 @@ pub mod validator_profile;
 #[cfg(test)]
 pub use identity::execute_identity_tx;
 pub use identity::{
-    address_of_did, authorize_recovery_in, credential_id, did_of, disclosure_proof,
-    execute_identity_tx_in, field_commitment, merkle_root, recovery_digest, verify_disclosure,
-    CredentialCommitment, DisclosureProof, FieldCommitment, GuardianApproval, IdentityError,
-    IdentityOp, IdentityRecord, IdentityRegistry, IdentityTx, MethodKind, StatementCheck,
-    SubjectConsent, VerificationMethod, DID_METHOD_NAME,
+    address_of_did, credential_id, did_of, disclosure_proof, execute_identity_tx_in,
+    field_commitment, merkle_root, recovery_digest, verify_disclosure, CredentialCommitment,
+    DisclosureProof, FieldCommitment, GuardianApproval, IdentityError, IdentityOp, IdentityRecord,
+    IdentityRegistry, IdentityTx, MethodKind, StatementCheck, SubjectConsent, VerificationMethod,
 };
 // The signing-digest helpers have no production caller in this tree
 // (idle-code policy: test-only, not shipped).
@@ -58,21 +56,16 @@ pub use identity_fill::{
     PresentationReceipt, ReceiptEntry, SlotDisclosure,
 };
 pub use invalid_vote::InvalidVoteTracker;
-pub use liveness::{LivenessTracker, SuspensionNotice};
+pub use liveness::LivenessTracker;
 pub use presence::{
-    hours_to_epochs, presence_signing_digest, sign_presence_signal, GossipIngestOutcome,
-    PresenceAggregate, PresenceClass, PresenceDoubleSignEvidence, PresenceError,
-    PresenceGossipInbox, PresenceSignal, PresenceTracker, ValidatorPresenceState,
-    DUPLICATE_SIGNAL_PEER_PENALTY, FULL_PRESENCE_WINDOW_EPOCHS, FULL_SUSPENSION_HOURS,
-    IOS_OPPORTUNISTIC_SUSPENSION_HOURS, MOBILE_PRESENCE_WINDOW_EPOCHS, MOBILE_SUSPENSION_HOURS,
-    PRESENCE_DOUBLE_SIGN_SLASH_PPM, PRESENCE_GOSSIP_TOPIC, RESUME_ACTIVATION_DELAY_EPOCHS,
+    hours_to_epochs, sign_presence_signal, GossipIngestOutcome, PresenceAggregate, PresenceClass,
+    PresenceDoubleSignEvidence, PresenceError, PresenceSignal, PresenceTracker,
+    ValidatorPresenceState, MOBILE_SUSPENSION_HOURS,
 };
 
 pub use evidence::{EvidenceError, ProofProvenance, SlashingProof, SlashingReport};
 pub use handover::{
-    ChurnRunSummary, ChurnSimulator, HandoverCoordinator, HandoverDutyKind, RecoveryMode,
-    CHECKPOINT_INTERVAL_BLOCKS, CUSTODY_READ_TIMEOUT_MS, FINALITY_STALL_RECOVERY_BLOCKS,
-    MAX_VALIDATOR_SEAT_FRACTION_DENOM, SEAT_ABSENCE_HANDOVER_CHECKPOINTS,
+    ChurnRunSummary, ChurnSimulator, HandoverCoordinator, RecoveryMode, CUSTODY_READ_TIMEOUT_MS,
 };
 pub use params::{ApplicationFeeSplit, RegistryParams};
 pub use permissionless::{

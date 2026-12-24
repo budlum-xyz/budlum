@@ -32,7 +32,7 @@ use crate::execution::coordinator::state::{NS_BUDZERO_PROGRAM, NS_BUDZERO_STORAG
 use crate::execution::zkvm::DEFAULT_CONTRACT_GAS_LIMIT;
 
 /// Domain-separated prefix identifying a stateful UEL `ContractCall` payload.
-pub const STATEFUL_CONTRACT_MAGIC: &[u8; 20] = b"BDLM_UEL_STATEFUL_V1";
+pub(crate) const STATEFUL_CONTRACT_MAGIC: &[u8; 20] = b"BDLM_UEL_STATEFUL_V1";
 
 const STATEFUL_VM_MEMORY_BYTES: usize = 8192;
 const MAX_DECLARED_SLOTS: usize = 256;
@@ -202,9 +202,7 @@ fn decode_checked_budzero(code: &[u8]) -> Result<Vec<u64>, String> {
 }
 
 /// Deterministic contract address derived from `(deployer, nonce, code)`.
-///
-/// Convenience: used by SDK callers and tests to predict deployed contract addresses.
-pub fn derive_budzero_contract_address(
+fn derive_budzero_contract_address(
     deployer: &Address,
     nonce: u64,
     code: &[u8],

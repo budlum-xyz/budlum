@@ -56,8 +56,8 @@ pub mod tx_safety;
 pub mod wallet_v3;
 
 pub use privacy_crypto::{
-    address_to_recipient_tag, field_from_hash, hash_from_field, is_packed, poseidon4_hash,
-    privacy_commit, privacy_nullifier, DOMAIN_NULLIFIER,
+    field_from_hash, hash_from_field, is_packed, poseidon4_hash, privacy_commit, privacy_nullifier,
+    DOMAIN_NULLIFIER,
 };
 
 use sha2::{Digest, Sha256};
@@ -74,22 +74,8 @@ pub enum WalletError {
     InvalidWordCount(usize),
     /// Invalid seed.
     InvalidSeed,
-    /// Invalid multisig policy.
-    InvalidMultisigPolicy(String),
-    /// Invalid social recovery policy.
-    InvalidRecoveryPolicy(String),
-    /// Invalid social recovery proposal.
-    InvalidRecoveryProposal(String),
     /// Production entropy (CSPRNG) unavailable, fail-closed.
     ProductionEntropyUnavailable(String),
-    /// Note privacy / private transfer builder error.
-    InvalidPrivateTransfer(String),
-    /// TEE opt-in is on but no runtime is available - fail-closed (no silent plaintext).
-    TeeUnavailable(String),
-    /// ML-DSA signing was refused because this legacy wallet is outside its approved role.
-    SigningRefused(crypto::pq::PqError),
-    /// A private transfer was requested while note privacy is off.
-    NotePrivacyDisabled,
 }
 
 impl std::fmt::Display for WalletError {
@@ -103,23 +89,9 @@ impl std::fmt::Display for WalletError {
                 write!(f, "invalid mnemonic word count: {n} (expected 24)")
             }
             WalletError::InvalidSeed => write!(f, "invalid seed"),
-            WalletError::InvalidMultisigPolicy(m) => write!(f, "invalid multisig policy: {m}"),
-            WalletError::InvalidRecoveryPolicy(m) => write!(f, "invalid recovery policy: {m}"),
-            WalletError::InvalidRecoveryProposal(m) => {
-                write!(f, "invalid recovery proposal: {m}")
-            }
             WalletError::ProductionEntropyUnavailable(m) => {
                 write!(f, "production entropy unavailable: {m}")
             }
-            WalletError::InvalidPrivateTransfer(m) => {
-                write!(f, "invalid private transfer: {m}")
-            }
-            WalletError::TeeUnavailable(m) => write!(f, "TEE unavailable: {m}"),
-            WalletError::SigningRefused(e) => write!(f, "wallet signing refused: {e}"),
-            WalletError::NotePrivacyDisabled => write!(
-                f,
-                "note privacy disabled - enable WalletPrivacyConfig::note_privacy_enabled"
-            ),
         }
     }
 }
@@ -329,7 +301,6 @@ pub mod uniffi_bindings {
     /// # Errors
     ///
     /// Every refusal of [`crate::bns::verify_bns_proof`].
-    /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
     pub fn verify_bns_proof(
         name: &str,
         proof_json: &str,
@@ -344,7 +315,8 @@ pub mod uniffi_bindings {
     /// # Errors
     ///
     /// Every refusal of [`crate::bns::resolve_bns`].
-    /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
+    ///
+    /// Convenience: the same answer for a wallet that is not a web page.
     pub fn resolve_bns(
         name: &str,
         answers: &[String],
@@ -507,7 +479,6 @@ pub mod wasm_bindings {
     /// proof is checked against these and nothing else.
     #[wasm_bindgen]
     #[derive(Default)]
-    /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
     pub struct BrowserHeaderBook {
         inner: crate::bns::BnsHeaderBook,
     }
@@ -517,7 +488,6 @@ pub mod wasm_bindings {
         /// An empty book.
         #[wasm_bindgen(constructor)]
         #[must_use]
-        /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
         pub fn new() -> Self {
             Self::default()
         }
@@ -528,7 +498,6 @@ pub mod wasm_bindings {
         /// # Errors
         ///
         /// A root that is not 32 bytes of hex.
-        /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
         pub fn trust(
             &mut self,
             height: u64,
@@ -621,7 +590,6 @@ pub mod wasm_bindings {
     ///
     /// Every refusal of [`crate::bns::verify_bns_proof`].
     #[wasm_bindgen]
-    /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
     pub fn verify_bns_proof(
         name: &str,
         proof_json: &str,
@@ -639,8 +607,9 @@ pub mod wasm_bindings {
     /// # Errors
     ///
     /// Every refusal of [`crate::bns::resolve_bns`].
+    ///
+    /// Convenience: called by `browser-extension/resolver.js`.
     #[wasm_bindgen]
-    /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
     pub fn resolve_bns(
         name: &str,
         answers: Vec<String>,
@@ -676,25 +645,28 @@ pub mod wasm_bindings {
     }
 
     /// The `bud_sendRawTransaction` body of a signed transaction.
+    ///
+    /// Convenience: called by `crates/wallet-core/web/index.html`.
     #[wasm_bindgen]
     #[must_use]
-    /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
     pub fn send_raw_transaction_body(signed_json: &str) -> String {
         super::rpc::send_raw_transaction(signed_json)
     }
 
     /// The `bud_getNonce` body of an address.
+    ///
+    /// Convenience: called by `crates/wallet-core/web/index.html`.
     #[wasm_bindgen]
     #[must_use]
-    /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
     pub fn get_nonce_body(address_hex: &str) -> String {
         super::rpc::get_nonce(address_hex)
     }
 
     /// The `bud_chainId` body.
+    ///
+    /// Convenience: called by `crates/wallet-core/web/index.html`.
     #[wasm_bindgen]
     #[must_use]
-    /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
     pub fn chain_id_body() -> String {
         super::rpc::chain_id()
     }
@@ -704,8 +676,9 @@ pub mod wasm_bindings {
     /// # Errors
     ///
     /// The node's error, or a result that is not a number.
+    ///
+    /// Convenience: called by `crates/wallet-core/web/index.html`.
     #[wasm_bindgen]
-    /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
     pub fn quantity_result(answer: &str) -> Result<u64, JsError> {
         super::rpc::quantity_result(answer).map_err(|e| JsError::new(&e))
     }

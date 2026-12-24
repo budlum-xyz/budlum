@@ -13,7 +13,7 @@ use crate::core::account::AccountState;
 use crate::core::address::Address;
 use crate::core::transaction::{Transaction, TransactionType};
 use crate::execution::executor::Executor;
-use crate::socialfi::nft_folders::derive_bud_nft_id;
+use crate::socialfi::derive_bud_nft_id;
 use crate::socialfi::{NftMeta, NftMintData};
 use crate::validators::{ValidatorClass, ValidatorRegistration};
 

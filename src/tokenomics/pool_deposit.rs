@@ -195,7 +195,7 @@ pub const fn crowding_floor(rows: usize, capacity: usize) -> u64 {
 mod tests {
     use super::*;
     use crate::privacy::note_registry::MAX_LIVE_COMMITMENTS;
-    use crate::privacy::MAX_LIVE_COMMITMENTS_PER_OWNER;
+    use crate::privacy::note_registry::MAX_LIVE_COMMITMENTS_PER_OWNER;
 
     #[test]
     fn the_privacy_note_row_is_shielded_and_carries_no_ttl() {

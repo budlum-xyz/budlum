@@ -15,8 +15,7 @@ use crate::{entropy_to_mnemonic, mnemonic_to_entropy, normalize_mnemonic_nfkd, W
 use zeroize::Zeroizing;
 
 /// The word count of a V3 wallet.
-/// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
-pub const WORD_COUNT: usize = 24;
+const WORD_COUNT: usize = 24;
 
 /// Maximum addresses exported in a single watch-only [`WalletV3::address_list`] call.
 const MAX_ADDRESS_LIST_COUNT: u32 = 256;
@@ -45,7 +44,6 @@ fn validate_generated_entropy(entropy: &[u8; ENTROPY_LEN]) -> Result<(), WalletE
 }
 
 /// A V3 wallet: the mnemonic and the root secret, both wiped on drop.
-/// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
 pub struct WalletV3 {
     mnemonic: Zeroizing<String>,
     root: RootSecret,
@@ -119,7 +117,6 @@ impl WalletV3 {
     /// [`WalletError::InvalidWordCount`] for any count but 24 (12 words are
     /// refused), [`WalletError::InvalidMnemonic`] for a bad checksum, or
     /// [`WalletError::InvalidSeed`] for an oversized or NUL-bearing password.
-    /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
     pub fn from_mnemonic(mnemonic: &str, password: &str) -> Result<Self, WalletError> {
         if password_refused(password) {
             return Err(WalletError::InvalidSeed);
@@ -161,7 +158,14 @@ impl WalletV3 {
         next_leaf: u32,
     ) -> Result<PolicyAccount, WalletError> {
         self.root
-            .policy_account(account, index, device, device_nonce, DeviceRow::D3W8, next_leaf)
+            .policy_account(
+                account,
+                index,
+                device,
+                device_nonce,
+                DeviceRow::D3W8,
+                next_leaf,
+            )
             .map_err(|_| WalletError::InvalidSeed)
     }
 
@@ -174,7 +178,9 @@ impl WalletV3 {
     ///
     /// [`WalletError::InvalidSeed`] when `count` exceeds the export bound or a
     /// component cannot be derived.
-    /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
+    ///
+    /// Convenience: library - for the watch-only half of a wallet app. The crate's
+    /// own example calls it.
     pub fn address_list(
         &self,
         account: u32,

@@ -44,7 +44,7 @@ use crate::object_layer::{
 /// Maximum single-call gasless stipend authorized via `UOL-K1` (`0.01 BUD`).
 pub const MAX_HOME_STIPEND_ATTOS: u128 = 10_000_000_000_000_000;
 /// Maximum cumulative gasless stipend per home identity via `UOL-K1` (`0.1 BUD`).
-pub const MAX_HOME_STIPEND_TOTAL_ATTOS: u128 = 100_000_000_000_000_000;
+pub(crate) const MAX_HOME_STIPEND_TOTAL_ATTOS: u128 = 100_000_000_000_000_000;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -113,7 +113,7 @@ pub struct AssetClass {
 }
 
 /// Default minimum class bond required by [`ObjectLayerParams::default`].
-pub const DEFAULT_MIN_CLASS_BOND: u64 = 1_000_000;
+pub(crate) const DEFAULT_MIN_CLASS_BOND: u64 = 1_000_000;
 
 /// Where an asset is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1488,14 +1488,8 @@ impl ObjectLayerRegistry {
     /// # Errors
     ///
     /// Returns an error if the operation fails.
-    pub fn rebut(
-        &mut self,
-        actor: Address,
-        class: AssetClassId,
-        height: u64,
-    ) -> Result<(), Refusal> {
+    pub fn rebut(&mut self, actor: Address, class: AssetClassId) -> Result<(), Refusal> {
         self.atomic(|r| {
-            let _ = height;
             let registrant = r.class(&class)?.registrant;
             if actor != registrant {
                 return Err(Refusal::NotAuthorized);

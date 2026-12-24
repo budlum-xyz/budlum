@@ -709,7 +709,7 @@ pub fn check_block_with_accounts(
 /// # Errors
 ///
 /// A message naming the rule the block breaks.
-pub fn check_block(
+pub(crate) fn check_block(
     params: &AggParams,
     registry: &SchemeStatusRegistry,
     block: &Block,

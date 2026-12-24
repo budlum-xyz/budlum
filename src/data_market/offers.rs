@@ -213,14 +213,11 @@ impl PollenPurchaseReceipt {
 }
 
 /// Most offers the registry holds. Closed offers are pruned first when full.
-///
-/// Convenience: pub so marketplace callers can refuse past the
-/// same bound the registry enforces in this module.
-pub const MAX_OFFERS: usize = 100_000;
+pub(crate) const MAX_OFFERS: usize = 100_000;
 
 /// Live `.bud` listings one seller may hold at once: the table is shared,
 /// and without a per-seller ceiling one funded account fills it for good.
-pub const MAX_NAME_OFFERS_PER_SELLER: usize = 64;
+pub(crate) const MAX_NAME_OFFERS_PER_SELLER: usize = 64;
 
 /// Live data-offer listings one seller may hold at once, so one funded
 /// account cannot exhaust [`MAX_OFFERS`] across the shared marketplace.
@@ -249,37 +246,19 @@ const MAX_DATA_OFFER_PRICE: u64 = crate::tokenomics::BUD_TOTAL_SUPPLY;
 /// the table space it occupies. The bound is the longest registration a
 /// settled offer could grant: a listing has no reason to outlive the
 /// longest life its own product can have.
-pub const MAX_NAME_OFFER_TTL_EPOCHS: u64 = crate::registry::params::MAX_DURATION;
+pub(crate) const MAX_NAME_OFFER_TTL_EPOCHS: u64 = crate::registry::params::MAX_DURATION;
 /// Most data assets the registry holds.
-///
-/// Convenience: pub so marketplace callers can refuse past the
-/// same bound the registry enforces in this module.
-pub const MAX_DATA_ASSETS: usize = 100_000;
+pub(crate) const MAX_DATA_ASSETS: usize = 100_000;
 /// Most access grants the registry holds.
-///
-/// Convenience: pub so marketplace callers can refuse past the
-/// same bound the registry enforces in this module.
-pub const MAX_ACCESS_GRANTS: usize = 100_000;
+pub(crate) const MAX_ACCESS_GRANTS: usize = 100_000;
 /// Most sale authorizations the registry holds.
-///
-/// Convenience: pub so marketplace callers can refuse past the
-/// same bound the registry enforces in this module.
-pub const MAX_SALE_AUTHORIZATIONS: usize = 100_000;
+pub(crate) const MAX_SALE_AUTHORIZATIONS: usize = 100_000;
 /// Most purchase receipts the registry holds.
-///
-/// Convenience: pub so marketplace callers can refuse past the
-/// same bound the registry enforces in this module.
-pub const MAX_PURCHASE_RECEIPTS: usize = 100_000;
+const MAX_PURCHASE_RECEIPTS: usize = 100_000;
 /// Most encryption policy versions the registry holds.
-///
-/// Convenience: pub so marketplace callers can refuse past the
-/// same bound the registry enforces in this module.
-pub const MAX_ENCRYPTION_POLICIES: usize = 1_024;
+pub(crate) const MAX_ENCRYPTION_POLICIES: usize = 1_024;
 /// Most protected-content bindings the registry holds.
-///
-/// Convenience: pub so marketplace callers can refuse past the
-/// same bound the registry enforces in this module.
-pub const MAX_PROTECTED_CONTENT: usize = 100_000;
+const MAX_PROTECTED_CONTENT: usize = 100_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct MarketplaceRegistry {
@@ -591,7 +570,6 @@ impl MarketplaceRegistry {
         Ok(())
     }
 
-    /// exposed for: polen surface - offer/data-rights readers land with the polen rollout.
     ///
     /// # Errors
     ///
@@ -1121,14 +1099,6 @@ impl MarketplaceRegistry {
             );
         }
         Ok(())
-    }
-
-    /// Owner of the paid `DataAsset` bound to `manifest_id`, if any.
-    #[must_use]
-    /// Convenience: exposed for marketplace content ownership query.
-    pub fn bound_asset_owner(&self, manifest_id: &ContentId) -> Option<Address> {
-        let asset_id = self.protected_content.asset_for(manifest_id)?;
-        self.data_assets.get(&asset_id).map(|a| a.owner)
     }
 
     /// Put stored content behind an asset's paywall.

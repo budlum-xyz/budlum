@@ -29,29 +29,6 @@ pub struct AppRecord {
     pub verified: bool,
 }
 
-impl AppRecord {
-    /// Convert the optional frontend content digest and object commitment into a B.U.D. [`ContentRef`](crate::bud::ContentRef).
-    /// exposed for app registry frontend resolution over `BudContentGateway`.
-    #[must_use]
-    pub fn bud_content_ref(
-        &self,
-        object_commitment: [u8; 32],
-        content_len: u64,
-    ) -> Option<crate::bud::ContentRef> {
-        let cid = self.manifest_id?;
-        crate::bud::ContentRef::new(
-            crate::bud::ContentId {
-                kind: crate::bud::content_id::ContentIdKind::Public,
-                digest: cid.digest,
-                len: content_len,
-            },
-            object_commitment,
-            None,
-        )
-        .ok()
-    }
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum BudlumxyzError {
     #[error("App not found")]

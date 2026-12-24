@@ -49,24 +49,24 @@ use super::spec::{
 pub const BITVM_COVENANT_ADAPTER_NAME: &str = "bitvm2-pow-covenant-v1";
 
 /// Domain-separation tag for operator covenant peg claims.
-pub const BITVM_CLAIM_TAG: &[u8] = b"BDLM_BITVM_CLAIM_V1";
+pub(crate) const BITVM_CLAIM_TAG: &[u8] = b"BDLM_BITVM_CLAIM_V1";
 
 /// Domain-separation tag for `BitVM2` trace chunk Merkle leaves.
-pub const BITVM_CHUNK_LEAF_TAG: &[u8] = b"BDLM_BITVM_CHUNK_V1";
+pub(crate) const BITVM_CHUNK_LEAF_TAG: &[u8] = b"BDLM_BITVM_CHUNK_V1";
 
 /// Domain-separation tag for `BitVM2` trace Merkle internal nodes.
-pub const BITVM_CHUNK_NODE_TAG: &[u8] = b"BDLM_BITVM_NODE_V1";
+pub(crate) const BITVM_CHUNK_NODE_TAG: &[u8] = b"BDLM_BITVM_NODE_V1";
 
 /// Domain-separation tag for deterministic chunk step transitions.
-pub const BITVM_STEP_TRANSITION_TAG: &[u8] = b"BDLM_BITVM_STEP_V1";
+pub(crate) const BITVM_STEP_TRANSITION_TAG: &[u8] = b"BDLM_BITVM_STEP_V1";
 
 const ADAPTER_VERSION: u32 = 1;
 /// Canonical wire version for `BitVM2` covenant peg bundles.
-pub const BITVM_EVIDENCE_VERSION: u32 = 1;
+pub(crate) const BITVM_EVIDENCE_VERSION: u32 = 1;
 /// Exact Bitcoin-compatible block header length in bytes.
-pub const POW_HEADER_LEN: usize = 80;
+pub(crate) const POW_HEADER_LEN: usize = 80;
 /// Minimum `PoW` confirmations required for cross-domain value safety.
-pub const MIN_SAFE_POW_CONFIRMATIONS: u64 = 6;
+pub(crate) const MIN_SAFE_POW_CONFIRMATIONS: u64 = 6;
 const MAX_FUTURE_SECONDS: u64 = 2 * 60 * 60;
 const PAYLOAD_MAGIC: &[u8; 8] = b"BDLMBV01";
 const MAX_PAYLOAD_BYTES: usize = 512 * 1024;
@@ -155,7 +155,7 @@ impl PinnedBitVmAnchor {
 
 /// Expand Bitcoin compact `nBits` (`0xEE_MM_MM_MM`) into a big-endian 32-byte target.
 #[must_use]
-pub fn expand_compact_bits(bits: u32) -> Option<[u8; 32]> {
+pub(crate) fn expand_compact_bits(bits: u32) -> Option<[u8; 32]> {
     let exponent = (bits >> 24) as usize;
     let mantissa = bits & 0x00ff_ffff;
     if mantissa == 0 || (bits & 0x0080_0000) != 0 || exponent > 32 {
@@ -191,7 +191,7 @@ pub fn expand_compact_bits(bits: u32) -> Option<[u8; 32]> {
 /// Leading-zero target bits plus `floor(log2(confirmations))` cumulative work
 /// exposed through [`SecurityBacking::Work`].
 #[must_use]
-pub fn cumulative_difficulty_bits(bits: u32, confirmations: u64) -> u32 {
+pub(crate) fn cumulative_difficulty_bits(bits: u32, confirmations: u64) -> u32 {
     let Some(target) = expand_compact_bits(bits) else {
         return 0;
     };
@@ -269,7 +269,7 @@ impl BitVmPegClaim {
     /// remain immune to 64-byte inner-node ambiguity) whose `sha256d` is the
     /// transaction ID proven under the claim header's `merkle_root`.
     #[must_use]
-    pub fn covenant_tx_bytes(&self, network: &str) -> [u8; 96] {
+    pub(crate) fn covenant_tx_bytes(&self, network: &str) -> [u8; 96] {
         let mut tx = [0u8; 96];
         let (ver_slot, rest) = tx.split_at_mut(4);
         ver_slot.copy_from_slice(&2u32.to_le_bytes());
@@ -332,7 +332,7 @@ impl TraceChunkStep {
 /// Deterministic chunk step transition function evaluated identically by honest
 /// operators and `DisproveScript` fraud verifiers.
 #[must_use]
-pub fn evaluate_chunk_transition(
+pub(crate) fn evaluate_chunk_transition(
     program_hash: &[u8; 32],
     chunk_index: u32,
     pre_state: &[u8; 32],
@@ -352,7 +352,7 @@ pub fn evaluate_chunk_transition(
 
 /// Compute the parent node digest in the `BitVM2` trace Merkle tree.
 #[must_use]
-pub fn hash_trace_merkle_node(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+pub(crate) fn hash_trace_merkle_node(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     crate::core::hash::hash_fields_bytes(&[BITVM_CHUNK_NODE_TAG, left, right])
 }
 
@@ -496,7 +496,7 @@ pub fn encode_bitvm_evidence(ev: &BitVmCovenantEvidence) -> Vec<u8> {
 ///
 /// Returns [`AdapterError`] on bad magic, unsupported version, oversized chains
 /// or branches, trailing bytes, or truncated reads.
-pub fn decode_bitvm_evidence(payload: &[u8]) -> Result<BitVmCovenantEvidence, AdapterError> {
+pub(crate) fn decode_bitvm_evidence(payload: &[u8]) -> Result<BitVmCovenantEvidence, AdapterError> {
     if payload.len() > MAX_PAYLOAD_BYTES {
         return Err(AdapterError::Malformed {
             offset: 0,

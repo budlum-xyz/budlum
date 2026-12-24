@@ -457,8 +457,6 @@ pub fn intersection_bps(a: &BTreeMap<[u8; 32], u128>, b: &BTreeMap<[u8; 32], u12
     u16::try_from(bps.min(10_000)).unwrap_or(10_000)
 }
 
-/// This type is exposed for the tests in `src/consensus/ldf/mod.rs`, `src/tests/integration.rs` and 1 more.
-///
 /// A registered work-lane member.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkMember {
@@ -567,8 +565,6 @@ fn spend_leaf(last: &mut Option<u64>, recent: &mut Vec<u64>, leaf: u64) {
 /// It keeps its seat until the lanes hand over, and what it attests until
 /// then still counts: its bond answers for it. So the chain goes on keeping
 /// its leaf record.
-///
-/// exposed for: the lane state's `exits`, which snapshots carry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkExit {
     /// The bond, still slashable.
@@ -647,10 +643,8 @@ pub struct WorkLaneState {
     pub next_keys: BTreeMap<[u8; 32], Vec<WorkHandover>>,
 }
 
-/// This constant is exposed for the tests in `src/consensus/ldf/lane_tx.rs`, `src/consensus/ldf/mod.rs` and 1 more.
-///
 /// The smallest work-lane bond on any chain.
-pub const MIN_WORK_BOND: u128 = 10_000;
+pub(crate) const MIN_WORK_BOND: u128 = 10_000;
 
 /// The work-lane bond floor of `chain_id`: the network's validator minimum
 /// stake (1,000 BUD on testnet), so the two lanes ask the same bond, and never
@@ -1185,15 +1179,13 @@ pub fn committee_set(lane_b: &LaneSet, seats: &[CommitteeSeat]) -> LaneSet {
     set
 }
 
-/// This function is exposed for the tests in `src/consensus/ldf/lock.rs`.
-///
 /// One link of a work-lane HCLE chain: `SHA-256(tag, member, x)`.
 ///
 /// Lane A's leader election uses the SHA3-256 HCLE chain
 /// (`crate::consensus::hash_chain_election`); the work lane uses its own
 /// SHA-256 chain, so the two elections rest on different hash families.
 #[must_use]
-pub fn work_hcle_link(member: &[u8; 32], x: &[u8; 32]) -> [u8; 32] {
+pub(crate) fn work_hcle_link(member: &[u8; 32], x: &[u8; 32]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(b"BDLM_WORK_HCLE_LINK_V1");
     h.update(member);
