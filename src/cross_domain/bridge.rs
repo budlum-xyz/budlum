@@ -315,7 +315,7 @@ pub struct BridgeState {
     transfers: ChunkMap<MessageId, Shared<BridgeTransfer>>,
     /// Expiry queue: `expiry_height` -> `[message_id]`
     /// Fix O(N) sweep `DoS` by indexing by height.
-    expiry_queue: HeightQueue,
+    expiry_queue: ChunkMap<u64, Shared<Vec<MessageId>>>,
     pub replay: ReplayNonceStore,
     /// Adaptive escrow ceiling and permissionless contradiction slashing guard.
     #[serde(default)]
@@ -341,7 +341,7 @@ pub struct BridgeState {
     /// reason: no network has launched, so there is no old row to be loyal
     /// to, and a node that pruned on a different schedule than its peers
     /// would have split from them at the first retention cutoff.
-    settled_queue: HeightQueue,
+    settled_queue: ChunkMap<u64, Shared<Vec<MessageId>>>,
 }
 
 /// Blocks a settled transfer row stays readable after it reached a terminal

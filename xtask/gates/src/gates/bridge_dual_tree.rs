@@ -104,12 +104,17 @@ pub fn run(root: &Path) -> Result<String, String> {
             .lines()
             .find(|l| l.trim_start().starts_with(&format!("{field}:")))
             .unwrap_or_default();
-        if line.contains("BTreeMap<") {
+        // Both iterate in the order of their keys; the second shares its rows
+        // between copies of the state.
+        if [": BTreeMap<", ": ChunkMap<"]
+            .iter()
+            .any(|map| line.contains(map))
+        {
             checked += 1;
         } else {
             problems.push(format!(
-                "`BridgeState::{field}` is `{}`; it must be a `BTreeMap`. An unordered ledger \
-                 gives each node a different leaf order, and a different root for the same \
+                "`BridgeState::{field}` is `{}`; it must be a `BTreeMap` or a \
+                 `ChunkMap`. An unordered ledger gives each node a different leaf order, and a different root for the same \
                  bridge state.",
                 line.trim()
             ));
@@ -119,7 +124,13 @@ pub fn run(root: &Path) -> Result<String, String> {
         .lines()
         .find(|l| l.trim_start().starts_with("expiry_queue:"))
         .unwrap_or_default();
-    if expiry.contains("BTreeMap<u64, Vec<MessageId>>") {
+    if [
+        "BTreeMap<u64, Vec<MessageId>>",
+        "ChunkMap<u64, Shared<Vec<MessageId>>>",
+    ]
+    .iter()
+    .any(|queue| expiry.contains(queue))
+    {
         checked += 1;
     } else {
         problems.push(format!(
@@ -170,6 +181,28 @@ pub fn self_test() -> Result<String, String> {
     if run(&dir).is_ok() {
         let _ = std::fs::remove_dir_all(&dir);
         return Err(String::from("canary: an unordered transfer ledger passed"));
+    }
+    let shared = good
+        .replace(
+            "BTreeMap<u64, Vec<MessageId>>",
+            "ChunkMap<u64, Shared<Vec<MessageId>>>",
+        )
+        .replace("BTreeMap<", "ChunkMap<");
+    std::fs::write(dir.join("src/cross_domain/bridge.rs"), &shared).map_err(|e| e.to_string())?;
+    if run(&dir).is_err() {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(String::from(
+            "canary: ordered maps in shared chunks were refused",
+        ));
+    }
+    let by_message = shared.replace("ChunkMap<u64, ", "ChunkMap<MessageId, ");
+    std::fs::write(dir.join("src/cross_domain/bridge.rs"), by_message)
+        .map_err(|e| e.to_string())?;
+    if run(&dir).is_ok() {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(String::from(
+            "canary: an expiry queue not keyed by height passed",
+        ));
     }
     let _ = std::fs::remove_dir_all(&dir);
     Ok(String::from(
