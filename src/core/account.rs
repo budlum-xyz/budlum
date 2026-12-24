@@ -14,7 +14,6 @@ use crate::core::governance::GovernanceState;
 use crate::core::transaction::{Transaction, TransactionType};
 use crate::cross_domain::message_registry::CrossDomainMessageRegistry;
 use crate::cross_domain::BridgeState;
-use crate::persistence::db::Storage;
 use crate::registry::evidence::{DoubleSignKind, SlashingProof, SlashingReport};
 use crate::registry::permissionless::SlashingRecord;
 use crate::registry::role::{roles, RoleId};
@@ -174,13 +173,6 @@ pub struct Account {
     /// When set, transactions from this account authorize via
     /// `Claim::Prog { program_hash, input_hash: tx.signing_hash(), output_hash: AUTH_OK }`
     /// rather than an inline signature.
-    /// Serialized unconditionally. `skip_serializing_if` is load bearing here
-    /// in the wrong direction: `bincode` is not self describing, so omitting a
-    /// `None` field shortens the record and the decoder then hits the end of
-    /// the value while expecting the tag byte. An account persisted through
-    /// `Storage::commit_durable_batch` was written 8 bytes and read back as
-    /// `unexpected end of file`, which took `test_durable_commit_batch_and_recovery`
-    /// down with it.
     #[serde(default)]
     pub auth_program_hash: Option<[u8; 32]>,
 }
@@ -507,24 +499,6 @@ impl Account {
         }
     }
 
-    /// Creates a program-authorized account (Phase 4) with `balance` and
-    /// `auth_program_hash`.
-    #[must_use]
-    #[cfg(test)]
-    pub(crate) const fn with_auth_program(
-        public_key: Address,
-        balance: u64,
-        auth_program_hash: [u8; 32],
-    ) -> Self {
-        Self {
-            public_key,
-            balance,
-            nonce: 0,
-            frac_attos: 0,
-            auth_program_hash: Some(auth_program_hash),
-        }
-    }
-
     /// Full account value in attoBUD (`balance * 10^12 + frac_attos`).
     ///
     /// Refuses an out-of-range `frac_attos` (`>= 10^12`) rather than folding
@@ -821,7 +795,6 @@ pub struct AccountState {
     /// nothing rather than paying from a pool nobody funded.
     pub reward_pool_enabled: bool,
     pub unbonding_queue: Vec<UnbondingEntry>,
-    storage: Option<Storage>,
     pub epoch_index: u64,
     /// Wall-clock time of the last epoch close, in **milliseconds** since the
     /// Unix epoch - whatever `apply_system_effects` read off `block.timestamp`.
@@ -1022,7 +995,6 @@ impl AccountState {
             team_vesting: None,
             reward_pool_enabled: false,
             unbonding_queue: Vec::new(),
-            storage: None,
             epoch_index: 0,
             last_epoch_time: 0,
             current_block_height: 0,
@@ -1078,79 +1050,6 @@ impl AccountState {
             pending_poa_unfreezes: Vec::new(),
             proof_market: crate::settlement::ProofMarketState::new(),
         }
-    }
-    /// # Errors
-    ///
-    /// Returns the load error when stored accounts cannot be read. The caller
-    /// must not continue with an empty state in that case.
-    pub fn with_storage(storage: Storage) -> Result<Self, String> {
-        let mut state = Self {
-            accounts: BTreeMap::new(),
-            validators: BTreeMap::new(),
-            tokenomics: crate::tokenomics::TokenomicsParams::default(),
-            timed_burn: crate::tokenomics::TimedBurnState::new(),
-            burn_reserve_address: None,
-            team_vesting: None,
-            reward_pool_enabled: false,
-            unbonding_queue: Vec::new(),
-            storage: Some(storage),
-            epoch_index: 0,
-            last_epoch_time: 0,
-            current_block_height: 0,
-            current_block_unix_secs: 0,
-            current_block_entropy: [0u8; 32],
-            current_block_lock_leader: None,
-            useful_carriage: false,
-            carriage_credits: std::collections::BTreeSet::new(),
-            tx_facts: std::collections::BTreeSet::new(),
-            governance: GovernanceState::default(),
-            ai_registry: crate::ai::registry::AiRegistry::new(),
-            note_registry: crate::privacy::L1NoteRegistry::new(),
-            bridge_state: BridgeState::new(),
-            poa_onboarding: crate::registry::poa_onboarding::PoAOnboarding::new(),
-            poa_admitted: BTreeMap::new(),
-            message_registry: CrossDomainMessageRegistry::new(),
-            bns_registry: crate::bns::BnsRegistry::new(),
-            nft_registry: crate::socialfi::NftRegistry::new(),
-            identity: crate::registry::IdentityRegistry::new(),
-            vault: crate::socialfi::VaultRegistry::new(),
-            quantum_accounts: crate::account_abstraction::QuantumAccountRegistry::new(),
-            scheme_registry: crate::crypto::scheme::SchemeStatusRegistry::genesis(),
-            execution_domain: crate::domain::ConsensusKind::PoS,
-            marketplace: crate::data_market::MarketplaceRegistry::new(),
-            budlumxyz: crate::budlumxyz::BudlumxyzRegistry::new(),
-            external_roots: BTreeMap::new(),
-            external_bond_escrow: BTreeMap::new(),
-            pool_deposit_escrow: BTreeMap::new(),
-            pool_deposit_rows: BTreeMap::new(),
-            auth_policies: crate::account_abstraction::auth_policy::AuthPolicyRegistry::default(),
-            settlement: crate::settlement::SettlementRegistries::new(),
-            base_fee: MIN_TX_FEE,
-            dirty_accounts: HashSet::new(),
-            keys_dirty: true,
-            cached_leaves: Vec::new(),
-            cached_keys: Vec::new(),
-            cached_tree: Vec::new(),
-            bridge_root: [0u8; 32],
-            message_root: [0u8; 32],
-            settlement_root: [0u8; 32],
-            global_header_summary: [0u8; 32],
-            registry: crate::registry::PermissionlessRegistry::new(),
-            liveness: crate::registry::LivenessTracker::new(),
-            invalid_votes: crate::registry::InvalidVoteTracker::new(),
-            pending_domain_unfreezes: Vec::new(),
-            pending_domain_tip_resets: Vec::new(),
-            poa_compliance: crate::registry::PoaComplianceRegistry::new(),
-            validator_directory: crate::validators::ValidatorDirectory::new(),
-            bud: crate::bud::registry::BudRegistry::default(),
-            execution_state: crate::execution::coordinator::state::ExecutionState::new(),
-            burned_total: 0,
-            pending_poa_freezes: Vec::new(),
-            pending_poa_unfreezes: Vec::new(),
-            proof_market: crate::settlement::ProofMarketState::new(),
-        };
-        state.load_from_storage()?;
-        Ok(state)
     }
 
     pub fn from_snapshot_v2(snapshot: &crate::chain::snapshot::StateSnapshotV2) -> Self {
@@ -1256,7 +1155,6 @@ impl AccountState {
                 crate::core::chain_config::reward_pool_for_chain_id(snapshot.chain_id).is_some()
             }),
             unbonding_queue: snapshot.unbonding_queue.clone(),
-            storage: None,
             epoch_index: snapshot.epoch_index,
             current_block_height: snapshot.height,
             current_block_unix_secs: 0,
@@ -6222,31 +6120,6 @@ impl AccountState {
         total
     }
 
-    fn load_from_storage(&mut self) -> Result<(), String> {
-        let storage = match &self.storage {
-            Some(s) => s,
-            None => return Ok(()),
-        };
-        match storage.load_all_accounts() {
-            Ok(accounts) => {
-                tracing::info!("Loaded {} accounts from storage", accounts.len());
-                self.accounts = accounts.into_iter().collect();
-                self.keys_dirty = true;
-            }
-            Err(e) => {
-                if let Ok(Some(data)) = storage.db().get("ACCOUNT_STATE") {
-                    let accounts: HashMap<Address, Account> = serde_json::from_slice(&data)
-                        .map_err(|e| format!("Deserialization error: {e}"))?;
-                    self.accounts = accounts.into_iter().collect();
-                    self.keys_dirty = true;
-                    tracing::info!("Loaded {} accounts from legacy blob", self.accounts.len());
-                } else {
-                    return Err(format!("Could not load accounts: {e}"));
-                }
-            }
-        }
-        Ok(())
-    }
     pub fn account_count(&self) -> usize {
         self.accounts.len()
     }
@@ -7491,18 +7364,6 @@ mod tests {
         let mut bad_summary = checkpoint_opening;
         bad_summary.global_header_summary = [0x5B; 32];
         assert!(!present.verify_against_state_root(&bad_summary, &checkpoint_root));
-    }
-
-    /// A storage that cannot be read must not turn into an empty state.
-    #[test]
-    fn with_storage_refuses_unreadable_accounts() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let storage = Storage::new(dir.path().to_str().expect("utf-8 path")).expect("storage");
-        storage
-            .db()
-            .insert(b"ACCT:not-an-address".as_slice(), b"junk".as_slice())
-            .expect("plant corrupt entry");
-        assert!(AccountState::with_storage(storage).is_err());
     }
 
     #[test]
@@ -10027,7 +9888,6 @@ mod supply_and_governance_tests {
             message_root: _,
             // Set by whoever installs the restored state.
             execution_domain: _,
-            storage: _,
             dirty_accounts: _,
             keys_dirty: _,
             cached_leaves: _,
