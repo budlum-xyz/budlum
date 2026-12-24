@@ -408,7 +408,7 @@ fn k4j_oj5_quantum_canary_alarm_closes_classical_legs_while_pq_legs_continue_set
         .record_observed(pq_domain, &pq_facts);
 
     // Trip Ecc224 canary -> AlarmLevel::Restrict.
-    state.settlement.quantum = tripped_canary_book(CanaryId::Ecc224);
+    state.settlement.quantum = tripped_canary_book(CanaryId::Ecc224).into();
     assert_eq!(
         state.settlement.quantum.alarm().level(),
         AlarmLevel::Restrict

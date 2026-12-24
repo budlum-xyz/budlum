@@ -8371,7 +8371,10 @@ impl Blockchain {
             block.index,
             crate::cross_domain::message_registry::MESSAGE_RETENTION_BLOCKS,
         );
-        next_state.settlement.delivery.forget_expired(block.index);
+        next_state.settlement.delivery.change_if(
+            |delivery| delivery.holds_expired(block.index),
+            |delivery| delivery.forget_expired(block.index),
+        );
         // CWE-662: drain governance-queued PoA compliance and domain-unfreeze
         // requests inside the deterministic `(state, block) -> state` transition
         // BEFORE `state_root` is computed so producers, validators and all
@@ -8410,7 +8413,8 @@ impl Blockchain {
                         next_state.settlement.claimed_domain_finality =
                             crate::aggregation::domain_finality::ClaimedDomainFinalityAdapter::new(
                                 domain,
-                            );
+                            )
+                            .into();
                     }
                     let backend = crate::aggregation::stark::StarkBackend::new(
                         next_state.scheme_registry.clone(),

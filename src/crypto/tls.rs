@@ -15,7 +15,10 @@ use rustls::crypto::{aws_lc_rs, CryptoProvider};
 use rustls::{ServerConfig, SupportedProtocolVersion};
 
 /// TLS 1.3 only. TLS 1.2 has no hybrid key exchange.
-pub(crate) static TLS_VERSIONS: &[&SupportedProtocolVersion] = &[&rustls::version::TLS13];
+///
+/// Convenience: exposed for embedders that build their own TLS endpoint beside
+/// the node; every endpoint of the node is built in this file.
+pub static TLS_VERSIONS: &[&SupportedProtocolVersion] = &[&rustls::version::TLS13];
 
 /// The provider with X25519MLKEM768 as its only key-exchange group and only
 /// post-quantum-strength TLS 1.3 256-bit AEAD cipher suites.

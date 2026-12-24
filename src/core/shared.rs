@@ -28,6 +28,21 @@ impl<T> Shared<T> {
     }
 }
 
+impl<T: Clone> Shared<T> {
+    /// A step every block takes: `change` runs, and the value is taken for
+    /// written, only when `due` finds something for it to do.
+    pub(crate) fn change_if(&mut self, due: impl FnOnce(&T) -> bool, change: impl FnOnce(&mut T)) {
+        if due(&self.value) {
+            change(self);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_shared_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.value, &other.value)
+    }
+}
+
 impl<T> From<T> for Shared<T> {
     fn from(value: T) -> Self {
         Self {

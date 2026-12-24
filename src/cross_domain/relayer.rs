@@ -259,9 +259,24 @@ impl UniversalRelayer {
         let cutoff = current_height.saturating_sub(RELAY_RETENTION_BLOCKS);
         let before = self.pending.len() + self.ledger.relayed.len();
         self.pending
-            .retain(|_, r| r.expiry_height == 0 || r.expiry_height > cutoff);
+            .retain(|_, relay| !Self::expired(relay, cutoff));
         self.ledger.drop_records_through(cutoff);
         before - (self.pending.len() + self.ledger.relayed.len())
+    }
+
+    const fn expired(relay: &PendingRelay, cutoff: u64) -> bool {
+        relay.expiry_height != 0 && relay.expiry_height <= cutoff
+    }
+
+    /// Whether [`Self::sweep_retired`] at `current_height` finds anything.
+    pub(crate) fn holds_retired(&self, current_height: u64) -> bool {
+        let cutoff = current_height.saturating_sub(RELAY_RETENTION_BLOCKS);
+        self.pending.values().any(|r| Self::expired(r, cutoff))
+            || self
+                .ledger
+                .relayed
+                .values()
+                .any(|record| record.relay_height <= cutoff)
     }
 
     /// Merkle root of the relay ledger (for on-chain commitment).

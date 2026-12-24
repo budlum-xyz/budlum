@@ -200,7 +200,8 @@ fn k2e_claimed_domain_finality_certifies_proven_row_only_with_verified_claim_pro
         state.add_validator_with_floor(seg.aggregator, agg_floor, agg_floor);
     }
     must(state.settlement.domains.register(domain), "register domain");
-    state.settlement.claimed_domain_finality = ClaimedDomainFinalityAdapter::new(claim_domain);
+    state.settlement.claimed_domain_finality =
+        ClaimedDomainFinalityAdapter::new(claim_domain).into();
     state
         .settlement
         .claimed_domain_finality
