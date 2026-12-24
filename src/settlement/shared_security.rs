@@ -867,33 +867,15 @@ pub fn execute_tendermint_misbehaviour_slash(
         ));
     }
     // The pinned anchor commits a chain id and a validator set, not a header
-    // with its next-validators hash. A single-header lunatic claim judges a
-    // header against that unauthenticated field, so it would let a caller
-    // frame an honest block: two conflicting signed commits are required.
-    let Some(header_2) = misbehaviour.header_2.as_ref() else {
-        return Err(refused(
-            "a single-header Tendermint lunatic claim needs an authenticated parent commit: \
-             supply two conflicting commits",
-        ));
-    };
-    let trusting = trusted
-        .trusting_period_secs
-        .min(light_params.trusting_period_secs)
-        .min(crate::cross_domain::external::IntakeState::MAX_TENDERMINT_TRUSTING_PERIOD_SECS);
-    if trusting == 0 {
-        return Err(refused("Tendermint trusting period must be positive"));
-    }
-    let earliest_commit = misbehaviour.header_1.commit_time.min(header_2.commit_time);
-    if trusted.time_secs > earliest_commit {
-        return Err(refused(
-            "trusted Tendermint state cannot postdate the misbehaviour it judges",
-        ));
-    }
-    if now_secs.saturating_sub(earliest_commit) >= trusting {
-        return Err(refused(
-            "Tendermint misbehaviour is older than the trusting window",
-        ));
-    }
+    // with its next-validators hash, so nothing may rest on the caller's word
+    // for one.
+    let trusted = crate::cross_domain::external::tendermint::trust_from_pin(
+        trusted,
+        light_params,
+        misbehaviour,
+        now_secs,
+    )
+    .map_err(|e| refused(format!("Tendermint misbehaviour refused: {e}")))?;
     let mut client =
         TendermintLightClient::new(trusted.clone(), anchor_root, anchor_root, *light_params)
             .map_err(|e| refused(format!("Tendermint trusted anchor rejected: {e}")))?;
