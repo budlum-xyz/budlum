@@ -169,7 +169,10 @@ pub fn external_adapter_verify(data: &[u8]) {
 
 /// The in-tree adapter settlement selects for a domain kind, by the same
 /// rule (`settlement::domains`, the adapter match in commitment finality).
-fn in_tree_adapter(kind: &ConsensusKind, spv: bool) -> Option<Box<dyn DomainFinalityAdapter>> {
+pub(crate) fn in_tree_adapter(
+    kind: &ConsensusKind,
+    spv: bool,
+) -> Option<Box<dyn DomainFinalityAdapter>> {
     Some(match kind {
         ConsensusKind::PoW if spv => Box::new(BitcoinSpvFinalityAdapter),
         ConsensusKind::PoW => Box::new(PoWHeaderChainFinalityAdapter),
