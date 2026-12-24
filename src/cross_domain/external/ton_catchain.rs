@@ -1223,7 +1223,7 @@ impl ExternalFinalityAdapter for TonCatchainAdapter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit;
@@ -1736,5 +1736,25 @@ mod tests {
             adapter.verify(&ev, &policy),
             Err(AdapterError::ConsensusRule { ref rule }) if rule.contains("utime_until")
         ));
+    }
+
+    /// The family's row of the shared adapter card.
+    pub(crate) fn card() -> crate::tests::external_adapter_cards::Card {
+        let (pinned, _, _, golden) = build_rotated_shard_fixture();
+        let policy = VerificationPolicy {
+            min_depth: 1,
+            require_declared_match: true,
+            max_age: 100,
+            now: 2_060,
+            require_slashable: true,
+        };
+        crate::tests::external_adapter_cards::Card {
+            spec: crate::cross_domain::external::intake::AdapterSpec::TonCatchainBft {
+                network: golden.network.clone(),
+                pinned: Some(pinned),
+            },
+            policy,
+            golden,
+        }
     }
 }

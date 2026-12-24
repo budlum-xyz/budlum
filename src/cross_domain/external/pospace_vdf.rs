@@ -608,8 +608,9 @@ impl PoSpaceVdfAdapter {
         policy: &VerificationPolicy,
     ) -> Result<FinalityAttestation, AdapterError> {
         if evidence.adapter != self.descriptor.id {
-            return Err(AdapterError::ConsensusRule {
-                rule: "evidence adapter id does not match pospace-vdf-v1".into(),
+            return Err(AdapterError::WrongAdapter {
+                expected: self.descriptor.name.clone(),
+                found: hex::encode(evidence.adapter.as_bytes()),
             });
         }
         if evidence.evidence_version != POSPACE_VDF_EVIDENCE_VERSION {
@@ -654,16 +655,19 @@ impl PoSpaceVdfAdapter {
             .ok_or_else(|| AdapterError::ConsensusRule {
                 rule: "pospace-vdf target_index out of bounds".into(),
             })?;
-        let confirmations = decoded
-            .blocks
-            .len()
-            .saturating_sub(1)
-            .saturating_sub(target_idx);
-        let required_depth = usize::try_from(pinned.required_depth).unwrap_or(usize::MAX);
+        let confirmations = u64::try_from(
+            decoded
+                .blocks
+                .len()
+                .saturating_sub(1)
+                .saturating_sub(target_idx),
+        )
+        .unwrap_or(u64::MAX);
+        let required_depth = policy.min_depth.max(u64::from(pinned.required_depth));
         if confirmations < required_depth {
             return Err(AdapterError::InsufficientDepth {
-                observed: confirmations as u64,
-                required: u64::from(pinned.required_depth),
+                observed: confirmations,
+                required: required_depth,
             });
         }
 
@@ -967,7 +971,7 @@ impl ExternalFinalityAdapter for PoSpaceVdfAdapter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::{admit, admit_observed};
@@ -1353,5 +1357,19 @@ mod tests {
             ),
             "require_slashable=true must fail closed with UnslashableBacking"
         );
+    }
+
+    /// The family's row of the shared adapter card.
+    pub(crate) fn card() -> crate::tests::external_adapter_cards::Card {
+        let (_, pinned, _, golden) = build_fixture("chia-hash-only", 5, 1);
+        let policy = VerificationPolicy::strict(110);
+        crate::tests::external_adapter_cards::Card {
+            spec: crate::cross_domain::external::intake::AdapterSpec::PoSpaceVdf {
+                network: golden.network.clone(),
+                pinned: Some(pinned),
+            },
+            policy,
+            golden,
+        }
     }
 }

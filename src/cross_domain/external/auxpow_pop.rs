@@ -46,7 +46,7 @@
 
 use crate::core::hash::hash_fields_bytes;
 use crate::cross_domain::external::bitcoin_spv::sha256d;
-use crate::crypto::facts::{CryptoObserver, ObservedScheme};
+use crate::crypto::facts::{AssumptionClass, CryptoObserver, ObservedScheme};
 use crate::crypto::pq;
 use crate::crypto::primitives::verify_signature;
 use crate::crypto::scheme::SchemeId;
@@ -1406,6 +1406,7 @@ impl ExternalFinalityAdapter for AuxPowPopAdapter {
         observer: &mut dyn CryptoObserver,
     ) -> Result<FinalityAttestation, AdapterError> {
         let (att, observed) = self.verify_inner(evidence, policy)?;
+        observer.observe(ObservedScheme::Proof(AssumptionClass::Hash));
         if let Some(scheme) = observed {
             observer.observe(scheme);
         }
@@ -1519,7 +1520,7 @@ impl ExternalFinalityAdapter for AuxPowPopAdapter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::cross_domain::external::bitcoin_spv::sha256d;
     use crate::cross_domain::external::selftest::admit_observed;
@@ -1990,9 +1991,10 @@ mod tests {
             report.admitted,
             "committee-less AuxPoW adapter must pass selftest admission: {report:?}"
         );
-        assert!(
-            facts.is_empty(),
-            "pure SHA-256d AuxPoW observes no signature scheme"
+        assert_eq!(
+            facts.quantum_class(),
+            Some(QuantumClass::Hash),
+            "pure SHA-256d AuxPoW rests on a hash and on no signature"
         );
 
         // Single-leaf aux tree (depth 0) must also be admitted.
@@ -2068,5 +2070,25 @@ mod tests {
             empty_pin.canonical_pin_digest(),
             "empty and populated PoP committees must commit to distinct pin digests"
         );
+    }
+
+    /// The family's row of the shared adapter card.
+    pub(crate) fn card() -> crate::tests::external_adapter_cards::Card {
+        let (_, pinned, _, golden) = build_fixture();
+        let policy = VerificationPolicy {
+            min_depth: 6,
+            require_declared_match: true,
+            max_age: 1_000,
+            now: 88_100,
+            require_slashable: true,
+        };
+        crate::tests::external_adapter_cards::Card {
+            spec: crate::cross_domain::external::intake::AdapterSpec::AuxPowPop {
+                network: golden.network.clone(),
+                pinned: Some(pinned),
+            },
+            policy,
+            golden,
+        }
     }
 }

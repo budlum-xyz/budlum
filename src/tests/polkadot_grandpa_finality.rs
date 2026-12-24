@@ -1,22 +1,22 @@
 //! Integration tests for the Polkadot / Substrate GRANDPA prefix-finality
 //! justification, scheduled authority-set rotation, and equivocation adapter.
 
-use budlum_core::core::address::Address;
-use budlum_core::cross_domain::external::polkadot_grandpa::{
+use crate::core::address::Address;
+use crate::cross_domain::external::polkadot_grandpa::{
     adjudicate_grandpa_equivocation, advance_grandpa_authority_set,
     compute_grandpa_authority_set_hash, compute_grandpa_header_hash,
     encode_grandpa_justification_evidence, grandpa_precommit_sign_bytes, GrandpaAuthority,
     GrandpaEquivocationProof, GrandpaHeader, GrandpaScheduledChange, GrandpaSignedPrecommit,
     PinnedGrandpaSet, PolkadotGrandpaAdapter, EVIDENCE_VERSION,
 };
-use budlum_core::cross_domain::external::selftest::admit;
-use budlum_core::cross_domain::external::spec::{
+use crate::cross_domain::external::selftest::admit;
+use crate::cross_domain::external::spec::{
     AdapterError, ExternalFinalityAdapter, RawConsensusEvidence, SecurityBacking, TimeUnit,
     VerificationPolicy,
 };
-use budlum_core::crypto::facts::{CryptoObserver, ObservedScheme};
-use budlum_core::crypto::primitives::KeyPair;
-use budlum_core::crypto::scheme::SchemeId;
+use crate::crypto::facts::{CryptoObserver, ObservedScheme};
+use crate::crypto::primitives::KeyPair;
+use crate::crypto::scheme::SchemeId;
 
 const NET: &str = "polkadot:91b171bb158e2d3848fa23a9f1c25182";
 
@@ -27,10 +27,14 @@ struct VoterKeys {
 
 impl VoterKeys {
     fn classical(weight: u64) -> Self {
-        Self {
-            ed: KeyPair::generate().unwrap_or_else(|e| panic!("Ed25519 keygen: {e}")),
+        Self::of_key(
+            KeyPair::generate().unwrap_or_else(|e| panic!("Ed25519 keygen: {e}")),
             weight,
-        }
+        )
+    }
+
+    fn of_key(ed: KeyPair, weight: u64) -> Self {
+        Self { ed, weight }
     }
 
     fn to_authority(&self, idx: usize) -> GrandpaAuthority {
@@ -101,13 +105,35 @@ impl CryptoObserver for RecordingObserver {
     }
 }
 
-#[test]
-fn grandpa_prefix_finality_accumulates_descendant_precommits_and_passes_selftest() {
+/// The family's row of the shared adapter card.
+pub(crate) fn card() -> crate::tests::external_adapter_cards::Card {
+    let (pinned, _, golden) = prefix_fixture();
+    crate::tests::external_adapter_cards::Card {
+        spec: crate::cross_domain::external::intake::AdapterSpec::PolkadotGrandpa {
+            network: NET.to_string(),
+            pinned: Some(pinned),
+        },
+        policy: VerificationPolicy::strict(FIXTURE_ROUND),
+        golden,
+    }
+}
+
+const FIXTURE_ROUND: u64 = 42;
+
+/// Four authorities, three of whom precommit three blocks of one branch: the
+/// prefix they share is final.
+fn prefix_fixture() -> (PinnedGrandpaSet, GrandpaHeader, RawConsensusEvidence) {
+    let seeded = |seed: u8, weight| {
+        VoterKeys::of_key(
+            KeyPair::from_seed(&[seed; 32]).unwrap_or_else(|e| panic!("Ed25519 key: {e}")),
+            weight,
+        )
+    };
     let voters = [
-        VoterKeys::classical(30),
-        VoterKeys::classical(25),
-        VoterKeys::classical(25),
-        VoterKeys::classical(20),
+        seeded(97, 30),
+        seeded(98, 25),
+        seeded(99, 25),
+        seeded(100, 20),
     ];
     let pinned = PinnedGrandpaSet {
         set_id: 7,
@@ -123,7 +149,7 @@ fn grandpa_prefix_finality_accumulates_descendant_precommits_and_passes_selftest
     let b101 = build_header(101, b100.block_hash, 0xA1, 0xB1, 1_700_000_006_000, None);
     let b102 = build_header(102, b101.block_hash, 0xA2, 0xB2, 1_700_000_012_000, None);
 
-    let round = 42;
+    let round = FIXTURE_ROUND;
     let precommits = vec![
         voters[0].sign_precommit(NET, 7, round, b100.block_hash, 100),
         voters[1].sign_precommit(NET, 7, round, b101.block_hash, 101),
@@ -133,9 +159,8 @@ fn grandpa_prefix_finality_accumulates_descendant_precommits_and_passes_selftest
         encode_grandpa_justification_evidence(7, round, b100.clone(), vec![b101, b102], precommits)
             .expect("canonical GRANDPA justification encodes");
 
-    let base_adapter = PolkadotGrandpaAdapter::new(NET, Some(pinned));
     let golden = RawConsensusEvidence {
-        adapter: base_adapter.descriptor().id,
+        adapter: PolkadotGrandpaAdapter::new(NET, None).descriptor().id,
         evidence_version: EVIDENCE_VERSION,
         network: NET.to_string(),
         payload,
@@ -143,6 +168,14 @@ fn grandpa_prefix_finality_accumulates_descendant_precommits_and_passes_selftest
         declared_root: b100.state_root,
         submitter: Address::from([0x11; 32]),
     };
+    (pinned, b100, golden)
+}
+
+#[test]
+fn grandpa_prefix_finality_accumulates_descendant_precommits_and_passes_selftest() {
+    let round = FIXTURE_ROUND;
+    let (pinned, b100, golden) = prefix_fixture();
+    let base_adapter = PolkadotGrandpaAdapter::new(NET, Some(pinned));
     let adapter = base_adapter.with_golden(golden.clone());
 
     let mut policy = VerificationPolicy::strict(round);
@@ -546,12 +579,12 @@ fn justification_by(
 
 #[test]
 fn grandpa_intake_lifecycle_pins_rotates_and_faults_on_equivocation() {
-    use budlum_core::cross_domain::external::intake::{
+    use crate::cross_domain::external::intake::{
         AdapterSpec, IntakeError, IntakeState, PinnedExternalAnchor, RegistrationRequest,
     };
-    use budlum_core::cross_domain::external::profile::DomainState;
-    use budlum_core::cross_domain::external::spec::DomainKey;
-    use budlum_core::cross_domain::external::versioning::VersionPolicy;
+    use crate::cross_domain::external::profile::DomainState;
+    use crate::cross_domain::external::spec::DomainKey;
+    use crate::cross_domain::external::versioning::VersionPolicy;
 
     let voters = [
         VoterKeys::classical(40),
@@ -650,7 +683,7 @@ fn grandpa_intake_lifecycle_pins_rotates_and_faults_on_equivocation() {
         .is_err());
     assert_eq!(
         intake.pinned_anchor(
-            budlum_core::cross_domain::external::intake::AnchorFamily::Grandpa,
+            crate::cross_domain::external::intake::AnchorFamily::Grandpa,
             NET
         ),
         Some(PinnedExternalAnchor::Grandpa(pinned))

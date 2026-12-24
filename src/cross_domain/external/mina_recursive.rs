@@ -798,7 +798,7 @@ impl ExternalFinalityAdapter for SuccinctRecursiveAdapter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit;
@@ -1138,5 +1138,20 @@ mod tests {
             &golden,
             bundle.tip.previous_state_hash,
         );
+    }
+
+    /// The family's row of the shared adapter card.
+    pub(crate) fn card() -> crate::tests::external_adapter_cards::Card {
+        let aggregator = KeyPair::from_seed(&[0x61; 32]).expect("key");
+        let (pinned, _, _, golden) = build_succinct_fixture([0x77; 32], Some(aggregator));
+        let policy = VerificationPolicy::proven(130);
+        crate::tests::external_adapter_cards::Card {
+            spec: crate::cross_domain::external::intake::AdapterSpec::MinaSuccinctRecursive {
+                network: golden.network.clone(),
+                pinned: Some(pinned),
+            },
+            policy,
+            golden,
+        }
     }
 }

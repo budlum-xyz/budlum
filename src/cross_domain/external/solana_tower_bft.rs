@@ -722,7 +722,7 @@ impl ExternalFinalityAdapter for SolanaTowerBftAdapter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit;
@@ -1414,5 +1414,25 @@ mod tests {
             adjudicate(&view_fork, &book_slot, ev_fork.submitter, &decided),
             Ruling::Refuted { .. }
         ));
+    }
+
+    /// The family's row of the shared adapter card.
+    pub(crate) fn card() -> crate::tests::external_adapter_cards::Card {
+        let (pinned, _, _, golden) = build_tower_fixture(false);
+        let policy = VerificationPolicy {
+            min_depth: 1,
+            require_declared_match: true,
+            max_age: 1_000,
+            now: SLOT,
+            require_slashable: false,
+        };
+        crate::tests::external_adapter_cards::Card {
+            spec: crate::cross_domain::external::intake::AdapterSpec::SolanaTowerBft {
+                network: golden.network.clone(),
+                pinned: Some(pinned),
+            },
+            policy,
+            golden,
+        }
     }
 }

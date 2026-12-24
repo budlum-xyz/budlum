@@ -1737,7 +1737,7 @@ pub fn verify_da_fraud_proof(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit;
@@ -1837,7 +1837,7 @@ mod tests {
         let mut sigs = Vec::new();
         let vote = da_header_sign_bytes("celestia-mainnet", &header, &ns_target);
         for i in 0..3 {
-            let ek = KeyPair::generate().expect("keypair");
+            let ek = KeyPair::from_seed(&[0xD0 + i; 32]).expect("keypair");
             let pub32 = ek.public_key_bytes();
             members.push(DaCommitteeMember {
                 ed25519_pubkey: pub32,
@@ -2269,5 +2269,19 @@ mod tests {
             ),
             "future DA header height above policy.now must fail closed with AdapterError::Stale"
         );
+    }
+
+    /// The family's row of the shared adapter card.
+    pub(crate) fn card() -> crate::tests::external_adapter_cards::Card {
+        let (pinned, _, golden) = da_2x2_fixture();
+        let policy = VerificationPolicy::strict(505);
+        crate::tests::external_adapter_cards::Card {
+            spec: crate::cross_domain::external::intake::AdapterSpec::DataAvailability {
+                network: golden.network.clone(),
+                committee: Some(pinned),
+            },
+            policy,
+            golden,
+        }
     }
 }

@@ -34,6 +34,7 @@ pub mod ai_verification_status_locks;
 #[cfg(test)]
 pub mod auth_policy_door;
 #[cfg(test)]
+pub mod avalanche_warp_finality;
 #[cfg(test)]
 pub mod block_clock;
 pub mod blockchair_fixture_locks;
@@ -368,3 +369,9 @@ pub mod echo_domains;
 // A quorum domain hands over to its next signer set.
 #[cfg(test)]
 pub mod domain_set_change;
+
+// Every external family sits the same exam.
+#[cfg(test)]
+pub mod external_adapter_cards;
+#[cfg(test)]
+pub mod polkadot_grandpa_finality;

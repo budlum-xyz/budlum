@@ -1111,4 +1111,24 @@ pub(crate) mod tests {
             "the golden NIPoPoW proof must verify when slashability is not required"
         );
     }
+
+    /// The family's row of the shared adapter card.
+    pub(crate) fn card() -> crate::tests::external_adapter_cards::Card {
+        let (pinned, bundle, golden) = make_golden_fixture();
+        let policy = VerificationPolicy {
+            min_depth: 4,
+            require_declared_match: true,
+            max_age: 100,
+            now: bundle.suffix[0].height + 4,
+            require_slashable: false,
+        };
+        crate::tests::external_adapter_cards::Card {
+            spec: crate::cross_domain::external::intake::AdapterSpec::NipopowSuperblock {
+                network: golden.network.clone(),
+                genesis: Some(pinned),
+            },
+            policy,
+            golden,
+        }
+    }
 }

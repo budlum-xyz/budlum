@@ -1872,4 +1872,18 @@ pub(crate) mod tests {
             Err(AdapterError::UnslashableBacking)
         ));
     }
+
+    /// The family's row of the shared adapter card.
+    pub(crate) fn card() -> crate::tests::external_adapter_cards::Card {
+        let (pinned, _, golden) = make_golden_fixture();
+        let policy = test_policy();
+        crate::tests::external_adapter_cards::Card {
+            spec: crate::cross_domain::external::intake::AdapterSpec::Ghostdag {
+                network: golden.network.clone(),
+                anchor: Some(pinned),
+            },
+            policy,
+            golden,
+        }
+    }
 }

@@ -4977,14 +4977,16 @@ impl IntakeState {
         let Some(pinned) = pinned else {
             return Err(IntakeError::CommitteeNotPinned);
         };
-        crate::cross_domain::external::babylon_eots::verify_eots_equivocation(pinned, proof)
-            .map_err(|reason| {
-                IntakeError::Registry(RegistryError::Adapter(
-                    crate::cross_domain::external::spec::AdapterError::ConsensusRule {
-                        rule: reason,
-                    },
-                ))
-            })?;
+        crate::cross_domain::external::babylon_eots::verify_eots_equivocation(
+            entry.spec.network(),
+            pinned,
+            proof,
+        )
+        .map_err(|reason| {
+            IntakeError::Registry(RegistryError::Adapter(
+                crate::cross_domain::external::spec::AdapterError::ConsensusRule { rule: reason },
+            ))
+        })?;
         self.freeze_on_fault(
             key,
             &format!(

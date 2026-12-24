@@ -889,7 +889,7 @@ impl ExternalFinalityAdapter for StarkValidityRollupAdapter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit_observed;
@@ -1254,5 +1254,31 @@ mod tests {
         // above is the switch and nothing else.
         let _open = super::super::stark_admission::OpenStarkContinuityForTest::new();
         adapter.verify(&raw, &policy).expect("admitted when open");
+    }
+
+    /// The family's row of the shared adapter card.
+    pub(crate) fn card() -> crate::tests::external_adapter_cards::Card {
+        let pinned = base_config();
+        let diffs = vec![ContractStateDiff {
+            contract_address: [0x01; 32],
+            storage_key: [0x10; 32],
+            previous_value: [0x00; 32],
+            new_value: [0x44; 32],
+        }];
+        let forced = vec![ForcedInclusionEntry {
+            l1_sequence: 7,
+            sender: [0xA1; 32],
+            tx_hash: [0xA2; 32],
+        }];
+        let (_, golden) = prove_rollup_batch(&pinned, diffs, forced, 2);
+        let policy = VerificationPolicy::proven(45);
+        crate::tests::external_adapter_cards::Card {
+            spec: crate::cross_domain::external::intake::AdapterSpec::StarkValidityRollup {
+                network: golden.network.clone(),
+                pinned: Some(pinned),
+            },
+            policy,
+            golden,
+        }
     }
 }
