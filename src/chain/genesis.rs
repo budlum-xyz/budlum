@@ -1184,12 +1184,48 @@ impl GenesisConfig {
             .check_network(MIN_LANE_VALIDATORS)
             .map_err(|e| refused("lane B work", e))?;
         check_disjoint(&lane_a, &lane_b).map_err(|e| refused("lane B", e))?;
+        self.refuse_shared_signers(&[&lane_a, &lane_b])
+            .map_err(|e| format!("{network} genesis: {e}"))?;
         let bond = u128::from(self.validator_stake());
         let floor = crate::consensus::ldf::lanes::work_bond_floor(self.chain_id);
         if bond < floor {
             return Err(format!(
                 "the genesis bond {bond} is below the work-lane floor {floor}"
             ));
+        }
+        Ok(())
+    }
+
+    /// One signer is one member. A spare of two members, or one tree under
+    /// two eras, would be signed with by both from the day the spares take
+    /// over, and a leaf that signs twice gives the key away. A BFT echo
+    /// domain counts votes by the same kind of key, so its validators bring
+    /// keys of their own as well. The transactions that register a key later
+    /// hold the same rule.
+    fn refuse_shared_signers(
+        &self,
+        lanes: &[&crate::consensus::ldf::lanes::LaneSet],
+    ) -> Result<(), String> {
+        let mut signers: Vec<(crate::consensus::ldf::sig::LaneKey, Address)> = lanes
+            .iter()
+            .flat_map(|lane| lane.members.values())
+            .flat_map(|member| member.keys().map(|key| (key.clone(), Address(member.id))))
+            .collect();
+        for record in self
+            .bootstrap_domains
+            .iter()
+            .flat_map(|domain| &domain.bft_validator_keys)
+        {
+            let entry = record.entry()?;
+            let key = crate::consensus::ldf::sig::LaneKey::from_bytes(&entry.lane_key)
+                .map_err(|e| format!("BFT validator {}: {e:?}", entry.address))?;
+            signers.push((key, entry.address));
+        }
+        for (at, (key, holder)) in signers.iter().enumerate() {
+            let earlier = signers.iter().take(at);
+            if let Some((_, first)) = earlier.rev().find(|(other, _)| other.same_signer(key)) {
+                return Err(format!("{first} and {holder} name one signing key"));
+            }
         }
         Ok(())
     }

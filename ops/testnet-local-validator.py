@@ -73,8 +73,13 @@ def seat_key(seat: str, lane: str) -> Path | None:
         for rows in sorted(CEREMONY_DIR.glob(f"{source.name}.*.leaves")):
             shutil.copyfile(rows, target.parent / rows.name.replace(source.name, target.name, 1))
         copy = target.with_name(f"{lane}.key.copy")
-        shutil.copyfile(source, copy)
-        copy.chmod(0o600)
+        # Closed to others from its first byte on, not after the last one.
+        copy.unlink(missing_ok=True)
+        handle = os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(handle, "wb") as out:
+            out.write(source.read_bytes())
+            out.flush()
+            os.fsync(out.fileno())
         copy.replace(target)
     return target
 
