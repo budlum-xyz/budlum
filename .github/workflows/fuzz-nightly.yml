@@ -110,6 +110,9 @@ jobs:
           - finality_proof_verify
           - settlement_door_execute
           - network_message_decode
+          # The records handed over outside gossip: account witnesses, lane
+          # keys, certificates, grants, contract envelopes, pasted addresses.
+          - record_decode
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

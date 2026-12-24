@@ -318,6 +318,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "record_decode"
+path = "fuzz_targets/record_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "network_message_decode"
 path = "fuzz_targets/network_message_decode.rs"
 test = false
