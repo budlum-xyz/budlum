@@ -864,6 +864,10 @@ impl UnifiedStorageFabric {
     /// honesty (callers cannot inflate declared strength above what the proof
     /// establishes), and attach the verified replica to the object.
     ///
+    /// `known_roots` holds the custody and finalized state roots the caller
+    /// has verified, each with its domain. A proof that names any other root
+    /// is refused: the root in it is the prover's word.
+    ///
     /// Convenience: upgrades external storage replica registration from caller
     /// assertion to proof-verified external-domain anchoring.
     ///
@@ -878,6 +882,7 @@ impl UnifiedStorageFabric {
         digest: &Hash32,
         replica: StorageReplica,
         proof: &StorageReplicaProof,
+        known_roots: &BTreeSet<(DomainId, Hash32)>,
     ) -> Result<Hash32, StorageFabricError> {
         let Some(record) = self.objects.get(digest) else {
             return Err(StorageFabricError::NotFound(hex::encode(digest)));
@@ -893,6 +898,23 @@ impl UnifiedStorageFabric {
                 "replica scheme `{}` disagrees with network `{expected_scheme}`",
                 parsed.scheme
             )));
+        }
+
+        if let StorageReplicaProof::BudCustody {
+            custody_merkle_root: root,
+            ..
+        }
+        | StorageReplicaProof::ExternalDomainMerkle {
+            finalized_state_root: root,
+            ..
+        } = proof
+        {
+            if !known_roots.contains(&(replica.domain_id, *root)) {
+                return Err(StorageFabricError::InvalidMetadata(format!(
+                    "the root in the proof is not a verified root of domain {}",
+                    replica.domain_id
+                )));
+            }
         }
 
         let proven_strength = match proof {
@@ -1328,6 +1350,7 @@ mod tests {
                     parity_shards: 2,
                     custody_merkle_root: [0xAB; 32],
                 },
+                &BTreeSet::from([(StorageNetworkKind::Bud.default_domain_id(), [0xAB; 32])]),
             )
             .expect("upgrade attested replica with BudCustody proof");
         assert_ne!(upgraded_hash, initial_hash);

@@ -554,7 +554,7 @@ pub trait HeaderSource {
 /// proof one checkpoint behind is a race, not a replay. A proof further back
 /// is refused, because a name that changed hands since then would still resolve
 /// to the previous owner.
-const MAX_PROOF_LAG_BLOCKS: u64 = 5;
+pub(crate) const MAX_PROOF_LAG_BLOCKS: u64 = 5;
 
 /// The proof is anchored at a header older than the wallet's own tip allows.
 ///
