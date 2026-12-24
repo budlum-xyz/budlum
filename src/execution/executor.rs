@@ -2772,8 +2772,9 @@ impl Executor {
                 // developer's listing, and refused here, before the fee is
                 // taken below: charging for a registration that did not
                 // happen would be the worse of the two failures.
-                state
-                    .budlumxyz
+                let hub = &mut state.budlumxyz;
+                let deposit = hub.app_deposit();
+                let app = hub
                     .register_app(
                         name.clone(),
                         tx.from,
@@ -2802,6 +2803,9 @@ impl Executor {
                         ),
                     ));
                 }
+                state
+                    .lock_crowded_row(&format!("hub-app:{app}"), &tx.from, hub_total, deposit)
+                    .map_err(|e| BudlumError::validation("crowded_table_deposit", e))?;
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender
                     .balance

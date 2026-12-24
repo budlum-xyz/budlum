@@ -1528,7 +1528,7 @@ pub fn execute_identity_tx(
 /// being registered, act for the issuer (the DID itself or a live method of
 /// it, never a key a recovery revoked), or be the DID rotating its own key;
 /// naming somebody else in the payload and hoping for a check is the shape
-/// `BudlumxyzAttestApp` refused for the same reason, in this same tree.
+/// the hub app attestation refused for the same reason, in this same tree.
 ///
 /// The domain this runs on is passed in, not assumed: the registry's `PoA`
 /// gate still decides, so an executor wired to the wrong domain fails at
