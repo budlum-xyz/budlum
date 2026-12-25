@@ -1593,6 +1593,13 @@ fn invoke_contract_entry(
                     used,
                 )
             }
+            // A contract that gives a message less than it has left protects
+            // itself from the one it calls: running out of that share is the
+            // failure of the message, not of the contract.
+            Err((OutcomeStatus::OutOfGas, msg, _)) if sub_limit < rem_fuel => {
+                let _ = host.checkpoint_rollback(sub_cp);
+                (CwSubMsgResult::Error(msg), sub_limit)
+            }
             Err((OutcomeStatus::OutOfGas, msg, used)) => {
                 let _ = host.checkpoint_rollback(sub_cp);
                 return Err((
@@ -2246,6 +2253,28 @@ impl WasmWorker {
             };
         };
 
+        // The host has moved the value to the target. Only a contract can be
+        // told of it and pay it out again: an upload and an action name what
+        // they pay in their own fields. What is not a whole ubud no contract
+        // could see or send. A revert gives the value back.
+        let to_contract = std::str::from_utf8(&call.target.id).is_ok_and(|target| {
+            ns(NS_WASM_CONTRACT).is_ok_and(|contracts| {
+                !matches!(host.read(&contracts, &contract_info_key(target)), Ok(None))
+            })
+        });
+        if call.value.0 > 0
+            && (call.kind == EeCallKind::Deploy
+                || !to_contract
+                || !call.value.0.is_multiple_of(ATTOS_PER_UBUD))
+        {
+            let _ = host.checkpoint_rollback(top_cp);
+            return EeOutcome {
+                status: OutcomeStatus::Revert,
+                output: b"VALUE_NOT_ACCEPTED".to_vec(),
+                gas_used: 0,
+            };
+        }
+
         // `EeCallKind::Deploy` uploads raw `.wasm` bytecode and returns the 8-byte BE `code_id`.
         if call.kind == EeCallKind::Deploy {
             return match store_wasm_code(host, &sender, &call.input, call.gas_limit) {
@@ -2290,11 +2319,6 @@ impl WasmWorker {
         // like. Reading it as an action of the caller would let a user hand
         // `{"bank_send":...}` to a contract that forwards messages to a fixed
         // target, and spend that contract's balance.
-        let to_contract = std::str::from_utf8(&call.target.id).is_ok_and(|target| {
-            ns(NS_WASM_CONTRACT).is_ok_and(|contracts| {
-                !matches!(host.read(&contracts, &contract_info_key(target)), Ok(None))
-            })
-        });
         let action = if to_contract {
             None
         } else {
@@ -3615,6 +3639,17 @@ mod tests {
         input: Vec<u8>,
         gas_limit: u64,
     ) -> EeOutcome {
+        run_paying(host, kind, target, input, gas_limit, 0)
+    }
+
+    fn run_paying(
+        host: &mut MemoryHost,
+        kind: EeCallKind,
+        target: Vec<u8>,
+        input: Vec<u8>,
+        gas_limit: u64,
+        value: u128,
+    ) -> EeOutcome {
         let Ok(sender) = bud_addr_humanize(&[0x31u8; 32]) else {
             panic!("humanize");
         };
@@ -3623,7 +3658,7 @@ mod tests {
             kind,
             caller: wasm_id(sender.into_bytes()),
             target: wasm_id(target),
-            value: BudAmount(0),
+            value: BudAmount(value),
             input,
             gas_limit,
             depth: 0,
@@ -3962,5 +3997,124 @@ mod tests {
             answer,
             CwSystemResult::Ok(CwContractResult::Ok(b64_encode(&ask)))
         );
+    }
+
+    /// Value sent with an upload or an action, or that is not a whole ubud,
+    /// stayed at the target: nothing there could know of it or send it on.
+    #[test]
+    fn value_no_contract_could_pay_out_again_is_refused() {
+        let mut host = MemoryHost::new(1_000_000_000);
+        let code = asking_contract("");
+        let contract = deployed(&mut host, code.clone());
+        let action = serde_json::to_vec(&WasmTxAction::StoreCode {
+            wasm_b64: b64_encode(&code),
+        })
+        .unwrap_or_default();
+        for (kind, target, input, value, status) in [
+            (
+                EeCallKind::Deploy,
+                Vec::new(),
+                code,
+                ATTOS_PER_UBUD,
+                OutcomeStatus::Revert,
+            ),
+            (
+                EeCallKind::Call,
+                b"nobody".to_vec(),
+                action,
+                ATTOS_PER_UBUD,
+                OutcomeStatus::Revert,
+            ),
+            (
+                EeCallKind::Call,
+                contract.clone(),
+                b"{}".to_vec(),
+                ATTOS_PER_UBUD + 1,
+                OutcomeStatus::Revert,
+            ),
+            (
+                EeCallKind::Call,
+                contract,
+                b"{}".to_vec(),
+                ATTOS_PER_UBUD,
+                OutcomeStatus::Success,
+            ),
+        ] {
+            let out = run_paying(&mut host, kind, target, input, 50_000_000, value);
+            assert_eq!(out.status, status, "{kind:?} {value}");
+        }
+    }
+
+    /// A message that used up the gas its contract allowed it took the whole
+    /// call down, `reply_on: error` or not.
+    #[test]
+    fn a_message_that_exhausts_its_own_gas_limit_fails_alone() {
+        // `execute` answers with the message it got, or spins on one that
+        // starts with `s`. `reply` accepts whatever happened.
+        let ok = r#"{\"ok\":{\"messages\":[],\"attributes\":[],\"events\":[],\"data\":null}}"#;
+        let wat_src = format!(
+            r#"
+            (module
+                (memory (export "memory") 8)
+                (global $bump (mut i32) (i32.const 4096))
+                (data (i32.const 800) "{ok}")
+                (data (i32.const 768) "\20\03\00\00\3e\00\00\00\3e\00\00\00")
+                (func (export "allocate") (param $size i32) (result i32)
+                    (local $hdr i32) (local $buf i32)
+                    (local.set $hdr (global.get $bump))
+                    (local.set $buf (i32.add (local.get $hdr) (i32.const 16)))
+                    (global.set $bump (i32.add (local.get $buf) (local.get $size)))
+                    (i32.store (local.get $hdr) (local.get $buf))
+                    (i32.store (i32.add (local.get $hdr) (i32.const 4)) (local.get $size))
+                    (i32.store (i32.add (local.get $hdr) (i32.const 8)) (i32.const 0))
+                    (local.get $hdr)
+                )
+                (func (export "deallocate") (param i32))
+                (func (export "instantiate") (param i32 i32 i32) (result i32) (i32.const 768))
+                (func (export "reply") (param i32 i32) (result i32) (i32.const 768))
+                (func (export "execute") (param i32 i32) (param $msg i32) (result i32)
+                    (if (i32.eq (i32.load8_u (i32.load (local.get $msg))) (i32.const 115))
+                        (then (loop $l (br $l))))
+                    (local.get $msg)
+                )
+            )
+            "#
+        );
+        let Ok(code) = wat::parse_str(&wat_src) else {
+            panic!("wat");
+        };
+        let mut host = MemoryHost::new(1_000_000_000);
+        let contract = deployed(&mut host, code);
+        let mut send = |gas_limit: Option<u64>, reply_on: &str| {
+            let message = serde_json::json!({ "ok": {
+                "messages": [{
+                    "id": 1,
+                    "msg": { "wasm": { "execute": {
+                        "contract_addr": String::from_utf8_lossy(&contract),
+                        "msg": b64_encode(b"s"),
+                        "funds": [],
+                    } } },
+                    "gas_limit": gas_limit,
+                    "reply_on": reply_on,
+                }],
+                "attributes": [], "events": [], "data": null,
+            } });
+            run(
+                &mut host,
+                EeCallKind::Call,
+                contract.clone(),
+                message.to_string().into_bytes(),
+                2_000_000,
+            )
+        };
+        let contained = send(Some(300_000), "error");
+        assert_eq!(contained.status, OutcomeStatus::Success);
+        assert!(contained.gas_used > 300_000 && contained.gas_used < 400_000);
+        // Nobody hears of it: the call fails, and keeps the rest of its gas.
+        let unheard = send(Some(300_000), "never");
+        assert_eq!(unheard.status, OutcomeStatus::Revert);
+        assert!(unheard.gas_used < 400_000);
+        // Without a limit of its own it used the gas of the whole call.
+        assert_eq!(send(None, "error").status, OutcomeStatus::OutOfGas);
     }
 }
