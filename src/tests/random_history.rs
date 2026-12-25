@@ -18,6 +18,8 @@ use crate::tokenomics::BUD_UNIT;
 
 const PEOPLE: u8 = 6;
 const VALIDATORS: u8 = 3;
+/// Validators nobody else plays: they stay bonded, so objects have holders.
+const KEEPERS: std::ops::Range<u8> = 0x40..0x45;
 const POA_DOMAIN: u32 = 9;
 
 struct Dice(u64);
@@ -84,6 +86,12 @@ fn start() -> AccountState {
     state
         .poa_onboarding
         .add_admin(POA_DOMAIN, Address([PEOPLE; 32]));
+    for n in KEEPERS {
+        let keeper = Address([n; 32]);
+        state.add_balance(&keeper, 1_000 * BUD_UNIT);
+        state.add_validator(keeper, 20_000 * BUD_UNIT);
+    }
+    state.install_bud_directory();
     state.current_block_height = 1;
     state
 }
@@ -117,7 +125,8 @@ fn draw(
         ];
         all[dice.roll(all.len() as u64) as usize].0
     };
-    match dice.roll(60) {
+    match dice.roll(85) {
+        60..85 => draw_bud(dice, state, from),
         35..47 => draw_ai(dice, state, from),
         47..60 => draw_market(dice, state, from),
         0 | 1 => (from, dice.person(), dice.amount(), T::Transfer, vec![]),
@@ -446,6 +455,216 @@ fn draw_market(dice: &mut Dice, state: &AccountState, from: Address) -> Drawn {
     (from, zero, amount, kind, payload)
 }
 
+/// What the history stores: three public contents and three sealed ones, each
+/// with the key it is sold under.
+fn contents() -> &'static [(crate::bud::pipeline::ObjectRecord, [u8; 32])] {
+    use crate::bud::{limits, pipeline};
+    static CONTENTS: std::sync::OnceLock<Vec<(pipeline::ObjectRecord, [u8; 32])>> =
+        std::sync::OnceLock::new();
+    CONTENTS.get_or_init(|| {
+        let profile = limits::Profile {
+            id: 0,
+            qr_version: 40,
+            symbol_size: 128,
+            fps: 10,
+            k_max: 16,
+        };
+        let limit = limits::BudLimits::default();
+        let space = pipeline::committed_symbols(&profile, &crate::bud::BudParams::default())
+            .expect("the default space");
+        (0..6u8)
+            .map(|n| {
+                let key = [n + 1; 32];
+                let body = [n; 300];
+                let upload = if n < 3 {
+                    pipeline::prepare_public_upload(&body, &profile, &limit, space)
+                } else {
+                    pipeline::prepare_sealed_upload(
+                        &body,
+                        &crate::bud::content_id::ContentKey(key),
+                        [n; crate::bud::seal::SEAL_SALT_LEN],
+                        &profile,
+                        &limit,
+                        space,
+                    )
+                };
+                (upload.expect("a small upload").record, key)
+            })
+            .collect()
+    })
+}
+
+/// The receive key every seller lists, and what a purchase encapsulates to it
+/// from each of four seeds.
+fn sale_keys() -> &'static (crate::crypto::hpke::HpkeKeyPair, Vec<Vec<u8>>) {
+    use crate::crypto::hpke::{encapsulate_seeded, HpkeKeyPair};
+    static KEYS: std::sync::OnceLock<(HpkeKeyPair, Vec<Vec<u8>>)> = std::sync::OnceLock::new();
+    KEYS.get_or_init(|| {
+        let pair = HpkeKeyPair::from_seed(&[0x61; 32]).expect("a key pair");
+        let encapsulate = |n: u8| encapsulate_seeded(pair.public_key(), &[n; 32]);
+        let made = (0..4u8)
+            .map(|n| encapsulate(n).expect("a receive key").0)
+            .collect();
+        (pair, made)
+    })
+}
+
+/// Objects, the shares that hold them, the NFTs over them and their sales.
+/// The signer is mostly the party the step needs, for a chain of steps this
+/// long is not met by chance.
+fn draw_bud(dice: &mut Dice, state: &AccountState, stranger: Address) -> Drawn {
+    use crate::bud::tx::BudTx;
+    use crate::data_market::sale;
+    let zero = Address::zero();
+    let (record, sale_key) = &contents()[dice.roll(6) as usize];
+    let object = record.commitment;
+    let entry = state.bud.object(&object);
+    let honest = dice.roll(8) > 0;
+    let party = |account: Option<[u8; 32]>| match account {
+        Some(account) if honest => Address(account),
+        _ => stranger,
+    };
+    let owner = party(entry.map(|entry| entry.owner));
+    // An NFT over the object, mostly one that is bound to it, and its holder.
+    let mut tokens: Vec<_> = state
+        .nft_registry
+        .nfts
+        .values()
+        .filter(|nft| nft.object == object)
+        .collect();
+    tokens.sort_by_key(|nft| {
+        let id = crate::socialfi::derive_bud_nft_id(nft.id);
+        state.bud.nft_object(&id) != Some(object)
+    });
+    let token = tokens.get(dice.roll(3) as usize);
+    let holder = party(token.map(|nft| nft.owner.0));
+    let nft = token.map_or([0xEE; 32], |nft| crate::socialfi::derive_bud_nft_id(nft.id));
+    let book = state.bud.sales();
+    let listed = book.listing_of(&object);
+    let listing = listed.map_or([0xEE; 32], |(id, _)| id);
+    let seller = party(listed.map(|(_, listing)| listing.seller));
+    let sales = book.sales_of(&listing);
+    let sold = sales.get(dice.roll(sales.len() as u64) as usize);
+    let sale = sold.map_or([0xEE; 32], |(id, _)| *id);
+    let buyer = party(sold.map(|(_, sale)| sale.buyer));
+    let (receive, made) = sale_keys();
+    let seed = dice.roll(4) as u8;
+    let unacked: Vec<Address> = KEEPERS
+        .chain(1..=VALIDATORS)
+        .map(|n| Address([n; 32]))
+        .filter(|keeper| {
+            let shares = state.bud.holder_shares(&object, &keeper.0);
+            shares.iter().any(|share| !share.acked)
+        })
+        .collect();
+    let keeper = match unacked.get(dice.roll(unacked.len() as u64) as usize) {
+        Some(keeper) if honest => *keeper,
+        _ => dice.validator(),
+    };
+    let (from, step) = match dice.roll(26) {
+        0..3 => {
+            let gateway = (dice.roll(3) == 0).then(|| dice.person().0);
+            let step = BudTx::RegisterObject {
+                record: record.clone(),
+                lifetime_epochs: 1 + dice.roll(2_000),
+                gateway,
+            };
+            (stranger, step)
+        }
+        3 => {
+            let extra_epochs = dice.roll(300);
+            let step = BudTx::RenewObject {
+                object,
+                extra_epochs,
+            };
+            (stranger, step)
+        }
+        4 if dice.roll(4) == 0 => (owner, BudTx::DeleteObject { object }),
+        4..8 => (keeper, BudTx::CustodyAck { object }),
+        8 => {
+            let step = BudTx::ReleaseShares {
+                object,
+                segment: None,
+                lower_quota_bytes: dice.roll(2) * 1_000,
+            };
+            (dice.validator(), step)
+        }
+        9..11 => {
+            let meta = if record.content_id.kind == crate::bud::ContentIdKind::Sealed {
+                crate::socialfi::NftMeta::Sealed {
+                    meta_commitment: [0x4d; 32],
+                }
+            } else {
+                crate::socialfi::NftMeta::Public {
+                    author_name: None,
+                    tags: Vec::new(),
+                }
+            };
+            let mint = data(&crate::socialfi::NftMintData { object, meta });
+            return (owner, zero, 0, TransactionType::NftMint, mint);
+        }
+        11..13 => (holder, BudTx::BindNft { nft, object }),
+        13 => (holder, BudTx::BurnReference { nft }),
+        14 => {
+            let to = contents()[dice.roll(6) as usize].0.commitment;
+            let step = BudTx::MoveNft {
+                nft,
+                object: to,
+                sealed_meta: None,
+            };
+            (holder, step)
+        }
+        15..18 => {
+            let price_atoms = dice.amount();
+            let step = BudTx::ListForSale {
+                nft,
+                object,
+                price_atoms,
+                key_digest: sale::sale_key_digest(&object, sale_key),
+                receive_key: receive.public_key().to_vec(),
+                board_grant: None,
+                bond_atoms: price_atoms.saturating_mul(1 + dice.roll(3)),
+                preview: None,
+            };
+            (holder, step)
+        }
+        18..20 => {
+            let encapsulated = made[usize::from(seed)].clone();
+            let step = BudTx::BuySale {
+                listing,
+                encapsulated,
+            };
+            (stranger, step)
+        }
+        20..22 => {
+            let masked_key = sold
+                .and_then(|(id, sale)| {
+                    let secret = receive.decapsulate(&sale.encapsulated).ok()?;
+                    let key = if dice.roll(2) == 0 {
+                        *sale_key
+                    } else {
+                        [0xEE; 32]
+                    };
+                    Some(sale::apply_mask(&key, &sale::sale_mask(id, &secret)))
+                })
+                .unwrap_or_default();
+            (seller, BudTx::AnswerSale { sale, masked_key })
+        }
+        22 | 23 => {
+            // The seed the purchase was made with, for a buyer keeps it.
+            let kept = made
+                .iter()
+                .position(|enc| sold.is_some_and(|(_, sale)| sale.encapsulated == *enc));
+            let seed = [kept.map_or(seed, |n| n as u8); 32];
+            (buyer, BudTx::DisputeSale { sale, seed })
+        }
+        24 => (stranger, BudTx::CloseSale { sale }),
+        _ => (seller, BudTx::Delist { listing }),
+    };
+    let kind = TransactionType::Bud(Box::new(step));
+    (from, zero, 0, kind, Vec::new())
+}
+
 /// The state a node holds that stored this one and read it back: every
 /// remembered root is computed again.
 fn read_back(state: &AccountState) -> AccountState {
@@ -479,6 +698,12 @@ fn ledgers_agree(state: &AccountState, step: u32) {
         state.total_pool_deposit_supply(),
         rows + notes,
         "step {step}: a deposit no row names, or a row no deposit backs"
+    );
+    let escrow = Address(crate::data_market::sale::escrow_account());
+    assert_eq!(
+        u128::from(state.get_balance(&escrow)),
+        state.bud.sales().escrowed(),
+        "step {step}: the sale escrow does not hold what the book owes"
     );
     for (address, validator) in state.validators.iter() {
         let delegated = state.registry.delegated_stake(address);
@@ -526,6 +751,7 @@ fn a_random_history_keeps_the_supply_the_roots_and_the_ledgers() {
                 _ => {
                     let (from, to, amount, kind, payload) = draw(&mut dice, &state);
                     let name = format!("{kind:?}");
+                    let name = name.strip_prefix("Bud(").unwrap_or(&name);
                     let end = name.find([' ', '(', '{']).unwrap_or(name.len());
                     let nonce = state.get_nonce(&from);
                     let tx = Transaction::new_with_chain_id(
@@ -572,5 +798,5 @@ fn a_random_history_keeps_the_supply_the_roots_and_the_ledgers() {
     }
     println!("{taken:?}");
     // The history is worth nothing if the doors stay shut.
-    assert!(taken.len() >= 34, "{taken:?}");
+    assert!(taken.len() >= 40, "{taken:?}");
 }

@@ -5793,17 +5793,27 @@ impl BudRegistry {
                 .filter(|r| !r.acked)
                 .map(|r| (r.segment, r.replaces))
                 .collect();
-            for (h, flag) in &obj.custody.flags {
-                if !matches!(flag, HolderFlag::Lost { .. }) {
+            let lost: BTreeSet<Address> = obj
+                .custody
+                .flags
+                .iter()
+                .filter(|(_, flag)| matches!(flag, HolderFlag::Lost { .. }))
+                .map(|(h, _)| *h)
+                .collect();
+            // Reading the shares of a segment ranks the whole directory, so
+            // each segment is read once for all lost holders, and one whose
+            // renewals all wait is not read at all. A renewal waits for up to
+            // its deadline, and every node takes this step each epoch.
+            for segment in 0..view.segments() {
+                let absent = |h: &Address| lost.contains(h) && !waiting.contains(&(segment, *h));
+                if !lost.iter().any(absent) {
                     continue;
                 }
-                for share in view.holder_shares(h) {
-                    let waiting = waiting.contains(&(share.segment, *h));
-                    if !waiting {
-                        todo.push(share);
-                    }
-                }
+                let shares = view.live_shares(segment).into_iter();
+                todo.extend(shares.filter(|s| absent(&s.share.validator)));
             }
+            // Holder by holder: the order the renewals are drawn in.
+            todo.sort_by_key(|share| (share.share.validator, share.segment));
             let stale = obj
                 .custody
                 .renewals
@@ -5832,15 +5842,11 @@ impl BudRegistry {
     fn renewal_exclusions(
         &self,
         obj: &ObjectEntry,
-        view: &View<'_>,
+        live: &[LiveShare],
         segment: u64,
         gone_too: bool,
     ) -> Vec<Address> {
-        let mut exclude: Vec<Address> = view
-            .live_shares(segment)
-            .iter()
-            .map(|s| s.share.validator)
-            .collect();
+        let mut exclude: Vec<Address> = live.iter().map(|s| s.share.validator).collect();
         exclude.extend(
             obj.custody
                 .flags
@@ -5858,9 +5864,8 @@ impl BudRegistry {
         let digest = obj.record.content_id.digest;
         exclude.extend(
             self.declines
-                .keys()
-                .filter(|(d, _)| *d == digest)
-                .map(|(_, v)| *v),
+                .range((digest, [0u8; 32])..=(digest, [0xFF; 32]))
+                .map(|((_, v), _)| *v),
         );
         exclude
     }
@@ -5896,13 +5901,13 @@ impl BudRegistry {
     fn draw_renewal_holder(
         &self,
         obj: &ObjectEntry,
-        view: &View<'_>,
+        live: &[LiveShare],
         segment: u64,
         class: Class,
         replaces: &Address,
     ) -> Option<super::placement::Holder> {
         let draw = |gone_too: bool| {
-            let mut exclude = self.renewal_exclusions(obj, view, segment, gone_too);
+            let mut exclude = self.renewal_exclusions(obj, live, segment, gone_too);
             exclude.push(*replaces);
             renewal_holder(
                 &self.selection_seed,
@@ -5933,17 +5938,17 @@ impl BudRegistry {
                 }
                 return;
             };
+            let live = view.live_shares(segment);
             let Some(next) = self.draw_renewal_holder(
                 obj,
-                &view,
+                &live,
                 segment,
                 lost.share.class,
                 &lost.share.validator,
             ) else {
                 return;
             };
-            let repairers: Vec<Address> = view
-                .live_shares(segment)
+            let repairers: Vec<Address> = live
                 .iter()
                 .filter(|s| {
                     s.acked
@@ -5994,7 +5999,8 @@ impl BudRegistry {
             let Some(r) = obj.custody.renewals.get(index).copied() else {
                 return;
             };
-            self.draw_renewal_holder(obj, &view, r.segment, r.share.class, &r.replaces)
+            let live = view.live_shares(r.segment);
+            self.draw_renewal_holder(obj, &live, r.segment, r.share.class, &r.replaces)
         };
         if let (Some(next), Some(obj)) = (next, self.objects.get_mut(key)) {
             if let Some(r) = obj.custody.renewals.get_mut(index) {

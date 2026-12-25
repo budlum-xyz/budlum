@@ -787,6 +787,14 @@ impl SaleBook {
             .collect()
     }
 
+    /// What the escrow account owes: every bond and every price in flight.
+    #[cfg(test)]
+    pub(crate) fn escrowed(&self) -> u128 {
+        let bonds = self.listings.values().map(|l| u128::from(l.bond_atoms));
+        let prices = self.sales.values().map(|s| u128::from(s.price_atoms));
+        bonds.chain(prices).sum()
+    }
+
     /// Drop the locks that ended before `epoch`.
     pub fn sweep_locks(&mut self, epoch: u64) {
         self.locks.retain(|_, until| *until > epoch);
