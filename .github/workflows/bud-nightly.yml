@@ -60,6 +60,16 @@ jobs:
             echo "::error::the 4 GiB gateway upload did not pass"
             exit 1
           }
+      - name: A lost segment of a 1 GiB object through its outer group (release)
+        run: |
+          set -euo pipefail
+          BUD_OUTER_TEST_BYTES=1073741824 cargo test --release --lib -- --exact --nocapture \
+            tests::bud_outer::a_one_gib_object_survives_the_loss_of_a_whole_segment 2>&1 | tee /tmp/bud-outer.log
+          grep -Eq '^test result: ok\. 1 passed' /tmp/bud-outer.log || {
+            echo "::error::the lost segment did not come back"
+            exit 1
+          }
+          grep -E 'outer repair: ' /tmp/bud-outer.log >> "$GITHUB_STEP_SUMMARY"
       - name: Party call at 250 KB/s for ten minutes (release)
         # Two nodes on one machine, 250 ms windows: from push to the opened
         # bytes at the other party the 95th percentile stays under the

@@ -31,6 +31,7 @@ use budlum_core::bud::fountain::{FountainError, Symbol};
 use budlum_core::bud::grants::{Capsule, GrantPolicy};
 use budlum_core::bud::limits::BudLimits;
 use budlum_core::bud::meter::Meter;
+use budlum_core::bud::outer::{Layout, ParityWriter};
 use budlum_core::bud::pipeline::{
     decode_object, fresh_sealed_salt, verify_object_symbols, ObjectRecord, PipelineError,
     PreparedUpload, SpacePlan, TailSpace,
@@ -130,6 +131,16 @@ pub(super) enum StorageAction {
         /// most, for a public upload longer than one codec block (0: none).
         #[arg(long, default_value_t = 256 << 20)]
         ref_budget: u64,
+        /// Add this many parity segments (1, 2 or 3) to every 64 segments:
+        /// as many of them may then lose every holder and come back. The
+        /// parity is paid like the file, by its stored bytes, and is
+        /// renewed and deleted with it.
+        #[arg(
+            long,
+            value_parser = clap::value_parser!(u8).range(1..=3),
+            conflicts_with_all = ["dictionary", "dedup", "refs", "ref_files"]
+        )]
+        outer: Option<u8>,
     },
     /// Small files that share one placed segment, through a gateway's ticket
     /// or in this wallet's own volumes.
@@ -514,9 +525,11 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             refs,
             ref_files,
             ref_budget,
+            outer,
         } => {
             let mut s = Session::open(rpc_url, signer, *wait_secs)?;
             s.class = *class;
+            s.outer = *outer;
             if *no_pad {
                 s.padding = Padding::None;
                 println!("no padding: the object's real length will be visible on the chain");
@@ -555,6 +568,7 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
                 || !args.ref_files.is_empty()
                 || refs_put::wants_discovery(how.public, len, args.budget))
                 && how.dictionary.is_none()
+                && s.outer.is_none()
                 && refs_put::put_referenced(&mut s, file, &how, &name, kind, &args)?
             {
                 return Ok(());
@@ -1705,6 +1719,8 @@ struct Session {
     class: Durability,
     /// How this run pads what it seals.
     padding: Padding,
+    /// Parity segments this run adds to every group of an upload.
+    outer: Option<u8>,
     next_nonce: Option<u64>,
     wait: Duration,
     /// The chain's limits, read from the first plan this run asks for: a
@@ -1732,6 +1748,7 @@ impl Session {
             fee: signer.fee,
             class: Durability::Kale,
             padding: Padding::Padme,
+            outer: None,
             next_nonce: None,
             wait: Duration::from_secs(wait_secs),
             limits: std::cell::OnceCell::new(),
@@ -1972,6 +1989,91 @@ impl Session {
             }
             Err(e) => Err(format!("coding: {e:?}")),
         }
+    }
+
+    /// What `rows` parity segments a group cost for the data object of
+    /// `record` over `epochs`.
+    fn outer_plan(&self, record: &ObjectRecord, rows: u8, epochs: u64) -> Result<Plan, String> {
+        let len = Layout::new(record.object_len, &record.profile, rows)
+            .and_then(|l| l.parity_len())
+            .ok_or("the object has no outer code")?;
+        let plan = self.plan(len, Lifetime::Epochs(epochs))?;
+        if len > self.limits()?.max_object_bytes {
+            return Err("the parity is longer than one object may be".to_owned());
+        }
+        Ok(plan)
+    }
+
+    /// Make the parity of the registered object `record` codes from
+    /// `stream`, register it once, and hand it to its holders. Running it
+    /// again only delivers.
+    fn put_outer(
+        &mut self,
+        stream: &StreamUpload<'_>,
+        record: &ObjectRecord,
+        rows: u8,
+    ) -> Result<(), String> {
+        let object = record.commitment;
+        let layout = Layout::new(record.object_len, &record.profile, rows)
+            .ok_or("the object has no outer code")?;
+        std::fs::create_dir_all(&self.state_dir)
+            .map_err(|e| format!("{}: {e}", self.state_dir.display()))?;
+        let spool = Spooled(
+            self.state_dir
+                .join(format!("{}.parity", hex::encode(object))),
+        );
+        let file =
+            std::fs::File::create(&spool.0).map_err(|e| format!("{}: {e}", spool.0.display()))?;
+        let mut writer = ParityWriter::new(layout, std::io::BufWriter::new(file));
+        let mut failure: Option<std::io::Error> = None;
+        let read = stream.for_each_segment_bytes(|bytes| {
+            writer.push(bytes).map_err(|e| {
+                failure = Some(e);
+                PipelineError::ContentMismatch
+            })
+        });
+        read.map_err(|e| match failure.take() {
+            Some(io) => format!("parity: {io}"),
+            None => format!("parity: {e:?}"),
+        })?;
+        writer.finish().map_err(|e| format!("parity: {e}"))?;
+        let source =
+            FileSource::open(&spool.0).map_err(|e| format!("{}: {e}", spool.0.display()))?;
+        let limits = *self.limits()?;
+        let parity = StreamUpload::bare(&source, &record.profile, &limits, SpacePlan::from(record))
+            .map_err(|e| format!("parity: {e:?}"))?;
+        let (parity_record, roots) = parity.record().map_err(|e| format!("parity: {e:?}"))?;
+        let key = parity_record.commitment;
+        let answer = self.call(
+            "bud_storageGetObject",
+            json!({ "object": hex::encode(object) }),
+        )?;
+        let known = answer
+            .get("outer")
+            .and_then(|o| o.get("object"))
+            .and_then(Value::as_str)
+            .map(parse_key)
+            .transpose()?;
+        match known {
+            Some(known) if known == key => {}
+            Some(_) => return Err("the object has another parity on the chain".to_owned()),
+            None => {
+                let end = answer
+                    .get("expires_at")
+                    .and_then(Value::as_u64)
+                    .ok_or("the object is not live")?;
+                let now = self.outer_plan(record, rows, 1)?.epoch;
+                let plan = self.outer_plan(record, rows, end.saturating_sub(now).max(1))?;
+                let hash = self.send_bud(BudTx::RegisterOuter {
+                    record: parity_record,
+                    outer_of: object,
+                    parity: rows,
+                    max_fee: Some(fee_bound(plan.fee_atoms)),
+                })?;
+                self.wait_included(&[hash])?;
+            }
+        }
+        self.deliver_stream(&parity, &key, &roots)
     }
 
     /// Hand every holder of `segment` its share of `symbols`, waiting for
@@ -2486,6 +2588,8 @@ fn put(s: &mut Session, file: &Path, how: &PutHow, name: &str, kind: &str) -> Re
     // a base already held, is stored as a derivative.
     let derived = match (public, dictionary) {
         (true, Some(dict)) => s.derive_from_dictionary(&source, &dict, plan.space)?,
+        // Parity keeps the object it is made of, so that is the one stored.
+        _ if s.outer.is_some() => None,
         (true, None) => s.derive_from_base(&source, &record, plan.space)?,
         (false, _) => None,
     };
@@ -2523,7 +2627,15 @@ fn put(s: &mut Session, file: &Path, how: &PutHow, name: &str, kind: &str) -> Re
             );
         }
     }
-    composite_put::covers(plan.fee_atoms, s.spendable()?)?;
+    let parity_fee = match s.outer {
+        Some(rows) => s.outer_plan(&record, rows, plan.lifetime_epochs)?.fee_atoms,
+        None => 0,
+    };
+    if parity_fee > 0 {
+        println!("and its parity, fee {parity_fee} atoms");
+    }
+    composite_put::covers(plan.fee_atoms.saturating_add(parity_fee), s.spendable()?)?;
+    let data_record = record.clone();
     let hash = s.send_bud(BudTx::RegisterObject {
         record,
         lifetime_epochs: plan.lifetime_epochs,
@@ -2556,7 +2668,12 @@ fn put(s: &mut Session, file: &Path, how: &PutHow, name: &str, kind: &str) -> Re
     s.wait_included(&pending)?;
     match &derived {
         Some(prepared) => s.deliver(prepared)?,
-        None => s.deliver_stream(&stream, &object, &roots)?,
+        None => {
+            s.deliver_stream(&stream, &object, &roots)?;
+            if let Some(rows) = s.outer {
+                s.put_outer(&stream, &data_record, rows)?;
+            }
+        }
     }
     s.finish_catalog(&cat_prepared, head)?;
     println!("object: {}", hex::encode(object));
@@ -2647,7 +2764,29 @@ fn deliver_cmd(s: &mut Session, target: Option<&str>, file: Option<&Path>) -> Re
             hex::encode(t.object)
         ));
     }
-    s.deliver_stream(&stream, &t.object, &roots)
+    s.deliver_stream(&stream, &t.object, &roots)?;
+    if let Some(rows) = outer_rows(&answer) {
+        s.put_outer(&stream, &record, rows)?;
+    }
+    Ok(())
+}
+
+/// The parity rows of a live object that has an outer code.
+fn outer_rows(answer: &Value) -> Option<u8> {
+    answer
+        .get("outer")?
+        .get("parity")?
+        .as_u64()
+        .and_then(|n| u8::try_from(n).ok())
+}
+
+/// A file of this run, removed when it is dropped.
+struct Spooled(PathBuf);
+
+impl Drop for Spooled {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// How a live object was coded, read from its record.

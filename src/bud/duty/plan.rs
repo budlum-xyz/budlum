@@ -328,6 +328,14 @@ fn repairer_for(
         })
         .map(|s| s.share.validator)
         .collect();
+    // A segment nobody has any more comes back through its outer group, once
+    // for all its shares: the holders of the group's first parity row take
+    // turns.
+    let candidates = if candidates.is_empty() {
+        super::group::repairers(registry, object, renewal.segment)
+    } else {
+        candidates
+    };
     let assigned_height = renewal
         .assigned_epoch
         .saturating_mul(at.blocks_per_epoch.max(1));

@@ -58,6 +58,12 @@ impl Segmentation {
         self.object_len
     }
 
+    /// Bytes of a whole segment.
+    #[must_use]
+    pub const fn segment_bytes(&self) -> u64 {
+        self.segment_bytes
+    }
+
     /// The number of segments; an empty object still has one (empty) segment.
     #[must_use]
     pub const fn count(&self) -> u64 {

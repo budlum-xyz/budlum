@@ -4937,6 +4937,18 @@ fn encode_bud_tx(tx: &crate::bud::tx::BudTx, out: &mut Vec<u8>) {
             put_bytes(out, keys);
             put_bytes(out, signature);
         }
+        BudTx::RegisterOuter {
+            record,
+            outer_of,
+            parity,
+            max_fee,
+        } => {
+            put_u8(out, 58);
+            encode_bud_placement(record, *max_fee, out);
+            encode_bud_record(record, out);
+            put_fixed(out, outer_of);
+            put_u8(out, *parity);
+        }
     }
 }
 

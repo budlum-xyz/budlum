@@ -4515,6 +4515,32 @@ impl Executor {
                             .compaction_fee(tx.from.as_bytes(), old, record, members, epoch)
                             .map_err(refuse)?
                     }
+                    // Parity pays its placed bytes until its data object
+                    // ends. The data object met the shortest lifetime, so
+                    // only the network's room is asked again.
+                    BudTx::RegisterOuter {
+                        record,
+                        outer_of,
+                        parity,
+                        ..
+                    } => {
+                        let refuse =
+                            |e| BudlumError::validation("bud_refused", format!("{e:?}"));
+                        let fee = state
+                            .bud
+                            .outer_fee(
+                                tx.from.as_bytes(),
+                                outer_of,
+                                *parity,
+                                record,
+                                state.epoch_index,
+                            )
+                            .map_err(refuse)?;
+                        if public_network {
+                            state.bud.check_capacity(record).map_err(refuse)?;
+                        }
+                        fee
+                    }
                     // The ticket's atoms are locked in its own account.
                     BudTx::OpenUploadTicket { terms, .. } => terms.max_fee,
                     // A map pays its storage, the extension of its bases
@@ -4697,6 +4723,9 @@ impl Executor {
                 | BudTx::CompactVolume {
                     max_fee: Some(max), ..
                 }
+                | BudTx::RegisterOuter {
+                    max_fee: Some(max), ..
+                }
                 | BudTx::RenewObject {
                     max_fee: Some(max), ..
                 } = storage_tx.as_ref()
@@ -4803,7 +4832,8 @@ impl Executor {
                     BudTx::RegisterObject { record, .. }
                     | BudTx::RegisterMap { record, .. }
                     | BudTx::RegisterVolume { record, .. }
-                    | BudTx::CompactVolume { record, .. } => {
+                    | BudTx::CompactVolume { record, .. }
+                    | BudTx::RegisterOuter { record, .. } => {
                         // Content bound to a Pollen asset is sold, so it must
                         // never enter the public class where anyone holding
                         // its digest could confirm it or fetch it unpaid.

@@ -439,6 +439,28 @@ pub fn verify_segment(
     })
 }
 
+/// The segment `bytes` is, once the space it codes passes `root_ok`: for
+/// bytes that came back by another way than the segment's own symbols.
+pub fn verify_segment_bytes(
+    segment: u64,
+    bytes: Vec<u8>,
+    profile: &Profile,
+    space: u32,
+    root_ok: RootCheck<'_>,
+) -> Option<VerifiedSegment> {
+    if space > MAX_SPACE {
+        return None;
+    }
+    let (space, root) = code_space(segment, &bytes, profile, space)?;
+    root_ok(&root).then_some(VerifiedSegment {
+        segment,
+        profile: *profile,
+        bytes,
+        root,
+        space,
+    })
+}
+
 /// Why an object's candidates did not verify.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObjectCheckError {

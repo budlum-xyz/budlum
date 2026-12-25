@@ -361,3 +361,10 @@ path = "fuzz_targets/bud_score_decode.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "bud_outer_decode"
+path = "fuzz_targets/bud_outer_decode.rs"
+test = false
+doc = false
+bench = false

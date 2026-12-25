@@ -391,6 +391,8 @@ pub struct StreamUpload<'a> {
     header: Header,
     profile: Profile,
     plan: SpacePlan,
+    /// The object is the payload alone, with no header before it.
+    bare: bool,
 }
 
 impl<'a> StreamUpload<'a> {
@@ -510,7 +512,96 @@ impl<'a> StreamUpload<'a> {
             header,
             profile: *profile,
             plan,
+            bare: false,
         })
+    }
+
+    /// Code `source` as it is, with no object header: the parity object of
+    /// an outer code ([`super::outer`]), whose segments must start where
+    /// its rows do.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::sealed`].
+    pub fn bare(
+        source: &'a dyn Reopen,
+        profile: &Profile,
+        limits: &BudLimits,
+        plan: SpacePlan,
+    ) -> Result<Self, PipelineError> {
+        let len = source.content_len();
+        limits.admit_object(len).map_err(PipelineError::Limit)?;
+        let mut hasher = PublicHasher::new();
+        let mut reader = source.reopen().map_err(|e| io_err(&e))?.take(len);
+        let mut buf = vec![0u8; 1 << 16];
+        loop {
+            let n = reader.read(&mut buf).map_err(|e| io_err(&e))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(buf.get(..n).unwrap_or_default());
+        }
+        let content_id = hasher.finish();
+        Ok(Self {
+            source,
+            sealing: None,
+            padding: Padding::None,
+            digests: RefCell::default(),
+            content_id,
+            sketch: None,
+            codec: CODEC_RAW,
+            spool: None,
+            payload_len: len,
+            header: Header {
+                flags: Flags::default(),
+                profile: Profile::P0.id,
+                codec: CODEC_RAW,
+                dictionary: 0,
+                base: None,
+                content_len: len,
+                content_digest: content_id.digest,
+                payload_len: len,
+                prev_object: None,
+                context_manifest: None,
+            },
+            profile: *profile,
+            plan,
+            bare: true,
+        })
+    }
+
+    /// The bytes before the payload.
+    fn prefix(&self) -> Vec<u8> {
+        if self.bare {
+            Vec::new()
+        } else {
+            self.header.encode_prefix()
+        }
+    }
+
+    /// Read the object segment by segment without coding it.
+    ///
+    /// # Errors
+    ///
+    /// The source's error, or `visit`'s.
+    pub fn for_each_segment_bytes<F>(&self, mut visit: F) -> Result<(), PipelineError>
+    where
+        F: FnMut(&[u8]) -> Result<(), PipelineError>,
+    {
+        let seg = Segmentation::new(self.object_len(), &self.profile)
+            .ok_or(PipelineError::Fountain(FountainError::InvalidProfile))?;
+        let check = Rc::new(RefCell::new(Self::hasher(self.sealing.as_ref())));
+        let mut reader = self.object_reader(&check)?;
+        let mut buf = Vec::new();
+        for index in 0..seg.count() {
+            let len = usize::try_from(seg.len(index).ok_or(PipelineError::TooLarge)?)
+                .map_err(|_| PipelineError::TooLarge)?;
+            buf.resize(len, 0);
+            reader.read_exact(&mut buf).map_err(|e| io_err(&e))?;
+            visit(&buf)?;
+        }
+        buf.zeroize();
+        Ok(())
     }
 
     /// The same upload under `padding`. Only a sealed upload is padded:
@@ -553,7 +644,7 @@ impl<'a> StreamUpload<'a> {
     /// The BOF-1 object length.
     #[must_use]
     pub fn object_len(&self) -> u64 {
-        (self.header.encode_prefix().len() as u64).saturating_add(self.header.payload_len)
+        (self.prefix().len() as u64).saturating_add(self.header.payload_len)
     }
 
     /// The object's bytes, read once from the start. A payload read again
@@ -562,7 +653,7 @@ impl<'a> StreamUpload<'a> {
         &self,
         check: &Rc<RefCell<ContentHasher>>,
     ) -> Result<Box<dyn Read + '_>, PipelineError> {
-        let head = io::Cursor::new(self.header.encode_prefix());
+        let head = io::Cursor::new(self.prefix());
         let body: Box<dyn Read + '_> = match &self.spool {
             Some(spool) => Box::new(spool.reader().map_err(|e| io_err(&e))?),
             None => Box::new(HashingReader {
@@ -685,7 +776,7 @@ impl<'a> StreamUpload<'a> {
             }
             None => false,
         };
-        Ok((self.header.encode_prefix(), moved, self.payload_len))
+        Ok((self.prefix(), moved, self.payload_len))
     }
 
     /// The record to register and every segment root, from one pass.

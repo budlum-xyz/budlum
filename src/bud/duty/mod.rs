@@ -12,9 +12,11 @@
 //! is taken to have dropped it. The node runs the worker once per new block
 //! (`crate::network::custody_duty`).
 
+pub mod group;
 pub mod plan;
 pub mod repair;
 
+pub use group::{GroupJob, GroupRebuild, MemberSource};
 #[cfg(test)]
 pub use plan::repairer_at;
 pub use plan::{plan, DutyAt, DutyPlan, DutyTask, ShareStore};

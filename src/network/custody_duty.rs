@@ -4,7 +4,9 @@
 //! the `transactions` topic. A renewal it is the named repairer of is
 //! rebuilt from checked live symbols and pushed to the new holder
 //! (`repair`); one it cannot decode is counted and left for the next
-//! repairer.
+//! repairer. A segment that lost its own holders is rebuilt from its group
+//! of the outer code (`repair_group`), beside the loop, because reading a
+//! group takes longer than a block.
 //!
 //! The worker signs with the validator's account key, the one its
 //! `--validator-key-file` holds, or with the wallet key `[custody]
@@ -13,7 +15,10 @@
 //! key on disk is refused by the same rule that refuses a validator key on
 //! disk, and the worker does not start.
 
-use crate::bud::duty::{rebuild_renewal, DutyStep, DutyWorker, RebuiltSegment, RepairJob};
+use crate::bud::duty::{
+    rebuild_renewal, DutyStep, DutyWorker, GroupJob, GroupRebuild, MemberSource, RebuiltSegment,
+    RepairJob,
+};
 use crate::bud::registry::ObjectKey;
 use crate::bud::repair::{RepairError, REPAIR_HANDOVER_BLOCKS};
 use crate::bud::symbol_protocol::{
@@ -274,6 +279,16 @@ async fn repair(
     }
     let items =
         rebuild_renewal(job, live, &mut kept.segment).map_err(RepairFailure::Undecodable)?;
+    push_share(chain, client, job, &items).await
+}
+
+/// Hand the new holder of `job` its share. Returns the symbols pushed.
+async fn push_share(
+    chain: &ChainHandle,
+    client: &NodeClient,
+    job: &RepairJob,
+    items: &[VerifiedSymbolItem],
+) -> Result<usize, RepairFailure> {
     let target = peer_of(chain, job.target)
         .await
         .ok_or(RepairFailure::NoRoute)?;
@@ -295,6 +310,186 @@ async fn repair(
     Ok(pushed)
 }
 
+/// The symbols of `member` of `group`, from its holders and from this
+/// node's own store; the first one alone when `one` is set.
+async fn gather_member(
+    chain: &ChainHandle,
+    client: &NodeClient,
+    node: &[u8; 32],
+    group: &GroupJob,
+    member: &MemberSource,
+    one: bool,
+) -> Vec<VerifiedSymbolItem> {
+    let (object, record) = group.object_of(member);
+    let roots = crate::bud::registry::ObjectRoots::of_record(record);
+    let enough = |items: &[VerifiedSymbolItem]| {
+        if one {
+            !items.is_empty()
+        } else {
+            member.is_gathered(record, items)
+        }
+    };
+    let mut out: Vec<VerifiedSymbolItem> = Vec::new();
+    for source in &member.sources {
+        let own = source.holder == *node;
+        let peer = if own {
+            None
+        } else {
+            match peer_of(chain, source.holder).await {
+                Some(peer) if peer != client.peer_id => Some(peer),
+                _ => continue,
+            }
+        };
+        let end = source.first_esi.saturating_add(source.symbols);
+        let mut at = source.first_esi;
+        while at < end && !enough(&out) {
+            let page = if one { 1 } else { MAX_SYMBOLS_PER_REQUEST };
+            let count = (end - at).min(page);
+            let found = match peer {
+                None => chain
+                    .bud_get_symbols(source.holder, *object, member.segment, at, count)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .map(|page| page.items),
+                Some(peer) => {
+                    let request = BudSymbolsRequest {
+                        holder: source.holder,
+                        range: SymbolRangeRequest {
+                            object: *object,
+                            segment: member.segment,
+                            first_esi: at,
+                            count,
+                        },
+                    };
+                    client
+                        .bud_fetch_symbols(peer, request, record.profile.symbol_size, roots.clone())
+                        .await
+                        .ok()
+                }
+            };
+            match found {
+                Some(items) if !items.is_empty() => out.extend(items),
+                _ => break,
+            }
+            at = at.saturating_add(count);
+        }
+        if enough(&out) {
+            break;
+        }
+    }
+    out
+}
+
+/// Rebuild the segment of `job` from its group. Segments are read one at a
+/// time and dropped once they are in the sum.
+async fn rebuild_group(
+    chain: &ChainHandle,
+    client: &NodeClient,
+    node: &[u8; 32],
+    job: &RepairJob,
+) -> Result<RebuiltSegment, RepairFailure> {
+    let lost = || RepairFailure::Undecodable(RepairError::SegmentUnrecoverable);
+    let group = job.group.clone().ok_or_else(lost)?;
+    let mut rebuild = GroupRebuild::new(group.clone()).ok_or_else(lost)?;
+    for member in &group.members {
+        if rebuild.is_enough() {
+            break;
+        }
+        let items = gather_member(chain, client, node, &group, member, false).await;
+        if items.is_empty() {
+            continue;
+        }
+        let member = member.clone();
+        rebuild = tokio::task::spawn_blocking(move || {
+            rebuild.take(&member, items);
+            rebuild
+        })
+        .await
+        .map_err(|_| lost())?;
+    }
+    if let Some(witness) = &group.witness {
+        let items = gather_member(chain, client, node, &group, witness, true).await;
+        rebuild.take_witness(&items);
+    }
+    let job = job.clone();
+    tokio::task::spawn_blocking(move || rebuild.finish(&job))
+        .await
+        .map_err(|_| lost())?
+        .map_err(RepairFailure::Undecodable)
+}
+
+/// The renewals of one lost segment, all served from one rebuilding of it.
+/// Its own holders are asked first: a lost one may still answer.
+async fn repair_group(
+    chain: ChainHandle,
+    client: NodeClient,
+    node: [u8; 32],
+    jobs: Vec<(RepairJob, Vec<VerifiedSymbolItem>)>,
+) -> Vec<(RepairJob, Result<usize, RepairFailure>)> {
+    let mut out = Vec::with_capacity(jobs.len());
+    let mut segment: Option<RebuiltSegment> = None;
+    let mut kept = Gathered::default();
+    for (job, own) in jobs {
+        if segment.is_none() {
+            match repair(&chain, &client, &job, own, &mut kept).await {
+                Err(RepairFailure::Undecodable(_)) => {}
+                done => {
+                    out.push((job, done));
+                    continue;
+                }
+            }
+            match rebuild_group(&chain, &client, &node, &job).await {
+                Ok(made) => segment = Some(made),
+                Err(e) => {
+                    out.push((job, Err(e)));
+                    break;
+                }
+            }
+        }
+        let share = segment
+            .as_mut()
+            .ok_or(RepairError::SegmentUnrecoverable)
+            .and_then(|made| made.share(&job))
+            .map_err(RepairFailure::Undecodable);
+        let done = match share {
+            Ok(items) => push_share(&chain, &client, &job, &items).await,
+            Err(e) => Err(e),
+        };
+        out.push((job, done));
+    }
+    out
+}
+
+/// Count what became of one repair and say why one failed.
+fn note_repair(
+    metrics: &Metrics,
+    repairs: &mut RepairLog,
+    height: u64,
+    job: &RepairJob,
+    done: Result<usize, RepairFailure>,
+) {
+    match done {
+        Ok(pushed) => {
+            repairs.sent(job, height);
+            metrics
+                .bud_repair_symbols_pushed_total
+                .inc_by(u64::try_from(pushed).unwrap_or(u64::MAX));
+        }
+        Err(e) => {
+            if matches!(e, RepairFailure::Undecodable(_)) {
+                metrics.bud_repair_undecodable_total.inc();
+            }
+            metrics.bud_duty_last_error.set(unix_now());
+            tracing::warn!(
+                "custody repair of {} segment {}: {e}; nothing sent",
+                hex::encode(job.object),
+                job.segment
+            );
+        }
+    }
+}
+
 /// Run the duty loop for ever: one step per new block, checked every
 /// `slot_ms`.
 pub async fn run(
@@ -307,6 +502,7 @@ pub async fn run(
     let node = key.address();
     let mut worker = DutyWorker::new();
     let mut repairs = RepairLog::default();
+    let mut group_repair: Option<tokio::task::JoinHandle<_>> = None;
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(slot_ms.max(250)));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     tracing::info!("custody duty worker active for {node}");
@@ -325,29 +521,37 @@ pub async fn run(
             .bud_duty_pending
             .set(i64::try_from(waiting).unwrap_or(i64::MAX));
         let mut kept = Gathered::default();
+        if group_repair.as_ref().is_some_and(|task| task.is_finished()) {
+            if let Some(task) = group_repair.take() {
+                for (job, done) in task.await.unwrap_or_default() {
+                    note_repair(&metrics, &mut repairs, view.height, &job, done);
+                }
+            }
+        }
+        let mut grouped: Vec<(RepairJob, Vec<VerifiedSymbolItem>)> = Vec::new();
         for (job, own) in std::mem::take(&mut view.repairs) {
             if !repairs.due(&job, view.height) {
                 continue;
             }
-            match repair(&chain, &client, &job, own, &mut kept).await {
-                Ok(pushed) => {
-                    repairs.sent(&job, view.height);
-                    metrics
-                        .bud_repair_symbols_pushed_total
-                        .inc_by(u64::try_from(pushed).unwrap_or(u64::MAX));
+            if job.group.is_some() {
+                let same = grouped
+                    .first()
+                    .is_none_or(|(f, _)| (f.object, f.segment) == (job.object, job.segment));
+                if same && group_repair.is_none() {
+                    grouped.push((job, own));
                 }
-                Err(e) => {
-                    if matches!(e, RepairFailure::Undecodable(_)) {
-                        metrics.bud_repair_undecodable_total.inc();
-                    }
-                    metrics.bud_duty_last_error.set(unix_now());
-                    tracing::warn!(
-                        "custody repair of {} segment {}: {e}; nothing sent",
-                        hex::encode(job.object),
-                        job.segment
-                    );
-                }
+                continue;
             }
+            let done = repair(&chain, &client, &job, own, &mut kept).await;
+            note_repair(&metrics, &mut repairs, view.height, &job, done);
+        }
+        if !grouped.is_empty() {
+            group_repair = Some(tokio::spawn(repair_group(
+                chain.clone(),
+                client.clone(),
+                *node.as_bytes(),
+                grouped,
+            )));
         }
         let step = worker.step(view.height, view.nonce, &view.plan, view.batches);
         let DutyStep::Send { txs, nonce } = step else {

@@ -308,6 +308,21 @@ pub enum BudTx {
         #[serde(default)]
         ticket: Option<[u8; 32]>,
     },
+    /// Register the parity object of the signer's object `outer_of`
+    /// ([`super::outer`]): its class, owner and end are the data object's,
+    /// it is renewed and removed with it, and no other transaction names
+    /// it. The signer pays its placed bytes to that end.
+    RegisterOuter {
+        /// The parity object's record.
+        record: ObjectRecord,
+        /// The data object.
+        outer_of: ObjectKey,
+        /// Parity segments of each group: 1, 2 or 3.
+        parity: u8,
+        /// The most the signer pays for storage, in atoms.
+        #[serde(default)]
+        max_fee: Option<u64>,
+    },
     /// Record the heads a party session's parties agreed on. Signed by one
     /// of the parties, who pays the minimum fee for every started year of
     /// `lifetime_epochs` and confirms it; every other party confirms with
@@ -881,6 +896,14 @@ pub(crate) fn apply_with_validators_and_nft_owner(
             ..
         } => registry
             .register_map(signer, record, &bases, &parts, epoch, lifetime_epochs)
+            .map(Applied::Registered),
+        BudTx::RegisterOuter {
+            record,
+            outer_of,
+            parity,
+            ..
+        } => registry
+            .register_outer(signer, &outer_of, parity, record, epoch)
             .map(Applied::Registered),
         BudTx::RegisterPartyRecord {
             session_id,

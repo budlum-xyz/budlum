@@ -333,6 +333,38 @@ set the chain does not run.
 | `a_repairer_that_cannot_decode_sends_nothing` | Too few or altered symbols rebuild nothing; the renewal stays open |
 | `the_repair_duty_moves_to_the_next_holder_after_twenty_blocks` | Twenty blocks without the repair move the duty to the next healthy Full holder, whose plan then holds it |
 
+### The outer code: when a whole segment is lost
+
+A segment lives as long as enough of its own holders stand. `bud storage put
+--outer P` adds a second line behind it (`src/bud/outer.rs`). The object's
+segments go in groups of 64, and every group gets `P` parity segments (1, 2 or
+3): any `P` segments of a group come back from the rest. Byte `j` of a parity
+segment is a Reed–Solomon parity over GF(2⁸), with Cauchy coefficients, of the
+group's bytes `j`; a short last segment counts as padded with zeros there and
+nowhere else.
+
+The parity segments are the segments of one more object, registered with
+`RegisterOuter`. That object has the class, the owner and the end of the data
+object, pays its own placed bytes, and has no life of its own: it is renewed in
+the data object's renewal and fee, expires and is deleted with it, and takes no
+reference, dependent, replacement or renewal by itself. The data object's
+record and key do not change, and no reader looks at the parity.
+
+The parity is read when the healthy holders of a segment can no longer decode
+it. The repairer first asks the segment's own holders, lost ones included.
+Failing that, it reads the other segments of the group one at a time, holds
+each to its commitment, keeps only the running sums (one segment a parity row
+in memory), codes what comes out and checks its root against the chain. No
+holder is left to show the path to that root, so it is put together from the
+paths of the segment's neighbours. When nobody healthy holds the segment, the
+holders of the group's first parity segment take turns as its repairer. One
+parity segment for 64 adds about 1.6 % to the bytes stored; reading a group of
+64 costs the repairer about 763 MB.
+
+The outer code does not stand in for the class: it adds nothing against a
+group of holders larger than the class was drawn for, because the parity is
+held by the same network.
+
 ### Removal and execution status
 
 The legacy storage JSON-RPC methods are removed from the API declaration,

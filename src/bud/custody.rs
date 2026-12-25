@@ -387,6 +387,118 @@ pub fn prove_segment_root(roots: &[[u8; 32]], index: usize) -> Option<Vec<PathSt
     Some(merkle(SEGMENTS_TAG, segment_leaves(roots), Some(index)).1)
 }
 
+/// A segment root somebody proved, with its path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProvenRoot {
+    /// The segment.
+    pub segment: u64,
+    /// Its root.
+    pub root: [u8; 32],
+    /// The path to the segments root.
+    pub path: Vec<PathStep>,
+}
+
+/// The segment whose path alone gives the path of `index` in an object of
+/// `count` segments: its sibling, or, for a last segment with none, a
+/// segment of the first subtree it is joined with. `None` for an object of
+/// one segment, whose path is empty.
+#[must_use]
+pub fn path_neighbour(count: u64, index: u64) -> Option<u64> {
+    let (mut width, mut at, mut level) = (count, index, 0u32);
+    while width > 1 {
+        let sibling = at ^ 1;
+        if sibling < width {
+            return Some(sibling << level);
+        }
+        at /= 2;
+        width = width.div_ceil(2);
+        level += 1;
+    }
+    None
+}
+
+/// The path of segment `index`, put together from what other segments prove:
+/// a segment that lost every holder has nobody left to show its own.
+/// `proven` are roots with their paths; `made` are roots computed from
+/// recovered bytes. `None` when some sibling is under none of them. The
+/// answer is checked by [`verify_segment_root`] like any other path.
+#[must_use]
+pub fn path_from_others(
+    count: u64,
+    index: u64,
+    proven: &[ProvenRoot],
+    made: &[(u64, [u8; 32])],
+) -> Option<Vec<PathStep>> {
+    if index >= count {
+        return None;
+    }
+    let mut path = Vec::new();
+    let (mut width, mut at, mut level) = (count, index, 0u32);
+    while width > 1 {
+        let sibling = at ^ 1;
+        path.push(if sibling < width {
+            Some(node_from_others(count, (level, sibling), proven, made)?)
+        } else {
+            None
+        });
+        at /= 2;
+        width = width.div_ceil(2);
+        level += 1;
+    }
+    Some(path)
+}
+
+/// The node `at` of level `level` in the tree over segment roots.
+fn node_from_others(
+    count: u64,
+    (level, at): (u32, u64),
+    proven: &[ProvenRoot],
+    made: &[(u64, [u8; 32])],
+) -> Option<[u8; 32]> {
+    let steps = usize::try_from(level).ok()?;
+    for p in proven {
+        // A segment on the other side of the pair shows the node as is; one
+        // under it folds up to it.
+        if p.segment >> level == at ^ 1 {
+            if let Some(Some(node)) = p.path.get(steps) {
+                return Some(*node);
+            }
+        }
+        if p.segment >> level == at && p.path.len() >= steps {
+            let mut node = leaf_hash(SEGMENTS_TAG, p.segment, &p.root);
+            for (up, step) in p.path.iter().take(steps).enumerate() {
+                if let Some(other) = step {
+                    node = if (p.segment >> up).is_multiple_of(2) {
+                        node_hash(SEGMENTS_TAG, &node, other)
+                    } else {
+                        node_hash(SEGMENTS_TAG, other, &node)
+                    };
+                }
+            }
+            return Some(node);
+        }
+    }
+    if level == 0 {
+        return made
+            .iter()
+            .find(|(segment, _)| *segment == at)
+            .map(|(_, root)| leaf_hash(SEGMENTS_TAG, at, root));
+    }
+    // Nothing proven is under the node: it is joined from recovered roots,
+    // which are few, so a subtree with none of them is not walked.
+    if !made.iter().any(|(segment, _)| segment >> level == at) {
+        return None;
+    }
+    let below = level - 1;
+    let left = node_from_others(count, (below, at * 2), proven, made)?;
+    let width = count.div_ceil(1u64.checked_shl(below)?);
+    if at * 2 + 1 >= width {
+        return Some(left);
+    }
+    let right = node_from_others(count, (below, at * 2 + 1), proven, made)?;
+    Some(node_hash(SEGMENTS_TAG, &left, &right))
+}
+
 /// Whether `segment_root` is segment `index` of an object of `count`
 /// segments whose record holds `expected`.
 #[must_use]

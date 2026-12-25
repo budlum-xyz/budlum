@@ -78,12 +78,16 @@ pub struct Compaction {
     pub proven: bool,
 }
 
-/// What the chain keeps for volumes and upload tickets.
+/// What the chain keeps for volumes, outer codes and upload tickets.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VolumeBook {
     pub(super) volumes: BTreeMap<ObjectKey, VolumeEntry>,
     pub(super) bound: BTreeMap<NftId, BoundMember>,
     pub(super) compactions: BTreeMap<ObjectKey, Compaction>,
+    /// The parity object of each data object that has one.
+    pub(super) outers: BTreeMap<ObjectKey, super::outer::OuterEntry>,
+    /// The same pairs by parity object.
+    pub(super) outer_of: BTreeMap<ObjectKey, ObjectKey>,
     pub(super) tickets: BTreeMap<[u8; 32], super::tickets::UploadTicket>,
     /// Tickets that ended with atoms left, for the epoch step to give back.
     pub(super) refunds: Vec<super::tickets::TicketRefund>,
@@ -131,6 +135,9 @@ impl VolumeBook {
                 &c.new_tree.encoded(),
                 &[u8::from(c.proven)],
             ]);
+        }
+        for (data, o) in &self.outers {
+            fold(&[b"outer", data, &o.object, &[o.parity]]);
         }
         for (id, t) in &self.tickets {
             fold(&[b"ticket", id, &t.encoded()]);

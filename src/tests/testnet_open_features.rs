@@ -556,3 +556,33 @@ fn optical_layouts_is_open_on_testnet() {
     assert_eq!(len, bytes.len() as u64);
     assert_eq!(out.into_inner(), bytes);
 }
+
+#[test]
+fn outer_code_is_open_on_testnet() {
+    use crate::bud::limits::Profile;
+    use crate::bud::outer::{Layout, MAX_PARITY};
+    use crate::bud::placement::Durability;
+    let params = crate::bud::params::BudParams::NEW_CHAIN;
+    assert!(params.custody_rule_2_at(0));
+    let plan =
+        crate::bud::pipeline::SpacePlan::of(&Profile::P0, &params, 0, Durability::Kale).unwrap();
+    let up = crate::bud::pipeline::prepare_public_upload(
+        b"outer code",
+        &Profile::P0,
+        &crate::bud::limits::BudLimits::TESTNET,
+        plan,
+    )
+    .unwrap();
+    let doors = (1..=MAX_PARITY)
+        .map(|parity| {
+            assert!(Layout::new(up.record.object_len, &Profile::P0, parity).is_some());
+            BudTx::RegisterOuter {
+                record: up.record.clone(),
+                outer_of: up.record.commitment,
+                parity,
+                max_fee: Some(1),
+            }
+        })
+        .collect();
+    admitted(doors);
+}

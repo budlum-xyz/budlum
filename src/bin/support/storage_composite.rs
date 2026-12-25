@@ -21,6 +21,7 @@ use budlum_core::bud::composite::{
 use budlum_core::bud::content_id::{ContentId, ContentIdKind, PublicHasher};
 use budlum_core::bud::fees::fee_bound;
 use budlum_core::bud::limits::Profile;
+use budlum_core::bud::outer::Layout;
 use budlum_core::bud::pipeline::{
     fresh_sealed_salt, prepare_public_map, prepare_sealed_map, PreparedUpload, SpacePlan,
 };
@@ -707,6 +708,29 @@ pub(super) fn put_composite(
         .fee_atoms
         .saturating_mul(missing.saturating_add(1))
         .div_ceil(quote.parts.saturating_add(1));
+    // Three rows in 64 are under a twentieth of a full group; a short last
+    // group pays up to a whole segment a row.
+    let owed = match s.outer {
+        Some(rows) => {
+            // Coding and sealing add less than the room a part leaves.
+            let of = |bytes: u64| {
+                Layout::new(bytes.saturating_add(max - span), &Profile::P0, rows)
+                    .and_then(|l| l.parity_len())
+            };
+            let whole = quote.parts.saturating_sub(1);
+            let last = len.saturating_sub(whole.saturating_mul(span));
+            let bytes = of(span)
+                .and_then(|p| p.checked_mul(whole)?.checked_add(of(last)?))
+                .ok_or("the parity is too long")?;
+            let parity = s.plan(bytes, how.lifetime)?;
+            println!(
+                "and the parity of its parts, fee {} atoms",
+                parity.fee_atoms
+            );
+            owed.saturating_add(parity.fee_atoms)
+        }
+        None => owed,
+    };
     covers(owed, s.spendable()?)?;
     let (mut cat, head) = s.load_catalog()?;
     let index = cat.next_index(s.device);
@@ -818,7 +842,12 @@ pub(super) fn renew_to(
 }
 
 /// Hand every holder of a registered child its shares.
-fn deliver_one(s: &Session, file: &Path, r: &Registered, space: SpacePlan) -> Result<(), String> {
+fn deliver_one(
+    s: &mut Session,
+    file: &Path,
+    r: &Registered,
+    space: SpacePlan,
+) -> Result<(), String> {
     match &r.source {
         Source::Foreign => Ok(()),
         Source::Map(prepared) => s.deliver(prepared),
@@ -835,7 +864,17 @@ fn deliver_one(s: &Session, file: &Path, r: &Registered, space: SpacePlan) -> Re
             if record.commitment != r.child.key {
                 return Err("the file no longer rebuilds a part it registered".into());
             }
-            s.deliver_stream(&stream, &r.child.key, &roots)
+            s.deliver_stream(&stream, &r.child.key, &roots)?;
+            // A part keeps its parity like any object; the maps are small
+            // and are what `renew` and `deliver` rebuild from the parts.
+            let answer = s.call(
+                "bud_storageGetObject",
+                json!({ "object": hex::encode(r.child.key) }),
+            )?;
+            match s.outer.or_else(|| super::outer_rows(&answer)) {
+                Some(rows) => s.put_outer(&stream, &record, rows),
+                None => Ok(()),
+            }
         }
     }
 }

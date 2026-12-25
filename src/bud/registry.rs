@@ -870,11 +870,13 @@ impl From<GrantBudError> for RegistryError {
 
 mod book;
 mod maps;
+mod outer;
 mod tickets;
 mod volumes;
 use book::BookPlaces;
 pub use book::{CustodyBook, MAX_ACK_EXCEPTIONS};
 pub use maps::{MapEntry, MapFees};
+pub use outer::OuterEntry;
 pub use tickets::{
     ticket_account, ticket_id, TicketClaim, TicketPayout, TicketRefund, TicketTerms, UploadTicket,
 };
@@ -1758,6 +1760,15 @@ impl BudRegistry {
         if lifetime_epochs < min_epochs {
             return Err(RegistryError::LifetimeTooShort { min_epochs });
         }
+        self.check_capacity(record)
+    }
+
+    /// Whether the network has room for `record`.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::CapacityExceeded`] when it does not.
+    pub fn check_capacity(&self, record: &ObjectRecord) -> Result<(), RegistryError> {
         let capacity_left = self.capacity_left();
         let full = if self.custody_rule_2() {
             u128::from(self.billed(record).user_physical_bytes) > self.physical_left()
@@ -2304,6 +2315,7 @@ impl BudRegistry {
         if self.shelf.volumes.contains_key(base) {
             return Err(RegistryError::BadBase("a volume is not a base"));
         }
+        self.refuse_parity(base)?;
         if self.base_deps.get(base).map_or(0, BTreeSet::len) >= self.dependents_cap() {
             return Err(RegistryError::BadBase("the base has its most dependents"));
         }
@@ -2357,6 +2369,9 @@ impl BudRegistry {
                 .insert(*base);
         }
         self.open_stream(base);
+        if let Some(parity) = self.outer(base).map(|o| o.object) {
+            self.bond_base_lifetime(&parity, expires_at);
+        }
     }
 
     /// What extending `base` to `expires_at` costs at the base's renewal
@@ -2374,7 +2389,15 @@ impl BudRegistry {
         if extra == 0 || bytes == 0 {
             return Ok(0);
         }
-        renewal_fee_epochs(bytes, extra, &self.fees_now()).map_err(fee_error)
+        // Its parity lives as long as it does.
+        let parity = match self.outer(base) {
+            Some(outer) => self.base_extension_fee(&outer.object, expires_at)?,
+            None => 0,
+        };
+        renewal_fee_epochs(bytes, extra, &self.fees_now())
+            .map_err(fee_error)?
+            .checked_add(parity)
+            .ok_or(RegistryError::FeeOverflow)
     }
 
     /// What extending `record`'s base to the derivative's end costs, at the
@@ -2440,6 +2463,7 @@ impl BudRegistry {
         if extra_epochs == 0 {
             return Err(RegistryError::BadLifetime);
         }
+        self.refuse_parity(key)?;
         let (target_key, obj) = self
             .resolve_renewal_target(key)
             .ok_or(RegistryError::UnknownObject)?;
@@ -2473,6 +2497,11 @@ impl BudRegistry {
             }
             total = total
                 .checked_add(self.base_extension_fee(&base, new_expires)?)
+                .ok_or(RegistryError::FeeOverflow)?;
+        }
+        if let Some(outer) = self.outer(&target_key) {
+            total = total
+                .checked_add(self.base_extension_fee(&outer.object, new_expires)?)
                 .ok_or(RegistryError::FeeOverflow)?;
         }
         Ok(total)
@@ -3121,6 +3150,7 @@ impl BudRegistry {
                 "a retiring object takes no new reference",
             ));
         }
+        self.refuse_parity(key)?;
         if nft_owner != Some(holder) {
             return Err(RegistryError::NotAuthorized);
         }
@@ -3428,6 +3458,9 @@ impl BudRegistry {
                 self.tombstones.insert(*key, Tombstone { kind, epoch });
             }
             self.deletions.0.push((*key, Tombstone { kind, epoch }));
+            if let Some(parity) = self.part_outer(key) {
+                self.drop_object(&parity, epoch, kind);
+            }
         }
     }
 
@@ -3709,6 +3742,7 @@ impl BudRegistry {
         }
         self.refuse_if_sale_locked(key, epoch)?;
         self.refuse_shared_volume(key)?;
+        self.refuse_parity(key)?;
         let live_leaf = self.pending_replacement_leaf(key);
         let lineage = self.pending_replacement_sources(&live_leaf);
         if lineage
@@ -4661,6 +4695,9 @@ impl BudRegistry {
         for base in self.bases_of(&target_key) {
             self.bond_base_lifetime(&base, new_expires);
         }
+        if let Some(parity) = self.outer(&target_key).map(|o| o.object) {
+            self.bond_base_lifetime(&parity, new_expires);
+        }
         Ok(new_expires)
     }
 
@@ -4696,6 +4733,7 @@ impl BudRegistry {
             return Err(RegistryError::Tombstoned);
         }
         self.refuse_if_sale_locked(old_key, epoch)?;
+        self.refuse_parity(old_key)?;
         if self.volume(old_key).is_some() {
             return Err(RegistryError::BadRecord(
                 "a volume is compacted, not replaced",
@@ -4967,7 +5005,8 @@ impl BudRegistry {
             }
             let pending_replacement = self.replacements.get(&key).is_some_and(|r| !r.finalized);
             let stood_on = self.base_deps.get(&key).is_some_and(|d| !d.is_empty());
-            if pending_replacement || stood_on {
+            // A parity object goes when its data object does, not before.
+            if pending_replacement || stood_on || self.outer_of(&key).is_some() {
                 self.local.expiry.entry(epoch).or_default().insert(key);
                 continue;
             }
@@ -5316,8 +5355,10 @@ impl BudRegistry {
                 obj.custody_confirmed = true;
             }
         }
+        // Parity is nobody's content.
+        let content = self.outer_of(key).is_none();
         let public_digest = self.objects.get(key).and_then(|obj| {
-            (obj.record.content_id.kind == ContentIdKind::Public)
+            (content && obj.record.content_id.kind == ContentIdKind::Public)
                 .then_some(obj.record.content_id.digest)
         });
         // The new object carries the content from here on, so it enters the
@@ -6908,6 +6949,11 @@ impl BudRegistry {
                             "epoch": h.epoch,
                             "from": hex::encode(h.from),
                         })),
+                        "outer": self.outer(key).map(|o| serde_json::json!({
+                            "object": hex::encode(o.object),
+                            "parity": o.parity,
+                        })),
+                        "outer_of": self.outer_of(key).map(hex::encode),
                         "bases": self.maps.get(key).map(|m| m.bases.iter().map(hex::encode).collect::<Vec<_>>()),
                         "parts": self.maps.get(key).map(|m| m.parts.clone()),
                         "depth": self.maps.get(key).map(|m| m.depth),
@@ -7451,6 +7497,17 @@ impl BudRegistry {
                 .audits
                 .insert(holder, super::holdings::OpenAudit { audit, deadline });
         }
+    }
+
+    /// Mark `holder` lost in `key` since `epoch`.
+    #[cfg(test)]
+    pub(crate) fn mark_lost(&mut self, key: &ObjectKey, holder: Address, epoch: u64) {
+        if let Some(obj) = self.objects.get_mut(key) {
+            obj.custody
+                .flags
+                .insert(holder, HolderFlag::Lost { since: epoch });
+        }
+        self.note_unsettled(key);
     }
 
     /// Run the epoch step at the seed epoch of a record registered at

@@ -505,3 +505,12 @@ evidence = "storage_mirror_is_closed_on_testnet"
 id = "small_object_volumes"
 state = "open"
 evidence = "small_object_volumes_is_open_on_testnet"
+
+# The outer code follows custody rule 2 and has no switch of its own. Its
+# evidence beside the door test: a segment of a 1 GiB object that lost every
+# share is rebuilt through its group, and the time that takes is printed, in
+# the nightly run of `a_one_gib_object_survives_the_loss_of_a_whole_segment`.
+[[feature]]
+id = "outer_code"
+state = "open"
+evidence = "outer_code_is_open_on_testnet"

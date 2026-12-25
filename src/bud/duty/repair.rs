@@ -8,14 +8,15 @@
 //! root, and every fresh symbol leaves with its proof to the root the
 //! renewal's range is under. A repairer that cannot decode sends nothing.
 
-use super::super::custody::{prove, symbol_leaf, symbol_root};
+use super::super::custody::{prove, symbol_leaf, symbol_root, verify_segment_root};
 use super::super::fountain::verify::{self, VerifiedSymbol};
-use super::super::holdings::{ObjectRoots, Renewal};
+use super::super::holdings::{ObjectRoots, Renewal, View};
 use super::super::limits::Profile;
 use super::super::registry::{Address, BudRegistry, ObjectKey};
 use super::super::repair::RepairError;
 use super::super::segment::{SegmentHint, Segmentation};
 use super::super::symbol_protocol::{verify_item, VerifiedSymbolItem};
+use super::group::GroupJob;
 
 /// A live share the repairer can read symbols from.
 ///
@@ -49,6 +50,9 @@ pub struct RepairJob {
     pub fresh: std::ops::Range<u32>,
     /// Acknowledged live shares of the segment, the repairer's own first.
     pub sources: Vec<SourceShare>,
+    /// The segment's group of the outer code, when its own shares are too
+    /// few to decode it and the object has parity.
+    pub group: Option<GroupJob>,
 }
 
 impl RepairJob {
@@ -66,7 +70,8 @@ impl RepairJob {
 
 /// The job for `renewal` of `object`, run by `repairer`. `None` when the
 /// object or the segment is gone, the renewal is already acknowledged, or
-/// no other acknowledged share remains to read from.
+/// no other acknowledged share remains to read from, in the segment or in
+/// its outer group.
 #[must_use]
 pub fn repair_job(
     registry: &BudRegistry,
@@ -81,22 +86,10 @@ pub fn repair_job(
     let view = registry.object_view(object)?;
     let segment_len =
         Segmentation::new(obj.record.object_len, &obj.record.profile)?.len(renewal.segment)?;
-    let mut sources: Vec<SourceShare> = view
-        .live_shares(renewal.segment)
-        .iter()
-        .filter(|s| s.acked && s.share.validator != renewal.share.validator)
-        .map(|s| SourceShare {
-            holder: s.share.validator,
-            first_esi: s.share.first_esi,
-            symbols: s.share.symbols,
-        })
-        .collect();
-    sources.sort_by_key(|s| (s.holder != *repairer, s.holder, s.first_esi));
-    if sources.is_empty() {
-        return None;
-    }
+    let mut sources = segment_sources(&view, renewal.segment, repairer);
+    sources.retain(|s| s.holder != renewal.share.validator);
     let end = renewal.share.first_esi.checked_add(renewal.share.symbols)?;
-    Some(RepairJob {
+    let mut job = RepairJob {
         object: *object,
         segment: renewal.segment,
         segment_len,
@@ -105,7 +98,45 @@ pub fn repair_job(
         target: renewal.share.validator,
         fresh: renewal.share.first_esi..end,
         sources,
-    })
+        group: None,
+    };
+    // A lost holder may still answer, so it is asked, but not counted on.
+    let sound: Vec<&SourceShare> = job
+        .sources
+        .iter()
+        .filter(|s| !view.lost(&s.holder))
+        .collect();
+    let held: u64 = sound.iter().map(|s| u64::from(s.symbols)).sum();
+    let handed = sound.iter().any(|s| {
+        s.first_esi <= job.fresh.start && s.first_esi.saturating_add(s.symbols) >= job.fresh.end
+    });
+    if held < u64::from(job.needed_symbols()) && !handed {
+        job.group = GroupJob::of(registry, object, renewal.segment, repairer);
+        if job.group.is_none() && job.sources.is_empty() {
+            return None;
+        }
+    }
+    Some(job)
+}
+
+/// The acknowledged live shares of `segment`, `repairer`'s own first.
+pub(super) fn segment_sources(
+    view: &View<'_>,
+    segment: u64,
+    repairer: &Address,
+) -> Vec<SourceShare> {
+    let mut sources: Vec<SourceShare> = view
+        .live_shares(segment)
+        .iter()
+        .filter(|s| s.acked)
+        .map(|s| SourceShare {
+            holder: s.share.validator,
+            first_esi: s.share.first_esi,
+            symbols: s.share.symbols,
+        })
+        .collect();
+    sources.sort_by_key(|s| (s.holder != *repairer, s.holder, s.first_esi));
+    sources
 }
 
 /// The new holder's share taken straight from `live`, when every symbol of
@@ -135,6 +166,48 @@ pub struct RebuiltSegment {
 }
 
 impl RebuiltSegment {
+    /// The segment `bytes` that came back through its outer group: they
+    /// must code to a root that `path` leads to the job's commitment.
+    ///
+    /// # Errors
+    ///
+    /// [`RepairError::RootMismatch`] when they do not.
+    pub(super) fn from_bytes(
+        job: &RepairJob,
+        bytes: Vec<u8>,
+        path: impl FnOnce(&[u8; 32]) -> Option<Vec<super::super::custody::PathStep>>,
+    ) -> Result<Self, RepairError> {
+        let space = job.roots.space_of(job.segment);
+        let segment =
+            verify::verify_segment_bytes(job.segment, bytes, &job.profile, space, &|_| true)
+                .ok_or(RepairError::SegmentUnrecoverable)?;
+        let root = *segment.root();
+        let path = path(&root).ok_or(RepairError::RootMismatch)?;
+        let proven = verify_segment_root(
+            &job.roots.segments_root,
+            job.roots.segments,
+            job.segment,
+            &root,
+            &path,
+        );
+        if !proven {
+            return Err(RepairError::RootMismatch);
+        }
+        Ok(Self {
+            segment,
+            root,
+            path,
+            hint: None,
+            space: None,
+        })
+    }
+
+    /// The segment's bytes.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        self.segment.bytes()
+    }
+
     /// Decode `job`'s segment from `live` items: every item is checked
     /// against the job's roots (unchecked ones are dropped) and the segment
     /// must code to its committed root.

@@ -208,6 +208,7 @@ pub mod validator_classes;
 pub mod bud_door;
 #[cfg(test)]
 pub mod bud_gateway_sessions;
+pub mod bud_outer;
 pub mod bud_volumes;
 
 // B.U.D. content facts, mirrors and deletion notices.

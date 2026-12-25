@@ -82,6 +82,7 @@ pub mod live;
 pub mod live_broadcast;
 pub mod maintenance;
 pub mod meter;
+pub mod outer;
 pub mod params;
 pub mod party;
 pub mod pipeline;
