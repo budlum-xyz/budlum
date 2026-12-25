@@ -3459,8 +3459,9 @@ impl IntakeState {
     /// 1. The contradicting evidence MUST pass full cryptographic adapter
     ///    verification with `max_age = 0` (so historic equivocations remain
     ///    slashable after time advances) and `require_declared_match = true`.
-    /// 2. The evidence format version MUST lie inside the domain's declared
-    ///    version window for `height`.
+    /// 2. The evidence format version MUST be the one the challenged slot was
+    ///    accepted under. The window is not read again: a fork scheduled after
+    ///    the acceptance does not shield the carrier.
     /// 3. Self-challenge (`challenger == carrier`) is unconditionally forbidden
     ///    so a dishonest prover cannot reclaim the challenger reward share.
     /// 4. State-root divergence is evaluated via [`subtle::ConstantTimeEq`].
@@ -3542,12 +3543,8 @@ impl IntakeState {
         if slashed_prover == challenger {
             return Err(IntakeError::SelfChallengeForbidden);
         }
-        reg.versions
-            .gate(
-                contradicting.evidence_version,
-                contradicting.declared_height,
-            )
-            .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
+        // No version gate: the slot was accepted under this version, and a
+        // fork scheduled since then must not put it beyond a challenge.
         let value_atoms = reg.economics.routing_ceiling_atoms;
 
         let adapter = entry.spec.build(bls, None);
@@ -3628,6 +3625,7 @@ impl IntakeState {
             existing.claim_digest(),
             local_height,
         );
+        self.forget_withdrawn(&key, existing.height);
 
         Ok(ContradictionSlashOutcome {
             domain: key,
@@ -3765,9 +3763,17 @@ impl IntakeState {
         if slashed_prover == Address::zero() {
             return Err(IntakeError::MissingCarrier);
         }
-        reg.versions
-            .gate(verified.evidence_version, verified.height)
-            .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
+        // A version that has closed over the challenged slot itself closed
+        // after the slot was accepted, and shields nobody.
+        if reg
+            .versions
+            .gate(predecessor.evidence_version, predecessor.height)
+            .is_ok()
+        {
+            reg.versions
+                .gate(verified.evidence_version, verified.height)
+                .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
+        }
 
         let book_slot = crate::cross_domain::external::falsity::BookSlot {
             domain: predecessor.domain,
@@ -3832,6 +3838,7 @@ impl IntakeState {
             predecessor.claim_digest(),
             local_height,
         );
+        self.forget_withdrawn(&key, predecessor.height);
 
         Ok(ContradictionSlashOutcome {
             domain: key,
@@ -3975,23 +3982,10 @@ impl IntakeState {
                     }
                 }
             }
-            RoundState::AgreedRefusal { .. } => {
-                let guard_before = self.guard.clone();
-                if self.guard.record_adverse_round(key, local_height) {
-                    if let Err(err) = self.registry.mark_faulted(
-                        &key,
-                        &format!(
-                            "intake guard tripped after repeated adverse quorum rounds at local block {local_height}"
-                        ),
-                    ) {
-                        self.quorum = quorum_before;
-                        self.guard = guard_before;
-                        return Err(IntakeError::Registry(err));
-                    }
-                }
-                Ok(None)
-            }
-            RoundState::Open => Ok(None),
+            // A refused round says what its provers carried, not what the
+            // domain is: counting it against the domain would let the provers
+            // freeze it with their own bad bytes, bond untouched.
+            RoundState::AgreedRefusal { .. } | RoundState::Open => Ok(None),
         };
         outcome
     }
@@ -4085,27 +4079,13 @@ impl IntakeState {
                 reason: "fewer provers are bonded than the threshold needs",
             });
         }
-        // Attestations accepted before this policy existed were decided by a
-        // single prover rather than a quorum round. Withdraw them so they
-        // neither satisfy the commitment gate nor block honest rounds at those
-        // `(height, version)` slots.
-        if let Some(reg) = self.registry.domain_mut(key) {
-            let withdrawn_digests: Vec<[u8; 32]> = reg
-                .attestations
-                .values()
-                .map(|att| att.evidence_digest)
-                .collect();
-            for digest in withdrawn_digests {
-                let was_slashed = reg
-                    .provers
-                    .values()
-                    .flat_map(|b| &b.slashings)
-                    .any(|s| s.evidence_digest == digest);
-                if !was_slashed {
-                    reg.attestation_provers.remove(&digest);
-                }
-            }
-            reg.attestations.clear();
+        // Attestations accepted before this policy existed stay in the book.
+        // They carry no quorum mark, so they do not satisfy the commitment
+        // gate until a round confirms them; and taking them out would let a
+        // registrant who carried a false one put it beyond every challenge by
+        // changing the rules.
+        if self.quorum.policy_of(key) != Some(&policy) {
+            self.quorum.restart_votes(key);
         }
         self.quorum.set_policy(*key, policy);
         Ok(())
@@ -4492,6 +4472,36 @@ impl IntakeState {
         Ok((entry, reg))
     }
 
+    /// The attestation of `key` at `height` that another domain may stand on:
+    /// the newest format's, live, and decided by a quorum where the domain
+    /// asks for one.
+    fn attestation_to_build_on<'a>(
+        &self,
+        key: &DomainKey,
+        reg: &'a crate::cross_domain::external::registry::DomainRegistration,
+        height: u64,
+    ) -> Option<&'a FinalityAttestation> {
+        let needs_quorum = self.quorum.policy_of(key).is_some();
+        reg.attestations
+            .range((height, 0)..=(height, u32::MAX))
+            .rev()
+            .map(|(_, att)| att)
+            .find(|att| {
+                reg.slot_status(att.height, att.evidence_version).is_live()
+                    && (!needs_quorum
+                        || reg.is_quorum_decided(att.height, att.evidence_version, &att.state_root))
+            })
+    }
+
+    /// What `key` attested at `height` was withdrawn as false: the round that
+    /// agreed on it is forgotten, and so is every rollup row built on it.
+    pub(super) fn forget_withdrawn(&mut self, key: &DomainKey, height: u64) {
+        self.quorum.reopen(key, height);
+        for rollup in self.rollup_domains.values_mut() {
+            rollup.drop_rows_resting_on(key, height);
+        }
+    }
+
     /// Register a rollup settling on a serving Ethereum parent domain.
     ///
     /// The parent must be an `EthereumSync` domain with a pinned committee:
@@ -4601,11 +4611,7 @@ impl IntakeState {
         };
         let parent_key = rollup.spec.parent_domain;
         let (parent_entry, parent_reg) = self.serving_registration(&parent_key)?;
-        let Some(l1_att) = parent_reg
-            .attestations
-            .range((proof.l1_height, 0)..=(proof.l1_height, u32::MAX))
-            .next_back()
-            .map(|(_, att)| att)
+        let Some(l1_att) = self.attestation_to_build_on(&parent_key, parent_reg, proof.l1_height)
         else {
             return Err(IntakeError::UnattestedParentL1Height {
                 parent_domain: parent_key,
@@ -4636,11 +4642,7 @@ impl IntakeState {
                 Some(da_height) => match self.serving_registration(da_domain) {
                     Err(err) => Err(err.to_string()),
                     Ok((da_entry, da_reg)) => {
-                        let att = da_reg
-                            .attestations
-                            .range((da_height, 0)..=(da_height, u32::MAX))
-                            .next_back()
-                            .map(|(_, att)| att);
+                        let att = self.attestation_to_build_on(da_domain, da_reg, da_height);
                         match (&da_entry.spec, att) {
                             (
                                 AdapterSpec::DataAvailability {
@@ -6688,6 +6690,128 @@ mod tests {
             before, after,
             "a recorded answer is consensus state and must move the digest"
         );
+    }
+
+    /// Provers who carry bad bytes of their own at height after height close
+    /// those rounds negatively, and the domain goes on serving.
+    #[test]
+    fn provers_cannot_freeze_a_domain_with_their_own_bad_evidence() {
+        let (mut state, key) = quorum_state();
+        let spec = eth_spec();
+        for salt in 1..=12u8 {
+            for prover in [addr(2), addr(3)] {
+                let mut bad = quorum_evidence(&spec, prover);
+                bad.declared_height = 64 + 64 * u64::from(salt / 4);
+                bad.payload = crate::cross_domain::external::ethereum::build_deneb_update_payload(
+                    bad.declared_height,
+                    bad.declared_height + 64,
+                    0,
+                    &crate::cross_domain::external::ethereum::PinnedCommittee {
+                        period: 0,
+                        aggregate_pubkey: vec![0x11; 96],
+                        next_committee_root: [0xbb; 32],
+                    },
+                    // The fixture verifier refuses the zero signature.
+                    &[0; 96],
+                    &[0xff; 64],
+                    [salt; 32],
+                );
+                bad.declared_root = [salt; 32];
+                let answer = state.submit_evidence(&bad, Some(Box::new(StrictTestBls)));
+                assert!(
+                    matches!(answer, Err(IntakeError::RoundPending)),
+                    "salt {salt}: {answer:?}"
+                );
+            }
+        }
+        let round = state.quorum.round_of(&key, 64).expect("round");
+        assert!(matches!(round.state, RoundState::AgreedRefusal { .. }));
+        assert!(state.guard.record_of(&key).is_none());
+
+        // The honest claim at a refused height still wins its round.
+        state
+            .submit_evidence(
+                &quorum_evidence(&spec, addr(9)),
+                Some(Box::new(StrictTestBls)),
+            )
+            .expect_err("one of two");
+        state
+            .submit_evidence(
+                &quorum_evidence(&spec, addr(2)),
+                Some(Box::new(StrictTestBls)),
+            )
+            .expect("two of two");
+    }
+
+    /// A registrant cannot put what it carried beyond challenge by changing
+    /// the rules, and a decided height survives a second change.
+    #[test]
+    fn a_new_quorum_rule_keeps_the_book_and_its_carriers() {
+        use crate::cross_domain::external::QuorumPolicy;
+        let submit = |state: &mut IntakeState, prover: Address| {
+            state.submit_evidence(
+                &quorum_evidence(&eth_spec(), prover),
+                Some(Box::new(StrictTestBls)),
+            )
+        };
+        let mut state = IntakeState::new();
+        let key = register(&mut state);
+        for prover in [addr(2), addr(3)] {
+            state
+                .bond_prover(&key, prover, economics_bond())
+                .expect("bond");
+        }
+        let carried = submit(&mut state, addr(9)).expect("one prover's word");
+        state
+            .set_quorum_policy(&key, QuorumPolicy::strict(2, 3))
+            .expect("policy");
+        let decided = |state: &IntakeState| {
+            state
+                .registry
+                .domain(&key)
+                .expect("domain")
+                .is_quorum_decided(
+                    carried.height,
+                    carried.evidence_version,
+                    &carried.state_root,
+                )
+        };
+        assert!(!decided(&state));
+
+        // The carrier still answers for it.
+        let mut liable = state.clone();
+        let (taken, _) = liable
+            .registry
+            .slash(&key, addr(9), carried.evidence_digest, 1_000, addr(7))
+            .expect("the claim is in the book");
+        assert!(taken > 0);
+
+        // A round confirms it; the first carrier stays the one who answers.
+        assert!(matches!(
+            submit(&mut state, addr(9)),
+            Err(IntakeError::RoundPending)
+        ));
+        submit(&mut state, addr(2)).expect("two of three");
+        assert!(decided(&state));
+        let reg = state.registry.domain(&key).expect("domain");
+        assert_eq!(
+            reg.attestation_provers.get(&carried.evidence_digest),
+            Some(&addr(9))
+        );
+        assert_eq!(reg.attestations.len(), 1);
+
+        state
+            .set_quorum_policy(&key, QuorumPolicy::strict(3, 3))
+            .expect("policy");
+        assert!(decided(&state));
+
+        // What is withdrawn later opens its height again.
+        state
+            .registry
+            .slash(&key, addr(9), carried.evidence_digest, 1_000, addr(7))
+            .expect("in the book");
+        state.quorum.reopen(&key, carried.height);
+        assert!(state.quorum.round_of(&key, carried.height).is_none());
     }
 
     #[test]

@@ -100,6 +100,12 @@ Registration, evidence and the other external domain doors are sent with
    it back once the unbonding window has passed.
 5. A new evidence format is introduced with `ScheduleFork`; a multi-prover
    rule with `SetQuorumPolicy`. Only the registrant changes the rules.
+   A claim accepted before the rule stays in the book and its carrier goes on
+   answering for it, but no commitment stands on it until a round of provers
+   confirms it. A change of the rule restarts the rounds still taking votes.
+   A round that refuses says only that the bytes its provers carried prove
+   nothing: it does not count against the domain, it keeps the claims already
+   given, and the height stays open to evidence that verifies.
 
 A proof-of-work domain is refuted with a work witness, by anyone.
 `SubmitFaultProof` with a `WorkReorg` proof carries the header chain an

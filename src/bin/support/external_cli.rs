@@ -146,7 +146,8 @@ pub(super) enum ExternalAction {
         evidence: Payload,
     },
     /// Require several provers to agree (`SetQuorumPolicy`). Claims accepted
-    /// before, on one prover's word, are withdrawn: carry them again.
+    /// before, on one prover's word, count for nothing until a round confirms
+    /// them, and their carriers go on answering for them.
     QuorumPolicy {
         #[command(flatten)]
         signer: DoorSigner,

@@ -224,9 +224,8 @@ impl ExternalDomainRegistry {
         self.domains.get(key)
     }
 
-    /// Mutable registration handle for intake policy transitions (such as
-    /// withdrawing pre-policy single-prover attestations when a quorum policy
-    /// is installed).
+    /// Mutable registration handle for intake policy transitions and
+    /// for the facts the intake writes beside an accepted attestation.
     pub fn domain_mut(&mut self, key: &DomainKey) -> Option<&mut DomainRegistration> {
         self.domains.get_mut(key)
     }
@@ -622,7 +621,7 @@ impl ExternalDomainRegistry {
             prover_bond.as_ref(),
             evidence,
             policy,
-            false,
+            BookedSlot::Taken,
         );
 
         match refusal {
@@ -706,7 +705,7 @@ impl ExternalDomainRegistry {
             prover_bond.as_ref(),
             evidence,
             policy,
-            false,
+            BookedSlot::Confirmable,
         )
         .map(|(attestation, _observed)| attestation)
     }
@@ -744,7 +743,7 @@ impl ExternalDomainRegistry {
             prover_bond.as_ref(),
             evidence,
             policy,
-            true,
+            BookedSlot::Readable,
         )
         .map(|(attestation, _observed)| attestation)
     }
@@ -786,15 +785,25 @@ impl ExternalDomainRegistry {
                 .values()
                 .flat_map(|b| &b.slashings)
                 .any(|s| s.evidence_digest == attestation.evidence_digest);
-        if reg.attestations.contains_key(&slot) || was_slashed {
+        // What one prover carried before the domain asked for a quorum stands
+        // in the book, and its carrier goes on answering for it: the quorum
+        // confirms it and does not replace it.
+        let standing = reg.attestations.get(&slot);
+        let confirms = standing.is_some_and(|carried| {
+            carried.commits_same_roots(attestation)
+                && !reg.is_quorum_decided(slot.0, slot.1, &attestation.state_root)
+        });
+        if (standing.is_some() && !confirms) || was_slashed {
             return Err(RegistryError::DuplicateAttestation {
                 height: attestation.height,
                 version: attestation.evidence_version,
             });
         }
-        reg.attestations.insert(slot, attestation.clone());
-        reg.attestation_provers
-            .insert(attestation.evidence_digest, submitter);
+        if !confirms {
+            reg.attestations.insert(slot, attestation.clone());
+            reg.attestation_provers
+                .insert(attestation.evidence_digest, submitter);
+        }
         reg.attestation_provers.insert(
             quorum_decided_marker(
                 attestation.height,
@@ -1054,7 +1063,7 @@ impl ExternalDomainRegistry {
         prover: Option<&ProverBond>,
         evidence: &RawConsensusEvidence,
         policy: &VerificationPolicy,
-        allow_decided_slot: bool,
+        booked: BookedSlot,
     ) -> Result<(FinalityAttestation, CryptoFacts), RegistryError> {
         // 1. The adapter must be the one this domain is bound to. Without this
         //    an adapter could be swapped under a domain that already has a
@@ -1096,11 +1105,23 @@ impl ExternalDomainRegistry {
         );
         if self.domains.get(&domain).is_some_and(|reg| {
             reg.attestation_provers.contains_key(&claim_tombstone)
-                || (!allow_decided_slot
-                    && (reg
-                        .attestations
-                        .contains_key(&(evidence.declared_height, evidence.evidence_version))
-                        || reg.attestation_provers.contains_key(&evidence.digest())))
+                || match booked {
+                    BookedSlot::Readable => false,
+                    BookedSlot::Confirmable
+                        if reg.awaits_quorum(
+                            evidence.declared_height,
+                            evidence.evidence_version,
+                            &evidence.declared_root,
+                        ) =>
+                    {
+                        false
+                    }
+                    BookedSlot::Taken | BookedSlot::Confirmable => {
+                        reg.attestations
+                            .contains_key(&(evidence.declared_height, evidence.evidence_version))
+                            || reg.attestation_provers.contains_key(&evidence.digest())
+                    }
+                }
         }) {
             return Err(RegistryError::DuplicateAttestation {
                 height: evidence.declared_height,
@@ -1412,6 +1433,15 @@ impl DomainRegistration {
             self.provers.values().filter(|b| b.live_atoms() > 0).count() as u64;
     }
 
+    /// Whether the slot holds `state_root` on the word of one prover, with no
+    /// quorum behind it.
+    fn awaits_quorum(&self, height: u64, version: u32, state_root: &[u8; 32]) -> bool {
+        self.attestations
+            .get(&(height, version))
+            .is_some_and(|att| &att.state_root == state_root)
+            && !self.is_quorum_decided(height, version, state_root)
+    }
+
     /// Returns `true` iff `(height, version, state_root)` is currently in the
     /// attestation book AND was committed by a quorum round (`commit_attestation`).
     #[must_use]
@@ -1423,6 +1453,18 @@ impl DomainRegistration {
                 .attestation_provers
                 .contains_key(&quorum_decided_marker(height, version, state_root))
     }
+}
+
+/// What an attestation already in the book means to an evidence check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BookedSlot {
+    /// The slot is taken, whatever stands in it.
+    Taken,
+    /// A vote in a quorum round: a slot one prover filled before the domain
+    /// asked for a quorum still takes votes for the same root.
+    Confirmable,
+    /// A read of the evidence against the book: nothing is written.
+    Readable,
 }
 
 fn quorum_decided_marker(height: u64, version: u32, state_root: &[u8; 32]) -> [u8; 32] {
@@ -1712,7 +1754,7 @@ mod tests {
                 Some(bond),
                 &evidence,
                 &policy,
-                true,
+                BookedSlot::Readable,
             )
         };
         carried(&registry, &bond).expect("a standing prover carries it");

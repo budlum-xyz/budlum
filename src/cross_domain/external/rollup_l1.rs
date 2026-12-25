@@ -434,6 +434,28 @@ impl RollupDomainEntry {
         self.latest_established_l2_height.is_some()
     }
 
+    /// Forget the rows that rest on what `domain` attested at `height`, the
+    /// parent's root or the data commitment: it was withdrawn as false.
+    ///
+    /// Left standing, a false row would keep the true one out at its height,
+    /// and every true row below it.
+    pub(crate) fn drop_rows_resting_on(&mut self, domain: &DomainKey, height: u64) {
+        self.rows_by_l2_height.retain(|_, row| {
+            let on_parent = row.parent_domain == *domain && row.l1_height == height;
+            let on_data = matches!(
+                &row.da_verdict,
+                RollupDaVerdict::Sampled { da_domain, da_height, .. }
+                    if da_domain == domain && *da_height == height
+            );
+            !on_parent && !on_data
+        });
+        self.latest_established_l2_height = self
+            .rows_by_l2_height
+            .iter()
+            .rfind(|(_, row)| row.both_established())
+            .map(|(l2_height, _)| *l2_height);
+    }
+
     /// Record a verified row.
     ///
     /// A row below the highest established height is refused, and so is a

@@ -4591,7 +4591,7 @@ mod tests {
         execute_external_domain_tx(
             &mut state,
             &ctx(prover),
-            &ExternalDomainTx::SubmitRollupStateProof(Box::new(proof)),
+            &ExternalDomainTx::SubmitRollupStateProof(Box::new(proof.clone())),
         )
         .expect("the batch verifies against the parent's root");
         let row = state
@@ -4610,6 +4610,46 @@ mod tests {
             .any(|d| d.name == "Rollup-zk-rollup"
                 && d.capabilities
                     .contains(&DomainCapability::OutputComposition)));
+
+        // Once the parent asks for a quorum, one prover's word at that height
+        // carries nothing further.
+        {
+            let mut asked = state.clone();
+            let intake = &mut asked.settlement.external_intake;
+            let second = addr(0x73);
+            intake
+                .bond_prover(&parent_key, second, economics.required_bond_atoms())
+                .expect("a second prover");
+            intake
+                .set_quorum_policy(&parent_key, QuorumPolicy::strict(2, 3))
+                .expect("a rule");
+            assert!(matches!(
+                intake.submit_rollup_state_proof(&proof),
+                Err(IntakeError::UnattestedParentL1Height { .. })
+            ));
+        }
+        // A parent root shown false takes the row built on it along.
+        {
+            let mut refuted = state.clone();
+            let challenger = addr(42);
+            refuted.add_balance(&challenger, 10_000);
+            execute_external_domain_tx(
+                &mut refuted,
+                &ctx(challenger),
+                &ExternalDomainTx::ChallengeContradiction(Box::new(evidence(
+                    challenger, 128, [0xBB; 32],
+                ))),
+            )
+            .expect("the parent's root is refuted");
+            let rollup = refuted
+                .settlement
+                .external_intake
+                .rollup_domains
+                .get(&key)
+                .expect("registered");
+            assert!(rollup.latest_row().is_none());
+            assert!(!rollup.has_established_row());
+        }
 
         // Only the poster retires it, and the deposit comes back.
         assert!(execute_external_domain_tx(

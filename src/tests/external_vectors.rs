@@ -188,6 +188,17 @@ impl Hub {
             .is_some_and(|domain| domain.attestations.keys().any(|slot| slot.0 == height))
     }
 
+    fn decided(&self, key: &DomainKey, height: u64) -> bool {
+        let registry = &self.0.settlement.external_intake.registry;
+        registry.domain(key).is_some_and(|domain| {
+            domain
+                .attestations
+                .values()
+                .filter(|a| a.height == height)
+                .any(|a| domain.is_quorum_decided(height, a.evidence_version, &a.state_root))
+        })
+    }
+
     fn state(&self, key: &DomainKey) -> DomainState {
         let registry = &self.0.settlement.external_intake.registry;
         registry.domain(key).expect("registered").record.state
@@ -247,11 +258,15 @@ fn a_tendermint_domain_lives_its_whole_life_on_the_committed_files() {
     let err = hub.send(partner, &two).expect_err("not the registrant");
     assert!(err.contains("only the registrant"), "{err}");
     hub.send(registrar, &two).expect("the registrant's rule");
-    assert!(!hub.accepted(&key, 101), "one prover's word is withdrawn");
+    assert!(
+        hub.accepted(&key, 101),
+        "its carrier goes on answering for it"
+    );
+    assert!(!hub.decided(&key, 101), "and it is one prover's word");
     hub.carry(registrar, &third).expect("a first answer");
     assert!(!hub.accepted(&key, 102), "one answer decides nothing");
     hub.carry(partner, &third).expect("a second answer");
-    assert!(hub.accepted(&key, 102));
+    assert!(hub.accepted(&key, 102) && hub.decided(&key, 102));
 
     let challenge = |by| ExternalDomainTx::ChallengeContradiction(Box::new(from(&other, by)));
     let err = hub

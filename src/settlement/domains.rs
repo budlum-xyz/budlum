@@ -1122,6 +1122,9 @@ fn commitment_finality_status(
                 let Some(committed_att) = reg
                     .attestations
                     .get(&(commitment.domain_height, evidence.evidence_version))
+                    .filter(|att| {
+                        reg.is_quorum_decided(att.height, att.evidence_version, &att.state_root)
+                    })
                 else {
                     return Err(format!(
                         "Domain {} height {} requires a decided external quorum attestation before advancing commitment",
@@ -1130,11 +1133,6 @@ fn commitment_finality_status(
                 };
                 if committed_att.state_root != commitment.state_root
                     || committed_att.state_root != evaluated.state_root
-                    || !reg.is_quorum_decided(
-                        commitment.domain_height,
-                        evidence.evidence_version,
-                        &commitment.state_root,
-                    )
                 {
                     return Err(format!(
                         "Domain {} height {} commitment state root does not match decided external quorum attestation",
@@ -6666,7 +6664,7 @@ mod tests {
             .submit_evidence(&pre_ev, Some(test_bls()))
             .unwrap();
 
-        // Installing quorum policy withdraws pre-policy attestations.
+        // What one prover carried stays in the book, without a quorum's word.
         state
             .settlement
             .external_intake

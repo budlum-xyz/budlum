@@ -403,6 +403,9 @@ impl IntakeState {
         self.registry
             .withdraw_outworked(key, &verdict.withdrawn)
             .map_err(IntakeError::Registry)?;
+        for (height, _) in &verdict.withdrawn {
+            self.forget_withdrawn(key, *height);
+        }
         self.registry
             .mark_faulted(key, &reason)
             .map_err(IntakeError::Registry)?;
