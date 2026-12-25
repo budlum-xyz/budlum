@@ -799,22 +799,19 @@ impl ExecutionEnvironment for MoveEe {
             EeCallKind::Call => {
                 let (is_static, clean_input) = unwrap_static_universal_input(&call.input);
                 let ptr_key = state_key_module(&target32, "pointer");
-                // Nothing in this runtime debits a module address: only the
-                // signer pays. Value sent to one would be lost.
-                if call.value.0 > 0
-                    && [
-                        state_key_module(&target32, "default"),
-                        state_key_resource(&target32, "admin"),
-                        ptr_key.clone(),
-                    ]
+                // A module deployed at an address of its own: nobody signs for that
+                // address, so nothing debits it, and value sent there would be
+                // lost. A user who publishes under their own account still can
+                // receive value there and spend it.
+                let deployed = [ptr_key.clone(), state_key_resource(&target32, "admin")]
                     .iter()
-                    .any(|key| matches!(host.read(&move_ns, key), Ok(Some(_)) | Err(_)))
-                {
-                    return Ok(EeOutcome {
-                        status: OutcomeStatus::Revert,
-                        output: b"Move module address rejects value".to_vec(),
-                        gas_used: base_bgu,
+                    .any(|key| match host.read(&move_ns, key) {
+                        Ok(None) => false,
+                        Ok(Some(holder)) => holder.as_slice() != target32,
+                        Err(_) => true,
                     });
+                if call.value.0 > 0 && deployed {
+                    return Ok(refused(base_bgu, "Move module address rejects value"));
                 }
                 if let Ok(Some(code)) = host.read(&move_ns, &ptr_key) {
                     match verify_canonical_pointer_bytecode(&code, EeId::MOVE, &target32) {
@@ -856,6 +853,25 @@ impl ExecutionEnvironment for MoveEe {
                         output: b"static call forbids Move state mutation".to_vec(),
                         gas_used: base_bgu,
                     });
+                }
+                // A call to a deployed module is a message for that module. An
+                // envelope that acts for its sender instead would let a user
+                // pass one to a contract that forwards messages to a fixed
+                // module, and act as that contract.
+                let acts_for_sender = match &env {
+                    MoveCallEnvelope::PublishModule { .. }
+                    | MoveCallEnvelope::BudlumUniversalCall { .. } => true,
+                    MoveCallEnvelope::EntryFunction {
+                        module_id,
+                        function_name,
+                        ..
+                    } => {
+                        function_name == "transfer"
+                            && (module_id == "0x1::aptos_account" || module_id == "0x1::coin")
+                    }
+                };
+                if deployed && acts_for_sender {
+                    return Ok(refused(base_bgu, "Move module takes only its own calls"));
                 }
                 match env {
                     MoveCallEnvelope::PublishModule {

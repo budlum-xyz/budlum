@@ -68,6 +68,11 @@ const REGION_BASE_BGU: u64 = 100;
 /// Price in BGU per byte of key and value a contract stores, as in the node's
 /// own CosmWasm environment.
 const STORE_BYTE_BGU: u64 = 200;
+/// Price in BGU per byte of the record a new contract adds to the state, the
+/// price the node takes for a byte of state growth.
+const RECORD_BYTE_BGU: u64 = 16;
+/// Price in BGU per byte of code an upload compiles and stores.
+const CODE_BYTE_BGU: u64 = 10;
 /// Price in BGU per byte of the attributes and events a contract logs.
 const LOG_BYTE_BGU: u64 = 8;
 /// `1 ubud` = `10^12` attoBUD.
@@ -309,14 +314,16 @@ fn load_contract_kv(
     Ok(map)
 }
 
+/// Writes the entries a contract changed and its key index, and returns the
+/// bytes of the index.
 fn flush_contract_kv(
     host: &mut dyn HostApi,
     contract: &str,
     final_kv: &BTreeMap<Vec<u8>, Vec<u8>>,
     dirty: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     if dirty.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let ns_contract = ns(NS_WASM_CONTRACT)?;
     let ns_store = ns(NS_WASM_STORE)?;
@@ -332,7 +339,8 @@ fn flush_contract_kv(
         &contract_keys_index_key(contract),
         Some(&idx_bytes),
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    Ok(idx_bytes.len() as u64)
 }
 
 fn caller_memory<T>(caller: &Caller<'_, T>) -> Result<Memory, WasmiError> {
@@ -1045,6 +1053,29 @@ fn drive_resumable(
                 // The contract that asks pays for the answer from its own fuel,
                 // and the query runs on no more than it has left.
                 let mut left = rem.saturating_sub(CHAIN_QUERY_BASE_BGU);
+                // What the contract wrote before it asked is part of the state
+                // the answer is computed from: a contract asked in return used
+                // to see balances from before the running call.
+                if let QuerierAccess::ReadWrite(host, id) = access {
+                    let dirty = std::mem::take(&mut store.data_mut().dirty_keys);
+                    let flushed = std::str::from_utf8(&id.id)
+                        .map_err(|e| e.to_string())
+                        .and_then(|addr| flush_contract_kv(*host, addr, &store.data().kv, &dirty));
+                    match flushed {
+                        Ok(index_bytes) if index_bytes <= left => left -= index_bytes,
+                        Ok(_) => {
+                            return WasmInvokeOutcome::OutOfFuel {
+                                fuel_used: initial_fuel,
+                            };
+                        }
+                        Err(reason) => {
+                            return WasmInvokeOutcome::Trap {
+                                reason,
+                                fuel_used: used_so_far,
+                            };
+                        }
+                    }
+                }
                 let response_json =
                     service_chain_query(ctx, access, &request_bytes, query_depth, &mut left);
                 let left = left.checked_sub(response_json.len() as u64);
@@ -1951,12 +1982,19 @@ fn execute_instantiate(
     };
     let info_bytes =
         serde_json::to_vec(&info_rec).map_err(|e| (OutcomeStatus::Revert, e.to_string(), 0))?;
-    host.write(
-        &ns_contract,
-        &contract_info_key(&contract_addr),
-        Some(&info_bytes),
-    )
-    .map_err(|e| (OutcomeStatus::Revert, e.to_string(), 0))?;
+    let info_key = contract_info_key(&contract_addr);
+    let record_gas = (info_key.len() as u64)
+        .saturating_add(info_bytes.len() as u64)
+        .saturating_mul(RECORD_BYTE_BGU);
+    let Some(fuel_left) = fuel_budget.checked_sub(record_gas) else {
+        return Err((
+            OutcomeStatus::OutOfGas,
+            String::from("WASM out of fuel"),
+            fuel_budget,
+        ));
+    };
+    host.write(&ns_contract, &info_key, Some(&info_bytes))
+        .map_err(|e| (OutcomeStatus::Revert, e.to_string(), 0))?;
 
     let mut funds = Vec::new();
     if funds_ubud > 0 {
@@ -1990,10 +2028,11 @@ fn execute_instantiate(
         "instantiate",
         Some(&msg_info),
         init_msg,
-        fuel_budget,
+        fuel_left,
         depth,
-    )?;
-    Ok((contract_addr.into_bytes(), used))
+    )
+    .map_err(|(status, msg, used)| (status, msg, used.saturating_add(record_gas)))?;
+    Ok((contract_addr.into_bytes(), used.saturating_add(record_gas)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2077,10 +2116,23 @@ fn store_wasm_code(
     host: &mut dyn HostApi,
     sender_str: &str,
     wasm_bytes: &[u8],
+    fuel_budget: u64,
 ) -> Result<(Vec<u8>, u64), (OutcomeStatus, String, u64)> {
+    // The module is compiled only once its price is covered, and code that does
+    // not compile has cost the same work as code that does.
+    let store_gas = (wasm_bytes.len() as u64)
+        .saturating_mul(CODE_BYTE_BGU)
+        .max(5_000);
+    if store_gas > fuel_budget {
+        return Err((
+            OutcomeStatus::OutOfGas,
+            String::from("WASM out of fuel"),
+            fuel_budget,
+        ));
+    }
     let engine = build_wasm_engine();
     if let Err(refusal) = compile_and_validate_module(&engine, wasm_bytes) {
-        return Err((OutcomeStatus::InvalidCode, refusal.message, 0));
+        return Err((OutcomeStatus::InvalidCode, refusal.message, store_gas));
     }
     let ns_code = ns(NS_WASM_CODE).map_err(|m| (OutcomeStatus::Revert, m, 0))?;
     let code_id = next_u64_counter(host, &ns_code, KEY_NEXT_CODE_ID)
@@ -2097,7 +2149,6 @@ fn store_wasm_code(
         .map_err(|e| (OutcomeStatus::Revert, e.to_string(), 0))?;
     host.write(&ns_code, &code_meta_key(code_id), Some(&meta_bytes))
         .map_err(|e| (OutcomeStatus::Revert, e.to_string(), 0))?;
-    let store_gas = (wasm_bytes.len() as u64).saturating_mul(10).max(5_000);
     Ok((code_id.to_be_bytes().to_vec(), store_gas))
 }
 
@@ -2197,7 +2248,7 @@ impl WasmWorker {
 
         // `EeCallKind::Deploy` uploads raw `.wasm` bytecode and returns the 8-byte BE `code_id`.
         if call.kind == EeCallKind::Deploy {
-            return match store_wasm_code(host, &sender, &call.input) {
+            return match store_wasm_code(host, &sender, &call.input, call.gas_limit) {
                 Ok((out, gas)) => {
                     if gas > call.gas_limit || host.settle(gas).is_err() {
                         let _ = host.checkpoint_rollback(top_cp);
@@ -2235,11 +2286,24 @@ impl WasmWorker {
             };
         }
 
-        // Parse either `WasmTxAction` JSON envelope or direct `UniversalCall` contract JSON.
-        let res = if let Ok(action) = serde_json::from_slice::<WasmTxAction>(&call.input) {
+        // A call to a contract is a message for that contract, whatever it looks
+        // like. Reading it as an action of the caller would let a user hand
+        // `{"bank_send":...}` to a contract that forwards messages to a fixed
+        // target, and spend that contract's balance.
+        let to_contract = std::str::from_utf8(&call.target.id).is_ok_and(|target| {
+            ns(NS_WASM_CONTRACT).is_ok_and(|contracts| {
+                !matches!(host.read(&contracts, &contract_info_key(target)), Ok(None))
+            })
+        });
+        let action = if to_contract {
+            None
+        } else {
+            serde_json::from_slice::<WasmTxAction>(&call.input).ok()
+        };
+        let res = if let Some(action) = action {
             match action {
                 WasmTxAction::StoreCode { wasm_b64 } => match b64_decode(&wasm_b64) {
-                    Ok(wasm_bytes) => store_wasm_code(host, &sender, &wasm_bytes),
+                    Ok(wasm_bytes) => store_wasm_code(host, &sender, &wasm_bytes, call.gas_limit),
                     Err(m) => Err((OutcomeStatus::InvalidCode, m, 0)),
                 },
                 WasmTxAction::Instantiate {
@@ -2602,6 +2666,10 @@ impl ExecutionEnvironment for WasmWorker {
 
 #[cfg(test)]
 mod tests {
+    use crate::{
+        contract_store_key, CwContractResult, CwSystemError, CwSystemResult, CODE_BYTE_BGU,
+        NS_WASM_STORE, RECORD_BYTE_BGU,
+    };
     use std::os::unix::net::UnixListener;
     use std::thread;
 
@@ -3736,5 +3804,163 @@ mod tests {
 
         let (out, stored) = store(10_010, 1_000_000);
         assert_eq!((out.status, stored), (OutcomeStatus::OutOfGas, false));
+    }
+
+    /// A contract that relays a user's message to a fixed contract is the
+    /// sender of that message, not of whatever action the message spells.
+    #[test]
+    fn a_message_to_a_contract_is_never_an_action_of_its_sender() {
+        let mut host = MemoryHost::new(1_000_000_000);
+        let contract = deployed(&mut host, asking_contract(""));
+        let (Ok(sender), Ok(thief)) = (
+            bud_addr_humanize(&[0x31u8; 32]),
+            bud_addr_humanize(&[0x32u8; 32]),
+        ) else {
+            panic!("humanize");
+        };
+        let sender = wasm_id(sender.into_bytes());
+        let funds = 5 * ATTOS_PER_UBUD;
+        host.balances.insert(sender.clone(), funds);
+        let send = serde_json::to_vec(&WasmTxAction::BankSend {
+            to_address: thief,
+            amount_ubud: 5,
+        })
+        .unwrap_or_default();
+        run(
+            &mut host,
+            EeCallKind::Call,
+            contract,
+            send.clone(),
+            5_000_000,
+        );
+        assert_eq!(host.balances.get(&sender), Some(&funds));
+        // Sent to no contract, it is the sender's own transaction.
+        let out = run(&mut host, EeCallKind::Call, Vec::new(), send, 5_000_000);
+        assert_eq!(out.status, OutcomeStatus::Success);
+        assert_eq!(host.balances.get(&sender).copied().unwrap_or(0), 0);
+    }
+
+    /// Compiling is the work, whether or not the code turns out to be valid.
+    #[test]
+    fn an_upload_is_paid_for_before_it_is_compiled() {
+        let mut host = MemoryHost::new(1_000_000_000);
+        let mut bad = counter_cw_wasm().unwrap_or_default();
+        let price = |code: &[u8]| (code.len() as u64 * CODE_BYTE_BGU).max(5_000);
+        // An unknown section at the end, after everything else was read.
+        bad.extend_from_slice(&[0x7f, 0x00]);
+        let out = run(
+            &mut host,
+            EeCallKind::Deploy,
+            Vec::new(),
+            bad.clone(),
+            1_000_000,
+        );
+        assert_eq!(
+            (out.status, out.gas_used),
+            (OutcomeStatus::InvalidCode, price(&bad))
+        );
+        let limit = price(&bad) - 1;
+        let out = run(&mut host, EeCallKind::Deploy, Vec::new(), bad, limit);
+        assert_eq!((out.status, out.gas_used), (OutcomeStatus::OutOfGas, limit));
+    }
+
+    /// The record of a new contract holds a label its creator writes.
+    #[test]
+    fn the_record_of_a_contract_is_paid_for() {
+        let price = |label: usize| {
+            let mut host = MemoryHost::new(1_000_000_000);
+            let code = asking_contract("");
+            run(&mut host, EeCallKind::Deploy, Vec::new(), code, 50_000_000);
+            let action = WasmTxAction::Instantiate {
+                code_id: 1,
+                admin: None,
+                label: "x".repeat(label),
+                msg_b64: b64_encode(b"{}"),
+                funds_ubud: 0,
+            };
+            let input = serde_json::to_vec(&action).unwrap_or_default();
+            let out = run(&mut host, EeCallKind::Call, Vec::new(), input, 1_000_000);
+            assert_eq!(out.status, OutcomeStatus::Success);
+            out.gas_used
+        };
+        assert_eq!(price(128) - price(28), 100 * RECORD_BYTE_BGU);
+    }
+
+    /// A contract that writes and then asks another one is seen as it is now,
+    /// not as it was before the running call.
+    #[test]
+    fn a_query_sees_what_the_running_contract_has_written() {
+        let ok = r#"{\"ok\":{\"messages\":[],\"attributes\":[],\"events\":[],\"data\":null}}"#;
+        // `execute` stores the message under the message, asks what the message
+        // says, and stores the answer under "a".
+        let wat_src = format!(
+            r#"
+            (module
+                (import "env" "chain_query" (func $ask (param i32) (result i32)))
+                (import "env" "db_write" (func $put (param i32 i32)))
+                (memory (export "memory") 8)
+                (global $bump (mut i32) (i32.const 4096))
+                (data (i32.const 800) "{ok}")
+                (data (i32.const 768) "\20\03\00\00\3e\00\00\00\3e\00\00\00")
+                (data (i32.const 640) "ka")
+                (data (i32.const 600) "\80\02\00\00\01\00\00\00\01\00\00\00")
+                (data (i32.const 620) "\81\02\00\00\01\00\00\00\01\00\00\00")
+                (func (export "allocate") (param $size i32) (result i32)
+                    (local $hdr i32) (local $buf i32)
+                    (local.set $hdr (global.get $bump))
+                    (local.set $buf (i32.add (local.get $hdr) (i32.const 16)))
+                    (global.set $bump (i32.add (local.get $buf) (local.get $size)))
+                    (i32.store (local.get $hdr) (local.get $buf))
+                    (i32.store (i32.add (local.get $hdr) (i32.const 4)) (local.get $size))
+                    (i32.store (i32.add (local.get $hdr) (i32.const 8)) (i32.const 0))
+                    (local.get $hdr)
+                )
+                (func (export "deallocate") (param i32))
+                (func (export "instantiate") (param i32 i32 i32) (result i32) (i32.const 768))
+                (func (export "execute") (param i32 i32) (param $msg i32) (result i32)
+                    (call $put (i32.const 600) (local.get $msg))
+                    (call $put (i32.const 620) (call $ask (local.get $msg)))
+                    (i32.const 768)
+                )
+            )
+            "#
+        );
+        let Ok(code) = wat::parse_str(&wat_src) else {
+            panic!("wat");
+        };
+        let mut host = MemoryHost::new(1_000_000_000);
+        let contract = String::from_utf8(deployed(&mut host, code)).unwrap_or_default();
+        let ask = serde_json::json!({ "wasm": { "raw": {
+            "contract_addr": contract,
+            "key": b64_encode(b"k"),
+        } } })
+        .to_string()
+        .into_bytes();
+        let out = run(
+            &mut host,
+            EeCallKind::Call,
+            contract.clone().into_bytes(),
+            ask.clone(),
+            5_000_000,
+        );
+        assert_eq!(out.status, OutcomeStatus::Success);
+        let store = |key: &[u8]| {
+            host.state
+                .get(&(
+                    NS_WASM_STORE.to_string(),
+                    contract_store_key(&contract, key),
+                ))
+                .cloned()
+        };
+        assert_eq!(store(b"k"), Some(ask.clone()));
+        let Some(answer) = store(b"a") else {
+            panic!("no answer stored");
+        };
+        let answer: CwSystemResult<CwContractResult<String>> = serde_json::from_slice(&answer)
+            .unwrap_or(CwSystemResult::Error(CwSystemError::Unknown {}));
+        assert_eq!(
+            answer,
+            CwSystemResult::Ok(CwContractResult::Ok(b64_encode(&ask)))
+        );
     }
 }

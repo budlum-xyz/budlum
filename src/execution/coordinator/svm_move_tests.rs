@@ -1157,3 +1157,108 @@ fn svm_programs_and_move_modules_refuse_value() {
     run(&mut SvmEe::new(), elf, svm_input);
     run(&mut MoveEe::new(), module, move_input);
 }
+
+/// A contract that forwards a user's message to a fixed mint, program or module
+/// is the sender of that message. The message may only be for that target.
+#[test]
+fn a_message_to_a_program_or_module_cannot_act_for_its_sender() {
+    use budlum_uel_abi::mock::MemoryHost;
+    use budlum_uel_abi::{EeCallKind, UniversalResult};
+    let relay = [0x51u8; 32];
+    let thief = [0x53u8; 32];
+    let program = [0x52u8; 32];
+    let new_host = || {
+        MemoryHost::new(50_000_000).with_universal_handler(Box::new(|_| {
+            Ok(UniversalResult {
+                success: true,
+                output: Vec::new(),
+                gas_used: 0,
+            })
+        }))
+    };
+    let deploy = |worker: &mut dyn ExecutionEnvironment, host: &mut MemoryHost, code: &[u8]| {
+        let mut call = ee_call(worker.id(), &relay, &program, code.to_vec());
+        call.kind = EeCallKind::Deploy;
+        assert!(succeeded(&worker.execute(&sample_ctx(), &call, host)));
+    };
+
+    let mut svm = SvmEe::new();
+    let mut host = new_host();
+    deploy(&mut svm, &mut host, b"\x7fELF\x02\x01\x01\x00");
+    let mut svm_call = |target: &[u8; 32], ix: &SvmInstructionEnvelope| {
+        let input = serde_json::to_vec(ix).expect("json");
+        let call = ee_call(EeId::SVM, &relay, target, input);
+        succeeded(&svm.execute(&sample_ctx(), &call, &mut host))
+    };
+    let seed = [0x54u8; 32];
+    let mint = derive_spl_mint_address(&relay, &seed).expect("mint");
+    let system = [0u8; 32];
+    let token = SVM_SPL_TOKEN_PROGRAM_ID;
+    assert!(svm_call(
+        &token,
+        &SvmInstructionEnvelope::SplInitializeMint {
+            mint_seed: seed,
+            decimals: 6,
+            mint_authority: relay,
+            is_token_2022: false,
+        }
+    ));
+    assert!(svm_call(
+        &token,
+        &SvmInstructionEnvelope::SplMintTo {
+            mint,
+            dest_owner: relay,
+            amount: 10,
+        }
+    ));
+    let steal = SvmInstructionEnvelope::SplTransfer {
+        mint,
+        to_owner: thief,
+        amount: 1,
+    };
+    let act = SvmInstructionEnvelope::UniversalCpi {
+        target_ee: EeId::WASM.0,
+        target: b"bud1".to_vec(),
+        input: Vec::new(),
+        value_attos: 0,
+        gas_limit_bgu: 1_000,
+        is_static: false,
+    };
+    assert!(!svm_call(&program, &steal));
+    assert!(!svm_call(&program, &act));
+    assert!(!svm_call(&mint, &act));
+    assert!(svm_call(&mint, &steal));
+    assert!(svm_call(&token, &steal));
+    assert!(svm_call(&system, &act));
+
+    let mut mv = MoveEe::new();
+    let mut host = new_host();
+    let mut module = MOVE_BINARY_MAGIC.to_vec();
+    module.extend_from_slice(&[0x06, 0x00, 0x00, 0x00]);
+    deploy(&mut mv, &mut host, &module);
+    let act = serde_json::to_vec(&MoveCallEnvelope::BudlumUniversalCall {
+        target_ee: EeId::WASM.0,
+        target: b"bud1".to_vec(),
+        input: Vec::new(),
+        value_octas: 0,
+        gas_bgu: 1_000,
+        is_static: false,
+    })
+    .expect("json");
+    let publish = serde_json::to_vec(&MoveCallEnvelope::PublishModule {
+        module_name: String::from("m"),
+        bytecode: module,
+    })
+    .expect("json");
+    let mut move_call = |target: &[u8; 32], input: &[u8], value: u128| {
+        let mut call = ee_call(EeId::MOVE, &relay, target, input.to_vec());
+        call.value = budlum_uel_abi::BudAmount(value);
+        succeeded(&mv.execute(&sample_ctx(), &call, &mut host))
+    };
+    assert!(!move_call(&program, &act, 0));
+    assert!(!move_call(&program, &publish, 0));
+    assert!(move_call(&relay, &act, 0));
+    assert!(move_call(&relay, &publish, 0));
+    // The account that published still receives value: its owner spends it.
+    assert!(move_call(&relay, &act, 1));
+}

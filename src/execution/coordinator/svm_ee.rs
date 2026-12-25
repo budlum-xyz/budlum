@@ -167,6 +167,26 @@ pub enum SvmInstructionEnvelope {
     },
 }
 
+impl SvmInstructionEnvelope {
+    /// The mint or program the instruction is for, if it is for one.
+    const fn subject(&self) -> Option<&[u8; 32]> {
+        match self {
+            Self::SplMintTo { mint, .. }
+            | Self::SplTransfer { mint, .. }
+            | Self::SplApprove { mint, .. }
+            | Self::SplTransferFrom { mint, .. }
+            | Self::SplBalanceOf { mint, .. }
+            | Self::SplAllowance { mint, .. }
+            | Self::CreateAssociatedTokenAccount { mint, .. } => Some(mint),
+            Self::InvokeProgram { program_id, .. } => Some(program_id),
+            Self::SystemTransfer { .. }
+            | Self::SplInitializeMint { .. }
+            | Self::Memo { .. }
+            | Self::UniversalCpi { .. } => None,
+        }
+    }
+}
+
 /// Domain tag of the address a mint lives at. The out-of-process SVM worker derives with the same one.
 const SVM_SPL_MINT_DOMAIN: &[u8] = b"BDLM_SVM_SPL_MINT_V1";
 
@@ -667,11 +687,13 @@ impl SvmEe {
                     });
                 }
                 let (is_static, clean_input) = unwrap_static_universal_input(&call.input);
+                let mut target_in_use = false;
                 if let Ok(target_acc) = read_svm_account(host, &target_pk) {
+                    target_in_use = target_acc.executable || !target_acc.data.is_empty();
                     // Nothing in this runtime debits a program, a mint or a
                     // pointer: only the caller's own account pays. Value sent
                     // to one of them would be lost.
-                    if call.value.0 > 0 && (target_acc.executable || !target_acc.data.is_empty()) {
+                    if call.value.0 > 0 && target_in_use {
                         return Ok(EeOutcome {
                             status: OutcomeStatus::Revert,
                             output: b"SVM program account rejects value".to_vec(),
@@ -778,6 +800,17 @@ impl SvmEe {
                     return Ok(EeOutcome {
                         status: OutcomeStatus::Revert,
                         output: b"static call forbids SVM state mutation".to_vec(),
+                        gas_used: 5_000,
+                    });
+                }
+                // A call to a mint or a program is a message for it. An
+                // instruction about anything else would let a user pass one to
+                // a contract that forwards messages to a fixed target, and
+                // spend that contract's tokens or act as it.
+                if target_in_use && ix.subject() != Some(&target_pk) {
+                    return Ok(EeOutcome {
+                        status: OutcomeStatus::Revert,
+                        output: b"SVM instruction is not for the called account".to_vec(),
                         gas_used: 5_000,
                     });
                 }
