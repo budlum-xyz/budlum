@@ -676,6 +676,47 @@ pub fn enforce_sentry_circuit_clear(
     Ok(())
 }
 
+/// Halt the circuit of `domain_id` for a test: a stall past its bound.
+#[cfg(test)]
+pub(crate) fn halt_sentry_circuit(state: &mut crate::core::account::AccountState, domain_id: u32) {
+    use crate::cross_domain::external::sentry::{
+        ConsensusSentry, DomainQuantumPosture, SentryCircuitState, SentryDomainPolicy,
+        SentryObservation, DEFAULT_MAX_RESTAKE_SHARE_PPM,
+    };
+    let key = ConsensusSentry::domain_key_for_id(domain_id);
+    let sentry = &mut state.bridge_state.consensus_sentry;
+    if sentry.domain(&key).is_none() {
+        let policy = SentryDomainPolicy {
+            consensus_family: "test-domain".into(),
+            quantum_posture: DomainQuantumPosture::ClassicalOnly,
+            max_finality_stall_secs: 60,
+            min_trusting_window_secs: 30,
+            max_reorg_blocks: 0,
+            max_consecutive_proof_failures: 2,
+            max_restake_share_ppm: DEFAULT_MAX_RESTAKE_SHARE_PPM,
+            recovery_cooldown_secs: 300,
+        };
+        sentry
+            .register_domain(key.clone(), policy)
+            .expect("register sentry domain");
+    }
+    sentry
+        .observe(&SentryObservation {
+            domain_id: key.clone(),
+            height: 100,
+            state_root: [0x22; 32],
+            observed_at_secs: 1_000,
+            remaining_trust_window_secs: Some(600),
+            restake_share_ppm: 100_000,
+        })
+        .expect("initial observation");
+    sentry.check_liveness(1_000 + 3_600 * 24);
+    assert_ne!(
+        sentry.domain(&key).expect("watched").circuit,
+        SentryCircuitState::Open
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

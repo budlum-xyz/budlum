@@ -1666,28 +1666,22 @@ fn settle_expired_intent(
     // Bidding alone is not a promise to execute: only the solver actually
     // awarded the work held it open.
     if let Some(solver) = intent.awarded_solver {
-        // `Fulfill` refuses an application whose domain is not Active, so a
-        // solver awarded that work could not deliver it. A liveness fault
-        // belongs to the solver only while the domain still lets it act; the
-        // refund must not burn the bond of a solver that was never able to
-        // fulfil. An intent with its own executor snapshot can be fulfilled
-        // whatever the live pointer now says.
-        let domain_deliverable = state
-            .settlement
+        // A liveness fault belongs to the solver only while `Fulfill` would
+        // still take its work, so the same doors are asked here: the domain
+        // serves, no certificate refutes it and its Sentry circuit is clear.
+        // The refund must not burn the bond of a solver the hub itself kept
+        // from delivering. An intent with its own executor snapshot can be
+        // fulfilled whatever the live pointer now says.
+        let settlement = &state.settlement;
+        let domain_deliverable = settlement
             .app_binding
             .get(&intent.app_binding_id)
             .is_some_and(|app| {
-                state
-                    .settlement
-                    .domains
-                    .get(app.domain_key)
-                    .is_some_and(crate::domain::types::ConsensusDomain::is_active)
-                    && (!intent.executor.is_empty()
-                        || state
-                            .settlement
-                            .app_binding
-                            .executors
-                            .contains_key(&app.domain_key))
+                let domain = app.domain_key;
+                (!intent.executor.is_empty()
+                    || settlement.app_binding.executors.contains_key(&domain))
+                    && ensure_serving_origin(state, domain).is_ok()
+                    && gate_app_binding_value(state, state.current_block_height, domain).is_ok()
             });
         // `slash_role_only` refuses a registration that is already `Slashed`
         // or `SlashedUnbonding`, so gating on `is_slashable()` (which accepts
@@ -2498,6 +2492,16 @@ mod tests {
             .intents
             .contains_key(&intent_id));
         state.get_or_create(&user).balance = before;
+
+        // `Fulfill` refuses under a halted circuit, so the solver could not
+        // have delivered and keeps its bond.
+        let mut halted = state.clone();
+        crate::settlement::finality_gate::halt_sentry_circuit(&mut halted, DOMAIN);
+        execute_app_binding_tx(&mut halted, &ctx(user), &refund).unwrap();
+        assert_eq!(halted.get_balance(&user), before + 1_000);
+        let role = crate::registry::role::roles::RELAYER;
+        assert_eq!(halted.registry.get(&solver, role).unwrap().stake, bond);
+
         execute_app_binding_tx(&mut state, &ctx(user), &refund).unwrap();
         assert_eq!(state.get_balance(&user), before + 1_000);
         let stake = state
@@ -3988,10 +3992,6 @@ mod tests {
 
     #[test]
     fn claim_by_signature_refuses_while_the_domain_sentry_is_escalated() {
-        use crate::cross_domain::external::sentry::{
-            ConsensusSentry, DomainQuantumPosture, SentryCircuitState, SentryDomainPolicy,
-            SentryObservation, DEFAULT_MAX_RESTAKE_SHARE_PPM,
-        };
         const SIGNATURE: &str = "d988638ac25e6650eb787f5ccc329eecc9af09d0848904c3f88948628ac3afe335e456596a9c5234d20371a472d961555aeb9768a78961699233975f3e6998511c";
         let operator = Address::from([0x01; 32]);
         let registrant = Address::from([0x02; 32]);
@@ -4017,42 +4017,7 @@ mod tests {
             signature: hex::decode(SIGNATURE).unwrap(),
         };
 
-        // Halt the domain's circuit: a stall past its bound.
-        let key = ConsensusSentry::domain_key_for_id(DOMAIN);
-        let sentry = &mut state.bridge_state.consensus_sentry;
-        if sentry.domain(&key).is_none() {
-            sentry
-                .register_domain(
-                    key.clone(),
-                    SentryDomainPolicy {
-                        consensus_family: "test-domain".into(),
-                        quantum_posture: DomainQuantumPosture::ClassicalOnly,
-                        max_finality_stall_secs: 60,
-                        min_trusting_window_secs: 30,
-                        max_reorg_blocks: 0,
-                        max_consecutive_proof_failures: 2,
-                        max_restake_share_ppm: DEFAULT_MAX_RESTAKE_SHARE_PPM,
-                        recovery_cooldown_secs: 300,
-                    },
-                )
-                .expect("register sentry domain");
-        }
-        sentry
-            .observe(&SentryObservation {
-                domain_id: key.clone(),
-                height: 100,
-                state_root: [0x22; 32],
-                observed_at_secs: 1_000,
-                remaining_trust_window_secs: Some(600),
-                restake_share_ppm: 100_000,
-            })
-            .expect("initial observation");
-        sentry.check_liveness(1_000 + 3_600 * 24);
-        assert_ne!(
-            sentry.domain(&key).expect("watched").circuit,
-            SentryCircuitState::Open
-        );
-
+        crate::settlement::finality_gate::halt_sentry_circuit(&mut state, DOMAIN);
         let err = execute_app_binding_tx(&mut state, &ctx(registrant), &claim).unwrap_err();
         assert!(err.to_string().contains("sentry"), "got: {err}");
         assert!(state

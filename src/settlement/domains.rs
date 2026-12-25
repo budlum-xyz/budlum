@@ -3332,6 +3332,33 @@ fn enforce_relayer_route_finality_and_ceiling(
     Ok(())
 }
 
+/// The doors the hub itself holds before `RelayerIntentTx::Settle`: the
+/// target is not refuted, its Sentry circuit is clear, and the route admits
+/// `paid` more atoms under its outflow ceiling (K4-C O-C.10). `Expire` asks
+/// with zero whether a bidder could have delivered: a ceiling spent now opens
+/// again with the epoch, and would let a late bidder choose its moment.
+fn relayer_settlement_doors(
+    state: &AccountState,
+    source_domain: u32,
+    target_domain: u32,
+    paid: u128,
+) -> Result<(), SettlementTxError> {
+    use crate::settlement::finality_gate::{
+        enforce_domain_not_refuted, enforce_sentry_circuit_clear, ValueGate,
+    };
+    let gate = ValueGate::RelayerIntentSettle;
+    enforce_domain_not_refuted(
+        &state.settlement,
+        state.current_block_height,
+        gate,
+        target_domain,
+    )
+    .map_err(|e| SettlementTxError::Refused(e.to_string()))?;
+    enforce_sentry_circuit_clear(&state.bridge_state.consensus_sentry, gate, target_domain)
+        .map_err(|e| SettlementTxError::Refused(e.to_string()))?;
+    enforce_relayer_route_finality_and_ceiling(state, source_domain, target_domain, paid)
+}
+
 pub(crate) fn execute_relayer_intent_tx(
     state: &mut AccountState,
     ctx: &SettlementTxContext,
@@ -3465,24 +3492,9 @@ pub(crate) fn execute_relayer_intent_tx(
                     "relayer settlement fee exceeds the sender's bid".into(),
                 ));
             }
-            crate::settlement::finality_gate::enforce_domain_not_refuted(
-                &state.settlement,
-                state.current_block_height,
-                crate::settlement::finality_gate::ValueGate::RelayerIntentSettle,
-                intent.target_domain,
-            )
-            .map_err(|e| SettlementTxError::Refused(e.to_string()))?;
-            crate::settlement::finality_gate::enforce_sentry_circuit_clear(
-                &state.bridge_state.consensus_sentry,
-                crate::settlement::finality_gate::ValueGate::RelayerIntentSettle,
-                intent.target_domain,
-            )
-            .map_err(|e| SettlementTxError::Refused(e.to_string()))?;
             let intent_source_domain = intent.source_domain;
             let intent_target_domain = intent.target_domain;
-            // K4-C O-C.10: enforce universal finality certificate route guarantee
-            // and cumulative per-domain economic outflow ceiling before mutating state.
-            enforce_relayer_route_finality_and_ceiling(
+            relayer_settlement_doors(
                 state,
                 intent_source_domain,
                 intent_target_domain,
@@ -3574,11 +3586,22 @@ pub(crate) fn execute_relayer_intent_tx(
             let deadline = intent.deadline_block;
             // An intent without an externally anchored action has no
             // settlement verifier at all (`settle_intent` refuses it), so no
-            // bid on it could ever have been honoured.
-            let settleable = matches!(
-                intent.action,
-                crate::relayer::RelayerActionKind::ExternalTransaction { .. }
-            );
+            // bid on it could ever have been honoured. The same holds for one
+            // whose target is not its action's chain, and while the hub's own
+            // doors keep `Settle` shut the bidder cannot deliver either.
+            let settleable = match &intent.action {
+                RelayerActionKind::ExternalTransaction { chain, .. } => {
+                    intent.target_domain == chain.domain_id()
+                        && relayer_settlement_doors(
+                            state,
+                            intent.source_domain,
+                            intent.target_domain,
+                            0,
+                        )
+                        .is_ok()
+                }
+                _ => false,
+            };
             let escrow = policy.escrowed_amount(intent_id);
             if state.get_balance(&owner).checked_add(escrow).is_none() {
                 return Err(SettlementTxError::Refused(
@@ -5415,8 +5438,8 @@ mod tests {
         };
         let intent = crate::relayer::UserIntent::new(
             owner,
-            1,
             2,
+            1,
             // An externally anchored action: only that kind has a settlement
             // verifier, so only a bid on it can be honoured - and therefore
             // only a bid on it can be punished for not being honoured.
@@ -5479,6 +5502,29 @@ mod tests {
         )
         .unwrap();
         state.current_block_height = 20;
+
+        // While the hub keeps `Settle` shut, or when no result could ever
+        // match the intent, the solver had nothing it could deliver.
+        let expire =
+            SettlementTx::RelayerIntent(Box::new(crate::relayer::RelayerIntentTx::Expire {
+                intent_id: intent.intent_id,
+            }));
+        let mut halted = state.clone();
+        crate::settlement::finality_gate::halt_sentry_circuit(&mut halted, 1);
+        let mut mismatched = state.clone();
+        let named = &mut mismatched.settlement.relayer_policy.intents;
+        named.get_mut(&intent.intent_id).unwrap().target_domain = 2;
+        for mut blameless in [halted, mismatched] {
+            execute_settlement_tx(&mut blameless, &ctx(relayer), &expire).unwrap();
+            assert_eq!(blameless.get_balance(&owner), 50 + FEE);
+            let role = crate::registry::role::roles::RELAYER;
+            let left = blameless.registry.get(&relayer, role).unwrap().stake;
+            assert_eq!(
+                left, relayer_stake,
+                "a job nobody could settle costs no bond"
+            );
+        }
+
         execute_settlement_tx(
             &mut state,
             &ctx(relayer),
@@ -5543,8 +5589,8 @@ mod tests {
         };
         let intent = crate::relayer::UserIntent::new(
             owner,
-            1,
             2,
+            1,
             crate::relayer::RelayerActionKind::ExternalTransaction {
                 chain: crate::core::transaction::ExternalChain::Ethereum,
                 target_address: "0x00000000000000000000000000000000000000B2".into(),
@@ -5686,8 +5732,8 @@ mod tests {
         };
         let intent = crate::relayer::UserIntent::new(
             owner,
-            1,
             2,
+            1,
             crate::relayer::RelayerActionKind::ExternalTransaction {
                 chain: crate::core::transaction::ExternalChain::Ethereum,
                 target_address: "0x0000000000000000000000000000000000000062".into(),
@@ -5815,8 +5861,8 @@ mod tests {
         };
         let intent = crate::relayer::UserIntent::new(
             owner,
-            1,
             2,
+            1,
             crate::relayer::RelayerActionKind::ExternalTransaction {
                 chain: crate::core::transaction::ExternalChain::Ethereum,
                 target_address: "0x00000000000000000000000000000000000000C3".into(),
@@ -7151,8 +7197,8 @@ mod tests {
         };
         let intent = crate::relayer::UserIntent::new(
             owner,
-            1,
             2,
+            1,
             crate::relayer::RelayerActionKind::ExternalTransaction {
                 chain: crate::core::transaction::ExternalChain::Ethereum,
                 target_address: "0x0000000000000000000000000000000000000092".into(),
