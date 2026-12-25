@@ -23,6 +23,10 @@ const KEEPERS: std::ops::Range<u8> = 0x40..0x45;
 /// Accounts the validator directory holds, for the records of a session.
 const PARTIES: [u8; 3] = [0x50, 0x51, 0x52];
 const POA_DOMAIN: u32 = 9;
+/// The registered chain the applications live on and the outbox sends to.
+const ETHEREUM: u32 = 1;
+/// The chain relayer intents ask for, which no domain of the hub follows.
+const POLYGON: u32 = 5;
 
 struct Dice(u64);
 
@@ -112,6 +116,24 @@ fn start() -> AccountState {
             .expect("a directory row");
         state.add_balance(&Address([n; 32]), 1_000 * BUD_UNIT);
     }
+    let mut ethereum = crate::domain::default_domain(
+        ETHEREUM,
+        crate::domain::ConsensusKind::PoA,
+        crate::core::transaction::ExternalChain::Ethereum.canonical_chain_id(),
+        "poa-authority-quorum",
+        1,
+    );
+    for n in 4..=PEOPLE {
+        let who = Address([n; 32]);
+        state
+            .bond_relayer(&who, 5_000 * BUD_UNIT)
+            .expect("a relayer");
+        state.bond_prover(&who, 5_000 * BUD_UNIT).expect("a prover");
+    }
+    let operator = Address([PEOPLE; 32]);
+    ethereum.operator = Some(operator);
+    state.add_balance(&operator, ethereum.operator_bond);
+    crate::settlement::domains::register_domain(&mut state, ethereum).expect("a chain");
     state.install_bud_directory();
     state.execution_domain = crate::domain::ConsensusKind::PoA;
     state.current_block_height = 1;
@@ -147,7 +169,8 @@ fn draw(
         ];
         all[dice.roll(all.len() as u64) as usize].0
     };
-    match dice.roll(110) {
+    match dice.roll(130) {
+        110..130 => draw_settlement(dice, state, from),
         60..80 => draw_bud(dice, state, from),
         80..85 => draw_references(dice, state, from),
         85..95 => draw_identity(dice, state, from),
@@ -1092,6 +1115,379 @@ fn draw_rights(dice: &mut Dice, state: &AccountState, stranger: Address) -> Draw
     }
 }
 
+/// The escrows of the settlement door: swaps, proof tasks, relayer intents,
+/// the applications of another chain and the messages sent to it.
+fn draw_settlement(dice: &mut Dice, state: &AccountState, stranger: Address) -> Drawn {
+    use crate::relayer::RelayerIntentTx as Relay;
+    use crate::settlement::app_binding::{self as binding, AppBindingTx as App};
+    use crate::settlement::domains::SettlementTx as S;
+    use crate::settlement::outbox::OutboxTx;
+    use crate::settlement::proof_market::{ProofMarketTx as Market, ProofTaskKind};
+    use crate::settlement::swap::{swap_id, SwapTx};
+    use sha2::Digest;
+    let height = state.current_block_height;
+    let send = |from: Address, tx: S| -> Drawn {
+        let kind = TransactionType::Settlement(tx);
+        (from, Address::zero(), 0, kind, vec![])
+    };
+    // Whoever can act in a role, when somebody can.
+    let member = |dice: &mut Dice, role: crate::registry::role::RoleId| {
+        let active: Vec<Address> = (1..=PEOPLE)
+            .map(|n| Address([n; 32]))
+            .filter(|who| state.registry.is_active(who, role))
+            .collect();
+        let at = dice.roll(active.len() as u64) as usize;
+        active.get(at).copied().unwrap_or(stranger)
+    };
+    let origin_app = vec![0xA0 + dice.roll(4) as u8; 20];
+    let app_binding_id = binding::app_binding_id(ETHEREUM, &origin_app);
+    let settlement = &state.settlement;
+    let intents = &settlement.app_binding.intents;
+    let app_intent = intents
+        .values()
+        .nth(dice.roll(intents.len() as u64) as usize);
+    let jobs = &settlement.relayer_policy.intents;
+    // The one with the most time left, or any: old ones wait for `Expire`.
+    let job = if dice.roll(3) == 0 {
+        jobs.values().nth(dice.roll(jobs.len() as u64) as usize)
+    } else {
+        jobs.values().max_by_key(|job| job.deadline_block)
+    };
+    let tasks = &state.proof_market.active_tasks;
+    let task = tasks.get(dice.roll(tasks.len() as u64) as usize);
+    match dice.roll(24) {
+        0 | 1 => {
+            let salt = [dice.roll(4) as u8; 32];
+            let open = SwapTx::Open {
+                salt,
+                counterparty: dice.person(),
+                amount: dice.amount(),
+                hash_lock: Some(sha2::Sha256::digest(salt).into()),
+                payment: None,
+                timeout_height: height + 5 + dice.roll(100),
+            };
+            send(stranger, S::Swap(Box::new(open)))
+        }
+        2 | 3 => {
+            let open: Vec<_> = (1..=PEOPLE)
+                .flat_map(|n| (0..4u8).map(move |salt| (Address([n; 32]), [salt; 32])))
+                .filter(|(opener, salt)| settlement.swaps.get(&swap_id(opener, salt)).is_some())
+                .collect();
+            let Some((opener, salt)) = open.get(dice.roll(open.len() as u64) as usize) else {
+                return (stranger, stranger, 1, TransactionType::Transfer, vec![]);
+            };
+            let id = swap_id(opener, salt);
+            let secret = salt.to_vec();
+            let close = if dice.roll(2) == 0 {
+                SwapTx::Claim { id, secret }
+            } else {
+                SwapTx::Refund { id }
+            };
+            send(stranger, S::Swap(Box::new(close)))
+        }
+        4 | 5 => {
+            let amount = dice.amount();
+            let step = if dice.roll(3) == 0 {
+                Market::WithdrawEscrow { amount }
+            } else {
+                Market::FundEscrow { amount }
+            };
+            send(stranger, S::ProofMarket(Box::new(step)))
+        }
+        6 | 7 => {
+            let create = Market::CreateTask {
+                kind: ProofTaskKind::SyncCommitteeSig {
+                    domain_id: ETHEREUM,
+                    epoch: 1 + dice.roll(3),
+                },
+                deadline_epoch: state.epoch_index + dice.roll(6),
+                reward: dice.amount(),
+                slash_condition_hash: [1; 32],
+                min_prover_stake: 1,
+            };
+            send(stranger, S::ProofMarket(Box::new(create)))
+        }
+        8 | 9 => {
+            let task_id = task.map_or([1; 32], |task| task.task_id);
+            let prover = member(dice, roles::PROVER);
+            let step = if dice.roll(2) == 0 {
+                Market::AssignTask { task_id }
+            } else {
+                Market::RefundExpired { task_id }
+            };
+            send(prover, S::ProofMarket(Box::new(step)))
+        }
+        10 | 11 => {
+            let policy = crate::relayer::PolicyEnvelope {
+                owner: stranger,
+                session_key: None,
+                spending_cap: u64::MAX,
+                allowed_domains: vec![],
+                requires_multisig: false,
+                requires_hsm: false,
+                expires_at_block: u64::MAX,
+            };
+            let intent = crate::relayer::UserIntent::new(
+                stranger,
+                2,
+                POLYGON,
+                crate::relayer::RelayerActionKind::ExternalTransaction {
+                    chain: crate::core::transaction::ExternalChain::Polygon,
+                    target_address: "0x00000000000000000000000000000000000000B2".into(),
+                    payload_hash: [0x51; 32],
+                },
+                dice.amount(),
+                height + 10 + dice.roll(150),
+                dice.roll(1_000),
+                policy.policy_hash(),
+                Address([0xE1; 32]),
+            )
+            .with_chain_id(DEFAULT_CHAIN_ID);
+            let open = Relay::Open {
+                intent: Box::new(intent),
+                policy: Box::new(policy),
+            };
+            send(stranger, S::RelayerIntent(Box::new(open)))
+        }
+        12..16 => {
+            let Some(job) = job else {
+                return (stranger, stranger, 1, TransactionType::Transfer, vec![]);
+            };
+            let intent_id = job.intent_id;
+            let bids = settlement.relayer_policy.bids.get(&intent_id);
+            let solver = bids.and_then(|bids| bids.first()).map(|bid| bid.relayer);
+            match (dice.roll(3), solver) {
+                (0, Some(solver)) => {
+                    let award = Relay::Award { intent_id, solver };
+                    send(job.owner, S::RelayerIntent(Box::new(award)))
+                }
+                (1, _) => {
+                    let expire = Relay::Expire { intent_id };
+                    send(stranger, S::RelayerIntent(Box::new(expire)))
+                }
+                _ => {
+                    let relayer = member(dice, roles::RELAYER);
+                    let bid = crate::relayer::SolverBid {
+                        intent_id,
+                        relayer,
+                        quoted_fee: 1 + dice.roll(job.max_fee),
+                        proof_commitment: [0x43; 32],
+                        bond: 1,
+                        expires_at_block: job.deadline_block + dice.roll(3),
+                    };
+                    send(
+                        relayer,
+                        S::RelayerIntent(Box::new(Relay::Bid(Box::new(bid)))),
+                    )
+                }
+            }
+        }
+        16 => {
+            let step = App::Register {
+                domain_key: ETHEREUM,
+                origin_app,
+                manifest_hash: [0x11; 32],
+            };
+            send(stranger, S::AppBinding(Box::new(step)))
+        }
+        17 => {
+            let step = App::SetExecutor {
+                domain_key: ETHEREUM,
+                executor: vec![0xD0 + dice.roll(2) as u8; 20],
+            };
+            send(Address([PEOPLE; 32]), S::AppBinding(Box::new(step)))
+        }
+        18 => {
+            let step = App::Pay {
+                app_binding_id,
+                amount: dice.amount(),
+                memo_hash: [0; 32],
+                origin_recipient: vec![1; 20],
+                target_chain_id: 0,
+                target_receiver: vec![],
+            };
+            send(stranger, S::AppBinding(Box::new(step)))
+        }
+        19 => {
+            let max_payment = 3 + dice.amount();
+            let step = App::OpenIntent {
+                app_binding_id,
+                call_hash: [0x22; 32],
+                value: 0,
+                max_payment,
+                solver_fee_cap: max_payment / 3,
+                service_price: max_payment / 3,
+                origin_beneficiary: vec![0x33; 20],
+                deadline_block: height + 600 + dice.roll(400),
+            };
+            send(stranger, S::AppBinding(Box::new(step)))
+        }
+        20 | 21 => {
+            let Some(intent) = app_intent else {
+                return (stranger, stranger, 1, TransactionType::Transfer, vec![]);
+            };
+            let intent_id = intent.intent_id;
+            let (from, step) = match (dice.roll(4), intent.bids.first()) {
+                (0..3, Some(bid)) => {
+                    let solver = bid.solver;
+                    (intent.owner, App::Award { intent_id, solver })
+                }
+                (3, _) => (stranger, App::Refund { intent_id }),
+                _ => {
+                    let (cost, fee) = (1, dice.roll(intent.solver_fee_cap));
+                    let bid = App::Bid {
+                        intent_id,
+                        cost,
+                        fee,
+                    };
+                    (member(dice, roles::RELAYER), bid)
+                }
+            };
+            send(from, S::AppBinding(Box::new(step)))
+        }
+        22 => {
+            let step = OutboxTx::Send {
+                target: ETHEREUM,
+                payload_hash: [7; 32],
+                value: dice.amount(),
+                beneficiary: dice.person(),
+                deadline_target_height: 1 + dice.roll(100),
+            };
+            send(stranger, S::Outbox(Box::new(step)))
+        }
+        _ => {
+            let step = OutboxTx::Refund {
+                target: ETHEREUM,
+                sequence: dice.roll(40),
+            };
+            send(stranger, S::Outbox(Box::new(step)))
+        }
+    }
+}
+
+/// The transaction that hands in awarded work, or claims an application, with
+/// the result anchored it is proven against.
+fn delivery(dice: &mut Dice, state: &mut AccountState) -> Option<(Address, TransactionType)> {
+    use crate::core::transaction::{ExternalChain, RelayerExternalResult};
+    use crate::cross_domain::message::{CrossDomainMessage, CrossDomainMessageParams, MessageKind};
+    use crate::settlement::app_binding::{self as binding, AppBindingTx};
+    use crate::settlement::domains::SettlementTx;
+    let height = state.current_block_height;
+    let proven = |state: &mut AccountState,
+                  chain: ExternalChain,
+                  target_domain: u32,
+                  (sender, recipient): (Address, Address),
+                  payload_hash: [u8; 32],
+                  kind: &[u8],
+                  correlation: [u8; 32]| {
+        let params = CrossDomainMessageParams {
+            source_domain: chain.domain_id(),
+            target_domain,
+            source_height: height,
+            event_index: 0,
+            nonce: 0,
+            sender,
+            recipient,
+            payload_hash,
+            kind: MessageKind::Custom(kind.to_vec()),
+            expiry_height: 0,
+        };
+        let mut result = RelayerExternalResult {
+            chain,
+            tx_hash: format!("0x{height:x}"),
+            success: true,
+            message: Some(CrossDomainMessage::new_correlated(params, correlation)),
+            receipt_proof: Vec::new(),
+            external_state_root: [0; 32],
+        };
+        let leaf = result.result_leaf();
+        let path = crate::cross_domain::event_tree::MerkleProof {
+            leaf,
+            index: 0,
+            siblings: Vec::new(),
+        };
+        result.receipt_proof = data(&path);
+        result.external_state_root = leaf;
+        assert!(state.anchor_external_root(chain.domain_id(), leaf));
+        Box::new(result)
+    };
+    match dice.roll(3) {
+        0 => {
+            let policy = &state.settlement.relayer_policy;
+            let at = dice.roll(policy.awards.len() as u64) as usize;
+            let (id, award) = policy.awards.iter().nth(at)?;
+            let (intent_id, relayer) = (*id, award.relayer);
+            let intent = policy.intents.get(id)?.clone();
+            let bid = policy.bids.get(id)?.iter().find(|b| b.relayer == relayer)?;
+            let paid_fee = 1 + dice.roll(bid.quoted_fee);
+            let result = proven(
+                state,
+                ExternalChain::Polygon,
+                intent.source_domain,
+                (intent.expected_emitter, relayer),
+                [0x51; 32],
+                crate::relayer::policy::INTENT_EXECUTED_KIND,
+                intent_id,
+            );
+            let settle = crate::relayer::RelayerIntentTx::Settle {
+                intent_id,
+                paid_fee,
+                result,
+            };
+            let step = SettlementTx::RelayerIntent(Box::new(settle));
+            Some((relayer, TransactionType::Settlement(step)))
+        }
+        1 => {
+            let intents = &state.settlement.app_binding.intents;
+            let awarded: Vec<_> = intents
+                .values()
+                .filter(|intent| intent.awarded_solver.is_some())
+                .collect();
+            let intent = (*awarded.get(dice.roll(awarded.len() as u64) as usize)?).clone();
+            let solver = intent.awarded_solver?;
+            let app = state.settlement.app_binding.get(&intent.app_binding_id)?;
+            let payload = binding::fulfilled_payload_hash(&intent, &app.origin_app, solver);
+            let evidence = proven(
+                state,
+                ExternalChain::Ethereum,
+                2,
+                (binding::origin_emitter(&intent.executor), solver),
+                payload,
+                binding::APP_BINDING_FULFILLED_KIND,
+                intent.intent_id,
+            );
+            let step = AppBindingTx::Fulfill {
+                intent_id: intent.intent_id,
+                evidence,
+            };
+            let step = SettlementTx::AppBinding(Box::new(step));
+            Some((solver, TransactionType::Settlement(step)))
+        }
+        _ => {
+            let apps = &state.settlement.app_binding.apps;
+            let app = apps.values().nth(dice.roll(apps.len() as u64) as usize)?;
+            let (app_binding_id, origin) = (app.app_binding_id, app.origin_app.clone());
+            let payout = dice.person();
+            let evidence = proven(
+                state,
+                ExternalChain::Ethereum,
+                2,
+                (binding::origin_emitter(&origin), payout),
+                binding::claim_payload_hash(app_binding_id, payout),
+                binding::APP_BINDING_CLAIM_KIND,
+                app_binding_id,
+            );
+            let step = AppBindingTx::Claim {
+                app_binding_id,
+                payout,
+                evidence,
+            };
+            let step = SettlementTx::AppBinding(Box::new(step));
+            Some((payout, TransactionType::Settlement(step)))
+        }
+    }
+}
+
 /// A block in which every keeper confirms the shares it was given.
 fn acknowledgements(state: &AccountState) -> Vec<Transaction> {
     let mut block = Vec::new();
@@ -1289,8 +1685,21 @@ fn a_random_history_keeps_the_supply_the_roots_and_the_ledgers() {
                 }
                 11..13 => decide(&mut dice, &mut state).to_string(),
                 _ => {
-                    let (from, to, amount, kind, payload) = draw(&mut dice, &state);
-                    let name = format!("{kind:?}");
+                    let handed_in = (dice.roll(30) == 0)
+                        .then(|| delivery(&mut dice, &mut state))
+                        .flatten();
+                    let (from, to, amount, kind, payload) = match handed_in {
+                        Some((from, kind)) => (from, Address::zero(), 0, kind, vec![]),
+                        None => draw(&mut dice, &state),
+                    };
+                    let name = format!("{kind:?}").replacen("Settlement(", "", 1);
+                    // Steps of different doors share a name, so the door stays in front.
+                    let name = name
+                        .replacen("AppBinding(", "App", 1)
+                        .replacen("RelayerIntent(", "Relay", 1)
+                        .replacen("ProofMarket(", "Task", 1)
+                        .replacen("Swap(", "Swap", 1)
+                        .replacen("Outbox(", "Outbox", 1);
                     let name = name.strip_prefix("Bud(").unwrap_or(&name);
                     let end = name.find([' ', '(', '{']).unwrap_or(name.len());
                     let nonce = state.get_nonce(&from);
@@ -1324,10 +1733,13 @@ fn a_random_history_keeps_the_supply_the_roots_and_the_ledgers() {
             // What a block does after its transactions, now and then after a
             // silence longer than the window the AI records are kept for.
             if dice.roll(400) == 0 {
-                state.current_block_height += 11_000;
+                // Seldom, longer than a message to another chain waits for its proof.
+                state.current_block_height += if dice.roll(6) == 0 { 210_000 } else { 11_000 };
             }
             let height = state.current_block_height;
             crate::chain::blockchain::Blockchain::apply_ai_registry_maintenance(&mut state, height);
+            crate::settlement::app_binding::sweep_expired_intents(&mut state, height)
+                .expect("an expired intent is always refunded");
             assert_eq!(
                 state.total_bud_committed() + u128::from(state.burned_total),
                 supply,
@@ -1345,5 +1757,5 @@ fn a_random_history_keeps_the_supply_the_roots_and_the_ledgers() {
     }
     println!("{taken:?}");
     // The history is worth nothing if the doors stay shut.
-    assert!(taken.len() >= 50, "{taken:?}");
+    assert!(taken.len() >= 70, "{taken:?}");
 }
