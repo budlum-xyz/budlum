@@ -7948,7 +7948,7 @@ mod tests {
         seller: &crate::crypto::hpke::HpkeKeyPair,
         (price, bond): (u64, u64),
     ) -> [u8; 32] {
-        use crate::data_market::sale::{listing_id, sale_key_digest};
+        use crate::data_market::sale::sale_key_digest;
         let digest = sale_key_digest(&key, &sale_key);
         let listed = super::super::tx::apply(
             r,
@@ -7973,7 +7973,7 @@ mod tests {
                 ..SaleFlow::default()
             })
         );
-        listing_id(&addr(1), &key, &digest)
+        r.sales().listing_of(&key).expect("the listing stands").0
     }
 
     /// A listing speaks for the seller that wrote it: its proceeds and its
@@ -8220,7 +8220,7 @@ mod tests {
         use super::super::grants::{build_grant, compute_grant_tag, GrantTerms};
         use super::super::key_release::{open_released, release_share, seal_board_capsule};
         use super::super::tx::{apply, Applied, BudTx};
-        use crate::data_market::sale::{listing_id, sale_id, sale_key_digest};
+        use crate::data_market::sale::{sale_id, sale_key_digest};
 
         let (mut r, key, nft, sale_key) = sale_fixture();
         let pairs = seat_board(&mut r);
@@ -8271,7 +8271,7 @@ mod tests {
             preview: None,
         };
         apply(&mut r, addr(1), list, 2).unwrap();
-        let listing = listing_id(&addr(1), &key, &digest);
+        let (listing, _) = r.sales().listing_of(&key).expect("the listing stands");
         apply(
             &mut r,
             addr(2),

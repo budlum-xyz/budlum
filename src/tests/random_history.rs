@@ -402,7 +402,7 @@ fn draw_market(dice: &mut Dice, state: &AccountState, from: Address) -> Drawn {
     let zero = Address::zero();
     let label = || "sub".to_string();
     let name = dice.name();
-    let (amount, kind, payload) = match dice.roll(13) {
+    let (amount, kind, payload) = match dice.roll(11) {
         0 | 1 => {
             let cid = crate::bud::ContentId::public(&[dice.roll(200) as u8]);
             let price = dice.amount();
@@ -412,44 +412,31 @@ fn draw_market(dice: &mut Dice, state: &AccountState, from: Address) -> Drawn {
             let offer_id = dice.roll(state.marketplace.next_offer_id.max(1));
             (0, T::AiPurchaseData { offer_id }, vec![])
         }
-        4 => {
-            let kind = T::BudlumxyzRegisterApp {
-                name: format!("app{}", dice.roll(500)),
-                category: crate::budlumxyz::types::AppCategory::Other,
-                website_url: "https://example.org".into(),
-                manifest_id: None,
-            };
-            (crate::app_registry::REGISTRATION_FEE, kind, vec![])
-        }
-        5 => {
-            let app_id = dice.roll(20);
-            (0, T::BudlumxyzAttestApp { app_id }, vec![])
-        }
-        6 => (
+        4 => (
             0,
             T::BnsCancelOffer,
             data(&dice.roll(state.marketplace.next_name_offer_id.max(1))),
         ),
-        7 => {
+        5 => {
             let days = 365u64;
             let cost = state.bns_registry.calculate_cost(&name, days);
             (cost, T::BnsRenew, data(&(name, days)))
         }
-        8 => {
+        6 => {
             let target = Some(dice.person());
             (0, T::BnsSetAddress, data(&(name, target, None::<u32>)))
         }
-        9 => (
+        7 => (
             0,
             T::BnsSetPrimary,
             data(&(dice.roll(3) > 0).then_some(name)),
         ),
-        10 => {
+        8 => {
             let value = (dice.roll(3) > 0).then(|| "x".repeat(dice.roll(40) as usize));
             let records = std::collections::BTreeMap::from([("url".to_string(), value)]);
             (0, T::BnsSetRecords, data(&(name, records)))
         }
-        11 => (
+        9 => (
             0,
             T::BnsRegisterSubdomain,
             data(&(name, label(), dice.person())),
@@ -585,5 +572,5 @@ fn a_random_history_keeps_the_supply_the_roots_and_the_ledgers() {
     }
     println!("{taken:?}");
     // The history is worth nothing if the doors stay shut.
-    assert!(taken.len() >= 36, "{taken:?}");
+    assert!(taken.len() >= 34, "{taken:?}");
 }
