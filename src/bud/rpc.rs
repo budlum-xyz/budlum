@@ -610,6 +610,7 @@ impl BudRpcService {
                         json!({
                             "symbol": item.symbol,
                             "proof": item.proof,
+                            "hint": item.hint,
                             "symbol_hex": hex::encode(&item.symbol.data),
                         })
                     })

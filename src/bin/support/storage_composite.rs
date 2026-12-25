@@ -24,6 +24,7 @@ use budlum_core::bud::limits::Profile;
 use budlum_core::bud::pipeline::{
     fresh_sealed_salt, prepare_public_map, prepare_sealed_map, PreparedUpload, SpacePlan,
 };
+use budlum_core::bud::seal::Padding;
 use budlum_core::bud::segment::Segmentation;
 use budlum_core::bud::stream::{
     fetch_verified_segment, object_stream, view_object_reader, FileRange,
@@ -649,6 +650,7 @@ fn code_part<'a>(
     match (key, salt) {
         (Some(k), Some(salt)) => {
             StreamUpload::sealed(range, k, salt, &Profile::P0, limits, space, &s.state_dir)
+                .and_then(|stream| stream.padded(s.padding))
         }
         _ => StreamUpload::public(range, &Profile::P0, limits, space, &s.state_dir),
     }
@@ -689,7 +691,15 @@ pub(super) fn put_composite(
         span,
         parts: Vec::new(),
         maps: Vec::new(),
+        unpadded: s.padding == Padding::None,
     });
+    if journal.unpadded != (s.padding == Padding::None) {
+        return Err(format!(
+            "an unfinished upload of this file was padded the other way: rerun as before, or \
+             remove {}",
+            journal_path.display()
+        ));
+    }
     // The whole is checked before anything is sent; a resumed upload pays
     // only for the parts still to register (and the maps).
     let missing = journal.missing().len() as u64;
@@ -752,6 +762,9 @@ pub(super) fn deliver_composite(
     let journal_path = ResumeJournal::path_for(file);
     let mut journal = ResumeJournal::load(&journal_path, entry.len, span)?
         .ok_or("no unfinished upload of this file: its journal is gone or for another file")?;
+    if journal.unpadded {
+        s.padding = Padding::None;
+    }
     let (plan, _) = s.plan_composite(entry.len, sealed, Lifetime::Epochs(1))?;
     let top_key = sealed.then(|| s.root.content_key(entry.device, entry.index));
     let laid = lay_composite(s, file, &plan, top_key.as_ref(), &mut journal)?;

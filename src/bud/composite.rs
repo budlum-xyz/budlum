@@ -837,6 +837,9 @@ pub struct ResumeJournal {
     /// Registered maps, indexed by `ResumeJournal::map_index`.
     #[serde(default)]
     pub maps: Vec<JournalPart>,
+    /// The sealed parts are not padded.
+    #[serde(default)]
+    pub unpadded: bool,
 }
 
 /// One registered part.

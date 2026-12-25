@@ -187,22 +187,83 @@ fn node(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
 pub fn object_commitment(digests: &[[u8; 32]]) -> ObjectCommitment {
     let mut level: Vec<[u8; 32]> = digests.to_vec();
     while level.len() > 1 {
-        level = level
-            .chunks(2)
-            .map(|pair| match pair {
-                [l, r] => node(l, r),
-                [one] => *one,
-                _ => [0u8; 32],
-            })
-            .collect();
+        level = fold_level(&level);
     }
     let root = level.first().copied().unwrap_or([0u8; 32]);
-    hash_fields_bytes(&[
-        OBJECT_TAG,
-        &[0x00],
-        &(digests.len() as u64).to_le_bytes(),
-        &root,
-    ])
+    seal_root(digests.len() as u64, &root)
+}
+
+/// One level up: pairs are hashed, an odd last node moves up as it is.
+fn fold_level(level: &[[u8; 32]]) -> Vec<[u8; 32]> {
+    level
+        .chunks(2)
+        .map(|pair| match pair {
+            [l, r] => node(l, r),
+            [one] => *one,
+            _ => [0u8; 32],
+        })
+        .collect()
+}
+
+fn seal_root(count: u64, root: &[u8; 32]) -> ObjectCommitment {
+    hash_fields_bytes(&[OBJECT_TAG, &[0x00], &count.to_le_bytes(), root])
+}
+
+/// A segment's digest with its path to the object commitment. A holder gets
+/// it with its share and returns it with its symbols. It only saves work:
+/// the reader folds the path to the commitment the chain holds and compares
+/// the digest with the bytes it decoded.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SegmentHint {
+    /// [`segment_digest`] of the segment.
+    pub digest: [u8; 32],
+    /// The sibling at every level that has one, from the leaf up. The side
+    /// follows from the segment's index.
+    pub path: Vec<[u8; 32]>,
+}
+
+impl SegmentHint {
+    /// The hint of segment `index` of an object with these `digests`.
+    #[must_use]
+    pub fn of(digests: &[[u8; 32]], index: u64) -> Option<Self> {
+        let mut at = usize::try_from(index).ok()?;
+        let digest = *digests.get(at)?;
+        let mut path = Vec::new();
+        let mut level = digests.to_vec();
+        while level.len() > 1 {
+            if let Some(sibling) = level.get(at ^ 1) {
+                path.push(*sibling);
+            }
+            level = fold_level(&level);
+            at /= 2;
+        }
+        Some(Self { digest, path })
+    }
+
+    /// Whether the hint leads to `commitment` as segment `index` of `count`.
+    #[must_use]
+    pub fn proves(&self, commitment: &ObjectCommitment, index: u64, count: u64) -> bool {
+        if index >= count {
+            return false;
+        }
+        let (mut at, mut width, mut hash) = (index, count, self.digest);
+        let mut steps = self.path.iter();
+        while width > 1 {
+            if at ^ 1 < width {
+                let Some(sibling) = steps.next() else {
+                    return false;
+                };
+                hash = if at.is_multiple_of(2) {
+                    node(&hash, sibling)
+                } else {
+                    node(sibling, &hash)
+                };
+            }
+            at /= 2;
+            width = width.div_ceil(2);
+        }
+        steps.next().is_none() && seal_root(count, &hash) == *commitment
+    }
 }
 
 /// The commitment of an object held in memory.
@@ -323,7 +384,19 @@ impl SegmentStreamCommitter {
     /// Returns [`StreamCommitError::IncompleteObject`] if fewer than
     /// `expected_len` bytes were pushed.
     ///
-    pub fn finish(mut self) -> Result<ObjectCommitment, StreamCommitError> {
+    pub fn finish(self) -> Result<ObjectCommitment, StreamCommitError> {
+        self.finish_with_digests().map(|(commitment, _)| commitment)
+    }
+
+    /// [`Self::finish`] with the segment digests, in segment order: what
+    /// [`SegmentHint::of`] cuts the hints from.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::finish`].
+    pub fn finish_with_digests(
+        mut self,
+    ) -> Result<(ObjectCommitment, Vec<[u8; 32]>), StreamCommitError> {
         if self.received != self.layout.object_len() {
             return Err(StreamCommitError::IncompleteObject {
                 expected: self.layout.object_len(),
@@ -335,7 +408,7 @@ impl SegmentStreamCommitter {
                 .push(segment_digest(self.next_segment, &self.buffer));
             self.buffer.clear();
         }
-        Ok(object_commitment(&self.digests))
+        Ok((object_commitment(&self.digests), self.digests))
     }
 }
 
@@ -427,6 +500,32 @@ mod tests {
     fn segment_digest_binds_index_and_bytes() {
         assert_ne!(segment_digest(0, b"x"), segment_digest(1, b"x"));
         assert_ne!(segment_digest(0, b"x"), segment_digest(0, b"y"));
+    }
+
+    #[test]
+    fn a_segment_hint_leads_to_the_commitment_and_to_no_other_place() {
+        for count in 1u64..=9 {
+            let digests: Vec<[u8; 32]> = (0..count).map(|i| segment_digest(i, &[7; 3])).collect();
+            let commitment = object_commitment(&digests);
+            for index in 0..count {
+                let hint = SegmentHint::of(&digests, index).unwrap();
+                assert!(hint.proves(&commitment, index, count), "{index} of {count}");
+                assert!(!hint.proves(&commitment, index, count + 1));
+                assert!(!hint.proves(&commitment, index + 1, count));
+                assert!(!hint.proves(&[0; 32], index, count));
+                let mut other = hint.clone();
+                other.digest[0] ^= 1;
+                assert!(!other.proves(&commitment, index, count));
+                let mut long = hint.clone();
+                long.path.push([0; 32]);
+                assert!(!long.proves(&commitment, index, count));
+                let mut short = hint;
+                if short.path.pop().is_some() {
+                    assert!(!short.proves(&commitment, index, count));
+                }
+            }
+            assert!(SegmentHint::of(&digests, count).is_none());
+        }
     }
 
     #[test]

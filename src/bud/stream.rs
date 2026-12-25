@@ -29,8 +29,9 @@
 use super::bof1::{Bof1Error, CodecId, Flags, Header, CODEC_RAW};
 use super::content_id::{ContentId, ContentIdKind, ContentKey, PublicHasher, SealedHasher};
 use super::custody::{verify_segment_root, PathStep};
-use super::fountain::verify::verify_segment;
+use super::fountain::verify::{verify_proven_segment, verify_segment, VerifiedSymbol};
 use super::fountain::{FountainError, SegmentEncoder, Symbol};
+use super::holdings::ObjectRoots;
 use super::limits::{BudLimits, Profile};
 use super::pipeline::{
     code_committed, ObjectRecord, PipelineError, SpacePlan, MAX_SYMBOLS_PER_SEGMENT,
@@ -38,10 +39,11 @@ use super::pipeline::{
 use super::reference::{ReferenceFields, Sketch, SketchBuilder};
 use super::seal::{
     open_sealed_chunk, padme_padded_len, parse_sealed_inner_prefix, sealed_id_key,
-    sealed_inner_prefix, sealed_payload_len, ChunkSealer, SealBudError, SEAL_AUTH_TAG_LEN,
+    sealed_inner_prefix, sealed_payload_len, ChunkSealer, Padding, SealBudError, SEAL_AUTH_TAG_LEN,
     SEAL_CHUNK_LEN, SEAL_SALT_LEN,
 };
-use super::segment::{SegmentStreamCommitter, Segmentation};
+use super::segment::{segment_digest, SegmentHint, SegmentStreamCommitter, Segmentation};
+use super::symbol_protocol::{verify_item_symbol, VerifiedSymbolItem};
 use std::cell::RefCell;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -378,6 +380,9 @@ impl Read for SealingReader<'_> {
 pub struct StreamUpload<'a> {
     source: &'a dyn Reopen,
     sealing: Option<(ContentKey, [u8; SEAL_SALT_LEN])>,
+    padding: Padding,
+    /// The segment digests, known after the first whole pass.
+    digests: RefCell<Vec<[u8; 32]>>,
     content_id: ContentId,
     sketch: Option<Sketch>,
     codec: CodecId,
@@ -495,6 +500,8 @@ impl<'a> StreamUpload<'a> {
         Ok(Self {
             source,
             sealing,
+            padding: Padding::Padme,
+            digests: RefCell::default(),
             content_id,
             sketch,
             codec,
@@ -504,6 +511,27 @@ impl<'a> StreamUpload<'a> {
             profile: *profile,
             plan,
         })
+    }
+
+    /// The same upload under `padding`. Only a sealed upload is padded:
+    /// public content is unchanged.
+    ///
+    /// # Errors
+    ///
+    /// [`PipelineError`] when the header refuses its flags.
+    pub fn padded(mut self, padding: Padding) -> Result<Self, PipelineError> {
+        if self.sealing.is_some() {
+            self.padding = padding;
+            self.header.flags = Flags::from_byte(Flags::SEALED | padding.flag())?;
+            self.header.payload_len = sealed_payload_len(padding.frame_len(self.frame_used()));
+        }
+        Ok(self)
+    }
+
+    /// The inner frame's bytes before its padding.
+    fn frame_used(&self) -> u64 {
+        let prefix = sealed_inner_prefix(self.source.content_len(), self.codec, self.payload_len);
+        (prefix.len() as u64).saturating_add(self.payload_len)
     }
 
     fn hasher(sealing: Option<&(ContentKey, [u8; SEAL_SALT_LEN])>) -> ContentHasher {
@@ -548,8 +576,8 @@ impl<'a> StreamUpload<'a> {
             Some((key, salt)) => {
                 let prefix =
                     sealed_inner_prefix(self.source.content_len(), self.codec, self.payload_len);
-                let used = (prefix.len() as u64).saturating_add(self.payload_len);
-                let inner_len = padme_padded_len(used);
+                let used = self.frame_used();
+                let inner_len = self.padding.frame_len(used);
                 let inner = io::Cursor::new(prefix)
                     .chain(body)
                     .chain(io::repeat(0).take(inner_len - used));
@@ -616,9 +644,18 @@ impl<'a> StreamUpload<'a> {
                 )));
             }
         }
-        committer
-            .finish()
-            .map_err(|_| PipelineError::CommitmentMismatch)
+        let (commitment, digests) = committer
+            .finish_with_digests()
+            .map_err(|_| PipelineError::CommitmentMismatch)?;
+        self.digests.replace(digests);
+        Ok(commitment)
+    }
+
+    /// The digest hint of `segment` for its holders. `None` before a pass
+    /// over the whole object ([`Self::record`]).
+    #[must_use]
+    pub fn segment_hint(&self, segment: u64) -> Option<SegmentHint> {
+        SegmentHint::of(&self.digests.borrow(), segment)
     }
 
     /// The record to register and every segment root, from one pass.
@@ -670,10 +707,28 @@ impl<'a> StreamUpload<'a> {
 /// holders named for it with their paths to the record's segments root.
 #[derive(Debug, Clone, Default)]
 pub struct SegmentFetch {
-    /// Candidate symbols, checked by recovery.
+    /// Candidate symbols without a proof, checked by recovery.
     pub symbols: Vec<Symbol>,
+    /// Symbols with their custody proofs, each checked on its own.
+    pub items: Vec<VerifiedSymbolItem>,
     /// Claimed segment roots and their paths.
     pub roots: Vec<([u8; 32], Vec<PathStep>)>,
+}
+
+impl SegmentFetch {
+    /// Whether nothing was fetched.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.symbols.is_empty() && self.items.is_empty()
+    }
+
+    /// Every symbol, its proof dropped.
+    #[must_use]
+    pub fn into_symbols(self) -> Vec<Symbol> {
+        let mut all: Vec<Symbol> = self.items.into_iter().map(|i| i.symbol).collect();
+        all.extend(self.symbols);
+        all
+    }
 }
 
 /// View `record` segment by segment, writing its content to `out`. `fetch`
@@ -710,7 +765,7 @@ where
         .ok_or(PipelineError::TooLarge)?;
     let mut parser = ObjectParser::new(record, key);
     for index in 0..count {
-        let segment = fetch_verified_segment(record, &seg, index, &mut fetch)?;
+        let segment = fetch_segment_bytes(record, &seg, index, &mut fetch, true)?;
         committer
             .push(&segment)
             .map_err(|_| PipelineError::CommitmentMismatch)?;
@@ -799,7 +854,7 @@ where
     let mut committer = SegmentStreamCommitter::new(record.object_len, &record.profile)
         .ok_or(PipelineError::TooLarge)?;
     for index in 0..count {
-        let segment = fetch_verified_segment(record, &seg, index, &mut fetch)?;
+        let segment = fetch_segment_bytes(record, &seg, index, &mut fetch, true)?;
         committer
             .push(&segment)
             .map_err(|_| PipelineError::CommitmentMismatch)?;
@@ -936,12 +991,15 @@ where
     }
 }
 
-/// The bytes of segment `index` of `record`, decoded from the candidates
-/// `fetch` answers and accepted only under a root its path proves.
+/// The bytes of segment `index` of `record`, from the symbols `fetch`
+/// answers, accepted on their own: a caller hands them out before it saw
+/// the rest of the object.
 ///
 /// # Errors
 ///
-/// [`PipelineError::SegmentMissing`] when no proven root decodes.
+/// [`PipelineError::SegmentMissing`] when nothing proven decodes, and
+/// [`PipelineError::CommitmentMismatch`] when the record's two commitments
+/// name different bytes.
 pub fn fetch_verified_segment<F>(
     record: &ObjectRecord,
     seg: &Segmentation,
@@ -951,15 +1009,74 @@ pub fn fetch_verified_segment<F>(
 where
     F: FnMut(u64) -> Result<SegmentFetch, PipelineError>,
 {
+    fetch_segment_bytes(record, seg, index, fetch, false)
+}
+
+/// [`fetch_verified_segment`]; with `whole`, for a caller that holds the
+/// whole object to its commitment before it keeps a byte.
+///
+/// Symbols that pass their own path are put together first, which codes
+/// nothing. Source symbols settle the bytes; bytes decoded with repair
+/// symbols are settled by a digest hint that leads to the commitment, or,
+/// with `whole`, by the check at the end. Otherwise the segment's space is
+/// coded again and held to its root.
+fn fetch_segment_bytes<F>(
+    record: &ObjectRecord,
+    seg: &Segmentation,
+    index: u64,
+    fetch: &mut F,
+    whole: bool,
+) -> Result<Vec<u8>, PipelineError>
+where
+    F: FnMut(u64) -> Result<SegmentFetch, PipelineError>,
+{
     let count = seg.count();
-    let fetched = fetch(index)?;
+    let len = seg.len(index).ok_or(PipelineError::TooLarge)?;
+    let mut fetched = fetch(index)?;
+    let roots = ObjectRoots::of_record(record);
+    let space = roots.space_of(index);
+    let hint = fetched
+        .items
+        .iter()
+        .filter_map(|item| item.hint.as_ref())
+        .find(|h| h.proves(&record.commitment, index, count))
+        .cloned();
+    let mut proven_symbols = Vec::with_capacity(fetched.items.len());
+    let mut unproven = Vec::new();
+    for item in std::mem::take(&mut fetched.items) {
+        match verify_item_symbol(&roots, record.profile.symbol_size, index, &item) {
+            Ok(symbol) => proven_symbols.push(symbol),
+            // A space opened later is on the chain, not in the record: its
+            // symbols are candidates here. One of the committed space that
+            // fails its path is dropped.
+            Err(_) if item.symbol.esi >= space => unproven.push(item.symbol),
+            Err(_) => {}
+        }
+    }
+    if let Some(made) = verify_proven_segment(index, len, &record.profile, &proven_symbols) {
+        let made = match made.settled() {
+            Ok(bytes) => return Ok(bytes),
+            Err(bytes) => bytes,
+        };
+        let agrees = hint
+            .as_ref()
+            .map(|h| segment_digest(index, &made) == h.digest);
+        if agrees == Some(true) || (agrees.is_none() && whole) {
+            return Ok(made);
+        }
+    }
+    let mut candidates: Vec<Symbol> = proven_symbols
+        .into_iter()
+        .map(VerifiedSymbol::into_symbol)
+        .collect();
+    candidates.append(&mut unproven);
+    candidates.append(&mut fetched.symbols);
     let proven: Vec<[u8; 32]> = fetched
         .roots
         .iter()
         .filter(|(root, path)| verify_segment_root(&record.segments_root, count, index, root, path))
         .map(|(root, _)| *root)
         .collect();
-    let len = seg.len(index).ok_or(PipelineError::TooLarge)?;
     let accept = |root: &[u8; 32]| proven.contains(root);
     let segment = verify_segment(
         index,
@@ -967,10 +1084,16 @@ where
         &record.profile,
         record.spaces().at(index, count),
         &accept,
-        &fetched.symbols,
+        &candidates,
     )
     .ok_or(PipelineError::SegmentMissing(index))?;
-    Ok(segment.bytes().to_vec())
+    // The segment codes to its root, so its bytes are the committed ones. A
+    // digest under the commitment that names others is the uploader's
+    // contradiction: neither is served.
+    if hint.is_some_and(|h| segment_digest(index, segment.bytes()) != h.digest) {
+        return Err(PipelineError::CommitmentMismatch);
+    }
+    Ok(segment.into_bytes())
 }
 
 fn write_out(out: &mut dyn Write, bytes: &[u8]) -> Result<(), PipelineError> {
@@ -1164,6 +1287,8 @@ struct InnerFrame {
     sink: Option<ContentSink>,
     payload_left: u64,
     total: u64,
+    /// The head and the payload it announces.
+    used: u64,
     prefix_content_len: u64,
 }
 
@@ -1188,6 +1313,7 @@ impl InnerFrame {
             plain = plain.get(take - extra..).ok_or_else(bad)?;
             self.prefix_content_len = content_len;
             self.payload_left = payload_len;
+            self.used = payload_len.saturating_add(used as u64);
             self.sink = Some(ContentSink::new(
                 codec,
                 content_len,
@@ -1333,6 +1459,7 @@ impl<'k> ObjectParser<'k> {
                     sink: None,
                     payload_left: 0,
                     total: 0,
+                    used: 0,
                     prefix_content_len: 0,
                 });
             }
@@ -1405,7 +1532,7 @@ impl<'k> ObjectParser<'k> {
             .take()
             .ok_or(PipelineError::Seal(SealBudError::TruncatedPayload))?;
         let malformed = PipelineError::Seal(SealBudError::MalformedInnerFrame);
-        if padme_padded_len(inner.total) != inner.total || inner.payload_left != 0 {
+        if !Padding::of(header.flags).accepts(inner.used, inner.total) || inner.payload_left != 0 {
             return Err(malformed);
         }
         let sink = inner.sink.ok_or(malformed)?;
@@ -1509,6 +1636,7 @@ mod tests {
         let len = view_stream(&record, sealed.then_some(&k), &mut out, |index| {
             let i = usize::try_from(index).unwrap();
             Ok(SegmentFetch {
+                items: Vec::new(),
                 symbols: memory.segments[i]
                     .iter()
                     .take(profile.k_max as usize + 8)
@@ -1520,6 +1648,238 @@ mod tests {
         .unwrap();
         assert_eq!(len, content.len() as u64);
         assert!(out == content, "the view returns the content");
+    }
+
+    fn header_of(stream: &StreamUpload<'_>) -> (u8, u64) {
+        (stream.header.flags.bits(), stream.header.payload_len)
+    }
+
+    #[test]
+    fn padding_is_on_unless_the_owner_turns_it_off() {
+        let content = noise(70_000, 11);
+        let limits = BudLimits::default();
+        let sps = test_space(&SMALL);
+        let salt = [0x17; SEAL_SALT_LEN];
+        let make = || {
+            StreamUpload::sealed(&content, &key(), salt, &SMALL, &limits, sps, &spool_dir())
+                .unwrap()
+        };
+        let default = make();
+        let used = default.frame_used();
+        let (flags, len) = header_of(&default);
+        assert_eq!(flags, Flags::SEALED);
+        assert_eq!(len, sealed_payload_len(padme_padded_len(used)));
+        assert!(padme_padded_len(used) > used, "this length is rounded");
+        let bare = make().padded(Padding::None).unwrap();
+        assert_eq!(
+            header_of(&bare),
+            (Flags::SEALED | Flags::UNPADDED, sealed_payload_len(used))
+        );
+        let public = StreamUpload::public(&content, &SMALL, &limits, sps, &spool_dir())
+            .unwrap()
+            .padded(Padding::None)
+            .unwrap();
+        assert_eq!(header_of(&public).0, 0, "public content has nothing to pad");
+        assert_ne!(Padding::None.salt(salt), Padding::Padme.salt(salt));
+        assert_eq!(Padding::Padme.salt(salt), salt);
+    }
+
+    #[test]
+    fn an_unpadded_sealed_object_streams_and_views_like_a_padded_one() {
+        let limits = BudLimits::default();
+        let sps = test_space(&SMALL);
+        let salt = [0x19; SEAL_SALT_LEN];
+        for len in [1usize, 40, 5_000, SEAL_CHUNK_LEN - 6, SEAL_CHUNK_LEN + 1] {
+            let content = noise(len, 3);
+            let stream =
+                StreamUpload::sealed(&content, &key(), salt, &SMALL, &limits, sps, &spool_dir())
+                    .unwrap()
+                    .padded(Padding::None)
+                    .unwrap();
+            let (record, _) = stream.record().unwrap();
+            let object =
+                super::super::seal::seal_object_as(&content, &key(), salt, Padding::None).unwrap();
+            let memory =
+                super::super::pipeline::prepare_sealed_object(&object, &SMALL, sps).unwrap();
+            assert_eq!(record, memory.record, "{len}: one object either way");
+            let mut out = Vec::new();
+            view_stream(&record, Some(&key()), &mut out, |index| {
+                let i = usize::try_from(index).unwrap();
+                Ok(SegmentFetch {
+                    items: Vec::new(),
+                    symbols: memory.segments[i].clone(),
+                    roots: vec![(memory.segment_roots[i], memory.segment_path(index).unwrap())],
+                })
+            })
+            .unwrap();
+            assert!(out == content, "{len}");
+        }
+    }
+
+    /// A holder's answer for `index`: the symbols `esis` with their proofs
+    /// and `hint` on the first.
+    fn proven_fetch(
+        up: &super::super::pipeline::PreparedUpload,
+        index: u64,
+        esis: std::ops::Range<u32>,
+        hint: Option<SegmentHint>,
+    ) -> SegmentFetch {
+        let path = up.segment_path(index).unwrap();
+        let share = super::super::client::Share {
+            mobile: false,
+            segment: index,
+            first_esi: esis.start,
+            symbols: esis.end - esis.start,
+            holder: [1; 32],
+        };
+        let symbols = &up.segments[usize::try_from(index).unwrap()];
+        let items = super::super::client::cut_share(
+            &up.record.commitment,
+            symbols,
+            &path,
+            hint.as_ref(),
+            &share,
+        )
+        .unwrap()
+        .into_iter()
+        .flatten()
+        .collect();
+        SegmentFetch {
+            symbols: Vec::new(),
+            items,
+            roots: vec![(up.segment_roots[usize::try_from(index).unwrap()], path)],
+        }
+    }
+
+    fn spaces_coded() -> u64 {
+        super::super::fountain::verify::SPACES_CODED.with(std::cell::Cell::get)
+    }
+
+    /// The source symbols of segment `index` of `up`.
+    fn source_count(up: &super::super::pipeline::PreparedUpload, index: u64) -> u32 {
+        let seg = Segmentation::new(up.record.object_len, &up.record.profile).unwrap();
+        u32::try_from(seg.source_symbols(index).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_view_from_proven_source_symbols_never_codes_the_space_again() {
+        let content = noise(5_000, 21);
+        let up = prepare_public_upload(&content, &SMALL, &BudLimits::default(), test_space(&SMALL))
+            .unwrap();
+        let hints = up.segment_hints();
+        assert_eq!(hints.len(), up.segments.len());
+        let before = spaces_coded();
+        let mut out = Vec::new();
+        view_stream(&up.record, None, &mut out, |i| {
+            Ok(proven_fetch(&up, i, 0..source_count(&up, i), None))
+        })
+        .unwrap();
+        assert!(out == content);
+        // A reader that hands bytes out as they come settles each segment
+        // alone: from its source, or from repair symbols and a hint.
+        for hinted in [false, true] {
+            let mut reader = VerifiedObjectReader::new(up.record.clone(), |i| {
+                let k = source_count(&up, i);
+                Ok(if hinted {
+                    proven_fetch(&up, i, 1..k + 4, Some(hints[i as usize].clone()))
+                } else {
+                    proven_fetch(&up, i, 0..k, None)
+                })
+            })
+            .unwrap();
+            let mut object = Vec::new();
+            reader.read_to_end(&mut object).unwrap();
+            assert_eq!(object.len() as u64, up.record.object_len);
+        }
+        assert_eq!(spaces_coded(), before, "no segment was coded again");
+    }
+
+    #[test]
+    fn a_forged_symbol_never_passes_its_path() {
+        let content = noise(3_000, 22);
+        let up = prepare_public_upload(&content, &SMALL, &BudLimits::default(), test_space(&SMALL))
+            .unwrap();
+        let view = |spare: u32| {
+            let mut out = Vec::new();
+            view_stream(&up.record, None, &mut out, |i| {
+                let mut fetched = proven_fetch(&up, i, 0..source_count(&up, i) + spare, None);
+                fetched.items[0].symbol.data[0] ^= 1;
+                Ok(fetched)
+            })
+            .map(|_| out)
+        };
+        assert!(view(0).is_err(), "a source symbol is missing");
+        assert!(view(4).unwrap() == content, "the honest symbols suffice");
+    }
+
+    #[test]
+    fn a_wrong_digest_hint_falls_back_to_the_full_check() {
+        let content = noise(3_000, 23);
+        let up = prepare_public_upload(&content, &SMALL, &BudLimits::default(), test_space(&SMALL))
+            .unwrap();
+        let mut hint = up.segment_hints()[0].clone();
+        hint.digest[0] ^= 1;
+        let before = spaces_coded();
+        let mut reader = VerifiedObjectReader::new(up.record.clone(), |i| {
+            Ok(proven_fetch(
+                &up,
+                i,
+                1..source_count(&up, i) + 4,
+                Some(hint.clone()),
+            ))
+        })
+        .unwrap();
+        let mut object = Vec::new();
+        reader.read_to_end(&mut object).unwrap();
+        assert_eq!(object.len() as u64, up.record.object_len);
+        assert_eq!(
+            spaces_coded() - before,
+            up.segments.len() as u64,
+            "each segment was held to its root"
+        );
+    }
+
+    #[test]
+    fn an_inconsistent_commitment_is_reported_and_not_served() {
+        // The record commits to the symbols of one content and to the bytes
+        // of another.
+        let limits = BudLimits::default();
+        let one =
+            prepare_public_upload(&noise(3_000, 24), &SMALL, &limits, test_space(&SMALL)).unwrap();
+        let other =
+            prepare_public_upload(&noise(3_000, 25), &SMALL, &limits, test_space(&SMALL)).unwrap();
+        let mut torn = one.clone();
+        torn.record.commitment = other.record.commitment;
+        let hints = other.segment_hints();
+        for esis in [0, 1] {
+            let fetch = |i: u64| {
+                let k = source_count(&torn, i);
+                Ok(proven_fetch(
+                    &torn,
+                    i,
+                    esis..k + 4 * esis,
+                    Some(hints[i as usize].clone()),
+                ))
+            };
+            let mut out = Vec::new();
+            assert_eq!(
+                view_stream(&torn.record, None, &mut out, fetch),
+                Err(PipelineError::CommitmentMismatch)
+            );
+        }
+        let mut reader = VerifiedObjectReader::new(torn.record.clone(), |i| {
+            let k = source_count(&torn, i);
+            Ok(proven_fetch(
+                &torn,
+                i,
+                1..k + 4,
+                Some(hints[i as usize].clone()),
+            ))
+        })
+        .unwrap();
+        let mut served = Vec::new();
+        assert!(reader.read_to_end(&mut served).is_err());
+        assert!(served.is_empty(), "not one byte was handed out");
     }
 
     #[test]
@@ -1539,6 +1899,7 @@ mod tests {
                     }
                 }
                 Ok(SegmentFetch {
+                    items: Vec::new(),
                     symbols,
                     roots: vec![(up.segment_roots[i], up.segment_path(index).unwrap())],
                 })
@@ -1620,6 +1981,7 @@ mod tests {
                     root[0] ^= 1;
                 }
                 Ok(SegmentFetch {
+                    items: Vec::new(),
                     symbols: memory.segments[i].clone(),
                     roots: vec![(root, memory.segment_path(index).unwrap())],
                 })

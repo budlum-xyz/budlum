@@ -591,6 +591,7 @@ fn code<'a>(
     match (key, salt) {
         (Some(k), Some(salt)) => {
             StreamUpload::sealed(spliced, k, salt, &Profile::P0, limits, space, &s.state_dir)
+                .and_then(|stream| stream.padded(s.padding))
         }
         _ => StreamUpload::public(spliced, &Profile::P0, limits, space, &s.state_dir),
     }

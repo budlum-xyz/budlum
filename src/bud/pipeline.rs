@@ -26,7 +26,7 @@ use super::fountain::{FountainError, SegmentDecoder, SegmentEncoder, Symbol};
 use super::limits::{BudLimits, LimitError, Profile};
 use super::meter::Meter;
 use super::placement::{segment_space, Durability, RULE_1, RULE_2};
-use super::segment::{commit_object, Segmentation, Spaces};
+use super::segment::{commit_object, SegmentHint, Segmentation, Spaces};
 
 /// What the chain records for one object.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -277,6 +277,37 @@ impl PreparedUpload {
     pub fn segment_path(&self, segment: u64) -> Option<Vec<PathStep>> {
         prove_segment_root(&self.segment_roots, usize::try_from(segment).ok()?)
     }
+
+    /// The digest hint of every segment, in segment order.
+    #[must_use]
+    pub fn segment_hints(&self) -> Vec<SegmentHint> {
+        segment_hints(&self.record, &self.segments)
+    }
+}
+
+/// The digest hint of every segment of a coded object, from its source
+/// symbols. Empty when `segments` are not the segments of `record`.
+#[must_use]
+pub fn segment_hints(record: &ObjectRecord, segments: &[Vec<Symbol>]) -> Vec<SegmentHint> {
+    let digests = (0u64..)
+        .zip(segments)
+        .map(|(index, symbols)| {
+            let seg = Segmentation::new(record.object_len, &record.profile)?;
+            let len = usize::try_from(seg.len(index)?).ok()?;
+            let k = usize::try_from(seg.source_symbols(index)?).ok()?.max(1);
+            let mut bytes: Vec<u8> = Vec::with_capacity(len);
+            for symbol in symbols.get(..k)? {
+                bytes.extend_from_slice(&symbol.data);
+            }
+            bytes.truncate(len);
+            Some(super::segment::segment_digest(index, &bytes))
+        })
+        .collect::<Option<Vec<[u8; 32]>>>()
+        .filter(|d| super::segment::object_commitment(d) == record.commitment)
+        .unwrap_or_default();
+    (0..digests.len() as u64)
+        .filter_map(|i| SegmentHint::of(&digests, i))
+        .collect()
 }
 
 /// The symbols a segment of `profile` commits under the default parameters.

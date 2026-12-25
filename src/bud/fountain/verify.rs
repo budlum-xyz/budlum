@@ -10,8 +10,9 @@
 //!   is one the caller proved (a segment root under the record's segments
 //!   root). The candidates equal to what the recovered bytes code at their
 //!   ESI are then verified, and so is every symbol derived from those bytes.
-//! * `verify_proven` checks one symbol through its Merkle path to a symbol
-//!   root the caller proved.
+//! * [`verify_proven`] checks one symbol through its Merkle path to a symbol
+//!   root the caller proved, and [`verify_proven_segment`] puts a segment
+//!   together from such symbols without coding its space again.
 //! * [`verify_object_segments`] recovers every segment of an object at once and accepts them when the recomputed segment roots fold to the
 //!   record's segments root, so a viewer holding only the record can check
 //!   what it collected.
@@ -26,9 +27,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{FountainError, SegmentDecoder, SegmentEncoder, Symbol};
-use crate::bud::custody::{segments_root, symbol_leaves, symbol_root};
-#[cfg(test)]
-use crate::bud::custody::{symbol_leaf, verify_symbol_root_path, PathStep};
+use crate::bud::custody::{
+    segments_root, symbol_leaf, symbol_leaves, symbol_root, verify_symbol_root_path, PathStep,
+};
 use crate::bud::limits::Profile;
 use crate::bud::meter::Meter;
 #[cfg(test)]
@@ -108,7 +109,6 @@ impl VerifiedSymbol {
 /// The caller proves `root` itself against the record (a segment root under
 /// the segments root, or a later space the chain stores).
 #[must_use]
-#[cfg(test)]
 pub fn verify_proven(
     symbol: Symbol,
     root: &[u8; 32],
@@ -125,6 +125,88 @@ pub fn verify_proven(
         path,
     )
     .then_some(VerifiedSymbol(symbol))
+}
+
+/// A segment put together from symbols that each passed their own path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProvenSegment {
+    bytes: Vec<u8>,
+    whole_source: bool,
+}
+
+impl ProvenSegment {
+    /// The bytes, when they are the source symbols themselves. The root the
+    /// chain holds then fixes every one of them, so nothing is left to
+    /// check.
+    ///
+    /// Bytes decoded with a repair symbol are another matter: every symbol
+    /// is the one committed, but nothing yet says that the committed repair
+    /// symbols were coded from the committed source. They come back as the
+    /// error, for the caller to hold against the segment digest or the
+    /// object commitment.
+    ///
+    /// # Errors
+    ///
+    /// The undecided bytes.
+    pub fn settled(self) -> Result<Vec<u8>, Vec<u8>> {
+        if self.whole_source {
+            Ok(self.bytes)
+        } else {
+            Err(self.bytes)
+        }
+    }
+}
+
+/// Put `segment` (of `segment_len` bytes under `profile`) together from
+/// proven symbols: its source symbols laid end to end when all are there,
+/// a decode otherwise. `None` when they do not suffice.
+#[must_use]
+pub fn verify_proven_segment(
+    segment: u64,
+    segment_len: u64,
+    profile: &Profile,
+    proven: &[VerifiedSymbol],
+) -> Option<ProvenSegment> {
+    let len = usize::try_from(segment_len).ok()?;
+    let size = usize::from(profile.symbol_size);
+    if size == 0 {
+        return None;
+    }
+    let k = len.div_ceil(size).max(1);
+    let mut source: Vec<Option<&[u8]>> = vec![None; k];
+    for symbol in proven.iter().map(VerifiedSymbol::symbol) {
+        if symbol.segment != segment || symbol.data.len() != size {
+            continue;
+        }
+        if let Some(slot) = source.get_mut(symbol.esi as usize) {
+            slot.get_or_insert(&symbol.data);
+        }
+    }
+    if let Some(whole) = source.into_iter().collect::<Option<Vec<&[u8]>>>() {
+        let mut bytes = whole.concat();
+        // The last symbol is zeros past the segment's end.
+        if bytes.get(len..)?.iter().any(|b| *b != 0) {
+            return None;
+        }
+        bytes.truncate(len);
+        return Some(ProvenSegment {
+            bytes,
+            whole_source: true,
+        });
+    }
+    let mut meter = space_budget(segment_len, 0, proven.len());
+    let bytes = trial_decode(
+        segment,
+        segment_len,
+        profile,
+        proven.iter().map(VerifiedSymbol::symbol),
+        &mut meter,
+    )
+    .ok()??;
+    (bytes.len() == len).then_some(ProvenSegment {
+        bytes,
+        whole_source: false,
+    })
 }
 
 /// Which symbol roots a recovered segment may have: the roots the caller
@@ -287,6 +369,12 @@ where
     Ok(dec.into_bytes())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread coded a segment's space to check it.
+    pub(crate) static SPACES_CODED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Code the committed space of `bytes`: its first `space` symbols.
 fn code_space(
     segment: u64,
@@ -297,6 +385,8 @@ fn code_space(
     if space > MAX_SPACE {
         return None;
     }
+    #[cfg(test)]
+    SPACES_CODED.with(|n| n.set(n.get() + 1));
     let enc = SegmentEncoder::new(segment, bytes, profile).ok()?;
     let k = enc.k();
     if space < k {

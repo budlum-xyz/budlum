@@ -53,6 +53,7 @@ const SEAL_KEY_TAG: &[u8] = b"BDLM_BUD_SEAL_KEY_V1";
 
 /// Domain tag for deriving the per-object 19-byte nonce prefix.
 const SEAL_NONCE_TAG: &[u8] = b"BDLM_BUD_SEAL_NONCE_V1";
+const UNPADDED_SALT_TAG: &[u8] = b"BDLM_BUD_UNPADDED_SALT_V1";
 
 /// Domain tag binding the sealed BOF-1 `content_digest` into AEAD associated data.
 const SEAL_AAD_TAG: &[u8] = b"BDLM_BUD_SEAL_AAD_V1";
@@ -282,6 +283,71 @@ pub fn padme_padded_len(raw_len: u64) -> u64 {
     }
 }
 
+/// How long a sealed object's inner frame is made. The network sees the
+/// object's length: Padme rounds it, `None` leaves the real one in sight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Padding {
+    /// Padded to its Padme bucket ([`padme_padded_len`]).
+    #[default]
+    Padme,
+    /// Not padded: the object is its ciphertext and tags, marked by
+    /// [`Flags::UNPADDED`].
+    None,
+}
+
+impl Padding {
+    /// The padding a header names.
+    #[must_use]
+    pub const fn of(flags: Flags) -> Self {
+        if flags.has(Flags::UNPADDED) {
+            Self::None
+        } else {
+            Self::Padme
+        }
+    }
+
+    /// The header flag bits of an object sealed this way.
+    #[must_use]
+    pub const fn flag(self) -> u8 {
+        match self {
+            Self::Padme => 0,
+            Self::None => Flags::UNPADDED,
+        }
+    }
+
+    /// The length of an inner frame that holds `used` bytes.
+    #[must_use]
+    pub fn frame_len(self, used: u64) -> u64 {
+        match self {
+            Self::Padme => padme_padded_len(used),
+            Self::None => used,
+        }
+    }
+
+    /// Whether an inner frame of `total` bytes may hold `used`: a bucket
+    /// for Padme, exactly them without padding.
+    #[must_use]
+    pub fn accepts(self, used: u64, total: u64) -> bool {
+        used <= total
+            && match self {
+                Self::Padme => padme_padded_len(total) == total,
+                Self::None => used == total,
+            }
+    }
+
+    /// The seal salt under this padding, from the salt the content derives.
+    /// The two frames of one content share every plaintext chunk but the
+    /// last: under one salt the last chunk would seal two plaintexts with
+    /// one nonce.
+    #[must_use]
+    pub fn salt(self, derived: [u8; SEAL_SALT_LEN]) -> [u8; SEAL_SALT_LEN] {
+        match self {
+            Self::Padme => derived,
+            Self::None => hash_fields_bytes(&[UNPADDED_SALT_TAG, &derived]),
+        }
+    }
+}
+
 /// The per-object keys, all derived from `(content_key, salt)`.
 struct ObjectKeys {
     aead_key: [u8; 32],
@@ -447,7 +513,7 @@ pub fn sealed_id_key(content_key: &ContentKey, salt: &[u8; SEAL_SALT_LEN]) -> Co
 
 /// The head of a sealed object's inner frame: the content length, the
 /// content codec and the length of its payload, each a varint. The payload
-/// follows, then zeros up to [`padme_padded_len`] of the whole frame.
+/// follows, then zeros up to the whole frame's [`Padding::frame_len`].
 #[must_use]
 pub fn sealed_inner_prefix(content_len: u64, codec: CodecId, payload_len: u64) -> Vec<u8> {
     let mut prefix = Vec::with_capacity(20);
@@ -474,7 +540,7 @@ pub fn parse_sealed_inner_prefix(bytes: &[u8]) -> Option<(u64, CodecId, u64, usi
 }
 
 /// The payload length of a sealed object whose inner frame is `inner_len`
-/// bytes (already its Padme bucket): the salt, then each 64 KiB chunk with
+/// bytes (already padded): the salt, then each 64 KiB chunk with
 /// its tag.
 #[must_use]
 pub fn sealed_payload_len(inner_len: u64) -> u64 {
@@ -572,9 +638,23 @@ pub fn seal_object(
     content_key: &ContentKey,
     object_salt: [u8; SEAL_SALT_LEN],
 ) -> Result<Object, SealBudError> {
+    seal_object_as(content, content_key, object_salt, Padding::Padme)
+}
+
+/// [`seal_object`] under a chosen [`Padding`].
+///
+/// # Errors
+///
+/// As [`seal_object`].
+pub fn seal_object_as(
+    content: &[u8],
+    content_key: &ContentKey,
+    object_salt: [u8; SEAL_SALT_LEN],
+    padding: Padding,
+) -> Result<Object, SealBudError> {
     let keys = object_keys(content_key, &object_salt);
     let cid = ContentId::sealed(&keys.id_key, content);
-    let mut inner = encode_inner_padme(content, &cid)?;
+    let mut inner = encode_inner_frame(&bud_codec::select(content), &cid, padding)?;
     let sealed = encrypt_chunks(&keys, &sealed_aad(&cid.digest), &inner);
     inner.zeroize();
     let ciphertext = sealed?;
@@ -583,7 +663,7 @@ pub fn seal_object(
     payload.extend_from_slice(&object_salt);
     payload.extend_from_slice(&ciphertext);
 
-    let flags = Flags::from_byte(Flags::SEALED)?;
+    let flags = Flags::from_byte(Flags::SEALED | padding.flag())?;
     Ok(Object {
         header: Header {
             flags,
@@ -619,7 +699,7 @@ pub fn seal_object_raw(
         codec: CODEC_RAW,
         payload: content.to_vec(),
     };
-    let mut inner = encode_inner_padme_selected(&raw, &cid)?;
+    let mut inner = encode_inner_frame(&raw, &cid, Padding::Padme)?;
     let sealed = encrypt_chunks(&keys, &sealed_aad(&cid.digest), &inner);
     inner.zeroize();
     let ciphertext = sealed?;
@@ -674,8 +754,13 @@ pub fn open_sealed_object(
     {
         return Err(SealBudError::NotSealedObject);
     }
+    let padding = Padding::of(object.header.flags);
+    let min_frame = match padding {
+        Padding::Padme => usize::try_from(MIN_SEALED_BUCKET_BYTES).unwrap_or(64),
+        Padding::None => 1,
+    };
     let min_len = SEAL_SALT_LEN
-        .saturating_add(usize::try_from(MIN_SEALED_BUCKET_BYTES).unwrap_or(64))
+        .saturating_add(min_frame)
         .saturating_add(SEAL_AUTH_TAG_LEN);
     if object.payload.len() < min_len {
         return Err(SealBudError::TruncatedPayload);
@@ -703,7 +788,13 @@ pub fn open_sealed_object(
             }
         }
     }
-    let decoded = decode_inner_padme(&inner, object.header.content_digest, &keys.id_key, meter);
+    let decoded = decode_inner_frame(
+        &inner,
+        object.header.content_digest,
+        &keys.id_key,
+        padding,
+        meter,
+    );
     inner.zeroize();
     decoded
 }
@@ -814,13 +905,15 @@ fn sealed_owner_commitment(owner_public_key: &[u8], salt: &[u8; SEAL_SALT_LEN]) 
     hash_fields_bytes(&[OWNER_COMMIT_TAG, salt, owner_public_key])
 }
 
+#[cfg(test)]
 fn encode_inner_padme(content: &[u8], cid: &ContentId) -> Result<Vec<u8>, SealBudError> {
-    encode_inner_padme_selected(&bud_codec::select(content), cid)
+    encode_inner_frame(&bud_codec::select(content), cid, Padding::Padme)
 }
 
-fn encode_inner_padme_selected(
+fn encode_inner_frame(
     selected: &bud_codec::Selected,
     cid: &ContentId,
+    padding: Padding,
 ) -> Result<Vec<u8>, SealBudError> {
     let mut inner = Vec::with_capacity(selected.payload.len().saturating_add(32));
     varint::write(&mut inner, cid.len);
@@ -828,7 +921,7 @@ fn encode_inner_padme_selected(
     varint::write(&mut inner, selected.payload.len() as u64);
     inner.extend_from_slice(&selected.payload);
 
-    let bucket_len_u64 = padme_padded_len(inner.len() as u64);
+    let bucket_len_u64 = padding.frame_len(inner.len() as u64);
     let bucket_len =
         usize::try_from(bucket_len_u64).map_err(|_| SealBudError::MalformedInnerFrame)?;
     if inner.len() < bucket_len {
@@ -837,16 +930,13 @@ fn encode_inner_padme_selected(
     Ok(inner)
 }
 
-fn decode_inner_padme(
+fn decode_inner_frame(
     inner: &[u8],
     content_digest: [u8; 32],
     content_key: &ContentKey,
+    padding: Padding,
     meter: &mut Meter,
 ) -> Result<Vec<u8>, SealBudError> {
-    let expected_bucket = padme_padded_len(inner.len() as u64);
-    if expected_bucket != inner.len() as u64 {
-        return Err(SealBudError::MalformedInnerFrame);
-    }
     let (real_len, used1) =
         varint::read(inner, 9).map_err(|_| SealBudError::MalformedInnerFrame)?;
     let rest1 = inner
@@ -868,10 +958,11 @@ fn decode_inner_padme(
     let compressed = after_vars
         .get(..comp_len)
         .ok_or(SealBudError::MalformedInnerFrame)?;
-    let padding = after_vars
+    let tail = after_vars
         .get(comp_len..)
         .ok_or(SealBudError::MalformedInnerFrame)?;
-    if padding.iter().any(|b| *b != 0) {
+    let total = inner.len() as u64;
+    if !padding.accepts(total - tail.len() as u64, total) || tail.iter().any(|b| *b != 0) {
         return Err(SealBudError::MalformedInnerFrame);
     }
 
@@ -1073,7 +1164,13 @@ fn open_sealed_object_field_native(
             .get(..inner_len)
             .ok_or(SealBudError::MalformedInnerFrame)?;
         let keys = object_keys(content_key, &salt);
-        decode_inner_padme(inner, object.header.content_digest, &keys.id_key, meter)
+        decode_inner_frame(
+            inner,
+            object.header.content_digest,
+            &keys.id_key,
+            Padding::Padme,
+            meter,
+        )
     })();
     decoded.zeroize();
     out
@@ -1415,6 +1512,38 @@ mod tests {
     /// Sealed content above the old 64 MiB codec ceiling opens: raw content
     /// skips the codec entirely, compressible content travels in the block
     /// frame.
+    #[test]
+    fn an_unpadded_sealed_object_is_its_ciphertext_and_tags() {
+        let key = ContentKey([0x31; 32]);
+        let salt = [0x32; SEAL_SALT_LEN];
+        for content in [&b"x"[..], &[0u8; 100_000], b"a short note"] {
+            let object = seal_object_as(content, &key, salt, Padding::None).unwrap();
+            let selected = bud_codec::select(content);
+            let head = sealed_inner_prefix(
+                content.len() as u64,
+                selected.codec,
+                selected.payload.len() as u64,
+            );
+            let frame = head.len() + selected.payload.len();
+            let tags = frame.div_ceil(SEAL_CHUNK_LEN) * SEAL_AUTH_TAG_LEN;
+            assert_eq!(object.payload.len(), SEAL_SALT_LEN + frame + tags);
+            let open = |o: &Object| open_sealed_object(o, &key, &mut Meter::new(1 << 24, 1 << 20));
+            assert_eq!(open(&object).unwrap(), content);
+
+            // A frame of either kind is refused under the other's flag.
+            let mut dressed = object.clone();
+            dressed.header.flags = Flags::from_byte(Flags::SEALED).unwrap();
+            let padded = seal_object(content, &key, salt).unwrap();
+            let mut bare = padded.clone();
+            bare.header.flags = Flags::from_byte(Flags::SEALED | Flags::UNPADDED).unwrap();
+            if padme_padded_len(frame as u64) != frame as u64 {
+                assert!(open(&dressed).is_err());
+                assert!(open(&bare).is_err());
+            }
+            assert_eq!(open(&padded).unwrap(), content);
+        }
+    }
+
     #[test]
     fn sealed_content_past_64_mib_opens_raw_and_framed() {
         let len = (64usize << 20) + 1;

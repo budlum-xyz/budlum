@@ -209,12 +209,22 @@ impl ObjectRoots {
     #[must_use]
     pub fn of(record: &ObjectRecord, custody: &Custody) -> Self {
         Self {
+            spaces: custody.spaces.clone(),
+            ..Self::of_record(record)
+        }
+    }
+
+    /// The roots the record alone proves: a reader without the chain's
+    /// state checks the committed space, and not a space opened later.
+    #[must_use]
+    pub fn of_record(record: &ObjectRecord) -> Self {
+        Self {
             segments_root: record.segments_root,
             segments: Segmentation::new(record.object_len, &record.profile)
                 .map_or(0, |s| s.count()),
             symbols_per_segment: record.symbols_per_segment,
             tail_symbols: record.tail_symbols,
-            spaces: custody.spaces.clone(),
+            spaces: Vec::new(),
         }
     }
 

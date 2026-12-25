@@ -14,7 +14,7 @@ use super::super::holdings::{ObjectRoots, Renewal};
 use super::super::limits::Profile;
 use super::super::registry::{Address, BudRegistry, ObjectKey};
 use super::super::repair::RepairError;
-use super::super::segment::Segmentation;
+use super::super::segment::{SegmentHint, Segmentation};
 use super::super::symbol_protocol::{verify_item, VerifiedSymbolItem};
 
 /// A live share the repairer can read symbols from.
@@ -128,6 +128,8 @@ pub struct RebuiltSegment {
     segment: verify::VerifiedSegment,
     root: [u8; 32],
     path: Vec<super::super::custody::PathStep>,
+    /// The segment's digest hint, when a source kept one.
+    hint: Option<SegmentHint>,
     /// The symbols and leaves of the last space asked for, by first ESI.
     space: Option<(u32, Vec<VerifiedSymbol>, Vec<(u32, [u8; 32])>)>,
 }
@@ -176,10 +178,16 @@ impl RebuiltSegment {
         } else {
             RepairError::SegmentUnrecoverable
         })?;
+        let hint = live
+            .iter()
+            .filter_map(|item| item.hint.as_ref())
+            .find(|h| h.proves(&job.object, job.segment, job.roots.segments))
+            .cloned();
         Ok(Self {
             segment,
             root,
             path,
+            hint,
             space: None,
         })
     }
@@ -234,7 +242,12 @@ impl RebuiltSegment {
             } else {
                 proof
             };
-            out.push(VerifiedSymbolItem { symbol, proof });
+            let hint = out.is_empty().then(|| self.hint.clone()).flatten();
+            out.push(VerifiedSymbolItem {
+                symbol,
+                proof,
+                hint,
+            });
         }
         Ok(out)
     }

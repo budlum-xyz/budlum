@@ -13,8 +13,9 @@
 use super::client::{cut_share, shares_from_answer, Share};
 use super::custody::prove_segment_root;
 use super::fountain::Symbol;
-use super::pipeline::ObjectRecord;
+use super::pipeline::{segment_hints, ObjectRecord};
 use super::registry::{Address, BudQuery, BudRegistry, ObjectKey};
+use super::segment::SegmentHint;
 use super::symbol_protocol::VerifiedSymbolItem;
 use super::upload::FinishedUploadSession;
 use serde_json::{json, Value};
@@ -70,6 +71,7 @@ struct Queued {
     record: ObjectRecord,
     segments: Vec<Vec<Symbol>>,
     roots: Vec<[u8; 32]>,
+    hints: Vec<SegmentHint>,
     bytes: u64,
     queued_at: u64,
     /// `(segment, holder)` -> its state and the batches still out.
@@ -141,6 +143,7 @@ impl DeliveryQueue {
         let mut entry = Queued {
             bytes: segments.iter().flatten().map(|s| s.data.len() as u64).sum(),
             record: done.record.clone(),
+            hints: segment_hints(&done.record, &segments),
             segments,
             roots: std::mem::take(&mut done.segment_roots),
             queued_at: now_sec,
@@ -216,7 +219,7 @@ impl DeliveryQueue {
                 else {
                     continue;
                 };
-                let Ok(batches) = cut_share(key, symbols, &path, &share) else {
+                let Ok(batches) = cut_share(key, symbols, &path, e.hints.get(index), &share) else {
                     continue;
                 };
                 *slot = (ShareState::Sending, batches.len());

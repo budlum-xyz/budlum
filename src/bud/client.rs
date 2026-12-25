@@ -37,6 +37,8 @@ use super::pipeline::{
     PipelineError, PreparedUpload, SpacePlan,
 };
 use super::registry::{Address, NftId, ObjectKey};
+use super::seal::Padding;
+use super::segment::SegmentHint;
 use super::stream::{view_stream, Reopen, SegmentFetch, StreamUpload};
 use super::symbol_protocol::{
     build_symbol_range_response_with_path, SymbolRangeRequest, VerifiedSymbolItem,
@@ -202,12 +204,13 @@ pub fn fetch_segment_via(
                     fetch.roots.push(claim);
                 }
             }
-            let batch = symbols_from_answer(&answer);
-            if batch.is_empty() {
+            let (items, symbols) = symbols_from_answer(&answer);
+            if items.is_empty() && symbols.is_empty() {
                 break;
             }
-            got = got.saturating_add(batch.len() as u64);
-            fetch.symbols.extend(batch);
+            got = got.saturating_add((items.len() + symbols.len()) as u64);
+            fetch.items.extend(items);
+            fetch.symbols.extend(symbols);
             esi = esi.saturating_add(count);
         }
         if got >= need {
@@ -217,11 +220,22 @@ pub fn fetch_segment_via(
     Ok(fetch)
 }
 
-/// The symbols of a `bud_storageGetSymbols` answer. They are checked later,
-/// against the record, by `open_view`.
+/// The symbols of a `bud_storageGetSymbols` answer: those with a custody
+/// proof, and the rest. The reader checks both against the record.
 #[must_use]
-fn symbols_from_answer(answer: &Value) -> Vec<Symbol> {
-    answer
+fn symbols_from_answer(answer: &Value) -> (Vec<VerifiedSymbolItem>, Vec<Symbol>) {
+    let items: Vec<VerifiedSymbolItem> = answer
+        .get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| serde::Deserialize::deserialize(item).ok())
+        .collect();
+    let proven: std::collections::BTreeSet<(u64, u32)> = items
+        .iter()
+        .map(|i| (i.symbol.segment, i.symbol.esi))
+        .collect();
+    let bare = answer
         .get("symbols")
         .and_then(Value::as_array)
         .map(|items| {
@@ -234,9 +248,11 @@ fn symbols_from_answer(answer: &Value) -> Vec<Symbol> {
                         data: hex::decode(s.get("data_hex")?.as_str()?).ok()?,
                     })
                 })
+                .filter(|s| !proven.contains(&(s.segment, s.esi)))
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    (items, bare)
 }
 
 /// The segment roots a `bud_storageGetSymbols` answer claims, each with its
@@ -388,7 +404,8 @@ pub fn prepare_upload_stream<'a>(
 
 /// [`seal`] streamed: the salt derives from the root, the path and the
 /// content as [`seal`] derives it, read in one more pass, so the streamed
-/// object is the object [`seal`] makes of the same bytes.
+/// object is the object [`seal`] makes of the same bytes. Padme is the
+/// default; without padding the network sees the file's real length.
 ///
 /// # Errors
 ///
@@ -401,6 +418,7 @@ pub fn seal_stream<'a>(
     symbols_per_segment: impl Into<SpacePlan>,
     limits: &BudLimits,
     spool_dir: &std::path::Path,
+    padding: Padding,
 ) -> Result<StreamUpload<'a>, ClientError> {
     let reader = source
         .reopen()
@@ -411,12 +429,13 @@ pub fn seal_stream<'a>(
     Ok(StreamUpload::sealed(
         source,
         &root.content_key(device, index),
-        salt,
+        padding.salt(salt),
         &Profile::P0,
         limits,
         symbols_per_segment,
         spool_dir,
-    )?)
+    )?
+    .padded(padding)?)
 }
 
 /// `open_view` streamed: segment by segment, each accepted only under a
@@ -479,12 +498,19 @@ fn share_items(
     let path = prepared
         .segment_path(share.segment)
         .ok_or(ClientError::ShareOutOfRange)?;
-    cut_share(&prepared.record.commitment, symbols, &path, share)
+    let hints = prepared.segment_hints();
+    cut_share(
+        &prepared.record.commitment,
+        symbols,
+        &path,
+        hints.get(index),
+        share,
+    )
 }
 
 /// `share_items` for one segment a streaming upload hands over: its
 /// committed symbols in ESI order and the path from its root to the
-/// record's segments root.
+/// record's segments root. The first item of every batch carries `hint`.
 ///
 /// # Errors
 ///
@@ -494,6 +520,7 @@ pub fn cut_share(
     object: &ObjectKey,
     symbols: &[Symbol],
     path: &[PathStep],
+    hint: Option<&SegmentHint>,
     share: &Share,
 ) -> Result<Vec<Vec<VerifiedSymbolItem>>, ClientError> {
     let end = share
@@ -517,10 +544,13 @@ pub fn cut_share(
             first_esi: first,
             count,
         };
-        let resp = build_symbol_range_response_with_path(&req, &leaves, path, symbols)
+        let mut resp = build_symbol_range_response_with_path(&req, &leaves, path, symbols)
             .map_err(|_| ClientError::ShareOutOfRange)?;
         if u64::from(count) != resp.items.len() as u64 {
             return Err(ClientError::ShareOutOfRange);
+        }
+        if let Some(head) = resp.items.first_mut() {
+            head.hint = hint.cloned();
         }
         batches.push(resp.items);
         first = first.saturating_add(count);
@@ -810,6 +840,7 @@ mod tests {
             space(),
             &BudLimits::default(),
             &std::env::temp_dir(),
+            Padding::default(),
         )
         .unwrap();
         assert_eq!(streamed.record().unwrap().0, prepared.record);

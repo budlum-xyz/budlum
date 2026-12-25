@@ -269,6 +269,7 @@ fn an_interrupted_composite_upload_resumes_without_registering_twice() {
         span: 1000,
         parts: Vec::new(),
         maps: Vec::new(),
+        unpadded: false,
     };
     assert_eq!(journal.missing(), vec![0, 1, 2, 3, 4]);
     journal.record(1, &[1; 32], None);

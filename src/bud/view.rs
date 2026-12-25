@@ -361,6 +361,51 @@ fn isolate_verified_segment_symbols(
     Vec::new()
 }
 
+/// Symbols past the source count a decode takes when a source symbol is
+/// missing: it then fails about once in ten million.
+const DECODE_SLACK: u64 = 2;
+
+/// Whether `have` decodes `segment`: all its source symbols, or its count
+/// and [`DECODE_SLACK`] more.
+fn suffices(layout: &Segmentation, segment: u64, have: &[VerifiedSymbol]) -> bool {
+    let Some(k) = layout.source_symbols(segment).map(|k| k.max(1)) else {
+        return false;
+    };
+    let source = have.iter().filter(|s| u64::from(s.esi()) < k).count() as u64;
+    source == k || have.len() as u64 >= k + DECODE_SLACK
+}
+
+/// Add to `have` what the holder of `share` answers with proofs, each
+/// symbol checked under the segment's root and taken once.
+fn collect_proven<N: NetworkSymbolSource>(
+    network: &N,
+    roots: &ObjectRoots,
+    record: &ObjectRecord,
+    key: &ObjectKey,
+    (segment, share): (u64, &Share),
+    have: &mut Vec<VerifiedSymbol>,
+) {
+    let mut seen: BTreeSet<u32> = have.iter().map(VerifiedSymbol::esi).collect();
+    let end = share.first_esi.saturating_add(share.symbols);
+    let mut at = share.first_esi;
+    while at < end {
+        let count = (end - at).min(super::symbol_protocol::MAX_SYMBOLS_PER_REQUEST);
+        for item in network.fetch_proven_symbols(&share.validator, key, segment, at, count) {
+            if let Ok(symbol) = super::symbol_protocol::verify_item_symbol(
+                roots,
+                record.profile.symbol_size,
+                segment,
+                &item,
+            ) {
+                if seen.insert(symbol.esi()) {
+                    have.push(symbol);
+                }
+            }
+        }
+        at = at.saturating_add(count);
+    }
+}
+
 fn collect_verified_for_live_key<N: NetworkSymbolSource>(
     registry: &BudRegistry,
     resolved_key: &ObjectKey,
@@ -396,6 +441,22 @@ fn collect_verified_for_live_key<N: NetworkSymbolSource>(
             }
         }
     }
+
+    let segmentation = Segmentation::new(record.object_len, &record.profile).ok_or(
+        ViewBudError::Pipeline(PipelineError::Fountain(FountainError::InvalidProfile)),
+    )?;
+    // Symbols with a proof are checked one by one, which codes nothing. A
+    // segment they suffice for needs no second look: the bytes decoded from
+    // them are held to the object's commitment.
+    let mut proven_symbols: BTreeMap<u64, Vec<VerifiedSymbol>> = BTreeMap::new();
+    for (seg, sh) in &shares_ordered {
+        let have = proven_symbols.entry(*seg).or_default();
+        if !suffices(&segmentation, *seg, have) {
+            collect_proven(network, &roots, &record, resolved_key, (*seg, sh), have);
+        }
+    }
+    proven_symbols.retain(|seg, have| suffices(&segmentation, *seg, have));
+    shares_ordered.retain(|(seg, _)| !proven_symbols.contains_key(seg));
 
     let expected_sym_len = usize::from(record.profile.symbol_size);
     let mut per_segment_batches: BTreeMap<u64, Vec<Vec<Symbol>>> = BTreeMap::new();
@@ -433,13 +494,14 @@ fn collect_verified_for_live_key<N: NetworkSymbolSource>(
         per_segment_batches.entry(seg).or_default().push(clean);
     }
 
-    let segmentation = Segmentation::new(record.object_len, &record.profile).ok_or(
-        ViewBudError::Pipeline(PipelineError::Fountain(FountainError::InvalidProfile)),
-    )?;
     let seg_count = segmentation.count();
     let mut first_missing: Option<u64> = None;
     let mut collected = Vec::new();
     for seg in 0..seg_count {
+        if let Some(have) = proven_symbols.remove(&seg) {
+            collected.extend(have);
+            continue;
+        }
         let (Some(batches), Some(seg_len)) = (per_segment_batches.get(&seg), segmentation.len(seg))
         else {
             first_missing.get_or_insert(seg);

@@ -474,6 +474,16 @@ impl Mempool {
         // every other zero-address sender, so no special case is needed
         // here. A blanket zero-address exemption would let an attacker mint
         // unsigned transactions from 0x00..00.
+        //
+        // The custody proofs ride in the witness: neither the hash nor the
+        // signature covers them, only the digest in the body. They are held
+        // to it before the cache is asked, or a transaction that was accepted
+        // once would come back with other proofs and skip the check.
+        if !tx.custody_proofs_are_bound() {
+            return Err(MempoolError::InvalidTransaction(
+                "the custody proofs are not the ones the body commits to".into(),
+            ));
+        }
         let registry_commitment = self.scheme_registry.commitment();
         // The authorization is part of the cache key. Folded into empty bytes on
         // an encode failure, two transactions that differ only in it would share
@@ -2368,6 +2378,34 @@ mod tests {
                 "only one equal-fee entry should be evicted"
             );
         }
+    }
+
+    #[test]
+    fn a_cached_transaction_never_comes_back_with_other_custody_proofs() {
+        let mut pool = Mempool::new(MempoolConfig {
+            min_fee: 0,
+            ..MempoolConfig::default()
+        });
+        let tx = create_test_tx_from_seed(0x78, 0, 1);
+        let mut forged = tx.clone();
+        forged.custody_proofs = vec![crate::bud::custody::CustodyProof {
+            segment: 0,
+            esi: 0,
+            position: 0,
+            sub_block: 0,
+            bytes: [0; crate::bud::custody::SUB_BLOCK],
+            symbol_path: Vec::new(),
+            root_path: Vec::new(),
+            segment_root: [0; 32],
+            segment_path: Vec::new(),
+        }];
+        assert_eq!(forged.calculate_hash(), tx.hash, "the hash does not see it");
+        let hash = tx.hash.clone();
+        pool.add_transaction(tx).expect("admitted");
+        pool.remove_transaction(&hash).expect("removed");
+        assert_eq!(pool.authority_cache.len(), 1);
+        let refusal = pool.add_transaction(forged).expect_err("unbound proofs");
+        assert!(matches!(refusal, MempoolError::InvalidTransaction(_)));
     }
 
     #[test]

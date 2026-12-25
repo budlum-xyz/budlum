@@ -14,17 +14,17 @@
 use super::custody::{
     prove, sub_block_count, symbol_leaf, verify_symbol_root_path, CustodyProof, ProofContext,
 };
-#[cfg(test)]
 use super::fountain::verify::{self, VerifiedSymbol};
 use super::fountain::Symbol;
 use super::registry::{Address, BudRegistry, ObjectKey, ObjectRoots, SymbolRoot, View};
+use super::segment::SegmentHint;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// libp2p protocol identifier for client symbol reads.
-pub const SYMBOLS_PROTOCOL_ID: &str = "/budlum/bud/symbols/1";
+pub const SYMBOLS_PROTOCOL_ID: &str = "/budlum/bud/symbols/2";
 
 /// libp2p protocol identifier for pushing custody shares to holders.
-pub const CUSTODY_PROTOCOL_ID: &str = "/budlum/bud/custody/1";
+pub const CUSTODY_PROTOCOL_ID: &str = "/budlum/bud/custody/2";
 
 /// Maximum symbols a peer may request in one `/budlum/bud/symbols/1` message.
 pub const MAX_SYMBOLS_PER_REQUEST: u32 = 64;
@@ -102,6 +102,10 @@ pub struct VerifiedSymbolItem {
     pub symbol: Symbol,
     /// Merkle proof of sub-block 0 under the segment's symbol root.
     pub proof: CustodyProof,
+    /// The segment's digest with its path to the object commitment, on the
+    /// first item of a batch. It is checked before it is kept.
+    #[serde(default)]
+    pub hint: Option<SegmentHint>,
 }
 
 /// Response message on `/budlum/bud/symbols/1`.
@@ -242,6 +246,7 @@ pub fn build_symbol_range_response_with_path(
                 items.push(VerifiedSymbolItem {
                     symbol: sym.clone(),
                     proof: proof.with_segment_path(segment_path.to_vec()),
+                    hint: None,
                 });
             }
         }
@@ -401,7 +406,6 @@ pub fn verify_item(
 /// # Errors
 ///
 /// [`SymbolProtocolError::BadMerkleProof`] if any check fails.
-#[cfg(test)]
 pub fn verify_item_symbol(
     roots: &ObjectRoots,
     symbol_size: u16,
@@ -461,6 +465,13 @@ impl BudSymbolStore {
                 return Err(SymbolProtocolError::BadMerkleProof);
             }
             verify_item_against_entry(&view, holder, segment, item)?;
+            if item
+                .hint
+                .as_ref()
+                .is_some_and(|h| !h.proves(&view.record.commitment, segment, view.segments()))
+            {
+                return Err(SymbolProtocolError::BadMerkleProof);
+            }
         }
         let slot = self.slots.entry((*holder, live_key, segment)).or_default();
         for item in items {

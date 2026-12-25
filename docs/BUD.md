@@ -335,6 +335,10 @@ unlinkable view grants (`src/bud/grants.rs`), and cryptographic erasure
 2. The inner frame is `varint(len) || varint(codec) || varint(compressed_len) ||
    compressed`, zero-padded to the deterministic Padme bucket length
    (`padme_padded_len`), capping length side-channel leakage to `O(log log L)` bits.
+   `bud storage put --no-pad` leaves the frame as long as it is: the header
+   carries `Flags::UNPADDED` (`bit4`, only beside `bit0`), the reader takes the
+   frame only without a tail, and the network then sees the real length. The
+   command says so before it uploads.
 3. The BOF-1 header sets `flags |= FLAG_SEALED` (`bit0`) and writes `content_len = 0`
    on chain and on wire so the true plaintext size never appears in public metadata.
 

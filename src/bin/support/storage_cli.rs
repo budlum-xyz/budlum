@@ -37,7 +37,8 @@ use budlum_core::bud::pipeline::{
 };
 use budlum_core::bud::placement::{Durability, RULE_2};
 use budlum_core::bud::registry::ObjectKey;
-use budlum_core::bud::segment::{commit_object, Segmentation};
+use budlum_core::bud::seal::Padding;
+use budlum_core::bud::segment::{commit_object, SegmentHint, Segmentation};
 use budlum_core::bud::stream::{FileSource, Reopen, SegmentFetch, StreamUpload};
 use budlum_core::bud::tx::BudTx;
 use budlum_core::bud::visibility::{self, Visibility};
@@ -86,6 +87,10 @@ pub(super) enum StorageAction {
         /// Upload in the open: anyone reads it.
         #[arg(long)]
         public: bool,
+        /// Seal without padding. The object is then as long as its
+        /// ciphertext, and its length on the chain tells the file's.
+        #[arg(long, conflicts_with = "public")]
+        no_pad: bool,
         /// How many holders may vanish before the object is in danger, and
         /// so what it costs: kale (a third of them), denge (a fifth), yalin
         /// (an eighth). It is fixed for the object's life.
@@ -497,6 +502,7 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             signer,
             file,
             public,
+            no_pad,
             class,
             lifetime,
             mint,
@@ -511,6 +517,10 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
         } => {
             let mut s = Session::open(rpc_url, signer, *wait_secs)?;
             s.class = *class;
+            if *no_pad {
+                s.padding = Padding::None;
+                println!("no padding: the object's real length will be visible on the chain");
+            }
             let name = match name {
                 Some(n) => n.clone(),
                 None => file
@@ -1684,6 +1694,8 @@ struct Session {
     fee: Option<u64>,
     /// The durability class this run stores under.
     class: Durability,
+    /// How this run pads what it seals.
+    padding: Padding,
     next_nonce: Option<u64>,
     wait: Duration,
     /// The chain's limits, read from the first plan this run asks for: a
@@ -1710,6 +1722,7 @@ impl Session {
             state_dir,
             fee: signer.fee,
             class: Durability::Kale,
+            padding: Padding::Padme,
             next_nonce: None,
             wait: Duration::from_secs(wait_secs),
             limits: std::cell::OnceCell::new(),
@@ -1901,11 +1914,13 @@ impl Session {
     fn deliver(&self, prepared: &PreparedUpload) -> Result<(), String> {
         let object = prepared.record.commitment;
         let mut wait = Wait::until(Instant::now() + self.wait);
+        let mut hints = prepared.segment_hints().into_iter();
         for (segment, symbols) in (0u64..).zip(&prepared.segments) {
+            let hint = hints.next();
             let path = prepared
                 .segment_path(segment)
                 .ok_or("the upload has no path for a segment")?;
-            self.deliver_segment(&object, segment, symbols, &path, &mut wait)?;
+            self.deliver_segment(&object, segment, symbols, (&path, hint.as_ref()), &mut wait)?;
         }
         println!("delivered {}", hex::encode(object));
         Ok(())
@@ -1928,7 +1943,8 @@ impl Session {
                 .then(|| prove_segment_root(roots, index))
                 .flatten()
                 .ok_or(PipelineError::CommitmentMismatch)?;
-            self.deliver_segment(object, segment, symbols, &path, &mut wait)
+            let hint = stream.segment_hint(segment);
+            self.deliver_segment(object, segment, symbols, (&path, hint.as_ref()), &mut wait)
                 .map_err(|e| {
                     failure = Some(e);
                     PipelineError::ContentMismatch
@@ -1956,7 +1972,7 @@ impl Session {
         object: &ObjectKey,
         segment: u64,
         symbols: &[Symbol],
-        path: &[PathStep],
+        (path, hint): (&[PathStep], Option<&SegmentHint>),
         wait: &mut Wait,
     ) -> Result<(), String> {
         let object_hex = hex::encode(object);
@@ -1982,7 +1998,7 @@ impl Session {
             std::thread::sleep(POLL);
         };
         for share in &shares {
-            for batch in client::cut_share(object, symbols, path, share)
+            for batch in client::cut_share(object, symbols, path, hint, share)
                 .map_err(|e| format!("cutting a share: {e}"))?
             {
                 let items = serde_json::to_value(&batch).map_err(|e| e.to_string())?;
@@ -2025,7 +2041,7 @@ impl Session {
         let (record, seg) = self.record_of(object)?;
         let mut symbols = Vec::new();
         for segment in 0..seg.count() {
-            symbols.extend(self.fetch_segment(object, &seg, segment)?.symbols);
+            symbols.extend(self.fetch_segment(object, &seg, segment)?.into_symbols());
         }
         Ok((record, symbols))
     }
@@ -2075,7 +2091,7 @@ impl Session {
             let (base_record, _) = self.record_of(&base)?;
             let mut symbols = Vec::new();
             for segment in 0..seg.count() {
-                symbols.extend(self.fetch_segment(object, &seg, segment)?.symbols);
+                symbols.extend(self.fetch_segment(object, &seg, segment)?.into_symbols());
             }
             let content = if client::derivative_base_in_memory(base_record.content_id.len) {
                 let mut base_content = Vec::new();
@@ -2550,7 +2566,16 @@ fn code<'a>(
 ) -> Result<StreamUpload<'a>, String> {
     match visibility {
         EntryVisibility::Sealed => {
-            client::seal_stream(source, &s.root, path, space, s.limits()?, &s.state_dir)
+            let limits = s.limits()?;
+            client::seal_stream(
+                source,
+                &s.root,
+                path,
+                space,
+                limits,
+                &s.state_dir,
+                s.padding,
+            )
         }
         EntryVisibility::Public => {
             client::prepare_upload_stream(source, None, space, s.limits()?, &s.state_dir)
@@ -2595,14 +2620,17 @@ fn deliver_cmd(s: &mut Session, target: Option<&str>, file: Option<&Path>) -> Re
     }
     // The seal salt derives from the Data Root, the path and the content,
     // so any device of this wallet rebuilds the same object.
-    let stream = code(
-        s,
-        &source,
-        entry.visibility,
-        (entry.device, entry.index),
-        coded_space(&answer)?,
-    )?;
-    let (record, roots) = stream.record().map_err(|e| format!("coding: {e:?}"))?;
+    let space = coded_space(&answer)?;
+    let path = (entry.device, entry.index);
+    let mut stream = code(s, &source, entry.visibility, path, space)?;
+    let (mut record, mut roots) = stream.record().map_err(|e| format!("coding: {e:?}"))?;
+    // The catalog does not say how the object was padded: the other way is
+    // tried before the file is called another one.
+    if record.commitment != t.object && entry.visibility == EntryVisibility::Sealed {
+        s.padding = Padding::None;
+        stream = code(s, &source, entry.visibility, path, space)?;
+        (record, roots) = stream.record().map_err(|e| format!("coding: {e:?}"))?;
+    }
     if record.commitment != t.object {
         return Err(format!(
             "{} does not rebuild object {}",

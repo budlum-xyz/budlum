@@ -1035,7 +1035,7 @@ impl BudRpcSource {
                 };
                 match budlum_core::bud::client::fetch_segment_via(&call, &commitment, &seg, segment)
                 {
-                    Ok(fetched) if !fetched.symbols.is_empty() => return Ok(fetched),
+                    Ok(fetched) if !fetched.is_empty() => return Ok(fetched),
                     Ok(_) => last = format!("{url}: no holder answered a symbol"),
                     Err(e) => last = format!("{url}: {e}"),
                 }
@@ -2884,11 +2884,12 @@ mod tests {
                     };
                     let symbols = &up.segments[usize::try_from(segment).unwrap()];
                     let path = up.segment_path(segment).unwrap();
-                    let items: Vec<_> = cut_share(&up.record.commitment, symbols, &path, &share)
-                        .unwrap()
-                        .into_iter()
-                        .flatten()
-                        .collect();
+                    let items: Vec<_> =
+                        cut_share(&up.record.commitment, symbols, &path, None, &share)
+                            .unwrap()
+                            .into_iter()
+                            .flatten()
+                            .collect();
                     serde_json::json!({
                         "symbols": items.iter().map(|i| serde_json::json!({
                             "segment": i.symbol.segment,
@@ -2989,7 +2990,7 @@ mod tests {
                     let symbols = &up.segments[usize::try_from(segment).unwrap()];
                     let path = up.segment_path(segment).unwrap();
                     let mut items: Vec<_> =
-                        cut_share(&up.record.commitment, symbols, &path, &share)
+                        cut_share(&up.record.commitment, symbols, &path, None, &share)
                             .unwrap()
                             .into_iter()
                             .flatten()

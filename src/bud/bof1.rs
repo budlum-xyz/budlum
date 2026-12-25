@@ -74,7 +74,11 @@ impl Flags {
     pub const HAS_BASE: u8 = 1 << 2;
     /// The object depends on a shared compression context.
     pub const HAS_CONTEXT: u8 = 1 << 3;
-    const KNOWN: u8 = Self::SEALED | Self::LIVE | Self::HAS_BASE | Self::HAS_CONTEXT;
+    /// The sealed frame is not padded: the object's length is its
+    /// ciphertext's, and so tells the content's.
+    pub const UNPADDED: u8 = 1 << 4;
+    const KNOWN: u8 =
+        Self::SEALED | Self::LIVE | Self::HAS_BASE | Self::HAS_CONTEXT | Self::UNPADDED;
 
     /// Flags from their byte. Unknown bits are refused.
     ///
@@ -83,6 +87,11 @@ impl Flags {
     /// [`Bof1Error::UnknownFlags`].
     pub const fn from_byte(b: u8) -> Result<Self, Bof1Error> {
         if b & !Self::KNOWN != 0 {
+            return Err(Bof1Error::UnknownFlags(b));
+        }
+        // Only a sealed frame is ever padded: the bit says nothing on
+        // public content, and one content has one header.
+        if b & Self::UNPADDED != 0 && b & Self::SEALED == 0 {
             return Err(Bof1Error::UnknownFlags(b));
         }
         Ok(Self(b))
@@ -108,7 +117,7 @@ pub enum Bof1Error {
     BadMagic,
     /// Not version 1.
     BadVersion(u8),
-    /// A flag bit outside the four defined ones.
+    /// A flag bit outside the defined ones, or one that needs `SEALED` without it.
     UnknownFlags(u8),
     /// The profile id is not registered.
     UnknownProfile(u64),
@@ -759,6 +768,16 @@ mod tests {
 
     fn meter() -> Meter {
         Meter::for_object(1 << 20)
+    }
+
+    #[test]
+    fn the_unpadded_bit_stands_only_on_a_sealed_object() {
+        assert_eq!(
+            Flags::from_byte(Flags::UNPADDED),
+            Err(Bof1Error::UnknownFlags(Flags::UNPADDED))
+        );
+        assert!(Flags::from_byte(Flags::SEALED | Flags::UNPADDED).is_ok());
+        assert!(Flags::from_byte(1 << 5).is_err());
     }
 
     #[test]
