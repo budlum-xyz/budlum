@@ -52,9 +52,9 @@ pub const SELECTOR_TRANSFER_OWNERSHIP: &str = "0xf2fde38b"; // transferOwnership
 pub const SELECTOR_RENOUNCE_OWNERSHIP: &str = "0x715018a6"; // renounceOwnership()
 pub const SELECTOR_PAUSE: &str = "0x8456cb59"; // pause()
 pub const SELECTOR_UNPAUSE: &str = "0x3f4ba83a"; // unpause()
-pub const SELECTOR_PAUSED: &str = "0x5c97a5bb"; // paused()
+pub const SELECTOR_PAUSED: &str = "0x5c975abb"; // paused()
 pub const SELECTOR_MINT: &str = "0x40c10f19"; // mint(address,uint256)
-pub const SELECTOR_SET_MINTER: &str = "0xa9070a1c"; // setMinter(address,bool)
+pub const SELECTOR_SET_MINTER: &str = "0xcf456ae7"; // setMinter(address,bool)
 pub const SELECTOR_BURN: &str = "0x42966c5e"; // burn(uint256)
 pub const SELECTOR_TOTAL_SUPPLY: &str = "0x18160ddd"; // totalSupply()
 
@@ -299,5 +299,40 @@ mod tests {
         let json = serde_json::to_string(&report).unwrap();
         let back: RiskReport = serde_json::from_str(&json).unwrap();
         assert_eq!(back, report);
+    }
+
+    #[test]
+    fn every_selector_and_slot_is_the_hash_of_what_it_names() {
+        use sha3::{Digest, Keccak256};
+        for (selector, signature) in [
+            (SELECTOR_OWNER, "owner()"),
+            (SELECTOR_TRANSFER_OWNERSHIP, "transferOwnership(address)"),
+            (SELECTOR_RENOUNCE_OWNERSHIP, "renounceOwnership()"),
+            (SELECTOR_PAUSE, "pause()"),
+            (SELECTOR_UNPAUSE, "unpause()"),
+            (SELECTOR_PAUSED, "paused()"),
+            (SELECTOR_MINT, "mint(address,uint256)"),
+            (SELECTOR_SET_MINTER, "setMinter(address,bool)"),
+            (SELECTOR_BURN, "burn(uint256)"),
+            (SELECTOR_TOTAL_SUPPLY, "totalSupply()"),
+        ] {
+            let hash = Keccak256::digest(signature.as_bytes());
+            assert_eq!(
+                selector,
+                format!("0x{}", hex::encode(&hash[..4])),
+                "{signature}"
+            );
+        }
+        for (slot, label) in [
+            (EIP1967_IMPLEMENTATION_SLOT, "eip1967.proxy.implementation"),
+            (EIP1967_ADMIN_SLOT, "eip1967.proxy.admin"),
+            (EIP1967_BEACON_SLOT, "eip1967.proxy.beacon"),
+        ] {
+            let mut hash: [u8; 32] = Keccak256::digest(label.as_bytes()).into();
+            // None of the three hashes ends in a zero byte, so the subtraction
+            // does not borrow.
+            hash[31] -= 1;
+            assert_eq!(slot, format!("0x{}", hex::encode(hash)), "{label}");
+        }
     }
 }
