@@ -217,6 +217,64 @@ fn grandpa_prefix_finality_accumulates_descendant_precommits_and_passes_selftest
     assert!(report.admitted);
 }
 
+/// Depth is what the authorities voted for. A header the submitter appends is
+/// refused, and one small authority voting far ahead deepens nothing.
+#[test]
+fn grandpa_depth_comes_from_votes_and_not_from_the_submitter() {
+    let voters: Vec<VoterKeys> = [40, 40, 20].map(VoterKeys::classical).into();
+    let pinned = PinnedGrandpaSet {
+        set_id: 4,
+        authorities: voters
+            .iter()
+            .enumerate()
+            .map(|(i, v)| v.to_authority(i))
+            .collect(),
+        has_slashable_bond_escrow: true,
+    };
+    let b10 = build_header(10, [0x09; 32], 0xA0, 0xB0, 1_000, None);
+    let b11 = build_header(11, b10.block_hash, 0xA1, 0xB1, 2_000, None);
+    let b12 = build_header(12, b11.block_hash, 0xA2, 0xB2, 3_000, None);
+    let adapter = PolkadotGrandpaAdapter::new(NET, Some(pinned));
+    let verify = |ancestry: Vec<GrandpaHeader>, heads: [&GrandpaHeader; 3], min_depth: u64| {
+        let precommits = voters
+            .iter()
+            .zip(heads)
+            .map(|(v, head)| v.sign_precommit(NET, 4, 6, head.block_hash, head.number))
+            .collect();
+        let evidence = RawConsensusEvidence {
+            adapter: adapter.descriptor().id,
+            evidence_version: EVIDENCE_VERSION,
+            network: NET.to_string(),
+            payload: encode_grandpa_justification_evidence(4, 6, b10.clone(), ancestry, precommits)
+                .expect("encodes"),
+            declared_height: 10,
+            declared_root: b10.state_root,
+            submitter: Address::from([0x11; 32]),
+        };
+        let mut policy = VerificationPolicy::strict(6);
+        policy.min_depth = min_depth;
+        adapter.verify(&evidence, &policy)
+    };
+
+    let padded = verify(vec![b11.clone(), b12.clone()], [&b10, &b10, &b10], 1);
+    assert!(
+        matches!(&padded, Err(AdapterError::ConsensusRule { rule }) if rule.contains("no precommit")),
+        "{padded:?}"
+    );
+    let lone = vec![b11.clone(), b12.clone()];
+    assert!(verify(lone.clone(), [&b10, &b10, &b12], 1).is_ok());
+    assert_eq!(
+        verify(lone.clone(), [&b10, &b10, &b12], 2),
+        Err(AdapterError::InsufficientDepth {
+            observed: 1,
+            required: 2
+        })
+    );
+    // 60 of 100 stand at height 11 or above: that depth is theirs.
+    assert!(verify(lone.clone(), [&b10, &b11, &b12], 2).is_ok());
+    assert!(verify(lone, [&b10, &b11, &b12], 3).is_err());
+}
+
 #[test]
 fn grandpa_refuses_precommit_on_unconnected_fork_branch() {
     let voters = [

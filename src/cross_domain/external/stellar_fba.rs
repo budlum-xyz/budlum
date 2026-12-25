@@ -383,40 +383,48 @@ fn is_closed_quorum(
     true
 }
 
-/// Verify Mazieres Quorum Intersection across all inclusion-minimal quorums of
-/// `nodes` and return the smallest valid quorum cardinality.
+/// Verify Mazieres Quorum Intersection over every node subset of `nodes` and
+/// return the smallest valid quorum cardinality.
+///
+/// Every verification runs this, so it visits each subset once and asks only
+/// whether a quorum lies inside it. Two quorums are disjoint exactly when some
+/// subset and its complement each hold one.
 fn verify_fbas_quorum_intersection(
     nodes: &[ScpValidatorNode],
     node_index: &BTreeMap<[u8; 32], usize>,
 ) -> Result<u64, AdapterError> {
-    let n = nodes.len();
-    let total_masks = 1u32 << n;
-    let mut minimal_quorums: Vec<u32> = Vec::new();
-    let mut min_size = u32::MAX;
-
-    for mask in 1u32..total_masks {
-        if minimal_quorums.iter().any(|&q| (mask | q) == mask) {
-            continue;
+    let full = 1u32
+        .checked_shl(u32::try_from(nodes.len()).unwrap_or(u32::MAX))
+        .map_or(u32::MAX, |subsets| subsets - 1);
+    let mut min_size: Option<u32> = None;
+    // `holds_quorum[mask]`: some closed quorum is a subset of `mask`.
+    let mut holds_quorum = vec![false];
+    for mask in 1u32..=full {
+        let inherited = (0..nodes.len()).any(|bit| {
+            let without = mask & !(1u32 << bit);
+            without != mask && holds_quorum.get(without as usize) == Some(&true)
+        });
+        let closes = !inherited && is_closed_quorum(mask, nodes, node_index);
+        if closes {
+            let size = mask.count_ones();
+            min_size = Some(min_size.map_or(size, |least| least.min(size)));
         }
-        if is_closed_quorum(mask, nodes, node_index) {
-            // Check intersection against every previously discovered minimal quorum.
-            if minimal_quorums.iter().any(|&other| (mask & other) == 0) {
-                return Err(AdapterError::ConsensusRule {
-                    rule: "SCP tier violates FBA quorum intersection: disjoint quorums exist"
-                        .into(),
-                });
-            }
-            min_size = min_size.min(mask.count_ones());
-            minimal_quorums.push(mask);
-        }
+        holds_quorum.push(inherited || closes);
     }
-
-    if minimal_quorums.is_empty() {
+    let splits = holds_quorum
+        .iter()
+        .zip(holds_quorum.iter().rev())
+        .any(|(&inside, &outside)| inside && outside);
+    if splits {
         return Err(AdapterError::ConsensusRule {
-            rule: "SCP tier contains zero satisfiable closed quorums".into(),
+            rule: "SCP tier violates FBA quorum intersection: disjoint quorums exist".into(),
         });
     }
-    Ok(u64::from(min_size))
+    min_size
+        .map(u64::from)
+        .ok_or_else(|| AdapterError::ConsensusRule {
+            rule: "SCP tier contains zero satisfiable closed quorums".into(),
+        })
 }
 
 #[cfg(test)]
@@ -1414,6 +1422,65 @@ pub(crate) mod tests {
                 Err(AdapterError::Stale { .. })
             ),
             "future-dated SCP ledger_seq above policy.now must fail closed when max_age > 0"
+        );
+    }
+
+    /// The subset walk answers as a plain pairwise comparison of every closed
+    /// quorum does, on small tiers whose slices are drawn at random.
+    #[test]
+    fn quorum_intersection_agrees_with_comparing_every_pair_of_quorums() {
+        let mut state = 0x5eed_u64;
+        let mut draw = |below: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) % below
+        };
+        let (mut safe, mut split, mut dead) = (0, 0, 0);
+        for _ in 0..600 {
+            let size = 1 + draw(6) as usize;
+            let ids: Vec<[u8; 32]> = (1..=size).map(|i| [i as u8; 32]).collect();
+            let nodes: Vec<ScpValidatorNode> = ids
+                .iter()
+                .map(|id| {
+                    let mut validators: Vec<[u8; 32]> =
+                        ids.iter().copied().filter(|_| draw(4) != 0).collect();
+                    if validators.is_empty() {
+                        validators.push(*id);
+                    }
+                    let threshold = 1 + draw(validators.len() as u64 + 1) as u32;
+                    ScpValidatorNode {
+                        ed25519_pubkey: *id,
+                        quorum_set: ScpQuorumSet {
+                            threshold,
+                            validators,
+                            inner_sets: Vec::new(),
+                        },
+                        pq_pubkey: Vec::new(),
+                    }
+                })
+                .collect();
+            let index: BTreeMap<[u8; 32], usize> =
+                ids.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+            let quorums: Vec<u32> = (1u32..1 << size)
+                .filter(|&mask| is_closed_quorum(mask, &nodes, &index))
+                .collect();
+            let disjoint = quorums.iter().any(|a| quorums.iter().any(|b| a & b == 0));
+            let got = verify_fbas_quorum_intersection(&nodes, &index);
+            if disjoint {
+                split += 1;
+                assert!(got.is_err(), "{nodes:?}");
+            } else if let Some(least) = quorums.iter().map(|q| q.count_ones()).min() {
+                safe += 1;
+                assert_eq!(got, Ok(u64::from(least)), "{nodes:?}");
+            } else {
+                dead += 1;
+                assert!(got.is_err(), "{nodes:?}");
+            }
+        }
+        assert!(
+            safe > 20 && split > 20 && dead > 20,
+            "{safe} {split} {dead}"
         );
     }
 

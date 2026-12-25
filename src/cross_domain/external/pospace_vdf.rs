@@ -1050,7 +1050,7 @@ pub(crate) mod tests {
         block
     }
 
-    fn build_fixture(
+    pub(crate) fn build_fixture(
         network: &str,
         block_count: usize,
         target_index: u32,

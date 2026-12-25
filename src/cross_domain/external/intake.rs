@@ -5295,8 +5295,10 @@ impl IntakeState {
     }
 
     /// Verify an objective `PoSpace+VDF` double-signage equivocation proof
-    /// against the domain's network and optional pinned attestor key, then
-    /// freeze the domain.
+    /// against the domain's network and its pinned attestor key, then freeze
+    /// the domain. An anchor that pins no attestor has nobody to accuse, and
+    /// no anchor pins one while its signature profile is retired, so today
+    /// the door refuses every proof.
     ///
     /// WIRING: objective `PoSpace+VDF` double-signage door freezing
     /// `AdapterSpec::PoSpaceVdf` domains (wired via
@@ -5305,8 +5307,9 @@ impl IntakeState {
     /// # Errors
     ///
     /// Returns [`IntakeError`] if `key` is unknown, not serving, not a
-    /// `PoSpaceVdf` domain, unpinned, signed by a key other than the pinned
-    /// attestor when one is configured, or fails cryptographic verification.
+    /// `PoSpaceVdf` domain, pins no anchor or no attestor, or if the proof is
+    /// signed by a key other than the pinned attestor or fails cryptographic
+    /// verification.
     pub fn adjudicate_pospace_double_signage(
         &mut self,
         key: &DomainKey,
@@ -5324,15 +5327,19 @@ impl IntakeState {
         let Some(pinned) = pinned else {
             return Err(IntakeError::CommitteeNotPinned);
         };
-        if let Some(expected_pk) = &pinned.pq_attestor_pubkey {
-            if &first.signer_pq_pubkey != expected_pk {
-                return Err(IntakeError::Registry(RegistryError::Adapter(
-                    crate::cross_domain::external::spec::AdapterError::ConsensusRule {
-                        rule: "PoSpace double-signage signer does not match pinned attestor"
-                            .to_string(),
-                    },
-                )));
-            }
+        // Two signatures of one key accuse only that key. Without a pinned
+        // attestor it could be anybody's, and anybody could freeze the domain
+        // with a key made for the purpose.
+        let Some(expected_pk) = &pinned.pq_attestor_pubkey else {
+            return Err(IntakeError::CommitteeNotPinned);
+        };
+        if &first.signer_pq_pubkey != expected_pk {
+            return Err(IntakeError::Registry(RegistryError::Adapter(
+                crate::cross_domain::external::spec::AdapterError::ConsensusRule {
+                    rule: "PoSpace double-signage signer does not match pinned attestor"
+                        .to_string(),
+                },
+            )));
         }
         let verified =
             crate::cross_domain::external::pospace_vdf::verify_double_signage_equivocation(
@@ -8993,6 +9000,59 @@ mod tests {
             Some(bundle.suffix[0].height)
         );
         assert_ne!(intake.state_digest().expect("digest"), before);
+    }
+
+    /// Nobody freezes a proof-of-space domain with a key of their own: its
+    /// anchor names no attestor, so two signatures accuse nobody.
+    #[test]
+    fn a_stranger_s_key_cannot_freeze_a_pospace_domain() {
+        use crate::cross_domain::external::pospace_vdf::SignedPoSpaceSignage;
+
+        let (_, pinned, _, golden) =
+            crate::cross_domain::external::pospace_vdf::tests::build_fixture("chia-door", 5, 1);
+        let spec = AdapterSpec::PoSpaceVdf {
+            network: golden.network.clone(),
+            pinned: Some(pinned),
+        };
+        let mut intake = IntakeState::new();
+        intake.on_block_committed(50);
+        intake.install_pinned_anchor(
+            spec.network(),
+            PinnedExternalAnchor::InlineSpec(
+                spec.inline_spec_pin().expect("inline").expect("encodes"),
+            ),
+        );
+        let economics = IntakeState::conservative_economics(1_000);
+        let mut policy = VerificationPolicy::strict(110);
+        policy.require_slashable = false;
+        let key = intake
+            .register_domain(
+                RegistrationRequest {
+                    versions: VersionPolicy::single(golden.adapter, golden.evidence_version, 0),
+                    spec,
+                    policy,
+                    economics,
+                    bond_atoms: economics.required_bond_atoms(),
+                    poster: addr(9),
+                    golden,
+                },
+                None,
+            )
+            .expect("the pinned proof-of-space domain is admitted");
+        let before = intake.clone();
+        let signed = |block: u8| SignedPoSpaceSignage {
+            network: "chia-door".to_string(),
+            sub_slot: 7,
+            signage_index: 3,
+            infusion_block_hash: [block; 32],
+            signer_pq_pubkey: vec![0x42; 2_592],
+            signature: vec![0x24; 4_627],
+        };
+        assert_eq!(
+            intake.adjudicate_pospace_double_signage(&key, &signed(1), &signed(2)),
+            Err(IntakeError::CommitteeNotPinned)
+        );
+        assert_eq!(intake, before, "a refused proof writes nothing");
     }
 
     #[test]

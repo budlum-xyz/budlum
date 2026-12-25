@@ -477,6 +477,12 @@ fn verify_jolteon_bundle_chain(
             total_power,
         )?;
         tc_pq = pq_ok;
+    } else if bundle.round_skip_tc.is_some() {
+        // Nothing here would read it, so it would carry whatever the submitter
+        // wrote.
+        return Err(AdapterError::ConsensusRule {
+            rule: "Jolteon TimeoutCertificate accompanies a block that skipped no round".into(),
+        });
     }
 
     // Verify QC_0 over B_0 and QC_1 over B_1.
@@ -1047,6 +1053,46 @@ pub(crate) mod tests {
         let report = admit(&adapter, &VerificationPolicy::strict(0));
         assert!(report.admitted, "selftest failed: {report:?}");
         assert_eq!(report.probes.len(), 8);
+    }
+
+    /// A block that directly follows its parent needs no timeout certificate,
+    /// and one sent along anyway is refused instead of passing unread.
+    #[test]
+    fn a_timeout_certificate_no_round_skip_needs_is_refused() {
+        let network = "aptos-mainnet";
+        let (signers, _, adapter, mut ev) = sample_adapter_with_round_skip_tc();
+        let mut bundle = decode_jolteon_evidence(&ev.payload).unwrap();
+        let skipping = bundle.round_skip_tc.take();
+        bundle.ordered_block.parent_round = 11;
+        bundle.ordered_block.block_hash = bundle.ordered_block.compute_hash(network);
+        bundle.ordered_qc.block_hash = bundle.ordered_block.block_hash;
+        bundle.commit_block.parent_hash = bundle.ordered_block.block_hash;
+        bundle.commit_block.block_hash = bundle.commit_block.compute_hash(network);
+        bundle.commit_qc.block_hash = bundle.commit_block.block_hash;
+        for (blk, qc) in [
+            (&bundle.ordered_block, &mut bundle.ordered_qc),
+            (&bundle.commit_block, &mut bundle.commit_qc),
+        ] {
+            let digest = jolteon_vote_sign_bytes(
+                network,
+                blk.epoch,
+                blk.round,
+                &blk.block_hash,
+                &blk.state_root,
+            );
+            qc.signatures = sign_digest(&signers, &digest);
+        }
+        ev.payload = encode_jolteon_evidence(&bundle).unwrap();
+        adapter
+            .verify(&ev, &VerificationPolicy::strict(0))
+            .expect("adjacent rounds need no certificate");
+
+        bundle.round_skip_tc = skipping;
+        ev.payload = encode_jolteon_evidence(&bundle).unwrap();
+        assert!(matches!(
+            adapter.verify(&ev, &VerificationPolicy::strict(0)),
+            Err(AdapterError::ConsensusRule { rule }) if rule.contains("skipped no round")
+        ));
     }
 
     #[test]
