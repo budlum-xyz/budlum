@@ -1386,6 +1386,18 @@ pub fn execute_app_binding_tx(
             if registry.intents.len() >= MAX_APP_BINDING_OPEN_INTENTS {
                 return Err(refused("AppBinding intent registry is full"));
             }
+            // An expired intent gives its payment back, so a full registry
+            // would cost its filler nothing. A crowded one takes only intents
+            // that lock more.
+            let floor = crate::tokenomics::pool_deposit::crowding_floor(
+                registry.intents.len(),
+                MAX_APP_BINDING_OPEN_INTENTS,
+            );
+            if *max_payment < floor {
+                return Err(refused(format!(
+                    "the AppBinding intent registry is crowded: an intent must lock at least {floor} atoms"
+                )));
+            }
             let next_count = registry
                 .intent_count
                 .checked_add(1)
@@ -2382,6 +2394,33 @@ mod tests {
         )
         .unwrap();
         let intent_id = *state.settlement.app_binding.intents.keys().next().unwrap();
+
+        // A payment comes back when its intent expires, so filling the
+        // registry is free unless a crowded one asks for more of it.
+        let mut crowded = state.clone();
+        let row = crowded.settlement.app_binding.intents[&intent_id].clone();
+        for n in 1..u64::try_from(MAX_APP_BINDING_OPEN_INTENTS / 2).unwrap() {
+            let mut other = row.clone();
+            other.owner = Address::from([0x09; 32]);
+            other.intent_id = hash_fields_bytes(&[b"crowd", &n.to_le_bytes()]);
+            let intents = &mut crowded.settlement.app_binding.intents;
+            intents.insert(other.intent_id, other);
+        }
+        let floor = crate::tokenomics::pool_deposit::crowding_floor(1, 2);
+        crowded.add_balance(&user, floor);
+        let ask = |max_payment| BindingTx::OpenIntent {
+            app_binding_id: id,
+            call_hash: [0x23; 32],
+            value: 0,
+            max_payment,
+            solver_fee_cap: 100,
+            service_price: 0,
+            origin_beneficiary: vec![0x33; 20],
+            deadline_block: 600,
+        };
+        let dust = execute_app_binding_tx(&mut crowded, &ctx(user), &ask(floor - 1)).unwrap_err();
+        assert!(dust.to_string().contains("crowded"), "{dust}");
+        execute_app_binding_tx(&mut crowded, &ctx(user), &ask(floor)).unwrap();
         execute_app_binding_tx(
             &mut state,
             &ctx(solver),

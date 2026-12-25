@@ -65,7 +65,8 @@ pub enum ProofTaskKind {
     /// for every signature the window carried. The window is only worth
     /// proving when the aggregate is smaller than half the raw witness an
     /// archive would otherwise keep, so the task carries both sizes and
-    /// [`pul_proof_is_warranted`] decides at creation time.
+    /// [`pul_proof_is_warranted`] compares them. No transaction settles such
+    /// a proof yet, so the block transition opens no task of this kind.
     PulAggregate {
         window_start: u64,
         window_end: u64,
@@ -77,8 +78,7 @@ pub enum ProofTaskKind {
 /// PUL-Full is produced only when the aggregate is smaller than this fraction
 /// of the archived witness. The rule is economic, not cryptographic: below it
 /// the proof costs more than the bytes it replaces.
-/// Read by [`pul_proof_is_warranted`], which `SettlementTx::ProofMarket` consults in
-/// the block transition (`settlement::domains::execute_settlement_tx`).
+/// Read by [`pul_proof_is_warranted`], which `ProofTask` validation consults.
 const PUL_FULL_COST_NUMERATOR: u64 = 1;
 /// See `PUL_FULL_COST_NUMERATOR`.
 const PUL_FULL_COST_DENOMINATOR: u64 = 2;
@@ -87,7 +87,7 @@ const PUL_FULL_COST_DENOMINATOR: u64 = 2;
 /// be smaller than half the witness it lets an archive drop. An empty window
 /// has nothing to aggregate and never warrants a proof.
 #[must_use]
-pub fn pul_proof_is_warranted(archive_witness_bytes: u64, pul_full_bytes: u64) -> bool {
+fn pul_proof_is_warranted(archive_witness_bytes: u64, pul_full_bytes: u64) -> bool {
     if archive_witness_bytes == 0 {
         return false;
     }

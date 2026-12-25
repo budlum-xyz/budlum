@@ -3713,28 +3713,13 @@ fn execute_proof_market_tx(
             slash_condition_hash,
             min_prover_stake,
         } => {
-            if let ProofTaskKind::PulAggregate {
-                window_start,
-                window_end,
-                archive_witness_bytes,
-                pul_full_bytes,
-            } = kind
-            {
-                if window_end <= window_start {
-                    return Err(SettlementTxError::Refused(
-                        "a PUL aggregate window must cover at least one block".into(),
-                    ));
-                }
-                if !crate::settlement::proof_market::pul_proof_is_warranted(
-                    *archive_witness_bytes,
-                    *pul_full_bytes,
-                ) {
-                    return Err(SettlementTxError::Refused(
-                        "the PUL aggregate is not smaller than half the archived witness, so \
-                         the window produces no proof"
-                            .into(),
-                    ));
-                }
+            // No door settles a signature aggregate. A task of this kind could only
+            // expire, and it would hold the bond of the prover that took it
+            // until then.
+            if matches!(kind, ProofTaskKind::PulAggregate { .. }) {
+                return Err(SettlementTxError::Refused(
+                    "no proof settles a signature aggregate task yet, so none can be opened".into(),
+                ));
             }
             let task = crate::settlement::proof_market::ProofTask::new(
                 kind.clone(),
@@ -5302,6 +5287,29 @@ mod tests {
             &SettlementTx::ProofMarket(Box::new(ProofMarketTx::FundEscrow { amount: 100 })),
         )
         .unwrap();
+        // No door settles a signature aggregate, so none may take a prover's bond.
+        let unsettled = execute_settlement_tx(
+            &mut state,
+            &ctx(creator),
+            &SettlementTx::ProofMarket(Box::new(ProofMarketTx::CreateTask {
+                kind: ProofTaskKind::PulAggregate {
+                    window_start: 1,
+                    window_end: 2,
+                    archive_witness_bytes: 1_000,
+                    pul_full_bytes: 10,
+                },
+                deadline_epoch: 10,
+                reward: 50,
+                slash_condition_hash: [0xC4; 32],
+                min_prover_stake: 1,
+            })),
+        )
+        .expect_err("a task nobody can finish is not opened");
+        assert!(
+            unsettled.to_string().contains("signature aggregate"),
+            "{unsettled}"
+        );
+        assert!(state.proof_market.active_tasks.is_empty());
         execute_settlement_tx(
             &mut state,
             &ctx(creator),

@@ -638,6 +638,26 @@ pub(crate) fn prove_position_health(
         });
     }
 
+    // The liquidator picks the observations. Reserves of two markets are not
+    // one price, and an epoch left out hands its weight to the one before it:
+    // three picked epochs could price a year by its worst block.
+    for pair in observations.windows(2) {
+        if let [before, after] = pair {
+            if before.domain_id != after.domain_id {
+                return Err(LiquidationError::MissingProofAnchor(format!(
+                    "the observations mix the reserves of domains {} and {}",
+                    before.domain_id, after.domain_id
+                )));
+            }
+            if before.snapshot.epoch.checked_add(1) != Some(after.snapshot.epoch) {
+                return Err(LiquidationError::MissingProofAnchor(format!(
+                    "the observations go from epoch {} to {}; every epoch between is needed",
+                    before.snapshot.epoch, after.snapshot.epoch
+                )));
+            }
+        }
+    }
+
     let mut snapshots = Vec::with_capacity(observations.len());
     let mut obs_digests = Vec::with_capacity(observations.len());
     for obs in observations {
@@ -1062,11 +1082,10 @@ mod tests {
 /// A liquidation as it arrives on chain: everything the engine needs, in one
 /// object, so the door does not have to invent a wire format.
 ///
-/// The fields are the engine's five inputs verbatim. Nothing is derived here:
-/// a request that lies about a root, a reserve or a leg is caught by
-/// `execute_proven_cross_domain_liquidation`, and the door's only extra work is
-/// to drop claimed roots this chain never accepted (see
-/// `domains::execute_liquidation_request`).
+/// The fields are the engine's five inputs verbatim and nothing is derived
+/// here. No transaction carries one yet. A door that takes it must replace the
+/// claimed roots with the ones this chain accepted, and must read the position
+/// and its legs from state: the engine checks them against each other only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiquidationRequest {
     /// The position being liquidated.
@@ -1074,9 +1093,7 @@ pub struct LiquidationRequest {
     /// Roots the sender claims are final, keyed by `(domain, epoch)`.
     ///
     /// The sender supplies these because only it knows which epochs its
-    /// observations cite; the chain then intersects them with what it has
-    /// accepted, which is why an invented root here is harmless rather than
-    /// exploitable.
+    /// observations cite; a door keeps only those the chain has accepted.
     #[serde(with = "crate::core::map_keys")]
     pub certified_roots: std::collections::BTreeMap<(u32, u64), Hash32>,
     /// Reserve observations, each carrying its own inclusion proof.

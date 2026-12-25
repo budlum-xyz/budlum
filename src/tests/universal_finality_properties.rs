@@ -1283,6 +1283,34 @@ fn oracle_free_proof_carrying_liquidation_enforces_state_root_proofs_close_facto
         "forged AMM reserve must fail state-root Merkle proof"
     );
 
+    // An epoch left out would hand its weight to the one before it.
+    let mut fourth = observations.clone();
+    if let Some(last) = fourth.last_mut() {
+        let leaf = reserve_observation_leaf(amm_domain, 500, 1_000, 2_000);
+        let leaves = [leaf, [5; 32]];
+        last.snapshot.epoch = 500;
+        last.snapshot.state_root = build_reserve_state_root(&leaves);
+        last.snapshot.proof = build_reserve_inclusion_proof(&leaves, 0).expect("reserve proof");
+        certified_roots.insert((amm_domain, 500), last.snapshot.state_root);
+    }
+    let gap = prove_position_health(&unhealthy, debt_domain, &certified_roots, &fourth)
+        .expect_err("a picked window is no average");
+    assert!(gap.to_string().contains("every epoch between"), "{gap}");
+
+    // The reserves of another market are not this market's price.
+    let mut mixed = observations.clone();
+    if let Some(last) = mixed.last_mut() {
+        let leaf = reserve_observation_leaf(11, 12, 1_000, 2_000);
+        let leaves = [leaf, [6; 32]];
+        last.domain_id = 11;
+        last.snapshot.state_root = build_reserve_state_root(&leaves);
+        last.snapshot.proof = build_reserve_inclusion_proof(&leaves, 0).expect("reserve proof");
+        certified_roots.insert((11, 12), last.snapshot.state_root);
+    }
+    let mix = prove_position_health(&unhealthy, debt_domain, &certified_roots, &mixed)
+        .expect_err("two markets are not one price");
+    assert!(mix.to_string().contains("mix the reserves"), "{mix}");
+
     // Collateral spread across domains B (20) and C (30).
     let legs = vec![
         CollateralLegSpec {
