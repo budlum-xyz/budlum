@@ -1580,6 +1580,9 @@ impl PoAFinalityAdapter {
                 "PoA domain {domain_id} has no admitted authorities in the registered authority set"
             ));
         }
+        if let Some(refusal) = padded_signature_list("PoA", signatures, keys.len()) {
+            return Err(refusal);
+        }
         let mut valid_signers = std::collections::BTreeSet::new();
         for sig in signatures {
             if admitted.is_some_and(|admitted_set| !admitted_set.contains(&sig.authority)) {
@@ -1723,6 +1726,23 @@ pub(crate) fn poa_authority_set_hash(
 /// `PoS` and BFT certificates bind only a height and a block hash, so without this
 /// check a proof made for one domain would finalize the same height and hash on
 /// another domain that shares a validator set.
+/// Why a proof carries more signatures than its set has members. A repeated
+/// signature counts once and is verified every time, so without this ceiling
+/// whoever relays an honest proof can fill the rest of a transaction with
+/// copies of one signature and have every node verify each.
+fn padded_signature_list(
+    label: &str,
+    signatures: &[PoAAuthoritySignature],
+    members: usize,
+) -> Option<String> {
+    (signatures.len() > members).then(|| {
+        format!(
+            "{label} proof carries {} signatures for {members} authorities",
+            signatures.len()
+        )
+    })
+}
+
 fn reject_commitment_domain_mismatch(
     domain: &ConsensusDomain,
     commitment: &DomainCommitment,
@@ -1867,6 +1887,10 @@ impl DomainFinalityAdapter for PoAFinalityAdapter {
         if let Some(rejected) = reject_unregistered_poa_authorities(domain, &authority_set, "PoA")?
         {
             return Ok(rejected);
+        }
+
+        if let Some(refusal) = padded_signature_list("PoA", signatures, authority_set.len()) {
+            return Ok(FinalityStatus::Rejected(refusal));
         }
 
         // The message every authority must have signed, bound to THIS commitment.
@@ -2292,6 +2316,11 @@ impl DomainFinalityAdapter for AttestationQuorumFinality {
                     return Ok(rejected);
                 }
                 let msg = poa_commit_signing_message(domain.domain_chain_id, domain.id, commitment);
+                if let Some(refusal) =
+                    padded_signature_list("Attestation quorum", signatures, authority_set.len())
+                {
+                    return Ok(FinalityStatus::Rejected(refusal));
+                }
                 let mut valid_signers = std::collections::BTreeSet::new();
                 for sig in signatures {
                     if !authority_set.contains(&sig.authority) {
@@ -2967,6 +2996,9 @@ fn dag_family_quorum(
     }
     if let Some(rejected) = reject_unregistered_poa_authorities(domain, &authority_set, label)? {
         return Ok(rejected);
+    }
+    if let Some(refusal) = padded_signature_list(label, signatures, authority_set.len()) {
+        return Ok(FinalityStatus::Rejected(refusal));
     }
 
     let mut valid_signers: std::collections::BTreeSet<crate::core::address::Address> =
@@ -4501,6 +4533,49 @@ mod tests {
                 .unwrap(),
             FinalityStatus::Rejected(_)
         ));
+    }
+
+    /// One signature copied over and over counts once but would be verified
+    /// every time, so a list longer than the authority set is refused before
+    /// the first of them is checked. Every quorum of single signatures asks.
+    #[test]
+    fn a_quorum_padded_with_copies_of_one_signature_is_refused() {
+        let fixture = dag_family_fixture(ConsensusKind::PoA, 1, "poa-authority-quorum");
+        let commitment = commitment(ConsensusKind::PoA);
+        let (domain, authorities) = (&fixture.domain, &fixture.authorities);
+        let msg = poa_commit_signing_message(domain.domain_chain_id, domain.id, &commitment);
+        let poa: &dyn DomainFinalityAdapter = &PoAFinalityAdapter::default();
+        let ai: &dyn DomainFinalityAdapter = &AiInferenceFinalityAdapter;
+        for adapter in [poa, ai] {
+            let verdict = |signers: &[usize]| {
+                let proof = FinalityProof::PoA {
+                    authorities: authorities.clone(),
+                    signatures: sigs(&fixture, &msg, signers),
+                };
+                adapter.verify_finality(domain, &commitment, &proof)
+            };
+            assert_eq!(verdict(&[0, 1, 2]).unwrap(), FinalityStatus::Finalized);
+            let padded = verdict(&[0, 1, 2, 2, 2]).unwrap();
+            assert!(matches!(padded, FinalityStatus::Rejected(why) if why.contains("carries 5")));
+        }
+
+        let round = 3;
+        let parent_anchor = commitment.parent_domain_block_hash;
+        let (chain, id) = (domain.domain_chain_id, domain.id);
+        let block = commitment.domain_block_hash;
+        let anchor = dag_anchor_hash(chain, id, round, parent_anchor, block);
+        let msg = dag_commit_signing_message(chain, id, round, anchor, parent_anchor, &commitment);
+        let proof = FinalityProof::Dag {
+            round,
+            anchor,
+            parent_anchor,
+            authorities: authorities.clone(),
+            signatures: sigs(&fixture, &msg, &[0, 1, 2, 2, 2]),
+        };
+        let padded = DagFinalityAdapter.verify_finality(domain, &commitment, &proof);
+        assert!(
+            matches!(padded.unwrap(), FinalityStatus::Rejected(why) if why.contains("carries 5"))
+        );
     }
 
     /// The `PoA` attestation preimage is `(chain_id, domain, height, hash)`, not
