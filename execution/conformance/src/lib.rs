@@ -1060,7 +1060,7 @@ mod tests {
             panic!("blob");
         };
         let mut host = MemoryHost::new(5_000_000);
-        let Ok(caller) = EeIdentity::new(EeId::POLKAVM, vec![0x81; 32]) else {
+        let Ok(caller) = EeIdentity::new(EeId::POLKAVM, vec![0x81; 20]) else {
             panic!("caller");
         };
         let ctx = BlockContext {

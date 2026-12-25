@@ -93,8 +93,9 @@ pub enum PolkaVmInsn {
     /// equal. Put it first in a message that is not public.
     RequireOwner,
     /// `seal_caller` compared with `id`: aborts unless the caller is exactly that account.
+    /// An account is its 20-byte alias, a contract its 32-byte address.
     RequireCaller {
-        id: [u8; 32],
+        id: Vec<u8>,
     },
 }
 
@@ -198,9 +199,10 @@ fn stor_key(contract: &[u8; 32], slot: &[u8; 32]) -> Vec<u8> {
     k
 }
 
-fn derive_contract_addr(deployer: &[u8; 32], tx_hash: &[u8; 32]) -> [u8; 32] {
+fn derive_contract_addr(deployer: &[u8], tx_hash: &[u8; 32]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(b"BDLM_POLKAVM_ADDR_V1");
+    h.update((deployer.len() as u64).to_le_bytes());
     h.update(deployer);
     h.update(tx_hash);
     h.finalize().into()
@@ -210,7 +212,7 @@ fn derive_contract_addr(deployer: &[u8; 32], tx_hash: &[u8; 32]) -> [u8; 32] {
 struct PvmScope<'a> {
     ns: &'a Namespace,
     contract: &'a [u8; 32],
-    caller: &'a [u8; 32],
+    caller: &'a [u8],
     gas_limit: u64,
 }
 
@@ -334,12 +336,12 @@ fn run_rv32em(
                     Err(budlum_uel_abi::HostError::OutOfGas) => return Err(b"OUT_OF_GAS"),
                     Err(_) => return Err(b"SEAL_OWNER_READ_ERR"),
                 };
-                if owner.as_deref() != Some(scope.caller.as_slice()) {
+                if owner.as_deref() != Some(scope.caller) {
                     return Err(b"CALLER_NOT_OWNER");
                 }
             }
-            PolkaVmInsn::RequireCaller { id } => {
-                if id != *scope.caller {
+            PolkaVmInsn::RequireCaller { ref id } => {
+                if id.as_slice() != scope.caller {
                     return Err(b"CALLER_NOT_ALLOWED");
                 }
             }
@@ -425,9 +427,9 @@ impl ExecutionEnvironment for PolkaVmWorker {
         if call.value.0 > 0 {
             return Ok(ee_reverted(b"VALUE_NOT_ACCEPTED".to_vec(), 0));
         }
-        let Ok(caller32) = <[u8; 32]>::try_from(call.caller.id.as_slice()) else {
-            return Ok(ee_reverted(b"PolkaVM caller must be 32 bytes".to_vec(), 0));
-        };
+        // The host names an account here by its 20-byte alias, and a contract by
+        // its 32-byte address.
+        let caller = call.caller.id.as_slice();
         let mut gas_used: u64 = 1_000;
         if gas_used > call.gas_limit || host.charge(gas_used).is_err() {
             return Ok(ee_out_of_gas(call.gas_limit));
@@ -446,7 +448,7 @@ impl ExecutionEnvironment for PolkaVmWorker {
             if gas_used > call.gas_limit || host.charge(publish_gas).is_err() {
                 return Ok(ee_out_of_gas(call.gas_limit));
             }
-            let addr = derive_contract_addr(&caller32, &call.tx_hash);
+            let addr = derive_contract_addr(caller, &call.tx_hash);
             match host.read(&ns, &code_key(&addr)) {
                 Ok(Some(_)) => {
                     return Ok(ee_reverted(
@@ -468,7 +470,7 @@ impl ExecutionEnvironment for PolkaVmWorker {
             if host
                 .write(&ns, &code_key(&addr), Some(&call.input))
                 .is_err()
-                || host.write(&ns, &owner_key(&addr), Some(&caller32)).is_err()
+                || host.write(&ns, &owner_key(&addr), Some(caller)).is_err()
             {
                 host.checkpoint_rollback(cp)
                     .map_err(|_| ee_wire_fault("checkpoint rollback failed"))?;
@@ -477,7 +479,7 @@ impl ExecutionEnvironment for PolkaVmWorker {
             let scope = PvmScope {
                 ns: &ns,
                 contract: &addr,
-                caller: &caller32,
+                caller,
                 gas_limit: call.gas_limit,
             };
             match run_rv32em(&scope, &prog.constructor, &[], &mut gas_used, host) {
@@ -535,7 +537,7 @@ impl ExecutionEnvironment for PolkaVmWorker {
             let scope = PvmScope {
                 ns: &ns,
                 contract: &target32,
-                caller: &caller32,
+                caller,
                 gas_limit: call.gas_limit,
             };
             match run_rv32em(&scope, &disp.insns, args_tail, &mut gas_used, host) {
@@ -878,7 +880,7 @@ mod tests {
     #[test]
     fn a_contract_can_restrict_a_message_to_its_owner_and_leave_the_rest_public() {
         let slot = [0x09u8; 32];
-        let bob_id = [0x12u8; 32];
+        let bob_id = [0x12u8; 20];
         let set = |guard: Option<PolkaVmInsn>| {
             let mut insns: Vec<PolkaVmInsn> = guard.into_iter().collect();
             insns.push(PolkaVmInsn::SealInputU32 {
@@ -907,23 +909,35 @@ mod tests {
                 },
                 PolkaVmDispatch {
                     selector: for_bob,
-                    insns: set(Some(PolkaVmInsn::RequireCaller { id: bob_id })),
+                    insns: set(Some(PolkaVmInsn::RequireCaller {
+                        id: bob_id.to_vec(),
+                    })),
                 },
             ],
         };
         let mut worker = PolkaVmWorker::with_activation_height(Some(0));
         let mut host = MemoryHost::new(5_000_000);
-        let Ok(alice) = EeIdentity::new(EeId::POLKAVM, vec![0x11; 32]) else {
+        let Ok(alice) = EeIdentity::new(EeId::POLKAVM, vec![0x11; 20]) else {
             panic!("alice")
         };
         let Ok(bob) = EeIdentity::new(EeId::POLKAVM, bob_id.to_vec()) else {
             panic!("bob")
         };
-        let Ok(mallory) = EeIdentity::new(EeId::POLKAVM, vec![0x13; 32]) else {
+        let Ok(mallory) = EeIdentity::new(EeId::POLKAVM, vec![0x13; 20]) else {
             panic!("mallory")
+        };
+        // A contract, named by 32 bytes that begin with the owner's 20.
+        let mut lookalike = alice.id.clone();
+        lookalike.resize(32, 0);
+        let Ok(lookalike) = EeIdentity::new(EeId::POLKAVM, lookalike) else {
+            panic!("lookalike")
         };
         let contract = deploy_as(&mut worker, &mut host, &alice, &prog);
         assert_eq!(stored(&worker, &host, &contract, slot), 10);
+        assert_ne!(
+            deploy_as(&mut worker, &mut host, &lookalike, &prog),
+            contract
+        );
 
         // A public message is open to anyone.
         let out = message(&mut worker, &mut host, &mallory, &contract, public, 7);
@@ -931,7 +945,7 @@ mod tests {
         assert_eq!(stored(&worker, &host, &contract, slot), 7);
 
         // The owner-only message refuses everyone but the account that deployed the contract.
-        for stranger in [&mallory, &bob] {
+        for stranger in [&mallory, &bob, &lookalike] {
             let out = message(
                 &mut worker,
                 &mut host,
