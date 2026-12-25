@@ -431,33 +431,46 @@ fn a_range_of_a_framed_base_is_read_through_its_hint() {
 
 #[test]
 fn the_documented_fee_examples_hold() {
-    // GiB-year at 1 BUD, 150-second epochs: the examples the storage guide
-    // prints, from their physical bytes, in atoms (1 BUD = 10^6 atoms).
-    let params = BudParams::TESTNET;
+    use crate::bud::placement::{Durability, Uneven};
+    // The storage guide's table: 128 Full holders, a network less than 60
+    // percent full, 1 BUD (10^6 atoms) a GiB-year, 150-second epochs.
+    let params = BudParams::NEW_CHAIN;
     let fees = params.fee_schedule();
     let day = params.epochs_for(86_400);
     let year = 365 * day;
-    let fee = |physical: u64, epochs: u64| storage_fee_for_epochs(physical, epochs, &fees).unwrap();
-    assert_eq!(params.epochs_for(40 * 60), 16);
-    assert_eq!(
-        fee(1_586_495, 30 * day),
-        1_000,
-        "1 MiB for 30 days: the least fee"
-    );
-    assert_eq!(
-        fee(1_611_410_249, 16),
-        1_000,
-        "1 GiB for 40 minutes: the least fee"
-    );
-    assert_eq!(fee(1_611_410_249, year), 1_500_743);
-    assert_eq!(fee(25_782_392_235, year), 24_011_724);
-    assert_eq!(fee(25_782_392_235, 100 * year), 2_401_172_392);
-    // 1 TiB as 64 parts of 16 GiB: each part its own fee, the map its own.
-    let parts = 64 * fee(25_782_392_235, year);
-    assert_eq!(parts, 1_536_750_336);
-    let quote = composite_quote(1 << 40, 16 << 30, false, year, (&fees, None)).unwrap();
-    assert_eq!(quote.parts, 64);
-    // Each part priced at its own coded length lands within a hundredth of
-    // the guide's figure.
-    assert!(quote.fee_atoms.abs_diff(parts) < parts / 100, "{quote:?}");
+    let gib = 1u64 << 30;
+    // By class: 1 GiB and 16 GiB for a year, 100 GiB for ten years, and
+    // 1 TiB for a year as 64 parts of 16 GiB.
+    let table = [
+        (
+            Durability::Kale,
+            [1_492_735, 23_882_859, 1_492_675_897, 1_528_502_976],
+        ),
+        (
+            Durability::Denge,
+            [1_244_695, 19_914_076, 1_244_629_209, 1_274_500_864],
+        ),
+        (
+            Durability::Yalin,
+            [1_145_028, 18_320_303, 1_145_019_683, 1_172_499_392],
+        ),
+    ];
+    for (class, [one, sixteen, hundred, tib]) in table {
+        let rule = Uneven::new(128, class, &params.placement);
+        let fee = |len: u64, epochs: u64| {
+            let placed = FeeRecord::from_layout(len, &Profile::P0, Some(&rule));
+            storage_fee_for_epochs(placed.user_physical_bytes, epochs, &fees).unwrap()
+        };
+        assert_eq!(fee(1 << 20, 30 * day), 1_000, "the least fee");
+        assert_eq!(fee(gib, params.epochs_for(40 * 60)), 1_000, "the least fee");
+        assert_eq!(fee(gib, year), one, "{class:?}");
+        assert_eq!(fee(16 * gib, year), sixteen, "{class:?}");
+        assert_eq!(fee(100 * gib, 10 * year), hundred, "{class:?}");
+        assert_eq!(64 * fee(16 * gib, year), tib, "{class:?}");
+        // Each part priced at its own coded length lands within a hundredth
+        // of the guide's figure, the map included.
+        let quote = composite_quote(1 << 40, 16 << 30, false, year, (&fees, Some(&rule))).unwrap();
+        assert_eq!(quote.parts, 64);
+        assert!(quote.fee_atoms.abs_diff(tib) < tib / 100, "{quote:?}");
+    }
 }

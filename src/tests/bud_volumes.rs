@@ -22,7 +22,7 @@ use crate::crypto::key_derivation::RootSecret;
 use crate::execution::executor::Executor;
 use crate::wallet::PolicyKey;
 
-const GATEWAY: [u8; 32] = [7; 32];
+pub const GATEWAY: [u8; 32] = [7; 32];
 const CLASS: Durability = Durability::Kale;
 
 fn owner(n: u32) -> [u8; 32] {
@@ -378,9 +378,9 @@ fn an_nft_bound_member_is_found_again_after_compaction() {
 
 // ---- tickets, through the executor ----
 
-struct Payer {
+pub struct Payer {
     key: PolicyKey,
-    address: Address,
+    pub address: Address,
 }
 
 fn payer() -> Payer {
@@ -393,7 +393,7 @@ fn payer() -> Payer {
     Payer { key, address }
 }
 
-fn run(state: &mut AccountState, from: Address, tx: BudTx) -> Result<(), String> {
+pub fn run(state: &mut AccountState, from: Address, tx: BudTx) -> Result<(), String> {
     let nonce = state.get_nonce(&from);
     let tx = Transaction::new_with_chain_id(
         from,
@@ -408,7 +408,12 @@ fn run(state: &mut AccountState, from: Address, tx: BudTx) -> Result<(), String>
     Executor::apply_transaction_checked(state, &tx).map_err(|e| e.code().to_string())
 }
 
-fn chain() -> (AccountState, Payer, [u8; 32]) {
+/// The payer's keys and signature over a ticket claim's digest.
+pub fn payer_ticket_keys(p: &Payer, digest: &[u8; 32]) -> (Vec<u8>, Vec<u8>) {
+    p.key.sign_ticket(digest).unwrap()
+}
+
+pub fn chain() -> (AccountState, Payer, [u8; 32]) {
     let mut state = AccountState::new();
     let payer = payer();
     state.add_balance(&payer.address, 10_000_000);

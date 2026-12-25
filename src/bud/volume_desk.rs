@@ -73,10 +73,11 @@ pub fn member_price(
         .max(registry.params().fees.volume_member_min_fee))
 }
 
-/// The last total an uploader signed.
+/// The last total an uploader signed: atoms for members or bytes of
+/// sessions, never both on one ticket.
 #[derive(Debug, Clone)]
 struct Signed {
-    total: u64,
+    claim: TicketClaim,
     keys: Vec<u8>,
     signature: Vec<u8>,
     used_at: u64,
@@ -438,6 +439,8 @@ pub struct VolumeDesk {
     compacting: bool,
     jobs: u64,
     signed: BTreeMap<[u8; 32], Signed>,
+    /// Tickets of upload sessions under way: not redeemed yet.
+    held: BTreeSet<[u8; 32]>,
     found: BTreeMap<[u8; 32], (ObjectKey, u32)>,
     indexed: BTreeSet<ObjectKey>,
     cache: VecDeque<Arc<Cached>>,
@@ -453,7 +456,102 @@ impl VolumeDesk {
     /// The total signed on a ticket so far.
     #[must_use]
     pub fn signed_total(&self, ticket: &[u8; 32]) -> u64 {
-        self.signed.get(ticket).map_or(0, |s| s.total)
+        self.signed.get(ticket).map_or(0, |s| match s.claim {
+            TicketClaim::Members(total) | TicketClaim::Bytes(total) => total,
+        })
+    }
+
+    /// The tickets sessions and unregistered uploads still run on.
+    pub fn hold(&mut self, tickets: BTreeSet<[u8; 32]>) {
+        self.held = tickets;
+    }
+
+    /// The terms of ticket `id` for a session `account` opens with
+    /// `declared_len` bytes and `lifetime_epochs`.
+    ///
+    /// # Errors
+    ///
+    /// Why the ticket does not cover the session.
+    pub fn session_ticket(
+        &self,
+        registry: &BudRegistry,
+        id: &[u8; 32],
+        epoch: u64,
+        (account, declared_len, lifetime_epochs): (&Address, u64, u64),
+    ) -> Result<super::registry::TicketTerms, String> {
+        let ticket = self.live_ticket(registry, id, epoch)?;
+        if ticket.owner != *account {
+            return Err(String::from("the ticket is another account's"));
+        }
+        if lifetime_epochs > ticket.terms.lifetime_epochs {
+            return Err(String::from("the ticket is for a shorter lifetime"));
+        }
+        if self.pays_members(id) {
+            return Err(String::from("the ticket pays for volume members"));
+        }
+        if self.signed_total(id).saturating_add(declared_len) > ticket.terms.max_bytes {
+            return Err(String::from("the ticket is for fewer bytes"));
+        }
+        Ok(ticket.terms)
+    }
+
+    fn pays_members(&self, id: &[u8; 32]) -> bool {
+        self.signed
+            .get(id)
+            .is_some_and(|s| matches!(s.claim, TicketClaim::Members(_)))
+    }
+
+    /// Take the uploader's signature over the bytes its sessions sent on
+    /// `id` so far, before `fresh` more of them are kept.
+    ///
+    /// # Errors
+    ///
+    /// Why the total or the signature is refused.
+    pub fn sign_bytes(
+        &mut self,
+        accounts: &AccountState,
+        chain_id: u64,
+        id: &[u8; 32],
+        fresh: u64,
+        total: u64,
+        (keys, signature): (Vec<u8>, Vec<u8>),
+    ) -> Result<(), String> {
+        let registry = &accounts.bud;
+        let ticket = *registry
+            .ticket(id)
+            .ok_or_else(|| String::from("no such ticket"))?;
+        if self.pays_members(id) {
+            return Err(String::from("the ticket pays for volume members"));
+        }
+        let due = self.signed_total(id).saturating_add(fresh);
+        if total < due {
+            return Err(format!("the signed total is below {due}"));
+        }
+        if total > ticket.terms.max_bytes {
+            return Err(String::from("the ticket is for fewer bytes"));
+        }
+        let claim = TicketClaim::Bytes(total);
+        crate::execution::executor::check_ticket_claim(
+            accounts,
+            chain_id,
+            &ticket.terms.gateway,
+            id,
+            claim,
+            &keys,
+            &signature,
+        )
+        .map_err(|e| e.to_string())?;
+        self.signed.insert(
+            *id,
+            Signed {
+                claim,
+                keys,
+                signature,
+                used_at: accounts.epoch_index,
+                close_sent: None,
+            },
+        );
+        Ok(())
     }
 
     fn live_ticket(
@@ -501,6 +599,13 @@ impl VolumeDesk {
         if offer.lifetime_epochs > ticket.terms.lifetime_epochs {
             return Err(String::from("the ticket is for a shorter lifetime"));
         }
+        if self
+            .signed
+            .get(&offer.ticket)
+            .is_some_and(|s| matches!(s.claim, TicketClaim::Bytes(_)))
+        {
+            return Err(String::from("the ticket pays for upload sessions"));
+        }
         let class = ticket.terms.class;
         let len = offer.content.len() as u64;
         let content = ContentId::public(offer.content);
@@ -533,7 +638,7 @@ impl VolumeDesk {
         self.signed.insert(
             offer.ticket,
             Signed {
-                total: offer.total,
+                claim: TicketClaim::Members(offer.total),
                 keys: offer.keys,
                 signature: offer.signature,
                 used_at: epoch,
@@ -869,6 +974,7 @@ impl VolumeDesk {
             .chain(self.away.values().map(|a| &a.tickets))
             .chain(self.closed.values().map(|c| &c.tickets))
             .flatten()
+            .chain(&self.held)
             .copied()
             .collect();
         let (id, signed) = self.signed.iter_mut().find(|(id, s)| {
@@ -882,7 +988,7 @@ impl VolumeDesk {
         signed.close_sent = Some(epoch);
         Some(BudTx::CloseUploadTicket {
             ticket: *id,
-            claim: TicketClaim::Members(signed.total),
+            claim: signed.claim,
             keys: signed.keys.clone(),
             signature: signed.signature.clone(),
         })

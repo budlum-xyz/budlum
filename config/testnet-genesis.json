@@ -72,9 +72,6 @@
       "volume_bytes": 11923456,
       "volume_member_max_bytes": 1048576,
       "upload_session_secs": 21600,
-      "sessions_per_account": 4,
-      "daily_upload_bytes_per_account": 68719476736,
-      "sessions_per_gateway": 64,
       "mobile_quota_min_bytes": 1073741824,
       "mobile_quota_max_bytes": 68719476736
     },
@@ -83,7 +80,9 @@
       "min_fee": 1000,
       "epochs_per_day": 576,
       "reference_share_ppm": 100000,
-      "volume_member_min_fee": 10
+      "volume_member_min_fee": 10,
+      "surge_start_ppm": 600000,
+      "surge_max_x100": 400
     },
     "audit": {
       "full_window_secs": 1200,

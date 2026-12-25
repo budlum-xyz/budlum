@@ -1599,6 +1599,15 @@ fn price(rpc_url: &str, len: u64, sealed: bool, lifetime: Lifetime) -> Result<()
             read("fee_atoms")
         );
     }
+    let read = |field: &str| answer.get(field).and_then(Value::as_u64).unwrap_or(0);
+    let (full, times) = (read("utilization_ppm"), read("price_x100").max(100));
+    println!(
+        "the network is {}.{} % full; this epoch's price is {}.{:02} times the listed one",
+        full / 10_000,
+        full / 1_000 % 10,
+        times / 100,
+        times % 100
+    );
     check_lifetime(&plan)?;
     println!(
         "the network takes {capacity} more object bytes; {} of {} Full custodians a \
@@ -3816,7 +3825,7 @@ mod lifetime_tests {
         use budlum_core::bud::registry::BudRegistry;
         let mut params = BudParams::TESTNET;
         params.limits.max_object_bytes = 2 << 20;
-        params.limits.sessions_per_account = 1;
+        params.limits.upload_session_secs = 60;
         let mut registry = BudRegistry::default();
         registry.set_params(params);
         let answer = registry

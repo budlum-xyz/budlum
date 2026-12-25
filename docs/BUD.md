@@ -767,19 +767,33 @@ every map. `bud_storagePlan` takes `content_len` (and `sealed`) and answers
 object; with `map_bases`, `owner` and `map_content_len` it answers a map's
 `map_fees: { storage, extensions, reference_share }`. `bud storage price <file>`
 (or `--bytes N`) prints the fee, the physical bytes, the parts and the
-capacity left and sends nothing. `put` compares the whole fee with the
-wallet's spendable balance before it sends anything. With the testnet price
-(1 BUD a GiB-year, 10^6 atoms a BUD, 576 epochs a day), the fees
+capacity left, how full the network is and the epoch's price, and sends
+nothing. `put` compares the whole fee with the wallet's spendable balance
+before it sends anything.
+
+The price follows fullness (`effective_price`, `src/bud/fees.rs`). Fullness `u`
+is the physical bytes live objects are billed for over what Full holders offer
+(the smallest Full quota times their number). Up to 60 percent
+(`bud.fees.surge_start_ppm`) the listed price holds. From there it climbs with
+the square of the way to 95 percent (`bud.placement.capacity_fill_ppm`), where
+it is four times the listed one (`bud.fees.surge_max_x100`) and new
+registrations stop. A renewal is never refused for fullness. The epoch step
+fixes `u` in the state, so every quote and every fee of an epoch agree; a
+transaction whose fee is above its `max_fee` moves nothing. No account is
+refused for how much it uploaded.
+
+With the testnet price (1 BUD a GiB-year, 10^6 atoms a BUD, 576 epochs a day),
+128 Full holders and a network less than 60 percent full, the fees
 `the_documented_fee_examples_hold` checks:
 
-| Content | Lifetime | Fee |
-| --- | --- | --- |
-| 1 MiB | 30 days | 0.001 BUD (the least fee) |
-| 1 GiB | 40 minutes | 0.001 BUD (the least fee) |
-| 1 GiB | 1 year | 1.500743 BUD |
-| 16 GiB (one object) | 1 year | 24.011724 BUD |
-| 16 GiB | 100 years | 2 401.172392 BUD |
-| 1 TiB (64 parts and a map) | 1 year | 1 536.750336 BUD and the map's least fee |
+| Content | Lifetime | Kale | Denge | Yalın |
+| --- | --- | --- | --- | --- |
+| 1 MiB | 30 days | 0.001 BUD (the least fee) | the same | the same |
+| 1 GiB | 40 minutes | 0.001 BUD (the least fee) | the same | the same |
+| 1 GiB | 1 year | 1.492735 BUD | 1.244695 BUD | 1.145028 BUD |
+| 16 GiB (one object) | 1 year | 23.882859 BUD | 19.914076 BUD | 18.320303 BUD |
+| 100 GiB | 10 years | 1 492.675897 BUD | 1 244.629209 BUD | 1 145.019683 BUD |
+| 1 TiB (64 parts; the map's least fee is extra) | 1 year | 1 528.502976 BUD | 1 274.500864 BUD | 1 172.499392 BUD |
 
 The test computes the fee from the physical bytes of the coded layout
 (`FeeRecord::from_layout`); `the_plan_prices_a_composite_as_the_sum_of_its_parts`
@@ -1239,12 +1253,35 @@ registration is on chain and the placement is drawn, the node's delivery loop
 (`src/network/gateway_delivery.rs`) pushes each holder its share on
 `/budlum/bud/custody/1`, and a failed push goes again on a later round.
 `bud_storageUploadStatus` answers the stage and the shares and symbols
-delivered. The queue holds at most 32 objects and 512 MiB of symbols; while
-it is full, new sessions are refused. An object whose registration does not
-come within an hour is dropped with its symbols wiped, and so is a delivered
-one an hour after its delivery. The tests: `a_gateway_upload_reaches_every_first_holder`,
+delivered. An object whose registration does not come within an hour is
+dropped, and so is a delivered one an hour after its delivery.
+
+Content up to 2 MiB is taken for free and held in memory while it is coded.
+Anything longer needs an upload ticket (`"ticket"` at the open) and goes to
+the spool (`src/bud/gateway_spool.rs`), a directory beside the node's
+database. Each chunk names its `offset`, and comes with the uploader's
+signature over the bytes sent on the ticket so far (`signed_total`,
+`keys_hex`, `signature_hex`); a chunk sent twice changes nothing, and
+`bud_storageUploadStatus {session_id}` answers the next byte. The finish hands
+the content to a worker off the chain actor: it codes one segment at a time,
+cuts content longer than one object into parts and maps, and the status then
+names every object to register, parts first. The queue keeps the bytes, not
+the symbols: a segment is coded again when its shares go out and held to its
+root. Manifests beside the files bring the queue back after a restart. When
+the spool is full, the open answers `status: "wait"` and `retry_after_secs`.
+An abandoned session lapses six hours after its last chunk; the gateway then
+redeems the ticket for five percent of what storing the signed bytes would
+have cost, the share it earns on a finished upload, and the rest goes back.
+A gateway's operator sets `[gateway] spool_max_bytes` (64 GiB), `sessions`
+(64), `sessions_per_account` (4) and, if wanted, `daily_bytes_per_account`;
+none of them is a chain rule. The tests: `a_gateway_upload_reaches_every_first_holder`,
 `an_upload_finish_before_registration_delivers_nothing`,
-`a_full_delivery_queue_refuses_new_sessions`, `a_failed_push_is_sent_again`
+`a_full_delivery_queue_refuses_new_sessions`, `a_failed_push_is_sent_again`,
+`an_interrupted_gateway_upload_resumes_at_its_byte`,
+`a_session_above_the_free_allowance_needs_a_ticket`,
+`an_abandoned_session_pays_the_gateway_for_the_bytes_it_signed`,
+`a_full_spool_delays_and_does_not_refuse`,
+`a_four_gib_gateway_upload_holds_one_segment_in_memory`
 and `gateway_upload_is_open_on_testnet`.
 
 ### Shared volumes

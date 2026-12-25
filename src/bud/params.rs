@@ -366,6 +366,8 @@ pub const BUD_GOVERNANCE_KEYS: &[&str] = &[
     "bud.fees.min_fee",
     "bud.fees.reference_share_ppm",
     "bud.fees.volume_member_min_fee",
+    "bud.fees.surge_start_ppm",
+    "bud.fees.surge_max_x100",
     "bud.audit.full_window_secs",
     "bud.audit.mobile_window_secs",
     "bud.audit.full_loss_secs",
@@ -514,6 +516,8 @@ impl BudParams {
             epochs_per_day: self.epochs_per_day(),
             reference_share_ppm: self.fees.reference_share_ppm,
             volume_member_min_fee: self.fees.volume_member_min_fee,
+            surge_start_ppm: self.fees.surge_start_ppm,
+            surge_max_x100: self.fees.surge_max_x100,
         }
     }
 
@@ -692,6 +696,9 @@ impl BudParams {
         if self.fees.min_fee == 0 || self.fees.price_per_gib_year == 0 {
             return Err("bud.fees must be positive".into());
         }
+        if !(100..=10_000).contains(&self.fees.surge_max_x100) {
+            return Err("bud.fees.surge_max_x100 is hundredths in 100..=10000".into());
+        }
         Ok(())
     }
 
@@ -724,6 +731,8 @@ impl BudParams {
             "bud.fees.min_fee" => next.fees.min_fee = int(value)?,
             "bud.fees.reference_share_ppm" => next.fees.reference_share_ppm = small(value)?,
             "bud.fees.volume_member_min_fee" => next.fees.volume_member_min_fee = int(value)?,
+            "bud.fees.surge_start_ppm" => next.fees.surge_start_ppm = small(value)?,
+            "bud.fees.surge_max_x100" => next.fees.surge_max_x100 = small(value)?,
             "bud.audit.full_window_secs" => next.audit.full_window_secs = int(value)?,
             "bud.audit.mobile_window_secs" => next.audit.mobile_window_secs = int(value)?,
             "bud.audit.full_loss_secs" => next.audit.full_loss_secs = int(value)?,

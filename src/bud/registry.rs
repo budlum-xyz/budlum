@@ -540,8 +540,18 @@ pub struct StoragePlan {
     /// open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub classes: Option<[ClassQuote; 3]>,
-    /// How full the network is, in ppm of what it admits.
+    /// How full the network is, in ppm: of what Full holders offer under
+    /// custody rule 2, of what it admits before it.
     pub utilization_ppm: u32,
+    /// The fullness this epoch is priced by, in ppm.
+    #[serde(default)]
+    pub price_fullness_ppm: u32,
+    /// The epoch's price per GiB-year, in atoms.
+    #[serde(default)]
+    pub price_per_gib_year: u64,
+    /// That price in hundredths of the listed one.
+    #[serde(default)]
+    pub price_x100: u64,
     /// Bytes placed on Mobile holders, on top of what uploaders pay for.
     pub mobile_bytes: u64,
     /// Content longer than one object, when asked with `content_len`: its
@@ -1660,14 +1670,43 @@ impl BudRegistry {
             .saturating_sub(self.local.physical_bytes)
     }
 
-    /// How full the network is, in ppm of what it admits.
+    /// The fee schedule of the epoch: under rule 2 its price follows how
+    /// full the network was when the epoch opened, so every transaction of
+    /// the epoch is quoted and charged alike.
+    #[must_use]
+    pub fn fees_now(&self) -> super::fees::FeeParams {
+        let mut fees = self.params.fee_schedule();
+        fees.price_per_gib_year =
+            super::fees::effective_price(&self.params, self.price_fullness_ppm());
+        fees
+    }
+
+    /// The fullness the epoch is priced by, in ppm; zero before rule 2.
+    #[must_use]
+    pub const fn price_fullness_ppm(&self) -> u32 {
+        if self.custody_rule_2() {
+            self.book.filled_ppm
+        } else {
+            0
+        }
+    }
+
+    /// Fix the epoch's price. A network without holders takes nothing, so it
+    /// has no fullness to price.
+    fn price_epoch(&mut self) {
+        self.book.filled_ppm = if self.custody_rule_2() && self.directory.full_count() > 0 {
+            self.utilization_ppm()
+        } else {
+            0
+        };
+    }
+
+    /// How full the network is, in ppm: under rule 2 what objects take of
+    /// the bytes Full holders offer, before it of what it admits.
     #[must_use]
     pub fn utilization_ppm(&self) -> u32 {
         if self.custody_rule_2() {
-            share_ppm(
-                self.local.physical_bytes,
-                self.fillable(directory_quota(&self.directory)),
-            )
+            share_ppm(self.local.physical_bytes, directory_quota(&self.directory))
         } else {
             share_ppm(
                 self.local.stored_object_bytes,
@@ -2197,7 +2236,7 @@ impl BudRegistry {
         let initial_fee = storage_fee_for_epochs(
             fee_record.user_physical_bytes,
             lifetime_epochs,
-            &self.params.fee_schedule(),
+            &self.fees_now(),
         )
         .map_err(fee_error)?;
         // The base extension is priced before anything changes, so an
@@ -2293,7 +2332,7 @@ impl BudRegistry {
     /// extends the base to its own end, the extension paid with the
     /// derivative's registration ([`Self::base_bond_fee`]).
     fn bond_base_lifetime(&mut self, base: &ObjectKey, expires_at: u64) {
-        let fees = self.params.fee_schedule();
+        let fees = self.fees_now();
         let extra = self
             .objects
             .get(base)
@@ -2334,7 +2373,7 @@ impl BudRegistry {
         if extra == 0 || bytes == 0 {
             return Ok(0);
         }
-        renewal_fee_epochs(bytes, extra, &self.params.fee_schedule()).map_err(fee_error)
+        renewal_fee_epochs(bytes, extra, &self.fees_now()).map_err(fee_error)
     }
 
     /// What extending `record`'s base to the derivative's end costs, at the
@@ -2380,7 +2419,7 @@ impl BudRegistry {
         storage_fee_for_epochs(
             self.billed(record).user_physical_bytes,
             lifetime_epochs,
-            &self.params.fee_schedule(),
+            &self.fees_now(),
         )
         .map_err(fee_error)?
         .checked_add(self.base_bond_fee(record, lifetime_epochs)?)
@@ -2411,7 +2450,7 @@ impl BudRegistry {
             renewal_fee_epochs(
                 obj.endowment.fee_record.user_physical_bytes,
                 extra_epochs,
-                &self.params.fee_schedule(),
+                &self.fees_now(),
             )
             .map_err(fee_error)?
         } else {
@@ -2486,9 +2525,8 @@ impl BudRegistry {
         }
         let price = |len: u64, uneven: Option<&Uneven>| -> Result<(u64, u64), RegistryError> {
             let physical = FeeRecord::from_layout(len, &profile, uneven).user_physical_bytes;
-            let fee =
-                storage_fee_for_epochs(physical, lifetime_epochs, &self.params.fee_schedule())
-                    .map_err(fee_error)?;
+            let fee = storage_fee_for_epochs(physical, lifetime_epochs, &self.fees_now())
+                .map_err(fee_error)?;
             Ok((physical, fee))
         };
         let quote = |len: u64| -> Result<PlanQuote, RegistryError> {
@@ -2535,6 +2573,7 @@ impl BudRegistry {
         };
         let space = super::pipeline::SpacePlan::of(&profile, &self.params, epoch, class)
             .map_err(|_| RegistryError::BadRecord("repair space above the ceiling"))?;
+        let now = self.fees_now().price_per_gib_year;
         Ok(StoragePlan {
             standalone,
             derivative,
@@ -2559,6 +2598,12 @@ impl BudRegistry {
             placement: self.params.placement,
             classes,
             utilization_ppm: self.utilization_ppm(),
+            price_fullness_ppm: self.price_fullness_ppm(),
+            price_per_gib_year: now,
+            price_x100: u64::try_from(
+                u128::from(now) * 100 / u128::from(self.params.fees.price_per_gib_year.max(1)),
+            )
+            .unwrap_or(u64::MAX),
             mobile_bytes: u64::try_from(self.local.mobile_bytes).unwrap_or(u64::MAX),
             composite: None,
             map_fees: None,
@@ -3518,7 +3563,7 @@ impl BudRegistry {
             obj.endowment.fee_record.user_physical_bytes.max(1),
             after,
             remaining,
-            &self.params.fee_schedule(),
+            &self.fees_now(),
         )
         .map_err(|_| RegistryError::FeeOverflow)
     }
@@ -4581,7 +4626,7 @@ impl BudRegistry {
         let (target_key, _) = self
             .resolve_renewal_target(key)
             .ok_or(RegistryError::UnknownObject)?;
-        let fees = self.params.fee_schedule();
+        let fees = self.fees_now();
         let new_expires = self
             .objects
             .get(&target_key)
@@ -4729,7 +4774,7 @@ impl BudRegistry {
         let new_fee = storage_fee_for_epochs(
             fee_record.user_physical_bytes,
             remaining_epochs,
-            &self.params.fee_schedule(),
+            &self.fees_now(),
         )
         .map_err(|_| RegistryError::BadLifetime)?;
         let endowment = ObjectEndowment::new(fee_record, split_storage_fee(new_fee));
@@ -5547,6 +5592,7 @@ impl BudRegistry {
         self.step_volumes(epoch);
         self.expire_tickets(epoch);
         self.prune_snapshots();
+        self.price_epoch();
     }
 
     /// Keep the checkpoint roots open retirements check lineages against,
@@ -11063,6 +11109,67 @@ mod tests {
         );
         big.object_len -= 1;
         assert_eq!(r.check_public_registration(&big, 100), Ok(()));
+    }
+
+    #[test]
+    fn a_renewal_is_never_refused_for_fullness() {
+        let mut r = BudRegistry::with_full_custodians(4);
+        let mut params = BudParams::NEW_CHAIN;
+        params.placement.capacity_fill_ppm = 10;
+        params.fees.surge_start_ppm = 1;
+        r.set_params(params);
+        let plan =
+            super::super::pipeline::SpacePlan::of(&Profile::P0, &params, 0, Durability::Kale)
+                .unwrap();
+        // Four holders of 1 TiB admit 44 MB; these take over half of it.
+        let up = |seed: u8| {
+            prepare_public_upload(
+                &noise(seed, 16 << 20),
+                &Profile::P0,
+                &BudLimits::default(),
+                plan,
+            )
+            .unwrap()
+            .record
+        };
+        let (first, second) = (up(1), up(2));
+        assert_eq!(r.check_public_registration(&first, 1_000), Ok(()));
+        let empty = r.registration_fee(&first, 1_000).unwrap();
+        let key = first.commitment;
+        r.register_object(addr(1), first, 0, 1_000).unwrap();
+        assert!(matches!(
+            r.check_public_registration(&second, 1_000),
+            Err(RegistryError::CapacityExceeded { .. })
+        ));
+        // The epoch is priced by what it found; the next one sees the object.
+        assert_eq!(r.renewal_fee(&key, 1_000).unwrap(), empty);
+        let directory = r.directory.clone();
+        r.begin_epoch(1, [1; 32], [1; 32], directory);
+        let quota = 4u128 << 40;
+        let taken = u128::from(
+            r.object(&key)
+                .unwrap()
+                .endowment
+                .fee_record
+                .user_physical_bytes,
+        );
+        assert_eq!(
+            u128::from(r.price_fullness_ppm()),
+            taken * 1_000_000 / quota
+        );
+        let dearer = r.renewal_fee(&key, 1_000).unwrap();
+        assert!(dearer > empty, "{dearer} against {empty}");
+        assert!(r.renew(&key, 1_000).is_ok());
+        let plan = r
+            .storage_plan(1 << 20, 1_000, 1, None, Durability::Kale)
+            .unwrap();
+        assert_eq!(plan.price_fullness_ppm, r.price_fullness_ppm());
+        assert!(plan.price_x100 > 100);
+        // The price is state: a node that restarts charges the same.
+        let bytes = bincode::serialize(&r).unwrap();
+        let back: BudRegistry = bincode::deserialize(&bytes).unwrap();
+        assert_eq!(back.renewal_fee(&key, 1_000), Ok(dearer));
+        assert_eq!(back.state_root(), r.state_root());
     }
 
     #[test]

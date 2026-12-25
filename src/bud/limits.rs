@@ -141,12 +141,6 @@ pub struct BudLimits {
     pub volume_member_max_bytes: u64,
     /// Lifetime of an upload session, in seconds.
     pub upload_session_secs: u64,
-    /// Open upload sessions per account.
-    pub sessions_per_account: u32,
-    /// Bytes one account may upload per day.
-    pub daily_upload_bytes_per_account: u64,
-    /// Concurrent sessions per gateway.
-    pub sessions_per_gateway: u32,
     /// Smallest mobile custody quota in bytes.
     pub mobile_quota_min_bytes: u64,
     /// Largest mobile custody quota in bytes.
@@ -171,9 +165,6 @@ impl BudLimits {
         volume_bytes: super::volume::DEFAULT_VOLUME_BYTES,
         volume_member_max_bytes: super::volume::DEFAULT_MEMBER_MAX_BYTES,
         upload_session_secs: 6 * 3600,
-        sessions_per_account: 4,
-        daily_upload_bytes_per_account: 64 * GIB,
-        sessions_per_gateway: 64,
         mobile_quota_min_bytes: GIB,
         mobile_quota_max_bytes: 64 * GIB,
     };
@@ -198,14 +189,6 @@ impl BudLimits {
         }
         if self.upload_session_secs == 0 {
             return Err(LimitError::Inconsistent("upload_session_secs is zero"));
-        }
-        if self.sessions_per_account == 0 || self.sessions_per_gateway == 0 {
-            return Err(LimitError::Inconsistent("a session limit is zero"));
-        }
-        if self.daily_upload_bytes_per_account < self.max_object_bytes {
-            return Err(LimitError::Inconsistent(
-                "the daily upload limit is below one maximum object",
-            ));
         }
         if self.mobile_quota_min_bytes == 0
             || self.mobile_quota_min_bytes > self.mobile_quota_max_bytes
@@ -298,8 +281,16 @@ mod tests {
         legacy["max_content_bytes"] = ceiling;
         let back: BudLimits = serde_json::from_value(legacy).unwrap();
         assert_eq!(back, l);
+        // So does one that still names the session limits, which are now
+        // each gateway's own.
+        let mut older = serde_json::to_value(l).unwrap();
+        older["sessions_per_account"] = 4.into();
+        older["daily_upload_bytes_per_account"] = 1.into();
+        older["sessions_per_gateway"] = 64.into();
+        let back: BudLimits = serde_json::from_value(older).unwrap();
+        assert_eq!(back, l);
         let mut bad = l;
-        bad.daily_upload_bytes_per_account = bad.max_object_bytes - 1;
+        bad.volume_member_max_bytes = bad.volume_bytes;
         assert!(bad.validate().is_err());
     }
 

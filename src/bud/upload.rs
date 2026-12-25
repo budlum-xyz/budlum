@@ -8,6 +8,7 @@ use super::content_id::{ContentId, PublicHasher};
 use super::custody::segments_root;
 use super::fountain::{FountainError, SegmentEncoder, Symbol};
 use super::frame::BudFrame;
+use super::gateway_spool::{GatewaySettings, SpoolDone, SpoolFile, SpoolJob, StoredObject};
 use super::limits::{BudLimits, LimitError, Profile};
 use super::pipeline::{code_committed, ObjectRecord, PipelineError, SpacePlan};
 use super::placement::{Durability, PlacementError};
@@ -17,18 +18,14 @@ use super::seal::{MIN_SEALED_BUCKET_BYTES, SEAL_AUTH_TAG_LEN, SEAL_SALT_LEN};
 use super::segment::{commit_object, Segmentation};
 use super::tx::BudTx;
 use crate::core::hash::hash_fields_bytes;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroize;
 
-/// Maximum content bytes per upload session (16 GiB).
-const MAX_UPLOAD_SESSION_BYTES: u64 = 16 * 1024 * 1024 * 1024;
-
-/// The gateway session holds its whole input in memory, so it takes small
-/// objects only and refuses larger ones rather than accepting the 16 GiB
-/// protocol maximum and exhausting the node. Large content does not come
-/// through a gateway: the client codes and seals it with
-/// [`super::stream::StreamUpload`], one segment in memory, and hands each
-/// holder its symbols.
+/// What a session may upload without a ticket. Such content is held in
+/// memory; anything longer goes to the spool
+/// ([`super::gateway_spool`]) and is paid for by an upload ticket, so a
+/// gateway never works for nothing. A gateway without a spool directory
+/// takes nothing longer.
 pub const MAX_BUFFERED_UPLOAD_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Maximum concurrent `/budlum/bud/upload/1` sessions per client IP.
@@ -50,14 +47,28 @@ const CLOSED_FLAG_BIT3: u8 = 0x08;
 /// `bud_storageUpload*` answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UploadError {
-    /// Gateway has reached the chain's `sessions_per_gateway`.
+    /// The gateway has as many open sessions as its operator allows.
     GatewayFull,
-    /// Account has reached the chain's `sessions_per_account`.
+    /// The account has as many open sessions as the operator allows.
     TooManyAccountSessions,
     /// Client IP has reached `MAX_CONCURRENT_SESSIONS_PER_IP` (2).
     TooManyIpSessions,
-    /// Account exceeded the chain's `daily_upload_bytes_per_account`.
+    /// The account used up what the operator allows it in a day.
     DailyQuotaExceeded,
+    /// Content above the free allowance needs an upload ticket.
+    TicketNeeded {
+        /// The most bytes taken without one.
+        free: u64,
+    },
+    /// A chunk starts after the last byte the session holds.
+    Gap {
+        /// The bytes it holds.
+        received: u64,
+    },
+    /// The spool did not take the bytes.
+    Disk(String),
+    /// The session's content is complete: nothing more is taken.
+    Finished,
     /// The lifetime is shorter than the chain's floor: an object must live
     /// long enough to be placed and acknowledged.
     LifetimeTooShort {
@@ -67,7 +78,7 @@ pub enum UploadError {
     /// The delivery queue holds as much as it may: no new session opens
     /// until queued shares reach their holders.
     DeliveryQueueFull,
-    /// Content length exceeds `MAX_UPLOAD_SESSION_BYTES` (16 GiB) or genesis limits.
+    /// The content is longer than the gateway or the chain takes.
     Limit(LimitError),
     /// Eager upload pipeline cannot safely buffer this much input; use a streaming gateway.
     BufferedUploadTooLarge { len: u64, max: u64 },
@@ -277,23 +288,78 @@ fn zeroize_and_release(buffer: &mut Vec<u8>) {
     owned.zeroize();
 }
 
+/// Where a session keeps what it received.
+enum Kept {
+    Memory(Vec<u8>),
+    Disk(SpoolFile),
+}
+
+/// How far a spooled session is.
+enum Phase {
+    /// It takes bytes.
+    Open,
+    /// It is complete and waits for the coder.
+    Waiting,
+    /// It is being coded.
+    Coding,
+    /// Its objects are ready to register.
+    Coded(Vec<SessionObject>),
+    /// It could not be coded.
+    Failed(String),
+}
+
+impl Phase {
+    const fn name(&self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Waiting | Self::Coding => "coding",
+            Self::Coded(_) => "coded",
+            Self::Failed(_) => "failed",
+        }
+    }
+}
+
+/// One object of a coded session, for its uploader to register.
+#[derive(Debug, Clone)]
+pub struct SessionObject {
+    /// The record.
+    pub record: ObjectRecord,
+    /// 0 for a part or a whole content, else the map's level.
+    pub level: u8,
+    /// Its place among those of its level.
+    pub index: u64,
+    /// The content bytes it rebuilds: offset and length.
+    pub content: (u64, u64),
+    /// For a map: what it copies.
+    pub bases: Vec<ObjectKey>,
+    /// For a map: the bases that are the uploader's own, as places.
+    pub parts: Vec<u16>,
+    /// The chain holds it already: nothing to register.
+    pub existing: bool,
+}
+
 struct ActiveUploadSession {
     account: Address,
     ip_key: [u8; 16],
     opened_at_sec: u64,
+    touched_at_sec: u64,
     declared_len: u64,
     received_len: u64,
     lifetime_epochs: u64,
     class: Durability,
     pre_sealed_object: bool,
     hasher: PublicHasher,
-    buffer: Vec<u8>,
+    kept: Kept,
+    phase: Phase,
+    ticket: Option<[u8; 32]>,
 }
 
 impl Drop for ActiveUploadSession {
     fn drop(&mut self) {
         // Wipe session content buffer on finish, cancel, or drop.
-        self.buffer.zeroize();
+        if let Kept::Memory(buffer) = &mut self.kept {
+            buffer.zeroize();
+        }
     }
 }
 
@@ -302,6 +368,7 @@ impl Drop for ActiveUploadSession {
 pub struct UploadSessionManager {
     next_id: u64,
     limits: BudLimits,
+    settings: GatewaySettings,
     /// The shortest lifetime the chain admits, in epochs
     /// ([`super::params::BudParams::min_lifetime_epochs`]).
     min_lifetime_epochs: u64,
@@ -316,6 +383,7 @@ impl UploadSessionManager {
         Self {
             next_id: 1,
             limits,
+            settings: GatewaySettings::DEFAULT,
             // A manager built without the chain's parameters admits any
             // positive lifetime; the node installs the chain's floor with
             // [`Self::set_params`] before it serves a session.
@@ -330,6 +398,265 @@ impl UploadSessionManager {
     pub const fn set_params(&mut self, params: &super::params::BudParams) {
         self.limits = params.limits;
         self.min_lifetime_epochs = params.min_lifetime_epochs();
+    }
+
+    /// Follow the operator's settings.
+    pub fn set_settings(&mut self, settings: GatewaySettings) {
+        self.settings = settings;
+    }
+
+    /// The operator's settings.
+    #[must_use]
+    pub const fn settings(&self) -> &GatewaySettings {
+        &self.settings
+    }
+
+    /// The most bytes a session of this gateway takes.
+    #[must_use]
+    pub const fn max_session_bytes(&self) -> u64 {
+        if self.settings.spool_dir.is_some() {
+            self.settings.spool_max_bytes
+        } else {
+            MAX_BUFFERED_UPLOAD_BYTES
+        }
+    }
+
+    /// Bytes spooled sessions hold or may still send.
+    #[must_use]
+    pub fn reserved_bytes(&self) -> u64 {
+        self.sessions
+            .values()
+            .filter(|s| {
+                matches!(s.kept, Kept::Disk(_))
+                    && !matches!(s.phase, Phase::Coded(_) | Phase::Failed(_))
+            })
+            .map(|s| s.declared_len)
+            .fold(0, u64::saturating_add)
+    }
+
+    /// The spooled files sessions still need.
+    pub fn files(&self) -> impl Iterator<Item = &str> {
+        self.sessions
+            .values()
+            .filter_map(|s| match (&s.kept, &s.phase) {
+                (_, Phase::Coded(_) | Phase::Failed(_)) | (Kept::Memory(_), _) => None,
+                (Kept::Disk(file), _) => Some(file.name.as_str()),
+            })
+    }
+
+    /// The tickets open sessions run on.
+    pub fn tickets(&self) -> impl Iterator<Item = [u8; 32]> + '_ {
+        self.sessions.values().filter_map(|s| s.ticket)
+    }
+
+    /// The ticket of session `sid`, and how many bytes of a chunk of `len`
+    /// at `offset` it does not hold yet.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::append_at`], without the write.
+    pub fn fresh(
+        &self,
+        sid: u64,
+        offset: Option<u64>,
+        len: u64,
+    ) -> Result<(Option<[u8; 32]>, u64), UploadError> {
+        let s = self
+            .sessions
+            .get(&sid)
+            .ok_or(UploadError::UnknownOrExpiredSession)?;
+        let start = offset.unwrap_or(s.received_len);
+        if start > s.received_len {
+            return Err(UploadError::Gap {
+                received: s.received_len,
+            });
+        }
+        let end = start.checked_add(len).ok_or(UploadError::TooLarge)?;
+        if end > s.declared_len {
+            return Err(UploadError::LengthMismatch {
+                declared: s.declared_len,
+                received: end,
+            });
+        }
+        let fresh = end.saturating_sub(s.received_len);
+        if fresh > 0 && !matches!(s.phase, Phase::Open) {
+            return Err(UploadError::Finished);
+        }
+        Ok((s.ticket, fresh))
+    }
+
+    /// `bud_storageUploadStatus` of session `sid`: what it holds, and once
+    /// it is coded, what to register.
+    #[must_use]
+    pub fn status(&self, sid: u64) -> Option<serde_json::Value> {
+        let s = self.sessions.get(&sid)?;
+        let objects: &[SessionObject] = match &s.phase {
+            Phase::Coded(objects) => objects,
+            _ => &[],
+        };
+        let reason = match &s.phase {
+            Phase::Failed(why) => Some(why),
+            _ => None,
+        };
+        let listed: Vec<serde_json::Value> = objects
+            .iter()
+            .map(|o| {
+                serde_json::json!({
+                    "object_commitment": hex::encode(o.record.commitment),
+                    "content_digest": hex::encode(o.record.content_id.digest),
+                    "object_len": o.record.object_len,
+                    "record": serde_json::to_value(&o.record).unwrap_or_default(),
+                    "level": o.level,
+                    "index": o.index,
+                    "content_offset": o.content.0,
+                    "content_len": o.content.1,
+                    "bases": o.bases.iter().map(hex::encode).collect::<Vec<_>>(),
+                    "parts": o.parts,
+                    "registered": o.existing,
+                })
+            })
+            .collect();
+        Some(serde_json::json!({
+            "session_id": sid,
+            "declared_len": s.declared_len,
+            "received_len": s.received_len,
+            "status": s.phase.name(),
+            "reason": reason,
+            "objects": listed,
+        }))
+    }
+
+    /// Whether session `sid` is spooled: its finish codes in the background.
+    #[must_use]
+    pub fn is_spooled(&self, sid: u64) -> bool {
+        self.sessions
+            .get(&sid)
+            .is_some_and(|s| matches!(s.kept, Kept::Disk(_)))
+    }
+
+    /// `bud_storageUploadFinish` of a spooled session: it waits for the
+    /// coder. Asking again changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`UploadError::UnknownOrExpiredSession`], or
+    /// [`UploadError::LengthMismatch`] while bytes are missing.
+    pub fn close_spooled(&mut self, sid: u64, now_sec: u64) -> Result<(), UploadError> {
+        let s = self
+            .sessions
+            .get_mut(&sid)
+            .ok_or(UploadError::UnknownOrExpiredSession)?;
+        if s.received_len != s.declared_len {
+            return Err(UploadError::LengthMismatch {
+                declared: s.declared_len,
+                received: s.received_len,
+            });
+        }
+        s.touched_at_sec = now_sec;
+        if matches!(s.phase, Phase::Open) {
+            s.phase = Phase::Waiting;
+        }
+        Ok(())
+    }
+
+    /// Whether a session is with the coder now.
+    #[must_use]
+    pub fn is_coding(&self) -> bool {
+        self.sessions
+            .values()
+            .any(|s| matches!(s.phase, Phase::Coding))
+    }
+
+    /// The next complete session to code.
+    pub fn next_job(&mut self, params: &super::params::BudParams, epoch: u64) -> Option<SpoolJob> {
+        let dir = self.settings.spool_dir.clone()?;
+        let (sid, s) = self
+            .sessions
+            .iter_mut()
+            .find(|(_, s)| matches!(s.phase, Phase::Waiting))?;
+        let Kept::Disk(file) = &s.kept else {
+            return None;
+        };
+        match SpacePlan::of(&Profile::P0, params, epoch, s.class) {
+            Ok(plan) => {
+                s.phase = Phase::Coding;
+                Some(SpoolJob {
+                    session: *sid,
+                    dir,
+                    file: file.name.clone(),
+                    len: s.declared_len,
+                    sealed: s.pre_sealed_object,
+                    content_id: s.hasher.clone().finish(),
+                    plan,
+                    limits: params.limits,
+                })
+            }
+            Err(e) => {
+                s.phase = Phase::Failed(format!("{e:?}"));
+                None
+            }
+        }
+    }
+
+    /// Take back what the coder made of a session. Returns the objects to
+    /// deliver with the session's ticket; those the chain already holds are
+    /// not among them.
+    pub fn coded(
+        &mut self,
+        done: SpoolDone,
+        registry: &BudRegistry,
+        now_sec: u64,
+    ) -> (Vec<StoredObject>, Option<[u8; 32]>) {
+        let Some(s) = self.sessions.get_mut(&done.session) else {
+            return (Vec::new(), None);
+        };
+        s.touched_at_sec = now_sec;
+        let objects = match done.result {
+            Ok(objects) => objects,
+            Err(why) => {
+                s.phase = Phase::Failed(why);
+                return (Vec::new(), None);
+            }
+        };
+        let mut foreign: BTreeSet<ObjectKey> = BTreeSet::new();
+        let mut deliver = Vec::new();
+        let mut listed = Vec::new();
+        for object in objects {
+            let record = object.stored.record.clone();
+            let live = registry
+                .object(&record.commitment)
+                .filter(|e| e.record == record && e.custody_stands());
+            if live.is_some_and(|e| e.owner != s.account) {
+                foreign.insert(record.commitment);
+            }
+            let existing = live.is_some();
+            // A map's parts are the uploader's own objects only.
+            let parts = object
+                .parts
+                .iter()
+                .filter(|place| {
+                    object
+                        .bases
+                        .get(usize::from(**place))
+                        .is_some_and(|b| !foreign.contains(b))
+                })
+                .copied()
+                .collect();
+            if !existing {
+                deliver.push(object.stored);
+            }
+            listed.push(SessionObject {
+                record,
+                level: object.level,
+                index: object.index,
+                content: object.content,
+                bases: object.bases,
+                parts,
+                existing,
+            });
+        }
+        s.phase = Phase::Coded(listed);
+        (deliver, s.ticket)
     }
 
     /// The durability class session `sid` stores its object under; the
@@ -351,7 +678,7 @@ impl UploadSessionManager {
         &self.limits
     }
 
-    /// Purge sessions older than the chain's `upload_session_secs` and prune
+    /// Purge sessions idle for the chain's `upload_session_secs` and prune
     /// historical daily quota buckets so node RAM stays strictly bounded.
     pub fn purge_expired(&mut self, now_sec: u64) {
         let cur_day = now_sec / 86_400;
@@ -361,7 +688,10 @@ impl UploadSessionManager {
         let expired: Vec<u64> = self
             .sessions
             .iter()
-            .filter(|(_, s)| now_sec.saturating_sub(s.opened_at_sec) > ttl)
+            .filter(|(_, s)| {
+                now_sec.saturating_sub(s.touched_at_sec) > ttl
+                    && !matches!(s.phase, Phase::Waiting | Phase::Coding)
+            })
             .map(|(id, _)| *id)
             .collect();
         for id in expired {
@@ -398,23 +728,51 @@ impl UploadSessionManager {
         pre_sealed_object: bool,
         now_sec: u64,
     ) -> Result<u64, UploadError> {
+        self.open_with_ticket(
+            client,
+            declared_len,
+            raw_flags,
+            lifetime_epochs,
+            pre_sealed_object,
+            (now_sec, None),
+        )
+    }
+
+    /// [`Self::open_session`] on an upload ticket, whose terms the caller
+    /// checked. Content above the free allowance needs one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open_session`], and [`UploadError::TicketNeeded`].
+    pub fn open_with_ticket(
+        &mut self,
+        client: (Address, [u8; 16]),
+        declared_len: u64,
+        raw_flags: u8,
+        lifetime_epochs: u64,
+        pre_sealed_object: bool,
+        (now_sec, ticket): (u64, Option<[u8; 32]>),
+    ) -> Result<u64, UploadError> {
         let (account, ip_key) = client;
         self.purge_expired(now_sec);
         let flags = admit_testnet_flags(raw_flags)?;
         if !pre_sealed_object && flags.has(Flags::SEALED) {
             return Err(UploadError::Bof1(Bof1Error::ContentMismatch));
         }
-        if declared_len > MAX_UPLOAD_SESSION_BYTES {
-            return Err(UploadError::Limit(LimitError::ObjectTooLarge {
-                len: declared_len,
-                max: MAX_UPLOAD_SESSION_BYTES,
-            }));
+        if pre_sealed_object {
+            // Only its uploader can cut what the gateway cannot read.
+            self.limits.admit_object(declared_len)?;
         }
-        self.limits.admit_object(declared_len)?;
-        if declared_len > MAX_BUFFERED_UPLOAD_BYTES {
+        if declared_len > self.max_session_bytes() {
             return Err(UploadError::BufferedUploadTooLarge {
                 len: declared_len,
-                max: MAX_BUFFERED_UPLOAD_BYTES,
+                max: self.max_session_bytes(),
+            });
+        }
+        let spooled = declared_len > MAX_BUFFERED_UPLOAD_BYTES;
+        if spooled && ticket.is_none() {
+            return Err(UploadError::TicketNeeded {
+                free: MAX_BUFFERED_UPLOAD_BYTES,
             });
         }
         if lifetime_epochs < self.min_lifetime_epochs {
@@ -422,14 +780,18 @@ impl UploadSessionManager {
                 min_epochs: self.min_lifetime_epochs,
             });
         }
-        let gateway_cap = usize::try_from(self.limits.sessions_per_gateway).unwrap_or(usize::MAX);
-        let account_cap = usize::try_from(self.limits.sessions_per_account).unwrap_or(usize::MAX);
-        if self.sessions.len() >= gateway_cap {
+        let gateway_cap = usize::try_from(self.settings.sessions).unwrap_or(usize::MAX);
+        let account_cap = usize::try_from(self.settings.sessions_per_account).unwrap_or(usize::MAX);
+        // A coded session only answers for its status.
+        let working =
+            |s: &&ActiveUploadSession| !matches!(s.phase, Phase::Coded(_) | Phase::Failed(_));
+        if self.sessions.values().filter(working).count() >= gateway_cap {
             return Err(UploadError::GatewayFull);
         }
         let acc_open = self
             .sessions
             .values()
+            .filter(working)
             .filter(|s| s.account == account)
             .count();
         if acc_open >= account_cap {
@@ -438,6 +800,7 @@ impl UploadSessionManager {
         let ip_open = self
             .sessions
             .values()
+            .filter(working)
             .filter(|s| s.ip_key == ip_key)
             .count();
         if ip_open >= MAX_CONCURRENT_SESSIONS_PER_IP {
@@ -449,9 +812,19 @@ impl UploadSessionManager {
             .get(&(day_bucket, account))
             .copied()
             .unwrap_or(0);
-        if used_today.saturating_add(declared_len) > self.limits.daily_upload_bytes_per_account {
+        if self
+            .settings
+            .daily_bytes_per_account
+            .is_some_and(|most| used_today.saturating_add(declared_len) > most)
+        {
             return Err(UploadError::DailyQuotaExceeded);
         }
+        let kept = match self.settings.spool_dir.as_deref().filter(|_| spooled) {
+            Some(dir) => {
+                Kept::Disk(SpoolFile::create(dir).map_err(|e| UploadError::Disk(e.to_string()))?)
+            }
+            None => Kept::Memory(Vec::new()),
+        };
         self.daily_account_bytes.insert(
             (day_bucket, account),
             used_today.saturating_add(declared_len),
@@ -465,13 +838,16 @@ impl UploadSessionManager {
                 account,
                 ip_key,
                 opened_at_sec: now_sec,
+                touched_at_sec: now_sec,
                 declared_len,
                 received_len: 0,
                 lifetime_epochs,
                 class: Durability::Kale,
                 pre_sealed_object,
                 hasher: PublicHasher::new(),
-                buffer: Vec::new(),
+                kept,
+                phase: Phase::Open,
+                ticket,
             },
         );
         Ok(id)
@@ -517,26 +893,46 @@ impl UploadSessionManager {
         chunk: &[u8],
         now_sec: u64,
     ) -> Result<u64, UploadError> {
+        self.append_at(session_id, None, chunk, now_sec)
+    }
+
+    /// Take `chunk`, which starts at byte `offset` of the content (the next
+    /// byte without one). What the session already holds is skipped, so a
+    /// chunk sent twice changes nothing. Each chunk extends the session.
+    ///
+    /// # Errors
+    ///
+    /// [`UploadError::Gap`] for a chunk past the next byte,
+    /// [`UploadError::LengthMismatch`] past the declared length,
+    /// [`UploadError::Finished`] for new bytes after the finish, or
+    /// [`UploadError::Disk`].
+    pub fn append_at(
+        &mut self,
+        session_id: u64,
+        offset: Option<u64>,
+        chunk: &[u8],
+        now_sec: u64,
+    ) -> Result<u64, UploadError> {
         self.purge_expired(now_sec);
+        let (_, fresh) = self.fresh(session_id, offset, chunk.len() as u64)?;
         let s = self
             .sessions
             .get_mut(&session_id)
             .ok_or(UploadError::UnknownOrExpiredSession)?;
-        let next_len = s
-            .received_len
-            .checked_add(chunk.len() as u64)
-            .ok_or(UploadError::TooLarge)?;
-        if next_len > s.declared_len {
-            return Err(UploadError::LengthMismatch {
-                declared: s.declared_len,
-                received: next_len,
-            });
+        s.touched_at_sec = now_sec;
+        let skip = usize::try_from((chunk.len() as u64).saturating_sub(fresh))
+            .map_err(|_| UploadError::TooLarge)?;
+        let new = chunk.get(skip..).unwrap_or_default();
+        match &mut s.kept {
+            Kept::Memory(buffer) => buffer.extend_from_slice(new),
+            Kept::Disk(file) => file
+                .write_at(s.received_len, new)
+                .map_err(|e| UploadError::Disk(e.to_string()))?,
         }
         if !s.pre_sealed_object {
-            s.hasher.update(chunk);
+            s.hasher.update(new);
         }
-        s.buffer.extend_from_slice(chunk);
-        s.received_len = next_len;
+        s.received_len = s.received_len.saturating_add(new.len() as u64);
         Ok(s.received_len)
     }
 
@@ -575,14 +971,20 @@ impl UploadSessionManager {
             .sessions
             .remove(&session_id)
             .ok_or(UploadError::UnknownOrExpiredSession)?;
+        let Kept::Memory(buffer) = &mut session.kept else {
+            // A spooled session is coded by the worker.
+            self.sessions.insert(session_id, session);
+            return Err(UploadError::Finished);
+        };
+        let mut buffer = std::mem::take(buffer);
 
         let (object, content_id) = if session.pre_sealed_object {
-            let mut m = super::meter::Meter::for_object(session.buffer.len() as u64);
-            let parsed = Object::decode(&session.buffer, &mut m).inspect_err(|_| {
-                zeroize_and_release(&mut session.buffer);
+            let mut m = super::meter::Meter::for_object(buffer.len() as u64);
+            let parsed = Object::decode(&buffer, &mut m).inspect_err(|_| {
+                zeroize_and_release(&mut buffer);
             })?;
             parsed.validate_testnet().inspect_err(|_| {
-                zeroize_and_release(&mut session.buffer);
+                zeroize_and_release(&mut buffer);
             })?;
             let min_sealed_len = SEAL_SALT_LEN
                 .saturating_add(usize::try_from(MIN_SEALED_BUCKET_BYTES).unwrap_or(64))
@@ -592,7 +994,7 @@ impl UploadSessionManager {
                 || parsed.header.codec != CODEC_RAW
                 || parsed.payload.len() < min_sealed_len
             {
-                zeroize_and_release(&mut session.buffer);
+                zeroize_and_release(&mut buffer);
                 return Err(UploadError::Bof1(Bof1Error::ContentMismatch));
             }
             let cid = ContentId {
@@ -603,8 +1005,8 @@ impl UploadSessionManager {
             (parsed, cid)
         } else {
             let cid = session.hasher.clone().finish();
-            let selected = bud_codec::select(&session.buffer);
-            let obj = Object::public_coded(selected.codec, selected.payload, &session.buffer)?;
+            let selected = bud_codec::select(&buffer);
+            let obj = Object::public_coded(selected.codec, selected.payload, &buffer)?;
             obj.validate_testnet()?;
             (obj, cid)
         };
@@ -612,7 +1014,7 @@ impl UploadSessionManager {
         // Release the original upload allocation before BOF-1 encoding and
         // fountain coding: retaining its capacity after zeroization would keep
         // an additional whole-input buffer live during the most expensive step.
-        zeroize_and_release(&mut session.buffer);
+        zeroize_and_release(&mut buffer);
 
         let payload_len = object.payload.len() as u64;
         let codec = object.header.codec;
@@ -770,10 +1172,13 @@ mod tests {
     #[test]
     fn the_upload_manager_obeys_the_chain_limits() {
         let mut params = BudParams::TESTNET;
-        params.limits.sessions_per_account = 1;
         params.limits.max_object_bytes = 1 << 20;
         let mut mgr = UploadSessionManager::new(BudLimits::TESTNET);
         mgr.set_params(&params);
+        mgr.set_settings(GatewaySettings {
+            sessions_per_account: 1,
+            ..GatewaySettings::default()
+        });
         assert_eq!(mgr.limits(), &params.limits);
         let acc = [7u8; 32];
         let floor = params.min_lifetime_epochs();
@@ -782,7 +1187,7 @@ mod tests {
             Err(UploadError::LifetimeTooShort { min_epochs: floor })
         );
         assert!(matches!(
-            mgr.open_session((acc, [1; 16]), 2 << 20, Flags::LIVE, floor, false, 100),
+            mgr.open_session((acc, [1; 16]), 2 << 20, Flags::SEALED, floor, true, 100),
             Err(UploadError::Limit(LimitError::ObjectTooLarge { .. }))
         ));
         assert!(mgr
@@ -791,7 +1196,7 @@ mod tests {
         assert!(
             mgr.open_session((acc, [2; 16]), 16, Flags::LIVE, floor, false, 100)
                 .is_err(),
-            "the chain allows one open session per account"
+            "the operator allows one open session per account"
         );
     }
 
@@ -860,7 +1265,7 @@ mod tests {
                 received: 2,
             })
         );
-        assert!(mgr.sessions.get(&sid).unwrap().buffer.is_empty());
+        assert_eq!(mgr.sessions.get(&sid).unwrap().received_len, 0);
     }
 
     #[test]
@@ -1023,12 +1428,21 @@ mod tests {
             .expect("a declared zero-length upload is a deliberate empty object");
         assert_eq!(finished.record.content_id, ContentId::public(b""));
 
+        // The operator may bound a day; nothing else does.
+        mgr.set_settings(GatewaySettings {
+            daily_bytes_per_account: Some(1_100),
+            ..GatewaySettings::default()
+        });
         // Expired partial sessions release unreceived quota and historical days are pruned.
         let partial = mgr
             .open_session(([8; 32], [5; 16]), 1024, 0, 20, false, 1_000)
             .unwrap();
         mgr.append_chunk(partial, &[0xAB; 256], 1_001).unwrap();
-        mgr.purge_expired(1_000 + BudLimits::default().upload_session_secs + 1);
+        assert_eq!(
+            mgr.open_session(([8; 32], [6; 16]), 100, 0, 20, false, 1_001),
+            Err(UploadError::DailyQuotaExceeded)
+        );
+        mgr.purge_expired(1_001 + BudLimits::default().upload_session_secs + 1);
         assert_eq!(
             mgr.daily_account_bytes.get(&(0, [8; 32])).copied(),
             Some(256)

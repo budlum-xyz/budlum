@@ -79,6 +79,22 @@ pub struct FeeParams {
     /// the bit a member keeps in the state costs.
     #[serde(default = "default_member_min_fee")]
     pub volume_member_min_fee: u64,
+    /// The fullness the price starts to climb at, in ppm of what Full
+    /// holders offer. It tops out at the fill share of the placement group.
+    #[serde(default = "default_surge_start_ppm")]
+    pub surge_start_ppm: u32,
+    /// The price of a full network, in hundredths of the price of an empty
+    /// one.
+    #[serde(default = "default_surge_max_x100")]
+    pub surge_max_x100: u32,
+}
+
+const fn default_surge_start_ppm() -> u32 {
+    600_000
+}
+
+const fn default_surge_max_x100() -> u32 {
+    400
 }
 
 const fn default_member_min_fee() -> u64 {
@@ -98,6 +114,8 @@ impl FeeParams {
         epochs_per_day: 86_400u64.div_ceil(super::params::TESTNET_EPOCH_SECS),
         reference_share_ppm: 100_000,
         volume_member_min_fee: default_member_min_fee(),
+        surge_start_ppm: default_surge_start_ppm(),
+        surge_max_x100: default_surge_max_x100(),
     };
 }
 
@@ -299,6 +317,35 @@ pub fn storage_fee_for_epochs(
         .ok_or(FeeError::ArithmeticOverflow)?;
     let raw = u64::try_from(num.div_ceil(den)).map_err(|_| FeeError::ArithmeticOverflow)?;
     Ok(raw.max(params.min_fee))
+}
+
+/// The price per GiB-year while the network is `utilization_ppm` full: the
+/// listed price up to `surge_start_ppm`, then a square climb that reaches
+/// `surge_max_x100` hundredths of it at the fill share, where registrations
+/// stop. It slows demand and pays the holders that make room.
+#[must_use]
+pub fn effective_price(params: &super::params::BudParams, utilization_ppm: u32) -> u64 {
+    let fees = &params.fees;
+    let top = params.placement.capacity_fill_ppm;
+    let width = u128::from(top.saturating_sub(fees.surge_start_ppm));
+    let above = u128::from(
+        utilization_ppm
+            .min(top)
+            .saturating_sub(fees.surge_start_ppm),
+    );
+    let price = u128::from(fees.price_per_gib_year);
+    let rise = u128::from(fees.surge_max_x100.saturating_sub(100));
+    // Each factor is below 2^32 and the price below 2^64; the squares are
+    // of ppm, below 2^40.
+    let extra = price
+        .checked_mul(rise)
+        .and_then(|p| p.checked_mul(above * above))
+        .and_then(|p| p.checked_div(width * width * 100));
+    match (above, extra) {
+        (0, _) => fees.price_per_gib_year,
+        (_, Some(extra)) => u64::try_from(price.saturating_add(extra)).unwrap_or(u64::MAX),
+        (_, None) => u64::MAX,
+    }
 }
 
 /// The bound a client signs over a quoted `fee`: a tenth above it, so the few
@@ -700,5 +747,41 @@ mod tests {
             shared_public_reference_fee_epochs(one_gib, 0, full_year_epochs, &default),
             Err(FeeError::ZeroReferences)
         );
+    }
+
+    #[test]
+    fn the_price_is_flat_below_sixty_percent_and_four_times_at_ninety_five() {
+        use crate::bud::params::BudParams;
+        let params = BudParams::NEW_CHAIN;
+        let listed = params.fees.price_per_gib_year;
+        for full in [0, 1, 300_000, 599_999, 600_000] {
+            assert_eq!(effective_price(&params, full), listed);
+        }
+        for full in [950_000, 950_001, 1_000_000, u32::MAX] {
+            assert_eq!(effective_price(&params, full), 4 * listed);
+        }
+        // Half the way up is a quarter of the rise: 1 + 3 / 4.
+        assert_eq!(effective_price(&params, 775_000), listed * 7 / 4);
+        let mut last = listed;
+        for full in (600_000..=950_000).step_by(1_000) {
+            let price = effective_price(&params, full);
+            assert!(price >= last, "the price only climbs");
+            last = price;
+        }
+        // Governance moves the three numbers.
+        let flat = params
+            .with_update("bud.fees.surge_max_x100", "100")
+            .unwrap();
+        assert_eq!(effective_price(&flat, 950_000), listed);
+        let late = params
+            .with_update("bud.fees.surge_start_ppm", "900000")
+            .unwrap();
+        assert_eq!(effective_price(&late, 899_999), listed);
+        assert!(params.with_update("bud.fees.surge_max_x100", "99").is_err());
+        // The dearest price a chain can be given still fits.
+        let mut dear = params;
+        dear.fees.price_per_gib_year = u64::MAX;
+        dear.fees.surge_max_x100 = 10_000;
+        assert_eq!(effective_price(&dear, 950_000), u64::MAX);
     }
 }

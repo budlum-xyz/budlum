@@ -935,7 +935,10 @@ mod tests {
         let page = serde_json::json!({
             "symbols": [{"segment": sym.segment, "esi": sym.esi, "data_hex": hex::encode(&sym.data)}]
         });
-        assert_eq!(symbols_from_answer(&page), vec![sym.clone()]);
+        // An answer without paths carries unproven symbols only.
+        let (proven, bare) = symbols_from_answer(&page);
+        assert!(proven.is_empty());
+        assert_eq!(bare, vec![sym.clone()]);
 
         // Roots: the holder's path and every proof's, each claim once.
         let share = Share {

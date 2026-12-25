@@ -60,6 +60,12 @@ pub struct VolumeRound {
     pub base_fee: u64,
 }
 
+/// What the gateway sends now: pushes, and stored segments to code first.
+pub type Deliveries = (
+    Vec<crate::bud::delivery::Push>,
+    Vec<crate::bud::gateway_spool::SegmentJob>,
+);
+
 #[derive(Debug)]
 pub enum ChainCommand {
     GetHeight(oneshot::Sender<u64>),
@@ -236,7 +242,20 @@ pub enum ChainCommand {
         reply: oneshot::Sender<Result<serde_json::Value, String>>,
     },
     /// The gateway delivery queue's pushes due now.
-    BudTakeDeliveries(oneshot::Sender<Vec<crate::bud::delivery::Push>>),
+    BudTakeDeliveries(oneshot::Sender<Deliveries>),
+    /// A stored object the gateway cannot code any more.
+    BudFailDelivery {
+        object: [u8; 32],
+        reason: String,
+    },
+    /// One round of the gateway's spool worker.
+    BudSpoolWork {
+        done: Option<Box<crate::bud::gateway_spool::SpoolDone>>,
+        free: bool,
+        reply: oneshot::Sender<Option<crate::bud::gateway_spool::SpoolJob>>,
+    },
+    /// The gateway settings of this node.
+    BudSetGateway(crate::bud::gateway_spool::GatewaySettings),
     /// The outcome of one gateway push.
     BudReportDelivery {
         push: Box<crate::bud::delivery::Push>,
@@ -1443,7 +1462,7 @@ impl ChainHandle {
 
     /// The pushes the gateway delivery queue has due now: shares of objects
     /// whose registration is on chain and whose placement is drawn.
-    pub async fn bud_take_deliveries(&self) -> Vec<crate::bud::delivery::Push> {
+    pub async fn bud_take_deliveries(&self) -> Deliveries {
         let (tx, rx) = oneshot::channel();
         if self
             .tx
@@ -1451,9 +1470,37 @@ impl ChainHandle {
             .await
             .is_err()
         {
-            return Vec::new();
+            return Deliveries::default();
         }
         rx.await.unwrap_or_default()
+    }
+
+    /// A stored object that does not code any more: it is not sent again.
+    pub async fn bud_fail_delivery(&self, object: [u8; 32], reason: String) {
+        let _ = self
+            .tx
+            .send(ChainCommand::BudFailDelivery { object, reason })
+            .await;
+    }
+
+    /// One round of the gateway's spool worker: hand back a finished job,
+    /// take the next one while `free`.
+    pub async fn bud_spool_work(
+        &self,
+        done: Option<Box<crate::bud::gateway_spool::SpoolDone>>,
+        free: bool,
+    ) -> Option<crate::bud::gateway_spool::SpoolJob> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(ChainCommand::BudSpoolWork { done, free, reply })
+            .await
+            .ok()?;
+        rx.await.ok().flatten()
+    }
+
+    /// Set this node's gateway settings.
+    pub async fn bud_set_gateway(&self, settings: crate::bud::gateway_spool::GatewaySettings) {
+        let _ = self.tx.send(ChainCommand::BudSetGateway(settings)).await;
     }
 
     /// One round of the gateway's volume worker: hand back a finished job,
@@ -3450,6 +3497,26 @@ impl ChainActor {
                         .take_deliveries(&self.blockchain.state.bud, now_sec);
                     let _ = reply.send(due);
                 }
+                ChainCommand::BudFailDelivery { object, reason } => {
+                    let now_sec = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    self.bud_rpc.fail_delivery(&object, reason, now_sec);
+                }
+                ChainCommand::BudSpoolWork { done, free, reply } => {
+                    let now_sec = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    let state = &self.blockchain.state;
+                    let job = self.bud_rpc.spool_work(
+                        &state.bud,
+                        state.epoch_index,
+                        (done.map(|d| *d), free),
+                        now_sec,
+                    );
+                    let _ = reply.send(job);
+                }
+                ChainCommand::BudSetGateway(settings) => self.bud_rpc.set_gateway(settings),
                 ChainCommand::BudVolumeWork {
                     gateway,
                     done,

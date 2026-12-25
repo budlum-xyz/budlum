@@ -48,9 +48,6 @@ const BUD_GROUPS: &[(&str, &[&str])] = &[
             "volume_bytes",
             "volume_member_max_bytes",
             "upload_session_secs",
-            "sessions_per_account",
-            "daily_upload_bytes_per_account",
-            "sessions_per_gateway",
             "mobile_quota_min_bytes",
             "mobile_quota_max_bytes",
         ],
@@ -63,6 +60,8 @@ const BUD_GROUPS: &[(&str, &[&str])] = &[
             "epochs_per_day",
             "reference_share_ppm",
             "volume_member_min_fee",
+            "surge_start_ppm",
+            "surge_max_x100",
         ],
     ),
     (

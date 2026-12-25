@@ -259,12 +259,8 @@ impl BudRegistry {
             &super::super::limits::Profile::P0,
             Some(&self.uneven_for(class)),
         );
-        storage_fee_for_epochs(
-            placed.user_physical_bytes,
-            epochs,
-            &self.params.fee_schedule(),
-        )
-        .map_err(fee_error)
+        storage_fee_for_epochs(placed.user_physical_bytes, epochs, &self.fees_now())
+            .map_err(fee_error)
     }
 
     fn volume_fee_until(
@@ -276,7 +272,7 @@ impl BudRegistry {
         let placed = storage_fee_for_epochs(
             self.billed(record).user_physical_bytes,
             epochs,
-            &self.params.fee_schedule(),
+            &self.fees_now(),
         )
         .map_err(fee_error)?;
         Ok(placed.max(self.member_floor(members)?))

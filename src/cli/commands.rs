@@ -133,6 +133,24 @@ pub struct NodeConfig {
     #[arg(long)]
     pub gateway_password_file: Option<String>,
 
+    /// Content bytes this gateway keeps on disk at once for upload sessions
+    /// (default 64 GiB). A full spool makes new sessions wait.
+    #[arg(long)]
+    pub gateway_spool_max_bytes: Option<u64>,
+
+    /// Open upload sessions this gateway takes at once (default 64).
+    #[arg(long)]
+    pub gateway_sessions: Option<u32>,
+
+    /// Open upload sessions of one account (default 4).
+    #[arg(long)]
+    pub gateway_sessions_per_account: Option<u32>,
+
+    /// Bytes one account may upload through this gateway in a day (default:
+    /// no bound).
+    #[arg(long)]
+    pub gateway_daily_bytes_per_account: Option<u64>,
+
     /// Turn the custody duty worker off even with a duty key.
     #[arg(long)]
     pub custody_enabled: Option<bool>,
@@ -445,6 +463,10 @@ impl Default for NodeConfig {
             custody_enabled: None,
             gateway_key_file: None,
             gateway_password_file: None,
+            gateway_spool_max_bytes: None,
+            gateway_sessions: None,
+            gateway_sessions_per_account: None,
+            gateway_daily_bytes_per_account: None,
             party: crate::network::party::PartyConfig::default(),
             gen_key: None,
             rpc_host: "127.0.0.1".to_string(),
@@ -573,6 +595,16 @@ pub struct GatewaySection {
     pub key_file: Option<String>,
     /// The file holding its password; else `BUD_WALLET_PASSWORD`.
     pub password_file: Option<String>,
+    /// Content bytes kept on disk at once for upload sessions.
+    pub spool_max_bytes: Option<u64>,
+    /// Open upload sessions.
+    #[serde(alias = "sessions_per_gateway")]
+    pub sessions: Option<u32>,
+    /// Open upload sessions of one account.
+    pub sessions_per_account: Option<u32>,
+    /// Bytes one account may upload in a day; no bound unless set.
+    #[serde(alias = "daily_upload_bytes_per_account")]
+    pub daily_bytes_per_account: Option<u64>,
 }
 
 /// Ecosystem compatibility RPC gateway sections (`[compat.*]`).
@@ -1139,6 +1171,14 @@ impl NodeConfig {
             if self.gateway_password_file.is_none() {
                 self.gateway_password_file = gateway.password_file;
             }
+            self.gateway_spool_max_bytes = self.gateway_spool_max_bytes.or(gateway.spool_max_bytes);
+            self.gateway_sessions = self.gateway_sessions.or(gateway.sessions);
+            self.gateway_sessions_per_account = self
+                .gateway_sessions_per_account
+                .or(gateway.sessions_per_account);
+            self.gateway_daily_bytes_per_account = self
+                .gateway_daily_bytes_per_account
+                .or(gateway.daily_bytes_per_account);
         }
 
         if let Some(features) = fc.features {

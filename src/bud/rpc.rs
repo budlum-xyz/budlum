@@ -23,12 +23,13 @@
 //!   transaction.
 //! * Gateway uploads, for a user who reaches only this node: an upload
 //!   session (`bud_storageUploadOpen`, `bud_storageUploadAppend`,
-//!   `bud_storageUploadFinish`) codes a small object (at most
-//!   `MAX_BUFFERED_UPLOAD_BYTES`) and queues it for delivery; the owner signs
-//!   its `RegisterObject` naming this gateway, and once the registration is
-//!   on chain the node pushes every share to its holder
-//!   (`crate::network::gateway_delivery`). `bud_storageUploadStatus` counts
-//!   the shares delivered. Longer content is coded on the client.
+//!   `bud_storageUploadFinish`) codes the content and queues it for
+//!   delivery; the owner signs its `RegisterObject` naming this gateway, and
+//!   once the registration is on chain the node pushes every share to its
+//!   holder (`crate::network::gateway_delivery`). `bud_storageUploadStatus`
+//!   counts the shares delivered. Content above `MAX_BUFFERED_UPLOAD_BYTES`
+//!   runs on an upload ticket, waits on disk and is coded in the background
+//!   ([`super::gateway_spool`]); the status then names its objects.
 //! * Node-local doors, not served on the public RPC: `bud_storageFetchBundle`
 //!   and `bud_storageAuditRepairSymbol`.
 //!
@@ -40,6 +41,7 @@ use super::content_gateway::BudContentGateway;
 use super::content_ref::ContentRef;
 use super::delivery::{DeliveryQueue, Push};
 use super::fountain::Symbol;
+use super::gateway_spool::{GatewaySettings, SegmentJob, SpoolDone, SpoolJob};
 use super::limits::{BudLimits, Profile};
 use super::maintenance::BudStorageMetrics;
 use super::placement::Durability;
@@ -168,7 +170,15 @@ pub struct BudRpcService {
     limiter: SymbolPeerLimiter,
     metrics: BudStorageMetrics,
     consumed_paid_views: BTreeSet<[u8; 32]>,
+    /// When the spool was last cleared of files nobody names.
+    swept_at: u64,
 }
+
+/// How long a caller waits before it asks a full spool again.
+const SPOOL_RETRY_SECS: u64 = 60;
+
+/// Seconds between two looks for left-over spool files.
+const SWEEP_SECS: u64 = 60;
 
 impl Default for BudRpcService {
     fn default() -> Self {
@@ -180,15 +190,90 @@ impl Default for BudRpcService {
             limiter: SymbolPeerLimiter::default(),
             metrics: BudStorageMetrics::default(),
             consumed_paid_views: BTreeSet::new(),
+            swept_at: 0,
         }
     }
 }
 
 impl BudRpcService {
+    /// Follow the operator's gateway settings, and take up what a former
+    /// run left in the spool.
+    pub fn set_gateway(&mut self, settings: GatewaySettings) {
+        if let Some(dir) = settings.spool_dir.clone() {
+            self.delivery.set_spool(dir);
+        }
+        self.uploads.set_settings(settings);
+    }
+
+    /// Whether a session of `declared_len` bytes has to wait for room.
+    fn must_wait(&self, declared_len: u64) -> bool {
+        if !self.delivery.has_room() {
+            return true;
+        }
+        let settings = self.uploads.settings();
+        let held = self
+            .uploads
+            .reserved_bytes()
+            .saturating_add(self.delivery.bytes());
+        settings.spool_dir.is_some()
+            && declared_len <= settings.spool_max_bytes
+            && held.saturating_add(declared_len) > settings.spool_max_bytes
+    }
+
+    /// One round of the spool's worker: `done` is what the last round's job
+    /// gave. Returns the next session to code while the worker is `free`.
+    pub fn spool_work(
+        &mut self,
+        registry: &BudRegistry,
+        epoch: u64,
+        (done, free): (Option<SpoolDone>, bool),
+        now_sec: u64,
+    ) -> Option<SpoolJob> {
+        self.uploads.set_params(registry.params());
+        self.uploads.purge_expired(now_sec);
+        if let Some(done) = done {
+            let (objects, ticket) = self.uploads.coded(done, registry, now_sec);
+            for object in objects {
+                let key = object.record.commitment;
+                if let Err(e) = self.delivery.enqueue_stored(object, ticket, now_sec) {
+                    tracing::error!("{} is not queued: {e:?}", hex::encode(key));
+                }
+            }
+        }
+        if !free {
+            return None;
+        }
+        // No job is under way, so every file nobody names is left over.
+        if let Some(dir) = self.uploads.settings().spool_dir.as_deref() {
+            if self.swept_at.saturating_add(SWEEP_SECS) <= now_sec {
+                self.swept_at = now_sec;
+                super::gateway_spool::sweep(
+                    dir,
+                    self.uploads.files().chain(self.delivery.files()),
+                    self.delivery.stored(),
+                );
+            }
+        }
+        self.uploads.next_job(registry.params(), epoch)
+    }
+
     /// The pushes due now from the delivery queue
-    /// ([`DeliveryQueue::due`]).
-    pub fn take_deliveries(&mut self, registry: &BudRegistry, now_sec: u64) -> Vec<Push> {
-        self.delivery.due(registry, now_sec)
+    /// ([`DeliveryQueue::due`]), and the stored segments to code and send
+    /// ([`DeliveryQueue::due_segments`]).
+    pub fn take_deliveries(
+        &mut self,
+        registry: &BudRegistry,
+        now_sec: u64,
+    ) -> (Vec<Push>, Vec<SegmentJob>) {
+        (
+            self.delivery.due(registry, now_sec),
+            self.delivery.due_segments(registry, now_sec),
+        )
+    }
+
+    /// A stored object that does not code ([`DeliveryQueue::fail`]).
+    pub fn fail_delivery(&mut self, object: &ObjectKey, reason: String, now_sec: u64) {
+        self.delivery.fail(object, reason, now_sec);
     }
 
     /// The outcome of one push ([`DeliveryQueue::report`]).
@@ -206,6 +291,12 @@ impl BudRpcService {
         network: &N,
         now_sec: u64,
     ) -> super::volume_desk::VolumeWork {
+        self.desk.hold(
+            self.uploads
+                .tickets()
+                .chain(self.delivery.waiting_tickets(&accounts.bud))
+                .collect(),
+        );
         let delivery = &mut self.delivery;
         self.desk.work(accounts, gateway, done, network, |upload| {
             let key = upload.record.commitment;
@@ -406,16 +497,19 @@ impl BudRpcService {
             "bud_storageUploadOpen" => {
                 self.uploads.set_params(registry.params());
                 self.delivery.purge_expired(registry, now_sec);
-                if !self.delivery.has_room() {
-                    return Err(String::from(
-                        "the delivery queue is full: try again later or through another gateway",
-                    ));
-                }
                 let account: Address = parse_hex32(params.get("account"), "account")?;
                 let declared_len = params
                     .get("declared_len")
                     .and_then(Value::as_u64)
                     .ok_or_else(|| String::from("missing `declared_len`"))?;
+                if self.must_wait(declared_len) {
+                    // Not a refusal: the same call succeeds once objects
+                    // ahead of it reached their holders.
+                    return Ok(json!({
+                        "status": "wait",
+                        "retry_after_secs": SPOOL_RETRY_SECS,
+                    }));
+                }
                 let raw_flags =
                     u8::try_from(params.get("flags").and_then(Value::as_u64).unwrap_or(0))
                         .map_err(|_| String::from("invalid `flags`"))?;
@@ -428,41 +522,50 @@ impl BudRpcService {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let ip_bucket = upload_client_bucket(params, &account)?;
-                let class = requested_class(params, registry, view.epoch)?;
-                let sid =
-                    if let Some(days_u64) = params.get("lifetime_days").and_then(Value::as_u64) {
-                        let days = u32::try_from(days_u64)
-                            .map_err(|_| String::from("invalid `lifetime_days`"))?;
-                        self.uploads
-                            .open_session_for_days(
-                                (account, ip_bucket),
-                                declared_len,
-                                raw_flags,
-                                days,
-                                pre_sealed,
-                                (now_sec, registry.params()),
-                            )
-                            .map_err(|e| format!("{e:?}"))?
-                    } else {
-                        self.uploads
-                            .open_session(
-                                (account, ip_bucket),
-                                declared_len,
-                                raw_flags,
-                                lifetime_epochs,
-                                pre_sealed,
-                                now_sec,
-                            )
-                            .map_err(|e| format!("{e:?}"))?
-                    };
+                let mut class = requested_class(params, registry, view.epoch)?;
+                let lifetime_epochs = match params.get("lifetime_days").and_then(Value::as_u64) {
+                    Some(days) => registry.params().lifetime_epochs(
+                        u32::try_from(days).map_err(|_| String::from("invalid `lifetime_days`"))?,
+                    ),
+                    None => lifetime_epochs,
+                };
+                let ticket = match params.get("ticket") {
+                    None | Some(Value::Null) => None,
+                    some => {
+                        let id = parse_hex32(some, "ticket")?;
+                        let terms = self.desk.session_ticket(
+                            registry,
+                            &id,
+                            view.epoch,
+                            (&account, declared_len, lifetime_epochs),
+                        )?;
+                        if params.get("class").is_some() && terms.class != class {
+                            return Err(String::from("the ticket is for another class"));
+                        }
+                        class = terms.class;
+                        Some(id)
+                    }
+                };
+                let sid = self
+                    .uploads
+                    .open_with_ticket(
+                        (account, ip_bucket),
+                        declared_len,
+                        raw_flags,
+                        lifetime_epochs,
+                        pre_sealed,
+                        (now_sec, ticket),
+                    )
+                    .map_err(|e| format!("{e:?}"))?;
                 self.uploads
                     .set_class(sid, class)
                     .map_err(|e| format!("{e:?}"))?;
-                // The gateway codes small objects only, and says so.
                 Ok(json!({
+                    "status": "open",
                     "session_id": sid,
-                    "max_upload_bytes": super::upload::MAX_BUFFERED_UPLOAD_BYTES,
-                    "composite": false,
+                    "max_upload_bytes": self.uploads.max_session_bytes(),
+                    "free_upload_bytes": super::upload::MAX_BUFFERED_UPLOAD_BYTES,
+                    "composite": self.uploads.settings().spool_dir.is_some(),
                 }))
             }
             "bud_storageUploadAppend" => {
@@ -471,9 +574,33 @@ impl BudRpcService {
                     .and_then(Value::as_u64)
                     .ok_or_else(|| String::from("missing `session_id`"))?;
                 let chunk = parse_hex_bytes(params.get("chunk_hex"), "chunk_hex")?;
+                let offset = params.get("offset").and_then(Value::as_u64);
+                let (ticket, fresh) = self
+                    .uploads
+                    .fresh(sid, offset, chunk.len() as u64)
+                    .map_err(|e| format!("{e:?}"))?;
+                if let Some(ticket) = ticket.filter(|_| fresh > 0) {
+                    let (accounts, chain_id) = view
+                        .accounts
+                        .ok_or_else(|| String::from("this node takes no ticketed sessions"))?;
+                    self.desk.sign_bytes(
+                        accounts,
+                        chain_id,
+                        &ticket,
+                        fresh,
+                        params
+                            .get("signed_total")
+                            .and_then(Value::as_u64)
+                            .ok_or_else(|| String::from("missing `signed_total`"))?,
+                        (
+                            parse_hex_bytes(params.get("keys_hex"), "keys_hex")?,
+                            parse_hex_bytes(params.get("signature_hex"), "signature_hex")?,
+                        ),
+                    )?;
+                }
                 let received = self
                     .uploads
-                    .append_chunk(sid, &chunk, now_sec)
+                    .append_at(sid, offset, &chunk, now_sec)
                     .map_err(|e| format!("{e:?}"))?;
                 Ok(json!({ "session_id": sid, "received_len": received }))
             }
@@ -482,6 +609,17 @@ impl BudRpcService {
                     .get("session_id")
                     .and_then(Value::as_u64)
                     .ok_or_else(|| String::from("missing `session_id`"))?;
+                if self.uploads.is_spooled(sid) {
+                    // Coded in the background; the status names the objects
+                    // to register once they are ready.
+                    self.uploads
+                        .close_spooled(sid, now_sec)
+                        .map_err(|e| format!("{e:?}"))?;
+                    return self
+                        .uploads
+                        .status(sid)
+                        .ok_or_else(|| String::from("no such session"));
+                }
                 let done = self
                     .uploads
                     .finish_session(sid, &Profile::P0, registry, now_sec)
@@ -499,9 +637,14 @@ impl BudRpcService {
                 }
                 // The shares go out once the owner's registration is on
                 // chain and its placement is drawn.
-                self.delivery
-                    .enqueue(done, now_sec)
-                    .map_err(|_| String::from("the delivery queue is full: nothing was kept"))?;
+                self.delivery.enqueue(done, now_sec).map_err(|e| match e {
+                    super::delivery::DeliveryError::Full => {
+                        String::from("the delivery queue is full: nothing was kept")
+                    }
+                    super::delivery::DeliveryError::Disk(why) => {
+                        format!("the spool did not take the object: {why}")
+                    }
+                })?;
                 let mut answer = base;
                 if let Some(map) = answer.as_object_mut() {
                     map.insert("delivery".to_string(), json!("pending"));
@@ -509,6 +652,10 @@ impl BudRpcService {
                 Ok(answer)
             }
             "bud_storageUploadStatus" => {
+                if let Some(sid) = params.get("session_id").and_then(Value::as_u64) {
+                    self.uploads.purge_expired(now_sec);
+                    return Ok(self.uploads.status(sid).unwrap_or(Value::Null));
+                }
                 let object: ObjectKey = parse_hex32(params.get("object"), "object")?;
                 Ok(self.delivery.status(&object, registry))
             }
@@ -712,7 +859,7 @@ impl BudRpcService {
                                 span,
                                 sealed,
                                 lifetime_epochs,
-                                (&registry.params().fee_schedule(), uneven.as_ref()),
+                                (&registry.fees_now(), uneven.as_ref()),
                             )
                             .map_err(|e| e.to_string())?,
                         );
@@ -1477,7 +1624,8 @@ mod upload_delivery_tests {
             )
             .unwrap();
         assert_eq!(status["delivery"], "awaiting_registration");
-        assert!(service.take_deliveries(&registry, 104).is_empty());
+        let (pushes, segments) = service.take_deliveries(&registry, 104);
+        assert!(pushes.is_empty() && segments.is_empty());
     }
 
     #[test]

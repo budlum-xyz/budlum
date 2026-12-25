@@ -263,7 +263,7 @@ impl BudRegistry {
                 let fee = storage_fee_for_epochs(
                     placed.user_physical_bytes,
                     ticket.terms.lifetime_epochs,
-                    &self.params.fee_schedule(),
+                    &self.fees_now(),
                 )
                 .map_err(fee_error)?;
                 split_storage_fee(fee).gateway_share.min(ticket.left)

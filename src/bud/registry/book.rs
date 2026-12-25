@@ -149,6 +149,9 @@ pub struct CustodyBook {
     pub(super) payable: BTreeMap<Address, u64>,
     /// Atoms the account step moves to the Network Security Pool.
     pub(super) pool_due: u64,
+    /// How full the network was when the epoch opened, in ppm of what Full
+    /// holders offer: every fee of the epoch is priced by it.
+    pub(super) filled_ppm: u32,
 }
 
 impl CustodyBook {

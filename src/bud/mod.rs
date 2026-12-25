@@ -68,6 +68,7 @@ pub mod embed;
 pub mod fees;
 pub mod fountain;
 pub mod frame;
+pub mod gateway_spool;
 pub mod grants;
 pub mod holdings;
 pub mod key_release;

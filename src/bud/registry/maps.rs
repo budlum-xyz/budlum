@@ -261,7 +261,7 @@ impl BudRegistry {
         if depth > MAX_MAP_DEPTH {
             return Err(RegistryError::BadBase("maps stand at most three deep"));
         }
-        let schedule = self.params.fee_schedule();
+        let schedule = self.fees_now();
         let storage = storage_fee_for_epochs(
             self.billed(record).user_physical_bytes,
             lifetime_epochs,
@@ -327,7 +327,7 @@ impl BudRegistry {
             .checked_mul(3)
             .map(|b| b.div_ceil(2))
             .ok_or(RegistryError::FeeOverflow)?;
-        let full = storage_fee_for_epochs(weighted, lifetime_epochs, &self.params.fee_schedule())
+        let full = storage_fee_for_epochs(weighted, lifetime_epochs, &self.fees_now())
             .map_err(fee_error)?;
         let share = u64::try_from(
             u128::from(full) * u128::from(self.params.fees.reference_share_ppm) / 1_000_000,
@@ -392,7 +392,7 @@ impl BudRegistry {
             )
             .user_physical_bytes,
             lifetime_epochs,
-            &self.params.fee_schedule(),
+            &self.fees_now(),
         )
         .map_err(fee_error)?;
         let mut extensions: u64 = 0;

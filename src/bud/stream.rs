@@ -658,6 +658,36 @@ impl<'a> StreamUpload<'a> {
         SegmentHint::of(&self.digests.borrow(), segment)
     }
 
+    /// Every segment's digest. Empty before a pass over the whole object.
+    #[must_use]
+    pub fn segment_digests(&self) -> Vec<[u8; 32]> {
+        self.digests.borrow().clone()
+    }
+
+    /// Give up the coder but keep the object of a public upload: its first
+    /// bytes, whether its payload was moved to the file `keep` (a payload
+    /// that is the source itself stays where it is), and the payload's
+    /// length.
+    ///
+    /// # Errors
+    ///
+    /// The file system's error, and [`io::ErrorKind::InvalidInput`] for a
+    /// sealed upload, whose bytes are nowhere but in its passes.
+    pub fn into_stored(mut self, keep: &Path) -> io::Result<(Vec<u8>, bool, u64)> {
+        if self.sealing.is_some() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let moved = match self.spool.as_mut() {
+            Some(spool) => {
+                spool.close()?;
+                std::fs::rename(&spool.path, keep)?;
+                true
+            }
+            None => false,
+        };
+        Ok((self.header.encode_prefix(), moved, self.payload_len))
+    }
+
     /// The record to register and every segment root, from one pass.
     ///
     /// # Errors
@@ -1660,9 +1690,9 @@ mod tests {
         let limits = BudLimits::default();
         let sps = test_space(&SMALL);
         let salt = [0x17; SEAL_SALT_LEN];
+        let source = content.as_slice();
         let make = || {
-            StreamUpload::sealed(&content, &key(), salt, &SMALL, &limits, sps, &spool_dir())
-                .unwrap()
+            StreamUpload::sealed(&source, &key(), salt, &SMALL, &limits, sps, &spool_dir()).unwrap()
         };
         let default = make();
         let used = default.frame_used();
@@ -1675,7 +1705,7 @@ mod tests {
             header_of(&bare),
             (Flags::SEALED | Flags::UNPADDED, sealed_payload_len(used))
         );
-        let public = StreamUpload::public(&content, &SMALL, &limits, sps, &spool_dir())
+        let public = StreamUpload::public(&source, &SMALL, &limits, sps, &spool_dir())
             .unwrap()
             .padded(Padding::None)
             .unwrap();
@@ -1691,8 +1721,9 @@ mod tests {
         let salt = [0x19; SEAL_SALT_LEN];
         for len in [1usize, 40, 5_000, SEAL_CHUNK_LEN - 6, SEAL_CHUNK_LEN + 1] {
             let content = noise(len, 3);
+            let source = content.as_slice();
             let stream =
-                StreamUpload::sealed(&content, &key(), salt, &SMALL, &limits, sps, &spool_dir())
+                StreamUpload::sealed(&source, &key(), salt, &SMALL, &limits, sps, &spool_dir())
                     .unwrap()
                     .padded(Padding::None)
                     .unwrap();

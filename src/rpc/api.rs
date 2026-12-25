@@ -1703,16 +1703,22 @@ pub trait BudlumApi {
 
     /// Open a gateway upload session: `{"account", "declared_len"}` with
     /// `lifetime_epochs` or `lifetime_days`, `flags` and `pre_sealed` for an
-    /// object sealed on the client. Answers the session id and the gateway's
-    /// limit: at most `max_upload_bytes`, never a composite (longer content
-    /// is coded on the client). Refused while the delivery queue is full.
+    /// object sealed on the client. Content above the gateway's free
+    /// allowance names its upload ticket (`ticket`) and may be of any
+    /// length: the gateway cuts it into objects and maps. Answers the
+    /// session id, or `status: "wait"` with `retry_after_secs` while the
+    /// gateway's disk is full.
     #[method(name = "bud_storageUploadOpen")]
     async fn storage_upload_open(
         &self,
         request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// Append `{"session_id", "chunk_hex"}` to an open upload session.
+    /// Append `{"session_id", "chunk_hex"}` to an open upload session, at
+    /// `offset` when given: bytes the gateway has already are skipped, so a
+    /// chunk whose answer was lost is sent again. A session on a ticket adds
+    /// `signed_total`, `keys_hex` and `signature_hex`, the uploader's
+    /// signature over every byte sent on the ticket so far.
     #[method(name = "bud_storageUploadAppend")]
     async fn storage_upload_append(
         &self,
@@ -1722,15 +1728,19 @@ pub trait BudlumApi {
     /// Finish `{"session_id"}`: the object is coded and its record answered
     /// for the owner to sign in a `RegisterObject` naming this gateway. Its
     /// shares are queued (`delivery: pending`) and pushed to their holders
-    /// once the registration is on chain and the placement drawn.
+    /// once the registration is on chain and the placement drawn. A session
+    /// on a ticket is coded in the background (`status: "coding"`); the
+    /// upload status then lists its objects.
     #[method(name = "bud_storageUploadFinish")]
     async fn storage_upload_finish(
         &self,
         request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// Where a gateway upload's delivery stands: `{"object"}` answers its
-    /// stage and the shares and symbols delivered.
+    /// Where a gateway upload stands: `{"session_id"}` answers the bytes
+    /// received and, once coded, every object to register, parts first;
+    /// `{"object"}` answers a delivery's stage and the shares and symbols
+    /// delivered.
     #[method(name = "bud_storageUploadStatus")]
     async fn storage_upload_status(
         &self,

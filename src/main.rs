@@ -2277,6 +2277,27 @@ async fn async_main() {
         network_params.slot_ms,
     ));
 
+    // The gateway's spool: sessions above the free allowance wait on disk
+    // beside the database and are coded one after the other.
+    let gateway = budlum_core::bud::gateway_spool::GatewaySettings::DEFAULT;
+    chain
+        .bud_set_gateway(budlum_core::bud::gateway_spool::GatewaySettings {
+            spool_dir: Some(std::path::Path::new(&config.db_path).with_extension("spool")),
+            spool_max_bytes: config
+                .gateway_spool_max_bytes
+                .unwrap_or(gateway.spool_max_bytes),
+            sessions: config.gateway_sessions.unwrap_or(gateway.sessions),
+            sessions_per_account: config
+                .gateway_sessions_per_account
+                .unwrap_or(gateway.sessions_per_account),
+            daily_bytes_per_account: config.gateway_daily_bytes_per_account,
+        })
+        .await;
+    tokio::spawn(budlum_core::network::gateway_delivery::run_spool(
+        chain.clone(),
+        network_params.slot_ms,
+    ));
+
     // The volume loop: small objects share a segment, registered and paid
     // for by this gateway, which collects by upload ticket.
     match budlum_core::network::volume_duty::gateway_key(
