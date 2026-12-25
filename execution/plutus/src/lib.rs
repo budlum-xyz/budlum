@@ -46,6 +46,9 @@ pub enum UplcTerm {
     ConstInt(i64),
     ConstBytes(Vec<u8>),
     DatumInt,
+    /// The datum the spend asks to store, or the current one if it stores none. A validator that
+    /// lets anyone spend checks it: whatever it accepts becomes the script's state.
+    NextDatumInt,
     RedeemerInt,
     RedeemerBytes,
     CtxHeight,
@@ -128,6 +131,7 @@ fn validate_uplc_term(term: &UplcTerm, depth: usize, nodes: &mut usize) -> bool 
     match term {
         UplcTerm::ConstInt(_)
         | UplcTerm::DatumInt
+        | UplcTerm::NextDatumInt
         | UplcTerm::RedeemerInt
         | UplcTerm::RedeemerBytes
         | UplcTerm::CtxHeight
@@ -180,6 +184,7 @@ fn check_uplc_depth(term: &UplcTerm, depth: usize) -> Result<(), EeRefusal> {
         UplcTerm::ConstInt(_)
         | UplcTerm::ConstBytes(_)
         | UplcTerm::DatumInt
+        | UplcTerm::NextDatumInt
         | UplcTerm::RedeemerInt
         | UplcTerm::RedeemerBytes
         | UplcTerm::CtxHeight
@@ -273,6 +278,7 @@ fn ee_wire_fault(err: impl std::fmt::Display) -> EeFault {
 
 struct EvalCtx<'a> {
     datum_int: i64,
+    next_datum_int: i64,
     redeemer_int: i64,
     redeemer_bytes: &'a [u8],
     /// Who signed the call, and who deployed the script.
@@ -310,6 +316,7 @@ fn eval_uplc(
         UplcTerm::ConstInt(n) => Ok(UplcVal::Int(*n)),
         UplcTerm::ConstBytes(b) => Ok(UplcVal::Bytes(b.clone())),
         UplcTerm::DatumInt => Ok(UplcVal::Int(ev.datum_int)),
+        UplcTerm::NextDatumInt => Ok(UplcVal::Int(ev.next_datum_int)),
         UplcTerm::RedeemerInt => Ok(UplcVal::Int(ev.redeemer_int)),
         UplcTerm::RedeemerBytes => Ok(UplcVal::Bytes(ev.redeemer_bytes.to_vec())),
         UplcTerm::CtxHeight => Ok(UplcVal::Int(i64::try_from(ev.height).unwrap_or(i64::MAX))),
@@ -649,6 +656,7 @@ impl ExecutionEnvironment for PlutusWorker {
         };
         let mut ev = EvalCtx {
             datum_int: cur_datum,
+            next_datum_int: spend.new_datum_int.unwrap_or(cur_datum),
             redeemer_int: spend.redeemer_int,
             redeemer_bytes: &spend.redeemer_bytes,
             signatory: &call.caller.id,
@@ -1481,5 +1489,61 @@ mod tests {
             decode_plutus_blob(&deep_blob).is_err(),
             "UPLC AST deeper than MAX_UPLC_DEPTH must be refused"
         );
+    }
+
+    /// A counter anyone may advance by one, and only by one. Without the next
+    /// datum in its sight, a validator that let everybody spend let everybody
+    /// set its state to any number.
+    #[test]
+    fn a_public_validator_bounds_the_state_it_accepts() {
+        let mut worker = PlutusWorker::with_activation_height(Some(0));
+        let mut host = MemoryHost::new(100_000_000);
+        let user = EeIdentity {
+            ee: EeId::PLUTUS,
+            id: vec![0x61; 32],
+        };
+        let mut run = |kind: EeCallKind, target: Vec<u8>, input: Vec<u8>| {
+            let call = EeCall {
+                kind,
+                caller: user.clone(),
+                target: EeIdentity {
+                    ee: EeId::PLUTUS,
+                    id: target,
+                },
+                value: budlum_uel_abi::BudAmount(0),
+                input,
+                gas_limit: 5_000_000,
+                depth: 0,
+                tx_hash: [0x62; 32],
+            };
+            worker.execute(&ctx(), &call, &mut host).unwrap()
+        };
+        let counter = encode_plutus_blob(&PlutusValidatorProgram {
+            uplc_version: "1.1.0".into(),
+            initial_datum_int: 5,
+            validator: UplcTerm::EqualsInt(
+                Box::new(UplcTerm::NextDatumInt),
+                Box::new(UplcTerm::Add(
+                    Box::new(UplcTerm::DatumInt),
+                    Box::new(UplcTerm::ConstInt(1)),
+                )),
+            ),
+        })
+        .unwrap();
+        let script = run(EeCallKind::Deploy, vec![0x61; 32], counter).output;
+        let mut spend = |next: Option<i64>| {
+            let input = serde_json::to_vec(&PlutusSpendInput {
+                new_datum_int: next,
+                redeemer_int: 0,
+                redeemer_bytes: Vec::new(),
+            })
+            .unwrap();
+            run(EeCallKind::Call, script.clone(), input).status
+        };
+        assert_eq!(spend(Some(1_000)), OutcomeStatus::Revert);
+        assert_eq!(spend(None), OutcomeStatus::Revert);
+        assert_eq!(spend(Some(6)), OutcomeStatus::Success);
+        assert_eq!(spend(Some(6)), OutcomeStatus::Revert);
+        assert_eq!(spend(Some(7)), OutcomeStatus::Success);
     }
 }
