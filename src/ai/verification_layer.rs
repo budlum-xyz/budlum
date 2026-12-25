@@ -477,7 +477,7 @@ pub fn compute_vote_commitment(
 /// Offense recorded during commit-reveal committee attestation .
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SlashOffense {
-    /// Member submitted a commitment hash identical to another member's commit.
+    /// Member submitted a commitment hash that another member then opened.
     CopiedCommitment,
     /// Member revealed a value that could not have generated its own bound
     /// commitment, or copied another member's reveal without salt knowledge.
@@ -575,10 +575,11 @@ impl CommitRevealSession {
 
     /// Submit a salted vote commitment before `commit_deadline_block`.
     ///
-    /// Commitments are strictly write-once per member, barred for already
-    /// slashed members, and copying another member's commitment bytes is
-    /// immediately flagged and penalized because honest commitments bind
-    /// `member.as_bytes()`.
+    /// Commitments are strictly write-once per member and barred for already
+    /// slashed members. Two members may arrive with the same bytes: which of
+    /// them copied is not known yet, for a copy read in the mempool can land
+    /// before the original. A commitment binds `member.as_bytes()`, so only
+    /// the author can open it, and its reveal names the copies.
     ///
     /// # Errors
     ///
@@ -605,14 +606,6 @@ impl CommitRevealSession {
             || self.commits.contains_key(&member)
         {
             return Err(VerificationLayerError::PhaseClosed);
-        }
-        let copied = self
-            .commits
-            .iter()
-            .any(|(other, hash)| *other != member && *hash == commitment);
-        if copied {
-            self.record_slash(member, SlashOffense::CopiedCommitment);
-            return Ok(());
         }
         self.commits.insert(member, commitment);
         Ok(())
@@ -656,6 +649,16 @@ impl CommitRevealSession {
             return Err(VerificationLayerError::RevealHashMismatch);
         }
         self.reveals.insert(member, result_digest);
+        // The opening proves whose commitment this is.
+        let copies: Vec<Address> = self
+            .commits
+            .iter()
+            .filter(|(other, hash)| **other != member && **hash == committed)
+            .map(|(other, _)| *other)
+            .collect();
+        for copier in copies {
+            self.record_slash(copier, SlashOffense::CopiedCommitment);
+        }
         Ok(())
     }
 
@@ -1374,6 +1377,31 @@ mod tests {
         assert!(session
             .slashed
             .contains(&(members[3], SlashOffense::MissedReveal)));
+    }
+
+    /// A copy of a commitment that lands before the original costs the copier,
+    /// not the author.
+    #[test]
+    fn a_copied_commitment_that_lands_first_does_not_slash_its_author() {
+        let req_id = AiRequestId([0xBC; 32]);
+        let [author, copier, third] = [1u8, 2, 3].map(|n| Address([n; 32]));
+        let members = vec![author, copier, third];
+        let mut session = CommitRevealSession::new(req_id, members, 2, 100, 10, 10, 10);
+        let (answer, salt) = ([0x77; 32], [0x09; 32]);
+        let commitment = compute_vote_commitment(&req_id, &author, &answer, &salt);
+        session.submit_commit(copier, commitment, 105).unwrap();
+        session.submit_commit(author, commitment, 106).unwrap();
+        let other = compute_vote_commitment(&req_id, &third, &answer, &salt);
+        session.submit_commit(third, other, 106).unwrap();
+
+        session.submit_reveal(author, answer, salt, 115).unwrap();
+        assert!(session.submit_reveal(copier, answer, salt, 116).is_err());
+        session.submit_reveal(third, answer, salt, 116).unwrap();
+        assert_eq!(session.finalize_reveal_phase(121), Ok(Some(answer)));
+        assert_eq!(
+            session.slashed,
+            vec![(copier, SlashOffense::CopiedCommitment)]
+        );
     }
 
     /// reference DIP evaluation produces identical bits across pure
