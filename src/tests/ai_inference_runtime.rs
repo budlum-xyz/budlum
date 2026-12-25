@@ -857,14 +857,35 @@ fn a_request_whose_own_clock_lies_is_refused_at_submission() {
     state.ai_registry.register_model(spec).expect("model");
     // Attacker-chosen clock: u64::MAX would push every derived deadline
     // (pruning, result window) to u64::MAX, i.e. permanent state for a
-    // one-time fee.
-    request.submitted_at_block = u64::MAX;
+    // one-time fee. A date a little further ahead than a wallet's clock can
+    // be is the same lie: it stretches both windows of the request.
+    for clock in [u64::MAX, 101] {
+        let mut lying = request.clone();
+        lying.submitted_at_block = clock;
+        lying.request_id = lying.calculate_id();
+        let err = state
+            .ai_registry
+            .submit_request(lying, 0)
+            .expect_err("a lying submitted_at_block must be refused");
+        assert!(err.contains("ahead of block 0"), "{err}");
+    }
+
+    // The model keeps a request open for 100 blocks, so a requester cannot
+    // hold the bond of whoever answers for longer than that.
+    request.submitted_at_block = 0;
+    request.deadline_block = 101;
     request.request_id = request.calculate_id();
     let err = state
         .ai_registry
+        .submit_request(request.clone(), 0)
+        .expect_err("a deadline past the model's window must be refused");
+    assert!(err.contains("past block 100"), "{err}");
+    request.deadline_block = 100;
+    request.request_id = request.calculate_id();
+    state
+        .ai_registry
         .submit_request(request, 0)
-        .expect_err("a lying submitted_at_block must be refused");
-    assert!(err.contains("outside the"), "{err}");
+        .expect("the model's own window is open");
 }
 
 #[test]

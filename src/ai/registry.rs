@@ -34,6 +34,10 @@ pub const DISPUTE_WINDOW_BLOCKS: u64 = 10_080;
 /// the state root for the life of the chain. The agent-payment path had this
 /// bound already; requests and model deadline windows now share it.
 pub const MAX_DEADLINE_HORIZON_BLOCKS: u64 = 5_256_000;
+
+/// How far ahead of the chain a request may date itself: a wallet that signs
+/// against a node slightly ahead of the block producer.
+const MAX_CLOCK_LEAD_BLOCKS: u64 = 100;
 pub(crate) const EQUIVOCATION_ERROR_PREFIX: &str = "EQUIVOCATION:";
 
 #[must_use]
@@ -317,15 +321,16 @@ impl AiRegistry {
         // `u64::MAX`, turning a one-time fee into permanent state and a
         // never-closing escrow. The bound is a window, not equality: the
         // locked lifecycle tests sign requests a few blocks away from the
-        // applying block, and a signed transaction may land late. Beyond
-        // one horizon in either direction the field stops being a clock
-        // and becomes a bloat weapon, so it is refused.
+        // applying block, and a signed transaction may land late. Both windows
+        // of the request count from this field, so a date in the future would
+        // stretch the time an answer keeps its operator's bond in place.
         let horizon = MAX_DEADLINE_HORIZON_BLOCKS;
-        let ahead = request.submitted_at_block > current_block.saturating_add(horizon);
+        let ahead =
+            request.submitted_at_block > current_block.saturating_add(MAX_CLOCK_LEAD_BLOCKS);
         let behind = current_block > request.submitted_at_block.saturating_add(horizon);
         if ahead || behind {
             return Err(format!(
-                "Request submitted_at_block {} is outside the {horizon}-block window around current block {current_block}",
+                "Request submitted_at_block {} is more than {MAX_CLOCK_LEAD_BLOCKS} blocks ahead of block {current_block} or {horizon} behind it",
                 request.submitted_at_block
             ));
         }
@@ -369,6 +374,18 @@ impl AiRegistry {
             return Err(format!(
                 "Request deadline too far in the future: deadline_block={}, maximum is {} blocks from current_block={current_block}",
                 request.deadline_block, MAX_DEADLINE_HORIZON_BLOCKS
+            ));
+        }
+        // The model states how long a request may stay open. An answer keeps
+        // its operator's bond in place until the request closes, so the window
+        // is the model's to set, not each requester's.
+        let latest = request
+            .submitted_at_block
+            .saturating_add(spec.request_deadline_blocks);
+        if request.deadline_block > latest {
+            return Err(format!(
+                "Request deadline_block {} is past block {latest}: the model keeps a request open for {} blocks",
+                request.deadline_block, spec.request_deadline_blocks
             ));
         }
         // effort.rs rule 2: a request that fits under no authorized operator's
@@ -738,13 +755,7 @@ impl AiRegistry {
                     return false; // finalized requests retire with their outcome
                 }
                 // Check if deadline + retention has passed
-                let model = self.models.get(&req.model_id);
-                let result_deadline = model.map_or(0, |m| {
-                    req.submitted_at_block
-                        .saturating_add(m.result_deadline_blocks)
-                });
-                let effective_deadline = std::cmp::max(req.deadline_block, result_deadline);
-                current_block > effective_deadline.saturating_add(retention_blocks)
+                current_block > self.last_answer_block(req).saturating_add(retention_blocks)
             })
             .map(|(id, _)| *id)
             .collect();
@@ -856,6 +867,19 @@ impl AiRegistry {
         Ok(claim)
     }
 
+    /// The last block at which [`Self::submit_result`] takes an answer to this
+    /// request: it refuses one past either deadline.
+    fn last_answer_block(&self, request: &AiInferenceRequest) -> u64 {
+        self.models
+            .get(&request.model_id)
+            .map_or(request.deadline_block, |model| {
+                request
+                    .submitted_at_block
+                    .saturating_add(model.result_deadline_blocks)
+                    .min(request.deadline_block)
+            })
+    }
+
     /// Read-only form of [`Self::reclaim_fee`]: applies every rule and changes nothing.
     /// The status query uses it, so no registry copy is needed.
     ///
@@ -897,15 +921,8 @@ impl AiRegistry {
             ));
         }
 
-        // Deadline must have passed (both request deadline and result deadline)
-        let spec = self
-            .models
-            .get(&request.model_id)
-            .ok_or_else(|| "Associated model for request not found".to_string())?;
-        let result_deadline = request
-            .submitted_at_block
-            .saturating_add(spec.result_deadline_blocks);
-        let effective_deadline = std::cmp::max(request.deadline_block, result_deadline);
+        // No answer can come any more.
+        let effective_deadline = self.last_answer_block(request);
 
         if current_block <= effective_deadline {
             return Err(format!(
@@ -1038,15 +1055,7 @@ impl AiRegistry {
             let Some(request) = self.requests.get(request_id) else {
                 return false;
             };
-            let result_deadline =
-                self.models
-                    .get(&request.model_id)
-                    .map_or(request.deadline_block, |model| {
-                        request
-                            .submitted_at_block
-                            .saturating_add(model.result_deadline_blocks)
-                    });
-            current_block <= request.deadline_block.max(result_deadline)
+            current_block <= self.last_answer_block(request)
         });
         if has_open_result {
             return true;

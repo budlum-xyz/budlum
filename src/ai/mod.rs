@@ -1596,7 +1596,7 @@ mod tests {
             })
             .unwrap();
 
-        // Create a request that expires at block 110 (deadline) + 50 (result_deadline) = 110
+        // The last answer is taken at block 60: 10 + 50 comes before 110.
         let mut req = AiInferenceRequest {
             request_id: AiRequestId::default(),
             requester: owner,
@@ -1614,11 +1614,11 @@ mod tests {
         let req_id = registry.submit_request(req, 5).unwrap();
 
         // Not pruned: within retention window
-        let (pruned, _) = registry.prune_expired(200, 100);
+        let (pruned, _) = registry.prune_expired(160, 100);
         assert_eq!(pruned, 0, "Should not prune within retention window");
 
-        // Pruned: past retention window (effective_deadline=110, retention=100, current=300)
-        let (pruned, _) = registry.prune_expired(300, 100);
+        // Pruned: one block past the last answer (60) plus retention (100)
+        let (pruned, _) = registry.prune_expired(161, 100);
         assert!(pruned > 0, "Should prune expired requests past retention");
         assert!(!registry.requests.contains_key(&req_id));
     }
@@ -1675,19 +1675,19 @@ mod tests {
         let reclaimed = registry.submit_request(request(b"reclaimed"), 5).unwrap();
         let cancelled = registry.submit_request(request(b"cancelled"), 5).unwrap();
         registry
-            .reclaim_fee(&reclaimed, 200)
-            .expect("past the deadline");
+            .reclaim_fee(&reclaimed, 61)
+            .expect("past the last answer");
         registry
             .cancel_request(&cancelled, &owner, 20)
             .expect("the requester cancels");
 
         // Within retention everything stays, markers included.
-        assert_eq!(registry.prune_expired(200, 100).0, 0);
+        assert_eq!(registry.prune_expired(160, 100).0, 0);
         assert!(registry.reclaimed_fees.contains(&reclaimed));
         assert!(registry.cancelled_requests.contains(&cancelled));
 
         // Past retention the rows and their markers retire together.
-        assert_eq!(registry.prune_expired(300, 100).0, 4);
+        assert_eq!(registry.prune_expired(161, 100).0, 4);
         assert!(registry.requests.is_empty());
         assert!(registry.reclaimed_fees.is_empty());
         assert!(registry.cancelled_requests.is_empty());
@@ -2176,8 +2176,8 @@ mod tests {
         //   Deadline_block >= current_block (so check #1 is false).
         //
         // Setup: submitted_at=10, result_deadline_blocks=50 → result_deadline=60
-        //        Deadline_block=200 (>= 60, so check #1 never triggers)
-        //        Test at current_block=60 → check #1: 60 > 200 = false ✓
+        //        Deadline_block=110 (>= 60, so check #1 never triggers)
+        //        Test at current_block=60 → check #1: 60 > 110 = false ✓
         //                           → check #2: 60 > 60 = false ✓ (boundary passes)
         let (mut registry, model_id, owner) = setup_ai_registry(2, 2);
         let mut req = AiInferenceRequest {
@@ -2189,7 +2189,7 @@ mod tests {
             max_fee: 100,
             callback: None,
             submitted_at_block: 10,
-            deadline_block: 200, // Must be >= result_deadline so check #1 doesn't fire,
+            deadline_block: 110, // Must be >= result_deadline so check #1 doesn't fire,
             effort: crate::ai_inference::effort::EffortTier::default(),
             perception: Some(text_perception()),
         };

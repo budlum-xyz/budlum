@@ -313,7 +313,8 @@ Every AI inference layer surface was checked against live code with call-site ev
 | Per-IP RPC rate limit | working | `rpc/server.rs` rate_limit_per_minute (default 120); rotating-source-aware |
 | Request input bound | working | `submit_request` enforces `spec.max_input_ref_bytes` |
 | Result output bound | working | `submit_result` enforces `spec.max_output_ref_bytes` |
-| Result deadline (dual) | working | `deadline_block` AND `result_deadline_blocks` both checked |
+| Result deadline (dual) | working | `deadline_block` AND `result_deadline_blocks` both checked; the earlier one closes the request and opens the fee reclaim |
+| Request window | working | `submit_request` refuses a `deadline_block` past `request_deadline_blocks` and a `submitted_at_block` more than 100 blocks ahead |
 | Zero-fee request spam | working | `max_fee >= 1` required |
 | Model registration spam | working | `ai_model_register_fee` (governance-tunable, exact-cost, atomic) |
 | Equivocation slash | working | executor → `slash_equivocator` (call site: executor.rs) |
