@@ -7837,6 +7837,7 @@ impl Blockchain {
 
         if block.index > 0 {
             Self::adjust_base_fee(state, &block.transactions, block.chain_id);
+            state.execution_state.close_block();
         }
 
         // PoA admission is recomputed here, once, at a point every node
@@ -13498,6 +13499,72 @@ mod tests {
         // A block at the target leaves the fee alone.
         Blockchain::adjust_base_fee(&mut state, &many(50), mainnet);
         assert_eq!(state.base_fee, 10_000_000);
+    }
+
+    /// The calls of a block move the BGU price together, when the block ends.
+    /// Each used to be a block of its own: two that filled two thirds of a
+    /// block lowered the price twice.
+    #[test]
+    fn the_envelopes_of_a_block_raise_the_bgu_price_together() {
+        use crate::execution::coordinator::gas::MIN_UEL_BASE_FEE_ATTOS;
+        use crate::execution::coordinator::{
+            ExecutionCoordinator, UelAction, UelReceiptStatus, UelTx, UelTxAuth,
+        };
+        const SEED: [u8; 32] = [0xC7; 32];
+        let chain_id = crate::core::chain_config::Network::Testnet.chain_id().0;
+        let sender = UelTx::signer_address_from_seed(&SEED).expect("sender");
+        let mut state = AccountState::new();
+        state.add_balance(&sender, 1_000_000_000);
+        state.execution_state.base_fee_per_bgu_attos = 8 * MIN_UEL_BASE_FEE_ATTOS;
+        let price = |state: &AccountState| state.execution_state.base_fee_per_bgu_attos;
+        let start = price(&state);
+        // BudZero charges the whole limit for code that is none.
+        for nonce in 0..2 {
+            let envelope = UelTx {
+                tx_hash: [0xC9; 32],
+                sender,
+                nonce,
+                ee: budlum_uel_abi::EeId::BUDZERO,
+                action: UelAction::Deploy {
+                    code: vec![0xff],
+                    salt: [0; 32],
+                },
+                value_attos: 0,
+                gas_limit_bgu: 20_000_000,
+                max_fee_per_bgu_attos: start,
+                max_priority_fee_per_bgu_attos: 0,
+                auth: UelTxAuth::default(),
+            }
+            .signed_with_seed(chain_id, &SEED)
+            .expect("signed");
+            let ctx = budlum_uel_abi::BlockContext {
+                chain_id,
+                height: 1,
+                timestamp_ms: 1,
+            };
+            let receipts = state
+                .execute_uel_block(&mut ExecutionCoordinator::new(), ctx, sender, &[envelope])
+                .expect("runs");
+            assert_eq!(receipts[0].status, UelReceiptStatus::InvalidCode);
+            assert_eq!(receipts[0].gas_used_bgu, 20_000_000);
+            assert_eq!(price(&state), start, "one price for the whole block");
+        }
+        let block = Block::new_with_chain_id(1, "0".repeat(64), Vec::new(), chain_id);
+        // 40 of a target of 30 million: up by a third of an eighth.
+        Blockchain::apply_system_effects(&mut state, &block);
+        assert_eq!(price(&state), start + start / 24);
+        // An idle block starts from nothing and lowers it by an eighth.
+        let raised = price(&state);
+        Blockchain::apply_system_effects(&mut state, &block);
+        assert_eq!(price(&state), raised - raised / 8);
+        for _ in 0..32 {
+            Blockchain::apply_system_effects(&mut state, &block);
+        }
+        assert_eq!(price(&state), MIN_UEL_BASE_FEE_ATTOS);
+        // A chain that never ran a call keeps the unset price.
+        let mut unused = AccountState::new();
+        Blockchain::apply_system_effects(&mut unused, &block);
+        assert_eq!(price(&unused), 0);
     }
 
     /// An idle chain brings the fee back to its genesis value, below eight

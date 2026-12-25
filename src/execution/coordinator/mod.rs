@@ -40,8 +40,8 @@ use crate::execution::coordinator::foreign::{
     ForeignAdmissionError, ForeignTx, VerifiedForeignOutcome,
 };
 use crate::execution::coordinator::gas::{
-    effective_priority_fee_attos, next_uel_base_fee_attos, settle_uel_fee_attos,
-    uel_fee_charge_attos, BlockBguMeter, UelFeeSettlement, MIN_UEL_BASE_FEE_ATTOS,
+    effective_priority_fee_attos, settle_uel_fee_attos, uel_fee_charge_attos, BlockBguMeter,
+    UelFeeSettlement, MIN_UEL_BASE_FEE_ATTOS,
 };
 use crate::execution::coordinator::move_ee::MoveEe;
 use crate::execution::coordinator::overlay::{BlockReadCache, TxOverlay};
@@ -1380,8 +1380,11 @@ impl ExecutionCoordinator {
             }
         }
 
-        state.execution_state.base_fee_per_bgu_attos =
-            next_uel_base_fee_attos(base_fee, meter.total_used());
+        // The block may hold more than these: its end sets the next base fee.
+        state.execution_state.block_bgu_used = state
+            .execution_state
+            .block_bgu_used
+            .saturating_add(meter.total_used());
         Ok(receipts)
     }
 }

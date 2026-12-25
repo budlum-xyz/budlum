@@ -75,7 +75,8 @@ All environments share the single Budlum BUD supply:
 ## 4. Universal Gas (`BGU`) and Fee Split
 
 - Block limit: `60,000,000 BGU`; EIP-1559 target: `30,000,000 BGU` (`12.5%` max
- per-block base-fee step).
+ per-block base-fee step). The fee stays the same within a block and moves once,
+ when the block ends, by what all of its calls used.
 - State growth: `EVM` and `WASM` price the bytes they store in their own schedules. For
  `SVM`, `Move` and `BudZero` the host charges `16 BGU` per byte of key and value written
  and `1 BGU` per byte of key and value read. A call that cannot pay for a read ends out of gas.

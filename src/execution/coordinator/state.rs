@@ -266,6 +266,11 @@ pub struct ExecutionState {
     /// Chain parameter: genesis sets it via [`Self::set_storage_deposit_rate`].
     #[serde(default)]
     pub storage_deposit_attos_per_byte: u128,
+    /// BGU used by the calls of the block being applied. [`Self::close_block`]
+    /// turns it into the next base fee, so between blocks it is zero, and it is
+    /// neither stored nor part of the root.
+    #[serde(skip)]
+    pub(crate) block_bgu_used: u64,
     /// Derived from the `uel/alias` rows; see [`AliasOwners`].
     #[serde(skip)]
     alias_owners: AliasOwners,
@@ -288,6 +293,22 @@ impl ExecutionState {
             && self.foreign_lane == ForeignLaneState::default()
             && self.pending_evm_migrations.is_empty()
             && self.storage_deposit_attos_per_byte == 0
+    }
+
+    /// Ends a block: moves the base fee by what its calls used together.
+    ///
+    /// Every envelope of a block is run by itself. The fee used to move after
+    /// each one, and hardly any uses more than the target of a whole block by
+    /// itself: the fee fell with every call, and full blocks paid the floor.
+    pub(crate) fn close_block(&mut self) {
+        let used = std::mem::take(&mut self.block_bgu_used);
+        if used > 0 || self.base_fee_per_bgu_attos > 0 {
+            self.base_fee_per_bgu_attos =
+                crate::execution::coordinator::gas::next_uel_base_fee_attos(
+                    self.base_fee_per_bgu_attos,
+                    used,
+                );
+        }
     }
 
     /// Sets the per-byte storage deposit rate (a chain parameter).
