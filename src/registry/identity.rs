@@ -1412,8 +1412,9 @@ pub fn issue_consent_digest(credential: &CredentialCommitment, chain_id: u64) ->
 ///
 /// # Errors
 ///
-/// [`IdentityError::BadApproval`] at the first unsound approval, then
-/// whatever [`IdentityRegistry::guardian_recovery`] refuses (unknown DID,
+/// [`IdentityError::TooMany`] for more approvals than a record can have
+/// guardians, [`IdentityError::BadApproval`] at the first unsound approval,
+/// then whatever [`IdentityRegistry::guardian_recovery`] refuses (unknown DID,
 /// no guardians, quorum short, live key collision).
 pub(crate) fn authorize_recovery_in(
     check: StatementCheck<'_>,
@@ -1424,6 +1425,14 @@ pub(crate) fn authorize_recovery_in(
     approvals: &[GuardianApproval],
     epoch: u64,
 ) -> Result<(), IdentityError> {
+    // Each approval is verified, and no record has more guardians than this.
+    if approvals.len() > MAX_IDENTITY_GUARDIANS {
+        return Err(IdentityError::TooMany {
+            did: did_of(&subject),
+            what: "guardian approvals",
+            max: MAX_IDENTITY_GUARDIANS,
+        });
+    }
     let digest = recovery_digest(
         &subject,
         &new_key,
@@ -3244,6 +3253,40 @@ mod tests {
             .unwrap()
             .live_method(&new_key, 200)
             .is_some());
+    }
+
+    /// Every approval is verified, so a list longer than any guardian set is
+    /// refused before the first of them, sound or not.
+    #[test]
+    fn a_recovery_padded_with_copies_of_one_approval_is_refused() {
+        let mut registry = IdentityRegistry::new();
+        let mut guardian = policy_account(0x54);
+        let subject = addr(1);
+        let guardians = vec![Address::from(guardian.address)];
+        let record = IdentityRecord::new(subject, one_method(), guardians, 1).unwrap();
+        registry
+            .apply(&ConsensusKind::PoA, IdentityOp::Register { record }, 100)
+            .unwrap();
+        let new_key = [10; 32];
+        let digest = recovery_digest(&subject, &new_key, 200, 1, 0);
+        let sound = approval(&mut guardian, &digest, 0);
+        let mut recover = |copies: usize| {
+            let recover = IdentityTx::Recover {
+                subject,
+                new_key,
+                approvals: vec![sound.clone(); copies],
+            };
+            let poa = ConsensusKind::PoA;
+            execute_identity_tx(&mut registry, &subject, recover, &poa, 200, 1)
+        };
+        assert!(matches!(
+            recover(MAX_IDENTITY_GUARDIANS + 1).unwrap_err(),
+            IdentityError::TooMany {
+                what: "guardian approvals",
+                ..
+            }
+        ));
+        recover(1).expect("one guardian of one agrees");
     }
 
     /// After a guardian recovery the lost key issues and revokes nothing in
