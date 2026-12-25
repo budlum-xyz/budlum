@@ -261,7 +261,8 @@ bounds it was registered under
 - **Reclaim.** A lost holder that still keeps its shares answers the reclaim
  challenges of the current challenge seed with `ReclaimShare` before its
  replacement acknowledges. It becomes healthy again and the unacknowledged
- renewals are dropped.
+ renewals are dropped, their symbols free for the next one. A share has one
+ renewal waiting at most, however often its holder releases it.
 - **Compact record.** The record is fixed-size: content id, length,
  commitment, profile, codec, `symbols_per_segment` and the root over every
  segment root. Holders receive their segment root with their share and
@@ -442,7 +443,7 @@ reaches it.
 
 | step | rule |
 |---|---|
-| membership | `RegisterBoardKey` seats a validator's X-Wing receive key; the executor reads the lane from the validator sets (an eligible staked validator is lane A, a bonded work-lane member lane B) |
+| membership | `RegisterBoardKey` seats a validator's X-Wing receive key; the executor reads the lane from the validator sets (an eligible staked validator is lane A, a bonded work-lane member lane B) and reads it again at every epoch boundary: a member that left both lanes, or is jailed, loses its seat and registers again when it is back |
 | selection | per capsule, 7 members ranked by `H(tag, HCLE epoch seed, grant tag, member)`; each lane holds 3 or 4 seats, so with threshold 5 neither lane alone rebuilds the mask |
 | capsule | a fresh 32-byte mask is split with Shamir over GF(2^8) (`key_release/shamir.rs`), each share sealed to its member, and the key package wrapped under `KDF(mask, grant tag)`; `IssueViewGrant` refuses a capsule that names other members or another threshold, or lives longer than 90 days |
 | claim | `ConsumeGrant` carries an ephemeral receive key and the release fee; a board grant is consumed once, so a `ONCE` row's second claim is refused. The executor stamps the including block's height |
@@ -608,7 +609,9 @@ seed, each weighted by the longest remaining lifetime of its dependents (an
 NFT holder alone weighs nothing; the draw adds one to every weight). The
 former owner's NFTs on the object are unbound, and the one it burned leaves
 the NFT registry at that epoch step. If everyone standing left before the
-draw, the object is deleted. An owner whose object carries only its own
+draw, the object is deleted, or stays its owner's while the owner's own
+dependents stand on it. Until the draw the owner's NFTs on it do not change
+hands. An owner whose object carries only its own
 dependents is refused (`HasDependents`); one with nobody on it is deleted at
 once. A holder that is not the owner always leaves freely: burning its last
 reference unbinds it and never deletes the object. The commitment, the shares
@@ -696,7 +699,8 @@ part's `part_of`.
 
 A base under a map is never deleted: a foreign one is handed over to the map's
 owner whatever the retirement mode (no rebase re-encodes the byte ranges a map
-copies), an own one refuses deletion while the map stands. Deleting a map
+copies), an own one refuses deletion while the map stands. Neither a map nor
+what it stands on is replaced by `ReplaceObject`. Deleting a map
 deletes its parts in the epoch steps that follow, at most 4 096 an epoch, each
 only while nothing else stands on it; a part that is itself a map takes its
 own parts with it. The tests that state this:

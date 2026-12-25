@@ -902,6 +902,14 @@ fn ledgers_agree(state: &AccountState, step: u32) {
         state.bud.sales().escrowed(),
         "step {step}: the sale escrow does not hold what the book owes"
     );
+    assert!(
+        state.bud.map_edges_agree(),
+        "step {step}: a map and what it stands on disagree"
+    );
+    assert!(
+        state.bud.every_base_lives(),
+        "step {step}: an object lost the base it stands on"
+    );
     let endowment = crate::bud::fees::custody_endowment_account();
     assert_eq!(
         u128::from(state.get_balance(&endowment)),

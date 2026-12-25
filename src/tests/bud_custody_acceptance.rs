@@ -531,6 +531,44 @@ fn a_holder_lost_on_an_object_takes_none_of_its_renewals() {
     }
 }
 
+/// A holder that gives a share up again and again, or goes and comes back,
+/// spends the segment's repair symbols once.
+#[test]
+fn a_holder_spends_the_symbols_of_a_segment_once() {
+    let content = incompressible(500);
+    let space = committed_symbols(&P, &BudParams::default()).unwrap();
+    let up = prepare_public_upload(&content, &P, &BudLimits::default(), space).unwrap();
+    let mut run = place(up);
+    run.joined = with_newcomers(3);
+    let holder = [10; 32];
+    let epoch = run.placed_at + 1;
+    run.run_without(epoch, epoch, &[]);
+    let custody = |run: &Run| run.reg.object_view(&run.key).unwrap().custody.clone();
+    for _ in 0..5 {
+        run.reg
+            .release_shares(&holder, &run.key, Some(0), 0, epoch)
+            .unwrap();
+    }
+    let once = custody(&run);
+    assert_eq!(once.renewals.len(), 1);
+    // Giving up everything afterwards still marks it as gone from here.
+    run.reg
+        .release_shares(&holder, &run.key, None, 0, epoch)
+        .unwrap();
+    assert_eq!(run.health(&holder), ShareHealth::Lost);
+    assert_eq!(custody(&run).renewals.len(), 1);
+    for _ in 0..5 {
+        let challenges = run.reg.reclaim_challenges(&run.key, &holder);
+        let proofs: Vec<_> = challenges.iter().map(|c| run.proof_for(c)).collect();
+        run.reg.reclaim(&holder, &run.key, &proofs).unwrap();
+        assert!(custody(&run).renewals.is_empty());
+        run.reg
+            .release_shares(&holder, &run.key, None, 0, epoch)
+            .unwrap();
+        assert_eq!(custody(&run).cursors, once.cursors);
+    }
+}
+
 /// The repair duty, end to end below the network: the named repairer
 /// gathers checked live symbols, rebuilds the new holder's share, the new
 /// holder checks it against the chain and acknowledges it.

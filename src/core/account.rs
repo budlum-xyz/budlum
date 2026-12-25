@@ -4111,6 +4111,23 @@ impl AccountState {
         Directory::new(holders)
     }
 
+    /// The lane `member` sits in on the key release board: a bonded work-lane
+    /// member in lane B, an eligible staked validator in lane A, anybody else
+    /// in none.
+    pub(crate) fn board_lane_of(
+        &self,
+        member: &Address,
+    ) -> Option<crate::consensus::ldf::sig::Lane> {
+        use crate::consensus::ldf::sig::Lane;
+        let bonded = self.settlement.work_lane.members.get(&member.0);
+        if bonded.is_some_and(|m| m.bond > 0) {
+            return Some(Lane::B);
+        }
+        self.get_validator(member)
+            .is_some_and(|v| v.stake > 0 && v.is_eligible(self.epoch_index))
+            .then_some(Lane::A)
+    }
+
     /// The B.U.D. epoch step, at the epoch boundary after the index moved:
     /// expire unpaid objects, then install this epoch's custodian directory
     /// and seeds and run the custody step ([`BudRegistry::begin_epoch`]):
@@ -4138,6 +4155,14 @@ impl AccountState {
         for flow in self.bud.sweep_sales(epoch) {
             self.pay_from_sale_escrow(flow);
         }
+        // A key in the board outlives neither the stake nor the seat it was
+        // registered with.
+        let members = self.bud.board_members();
+        let lanes = members
+            .into_iter()
+            .map(|member| (member, self.board_lane_of(&Address::from(member))))
+            .collect();
+        self.bud.reseat_board(&lanes);
         let registry = &mut self.bud;
         registry.expire(epoch);
         registry.begin_epoch(epoch, selection_seed, challenge_seed, directory);

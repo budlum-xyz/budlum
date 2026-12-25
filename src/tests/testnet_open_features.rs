@@ -265,6 +265,56 @@ fn key_release_board_is_open_on_testnet() {
     ]);
 }
 
+/// A seat on the board ends with the stake behind it: a member gone from both
+/// lanes would hold shares with nothing at risk, or never release them.
+#[test]
+fn a_board_seat_ends_with_the_stake_behind_it() {
+    use crate::consensus::ldf::sig::Lane;
+    let members: [Address; 4] = [0x21, 0x22, 0x23, 0x24].map(|n| Address([n; 32]));
+    let mut state = AccountState::new();
+    for member in &members {
+        state.add_balance(member, 1_000);
+        state.add_validator(*member, 50_000);
+        let seat = BudTx::RegisterBoardKey {
+            kem_public: vec![5; crate::crypto::hpke::HPKE_PUBLIC_KEY_LEN],
+            lane: None,
+        };
+        let tx = Transaction::new_with_chain_id(
+            *member,
+            Address::zero(),
+            0,
+            1,
+            0,
+            Vec::new(),
+            testnet(),
+            TransactionType::Bud(Box::new(seat)),
+        );
+        crate::execution::executor::Executor::apply_transaction(&mut state, &tx).unwrap();
+    }
+    let [stays, jailed, left, moves] = members;
+    state.validators.get_mut(&jailed).unwrap().jailed = true;
+    state.validators.get_mut(&jailed).unwrap().jail_until = 1_000;
+    state.validators.remove(&left);
+    let lms = budlum_budl::lms::LmsHeight::H5;
+    let member = crate::consensus::ldf::lanes::WorkMember {
+        bond: 9,
+        key: crate::consensus::ldf::sig::LaneSigner::lms(lms, moves.0, [7; 16]).key(),
+        hcle_commitment: [0; 32],
+        last_leaf: None,
+        recent_leaves: Vec::new(),
+        work_credit: 0,
+        joined_epoch: 0,
+        standby: None,
+    };
+    state.settlement.work_lane.members.insert(moves.0, member);
+    state.step_bud_epoch(1);
+    let lane = |member: &Address| state.bud.board_key(&member.0).map(|key| key.lane);
+    assert_eq!(lane(&stays), Some(Lane::A));
+    assert_eq!(lane(&jailed), None);
+    assert_eq!(lane(&left), None);
+    assert_eq!(lane(&moves), Some(Lane::B));
+}
+
 #[test]
 fn polen_is_open_on_testnet() {
     admitted(vec![

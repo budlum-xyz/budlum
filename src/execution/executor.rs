@@ -4839,23 +4839,8 @@ impl Executor {
                     }
                     BudTx::RegisterBoardKey { lane, .. } => {
                         // A board member's lane is read from the validator
-                        // sets: a bonded work-lane member sits in lane B, an
-                        // eligible staked validator in lane A.
-                        use crate::consensus::ldf::sig::Lane;
-                        let in_b = state
-                            .settlement
-                            .work_lane
-                            .members
-                            .get(&tx.from.0)
-                            .is_some_and(|m| m.bond > 0);
-                        let in_a = state
-                            .get_validator(&tx.from)
-                            .is_some_and(|v| v.stake > 0 && v.is_eligible(state.epoch_index));
-                        *lane = match (in_a, in_b) {
-                            (_, true) => Some(Lane::B),
-                            (true, false) => Some(Lane::A),
-                            (false, false) => None,
-                        };
+                        // sets, never from the transaction.
+                        *lane = state.board_lane_of(&tx.from);
                     }
                     BudTx::ConsumeGrant { height, .. } => {
                         // Members release once a final checkpoint covers

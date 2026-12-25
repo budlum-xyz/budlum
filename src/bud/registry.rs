@@ -3216,7 +3216,10 @@ impl BudRegistry {
             RetireMode::Rebase => {
                 // A map stands on byte ranges no rebase re-encodes: a base
                 // under a map is handed over whatever the mode.
-                if self.foreign_nft_stands(key) || self.has_map_dependent(key) {
+                let under_a_map = self.has_map_dependent(key);
+                if under_a_map && standing.is_empty() {
+                    Removal::HasOwnDependents
+                } else if self.foreign_nft_stands(key) || under_a_map {
                     Removal::Handover
                 } else if has_deps {
                     Removal::Rebase
@@ -3577,6 +3580,13 @@ impl BudRegistry {
         let obj = self.objects.get(&key).ok_or(RegistryError::UnknownObject)?;
         if self.tombstones.contains_key(&key) {
             return Err(RegistryError::UnknownObject);
+        }
+        // The owner gave the object up and the draw unbinds its NFTs: whoever
+        // took one now would hold an NFT over nothing.
+        if obj.owner == *from && self.retirements.contains_key(&key) {
+            return Err(RegistryError::Retire(
+                "the owner's NFTs on an object it gave up do not move",
+            ));
         }
         // Public bases and derivatives belong to anyone; only a sealed
         // dependency keeps its two objects with one owner.
@@ -3939,6 +3949,25 @@ impl BudRegistry {
         self.board_keys
             .insert(member, BoardKey { lane, kem_public });
         Ok(())
+    }
+
+    /// Everyone with a seated board key.
+    pub(crate) fn board_members(&self) -> Vec<Address> {
+        self.board_keys.keys().copied().collect()
+    }
+
+    /// Seat every board key in the lane its member is in now, and unseat the
+    /// members that are in none: a capsule's shares go to stake that stands,
+    /// and to somebody still there to release them.
+    pub(crate) fn reseat_board(&mut self, lanes: &BTreeMap<Address, Option<Lane>>) {
+        self.board_keys
+            .retain(|member, key| match lanes.get(member).copied().flatten() {
+                Some(lane) => {
+                    key.lane = lane;
+                    true
+                }
+                None => false,
+            });
     }
 
     /// `ConsumeGrant`: claim a live board grant with an ephemeral receive
@@ -4371,6 +4400,18 @@ impl BudRegistry {
             return Err(RegistryError::NotAuthorized);
         }
 
+        // What the burn below would refuse, before a grant is shredded.
+        if self.is_burning(nft) {
+            return Err(RegistryError::Retire("the NFT is already burning"));
+        }
+        if owner == *signer
+            && self.owner_nfts_on(&key) <= 1
+            && !self.retiring.contains(&key)
+            && self.removal(&key) == Removal::HasOwnDependents
+        {
+            return Err(RegistryError::HasDependents);
+        }
+
         let mut seen = BTreeSet::new();
         for auth in grant_shreds {
             if !seen.insert(auth.grant_tag) {
@@ -4528,6 +4569,13 @@ impl BudRegistry {
             return Err(RegistryError::Tombstoned);
         }
         self.refuse_if_sale_locked(old_key, epoch)?;
+        // A map names the commitments and the byte ranges it stands on: no
+        // other representation takes the place of either side of it.
+        if self.maps.contains_key(old_key) || self.has_map_dependent(old_key) {
+            return Err(RegistryError::BadBase(
+                "a map and what it stands on are never replaced",
+            ));
+        }
         let old_entry = self
             .objects
             .get(old_key)
@@ -4989,6 +5037,15 @@ impl BudRegistry {
             .into_iter()
             .filter(|s| segment.is_none_or(|want| s.segment == want))
             .collect();
+        let waits = |share: &LiveShare| {
+            obj.custody
+                .renewals
+                .iter()
+                .any(|r| !r.acked && r.segment == share.segment && r.replaces == *holder)
+        };
+        // A share whose renewal waits is given up already: a second renewal
+        // of it would only spend the segment's symbol space.
+        let unrenewed: Vec<LiveShare> = released.iter().filter(|s| !waits(s)).copied().collect();
         match segment {
             None if !released.is_empty() => {
                 if let Some(obj) = self.objects.get_mut(key) {
@@ -5000,7 +5057,7 @@ impl BudRegistry {
                 self.renew_object(key, epoch);
             }
             _ => {
-                for share in &released {
+                for share in &unrenewed {
                     self.renew_share(key, share, epoch);
                 }
             }
@@ -5408,6 +5465,12 @@ impl BudRegistry {
         let candidates: Vec<(Address, u64)> = weights.into_iter().collect();
         self.retirements.remove(key);
         self.retiring.remove(key);
+        // Everybody else left before the draw and the owner's own objects
+        // still stand on it: the removal is off, as one asked for now would
+        // be refused.
+        if candidates.is_empty() && self.has_dependents(key) {
+            return;
+        }
         if let Some(burning) = ret.burning {
             self.nft_burns.0.push(burning);
         }
@@ -5708,9 +5771,31 @@ impl BudRegistry {
         if let Some(obj) = self.objects.get_mut(key) {
             obj.custody.flags.remove(holder);
             obj.custody.audits.remove(holder);
-            obj.custody
+            let custody = &mut obj.custody;
+            let dropped: BTreeSet<u64> = custody
+                .renewals
+                .iter()
+                .filter(|r| !r.acked && r.replaces == *holder)
+                .map(|r| r.segment)
+                .collect();
+            custody
                 .renewals
                 .retain(|r| r.acked || r.replaces != *holder);
+            // Their fresh symbols are free again. Left spent, a holder could
+            // go and come back until the segment has none.
+            for segment in dropped {
+                custody.exhausted.remove(&segment);
+                let end = custody
+                    .renewals
+                    .iter()
+                    .filter(|r| r.segment == segment)
+                    .map(|r| r.share.first_esi.saturating_add(r.share.symbols))
+                    .max();
+                match end {
+                    Some(end) => custody.cursors.insert(segment, end),
+                    None => custody.cursors.remove(&segment),
+                };
+            }
         }
         Ok(restored)
     }
@@ -11248,6 +11333,64 @@ mod tests {
         let root = r.state_root();
         assert!(bind(&mut r, bob, [0xB1; 32]).is_err());
         assert_eq!(r.state_root(), root);
+    }
+
+    /// An owner that gave its object up cannot sell the NFT the draw unbinds.
+    #[test]
+    fn the_nft_of_an_object_its_owner_gave_up_is_not_sold() {
+        let mut r = BudRegistry::with_full_custodians(4);
+        let (alice, bob, carol) = (addr(1), addr(2), addr(3));
+        let (_, x) = handover_base(&mut r, b"given up, then offered for sale", 400);
+        let (hers, his) = ([0xA1; 32], [0xB1; 32]);
+        r.bind_nft(hers, alice, Some(alice), &x).unwrap();
+        r.bind_nft(his, bob, Some(bob), &x).unwrap();
+        r.delete_object(&x, &alice, 3).unwrap();
+        assert!(matches!(
+            r.transfer_nft_reference(&hers, &alice, &carol),
+            Err(RegistryError::Retire(_))
+        ));
+        // One that stands on the object is anybody's to pass on, and its new
+        // holder is the one the draw finds.
+        r.transfer_nft_reference(&his, &bob, &carol).unwrap();
+        for epoch in 4..=4 + r.params().placement.seed_lag_epochs {
+            step_with_seed(&mut r, epoch, [7; 32]);
+        }
+        assert_eq!(r.object(&x).map(|o| o.owner), Some(carol));
+        assert_eq!(r.nft_binding(&hers), None);
+        assert_eq!(r.nft_binding(&his), Some((x, carol)));
+    }
+
+    /// The last foreign reference goes between the removal and its draw: what
+    /// the owner built on the object still stands, so the object stays.
+    #[test]
+    fn a_handover_nobody_is_left_for_keeps_what_the_owner_built_on() {
+        let mut r = BudRegistry::with_full_custodians(4);
+        let lag = r.params().placement.seed_lag_epochs;
+        let (alice, bob) = (addr(1), addr(2));
+        let (content, x) = handover_base(&mut r, b"alice builds, bob only collects", 400);
+        let d_up = derived(&near_copy(&content, 9), (&content, x));
+        let d = d_up.record.commitment;
+        placed(&mut r, alice, d_up.record, 0, 300).unwrap();
+        r.ack_all(&d);
+        let (hers, his) = ([0xA1; 32], [0xB1; 32]);
+        r.bind_nft(hers, alice, Some(alice), &x).unwrap();
+        r.bind_nft(his, bob, Some(bob), &x).unwrap();
+        assert_eq!(r.burn_reference(&hers, &alice, 3), Ok(false));
+        assert!(r.is_retiring(&x) && r.is_burning(&hers));
+        assert_eq!(r.burn_reference(&his, &bob, 3), Ok(false));
+        for epoch in 4..=4 + lag {
+            step_with_seed(&mut r, epoch, [7; 32]);
+        }
+        assert_eq!(r.object(&x).map(|o| o.owner), Some(alice));
+        assert_eq!(r.dependents_of(&x), vec![d]);
+        assert!(!r.is_retiring(&x) && !r.is_burning(&hers));
+        assert_eq!(r.nft_binding(&hers), Some((x, alice)));
+        assert!(r.take_nft_burns().is_empty());
+        // Asked for again, it is refused for what stands on it.
+        assert_eq!(
+            r.burn_reference(&hers, &alice, 9),
+            Err(RegistryError::HasDependents)
+        );
     }
 
     #[test]
