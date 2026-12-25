@@ -160,6 +160,11 @@ pub struct AccountPolicy {
     /// commits to it, so a wallet restored from its words (which make a new
     /// device) reads it here to name its account.
     pub opening_device: [u8; 32],
+    /// The first unspent leaf of every device tree the policy let go of, by
+    /// the tree's root. A leaf signs once: a tree that comes back goes on
+    /// where it stopped, whoever kept a copy of its key.
+    #[serde(with = "crate::core::map_keys", default)]
+    pub left_trees: BTreeMap<[u8; 32], u32>,
 }
 
 impl AccountPolicy {
@@ -182,7 +187,50 @@ impl AccountPolicy {
             next_session_id: 1,
             version: 0,
             opening_device: opening.device.digest(),
+            left_trees: BTreeMap::new(),
         }
+    }
+
+    /// The policy `account` begins with when `opening` and `root_digest` are
+    /// the keys its address was made of.
+    fn of_named_keys(
+        account: &Address,
+        opening: &PolicyOpening,
+        root_digest: [u8; 32],
+        public: bool,
+    ) -> Result<Self, AuthPolicyError> {
+        let first = opening.first_device.key()?;
+        check_row(first.row, public)?;
+        let address = policy_keys::address_v5(&policy_keys::policy_commitment(
+            &opening.ed25519,
+            &opening.ml_dsa_87_digest,
+            &root_digest,
+            &first.digest(),
+            &opening.recovery_lock,
+        ));
+        if Address::from(address) != *account {
+            return Err(AuthPolicyError::OpeningMismatch);
+        }
+        Ok(Self {
+            classical: opening.ed25519,
+            c_scheme: SchemeId::ED25519.0,
+            lattice_digest: opening.ml_dsa_87_digest,
+            l_scheme: SchemeId::ML_DSA_87.0,
+            lattice_pinned: None,
+            devices: vec![DeviceState {
+                tag: opening.device_tag,
+                device: opening.first_device,
+                next_leaf: 0,
+            }],
+            root_digest,
+            recovery_lock: opening.recovery_lock,
+            threshold: 1,
+            sessions: Vec::new(),
+            next_session_id: 1,
+            version: 0,
+            opening_device: first.digest(),
+            left_trees: BTreeMap::new(),
+        })
     }
 
     /// The view a verifier reads.
@@ -211,6 +259,23 @@ impl AccountPolicy {
             devices,
             threshold: self.threshold,
         })
+    }
+
+    /// Whether a listed device signs with the tree of `root`.
+    fn lists_tree(&self, root: &[u8; 32]) -> bool {
+        self.devices.iter().any(|d| d.device.root == *root)
+    }
+
+    /// Remember how far the tree of a device that leaves was spent.
+    fn leave_tree(&mut self, state: &DeviceState) {
+        if state.next_leaf > 0 {
+            self.left_trees.insert(state.device.root, state.next_leaf);
+        }
+    }
+
+    /// The leaf the tree of `root` goes on with.
+    fn take_tree(&mut self, root: &[u8; 32]) -> u32 {
+        self.left_trees.remove(root).unwrap_or(0)
     }
 
     fn device_mut(&mut self, tag: u32) -> Option<&mut DeviceState> {
@@ -919,7 +984,15 @@ impl AuthPolicyRegistry {
         }
         let root_digest = match (self.policies.get(auth.from), &change.opening) {
             (Some(policy), None) => policy.root_digest,
-            (None, Some(_)) => policy_keys::key_digest(&change.root_key),
+            // Anyone holds some root key. The opening has to name this one for
+            // this address here, at the pool's door: refused only once applied,
+            // a stranger's transaction would sit on the account's nonce.
+            (None, Some(opening)) => {
+                let root_digest = policy_keys::key_digest(&change.root_key);
+                let public = is_public_network(auth.chain_id);
+                AccountPolicy::of_named_keys(auth.from, opening, root_digest, public)?;
+                root_digest
+            }
             (Some(_), Some(_)) => return Err(AuthPolicyError::AlreadyOpen),
             (None, None) => return Err(AuthPolicyError::NoPolicy),
         };
@@ -1259,37 +1332,7 @@ impl AuthPolicyRegistry {
                 policy.clone()
             }
             (None, Some(opening)) => {
-                let first = opening.first_device.key()?;
-                check_row(first.row, public)?;
-                let address = policy_keys::address_v5(&policy_keys::policy_commitment(
-                    &opening.ed25519,
-                    &opening.ml_dsa_87_digest,
-                    &root_digest,
-                    &first.digest(),
-                    &opening.recovery_lock,
-                ));
-                if Address::from(address) != tx.account {
-                    return Err(AuthPolicyError::OpeningMismatch);
-                }
-                AccountPolicy {
-                    classical: opening.ed25519,
-                    c_scheme: SchemeId::ED25519.0,
-                    lattice_digest: opening.ml_dsa_87_digest,
-                    l_scheme: SchemeId::ML_DSA_87.0,
-                    lattice_pinned: None,
-                    devices: vec![DeviceState {
-                        tag: opening.device_tag,
-                        device: opening.first_device,
-                        next_leaf: 0,
-                    }],
-                    root_digest,
-                    recovery_lock: opening.recovery_lock,
-                    threshold: 1,
-                    sessions: Vec::new(),
-                    next_session_id: 1,
-                    version: 0,
-                    opening_device: first.digest(),
-                }
+                AccountPolicy::of_named_keys(&tx.account, opening, root_digest, public)?
             }
         };
         let own_root = *ctx.authority == Authority::Root && *ctx.from == tx.account;
@@ -1313,28 +1356,31 @@ impl AuthPolicyRegistry {
                 if !registry.scheme_signs(key.row.scheme_id()) {
                     return Err(AuthPolicyError::SchemeNotAllowed(key.row.scheme_id()));
                 }
-                if policy.devices.iter().any(|d| {
-                    d.tag == *tag || d.device.key().ok().map(|k| k.digest()) == Some(key.digest())
-                }) {
+                if policy.devices.iter().any(|d| d.tag == *tag) || policy.lists_tree(&device.root) {
                     return Err(AuthPolicyError::DuplicateDevice);
                 }
                 if policy.devices.len() >= MAX_DEVICES {
                     return Err(AuthPolicyError::TooManyDevices);
                 }
+                let next_leaf = policy.take_tree(&device.root);
                 policy.devices.push(DeviceState {
                     tag: *tag,
                     device: *device,
-                    next_leaf: 0,
+                    next_leaf,
                 });
                 policy.devices.sort_by_key(|d| d.tag);
             }
             PolicyChange::RemoveDevice { tag } => {
-                if !policy.devices.iter().any(|d| d.tag == *tag) {
-                    return Err(AuthPolicyError::UnknownDevice);
-                }
+                let leaving = policy
+                    .devices
+                    .iter()
+                    .find(|d| d.tag == *tag)
+                    .copied()
+                    .ok_or(AuthPolicyError::UnknownDevice)?;
                 if policy.devices.len() <= usize::from(policy.threshold.max(1)) {
                     return Err(AuthPolicyError::LastDevice);
                 }
+                policy.leave_tree(&leaving);
                 policy.devices.retain(|d| d.tag != *tag);
                 policy.sessions.retain(|s| s.device_tag != *tag);
             }
@@ -1485,7 +1531,10 @@ impl AuthPolicyRegistry {
                         "a device signs its own handover",
                     ));
                 }
-                let state = policy
+                if policy.lists_tree(successor_root) {
+                    return Err(AuthPolicyError::DuplicateDevice);
+                }
+                let state = *policy
                     .device_mut(*device_tag)
                     .ok_or(AuthPolicyError::UnknownDevice)?;
                 let successor = state.device.key()?.successor(*successor_root);
@@ -1496,8 +1545,12 @@ impl AuthPolicyRegistry {
                 {
                     return Err(AuthPolicyError::UnknownRow);
                 }
-                state.device = DeviceRecord::of(&successor);
-                state.next_leaf = 0;
+                policy.leave_tree(&state);
+                let next_leaf = policy.take_tree(successor_root);
+                if let Some(state) = policy.device_mut(*device_tag) {
+                    state.device = DeviceRecord::of(&successor);
+                    state.next_leaf = next_leaf;
+                }
             }
             _ => return Err(AuthPolicyError::WrongAuthority("not a FULL change")),
         }
@@ -1563,10 +1616,14 @@ impl AuthPolicyRegistry {
                 policy.lattice_digest = new_policy.lattice_digest;
                 policy.l_scheme = new_policy.l_scheme;
                 policy.lattice_pinned = None;
+                for state in std::mem::take(&mut policy.devices) {
+                    policy.leave_tree(&state);
+                }
+                let next_leaf = policy.take_tree(&new_policy.device.root);
                 policy.devices = vec![DeviceState {
                     tag: new_policy.device_tag,
                     device: new_policy.device,
-                    next_leaf: 0,
+                    next_leaf,
                 }];
                 policy.root_digest = new_policy.root_digest;
                 policy.recovery_lock = new_policy.recovery_lock;
@@ -2202,6 +2259,57 @@ mod tests {
         );
     }
 
+    /// A wallet that restores an old key file goes by the chain's counter. A
+    /// device dropped and listed again must not start over at leaf zero, or
+    /// that wallet signs with one-time keys a second time.
+    #[test]
+    fn a_device_that_comes_back_goes_on_at_its_next_leaf() {
+        let (mut reg, mut s, from) = opened(28);
+        let tx = full_tx(&mut s, false, TransactionType::Transfer, 9, 5);
+        run(&mut reg, &genesis(), &tx, &from, 11).unwrap();
+        let own_tree = DeviceRecord::of(&s.device());
+        let carrier = Address::from([0xCA; 32]);
+        let ctx = ChangeContext {
+            chain_id: DEVNET,
+            from: &carrier,
+            authority: &Authority::Recovery,
+            height: 12,
+            alarm_restrict: false,
+            fee: 1,
+        };
+        let add = |tag, device| PolicyChange::AddDevice { tag, device };
+        let mut version = reg.policy(&from).unwrap().version;
+        let mut change = |reg: &mut AuthPolicyRegistry, change| {
+            let done = reg.apply(&genesis(), &ctx, &signed(from, change, version));
+            version += u64::from(done.is_ok());
+            done
+        };
+        // The same tree under another era start is the same one-time keys.
+        let mut renamed = own_tree;
+        renamed.era_start = 7;
+        assert_eq!(
+            change(&mut reg, add(1, renamed)),
+            Err(AuthPolicyError::DuplicateDevice)
+        );
+        let other = DeviceRecord::of(&device(29).device());
+        change(&mut reg, add(1, other)).unwrap();
+        change(&mut reg, PolicyChange::RemoveDevice { tag: 0 }).unwrap();
+        change(&mut reg, add(2, own_tree)).unwrap();
+        let listed = |reg: &AuthPolicyRegistry, tag| {
+            let policy = reg.policy(&from).unwrap();
+            policy
+                .devices
+                .iter()
+                .find(|d| d.tag == tag)
+                .unwrap()
+                .next_leaf
+        };
+        assert_eq!(listed(&reg, 2), 6);
+        // A device that never signed starts at its first leaf.
+        assert_eq!(listed(&reg, 1), 0);
+        assert!(reg.policy(&from).unwrap().left_trees.is_empty());
+    }
+
     #[test]
     fn a_root_change_needs_the_policy_root_and_applies_once() {
         let (mut reg, _s, from) = opened(24);
@@ -2270,6 +2378,56 @@ mod tests {
         let mut other = tx;
         other.hash = [0x78; 32];
         assert!(run(&mut reg, &genesis(), &other, &from, 12).is_err());
+    }
+
+    /// A root change may be the first transaction of an account, so it brings
+    /// the keys. The pool asks `check_tx` alone: a stranger's root key has to
+    /// be refused there, or their transaction takes the account's next nonce.
+    #[test]
+    fn a_first_root_change_is_refused_before_it_applies_when_the_keys_are_not_the_accounts() {
+        let s = device(27);
+        let from = Address::from(s.address());
+        let opening = PolicyOpening {
+            ed25519: s.keys().ed25519,
+            ml_dsa_87_digest: s.keys().ml_dsa_87_digest(),
+            device_tag: 0,
+            first_device: DeviceRecord::of(&s.device()),
+            recovery_lock: policy_keys::recovery_lock(&[0x5E; 32]),
+        };
+        let first_by = |seed: &[u8; 96], account: Address| {
+            let mut change = own(
+                account,
+                PolicyChange::ReplaceRoot {
+                    root_digest: [4; 32],
+                },
+            );
+            change.opening = Some(opening.clone());
+            change.root_key =
+                crate::crypto::pq::slh_dsa_public_key(SchemeId::SLH_DSA_SHAKE_256S, seed).unwrap();
+            let hash = [0x7A; 32];
+            let digest = policy_keys::root_tx_digest(DEVNET, account.as_bytes(), &hash);
+            let mut witness = vec![Mode::Root.byte()];
+            witness.extend(policy_keys::sign_root(seed, &digest).unwrap());
+            Tx {
+                tx_type: TransactionType::AuthPolicy(Box::new(change)),
+                amount: 0,
+                fee: 1,
+                hash,
+                opening: Vec::new(),
+                witness,
+            }
+        };
+        let mut reg = AuthPolicyRegistry::default();
+        let stranger = first_by(&[8; 96], from);
+        let unrelated = first_by(&ROOT_SEED, Address::from([0x33; 32]));
+        for (tx, account) in [(&stranger, from), (&unrelated, Address::from([0x33; 32]))] {
+            assert_eq!(
+                reg.check_tx(&genesis(), &tx.auth(&account, 1)),
+                Err(AuthPolicyError::OpeningMismatch)
+            );
+        }
+        run(&mut reg, &genesis(), &first_by(&ROOT_SEED, from), &from, 1).unwrap();
+        assert_eq!(reg.policy(&from).unwrap().root_digest, [4; 32]);
     }
 
     #[test]
