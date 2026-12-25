@@ -61,7 +61,7 @@ Other parameters as above, extension degree varied over the degrees `p3-goldiloc
 
 ### Recursion
 
-The same FRI parameters over the largest shape `Tree::new` admits for a child or a recursive proof: 2^20 rows, 4096 batched openings, 37 `LogUp` ports of 4 fields per row. The Merkle hash is the width-12 Poseidon permutation with four lanes of capacity and output. The statement of a tree rests on every level, so the error of a tree is at most the sum over its proofs.
+The same FRI parameters over the largest shape `Tree::new` admits for a child or a recursive proof: 2^20 rows, 6144 batched openings, 37 `LogUp` ports of 4 fields per row. The Merkle hash is the width-12 Poseidon permutation with four lanes of capacity and output. The statement of a tree rests on every level, so the error of a tree is at most the sum over its proofs.
 
 | Reading | Bits | Binding term | Regime |
 |---|---|---|---|
@@ -79,7 +79,7 @@ The target is 128 bits provable for one proof: met.
 | fri-commit | 183.4 | 155.3 | 77.7 |
 | logup | 164.2 | 164.2 | 82.1 |
 | merkle-collision | 128.0 | 128.0 | 85.3 |
-| batching | n/a | 128.9 | 64.5 |
+| batching | n/a | 128.3 | 64.2 |
 
 ### Post-quantum profile
 

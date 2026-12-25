@@ -2520,7 +2520,7 @@ impl BudRegistry {
     /// # Errors
     ///
     /// Returns [`RegistryError::InvalidPaidView`] when the receipt ID was already
-    /// used, the amount is below [`Self::paid_view_floor`], the object is missing or
+    /// used, the amount is below the floor a paid view costs now, the object is missing or
     /// tombstoned, or the object is sealed (G8 validator fallback is strictly forbidden).
     pub fn record_paid_view(
         &mut self,

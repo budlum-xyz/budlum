@@ -84,8 +84,9 @@ pub const RECURSION_AUX_WIDTH: usize = GROUPS + 1;
 pub const RECURSION_MAX_LOG_ROWS: usize = 20;
 /// Openings of the widest child, all commitments together: a column opened at
 /// two points counts twice, because the low-degree test batches one quotient,
-/// with a power of the challenge of its own, per column and point.
-pub const MAX_CHILD_OPENINGS: usize = 4096;
+/// with a power of the challenge of its own, per column and point. The widest
+/// child is the Keccak window of the signature stamp, 5324 openings.
+pub const MAX_CHILD_OPENINGS: usize = 6144;
 /// Ports of the recursion bus per row.
 const RECURSION_BUS_PORTS: usize = 37;
 /// Fields of one port: the address and three value limbs.
