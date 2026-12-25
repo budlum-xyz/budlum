@@ -319,8 +319,10 @@ impl LaneSet {
     #[must_use]
     pub fn root(&self) -> [u8; 32] {
         let mut tree = KeyedMerkle::new(LANE_SET_DOMAIN);
-        for member in self.members.values() {
-            tree.insert(member.id.to_vec(), member.leaf());
+        // By the row's key, which is what every lookup goes by; the leaf
+        // names the member itself.
+        for (id, member) in &self.members {
+            tree.insert(id.to_vec(), member.leaf());
         }
         tree.root()
     }

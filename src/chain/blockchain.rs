@@ -10946,6 +10946,13 @@ impl Blockchain {
                 "V2 snapshot state root mismatch (expected {expected_state_root}, got {actual_state_root})"
             ));
         }
+        restored
+            .check_read_back()
+            .map_err(|reason| format!("V2 snapshot does not open: {reason}"))?;
+        // Fixed by the genesis, and no root names it.
+        if restored.reward_pool_enabled != genesis_config.reward_pool_enabled() {
+            return Err("V2 snapshot reward pool flag is not the genesis's".into());
+        }
         Ok(restored)
     }
 

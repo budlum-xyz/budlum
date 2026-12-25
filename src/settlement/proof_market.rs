@@ -1469,6 +1469,14 @@ impl ProofMarketState {
         }
     }
 
+    /// Whether every open task is the one its id names. The root binds the id
+    /// and leaves out what the id already covers.
+    pub(crate) fn tasks_open(&self) -> bool {
+        self.active_tasks.iter().all(|task| {
+            task.verify_id() && task.difficulty == ProofTask::default_difficulty(&task.kind)
+        })
+    }
+
     pub fn root(&self) -> Hash32 {
         let mut fields: Vec<Vec<u8>> = Vec::new();
         fields.push(b"BDLM_SETTLEMENT_PROOF_MARKET_STATE_V1".to_vec());

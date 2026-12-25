@@ -1758,6 +1758,15 @@ impl LdfState {
                 &retired[1],
             ])
         };
+        let core = if self.echo_signers.values().all(Vec::is_empty) {
+            core
+        } else {
+            hash_fields_bytes(&[
+                b"BDLM_LDF_ECHO_SIGNERS_V1",
+                &core,
+                &self.echo_signers_root(),
+            ])
+        };
         if self.epoch_seed == [0u8; 32] && self.reveal_digests.is_empty() {
             return core;
         }
@@ -1767,6 +1776,63 @@ impl LdfState {
             &self.epoch_seed,
             &self.reveal_digests.root(),
         ])
+    }
+
+    /// Who signed the echoes of the window. The next echo of a checkpoint
+    /// counts only when its signers are strangers to these, so two nodes that
+    /// disagree on them must not share a state root.
+    fn echo_signers_root(&self) -> [u8; 32] {
+        let mut tree = KeyedMerkle::new(b"BDLM_ECHO_SIGNERS_V1");
+        for ((checkpoint, domain), signers) in &self.echo_signers {
+            let mut key = checkpoint.to_be_bytes().to_vec();
+            key.extend_from_slice(&domain.to_be_bytes());
+            let rows: Vec<[u8; 32]> = signers
+                .iter()
+                .map(|(id, weight)| hash_fields_bytes(&[id, &weight.to_le_bytes()]))
+                .collect();
+            let fields: Vec<&[u8]> = rows.iter().map(<[u8; 32]>::as_slice).collect();
+            tree.insert(key, hash_fields_bytes(&fields));
+        }
+        tree.root()
+    }
+
+    /// Check a state read from a file for what the root does not say by
+    /// itself: which lane each set is of, and that the committee kept with the
+    /// latest deep lock is the one that signed it.
+    ///
+    /// # Errors
+    ///
+    /// Names the row that is not the one the chain committed.
+    pub(crate) fn check_read_back(&self) -> Result<(), String> {
+        let pending = self.pending_sets.as_ref();
+        let locked = self.pending_deep_lock.as_ref();
+        let retired = self.retired_sets.as_ref();
+        let of_lane_a = [
+            Some(&self.lane_a),
+            pending.map(|sets| &sets.lane_a),
+            locked.map(|sets| &sets.lane_a),
+            retired.map(|sets| &sets.lane_a),
+        ];
+        let of_lane_b = [
+            Some(&self.committee),
+            self.deep_lock_committee.as_ref(),
+            pending.map(|sets| &sets.committee),
+            locked.map(|sets| &sets.committee),
+            retired.map(|sets| &sets.committee),
+        ];
+        if of_lane_a.into_iter().flatten().any(|s| s.lane != Lane::A)
+            || of_lane_b.into_iter().flatten().any(|s| s.lane != Lane::B)
+        {
+            return Err("a lane set names the other lane".into());
+        }
+        let signed = self
+            .deep_lock
+            .as_ref()
+            .map(|lock| lock.certificate.subject.lane_set_roots.lane_b);
+        if signed != self.deep_lock_committee.as_ref().map(LaneSet::root) {
+            return Err("the deep lock's committee is not the one that signed it".into());
+        }
+        Ok(())
     }
 
     fn open_checkpoints_root(&self) -> [u8; 32] {
@@ -2690,6 +2756,34 @@ mod tests {
     }
 
     #[test]
+    fn the_root_names_who_signed_an_echo_and_the_row_a_member_is_filed_under() {
+        let mut l = lanes(3);
+        let (s, _) = state_with(&l);
+        let root = s.root();
+        let mut echoed = s.clone();
+        echoed.echo_signers.insert((10, 7), Vec::new());
+        assert_eq!(echoed.root(), root, "an unsigned echo names nobody");
+        echoed.echo_signers.insert((10, 7), vec![([1; 32], 5)]);
+        let signed = echoed.root();
+        assert_ne!(signed, root);
+        for (key, signers) in [
+            ((10, 7), vec![([2; 32], 5)]),
+            ((10, 7), vec![([1; 32], 6)]),
+            ((10, 7), vec![([1; 32], 5), ([2; 32], 5)]),
+            ((10, 8), vec![([1; 32], 5)]),
+        ] {
+            let mut other = s.clone();
+            other.echo_signers.insert(key, signers);
+            assert_ne!(other.root(), signed);
+        }
+
+        let before = l.a.root();
+        let (id, member) = l.a.members.pop_first().unwrap();
+        l.a.members.insert([0xEE; 32], member);
+        assert_ne!(l.a.root(), before, "{id:?} is looked up by another key");
+    }
+
+    #[test]
     fn a_deep_lock_verifies_against_the_sets_that_certified_it_and_bridges_to_the_next() {
         use crate::consensus::ldf::sig::LaneSigner;
         let interval = params::LdfParams::for_chain(1).deep_lock_interval;
@@ -2745,6 +2839,17 @@ mod tests {
         s.apply_deep_lock(&first, interval, P).unwrap();
         assert!(s.pending_deep_lock.is_none());
         assert_eq!(s.deep_lock_committee.as_ref(), Some(&l.b));
+        // A file that keeps the lock and names another committee, or none, as
+        // its signer has the same root and would pass the next bridge.
+        assert_eq!(s.check_read_back(), Ok(()));
+        for committee in [None, Some(next.b.clone())] {
+            let edited = LdfState {
+                deep_lock_committee: committee,
+                ..s.clone()
+            };
+            assert_eq!(edited.root(), s.root());
+            assert!(edited.check_read_back().is_err());
+        }
 
         // The next deep lock checkpoint, certified by the new lanes.
         let mut s2 = subject(&next, interval * 2, 2);

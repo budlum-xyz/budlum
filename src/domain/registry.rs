@@ -772,6 +772,12 @@ impl ConsensusDomainRegistry {
         self.domains.values().cloned().collect()
     }
 
+    /// Whether every domain is filed under its own id. The leaf names the id
+    /// of the row, and every lookup goes by the key.
+    pub(crate) fn filed_by_id(&self) -> bool {
+        self.domains.iter().all(|(id, domain)| domain.id == *id)
+    }
+
     /// The Merkle root over every domain record in id order, with one more
     /// leaf for the ids of reclaimed domains once there are any: which id can
     /// still be registered is a rule every node has to answer the same way.

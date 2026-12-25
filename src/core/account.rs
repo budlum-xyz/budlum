@@ -996,7 +996,7 @@ impl AccountState {
             poa_onboarding: crate::registry::poa_onboarding::PoAOnboarding::new(),
             poa_admitted: BTreeMap::new(),
             message_registry: CrossDomainMessageRegistry::new(),
-            budlumxyz: crate::budlumxyz::BudlumxyzRegistry::new().into(),
+            budlumxyz: Shared::default(),
             external_roots: BTreeMap::new(),
             external_bond_escrow: BTreeMap::new(),
             pool_deposit_escrow: Shared::default(),
@@ -1027,6 +1027,52 @@ impl AccountState {
             pending_poa_unfreezes: Vec::new(),
             proof_market: crate::settlement::ProofMarketState::new(),
         }
+    }
+
+    /// Check a state read from a snapshot file for what its root does not say
+    /// by itself. The root binds some rows by their digest or their key alone,
+    /// and a file can carry another row under it: the root still matches, and
+    /// the node leaves the chain when that row is next used.
+    ///
+    /// # Errors
+    ///
+    /// Names the first table whose rows are not the ones the root binds.
+    pub(crate) fn check_read_back(&self) -> Result<(), String> {
+        self.settlement.ldf.check_read_back()?;
+        let filed = |agree: bool, table: &str| {
+            agree
+                .then_some(())
+                .ok_or_else(|| format!("the {table} hold a row the state root does not bind"))
+        };
+        let market = &self.marketplace;
+        let policy = &self.settlement.relayer_policy;
+        let domains = &self.settlement.domains;
+        filed(
+            self.validators.iter().all(|(at, row)| row.address == *at),
+            "validators",
+        )?;
+        filed(self.identity.subjects_agree(), "identity records")?;
+        filed(self.bud.snapshots_open(), "custody directories")?;
+        filed(self.nft_registry.lineages_open(), "NFT lineages")?;
+        filed(self.proof_market.tasks_open(), "proof tasks")?;
+        filed(domains.filed_by_id(), "settlement domains")?;
+        filed(
+            market.offers.iter().all(|(id, row)| row.id == *id)
+                && market.name_offers.iter().all(|(id, row)| row.id == *id),
+            "market offers",
+        )?;
+        filed(
+            self.budlumxyz.apps.iter().all(|(id, row)| row.id == *id),
+            "applications",
+        )?;
+        filed(
+            policy.intents.iter().all(|(id, row)| row.intent_id == *id)
+                && policy
+                    .settlements
+                    .iter()
+                    .all(|(id, row)| row.intent_id == *id),
+            "relay intents",
+        )
     }
 
     pub fn from_snapshot_v2(snapshot: &crate::chain::snapshot::StateSnapshotV2) -> Self {

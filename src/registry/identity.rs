@@ -987,6 +987,13 @@ impl IdentityRegistry {
             && self.bindings.is_empty()
     }
 
+    /// Whether every record is of the subject it is filed under.
+    pub(crate) fn subjects_agree(&self) -> bool {
+        self.records
+            .iter()
+            .all(|(subject, record)| record.subject == *subject)
+    }
+
     /// The deterministic root of the whole registry: every record (subject,
     /// methods with their revocation epochs, current credential root), every
     /// registered credential id, every revocation. `BTreeMap`/`BTreeSet`

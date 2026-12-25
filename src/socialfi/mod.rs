@@ -361,6 +361,17 @@ impl NftRegistry {
         )
     }
 
+    /// Whether every NFT has the links its head names, and no other id has
+    /// any. The root binds the heads alone.
+    pub(crate) fn lineages_open(&self) -> bool {
+        self.lineages.len() == self.nfts.len()
+            && self.nfts.iter().all(|(id, nft)| {
+                self.lineages.get(id).is_some_and(|links| {
+                    crate::bud::lineage::verify_chain(links, &nft.lineage_head).is_ok()
+                })
+            })
+    }
+
     /// The links of an NFT's lineage chain, mint first.
     #[must_use]
     pub fn lineage(&self, id: u64) -> Option<&[crate::bud::lineage::Transition]> {

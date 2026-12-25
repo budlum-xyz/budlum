@@ -1759,3 +1759,187 @@ fn a_random_history_keeps_the_supply_the_roots_and_the_ledgers() {
     // The history is worth nothing if the doors stay shut.
     assert!(taken.len() >= 70, "{taken:?}");
 }
+
+/// Where in the snapshot a value may differ without the restored state being
+/// another one, and why. `*` stands for a row.
+const FREE_TO_DIFFER: &[&str] = &[
+    // What the snapshot says about itself: checked against the stored chain.
+    "block_hash",
+    "chain_id",
+    "created_at",
+    "finalized_hash",
+    "finalized_height",
+    "genesis_hash",
+    "height",
+    "schema_version",
+    "snapshot_hash",
+    // Fixed by the genesis and checked against it.
+    "reward_pool_enabled",
+    // Read by no rule of the chain.
+    "ai_registry.requests.*.perception.content_id.kind",
+    "ai_registry.requests.*.perception.content_id.len",
+    "bridge_state.consensus_sentry.evicted_alert_count",
+    "identity.credentials.*.fields.*.name",
+    "last_epoch_time",
+    "validators.*.roles",
+    "validators.*.roles.*",
+    // Overwritten on restore by the top-level field, which is bound.
+    "tokenomics.block_reward",
+    // Two names of one value: an old method name, and a scheme row left out
+    // or given twice.
+    "identity.records.*.methods.*.kind",
+    "scheme_registry.schemes",
+    "scheme_registry.schemes.*.*",
+];
+
+/// The path with every row number and row key as `*`.
+fn shape(path: &[String]) -> String {
+    let named = |part: &String| {
+        part.len() < 40
+            && part.starts_with(|c: char| c.is_ascii_alphabetic())
+            && !(part.len() >= 16 && part.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    let parts: Vec<&str> = path
+        .iter()
+        .map(|part| if named(part) { part.as_str() } else { "*" })
+        .collect();
+    parts.join(".")
+}
+
+/// Up to three places of every shape that holds a value or a list.
+fn places(
+    value: &serde_json::Value,
+    path: &mut Vec<String>,
+    out: &mut std::collections::BTreeMap<String, Vec<String>>,
+) {
+    use serde_json::Value;
+    let children: Vec<(String, &Value)> = match value {
+        Value::Object(rows) => rows
+            .iter()
+            .map(|(key, row)| (key.replace('~', "~0").replace('/', "~1"), row))
+            .collect(),
+        Value::Array(rows) => rows
+            .iter()
+            .enumerate()
+            .map(|(at, row)| (at.to_string(), row))
+            .collect(),
+        _ => Vec::new(),
+    };
+    if !value.is_object() && !value.is_null() {
+        let seen = out.entry(shape(path)).or_default();
+        if seen.len() < 3 {
+            seen.push(format!("/{}", path.join("/")));
+        }
+    }
+    for (key, child) in children {
+        path.push(key);
+        places(child, path, out);
+        path.pop();
+    }
+}
+
+/// What a file could hold in place of `value`.
+fn others(value: &serde_json::Value) -> Vec<serde_json::Value> {
+    use serde_json::Value;
+    match value {
+        Value::Bool(flag) => vec![Value::Bool(!flag)],
+        Value::Number(number) => number
+            .as_u64()
+            .map(|n| vec![n.saturating_sub(1).into(), (n ^ 1).into()])
+            .unwrap_or_default(),
+        Value::String(text) => {
+            let mut last = text.clone();
+            let end = last.pop();
+            last.push(if end == Some('0') { '1' } else { '0' });
+            vec![last.into(), format!("{text}00").into()]
+        }
+        Value::Array(rows) if !rows.is_empty() => vec![rows[..rows.len() - 1].to_vec().into()],
+        _ => Vec::new(),
+    }
+}
+
+/// A node that starts from a snapshot file believes it because its state root
+/// is the one a block committed. So no value of the file may differ while the
+/// root and the check beside it stay content: a table the root forgets, or
+/// binds by its key alone, lets whoever writes the file choose the row.
+#[test]
+fn every_value_of_a_snapshot_file_is_bound() {
+    let mut dice = Dice(0x1234_5678_9ABC_DEF1);
+    let mut state = start();
+    let schedule = crate::core::chain_config::Network::Testnet
+        .reward_pool()
+        .expect("the testnet pays its epochs from a pool");
+    for step in 0..1500u32 {
+        match dice.roll(400) {
+            0..4 => {
+                let closed = state.epoch_index;
+                pay_epoch(&mut state, &schedule, closed, DEFAULT_CHAIN_ID);
+                state.advance_epoch(u128::from(step), DEFAULT_CHAIN_ID);
+            }
+            4..6 => drop(decide(&mut dice, &mut state)),
+            _ => {
+                let (from, to, amount, kind, payload) = draw(&mut dice, &state);
+                let nonce = state.get_nonce(&from);
+                let tx = Transaction::new_with_chain_id(
+                    from,
+                    to,
+                    amount,
+                    1,
+                    nonce,
+                    payload,
+                    DEFAULT_CHAIN_ID,
+                    kind,
+                );
+                let producer = Address([0x90; 32]);
+                // Many are refused; the ones that are not fill the tables.
+                let _ = Executor::apply_block_checked(&mut state, &[tx], Some(&producer));
+            }
+        }
+        state.current_block_height += 1;
+    }
+    // What this history has no door for. A price below the floor is the floor,
+    // so only one above it is a value of its own.
+    state.execution_state.base_fee_per_bgu_attos =
+        8 * crate::execution::coordinator::gas::MIN_UEL_BASE_FEE_ATTOS;
+    let signers = vec![([0x11; 32], 5), ([0x12; 32], 7)];
+    state.settlement.ldf.echo_signers.insert((10, 1), signers);
+    let params = StateSnapshotV2Params {
+        height: state.current_block_height,
+        block_hash: "aa".repeat(32),
+        genesis_hash: "bb".repeat(32),
+        chain_id: DEFAULT_CHAIN_ID,
+        finalized_height: 0,
+        finalized_hash: "cc".repeat(32),
+        finality_certificates: vec![],
+    };
+    let mut file = serde_json::to_value(StateSnapshotV2::from_state(&state, params))
+        .expect("a snapshot is JSON");
+    let root = state.calculate_state_root();
+    let believed = |file: &serde_json::Value| {
+        serde_json::from_value::<StateSnapshotV2>(file.clone()).is_ok_and(|snapshot| {
+            let mut restored = AccountState::from_snapshot_v2(&snapshot);
+            restored.calculate_state_root() == root && restored.check_read_back().is_ok()
+        })
+    };
+    assert!(believed(&file), "the true file is believed");
+    let mut found = std::collections::BTreeMap::new();
+    places(&file, &mut Vec::new(), &mut found);
+    assert!(found.len() > 500, "the history filled {}", found.len());
+    let mut unbound = Vec::new();
+    for (name, at) in &found {
+        if FREE_TO_DIFFER.contains(&name.as_str()) {
+            continue;
+        }
+        for path in at {
+            let held = file.pointer(path).expect("the place exists").clone();
+            for other in others(&held).into_iter().filter(|other| *other != held) {
+                *file.pointer_mut(path).expect("the place exists") = other.clone();
+                if believed(&file) {
+                    unbound.push(format!("{name}: {held} -> {other}"));
+                }
+            }
+            *file.pointer_mut(path).expect("the place exists") = held;
+        }
+    }
+    assert!(unbound.is_empty(), "{unbound:#?}");
+}

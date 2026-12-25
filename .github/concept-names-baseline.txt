@@ -28,4 +28,4 @@ Sera|0|0
 Tarif|5|12
 Universal Gateway|0|0
 Vault (SocialFi)|7|145
-budlumxyz|22|154
+budlumxyz|22|153

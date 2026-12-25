@@ -5569,6 +5569,14 @@ impl BudRegistry {
         }
     }
 
+    /// Whether every directory snapshot is the one its digest names. The root
+    /// binds the digests, and shares are placed by the rows.
+    pub(crate) fn snapshots_open(&self) -> bool {
+        self.snapshots
+            .iter()
+            .all(|(digest, directory)| directory.digest() == *digest)
+    }
+
     /// Forget directory snapshots no live object was placed under.
     fn prune_snapshots(&mut self) {
         let used: BTreeSet<[u8; 32]> = self
